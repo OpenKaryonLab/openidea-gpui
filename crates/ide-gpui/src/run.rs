@@ -4,6 +4,7 @@
 //! Output goes into a [`TermView`]: pty runs are raw terminal data, plain runs are lines written
 //! into the same view, stderr in red. Starting needs a trusted project.
 
+mod imports;
 use crate::backend::{Backend, BackendEvent};
 use crate::cmake;
 use crate::debug::Debugger;

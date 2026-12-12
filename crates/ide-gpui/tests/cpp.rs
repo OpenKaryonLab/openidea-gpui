@@ -2091,3 +2091,33 @@ fn remote_debug_with_lldb_stops_at_a_breakpoint_of_the_program_lldb_server_runs(
         .find(|s| ide_dap::adapter::resolve_binary(s, Path::new("/")).is_some());
     remote_debug(cx, &[server.expect("lldb-server"), "gdbserver"], "lldb-dap");
 }
+
+#[gpui_kit::test]
+#[ignore = "needs cmake and a C++ compiler"]
+fn cmake_install_preview_preserves_a_prefix_with_spaces(cx: &mut TestAppContext) {
+    let source = b"cmake_minimum_required(VERSION 3.16)\nproject(demo CXX)\nadd_executable(app main.cpp)\ninstall(FILES main.cpp DESTINATION share)\n";
+    let mut rig = cmake_project(cx, &[("CMakeLists.txt", source), ("main.cpp", MAIN)]);
+    wait_config(&mut rig, "cmake-application", "app");
+    wait_config(&mut rig, "cmake", "CMake Install");
+    let prefix = rig.dir.path().join("prefix with spaces");
+    let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    rig.cx.run_until_parked();
+    rig.cx.update(|window, cx| window.dispatch_action(Box::new(ide_gpui::menus::InstallCMake), cx));
+    until(&mut rig, "CMake Install", |cx| overlay.read_with(cx, |o, _| o.title() == Some("CMake Install")));
+    let input = overlay.read_with(&rig.cx, |o, _| o.input().cloned().unwrap());
+    rig.cx.update(|window, cx| {
+        input.update(cx, |f, cx| f.set_value(prefix.display().to_string(), window, cx));
+        overlay.update(cx, |o, cx| o.choose("Save and Install", window, cx));
+    });
+    let artifact = prefix.join("share/main.cpp");
+    until(&mut rig, "the installed source", |_| artifact.is_file());
+    assert_eq!(std::fs::read(artifact).unwrap(), MAIN);
+    let run = run(&rig);
+    until(&mut rig, "a saved prefix argument", |cx| {
+        run.read_with(cx, |r, _| {
+            r.configs()
+                .iter()
+                .any(|c| !c.detected && c.args.windows(2).any(|p| p[0] == "--prefix" && Path::new(&p[1]) == prefix))
+        })
+    });
+}

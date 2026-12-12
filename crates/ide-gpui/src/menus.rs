@@ -46,6 +46,7 @@ actions!(
         SwiftResolvePackages,
         SwiftUpdatePackages,
         RebuildProject,
+        InstallCMake,
         ReloadCMakeProject,
         ResetCMakeCache,
         GenerateCompilationDatabase,
@@ -297,6 +298,11 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
         this.swift_package(crate::swift::PackageOperation::Update, None, cx)
     });
     let cmake = project == Some(true) && ws.run_bar().read(cx).run().read(cx).has_cmake();
+    on!(cmake, InstallCMake, |this, window, cx| {
+        this.show_tool(ToolId::Run, cx);
+        let run = this.run_bar().read(cx).run().clone();
+        window.defer(cx, move |window, cx| run.update(cx, |r, cx| r.cmake_install(window, cx)));
+    });
     on!(cmake, ReloadCMakeProject, |this, _, cx| {
         this.show_tool(ToolId::Run, cx);
         this.run_bar().read(cx).run().clone().update(cx, |r, cx| r.reload_cmake(false, cx));
@@ -599,6 +605,7 @@ pub fn menus() -> Vec<Menu> {
             name: "CMake".into(),
             items: vec![
                 MenuItem::action("Reload CMake Project", ReloadCMakeProject),
+                MenuItem::action("CMake Install…", InstallCMake),
                 MenuItem::action("Reset Cache and Reload Project", ResetCMakeCache),
             ],
             disabled: false,
