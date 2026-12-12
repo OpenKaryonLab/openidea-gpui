@@ -1490,10 +1490,13 @@ pub fn needs_transform(text: &str) -> bool {
 /// version counts as unknown and `node` is stopped.
 const NODE_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-type NodeVersions = std::collections::HashMap<PathBuf, Option<Option<String>>>;
+/// A pending or finished version probe. A project interpreter change invalidates the previous result.
+struct NodeProbe {
+    interpreter: Option<PathBuf>,
+    version: Option<Option<String>>,
+}
 
-/// `node --version` by the folder scripts start in, whose project (a direnv `.envrc`, a version manager's file) may pick
-/// another Node.js than the IDE's: `None` while it is being asked.
+type NodeVersions = std::collections::HashMap<PathBuf, NodeProbe>;
 static NODE_VERSIONS: LazyLock<std::sync::Mutex<NodeVersions>> = LazyLock::new(Default::default);
 
 fn node_versions() -> std::sync::MutexGuard<'static, NodeVersions> {
@@ -1502,8 +1505,16 @@ fn node_versions() -> std::sync::MutexGuard<'static, NodeVersions> {
 
 /// `node --version` of the Node.js a script started in `dir` runs with: the one the launcher finds on that folder's
 /// search path.
-fn ask_node_version(dir: &Path) -> Option<String> {
-    let node = ide_core::process::find_executable("node", &ide_core::tool_path::search_path_in(dir))?;
+fn ask_node_version(dir: &Path, interpreter: Option<&Path>) -> Option<String> {
+    // Run prepends the project SDK to PATH. In particular .nvmrc can select a Node
+    // that still needs --experimental-strip-types even when the global Node does not.
+    let mut settings = ide_core::settings::Settings::default();
+    if let Some(path) = interpreter {
+        settings.languages.node.interpreter = path.to_string_lossy().into_owned();
+    }
+    let node = ide_sdk::apply::node_dir(dir, &settings)
+        .and_then(|bin| ide_core::process::find_executable("node", bin.as_os_str()))
+        .or_else(|| ide_core::process::find_executable("node", &ide_core::tool_path::search_path_in(dir)))?;
     probe_version(std::process::Command::new(node), dir, NODE_PROBE_TIMEOUT)
 }
 
@@ -1519,29 +1530,52 @@ fn probe_version(mut command: std::process::Command, dir: &Path, timeout: std::t
 /// The Node.js version [`warm_node_version`] found for scripts started in `dir`: `None` until it answered,
 /// `Some(None)` when there is no `node` there or it did not answer in time.
 pub fn node_version_of(dir: &Path) -> Option<Option<String>> {
-    node_versions().get(dir).cloned().flatten()
+    node_versions().get(dir)?.version.clone()
 }
 
-/// Marks the version for `dir` as asked for; false when it is known or being asked already.
-fn claim_node_version(dir: &Path) -> bool {
+fn claim_node_version(dir: &Path, interpreter: Option<&Path>) -> bool {
     let mut versions = node_versions();
-    if versions.contains_key(dir) {
+    if versions.get(dir).is_some_and(|probe| probe.interpreter.as_deref() == interpreter) {
         return false;
     }
-    versions.insert(dir.to_path_buf(), None);
+    versions.insert(dir.to_path_buf(), NodeProbe { interpreter: interpreter.map(Path::to_owned), version: None });
     true
 }
 
-/// Asks `node --version` for scripts started in `dir` on a thread of its own, once per folder, so that
-/// [`script_config`] finds the answer.
+fn record_node_version(dir: &Path, interpreter: Option<&Path>, version: Option<String>) {
+    if let Some(probe) = node_versions().get_mut(dir)
+        && probe.interpreter.as_deref() == interpreter
+    {
+        probe.version = Some(version);
+    }
+}
+
+/// Resolve a project-relative SDK against the project, even when the script is in a nested package.
+/// An untrusted project's configured executable must not be run, even to ask for its version.
+pub(crate) fn warm_project_node_version(dir: &Path, backend: &crate::backend::Backend) {
+    let Ok(project) = backend.host.project(&backend.window) else { return };
+    if !project.is_trusted() {
+        return;
+    }
+    let interpreter =
+        project.settings.read_effective(|s| ide_sdk::apply::setting_path(&project.root, &s.languages.node.interpreter));
+    warm_node_version_with(dir, interpreter);
+}
+
+/// Probes a folder outside an open editor using its version manager or PATH.
 pub fn warm_node_version(dir: &Path) {
-    if !claim_node_version(dir) {
+    warm_node_version_with(dir, None);
+}
+
+/// Keep SDK discovery and the subprocess off the UI thread. Ignore a late reply for an old SDK.
+fn warm_node_version_with(dir: &Path, interpreter: Option<PathBuf>) {
+    if !claim_node_version(dir, interpreter.as_deref()) {
         return;
     }
     let dir = dir.to_path_buf();
     std::thread::spawn(move || {
-        let version = ask_node_version(&dir);
-        node_versions().insert(dir, Some(version));
+        let version = ask_node_version(&dir, interpreter.as_deref());
+        record_node_version(&dir, interpreter.as_deref(), version);
     });
 }
 
@@ -2354,7 +2388,8 @@ mod tests {
         std::fs::write(&tsx, "").unwrap();
         let file = dir.path().join("colors.ts");
         std::fs::write(&file, "enum Color { Red }\nconsole.log(Color.Red)\n").unwrap();
-        node_versions().insert(dir.path().to_path_buf(), Some(Some("v22.18.0".into())));
+        assert!(claim_node_version(dir.path(), None));
+        record_node_version(dir.path(), None, Some("v22.18.0".into()));
         let c = script_config(&script("colors.ts").unwrap(), &file, "colors.ts", None).unwrap();
         assert_eq!(
             (c.command.as_str(), c.args.as_slice()),
@@ -2367,13 +2402,41 @@ mod tests {
     #[test]
     fn the_node_version_is_asked_per_folder_and_once_at_a_time() {
         let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        assert!(claim_node_version(a.path()));
-        assert!(!claim_node_version(a.path()), "asked already");
+        assert!(claim_node_version(a.path(), None));
+        assert!(!claim_node_version(a.path(), None), "asked already");
         assert_eq!(node_version_of(a.path()), None);
-        assert!(claim_node_version(b.path()), "another project asks its own");
-        node_versions().insert(a.path().to_path_buf(), Some(Some("v20.0.0".into())));
+        assert!(claim_node_version(b.path(), None), "another project asks its own");
+        record_node_version(a.path(), None, Some("v20.0.0".into()));
         assert_eq!(node_version_of(a.path()), Some(Some("v20.0.0".into())));
-        assert!(!claim_node_version(a.path()));
+        assert!(!claim_node_version(a.path(), None));
+    }
+
+    #[test]
+    fn changing_the_node_sdk_invalidates_the_probe_and_discards_late_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("old/node");
+        let second = dir.path().join("new/node");
+        assert!(claim_node_version(dir.path(), Some(&first)));
+        assert!(claim_node_version(dir.path(), Some(&second)));
+        record_node_version(dir.path(), Some(&second), Some("v22.17.1".into()));
+        record_node_version(dir.path(), Some(&first), Some("v24.22.3".into()));
+        assert_eq!(node_version_of(dir.path()), Some(Some("v22.17.1".into())));
+        assert!(claim_node_version(dir.path(), None));
+        assert_eq!(node_version_of(dir.path()), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_version_probe_uses_the_project_node_before_path() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let node = dir.path().join("node");
+        std::fs::write(&node, "#!/bin/sh\ntest \"$1\" = --version && echo v22.17.1\n").unwrap();
+        std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let version = ask_node_version(dir.path(), Some(&node)).unwrap();
+        assert_eq!(version, "v22.17.1");
+        assert_eq!(node_type_stripping(&version), Some(TsRuntime::NodeFlag));
     }
 
     #[cfg(unix)]

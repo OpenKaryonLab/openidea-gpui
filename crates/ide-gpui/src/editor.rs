@@ -1539,7 +1539,7 @@ impl DocView {
         if target.as_ref().is_some_and(|t| crate::targets::script(&t.name).is_some())
             && let Some(dir) = crate::targets::script_dir(&self.path, &rel)
         {
-            crate::targets::warm_node_version(dir);
+            crate::targets::warm_project_node_version(dir, &self.backend);
         }
         target
     }

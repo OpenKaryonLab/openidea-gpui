@@ -518,8 +518,12 @@ async fn start_inner(
         );
         ide_sdk::go::apply_to_run(&mut config, &settings.languages.go.build_tags);
     }
-    // A gutter target or a new configuration runs on the project Ruby chosen now (its `bin` on PATH).
-    if matches!(config.kind.as_str(), "ruby" | "rake" | "rspec") {
+    // A fresh local Node configuration has not necessarily been through the run list's SDK selection.
+    // Leave an explicit or already derived PATH intact, including its Windows spelling.
+    let needs_node_path = matches!(config.kind.as_str(), "node" | "npm")
+        && config.extras.target.is_none()
+        && !config.env.keys().any(|key| key == "PATH" || (cfg!(windows) && key.eq_ignore_ascii_case("PATH")));
+    if needs_node_path || matches!(config.kind.as_str(), "ruby" | "rake" | "rspec") {
         ide_sdk::apply::apply_to_run_configs_in(
             std::slice::from_mut(&mut config),
             root,

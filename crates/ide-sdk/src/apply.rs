@@ -170,8 +170,8 @@ pub fn ruby_interpreter(root: &Path, s: &Settings) -> Option<PathBuf> {
 }
 
 /// The configured `node` executable's directory, else the `bin` of the Node.js the
-/// project pins for mise / asdf.
-pub(crate) fn node_dir(root: &Path, s: &Settings) -> Option<PathBuf> {
+/// project pins for mise / asdf, nvm, fnm or Volta.
+pub fn node_dir(root: &Path, s: &Settings) -> Option<PathBuf> {
     match setting_path(root, &s.languages.node.interpreter) {
         Some(p) => p.parent().map(Path::to_path_buf),
         None => pinned::pinned_install(root, Tool::Node)

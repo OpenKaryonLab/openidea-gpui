@@ -2175,7 +2175,7 @@ impl Tree {
                 if script.is_some()
                     && let Some(dir) = crate::targets::script_dir(path, &rel)
                 {
-                    crate::targets::warm_node_version(dir);
+                    crate::targets::warm_project_node_version(dir, &self.backend);
                 }
                 match pick {
                     Some(t) if crate::targets::is_native(path) => {
