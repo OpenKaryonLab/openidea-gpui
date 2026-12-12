@@ -482,7 +482,56 @@ pub async fn format(
             None => return Err(e),
         },
     };
-    format_source(host, window, &project, source, range, options).await
+    format_source(host, window, &project, source, FormatScope::Standard(range), options).await
+}
+
+/// A provider may widen its requested range to include a declaration or emit whole-file edits.
+/// Keep adjacent lines intact, including a zero-length insertion at the start of the next one.
+fn changed_edits(text: &str, edits: Vec<TextEdit>, range: Range) -> Vec<TextEdit> {
+    let boundary = Pos::new(range.end.line + 1, 0);
+    within_lines(text, minimal_edits(text, edits), range)
+        .into_iter()
+        .filter(|e| {
+            e.range.start < boundary
+                && (e.range.end < boundary
+                    || e.new_text.ends_with('\n')
+                    || (e.new_text.is_empty() && e.range.start.col == 0))
+        })
+        .collect()
+}
+
+/// All formatter requests use one in-memory version. The caller applies the combined edits as one undo step.
+pub async fn format_changed(host: &Host, window: &str, doc: DocId, options: FormatOptions) -> IdeResult<Vec<TextEdit>> {
+    let project = host.project(window)?;
+    let snap = project.documents.snapshot(doc)?;
+    if snap.read_only {
+        return Err(IdeError::invalid("The file is read-only"));
+    }
+    let base = crate::ops::vcs::vcs_file_at(host, window, snap.path.0.clone(), None)
+        .await?
+        .ok_or_else(|| IdeError::invalid("Reformat Changed Text requires a file tracked in version control"))?;
+    let hunks = crate::ops::vcs::vcs_diff_hunks(base, snap.text.clone()).await;
+    let mut formatted = Vec::new();
+    let text = ide_text::Document::new(&snap.text);
+    for h in hunks.into_iter().filter(|h| h.lines > 0) {
+        let last = h.start + h.lines - 1;
+        let width = text.line(last).map_or(0, |line| line.encode_utf16().count() as u32);
+        let range = Range::new(Pos::new(h.start, 0), Pos::new(last, width));
+        let source = FormatSource {
+            path: snap.path.clone(),
+            language: snap.language.clone(),
+            text: snap.text.clone(),
+            doc: Some(doc),
+            version: snap.version,
+            read_only: false,
+        };
+        let edits = format_source(host, window, &project, source, FormatScope::Changed(range), options.clone()).await?;
+        if project.documents.version(doc)? != snap.version {
+            return Err(IdeError::invalid("The file changed while formatting, try again"));
+        }
+        formatted.extend(changed_edits(&snap.text, edits, range));
+    }
+    Ok(formatted)
 }
 
 /// The file name a formatter is given for a cell's text. It only picks the language and the
@@ -509,7 +558,7 @@ pub async fn format_text(
     }
     let language = project.documents.language_of(&path, text.lines().next()).language;
     let source = FormatSource { path: path.into(), language, text, doc: None, version: 0, read_only: false };
-    format_source(host, window, &project, source, None, options).await
+    format_source(host, window, &project, source, FormatScope::Standard(None), options).await
 }
 
 /// Ruff safe fixes are independent of the formatter selection, language server and format-on-save setting.
@@ -610,12 +659,28 @@ struct FormatSource {
     read_only: bool,
 }
 
+#[derive(Clone, Copy)]
+enum FormatScope {
+    Standard(Option<Range>),
+    /// A VCS hunk must never fall back to formatting the whole document.
+    Changed(Range),
+}
+
+impl FormatScope {
+    fn range(self) -> Option<Range> {
+        match self {
+            Self::Standard(range) => range,
+            Self::Changed(range) => Some(range),
+        }
+    }
+}
+
 async fn format_source(
     host: &Host,
     window: &str,
     project: &crate::Project,
     snap: FormatSource,
-    range: Option<Range>,
+    scope: FormatScope,
     options: FormatOptions,
 ) -> IdeResult<Vec<TextEdit>> {
     let settings = project.settings.effective();
@@ -627,12 +692,13 @@ async fn format_source(
     let unformatted = (!off.is_empty()).then(|| snap.text.clone());
     let alignment = php_alignment(&settings, &snap.language);
     let original = alignment.any().then(|| (snap.language.clone(), snap.text.clone()));
-    let Some(edits) = provider_edits(host, window, project, snap, settings, range, options).await? else {
+    let Some(edits) = provider_edits(host, window, project, snap, settings, scope, options).await? else {
         return Ok(Vec::new());
     };
     let edits = match original {
         Some((language, text)) => {
             let syntax = host.syntax();
+            let range = scope.range();
             tokio::task::spawn_blocking(move || align_formatted(&syntax, &language, &text, edits, range, alignment))
                 .await
                 .map_err(|e| IdeError::internal(e.to_string()))??
@@ -789,9 +855,11 @@ async fn provider_edits(
     project: &crate::Project,
     snap: FormatSource,
     settings: Settings,
-    range: Option<Range>,
+    scope: FormatScope,
     options: FormatOptions,
 ) -> IdeResult<Option<Vec<TextEdit>>> {
+    let range = scope.range();
+    let changed_only = matches!(scope, FormatScope::Changed(_));
     let doc = snap.doc;
     let language = project.languages.get(&snap.language);
     if options.tool.is_none()
@@ -838,6 +906,9 @@ async fn provider_edits(
         host.require_trust(window)?;
         if snap.read_only {
             return Err(IdeError::invalid("The file is read-only"));
+        }
+        if changed_only {
+            return Err(IdeError::unavailable("PHP-CS-Fixer does not support formatting changed lines"));
         }
         let php = ide_sdk::apply::setting_path(&project.root, &settings.languages.php.interpreter);
         let tools = Tools::new(&host.local_data_dir);
@@ -958,6 +1029,9 @@ async fn provider_edits(
     }
     let tools = Tools::new(&host.local_data_dir);
     let unsupported_range = range.is_some() && !formatter::supports_range(tool, &config);
+    if changed_only && unsupported_range {
+        return Err(IdeError::unavailable(format!("{name} does not support formatting changed lines")));
+    }
     let project_root = project.root.clone();
     let configuration_directory = settings.languages.ruff.configuration_directory.clone();
     let style_settings = settings.clone();
@@ -1008,6 +1082,9 @@ async fn provider_edits(
         let formatted = match run(range) {
             // Black before 23.11 has no `--line-ranges`: format the whole file instead.
             Err(e) if tool == "black" && range.is_some() && e.message.contains("--line-ranges") => {
+                if changed_only {
+                    return Err(IdeError::unavailable("Formatting changed lines requires Black 23.11 or later"));
+                }
                 old_black = true;
                 run(None)?
             }
@@ -1728,6 +1805,23 @@ mod tests {
     }
 
     const ALIGN: PhpAlignment = PhpAlignment { key_value_pairs: true, assignments: true };
+
+    #[test]
+    fn changed_formatting_rejects_edits_to_unchanged_neighbours() {
+        let text = "a  = 1;\nkeep  = 2;\nb  = 3;\n";
+        let reformatted = "a = 1;\nkeep = 2;\nb = 3;\n";
+        let replies = whole_file(text, reformatted);
+        let mut edits = Vec::new();
+        for row in [0, 2] {
+            let range = Range::new(Pos::new(row, 0), Pos::new(row, 7));
+            edits.extend(changed_edits(text, replies.clone(), range));
+        }
+        assert_eq!(after(text, &edits), "a = 1;\nkeep  = 2;\nb = 3;\n");
+        let p = Pos::new(1, 0);
+        let insertion = TextEdit { range: Range::new(p, p), new_text: "  ".into() };
+        let first_line = Range::new(Pos::new(0, 0), Pos::new(0, 7));
+        assert!(changed_edits(text, vec![insertion], first_line).is_empty());
+    }
 
     #[test]
     fn range_formatting_changes_only_the_selected_lines() {

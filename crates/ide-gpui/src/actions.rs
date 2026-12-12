@@ -17,6 +17,7 @@ use std::ops::Range;
 actions!(
     edit,
     [
+        ReformatChangedText,
         DuplicateLine,
         DeleteLine,
         MoveLineUp,

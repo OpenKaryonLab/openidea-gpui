@@ -98,6 +98,7 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
             FindInFile,
             ReplaceInFile,
             FormatDocument,
+            ReformatChangedText,
             RenameSymbol,
             FindReferences,
             GoToDefinition,
@@ -690,6 +691,7 @@ pub fn menus() -> Vec<Menu> {
             vec![
                 MenuItem::action("Rename\u{2026}", RenameSymbol),
                 MenuItem::action("Reformat Code", FormatDocument),
+                MenuItem::action("Reformat Changed Text", ReformatChangedText),
                 MenuItem::action("Reformat with Prettier", crate::actions::ReformatWithPrettier),
                 MenuItem::action("Optimize Imports", OptimizeImports),
                 MenuItem::action("Code Cleanup", crate::inspect::CodeCleanup),

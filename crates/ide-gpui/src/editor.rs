@@ -1562,13 +1562,23 @@ impl DocView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.format_scope(tool, false, window, cx);
+    }
+
+    fn format_scope(
+        &mut self,
+        tool: Option<ide_core::settings::ExternalFormatter>,
+        changed_only: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let range = {
             let s = self.state.read(cx);
             let r = s.selected_range();
             (!r.is_empty())
                 .then(|| ide_core::Range { start: lsp::pos_at(s.text(), r.start), end: lsp::pos_at(s.text(), r.end) })
         };
-        if range.is_none() && tool.is_none() && crate::ktlint::applies(&self.path) {
+        if !changed_only && range.is_none() && tool.is_none() && crate::ktlint::applies(&self.path) {
             return self.ktlint_format(window, cx);
         }
         let path = self.path.clone();
@@ -1583,7 +1593,14 @@ impl DocView {
                     tool,
                 };
                 let version = ops::doc::doc_snapshot(&host, &w, doc).await?.version;
-                let edits = ide_host::ops::lsp::lsp_format(&host, &w, doc, range, options).await?;
+                let edits = if changed_only {
+                    ops::lsp::lsp_format_changed(&host, &w, doc, options).await?
+                } else {
+                    ops::lsp::lsp_format(&host, &w, doc, range, options).await?
+                };
+                if edits.is_empty() {
+                    return Ok(0);
+                }
                 let lines = formatted_lines(&edits);
                 apply_format(&host, &w, path, edits, version).await?;
                 Ok(lines)
@@ -3292,6 +3309,9 @@ impl Render for DocView {
             .on_action(cx.listener(|this, _: &crate::lsp::SwitchHeaderSource, w, cx| this.switch_header_source(w, cx)))
             .on_action(cx.listener(|this, _: &RenameSymbol, window, cx| crate::rename::start(this, window, cx)))
             .on_action(cx.listener(|this, _: &FormatDocument, window, cx| this.format_document(window, cx)))
+            .on_action(cx.listener(|this, _: &crate::actions::ReformatChangedText, window, cx| {
+                this.format_scope(None, true, window, cx)
+            }))
             .on_action(cx.listener(|this, _: &crate::menus::RunContext, _, cx| this.run_context(false, cx)))
             .on_action(cx.listener(|this, _: &crate::menus::DebugContext, _, cx| this.run_context(true, cx)))
             .on_action(

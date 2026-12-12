@@ -133,3 +133,41 @@ fn reformat_leaves_a_formatter_off_region_as_written(cx: &mut TestAppContext) {
     assert_eq!(rig.asked("textDocument/formatting"), 1);
     assert_eq!(after.as_bytes(), text);
 }
+
+#[gpui_kit::test]
+fn changed_text_formats_only_changed_hunks_in_one_undo(cx: &mut TestAppContext) {
+    let original = b"let a = 1;\nlet  untouched=2;\nlet b = 3;\n";
+    let changed = "let a = 4;\nlet  untouched=2;\nlet b = 5;\n";
+    let (mut rig, _) = common::rig_fake_with(cx, &[("a.fk", original)], |root| {
+        for args in [
+            vec!["init", "-q"],
+            vec!["add", "a.fk"],
+            vec!["-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", "baseline"],
+        ] {
+            assert!(std::process::Command::new("git").current_dir(root).args(args).status().unwrap().success());
+        }
+    });
+    rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
+    let file = rig.project().canonicalize().unwrap().join("a.fk");
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(file, None, window, cx)));
+    let ws = rig.ws.clone();
+    rig.until("the editor", move |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some()));
+    let state =
+        rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap().read_with(&rig.cx, |v, _| v.state.clone());
+    wait_for(&mut rig, "loaded text", |r| text(r, &state).as_bytes() == original);
+    state.update_in(&mut rig.cx, |s, window, cx| s.focus(window, cx));
+    rig.cx.run_until_parked();
+    rig.cx.update(|window, cx| window.dispatch_action(Box::new(ide_gpui::actions::ReformatChangedText), cx));
+    wait_for(&mut rig, "unchanged document", |r| notice(r).is_some_and(|n| n.starts_with("No lines changed")));
+    assert_eq!(text(&rig, &state).as_bytes(), original);
+    assert_eq!(rig.asked("textDocument/rangeFormatting"), 0);
+    state.update(&mut rig.cx, |s, cx| s.set_selected_range(0..original.len(), cx));
+    rig.cx.simulate_input(changed);
+    assert_eq!(text(&rig, &state), changed);
+    rig.cx.update(|window, cx| window.dispatch_action(Box::new(ide_gpui::actions::ReformatChangedText), cx));
+    wait_for(&mut rig, "both hunks", |r| text(r, &state) == "LET a = 4;\nlet  untouched=2;\nLET b = 5;\n");
+    assert_eq!(rig.asked("textDocument/rangeFormatting"), 2);
+    assert_eq!(rig.asked("textDocument/formatting"), 0);
+    rig.cx.simulate_keystrokes(common::UNDO);
+    wait_for(&mut rig, "one undo", |r| text(r, &state) == changed);
+}
