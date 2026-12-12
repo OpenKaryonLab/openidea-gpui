@@ -339,6 +339,8 @@ pub struct Missing {
     pub note: String,
     pub can_install: bool,
     pub installing: bool,
+    request: Option<ide_core::RequestId>,
+    retry: Option<Rc<(PathBuf, ide_run::RunConfig)>>,
     pub progress: Option<String>,
     pub error: Option<String>,
 }
@@ -2434,7 +2436,16 @@ impl Debugger {
                     report(Err(format!("{} is not installed", info.display_name)), cx);
                 }
                 self.prune(cx);
-                self.missing = Some(Missing::of(&info));
+                let mut missing = Missing::of(&info);
+                if missing.tool == "js-debug"
+                    && missing.can_install
+                    && let Some(config) = config
+                    && let Ok(project) = self.backend.host.project(&self.backend.window)
+                {
+                    missing.retry = Some(Rc::new((project.root.clone(), config)));
+                    missing.note = "Install the debugger to retry this configuration.".into();
+                }
+                self.missing = Some(missing);
                 cx.notify();
             }
             Err(e) => {
@@ -2559,6 +2570,8 @@ impl Debugger {
     /// Installs the debugger the last start missed; this is the only place that downloads anything.
     pub fn install_missing(&mut self, cx: &mut Context<Self>) {
         let Some(m) = self.missing.as_mut().filter(|m| m.can_install && !m.installing) else { return };
+        let request = ide_core::RequestId::next();
+        m.request = Some(request);
         m.installing = true;
         m.error = None;
         m.progress = Some("Starting\u{2026}".into());
@@ -2568,7 +2581,7 @@ impl Debugger {
             let channel = ops::Channel::new(move |e| {
                 tx.unbounded_send(e).ok();
             });
-            ops::tools::tools_install(&host, &w, name, ide_core::RequestId::next(), channel).await.map(|_| ())
+            ops::tools::tools_install(&host, &w, name, request, channel).await.map(|_| ())
         });
         cx.spawn(async move |this, cx| {
             use futures::StreamExt as _;
@@ -2578,7 +2591,7 @@ impl Debugger {
                     ide_tools::InstallEvent::Progress { message, .. } => message,
                 };
                 this.update(cx, |this, cx| {
-                    if let Some(m) = this.missing.as_mut() {
+                    if let Some(m) = this.missing.as_mut().filter(|m| m.request == Some(request)) {
                         m.progress = Some(text);
                     }
                     cx.notify();
@@ -2590,16 +2603,26 @@ impl Debugger {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
+                // The user may have selected another configuration during the install.
+                let Some(missing) = this.missing.as_mut().filter(|m| m.request == Some(request)) else { return };
                 match result {
                     Ok(()) => {
-                        let title = this.missing.take().map(|m| m.title).unwrap_or_default();
-                        this.tell(Level::Info, format!("{title}: installed. Press Debug to start."), cx);
+                        let retry = missing.retry.take();
+                        let tool = missing.tool.clone();
+                        this.missing = None;
+                        if let Some(retry) = retry
+                            && this.backend.host.project(&this.backend.window).is_ok_and(|p| p.root == retry.0)
+                        {
+                            // Before-launch tasks ran on the first attempt.
+                            this.start_after_steps(retry.1.clone(), cx);
+                        } else {
+                            this.tell(Level::Info, format!("{tool} installed. Press Debug to start."), cx);
+                        }
                     }
                     Err(e) => {
-                        if let Some(m) = this.missing.as_mut() {
-                            m.installing = false;
-                            m.error = Some(e.message);
-                        }
+                        missing.request = None;
+                        missing.installing = false;
+                        missing.error = Some(e.message);
                     }
                 }
                 cx.notify();
@@ -2666,6 +2689,8 @@ impl Missing {
             note: how,
             can_install: info.can_install,
             installing: false,
+            request: None,
+            retry: None,
             progress: None,
             error: None,
         }
@@ -3739,7 +3764,13 @@ impl Render for DebugPanel {
                         Button::new("dbg-install")
                             .small()
                             .primary()
-                            .label(if m.installing { "Installing\u{2026}" } else { "Install" })
+                            .label(if m.installing {
+                                "Installing\u{2026}"
+                            } else if m.retry.is_some() {
+                                "Install and Debug"
+                            } else {
+                                "Install"
+                            })
                             .disabled(m.installing)
                             .on_click(move |_, _, cx| debugger.update(cx, |d, cx| d.install_missing(cx))),
                     )

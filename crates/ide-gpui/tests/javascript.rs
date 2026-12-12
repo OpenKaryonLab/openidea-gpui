@@ -29,6 +29,29 @@ fn output(rig: &Rig, run: &Entity<Run>) -> String {
 }
 
 #[gpui_kit::test]
+fn a_missing_javascript_debugger_offers_install_and_retry(cx: &mut TestAppContext) {
+    if ide_dap::adapter::resolve_binary("js-debug-adapter", std::path::Path::new("/")).is_some() {
+        return eprintln!("skipped: js-debug-adapter is installed");
+    }
+    let mut rig = rig_with(cx, &[("app.js", b"console.log('hello');")]);
+    rig.trust();
+    let file = rig.project().join("app.js");
+    let target = ide_gpui::targets::script("app.js").unwrap();
+    let config = ide_gpui::targets::config(&target, &file, "app.js").unwrap();
+    let debugger = rig.ws.read_with(&rig.cx, |w, _| w.debugger().clone());
+    rig.cx.update(|_, cx| debugger.update(cx, |d, cx| d.start_with(Some(config), cx)));
+    rig.until("the missing adapter", |cx| {
+        debugger.read_with(cx, |d, _| d.missing().is_some() || d.message().is_some() || d.is_live())
+    });
+    debugger.read_with(&rig.cx, |d, _| {
+        let missing = d.missing().unwrap_or_else(|| panic!("expected an install offer, got {:?}", d.message()));
+        assert_eq!(missing.tool, "js-debug");
+        assert!(missing.can_install && missing.note.contains("retry"));
+        assert!(!missing.installing && missing.progress.is_none() && d.sessions().is_empty());
+    });
+}
+
+#[gpui_kit::test]
 fn ctrl_shift_r_runs_the_javascript_file_with_node_from_its_package(cx: &mut TestAppContext) {
     if !has("node") {
         eprintln!("skipped: no node on PATH");
@@ -725,4 +748,196 @@ fn the_node_interpreter_is_chosen_from_the_detected_installs_and_npm_shows_the_f
     let config = form.read_with(&rig.cx, |f, cx| f.config(cx));
     assert_eq!(config.extras.params.get("nodeInterpreter"), Some(&path));
     assert_eq!(config.command, "pnpm");
+}
+
+mod js_debug {
+    // Real js-debug sessions from the native editor's launch configurations.
+    // With js-debug-adapter, node, npm and fixture dependencies installed:
+    // cargo test -p ide-gpui --test javascript -- --ignored js_debug
+
+    use ide_core::event::DebugEvent;
+    use ide_core::{DebugSessionId, IdeEvent};
+    use ide_dap::{Breakpoint, DebugManager, SessionOwner};
+    use ide_gpui::{launch, runtypes, targets};
+    use ide_run::RunConfig;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::sync::mpsc;
+
+    fn fixture(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures").join(name).canonicalize().unwrap()
+    }
+
+    fn gutter(root: &Path, file: &str, name: &str) -> RunConfig {
+        let path = root.join(file);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let target = targets::find(file, &text).into_iter().find(|t| t.name == name).unwrap();
+        targets::config(&target, &path, file).unwrap()
+    }
+
+    fn script(root: &Path, file: &str) -> RunConfig {
+        targets::config(&targets::script(file).unwrap(), &root.join(file), file).unwrap()
+    }
+
+    struct Debug {
+        manager: Arc<DebugManager>,
+        session: DebugSessionId,
+        stops: mpsc::UnboundedReceiver<(DebugSessionId, i64)>,
+    }
+
+    impl Debug {
+        async fn start(root: &Path, config: RunConfig, locations: &[(&str, u32)]) -> Self {
+            let manager = DebugManager::new(Arc::new(ide_language::LanguageRegistry::from_configs(Vec::new())));
+            let (tx, stops) = mpsc::unbounded_channel();
+            let owner = SessionOwner::new(
+                "js",
+                Arc::new(move |event: IdeEvent| {
+                    if let IdeEvent::Debug { session, event: DebugEvent::Stopped { thread_id, .. } } = event {
+                        let _ = tx.send((session, thread_id));
+                    }
+                }),
+            );
+            for &(file, line) in locations {
+                let bp = Breakpoint {
+                    line: line - 1,
+                    condition: None,
+                    hit_condition: None,
+                    log_message: None,
+                    enabled: true,
+                };
+                manager.set_breakpoints("js", root.join(file), vec![bp]).await.unwrap();
+            }
+            let launch = launch::launch_config(&config, root.to_str().unwrap()).unwrap();
+            let session = manager.start(launch, owner).await.unwrap();
+            Self { manager, session, stops }
+        }
+
+        async fn hit(&mut self, path: &Path, line: u32, expression: &str, resume: bool) -> String {
+            let stopped = tokio::time::timeout(Duration::from_secs(45), self.stops.recv()).await;
+            let Ok(Some((session, thread))) = stopped else {
+                let _ = self.manager.stop(self.session).await;
+                panic!("no stop at {}:{line}", path.display());
+            };
+            let frames = self.manager.stack_trace(session, thread).await.unwrap();
+            let top = &frames[0];
+            assert_eq!(top.path.as_ref().unwrap().canonicalize().unwrap(), path.canonicalize().unwrap());
+            assert_eq!(top.line + 1, line);
+            let value = self.manager.evaluate(session, Some(top.id), expression.into()).await.unwrap().value;
+            if resume {
+                self.manager.resume(session, thread).await.unwrap();
+            }
+            value
+        }
+
+        async fn stop(self) {
+            self.manager.stop(self.session).await.unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs js-debug-adapter, Node and npm"]
+    async fn npm_start_stops_in_both_imported_esm_and_commonjs_modules() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join("package.json"), r#"{"private":true,"scripts":{"start":"node index.mjs"}}"#).unwrap();
+        std::fs::write(root.join("index.mjs"), "import sum from './sum.mjs';\nconsole.log(sum(3));\n").unwrap();
+        std::fs::write(
+            root.join("sum.mjs"),
+            "import inc from './inc.cjs';\nexport default function sum(n) {\n  return inc(n + 2);\n}\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("inc.cjs"), "module.exports = function inc(n) {\n  return n + 1;\n};\n").unwrap();
+        let mut d =
+            Debug::start(&root, gutter(&root, "package.json", "start"), &[("sum.mjs", 3), ("inc.cjs", 2)]).await;
+        assert_eq!(d.hit(&root.join("sum.mjs"), 3, "n", true).await, "3");
+        assert_eq!(d.hit(&root.join("inc.cjs"), 2, "n", false).await, "5");
+        d.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs js-debug-adapter, Node and npm install in fixtures/js-app and fixtures/ts-app"]
+    async fn gutter_debug_stops_in_jest_and_vitest_and_their_imports() {
+        for (package, test, name, at, src, inside, expression, expected) in [
+            ("js-app", "test/ledger.test.js", "Ledger > sums the entries", 6, "src/ledger.js", 14, "amount", "100"),
+            ("ts-app", "tests/cart.test.ts", "Cart > adds and merges lines", 10, "src/cart.ts", 21, "quantity", "1"),
+        ] {
+            let root = fixture(package);
+            assert!(super::installed(package, if package == "js-app" { "jest" } else { "vitest" }));
+            let mut d = Debug::start(&root, gutter(&root, test, name), &[(test, at), (src, inside)]).await;
+            assert_eq!(d.hit(&root.join(test), at, "2+2", true).await, "4");
+            assert_eq!(d.hit(&root.join(src), inside, expression, false).await, expected);
+            d.stop().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs js-debug-adapter, Node and npm install in fixtures/ts-app (TypeScript 5.7+)"]
+    async fn compiled_typescript_stops_in_the_original_cart_source() {
+        let fixture = fixture("ts-app");
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        for name in ["package.json", "src/index.ts", "src/cart.ts", "src/money.ts"] {
+            std::fs::copy(fixture.join(name), root.join(name)).unwrap();
+        }
+        let cfg = serde_json::json!({"compilerOptions": {
+            "target":"ES2022", "module":"NodeNext", "strict":true, "sourceMap":true,
+            "rewriteRelativeImportExtensions":true, "rootDir":"src", "outDir":"dist"
+        }});
+        std::fs::write(root.join("tsconfig.json"), cfg.to_string()).unwrap();
+        let built = std::process::Command::new("node")
+            .arg(fixture.join("node_modules/typescript/bin/tsc"))
+            .args(["-p", "."])
+            .current_dir(&root)
+            .status()
+            .unwrap();
+        assert!(built.success());
+        let mut d = Debug::start(&root, script(&root, "dist/index.js"), &[("src/cart.ts", 21)]).await;
+        assert_eq!(d.hit(&root.join("src/cart.ts"), 21, "product.price", false).await, "8999");
+        d.stop().await;
+    }
+
+    /// A process watcher starts a replacement with the same inspector address. Only the first attach is manual.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs js-debug-adapter and Node"]
+    async fn attach_to_node_reconnects_to_a_restarted_inspector() {
+        use tokio::io::{AsyncBufReadExt as _, BufReader};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("app.js");
+        std::fs::write(&file, "let count = 0;\nsetInterval(() => {\n  count++;\n}, 100);\nconsole.log('ready');\n")
+            .unwrap();
+        let port = ide_dap::adapter::free_port().unwrap();
+        let spawn = || async {
+            let mut child = tokio::process::Command::new("node")
+                .arg(format!("--inspect=127.0.0.1:{port}"))
+                .arg(&file)
+                .stdout(std::process::Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
+            let line = tokio::time::timeout(Duration::from_secs(10), stdout.next_line()).await.unwrap().unwrap();
+            assert_eq!(line.as_deref(), Some("ready"));
+            child
+        };
+        let mut first = spawn().await;
+        let ty = runtypes::type_for("node-attach").unwrap();
+        let mut params = ty.new_params();
+        params.insert("port".into(), port.to_string());
+        params.insert("host".into(), "127.0.0.1".into());
+        params.insert("reconnect".into(), "true".into());
+        let base = RunConfig { kind: ty.id.into(), ..script(&root, "app.js") };
+        let cfg = ty.apply(base, params);
+        let mut d = Debug::start(&root, cfg, &[("app.js", 3)]).await;
+        assert_eq!(d.hit(&file, 3, "process.pid", false).await, first.id().unwrap().to_string());
+        first.kill().await.unwrap();
+        let mut second = spawn().await;
+        assert_eq!(d.hit(&file, 3, "process.pid", false).await, second.id().unwrap().to_string());
+        d.stop().await;
+        if second.try_wait().unwrap().is_none() {
+            second.kill().await.unwrap();
+        }
+    }
 }
