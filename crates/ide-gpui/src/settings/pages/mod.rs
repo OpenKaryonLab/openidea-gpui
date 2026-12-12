@@ -9,6 +9,7 @@ mod code_style;
 mod editor;
 pub mod files;
 mod go;
+mod import;
 mod java;
 mod profiles;
 mod python;
@@ -65,6 +66,7 @@ pub(super) fn ensure_builtins(cx: &mut App) {
     builtins.extend(python::pages());
     builtins.extend(ruby::pages());
     builtins.extend(tools::pages(cx));
+    builtins.push(import::page());
     builtins.push(updates::page());
     let registry = cx.default_global::<Registry>();
     for page in builtins {

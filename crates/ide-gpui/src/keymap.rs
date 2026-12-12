@@ -437,6 +437,7 @@ pub fn keymap_actions() -> Vec<KeymapAction> {
     vec![
         a::<crate::settings::OpenSettings>("File", "file.settings", "Settings\u{2026}"),
         a::<SaveAll>("File", "file.save", "Save All"),
+        a::<ImportJetBrainsSettings>("File", "file.importJetBrainsSettings", "Import JetBrains Settings…"),
         a::<OpenFolder>("File", "file.openProject", "Open\u{2026}"),
         a::<CloseTab>("File", "editor.closeTab", "Close Tab"),
         a::<ReopenClosedTab>("File", "editor.reopenClosedTab", "Reopen Closed Tab"),

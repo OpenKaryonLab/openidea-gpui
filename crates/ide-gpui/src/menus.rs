@@ -29,6 +29,7 @@ actions!(
         ViewStructure,
         ViewBookmarks,
         ViewTerminal,
+        ImportJetBrainsSettings,
         ViewRun,
         ViewDebug,
         RunSelected,
@@ -448,6 +449,9 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
     on!(true, crate::rainbow::ToggleRainbowIndentGuides, |this, window, cx| this.toggle_editor_look(1, window, cx));
     on!(true, crate::rainbow::ToggleMethodSeparators, |this, window, cx| this.toggle_editor_look(2, window, cx));
     on!(true, ToggleCompactMode, |this, window, cx| this.toggle_compact_mode(window, cx));
+    on!(true, ImportJetBrainsSettings, |this, window, cx| {
+        crate::settings::open(this.backend().clone(), Some("tools.importJetBrains"), window, cx)
+    });
     on!(true, crate::settings::OpenSettings, |this, window, cx| {
         crate::settings::open(this.backend().clone(), None, window, cx)
     });
@@ -621,6 +625,7 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::separator(),
                 MenuItem::action("Settings\u{2026}", crate::settings::OpenSettings),
                 MenuItem::separator(),
+                MenuItem::action("Import JetBrains Settings…", ImportJetBrainsSettings),
                 MenuItem::action("Trusted Locations\u{2026}", crate::trust::ManageTrustedLocations),
                 MenuItem::action("Edit File Templates\u{2026}", crate::newproject::EditFileTemplates),
                 MenuItem::separator(),
