@@ -62,6 +62,11 @@ mod tests {
         let original = actions();
         set("ru-RU");
         assert_eq!(text("Settings…").as_ref(), "Настройки…");
+        assert_eq!(text("Trusted Locations…").as_ref(), "Доверенные каталоги…");
+        assert_eq!(text("Set Background Image…").as_ref(), "Выбрать фон…");
+        for &(_, label, _) in &crate::toolbar::WIDGETS {
+            assert_ne!(text(label).as_ref(), label);
+        }
         assert_eq!(text("Unmapped entry").as_ref(), "Unmapped entry");
         assert_eq!(
             message("Save changes to {file}?", "file", "ёж-{file}.rs"),

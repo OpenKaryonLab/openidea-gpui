@@ -3147,15 +3147,16 @@ impl Workspace {
     /// The check items of the toolbar menu (ids `base..`) and "Reset to Default" (id `base + 100`).
     fn toolbar_rows(base: usize, cx: &App) -> Vec<crate::ctxpop::Row> {
         use crate::ctxpop::Row;
+        use crate::locale::text;
         let layout = toolbar::layout(cx.global::<theme::Setting>().main_toolbar.as_ref());
         let mut rows: Vec<Row> = toolbar::WIDGETS
             .iter()
             .enumerate()
-            .map(|(i, (id, label, _))| Row::item(base + i, *label).active(toolbar::shown(&layout, id)))
+            .map(|(i, (id, label, _))| Row::item(base + i, text(label).to_string()).active(toolbar::shown(&layout, id)))
             .collect();
         rows.push(Row::Sep);
-        rows.push(Row::item(base + 101, "Customize Toolbar\u{2026}"));
-        rows.push(Row::item(base + 100, "Reset to Default"));
+        rows.push(Row::item(base + 101, text("Customize Toolbar\u{2026}").to_string()));
+        rows.push(Row::item(base + 100, text("Reset to Default").to_string()));
         rows
     }
 
@@ -5517,6 +5518,7 @@ impl Render for Workspace {
             .into_any_element()
         });
         let gear_menu = self.gear.map(|at| {
+            use crate::locale::text;
             let current = cx.global::<theme::Setting>().clone();
             let shown = current.theme_id(window.appearance() == WindowAppearance::Dark);
             let mut themes: Vec<_> = theme::BUILTIN_THEMES
@@ -5526,28 +5528,29 @@ impl Render for Workspace {
                 .collect();
             themes.push(crate::ctxpop::Row::Sep);
             themes.push(
-                crate::ctxpop::Row::item(theme::BUILTIN_THEMES.len(), "Red-Green Vision").active(current.red_green),
+                crate::ctxpop::Row::item(theme::BUILTIN_THEMES.len(), text("Red-Green Vision").to_string())
+                    .active(current.red_green),
             );
             let (pick, close) = (me.clone(), me.clone());
             crate::ctxpop::menu(
                 "gear-menu",
                 at,
                 &[
-                    crate::ctxpop::Row::Sub { label: "Theme".into(), rows: themes },
+                    crate::ctxpop::Row::Sub { label: text("Theme").to_string(), rows: themes },
                     crate::ctxpop::Row::Sub {
-                        label: "Customize Main Toolbar".into(),
+                        label: text("Customize Main Toolbar").to_string(),
                         rows: Self::toolbar_rows(10, cx),
                     },
                     crate::ctxpop::Row::Sub {
-                        label: "Background Image".into(),
+                        label: text("Background Image").to_string(),
                         rows: vec![
-                            crate::ctxpop::Row::item(8, "Set Background Image\u{2026}"),
-                            crate::ctxpop::Row::item(9, "Remove Background Image")
+                            crate::ctxpop::Row::item(8, text("Set Background Image\u{2026}").to_string()),
+                            crate::ctxpop::Row::item(9, text("Remove Background Image").to_string())
                                 .when(!current.background.path.is_empty()),
                         ],
                     },
                     crate::ctxpop::Row::Sep,
-                    crate::ctxpop::Row::item(GEAR_TRUST, "Trusted Locations\u{2026}"),
+                    crate::ctxpop::Row::item(GEAR_TRUST, text("Trusted Locations\u{2026}").to_string()),
                 ],
                 move |id| {
                     let ws = pick.clone();
