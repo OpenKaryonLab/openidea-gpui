@@ -11,9 +11,36 @@ fn canonical(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
+/// A relative sentinel distinguishes diff mode from real paths, which reach the instance socket as absolute paths.
+pub fn arguments(args: impl Iterator<Item = PathBuf>) -> Vec<PathBuf> {
+    args.enumerate()
+        .map(|(i, p)| {
+            if i == 0 && (p == Path::new("diff") || p == Path::new("--diff")) {
+                PathBuf::from("--diff")
+            } else {
+                std::path::absolute(&p).unwrap_or(p)
+            }
+        })
+        .collect()
+}
+
+fn comparison(args: &[PathBuf], cx: &mut App) -> bool {
+    if args.first().is_none_or(|p| p != Path::new("--diff")) {
+        return false;
+    }
+    // Comparing loose files must not open, index or request trust in their enclosing folder.
+    if let Some(ws) = Workspace::open_new(None, cx) {
+        Workspace::update_in_window(&ws, cx, |w, window, cx| w.compare_files(args[1..].to_vec(), window, cx));
+    }
+    true
+}
+
 /// One window per folder; a file inside an earlier folder argument becomes a tab there, any other
 /// file gets its own window with its repository or folder.
 pub fn open_arguments(args: Vec<PathBuf>, cx: &mut App) {
+    if comparison(&args, cx) {
+        return;
+    }
     if args.is_empty() {
         Workspace::open_new(None, cx);
     }
@@ -37,6 +64,9 @@ pub fn open_arguments(args: Vec<PathBuf>, cx: &mut App) {
 /// arguments the app comes to the front.
 pub fn open_forwarded(args: Vec<PathBuf>, cx: &mut App) {
     cx.activate(true);
+    if comparison(&args, cx) {
+        return;
+    }
     if args.is_empty() {
         match Workspace::last_opened(cx) {
             Some(ws) => Workspace::update_in_window(&ws, cx, |_, window, _| window.activate_window()),
@@ -141,6 +171,17 @@ pub fn watch(file: PathBuf, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diff_mode_preserves_order_and_only_the_leading_marker_is_special() {
+        for flag in ["diff", "--diff"] {
+            let files = arguments([flag, "left", "original", "right"].into_iter().map(PathBuf::from));
+            assert_eq!(files[0], Path::new("--diff"));
+            assert!(files[1..].iter().all(|p| p.is_absolute()));
+            assert!(files[1].ends_with("left") && files[2].ends_with("original") && files[3].ends_with("right"));
+        }
+        assert!(arguments(["./diff", "diff"].into_iter().map(PathBuf::from)).iter().all(|p| p.is_absolute()));
+    }
 
     #[test]
     fn a_new_run_skips_the_lines_of_the_old_one() {

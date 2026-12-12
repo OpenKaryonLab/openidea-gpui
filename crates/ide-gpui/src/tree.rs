@@ -106,6 +106,7 @@ pub mod cmd {
     pub const SWIFT_UPDATE: usize = 54;
     pub const FILE_NESTING: usize = 57;
     pub const NESTING_RULES: usize = 58;
+    pub const COMPARE_FILES: usize = 59;
     pub const LOCAL_HISTORY: usize = 38;
     pub const PUT_LABEL: usize = 39;
     pub const NEW_PACKAGE: usize = 100;
@@ -242,6 +243,7 @@ pub enum TreeEvent {
     Git(GitCommand, Vec<PathBuf>),
     /// Compare Directories: the left folder and the right one.
     CompareDirectories(PathBuf, PathBuf),
+    CompareFiles(Vec<PathBuf>),
     Terminal(PathBuf),
     Run(Box<ide_run::RunConfig>),
     Debug(Box<ide_run::RunConfig>),
@@ -2018,6 +2020,7 @@ impl Tree {
             }
             .when(inside),
             MenuRow::item(COMPARE_DIRS, "Compare Directories").when(dirs == 2 && sel.len() == 2),
+            MenuRow::item(COMPARE_FILES, "Compare Files").when(dirs == 0 && matches!(sel.len(), 2 | 3)),
             MenuRow::item(COMPARE_WITH, "Compare With\u{2026}").when(dirs == 1 && single),
             MenuRow::Sub {
                 label: "Local History".into(),
@@ -2243,6 +2246,7 @@ impl Tree {
                     cx.emit(TreeEvent::CompareDirectories(left.clone(), right.clone()));
                 }
             }
+            COMPARE_FILES => cx.emit(TreeEvent::CompareFiles(paths)),
             COMPARE_WITH => {
                 let Some(left) = paths.into_iter().next() else { return };
                 let chosen = cx.prompt_for_paths(PathPromptOptions {

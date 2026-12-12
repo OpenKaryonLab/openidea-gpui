@@ -702,6 +702,16 @@ impl Everywhere {
                         })
                     })
                     .collect();
+                // Ask the platform only when a matching command is requested. Never read the
+                // clipboard from the workspace's per-frame render path.
+                let title = "Compare with Clipboard";
+                if self.active.is_some()
+                    && let Some((score, at)) = match_text(title, &query)
+                    && crate::compare::clipboard_has_text(cx)
+                {
+                    let marks = marks_of(title, &at.iter().map(|&a| a as u32).collect::<Vec<_>>());
+                    hits.push((score, action_entry(title, crate::actions::CompareWithClipboard.name(), marks)));
+                }
                 for (id, name) in crate::recorder::names(cx) {
                     for delete in [false, true] {
                         let title = format!("{} Macro · {name}", if delete { "Delete" } else { "Play" });

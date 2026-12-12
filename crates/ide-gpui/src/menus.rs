@@ -189,6 +189,8 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
     on!(true, crate::recorder::NameLastMacro, |this, window, cx| this.name_macro(window, cx));
     root = root
         .on_action(cx.listener(|this, a: &crate::recorder::NamedMacro, window, cx| this.named_macro(a, window, cx)));
+    on!(true, CompareFiles, |this, window, cx| this.choose_comparison(window, cx));
+    on!(editing, CompareWithClipboard, |this, window, cx| this.compare_clipboard(window, cx));
     on!(editing, crate::bookmarks::ToggleBookmark, |this, _, cx| {
         this.bookmarks_panel().update(cx, |b, cx| b.toggle_at_caret(None, cx))
     });
@@ -611,6 +613,7 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action("New Window", NewWindow),
                 MenuItem::action("New Scratch File\u{2026}", crate::scratch::NewScratchFile),
                 MenuItem::action("Open Folder\u{2026}", OpenFolder),
+                MenuItem::action("Compare Files…", CompareFiles),
                 MenuItem::action("Remote Development\u{2026}", RemoteDevelopment),
                 MenuItem::action("Reopen in Container", ReopenInContainer),
                 MenuItem::action("Open in New Window\u{2026}", OpenInNewWindow),

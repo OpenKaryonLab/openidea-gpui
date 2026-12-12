@@ -27,8 +27,18 @@ fn main() {
     #[cfg(unix)]
     ide_gpui::daemons::mark_process();
     let dirs = Dirs::from_env();
-    let args: Vec<PathBuf> =
-        std::env::args_os().skip(1).map(PathBuf::from).map(|p| std::path::absolute(&p).unwrap_or(p)).collect();
+    let args = ide_gpui::commands::arguments(std::env::args_os().skip(1).map(PathBuf::from));
+    if args.first().is_some_and(|p| p == std::path::Path::new("--diff")) {
+        if !matches!(args.len(), 3 | 4) {
+            eprintln!("Usage: openidea-gpui diff LEFT [ORIGINAL] RIGHT");
+            std::process::exit(2);
+        }
+        if let Some(path) = args[1..].iter().find(|p| !p.is_file()) {
+            eprintln!("Cannot compare {}: not a regular file", path.display());
+            std::process::exit(2);
+        }
+    }
+    #[cfg(unix)]
     let primary = match instance::claim(&dirs.data, &args) {
         Claim::Forwarded => return,
         Claim::Primary(primary) => Some(primary),

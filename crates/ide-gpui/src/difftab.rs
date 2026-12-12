@@ -22,6 +22,8 @@ use std::path::{Path, PathBuf};
 mod imagediff;
 mod panes;
 mod review;
+mod three;
+pub(crate) use three::ThreeWay;
 
 pub use imagediff::{ImageDiff, ImageMode, Picture, decode_data_url, is_image};
 use panes::Panes;
@@ -293,6 +295,8 @@ fn stamp_in(ms: f64, zone: &jiff::tz::TimeZone) -> String {
 
 pub struct DiffTab {
     pub history: Option<Hist>,
+    three: Option<ThreeWay>,
+    three_scroll: UniformListScrollHandle,
     git: Entity<Git>,
     workspace: WeakEntity<Workspace>,
     pub path: PathBuf,
@@ -349,7 +353,7 @@ pub struct DiffTab {
 
 impl DiffTab {
     pub fn new(git: Entity<Git>, workspace: WeakEntity<Workspace>, path: PathBuf, cx: &mut Context<Self>) -> Self {
-        Self::build(git, workspace, vec![ChainFile { path, old: None }], 0, None, false, None, cx)
+        Self::build(git, workspace, vec![ChainFile { path, old: None }], 0, None, false, None, None, cx)
     }
 
     /// The change of `chain[at]` between revisions `from` and `to`, with the other files of the chain a step away.
@@ -362,7 +366,7 @@ impl DiffTab {
         to: String,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::build(git, workspace, chain, at, Some((from, to)), false, None, cx)
+        Self::build(git, workspace, chain, at, Some((from, to)), false, None, None, cx)
     }
 
     /// A shelved change of `path`: the text before and after it, read-only like a commit's change.
@@ -385,7 +389,7 @@ impl DiffTab {
         names: (String, String),
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::build(git, workspace, vec![ChainFile { path, old: None }], 0, Some(names), false, Some(sides), cx)
+        Self::build(git, workspace, vec![ChainFile { path, old: None }], 0, Some(names), false, Some(sides), None, cx)
     }
 
     /// Two files on disk (Compare Directories): the texts read when it opened, read-only.
@@ -397,7 +401,7 @@ impl DiffTab {
         cx: &mut Context<Self>,
     ) -> Self {
         let revs = Some(("Left".to_owned(), "Right".to_owned()));
-        Self::build(git, workspace, vec![ChainFile { path, old: None }], 0, revs, false, Some(sides), cx)
+        Self::build(git, workspace, vec![ChainFile { path, old: None }], 0, revs, false, Some(sides), None, cx)
     }
 
     /// Local History of a file: its revisions on the left, the chosen one against the text on disk.
@@ -407,7 +411,7 @@ impl DiffTab {
         path: PathBuf,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::build(git, workspace, vec![ChainFile { path, old: None }], 0, None, true, None, cx)
+        Self::build(git, workspace, vec![ChainFile { path, old: None }], 0, None, true, None, None, cx)
     }
 
     fn build(
@@ -418,6 +422,7 @@ impl DiffTab {
         revs: Option<(String, String)>,
         history: bool,
         fixed: Option<(String, String)>,
+        three: Option<ThreeWay>,
         cx: &mut Context<Self>,
     ) -> Self {
         let mode = git.read(cx).mode;
@@ -439,6 +444,8 @@ impl DiffTab {
             path: chain[at].path.clone(),
             revs,
             fixed,
+            three,
+            three_scroll: UniformListScrollHandle::new(),
             chain,
             at,
             staging: Staging::All,
@@ -647,6 +654,11 @@ impl DiffTab {
 
     /// Reads both sides again, then diffs.
     pub fn load(&mut self, cx: &mut Context<Self>) {
+        if let Some(t) = self.three.as_ref() {
+            self.changed = !t.changes.is_empty();
+            self.names(cx);
+            return;
+        }
         self.generation += 1;
         let generation = self.generation;
         self.loading = true;
@@ -1013,16 +1025,25 @@ impl DiffTab {
         cx.notify();
     }
 
+    fn jump_three(&mut self, next: bool, cx: &mut Context<Self>) -> bool {
+        let Some(t) = &mut self.three else { return false };
+        if let Some(row) = t.navigate(next) {
+            self.three_scroll.scroll_to_item(row, ScrollStrategy::Center);
+            cx.notify();
+        }
+        true
+    }
+
     pub fn next_change(&mut self, cx: &mut Context<Self>) {
         self.jumps += 1;
-        if !self.jump(true, cx) {
+        if !self.jump_three(true, cx) && !self.jump(true, cx) {
             self.state.update(cx, |s, cx| s.next_change(cx));
         }
     }
 
     pub fn previous_change(&mut self, cx: &mut Context<Self>) {
         self.jumps += 1;
-        if !self.jump(false, cx) {
+        if !self.jump_three(false, cx) && !self.jump(false, cx) {
             self.state.update(cx, |s, cx| s.previous_change(cx));
         }
     }
@@ -1154,6 +1175,9 @@ impl Focusable for DiffTab {
 
 impl Render for DiffTab {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(t) = self.three.as_ref() {
+            return self.render_three(t, cx);
+        }
         let p = *theme::palette(cx);
         if !self.opening
             && self.panes.is_none()
@@ -1167,7 +1191,10 @@ impl Render for DiffTab {
         }
         let panes = self.panes_view(window, cx);
         let (path, workspace) = (self.path.clone(), self.workspace.clone());
-        let heading = self.heading();
+        let heading = match (&self.fixed, &self.revs) {
+            (Some(_), Some((left, right))) => format!("{} · {left} ↔ {right}", self.heading()),
+            _ => self.heading(),
+        };
         let partly_staged = self.partly_staged(cx);
         let markers: Vec<DiffGutterMarker> = match self.index_change(cx) {
             Some(_) => self
@@ -1346,7 +1373,7 @@ impl Render for DiffTab {
                         Button::new("diff-open-file").ghost().small().label("Open file").on_click(
                             move |_, window, cx| {
                                 let path = path.clone();
-                                workspace.update(cx, |w, cx| w.open_file(path, None, window, cx)).ok();
+                                workspace.update(cx, |w, cx| w.open_in_project(path, window, cx)).ok();
                             },
                         ),
                     )),
@@ -1415,6 +1442,7 @@ impl Render for DiffTab {
                     )
                     .into_any_element(),
             })
+            .into_any_element()
     }
 }
 

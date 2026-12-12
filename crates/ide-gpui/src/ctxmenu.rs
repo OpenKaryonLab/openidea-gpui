@@ -260,6 +260,11 @@ pub fn menu_view(view: &DocView, window: &Window, cx: &mut Context<DocView>) -> 
             let focus = view.state.read(cx).focus_handle(cx);
             let python = view.language == "python";
             let mut list = entries(selection, view.read_only, python);
+            list.push(Entry::Item(
+                "Compare with Clipboard".into(),
+                Box::new(crate::actions::CompareWithClipboard),
+                !crate::compare::clipboard_has_text(cx),
+            ));
             if view.language == "rust" {
                 list = with_rust_items(list);
             }

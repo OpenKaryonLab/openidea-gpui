@@ -22,6 +22,7 @@ pub mod cppcode;
 pub mod cppgen;
 pub mod cpptests;
 pub mod commands;
+mod compare;
 pub mod compose;
 pub mod coverage;
 pub mod ctxmenu;

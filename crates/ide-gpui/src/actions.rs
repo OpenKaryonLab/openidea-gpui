@@ -18,6 +18,8 @@ actions!(
     edit,
     [
         ReformatChangedText,
+        CompareWithClipboard,
+        CompareFiles,
         DuplicateLine,
         DeleteLine,
         MoveLineUp,

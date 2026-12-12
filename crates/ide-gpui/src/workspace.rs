@@ -715,6 +715,7 @@ impl Workspace {
                         })
                     })
                 }
+                TreeEvent::CompareFiles(paths) => this.compare_files(paths.clone(), window, cx),
                 TreeEvent::CompareDirectories(left, right) => {
                     let (left, right) = (left.clone(), right.clone());
                     let ws = cx.weak_entity();
@@ -5202,6 +5203,7 @@ impl Render for Workspace {
                                 })),
                             ))
                             .child(div().flex_1().min_h_0().child(page)),
+                        None if self.editors.read(cx).diff_tab().is_some() => d.child(self.editors.clone()),
                         None => d.child(self.welcome.clone()),
                     }
                 }))

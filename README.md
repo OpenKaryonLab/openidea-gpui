@@ -142,6 +142,31 @@ Tests: `cargo test -p ide-host -p ide-lsp -p ide-gpui`. The GPUI tests open wind
 
 CI (`.github/workflows/ci.yml`) builds and tests every push and pull request to `main` on Linux and builds on macOS arm64. The Real-server e2e workflow (`.github/workflows/e2e.yml`) runs nightly and by hand: rust-analyzer, gopls, jdtls, kotlin-lsp and Gradle against the projects in `fixtures/`.
 
+## Editor and project shortcuts
+
+- With Vim off, choose **Edit → Macros → Start Recording Macro**. Type text in the editor and
+  use navigation or deletion keys. Choose **Stop Recording Macro** and **Play Last Macro**.
+  Use **Name Last Macro** to keep it across restarts. Search for the name in **Find Action**
+  to play or delete it, or in **Settings → Keymap** to assign a shortcut.
+- **Code → Reformat Changed Text** compares the live document with the tracked version at HEAD.
+  The formatter must support range formatting. One Undo restores all the original changes.
+- Enable **File Nesting** in the Project tree options. **File Nesting Rules** accepts comma-separated
+  parent and child suffixes such as `.js=.js.map, .css=.css.map`. The chevron folds generated files.
+  Selecting, moving or deleting a parent still acts only on the selected file.
+- Open **Background Tasks** in the status bar to pause or resume an active indexing pass.
+  Already indexed files stay searchable.
+
+## Comparing files
+
+Run `openidea-gpui diff LEFT RIGHT` for a read-only two-file comparison. Use
+`openidea-gpui diff LEFT ORIGINAL RIGHT` to see both versions against the original in the middle.
+`--diff` also works. Choose **File → Compare Files** or select two or three files in the
+Project tree and choose **Compare Files**. The tree uses the displayed row order. Use the up and down arrows on the comparison toolbar
+to visit differences on either side.
+
+Right-click in an editor and choose **Compare with Clipboard** to compare copied text with the
+selection or, when nothing is selected, the complete in-memory document.
+
 ## Releases
 
 Releases are built by GitHub Actions (`.github/workflows/release.yml`), not on a local machine:
