@@ -5,6 +5,7 @@
 pub mod agents;
 mod approvals;
 mod ask;
+pub mod attempts;
 pub mod automations;
 pub mod changes;
 mod compose;
@@ -296,6 +297,9 @@ pub struct AgentPanel {
     marking: Option<String>,
     pub completion: Option<compose::Completion>,
     completion_seq: u64,
+    /// Lets a UI test hold a file search response while it edits the composer.
+    #[cfg(feature = "test-support")]
+    pub file_completion_gate: Option<(futures::channel::oneshot::Sender<()>, futures::channel::oneshot::Receiver<()>)>,
     /// The `/` commands of an agent (and task), read on the first `/`.
     commands: Option<(compose::CommandsKey, Vec<ide_agent::AgentCommand>)>,
     /// The model catalog of the agent new tasks start with, and the agent it was asked for.
@@ -353,6 +357,7 @@ pub struct AgentPanel {
     pub rules: Option<approvals::Rules>,
     /// Import Sessions, while open in place of the task list.
     pub import: Option<external::ImportState>,
+    pub review: Option<attempts::Review>,
     /// The one task an editor tab's panel shows.
     pinned: Option<String>,
     /// The task being resumed, the open recovery window menu, and the backend incarnation last reconciled.
@@ -483,6 +488,8 @@ impl AgentPanel {
             marking: None,
             completion: None,
             completion_seq: 0,
+            #[cfg(feature = "test-support")]
+            file_completion_gate: None,
             commands: None,
             catalog: None,
             catalog_for: None,
@@ -520,6 +527,7 @@ impl AgentPanel {
             mcp: None,
             rules: None,
             import: None,
+            review: None,
             pinned: None,
             resuming: None,
             recovery_menu: None,
@@ -832,6 +840,7 @@ impl AgentPanel {
         }
         self.picker = None;
         if self.selected != task {
+            self.review = None;
             self.switch_composer(&task, cx);
             self.find = None;
             self.context = None;
@@ -1995,6 +2004,12 @@ impl Render for AgentPanel {
                             )
                         })
                         .child(div().flex_1().min_w_0().truncate().text_color(p.fg_strong).child(task.title.clone()))
+                        .when(self.pinned.is_none() && self.entries.contains_key(&task.id), |d| {
+                            d.child(
+                                icon_button("agent-handoff", "arrow-right", "Hand off to another agent", cx)
+                                    .on_click(cx.listener(|this, _, window, cx| this.review_attempt(window, cx))),
+                            )
+                        })
                         .child(
                             Button::new("agent-changes-toggle")
                                 .debug_selector(|| "agent-changes-toggle".into())
@@ -2048,6 +2063,15 @@ impl Render for AgentPanel {
                                 .ghost()
                                 .label(format!("{provider_name} \u{25be}"))
                                 .on_click(cx.listener(|this, _, _, cx| this.toggle_picker(Picker::Providers, cx))),
+                        )
+                        .when(
+                            self.settings.is_none() && self.automations_page.is_none() && self.import.is_none(),
+                            |d| {
+                                d.child(
+                                    icon_button("agent-compare", "branch", "Compare two worktree attempts", cx)
+                                        .on_click(cx.listener(|this, _, window, cx| this.review_attempt(window, cx))),
+                                )
+                            },
                         )
                         .child(
                             icon_button("agent-automations", "clock", "Automations", cx)
@@ -2296,7 +2320,7 @@ impl Render for AgentPanel {
             .bg(p.island)
             .text_size(metrics::fs_ui())
             .text_color(p.fg)
-            .child(header)
+            .when(self.review.is_none(), |d| d.child(header).children(self.comparison_view(cx)))
             .children(self.error.clone().map(|e| {
                 div()
                     .debug_selector(|| "agent-error".into())
@@ -2306,10 +2330,10 @@ impl Render for AgentPanel {
                     .text_color(p.fg_strong)
                     .child(e)
             }))
-            .child(body)
-            .children(self.pinned_permission(cx))
-            .children(picker)
-            .child(composer)
+            .map(|d| match self.review_view(cx) {
+                Some(review) => d.child(review),
+                None => d.child(body).children(self.pinned_permission(cx)).children(picker).child(composer),
+            })
     }
 }
 

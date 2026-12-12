@@ -383,10 +383,20 @@ pub async fn attach_launch(
         Debugger::KotlinLsp(port) => return Ok((into_kotlin_lsp(attach(KOTLIN_ADAPTER, listening), port), module)),
         Debugger::Java => {}
     }
-    if ops::java::java_debug_adapter(host, window, PathBuf::from(&module))? == JAVA_ANALYZER {
-        return Ok((attach(JAVA_ANALYZER, listening), module));
-    }
-    let server = ops::java::java_debug_server(host, window, PathBuf::from(&module)).await?;
+    // Integration tests can substitute a local DAP server for jdtls without changing the attach request.
+    #[cfg(feature = "test-support")]
+    let recorded = config.extras.params.get("testJavaDebugServer").and_then(|s| s.parse::<u16>().ok());
+    #[cfg(not(feature = "test-support"))]
+    let recorded: Option<u16> = None;
+    let server = match recorded {
+        Some(server) => server,
+        None => {
+            if ops::java::java_debug_adapter(host, window, PathBuf::from(&module))? == JAVA_ANALYZER {
+                return Ok((attach(JAVA_ANALYZER, listening), module));
+            }
+            ops::java::java_debug_server(host, window, PathBuf::from(&module)).await?
+        }
+    };
     let mut extra = json!({"debugServer": server, "hostName": "127.0.0.1", "port": port, "timeout": 30_000});
     if let Some(project) = attach_project_name(&dir, config) {
         extra["projectName"] = json!(project);

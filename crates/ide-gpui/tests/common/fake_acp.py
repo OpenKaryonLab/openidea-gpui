@@ -266,9 +266,18 @@ def edit(session, cwd, rest):
     say(session, f"Edited {path}.")
 
 
-def slow(session, rest):
+def slow(session, rest, pause_at=4):
     count = int(rest) if rest.strip().isdigit() else 40
+    gate = LOG and os.path.splitext(LOG)[0] + ".hold"
     for n in range(1, count + 1):
+        # The tab test observes three streamed ticks before closing it. Keep servicing the
+        # running turn while the UI answers a question or sends a queued prompt.
+        while n == pause_at and gate and os.path.isfile(gate):
+            message = reader.poll(0.05)
+            if message is not None:
+                answer(message)
+            if session in cancelled:
+                return "cancelled"
         message = reader.poll(0.1)
         while message is not None:
             answer(message)
@@ -354,7 +363,7 @@ def ask_async(session, rest):
         "multiSelect": False,
         "options": [{"label": "Red", "description": "Warm"}, {"label": "Blue", "description": "Cool"}],
     }]})
-    return slow(session, rest)
+    return slow(session, rest, pause_at=1)
 
 
 def replay(session):
@@ -395,6 +404,9 @@ def prompt(message):
         say(session, MARKDOWN[40:])
     elif word == "edit":
         edit(session, cwd, rest)
+    elif word == "compete":
+        edit(session, cwd, "shared.txt " + NAME)
+        stop = slow(session, "5", pause_at=1)
     elif word == "plan":
         update(session, {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "Thinking it over.\nSecond line."}})
         update(session, {"sessionUpdate": "plan", "entries": [
@@ -405,6 +417,8 @@ def prompt(message):
         say(session, "Planned.")
     elif word == "slow":
         stop = slow(session, rest)
+    elif word == "stream":
+        stop = slow(session, rest, pause_at=11)
     elif word == "ask":
         ask(session)
     elif word == "async":

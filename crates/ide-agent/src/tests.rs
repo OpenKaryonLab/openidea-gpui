@@ -3652,8 +3652,9 @@ async fn fork_session_uses_the_id_copilot_assigns() {
     plant_copilot_session(tmp.path(), NATIVE_SOURCE);
 
     let task = mgr.fork_session("copilot", NATIVE_SOURCE, tmp.path()).unwrap();
+    // The fake records the call before it returns the provider-assigned id to the manager.
     for _ in 0..200 {
-        if !agent.forks.lock().is_empty() {
+        if mgr.task(&task.id).unwrap().state.lock().session_id.is_some() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -4832,6 +4833,57 @@ async fn a_background_task_is_stopped_on_its_own() {
     wait_for(&mgr, &task.id, AgentStatus::Ready).await;
     mgr.stop_background(&task.id, "b1").await.unwrap();
     assert!(agent.calls.lock().contains(&"_openidea/stop_task \"b1\"".to_owned()));
+    mgr.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_a_comparison_rechecks_changes_after_preview_and_preserves_the_task_on_refusal() {
+    let repo = Checkout::new(Eol::Lf);
+    repo.write("file.txt", "original\n");
+    repo.write(".gitignore", "*.private\n");
+    repo.commit("initial");
+    let mgr = manager(&repo.dir, Arc::default());
+    let task = mgr
+        .create_with_meta(
+            NewAgentTask {
+                prompt: text("Compare edits"),
+                provider: "claude".into(),
+                isolation: Isolation::Worktree,
+                idle: true,
+                ..Default::default()
+            },
+            None,
+            None,
+            Some("pair".into()),
+        )
+        .await
+        .unwrap();
+    let attempt = mgr.task(&task.id).unwrap();
+    assert_eq!(task.comparison.as_deref(), Some("pair"));
+    assert!(mgr.worktree_removal_preview(&task.id).await.unwrap().is_empty());
+
+    attempt.state.lock().busy = true;
+    assert!(mgr.delete(&task.id, true).await.is_err());
+    assert!(task.cwd.0.is_dir());
+    attempt.state.lock().busy = false;
+
+    let edit = task.cwd.0.join("late.txt");
+    std::fs::write(&edit, "after preview").unwrap();
+    assert!(mgr.delete(&task.id, true).await.is_err());
+    assert_eq!(std::fs::read_to_string(&edit).unwrap(), "after preview");
+    assert_eq!(mgr.task_snapshot(&task.id).unwrap().cwd, task.cwd);
+    std::fs::remove_file(edit).unwrap();
+
+    let ignored = task.cwd.0.join("draft.private");
+    std::fs::write(&ignored, "ignored user draft").unwrap();
+    assert_eq!(mgr.worktree_removal_preview(&task.id).await.unwrap(), ["draft.private"]);
+    assert!(mgr.delete(&task.id, true).await.is_err());
+    assert_eq!(std::fs::read_to_string(&ignored).unwrap(), "ignored user draft");
+    std::fs::remove_file(ignored).unwrap();
+
+    mgr.delete(&task.id, true).await.unwrap();
+    assert!(!task.cwd.0.exists());
+    assert!(mgr.task_snapshot(&task.id).is_none());
     mgr.shutdown();
 }
 

@@ -349,6 +349,21 @@ fn worktree_checkout_root(worktrees_dir: &Path, path: &Path) -> (PathBuf, PathBu
     (path.to_path_buf(), worktrees_dir.to_path_buf())
 }
 
+/// Files a forced removal would discard, including changes made outside the task or its subproject.
+pub(crate) fn removal_preview(worktrees_dir: &Path, cwd: &Path) -> IdeResult<Vec<String>> {
+    let cwd = verify_confined_worktree_cwd(worktrees_dir, cwd)?;
+    let (root, _) = worktree_checkout_root(worktrees_dir, &cwd);
+    let repo = repo_at(&root)?;
+    if dunce::canonicalize(repo.root())? != root {
+        return Err(IdeError::invalid("the task folder is no longer a worktree"));
+    }
+    repo.set_cli_status(true);
+    let mut entries = repo.status()?;
+    entries.extend(repo.ignored_files()?);
+    entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    Ok(entries.into_iter().map(|f| f.rel_path).collect())
+}
+
 /// `git worktree remove --force -- <path>`. When git no longer recognizes the
 /// worktree (a pruned registration, a moved repository, a deleted `.git` file)
 /// it fails with "is not a working tree". A folder under `worktrees_dir` is still
@@ -431,7 +446,8 @@ pub(crate) fn remove_owned_automation_worktree(
             return Ok(false);
         }
         // `status()` checks BOTH HEAD↔index (staged) and index↔worktree (unstaged + untracked).
-        if !wt_repo.status()?.is_empty() {
+        // Even a non-forced Git removal discards ignored entries (e.g. .env and local drafts).
+        if !wt_repo.status()?.is_empty() || !wt_repo.ignored_files()?.is_empty() {
             return Ok(false);
         }
         if !wt_repo.diff_with_worktree(base)?.is_empty() {
@@ -2228,6 +2244,9 @@ mod tests {
         std::fs::write(created.cwd.join("index.ts"), "export const x = 2;\n").unwrap();
         git(&created.path, &["add", "packages/subapp/index.ts"]);
         std::fs::write(created.cwd.join("index.ts"), "export const x = 1;\n").unwrap();
+        std::fs::write(created.path.join("new.txt"), "outside the subproject").unwrap();
+        assert_eq!(removal_preview(&wt_dir, &created.cwd).unwrap(), ["new.txt", "packages/subapp/index.ts"]);
+        std::fs::remove_file(created.path.join("new.txt")).unwrap();
         let removed_staged =
             remove_owned_automation_worktree(&sub, &wt_dir, &created.cwd, "task-1", Some(&created.base_commit), true)
                 .unwrap();

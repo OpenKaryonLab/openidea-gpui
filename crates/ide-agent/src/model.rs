@@ -150,6 +150,9 @@ pub struct AgentTask {
     pub base: Option<String>,
     /// Commit the task's changes are compared against (worktree tasks; local ones use `HEAD`).
     pub base_commit: Option<String>,
+    /// Worktree attempts created together share this id, including after restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comparison: Option<String>,
     /// Why the task failed, when it did.
     pub error: Option<String>,
     pub created_ms: f64,

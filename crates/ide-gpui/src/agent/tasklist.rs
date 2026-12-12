@@ -164,15 +164,55 @@ impl AgentPanel {
 
     /// Asks, then deletes `task`; a worktree task can take its worktree folder with it.
     pub fn delete(&mut self, task: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(t) = self.task(task) else { return };
+        if t.isolation != Isolation::Worktree {
+            return self.confirm_delete(task, None, window, cx);
+        }
+        let id = task.to_owned();
+        let call = self
+            .backend
+            .call(cx, move |host, w| async move { ops::agent::agent_worktree_removal_preview(&host, &w, id).await });
+        let (found, unavailable) = (task.to_owned(), task.to_owned());
+        self.after_or(
+            call,
+            move |this, files, window, cx| this.confirm_delete(&found, Some(files), window, cx),
+            move |this, window, cx| this.confirm_delete(&unavailable, None, window, cx),
+            window,
+            cx,
+        );
+    }
+
+    fn confirm_delete(&mut self, task: &str, files: Option<Vec<String>>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay.read(cx).is_open() {
+            return;
+        }
         let Some(t) = self.task(task).cloned() else { return };
         let worktree = t.isolation == Isolation::Worktree;
+        let can_remove = worktree
+            && files.as_ref().is_some_and(|files| {
+                t.comparison.is_none() || (!super::busy(&t) && t.background.is_empty() && files.is_empty())
+            });
         let body = if worktree {
-            format!(
-                "Delete \u{201c}{}\u{201d}? Its branch {} and its worktree folder are kept. Delete with Worktree also \
-                 removes the folder, with any uncommitted or untracked files in it.",
+            let mut text = format!(
+                "Delete \u{201c}{}\u{201d}? Delete keeps the branch {} and the worktree folder.",
                 t.title,
                 t.branch.clone().unwrap_or_default()
-            )
+            );
+            if t.comparison.is_some() && !can_remove {
+                text.push_str("\n\nOnly an idle comparison with a verified clean worktree can remove its folder.");
+            } else if let Some(files) = files {
+                text.push_str("\n\nDelete with Worktree removes the entire folder, including ignored files.");
+                if !files.is_empty() {
+                    text.push_str("\n\nUncommitted, untracked and ignored files that will be lost");
+                    for file in files {
+                        text.push_str("\n• ");
+                        text.push_str(&file.replace(['\r', '\n'], " "));
+                    }
+                }
+            } else {
+                text.push_str("\n\nCould not check the worktree for changes. Its folder will be kept.");
+            }
+            text
         } else {
             format!("Delete \u{201c}{}\u{201d}? Files it changed are kept.", t.title)
         };
@@ -189,6 +229,7 @@ impl AgentPanel {
         };
         let mut choices: Vec<Choice> = delete_choices(worktree)
             .into_iter()
+            .filter(|(_, remove, _)| !remove || can_remove)
             .map(|(label, remove, primary)| Choice::new(label, run(remove)).danger().primary_if(primary))
             .collect();
         choices.push(Choice::cancel());

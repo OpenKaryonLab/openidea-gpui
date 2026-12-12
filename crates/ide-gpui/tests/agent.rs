@@ -19,6 +19,14 @@ use ide_gpui::agent::AgentPanel;
 use ide_gpui::workspace::{ToolId, Workspace};
 use rig::{AgentRig, agent_rig, click, pending_permission, replies, until};
 
+/// Hold a scripted slow turn until the UI has observed it. Under load, draining the GPUI event
+/// queue can otherwise consume the whole turn before the next click or status assertion.
+fn hold_turn(a: &AgentRig) -> impl FnOnce() + use<> {
+    let gate = a.log.with_extension("hold");
+    std::fs::write(&gate, b"").unwrap();
+    move || std::fs::remove_file(gate).unwrap()
+}
+
 fn asking(p: &AgentPanel) -> bool {
     p.selected.as_ref().and_then(|id| p.entries.get(id)).is_some_and(|e| pending_permission(e))
 }
@@ -225,8 +233,10 @@ fn the_conversation_renders_markdown_folds_tools_follows_and_finds(cx: &mut Test
     assert!(a.read(|p, _| p.expanded.iter().any(|(_, i)| *i == thought)));
     assert!(a.entries().iter().any(|e| matches!(e, AgentEntry::Plan { items } if items.len() == 3)));
 
-    // Streaming output keeps the newest line in view; scrolling up stops following.
-    a.send("slow 30");
+    // Keep the stream between ticks 10 and 11 while the test scrolls. A busy UI can
+    // otherwise drain all thirty chunks in a single run_until_parked.
+    let release = hold_turn(&a);
+    a.send("stream 30");
     a.wait("streaming", |p| {
         p.selected
             .as_ref()
@@ -256,6 +266,7 @@ fn the_conversation_renders_markdown_folds_tools_follows_and_finds(cx: &mut Test
         })
     };
     let seen = a.read(|p, _| ticks(p));
+    release();
     a.wait("the next tick", move |p| ticks(p) > seen);
     rig::refresh(a.cx());
     assert!(scroller.read_with(&a.rig.cx, |s, _| s.is_scrolled_up()), "scrolled up stays up while lines arrive");
@@ -388,11 +399,13 @@ fn a_finished_task_out_of_sight_asks_for_attention(cx: &mut TestAppContext) {
     assert_eq!(badge(&a), None);
 
     // A slow turn, then the list is shown instead: its end is news.
+    let release = hold_turn(&a);
     a.send("slow 5");
     a.wait("running", |p| p.task(&task).is_some_and(|t| t.status == AgentStatus::Running));
     rig::refresh(a.cx());
     assert!(rig::shown(a.cx(), "status-agents"), "the status bar counts the running task");
     a.update(|p, _, cx| p.select(None, cx));
+    release();
     a.wait("the slow turn", |p| p.task(&task).is_some_and(|t| t.status == AgentStatus::Ready));
     let probe = overlay.clone();
     until(a.cx(), "the balloon", |cx| probe.read_with(cx, |o, _| !o.balloons().is_empty()));
@@ -417,6 +430,25 @@ fn a_finished_task_out_of_sight_asks_for_attention(cx: &mut TestAppContext) {
 
 fn said(a: &AgentRig, what: &str) -> bool {
     a.replies().iter().any(|r| r.contains(what))
+}
+
+#[gpui_kit::test]
+fn a_late_file_search_does_not_reopen_completion_after_deleting_the_token(cx: &mut TestAppContext) {
+    let mut a = agent_rig(cx, &[("README.md", b"# demo\n")], false);
+    a.cx().update(|_, cx| ide_gpui::keymap::bind(cx));
+    a.type_keys("@REA");
+    a.wait("the file", |p| p.completion.as_ref().is_some_and(|c| c.items.iter().any(|i| i.label == "README.md")));
+    let (ready, mut waiting) = futures::channel::oneshot::channel();
+    let (release, gate) = futures::channel::oneshot::channel();
+    a.update(|p, _, _| p.file_completion_gate = Some((ready, gate)));
+    a.type_keys("D");
+    a.rig.until("the held response", |_| waiting.try_recv().unwrap().is_some());
+    a.cx().simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-a backspace" } else { "ctrl-a backspace" });
+    assert_eq!(a.composer_text(), "");
+    assert!(a.read(|p, _| p.completion.is_none()));
+    release.send(()).unwrap();
+    a.cx().run_until_parked();
+    assert!(a.read(|p, _| p.completion.is_none()));
 }
 
 /// #247: `/` and `@` complete in the composer; the session's model and effort change through the agent; `!` runs a
@@ -478,6 +510,7 @@ fn the_composer_completes_sets_the_session_runs_commands_and_queues(cx: &mut Tes
     });
 
     // A message sent during a slow turn waits in the queue: Remove takes it out, Send Now sends it.
+    let release = hold_turn(&a);
     a.send("slow 30");
     a.wait("the slow turn", |p| p.selected_task().is_some_and(|t| t.status == AgentStatus::Running));
     a.send("echo dropped");
@@ -493,6 +526,7 @@ fn the_composer_completes_sets_the_session_runs_commands_and_queues(cx: &mut Tes
             .and_then(|id| p.entries.get(id))
             .is_some_and(|e| replies(e).iter().any(|r| r.contains("You said: later")))
     });
+    release();
     a.settled("the queued message");
     assert!(!said(&a, "dropped"));
 
@@ -527,6 +561,21 @@ fn a_worktree_task_starts_from_the_chosen_branch(cx: &mut TestAppContext) {
     assert_ne!(task.cwd.0, project);
     assert!(task.cwd.0.join("README.md").exists());
     assert_eq!(task.base.as_deref(), Some("feature"));
+
+    // Deleting the task warns about files outside the agent's own edits, including untracked files.
+    let readme = task.cwd.0.join("README.md");
+    let notes = task.cwd.0.join("local notes.txt");
+    std::fs::write(&readme, "unsaved work").unwrap();
+    std::fs::write(&notes, "local notes").unwrap();
+    let overlay = a.rig.ws.read_with(&a.rig.cx, |w, _| w.overlay().clone());
+    a.update(|p, window, cx| p.delete(&task.id, window, cx));
+    a.rig.until("the worktree preview", |cx| overlay.read_with(cx, |o, _| o.title() == Some("Delete Agent Task")));
+    let body = overlay.read_with(&a.rig.cx, |o, _| o.body().unwrap().to_owned());
+    assert!(body.contains("README.md") && body.contains("local notes.txt"), "{body}");
+    a.answer(None, "Delete");
+    a.wait("task deleted", |p| p.task(&task.id).is_none());
+    assert_eq!(std::fs::read_to_string(readme).unwrap(), "unsaved work");
+    assert_eq!(std::fs::read_to_string(notes).unwrap(), "local notes");
 }
 
 /// What the composer holds stays with its task: another task gets neither the draft nor its file references.
@@ -616,6 +665,7 @@ fn questions_and_forms_are_answered_in_the_conversation(cx: &mut TestAppContext)
     assert!(said(&a, "reject"), "{:?}", a.replies());
 
     // A non-blocking question is answered while the turn runs, and the agent gets the answer.
+    let release = hold_turn(&a);
     a.send("async 80");
     let i = wait_ask(&mut a, "the async question");
     assert_eq!(a.status(), Some(AgentStatus::Running));
@@ -628,9 +678,11 @@ fn questions_and_forms_are_answered_in_the_conversation(cx: &mut TestAppContext)
             .is_some_and(|e| replies(e).iter().any(|r| r.contains("Answer:") && r.contains("Blue")))
     });
     assert_eq!(a.status(), Some(AgentStatus::Running), "answered while the turn runs");
+    release();
     a.settled("the async turn");
 
     // Skip marks it Skipped.
+    let release = hold_turn(&a);
     a.send("async 20");
     let i = wait_ask(&mut a, "the second async question");
     click(a.cx(), &format!("agent-question-skip-{i}"));
@@ -641,6 +693,7 @@ fn questions_and_forms_are_answered_in_the_conversation(cx: &mut TestAppContext)
             .and_then(|e| e.get(i))
             .is_some_and(|e| matches!(e, AgentEntry::Question { chosen: Some(c), .. } if c == "Skipped"))
     });
+    release();
     a.settled("the second async turn");
 
     // A form: Submit waits for the required name; the answers reach the agent.
@@ -706,7 +759,6 @@ fn replies_are_copied_quoted_regenerated_forked_and_rolled_back(cx: &mut TestApp
     let latest = reply_index(&a, "You said: two");
     rig::hover(a.cx(), &format!("agent-entry-{latest}"));
     click(a.cx(), &format!("agent-regenerate-{latest}"));
-    a.answer(None, "Roll Back");
     // The message sent again is a new entry: its turn has ended once it has an end time.
     let sent = |e: &[AgentEntry]| {
         e.iter()
@@ -717,6 +769,7 @@ fn replies_are_copied_quoted_regenerated_forked_and_rolled_back(cx: &mut TestApp
             .nth(1)
     };
     let before = sent(&a.entries()).and_then(|(s, _)| s);
+    a.answer(None, "Roll Back");
     a.wait("the message sent again and answered", |p| {
         p.entries.get(&task).and_then(|e| sent(e)).is_some_and(|(s, done)| s != before && done.is_some())
     });
@@ -759,6 +812,7 @@ fn the_working_row_meters_limits_and_background_tasks_show_what_the_agent_does(c
     let task = a.new_task("echo hi");
 
     // A slow turn counts up its seconds.
+    let release = hold_turn(&a);
     a.send("slow 40");
     a.wait("the working row", |p| p.working_text().is_some_and(|t| t.starts_with("Working")));
     rig::refresh(a.cx());
@@ -771,6 +825,7 @@ fn the_working_row_meters_limits_and_background_tasks_show_what_the_agent_does(c
     let first = seconds(&a).unwrap();
     a.wait("more seconds", |p| p.working_text().is_some_and(|t| t.ends_with("2s") || t.ends_with("3s")));
     assert!(seconds(&a).unwrap() > first);
+    release();
     a.settled("the slow turn");
     assert_eq!(a.read(|p, _| p.working_text()), None);
 
@@ -999,12 +1054,17 @@ fn interrupted_tasks_are_reported_resumed_and_dismissed(cx: &mut TestAppContext)
     let mut cx2 = VisualTestContext::from_window(handle, cx);
     let panel = ws.read_with(&cx2, |w, _| w.agent_panel());
     let overlay = ws.read_with(&cx2, |w, _| w.overlay().clone());
-    let probe = overlay.clone();
-    until(&mut cx2, "the balloon", |cx| probe.read_with(cx, |o, _| !o.balloons().is_empty()));
-    let balloon = overlay.read_with(&cx2, |o, _| {
-        let b = o.balloons()[0];
-        (b.id, b.text.clone(), b.actions.iter().map(|(l, _)| *l).collect::<Vec<_>>())
-    });
+    // A startup warning (for example, a watcher falling back to polling) may arrive first.
+    let recovery = |cx: &VisualTestContext| {
+        overlay.read_with(cx, |o, _| {
+            o.balloons()
+                .into_iter()
+                .find(|b| b.text.contains("agent tasks were interrupted"))
+                .map(|b| (b.id, b.text.clone(), b.actions.iter().map(|(l, _)| *l).collect::<Vec<_>>()))
+        })
+    };
+    until(&mut cx2, "the recovery balloon", |cx| recovery(cx).is_some());
+    let balloon = recovery(&cx2).unwrap();
     assert_eq!(balloon.1, "2 agent tasks were interrupted");
     assert_eq!(balloon.2, ["Resume All", "Review"]);
     let interrupted = |cx: &VisualTestContext, id: &str| {
@@ -1018,7 +1078,14 @@ fn interrupted_tasks_are_reported_resumed_and_dismissed(cx: &mut TestAppContext)
     assert!(rig::shown(&mut cx2, "agent-resume-all"));
 
     // Review shows a task with its banner.
-    let review = overlay.update(&mut cx2, |o, _| o.take_action(balloon.0, 1)).unwrap();
+    let review = overlay
+        .update(&mut cx2, |o, cx| {
+            // Mirror the notification button, which dismisses its card before running
+            // the action. Otherwise the card can intercept the recovery picker click.
+            o.dismiss_balloon(balloon.0, cx);
+            o.take_action(balloon.0, 1)
+        })
+        .unwrap();
     cx2.update(|window, cx| review(window, cx));
     let first = panel.read_with(&cx2, |p, _| p.selected.clone()).expect("Review shows a task");
     assert!(slow.contains(&first));
@@ -1224,6 +1291,7 @@ fn a_task_opens_in_an_editor_tab_in_step_with_the_agent_window(cx: &mut TestAppC
     assert!(rig::shown(a.cx(), &format!("extra-tab-{key}")));
 
     // A message sent from the tab streams in both places, and the dot shows the running turn.
+    let release = hold_turn(&a);
     let composer = tab.read_with(&a.rig.cx, |p, _| p.composer().clone());
     a.cx().update(|window, cx| composer.update(cx, |c, cx| c.set_value("slow 30", window, cx)));
     a.cx().update(|window, cx| tab.update(cx, |p, cx| p.send(window, cx)));
@@ -1247,6 +1315,7 @@ fn a_task_opens_in_an_editor_tab_in_step_with_the_agent_window(cx: &mut TestAppC
     editors.update(&mut a.rig.cx, |e, cx| e.close_extra(&key, cx));
     a.cx().run_until_parked();
     assert!(editors.read_with(&a.rig.cx, |e, _| e.extra(&key).is_none()));
+    release();
     a.wait("the turn's end", |p| p.task(&task).is_some_and(|t| t.status == AgentStatus::Ready) && ticks(p, "tick 30"));
     let tab_gone = tab.downgrade();
     drop(tab);
@@ -1409,13 +1478,14 @@ fn agents_are_tested_added_configured_removed_and_signed_in(cx: &mut TestAppCont
     click(a.cx(), "agent-agents-search");
     a.cx().simulate_input("codex");
     rig::refresh(a.cx());
-    assert!(rig::shown(a.cx(), "agent-agents-section-available"));
+    let codex = |a: &AgentRig| a.read(|p, _| p.providers.iter().find(|q| q.id == "codex").cloned().unwrap());
+    let section = if codex(&a).installed { "agent-agents-section-installed" } else { "agent-agents-section-available" };
+    assert!(rig::shown(a.cx(), section));
     assert!(!rig::shown(a.cx(), "agent-agents-agent-scripted"));
     click(a.cx(), "agent-agents-configure-codex");
     a.wait("the launch settings", |p| p.agents.as_ref().is_some_and(|g| g.details.is_some()));
     click(a.cx(), "agent-agents-details-command");
     a.cx().simulate_input("/nonexistent/codex");
-    let codex = |a: &AgentRig| a.read(|p, _| p.providers.iter().find(|q| q.id == "codex").cloned().unwrap());
     assert!(!codex(&a).command_overridden, "nothing is saved before Apply");
     click(a.cx(), "agent-agents-details-apply");
     a.wait("the missing executable", |p| p.providers.iter().any(|q| q.id == "codex" && q.command_overridden));
@@ -1782,7 +1852,11 @@ fn memory_is_listed_set_off_added_promoted_and_deleted(cx: &mut TestAppContext) 
     let stale_key = entry_key(&stale.entry.id);
     click(a.cx(), &format!("agent-memory-expand-{stale_key}"));
     reveal(&mut a, "agent-memory-page", &format!("agent-memory-delete-{stale_key}"));
-    click(a.cx(), &format!("agent-memory-delete-{stale_key}"));
+    let overlay = a.rig.ws.read_with(&a.rig.cx, |w, _| w.overlay().clone());
+    let title = format!("Delete {}", stale.entry.title);
+    a.click_until(&format!("agent-memory-delete-{stale_key}"), "the delete confirmation", |_, cx| {
+        overlay.read(cx).title() == Some(title.as_str())
+    });
     a.answer(None, "Delete");
     a.wait("the deletion", |p| {
         p.memory_page
@@ -2118,7 +2192,9 @@ fn editing_an_automation_keeps_its_limits(cx: &mut TestAppContext) {
     click(a.cx(), &format!("agent-automation-edit-{}", imported.id));
     a.wait("the form", |p| p.automations_page.as_ref().is_some_and(|g| g.form.is_some()));
     rig::refresh(a.cx());
-    click(a.cx(), "agent-automation-form-save");
+    a.click_until("agent-automation-form-save", "the save request", |p, _| {
+        p.automations_page.as_ref().is_some_and(|page| page.form.as_ref().is_none_or(|form| form.saving))
+    });
     a.wait("the form closed", |p| p.automations_page.as_ref().is_some_and(|g| g.form.is_none()));
     let saved = automations(&a).unwrap().automations[0].clone();
     assert_eq!(saved.max_runs, Some(3));
@@ -2173,4 +2249,175 @@ fn generate_commit_message_fills_the_message_box_and_leaves_no_task(cx: &mut Tes
     // The Agent window's own session reads the agent's settings; the commit message's is the one not kept.
     let sessions = a.received("session/new");
     assert_eq!(sessions.last().unwrap()["params"]["_meta"]["openidea"]["ephemeral"], true, "{sessions:?}");
+}
+
+#[gpui_kit::test]
+fn provider_history_pages_keep_the_oldest_selection_across_a_failed_import(cx: &mut TestAppContext) {
+    let mut a = agent_rig(cx, &[], false);
+    a.update(|p, window, cx| {
+        p.toggle_import(window, cx);
+        p.load_history(Some("scripted".into()), cx);
+    });
+    a.wait("both provider pages", |p| {
+        p.import.as_ref().is_some_and(|i| matches!(&i.sessions, Some(Ok(s)) if s.len() == 125))
+    });
+    assert_eq!(a.received("session/list")[1]["params"]["cursor"], "older");
+    let ids = |a: &AgentRig| a.read(|p, cx| p.import_rows(cx).into_iter().map(|s| s.session_id).collect::<Vec<_>>());
+    assert_eq!(ids(&a).len(), 50);
+    a.update(|p, _, cx| p.choose_session(1, false, false, cx));
+    a.click_until("agent-import-more", "the second page", |p, cx| p.import_rows(cx).len() == 100);
+    assert_eq!(a.read(|p, cx| p.import_chosen(cx)[0].session_id.clone()), "saved-001");
+    let filter = a.read(|p, _| p.import.as_ref().unwrap().filter.clone());
+    a.cx().update(|window, cx| filter.update(cx, |f, cx| f.focus(window, cx)));
+    a.cx().simulate_input("history");
+    assert_eq!(a.read(|_, cx| filter.read(cx).value().to_string()), "history");
+    assert_eq!(ids(&a).len(), 50);
+    a.click_until("agent-import-more", "100 records", |p, cx| p.import_rows(cx).len() == 100);
+    a.click_until("agent-import-more", "all records", |p, cx| p.import_rows(cx).len() == 125);
+    assert_eq!(ids(&a), (0..125).map(|i| format!("saved-{i:03}")).collect::<Vec<_>>());
+    let offline = a.log.with_extension("log.offline");
+    std::fs::write(&offline, b"").unwrap();
+    a.update(|p, window, cx| {
+        p.choose_session(124, false, false, cx);
+        p.run_import(None, window, cx);
+    });
+    a.wait("retry offered", |p| p.import.as_ref().is_some_and(|i| i.failure.is_some() && i.progress.is_none()));
+    assert_eq!(ids(&a).len(), 125);
+    assert_eq!(a.read(|p, cx| p.import_chosen(cx)[0].session_id.clone()), "saved-124");
+    std::fs::remove_file(offline).unwrap();
+    let rejected = a.log.with_extension("log.reject-load");
+    std::fs::write(&rejected, b"").unwrap();
+    a.update(|p, window, cx| p.run_import(None, window, cx));
+    a.wait("the rejected load", |p| p.import.as_ref().is_some_and(|i| i.failure.is_some() && i.progress.is_none()));
+    assert_eq!(a.read(|p, cx| p.import_chosen(cx)[0].session_id.clone()), "saved-124");
+    assert!(a.read(|p, _| p.tasks.is_empty()));
+    std::fs::remove_file(rejected).unwrap();
+    a.update(|p, window, cx| p.run_import(None, window, cx));
+    a.wait("the selected provider session", |p| {
+        p.selected_task().is_some_and(|t| t.provider == "scripted" && t.title == "History 124")
+    });
+    let log = a.log.clone();
+    until(a.cx(), "a session/load", |_| std::fs::read_to_string(&log).unwrap_or_default().contains("session/load"));
+    let loaded = a.received("session/load");
+    assert_eq!(loaded.len(), 2);
+    assert!(loaded.iter().all(|message| message["params"]["sessionId"] == "saved-124"));
+}
+
+fn another_scripted_provider(a: &mut AgentRig) -> std::path::PathBuf {
+    let backend = a.rig.ws.read_with(&a.rig.cx, |w, _| w.backend().clone());
+    let log = a.rig.dir.path().join("alternate.log");
+    ide_host::ops::agent::save_custom_agent(
+        &backend.host,
+        &backend.window,
+        ide_agent::CustomAgentInput {
+            id: "alternate".into(),
+            name: "Alternate".into(),
+            command: "python3".into(),
+            args: vec![rig::script("fake_acp.py"), log.display().to_string()],
+            env: [("FAKE_ACP_NAME".into(), "second-script".into())].into_iter().collect(),
+        },
+    )
+    .unwrap();
+    a.update(|p, _, cx| p.load_providers(cx));
+    a.wait("the alternate agent", |p| p.providers.iter().any(|p| p.id == "alternate" && p.installed));
+    log
+}
+
+#[gpui_kit::test]
+fn handoff_transfers_only_the_reviewed_prose_to_a_new_provider(cx: &mut TestAppContext) {
+    let mut a = agent_rig(cx, &[("note.txt", b"private file")], false);
+    let other_log = another_scripted_provider(&mut a);
+    a.type_text("plan");
+    a.update(|p, window, cx| p.send(window, cx));
+    a.wait("the source conversation", |p| {
+        p.selected_task().is_some_and(|t| t.status == AgentStatus::Ready)
+            && p.selected.as_ref().and_then(|id| p.entries.get(id)).is_some_and(|e| replies(e) == ["Planned."])
+    });
+    let source = a.task().unwrap().id;
+    let transcript = a.entries();
+    a.update(|p, window, cx| p.review_attempt(window, cx));
+    let preview = a.read(|p, cx| p.review.as_ref().unwrap().text.read(cx).value().to_string());
+    assert!(preview.contains("Planned.") && preview.contains("plan"));
+    assert!(!preview.contains("Thinking it over"));
+    a.click_until("agent-review-cancel", "cancelled handoff", |p, _| p.review.is_none());
+    assert_eq!(a.entries(), transcript);
+    a.update(|p, window, cx| {
+        p.review_attempt(window, cx);
+        let review = p.review.as_mut().unwrap();
+        review.target = Some("missing".into());
+        review.text.update(cx, |t, cx| t.set_value("echo only approved text", window, cx));
+        p.confirm_attempt(window, cx);
+    });
+    let panel = a.panel.clone();
+    until(a.cx(), "unavailable provider error", |cx| {
+        panel.read_with(cx, |p, _| p.review.is_some() && p.error.as_ref().is_some_and(|e| e.contains("unavailable")))
+    });
+    assert_eq!(a.entries(), transcript);
+    a.update(|p, window, cx| {
+        p.review.as_mut().unwrap().target = Some("alternate".into());
+        p.confirm_attempt(window, cx);
+    });
+    a.wait("the new provider task", |p| {
+        p.selected_task().is_some_and(|t| t.provider == "alternate" && t.id != source && t.status == AgentStatus::Ready)
+    });
+    let messages = std::fs::read_to_string(other_log).unwrap();
+    assert!(messages.contains("echo only approved text"));
+    assert!(!messages.contains("Planned.") && !messages.contains("private file") && !messages.contains("session/load"));
+    assert_eq!(a.read(|p, _| p.entries.get(&source).unwrap().clone()), transcript);
+    a.update(|p, window, cx| {
+        p.select(Some(source.clone()), cx);
+        p.composer().update(cx, |c, cx| c.set_value("echo still open", window, cx));
+        p.send(window, cx);
+    });
+    a.wait("the source remains resumable", |p| {
+        p.entries.get(&source).is_some_and(|e| replies(e).iter().any(|r| r.contains("still open")))
+    });
+}
+
+#[gpui_kit::test]
+fn comparing_agents_pins_the_commit_and_isolates_edits_and_cancellation(cx: &mut TestAppContext) {
+    let mut a = agent_rig(cx, &[("shared.txt", b"starting point\n")], true);
+    let other = another_scripted_provider(&mut a);
+    let first = hold_turn(&a);
+    std::fs::write(other.with_extension("hold"), b"").unwrap();
+    let checkout = a.rig.project().join("shared.txt");
+    std::fs::write(&checkout, "user draft\n").unwrap();
+    a.type_text("compete");
+    a.update(|p, window, cx| {
+        p.review_attempt(window, cx);
+        p.review.as_mut().unwrap().target = Some("alternate".into());
+        p.confirm_attempt(window, cx);
+    });
+    a.wait("both worktrees changed", |p| {
+        p.tasks.len() == 2
+            && p.tasks.iter().all(|t| {
+                t.comparison.is_some()
+                    && t.status == AgentStatus::Running
+                    && std::fs::read_to_string(t.cwd.0.join("shared.txt")).ok().as_deref()
+                        == Some(if t.provider == "alternate" { "second-script\n" } else { "fake-acp\n" })
+            })
+    });
+    let tasks = a.read(|p, _| p.tasks.clone());
+    let left = tasks.iter().find(|t| t.provider == "scripted").unwrap();
+    let right = tasks.iter().find(|t| t.provider == "alternate").unwrap();
+    assert_eq!(left.comparison, right.comparison);
+    assert!(left.base_commit.is_some());
+    assert_eq!(left.base_commit, right.base_commit);
+    assert_ne!(left.cwd, right.cwd);
+    assert_eq!(std::fs::read_to_string(&checkout).unwrap(), "user draft\n");
+    a.update(|p, _, cx| p.stop_task(&left.id, cx));
+    a.wait("one independently stopped attempt", |p| p.task(&left.id).is_some_and(|t| t.status != AgentStatus::Running));
+    assert_eq!(a.read(|p, _| p.task(&right.id).unwrap().status), AgentStatus::Running);
+    first();
+    std::fs::remove_file(other.with_extension("hold")).unwrap();
+    a.wait("the surviving attempt", |p| p.task(&right.id).is_some_and(|t| t.status == AgentStatus::Ready));
+    for task in [left, right] {
+        a.update(|p, window, cx| {
+            p.select(Some(task.id.clone()), cx);
+            p.toggle_changes(window, cx);
+        });
+        a.wait("a separate diff", |p| p.changes.as_ref().is_some_and(|c| !c.loading && !c.files.is_empty()));
+        assert!(task.cwd.0.is_dir());
+    }
+    assert_eq!(std::fs::read_to_string(checkout).unwrap(), "user draft\n");
 }

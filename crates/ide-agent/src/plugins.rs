@@ -5071,10 +5071,23 @@ mod tests {
         )
         .unwrap();
         set_json_plugin_enabled(&path, "p@m", true).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let settings: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            "{\n  \"extraKnownMarketplaces\": {\n    \"m\": {\n      \"source\": {\n        \"path\": \"/x\",\n        \"source\": \"directory\"\n      }\n    }\n  },\n  \"enabledPlugins\": {\n    \"p@m\": true\n  }\n}\n"
+            settings,
+            json!({
+                "extraKnownMarketplaces": { "m": { "source": { "source": "directory", "path": "/x" } } },
+                "enabledPlugins": { "p@m": true }
+            })
         );
+        // Object order depends on serde_json's preserve_order feature. Keep the exact indentation check.
+        let lines = |s: &str| {
+            let mut lines: Vec<_> = s.lines().map(|line| line.trim_end_matches(',').to_owned()).collect();
+            lines.sort_unstable();
+            lines
+        };
+        assert_eq!(lines(&text), lines(&serde_json::to_string_pretty(&settings).unwrap()));
+        assert!(text.ends_with('\n'));
     }
 
     #[test]

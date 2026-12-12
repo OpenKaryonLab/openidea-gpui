@@ -526,6 +526,34 @@ pub async fn agent_create(host: &Host, window: &str, request: NewAgentTask) -> I
     project.agents.create(request).await
 }
 
+/// Starts two independent worktree attempts at the same revision.
+#[command(trust = trusted)]
+pub async fn agent_compare(
+    host: &Host,
+    window: &str,
+    request: NewAgentTask,
+    other: String,
+    model: Option<ide_agent::AgentConfigChoice>,
+) -> IdeResult<Vec<AgentTask>> {
+    let project = host.project(window)?;
+    project.require_trust()?;
+    project.agents.compare(request, other, model).await
+}
+
+/// Starts a fresh task. The reviewed message is the only transferred context.
+#[command(trust = trusted)]
+pub async fn agent_handoff(
+    host: &Host,
+    window: &str,
+    source: String,
+    provider: String,
+    text: String,
+) -> IdeResult<AgentTask> {
+    let project = host.project(window)?;
+    project.require_trust()?;
+    project.agents.handoff(&source, provider, text).await
+}
+
 /// Sends a message; while the agent works it is queued, or with `now` it interrupts the turn.
 #[command(trust = trusted)]
 pub async fn agent_prompt(host: &Host, window: &str, task: String, prompt: AgentPrompt, now: bool) -> IdeResult<()> {
@@ -783,6 +811,18 @@ pub fn agent_rename(host: &Host, window: &str, task: String, title: String) -> I
         None => {
             host.require_trust(window)?;
             host.project(window)?.agents.rename(&task, &title)
+        }
+    }
+}
+
+#[command(trust = trusted)]
+pub async fn agent_worktree_removal_preview(host: &Host, window: &str, task: String) -> IdeResult<Vec<String>> {
+    host.require_trust_if_project(window)?;
+    match host.automations.authorized_local_manager(host, window, &task, true)? {
+        Some(mgr) => mgr.worktree_removal_preview(&task).await,
+        None => {
+            host.require_trust(window)?;
+            host.project(window)?.agents.worktree_removal_preview(&task).await
         }
     }
 }
@@ -2844,6 +2884,7 @@ ide_command::domain!(
     agent_cli_update_check,
     agent_commands,
     agent_copilot_auth_status,
+    agent_compare,
     agent_create,
     agent_delete,
     agent_dismiss_interrupted,
@@ -2853,6 +2894,7 @@ ide_command::domain!(
     agent_fork_session,
     agent_gh_login_spawn,
     agent_grouped_changes,
+    agent_handoff,
     agent_hermes_profiles,
     agent_import_listed_session,
     agent_import_session,
@@ -2923,4 +2965,5 @@ ide_command::domain!(
     agent_unarchive,
     agent_unqueue,
     agent_unsubscribe,
+    agent_worktree_removal_preview,
 );

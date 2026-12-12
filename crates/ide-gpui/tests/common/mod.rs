@@ -6,6 +6,7 @@ use ide_gpui::workspace::Workspace;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+pub mod dap;
 pub mod gh;
 
 pub const UNDO: &str = if cfg!(target_os = "macos") { "cmd-z" } else { "ctrl-z" };

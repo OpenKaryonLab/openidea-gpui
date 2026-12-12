@@ -78,7 +78,28 @@ pub fn agent_rig(cx: &mut TestAppContext, files: &[(&str, &[u8])], git: bool) ->
     // The agent's settings come in on their own and re-flow the composer's rows; tests start once they are in.
     rig.cx.run_until_parked();
     let probe = panel.clone();
-    rig.until("the agent's settings", |cx| probe.read_with(cx, |p, _| p.catalog.is_some()));
+    rig.until("the scripted agent's settings", |cx| {
+        probe.read_with(cx, |p, _| {
+            p.catalog.as_ref().is_some_and(|catalog| Some(&catalog.provider) == p.provider.as_ref())
+        })
+    });
+    // On shared Linux hosts a polling fallback warning can cover the composer
+    // for the entire inactive test window. Dismiss just this startup balloon,
+    // keeping its log entry and all agent notifications.
+    let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    rig.cx.update(|_, cx| {
+        overlay.update(cx, |o, cx| {
+            let warnings: Vec<_> = o
+                .balloons()
+                .into_iter()
+                .filter(|b| b.text.starts_with("External file changes sync may be slow") && b.text.contains("inotify"))
+                .map(|b| b.id)
+                .collect();
+            for id in warnings {
+                o.dismiss_balloon(id, cx);
+            }
+        })
+    });
     AgentRig { rig, panel, log }
 }
 
@@ -241,13 +262,37 @@ impl AgentRig {
 
     /// Clicks `selector` until `done` holds (a row that is still settling can move under the pointer).
     pub fn click_until(&mut self, selector: &str, what: &str, mut done: impl FnMut(&AgentPanel, &App) -> bool) {
-        for _ in 0..5 {
-            click(&mut self.rig.cx, selector);
+        let selector: &'static str = Box::leak(selector.to_owned().into_boxed_str());
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let overlay = self.rig.ws.read_with(&self.rig.cx, |w, _| w.overlay().clone());
+        loop {
+            refresh(&mut self.rig.cx);
             if self.read(|p, cx| done(p, cx)) {
                 return;
             }
+            if Instant::now() >= deadline {
+                let notices = overlay
+                    .read_with(&self.rig.cx, |o, _| o.balloons().iter().map(|b| b.text.clone()).collect::<Vec<_>>());
+                let error = self.read(|p, _| p.error.clone());
+                panic!("clicking {selector} did not give {what}; error {error:?}, notifications {notices:?}");
+            }
+            // Hover can change the layout. Recheck the hit target before pressing the button,
+            // and the result after draining events, before issuing a second click.
+            if let Some(bounds) = self.rig.cx.debug_bounds(selector) {
+                let at = bounds.center();
+                self.rig.cx.simulate_mouse_move(at, None, Modifiers::default());
+                refresh(&mut self.rig.cx);
+                if self.read(|p, cx| done(p, cx)) {
+                    return;
+                }
+                if self.rig.cx.debug_bounds(selector).is_some_and(|now| now.center() == at) {
+                    self.rig.cx.simulate_click(at, Modifiers::default());
+                    self.rig.cx.simulate_mouse_move(point(px(300.), px(500.)), None, Modifiers::default());
+                    self.rig.cx.run_until_parked();
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
-        panic!("clicking {selector} gave {what}");
     }
 
     /// Starts a new task with `text` from the task list and waits for its turn to end; its id.
