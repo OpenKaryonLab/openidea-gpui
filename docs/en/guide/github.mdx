@@ -32,7 +32,8 @@ OpenIDEA works with GitHub through the [GitHub CLI](https://cli.github.com) (`gh
     Pull Requests and commit checks, and Git fetch, pull and push of `https://github.com` remotes. The Clone dialog's
     GitHub tab and **Share Project on GitHub** clone and push as the account chosen there. Processes of the project
     (terminals, agents, tests and run configurations) don't get the account's token, and your global
-    `gh auth switch` selection doesn't change.
+    `gh auth switch` selection doesn't change. If the selected account is signed out, GitHub authentication stops.
+    Sign in again with `gh auth login` and refresh the GitHub settings, or select **Automatic**.
 
   </Step>
 </Steps>

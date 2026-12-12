@@ -186,7 +186,10 @@ impl Forge for GitHub {
 
     fn git_env(&self, account: &Account) -> Vec<(String, String)> {
         match ide_core::tool_path::find_gh_executable() {
-            Some(gh) if account.host == HOST => ide_vcs::github_credential_env(&gh, &account.login),
+            Some(gh) if account.host == HOST && ide_vcs::is_github_login(&account.login) => {
+                ide_vcs::github_credential_env(&gh, &account.login)
+            }
+            _ if account.host == HOST => ide_vcs::github_unavailable_env(),
             _ => Vec::new(),
         }
     }

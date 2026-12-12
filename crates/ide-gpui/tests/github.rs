@@ -412,3 +412,57 @@ fn closing_share_while_the_files_load_removes_the_repository_it_made(cx: &mut Te
     }
     assert!(!git.exists(), "the repository made for the list is removed");
 }
+
+#[gpui_kit::test]
+fn issues_filter_pull_requests_and_manage_only_the_selected_remote(cx: &mut TestAppContext) {
+    fn click(rig: &mut Rig, selector: &'static str) {
+        rig.cx.update(|window, _| window.refresh());
+        rig.cx.run_until_parked();
+        let at = rig.cx.debug_bounds(selector).unwrap_or_else(|| panic!("missing {selector}")).center();
+        rig.cx.simulate_click(at, gpui_kit::Modifiers::none());
+        rig.cx.run_until_parked();
+    }
+
+    let mut rig = github_project(cx);
+    git_cli(&rig.project(), &["remote", "add", "upstream", "https://github.com/test/readonly.git"]);
+    let mut state = two_accounts();
+    state["access"]["alice"] = serde_json::json!(["me/app", "test/readonly"]);
+    state["read_only"] = serde_json::json!(["test/readonly"]);
+    let mut items = vec![serde_json::json!({"pull_request":{}}); 100];
+    items.push(serde_json::json!({"number":7, "title":"Found on second page", "body":"A description", "state":"open"}));
+    state["issues"] = serde_json::json!({"me/app":items});
+    state["comments"] = serde_json::json!({"7":[{"body":"A comment", "user":{"login":"alice"}}]});
+    let gh = fake_gh(rig.dir.path(), state);
+    let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    let page = rig.cx.update(|window, cx| ide_gpui::github::issues::open(backend, window, cx));
+    let wait = |rig: &mut Rig| {
+        rig.until("GitHub issues", |cx| page.read_with(cx, |p, _| !p.busy()));
+        assert_eq!(page.read_with(&rig.cx, |p, _| p.error().map(str::to_owned)), None);
+        rig.cx.run_until_parked();
+    };
+    wait(&mut rig);
+    assert_eq!(page.read_with(&rig.cx, |p, _| p.numbers()), [7]);
+    click(&mut rig, "issue-row-7");
+    wait(&mut rig);
+    assert!(page.read_with(&rig.cx, |p, _| p.comments()[0]["body"] == "A comment"));
+    click(&mut rig, "issues-new");
+    click(&mut rig, "issue-title");
+    rig.cx.simulate_input("Trial");
+    click(&mut rig, "issue-send");
+    wait(&mut rig);
+    assert_eq!(gh.read()["issues"]["me/app"][0]["title"], "Trial");
+    click(&mut rig, "issue-comment");
+    click(&mut rig, "issue-body");
+    rig.cx.simulate_input("Reply");
+    click(&mut rig, "issue-send");
+    wait(&mut rig);
+    assert_eq!(gh.read()["comments"]["102"][0]["body"], "Reply");
+    for state in ["closed", "open"] {
+        click(&mut rig, "issue-state");
+        wait(&mut rig);
+        assert_eq!(gh.read()["issues"]["me/app"][0]["state"], state);
+    }
+    click(&mut rig, "issue-remote-1");
+    wait(&mut rig);
+    assert!(page.read_with(&rig.cx, |p, _| !p.writable() && p.comments().is_empty() && p.numbers().is_empty()));
+}

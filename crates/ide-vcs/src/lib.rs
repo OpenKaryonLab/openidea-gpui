@@ -1094,7 +1094,7 @@ pub use cli::{
 };
 pub use diff::build_partial_patch;
 pub use external_diff::{ExternalDiffSide, launch_external_diff};
-pub use github_credential::{github_credential_env, is_github_login};
+pub use github_credential::{github_credential_env, github_unavailable_env, is_github_login};
 pub use ide_core::error::{PushRefResult, PushRefStatus, PushReport};
 pub use ignore::{IgnoreDestination, add_to_ignore};
 pub use incoming::IncomingRefsReport;

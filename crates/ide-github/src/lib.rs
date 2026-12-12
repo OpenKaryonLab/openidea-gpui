@@ -39,17 +39,25 @@ fn command(root: &Path, args: &[&str]) -> IdeResult<Command> {
         .env("NO_COLOR", "1")
         .env("CLICOLOR", "0")
         .env("GIT_TERMINAL_PROMPT", "0");
-    project_account(&mut cmd, root);
+    project_account(&mut cmd, root, args)?;
     tracing::debug!(?args, "gh");
     Ok(cmd)
 }
 
 /// The project's chosen GitHub account (Settings › GitHub) is passed to gh here, for the IDE's own
 /// calls only: processes of the project do not get its token.
-fn project_account(cmd: &mut Command, root: &Path) {
-    if let Some(token) = ide_core::project_env::github_token(root) {
+fn project_account(cmd: &mut Command, root: &Path, args: &[&str]) -> IdeResult<()> {
+    // Enterprise API requests use their own authentication, including when
+    // the github.com login configured in this project is unavailable.
+    if args.first() == Some(&"api")
+        && args.windows(2).any(|a| a[0] == "--hostname" && !a[1].eq_ignore_ascii_case("github.com"))
+    {
+        return Ok(());
+    }
+    if let Some(token) = ide_core::project_env::github_token(root)? {
         cmd.env("GH_TOKEN", token).env_remove("GITHUB_TOKEN");
     }
+    Ok(())
 }
 
 fn failure(stderr: &str, stdout: &str) -> IdeError {
@@ -487,14 +495,20 @@ mod tests {
                 .collect()
         };
         let mut outside = Command::new("gh");
-        project_account(&mut outside, root);
+        project_account(&mut outside, root, &[]).unwrap();
         assert!(env(&outside).is_empty());
 
         ide_core::project_env::set_github_account(root, Some("gho_bob".into()), Vec::new());
         let mut cmd = Command::new("gh");
         cmd.current_dir(root.join("src"));
-        project_account(&mut cmd, &root.join("src"));
+        project_account(&mut cmd, &root.join("src"), &[]).unwrap();
         let got = env(&cmd);
+        let enterprise = ["api", "--hostname", "ghe.example.com", "user"];
+        project_account(&mut outside, root, &enterprise).unwrap();
+        assert!(env(&outside).is_empty());
+        ide_core::project_env::set_github_unavailable(root, Vec::new());
+        assert!(project_account(&mut outside, &root.join("src"), &["pr", "create"]).is_err());
+        project_account(&mut outside, root, &enterprise).unwrap();
         ide_core::project_env::remove_all(root);
         assert!(got.contains(&("GH_TOKEN".into(), Some("gho_bob".into()))), "{got:?}");
         assert!(got.contains(&("GITHUB_TOKEN".into(), None)), "{got:?}");

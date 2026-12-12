@@ -133,6 +133,8 @@ def main():
         save(state)
         print(json.dumps({"full_name": full, "description": fields.get("description"), "private": bool(fields.get("private")),
                           "clone_url": bare, "ssh_url": bare, "html_url": f"https://github.com/{full}"}))
+    elif endpoint.startswith("repos/") and "/issues" in endpoint:
+        issues(state, me, endpoint, method, fields)
     elif "/pulls/" in endpoint:
         pull_api(state, me, endpoint.replace("{owner}/{repo}", state.get("repo", "me/app")), method, fields)
     elif endpoint.startswith("repos/") and "/actions/" in endpoint:
@@ -141,9 +143,40 @@ def main():
         full = endpoint[len("repos/"):]
         if full not in state.get("access", {}).get(me, []):
             fail("gh: Not Found (HTTP 404)")
-        print(jq({"full_name": full, "permissions": {"push": True}}, expr))
+        writable = full not in state.get("read_only", [])
+        print(jq({"full_name": full, "permissions": {"push": writable}}, expr))
     else:
         fail(f"fake gh: unsupported endpoint {endpoint}")
+
+
+def issues(state, me, endpoint, method, fields):
+    path, _, query = endpoint.partition("?")
+    parts = path.split("/")
+    full = "/".join(parts[1:3])
+    if full not in state.get("access", {}).get(me, []):
+        fail("gh: Not Found (HTTP 404)")
+    if method != "GET" and full in state.get("read_only", []):
+        fail("gh: Forbidden (HTTP 403)")
+    items = state.setdefault("issues", {}).setdefault(full, [])
+    if method == "GET":
+        page = int(dict(p.split("=", 1) for p in query.split("&") if "=" in p).get("page", 1))
+        if len(parts) == 6:
+            items = state.get("comments", {}).get(parts[4], [])
+        print(json.dumps(items[(page - 1) * 100:page * 100]))
+        return
+    if method == "POST" and len(parts) == 4:
+        out = {"number": len(items) + 1, "state": "open", **fields}
+        items.insert(0, out)
+    elif method == "POST" and len(parts) == 6:
+        out = {"user": {"login": me}, **fields}
+        state.setdefault("comments", {}).setdefault(parts[4], []).append(out)
+    elif method == "PATCH":
+        out = next(item for item in items if item["number"] == int(parts[4]))
+        out.update(fields)
+    else:
+        fail("unexpected issue API call")
+    save(state)
+    print(json.dumps(out))
 
 
 def actions(state, me, endpoint, method):

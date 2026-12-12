@@ -60,6 +60,7 @@ actions!(
         GitBranches,
         GitManageRemotes,
         GitHubAccounts,
+        GitHubIssues,
         GetFromVcs,
         GitShareGitHub,
         GitCreatePatch,
@@ -339,6 +340,12 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
             }),
             None => this.notify(crate::prompt::Level::Warning, "The clipboard has no patch", cx),
         }
+    });
+    on!(in_repo, GitHubIssues, |this, window, cx| {
+        let backend = this.backend().clone();
+        window.defer(cx, move |window, cx| {
+            crate::github::issues::open(backend, window, cx);
+        });
     });
     on!(true, GitHubAccounts, |this, window, cx| {
         let backend = this.backend().clone();
@@ -724,6 +731,7 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action("GitHub Accounts\u{2026}", GitHubAccounts),
                 MenuItem::action("Share Project on GitHub\u{2026}", GitShareGitHub),
                 MenuItem::action("Pull Requests", ViewPullRequests),
+                MenuItem::action("GitHub Issues", GitHubIssues),
                 MenuItem::action("GitHub Actions", ViewGitHubActions),
                 MenuItem::action("Initialize Repository", GitInit),
                 MenuItem::separator(),

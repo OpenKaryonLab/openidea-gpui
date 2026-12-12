@@ -36,7 +36,7 @@ pub struct GhProjectAccountStatus {
     pub accounts: Vec<GhAuthAccount>,
     /// Value of `vcs.github.account` (`""` = Automatic).
     pub configured_account: String,
-    /// Account login currently used (`configured_account` if signed in, else `gh`'s active account).
+    /// Account login in use. An unavailable pinned login has no effective account.
     pub effective_account: Option<String>,
     /// Non-active `gh` account with access to this project's GitHub remote when `configured_account` is empty.
     pub suggested_account: Option<String>,
@@ -246,7 +246,13 @@ pub fn apply_to_project(project: &Project) {
         let token = gh_token_for_account(&program, &configured_account)?;
         Some((token, ide_vcs::github_credential_env(&program, &configured_account)))
     });
-    set_project_account(project, account);
+    if account.is_some() {
+        set_project_account(project, account);
+    } else {
+        let git: Vec<_> = ide_vcs::github_unavailable_env().into_iter().map(|(k, v)| (k.into(), v.into())).collect();
+        ide_core::project_env::set_github_unavailable(&project.root, git.clone());
+        ide_core::project_env::set_github_unavailable(project.agents.worktrees_dir(), git);
+    }
 }
 
 /// Applies the project's explicit account setting and returns the full account status,
@@ -266,7 +272,11 @@ pub fn project_status(project: &Project) -> GhProjectAccountStatus {
     let active_login = accounts.iter().find(|a| a.active).or_else(|| accounts.first()).map(|a| a.login.clone());
 
     let effective_account = if !configured_account.is_empty() {
-        accounts.iter().any(|a| a.login == configured_account).then(|| configured_account.clone())
+        accounts
+            .iter()
+            .find(|a| a.login.eq_ignore_ascii_case(&configured_account))
+            .filter(|_| ide_core::project_env::github_token(&project.root).is_ok())
+            .map(|a| a.login.clone())
     } else {
         active_login
     };
