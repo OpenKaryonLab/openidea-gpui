@@ -105,16 +105,21 @@ mod tests {
             unused_import(std::slice::from_ref(fix), std::slice::from_ref(&diagnostic), path, SOURCE)
         };
         assert!(valid(&fix));
-        assert!(!unused_import(&[fix.clone()], &[], path, SOURCE));
-        assert!(!unused_import(&[fix.clone(), fix.clone()], &[diagnostic.clone()], path, SOURCE));
-        assert!(!unused_import(&[fix.clone()], &[diagnostic.clone()], Path::new("other.rs"), SOURCE));
+        assert!(!unused_import(std::slice::from_ref(&fix), &[], path, SOURCE));
+        assert!(!unused_import(&[fix.clone(), fix.clone()], std::slice::from_ref(&diagnostic), path, SOURCE));
+        assert!(!unused_import(
+            std::slice::from_ref(&fix),
+            std::slice::from_ref(&diagnostic),
+            Path::new("other.rs"),
+            SOURCE
+        ));
         for text in [
             "use std::fmt::Debug;\n",
             "use std::fmt::Write; fn extra() {}\n",
             "pub use std::fmt::Write;\n",
             "use std::fmt::{Write};\n",
         ] {
-            assert!(!unused_import(&[fix.clone()], &[diagnostic.clone()], path, text));
+            assert!(!unused_import(std::slice::from_ref(&fix), std::slice::from_ref(&diagnostic), path, text));
         }
         for mutate in [
             |f: &mut CodeAction| f.is_preferred = false,

@@ -1875,8 +1875,14 @@ mod tests {
     fn occurrences() {
         let t = "foo bar foo barfoo foo";
         assert_eq!(next_occurrence(t, caret(1), &[], 0), Some((0..3, true)));
-        assert_eq!(next_occurrence(t, Sel { anchor: 0, head: 3 }, &[0..3], 3), Some((8..11, false)));
-        assert_eq!(next_occurrence(t, Sel { anchor: 19, head: 22 }, &[19..22], 22), Some((0..3, false)));
+        assert_eq!(
+            next_occurrence(t, Sel { anchor: 0, head: 3 }, std::slice::from_ref(&(0..3)), 3),
+            Some((8..11, false))
+        );
+        assert_eq!(
+            next_occurrence(t, Sel { anchor: 19, head: 22 }, std::slice::from_ref(&(19..22)), 22),
+            Some((0..3, false))
+        );
         assert_eq!(all_occurrences(t, caret(1)), vec![0..3, 8..11, 19..22]);
         assert_eq!(all_occurrences(t, Sel { anchor: 0, head: 3 }).len(), 3);
         assert_eq!(line_end_carets("ab\ncde\nf", Sel { anchor: 0, head: 5 }), vec![2, 6]);

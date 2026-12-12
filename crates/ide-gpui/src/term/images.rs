@@ -344,7 +344,7 @@ mod tests {
             format!("\x1b]1337;File=inline=1:{encoded}\x07"),
         ] {
             let (images, plain) = chunks(format!("before{frame}\x1b[33mafter").as_bytes());
-            assert_eq!(images, [red.clone()]);
+            assert_eq!(images, std::slice::from_ref(&red));
             assert_eq!(plain, b"before\x1b[33mafter");
         }
     }

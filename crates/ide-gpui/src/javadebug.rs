@@ -410,9 +410,11 @@ mod tests {
 
     #[test]
     fn the_stepping_settings_become_java_debug_step_filters() {
-        let mut stepping = ide_core::settings::SteppingSettings::default();
-        stepping.skip_classes = vec!["com.acme.*".into(), " ".into()];
-        stepping.skip_constructors = true;
+        let mut stepping = ide_core::settings::SteppingSettings {
+            skip_classes: vec!["com.acme.*".into(), " ".into()],
+            skip_constructors: true,
+            ..Default::default()
+        };
         let java = || ide_dap::LaunchConfig {
             name: String::new(),
             adapter: JAVA_ADAPTER.into(),

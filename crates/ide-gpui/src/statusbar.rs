@@ -1823,6 +1823,18 @@ impl StatusBar {
     }
 }
 
+/// What a background project is doing: kept open by something, unloading soon, or idle.
+pub fn background_state(project: &ide_host::mcp::McpBackgroundProject) -> String {
+    if project.kept_open_by.is_some() {
+        return "In use".to_owned();
+    }
+    match project.unloads_in_seconds {
+        Some(s) if s < 60 => format!("Unloads in {s}s"),
+        Some(s) => format!("Unloads in {}m", s.div_ceil(60)),
+        None => format!("Idle {}", crate::nav::ago(u64::from(project.idle_seconds))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1881,17 +1893,5 @@ mod tests {
         assert!(overflowing(&items, 400., 4., 30.).is_empty());
         let out = overflowing(&items, 250., 4., 30.);
         assert!(out.contains(&Item::Tasks) && !out.contains(&Item::Branch) && !out.contains(&Item::Indent), "{out:?}");
-    }
-}
-
-/// What a background project is doing: kept open by something, unloading soon, or idle.
-pub fn background_state(project: &ide_host::mcp::McpBackgroundProject) -> String {
-    if project.kept_open_by.is_some() {
-        return "In use".to_owned();
-    }
-    match project.unloads_in_seconds {
-        Some(s) if s < 60 => format!("Unloads in {s}s"),
-        Some(s) => format!("Unloads in {}m", s.div_ceil(60)),
-        None => format!("Idle {}", crate::nav::ago(u64::from(project.idle_seconds))),
     }
 }

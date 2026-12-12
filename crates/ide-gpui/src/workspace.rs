@@ -5878,19 +5878,6 @@ fn granted_consent(preview: &ide_host::plugins::InstallPreview) -> ide_host::plu
     ide_host::plugins::Consent { optional, signer_change: false, package }
 }
 
-#[cfg(test)]
-mod bottom_tests {
-    use super::*;
-    use core::prelude::v1::test;
-
-    #[test]
-    fn the_bottom_panel_leaves_room_for_the_title_status_bar_and_editor() {
-        assert_eq!(bottom_max(px(1200.)), px(900.));
-        assert_eq!(bottom_max(px(500.)), px(500.) - metrics::titlebar() - px(188.));
-        assert_eq!(bottom_max(px(100.)), px(80.));
-    }
-}
-
 /// Answers MCP request `id`: done, or why not.
 fn answer(backend: &Backend, id: u32, result: Result<(), String>, cx: &App) {
     let (allow, error) = match result {
@@ -5905,4 +5892,17 @@ const STILL_RESTRICTED: &str = "An attached project is not trusted yet, so this 
 /// Whether the host lets the project of window `w` run code: its root and every attached project trusted.
 fn window_trusted(host: &ide_host::Host, w: &str) -> bool {
     host.project(w).is_ok_and(|p| p.is_trusted())
+}
+
+#[cfg(test)]
+mod bottom_tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    #[test]
+    fn the_bottom_panel_leaves_room_for_the_title_status_bar_and_editor() {
+        assert_eq!(bottom_max(px(1200.)), px(900.));
+        assert_eq!(bottom_max(px(500.)), px(500.) - metrics::titlebar() - px(188.));
+        assert_eq!(bottom_max(px(100.)), px(80.));
+    }
 }

@@ -598,6 +598,11 @@ pub fn is_gradle(root: &Path) -> bool {
         .any(|f| root.join(f).is_file())
 }
 
+/// [`Backend::effective`] for a host call: the settings of `window`'s project, without the proxy password.
+pub fn effective_settings(host: &Host, window: &str) -> ide_core::settings::Settings {
+    host.project(window).map(|p| p.settings.effective()).unwrap_or_else(|_| host.global_settings.effective())
+}
+
 #[cfg(test)]
 mod adopt_old_dir_tests {
     use super::{IDENTITY, IDENTITY_0_1_0, adopt_old_dir};
@@ -673,9 +678,4 @@ mod adopt_old_dir_tests {
         assert_eq!(std::fs::read_to_string(old.join("a")).unwrap(), "x");
         assert!(!new.exists());
     }
-}
-
-/// [`Backend::effective`] for a host call: the settings of `window`'s project, without the proxy password.
-pub fn effective_settings(host: &Host, window: &str) -> ide_core::settings::Settings {
-    host.project(window).map(|p| p.settings.effective()).unwrap_or_else(|_| host.global_settings.effective())
 }

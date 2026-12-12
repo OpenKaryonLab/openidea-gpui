@@ -2147,6 +2147,18 @@ impl Render for LogPanel {
     }
 }
 
+fn signature_label(code: &str) -> &'static str {
+    match code {
+        "G" => "Verified",
+        "U" => "Good signature with unknown trust",
+        "B" => "Bad signature",
+        "X" => "Expired signature",
+        "Y" => "Expired signing key",
+        "R" => "Revoked signing key",
+        _ => "Could not verify",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{BRow, branch_rows};
@@ -2189,17 +2201,5 @@ mod tests {
         assert_eq!(names, ["HEAD", "Local", "1:feature/", "2:a", "2:b", "1:main", "Remote", "1:origin/", "2:main"]);
         let closed = HashSet::from(["local/feature".to_owned()]);
         assert_eq!(branch_rows(&list, &closed).len(), rows.len() - 2);
-    }
-}
-
-fn signature_label(code: &str) -> &'static str {
-    match code {
-        "G" => "Verified",
-        "U" => "Good signature with unknown trust",
-        "B" => "Bad signature",
-        "X" => "Expired signature",
-        "Y" => "Expired signing key",
-        "R" => "Revoked signing key",
-        _ => "Could not verify",
     }
 }

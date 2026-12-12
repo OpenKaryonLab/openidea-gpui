@@ -1580,7 +1580,7 @@ static XCODE: Type = Type {
     line: |params| line("xcodebuild", ide_run::xcode::build_args(params, None).unwrap_or_default()),
     from: |c| {
         let mut result = Params::new();
-        for pair in c.args.chunks_exact(2) {
+        for pair in c.args.as_chunks::<2>().0 {
             let key = match pair[0].as_str() {
                 "-workspace" | "-project" => "container",
                 "-scheme" => "scheme",

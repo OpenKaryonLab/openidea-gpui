@@ -172,8 +172,10 @@ mod tests {
 
     #[test]
     fn the_first_entry_whose_scope_holds_the_file_decides_its_colour() {
-        let mut s = Settings::default();
-        s.scopes = vec![NamedScope { name: "Generated".into(), pattern: "file:gen//*".into() }];
+        let mut s = Settings {
+            scopes: vec![NamedScope { name: "Generated".into(), pattern: "file:gen//*".into() }],
+            ..Default::default()
+        };
         s.file_colors.colors.insert(0, FileColor { scope: "Generated".into(), color: "#112233".into() });
         let r = Resolver::new(&s, Some("/p".into()), None);
         let name = |path: &str, place| r.color_name(Path::new(path), place).map(str::to_owned);
@@ -181,7 +183,7 @@ mod tests {
         assert_eq!(name("/p/src/a_test.go", Place::ProjectView).as_deref(), Some("green"), "Tests");
         assert_eq!(name("/elsewhere/a.rs", Place::EditorTabs).as_deref(), Some("yellow"), "Non-Project Files");
         assert_eq!(name("/p/src/main.rs", Place::EditorTabs), None);
-        assert!(r.tint(Path::new("/p/gen/a.rs"), Place::EditorTabs, gpui_kit::white().into()).is_some());
+        assert!(r.tint(Path::new("/p/gen/a.rs"), Place::EditorTabs, gpui_kit::white()).is_some());
 
         s.file_colors.editor_tabs = false;
         let r = Resolver::new(&s, Some("/p".into()), None);

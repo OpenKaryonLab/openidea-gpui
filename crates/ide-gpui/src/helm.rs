@@ -391,7 +391,7 @@ mod tests {
     fn an_unclosed_action_runs_to_the_end() {
         let text = "a: 1\nb: {{ .Values.x\nc: ü\n";
         let (masked, actions, _) = split(text);
-        assert_eq!(actions, [8..text.len()]);
+        assert_eq!(actions, std::slice::from_ref(&(8..text.len())));
         assert_eq!(masked, format!("a: 1\nb: {}\n{}\n", " ".repeat(12), " ".repeat(5)));
     }
 
@@ -400,11 +400,11 @@ mod tests {
         let base = vec![(0..4, "key"), (4..10, ""), (10..12, "str")];
         let tokens = [(5..7, "punct"), (7..8, "var")];
         assert_eq!(
-            overlay(base, &[5..8], &tokens, &(0..12)),
+            overlay(base, std::slice::from_ref(&(5..8)), &tokens, &(0..12)),
             [(0..4, "key"), (4..5, ""), (5..7, "punct"), (7..8, "var"), (8..10, ""), (10..12, "str")]
         );
         assert_eq!(
-            overlay(vec![(6..9, "x")], &[5..8], &tokens, &(6..9)),
+            overlay(vec![(6..9, "x")], std::slice::from_ref(&(5..8)), &tokens, &(6..9)),
             [(6..7, "punct"), (7..8, "var"), (8..9, "x")]
         );
     }
