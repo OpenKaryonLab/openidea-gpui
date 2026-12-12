@@ -1086,6 +1086,8 @@ mod write;
 
 pub use backend::{Backend, BackendProvider};
 pub use cherry_pick_plan::CherryPickOptions;
+#[cfg(target_os = "linux")]
+pub use cli::git_http_transport;
 pub use cli::{
     GitCommandObserver, askpass_env, detected_git_executable, filter_overrides_from, git_version, restrict,
     set_askpass_env, set_default_git_executable, set_git_command_observer,

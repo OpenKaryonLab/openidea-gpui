@@ -4,7 +4,7 @@
 //! program: started with [`PORT_ENV`] set, it sends the prompt to the
 //! [`AskpassServer`] on 127.0.0.1 and prints the answer ([`run_helper`]).
 
-use ide_core::process::ASKPASS_SILENT_ENV;
+use ide_core::process::{ASKPASS_SCOPE_ENV, ASKPASS_SILENT_ENV};
 use ide_core::{IdeError, IdeResult};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -23,6 +23,9 @@ pub const TOKEN_ENV: &str = "OPENIDEA_ASKPASS_TOKEN";
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub use ide_core::event::AskpassKind;
+
+#[cfg(target_os = "linux")]
+mod linux;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AskpassPrompt {
@@ -48,8 +51,59 @@ pub fn remembers(prompt: &str) -> bool {
     crate::git_creds::prompt_key(prompt).is_some() && classify(prompt) == AskpassKind::Secret
 }
 
+struct Password {
+    #[cfg(target_os = "linux")]
+    transport: std::path::PathBuf,
+    prompt: String,
+    secret: String,
+}
+
+static SCOPED: std::sync::LazyLock<Mutex<HashMap<String, Password>>> = std::sync::LazyLock::new(Mutex::default);
+
+/// A password exposed only to one operation's exact Git HTTPS prompt. Git is run
+/// with LC_ALL=C and credential.useHttpPath=true. Dropping the guard on error,
+/// cancellation or success revokes the ticket even if Git never asked for it.
+pub struct ScopedPassword(String);
+
+impl ScopedPassword {
+    pub fn new(user_url: &str, secret: String, #[cfg(target_os = "linux")] transport: std::path::PathBuf) -> Self {
+        let ticket = uuid::Uuid::new_v4().to_string();
+        let prompt = format!("Password for '{}':", user_url.trim_end_matches('/'));
+        SCOPED.lock().insert(
+            ticket.clone(),
+            Password {
+                prompt,
+                secret,
+                #[cfg(target_os = "linux")]
+                transport,
+            },
+        );
+        Self(ticket)
+    }
+
+    pub fn env(&self) -> (String, String) {
+        (ASKPASS_SCOPE_ENV.to_owned(), self.0.clone())
+    }
+}
+
+impl Drop for ScopedPassword {
+    fn drop(&mut self) {
+        SCOPED.lock().remove(&self.0);
+    }
+}
+
+fn take_password(ticket: &str, prompt: &str) -> Option<String> {
+    let mut passwords = SCOPED.lock();
+    if passwords.get(ticket)?.prompt != prompt.trim() {
+        return None;
+    }
+    passwords.remove(ticket).map(|p| p.secret)
+}
+
 #[derive(Serialize, Deserialize)]
 struct Request {
+    #[serde(default)]
+    scope: Option<String>,
     #[serde(default)]
     command_id: Option<u64>,
     #[serde(default)]
@@ -73,6 +127,8 @@ struct PendingPrompt {
 
 /// Serves prompts to `on_prompt`; answers come back through [`AskpassServer::answer`].
 pub struct AskpassServer {
+    #[cfg(target_os = "linux")]
+    _scoped: tokio::sync::oneshot::Sender<()>,
     port: u16,
     token: String,
     exe: std::path::PathBuf,
@@ -84,6 +140,8 @@ impl AskpassServer {
     pub fn start(exe: std::path::PathBuf, on_prompt: Arc<dyn Fn(AskpassPrompt) + Send + Sync>) -> IdeResult<Self> {
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         let port = listener.local_addr()?.port();
+        #[cfg(target_os = "linux")]
+        let scoped = linux::start(port, &exe)?;
         let token = random_token();
         let pending: Pending = Arc::default();
         let (t, p) = (token.clone(), pending.clone());
@@ -100,7 +158,14 @@ impl AskpassServer {
                 }
             })
             .map_err(|e| IdeError::internal(format!("askpass: {e}")))?;
-        Ok(Self { port, token, exe, pending })
+        Ok(Self {
+            port,
+            token,
+            exe,
+            pending,
+            #[cfg(target_os = "linux")]
+            _scoped: scoped,
+        })
     }
 
     /// Answers prompt `id` (`None`: cancelled). `remember` asks the git
@@ -147,6 +212,18 @@ fn serve(
     let Ok(req) = serde_json::from_str::<Request>(&line) else { return };
     let answer = if req.token != token {
         None
+    } else if let Some(scope) = req.scope {
+        // No fallback to the user's saved passwords or UI for a mismatched operation.
+        #[cfg(not(target_os = "linux"))]
+        {
+            take_password(&scope, &req.prompt)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // A TCP connection carries no authenticated peer PID.
+            let _ = scope;
+            None
+        }
     } else {
         let prompt = req.prompt.trim().to_owned();
         // A saved git HTTPS credential answers silently; a rejected one is
@@ -196,14 +273,19 @@ pub fn run_helper() -> Option<i32> {
     let port: u16 = std::env::var(PORT_ENV).ok()?.parse().ok()?;
     let token = std::env::var(TOKEN_ENV).unwrap_or_default();
     let prompt = std::env::args().nth(1).unwrap_or_else(|| "Password:".into());
+    let scope = std::env::var(ASKPASS_SCOPE_ENV).ok();
     let command_id = std::env::var(COMMAND_ENV).ok().and_then(|id| id.parse().ok());
     let silent = std::env::var(ASKPASS_SILENT_ENV).is_ok_and(|value| value == "1");
     let ask = || -> std::io::Result<Option<String>> {
+        #[cfg(target_os = "linux")]
+        if let Some(ticket) = scope.as_deref() {
+            return linux::ask(port, ticket, &prompt);
+        }
         let mut stream = TcpStream::connect(("127.0.0.1", port))?;
         writeln!(
             stream,
             "{}",
-            serde_json::to_string(&Request { command_id, silent, token, prompt }).unwrap_or_default()
+            serde_json::to_string(&Request { scope, command_id, silent, token, prompt }).unwrap_or_default()
         )?;
         let mut line = String::new();
         BufReader::new(stream).read_line(&mut line)?;
@@ -221,6 +303,75 @@ pub fn run_helper() -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample(url: &str, value: &str) -> ScopedPassword {
+        ScopedPassword::new(
+            url,
+            value.into(),
+            #[cfg(target_os = "linux")]
+            "/test/git-remote-http".into(),
+        )
+    }
+
+    #[test]
+    fn a_scoped_password_is_bound_to_the_exact_operation_and_used_only_once() {
+        let url = "https://oauth2@git.example:8443/team/app.git";
+        let prompt = format!("Password for '{url}': ");
+        let guard = sample(url, "one");
+        let other = sample(url, "two");
+        let (_, ticket) = guard.env();
+        for wrong in [
+            prompt.replace("team/", "other/"),
+            prompt.replace("8443", "443"),
+            prompt.replace("git.example", "git.example.com"),
+            prompt.replace("https:", "http:"),
+            prompt.replace("Password", "Username"),
+        ] {
+            assert_eq!(take_password(&ticket, &wrong), None);
+        }
+        assert_eq!(take_password(&ticket, &prompt).as_deref(), Some("one"));
+        assert_eq!(take_password(&ticket, &prompt), None);
+        let (_, unused) = other.env();
+        drop(other);
+        assert_eq!(take_password(&unused, &prompt), None);
+    }
+
+    #[test]
+    fn scoped_requests_reach_only_the_intended_git_prompt() {
+        let server = AskpassServer::start("helper".into(), Arc::new(|_| panic!("unexpected prompt"))).unwrap();
+        let url = "https://oauth2@git.example:8443/team/app.git";
+        let grant = sample(url, "sample");
+        let (_, ticket) = grant.env();
+        let ask = |token: &str, prompt: &str| {
+            let mut stream = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let request = Request {
+                scope: Some(ticket.clone()),
+                command_id: Some(42),
+                silent: false,
+                token: token.into(),
+                prompt: prompt.into(),
+            };
+            writeln!(stream, "{}", serde_json::to_string(&request).unwrap()).unwrap();
+            let mut line = String::new();
+            BufReader::new(stream).read_line(&mut line).unwrap();
+            serde_json::from_str::<Response>(&line).unwrap().answer
+        };
+        let prompt = format!("Password for '{url}': ");
+        assert_eq!(ask("wrong", &prompt), None);
+        assert_eq!(ask(&server.token, &prompt.replace("app.git", "other.git")), None);
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(ask(&server.token, &prompt).as_deref(), Some("sample"));
+        assert_eq!(ask(&server.token, &prompt), None);
+        #[cfg(target_os = "linux")]
+        {
+            // Even with the operation's ticket and the right prompt, a process
+            // outside Git's HTTP transport cannot claim or consume the password.
+            assert!(linux::ask(server.port, &ticket, &prompt).ok().flatten().is_none());
+            assert_eq!(take_password(&ticket, &prompt).as_deref(), Some("sample"));
+        }
+        assert!(server.pending.lock().is_empty());
+    }
 
     #[test]
     fn classifies_prompts() {
@@ -246,6 +397,7 @@ mod tests {
                 stream,
                 "{}",
                 serde_json::to_string(&Request {
+                    scope: None,
                     command_id: Some(42),
                     silent: false,
                     token,
@@ -277,6 +429,7 @@ mod tests {
         let mut stream = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
         stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let request = Request {
+            scope: None,
             command_id: Some(42),
             silent: true,
             token: server.token.clone(),

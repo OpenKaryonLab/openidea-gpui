@@ -19,14 +19,14 @@ pub struct Connection {
     /// The instance's base URL as [`normalize_server`] gives it (`https://gitlab.example.com`,
     /// or with a path when GitLab is served under one).
     pub server: String,
-    /// Accept any TLS certificate (a self-hosted instance with a self-signed certificate).
-    pub insecure: bool,
+    /// Trust only these roots for this instance, or use the operating system's trust store.
+    pub ca_pem: Option<String>,
     pub credential: Option<Credential>,
 }
 
 impl Connection {
     pub fn new(server: &str, credential: Option<Credential>) -> Self {
-        Self { server: server.trim_end_matches('/').to_owned(), insecure: false, credential }
+        Self { server: server.trim_end_matches('/').to_owned(), ca_pem: None, credential }
     }
 }
 
@@ -64,7 +64,6 @@ pub fn normalize_server(input: &str) -> IdeResult<String> {
 pub struct Client {
     server: String,
     http: reqwest::Client,
-    insecure: bool,
     credential: Option<Credential>,
 }
 
@@ -90,17 +89,12 @@ impl Client {
                 conn.server
             )));
         }
-        let http = if conn.insecure {
-            insecure_client(base)?
+        let http = if let Some(pem) = &conn.ca_pem {
+            ca_client(base, pem)?
         } else {
             ide_http::client::build_with_redirect(&ide_core::proxy_settings::proxy(), scoped_redirects(base))?
         };
-        Ok(Self {
-            server: conn.server.trim_end_matches('/').to_owned(),
-            http,
-            insecure: conn.insecure,
-            credential: conn.credential.clone(),
-        })
+        Ok(Self { server: conn.server.trim_end_matches('/').to_owned(), http, credential: conn.credential.clone() })
     }
 
     pub fn server(&self) -> &str {
@@ -233,10 +227,13 @@ impl Client {
 
     /// The bytes at `url` (an avatar); the credential goes along only to this server.
     pub async fn fetch_bytes(&self, url: &str) -> IdeResult<Vec<u8>> {
-        let mut req = self.http.get(url).timeout(TIMEOUT);
-        if url.starts_with(&format!("{}/", self.server)) {
-            req = self.authorize(req);
-        }
+        // An avatar may live on a CDN. Only the GitLab instance gets the account's
+        // trust roots and token, even when a path contains dot segments.
+        let req = if instance_url(&self.server, url) {
+            self.authorize(self.http.get(url).timeout(TIMEOUT))
+        } else {
+            ide_http::client::shared()?.get(url).timeout(TIMEOUT)
+        };
         let mut resp = req.send().await.map_err(|e| IdeError::new(ErrorKind::Io, ide_http::client::describe(&e)))?;
         if resp.status().is_redirection() {
             let next = resp
@@ -245,12 +242,7 @@ impl Client {
                 .and_then(|v| v.to_str().ok())
                 .and_then(|l| url::Url::parse(url).ok()?.join(l).ok())
                 .ok_or_else(|| status_error(resp.status().as_u16(), ""))?;
-            let plain = if self.insecure {
-                insecure_client(url::Url::parse(&self.server).map_err(|e| IdeError::invalid(e.to_string()))?)?
-            } else {
-                ide_http::client::shared()?
-            };
-            resp = plain
+            resp = ide_http::client::shared()?
                 .get(next)
                 .timeout(TIMEOUT)
                 .send()
@@ -267,6 +259,9 @@ impl Client {
     /// A form POST to a path at the server root (`oauth/token`).
     pub(crate) async fn post_form(&self, path: &str, form: &[(&str, &str)]) -> IdeResult<Value> {
         let url = format!("{}/{}", self.server, path.trim_start_matches('/'));
+        if !url::Url::parse(&url).is_ok_and(|u| secure_enough(&u)) {
+            return Err(IdeError::invalid("Use HTTPS for GitLab OAuth"));
+        }
         let body: String = url::form_urlencoded::Serializer::new(String::new()).extend_pairs(form).finish();
         let resp = self
             .http
@@ -374,10 +369,16 @@ fn under_instance(base: &url::Url, next: &url::Url) -> bool {
 /// instance at `server`: its scheme, host and port, under its path. Anything else (a `file:`
 /// URL, a transport helper, another host) is never handed to Git with the account's credential.
 pub fn repository_url_on(server: &str, url: &str) -> bool {
+    !url.contains(['?', '#']) && !url.chars().any(char::is_control) && instance_url(server, url)
+}
+
+fn instance_url(server: &str, url: &str) -> bool {
     let (Ok(base), Ok(next)) = (url::Url::parse(server), url::Url::parse(url)) else {
         return false;
     };
-    matches!(next.scheme(), "https" | "http")
+    secure_enough(&next)
+        && next.username().is_empty()
+        && next.password().is_none()
         && next.scheme() == base.scheme()
         && next.host_str().map(str::to_ascii_lowercase) == base.host_str().map(str::to_ascii_lowercase)
         && next.port_or_known_default() == base.port_or_known_default()
@@ -410,16 +411,33 @@ fn scoped_redirects(base: url::Url) -> reqwest::redirect::Policy {
     })
 }
 
-/// A client that accepts any server certificate, for an instance with a self-signed one; the
-/// account setting says so explicitly.
-fn insecure_client(base: url::Url) -> IdeResult<reqwest::Client> {
+/// Parse the entire bundle before persisting it. Reject extra PEM blocks such as
+/// private keys, which must never be copied into the account list.
+pub fn ca_roots(pem: &str) -> IdeResult<rustls::RootCertStore> {
+    use base64::Engine as _;
+    let invalid = || IdeError::invalid("Expected a PEM file containing only CA certificates");
+    let mut roots = rustls::RootCertStore::empty();
+    let mut rest = pem.trim();
+    while !rest.is_empty() {
+        let body = rest.strip_prefix("-----BEGIN CERTIFICATE-----").ok_or_else(invalid)?;
+        let (b64, tail) = body.split_once("-----END CERTIFICATE-----").ok_or_else(invalid)?;
+        let b64: String = b64.split_ascii_whitespace().collect();
+        let der = base64::engine::general_purpose::STANDARD.decode(b64).map_err(|_| invalid())?;
+        roots.add(der.into()).map_err(|_| invalid())?;
+        rest = tail.trim_start();
+    }
+    if roots.is_empty() {
+        return Err(invalid());
+    }
+    Ok(roots)
+}
+
+fn ca_client(base: url::Url, pem: &str) -> IdeResult<reqwest::Client> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let verifier = Arc::new(AnyCertificate(provider.clone()));
     let tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| IdeError::internal(format!("TLS client: {e}")))?
-        .dangerous()
-        .with_custom_certificate_verifier(verifier)
+        .with_root_certificates(ca_roots(pem)?)
         .with_no_client_auth();
     let builder = reqwest::Client::builder()
         .tls_backend_preconfigured(tls)
@@ -431,53 +449,24 @@ fn insecure_client(base: url::Url) -> IdeResult<reqwest::Client> {
         .map_err(|e| IdeError::internal(format!("HTTP client: {e}")))
 }
 
-#[derive(Debug)]
-struct AnyCertificate(Arc<rustls::crypto::CryptoProvider>);
-
-impl rustls::client::danger::ServerCertVerifier for AnyCertificate {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &rustls::pki_types::CertificateDer<'_>,
-        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
-        _server_name: &rustls::pki_types::ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: rustls::pki_types::UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.0.signature_verification_algorithms)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.0.signature_verification_algorithms)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.0.signature_verification_algorithms.supported_schemes()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_trust_roots_never_fall_back_to_system_trust() {
+        for pem in ["", "-----BEGIN PRIVATE KEY-----", "-----BEGIN CERTIFICATE-----xx-----END CERTIFICATE-----"] {
+            assert!(ca_roots(pem).is_err());
+        }
+    }
 
     #[test]
     fn a_repository_url_must_point_back_at_the_instance() {
         let server = "https://example.com/gitlab";
         assert!(repository_url_on(server, "https://example.com/gitlab/team/app.git"));
         assert!(repository_url_on(server, "https://EXAMPLE.com:443/gitlab/team/app.git"));
+        assert!(!repository_url_on(server, "https://token@example.com/gitlab/team/app.git"));
+        assert!(!repository_url_on(server, "https://example.com/gitlab/../team/app.git"));
         assert!(!repository_url_on(server, "file:///srv/team/app.git"));
         assert!(!repository_url_on(server, "ext::sh -c touch% /tmp/x"));
         assert!(!repository_url_on(server, "http://example.com/gitlab/team/app.git"));

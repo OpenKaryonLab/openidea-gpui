@@ -9,7 +9,6 @@ use crate::theme::{self, metrics};
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -41,7 +40,7 @@ pub struct AccountsDialog {
     server: Entity<InputState>,
     token: Entity<InputState>,
     app_id: Entity<InputState>,
-    insecure: bool,
+    ca_file: Entity<InputState>,
     busy: bool,
     error: Option<String>,
     checks: HashMap<String, Check>,
@@ -69,7 +68,7 @@ impl AccountsDialog {
             server,
             token,
             app_id,
-            insecure: false,
+            ca_file: cx.new(|cx| InputState::new(window, cx).placeholder("Optional absolute path to a PEM file")),
             busy: false,
             error: None,
             checks: HashMap::new(),
@@ -132,6 +131,7 @@ impl AccountsDialog {
 
     pub fn show_mode(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
         self.mode = mode;
+        self.ca_file.update(cx, |f, cx| f.set_value("", window, cx));
         self.error = None;
         if mode == Mode::LogIn {
             let server = self.server.read(cx).value().to_string();
@@ -219,14 +219,14 @@ impl AccountsDialog {
         }));
     }
 
-    fn fields(&self, cx: &App) -> (String, bool) {
-        (self.server.read(cx).value().trim().to_owned(), self.insecure)
+    fn fields(&self, cx: &App) -> (String, String) {
+        (self.server.read(cx).value().trim().to_owned(), self.ca_file.read(cx).value().trim().to_owned())
     }
 
     /// Checks the token against the server and saves the account; an invalid token stays in
     /// the form with the server's answer.
     pub fn add_token(&mut self, cx: &mut Context<Self>) {
-        let (server, insecure) = self.fields(cx);
+        let (server, ca_file) = self.fields(cx);
         let token = self.token.read(cx).value().trim().to_owned();
         self.busy = true;
         self.error = None;
@@ -234,13 +234,13 @@ impl AccountsDialog {
             .gitlab
             .read(cx)
             .backend
-            .call(cx, move |host, _| async move { host.gitlab.add_token(&server, &token, insecure).await });
+            .call(cx, move |host, _| async move { host.gitlab.add_token(&server, &token, &ca_file).await });
         self.finish_adding(task, cx);
     }
 
     /// Opens the browser at the server's authorization page and waits for the redirect.
     pub fn log_in(&mut self, cx: &mut Context<Self>) {
-        let (server, insecure) = self.fields(cx);
+        let (server, ca_file) = self.fields(cx);
         let app_id = self.app_id.read(cx).value().trim().to_owned();
         self.busy = true;
         self.error = None;
@@ -251,7 +251,7 @@ impl AccountsDialog {
             let open = move |url: &str| {
                 urls.unbounded_send(url.to_owned()).ok();
             };
-            host.gitlab.login_oauth(&server, &app_id, insecure, open, &cancel).await
+            host.gitlab.login_oauth(&server, &app_id, &ca_file, open, &cancel).await
         });
         self.tasks.push(cx.spawn(async move |_, cx| {
             use futures::StreamExt as _;
@@ -417,7 +417,7 @@ impl AccountsDialog {
                             .child(tag(method, p.fg_muted, cx))
                             .when(default, |d| d.child(tag("Default", p.accent, cx)))
                             .when(pinned, |d| d.child(tag("This project", p.success, cx)))
-                            .when(account.insecure, |d| d.child(tag("Self-signed", p.warning, cx))),
+                            .when(account.ca_pem.is_some(), |d| d.child(tag("Custom CA", p.warning, cx))),
                     )
                     .child(
                         div()
@@ -557,13 +557,9 @@ impl AccountsDialog {
                     .on_click(move |_, _, cx| cx.open_url(&token_page)),
             );
         }
-        body.child(div().debug_selector(|| "gitlab-insecure".to_owned()).child(
-            Checkbox::new("gitlab-insecure").label("Accept a self-signed certificate").checked(self.insecure).on_click(
-                cx.listener(|this, on: &bool, _, cx| {
-                    this.insecure = *on;
-                    cx.notify();
-                }),
-            ),
+        body.child(row("CA bundle", Input::new(&self.ca_file).into_any_element()))
+        .child(div().text_size(metrics::fs_small()).text_color(p.fg_muted).child(
+            "For a private CA, supply its certificate bundle. This account will trust only those roots and still verify the server name.",
         ))
         .children(
             self.error

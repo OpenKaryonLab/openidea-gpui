@@ -28,9 +28,10 @@ pub struct Account {
     /// Scopes of the token as the server reported them when the account was added.
     #[serde(default)]
     pub scopes: Vec<String>,
-    /// Accept a self-signed certificate.
-    #[serde(default)]
-    pub insecure: bool,
+    /// Explicit trust roots approved for this account, copied at sign-in.
+    /// Old `insecure` fields are ignored so legacy accounts use normal verification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_pem: Option<String>,
     /// OAuth application id the token was issued for (needed to refresh it).
     #[serde(default)]
     pub oauth_app_id: Option<String>,
@@ -136,9 +137,19 @@ mod tests {
             avatar_url: None,
             auth: AuthMethod::Token,
             scopes: vec![],
-            insecure: false,
+            ca_pem: None,
             oauth_app_id: None,
         }
+    }
+
+    #[test]
+    fn legacy_accounts_resume_verifying_the_server() {
+        let a: Account = serde_json::from_value(serde_json::json!({
+            "id": "a", "server": "https://git.example", "username": "u", "auth": "token", "insecure": true
+        }))
+        .unwrap();
+        assert!(a.ca_pem.is_none());
+        assert!(serde_json::to_value(a).unwrap().get("insecure").is_none());
     }
 
     fn remotes(list: &[(&str, &str)]) -> Vec<(String, String)> {

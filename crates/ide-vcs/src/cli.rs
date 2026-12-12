@@ -150,6 +150,23 @@ pub(crate) fn git_binary() -> IdeResult<PathBuf> {
         .ok_or_else(|| IdeError::unavailable("git executable not found; install git and make sure it is on PATH"))
 }
 
+/// Resolve the installed transport using the same Git as the operation. In
+/// particular, git-remote-https is often a symlink to git-remote-http.
+#[cfg(target_os = "linux")]
+pub fn git_http_transport(https: bool) -> IdeResult<PathBuf> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let mut cmd = Command::new(git_binary()?);
+    cmd.arg("--exec-path").stdin(Stdio::null());
+    ide_core::process::prepare(&mut cmd);
+    let out = cmd.output()?;
+    let dir = Path::new(std::ffi::OsStr::from_bytes(out.stdout.trim_ascii()));
+    if !out.status.success() || !dir.is_absolute() {
+        return Err(IdeError::unavailable("Could not locate Git's HTTP transport"));
+    }
+    let program = if https { "git-remote-https" } else { "git-remote-http" };
+    dir.join(program).canonicalize().map_err(|_| IdeError::unavailable("Git's HTTP transport is unavailable"))
+}
+
 /// `git --version` of `executable` (or the default / detected one), e.g. `git version 2.44.0`.
 pub fn git_version(executable: Option<&Path>) -> IdeResult<String> {
     let exe = match executable.filter(|p| !p.as_os_str().is_empty()) {
@@ -975,6 +992,15 @@ fn run_streaming_command(
     let mut cmd = command(root)?;
     for (k, v) in env {
         cmd.env(k, v);
+    }
+    if env.iter().any(|(key, _)| *key == ide_core::process::ASKPASS_SCOPE_ENV) {
+        // Git's environment takes precedence over even command-scoped sslVerify
+        // and sslCAInfo. A forge account always requires verified TLS.
+        cmd.env_remove("GIT_SSL_NO_VERIFY").env_remove("GIT_SSL_CAINFO").env_remove("GIT_SSL_CAPATH");
+        // Scoped Linux requests use the authenticated local transport. Neither
+        // Git nor its hooks need the unrelated interactive askpass server key.
+        #[cfg(target_os = "linux")]
+        cmd.env_remove("OPENIDEA_ASKPASS_TOKEN");
     }
     if silent {
         suppress_credential_prompts(&mut cmd);

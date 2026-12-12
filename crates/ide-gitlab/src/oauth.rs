@@ -180,13 +180,14 @@ pub fn now() -> i64 {
 /// Exchanges the code for a token.
 pub async fn exchange(
     server: &str,
-    insecure: bool,
+    ca_pem: Option<&str>,
     app_id: &str,
     code: &str,
     verifier: &str,
     redirect_uri: &str,
 ) -> IdeResult<Credential> {
-    let client = Client::new(&Connection { server: server.to_owned(), insecure, credential: None })?;
+    let client =
+        Client::new(&Connection { server: server.to_owned(), ca_pem: ca_pem.map(str::to_owned), credential: None })?;
     let token = client
         .post_form(
             "oauth/token",
@@ -203,8 +204,9 @@ pub async fn exchange(
 }
 
 /// A new access token for `refresh_token`.
-pub async fn refresh(server: &str, insecure: bool, app_id: &str, refresh_token: &str) -> IdeResult<Credential> {
-    let client = Client::new(&Connection { server: server.to_owned(), insecure, credential: None })?;
+pub async fn refresh(server: &str, ca_pem: Option<&str>, app_id: &str, refresh_token: &str) -> IdeResult<Credential> {
+    let client =
+        Client::new(&Connection { server: server.to_owned(), ca_pem: ca_pem.map(str::to_owned), credential: None })?;
     let token = client
         .post_form(
             "oauth/token",
