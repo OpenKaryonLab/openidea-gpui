@@ -4827,7 +4827,18 @@ impl EditorArea {
         }
     }
 
-    /// Opens `path` as a tab of the focused group that stays in the background.
+    /// A server may request a regular tab without activating it. Keep existing tabs in
+    /// their own group, and don't let closing a diff viewer discard this document.
+    pub(crate) fn open_background(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.diff_wanted.remove(&path);
+        if let Some(tab) = self.tabs.iter().find(|t| t.read(cx).path == path) {
+            self.diff_opened.retain(|t| t != tab);
+            return;
+        }
+        self.open_in(path, None, self.focus, OpenMode::Behind, window, cx);
+    }
+
+    /// Opens a background tab for a diff viewer, to be released with that viewer.
     pub fn open_behind(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let group = self.focus;
         if !self.tabs.iter().any(|t| t.read(cx).path == path) {
@@ -4978,6 +4989,9 @@ impl EditorArea {
                                 }
                                 view.update(cx, |v, _| {
                                     v.root = this.root.clone();
+                                    if mode == OpenMode::Behind {
+                                        v.focus_pending = false;
+                                    }
                                     if virtual_doc {
                                         v.library = Some(library);
                                         v.note = Some(if decompiled {

@@ -2724,6 +2724,18 @@ impl Workspace {
         run: impl Fn(&Entity<DocView>, &mut Window, &mut App) + 'static,
         timeout: impl FnOnce(&mut App) + 'static,
     ) {
+        self.with_synced_view(path, true, window, cx, run, timeout);
+    }
+
+    fn with_synced_view(
+        &mut self,
+        path: PathBuf,
+        take_focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        run: impl Fn(&Entity<DocView>, &mut Window, &mut App) + 'static,
+        timeout: impl FnOnce(&mut App) + 'static,
+    ) {
         cx.spawn_in(window, async move |this, cx| {
             for _ in 0..100 {
                 let done = this.update_in(cx, |this, window, cx| {
@@ -2742,8 +2754,10 @@ impl Workspace {
                     if view.read(cx).sync_state(len) != Some(true) {
                         return false;
                     }
-                    let focus = state.read(cx).focus_handle(cx);
-                    window.focus(&focus, cx);
+                    if take_focus {
+                        let focus = state.read(cx).focus_handle(cx);
+                        window.focus(&focus, cx);
+                    }
                     run(&view, window, cx);
                     true
                 });
@@ -3494,21 +3508,28 @@ impl Workspace {
     ) {
         let Some(path) = path else { return cx.open_url(uri) };
         let outside = self.project.as_ref().is_none_or(|p| !path.starts_with(&p.root));
-        let before = window.focused(cx);
-        self.open_file(path.clone(), None, window, cx);
-        self.when_synced(path, window, cx, move |view, window, cx| {
-            view.update(cx, |v, cx| {
-                if let Some(range) = selection {
-                    v.select_range(range, cx);
-                }
-                if outside {
-                    v.set_read_only(true, cx);
-                }
-            });
-            if let Some(focus) = before.as_ref().filter(|_| !take_focus) {
-                window.focus(focus, cx);
-            }
-        });
+        if take_focus {
+            self.open_file(path.clone(), None, window, cx);
+        } else {
+            self.editors.update(cx, |area, cx| area.open_background(path.clone(), window, cx));
+        }
+        self.with_synced_view(
+            path,
+            take_focus,
+            window,
+            cx,
+            move |view, _, cx| {
+                view.update(cx, |v, cx| {
+                    if let Some(range) = selection {
+                        v.select_range(range, cx);
+                    }
+                    if outside {
+                        v.set_read_only(true, cx);
+                    }
+                });
+            },
+            |_| {},
+        );
     }
 
     /// Runs `then` once no tab holds unsaved work, asking what to do with it first.
