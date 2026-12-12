@@ -1592,21 +1592,28 @@ pub(crate) fn rake_tasks(src: &str) -> Vec<String> {
 /// `lib/tasks/**/*.rake` (a Rails application's), in name order.
 fn rake_files(root: &Path) -> Vec<PathBuf> {
     fn under(dir: &Path, deep: bool, out: &mut Vec<PathBuf>) {
-        let mut entries: Vec<PathBuf> = fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).collect();
-        entries.sort();
-        for path in entries {
-            if path.is_dir() {
+        if !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+            return;
+        }
+        let mut entries: Vec<_> = fs::read_dir(dir).into_iter().flatten().flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let Ok(kind) = entry.file_type() else { continue };
+            let path = entry.path();
+            if kind.is_dir() {
                 if deep {
                     under(&path, deep, out);
                 }
-            } else if path.extension().is_some_and(|x| x == "rake") {
+            } else if kind.is_file() && path.extension().is_some_and(|x| x == "rake") {
                 out.push(path);
             }
         }
     }
     let mut out = Vec::new();
     under(&root.join("rakelib"), false, &mut out);
-    under(&root.join("lib/tasks"), true, &mut out);
+    if fs::symlink_metadata(root.join("lib")).is_ok_and(|m| m.is_dir()) {
+        under(&root.join("lib/tasks"), true, &mut out);
+    }
     out
 }
 
@@ -1670,6 +1677,7 @@ fn detect_ruby(root: &Path, out: &mut Vec<RunConfig>) {
         out.push(c);
     }
     if let Some(rakefile) = first_existing(root, &["Rakefile", "rakefile", "Rakefile.rb"])
+        && fs::symlink_metadata(&rakefile).is_ok_and(|m| m.is_file())
         && let Some(src) = read(&rakefile)
     {
         let mut tasks = rake_tasks(&src);
@@ -1937,6 +1945,35 @@ fn detect_just(root: &Path, out: &mut Vec<RunConfig>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn rake_discovery_skips_links_and_non_regular_entries() {
+        use std::os::unix::{fs::symlink, net::UnixListener};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("app");
+        let tasks = root.join("lib/tasks");
+        let shared = dir.path().join("other");
+        fs::create_dir_all(tasks.join("nested")).unwrap();
+        fs::create_dir_all(shared.join("tasks")).unwrap();
+        fs::write(shared.join("foreign.rake"), "task :foreign").unwrap();
+        fs::write(shared.join("tasks/another.rake"), "task :another").unwrap();
+        let local = tasks.join("nested/local.rake");
+        fs::write(&local, "task :local").unwrap();
+        symlink(&shared, root.join("rakelib")).unwrap();
+        symlink(&shared, tasks.join("shared")).unwrap();
+        symlink(shared.join("foreign.rake"), tasks.join("link.rake")).unwrap();
+        let _socket = UnixListener::bind(tasks.join("socket.rake")).unwrap();
+        assert_eq!(rake_files(&root), [local]);
+        fs::rename(root.join("lib"), root.join("old")).unwrap();
+        symlink(&shared, root.join("lib")).unwrap();
+        assert!(rake_files(&root).is_empty());
+        symlink(shared.join("foreign.rake"), root.join("Rakefile")).unwrap();
+        let mut configs = Vec::new();
+        detect_ruby(&root, &mut configs);
+        assert!(configs.iter().all(|c| c.kind != "rake"));
+    }
 
     #[test]
     fn every_unreal_project_offers_the_editor_the_game_and_a_dedicated_server() {

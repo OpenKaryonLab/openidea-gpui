@@ -89,6 +89,57 @@ fn names(path: &[&str]) -> Vec<String> {
     path.iter().map(|n| (*n).to_owned()).collect()
 }
 
+#[test]
+#[ignore = "needs ruby with rake"]
+fn rake_debug_uses_the_tasks_pattern_libraries_and_prerequisites() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("support")).unwrap();
+    std::fs::create_dir(root.join("checks")).unwrap();
+    std::fs::write(root.join("support/helper.rb"), "raise unless ENV['READY'] == 'yes'").unwrap();
+    std::fs::write(
+        root.join("Rakefile"),
+        "require 'rake/testtask'\n\
+         task(:setup) { ENV['READY'] = 'yes' }\n\
+         Rake::TestTask.new(test: :setup) do |t|\n\
+         t.libs << 'support'\n\
+         t.pattern = 'checks/**/*_check.rb'\n\
+         end\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("checks/#{season}_check.rb"),
+        "require 'helper'\nraise unless ARGV == ['--name=Book spec#test_price', '-v']\nputs 'done'",
+    )
+    .unwrap();
+    let mut c = config("rake", "rake", &["test", "TESTOPTS=--name='Book spec#test_price' -v"], root, true);
+    c.debug_adapter = Some("rdbg".into());
+    for _ in 0..2 {
+        let launch = ide_gpui::launch::launch_config(&c, root.to_str().unwrap()).unwrap();
+        let out = std::process::Command::new(launch.program.unwrap())
+            .args(launch.args)
+            .envs(launch.env)
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "done");
+        c.args.push("TEST=checks/#{season}_check.rb".into());
+    }
+}
+
+#[gpui_kit::test]
+#[ignore = "needs ruby"]
+fn ruby_console_keeps_literal_marker_and_partial_suffix_at_exit(cx: &mut TestAppContext) {
+    let mut rig = rig_prepared(cx, &[], false, |_| {});
+    rig.trust();
+    let root = rig.project();
+    let c = config("ruby", "ruby", &["-e", "puts '@@OPENIDEA@@literal'; print 'support@'"], &root, true);
+    let (_, out) = run_ended(&mut rig, c);
+    assert!(out.lines().any(|line| line.trim() == "@@OPENIDEA@@literal"), "{out}");
+    assert!(out.lines().any(|line| line.trim() == "support@"), "{out}");
+}
+
 #[gpui_kit::test]
 #[ignore = "needs ruby and bundle with rake and minitest"]
 fn a_minitest_run_fills_the_tree_keeps_records_out_of_the_console_and_reruns_the_failed_test(cx: &mut TestAppContext) {
@@ -240,9 +291,20 @@ fn debug_target(rig: &mut Rig, rel: &str, name: &str) -> Entity<Debugger> {
     dbg
 }
 
-fn wait_end(rig: &mut Rig, dbg: &Entity<Debugger>) {
+fn resume_and_wait_end(rig: &mut Rig, dbg: &Entity<Debugger>) {
+    let id = dbg.read_with(&rig.cx, |d, _| d.active().expect("stopped session"));
+    rig.cx.update(|_, cx| dbg.update(cx, |d, cx| d.resume(cx)));
     let d = dbg.clone();
-    rig.until("the session to end", move |cx| d.read_with(cx, |d, _| !d.is_stopped() && d.frames().is_empty()));
+    rig.until("the session to terminate", move |cx| {
+        d.read_with(cx, |d, _| !d.sessions().iter().any(|(session, _)| *session == id))
+    });
+    dbg.read_with(&rig.cx, |d, _| {
+        let finished = d.finished().expect("the debugger received Terminated");
+        // Some versions of rdbg send only Terminated, without an Exited event.
+        if let Some(code) = finished.code {
+            assert_eq!(code, 0);
+        }
+    });
 }
 
 #[gpui_kit::test]
@@ -251,18 +313,18 @@ fn an_rdbg_session_stops_in_a_script_evaluates_and_ends(cx: &mut TestAppContext)
     let mut rig = shelf(&mut *cx);
     let root = rig.project().canonicalize().unwrap();
     let script = root.join("bin/shelf");
-    breakpoint(&mut rig, &script, 9);
+    // The block on the preceding line can bind a breakpoint inside the block instead.
+    breakpoint(&mut rig, &script, 10);
     let dbg = debug_target(&mut rig, "bin/shelf", "main");
 
     wait_stop(&mut rig, &dbg, "the breakpoint in the script", "library");
     let location = dbg.read_with(&rig.cx, |d, _| d.location());
-    assert_eq!(location, Some((script.clone(), 9)));
+    assert_eq!(location, Some((script.clone(), 10)));
     rig.cx.update(|_, cx| dbg.update(cx, |d, cx| d.evaluate("library.count + 40".into(), cx)));
     let d = dbg.clone();
     rig.until("the evaluation", move |cx| d.read_with(cx, |d, _| d.console_text().lines().any(|l| l.trim() == "42")));
 
-    rig.cx.update(|_, cx| dbg.update(cx, |d, cx| d.resume(cx)));
-    wait_end(&mut rig, &dbg);
+    resume_and_wait_end(&mut rig, &dbg);
 }
 
 #[gpui_kit::test]
@@ -278,8 +340,7 @@ fn rdbg_stops_in_a_minitest_test_and_an_rspec_example_from_the_gutter(cx: &mut T
     let (location, frames) = dbg.read_with(&rig.cx, |d, _| (d.location(), d.frames()));
     assert_eq!(location, Some((test.clone(), 12)), "{frames:?}");
     assert!(frames[0].0.contains("test_by_author"), "{frames:?}");
-    rig.cx.update(|_, cx| dbg.update(cx, |d, cx| d.resume(cx)));
-    wait_end(&mut rig, &dbg);
+    resume_and_wait_end(&mut rig, &dbg);
 
     let spec = root.join("spec/book_spec.rb");
     breakpoint(&mut rig, &spec, 8);
@@ -289,8 +350,7 @@ fn rdbg_stops_in_a_minitest_test_and_an_rspec_example_from_the_gutter(cx: &mut T
     rig.cx.update(|_, cx| dbg.update(cx, |d, cx| d.evaluate("book.title".into(), cx)));
     let d = dbg.clone();
     rig.until("the evaluation", move |cx| d.read_with(cx, |d, _| d.console_text().contains("\"Dune\"")));
-    rig.cx.update(|_, cx| dbg.update(cx, |d, cx| d.resume(cx)));
-    wait_end(&mut rig, &dbg);
+    resume_and_wait_end(&mut rig, &dbg);
 }
 
 fn rubies(rig: &Rig) -> Entity<ide_gpui::rubies::Rubies> {

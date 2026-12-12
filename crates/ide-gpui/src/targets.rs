@@ -722,11 +722,16 @@ fn ruby_config(target: &Target, file: &Path, rel: &str) -> Option<(&'static str,
         Kind::Test => format!("{full}#{}", target.path.get(1)?),
         _ => format!("/^{}(#|::)/", crate::testtree::escape_regex(full)),
     };
-    let rake_test = ["Rakefile", "rakefile", "Rakefile.rb"]
-        .iter()
-        .any(|r| std::fs::read_to_string(root.join(r)).is_ok_and(|t| t.lines().any(declares_rake_test)));
+    let rake_test = ["Rakefile", "rakefile", "Rakefile.rb"].iter().map(|r| root.join(r)).any(|r| {
+        std::fs::symlink_metadata(&r).is_ok_and(|m| m.is_file())
+            && std::fs::read_to_string(r).is_ok_and(|t| t.lines().any(declares_rake_test))
+    });
     let under_test = rel.starts_with("test/") || rel.starts_with("test\\");
-    let (kind, (command, args)) = if rake_test && under_test {
+    // TestTask expands TEST as a glob, then embeds it in a double-quoted shell command.
+    // Use Ruby's literal argv for paths either layer could reinterpret.
+    let literal =
+        rel.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b) || (cfg!(windows) && b == b'\\'));
+    let (kind, (command, args)) = if rake_test && under_test && literal {
         // Rake's TestTask runs the tests through a shell, which would read the pattern's `(`, `|` and `#`.
         let opts = crate::testtree::rake_word(&format!("--name={pattern}"));
         ("rake", tool("rake", vec!["test".into(), format!("TEST={rel}"), format!("TESTOPTS={opts}")]))
@@ -3146,6 +3151,13 @@ class OrderSpec : BehaviorSpec({
         let c = config(&test, &file, file.to_str().unwrap()).unwrap();
         assert_eq!(c.cwd.as_ref().unwrap().0, root);
         assert!(c.args.contains(&"TEST=test/library_test.rb".to_owned()), "{:?}", c.args);
+        for unusual in ["price$USD", "price[1]", "a,b", "#{season}", "with spaces"] {
+            let rel = format!("test/{unusual}_test.rb");
+            let c = config(&test, &root.join(&rel), &rel).unwrap();
+            assert_eq!(c.kind, "ruby");
+            assert_eq!(c.args[4], rel);
+            assert!(!c.args.iter().any(|arg| arg.starts_with("TEST=")));
+        }
         // So does a project file in an app inside the project (a monorepo's backend/).
         let backend = root.join("backend");
         std::fs::create_dir_all(backend.join("test")).unwrap();

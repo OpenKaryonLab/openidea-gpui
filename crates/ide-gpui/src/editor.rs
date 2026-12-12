@@ -277,6 +277,7 @@ pub struct DocView {
     rec_first: Option<Instant>,
     rec_last: Instant,
     rec_task: Option<Task<()>>,
+    related_task: Option<Task<()>>,
     /// The user threw the unsaved text away: nothing is written until they type again.
     discarded: bool,
     _subscriptions: Vec<Subscription>,
@@ -555,6 +556,7 @@ impl DocView {
             rec_first: None,
             rec_last: Instant::now(),
             rec_task: None,
+            related_task: None,
             discarded: false,
             _subscriptions: subscriptions,
         };
@@ -1181,20 +1183,40 @@ impl DocView {
     /// Navigate › Related Symbol: a C-family file's headers or sources; else the files Rails relates to this one
     /// (`rails.rs`). A list when there are several.
     pub fn goto_related(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.related_task = None;
         if crate::headersource::applies(&self.path) {
             return self.related_symbol(window, cx);
         }
-        let (text, offset) = {
-            let s = self.state.read(cx);
-            (s.text().to_string(), s.cursor())
-        };
-        let found = crate::rails::targets(&self.path, &text, offset);
+        let state = self.state.read(cx);
+        let (text, offset) = (state.text().clone(), state.cursor());
+        let (path, edits) = (self.path.clone(), self.edits);
+        let lookup = cx.background_executor().spawn(async move {
+            let found = crate::rails::targets(&path, &text.to_string(), offset);
+            let root = path.ancestors().find(|d| d.join("app").is_dir()).map(Path::to_path_buf);
+            (path, found, root)
+        });
+        self.related_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let (path, found, root) = lookup.await;
+            this.update_in(cx, |this, window, cx| {
+                let state = this.state.read(cx);
+                if this.path == path
+                    && this.edits == edits
+                    && state.cursor() == offset
+                    && state.focus_handle(cx).contains_focused(window, cx)
+                {
+                    this.show_related(found, root, cx);
+                }
+            })
+            .ok();
+        }));
+    }
+
+    fn show_related(&mut self, found: Vec<crate::rails::Target>, root: Option<PathBuf>, cx: &mut Context<Self>) {
         let pos = |t: &crate::rails::Target| t.line.map(|line| Pos { line, col: 0 });
         match found.as_slice() {
             [] => self.say(Level::Info, "No related symbols found".into(), cx),
             [one] => self.intel.update(cx, |i, cx| i.open(one.path.clone(), pos(one), cx)),
             _ => {
-                let root = self.path.ancestors().find(|d| d.join("app").is_dir()).map(Path::to_path_buf);
                 let items = found
                     .iter()
                     .map(|t| {

@@ -1481,11 +1481,30 @@ fn seconds_ms(d: Option<f64>) -> Option<f64> {
 const MAX_RECORD: usize = 1 << 20;
 const MAX_PATH_DEPTH: usize = 64;
 
-fn from_record(json: &str) -> Vec<Event> {
-    if json.len() > MAX_RECORD {
-        return Vec::new();
-    }
-    let Ok(r) = serde_json::from_str::<Record>(json) else { return Vec::new() };
+/// Only a supported record at the end of a line consumes the marker and its newline.
+/// Programs can also print the marker literally.
+fn ruby_record(line: &str) -> Option<(usize, Record)> {
+    line.match_indices(RECORD_MARK).find_map(|(at, _)| {
+        let json = &line[at + RECORD_MARK.len()..];
+        if json.len() > MAX_RECORD {
+            return None;
+        }
+        let r: Record = serde_json::from_str(json).ok()?;
+        let path = match &r.p {
+            Some(p) => !p.is_empty() && p.len() <= MAX_PATH_DEPTH,
+            None => r.c.is_some() && r.n.is_some(),
+        };
+        let valid = match r.t.as_str() {
+            "summary" => r.runs.is_some() || r.passed.is_some(),
+            "group" | "start" => path,
+            "result" => path && r.s.is_some(),
+            _ => false,
+        };
+        valid.then_some((at, r))
+    })
+}
+
+fn from_record(r: Record) -> Vec<Event> {
     if r.t == "summary" {
         let failed = r.failures.unwrap_or(0).saturating_add(r.errors.unwrap_or(0));
         let skipped = r.skips.unwrap_or(0);
@@ -1530,55 +1549,43 @@ fn from_record(json: &str) -> Vec<Event> {
 /// (Minitest's progress dot) is all the console shows of it. Output arrives in chunks, which may split a record.
 #[derive(Default)]
 pub struct RecordFilter {
-    /// Inside a record: drop everything up to its newline.
-    skipping: bool,
-    /// The end of the last chunk, which may be the start of a marker.
+    /// A possible marker or record split across chunks.
     held: String,
 }
 
 impl RecordFilter {
     pub fn filter(&mut self, text: &str) -> String {
-        let mut rest = std::mem::take(&mut self.held);
-        rest.push_str(text);
         let mut out = String::new();
-        let mut s = rest.as_str();
-        loop {
-            if self.skipping {
-                match s.find('\n') {
-                    Some(at) => {
-                        self.skipping = false;
-                        s = &s[at + 1..];
-                    }
-                    None => return out,
-                }
+        for part in text.split_inclusive('\n') {
+            self.held.push_str(part);
+            if part.ends_with('\n') {
+                let end = ruby_record(&self.held).map_or(self.held.len(), |(at, _)| at);
+                out.push_str(&self.held[..end]);
+                self.held.clear();
+                continue;
             }
-            match s.find(RECORD_MARK) {
-                Some(at) => {
-                    out.push_str(&s[..at]);
-                    self.skipping = true;
-                    s = &s[at + RECORD_MARK.len()..];
-                }
-                None => {
-                    // Keep back a tail that could be the start of a marker the next chunk completes.
-                    let keep = (1..RECORD_MARK.len())
-                        .rev()
-                        .find(|&n| {
-                            s.len() >= n
-                                && s.is_char_boundary(s.len() - n)
-                                && RECORD_MARK.starts_with(&s[s.len() - n..])
-                        })
-                        .unwrap_or(0);
-                    out.push_str(&s[..s.len() - keep]);
-                    self.held = s[s.len() - keep..].to_owned();
-                    return out;
-                }
+            if self.held.len() > MAX_LINE {
+                out.push_str(&self.held);
+                self.held.clear();
+                continue;
             }
+            let at = self.held.find(RECORD_MARK).unwrap_or_else(|| {
+                let keep = (1..RECORD_MARK.len()).rev().find(|&n| self.held.ends_with(&RECORD_MARK[..n]));
+                self.held.len() - keep.unwrap_or(0)
+            });
+            out.push_str(&self.held[..at]);
+            self.held.drain(..at);
         }
+        out
     }
 
-    /// What is held back when the output ends.
+    /// A final marker prefix without a record is ordinary console output.
     pub fn flush(&mut self) -> String {
-        if self.skipping { String::new() } else { std::mem::take(&mut self.held) }
+        let mut rest = std::mem::take(&mut self.held);
+        if let Some((at, _)) = ruby_record(&rest) {
+            rest.truncate(at);
+        }
+        rest
     }
 }
 
@@ -1601,9 +1608,13 @@ pub struct RubyParser {
 
 impl LineParser for RubyParser {
     fn feed(&mut self, line: &str) -> Vec<Event> {
-        if let Some(at) = line.find(RECORD_MARK) {
+        self.feed_from(false, line)
+    }
+
+    fn feed_from(&mut self, stderr: bool, line: &str) -> Vec<Event> {
+        if !stderr && let Some((_, record)) = ruby_record(line) {
             self.records = true;
-            return from_record(&line[at + RECORD_MARK.len()..]);
+            return from_record(record);
         }
         let mut events = Vec::new();
         if self.records {
@@ -3646,6 +3657,22 @@ RuntimeError: boom
         assert_eq!(f.filter("price @@ 3"), "price @@ 3");
         assert_eq!(f.filter("total @@OPEN"), "total ");
         assert_eq!(f.flush(), "@@OPEN");
+        let plain = "report @@OPENIDEA@@not a record\n@@OPENIDEA@@{\"t\":\"other\"}\n";
+        assert_eq!(f.filter(plain), plain);
+        assert_eq!(f.filter("support@"), "support");
+        assert_eq!(f.flush(), "@");
+    }
+
+    #[test]
+    fn ruby_reporter_uses_stdout_even_when_stderr_interrupts_a_record() {
+        let (feed, _rx) = Shared::new(&cfg("rspec", "rspec", &["spec"]));
+        let mut shared = feed.lock().unwrap();
+        shared.push("@@OPENIDEA@@{\"t\":\"result\",\"p\":[\"Book\",\"title\"],");
+        shared.push_from(true, "warning\n@@OPENIDEA@@{\"t\":\"summary\",\"runs\":4}\n");
+        shared.push("\"s\":\"failed\",\"m\":\"wrong title\"}\n");
+        shared.finish(Some(1));
+        assert_eq!(own(&shared.results, &["Book", "title"]), Some(Status::Failed));
+        assert!(shared.results.summary.is_none());
     }
 
     #[test]
@@ -3665,12 +3692,13 @@ RuntimeError: boom
     fn malformed_records_neither_overflow_nor_nest_without_end() {
         let big =
             format!("{{\"t\":\"summary\",\"runs\":1,\"failures\":{},\"errors\":1,\"skips\":{}}}", u32::MAX, u32::MAX);
-        match from_record(&big).as_slice() {
+        let (_, record) = ruby_record(&format!("{RECORD_MARK}{big}")).unwrap();
+        match from_record(record).as_slice() {
             [Event::Summary { passed, failed, .. }] => assert_eq!((*passed, *failed), (0, u32::MAX)),
             other => panic!("{}", other.len()),
         }
         let deep = format!("{{\"t\":\"start\",\"p\":{:?}}}", vec!["g"; 10_000]);
-        assert!(from_record(&deep).is_empty());
+        assert!(ruby_record(&format!("{RECORD_MARK}{deep}")).is_none());
     }
 
     #[test]
