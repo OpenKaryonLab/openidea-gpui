@@ -6538,6 +6538,9 @@ const EMPTY_HINTS: [(&str, Option<HintAction>); 6] = [
     ("Drop files here to open them", None),
 ];
 
+#[cfg(not(target_os = "macos"))]
+const HINT_FALLBACKS: [Option<&str>; 5] = [Some("Double Shift"), None, None, None, None];
+#[cfg(target_os = "macos")]
 const HINT_FALLBACKS: [Option<&str>; 5] = [Some("Double \u{21E7}"), None, None, None, Some("\u{2325}Home")];
 
 impl Render for EditorArea {

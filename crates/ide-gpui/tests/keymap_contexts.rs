@@ -19,6 +19,8 @@ fn ctrl_shortcuts_keep_terminal_control_keys_and_bookmarks(cx: &mut TestAppConte
         ("ctrl-s", "SaveAll"),
         ("ctrl-w", "CloseTab"),
         ("ctrl-shift-o", "OpenFile"),
+        ("ctrl-e", "RecentFiles"),
+        ("alt-home", "NavigationBar"),
         ("ctrl-alt-shift-o", "OpenFolder"),
         ("ctrl-shift-a", "SearchActions"),
         ("ctrl-shift-f", "FindInFiles"),
@@ -33,7 +35,7 @@ fn ctrl_shortcuts_keep_terminal_control_keys_and_bookmarks(cx: &mut TestAppConte
     ] {
         assert!(bound(cx, key, &["Workspace", "Input mode=editor"]).is_some_and(|n| n.ends_with(action)), "{key}");
     }
-    for key in ["ctrl-s", "ctrl-w", "ctrl-f"] {
+    for key in ["ctrl-s", "ctrl-w", "ctrl-f", "ctrl-e"] {
         assert_eq!(bound(cx, key, &["Workspace", "Terminal"]), None, "{key} in a terminal");
     }
 }

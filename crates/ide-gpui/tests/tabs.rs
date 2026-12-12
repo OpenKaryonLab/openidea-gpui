@@ -293,9 +293,10 @@ fn the_empty_editor_hints_find_their_shortcuts_with_nothing_focused(cx: &mut Tes
     let label = |rig: &mut Rig, action: &dyn gpui_kit::Action| {
         rig.cx.update(|window, _| ide_gpui::ctxmenu::shortcut(window, action, None))
     };
-    assert_eq!(label(&mut rig, &ide_gpui::quick::RecentFiles).as_deref(), Some("\u{2318}E"));
-    assert_eq!(label(&mut rig, &ide_gpui::quick::NavigationBar).as_deref(), Some("\u{2318}\u{2191}"));
-    let open_file = if cfg!(target_os = "macos") { "⇧⌘O" } else { "⌃⇧O" };
+    let (recent, nav, open_file) =
+        if cfg!(target_os = "macos") { ("⌘E", "⌘↑", "⇧⌘O") } else { ("Ctrl+E", "Alt+Home", "Ctrl+Shift+O") };
+    assert_eq!(label(&mut rig, &ide_gpui::quick::RecentFiles).as_deref(), Some(recent));
+    assert_eq!(label(&mut rig, &ide_gpui::quick::NavigationBar).as_deref(), Some(nav));
     assert_eq!(label(&mut rig, &ide_gpui::quick::OpenFile).as_deref(), Some(open_file));
 }
 

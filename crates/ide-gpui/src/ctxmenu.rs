@@ -188,8 +188,11 @@ pub fn gutter_rows(annotating: bool, bookmarked: bool, field: bool) -> Vec<Row> 
     rows
 }
 
-/// How a keystroke is written in a menu: modifiers as macOS draws them, then the key.
+/// Match the keymap settings on Linux and Windows and the native menu symbols on macOS.
 pub fn keystroke_label(key: &Keystroke) -> String {
+    if !cfg!(target_os = "macos") {
+        return crate::settings::keymap::display(&crate::settings::keymap::keystroke_to_web(key));
+    }
     let m = key.modifiers;
     let mut out = String::new();
     for (on, symbol) in [(m.control, "\u{2303}"), (m.alt, "\u{2325}"), (m.shift, "\u{21E7}"), (m.platform, "\u{2318}")]
@@ -392,6 +395,20 @@ mod tests {
     use super::keystroke_label;
     use gpui_kit::Keystroke;
 
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn shortcuts_follow_the_bound_modifiers() {
+        fn label(s: &'static str) -> String {
+            keystroke_label(&Keystroke::parse(s).unwrap())
+        }
+        assert_eq!(label("ctrl-shift-o"), "Ctrl+Shift+O");
+        assert_eq!(label("alt-home"), "Alt+Home");
+        assert_eq!(label("ctrl-e"), "Ctrl+E");
+        assert_eq!(label("cmd-e"), "Super+E");
+        assert_eq!(label("f12"), "F12");
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     fn shortcuts_are_drawn_as_macos_does() {
         fn label(s: &'static str) -> String {

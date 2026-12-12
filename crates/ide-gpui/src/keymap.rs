@@ -56,6 +56,10 @@ pub fn bind(cx: &mut App) {
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-shift-o", OpenFile, ws),
         #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-e", RecentFiles, ws),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("alt-home", NavigationBar, ws),
+        #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-alt-shift-o", OpenFolder, ws),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-shift-a", crate::everywhere::SearchActions, ws),
@@ -107,6 +111,7 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("cmd-e", RecentFiles, ws),
         KeyBinding::new("cmd-shift-e", crate::lsp::RecentLocations, ws),
         KeyBinding::new("cmd-up", NavigationBar, ws),
+        #[cfg(target_os = "macos")]
         KeyBinding::new("alt-home", NavigationBar, ws),
         KeyBinding::new("cmd-l", GoToLine, ws),
         // navigate.declaration
@@ -387,6 +392,8 @@ pub fn bind(cx: &mut App) {
         "ctrl-s",
         #[cfg(not(target_os = "macos"))]
         "ctrl-w",
+        #[cfg(not(target_os = "macos"))]
+        "ctrl-e",
         "ctrl-h",
         "ctrl-alt-h",
         "f3",

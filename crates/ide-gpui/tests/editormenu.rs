@@ -79,7 +79,7 @@ fn the_menu_shows_the_shortcut_of_each_item_that_has_one(cx: &mut TestAppContext
     let label = |rig: &mut Rig, action: &dyn gpui_kit::Action| {
         rig.cx.update(|window, _| ide_gpui::ctxmenu::shortcut(window, action, Some(&focus)))
     };
-    let paste = if cfg!(target_os = "macos") { "⌘V" } else { "⌃V" };
+    let paste = if cfg!(target_os = "macos") { "⌘V" } else { "Ctrl+V" };
     assert_eq!(label(&mut rig, &gpui_kit::component::input::Paste).as_deref(), Some(paste));
     let outside =
         rig.cx.update(|window, _| ide_gpui::ctxmenu::shortcut(window, &gpui_kit::component::input::Paste, None));
