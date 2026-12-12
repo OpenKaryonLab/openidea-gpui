@@ -99,3 +99,56 @@ fn containers_and_compose_services_list_logs_stream_and_stop_and_start_work(cx: 
     let p = panel.clone();
     rig.until("the start", |cx| state(&p, cx, SOLO).as_deref() == Some("running"));
 }
+
+/// Run the test binary with OPENIDEA_DOCKER pointing at tests/common/fake_usage.py
+/// and OPENIDEA_TEST_USAGE_DIR pointing at an empty private temporary directory.
+#[cfg(unix)]
+#[gpui_kit::test]
+#[ignore = "requires an isolated fake Docker CLI"]
+fn usage_follows_only_visible_selection(cx: &mut TestAppContext) {
+    use ide_gpui::services::Node;
+    use std::time::Duration;
+    let root = std::path::PathBuf::from(std::env::var_os("OPENIDEA_TEST_USAGE_DIR").unwrap());
+    let fake = std::path::PathBuf::from(std::env::var_os("OPENIDEA_DOCKER").unwrap());
+    assert_eq!(fake.file_name().unwrap(), "fake_usage.py");
+    std::fs::write(root.join("cpu"), "4").unwrap();
+    let mut rig = rig_with(cx, &[]);
+    rig.trust();
+    let ws = rig.ws.clone();
+    rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_tool(ToolId::Services, window, cx)));
+    let panel = rig.ws.read_with(&rig.cx, |w, _| w.services_panel());
+    rig.until("the listed containers", |cx| panel.read_with(cx, |p, _| p.containers().len() == 2));
+    let wait = |rig: &mut common::Rig, count: usize, cpu: f64| {
+        rig.until("a Docker sample", |cx| {
+            panel.read_with(cx, |p, _| {
+                p.usage_samples().len() == count && p.usage_samples().back().unwrap()[0] == Some(cpu)
+            })
+        });
+    };
+    panel.update(&mut rig.cx, |p, cx| p.select(Node::Container("a".repeat(64)), cx));
+    wait(&mut rig, 1, 4.);
+    std::fs::write(root.join("cpu"), "70").unwrap();
+    rig.cx.executor().advance_clock(Duration::from_secs(3));
+    wait(&mut rig, 2, 70.);
+    panel.update(&mut rig.cx, |p, cx| p.select(Node::Container("b".repeat(64)), cx));
+    wait(&mut rig, 1, 30.);
+    panel.update(&mut rig.cx, |p, cx| p.select(Node::Project("demo".into()), cx));
+    wait(&mut rig, 1, 100.);
+    std::fs::write(root.join("one"), "").unwrap();
+    panel.update(&mut rig.cx, |p, cx| p.refresh(cx));
+    wait(&mut rig, 1, 70.);
+    std::fs::write(root.join("down"), "").unwrap();
+    panel.update(&mut rig.cx, |p, cx| p.refresh(cx));
+    rig.until("a stopped daemon", |cx| panel.read_with(cx, |p, _| p.error.is_some() && p.usage_samples().is_empty()));
+    std::fs::remove_file(root.join("down")).unwrap();
+    panel.update(&mut rig.cx, |p, cx| p.refresh(cx));
+    wait(&mut rig, 1, 70.);
+    rig.cx.update(|_, cx| ws.update(cx, |w, cx| w.toggle_tool(ToolId::Services, cx)));
+    rig.cx.run_until_parked();
+    let calls = || std::fs::read(root.join("calls")).unwrap();
+    let before = calls();
+    rig.cx.executor().advance_clock(Duration::from_secs(10));
+    rig.cx.run_until_parked();
+    assert!(panel.read_with(&rig.cx, |p, _| p.usage_samples().is_empty()));
+    assert_eq!(before, calls());
+}
