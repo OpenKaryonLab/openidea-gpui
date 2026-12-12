@@ -464,3 +464,45 @@ async fn data_sources_edited_on_disk_close_their_connections() -> IdeResult<()> 
     assert!(!db.reconcile_sources().await);
     Ok(())
 }
+
+#[tokio::test]
+async fn related_rows_bind_composite_keys_and_refresh_foreign_keys() -> IdeResult<()> {
+    let (_tmp, db) = setup().await;
+    let c = CancellationToken::new();
+    for stmt in [
+        "CREATE TABLE books (code INTEGER, region TEXT, parent_region TEXT, parent_code INTEGER, PRIMARY KEY(region,code), FOREIGN KEY(parent_region,parent_code) REFERENCES books)",
+        "CREATE TABLE shelf (user INTEGER REFERENCES users(id), area TEXT, book INTEGER, FOREIGN KEY(area,book) REFERENCES books(region,code))",
+        "INSERT INTO books(region,code) VALUES ('O''Brien',1), ('O''Brien',2), ('other',1)",
+        "INSERT INTO shelf VALUES (1,'O''Brien',1), (2,'O''Brien',1), (1,'O''Brien',2), (1,NULL,1)",
+    ] {
+        db.execute("s1", stmt, 10, &c).await?;
+    }
+    let model = db.completion("s1").await?;
+    assert_eq!(model.foreign_keys.iter().filter(|k| k.table == "shelf").count(), 2);
+    assert!(
+        model
+            .foreign_keys
+            .iter()
+            .any(|k| k.table == "books" && k.ref_table == "books" && k.ref_columns == ["region", "code"])
+    );
+    let key = |a: &str, b: &str| {
+        [
+            CellValue { column: a.into(), value: Some("O'Brien".into()) },
+            CellValue { column: b.into(), value: Some("1".into()) },
+        ]
+    };
+    let details = db.table_details("s1", "main", "books").await?;
+    assert_eq!(details.foreign_keys[0].ref_columns, ["region", "code"]);
+    let parent = db.related_page("s1", "main", "books", &key("region", "code"), 500).await?;
+    assert_eq!(parent.result.rows.len(), 1);
+    assert!(!parent.result.statement.contains("Brien"));
+    let mut child = key("area", "book");
+    assert_eq!(db.related_page("s1", "main", "shelf", &child, 500).await?.result.rows.len(), 2);
+    child[1].value = Some("9".into());
+    assert!(db.related_page("s1", "main", "shelf", &child, 500).await?.result.rows.is_empty());
+    child[0].value = None;
+    assert!(db.related_page("s1", "main", "shelf", &child, 500).await.is_err());
+    db.execute("s1", "DROP TABLE shelf", 1, &c).await?;
+    assert!(db.completion("s1").await?.foreign_keys.iter().all(|k| k.table != "shelf"));
+    Ok(())
+}

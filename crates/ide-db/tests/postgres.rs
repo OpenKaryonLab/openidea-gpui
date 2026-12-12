@@ -918,3 +918,52 @@ async fn completion_reads_every_column_of_a_wide_default_schema() -> IdeResult<(
     db.execute("p", &format!("DROP SCHEMA {schema} CASCADE"), 1, &c).await?;
     result
 }
+
+#[tokio::test]
+async fn tested_network_source_reopens_without_writing_the_password_to_project_files() -> IdeResult<()> {
+    let Some((host, port, user, password)) = server() else { return Ok(()) };
+    ide_ssh::secrets::testing::use_memory_store();
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let open = || {
+        let ssh = std::sync::Arc::new(ide_ssh::SshManager::new(root.join("ssh-passwords.json")));
+        DbManager::new(root.into(), root.join("passwords.json"), root.join("history.json"), ssh)
+    };
+    let pg = DataSource {
+        id: "network-1".into(),
+        name: "Test server".into(),
+        driver: DbDriver::Postgres,
+        host,
+        port: Some(port),
+        user,
+        save_password: true,
+        ..Default::default()
+    };
+    let local = DataSource {
+        id: "sqlite".into(),
+        name: "Existing".into(),
+        driver: DbDriver::Sqlite,
+        file: Some("existing.db".into()),
+        ..Default::default()
+    };
+    let db = open();
+    db.save_sources(vec![local.clone()]).await?;
+    db.test(&pg, Some(password.clone()), None).await?;
+    assert_eq!(db.sources()?.as_slice(), std::slice::from_ref(&local));
+    db.save_sources(vec![local.clone(), pg.clone()]).await?;
+    db.set_password(&pg.id, Some(password.clone()), true).await?;
+    assert!(db.password_stored_for_session(&pg));
+    let mut bad = pg.clone();
+    bad.database = format!("missing_{}", uuid::Uuid::new_v4().simple());
+    assert!(db.test(&bad, Some(password.clone()), None).await.is_err());
+    drop(db);
+    let reopened = open();
+    assert_eq!(reopened.sources()?, [local, pg.clone()]);
+    let key = [ide_db::CellValue { column: "datname".into(), value: Some("postgres".into()) }];
+    let page = reopened.related_page(&pg.id, "pg_catalog", "pg_database", &key, 10).await?;
+    assert_eq!(page.result.rows.len(), 1);
+    if password.len() >= 10 {
+        assert!(ide_ssh::secrets::testing::files_containing(root, &password).is_empty());
+    }
+    Ok(())
+}

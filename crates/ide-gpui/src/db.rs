@@ -18,6 +18,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 mod network;
+mod relations;
+
 actions!(database, [ViewDatabase, ExecuteQuery, AddSqliteSource]);
 
 /// Rows fetched per query or table page.
@@ -670,6 +672,8 @@ impl Render for Console {
 
 pub struct TableView {
     backend: Backend,
+    nav: relations::Navigation,
+    refresh: u64,
     pub source: DataSource,
     pub schema: String,
     pub table: String,
@@ -681,12 +685,23 @@ pub struct TableView {
 
 impl TableView {
     pub fn new(backend: Backend, source: DataSource, schema: String, table: String, cx: &mut Context<Self>) -> Self {
-        let grid = cx.new(|cx| Grid::new(true, cx));
+        let grid = cx.new(|cx| Grid::new(!source.read_only, cx));
         cx.subscribe(&grid, |this, _, event: &GridEvent, cx| match event {
             GridEvent::Commit(row, col, value) => this.update_cell(*row, *col, value.clone(), cx),
         })
         .detach();
-        let mut this = Self { backend, source, schema, table, page: None, error: None, loading: false, grid };
+        let mut this = Self {
+            nav: Default::default(),
+            refresh: 0,
+            backend,
+            source,
+            schema,
+            table,
+            page: None,
+            error: None,
+            loading: false,
+            grid,
+        };
         this.reload(cx);
         this
     }
@@ -696,14 +711,27 @@ impl TableView {
     }
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
-        let (id, schema, table) = (self.source.id.clone(), self.schema.clone(), self.table.clone());
+        let id = self.source.id.clone();
+        let relations::Destination { name: (schema, table), key } = self.target();
         self.loading = true;
+        self.refresh += 1;
+        let refresh = self.refresh;
+        self.nav.model = None;
+        self.metadata(cx);
+        self.error = None;
         let task = self.backend.call_trusted(cx, move |host, w| async move {
+            if !key.is_empty() {
+                let db = host.project(&w)?.db.clone();
+                return db.related_page(&id, &schema, &table, &key, PAGE).await;
+            }
             ops::db::db_table_page(&host, &w, RequestId::next(), id, schema, table, None, Vec::new(), 0, PAGE).await
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
+                if this.refresh != refresh {
+                    return;
+                }
                 this.loading = false;
                 match result {
                     Ok(page) => {
@@ -734,6 +762,9 @@ impl TableView {
     }
 
     fn update_cell(&mut self, row: usize, col: usize, value: Option<String>, cx: &mut Context<Self>) {
+        if self.nav.current.is_some() || self.source.read_only || self.loading {
+            return;
+        }
         let Some(page) = &self.page else { return };
         let column = page.result.columns[col].name.clone();
         let edit = DbRowEdit::Update { key: self.key(row), values: vec![CellValue { column, value: value.clone() }] };
@@ -790,7 +821,11 @@ impl Render for TableView {
                     .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
             )
             .when_some(count, |d, c| d.child(div().text_color(p.fg_muted).child(c)))
-            .child(div().text_color(p.fg_muted).child("Double-click a cell to edit it; Enter saves"))
+            .child(div().text_color(p.fg_muted).child(if self.nav.current.is_some() || self.source.read_only {
+                "Read only"
+            } else {
+                "Double-click a cell to edit it; Enter saves"
+            }))
             .child(div().flex_1())
             .child(
                 Button::new("db-table-export")
@@ -812,10 +847,18 @@ impl Render for TableView {
             .bg(p.island)
             .text_color(p.fg)
             .child(toolbar)
+            .child(self.links(cx))
+            .when(self.nav.current.is_some() && self.page.as_ref().is_some_and(|p| p.result.rows.is_empty()), |d| {
+                d.child(div().p_2().child("No matching rows"))
+            })
             .when_some(self.error.clone(), |d, e| {
                 d.child(div().debug_selector(|| "db-table-error".into()).px_3().py_1().text_color(p.danger).child(e))
             })
-            .child(div().flex_1().min_h_0().child(self.grid.clone()))
+            .child(div().flex_1().min_h_0().child(if self.nav.diagram {
+                self.diagram(cx)
+            } else {
+                self.grid.clone().into_any_element()
+            }))
     }
 }
 
