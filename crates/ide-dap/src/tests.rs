@@ -1639,9 +1639,34 @@ fn swiftpm_lldb_keeps_aslr_enabled_unless_requested() {
     let args = launch_arguments(&c).unwrap();
     assert_eq!(args["disableASLR"], true);
     assert_eq!(args["initCommands"], json!(["version"]));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn native_lldb_launch_keeps_aslr_without_changing_attach_or_other_adapters() {
+    let mut c = LaunchConfig { adapter: "lldb-dap".into(), extra_json: None, ..config() };
+    let setting = "settings set target.disable-aslr false";
+    let args = launch_arguments(&c).unwrap();
+    assert_eq!(args["disableASLR"], false);
+    assert_eq!(args["initCommands"], json!([setting]));
+
+    c.extra_json = Some(json!({"disableASLR": false, "initCommands": ["version"]}).to_string());
+    let args = launch_arguments(&c).unwrap();
+    assert_eq!(args["initCommands"], json!([setting, "version"]));
+
+    c.extra_json = Some(json!({"disableASLR": true}).to_string());
+    let args = launch_arguments(&c).unwrap();
+    assert_eq!(args["disableASLR"], true);
+    assert!(args.get("initCommands").is_none());
 
     c.extra_json = None;
-    assert!(launch_arguments(&c).unwrap().get("disableASLR").is_none());
+    for (adapter, request) in [("lldb-dap", "attach"), ("codelldb", "launch"), ("gdb", "launch")] {
+        c.adapter = adapter.into();
+        c.request = request.into();
+        let args = launch_arguments(&c).unwrap();
+        assert!(args.get("disableASLR").is_none());
+        assert!(args.get("initCommands").is_none());
+    }
 }
 
 #[test]
