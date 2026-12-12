@@ -51,6 +51,8 @@ pub enum Sort {
     Modified,
 }
 
+mod nesting;
+
 pub mod cmd {
     pub const NEW_FILE: usize = 0;
     pub const NEW_DIR: usize = 1;
@@ -102,6 +104,8 @@ pub mod cmd {
     pub const COMPARE_WITH: usize = 52;
     pub const SWIFT_RESOLVE: usize = 53;
     pub const SWIFT_UPDATE: usize = 54;
+    pub const FILE_NESTING: usize = 57;
+    pub const NESTING_RULES: usize = 58;
     pub const LOCAL_HISTORY: usize = 38;
     pub const PUT_LABEL: usize = 39;
     pub const NEW_PACKAGE: usize = 100;
@@ -126,6 +130,8 @@ struct Options {
     show_root_paths: bool,
     file_details: bool,
     compact: bool,
+    nesting: bool,
+    nesting_rules: nesting::Rules,
 }
 
 impl Default for Options {
@@ -142,6 +148,8 @@ impl Default for Options {
             show_root_paths: true,
             file_details: false,
             compact: true,
+            nesting: false,
+            nesting_rules: vec![(".js".into(), ".js.map".into()), (".css".into(), ".css.map".into())],
         }
     }
 }
@@ -529,6 +537,10 @@ pub struct Tree {
     show_root_paths: bool,
     file_details: bool,
     compact: bool,
+    nesting: bool,
+    nested_parents: HashSet<PathBuf>,
+    folded_files: HashSet<PathBuf>,
+    nesting_rules: nesting::Rules,
     sort: Sort,
     folders_first: bool,
     show_hidden: bool,
@@ -633,6 +645,10 @@ impl Tree {
             show_root_paths: o.show_root_paths,
             file_details: o.file_details,
             compact: o.compact,
+            nesting: o.nesting,
+            nesting_rules: o.nesting_rules,
+            nested_parents: HashSet::new(),
+            folded_files: HashSet::new(),
             sort: o.sort,
             folders_first: o.folders_first,
             show_hidden: o.show_hidden,
@@ -665,6 +681,7 @@ impl Tree {
 
     pub fn set_root(&mut self, root: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         self.children.clear();
+        self.folded_files.clear();
         self.expanded.clear();
         self.selected = None;
         self.multi.clear();
@@ -774,6 +791,10 @@ impl Tree {
 
     pub fn is_loaded(&self, dir: &Path) -> bool {
         self.children.contains_key(dir)
+    }
+
+    pub fn visible_depth(&self, path: &Path) -> Option<usize> {
+        self.rows.iter().find(|r| r.path == path).map(|r| r.depth)
     }
 
     pub fn visible(&self) -> Vec<String> {
@@ -999,6 +1020,36 @@ impl Tree {
         if !libraries_done {
             self.push_libraries(&mut rows);
         }
+        self.nested_parents.clear();
+        if self.nesting {
+            // Hide folded rows only after walking the actual directory. Reveal can reopen
+            // every visual parent even when the directory finished loading asynchronously.
+            self.nested_parents.extend(rows.windows(2).filter_map(|pair| {
+                let parent = &pair[0];
+                (!parent.dir && !parent.new && parent.depth < pair[1].depth).then(|| parent.path.clone())
+            }));
+            if let Some(index) = self.reveal.as_ref().and_then(|path| rows.iter().position(|r| &r.path == path)) {
+                let mut depth = rows[index].depth;
+                for parent in rows[..index].iter().rev() {
+                    if parent.depth < depth {
+                        self.folded_files.remove(&parent.path);
+                        depth = parent.depth;
+                    }
+                    if depth <= 1 {
+                        break;
+                    }
+                }
+            }
+            let mut folded_at = None;
+            rows.retain(|row| {
+                if folded_at.is_some_and(|depth| row.depth > depth) {
+                    return false;
+                }
+                folded_at = (self.nested_parents.contains(&row.path) && self.folded_files.contains(&row.path))
+                    .then_some(row.depth);
+                true
+            });
+        }
         self.rows = rows;
         if let Some(path) = self.reveal.clone()
             && let Some(i) = self.index_of(&path)
@@ -1035,7 +1086,15 @@ impl Tree {
                 Sort::Modified => b.mtime_ms.total_cmp(&a.mtime_ms),
             })
         });
-        for entry in entries {
+        let order = if self.nesting {
+            let names = entries.iter().map(|e| (!is_dir(e)).then_some(e.name.as_str())).collect::<Vec<_>>();
+            nesting::order(&names, &self.nesting_rules)
+        } else {
+            (0..entries.len()).map(|i| (i, 0)).collect()
+        };
+        for (index, indent) in order {
+            let entry = entries[index];
+            let depth = depth + indent;
             let is_dir = is_dir(entry);
             let mut end = entry;
             let mut names = vec![entry.name.clone()];
@@ -1152,6 +1211,15 @@ impl Tree {
         cx.notify();
     }
 
+    fn toggle_nested(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if !self.folded_files.remove(&path) {
+            self.folded_files.insert(path.clone());
+        }
+        self.select(path, cx);
+        self.rebuild();
+        cx.notify();
+    }
+
     fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(row) = self.rows.get(index).filter(|r| !r.new) else { return };
         let (path, dir) = (row.path.clone(), row.dir);
@@ -1234,9 +1302,11 @@ impl Tree {
         let Some(i) = self.current() else { return };
         let (path, dir, depth) = (self.rows[i].path.clone(), self.rows[i].dir, self.rows[i].depth);
         let open = self.expanded.contains(&path);
-        if right && dir && !open {
+        if self.nested_parents.contains(&path) && right == self.folded_files.contains(&path) {
+            self.toggle_nested(path, cx);
+        } else if right && dir && !open {
             self.toggle(path, window, cx);
-        } else if right && dir && self.rows.get(i + 1).is_some_and(|r| r.depth > depth) {
+        } else if right && self.rows.get(i + 1).is_some_and(|r| r.depth > depth) {
             self.go(i + 1, false, cx);
         } else if !right && dir && open {
             self.toggle(path, window, cx);
@@ -1251,6 +1321,7 @@ impl Tree {
 
     pub fn collapse_all(&mut self, cx: &mut Context<Self>) {
         self.expanded.clear();
+        self.folded_files.extend(self.nested_parents.iter().cloned());
         self.expanded.extend(self.root.clone());
         self.rebuild();
         if self.selected.as_ref().is_some_and(|s| self.index_of(s).is_none()) {
@@ -1270,6 +1341,7 @@ impl Tree {
                     self.load(path.clone(), window, cx);
                 }
             }
+            self.folded_files.retain(|file| !file.starts_with(&path));
             self.expanded.extend(all);
         }
         self.rebuild();
@@ -2024,6 +2096,8 @@ impl Tree {
             MenuRow::item(SHOW_ROOT_PATHS, "Show Root Paths").hint(mark(self.show_root_paths)),
             MenuRow::item(FILE_DETAILS, "File Details").hint(mark(self.file_details)),
             MenuRow::item(COMPACT, "Compact Middle Packages").hint(mark(self.compact)),
+            MenuRow::item(FILE_NESTING, "File Nesting").hint(mark(self.nesting)),
+            MenuRow::item(NESTING_RULES, "File Nesting Rules…"),
             MenuRow::Sep,
             MenuRow::item(SORT_NAME, "Sort by Name").hint(mark(self.sort == Sort::Name)),
             MenuRow::item(SORT_TYPE, "Sort by Type").hint(mark(self.sort == Sort::Type)),
@@ -2290,6 +2364,40 @@ impl Tree {
             SHOW_ROOT_PATHS => self.show_root_paths = !self.show_root_paths,
             FILE_DETAILS => self.file_details = !self.file_details,
             COMPACT => self.compact = !self.compact,
+            FILE_NESTING => {
+                self.nesting = !self.nesting;
+                self.folded_files.clear();
+            }
+            NESTING_RULES => {
+                let input = self.nesting_rules.iter().map(|(p, c)| format!("{p}={c}")).collect::<Vec<_>>().join(", ");
+                let tree = cx.weak_entity();
+                let prompt = Prompt {
+                    title: "File Nesting Rules".into(),
+                    body: "Enter parent=child suffixes separated by commas, for example .js=.js.map, .ts=.js".into(),
+                    input: Some(input),
+                    choices: vec![
+                        Choice::new("Save", move |typed, _, cx| {
+                            tree.update(cx, |t, cx| {
+                                let Some(rules) = nesting::parse(typed.as_deref().unwrap_or_default()) else {
+                                    return t
+                                        .overlay
+                                        .update(cx, |o, cx| o.notify(Level::Error, "Invalid file nesting rules", cx));
+                                };
+                                t.nesting_rules = rules;
+                                t.folded_files.clear();
+                                t.nesting = true;
+                                t.save_options();
+                                t.rebuild();
+                                cx.notify();
+                            })
+                            .ok();
+                        })
+                        .primary(),
+                        Choice::cancel(),
+                    ],
+                };
+                self.overlay.update(cx, |o, cx| o.ask(prompt, window, cx));
+            }
             _ => {}
         }
         if command == COMPACT {
@@ -2298,24 +2406,33 @@ impl Tree {
                 self.prefetch(&dir, window, cx);
             }
         }
-        if (AUTOSCROLL..=SORT_MODIFIED).contains(&command) || (SHOW_HIDDEN..=FILE_DETAILS).contains(&command) || matches!(command, COMPACT | PREVIEW_TAB) {
-            let options = Options {
-                always_select: self.autoscroll,
-                autoscroll_to_source: self.autoscroll_to_source,
-                sort: self.sort,
-                folders_first: self.folders_first,
-                show_hidden: self.show_hidden,
-                show_excluded: self.show_excluded,
-                single_click_open: self.single_click_open,
-                preview_tab: self.preview_tab,
-                show_root_paths: self.show_root_paths,
-                file_details: self.file_details,
-                compact: self.compact,
-            };
-            crate::session::ui_store(&self.backend.dirs.data, "tree", &options);
+        if (AUTOSCROLL..=SORT_MODIFIED).contains(&command)
+            || (SHOW_HIDDEN..=FILE_DETAILS).contains(&command)
+            || matches!(command, COMPACT | PREVIEW_TAB | FILE_NESTING)
+        {
+            self.save_options();
         }
         self.rebuild();
         cx.notify();
+    }
+
+    fn save_options(&self) {
+        let options = Options {
+            always_select: self.autoscroll,
+            autoscroll_to_source: self.autoscroll_to_source,
+            sort: self.sort,
+            folders_first: self.folders_first,
+            show_hidden: self.show_hidden,
+            show_excluded: self.show_excluded,
+            single_click_open: self.single_click_open,
+            preview_tab: self.preview_tab,
+            show_root_paths: self.show_root_paths,
+            file_details: self.file_details,
+            compact: self.compact,
+            nesting: self.nesting,
+            nesting_rules: self.nesting_rules.clone(),
+        };
+        crate::session::ui_store(&self.backend.dirs.data, "tree", &options);
     }
 
     /// Copies or moves what Copy or Cut took into the selected folder; a name that is taken is never overwritten.
@@ -2649,13 +2766,37 @@ impl Render for Tree {
                             .when(selected, |d| d.bg(p.selected).rounded(metrics::control_radius()))
                             .when(!selected, |d| d.hover(|d| d.bg(p.hover).rounded(metrics::control_radius())))
                             .text_color(if row.dimmed { p.fg_subtle } else { colour.unwrap_or(p.fg) })
-                            .child(div().size(metrics::ICON).flex_none().when(row.dir, |d| {
-                                d.child(icons::icon(
-                                    if open { "chevron-down" } else { "chevron-right" },
-                                    metrics::ICON,
-                                    cx,
-                                ))
-                            }))
+                            .child(
+                                div()
+                                    .size(metrics::ICON)
+                                    .flex_none()
+                                    .when(row.dir, |d| {
+                                        d.child(icons::icon(
+                                            if open { "chevron-down" } else { "chevron-right" },
+                                            metrics::ICON,
+                                            cx,
+                                        ))
+                                    })
+                                    .when(this.nested_parents.contains(&row.path), |d| {
+                                        let path = row.path.clone();
+                                        let icon = if this.folded_files.contains(&path) {
+                                            "chevron-right"
+                                        } else {
+                                            "chevron-down"
+                                        };
+                                        d.child(
+                                            div()
+                                                .id(("nesting-toggle", i))
+                                                .size(metrics::ICON)
+                                                .child(icons::icon(icon, metrics::ICON, cx))
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    window.focus(&this.focus, cx);
+                                                    this.toggle_nested(path.clone(), cx);
+                                                })),
+                                        )
+                                    }),
+                            )
                             .child(if row.dir {
                                 icons::folder_icon(row.kind, metrics::ICON, cx)
                             } else {

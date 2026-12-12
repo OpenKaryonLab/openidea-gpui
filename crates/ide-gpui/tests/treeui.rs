@@ -1,5 +1,7 @@
 //! The project tree: header buttons, follow the editor, multiple selection, keys and speed search, context menu, new item.
 
+mod common;
+
 use gpui_kit::{
     AppContext as _, Bounds, Entity, Modifiers, MouseButton, Pixels, TestAppContext, VisualTestContext, WindowOptions,
     point, px,
@@ -768,5 +770,110 @@ fn a_single_click_opens_a_preview_unless_the_preview_tab_is_off(cx: &mut TestApp
     rig.click(["tree-row-0", "tree-row-1", "tree-row-2", "tree-row-3", "tree-row-4"][b]);
     rig.cx.run_until_parked();
     assert!(preview(&rig).is_some_and(|p| p.ends_with("a.txt")), "no new preview with the option off");
-    assert!(rig.ws.read_with(&rig.cx, |w, cx| w.editors().read(cx).active().is_some_and(|v| v.read(cx).path.ends_with("a.txt"))));
+    assert!(
+        rig.ws.read_with(&rig.cx, |w, cx| w
+            .editors()
+            .read(cx)
+            .active()
+            .is_some_and(|v| v.read(cx).path.ends_with("a.txt")))
+    );
+}
+
+#[gpui_kit::test]
+fn a_file_preview_keeps_typing_in_tree_search_and_arrows_cycle_only_matches(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    rig.click("tree-row-1");
+    rig.until("preview loaded", |r| r.ws.read_with(&r.cx, |w, cx| w.active_editor(cx).is_some()));
+    rig.cx.update(|window, _| window.refresh());
+    rig.cx.run_until_parked();
+    rig.cx.simulate_keystrokes("b");
+    assert_eq!(rig.tree().read_with(&rig.cx, |t, _| t.query().to_owned()), "b");
+    assert_eq!(rig.selection(), ["b.txt"]);
+    rig.cx.simulate_keystrokes("up");
+    assert_eq!(rig.selection(), ["sub"], "skip a.txt, which does not match");
+    rig.cx.simulate_keystrokes("down");
+    assert_eq!(rig.selection(), ["b.txt"]);
+    rig.cx.simulate_keystrokes("down");
+    assert_eq!(rig.selection(), ["bee.txt"]);
+    rig.cx.simulate_keystrokes("up");
+    assert_eq!(rig.selection(), ["b.txt"]);
+    rig.cx.simulate_keystrokes("e enter");
+    rig.until("the selected file", |r| {
+        r.ws.read_with(&r.cx, |w, cx| w.active_editor(cx).is_some_and(|v| v.read(cx).path.ends_with("bee.txt")))
+    });
+}
+
+#[gpui_kit::test]
+fn file_nesting_tracks_new_and_removed_parents_and_reveal_selects_the_real_child(cx: &mut TestAppContext) {
+    use ide_gpui::tree::cmd::FILE_NESTING;
+    let mut rig = rig_with(cx, |root| std::fs::write(root.join("app.js.map"), "unchanged").unwrap());
+    let child = rig.project.join("app.js.map");
+    let parent = rig.project.join("app.js");
+    let depth = |r: &Rig| r.tree().read_with(&r.cx, |t, _| t.visible_depth(&child));
+    run_command(&mut rig, FILE_NESTING);
+    assert_eq!(depth(&rig), Some(1));
+    std::fs::write(&parent, "file").unwrap();
+    rig.until("nested after create", |r| depth(r) == Some(2));
+    let tree = rig.tree();
+    tree.update(&mut rig.cx, |t, cx| t.select(parent.clone(), cx));
+    rig.focus_tree();
+    rig.cx.simulate_keystrokes("left");
+    assert_eq!(depth(&rig), None);
+
+    rig.cx.update(|window, cx| tree.update(cx, |t, cx| t.select_opened(&child, window, cx)));
+    assert_eq!(rig.selection(), ["app.js.map"]);
+    run_command(&mut rig, FILE_NESTING);
+    assert_eq!(depth(&rig), Some(1));
+    run_command(&mut rig, FILE_NESTING);
+    assert_eq!(depth(&rig), Some(2));
+    std::fs::remove_file(&parent).unwrap();
+    rig.until("orphan after delete", |r| depth(r) == Some(1));
+    assert_eq!(std::fs::read_to_string(&child).unwrap(), "unchanged");
+}
+
+#[gpui_kit::test]
+fn rename_can_retry_incomplete_import_updates_before_moving(cx: &mut TestAppContext) {
+    let (mut rig, log) = common::rig_fake(cx, &[("rename-retry.fk", b"value\n"), ("main.fk", b"use rename-retry\n")]);
+    let source = rig.project().join("rename-retry.fk");
+    let target = rig.project().join("price.fk");
+    let main = rig.project().join("main.fk");
+    let tree = rig.ws.read_with(&rig.cx, |w, _| w.tree().clone());
+    let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    let answer = |rig: &mut common::Rig, label: &'static str| {
+        rig.cx.update(|window, cx| overlay.update(cx, |o, cx| o.choose(label, window, cx)));
+        rig.cx.run_until_parked();
+    };
+    let start = |rig: &mut common::Rig| {
+        rig.cx.update(|window, cx| {
+            tree.update(cx, |t, cx| {
+                t.select(source.clone(), cx);
+                t.rename_selected(window, cx);
+            });
+        });
+        let input = overlay.read_with(&rig.cx, |o, _| o.input().cloned().unwrap());
+        rig.cx.update(|window, cx| input.update(cx, |s, cx| s.set_value("price.fk".to_owned(), window, cx)));
+        answer(rig, "Rename");
+        rig.until("the import warning", |cx| {
+            overlay.read_with(cx, |o, _| o.title() == Some("Import updates incomplete"))
+        });
+        assert_eq!(overlay.read_with(&rig.cx, |o, _| o.labels()), ["Retry", "Rename Anyway", "Cancel"]);
+    };
+    let unchanged = || {
+        assert!(!target.exists());
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), "value\n");
+        assert_eq!(std::fs::read_to_string(&main).unwrap(), "use rename-retry\n");
+    };
+    start(&mut rig);
+    unchanged();
+    answer(&mut rig, "Cancel");
+    unchanged();
+
+    start(&mut rig);
+    unchanged();
+    std::fs::write(log.with_extension("log.ready"), "").unwrap();
+    answer(&mut rig, "Retry");
+    rig.until("rename after retry", |_| target.is_file() && !source.exists());
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "value\n");
+    assert_eq!(std::fs::read_to_string(main).unwrap(), "use price\n");
+    assert_eq!(rig.asked("workspace/willRenameFiles"), 3);
 }
