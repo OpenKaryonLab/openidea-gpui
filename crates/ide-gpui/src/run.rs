@@ -3294,7 +3294,7 @@ fn reports_label(tab: Option<&RunTab>, cx: &App) -> &'static str {
     if memcheck { "Memcheck" } else { "Sanitizers" }
 }
 
-const KINDS: [&str; 20 + cfg!(target_os = "macos") as usize] = [
+const KINDS: [&str; 21 + cfg!(target_os = "macos") as usize] = [
     #[cfg(target_os = "macos")]
     "xcode",
     "flutter",
@@ -3303,6 +3303,7 @@ const KINDS: [&str; 20 + cfg!(target_os = "macos") as usize] = [
     "cargo",
     "npm",
     "node",
+    "node-attach",
     "python",
     "pytest",
     "go",
@@ -4411,6 +4412,14 @@ mod tests {
         assert!(single_device(Ok(vec![])).is_err());
         assert!(single_device(Ok(vec![device("a", "device"), device("b", "device")])).is_err());
         assert_eq!(single_device(Err("no adb".into())), Err("no adb".to_owned()));
+    }
+
+    #[test]
+    fn attach_to_node_is_available_in_new_configurations() {
+        let attach = crate::runtypes::type_for("node-attach").unwrap();
+        assert!(KINDS.contains(&attach.id));
+        assert_eq!(attach.new_params()["port"], "9229");
+        assert!(attach.fields.iter().any(|field| field.key == "reconnect"));
     }
 
     #[test]
