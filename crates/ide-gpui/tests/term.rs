@@ -886,6 +886,33 @@ fn detached_terminal_keeps_running_shell_scrollback_and_focus(cx: &mut TestAppCo
     cx.run_until_parked();
     assert!(!cx.update(|cx| cx.windows().contains(&child)));
 }
+
+#[gpui_kit::test]
+fn inline_images_follow_the_grid_and_release_on_reflow_and_reset(cx: &mut TestAppContext) {
+    let mut s = standalone(cx);
+    s.feed("aa\x1bPq#1;2;100;0;0@\x1b\\bb\x1b_Ga=T,f=24,s=1,v=1;/wAA\x1b\\ok");
+    s.view.read_with(&s.cx, |v, _| {
+        assert_eq!(v.picture_positions(), [(0, 2), (1, 2)]);
+        assert_eq!(v.grid().cursor.point.line.0, 2);
+        assert_eq!(v.grid().cursor.point.column.0, 2);
+        assert!(v.text().contains("ok"));
+    });
+    let (cols, rows) = s.view.read_with(&s.cx, |v, _| v.size());
+    s.feed(&"\r\n".repeat(rows as usize - 2));
+    s.view.read_with(&s.cx, |v, _| assert_eq!(v.picture_positions(), [(-1, 2), (0, 2)]));
+    s.cx.update(|_, cx| {
+        s.view.update(cx, |v, cx| {
+            v.resize(cols + 1, rows, cx);
+            assert!(v.picture_positions().is_empty());
+        })
+    });
+    s.feed("\x1bPq@\x1b\\\x1b[2J\x1bPq!999999~\x1b\\prompt");
+    s.view.read_with(&s.cx, |v, _| {
+        assert!(v.picture_positions().is_empty());
+        assert!(v.text().contains("prompt"));
+    });
+}
+
 #[cfg(unix)]
 #[gpui_kit::test]
 fn applying_a_terminal_shell_starts_the_next_tab_without_replacing_the_running_one(cx: &mut TestAppContext) {

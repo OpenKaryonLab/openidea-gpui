@@ -4,6 +4,8 @@
 //! when the UI falls behind, so a flood (`yes`) costs time, not memory. The view drains the pipe
 //! in budgeted batches, one repaint per batch; the grid keeps at most [`SCROLLBACK`] lines.
 
+mod images;
+
 use crate::backend::{Backend, BackendEvent};
 use crate::ctxpop;
 use crate::findbar::{Closed, FindBar};
@@ -146,7 +148,18 @@ pub type LinkOpened = Rc<dyn Fn(Link, &mut App)>;
 /// Columns of a grid that does not wrap: longer lines are scrolled sideways.
 const UNWRAPPED_COLS: u16 = 512;
 
+struct InlinePicture {
+    row: i32,
+    col: usize,
+    rows: usize,
+    cols: usize,
+    image: Rc<RefCell<Option<Arc<RenderImage>>>>,
+    _decode: Task<()>,
+}
+
 pub struct TermView {
+    graphics: images::Decoder,
+    pictures: Vec<InlinePicture>,
     term: Term<Proxy>,
     parser: Processor,
     events: Rc<RefCell<Vec<Event>>>,
@@ -265,6 +278,8 @@ impl TermView {
             events: proxy.0.clone(),
             term: Term::new(config, &Dims { cols: 80, rows: 24 }, proxy),
             parser: Processor::new(),
+            graphics: images::Decoder::default(),
+            pictures: Vec::new(),
             send,
             resized,
             line_mode,
@@ -363,8 +378,102 @@ impl TermView {
         }));
     }
 
+    fn advance_text(&mut self, bytes: &[u8]) {
+        if self.pictures.is_empty() {
+            self.parser.advance(&mut self.term, bytes);
+            return;
+        }
+        let before = self.history();
+        let last = i32::from(self.size().1) - 1;
+        let cell = |grid: &Grid<Cell>, row: i32| std::ptr::from_ref(&grid[GridPoint::new(Line(row), Column(0))]);
+        let bottom = cell(self.grid(), last);
+        self.parser.advance(&mut self.term, bytes);
+        let history = self.history();
+        let mut shift = history.saturating_sub(before);
+        if history == self.prefs.scrollback || self.term.mode().contains(TermMode::ALT_SCREEN) {
+            // A full ring scrolls without increasing history, including on soft wraps.
+            // Alacritty rotates the rows. Compare addresses only, never dereference a
+            // pointer after feeding the parser. Release images if that row disappeared.
+            let lines = bytes.iter().filter(|b| **b == b'\n').count();
+            let capacity = history + self.size().1 as usize;
+            if lines >= capacity {
+                self.pictures.clear();
+                return;
+            }
+            let Some(moved) =
+                (shift..capacity).take(bytes.len() + 1).find(|&n| cell(self.grid(), last - n as i32) == bottom)
+            else {
+                self.pictures.clear();
+                return;
+            };
+            shift = moved;
+        }
+        self.pictures.retain_mut(|picture| {
+            picture.row -= shift as i32;
+            picture.row + picture.rows as i32 > -(history as i32)
+        });
+    }
+
+    fn place_picture(&mut self, picture: images::Picture, cx: &mut Context<Self>) {
+        let point = self.grid().cursor.point;
+        let (width, height) = self.size();
+        let cols = picture
+            .cols
+            .unwrap_or_else(|| picture.width.div_ceil(f32::from(self.cell.w).ceil().max(1.) as usize))
+            .clamp(1, (width as usize).saturating_sub(point.column.0).max(1));
+        let rows = picture
+            .rows
+            .unwrap_or_else(|| picture.height.div_ceil(f32::from(self.cell.h).ceil().max(1.) as usize))
+            .clamp(1, height as usize);
+        let advance = picture.advance;
+        // Drop the task together with its anchor. No detached queue of pending decodes.
+        if self.pictures.len() >= 8 {
+            self.pictures.remove(0);
+        }
+        let image = Rc::new(RefCell::new(None));
+        let slot = image.clone();
+        let task = cx.background_spawn(async move {
+            let mut rgba = picture.decode()?;
+            for pixel in rgba.chunks_exact_mut(4) {
+                pixel.swap(0, 2); // GPUI stores BGRA.
+            }
+            Some(Arc::new(RenderImage::new(vec![::image::Frame::new(rgba)])))
+        });
+        let decode = cx.spawn(async move |this, cx| {
+            let result = task.await;
+            *slot.borrow_mut() = result;
+            this.update(cx, |_, cx| cx.notify()).ok();
+        });
+        self.pictures.push(InlinePicture {
+            row: point.line.0,
+            col: point.column.0,
+            rows,
+            cols,
+            image,
+            _decode: decode,
+        });
+        if advance {
+            self.advance_text(&b"\r\n".repeat(rows));
+        }
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn picture_positions(&self) -> Vec<(i32, usize)> {
+        self.pictures.iter().filter(|p| p.image.borrow().is_some()).map(|p| (p.row, p.col)).collect()
+    }
+
     pub fn process(&mut self, text: &str, cx: &mut Context<Self>) {
-        self.parser.advance(&mut self.term, text.as_bytes());
+        if !self.graphics.active() && !text.as_bytes().contains(&27) {
+            self.advance_text(text.as_bytes());
+        } else {
+            for part in self.graphics.feed(text.as_bytes()) {
+                match part {
+                    images::Part::Text(bytes) => self.advance_text(&bytes),
+                    images::Part::Clear => self.pictures.clear(),
+                    images::Part::Picture(picture) => self.place_picture(picture, cx),
+                }
+            }
+        }
         if self.follow {
             self.term.scroll_display(Scroll::Bottom);
         }
@@ -434,9 +543,20 @@ impl TermView {
 
     pub fn resize(&mut self, cols: u16, rows: u16, cx: &mut App) {
         if self.size() != (cols, rows) {
+            if cols != self.size().0 {
+                // Reflow can split the anchor's logical line at an arbitrary cell.
+                self.pictures.clear();
+            }
+            let cursor = self.grid().cursor.point.line.0;
             let before = self.history();
             self.term.resize(Dims { cols: cols as usize, rows: rows as usize });
             self.reclaim_blank_rows(before, cols as usize, rows as usize);
+            let shift = self.grid().cursor.point.line.0 - cursor;
+            let history = self.history() as i32;
+            self.pictures.retain_mut(|picture| {
+                picture.row += shift;
+                picture.row < rows as i32 && picture.row + picture.rows as i32 > -history
+            });
             (self.resized)(cols, rows, cx);
         }
     }
@@ -596,7 +716,8 @@ impl TermView {
         };
         let (line, col) = hits[index];
         let mut selection = Selection::new(SelectionType::Simple, GridPoint::new(Line(line), Column(col)), Side::Left);
-        selection.update(GridPoint::new(Line(line), Column(col + query.to_lowercase().chars().count() - 1)), Side::Right);
+        selection
+            .update(GridPoint::new(Line(line), Column(col + query.to_lowercase().chars().count() - 1)), Side::Right);
         self.term.selection = Some(selection);
         let visible = self.term.screen_lines() as i32;
         let offset = self.display_offset() as i32;
@@ -806,6 +927,7 @@ impl Render for TermView {
         let focused = self.focus.is_focused(window);
         div()
             .id("terminal")
+            .relative()
             .key_context("Terminal")
             .track_focus(&self.focus)
             .size_full()
@@ -843,6 +965,22 @@ impl Render for TermView {
                 )
                 .size_full(),
             )
+            .children(self.pictures.iter().filter_map(|p| {
+                let row = p.row + self.display_offset() as i32;
+                if row + p.rows as i32 <= 0 || row >= self.size().1 as i32 {
+                    return None;
+                }
+                let image = p.image.borrow().clone()?;
+                Some(
+                    img(image)
+                        .absolute()
+                        .left(cell.w * (p.col as f32 - self.hscroll as f32))
+                        .top(cell.h * row as f32)
+                        .w(cell.w * p.cols as f32)
+                        .h(cell.h * p.rows as f32)
+                        .object_fit(ObjectFit::Contain),
+                )
+            }))
     }
 }
 

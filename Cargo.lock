@@ -6126,6 +6126,7 @@ dependencies = [
  "ide-vcs",
  "ide-vfs",
  "ide-workspace",
+ "image",
  "imagesize",
  "jiff 0.2.38",
  "libc",
