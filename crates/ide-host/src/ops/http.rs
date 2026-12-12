@@ -41,7 +41,7 @@ pub async fn http_execute(
         root: Some(&project.root),
         env: env.as_deref(),
     };
-    let result = ide_http::run(input, &cancel).await;
+    let result = project.http_session.run(input, project.is_trusted(), &cancel).await;
     host.end_request(request);
     let exchange = result?;
     let history = project.http_history.clone();
@@ -66,7 +66,9 @@ pub fn http_history_get(host: &Host, window: &str, id: String) -> IdeResult<Http
 
 #[command(trust = trusted)]
 pub fn http_history_clear(host: &Host, window: &str) -> IdeResult<()> {
-    host.project(window)?.http_history.clear()
+    let project = host.project(window)?;
+    project.http_session.clear();
+    project.http_history.clear()
 }
 
 /// Convert to cURL and Copy: request `index` of `text` (the editor buffer of `path`), with

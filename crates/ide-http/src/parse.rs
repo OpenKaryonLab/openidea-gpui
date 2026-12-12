@@ -11,7 +11,7 @@
 //! < ./payload.json             # body include
 //! ```
 //!
-//! Response handlers (`> {% … %}`, `> file.js`), response redirects (`>> file`)
+//! Response handlers (`> {% … %}`, `> file.js`) are kept separately. Redirects (`>> file`)
 //! and references to previous responses (`<> file`) are recognised and skipped.
 
 use serde::{Deserialize, Serialize};
@@ -49,6 +49,7 @@ pub struct RawRequest {
     pub block: HttpRequestBlock,
     pub headers: Vec<(String, String)>,
     pub body: Vec<BodyPart>,
+    pub handler: Option<String>,
 }
 
 /// Everything parsed from one file.
@@ -183,8 +184,29 @@ pub fn parse(text: &str) -> HttpFile {
                 break;
             }
         }
+        // Handlers can immediately follow the request line, without a blank line.
+        let start_handler = (i..lines.len()).find(|&n| lines[n].trim_start().starts_with("> "));
+        let handler = start_handler.map(|n| {
+            let first = lines[n].trim_start()[2..].trim();
+            if first.starts_with("{%") && !first.ends_with("%}") {
+                let mut source = first.to_owned();
+                for line in &lines[n + 1..] {
+                    source.push('\n');
+                    source.push_str(line);
+                    if line.trim_end().ends_with("%}") {
+                        break;
+                    }
+                }
+                source
+            } else {
+                first.to_owned()
+            }
+        });
         let mut headers = Vec::new();
         while i < lines.len() {
+            if Some(i) == start_handler {
+                break;
+            }
             let l = lines[i];
             if l.trim().is_empty() {
                 i += 1;
@@ -197,7 +219,8 @@ pub fn parse(text: &str) -> HttpFile {
             }
             i += 1;
         }
-        let body = body_parts(&lines[i.min(lines.len())..]);
+        let body_end = start_handler.unwrap_or(lines.len());
+        let body = body_parts(&lines[i.min(body_end)..body_end]);
         // Trailing blank lines are not part of the block's visible extent.
         let mut last = lines.len();
         while last > req_idx + 1 && lines[last - 1].trim().is_empty() {
@@ -216,6 +239,7 @@ pub fn parse(text: &str) -> HttpFile {
             },
             headers,
             body,
+            handler,
         });
     }
     file
@@ -223,19 +247,8 @@ pub fn parse(text: &str) -> HttpFile {
 
 fn body_parts(lines: &[&str]) -> Vec<BodyPart> {
     let mut out = Vec::new();
-    let mut in_handler = false;
     for &l in lines {
         let t = l.trim_start();
-        if in_handler {
-            if t.trim_end().ends_with("%}") {
-                in_handler = false;
-            }
-            continue;
-        }
-        if t.starts_with("> {%") {
-            in_handler = !t.trim_end().ends_with("%}");
-            continue;
-        }
         if t.starts_with("<>") || t.starts_with(">>") || t.starts_with("> ") {
             continue;
         }
@@ -290,6 +303,13 @@ Content-Type: application/json
 ### bare
 https://example.com/health
 "#;
+
+    #[test]
+    fn handler_source_never_becomes_body_data() {
+        let parsed = parse("POST https://localhost/\n\nhello\n>   {%\nclient.log('private');\n%}");
+        assert_eq!(parsed.requests[0].body, [BodyPart::Text("hello".into())]);
+        assert!(parsed.requests[0].handler.as_ref().unwrap().contains("private"));
+    }
 
     #[test]
     fn parses_requests_names_and_blocks() {

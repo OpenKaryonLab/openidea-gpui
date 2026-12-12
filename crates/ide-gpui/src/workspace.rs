@@ -4470,6 +4470,14 @@ impl Workspace {
         if self.http_subscribed.as_ref() != Some(&view.entity_id()) {
             self.http_subscribed = Some(view.entity_id());
             cx.subscribe(&view, |this, view, event: &crate::httpclient::ResponseEvent, cx| match event {
+                crate::httpclient::ResponseEvent::ClearGlobals => {
+                    this.backend
+                        .call_trusted(cx, |host, w| async move {
+                            host.project(&w)?.http_session.clear();
+                            Ok(())
+                        })
+                        .detach();
+                }
                 crate::httpclient::ResponseEvent::Rerun => {
                     if let Some(source) = view.read(cx).source.clone() {
                         this.http_pending = Some(source);

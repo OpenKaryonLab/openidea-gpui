@@ -32,6 +32,7 @@ pub enum Pane {
 }
 
 pub enum ResponseEvent {
+    ClearGlobals,
     /// Send the shown request again.
     Rerun,
     /// Pick the environment.
@@ -126,6 +127,13 @@ impl Render for ResponseView {
                     .label(format!("Environment: {env}"))
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(ResponseEvent::ChooseEnvironment))),
             )
+            .child(
+                Button::new("http-clear-globals")
+                    .small()
+                    .ghost()
+                    .label("Clear globals")
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(ResponseEvent::ClearGlobals))),
+            )
             .child(div().flex_1())
             .children([Pane::Body, Pane::Headers].map(|pane| {
                 let label = if pane == Pane::Body { "Body" } else { "Headers" };
@@ -196,7 +204,31 @@ impl Render for ResponseView {
                         }))
                         .into_any_element(),
                 };
-                div().p_3().flex().flex_col().gap_3().child(head).child(pane).into_any_element()
+                div()
+                    .p_3()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(head)
+                    .when_some(exchange.handler.as_ref(), |d, lines| {
+                        d.child(
+                            div()
+                                .debug_selector(|| "http-handler-results".into())
+                                .text_color(p.fg_muted)
+                                .child("Session only · excluded from history")
+                                .children(lines.iter().map(|s| {
+                                    div()
+                                        .text_color(if s.starts_with("FAIL") || s.starts_with("Error") {
+                                            p.danger
+                                        } else {
+                                            p.fg
+                                        })
+                                        .child(s.clone())
+                                })),
+                        )
+                    })
+                    .child(pane)
+                    .into_any_element()
             }
         };
         div()
@@ -238,6 +270,7 @@ mod tests {
 
     fn exchange(body: &str, content_type: &str) -> HttpExchange {
         HttpExchange {
+            handler: None,
             entry: HistoryEntry {
                 id: "1".into(),
                 time_ms: 0.0,
