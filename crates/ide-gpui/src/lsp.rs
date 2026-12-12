@@ -610,11 +610,12 @@ fn word_start(text: &Rope, offset: usize) -> usize {
     offset - len
 }
 
-/// Items the server lists twice (same label, details, kind and edit) show once, as the web's `withoutDuplicates`.
+/// Namesakes can carry different imports in their resolve data, even with identical labels and insertions.
 fn without_duplicates(items: &mut Vec<CompletionItem>) {
     let mut seen = std::collections::HashSet::new();
     items.retain(|i| {
-        let key = (i.server, &i.label, &i.label_detail, &i.label_description, &i.detail, i.kind, &i.insert_text);
+        let key =
+            (i.server, &i.label, &i.label_detail, &i.label_description, &i.detail, i.kind, &i.insert_text, &i.data);
         seen.insert(format!("{key:?}{:?}", i.additional_edits))
     });
 }
@@ -1962,6 +1963,19 @@ mod tests {
         let mut items = vec![one.clone(), one.clone(), other];
         super::without_duplicates(&mut items);
         assert_eq!(items.len(), 2);
+    }
+
+    #[test]
+    fn namesakes_with_distinct_resolve_data_keep_their_order() {
+        let mut first = bare("Button");
+        first.data = Some(serde_json::json!({"module": "mod_one"}));
+        let mut second = first.clone();
+        second.data = Some(serde_json::json!({"module": "mod_two"}));
+        let mut items = vec![first.clone(), first.clone(), second.clone()];
+        super::without_duplicates(&mut items);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].data, first.data);
+        assert_eq!(items[1].data, second.data);
     }
 
     #[test]

@@ -1307,6 +1307,32 @@ impl DocView {
         if !self.is_typescript() {
             return;
         }
+        if what == ide_lsp::types::TypeScriptFile::ServerLog {
+            let settings = self.backend.effective();
+            // Leave explicit vtsls options to the server. With the default settings no log exists.
+            let custom = settings.language_servers.get("vtsls").is_some_and(|server| {
+                server.env.contains_key("TSS_LOG")
+                    || [server.settings.as_ref(), server.initialization_options.as_ref()]
+                        .into_iter()
+                        .flatten()
+                        .any(|value| value.pointer("/typescript/tsserver/log").is_some())
+            });
+            if !custom && settings.languages.typescript.tsserver_log == ide_core::settings::TsServerLog::Off {
+                let backend = self.backend.clone();
+                let prompt = Prompt {
+                    title: "TypeScript Server Log".into(),
+                    body: "Logging is off. Choose a tsserver log level in TypeScript settings to start a new log. Applying the change restarts the server.".into(),
+                    input: None,
+                    choices: vec![
+                        Choice::new("Open Settings", move |_, window, cx| {
+                            crate::settings::open(backend, Some("languages.typescript"), window, cx);
+                        }).primary(),
+                        Choice::cancel(),
+                    ],
+                };
+                return self.ask_prompt(prompt, window, cx);
+            }
+        }
         self.ask(
             move |host, w, _, doc, _| async move {
                 ide_host::ops::lsp::lsp_open_typescript_file(&host, &w, doc, what).await
