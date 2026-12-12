@@ -692,7 +692,8 @@ impl DiffTab {
                         this.error = None;
                         if let Some(p) = &this.panes {
                             sides.1 = p.right.read(cx).text(cx);
-                            this.base_stale |= this.pending.as_ref().or(this.sides.as_ref()).is_some_and(|s| s.0 != sides.0);
+                            this.base_stale |=
+                                this.pending.as_ref().or(this.sides.as_ref()).is_some_and(|s| s.0 != sides.0);
                         }
                         this.rebuild_with(None, Some(sides), cx);
                     }

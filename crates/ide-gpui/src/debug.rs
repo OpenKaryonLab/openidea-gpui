@@ -1888,7 +1888,10 @@ impl Debugger {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
-                if this.active != Some(id) || this.memory.address.as_ref() != Some(&address) || this.memory.offset != offset {
+                if this.active != Some(id)
+                    || this.memory.address.as_ref() != Some(&address)
+                    || this.memory.offset != offset
+                {
                     return;
                 }
                 match result {
@@ -2315,7 +2318,13 @@ impl Debugger {
     }
 
     /// `check`: a native program that is still running is found first, since the build would rewrite its binary.
-    fn start_checked(&mut self, config: Option<ide_run::RunConfig>, check: bool, steps_done: bool, cx: &mut Context<Self>) {
+    fn start_checked(
+        &mut self,
+        config: Option<ide_run::RunConfig>,
+        check: bool,
+        steps_done: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.starting || (self.steps_running && !steps_done) {
             return;
         }
@@ -3466,7 +3475,8 @@ impl DebugPanel {
                 })
                 .on_click(move |_, _, cx| debugger.update(cx, |d, cx| d.select_thread(id, cx)))
         });
-        let count = if shown == total { format!("{total} goroutines") } else { format!("{shown} of {total} goroutines") };
+        let count =
+            if shown == total { format!("{total} goroutines") } else { format!("{shown} of {total} goroutines") };
         self.pane("Goroutines", cx)
             .child(
                 div()
@@ -3483,13 +3493,7 @@ impl DebugPanel {
                     )
                     .child(div().debug_selector(|| "dbg-goroutines-user".into()).child(user_box)),
             )
-            .child(
-                div()
-                    .px_2()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child(count),
-            )
+            .child(div().px_2().text_sm().text_color(theme.muted_foreground).child(count))
             .child(div().id("dbg-goroutines").flex_1().overflow_y_scroll().children(list))
     }
 

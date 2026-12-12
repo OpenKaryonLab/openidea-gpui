@@ -440,7 +440,8 @@ fn type_hints(tree: &Tree, text: &str, at: usize) -> Option<PythonIntention> {
         return None;
     }
     let name = slice(text, function.child_by_field_name("name")?);
-    let grown: isize = edits.iter().filter(|(r, _)| r.end <= at).map(|(r, t)| t.len() as isize - r.len() as isize).sum();
+    let grown: isize =
+        edits.iter().filter(|(r, _)| r.end <= at).map(|(r, t)| t.len() as isize - r.len() as isize).sum();
     let caret = at.saturating_add_signed(grown);
     Some(PythonIntention { title: format!("Add type hints for function '{name}'"), edits, select: caret..caret })
 }

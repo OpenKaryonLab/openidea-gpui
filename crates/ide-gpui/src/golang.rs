@@ -381,7 +381,10 @@ mod tests {
     fn module_commands_run_beside_their_file() {
         let m = Path::new("/w/app/go.mod");
         let tidy = module_command(ModOp::Tidy, m, None).unwrap();
-        assert_eq!((tidy.name.as_str(), tidy.args.as_slice()), ("go mod tidy", &["mod".to_owned(), "tidy".to_owned()][..]));
+        assert_eq!(
+            (tidy.name.as_str(), tidy.args.as_slice()),
+            ("go mod tidy", &["mod".to_owned(), "tidy".to_owned()][..])
+        );
         assert_eq!(tidy.cwd.as_ref().unwrap().0, Path::new("/w/app"));
         assert!(changes_modules(&tidy));
         assert_eq!(module_command(ModOp::Vendor, m, None).unwrap().args, ["mod", "vendor"]);
@@ -469,7 +472,10 @@ mod tests {
     fn generate_runs_in_the_files_directory_without_a_shell() {
         let path = Path::new("/work/app/tools/generate.go");
         let file = generate(path, Scope::File, &[]).unwrap();
-        assert_eq!((file.command.as_str(), file.args.as_slice()), ("go", &["generate".into(), "generate.go".into()][..]));
+        assert_eq!(
+            (file.command.as_str(), file.args.as_slice()),
+            ("go", &["generate".into(), "generate.go".into()][..])
+        );
         assert_eq!(file.cwd.unwrap().0, Path::new("/work/app/tools"));
         assert!(!file.is_test && file.debug_adapter.is_none());
         assert_eq!(generate(path, Scope::Package, &[]).unwrap().args, ["generate", "."]);

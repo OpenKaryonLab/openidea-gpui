@@ -391,15 +391,13 @@ impl ConflictsDialog {
                     .child(title),
             )
             .child(
-                div()
-                    .id(id)
-                    .flex_1()
-                    .min_h_0()
-                    .child(Editor::new(state)
+                div().id(id).flex_1().min_h_0().child(
+                    Editor::new(state)
                         .h(relative(1.))
                         .bordered(false)
                         .text_size(crate::viewopts::code_size())
-                        .line_height(crate::viewopts::code_line_height())),
+                        .line_height(crate::viewopts::code_line_height()),
+                ),
             )
     }
 }

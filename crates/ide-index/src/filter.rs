@@ -463,13 +463,9 @@ mod tests {
     fn jdtls_bin_copies_stay_out_but_a_users_bin_stays_in() {
         let dir = tempfile::tempdir().unwrap();
         let root = dunce::canonicalize(dir.path()).unwrap();
-        for f in [
-            "core/.project",
-            "core/.classpath",
-            "core/bin/main/Money.kt",
-            "core/src/main/Money.kt",
-            "tools/bin/run.sh",
-        ] {
+        for f in
+            ["core/.project", "core/.classpath", "core/bin/main/Money.kt", "core/src/main/Money.kt", "tools/bin/run.sh"]
+        {
             touch(&root, f);
         }
         let filter = PathFilter::new(&root, &vec![].into(), &[]);

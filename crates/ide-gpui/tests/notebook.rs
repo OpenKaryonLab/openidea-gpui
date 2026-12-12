@@ -168,7 +168,8 @@ fn closing_a_dirty_notebook_tab_asks_and_save_writes_it(cx: &mut TestAppContext)
     let mut rig = rig_with(cx, &[("sums.ipynb", NOTEBOOK.as_bytes())]);
     rig.trust();
     let (path, _) = open_dirty_notebook(&mut rig);
-    let close: &'static str = Box::leak(format!("extra-tab-close-{}", ide_gpui::notebook::tab_key(&path)).into_boxed_str());
+    let close: &'static str =
+        Box::leak(format!("extra-tab-close-{}", ide_gpui::notebook::tab_key(&path)).into_boxed_str());
 
     click(&mut rig, close);
     assert_eq!(prompt(&rig).as_deref(), Some("Save changes to sums.ipynb?"));
@@ -194,7 +195,8 @@ fn dont_save_closes_a_dirty_notebook_and_window_close_asks(cx: &mut TestAppConte
     assert_eq!(prompt(&rig).as_deref(), Some("1 file with unsaved changes"));
     answer(&mut rig, "Cancel");
 
-    let close: &'static str = Box::leak(format!("extra-tab-close-{}", ide_gpui::notebook::tab_key(&path)).into_boxed_str());
+    let close: &'static str =
+        Box::leak(format!("extra-tab-close-{}", ide_gpui::notebook::tab_key(&path)).into_boxed_str());
     click(&mut rig, close);
     answer(&mut rig, "Don't Save");
     assert!(rig.ws.read_with(&rig.cx, |w, cx| w.notebook(&path, cx)).is_none());

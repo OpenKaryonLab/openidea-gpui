@@ -53,7 +53,9 @@ fn reload(rig: &mut common::Rig, gone: &'static str) {
     let button = rig.cx.debug_bounds("cargo-reload").unwrap().center();
     rig.cx.simulate_click(button, Modifiers::none());
     rig.cx.run_until_parked();
-    rig.until("the reloaded package", |cx| cx.debug_bounds("cargo-package-app").is_some() && cx.debug_bounds(gone).is_none());
+    rig.until("the reloaded package", |cx| {
+        cx.debug_bounds("cargo-package-app").is_some() && cx.debug_bounds(gone).is_none()
+    });
 }
 
 #[gpui_kit::test]

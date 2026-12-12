@@ -978,7 +978,8 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action("Commit and Push", GitCommitAndPush),
                 MenuItem::action("Show History", GitShowHistory),
                 MenuItem::action("Show History for Selection", GitShowHistoryForSelection),
-                MenuItem::action("Show Inline Blame", crate::viewopts::ToggleInlineBlame).checked(crate::viewopts::checks()[2]),
+                MenuItem::action("Show Inline Blame", crate::viewopts::ToggleInlineBlame)
+                    .checked(crate::viewopts::checks()[2]),
                 MenuItem::action("Show Local History", LocalHistoryShow),
                 MenuItem::action("Recent Changes", RecentChanges),
                 MenuItem::action("Local History: Put Label\u{2026}", LocalHistoryPutLabel),

@@ -357,7 +357,8 @@ impl Repo {
         let (remote, branch) = (arg(remote, "remote name")?, arg(branch, "branch")?);
         let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
         let args = ["push", "--progress", "--set-upstream", "--", remote.as_str(), refspec.as_str()];
-        let env: Vec<(&str, &std::ffi::OsStr)> = env.iter().map(|(k, v)| (k.as_str(), std::ffi::OsStr::new(v))).collect();
+        let env: Vec<(&str, &std::ffi::OsStr)> =
+            env.iter().map(|(k, v)| (k.as_str(), std::ffi::OsStr::new(v))).collect();
         cli::run_streaming_env(self.root(), &args, &env, cancel, on_output)
     }
 

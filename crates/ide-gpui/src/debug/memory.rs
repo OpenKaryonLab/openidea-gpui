@@ -212,11 +212,11 @@ pub fn find_source(root: &Path, class: &str, file: Option<&str>) -> Option<PathB
     let declares = |text: &str| {
         text.contains(&format!("@file:JvmName(\"{outer}\")"))
             || ["class", "object", "interface"].iter().any(|k| {
-            text.match_indices(&format!("{k} {outer}")).any(|(i, m)| {
-                let after = text[i + m.len()..].chars().next();
-                !after.is_some_and(|c| c.is_alphanumeric() || c == '_')
+                text.match_indices(&format!("{k} {outer}")).any(|(i, m)| {
+                    let after = text[i + m.len()..].chars().next();
+                    !after.is_some_and(|c| c.is_alphanumeric() || c == '_')
+                })
             })
-        })
     };
     kotlin.sort();
     if let Some(file) = facade.and_then(|f| kotlin.iter().find(|p| p.file_name().is_some_and(|n| *n == *f)).cloned()) {
@@ -625,12 +625,8 @@ impl Debugger {
         let Some(inst) = self.heap.instances.as_mut() else { return };
         // Rows opened meanwhile may have moved the object's row: look for it from where it was.
         let waiting = |r: &Inst| r.open && r.loading && r.value.object_id() == Some(object);
-        let Some(row) = inst
-            .rows
-            .get(row)
-            .filter(|r| waiting(r))
-            .map(|_| row)
-            .or_else(|| inst.rows.iter().position(waiting))
+        let Some(row) =
+            inst.rows.get(row).filter(|r| waiting(r)).map(|_| row).or_else(|| inst.rows.iter().position(waiting))
         else {
             return;
         };
@@ -919,13 +915,8 @@ impl DebugPanel {
             .flex_col()
             .on_key_down(cx.listener(move |this, e: &KeyDownEvent, _, cx| {
                 let names: Vec<&str> = keys_rows.iter().map(|r| r.name.as_str()).collect();
-                let at = this
-                    .debugger
-                    .read(cx)
-                    .heap()
-                    .selected
-                    .as_deref()
-                    .and_then(|s| names.iter().position(|n| *n == s));
+                let at =
+                    this.debugger.read(cx).heap().selected.as_deref().and_then(|s| names.iter().position(|n| *n == s));
                 let next = match e.keystroke.key.as_str() {
                     "down" => at.map_or(0, |i| (i + 1).min(names.len().saturating_sub(1))),
                     "up" => at.map_or(0, |i| i.saturating_sub(1)),

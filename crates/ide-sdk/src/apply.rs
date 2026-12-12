@@ -560,7 +560,8 @@ pub fn configure_gradle_toolchains(cfg: &mut LanguageServerConfig) {
         return;
     }
     let settings = cfg.settings.get_or_insert_with(|| json!({}));
-    let mut all = settings.pointer("/java/import/gradle/arguments").and_then(Value::as_array).cloned().unwrap_or_default();
+    let mut all =
+        settings.pointer("/java/import/gradle/arguments").and_then(Value::as_array).cloned().unwrap_or_default();
     all.push(json!(arg));
     merge(settings, json!({"java": {"import": {"gradle": {"arguments": all}}}}));
 }
@@ -586,11 +587,10 @@ pub fn refresh_buildship_toolchain_args(cfg: &LanguageServerConfig) {
     let Ok(entries) = std::fs::read_dir(projects) else { return };
     let wanted = import_toolchain_arg().replace('=', "\\=");
     let marker = GRADLE_FROM_ENV.replace('=', "\\=");
-    let script = cfg
-        .settings
-        .as_ref()
-        .and_then(|s| s.pointer("/java/import/gradle/arguments")?.as_array().cloned())
-        .and_then(|args| args.iter().filter_map(Value::as_str).find(|a| a.contains("openidea-classpath-")).map(str::to_owned));
+    let script =
+        cfg.settings.as_ref().and_then(|s| s.pointer("/java/import/gradle/arguments")?.as_array().cloned()).and_then(
+            |args| args.iter().filter_map(Value::as_str).find(|a| a.contains("openidea-classpath-")).map(str::to_owned),
+        );
     for entry in entries.flatten() {
         let file = entry.path().join(".settings/org.eclipse.buildship.core.prefs");
         let Ok(text) = std::fs::read_to_string(&file) else { continue };
@@ -3456,10 +3456,17 @@ mod maven_linkage_tests {
         )
         .unwrap();
         jdtls.args = vec!["-data".into(), temp.path().to_string_lossy().into_owned()];
-        merge(jdtls.settings.as_mut().unwrap(), json!({"java": {"import": {"gradle": {"arguments": ["/new/openidea-classpath-9.init.gradle"]}}}}));
+        merge(
+            jdtls.settings.as_mut().unwrap(),
+            json!({"java": {"import": {"gradle": {"arguments": ["/new/openidea-classpath-9.init.gradle"]}}}}),
+        );
         refresh_buildship_toolchain_args(&jdtls);
         let text = std::fs::read_to_string(&prefs).unwrap();
-        assert!(text.contains("OPENIDEA_JDK_17,") && text.contains("--init-script /a/init.gradle --init-script /new/openidea-classpath-9.init.gradle -P"), "{text}");
+        assert!(
+            text.contains("OPENIDEA_JDK_17,")
+                && text.contains("--init-script /a/init.gradle --init-script /new/openidea-classpath-9.init.gradle -P"),
+            "{text}"
+        );
         assert!(text.ends_with("\nauto.sync=true\n"), "{text}");
     }
 

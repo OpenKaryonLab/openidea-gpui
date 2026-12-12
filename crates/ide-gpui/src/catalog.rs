@@ -294,8 +294,11 @@ mod tests {
         let script = dir.path().join("build.gradle");
         std::fs::create_dir_all(dir.path().join("gradle")).unwrap();
         std::fs::write(&script, "dependencies { implementation(libs.ktor.client) }\n").unwrap();
-        std::fs::write(dir.path().join("gradle/libs.versions.toml"), "[libraries]\nktor-client = \"io.ktor:ktor-client-core:2.3.0\"\n")
-            .unwrap();
+        std::fs::write(
+            dir.path().join("gradle/libs.versions.toml"),
+            "[libraries]\nktor-client = \"io.ktor:ktor-client-core:2.3.0\"\n",
+        )
+        .unwrap();
         let (catalogs, _) = file_catalogs(&script, dir.path());
         assert_eq!(catalogs.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["libs"]);
     }

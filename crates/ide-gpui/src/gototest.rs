@@ -48,7 +48,9 @@ pub fn is_test_name(name: &str) -> bool {
     match e {
         "go" => stem.ends_with("_test"),
         "py" => stem.starts_with("test_") || stem.ends_with("_test") || stem == "conftest",
-        "rb" => stem.ends_with("_spec") || stem.ends_with("_test") || (stem.starts_with("test_") && stem != "test_helper"),
+        "rb" => {
+            stem.ends_with("_spec") || stem.ends_with("_test") || (stem.starts_with("test_") && stem != "test_helper")
+        }
         _ if JVM.contains(&e) => {
             upper_after_test(stem)
                 || ((stem.ends_with("Test") || stem.ends_with("Tests")) && stem != "Test" && stem != "Tests")

@@ -110,7 +110,8 @@ fn rig_with(cx: &mut TestAppContext, layout: impl FnOnce(&std::path::Path)) -> R
     });
     let mut rig = Rig { ws, cx: VisualTestContext::from_window(handle, cx), project, _dir: dir };
     rig.until("the listing", |r| r.visible().iter().any(|n| n == "bee.txt"));
-    let base: Vec<String> = rig.visible().into_iter().filter(|n| ["sub", "a.txt", "b.txt", "bee.txt"].contains(&n.as_str())).collect();
+    let base: Vec<String> =
+        rig.visible().into_iter().filter(|n| ["sub", "a.txt", "b.txt", "bee.txt"].contains(&n.as_str())).collect();
     assert_eq!(base, ["sub", "a.txt", "b.txt", "bee.txt"]);
     rig
 }
@@ -607,7 +608,9 @@ fn single_child_folders_show_as_one_row_that_opens_and_closes_as_one(cx: &mut Te
     rig.until("the package chain", |r| r.visible().contains(&"com.acme.orders".to_owned()));
 
     run_command(&mut rig, 41);
-    rig.until("the plain folders", |r| r.visible().contains(&"pkg".to_owned()) && r.visible().contains(&"src".to_owned()));
+    rig.until("the plain folders", |r| {
+        r.visible().contains(&"pkg".to_owned()) && r.visible().contains(&"src".to_owned())
+    });
 }
 
 #[gpui_kit::test]
@@ -644,7 +647,9 @@ fn a_single_click_opens_a_normal_tab_when_files_open_with_a_single_click(cx: &mu
     rig.click("tree-options-29");
     let a = rig.visible().iter().position(|n| n == "a.txt").unwrap();
     rig.click(["tree-row-0", "tree-row-1", "tree-row-2", "tree-row-3", "tree-row-4"][a]);
-    rig.until("the tab", |r| r.ws.read_with(&r.cx, |w, cx| w.editors().read(cx).active().is_some_and(|v| v.read(cx).path.ends_with("a.txt"))));
+    rig.until("the tab", |r| {
+        r.ws.read_with(&r.cx, |w, cx| w.editors().read(cx).active().is_some_and(|v| v.read(cx).path.ends_with("a.txt")))
+    });
     assert!(rig.ws.read_with(&rig.cx, |w, cx| w.editors().read(cx).preview_path(cx)).is_none());
 }
 
@@ -699,7 +704,9 @@ fn a_workspace_member_outside_the_project_and_the_scratches_are_extra_roots(cx: 
     assert_eq!(extras[1], ("External Libraries".to_owned(), None));
     assert_eq!(extras[2], ("Scratches and Consoles".to_owned(), None));
     rig.click(Box::leak(format!("tree-row-{}", rig.visible().len()).into_boxed_str()));
-    rig.until("the member opened", |r| r.tree().read_with(&r.cx, |t, _| t.is_loaded(&r.project.parent().unwrap().join("shared"))));
+    rig.until("the member opened", |r| {
+        r.tree().read_with(&r.cx, |t, _| t.is_loaded(&r.project.parent().unwrap().join("shared")))
+    });
 }
 
 #[gpui_kit::test]
@@ -708,10 +715,12 @@ fn the_external_libraries_node_lists_go_modules_when_opened(cx: &mut TestAppCont
     std::fs::create_dir_all(cache.path().join("example.com/lib@v1.0.0")).unwrap();
     std::fs::write(cache.path().join("example.com/lib@v1.0.0/lib.go"), "package lib\n").unwrap();
     let mut rig = rig_with(cx, |project| {
-        std::fs::write(project.join("go.sum"), "example.com/lib v1.0.0 h1:x=\nexample.com/lib v1.0.0/go.mod h1:y=\n").unwrap();
+        std::fs::write(project.join("go.sum"), "example.com/lib v1.0.0 h1:x=\nexample.com/lib v1.0.0/go.mod h1:y=\n")
+            .unwrap();
     });
     let go_mod_cache = Some(cache.path().to_path_buf());
-    rig.tree().update(&mut rig.cx, |t, _| t.set_caches(ide_gpui::modules::Caches { go_mod_cache, ..Default::default() }));
+    rig.tree()
+        .update(&mut rig.cx, |t, _| t.set_caches(ide_gpui::modules::Caches { go_mod_cache, ..Default::default() }));
     rig.until("the libraries node", |r| r.tree().read_with(&r.cx, |t, _| !t.extra_roots().is_empty()));
     let at = rig.visible().len();
     let row: &'static str = Box::leak(format!("tree-row-{at}").into_boxed_str());

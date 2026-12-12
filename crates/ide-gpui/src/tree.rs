@@ -343,7 +343,9 @@ fn generated_kind(rel: &str, roots: &[SourceFolder]) -> Option<icons::FolderKind
         }
         let path = parts[i + 1..].join("/");
         let under = |d: &str| path == d || path.starts_with(&format!("{d}/"));
-        if under("generated-test-sources") || (under("generated") && path.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == "test")) {
+        if under("generated-test-sources")
+            || (under("generated") && path.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == "test"))
+        {
             return Some(icons::FolderKind::GeneratedTest);
         }
         if under("generated-sources") || under("generated") {
@@ -376,7 +378,11 @@ pub fn folder_kind(rel: &str, roots: &[SourceFolder], excluded: bool) -> icons::
     if let Some(kind) = generated_kind(rel, roots) {
         return kind;
     }
-    if !rel.is_empty() && build_tool(rel, roots).is_some() { icons::FolderKind::Module } else { icons::FolderKind::Plain }
+    if !rel.is_empty() && build_tool(rel, roots).is_some() {
+        icons::FolderKind::Module
+    } else {
+        icons::FolderKind::Plain
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -610,9 +616,11 @@ impl Tree {
             }
             if let BackendEvent::Ide(IdeEvent::FsChanged { created, modified, removed, .. }) = event {
                 // `go work use` and `go mod tidy`: the module folders and libraries are read again.
-                let go = created.iter().chain(modified).chain(removed).any(|p| {
-                    p.file_name().is_some_and(|n| n == "go.work" || n == "go.mod" || n == "go.sum")
-                });
+                let go = created
+                    .iter()
+                    .chain(modified)
+                    .chain(removed)
+                    .any(|p| p.file_name().is_some_and(|n| n == "go.work" || n == "go.mod" || n == "go.sum"));
                 if go {
                     this.load_extras(cx);
                     if this.libs.is_some() {
@@ -890,9 +898,10 @@ impl Tree {
             let attached = ops::project::project_workspace_members(&host, &w)
                 .map(|members| members.into_iter().map(|m| m.root.into_path_buf()).collect())
                 .unwrap_or_default();
-            let modules = tokio::task::spawn_blocking(move || crate::modules::module_dirs(&root, build.as_ref(), attached))
-                .await
-                .unwrap_or_default();
+            let modules =
+                tokio::task::spawn_blocking(move || crate::modules::module_dirs(&root, build.as_ref(), attached))
+                    .await
+                    .unwrap_or_default();
             let scratches = ops::fs::fs_scratches_dir(&host).ok().map(|d| d.into_path_buf());
             Ok((modules, scratches))
         });
@@ -902,11 +911,17 @@ impl Tree {
                     if this.root.as_ref() != Some(&started) {
                         return;
                     }
-                    let name = |p: &Path| p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned());
+                    let name = |p: &Path| {
+                        p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned())
+                    };
                     this.extras = modules
                         .into_iter()
                         .map(|path| Extra { label: name(&path), path, module: true })
-                        .chain(scratches.map(|path| Extra { path, label: "Scratches and Consoles".into(), module: false }))
+                        .chain(scratches.map(|path| Extra {
+                            path,
+                            label: "Scratches and Consoles".into(),
+                            module: false,
+                        }))
                         .collect();
                     this.rebuild();
                     cx.notify();
@@ -1123,11 +1138,7 @@ impl Tree {
                 names.push(next.name.clone());
             }
             let path = end.path.to_path_buf();
-            let name = if names.len() > 1 {
-                chain_label(&names, &self.relative(dir))
-            } else {
-                entry.name.clone()
-            };
+            let name = if names.len() > 1 { chain_label(&names, &self.relative(dir)) } else { entry.name.clone() };
             rows.push(Row {
                 path: path.clone(),
                 name,
@@ -2366,8 +2377,11 @@ impl Tree {
                 }
             }
             GO_GENERATE_FILE | GO_GENERATE_PACKAGE => {
-                let scope =
-                    if command == GO_GENERATE_FILE { crate::golang::Scope::File } else { crate::golang::Scope::Package };
+                let scope = if command == GO_GENERATE_FILE {
+                    crate::golang::Scope::File
+                } else {
+                    crate::golang::Scope::Package
+                };
                 if let Some(config) = paths.first().and_then(|p| crate::golang::generate(p, scope, &[])) {
                     cx.emit(TreeEvent::Run(Box::new(config)));
                 }
@@ -2578,7 +2592,13 @@ impl Tree {
     }
 
     /// Files dropped from outside the window (Finder) are copied into the folder.
-    fn drop_external(&mut self, dir: Option<PathBuf>, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+    fn drop_external(
+        &mut self,
+        dir: Option<PathBuf>,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(dir) = dir {
             self.transfer(paths, dir, false, window, cx);
         }
@@ -2712,7 +2732,9 @@ impl Render for Tree {
                 .drag_over::<ExternalPaths>(|d, _, _, cx| d.bg(theme::palette(cx).hover))
                 .on_drop(cx.listener({
                     let root = root.clone();
-                    move |this, drag: &TreeDrag, window, cx| this.drop_on(Some(root.clone()), drag.paths.clone(), window, cx)
+                    move |this, drag: &TreeDrag, window, cx| {
+                        this.drop_on(Some(root.clone()), drag.paths.clone(), window, cx)
+                    }
                 }))
                 .on_drop(cx.listener({
                     let root = root.clone();

@@ -79,7 +79,9 @@ async fn start() -> Fixture {
     for tool in ["jdtls", "java-debug", "lombok"] {
         copy_dir(&source.join("tools").join(tool), &data.join("tools").join(tool));
     }
-    for jar in std::fs::read_dir(&source).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "jar")) {
+    for jar in
+        std::fs::read_dir(&source).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "jar"))
+    {
         std::fs::copy(jar.path(), data.join(jar.file_name())).unwrap();
     }
     std::os::unix::fs::symlink(source.join("tools/kotlin-lsp"), data.join("tools/kotlin-lsp")).unwrap();
@@ -92,8 +94,8 @@ async fn start() -> Fixture {
     // Nothing of the machine reaches the servers: their caches and the JDK list are this test's.
     let home = base.join("home");
     std::fs::create_dir_all(&home).unwrap();
-    let gradle_home = std::env::var("GRADLE_USER_HOME")
-        .unwrap_or_else(|_| format!("{}/.gradle", std::env::var("HOME").unwrap()));
+    let gradle_home =
+        std::env::var("GRADLE_USER_HOME").unwrap_or_else(|_| format!("{}/.gradle", std::env::var("HOME").unwrap()));
     unsafe {
         std::env::remove_var("JAVA_HOME");
         std::env::set_var("PATH", ide_tools::path_with_tools(&data, "/usr/bin:/bin:/usr/sbin:/sbin".as_ref()));
@@ -154,10 +156,8 @@ async fn the_servers_import_again_when_the_toolchain_jdk_is_installed() {
     for s in ops::lsp::lsp_servers(&host, WINDOW).unwrap() {
         println!("  server {} {:?}", s.name, s.status);
     }
-    let (k, j) = (
-        goto(&host, &root, kotlin, "Money(", "Money").await,
-        goto(&host, &root, java, "Money", "Money").await,
-    );
+    let (k, j) =
+        (goto(&host, &root, kotlin, "Money(", "Money").await, goto(&host, &root, java, "Money", "Money").await);
     println!("without JDK 17: Kotlin Definition {k:?}, Java Definition {j:?}");
     assert!(k.is_empty() && j.is_empty(), "navigation worked without the toolchain JDK");
 
@@ -186,12 +186,15 @@ async fn the_servers_import_again_when_the_toolchain_jdk_is_installed() {
     let build = configs
         .iter()
         .find(|c| c.kind == "gradle" && c.args.first().is_some_and(|a| a == "build"))
-        .unwrap_or_else(|| panic!("no gradle build config in {:?}", configs.iter().map(|c| &c.name).collect::<Vec<_>>()))
+        .unwrap_or_else(|| {
+            panic!("no gradle build config in {:?}", configs.iter().map(|c| &c.name).collect::<Vec<_>>())
+        })
         .clone();
     let out = Arc::new(Mutex::new(String::new()));
     let sink = out.clone();
     // Broken.kt is a deliberate error of the fixture: the build runs without it, as the screen check did.
-    let _ = std::fs::write(root.join("feature/billing/src/main/kotlin/shop/billing/Broken.kt"), "package shop.billing\n");
+    let _ =
+        std::fs::write(root.join("feature/billing/src/main/kotlin/shop/billing/Broken.kt"), "package shop.billing\n");
     let channel = ops::Channel::new(move |chunk: ide_run::OutputChunk| {
         if let ide_run::OutputChunk::Stdout { text } | ide_run::OutputChunk::Stderr { text } = chunk {
             sink.lock().unwrap().push_str(&text);
@@ -199,9 +202,7 @@ async fn the_servers_import_again_when_the_toolchain_jdk_is_installed() {
     });
     ops::run::run_start(&host, WINDOW, build, channel, None).await.unwrap();
     let deadline = Instant::now() + Duration::from_secs(420);
-    while Instant::now() < deadline
-        && !events.lock().unwrap().iter().any(|e| matches!(e, IdeEvent::RunExited { .. }))
-    {
+    while Instant::now() < deadline && !events.lock().unwrap().iter().any(|e| matches!(e, IdeEvent::RunExited { .. })) {
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
     let exit = events.lock().unwrap().iter().find_map(|e| match e {
@@ -209,7 +210,10 @@ async fn the_servers_import_again_when_the_toolchain_jdk_is_installed() {
         _ => None,
     });
     let output = out.lock().unwrap().clone();
-    println!("gradle build exit {exit:?}; last lines:\n{}", output.lines().rev().take(6).collect::<Vec<_>>().join("\n"));
+    println!(
+        "gradle build exit {exit:?}; last lines:\n{}",
+        output.lines().rev().take(6).collect::<Vec<_>>().join("\n")
+    );
     assert_eq!(exit, Some(Some(0)), "{output}");
 
     let tax = root.join(java);
@@ -231,9 +235,13 @@ async fn the_servers_import_again_when_the_toolchain_jdk_is_installed() {
         }
         tokio::time::sleep(Duration::from_secs(10)).await;
     }
-    println!("jdtls Definition of Money in TaxCalculator.java: {java_to:?}; unresolved diagnostics: {:?}", unresolved());
+    println!(
+        "jdtls Definition of Money in TaxCalculator.java: {java_to:?}; unresolved diagnostics: {:?}",
+        unresolved()
+    );
     assert!(unresolved().is_some_and(|u| u.is_empty()), "Java does not see the Kotlin class");
-    let untracked: Vec<_> = std::fs::read_dir(root.join("core/model")).unwrap().flatten().map(|e| e.file_name()).collect();
+    let untracked: Vec<_> =
+        std::fs::read_dir(root.join("core/model")).unwrap().flatten().map(|e| e.file_name()).collect();
     println!("core/model entries: {untracked:?}");
     assert!(!untracked.iter().any(|n| n == "bin"), "jdtls wrote bin/");
 }
@@ -242,18 +250,24 @@ async fn the_servers_import_again_when_the_toolchain_jdk_is_installed() {
 fn kotlin_cpu() -> String {
     let out = std::process::Command::new("ps").args(["-A", "-o", "pid=,ppid=,%cpu=,time=,command="]).output().unwrap();
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
-    let rows: Vec<Vec<&str>> = text.lines().map(|l| l.split_whitespace().collect()).filter(|r: &Vec<&str>| r.len() > 4).collect();
+    let rows: Vec<Vec<&str>> =
+        text.lines().map(|l| l.split_whitespace().collect()).filter(|r: &Vec<&str>| r.len() > 4).collect();
     let id = |r: &Vec<&str>, i: usize| r[i].parse::<u32>().unwrap_or(0);
     let mut mine = vec![std::process::id()];
     loop {
-        let more: Vec<u32> = rows.iter().filter(|r| mine.contains(&id(r, 1)) && !mine.contains(&id(r, 0))).map(|r| id(r, 0)).collect();
+        let more: Vec<u32> =
+            rows.iter().filter(|r| mine.contains(&id(r, 1)) && !mine.contains(&id(r, 0))).map(|r| id(r, 0)).collect();
         if more.is_empty() {
             break;
         }
         mine.extend(more);
     }
     rows.iter()
-        .filter(|r| mine.contains(&id(r, 0)) && r[4..].iter().any(|w| w.contains("kotlin-server") || w.contains("intellij")) && !r[4..].iter().any(|w| w.contains("Daemon")))
+        .filter(|r| {
+            mine.contains(&id(r, 0))
+                && r[4..].iter().any(|w| w.contains("kotlin-server") || w.contains("intellij"))
+                && !r[4..].iter().any(|w| w.contains("Daemon"))
+        })
         .map(|r| format!("{}% {} pid {}", r[2], r[3], r[0]))
         .collect::<Vec<_>>()
         .join(" | ")
@@ -275,7 +289,8 @@ async fn kotlin_lsp_answers_implementations_usages_and_completion_after_the_jdk_
     while t0.elapsed() < Duration::from_secs(if with_jdtls { 100 } else { 40 }) {
         let _ = goto(&host, &root, kotlin, "Money(", "Money").await;
         if with_jdtls {
-            let _ = goto(&host, &root, "data/impl/src/main/java/shop/data/impl/TaxCalculator.java", "Money", "Money").await;
+            let _ =
+                goto(&host, &root, "data/impl/src/main/java/shop/data/impl/TaxCalculator.java", "Money", "Money").await;
         }
         tokio::time::sleep(Duration::from_secs(10)).await;
     }
@@ -294,7 +309,8 @@ async fn kotlin_lsp_answers_implementations_usages_and_completion_after_the_jdk_
         }
         println!("  +{:>3}s cpu {}", installed.elapsed().as_secs(), kotlin_cpu());
         if with_jdtls {
-            let _ = goto(&host, &root, "data/impl/src/main/java/shop/data/impl/TaxCalculator.java", "Money", "Money").await;
+            let _ =
+                goto(&host, &root, "data/impl/src/main/java/shop/data/impl/TaxCalculator.java", "Money", "Money").await;
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
     }
@@ -336,11 +352,22 @@ async fn kotlin_lsp_answers_implementations_usages_and_completion_after_the_jdk_
         );
         let t = Instant::now();
         let refs = ops::lsp::lsp_references(
-            &host, WINDOW, ide_core::RequestId::next(), DocId(info.id.0), at, true, false, false,
+            &host,
+            WINDOW,
+            ide_core::RequestId::next(),
+            DocId(info.id.0),
+            at,
+            true,
+            false,
+            false,
             ops::Channel::new(|_: ide_lsp::types::References| {}),
         )
         .await;
-        println!("user references while the gutter load runs: {} ms {:?}", t.elapsed().as_millis(), refs.map(|r| r.locations.len()).map_err(|e| e.to_string()));
+        println!(
+            "user references while the gutter load runs: {} ms {:?}",
+            t.elapsed().as_millis(),
+            refs.map(|r| r.locations.len()).map_err(|e| e.to_string())
+        );
         bulk.await.unwrap();
     }
     let settled = Instant::now();
@@ -372,18 +399,27 @@ async fn kotlin_lsp_answers_implementations_usages_and_completion_after_the_jdk_
         .await;
         let refs_ms = t.elapsed().as_millis();
         let t = Instant::now();
-        let comp = ops::lsp::lsp_completion(&host, WINDOW, ide_core::RequestId::next(), DocId(main.id.0), in_main, None).await;
+        let comp =
+            ops::lsp::lsp_completion(&host, WINDOW, ide_core::RequestId::next(), DocId(main.id.0), in_main, None).await;
         let comp_ms = t.elapsed().as_millis();
-        let names = |l: &[ide_core::Location]| l.iter().map(|l| l.path.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>();
+        let names = |l: &[ide_core::Location]| {
+            l.iter().map(|l| l.path.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>()
+        };
         let impl_found = impls.as_ref().map(|l| names(l)).map_err(|e| e.to_string());
         let refs_found = refs.as_ref().map(|r| r.locations.len()).map_err(|e| e.to_string());
-        let comp_found = comp.as_ref().map(|c| (c.items.len(), c.items.iter().any(|i| i.label.starts_with("Money")))).map_err(|e| e.to_string());
+        let comp_found = comp
+            .as_ref()
+            .map(|c| (c.items.len(), c.items.iter().any(|i| i.label.starts_with("Money"))))
+            .map_err(|e| e.to_string());
         println!(
             "round {round} at +{}s: implementation {impl_ms} ms {impl_found:?}; references {refs_ms} ms {refs_found:?}; completion {comp_ms} ms {comp_found:?}; cpu {}",
             installed.elapsed().as_secs(),
             kotlin_cpu()
         );
-        if impl_found.as_ref().is_ok_and(|n| n.len() >= 2) && refs_found.as_ref().is_ok_and(|n| *n >= 4) && comp_found.is_ok_and(|c| c.1) {
+        if impl_found.as_ref().is_ok_and(|n| n.len() >= 2)
+            && refs_found.as_ref().is_ok_and(|n| *n >= 4)
+            && comp_found.is_ok_and(|c| c.1)
+        {
             ok = true;
             break;
         }
@@ -422,7 +458,9 @@ async fn lens_load(host: &Arc<Host>, root: &Path) {
         for (line, content) in text.lines().enumerate() {
             let t = content.trim_start();
             for kw in ["class ", "interface ", "fun ", "object "] {
-                if let Some(at) = t.find(kw) && at < 40 {
+                if let Some(at) = t.find(kw)
+                    && at < 40
+                {
                     let col = content.len() - t.len() + at + kw.len();
                     jobs.push(Pos::new(line as u32, col as u32));
                     break;
@@ -482,21 +520,33 @@ async fn gutter_load(host: &Arc<Host>, root: &Path) {
             for (line, content) in text.lines().enumerate() {
                 let t = content.trim_start();
                 for kw in ["class ", "interface ", "fun ", "object "] {
-                    if let Some(at) = t.find(kw) && at < 40 {
+                    if let Some(at) = t.find(kw)
+                        && at < 40
+                    {
                         positions.push(Pos::new(line as u32, (content.len() - t.len() + at + kw.len()) as u32));
                         break;
                     }
                 }
             }
             let n = positions.len();
-            let _ = ops::lsp::lsp_implementations(&host, WINDOW, ide_core::RequestId::next(), DocId(info.id.0), positions).await;
+            let _ =
+                ops::lsp::lsp_implementations(&host, WINDOW, ide_core::RequestId::next(), DocId(info.id.0), positions)
+                    .await;
             n
         }
     };
     let asked: usize = futures::future::join_all(files.iter().cloned().map(one)).await.into_iter().sum();
-    println!("gutter load: {} files, {asked} implementation requests in {} s, cpu {}", files.len(), started.elapsed().as_secs(), kotlin_cpu());
+    println!(
+        "gutter load: {} files, {asked} implementation requests in {} s, cpu {}",
+        files.len(),
+        started.elapsed().as_secs(),
+        kotlin_cpu()
+    );
 }
 
 fn bin_dirs(root: &Path) -> usize {
-    ["app", "core/model", "core/util", "data/api", "data/impl", "feature/billing", "build-logic"].iter().filter(|m| root.join(m).join("bin").exists()).count()
+    ["app", "core/model", "core/util", "data/api", "data/impl", "feature/billing", "build-logic"]
+        .iter()
+        .filter(|m| root.join(m).join("bin").exists())
+        .count()
 }

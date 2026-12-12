@@ -984,7 +984,8 @@ mod tests {
     fn a_java_method_name_with_parameter_types_finds_the_kotlin_declaration() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("PaymentGateway.kt");
-        std::fs::write(&file, "interface PaymentGateway {\n    fun charge(orderId: String, amount: Money): Int\n}\n").unwrap();
+        std::fs::write(&file, "interface PaymentGateway {\n    fun charge(orderId: String, amount: Money): Int\n}\n")
+            .unwrap();
         let item = ide_lsp::types::HierarchyItem {
             name: "PaymentGateway".into(),
             kind: ide_core::SymbolKind::Interface,

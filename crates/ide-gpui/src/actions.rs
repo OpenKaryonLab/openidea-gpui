@@ -8,8 +8,8 @@ use crate::prompt::Level;
 use crate::quick::Item;
 use crate::workspace::Workspace;
 use gpui_kit::base::actions::{SelectDown, SelectLeft, SelectRight, SelectUp};
-use gpui_kit::base::input::{AddCursorAbove, AddCursorBelow, MoveHome, SelectToStartOfLine};
 use gpui_kit::base::input::Enter;
+use gpui_kit::base::input::{AddCursorAbove, AddCursorBelow, MoveHome, SelectToStartOfLine};
 use gpui_kit::component::input::{Copy, Cut, EditorState, IndentInline, Paste};
 use gpui_kit::*;
 use std::ops::Range;
@@ -602,7 +602,11 @@ pub fn toggle_case(t: &str, sels: &[Sel]) -> Option<Out> {
             continue;
         }
         shift += new.len() as isize - r.len() as isize;
-        out.push(if s.range().is_empty() { Sel { anchor: start, head: start + new.len() } } else { s.like(start..start + new.len()) });
+        out.push(if s.range().is_empty() {
+            Sel { anchor: start, head: start + new.len() }
+        } else {
+            s.like(start..start + new.len())
+        });
         edits.push((r.clone(), new));
     }
     (!edits.is_empty()).then_some(Out { edits, sels: out })
@@ -672,7 +676,9 @@ fn indent_above(t: &str, line: usize, tab: usize) -> usize {
 }
 
 fn columns(s: &str, tab: usize) -> usize {
-    s.chars().take_while(|c| matches!(c, ' ' | '\t')).fold(0, |col, c| if c == ' ' { col + 1 } else { col + tab - col % tab })
+    s.chars()
+        .take_while(|c| matches!(c, ' ' | '\t'))
+        .fold(0, |col, c| if c == ' ' { col + 1 } else { col + tab - col % tab })
 }
 
 /// Reformat on paste: the lines of `text` after the first move so the block starts at column `target`, keeping their
@@ -764,7 +770,11 @@ impl ClipHistory {
 /// A row of the history list: the first non-blank line, shortened, and the line count.
 pub fn clip_label(text: &str) -> String {
     let first = text.lines().find(|l| !l.trim().is_empty()).map_or("", str::trim);
-    let first = if first.chars().count() > 80 { format!("{}\u{2026}", first.chars().take(79).collect::<String>()) } else { first.to_owned() };
+    let first = if first.chars().count() > 80 {
+        format!("{}\u{2026}", first.chars().take(79).collect::<String>())
+    } else {
+        first.to_owned()
+    };
     let n = text.lines().count();
     let first = if first.is_empty() { "(whitespace)".to_owned() } else { first };
     if n > 1 { format!("{first}  ({n} lines)") } else { first }
@@ -818,7 +828,14 @@ pub fn plan_paste(
 }
 
 /// Puts `text` into the editor like Paste. False when the kit's own paste should do it.
-fn paste_text(view: &mut DocView, text: &str, linewise: bool, force: bool, w: &mut Window, cx: &mut Context<DocView>) -> bool {
+fn paste_text(
+    view: &mut DocView,
+    text: &str,
+    linewise: bool,
+    force: bool,
+    w: &mut Window,
+    cx: &mut Context<DocView>,
+) -> bool {
     let state = view.state.clone();
     let (doc, sels) = {
         let s = state.read(cx);
@@ -1482,149 +1499,144 @@ pub fn attach(root: Div, cx: &mut Context<DocView>) -> Div {
         cx.notify();
     }))
     .on_action(cx.listener(|this, _: &DuplicateLine, w, cx| edit(this, w, cx, |t, s, _| Some(duplicate(t, s)))))
-        .on_action(cx.listener(|this, _: &DeleteLine, w, cx| edit(this, w, cx, |t, s, _| delete_lines(t, s))))
-        .on_action(cx.listener(|this, _: &MoveLineUp, w, cx| edit(this, w, cx, |t, s, _| move_lines(t, s, true))))
-        .on_action(cx.listener(|this, _: &MoveLineDown, w, cx| edit(this, w, cx, |t, s, _| move_lines(t, s, false))))
-        .on_action(
-            cx.listener(|this, _: &MoveStatementUp, w, cx| edit(this, w, cx, |t, s, _| move_statement(t, s, true))),
-        )
-        .on_action(
-            cx.listener(|this, _: &MoveStatementDown, w, cx| edit(this, w, cx, |t, s, _| move_statement(t, s, false))),
-        )
-        .on_action(cx.listener(|this, _: &CommentLine, w, cx| edit(this, w, cx, |t, s, l| comment(t, s, l, false))))
-        .on_action(cx.listener(|this, _: &CommentBlock, w, cx| edit(this, w, cx, |t, s, l| comment(t, s, l, true))))
-        .on_action(cx.listener(|this, _: &ExtendSelection, w, cx| extend(this, true, w, cx)))
-        .on_action(cx.listener(|this, _: &ShrinkSelection, w, cx| extend(this, false, w, cx)))
-        .on_action(cx.listener(|this, _: &AddNextOccurrence, _, cx| occurrences(this, cx, false)))
-        .on_action(cx.listener(|this, _: &SelectAllOccurrences, _, cx| occurrences(this, cx, true)))
-        .on_action(cx.listener(|this, _: &UnselectOccurrence, _, cx| {
-            let state = this.state.clone();
-            let sels = selections(state.read(cx));
-            if let Some(list) = crate::carets::unselect(&sels) {
-                state.update(cx, |s, cx| set_selections(s, &list, cx));
-            }
-        }))
-        .on_action(cx.listener(|this, _: &FoldAll, _, cx| this.state.update(cx, |s, cx| s.fold_all(cx))))
-        .on_action(cx.listener(|this, _: &UnfoldAll, _, cx| this.state.update(cx, |s, cx| s.unfold_all(cx))))
-        .on_action(cx.listener(|this, _: &ToggleColumnMode, _, cx| {
-            this.block = None;
-            this.state.update(cx, |s, cx| s.set_column_mode(!s.is_column_mode(), cx));
-        }))
-        .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, _, _| {
-            this.chord.modifiers(ev.modifiers.alt, std::time::Instant::now());
-        }))
-        .capture_action(cx.listener(|this, _: &ExtendSelection, w, cx| {
-            if !this.focused(w, cx) {
-                return;
-            }
-            if this.chord.armed() {
-                w.dispatch_action(AddCursorAbove.boxed_clone(), cx);
-                cx.stop_propagation();
-            }
-        }))
-        .capture_action(cx.listener(|this, _: &ShrinkSelection, w, cx| {
-            if !this.focused(w, cx) {
-                return;
-            }
-            if this.chord.armed() {
-                w.dispatch_action(AddCursorBelow.boxed_clone(), cx);
-                cx.stop_propagation();
-            }
-        }))
-        .capture_action(cx.listener(|this, _: &MoveHome, w, cx| {
-            if home(this, false, w, cx) {
-                cx.stop_propagation();
-            }
-        }))
-        .capture_action(cx.listener(|this, _: &SelectToStartOfLine, w, cx| {
-            if home(this, true, w, cx) {
-                cx.stop_propagation();
-            }
-        }))
-        .capture_action(cx.listener(|this, _: &SelectUp, w, cx| {
-            if !this.focused(w, cx) {
-                return;
-            }
-            this.column_key(-1, 0, cx)
-        }))
-        .capture_action(cx.listener(|this, _: &SelectDown, w, cx| {
-            if !this.focused(w, cx) {
-                return;
-            }
-            this.column_key(1, 0, cx)
-        }))
-        .capture_action(cx.listener(|this, _: &SelectLeft, w, cx| {
-            if !this.focused(w, cx) {
-                return;
-            }
-            this.column_key(0, -1, cx)
-        }))
-        .capture_action(cx.listener(|this, _: &SelectRight, w, cx| {
-            if !this.focused(w, cx) {
-                return;
-            }
-            this.column_key(0, 1, cx)
-        }))
-        .on_action(cx.listener(|this, _: &CaretsToLineEnds, _, cx| {
-            let state = this.state.clone();
-            let (text, main) = {
-                let s = state.read(cx);
-                (s.text().to_string(), selections(s)[0])
-            };
-            let sels: Vec<Sel> = line_end_carets(&text, main).into_iter().map(Sel::caret).collect();
-            state.update(cx, |s, cx| set_selections(s, &sels, cx));
-        }))
-        .on_action(cx.listener(|this, _: &FindNext, _, cx| crate::find::step(this, true, cx)))
-        .on_action(cx.listener(|this, _: &FindPrevious, _, cx| crate::find::step(this, false, cx)))
-        .on_action(cx.listener(|this, _: &crate::find::FindInFile, w, cx| crate::find::open(this, false, w, cx)))
-        .on_action(cx.listener(|this, _: &crate::find::ReplaceInFile, w, cx| crate::find::open(this, true, w, cx)))
-        .on_action(cx.listener(|this, _: &OptimizeImports, w, cx| optimize_imports(this, w, cx)))
-        .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, w, cx| {
-            if !this.focused(w, cx) {
-                return;
-            }
-            let m = ev.keystroke.modifiers;
-            let ch = ev.keystroke.key_char.as_deref().and_then(|c| c.chars().next());
-            if m.control || m.alt || m.platform || this.read_only {
-                return;
-            }
-            let Some(ch) = ch.filter(|c| matches!(c, '(' | '[' | '{' | '"' | '\'' | '`')) else { return };
-            let state = this.state.clone();
-            let sels = selections(state.read(cx));
-            if sels.iter().any(|s| s.range().is_empty()) {
-                return;
-            }
-            let text = state.read(cx).text().to_string();
-            if let Some(out) = surround(&text, &sels, ch) {
-                state.update(cx, |s, cx| apply(s, out, w, cx));
-                cx.stop_propagation();
-            }
-        }))
-        .capture_action(cx.listener(|this, _: &IndentInline, w, cx| {
-            if !this.focused(w, cx) {
-                return;
-            }
-            let state = this.state.clone();
-            let (text, sels) = {
-                let s = state.read(cx);
-                (s.text().clone(), selections(s))
-            };
-            let to: Option<Vec<Sel>> = sels
-                .iter()
-                .map(|s| {
-                    let mut around = text.chars_at(s.head);
-                    let before = around.clone().reversed().next();
-                    s.range()
-                        .is_empty()
-                        .then(|| tab_out(before, around.next()).map(|w| Sel::caret(s.head + w)))
-                        .flatten()
-                })
-                .collect();
-            if let Some(list) = to {
-                state.update(cx, |s, cx| set_selections(s, &list, cx));
-                cx.stop_propagation();
-            }
-        }))
+    .on_action(cx.listener(|this, _: &DeleteLine, w, cx| edit(this, w, cx, |t, s, _| delete_lines(t, s))))
+    .on_action(cx.listener(|this, _: &MoveLineUp, w, cx| edit(this, w, cx, |t, s, _| move_lines(t, s, true))))
+    .on_action(cx.listener(|this, _: &MoveLineDown, w, cx| edit(this, w, cx, |t, s, _| move_lines(t, s, false))))
+    .on_action(cx.listener(|this, _: &MoveStatementUp, w, cx| edit(this, w, cx, |t, s, _| move_statement(t, s, true))))
+    .on_action(
+        cx.listener(|this, _: &MoveStatementDown, w, cx| edit(this, w, cx, |t, s, _| move_statement(t, s, false))),
+    )
+    .on_action(cx.listener(|this, _: &CommentLine, w, cx| edit(this, w, cx, |t, s, l| comment(t, s, l, false))))
+    .on_action(cx.listener(|this, _: &CommentBlock, w, cx| edit(this, w, cx, |t, s, l| comment(t, s, l, true))))
+    .on_action(cx.listener(|this, _: &ExtendSelection, w, cx| extend(this, true, w, cx)))
+    .on_action(cx.listener(|this, _: &ShrinkSelection, w, cx| extend(this, false, w, cx)))
+    .on_action(cx.listener(|this, _: &AddNextOccurrence, _, cx| occurrences(this, cx, false)))
+    .on_action(cx.listener(|this, _: &SelectAllOccurrences, _, cx| occurrences(this, cx, true)))
+    .on_action(cx.listener(|this, _: &UnselectOccurrence, _, cx| {
+        let state = this.state.clone();
+        let sels = selections(state.read(cx));
+        if let Some(list) = crate::carets::unselect(&sels) {
+            state.update(cx, |s, cx| set_selections(s, &list, cx));
+        }
+    }))
+    .on_action(cx.listener(|this, _: &FoldAll, _, cx| this.state.update(cx, |s, cx| s.fold_all(cx))))
+    .on_action(cx.listener(|this, _: &UnfoldAll, _, cx| this.state.update(cx, |s, cx| s.unfold_all(cx))))
+    .on_action(cx.listener(|this, _: &ToggleColumnMode, _, cx| {
+        this.block = None;
+        this.state.update(cx, |s, cx| s.set_column_mode(!s.is_column_mode(), cx));
+    }))
+    .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, _, _| {
+        this.chord.modifiers(ev.modifiers.alt, std::time::Instant::now());
+    }))
+    .capture_action(cx.listener(|this, _: &ExtendSelection, w, cx| {
+        if !this.focused(w, cx) {
+            return;
+        }
+        if this.chord.armed() {
+            w.dispatch_action(AddCursorAbove.boxed_clone(), cx);
+            cx.stop_propagation();
+        }
+    }))
+    .capture_action(cx.listener(|this, _: &ShrinkSelection, w, cx| {
+        if !this.focused(w, cx) {
+            return;
+        }
+        if this.chord.armed() {
+            w.dispatch_action(AddCursorBelow.boxed_clone(), cx);
+            cx.stop_propagation();
+        }
+    }))
+    .capture_action(cx.listener(|this, _: &MoveHome, w, cx| {
+        if home(this, false, w, cx) {
+            cx.stop_propagation();
+        }
+    }))
+    .capture_action(cx.listener(|this, _: &SelectToStartOfLine, w, cx| {
+        if home(this, true, w, cx) {
+            cx.stop_propagation();
+        }
+    }))
+    .capture_action(cx.listener(|this, _: &SelectUp, w, cx| {
+        if !this.focused(w, cx) {
+            return;
+        }
+        this.column_key(-1, 0, cx)
+    }))
+    .capture_action(cx.listener(|this, _: &SelectDown, w, cx| {
+        if !this.focused(w, cx) {
+            return;
+        }
+        this.column_key(1, 0, cx)
+    }))
+    .capture_action(cx.listener(|this, _: &SelectLeft, w, cx| {
+        if !this.focused(w, cx) {
+            return;
+        }
+        this.column_key(0, -1, cx)
+    }))
+    .capture_action(cx.listener(|this, _: &SelectRight, w, cx| {
+        if !this.focused(w, cx) {
+            return;
+        }
+        this.column_key(0, 1, cx)
+    }))
+    .on_action(cx.listener(|this, _: &CaretsToLineEnds, _, cx| {
+        let state = this.state.clone();
+        let (text, main) = {
+            let s = state.read(cx);
+            (s.text().to_string(), selections(s)[0])
+        };
+        let sels: Vec<Sel> = line_end_carets(&text, main).into_iter().map(Sel::caret).collect();
+        state.update(cx, |s, cx| set_selections(s, &sels, cx));
+    }))
+    .on_action(cx.listener(|this, _: &FindNext, _, cx| crate::find::step(this, true, cx)))
+    .on_action(cx.listener(|this, _: &FindPrevious, _, cx| crate::find::step(this, false, cx)))
+    .on_action(cx.listener(|this, _: &crate::find::FindInFile, w, cx| crate::find::open(this, false, w, cx)))
+    .on_action(cx.listener(|this, _: &crate::find::ReplaceInFile, w, cx| crate::find::open(this, true, w, cx)))
+    .on_action(cx.listener(|this, _: &OptimizeImports, w, cx| optimize_imports(this, w, cx)))
+    .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, w, cx| {
+        if !this.focused(w, cx) {
+            return;
+        }
+        let m = ev.keystroke.modifiers;
+        let ch = ev.keystroke.key_char.as_deref().and_then(|c| c.chars().next());
+        if m.control || m.alt || m.platform || this.read_only {
+            return;
+        }
+        let Some(ch) = ch.filter(|c| matches!(c, '(' | '[' | '{' | '"' | '\'' | '`')) else { return };
+        let state = this.state.clone();
+        let sels = selections(state.read(cx));
+        if sels.iter().any(|s| s.range().is_empty()) {
+            return;
+        }
+        let text = state.read(cx).text().to_string();
+        if let Some(out) = surround(&text, &sels, ch) {
+            state.update(cx, |s, cx| apply(s, out, w, cx));
+            cx.stop_propagation();
+        }
+    }))
+    .capture_action(cx.listener(|this, _: &IndentInline, w, cx| {
+        if !this.focused(w, cx) {
+            return;
+        }
+        let state = this.state.clone();
+        let (text, sels) = {
+            let s = state.read(cx);
+            (s.text().clone(), selections(s))
+        };
+        let to: Option<Vec<Sel>> = sels
+            .iter()
+            .map(|s| {
+                let mut around = text.chars_at(s.head);
+                let before = around.clone().reversed().next();
+                s.range().is_empty().then(|| tab_out(before, around.next()).map(|w| Sel::caret(s.head + w))).flatten()
+            })
+            .collect();
+        if let Some(list) = to {
+            state.update(cx, |s, cx| set_selections(s, &list, cx));
+            cx.stop_propagation();
+        }
+    }))
 }
 
 /// cmd-F12: the symbols of the active file in the quick list.
@@ -1891,7 +1903,9 @@ mod tests {
 
     #[test]
     fn start_new_line_keeps_the_line_indent_from_any_column() {
-        let same = |at: usize| "  ab\ncd"[..at].rsplit('\n').next().map(|l| l[..l.len() - l.trim_start().len()].to_owned()).unwrap();
+        let same = |at: usize| {
+            "  ab\ncd"[..at].rsplit('\n').next().map(|l| l[..l.len() - l.trim_start().len()].to_owned()).unwrap()
+        };
         let o = start_new_line("  ab\ncd", &[caret(3)], &same);
         assert_eq!(run("  ab\ncd", &o), "  ab\n  \ncd");
         assert_eq!(o.sels, [caret(7)]);
@@ -1977,7 +1991,10 @@ mod tests {
 
     #[test]
     fn copied_lines_are_selected_and_selections_join_in_document_order() {
-        assert_eq!(copied_selection("ab\ncd", &[caret(1), caret(4)]), [Sel { anchor: 0, head: 3 }, Sel { anchor: 3, head: 5 }]);
+        assert_eq!(
+            copied_selection("ab\ncd", &[caret(1), caret(4)]),
+            [Sel { anchor: 0, head: 3 }, Sel { anchor: 3, head: 5 }]
+        );
         let t = "one two three";
         let sels = [Sel { anchor: 8, head: 13 }, Sel { anchor: 0, head: 3 }];
         assert_eq!(selected_text(t, &sels), "one\nthree");

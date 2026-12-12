@@ -309,7 +309,8 @@ impl Repo {
         }
         let mut args = vec!["fetch", "--progress", "--no-tags", "--", remote];
         args.extend(refspecs.iter().map(String::as_str));
-        let env: Vec<(&str, &std::ffi::OsStr)> = env.iter().map(|(k, v)| (k.as_str(), std::ffi::OsStr::new(v))).collect();
+        let env: Vec<(&str, &std::ffi::OsStr)> =
+            env.iter().map(|(k, v)| (k.as_str(), std::ffi::OsStr::new(v))).collect();
         cli::run_streaming_env(self.root(), &args, &env, cancel, on_output)
     }
 

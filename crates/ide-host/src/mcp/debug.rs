@@ -786,7 +786,8 @@ Use a returned `id` as `threadId` for `xdebug_get_stack` and the frame tools. Re
             // The stack is fetched only for the returned page, so frameCount stays cheap.
             let mut values = Vec::new();
             for t in threads.iter().skip(page.offset).take(page.limit) {
-                let count = ops::debug::debug_stack_trace(&call.host(), id, t.id, None).await.map(|f| f.len()).unwrap_or(0);
+                let count =
+                    ops::debug::debug_stack_trace(&call.host(), id, t.id, None).await.map(|f| f.len()).unwrap_or(0);
                 values.push(json!({
                     "id": t.id.to_string(),
                     "name": t.name,

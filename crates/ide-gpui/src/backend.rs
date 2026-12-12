@@ -157,9 +157,9 @@ impl Core {
         self.runtime.spawn(async move {
             core.host.automations.stop();
             let labels = core.labels.lock().map(|l| l.clone()).unwrap_or_default();
-            labels.iter().for_each(|label| {
-                core.host.close_project_detached_with(label, ide_agent::AgentShutdownReason::Quit)
-            });
+            labels
+                .iter()
+                .for_each(|label| core.host.close_project_detached_with(label, ide_agent::AgentShutdownReason::Quit));
             let stop = async {
                 core.host.wait_closes().await;
                 core.host.shutdown().await;
@@ -297,8 +297,11 @@ async fn watch_settings(core: Arc<Core>, label: Arc<str>, tx: UnboundedSender<Ta
         for key in ["mcpServer", "agents", "terminal", "languages.typescript.watchProblems"] {
             ide_host::ops::project::apply_setting(&core.host, &label, key);
         }
-        tx.unbounded_send((label.clone(), BackendEvent::Ide(IdeEvent::SettingsChanged { key: "settings.toml".into() })))
-            .ok();
+        tx.unbounded_send((
+            label.clone(),
+            BackendEvent::Ide(IdeEvent::SettingsChanged { key: "settings.toml".into() }),
+        ))
+        .ok();
     }
 }
 
@@ -597,7 +600,7 @@ pub fn is_gradle(root: &Path) -> bool {
 
 #[cfg(test)]
 mod adopt_old_dir_tests {
-    use super::{adopt_old_dir, IDENTITY, IDENTITY_0_1_0};
+    use super::{IDENTITY, IDENTITY_0_1_0, adopt_old_dir};
 
     #[test]
     fn moves_old_when_new_is_missing() {

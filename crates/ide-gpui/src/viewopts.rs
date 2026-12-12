@@ -5,8 +5,8 @@ use crate::theme::metrics;
 use crate::workspace::Workspace;
 use gpui_kit::component::input::{EditorState, WrappingIndent};
 use gpui_kit::{App, Context, Entity, EntityId, Global, Pixels, Window, actions, px};
-use std::collections::{HashMap, HashSet};
 use ide_core::settings::Settings;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 actions!(

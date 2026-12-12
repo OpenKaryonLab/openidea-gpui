@@ -42,11 +42,7 @@ fn targets(reported: &[ReportedProject], class_paths: &[String]) -> Vec<Target> 
                 .filter_map(|base| dunce::canonicalize(Path::new(&p.dir).join(base).join(&set.name)).ok())
                 .find(|folder| entries.contains(folder))?;
             let project = if p.path == ":" { "" } else { p.path.as_str() };
-            Some(Target {
-                task: format!("{project}:{}", resources.task),
-                output: PathBuf::from(&resources.dir),
-                jdtls,
-            })
+            Some(Target { task: format!("{project}:{}", resources.task), output: PathBuf::from(&resources.dir), jdtls })
         })
         .collect()
 }

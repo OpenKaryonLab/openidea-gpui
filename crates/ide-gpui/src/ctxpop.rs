@@ -350,7 +350,9 @@ pub fn menu(
     let body = frame(rows(prefix, prefix, "", &[], list, &pick, cx), cx)
         .id(SharedString::from(format!("{prefix}-scroll")))
         .track_scroll(&scroll)
-        .when(list.iter().filter(|r| !matches!(r, Row::Sep)).count() > LONG_MENU, |d| d.max_h(px(LONG_MENU as f32 * 28. + 8.)).overflow_y_scroll())
+        .when(list.iter().filter(|r| !matches!(r, Row::Sep)).count() > LONG_MENU, |d| {
+            d.max_h(px(LONG_MENU as f32 * 28. + 8.)).overflow_y_scroll()
+        })
         .on_mouse_down_out(move |event, window, cx| {
             if event.button != MouseButton::Left {
                 on_press(window, cx)

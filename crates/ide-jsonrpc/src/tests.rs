@@ -574,7 +574,8 @@ async fn a_launcher_that_exits_takes_the_server_it_started_along() {
     let dir = tempfile::tempdir().unwrap();
     let pidfile = dir.path().join("pid");
     let script = format!("sleep 300 & echo $! > {}; exit 0", pidfile.display());
-    let peer = Peer::spawn("sh", &["-c".into(), script], dir.path(), &[], Arc::new(NoopHandler), Box::new(|_| {})).unwrap();
+    let peer =
+        Peer::spawn("sh", &["-c".into(), script], dir.path(), &[], Arc::new(NoopHandler), Box::new(|_| {})).unwrap();
     eventually(|| std::fs::read_to_string(&pidfile).is_ok_and(|p| p.ends_with('\n'))).await;
     let pid: u32 = std::fs::read_to_string(&pidfile).unwrap().trim().parse().unwrap();
     peer.exited().await;

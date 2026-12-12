@@ -226,14 +226,12 @@ async fn kotlin_completion_carries_its_edit_and_import() {
         tokio::time::sleep(Duration::from_secs(10)).await;
     }
     let mut all = Vec::new();
-    for (line_has, word, label) in
-        [
-            ("fun a()", "repo.al", "all"),
-            ("fun b(", "BigDecim", "BigDecimal"),
-            ("fun c(", "LocalDa", "LocalDate"),
-            ("fun d(", "repo.sav", "save"),
-        ]
-    {
+    for (line_has, word, label) in [
+        ("fun a()", "repo.al", "all"),
+        ("fun b(", "BigDecim", "BigDecimal"),
+        ("fun c(", "LocalDa", "LocalDate"),
+        ("fun d(", "repo.sav", "save"),
+    ] {
         let (doc, at) = offset(&host, &root, file, line_has, word).await;
         let at = Pos::new(at.line, at.col + word.encode_utf16().count() as u32);
         let mut found = None;
@@ -246,7 +244,10 @@ async fn kotlin_completion_carries_its_edit_and_import() {
             }
         }
         let item = found.unwrap_or_else(|| panic!("no {label}"));
-        println!("ITEM {label}: detail={:?} label_detail={:?} description={:?}", item.detail, item.label_detail, item.label_description);
+        println!(
+            "ITEM {label}: detail={:?} label_detail={:?} description={:?}",
+            item.detail, item.label_detail, item.label_description
+        );
         let command = item.command.clone().expect("the item's command");
         assert!(item.insert_text.is_empty(), "{item:?}");
         ops::lsp::lsp_execute_command(&host, WINDOW, doc, command).await.unwrap();
@@ -298,8 +299,18 @@ async fn library_targets_open_as_virtual_documents() {
         let uri = target.path.display().to_string();
         let opened = ops::doc::doc_open_virtual(&host, WINDOW, uri.clone()).await.unwrap();
         let shown = ops::lsp::lsp_virtual_document(&host, WINDOW, uri.clone()).await.unwrap();
-        println!("LIB {word}: {uri} read_only={} decompiled={} title={} len={}", opened.read_only, shown.decompiled, shown.title, shown.text.len());
-        assert!(opened.read_only && opened.text.contains(expect), "{word}: {}", &opened.text[..opened.text.len().min(300)]);
+        println!(
+            "LIB {word}: {uri} read_only={} decompiled={} title={} len={}",
+            opened.read_only,
+            shown.decompiled,
+            shown.title,
+            shown.text.len()
+        );
+        assert!(
+            opened.read_only && opened.text.contains(expect),
+            "{word}: {}",
+            &opened.text[..opened.text.len().min(300)]
+        );
     }
 }
 
@@ -308,7 +319,8 @@ async fn library_targets_open_as_virtual_documents() {
 async fn pull_up_moves_a_method_to_the_superclass() {
     let Fixture { root, host, _tmp, .. } = start().await;
     let dir = "data/impl/src/main/java/shop/data/impl";
-    std::fs::write(root.join(dir).join("Base.java"), "package shop.data.impl;\n\npublic abstract class Base {\n}\n").unwrap();
+    std::fs::write(root.join(dir).join("Base.java"), "package shop.data.impl;\n\npublic abstract class Base {\n}\n")
+        .unwrap();
     let child = "package shop.data.impl;\n\npublic class Child extends Base {\n    int count() {\n        return 1;\n    }\n}\n";
     std::fs::write(root.join(dir).join("Child.java"), child).unwrap();
     ops::doc::doc_open(&host, WINDOW, root.join(dir).join("Base.java")).await.unwrap();
@@ -388,9 +400,10 @@ async fn change_signature_renames_a_method_and_its_call() {
     }
     let (doc, at, mut info) = found.expect("the signature of count");
     info.method_name = "total".into();
-    let refactored = ops::lsp::lsp_change_signature(&host, WINDOW, ide_core::RequestId::next(), doc, at, info, false, None)
-        .await
-        .unwrap();
+    let refactored =
+        ops::lsp::lsp_change_signature(&host, WINDOW, ide_core::RequestId::next(), doc, at, info, false, None)
+            .await
+            .unwrap();
     println!("PROBLEMS {:?}", refactored.problems);
     ops::lsp::apply_workspace_edit(&host, WINDOW, refactored.edit.expect("an edit")).await.unwrap();
     let opened = ops::doc::doc_open(&host, WINDOW, root.join(&file)).await.unwrap();
@@ -401,13 +414,9 @@ async fn change_signature_renames_a_method_and_its_call() {
 
 fn jdtls_unresolved(events: &Mutex<Vec<IdeEvent>>, path: &Path) -> Option<Vec<String>> {
     events.lock().unwrap().iter().rev().find_map(|e| match e {
-        IdeEvent::Diagnostics { path: p, source, items } if **p == *path && source == "jdtls" => Some(
-            items
-                .iter()
-                .map(|d| d.message.clone())
-                .filter(|m| m.contains("cannot be resolved"))
-                .collect(),
-        ),
+        IdeEvent::Diagnostics { path: p, source, items } if **p == *path && source == "jdtls" => {
+            Some(items.iter().map(|d| d.message.clone()).filter(|m| m.contains("cannot be resolved")).collect())
+        }
         _ => None,
     })
 }
@@ -439,7 +448,12 @@ async fn wait_for_kotlin(host: &Host, root: &Path, deadline: Instant) {
 }
 
 /// Unresolved Java names of `JAVA_FILES` and the supertypes of LedgerPaymentGateway, until both are right.
-async fn java_sees_kotlin(host: &Host, root: &Path, events: &Mutex<Vec<IdeEvent>>, deadline: Instant) -> (Vec<String>, Vec<String>) {
+async fn java_sees_kotlin(
+    host: &Host,
+    root: &Path,
+    events: &Mutex<Vec<IdeEvent>>,
+    deadline: Instant,
+) -> (Vec<String>, Vec<String>) {
     let (mut unresolved, mut supers) = (Vec::new(), Vec::new());
     while Instant::now() < deadline {
         unresolved = JAVA_FILES
@@ -594,7 +608,11 @@ async fn plain_rename_of_a_java_method_renames_its_kotlin_calls() {
     let mut renamed = None;
     while Instant::now() < deadline && renamed.is_none() {
         match ops::lsp::lsp_rename(&host, WINDOW, ide_core::RequestId::next(), doc, at, "taxOf".into()).await {
-            Ok(r) if r.edit.files.iter().any(|f| matches!(f, ide_core::FileEdit::Edit { path, .. } if path.ends_with("TaxedTotals.kt"))) => {
+            Ok(r)
+                if r.edit.files.iter().any(
+                    |f| matches!(f, ide_core::FileEdit::Edit { path, .. } if path.ends_with("TaxedTotals.kt")),
+                ) =>
+            {
                 renamed = Some(r)
             }
             other => {
@@ -618,12 +636,18 @@ async fn kotlin_buffer_with_unsaved_edits_is_renamed_where_the_text_is() {
     let deadline = Instant::now() + Duration::from_secs(600);
     let (doc, at) = ready_taxfor(&host, &root, deadline).await;
     let opened = ops::doc::doc_open(&host, WINDOW, root.join(TAXED)).await.unwrap();
-    let changes = ide_core::ChangeSet { changes: vec![ide_core::TextChange { from: 0, to: 0, insert: "// one\n// two\n// three\n".into() }] };
+    let changes = ide_core::ChangeSet {
+        changes: vec![ide_core::TextChange { from: 0, to: 0, insert: "// one\n// two\n// three\n".into() }],
+    };
     ops::doc::doc_edit(&host, WINDOW, opened.id, opened.version, changes).await.unwrap();
     let mut renamed = None;
     while Instant::now() < deadline && renamed.is_none() {
         match ops::lsp::lsp_rename(&host, WINDOW, ide_core::RequestId::next(), doc, at, "taxOf".into()).await {
-            Ok(r) if r.edit.files.iter().any(|f| matches!(f, ide_core::FileEdit::Edit { path, .. } if path.ends_with("TaxedTotals.kt"))) => {
+            Ok(r)
+                if r.edit.files.iter().any(
+                    |f| matches!(f, ide_core::FileEdit::Edit { path, .. } if path.ends_with("TaxedTotals.kt")),
+                ) =>
+            {
                 renamed = Some(r)
             }
             _ => tokio::time::sleep(Duration::from_secs(10)).await,
@@ -644,7 +668,8 @@ async fn change_signature_with_other_parameters_is_refused_while_kotlin_calls_th
     let (doc, at) = ready_taxfor(&host, &root, deadline).await;
     let mut result = None;
     while Instant::now() < deadline && result.is_none() {
-        let Ok(mut info) = ops::lsp::lsp_signature_info(&host, WINDOW, ide_core::RequestId::next(), doc, at).await else {
+        let Ok(mut info) = ops::lsp::lsp_signature_info(&host, WINDOW, ide_core::RequestId::next(), doc, at).await
+        else {
             tokio::time::sleep(Duration::from_secs(10)).await;
             continue;
         };
@@ -696,7 +721,10 @@ async fn kotlin_completion_marks_deprecated_members_and_has_kinds() {
         tokio::time::sleep(Duration::from_secs(5)).await;
     }
     for i in &items {
-        println!("LIST {}: kind={:?} dep={} ld={:?} desc={:?} det={:?}", i.label, i.kind, i.deprecated, i.label_detail, i.label_description, i.detail);
+        println!(
+            "LIST {}: kind={:?} dep={} ld={:?} desc={:?} det={:?}",
+            i.label, i.kind, i.deprecated, i.label_detail, i.label_description, i.detail
+        );
     }
     let mut resolved = Vec::new();
     for label in ["year", "getYear", "time", "after"] {

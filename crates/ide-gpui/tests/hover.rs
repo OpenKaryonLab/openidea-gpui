@@ -153,7 +153,9 @@ fn a_right_click_closes_the_hover_popup(cx: &mut TestAppContext) {
         })
     });
     assert!(state.read_with(&rig.cx, |s, _| s.hover_popover().is_some()));
-    let at = state.read_with(&rig.cx, |s, _| s.range_to_bounds(&(13..13)).unwrap().center() + gpui_kit::point(gpui_kit::px(150.), gpui_kit::px(0.)));
+    let at = state.read_with(&rig.cx, |s, _| {
+        s.range_to_bounds(&(13..13)).unwrap().center() + gpui_kit::point(gpui_kit::px(150.), gpui_kit::px(0.))
+    });
     rig.cx.simulate_mouse_down(at, gpui_kit::MouseButton::Right, Modifiers::none());
     rig.cx.simulate_mouse_up(at, gpui_kit::MouseButton::Right, Modifiers::none());
     rig.cx.run_until_parked();

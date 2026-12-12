@@ -153,13 +153,10 @@ impl Render for BreakpointsDialog {
         };
         let lines = rows.into_iter().enumerate().map(|(i, (path, bp))| {
             let line = bp.line;
-            let (toggle, remove, go, edit) = (
-                self.breakpoints.clone(),
-                self.breakpoints.clone(),
-                self.intel.clone(),
-                cx.entity().downgrade(),
-            );
-            let (toggle_path, remove_path, go_path, edit_path) = (path.clone(), path.clone(), path.clone(), path.clone());
+            let (toggle, remove, go, edit) =
+                (self.breakpoints.clone(), self.breakpoints.clone(), self.intel.clone(), cx.entity().downgrade());
+            let (toggle_path, remove_path, go_path, edit_path) =
+                (path.clone(), path.clone(), path.clone(), path.clone());
             let detail = [
                 bp.condition.as_deref().filter(|c| !c.is_empty()).map(|c| format!("if {c}")),
                 bp.hit_condition.as_deref().filter(|c| !c.is_empty()).map(|c| format!("hits {c}")),
@@ -180,14 +177,12 @@ impl Render for BreakpointsDialog {
                     toggle.update(cx, |b, cx| b.update(&toggle_path, line, |b| b.enabled = !b.enabled, cx))
                 }))
                 .child(
-                    div()
-                        .id(("bpd-go", i))
-                        .cursor_pointer()
-                        .child(format!("{}:{}", short(&path), line + 1))
-                        .on_click(move |_, _, cx| {
+                    div().id(("bpd-go", i)).cursor_pointer().child(format!("{}:{}", short(&path), line + 1)).on_click(
+                        move |_, _, cx| {
                             let (p, pos) = (go_path.clone(), Pos::new(line, 0));
                             go.update(cx, |i, cx| i.open(p, Some(pos), cx))
-                        }),
+                        },
+                    ),
                 )
                 .child(div().flex_1().truncate().text_color(theme.muted_foreground).child(detail))
                 .child(div().id(("bpd-edit", i)).cursor_pointer().child("Edit").on_click(move |_, window, cx| {
@@ -196,9 +191,12 @@ impl Render for BreakpointsDialog {
                     }
                 }))
                 .child(
-                    div().id(("bpd-rm", i)).debug_selector(move || format!("bpd-rm-{i}")).cursor_pointer().child("\u{00d7}").on_click(move |_, _, cx| {
-                        remove.update(cx, |b, cx| b.remove(&remove_path, line, cx))
-                    }),
+                    div()
+                        .id(("bpd-rm", i))
+                        .debug_selector(move || format!("bpd-rm-{i}"))
+                        .cursor_pointer()
+                        .child("\u{00d7}")
+                        .on_click(move |_, _, cx| remove.update(cx, |b, cx| b.remove(&remove_path, line, cx))),
                 )
         });
         let empty = self.breakpoints.read(cx).all().next().is_none();
@@ -287,12 +285,12 @@ impl Render for BreakpointsDialog {
                 let (id, on) = (f.filter.clone(), self.enabled(&f.filter, f.default, cx));
                 div()
                     .debug_selector(move || format!("bpd-filter-{i}"))
-                    .child(
-                        Checkbox::new(("bpd-filter", i))
-                            .label(f.label.clone())
-                            .checked(on)
-                            .on_click(cx.listener(move |this, _, _, cx| { let id = id.clone(); this.debugger.update(cx, |d, cx| d.set_exception_choice(&id, !on, cx)) })),
-                    )
+                    .child(Checkbox::new(("bpd-filter", i)).label(f.label.clone()).checked(on).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            let id = id.clone();
+                            this.debugger.update(cx, |d, cx| d.set_exception_choice(&id, !on, cx))
+                        },
+                    )))
                     .into_any_element()
             })
             .collect();
@@ -401,6 +399,12 @@ impl Render for BreakpointsDialog {
                 )
             })
             .children(exceptions)
-            .children(self.debugger.read(cx).exception_error().map(|e| e.to_owned()).map(|e| div().text_color(theme.danger).child(e)))
+            .children(
+                self.debugger
+                    .read(cx)
+                    .exception_error()
+                    .map(|e| e.to_owned())
+                    .map(|e| div().text_color(theme.danger).child(e)),
+            )
     }
 }

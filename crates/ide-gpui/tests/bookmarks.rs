@@ -247,7 +247,8 @@ fn named_lists_are_made_renamed_given_a_default_and_deleted_from_the_window(cx: 
     rig.cx.update(|_, cx| store.update(cx, |b, cx| b.toggle(std::path::Path::new("/p/a.txt"), 0, "x", None, cx)));
     rig.cx.update(|_, cx| rig.ws.update(cx, |w, cx| w.show_tool(ide_gpui::workspace::ToolId::Bookmarks, cx)));
     rig.cx.run_until_parked();
-    let names = |rig: &Rig| store.read_with(&rig.cx, |b, _| b.lists().iter().map(|l| l.name.clone()).collect::<Vec<_>>());
+    let names =
+        |rig: &Rig| store.read_with(&rig.cx, |b, _| b.lists().iter().map(|l| l.name.clone()).collect::<Vec<_>>());
     assert_eq!(names(&rig).len(), 1);
 
     right_click(&mut rig, "bookmark-list-0");

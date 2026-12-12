@@ -277,7 +277,8 @@ fn tool_dirs_come_before_path_for_requirements_and_steps() {
     use std::os::unix::fs::PermissionsExt;
     let bin = tempfile::tempdir().unwrap();
     let tool = bin.path().join("openidea-fake-tool");
-    std::fs::write(&tool, "#!/bin/sh\n[ \"$1\" = --version ] || echo 9.8.7 > from-tool-dirs.txt\necho 9.8.7\n").unwrap();
+    std::fs::write(&tool, "#!/bin/sh\n[ \"$1\" = --version ] || echo 9.8.7 > from-tool-dirs.txt\necho 9.8.7\n")
+        .unwrap();
     std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
     let def = failing_def(
         r#"

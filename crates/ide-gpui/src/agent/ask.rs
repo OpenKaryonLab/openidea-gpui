@@ -456,13 +456,17 @@ impl AgentPanel {
                 .gap_0p5()
                 .child(div().text_color(p.fg).child(label))
                 .when(!field.description.is_empty(), |d| {
-                    d.child(div().text_size(metrics::fs_small()).text_color(p.fg_muted).child(field.description.clone()))
+                    d.child(
+                        div().text_size(metrics::fs_small()).text_color(p.fg_muted).child(field.description.clone()),
+                    )
                 })
                 .child(control)
         });
         let submit_form = form.clone();
         card.children(fields)
-            .children(problem.clone().map(|text| div().text_size(metrics::fs_small()).text_color(p.fg_muted).child(text)))
+            .children(
+                problem.clone().map(|text| div().text_size(metrics::fs_small()).text_color(p.fg_muted).child(text)),
+            )
             .child(
                 div()
                     .flex()

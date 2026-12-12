@@ -1046,7 +1046,8 @@ mod tests {
 
     #[test]
     fn ftp_passwords_are_kept_apart_from_ssh_passwords_of_the_same_name() {
-        let server = |kind| DeploymentServer { id: "prod".into(), ssh_config: "prod".into(), kind, ..Default::default() };
+        let server =
+            |kind| DeploymentServer { id: "prod".into(), ssh_config: "prod".into(), kind, ..Default::default() };
         assert_eq!(secret_key(&server(DeploymentType::Sftp)), "prod");
         assert_eq!(secret_key(&server(DeploymentType::Ftp)), "ftp:prod");
         assert_eq!(secret_key(&server(DeploymentType::Ftps)), "ftp:prod");

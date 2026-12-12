@@ -998,9 +998,8 @@ fn a_click_in_the_debug_window_moves_the_key_focus_into_it(cx: &mut TestAppConte
     rig.cx.update(|_, cx| rig.ws.update(cx, |w, cx| w.show_tool(ide_gpui::workspace::ToolId::Debug, cx)));
     rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
     rig.cx.run_until_parked();
-    let in_panel = |rig: &mut Rig| {
-        rig.cx.update(|window, _| window.context_stack().iter().any(|c| c.contains("DebugPanel")))
-    };
+    let in_panel =
+        |rig: &mut Rig| rig.cx.update(|window, _| window.context_stack().iter().any(|c| c.contains("DebugPanel")));
     assert!(!in_panel(&mut rig));
     for id in ["dbg-tab-console", "dbg-tab-threads"] {
         let tab = rig.cx.debug_bounds(id).expect("a tab").center();
@@ -1131,7 +1130,10 @@ fn the_breakpoints_dialog_lists_line_breakpoints_and_hints_at_exception_breakpoi
     rig.cx.update(|window, cx| ide_gpui::debug::open_breakpoints(dbg.clone(), window, cx));
     rig.cx.run_until_parked();
     let (heading, exceptions) = (at(&mut rig, "bpd-lines"), at(&mut rig, "bpd-exceptions"));
-    assert!(heading.origin.y < at(&mut rig, "bpd-line-0").origin.y && at(&mut rig, "bpd-line-1").origin.y < exceptions.origin.y);
+    assert!(
+        heading.origin.y < at(&mut rig, "bpd-line-0").origin.y
+            && at(&mut rig, "bpd-line-1").origin.y < exceptions.origin.y
+    );
     assert!(exceptions.origin.y < at(&mut rig, "bpd-exceptions-hint").origin.y, "no session: only the hint");
     assert!(rig.cx.debug_bounds("bpd-filter-0").is_none());
     let remove = at(&mut rig, "bpd-rm-0").center();

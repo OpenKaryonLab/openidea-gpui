@@ -330,8 +330,7 @@ static NEXTEST: LazyLock<Regex> = LazyLock::new(|| {
 });
 /// nextest's last line: `Summary [   0.032s] 9 tests run: 8 passed, 1 failed, 1 skipped`.
 static NEXTEST_SUMMARY: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\s*Summary \[\s*([\d.]+)s\]\s+\d+ tests? run: (\d+) passed(?:.*?(\d+) failed)?")
-        .unwrap()
+    Regex::new(r"^\s*Summary \[\s*([\d.]+)s\]\s+\d+ tests? run: (\d+) passed(?:.*?(\d+) failed)?").unwrap()
 });
 pub(crate) static ANSI: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[[0-9;]*[A-Za-z]").unwrap());
 
@@ -2810,10 +2809,7 @@ mod tests {
             r.get(failing).unwrap().location.as_ref().map(|t| (t.path.as_str(), t.line)),
             Some(("src/lib.rs", Some(162)))
         );
-        assert!(r.index.contains_key(&vec![
-            "inventory::integration".to_owned(),
-            "unknown_sku_is_an_error".into()
-        ]));
+        assert!(r.index.contains_key(&vec!["inventory::integration".to_owned(), "unknown_sku_is_an_error".into()]));
         let config = RunConfig {
             id: "n".into(),
             name: "n".into(),
@@ -3571,9 +3567,8 @@ mod tests {
         assert_eq!(framework_of(&cfg("node", "npx", &["jasmine", "spec/a.js"])), Some(Framework::Jasmine));
         assert!(with_reporting(script.clone()).env["NODE_OPTIONS"].contains("--test-reporter=spec"));
 
-        let record = |path: &[&str], status: &str| {
-            format!("{}{{\"path\":{:?},\"status\":\"{status}\"}}", jsrecords::MARK, path)
-        };
+        let record =
+            |path: &[&str], status: &str| format!("{}{{\"path\":{:?},\"status\":\"{status}\"}}", jsrecords::MARK, path);
         let lines = [
             "\u{25b6} inventory".to_owned(),
             record(&["test/a.js", "inventory", "counts"], "passed"),
@@ -3600,7 +3595,14 @@ mod tests {
         jasmine.extras.test_runner = Some("jasmine".into());
         assert_eq!(
             rerun_args(&jasmine, &r),
-            ["run", "test", "--", "test/a.js", "test/b.js", r#"--filter=^(?:inventory shipping refuses "more" \(x\)|loads)(?: |$)"#]
+            [
+                "run",
+                "test",
+                "--",
+                "test/a.js",
+                "test/b.js",
+                r#"--filter=^(?:inventory shipping refuses "more" \(x\)|loads)(?: |$)"#
+            ]
         );
     }
 

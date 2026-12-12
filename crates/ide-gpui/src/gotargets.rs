@@ -177,7 +177,11 @@ impl Scan {
         let mut seen = std::collections::HashMap::new();
         let mut i = start;
         while i < end {
-            if self.text(i) != receiver || self.text(i + 1) != "." || self.text(i + 2) != "Run" || self.text(i + 3) != "(" {
+            if self.text(i) != receiver
+                || self.text(i + 1) != "."
+                || self.text(i + 2) != "Run"
+                || self.text(i + 3) != "("
+            {
                 i += 1;
                 continue;
             }
@@ -352,9 +356,9 @@ fn unique(seen: &mut std::collections::HashMap<String, usize>, name: String) -> 
 
 /// Test-like function names: a prefix and then nothing, or a part that does not start lower case.
 fn test_prefix(name: &str) -> Option<&'static str> {
-    ["Test", "Benchmark", "Example", "Fuzz"].into_iter().find(|p| {
-        name.strip_prefix(p).is_some_and(|rest| rest.chars().next().is_none_or(|c| !c.is_lowercase()))
-    })
+    ["Test", "Benchmark", "Example", "Fuzz"]
+        .into_iter()
+        .find(|p| name.strip_prefix(p).is_some_and(|rest| rest.chars().next().is_none_or(|c| !c.is_lowercase())))
 }
 
 /// A `//go:generate` comment at the start of a line, followed by a command.

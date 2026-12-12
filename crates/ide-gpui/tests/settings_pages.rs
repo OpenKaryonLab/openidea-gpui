@@ -273,8 +273,14 @@ fn a_project_map_edit_does_not_copy_the_user_entries_into_the_project_file(cx: &
     apply(&mut rig, &[("terminal.env", json!({"TOKEN": "secret", "SHARED": "1"}))]);
     let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
     let own = json!({"SHARED": "1"}).to_string();
-    ide_host::ops::project::settings_set(&backend.host, &backend.window, ide_workspace::SettingsScope::Project, "terminal.env".into(), own)
-        .unwrap();
+    ide_host::ops::project::settings_set(
+        &backend.host,
+        &backend.window,
+        ide_workspace::SettingsScope::Project,
+        "terminal.env".into(),
+        own,
+    )
+    .unwrap();
     let draft = draft(&mut rig);
     let shown = rig.cx.update(|_, cx| draft.read(cx).get("terminal.env", PageScope::Chosen));
     assert_eq!(shown, json!({"TOKEN": "secret", "SHARED": "1"}));

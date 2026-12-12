@@ -255,7 +255,8 @@ pytest = "==8.0.0"
                 (d.package.clone(), d.requirement.clone(), at)
             })
             .collect();
-        let want = [("requests", "requests"), ("flask", "flask>=3"), ("rich", "rich~=13.0"), ("pytest", "pytest==8.0.0")];
+        let want =
+            [("requests", "requests"), ("flask", "flask>=3"), ("rich", "rich~=13.0"), ("pytest", "pytest==8.0.0")];
         assert_eq!(found.len(), want.len(), "{found:?}");
         for ((package, requirement, at), (name, want)) in found.iter().zip(want) {
             assert_eq!((package.as_str(), requirement.as_str(), at.as_str()), (name, want, name));

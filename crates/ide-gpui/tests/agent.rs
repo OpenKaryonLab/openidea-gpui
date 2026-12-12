@@ -2185,7 +2185,9 @@ fn editing_an_automation_keeps_its_limits(cx: &mut TestAppContext) {
     });
     rig::refresh(a.cx());
     click(a.cx(), "agent-automations-import-run");
-    a.wait("the automation", |p| p.automation_snapshot.as_ref().and_then(|s| s.as_ref().ok()).is_some_and(|s| s.automations.len() == 1));
+    a.wait("the automation", |p| {
+        p.automation_snapshot.as_ref().and_then(|s| s.as_ref().ok()).is_some_and(|s| s.automations.len() == 1)
+    });
     let imported = automations(&a).unwrap().automations[0].clone();
     assert_eq!(imported.max_runs, Some(3));
     rig::refresh(a.cx());

@@ -8,15 +8,16 @@ use gpui_kit::TestAppContext;
 use gpui_kit::component::input::Position;
 use std::time::{Duration, Instant};
 
-
 fn docs_after_down(cx: &mut TestAppContext, setting: bool) -> Option<Vec<Option<String>>> {
     let gopls = std::env::var("OPENIDEA_GOPLS_BIN").ok().filter(|d| std::path::Path::new(d).join("gopls").exists())?;
     let mut rig = rig_prepared(cx, &[], false, |project| {
         std::fs::write(project.join("go.mod"), "module demo\n\ngo 1.21\n").unwrap();
-        std::fs::write(project.join("main.go"), "package main\n\nimport \"fmt\"\n\nfunc main() {\n\tfmt.\n}\n").unwrap();
+        std::fs::write(project.join("main.go"), "package main\n\nimport \"fmt\"\n\nfunc main() {\n\tfmt.\n}\n")
+            .unwrap();
         let config = project.parent().unwrap().join("config");
         std::fs::create_dir_all(&config).unwrap();
-        std::fs::write(config.join("settings.toml"), format!("[editor.completion]\nshowDocumentation = {setting}\n")).unwrap();
+        std::fs::write(config.join("settings.toml"), format!("[editor.completion]\nshowDocumentation = {setting}\n"))
+            .unwrap();
         let path = std::env::var_os("PATH").unwrap_or_default();
         // SAFETY: the only test of this binary, and nothing else reads PATH before the project opens.
         unsafe { std::env::set_var("PATH", format!("{gopls}:{}", path.to_string_lossy())) };
@@ -41,7 +42,8 @@ fn docs_after_down(cx: &mut TestAppContext, setting: bool) -> Option<Vec<Option<
         let sink = answer.clone();
         rig.cx.update(|_, cx| {
             let task = backend.call_trusted(cx, move |host, w| async move {
-                ide_host::ops::lsp::lsp_hover(&host, &w, ide_core::RequestId::next(), doc, ide_core::Pos::new(2, 9)).await
+                ide_host::ops::lsp::lsp_hover(&host, &w, ide_core::RequestId::next(), doc, ide_core::Pos::new(2, 9))
+                    .await
             });
             cx.spawn(async move |_| *sink.borrow_mut() = Some(task.await)).detach();
         });

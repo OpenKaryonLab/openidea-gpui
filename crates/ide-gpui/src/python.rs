@@ -1724,7 +1724,10 @@ mod tests {
         let s = Status {
             visible: true,
             python: Some(venv.clone()),
-            sdks: vec![sdk(base.to_str().unwrap(), "Python 3.12", "system"), sdk(venv.to_str().unwrap(), "Python 3.12 (venv)", "venv")],
+            sdks: vec![
+                sdk(base.to_str().unwrap(), "Python 3.12", "system"),
+                sdk(venv.to_str().unwrap(), "Python 3.12 (venv)", "venv"),
+            ],
             ..Default::default()
         };
         assert_eq!(s.choices(&[]).len(), 2);

@@ -170,8 +170,9 @@ fn copy_over_a_different_file_asks_before_replacing_it(cx: &mut TestAppContext) 
     let mut rig = rig_with(cx, FILES);
     rig.trust();
     let (left, right) = (rig.project().join("left"), rig.project().join("right"));
-    let dialog =
-        rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.compare_directories(left.clone(), right.clone(), window, cx)));
+    let dialog = rig
+        .cx
+        .update(|window, cx| rig.ws.update(cx, |w, cx| w.compare_directories(left.clone(), right.clone(), window, cx)));
     let probe = dialog.clone();
     rig.until("the comparison", |cx| probe.read_with(cx, |d, _| !d.is_busy() && !d.rows().is_empty()));
     dialog.update(&mut rig.cx, |d, cx| d.select(0, cx));

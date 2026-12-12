@@ -147,7 +147,11 @@ fn typing_rig(cx: &mut TestAppContext) -> (common::Rig, gpui_kit::Entity<gpui_ki
     (rig, state)
 }
 
-fn menu_for(rig: &mut common::Rig, state: &gpui_kit::Entity<gpui_kit::component::input::EditorState>, query: &'static str) {
+fn menu_for(
+    rig: &mut common::Rig,
+    state: &gpui_kit::Entity<gpui_kit::component::input::EditorState>,
+    query: &'static str,
+) {
     let s = state.clone();
     rig.until(query, move |cx| {
         cx.executor().advance_clock(Duration::from_millis(30));

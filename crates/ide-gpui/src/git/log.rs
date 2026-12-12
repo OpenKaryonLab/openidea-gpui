@@ -1791,7 +1791,11 @@ impl LogPanel {
         pane.flex()
             .flex_col()
             .gap_1()
-            .child(div().font_weight(FontWeight::SEMIBOLD).child(self.linked("git-details-summary", c.summary.clone(), cx)))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(self.linked(
+                "git-details-summary",
+                c.summary.clone(),
+                cx,
+            )))
             .when(c.message.trim() != c.summary.trim(), |d| {
                 d.child(
                     div()

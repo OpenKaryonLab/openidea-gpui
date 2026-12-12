@@ -16,13 +16,12 @@ use crate::hints::{self, Hints, Only};
 use crate::icons;
 use crate::lens::{self, Lens};
 use crate::lsp::{
-    self, ApplyQuickFix, ConvertJavaToKotlin, Diag, ExpandMacroRecursively, FindReferences, FormatDocument, GenerateCode,
-    GotoImplementation, GotoRelated, GotoSuperMethod, GotoTypeDeclaration, Intel, IntelEvent, NextProblem, ParameterInfo,
-    PrevProblem, Provider, QuickDocumentation,
-    RefactorConstant, RefactorInline, RefactorInterface, RefactorMethod, RefactorSuperclass, RefactorMove, RefactorPullUp,
-    RefactorField, RefactorParameter, RefactorPushDown, RefactorSafeDelete, RefactorSignature, RefactorThis,
-    RefactorTypeAlias, RefactorVariable,
-    RenameSymbol, ShowUsages,
+    self, ApplyQuickFix, ConvertJavaToKotlin, Diag, ExpandMacroRecursively, FindReferences, FormatDocument,
+    GenerateCode, GotoImplementation, GotoRelated, GotoSuperMethod, GotoTypeDeclaration, Intel, IntelEvent,
+    NextProblem, ParameterInfo, PrevProblem, Provider, QuickDocumentation, RefactorConstant, RefactorField,
+    RefactorInline, RefactorInterface, RefactorMethod, RefactorMove, RefactorParameter, RefactorPullUp,
+    RefactorPushDown, RefactorSafeDelete, RefactorSignature, RefactorSuperclass, RefactorThis, RefactorTypeAlias,
+    RefactorVariable, RenameSymbol, ShowUsages,
 };
 use crate::nav::{History, Place, Visit, Visits};
 use crate::prompt::{Choice, Level, Overlay, Prompt};
@@ -37,8 +36,8 @@ use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{
-    Editor, EditorState, GutterColumn, IndentInline, InlayHint, InputEditsEvent, InputEvent, InputHitArea,
-    OutdentInline, Position, RopeExt as _, TabSize, ToggleCodeActions, GoToDefinition,
+    Editor, EditorState, GoToDefinition, GutterColumn, IndentInline, InlayHint, InputEditsEvent, InputEvent,
+    InputHitArea, OutdentInline, Position, RopeExt as _, TabSize, ToggleCodeActions,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -137,7 +136,10 @@ fn reveal_caret(state: &mut EditorState, cx: &mut Context<EditorState>) {
     let at = state.text().offset_to_position(state.selected_range().start);
     let row = state
         .display_map()
-        .buffer_pos_to_display_pos(gpui_kit::component::input::BufferPoint::new(at.line as usize, at.character as usize))
+        .buffer_pos_to_display_pos(gpui_kit::component::input::BufferPoint::new(
+            at.line as usize,
+            at.character as usize,
+        ))
         .row;
     if let (Some(rows), Some(line)) = (state.visible_row_range(), state.line_height()) {
         if row < rows.start + 5 || row + 5 > rows.end {
@@ -1053,7 +1055,11 @@ impl DocView {
             |host, w, id, doc, pos| async move { hints::references(&host, &w, id, doc, pos, false).await },
             move |this, found, window, cx| {
                 if this.edits != edits {
-                    return this.say(Level::Info, "The file changed while the usages were searched. Try Safe Delete again".into(), cx);
+                    return this.say(
+                        Level::Info,
+                        "The file changed while the usages were searched. Try Safe Delete again".into(),
+                        cx,
+                    );
                 }
                 let outside: Vec<_> = found
                     .locations
@@ -3183,18 +3189,15 @@ impl Render for DocView {
                 .bg(theme.muted)
                 .text_color(theme.muted_foreground)
                 .child(div().flex_1().truncate().child("go.mod changed: the module requirements may need go mod tidy."))
-                .child(
-                    Button::new("go-tidy")
-                        .small()
-                        .label("Go Mod Tidy")
-                        .on_click(cx.listener(|_, _, window, cx| {
-                            window.dispatch_action(Box::new(crate::golang::GoModTidy), cx)
-                        })),
-                )
-                .child(Button::new("go-tidy-dismiss").small().label("Dismiss").on_click(cx.listener(|this, _, _, cx| {
-                    this.tidy_due = false;
-                    cx.notify();
-                })))
+                .child(Button::new("go-tidy").small().label("Go Mod Tidy").on_click(
+                    cx.listener(|_, _, window, cx| window.dispatch_action(Box::new(crate::golang::GoModTidy), cx)),
+                ))
+                .child(Button::new("go-tidy-dismiss").small().label("Dismiss").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.tidy_due = false;
+                        cx.notify();
+                    },
+                )))
         });
         let library = self.library.clone();
         let note = self.note.map(|text| {
@@ -3327,9 +3330,9 @@ impl Render for DocView {
             .on_action(cx.listener(|this, _: &crate::templates::SurroundWithLiveTemplate, w, cx| {
                 this.surround_with(true, w, cx)
             }))
-            .on_action(cx.listener(|this, _: &ExpandMacroRecursively, window, cx| {
-                crate::macroexp::expand(this, window, cx)
-            }))
+            .on_action(
+                cx.listener(|this, _: &ExpandMacroRecursively, window, cx| crate::macroexp::expand(this, window, cx)),
+            )
             .on_action(cx.listener(|this, _: &GotoImplementation, window, cx| {
                 this.goto_kind(ide_lsp::types::GotoKind::Implementation, "Implementations", window, cx)
             }))
@@ -3653,9 +3656,9 @@ pub(crate) fn nth_server_action(
 pub(crate) fn organize_imports_action(found: Vec<ide_lsp::types::CodeAction>) -> Option<ide_lsp::types::CodeAction> {
     found.into_iter().find(|a| {
         a.disabled_reason.is_none()
-            && a.kind.as_deref().is_some_and(|k| {
-                k == "source.organizeImports" || k.starts_with("source.organizeImports.")
-            })
+            && a.kind
+                .as_deref()
+                .is_some_and(|k| k == "source.organizeImports" || k.starts_with("source.organizeImports."))
     })
 }
 
@@ -4311,7 +4314,9 @@ impl EditorArea {
         if g.extra_front.is_some() {
             return None;
         }
-        if g.diff_front && let Some(doc) = &g.diff_doc {
+        if g.diff_front
+            && let Some(doc) = &g.diff_doc
+        {
             return Some(doc);
         }
         let tab = g.tabs.get(g.active)?;
@@ -4848,7 +4853,8 @@ impl EditorArea {
     ) -> Task<Option<Entity<DocView>>> {
         let doc = tab.read(cx).doc;
         let claim = std::rc::Rc::downgrade(claim);
-        let task = self.services.backend.call(cx, move |host, w| async move { ops::doc::doc_snapshot(&host, &w, doc).await });
+        let task =
+            self.services.backend.call(cx, move |host, w| async move { ops::doc::doc_snapshot(&host, &w, doc).await });
         cx.spawn_in(window, async move |this, cx| {
             let info = task.await.ok()?;
             this.update_in(cx, |this, window, cx| {
@@ -4878,7 +4884,8 @@ impl EditorArea {
             .iter()
             .filter(|tab| {
                 let doc = tab.read(cx).doc;
-                !self.claims.iter().any(|(t, _)| t == *tab) && !self.diff_views.iter().any(|(v, _)| v.read(cx).doc == doc)
+                !self.claims.iter().any(|(t, _)| t == *tab)
+                    && !self.diff_views.iter().any(|(v, _)| v.read(cx).doc == doc)
             })
             .cloned()
             .collect();
@@ -5947,10 +5954,7 @@ impl EditorArea {
                     .tabs
                     .iter()
                     .enumerate()
-                    .map(|(i, t)| {
-                        Row::item(cmd::TAB + i, t.read(cx).name())
-                            .active(i == g.active)
-                    })
+                    .map(|(i, t)| Row::item(cmd::TAB + i, t.read(cx).name()).active(i == g.active))
                     .collect();
                 (*at, *gid, None, rows, "tabs-menu")
             }
@@ -6181,7 +6185,9 @@ impl EditorArea {
             )
             .on_mouse_down(
                 MouseButton::Middle,
-                cx.listener(move |this, _: &MouseDownEvent, window, cx| this.close_extra_asking(&extra.key, window, cx)),
+                cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                    this.close_extra_asking(&extra.key, window, cx)
+                }),
             )
             .on_click(cx.listener(move |this, _, _, cx| {
                 if let Some((gi, i)) = this.find_extra(&key) {
@@ -6315,8 +6321,8 @@ impl EditorArea {
                 )))
         });
         let lone = self.groups[gi].tabs.len() < 2;
-        let dragging = dragged_tab(cx)
-            .is_some_and(|f| !lone || self.groups[gi].tabs.iter().all(|t| t.entity_id() != f));
+        let dragging =
+            dragged_tab(cx).is_some_and(|f| !lone || self.groups[gi].tabs.iter().all(|t| t.entity_id() != f));
         let edges: Vec<_> = dragging
             .then(|| {
                 [
@@ -6582,7 +6588,8 @@ impl EditorArea {
 
     /// The view tabs of every group, in visual order of the groups.
     pub fn view_tabs(&self) -> Vec<ViewTab> {
-        let tab = |e: &ExtraTab| ViewTab { key: e.key.clone(), title: e.title.clone(), icon: e.icon, view: e.view.clone() };
+        let tab =
+            |e: &ExtraTab| ViewTab { key: e.key.clone(), title: e.title.clone(), icon: e.icon, view: e.view.clone() };
         self.groups.iter().flat_map(|g| g.extras.iter().map(tab)).collect()
     }
 
@@ -6619,7 +6626,7 @@ mod cmd_ids {
 
 #[cfg(test)]
 mod touch_tests {
-    use super::{touch, MAX_TOUCHED_PARTS};
+    use super::{MAX_TOUCHED_PARTS, touch};
 
     #[test]
     fn many_apart_parts_collapse_into_one_span() {

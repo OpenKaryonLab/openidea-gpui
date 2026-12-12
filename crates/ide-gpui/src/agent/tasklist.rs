@@ -491,7 +491,9 @@ impl AgentPanel {
                         }
                     }))
                     .on_action(cx.listener(|this, _: &super::DeleteTask, window, cx| {
-                        if let Some(id) = this.cursor.clone().filter(|id| this.task(id).is_some_and(|t| !super::busy(t))) {
+                        if let Some(id) =
+                            this.cursor.clone().filter(|id| this.task(id).is_some_and(|t| !super::busy(t)))
+                        {
                             this.delete(&id, window, cx)
                         }
                     }))

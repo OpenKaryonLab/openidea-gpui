@@ -190,9 +190,8 @@ impl Drop for Folder {
 }
 
 fn run_in(dir: &Path) -> ide_core::IdeResult<BTreeMap<PathBuf, Vec<Diagnostic>>> {
-    let folder = Folder(
-        private_dir().map_err(|e| ide_core::IdeError::unavailable(format!("Cannot run golangci-lint: {e}")))?,
-    );
+    let folder =
+        Folder(private_dir().map_err(|e| ide_core::IdeError::unavailable(format!("Cannot run golangci-lint: {e}")))?);
     let report = folder.0.join("report.json");
     let out = ide_core::process::prepare(std::process::Command::new("golangci-lint").current_dir(dir))
         .args(args(&report))
@@ -384,8 +383,8 @@ mod tests {
         let issues = |f: &str| BTreeMap::from([(PathBuf::from(f), Vec::new())]);
         let fail = || Err(ide_core::IdeError::invalid("golangci-lint failed: boom"));
         let at = |r, d: &str| (r, PathBuf::from(d));
-        let (all, failed) = merge(vec![at(Ok(issues("/a/a.go")), "/a"), at(fail(), "/f"), at(Ok(issues("/b/b.go")), "/b")])
-            .unwrap();
+        let (all, failed) =
+            merge(vec![at(Ok(issues("/a/a.go")), "/a"), at(fail(), "/f"), at(Ok(issues("/b/b.go")), "/b")]).unwrap();
         assert_eq!((all.len(), failed.len()), (2, 1));
         assert_eq!(failed[0].0, Path::new("/f"));
         assert!(failed[0].1.contains("/f") && failed[0].1.contains("boom"));

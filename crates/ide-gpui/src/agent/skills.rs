@@ -545,7 +545,9 @@ impl AgentPanel {
                             .text_color(p.fg_secondary)
                             .child(items.len().to_string()),
                     )
-                    .child(div().min_w_0().truncate().text_size(metrics::fs_small()).text_color(p.fg_muted).child(paths))
+                    .child(
+                        div().min_w_0().truncate().text_size(metrics::fs_small()).text_color(p.fg_muted).child(paths),
+                    )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(page) = this.skills_page_mut()
                             && !page.collapsed.remove(&source_key(source))
@@ -693,7 +695,9 @@ impl AgentPanel {
                     .child(modes),
             )
             .when(!skill.description.is_empty(), |d| {
-                d.child(div().text_size(metrics::fs_small()).text_color(p.fg_secondary).child(skill.description.clone()))
+                d.child(
+                    div().text_size(metrics::fs_small()).text_color(p.fg_secondary).child(skill.description.clone()),
+                )
             })
             .children(details)
             .into_any_element()
@@ -1050,7 +1054,10 @@ impl AgentPanel {
             .children(warnings)
             .children(exists)
             .child(
-                div().text_size(metrics::fs_small()).text_color(p.fg_secondary).child(format!("Files ({})", files.len())),
+                div()
+                    .text_size(metrics::fs_small())
+                    .text_color(p.fg_secondary)
+                    .child(format!("Files ({})", files.len())),
             )
             .child(div().text_size(metrics::fs_small()).text_color(p.fg_muted).child(files.join("\n")))
             .child(div().text_size(metrics::fs_small()).text_color(p.fg_secondary).child("SKILL.md"))

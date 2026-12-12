@@ -520,9 +520,9 @@ impl Provider {
     /// Shows `items` as the diagnostics `source` reports for `path`, as if the host had raised them.
     pub fn publish(&self, path: PathBuf, source: &str, items: Vec<ide_core::Diagnostic>, cx: &mut App) {
         let source = source.to_owned();
-        self.backend.events.update(cx, |_, cx| {
-            cx.emit(BackendEvent::Ide(IdeEvent::Diagnostics { path: path.into(), source, items }))
-        });
+        self.backend
+            .events
+            .update(cx, |_, cx| cx.emit(BackendEvent::Ide(IdeEvent::Diagnostics { path: path.into(), source, items })));
     }
 
     pub fn ask<T, F>(
@@ -861,11 +861,7 @@ fn insertion(item: &CompletionItem, text: &Rope, offset: usize, parens: bool) ->
 /// A row the server sent without a kind still gets an icon: a function when its detail has a signature, else a variable.
 fn fallback_kind(item: &CompletionItem) -> lsp_types::CompletionItemKind {
     let call = item.label_detail.as_deref().into_iter().chain(item.detail.as_deref()).any(|d| d.contains('('));
-    if call {
-        lsp_types::CompletionItemKind::FUNCTION
-    } else {
-        lsp_types::CompletionItemKind::VARIABLE
-    }
+    if call { lsp_types::CompletionItemKind::FUNCTION } else { lsp_types::CompletionItemKind::VARIABLE }
 }
 
 fn lsp_item(
@@ -1082,8 +1078,10 @@ impl CompletionProvider for Provider {
             })
         });
         let parens = self.parens();
-        let docs_on =
-            ide_host::ops::project::settings_get(&self.backend.host, &self.backend.window).editor.completion.show_documentation;
+        let docs_on = ide_host::ops::project::settings_get(&self.backend.host, &self.backend.window)
+            .editor
+            .completion
+            .show_documentation;
         let extras_cell = self.extras.clone();
         let listed_cell = self.listed.clone();
         let (view, config) = (self.view.clone(), self.backend.dirs.config.clone());
@@ -1146,7 +1144,11 @@ impl CompletionProvider for Provider {
                 .map(|(n, i)| {
                     let item = lsp_item(i, &text, offset, n, parens);
                     // Docs the server sent inline have nothing to resolve; they wait for the setting.
-                    if docs_on && i.data.is_none() { item } else { lsp_types::CompletionItem { documentation: None, ..item } }
+                    if docs_on && i.data.is_none() {
+                        item
+                    } else {
+                        lsp_types::CompletionItem { documentation: None, ..item }
+                    }
                 })
                 .collect();
             *extras_cell.0.borrow_mut() = extras;
@@ -1174,7 +1176,8 @@ impl CompletionProvider for Provider {
             ide_host::ops::lsp::lsp_resolve_completion(&host, &w, doc, asked).await
         });
         let (extras, parens) = (self.extras.clone(), self.parens());
-        let completion = ide_host::ops::project::settings_get(&self.backend.host, &self.backend.window).editor.completion;
+        let completion =
+            ide_host::ops::project::settings_get(&self.backend.host, &self.backend.window).editor.completion;
         cx.spawn(async move |cx| {
             let mut resolved = ask.await?;
             if resolved.documentation.is_none() {
@@ -1979,11 +1982,20 @@ mod tests {
         call.label_detail = Some("(that: Date)".into());
         let mut plain = bare("x");
         plain.detail = Some("ClosedRange<Date>".into());
-        assert_eq!(super::lsp_item(&call, &Rope::from("a."), 2, 0, true).kind, Some(lsp_types::CompletionItemKind::FUNCTION));
-        assert_eq!(super::lsp_item(&plain, &Rope::from("a."), 2, 0, true).kind, Some(lsp_types::CompletionItemKind::VARIABLE));
+        assert_eq!(
+            super::lsp_item(&call, &Rope::from("a."), 2, 0, true).kind,
+            Some(lsp_types::CompletionItemKind::FUNCTION)
+        );
+        assert_eq!(
+            super::lsp_item(&plain, &Rope::from("a."), 2, 0, true).kind,
+            Some(lsp_types::CompletionItemKind::VARIABLE)
+        );
         let mut kinded = bare("k");
         kinded.kind = Some(ide_lsp::types::CompletionKind::Class);
-        assert_eq!(super::lsp_item(&kinded, &Rope::from("a."), 2, 0, true).kind, Some(lsp_types::CompletionItemKind::CLASS));
+        assert_eq!(
+            super::lsp_item(&kinded, &Rope::from("a."), 2, 0, true).kind,
+            Some(lsp_types::CompletionItemKind::CLASS)
+        );
     }
 
     #[test]

@@ -863,7 +863,8 @@ fn class_info(tree: &Tree, class: Node, text: &str) -> KotlinClass {
             }
         }
     }
-    let header = &text[class.start_byte()..class.child_by_field_name("name").map_or(class.start_byte(), |n| n.start_byte())];
+    let header =
+        &text[class.start_byte()..class.child_by_field_name("name").map_or(class.start_byte(), |n| n.start_byte())];
     let no_superclass = if child_kind(class, "type_parameters").is_some() {
         Some(format!("{name} has type parameters: the new class can't be declared for them"))
     } else if header.split_whitespace().any(|w| matches!(w, "enum" | "value" | "inline" | "annotation" | "interface")) {
@@ -1019,7 +1020,8 @@ pub fn kotlin_extract_superclass(
         .chain(class.others.iter().map(|(n, r)| (n.as_str(), &text[r.clone()])))
         .collect();
     for m in members.iter().filter(|m| !m.constructor) {
-        if let Some((used, _)) = staying.iter().find(|(s, _)| !s.is_empty() && contains_word(&text[m.span.clone()], s)) {
+        if let Some((used, _)) = staying.iter().find(|(s, _)| !s.is_empty() && contains_word(&text[m.span.clone()], s))
+        {
             return Err(format!("`{}` uses `{used}`, which stays in {}: move it too", m.name, class.name));
         }
     }
@@ -1034,9 +1036,10 @@ pub fn kotlin_extract_superclass(
         let (kdoc, decl) = (&text[m.span.start..m.modifiers_at], &text[m.modifiers_at..m.span.end]);
         // A private member the class still uses becomes visible to it.
         let used = staying.iter().any(|(_, t)| contains_word(t, &m.name));
-        let private_at = decl
-            .find("private ")
-            .filter(|&i| !decl[..i].contains(['=', '{']) && decl[..i].ends_with(|c: char| c.is_whitespace()) || decl.starts_with("private "));
+        let private_at = decl.find("private ").filter(|&i| {
+            !decl[..i].contains(['=', '{']) && decl[..i].ends_with(|c: char| c.is_whitespace())
+                || decl.starts_with("private ")
+        });
         let decl = match private_at {
             Some(i) if used => format!("{}protected {}", &decl[..i], &decl[i + "private ".len()..]),
             _ => decl.to_owned(),
@@ -1065,7 +1068,9 @@ pub fn kotlin_extract_superclass(
     let mut used = body.clone();
     used.push(parent.clone());
     push_imports(&mut file, class, &used);
-    let abstract_member = body.iter().any(|b| b.split_whitespace().take_while(|w| !matches!(*w, "val" | "var" | "fun")).any(|w| w == "abstract"));
+    let abstract_member = body
+        .iter()
+        .any(|b| b.split_whitespace().take_while(|w| !matches!(*w, "val" | "var" | "fun")).any(|w| w == "abstract"));
     let kind = if members.iter().any(|m| m.constructor) || abstract_member { "abstract" } else { "open" };
     file.push_str(&format!("{kind} class {name}{parent} {{\n{}\n}}\n", body.join("\n\n")));
     Ok((edits, file))

@@ -1194,10 +1194,8 @@ mod tests {
         let regions = formatter_off_regions(text, &style);
         assert_eq!(regions.len(), 1);
         // A formatter that rewrites the whole text in one edit.
-        let whole = TextEdit {
-            range: Range::new(Pos::new(0, 0), Pos::new(5, 0)),
-            new_text: text.replace("  =  ", " = "),
-        };
+        let whole =
+            TextEdit { range: Range::new(Pos::new(0, 0), Pos::new(5, 0)), new_text: text.replace("  =  ", " = ") };
         let kept = outside_regions(text, vec![whole], &regions);
         let mut doc = ide_text::Document::new(text);
         doc.apply_edits(&kept).unwrap();

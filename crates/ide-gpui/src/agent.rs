@@ -1634,9 +1634,8 @@ impl AgentPanel {
                 .into_any_element(),
             AgentEntry::Agent { text } | AgentEntry::Message { text, .. } => {
                 let cwd = self.cwd().unwrap_or_default();
-                let markdown = timeline::linkify(text, &mut |rel| {
-                    within(&cwd, rel).is_some_and(|path| self.is_file(path))
-                });
+                let markdown =
+                    timeline::linkify(text, &mut |rel| within(&cwd, rel).is_some_and(|path| self.is_file(path)));
                 let links = self.links.clone();
                 base.text_color(p.fg)
                     .child(
@@ -1891,8 +1890,9 @@ impl AgentPanel {
                 command.map(|c| div().font_family(theme::CODE_FONT).text_size(metrics::fs_small()).child(c.to_owned())),
             );
         let card = match chosen {
-            Some(answer) => card
-                .child(div().text_size(metrics::fs_small()).text_color(p.fg_muted).child(format!("Answered: {answer}"))),
+            Some(answer) => card.child(
+                div().text_size(metrics::fs_small()).text_color(p.fg_muted).child(format!("Answered: {answer}")),
+            ),
             None => card.child(div().flex().flex_row().flex_wrap().gap_1().children(options.iter().map(|o| {
                 let selector = format!("agent-permission-{}", o.id);
                 let (task, option) = (task.to_owned(), o.id.clone());
@@ -1968,11 +1968,7 @@ fn within(cwd: &Path, path: &str) -> Option<PathBuf> {
     if path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
         return None;
     }
-    if path.is_absolute() {
-        path.starts_with(cwd).then(|| path.to_owned())
-    } else {
-        Some(cwd.join(path))
-    }
+    if path.is_absolute() { path.starts_with(cwd).then(|| path.to_owned()) } else { Some(cwd.join(path)) }
 }
 
 impl Render for AgentPanel {

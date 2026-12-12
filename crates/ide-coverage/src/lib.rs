@@ -272,7 +272,8 @@ pub fn collect(spec: &CoverageReportSpec) -> IdeResult<CoverageSuite> {
             let real_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
             let real_exclude: Vec<PathBuf> = exclude.iter().filter_map(|e| e.canonicalize().ok()).collect();
             let keep = |file: &Path| {
-                xccov::in_project(file, root, &real_root).filter(|p| !is_excluded(p, root, &real_root, exclude, &real_exclude))
+                xccov::in_project(file, root, &real_root)
+                    .filter(|p| !is_excluded(p, root, &real_root, exclude, &real_exclude))
             };
             Ok(llvmcov::parse(&text, keep)
                 .map_err(|e| IdeError::invalid(format!("unexpected llvm-cov export: {e}")))?

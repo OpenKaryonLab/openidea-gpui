@@ -222,7 +222,8 @@ pub fn catalog_alias(toml: &str, group: &str, name: &str) -> Option<(String, u32
         }
         let Some((alias, value)) = t.split_once('=') else { continue };
         let value = value.trim();
-        let hit = value.contains(&format!("\"{module}\"")) || value.contains(&format!("\"{module}:"))
+        let hit = value.contains(&format!("\"{module}\""))
+            || value.contains(&format!("\"{module}:"))
             || (value.contains(&format!("group = \"{group}\"")) && value.contains(&format!("name = \"{name}\"")));
         if hit {
             return Some((alias.trim().trim_matches('"').to_owned(), n as u32));

@@ -204,8 +204,28 @@ async fn super_methods_of(host: &Host, root: &Path, id: ide_core::DocId, row: u3
             let at = outline.node(*owner).at;
             let name = outline.node(*method).name.clone();
             println!("owner at {at:?} method {name}");
-            let raw = ops::lsp::lsp_type_hierarchy(host, WINDOW, DocId(id.0), Pos::new(at.0, at.1), ide_lsp::types::HierarchyDirection::Incoming).await;
-            println!("raw {:?}", raw.map(|v| v.iter().map(|i| format!("{} {} uri={:?} range={:?} sel={:?}", i.name, i.path.display(), i.uri, i.range, i.selection_range)).collect::<Vec<_>>()));
+            let raw = ops::lsp::lsp_type_hierarchy(
+                host,
+                WINDOW,
+                DocId(id.0),
+                Pos::new(at.0, at.1),
+                ide_lsp::types::HierarchyDirection::Incoming,
+            )
+            .await;
+            println!(
+                "raw {:?}",
+                raw.map(|v| v
+                    .iter()
+                    .map(|i| format!(
+                        "{} {} uri={:?} range={:?} sel={:?}",
+                        i.name,
+                        i.path.display(),
+                        i.uri,
+                        i.range,
+                        i.selection_range
+                    ))
+                    .collect::<Vec<_>>())
+            );
             found = ide_gpui::hints::super_methods(host, WINDOW, DocId(id.0), Pos::new(at.0, at.1), &name)
                 .await
                 .unwrap_or_default();

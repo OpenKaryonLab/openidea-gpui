@@ -326,7 +326,10 @@ impl ProblemsPanel {
         let found = self.selected_diag.as_ref().and_then(|(message, code)| {
             let same = |d: &&Diagnostic| d.message == *message && d.code == *code;
             let all = self.intel.read(cx).diagnostics_for(path);
-            all.iter().filter(same).map(|d| d.range.start).min_by_key(|s| (s.line.abs_diff(pos.line), s.col.abs_diff(pos.col)))
+            all.iter()
+                .filter(same)
+                .map(|d| d.range.start)
+                .min_by_key(|s| (s.line.abs_diff(pos.line), s.col.abs_diff(pos.col)))
         });
         self.selected = found.map(|p| (target, p));
         if found.is_none() {

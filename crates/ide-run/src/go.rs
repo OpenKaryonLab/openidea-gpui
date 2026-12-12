@@ -411,7 +411,10 @@ mod test_scope_tests {
         );
         let plan = plan(dir.path(), &config).unwrap().unwrap();
         assert_eq!(plan.build.cwd.as_ref().unwrap().0, dir.path().join("app"));
-        assert_eq!((plan.build.args[0].as_str(), plan.build.args.last().map(String::as_str)), ("build", Some("main.go")));
+        assert_eq!(
+            (plan.build.args[0].as_str(), plan.build.args.last().map(String::as_str)),
+            ("build", Some("main.go"))
+        );
         assert!(plan.build.args.iter().any(|a| a == "-o"));
         let run = plan.run.unwrap();
         assert_eq!(run.cwd.as_ref().unwrap().0, dir.path().join("data"));

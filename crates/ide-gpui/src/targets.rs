@@ -1339,7 +1339,9 @@ pub fn find(rel: &str, text: &str) -> Vec<Target> {
         Some("rs") => rust(text, rel),
         Some("go") => go(text, rel),
         Some("py") => crate::python::targets(text),
-        Some("js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts") if js_is_test_file(rel) || in_test_folder(rel) => {
+        Some("js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts")
+            if js_is_test_file(rel) || in_test_folder(rel) =>
+        {
             js(text)
         }
         Some("php") if rel.ends_with("Test.php") || rel.starts_with("test") || rel.contains("/test") => php(text),
@@ -1405,12 +1407,8 @@ pub fn script(rel: &str) -> Option<Target> {
     let name = Path::new(rel).file_name()?.to_str()?;
     let ext = Path::new(rel).extension()?.to_str()?;
     let declaration = [".d.ts", ".d.mts", ".d.cts"].iter().any(|d| name.ends_with(d));
-    (matches!(ext, "ts" | "mts" | "cts" | "tsx" | "js" | "mjs" | "cjs") && !declaration && !js_is_test_file(rel)).then(|| Target {
-        row: 0,
-        kind: Kind::Main,
-        name: name.to_owned(),
-        path: Vec::new(),
-    })
+    (matches!(ext, "ts" | "mts" | "cts" | "tsx" | "js" | "mjs" | "cjs") && !declaration && !js_is_test_file(rel))
+        .then(|| Target { row: 0, kind: Kind::Main, name: name.to_owned(), path: Vec::new() })
 }
 
 /// [`script`] for a file whose text is `text`: a `.tsx` file runs as a script only when it has no JSX.
@@ -2718,7 +2716,10 @@ criterion_main!(benches);
         );
         assert_eq!(with(&["test", "--features", "tls"], "dev", Some("app")), ["test", "--features", "tls"]);
         assert_eq!(with(&["test", "--all-features"], "dev", Some("app")), ["test", "--all-features"]);
-        assert_eq!(with(&["bench", "--bench", "b"], "release", Some("app")), ["bench", "--features", "app/tls", "--bench", "b"]);
+        assert_eq!(
+            with(&["bench", "--bench", "b"], "release", Some("app")),
+            ["bench", "--features", "app/tls", "--bench", "b"]
+        );
         assert_eq!(with(&["fmt"], "release", Some("app")), ["fmt"]);
         assert_eq!(
             with(&["test", "--workspace"], "dev", Some("app")),
@@ -2793,7 +2794,11 @@ criterion_main!(benches);
         let dir = tempfile::tempdir().unwrap();
         let member = dir.path().join("worker");
         std::fs::create_dir_all(member.join("src")).unwrap();
-        std::fs::write(dir.path().join("Cargo.toml"), "[package]\nname = \"root\"\n[workspace]\nmembers = [\"worker\"]\n").unwrap();
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"root\"\n[workspace]\nmembers = [\"worker\"]\n",
+        )
+        .unwrap();
         std::fs::write(member.join("Cargo.toml"), "[package]\nname = \"worker\"\n").unwrap();
         let rel = "worker/src/lib.rs";
         let doc = find(rel, "/// ```\n/// f();\n/// ```\npub fn f() {}\n");
@@ -2806,8 +2811,14 @@ criterion_main!(benches);
         let go = find("a_test.go", "package main\n\nfunc TestAdd(t *testing.T) {\n}\nfunc main() {\n}\n");
         assert_eq!(summary(&go), [(2, Kind::Test, "TestAdd".into()), (4, Kind::Main, "".into())]);
         assert!(find("a.go", "package a\n\nfunc TestAdd(t *testing.T) {\n}\n").is_empty(), "only test files");
-        let generate = find("tools/gen.go", "package tools\n//go:generate go run gen.go -out=$GOFILE\nfunc helper() {}\n// go:generate ignored\n//go:generate   \n\t//go:generate indented\n");
-        assert_eq!(generate.iter().map(|t| (t.row, t.kind, t.name.as_str())).collect::<Vec<_>>(), [(1, Kind::Generate, "//go:generate go run gen.go -out=$GOFILE")]);
+        let generate = find(
+            "tools/gen.go",
+            "package tools\n//go:generate go run gen.go -out=$GOFILE\nfunc helper() {}\n// go:generate ignored\n//go:generate   \n\t//go:generate indented\n",
+        );
+        assert_eq!(
+            generate.iter().map(|t| (t.row, t.kind, t.name.as_str())).collect::<Vec<_>>(),
+            [(1, Kind::Generate, "//go:generate go run gen.go -out=$GOFILE")]
+        );
         let c = config(&generate[0], Path::new("/p/tools/gen.go"), "tools/gen.go").unwrap();
         assert_eq!(c.args, ["generate", "-run", r"^//go:generate go run gen\.go -out=\$GOFILE$", "gen.go"]);
         assert_eq!(c.cwd.unwrap().0, Path::new("/p/tools"));
@@ -3100,7 +3111,10 @@ class OrderSpec : BehaviorSpec({
         let found = find("calc/sum_test.go", text);
         let args = |t: &Target| config(t, Path::new("/p/calc/sum_test.go"), "calc/sum_test.go").unwrap().args;
         assert_eq!(args(&found[0]), ["test", "-run", "^$", "-bench", "^BenchmarkSum$"]);
-        assert_eq!((found[2].row, args(&found[2])), (8, vec!["test".into(), "-run".into(), "^TestSum$/^two_items$".into()]));
+        assert_eq!(
+            (found[2].row, args(&found[2])),
+            (8, vec!["test".into(), "-run".into(), "^TestSum$/^two_items$".into()])
+        );
         let c = config(&found[2], Path::new("/p/calc/sum_test.go"), "calc/sum_test.go").unwrap();
         assert_ne!(c.id, config(&found[1], Path::new("/p/calc/sum_test.go"), "calc/sum_test.go").unwrap().id);
     }

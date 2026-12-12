@@ -436,7 +436,12 @@ fn a_file_deleted_on_disk_closes_its_unmodified_tab(cx: &mut TestAppContext) {
     let gone = rig.project.join(&all[0]);
     std::fs::remove_file(&gone).unwrap();
     let events = rig.ws.read_with(&rig.cx, |w, _| w.backend().events.clone());
-    let event = ide_core::IdeEvent::FsChanged { created: vec![], modified: vec![], removed: vec![gone.into()], ignore_rules: vec![] };
+    let event = ide_core::IdeEvent::FsChanged {
+        created: vec![],
+        modified: vec![],
+        removed: vec![gone.into()],
+        ignore_rules: vec![],
+    };
     rig.cx.update(|_, cx| events.update(cx, |_, cx| cx.emit(ide_gpui::backend::BackendEvent::Ide(event))));
     rig.until("the tab of the deleted file closed", |r| r.tabs() == 1);
     assert_eq!(rig.active_name().as_deref(), Some(all[1].as_str()));
@@ -445,7 +450,12 @@ fn a_file_deleted_on_disk_closes_its_unmodified_tab(cx: &mut TestAppContext) {
 fn fs_removed(rig: &mut Rig, created: &[&PathBuf], removed: &[&PathBuf]) {
     let events = rig.ws.read_with(&rig.cx, |w, _| w.backend().events.clone());
     let list = |v: &[&PathBuf]| v.iter().map(|p| (*p).clone().into()).collect::<Vec<_>>();
-    let event = ide_core::IdeEvent::FsChanged { created: list(created), modified: vec![], removed: list(removed), ignore_rules: vec![] };
+    let event = ide_core::IdeEvent::FsChanged {
+        created: list(created),
+        modified: vec![],
+        removed: list(removed),
+        ignore_rules: vec![],
+    };
     rig.cx.update(|_, cx| events.update(cx, |_, cx| cx.emit(ide_gpui::backend::BackendEvent::Ide(event))));
     rig.cx.run_until_parked();
 }
@@ -502,7 +512,10 @@ fn the_empty_editor_keeps_its_first_hints_in_a_short_window(cx: &mut TestAppCont
     let height = rig.cx.update(|window, _| window.bounds().size.height);
     let area = rig.bounds("empty-editor");
     assert!(first.bottom() <= height, "the first hint {first:?} fits in {height:?}");
-    assert!(first.top() >= area.top() && first.bottom() <= area.bottom(), "the first hint {first:?} is inside {area:?}");
+    assert!(
+        first.top() >= area.top() && first.bottom() <= area.bottom(),
+        "the first hint {first:?} is inside {area:?}"
+    );
 }
 
 #[gpui_kit::test]

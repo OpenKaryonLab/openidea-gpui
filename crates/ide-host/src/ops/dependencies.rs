@@ -347,11 +347,8 @@ pub async fn cargo_completion(
                 return Ok(None);
             }
             let Some(spot) = cargo::completion_at(&snap.text, offset) else { return Ok(None) };
-            let item = |label: String, insert: String, detail: Option<String>| CargoCompletionItem {
-                label,
-                insert,
-                detail,
-            };
+            let item =
+                |label: String, insert: String, detail: Option<String>| CargoCompletionItem { label, insert, detail };
             let items = match spot.context {
                 cargo::CompletionContext::Name { prefix, assigned } => cache
                     .versions(&CratesSearch, &prefix, &cancel)?

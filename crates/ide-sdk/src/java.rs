@@ -713,7 +713,8 @@ pub fn gradle_toolchain_versions(dir: &Path) -> Vec<u32> {
             let (path, name) = (entry.path(), entry.file_name().to_string_lossy().into_owned());
             let Ok(kind) = entry.file_type() else { continue };
             if kind.is_dir() {
-                let skip = name.starts_with('.') || matches!(name.as_str(), "build" | "bin" | "node_modules" | "target");
+                let skip =
+                    name.starts_with('.') || matches!(name.as_str(), "build" | "bin" | "node_modules" | "target");
                 if !skip && depth < 6 {
                     pending.push((path, depth + 1));
                 }
@@ -1905,8 +1906,11 @@ mod usages_bundle_tests {
         std::fs::create_dir_all(&plugins).unwrap();
         std::fs::create_dir_all(tmp.path().join("app/build")).unwrap();
         std::fs::write(plugins.join("kotlin-conventions.gradle.kts"), "kotlin { jvmToolchain(17) }").unwrap();
-        std::fs::write(plugins.join("java-conventions.gradle.kts"), "toolchain { languageVersion.set(JavaLanguageVersion.of(11)) }")
-            .unwrap();
+        std::fs::write(
+            plugins.join("java-conventions.gradle.kts"),
+            "toolchain { languageVersion.set(JavaLanguageVersion.of(11)) }",
+        )
+        .unwrap();
         std::fs::write(tmp.path().join("app/build/x.gradle.kts"), "jvmToolchain(8)").unwrap();
         assert_eq!(crate::java::gradle_toolchain_versions(tmp.path()), [11, 17]);
     }

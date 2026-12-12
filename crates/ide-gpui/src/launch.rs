@@ -62,17 +62,51 @@ fn env_strings(rc: &RunConfig) -> Vec<String> {
 /// The cargo build flags of a `cargo nextest run` line and its positional test filters; nextest's own flags drop out.
 fn nextest_cargo_flags(args: &[String]) -> (Vec<String>, Vec<String>) {
     const VALUE: [&str; 12] = [
-        "-p", "--package", "--exclude", "--bin", "--test", "--example", "--bench", "--features", "-F", "--target",
-        "--manifest-path", "--target-dir",
+        "-p",
+        "--package",
+        "--exclude",
+        "--bin",
+        "--test",
+        "--example",
+        "--bench",
+        "--features",
+        "-F",
+        "--target",
+        "--manifest-path",
+        "--target-dir",
     ];
     const FLAG: [&str; 17] = [
-        "--workspace", "--all", "--lib", "--bins", "--tests", "--examples", "--benches", "--all-targets",
-        "--all-features", "--no-default-features", "--release", "-r", "--locked", "--offline", "--frozen",
-        "--ignore-rust-version", "--future-incompat-report",
+        "--workspace",
+        "--all",
+        "--lib",
+        "--bins",
+        "--tests",
+        "--examples",
+        "--benches",
+        "--all-targets",
+        "--all-features",
+        "--no-default-features",
+        "--release",
+        "-r",
+        "--locked",
+        "--offline",
+        "--frozen",
+        "--ignore-rust-version",
+        "--future-incompat-report",
     ];
     const NEXTEST_FLAG: [&str; 12] = [
-        "--no-fail-fast", "--fail-fast", "--no-capture", "--nocapture", "-v", "--verbose", "--hide-progress-bar",
-        "--no-output-indent", "--ignore-default-filter", "--cargo-quiet", "--cargo-verbose", "--no-run",
+        "--no-fail-fast",
+        "--fail-fast",
+        "--no-capture",
+        "--nocapture",
+        "-v",
+        "--verbose",
+        "--hide-progress-bar",
+        "--no-output-indent",
+        "--ignore-default-filter",
+        "--cargo-quiet",
+        "--cargo-verbose",
+        "--no-run",
     ];
     let (mut cargo, mut filters) = (Vec::new(), Vec::new());
     let mut it = args.iter();
@@ -156,8 +190,7 @@ fn cargo_launch(rc: &RunConfig, cwd: &str, adapter: &str) -> LaunchConfig {
         } else {
             json!({ "kind": "bin" })
         };
-        let args: Vec<&str> =
-            toolchain.into_iter().chain(["build"]).chain(rest.iter().map(String::as_str)).collect();
+        let args: Vec<&str> = toolchain.into_iter().chain(["build"]).chain(rest.iter().map(String::as_str)).collect();
         json!({ "args": args, "filter": filter })
     };
     let mut extra = json!({ "cargo": cargo });
@@ -747,8 +780,7 @@ fn go_remote_or_core(rc: &RunConfig, root: &str) -> Option<Result<LaunchConfig, 
             let program = join(&cwd, get("binary"));
             let core = join(&cwd, get("coreFile"));
             out.program = Some(program.clone());
-            out.extra_json =
-                Some(json!({ "mode": "core", "program": program, "coreFilePath": core }).to_string());
+            out.extra_json = Some(json!({ "mode": "core", "program": program, "coreFilePath": core }).to_string());
         }
         _ => return None,
     }
@@ -1105,10 +1137,10 @@ mod tests {
         let l = launch(&rc("cargo", "cargo", &["run", "--example", "demo"], Some("codelldb")));
         assert_eq!(extra(&l)["cargo"]["filter"], json!({ "name": "demo", "kind": "example" }));
         let l = launch(&rc("cargo", "cargo", &["nextest", "run", "--", "tests::a", "--exact"], Some("codelldb")));
-        assert_eq!((extra(&l)["cargo"].clone(), l.args), (json!({ "args": ["test", "--no-run"] }), vec![
-            "tests::a".to_owned(),
-            "--exact".to_owned()
-        ]));
+        assert_eq!(
+            (extra(&l)["cargo"].clone(), l.args),
+            (json!({ "args": ["test", "--no-run"] }), vec!["tests::a".to_owned(), "--exact".to_owned()])
+        );
         let l = launch(&rc("cargo", "cargo", &["+nightly", "run", "--features", "x"], Some("codelldb")));
         assert_eq!(extra(&l)["cargo"]["args"], json!(["+nightly", "build", "--features", "x"]));
     }
@@ -1124,8 +1156,16 @@ mod tests {
 
     #[test]
     fn nextest_boolean_flags_keep_the_filter_and_cargo_profile_maps_to_profile() {
-        let l = launch(&rc("cargo", "cargo", &["nextest", "run", "-v", "--ignore-rust-version", "my_test"], Some("codelldb")));
-        assert_eq!((extra(&l)["cargo"].clone(), l.args), (json!({ "args": ["test", "--no-run", "--ignore-rust-version"] }), vec!["my_test".to_owned()]));
+        let l = launch(&rc(
+            "cargo",
+            "cargo",
+            &["nextest", "run", "-v", "--ignore-rust-version", "my_test"],
+            Some("codelldb"),
+        ));
+        assert_eq!(
+            (extra(&l)["cargo"].clone(), l.args),
+            (json!({ "args": ["test", "--no-run", "--ignore-rust-version"] }), vec!["my_test".to_owned()])
+        );
         let args = ["nextest", "run", "--cargo-profile", "fast", "--target-dir", "out", "--cargo-profile=x"];
         let l = launch(&rc("cargo", "cargo", &args, Some("codelldb")));
         assert_eq!(
@@ -1401,8 +1441,10 @@ mod tests {
         assert_eq!((&extra(&l)["mode"], &extra(&l)["__goToolArgs"]), (&json!("debug"), &json!(["-tags=extra"])));
 
         let mut test = rc("go", "go", &["test", "-run", "^TestA$", "./calc"], Some("delve"));
-        test.extras.params =
-            [("goKind", "test"), ("scope", "directory"), ("target", "./calc")].into_iter().map(|(k, v)| (k.into(), v.into())).collect();
+        test.extras.params = [("goKind", "test"), ("scope", "directory"), ("target", "./calc")]
+            .into_iter()
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect();
         let t = launch(&test);
         assert_eq!((t.program.as_deref(), &extra(&t)["mode"]), (Some("/p/calc"), &json!("test")));
         // A test file is debugged in its package, the tests of the other files skipped (`ide-sdk` `apply_to_debug`).

@@ -1501,7 +1501,8 @@ impl Workspace {
             }
             R::FlushBreakpoints => {
                 let backend = self.backend.clone();
-                self.breakpoints.update(cx, |b, cx| b.when_flushed(move |result, cx| answer(&backend, id, result, cx), cx));
+                self.breakpoints
+                    .update(cx, |b, cx| b.when_flushed(move |result, cx| answer(&backend, id, result, cx), cx));
             }
             R::AgentRun { name, command, cwd, env, target } => {
                 let (name, command, cwd, env, target) =

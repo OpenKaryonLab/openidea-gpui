@@ -317,7 +317,11 @@ impl AgentPanel {
         NewAgentTask {
             prompt,
             provider,
-            config: self.new_config.iter().map(|(id, value)| AgentConfigChoice { id: id.clone(), value: value.clone() }).collect(),
+            config: self
+                .new_config
+                .iter()
+                .map(|(id, value)| AgentConfigChoice { id: id.clone(), value: value.clone() })
+                .collect(),
             isolation: self.isolation,
             base: (self.isolation == Isolation::Worktree).then(|| self.base.clone()).flatten(),
             skill_overrides: self.new_skills.clone(),

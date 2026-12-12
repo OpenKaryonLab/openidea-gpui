@@ -310,14 +310,16 @@ impl Render for RevisionBrowser {
                         .text_color(p.fg_muted)
                         .child(self.selected.clone().unwrap_or_default()),
                 )
-                .child(div().flex_1().min_h_0().h_full().child(
-                    Editor::new(state)
-                        .readonly(true)
-                        .h(relative(1.))
-                        .bordered(false)
-                        .text_size(crate::viewopts::code_size())
-                        .line_height(crate::viewopts::code_line_height()),
-                ))
+                .child(
+                    div().flex_1().min_h_0().h_full().child(
+                        Editor::new(state)
+                            .readonly(true)
+                            .h(relative(1.))
+                            .bordered(false)
+                            .text_size(crate::viewopts::code_size())
+                            .line_height(crate::viewopts::code_line_height()),
+                    ),
+                )
                 .into_any_element(),
             _ => div()
                 .p_2()

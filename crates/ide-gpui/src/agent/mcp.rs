@@ -197,7 +197,8 @@ pub fn definition_text(server: &McpServer) -> String {
     let pairs = |label: &str, items: &[McpKeyValue]| {
         items.iter().map(|kv| format!("\n{label} {}={}", kv.name, kv.value)).collect::<String>()
     };
-    let mut text = format!("\u{201c}{}\u{201d} comes from this project's files and has not been approved.\n", server.name);
+    let mut text =
+        format!("\u{201c}{}\u{201d} comes from this project's files and has not been approved.\n", server.name);
     match server.transport {
         McpTransport::Stdio => {
             text += &format!("\nCommand: {}", server.command.as_deref().unwrap_or_default());
@@ -1257,11 +1258,7 @@ impl AgentPanel {
                     .label(if on { "Disable" } else { "Enable" })
                     .when(srv.unapproved, |b| b.tooltip("Approve this Project server and turn it on"))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        if unapproved {
-                            this.mcp_approve(&id, window, cx)
-                        } else {
-                            this.mcp_set_enabled(&id, !on, cx)
-                        }
+                        if unapproved { this.mcp_approve(&id, window, cx) } else { this.mcp_set_enabled(&id, !on, cx) }
                     }))
                     .into_any_element(),
             );

@@ -1888,7 +1888,17 @@ mod tests {
             ["test", "-run", "TestX", "./...", "-args", "-v"]
         );
         assert_eq!(
-            line(&GO, &[("goKind", "run"), ("scope", "file"), ("target", "main.go"), ("buildTags", "debug, extra"), ("programArgs", "-port 1")]).1,
+            line(
+                &GO,
+                &[
+                    ("goKind", "run"),
+                    ("scope", "file"),
+                    ("target", "main.go"),
+                    ("buildTags", "debug, extra"),
+                    ("programArgs", "-port 1")
+                ]
+            )
+            .1,
             ["run", "-tags=debug,extra", "main.go", "-port", "1"]
         );
         assert_eq!(line(&GO, &[("goKind", "build"), ("target", "./cmd"), ("buildTags", "  ")]).1, ["build", "./cmd"]);
