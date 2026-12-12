@@ -536,6 +536,7 @@ fn the_chevron_of_a_group_opens_its_shell_in_that_group_and_a_body_drop_on_its_o
     let g0 = panel.read_with(&rig.cx, |p, _| p.tab_group(0).unwrap());
     panel.update(&mut rig.cx, |p, cx| p.move_to_new_group(1, g0, true, false, cx));
     let g1 = panel.read_with(&rig.cx, |p, _| p.tab_group(1).unwrap());
+    assert_ne!(g0, g1, "the second shell moved to a different group");
     assert_eq!(panel.read_with(&rig.cx, |p, _| p.active_tab()), 1, "the active tab is in the new group");
 
     panel.update(&mut rig.cx, |p, cx| p.open_shell_menu(Default::default(), g0, cx));

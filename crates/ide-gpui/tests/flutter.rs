@@ -244,9 +244,8 @@ fn dart_server_publishes_widgets_and_edits_properties_at_the_caret(cx: &mut Test
         cx.executor().advance_clock(std::time::Duration::from_millis(500));
         ws.read_with(cx, |w, cx| {
             w.structure().read(cx).rows(cx).contains(&"Padding".to_owned())
-                && w.active_editor(cx).is_some_and(|v| {
-                    v.read(cx).state.read(cx).inlay_hints().iter().any(|h| h.label.to_string() == "// Padding")
-                })
+                && w.active_editor(cx)
+                    .is_some_and(|v| v.read(cx).state.read(cx).inlay_hints().iter().any(|h| h.label == "// Padding"))
         })
     });
     let panel = ws.read_with(&rig.cx, |w, _| w.flutter_properties());

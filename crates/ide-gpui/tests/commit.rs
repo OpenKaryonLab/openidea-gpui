@@ -1030,7 +1030,7 @@ fn the_commit_settings_keep_a_chosen_sign_off_warn_about_the_message_and_ask_bef
     rig.cx.update(|_, cx| git.update(cx, |g, cx| g.refresh(cx)));
     rig.cx.run_until_parked();
     let n = dir.join("n.txt").canonicalize().unwrap();
-    rig.cx.update(|_, cx| panel.update(cx, |p, cx| p.set_checked(&[n.clone()], true, cx)));
+    rig.cx.update(|_, cx| panel.update(cx, |p, cx| p.set_checked(std::slice::from_ref(&n), true, cx)));
     rig.cx.update(|window, cx| panel.update(cx, |p, cx| p.commit(window, cx)));
     let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
     let o = overlay.clone();

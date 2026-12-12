@@ -40,7 +40,7 @@ fn open(rig: &mut Rig, panel: &Entity<Panel>, i: usize, text: &str) {
             w.active_editor(cx).is_some_and(|v| {
                 let v = v.read(cx);
                 let s = v.state.read(cx);
-                v.path == path && s.text().slice(s.selected_range()).to_string() == text
+                v.path == path && s.text().slice(s.selected_range()) == text
             })
         })
     });

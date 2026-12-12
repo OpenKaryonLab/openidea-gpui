@@ -34,7 +34,9 @@ fn serve() -> u16 {
     std::thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
             let mut buf = [0u8; 4096];
-            stream.read(&mut buf).ok();
+            if !matches!(stream.read(&mut buf), Ok(n) if n > 0) {
+                continue;
+            }
             stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").ok();
         }
     });

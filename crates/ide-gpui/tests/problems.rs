@@ -90,7 +90,7 @@ fn the_counts_with_thousands_of_problems_are_read_not_recomputed(cx: &mut TestAp
         .map(|i| Diagnostic {
             range: Range::new(Pos::new(i, 0), Pos::new(i, 2)),
             severity: if i % 2 == 0 { Severity::Warning } else { Severity::Error },
-            message: format!("problem number {i} with a message of some length").into(),
+            message: format!("problem number {i} with a message of some length"),
             source: None,
             code: None,
             unnecessary: false,

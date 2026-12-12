@@ -827,7 +827,7 @@ fn show_log(rig: &mut Rig, git: &Entity<Git>, select: bool) {
 #[gpui_kit::test]
 fn with_a_commit_selected_the_table_keeps_its_share_and_the_details_do_not_cover_the_filters(cx: &mut TestAppContext) {
     let mut rig = rig(cx);
-    let (git, dir) = repo(&mut rig);
+    let (git, _dir) = repo(&mut rig);
     show_log(&mut rig, &git, true);
     let list = rig.cx.debug_bounds("git-log-column").expect("the table");
     let details = rig.cx.debug_bounds("git-details-pane").expect("the details");
@@ -1799,7 +1799,7 @@ fn the_github_checks_column_runs_no_gh_in_an_untrusted_project(cx: &mut TestAppC
     ] {
         git_cli(&dir, args);
     }
-    let git = model(&mut rig);
+    let git = model(&rig);
     wait(&mut rig, &git, "the repository state", |g| g.repo == RepoState::Repo);
     let panel = open_log(&mut rig, &git);
     wait(&mut rig, &git, "the log", |g| g.log.len() == 1);

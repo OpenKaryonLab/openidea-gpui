@@ -3,7 +3,7 @@
 mod common;
 
 use common::rig_with;
-use gpui_kit::{AppContext as _, TestAppContext};
+use gpui_kit::TestAppContext;
 use ide_gpui::dircompare::status_label;
 use ide_gpui::tree::TreeEvent;
 use std::cell::RefCell;

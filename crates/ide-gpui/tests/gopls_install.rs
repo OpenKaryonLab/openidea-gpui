@@ -17,7 +17,7 @@ fn installing_gopls_from_the_balloon_starts_it_for_the_open_file(cx: &mut TestAp
     let mut rig = rig_prepared(cx, &[], false, |project| {
         let copy = std::process::Command::new("cp")
             .arg("-R")
-            .arg(format!("{}/.", concat!("/private/tmp/gpui-check/projects.orig/goshop")))
+            .arg("/private/tmp/gpui-check/projects.orig/goshop/.")
             .arg(project)
             .status()
             .unwrap();
@@ -59,9 +59,8 @@ fn installing_gopls_from_the_balloon_starts_it_for_the_open_file(cx: &mut TestAp
             cx.spawn(async move |_| *sink.borrow_mut() = Some(task.await)).detach();
         });
         rig.until("a hover answer", |_| answer.borrow().is_some());
-        match answer.borrow_mut().take().unwrap() {
-            Ok(Some(hover)) => break hover,
-            Ok(None) | Err(_) => {}
+        if let Ok(Some(hover)) = answer.borrow_mut().take().unwrap() {
+            break hover;
         }
         assert!(Instant::now() < end, "gopls never answered a hover after the install");
         std::thread::sleep(Duration::from_secs(5));

@@ -347,7 +347,7 @@ fn cmd_shift_e_works_with_the_focus_outside_the_editor(cx: &mut TestAppContext) 
     open(&mut rig, "a.fk");
     open(&mut rig, "b.fk");
     let quick = rig.ws.read_with(&rig.cx, |w, _| w.quick().clone());
-    let focus = rig.ws.read_with(&rig.cx, |w, cx| gpui::Focusable::focus_handle(w, cx));
+    let focus = rig.ws.read_with(&rig.cx, gpui::Focusable::focus_handle);
     rig.cx.update(|window, cx| window.focus(&focus, cx));
     rig.cx.simulate_keystrokes("cmd-shift-e");
     rig.until("the list", |cx| {

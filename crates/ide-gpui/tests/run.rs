@@ -1293,7 +1293,7 @@ fn a_watched_run_reports_the_debug_port_its_output_announces(cx: &mut TestAppCon
     let config = sh("jdwp", "printf 'Listening for tran'; printf 'sport dt_socket at address: 41233\\n'");
     rig.cx.update(|_, cx| run.update(cx, |r, cx| r.start_watched(config, tx, None, cx)));
     wait_exit(&mut rig, &run, 0);
-    assert_eq!(ports.try_next().unwrap(), Some(41233));
+    assert_eq!(ports.try_recv().unwrap(), 41233);
 }
 
 #[gpui_kit::test]

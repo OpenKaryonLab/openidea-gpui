@@ -14,9 +14,7 @@ const MAIN: &str = "package main\n\nimport (\n\t\"errors\"\n\t\"fmt\"\n)\n\nfunc
 
 fn tool_dir(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();
-    let found =
-        std::env::split_paths(&path).chain(dirs::home_dir().map(|h| h.join("go/bin"))).find(|d| d.join(name).is_file());
-    found
+    std::env::split_paths(&path).chain(dirs::home_dir().map(|h| h.join("go/bin"))).find(|d| d.join(name).is_file())
 }
 
 fn rig(cx: &mut TestAppContext, settings: &str) -> Option<Rig> {

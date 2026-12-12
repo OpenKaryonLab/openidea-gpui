@@ -367,18 +367,16 @@ fn a_todo_pattern_of_the_settings_shows_its_matches_in_the_todo_window(cx: &mut 
     let mut rig = common::rig_with(cx, &[("a.rs", b"// TODO: one\n// NOTE: two\n")]);
     let (backend, editors) = rig.ws.read_with(&rig.cx, |w, _| (w.backend().clone(), w.editors().clone()));
     let panel = rig.cx.update(|window, cx| cx.new(|cx| ide_gpui::todo::TodoPanel::new(backend, editors, window, cx)));
-    let scan = |rig: &mut common::Rig| {
+    let scan_keywords = |rig: &mut common::Rig| {
         rig.cx.update(|_, cx| panel.update(cx, |p, cx| p.refresh(cx)));
         let p = panel.clone();
         rig.until("the scan", move |cx| p.read_with(cx, |p, _| !p.running()));
-        panel.read_with(&rig.cx, |p, cx| p.shown(cx))
-    };
-    let keywords = |shown: Vec<(String, Vec<(u32, String, String)>)>| {
+        let shown = panel.read_with(&rig.cx, |p, cx| p.shown(cx));
         shown.into_iter().flat_map(|(_, items)| items.into_iter().map(|i| i.1)).collect::<Vec<_>>()
     };
-    assert_eq!(keywords(scan(&mut rig)), vec!["TODO"]);
+    assert_eq!(scan_keywords(&mut rig), vec!["TODO"]);
     apply(&mut rig, &[("todo.patterns", json!([{ "pattern": "\\bNOTE\\b", "icon": "info" }]))]);
-    assert_eq!(keywords(scan(&mut rig)), vec!["NOTE"]);
+    assert_eq!(scan_keywords(&mut rig), vec!["NOTE"]);
 }
 
 #[gpui_kit::test]

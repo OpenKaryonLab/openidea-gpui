@@ -179,7 +179,7 @@ fn push_tags_all_and_push_to_another_remote(cx: &mut TestAppContext) {
     let sync = rig.ws.read_with(&rig.cx, |w, _| w.sync_dialog().clone());
     rig.cx.update(|window, cx| sync.update(cx, |s, cx| s.open_push(window, cx)));
     rig.until("the push plan", |cx| sync.read_with(cx, |s, _| s.plan().is_some()));
-    rig.cx.update(|window, cx| {
+    rig.cx.update(|_, cx| {
         sync.update(cx, |s, cx| {
             s.set_options(true, true, false, false, cx);
             s.set_all_tags(true, cx);

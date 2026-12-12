@@ -385,7 +385,7 @@ fn jest_results_fill_the_tree_and_rerun_failed_runs_only_the_failed_test(cx: &mu
     let counts = panel.read_with(&rig.cx, |p, _| p.counts());
     assert_eq!((counts.passed, counts.failed, counts.skipped), (3, 1, 0), "{counts:?}");
     let failed = path(&["test/ledger.test.js", "Ledger", "formatting", "fails on request"]);
-    assert_eq!(panel.read_with(&rig.cx, |p, _| p.failed()), [failed.clone()]);
+    assert_eq!(panel.read_with(&rig.cx, |p, _| p.failed()), std::slice::from_ref(&failed));
     let passed = path(&["test/ledger.test.js", "Ledger", "sums the entries"]);
     for test in [&failed, &passed] {
         assert!(panel.read_with(&rig.cx, |p, _| p.duration_of(test)).is_some(), "the duration of {test:?}");
@@ -424,7 +424,7 @@ fn vitest_results_of_a_workspace_member_fill_the_tree_and_rerun_failed_runs_in_t
     let counts = panel.read_with(&rig.cx, |p, _| p.counts());
     assert_eq!((counts.passed, counts.failed, counts.skipped), (3, 1, 0), "{counts:?}");
     let failed = path(&["test/stock.test.js", "Stock", "shipping", "fails on request"]);
-    assert_eq!(panel.read_with(&rig.cx, |p, _| p.failed()), [failed.clone()]);
+    assert_eq!(panel.read_with(&rig.cx, |p, _| p.failed()), std::slice::from_ref(&failed));
     assert!(panel.read_with(&rig.cx, |p, _| p.duration_of(&failed)).is_some(), "the failed test's duration");
     rig.ws.update_in(&mut rig.cx, |w, _, cx| w.show_tool(ide_gpui::workspace::ToolId::Run, cx));
     rig.cx.run_until_parked();
@@ -495,7 +495,7 @@ fn a_failing_vitest_test_in_a_ts_file_is_red_in_the_tree_and_the_gutter(cx: &mut
     let p = panel.clone();
     rig.until("Vitest's report", |cx| p.read_with(cx, |p, _| p.counts().failed == 1));
     let failed = path(&["tests/cart.test.ts", "Cart", "intentionally fails (set OPENIDEA_FAIL=1)"]);
-    assert_eq!(panel.read_with(&rig.cx, |p, _| p.failed()), [failed.clone()]);
+    assert_eq!(panel.read_with(&rig.cx, |p, _| p.failed()), std::slice::from_ref(&failed));
     let status = |path: &[&str]| panel.read_with(&rig.cx, |p, _| p.state_of(&self::path(path)));
     use ide_gpui::testtree::Status::{Failed, Passed};
     assert_eq!(status(&failed.iter().map(String::as_str).collect::<Vec<_>>()), Some(Failed));

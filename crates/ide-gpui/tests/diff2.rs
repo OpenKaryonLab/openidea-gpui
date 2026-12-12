@@ -570,10 +570,6 @@ fn close_tab(rig: &mut Rig, a: &Path) {
     rig.cx.run_until_parked();
 }
 
-fn tabs_shown(rig: &Rig) -> usize {
-    rig.ws.read_with(&rig.cx, |w, cx| w.editors().read(cx).tab_marks(cx).len())
-}
-
 #[gpui_kit::test]
 fn closing_a_claimed_tab_with_save_keeps_the_document_for_the_diff(cx: &mut TestAppContext) {
     let mut rig = rig(cx);

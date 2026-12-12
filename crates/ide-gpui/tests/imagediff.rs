@@ -29,11 +29,9 @@ fn png(w: u32, h: u32, rgb: [u8; 3]) -> Vec<u8> {
         let sum = crc(&out[start..]);
         out.extend(sum.to_be_bytes());
     }
-    let mut raw = Vec::new();
-    for _ in 0..h {
-        raw.push(0);
-        (0..w).for_each(|_| raw.extend(rgb));
-    }
+    let mut row = vec![0];
+    row.extend(rgb.repeat(w as usize));
+    let raw = row.repeat(h as usize);
     let mut zlib = vec![0x78, 0x01];
     let blocks: Vec<&[u8]> = raw.chunks(65_535).collect();
     for (i, block) in blocks.iter().enumerate() {
@@ -140,7 +138,9 @@ fn pictures(rig: &mut Rig, tab: Entity<DiffTab>) -> (Entity<DiffTab>, Entity<Ima
     (tab, images)
 }
 
-fn sizes(rig: &Rig, images: &Entity<ImageDiff>) -> (Option<(u32, u32)>, Option<(u32, u32)>) {
+type ImageSize = Option<(u32, u32)>;
+
+fn sizes(rig: &Rig, images: &Entity<ImageDiff>) -> (ImageSize, ImageSize) {
     images.read_with(&rig.cx, |i, _| (i.old.as_ref().map(|p| p.size), i.new.as_ref().map(|p| p.size)))
 }
 

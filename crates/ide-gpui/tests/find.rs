@@ -198,7 +198,8 @@ fn in_selection_limits_the_matches_and_a_multiline_query_matches(cx: &mut TestAp
         "ab\nab\n",
         &ide_gpui::find::Options { search: "b\na".into(), ..Default::default() },
     );
-    assert_eq!((found, bad), (vec![1..4], false));
+    assert_eq!(found.as_slice(), std::slice::from_ref(&(1..4)));
+    assert!(!bad);
 }
 
 fn scoped(rig: &mut Rig, selection: std::ops::Range<usize>) {

@@ -13,13 +13,12 @@ const MAIN: &str = "package main\n\nimport (\n\t\"strings\"\n\t\"os\"\n\t\"fmt\"
 
 fn gopls_dir() -> Option<PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();
-    let candidates = std::env::var_os("OPENIDEA_GOPLS_BIN")
+    std::env::var_os("OPENIDEA_GOPLS_BIN")
         .map(PathBuf::from)
         .into_iter()
         .chain(std::env::split_paths(&path))
-        .chain(dirs::home_dir().map(|h| h.join("go/bin")));
-    let found = candidates.into_iter().find(|d| d.join("gopls").is_file());
-    found
+        .chain(dirs::home_dir().map(|h| h.join("go/bin")))
+        .find(|d| d.join("gopls").is_file())
 }
 
 /// Saves `main.go` with `settings` until the file on disk shows gopls' edits; the text written.

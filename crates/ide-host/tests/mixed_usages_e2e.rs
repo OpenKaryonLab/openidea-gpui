@@ -52,7 +52,6 @@ async fn goto(host: &Host, root: &Path, file: &str, line_has: &str, word: &str) 
 
 struct Fixture {
     source: PathBuf,
-    jdks: PathBuf,
     app: PathBuf,
     root: PathBuf,
     host: Arc<Host>,
@@ -116,7 +115,7 @@ async fn start() -> Fixture {
     } else {
         Some(tmp)
     };
-    Fixture { source, jdks, app, root, host, events, _tmp: tmp }
+    Fixture { source, app, root, host, events, _tmp: tmp }
 }
 
 fn open_host(app: &Path, root: &Path) -> (Arc<Host>, Arc<Mutex<Vec<IdeEvent>>>) {

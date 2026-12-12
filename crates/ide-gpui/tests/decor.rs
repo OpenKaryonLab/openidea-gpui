@@ -165,7 +165,7 @@ fn the_error_stripe_marks_problems_and_the_widget_walks_them(cx: &mut TestAppCon
     let view = open(&mut rig, "a.txt");
     let file = rig.project().join("a.txt");
     fake_diagnostic(&mut rig, &file, Pos::new(1, 4), Pos::new(1, 7), Severity::Error);
-    view.read_with(&rig.cx, |v, cx| assert_eq!(v.decor.stripe_ranges(cx), [8..11]));
+    view.read_with(&rig.cx, |v, cx| assert_eq!(v.decor.stripe_ranges(cx), std::slice::from_ref(&(8..11))));
     rig.cx.update(|window, cx| view.update(cx, |v, cx| decor::goto_problem(v, true, window, cx)));
     assert_eq!(view.read_with(&rig.cx, |v, cx| v.cursor(cx)), Position::new(1, 4));
 }
@@ -400,7 +400,7 @@ fn the_old_text_of_a_hunk_scrolls_sideways(cx: &mut TestAppContext) {
     redraw(&mut rig);
     let before = rig.cx.debug_bounds("hunk-old-text").expect("old text").origin.x;
     let at = rig.cx.debug_bounds("hunk-old").expect("old text box").center();
-    rig.cx.simulate_event(gpui_kit::ScrollWheelEvent {
+    rig.cx.simulate_event(gpui_kit::ScrollEvent {
         position: at,
         delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(gpui_kit::px(-120.), gpui_kit::px(0.))),
         ..Default::default()

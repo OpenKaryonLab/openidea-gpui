@@ -146,7 +146,7 @@ fn a_right_click_closes_the_hover_popup(cx: &mut TestAppContext) {
         contents: lsp_types::HoverContents::Scalar(lsp_types::MarkedString::String("documentation".into())),
         range: None,
     };
-    rig.cx.update(|window, cx| {
+    rig.cx.update(|_, cx| {
         state.update(cx, |s, cx| {
             s.set_selected_range(14..14, cx);
             s.present_hover(4..9, hover, cx)

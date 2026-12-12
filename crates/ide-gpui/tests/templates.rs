@@ -79,7 +79,7 @@ fn postfix_tab_wraps_a_call_chain(cx: &mut TestAppContext) {
     let s = state.clone();
     rig.until("the expansion", move |cx| {
         cx.executor().advance_clock(Duration::from_millis(30));
-        s.read_with(cx, |s, _| s.text().to_string() != "items.iter().if")
+        s.read_with(cx, |s, _| s.text() != "items.iter().if")
     });
     assert_eq!(text(&rig, &state), ("if items.iter() {\n    \n}".into(), 22..22));
     rig.cx.executor().advance_clock(Duration::from_secs(1));

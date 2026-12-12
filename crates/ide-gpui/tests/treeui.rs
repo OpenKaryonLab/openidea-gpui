@@ -342,7 +342,6 @@ fn move_and_copy_ask_for_the_target_directory(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-#[gpui_kit::test]
 fn f6_and_f5_open_the_move_and_copy_dialogs_of_the_tree(cx: &mut TestAppContext) {
     let mut rig = rig(cx);
     rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));

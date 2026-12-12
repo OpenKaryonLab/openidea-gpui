@@ -49,9 +49,9 @@ fn toggle(rig: &mut Rig, which: usize) {
 #[gpui_kit::test]
 fn rainbow_brackets_colour_nested_parentheses_by_depth(cx: &mut TestAppContext) {
     let (mut rig, view) = setup(cx);
-    assert!(view.read_with(&rig.cx, |v, cx| rainbow::coloured(v, cx)).is_empty(), "off by default");
+    assert!(view.read_with(&rig.cx, rainbow::coloured).is_empty(), "off by default");
     toggle(&mut rig, 0);
-    let colours = view.read_with(&rig.cx, |v, cx| rainbow::coloured(v, cx));
+    let colours = view.read_with(&rig.cx, rainbow::coloured);
     let brackets = rig.cx.read(|cx| theme::palette(cx).brackets());
     let at = |needle: &str| RUST.find(needle).unwrap();
     let colour_of = |offset: usize| colours.iter().find(|(r, _)| r.start == offset).map(|(_, c)| *c);
@@ -68,7 +68,7 @@ fn rainbow_brackets_colour_nested_parentheses_by_depth(cx: &mut TestAppContext) 
         ws.read_with(cx, |w, _| ide_host::ops::project::settings_get_global(&w.backend().host).editor.rainbow_brackets)
     });
     toggle(&mut rig, 0);
-    assert!(view.read_with(&rig.cx, |v, cx| rainbow::coloured(v, cx)).is_empty(), "turned off again");
+    assert!(view.read_with(&rig.cx, rainbow::coloured).is_empty(), "turned off again");
 }
 
 #[gpui_kit::test]
@@ -86,11 +86,11 @@ fn rainbow_indent_guides_take_one_colour_per_level(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn method_separators_draw_a_line_between_functions(cx: &mut TestAppContext) {
     let (mut rig, view) = setup(cx);
-    assert!(view.read_with(&rig.cx, |v, cx| rainbow::separator_rows(v, cx)).is_empty());
+    assert!(view.read_with(&rig.cx, rainbow::separator_rows).is_empty());
     toggle(&mut rig, 2);
-    assert_eq!(view.read_with(&rig.cx, |v, cx| rainbow::separator_rows(v, cx)), vec![4]);
+    assert_eq!(view.read_with(&rig.cx, rainbow::separator_rows), vec![4]);
     toggle(&mut rig, 2);
-    assert!(view.read_with(&rig.cx, |v, cx| rainbow::separator_rows(v, cx)).is_empty(), "turning it off removes them");
+    assert!(view.read_with(&rig.cx, rainbow::separator_rows).is_empty(), "turning it off removes them");
 }
 
 #[gpui_kit::test]

@@ -172,7 +172,7 @@ fn the_first_frame_after_the_load_already_paints_the_text_side_by_side(cx: &mut 
 }
 
 fn sorted_in_order() -> Vec<&'static str> {
-    GO.iter().copied().collect()
+    GO.to_vec()
 }
 
 /// Shows the Diff only once the state has files, as the diff tab does while it loads.
