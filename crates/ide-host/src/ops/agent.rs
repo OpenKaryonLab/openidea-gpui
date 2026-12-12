@@ -1068,6 +1068,22 @@ pub fn agent_mcp_save(host: &Host, window: &str, input: McpServerInput) -> IdeRe
     })
 }
 
+/// Insert one previewed registry connection, disabled and ready to edit.
+/// A second click or a name collision must never replace an existing connection.
+pub fn add_registry_connection(
+    host: &Host,
+    window: &str,
+    entry: crate::mcp::catalog::Entry,
+) -> IdeResult<Vec<McpServer>> {
+    let input = entry.connection;
+    update_mcp_maps(host, window, &[], |user, workspace, project_root| {
+        if user.contains_key(&input.name) || workspace.contains_key(&input.name) {
+            return Err("A connection with that name already exists.".into());
+        }
+        ide_agent::mcp::apply_save(user, workspace, project_root.is_some(), input).map(|()| Vec::new())
+    })
+}
+
 /// Parses and saves one or more MCP servers from a pasted JSON snippet (`{"mcpServers": {...}}` or
 /// single server object).
 #[command(trust = always)]

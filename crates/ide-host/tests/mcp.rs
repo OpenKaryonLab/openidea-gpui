@@ -2770,3 +2770,86 @@ async fn dev_container_tools_work_on_the_containers_of_the_project_only() {
     let status = h.json("devcontainer_status", json!({})).await;
     assert_eq!(status["containers"][0]["state"], "exited", "{status}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disabled_tool_disappears_and_cannot_be_called_without_reconnecting() {
+    let h = Harness::new();
+    let (server, _) = h.server();
+    let list = rpc(1, "tools/list", json!({}));
+    let read = rpc(2, "tools/call", json!({"name":"read_file","arguments":{"file_path":"src/b.txt"}}));
+    let has =
+        |result: &Value, name: &str| result["result"]["tools"].as_array().unwrap().iter().any(|t| t["name"] == name);
+    assert!(has(&post(&server, &list).await, "read_file"));
+    h.set("disabledTools", json!(["read_file"]));
+    let restricted = post(&server, &list).await;
+    assert!(!has(&restricted, "read_file"));
+    assert!(has(&restricted, "get_workspace_roots"));
+    assert_eq!(post(&server, &read).await["error"]["code"], -32602);
+    assert!(!Registry::new(h.host.clone()).tools_without_project().iter().any(|t| t.name == "read_file"));
+    h.set("disabledTools", json!([]));
+    let restored = post(&server, &list).await;
+    assert!(has(&restored, "read_file"));
+    assert!(!has(&restored, "run_command"), "restoring a tool does not grant trust");
+    assert_eq!(post(&server, &read).await["result"]["content"][0]["text"], "L1: needle\nL2: ");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn browsing_an_mcp_registry_only_saves_one_disabled_connection_after_confirmation() {
+    use ide_host::{mcp::catalog, ops::agent};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let h = Harness::new();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}/v0.1/servers", listener.local_addr().unwrap());
+    let fixture = tokio::spawn(async move {
+        for page in 0..2 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = [0; 4096];
+            let n = stream.read(&mut buffer).await.unwrap();
+            let request = String::from_utf8_lossy(&buffer[..n]);
+            assert!(request.contains("search=demo+tool"));
+            assert_eq!(request.contains("cursor=next%2Fpage"), page == 1);
+            let response = if page == 0 {
+                json!({"metadata":{"nextCursor":"next/page"}, "servers":[{"server":{
+                    "name":"org.example/demo", "version":"1.0", "packages":[
+                        {"registryType":"npm","identifier":"@example/demo", "version":"1.0",
+                         "environmentVariables":[{"name":"USER_TOKEN", "isRequired":true,
+                             "isSecret":true, "value":"never-show", "default":"never-show"}]}
+                    ]}}, {"server":{"name":"broken", "packages":[{"registryType":"npm",
+                        "identifier":"--bad", "version":"1"}]}}]})
+            } else {
+                json!({"servers":[{"server":{"name":"org.example/second","version":"1.0",
+                    "remotes":[{"type":"streamable-http","url":"https://example.org/mcp",
+                        "headers":[{"name":"Authorization","value":"never-show"}]}]}}]})
+            }
+            .to_string();
+            let reply =
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len());
+            stream.write_all(reply.as_bytes()).await.unwrap();
+        }
+    });
+
+    let before = agent::agent_mcp_list(&h.host, "main").unwrap();
+    let mut first = catalog::browse(address.clone(), "demo tool".into(), None).await.unwrap();
+    assert_eq!(first.skipped, 1);
+    assert_eq!(first.entries.len(), 1);
+    assert!(!format!("{first:?}").contains("never-show"));
+    let entry = first.entries.remove(0);
+    assert_eq!(entry.launch, "npx -y @example/demo@1.0");
+    assert_eq!(entry.inputs, ["USER_TOKEN (required)"]);
+    let second = catalog::browse(address.clone(), "demo tool".into(), first.next).await.unwrap();
+    assert_eq!(second.entries[0].inputs, ["Authorization"]);
+    assert!(!format!("{second:?}").contains("never-show"));
+    fixture.await.unwrap();
+    assert_eq!(agent::agent_mcp_list(&h.host, "main").unwrap(), before);
+
+    let saved = agent::add_registry_connection(&h.host, "main", entry.clone()).unwrap();
+    assert_eq!(saved.len(), before.len() + 1);
+    let added = saved.iter().find(|s| s.name == "org.example-demo").unwrap();
+    assert!(!added.enabled && added.env[0].value.is_empty());
+    assert!(agent::add_registry_connection(&h.host, "main", entry).is_err());
+    assert!(catalog::browse(address, "demo".into(), None).await.is_err());
+    let err = catalog::browse("https://user:never-show@example.org".into(), String::new(), None).await.unwrap_err();
+    assert!(!err.message.contains("never-show"));
+    assert_eq!(agent::agent_mcp_list(&h.host, "main").unwrap(), saved);
+}

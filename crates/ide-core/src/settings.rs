@@ -625,6 +625,8 @@ pub enum McpBackgroundProjects {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(default, rename_all = "camelCase")]
 pub struct McpServerSettings {
+    /// Tool names hidden from all clients and refused on invocation. IDE-wide only.
+    pub disabled_tools: Vec<String>,
     /// Serve the tools on [`Self::address`] while the IDE runs.
     pub enabled: bool,
     /// Run the tools that change the project or start processes without asking first
@@ -672,6 +674,7 @@ impl Default for McpServerSettings {
         Self {
             enabled: false,
             run_without_confirmation: false,
+            disabled_tools: Vec::new(),
             agent_tab_limit: 1,
             agent_archive_limit: 999,
             address: DEFAULT_MCP_ADDRESS.to_owned(),

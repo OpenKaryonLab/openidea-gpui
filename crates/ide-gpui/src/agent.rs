@@ -11,6 +11,7 @@ mod compose;
 pub mod composer;
 mod external;
 pub mod mcp;
+pub mod mcp_catalog;
 pub mod memory;
 pub mod organize;
 pub mod plugins;
