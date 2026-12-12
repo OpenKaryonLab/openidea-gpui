@@ -1412,3 +1412,42 @@ fn closing_the_tab_of_a_run_that_is_still_starting_stops_its_process(cx: &mut Te
     let pids = std::fs::read_to_string(&log).unwrap_or_default();
     rig.until("no process left", |_| pids.lines().all(|p| !alive(p)));
 }
+
+#[gpui_kit::test]
+fn import_preview_can_cancel_and_select_a_sibling_without_launching_it(cx: &mut TestAppContext) {
+    let xml = br#"<component name="ProjectRunConfigurationManager">
+        <configuration name="Serve" type="PythonConfigurationType" factoryName="Python">
+            <option name="SCRIPT_NAME" value="$PROJECT_DIR$/serve.py"/>
+            <option name="WORKING_DIRECTORY" value="$PROJECT_DIR$"/>
+        </configuration>
+    </component>"#;
+    let mut rig = common::rig_with(cx, &[("one/.run/Serve.run.xml", xml), ("two/.run/Serve.run.xml", xml)]);
+    rig.trust();
+    let run = run(&rig);
+    let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    for choice in ["Cancel", "Import"] {
+        rig.cx.run_until_parked();
+        rig.cx.update(|window, cx| window.dispatch_action(Box::new(ide_gpui::menus::ImportIdeaRuns), cx));
+        rig.until("the import preview", |cx| {
+            overlay.read_with(cx, |o, _| o.title() == Some("Import JetBrains Run Configurations"))
+        });
+        run.read_with(&rig.cx, |r, _| {
+            assert_eq!(r.launches(), 0);
+            assert!(!r.configs().iter().any(|c| c.name.starts_with("Serve")));
+        });
+        let input = overlay.read_with(&rig.cx, |o, _| o.input().cloned().unwrap());
+        rig.cx.update(|window, cx| {
+            input.update(cx, |field, cx| field.set_value("2", window, cx));
+            overlay.update(cx, |o, cx| o.choose(choice, window, cx));
+        });
+    }
+    rig.until("only the selected sibling", |cx| {
+        run.read_with(cx, |r, _| r.configs().iter().any(|c| !c.detected && c.name.starts_with("Serve")))
+    });
+    run.read_with(&rig.cx, |r, _| {
+        let imported: Vec<_> = r.configs().iter().filter(|c| c.name.starts_with("Serve")).collect();
+        assert_eq!(imported.len(), 1);
+        assert!(imported[0].cwd.as_deref().unwrap().ends_with("two"));
+        assert_eq!(r.launches(), 0);
+    });
+}

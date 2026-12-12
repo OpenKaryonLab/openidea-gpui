@@ -47,6 +47,7 @@ actions!(
         SwiftUpdatePackages,
         RebuildProject,
         InstallCMake,
+        ImportIdeaRuns,
         ReloadCMakeProject,
         ResetCMakeCache,
         GenerateCompilationDatabase,
@@ -302,6 +303,10 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
         this.show_tool(ToolId::Run, cx);
         let run = this.run_bar().read(cx).run().clone();
         window.defer(cx, move |window, cx| run.update(cx, |r, cx| r.cmake_install(window, cx)));
+    });
+    on!(project == Some(true), ImportIdeaRuns, |this, window, cx| {
+        let run = this.run_bar().read(cx).run().clone();
+        window.defer(cx, move |window, cx| run.update(cx, |r, cx| r.import_idea(window, cx)));
     });
     on!(cmake, ReloadCMakeProject, |this, _, cx| {
         this.show_tool(ToolId::Run, cx);
@@ -614,6 +619,7 @@ pub fn menus() -> Vec<Menu> {
         MenuItem::action("Open Core Dump\u{2026}", OpenCoreDump),
         MenuItem::separator(),
         MenuItem::action("New Configuration\u{2026}", NewConfiguration),
+        MenuItem::action("Import JetBrains Run Configurations…", ImportIdeaRuns),
         MenuItem::action("Edit Configuration\u{2026}", EditConfiguration),
         MenuItem::action("Delete Configuration\u{2026}", DeleteConfiguration),
         MenuItem::separator(),
