@@ -297,7 +297,8 @@ fn next_target<'a>(
         left.iter().any(|k| k.0 == kind_of(d) && k.1 == d.message)
             && !no_fix.contains(&(kind_of(d), d.message.clone(), d.range.start))
     };
-    let exact: Vec<&Diagnostic> = current.iter().filter(named).filter(|d| left.iter().any(|k| k.2 == d.range)).collect();
+    let exact: Vec<&Diagnostic> =
+        current.iter().filter(named).filter(|d| left.iter().any(|k| k.2 == d.range)).collect();
     let pool: Vec<&Diagnostic> = if !exact.is_empty() {
         exact
     } else {
@@ -432,7 +433,15 @@ pub fn choose_scope(ws: &mut Workspace, window: &mut Window, cx: &mut Context<Wo
             let run = ItemRun::new(move |window, cx| {
                 weak.update(cx, |ws, cx| start(ws, chosen.clone(), None, window, cx)).ok();
             });
-            Item { label: scope.label(Some(&root)), detail, path: root.clone(), pos: None, find: None, run: Some(run), pinned: false }
+            Item {
+                label: scope.label(Some(&root)),
+                detail,
+                path: root.clone(),
+                pos: None,
+                find: None,
+                run: Some(run),
+                pinned: false,
+            }
         })
         .collect();
     ws.quick().update(cx, |q, cx| q.pick("Inspect Code: Specify Scope".to_owned(), items, window, cx));
@@ -470,7 +479,15 @@ pub fn choose_by_name(ws: &mut Workspace, window: &mut Window, cx: &mut Context<
             let run = ItemRun::new(move |window, cx| {
                 weak.update(cx, |ws, cx| start(ws, Scope::Project, Some(chosen.clone()), window, cx)).ok();
             });
-            Item { label: kind, detail: String::new(), path: root.clone(), pos: None, find: None, run: Some(run), pinned: false }
+            Item {
+                label: kind,
+                detail: String::new(),
+                path: root.clone(),
+                pos: None,
+                find: None,
+                run: Some(run),
+                pinned: false,
+            }
         })
         .collect();
     ws.quick().update(cx, |q, cx| q.pick("Run Inspection by Name".to_owned(), items, window, cx));
@@ -1097,7 +1114,8 @@ mod tests {
 
     #[test]
     fn a_single_fix_keeps_to_the_selected_range() {
-        let (first, second) = (diag(2, Severity::Warning, "UNUSED_VARIABLE", "x"), diag(9, Severity::Warning, "UNUSED_VARIABLE", "x"));
+        let (first, second) =
+            (diag(2, Severity::Warning, "UNUSED_VARIABLE", "x"), diag(9, Severity::Warning, "UNUSED_VARIABLE", "x"));
         let left = vec![(kind_of(&first), first.message.clone(), first.range)];
         let current = [first.clone(), second];
         assert_eq!(next_target(&current, &left, &[], true), Some(&first));
@@ -1105,7 +1123,8 @@ mod tests {
         let moved = [diag(5, Severity::Warning, "UNUSED_VARIABLE", "x")];
         assert_eq!(next_target(&moved, &left, &[], true), moved.first());
         assert!(next_target(&moved, &left, &[], false).is_some());
-        let two = [diag(5, Severity::Warning, "UNUSED_VARIABLE", "x"), diag(7, Severity::Warning, "UNUSED_VARIABLE", "x")];
+        let two =
+            [diag(5, Severity::Warning, "UNUSED_VARIABLE", "x"), diag(7, Severity::Warning, "UNUSED_VARIABLE", "x")];
         assert_eq!(next_target(&two, &left, &[], true), None);
     }
 

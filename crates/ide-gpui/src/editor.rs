@@ -204,10 +204,8 @@ pub struct DocView {
     pub(crate) diags: Vec<Diag>,
     /// The widget's counts of `diags`, set when they are replaced.
     pub(crate) inspections: [usize; 4],
-    /// The rows (first, last) of each part of the text edits touched since the host last reported (apart ones kept
-    /// apart), and the first row of an edit that changed the line count.
-    touched: Vec<(usize, usize)>,
-    shifted_from: Option<usize>,
+    /// Edited rows since each producer's last report. A newline change affects all rows below it.
+    touched: HashMap<String, Vec<(usize, usize)>>,
     pub(crate) grown: Vec<Vec<crate::actions::Sel>>,
     pub(crate) chord: crate::carets::Chord,
     pub(crate) block: Option<crate::carets::Block>,
@@ -409,7 +407,12 @@ impl DocView {
             cx.observe(&bookmarks, |this, _, cx| this.state.update(cx, |_, cx| cx.notify())),
             cx.observe(&debugger, |this, _, cx| this.state.update(cx, |_, cx| cx.notify())),
             cx.subscribe_in(&intel, window, |this, _, event: &IntelEvent, window, cx| {
-                if matches!(event, IntelEvent::Diagnostics(path) if *path == this.path) {
+                if let IntelEvent::Diagnostics(path, source) = event
+                    && *path == this.path
+                {
+                    if let Some(source) = source {
+                        this.touched.remove(source);
+                    }
                     this.refresh_diags(cx);
                 }
                 if matches!(event, IntelEvent::Ready) {
@@ -496,8 +499,7 @@ impl DocView {
             manifest,
             diags: Vec::new(),
             inspections: [0; 4],
-            touched: Vec::new(),
-            shifted_from: None,
+            touched: HashMap::new(),
             grown: Vec::new(),
             chord: Default::default(),
             block: None,
@@ -714,7 +716,6 @@ impl DocView {
         // The host analysed the text it held; with edits still on their way the columns can be a few off until it reports again.
         self.diags = lsp::diags_in(self.state.read(cx).text(), &items);
         self.diags.extend(crate::depupdates::diags(&self.updates));
-        (self.touched, self.shifted_from) = (Vec::new(), None);
         self.inspections = deco_ui::inspection_counts(&self.diags);
         let inset = deco_ui::corner_inset(self.inspections);
         self.state.update(cx, |s, _| s.set_corner_inset(inset));
@@ -724,10 +725,35 @@ impl DocView {
     }
 
     /// Whether a problem the host reported at `line` still sits there: no edit since touched that line or changed the line count above it.
-    pub(crate) fn diagnostic_current(&self, line: u32) -> bool {
-        let line = line as usize;
-        !self.touched.iter().any(|&(first, last)| (first..=last).contains(&line))
-            && self.shifted_from.is_none_or(|row| line < row)
+    pub(crate) fn diagnostic_current(&self, line: u32, source: Option<&str>) -> bool {
+        let touched =
+            |parts: &Vec<(usize, usize)>| parts.iter().any(|&(first, last)| (first..=last).contains(&(line as usize)));
+        match source {
+            Some(source) => !self.touched.get(source).is_some_and(touched),
+            None => !self.touched.values().any(touched),
+        }
+    }
+
+    pub(crate) fn has_stale_reports(&self) -> bool {
+        !self.touched.is_empty()
+    }
+
+    pub(crate) fn fixes_current(&self, pos: ide_core::Pos, cx: &App) -> bool {
+        if self.diagnostic_current(pos.line, None) {
+            return true;
+        }
+        let mut line_current = false;
+        let mut exact = None;
+        for (source, d) in self.intel.read(cx).reports(&self.path) {
+            if d.range.start.line == pos.line {
+                let current = self.diagnostic_current(pos.line, Some(source));
+                line_current |= current;
+                if d.range.start == pos {
+                    *exact.get_or_insert(false) |= current;
+                }
+            }
+        }
+        exact.unwrap_or(line_current)
     }
 
     fn push_diags(&mut self, cx: &mut Context<Self>) {
@@ -1723,9 +1749,7 @@ impl DocView {
     /// Diagnostics again after a producer of the editor's own changed (dependency updates), keeping what the edits
     /// since the host's last report made stale.
     pub(crate) fn refresh_extra_diags(&mut self, cx: &mut Context<Self>) {
-        let kept = (std::mem::take(&mut self.touched), self.shifted_from);
         self.refresh_diags(cx);
-        (self.touched, self.shifted_from) = kept;
     }
 
     /// The file and the lines (0-based, inclusive) the selection covers; a caret alone covers its line.
@@ -2000,10 +2024,13 @@ impl DocView {
             self.blame.update(cx, |b, cx| b.edited(row_edit.start.0, row_edit.old_end.0, row_edit.new_end.0, cx));
             breakpoints.update(cx, |b, cx| b.shift(&path, row_edit, cx));
             bookmarks.update(cx, |b, cx| b.shift(&path, row_edit, cx));
-            let (top, bottom) = (row_edit.start.0, row_edit.old_end.0.max(row_edit.new_end.0));
-            touch(&mut self.touched, top, bottom);
-            if row_edit.old_end.0 != row_edit.new_end.0 {
-                self.shifted_from = Some(self.shifted_from.map_or(top, |row| row.min(top)));
+            let bottom = if row_edit.old_end.0 == row_edit.new_end.0 { row_edit.old_end.0 } else { usize::MAX };
+            for source in self.intel.read(cx).producers(&self.path) {
+                let parts = match self.touched.get_mut(source) {
+                    Some(parts) => parts,
+                    None => self.touched.entry(source.to_owned()).or_default(),
+                };
+                touch(parts, row_edit.start.0, bottom);
             }
             let insert = after.slice(edit.start_byte..edit.new_end_byte).to_string();
             for d in &mut self.diags {
@@ -2388,11 +2415,11 @@ impl DocView {
             ide_host::ops::doc::doc_selection_ranges(&host, &w, doc, offset).await
         });
         let done = move |this: &mut Self, ranges: Vec<ide_core::Range>, window: &mut Window, cx: &mut Context<Self>| {
-            if this.decor.rev != rev
-                || this.state.read(cx).selected_range() != range
-                || this.away != away
-                || !this.focused(window, cx)
-            {
+            // A tab switch invalidates the key even if focus has yet to move or has already returned.
+            if this.away != away || !this.focused(window, cx) {
+                return;
+            }
+            if this.decor.rev != rev || this.state.read(cx).selected_range() != range {
                 return this.plain_tab(window, cx);
             }
             let rope = this.state.read(cx).text().clone();
@@ -3574,7 +3601,7 @@ async fn save_step(
 fn touch(touched: &mut Vec<(usize, usize)>, top: usize, bottom: usize) {
     let (mut first, mut last) = (top, bottom);
     touched.retain(|&(a, b)| {
-        let joins = a <= last + 1 && first <= b + 1;
+        let joins = a <= last.saturating_add(1) && first <= b.saturating_add(1);
         if joins {
             (first, last) = (first.min(a), last.max(b));
         }

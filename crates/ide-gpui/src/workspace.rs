@@ -891,10 +891,10 @@ impl Workspace {
                 IntelEvent::Show(tool) => this.show_tool(*tool, cx),
                 IntelEvent::QuickFixes(path, pos) => {
                     this.open_file(path.clone(), Some(*pos), window, cx);
-                    let line = pos.line;
+                    let pos = *pos;
                     this.when_synced(path.clone(), window, cx, move |view, window, cx| {
                         view.update(cx, |v, cx| {
-                            if v.diagnostic_current(line) {
+                            if v.fixes_current(pos, cx) {
                                 v.show_quick_fixes(window, cx)
                             } else {
                                 v.say(
@@ -920,7 +920,7 @@ impl Workspace {
                 IntelEvent::PickItems(title, items) => {
                     this.quick.update(cx, |q, cx| q.pick(title.clone(), items.clone(), window, cx));
                 }
-                IntelEvent::Diagnostics(_) => cx.notify(),
+                IntelEvent::Diagnostics(..) => cx.notify(),
                 _ => {}
             }),
             cx.subscribe(&editors, |this, _, event: &AreaEvent, cx| {

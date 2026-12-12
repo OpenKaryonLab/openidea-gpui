@@ -1495,7 +1495,8 @@ pub enum IntelEvent {
     Pick(String, Vec<(String, PathBuf, Pos)>),
     /// A choice whose rows are made already.
     PickItems(String, Vec<crate::quick::Item>),
-    Diagnostics(PathBuf),
+    /// The producer that just published, or None when only the inspection profile changed.
+    Diagnostics(PathBuf, Option<String>),
     /// Where a symbol is used: shown in the Search window.
     /// Title, places, the caret they were asked from, and the access of each place when the server classified them.
     References(
@@ -1582,7 +1583,7 @@ impl Intel {
         for path in paths {
             let tally = tally_of(&self.diagnostics_for(&path));
             self.tally.insert(path.clone(), tally);
-            cx.emit(IntelEvent::Diagnostics(path));
+            cx.emit(IntelEvent::Diagnostics(path, None));
         }
         cx.notify();
     }
@@ -1638,7 +1639,7 @@ impl Intel {
             let tally = tally_of(&self.diagnostics_for(&path));
             self.tally.insert(path.clone(), tally);
         }
-        cx.emit(IntelEvent::Diagnostics(path));
+        cx.emit(IntelEvent::Diagnostics(path, Some(source.to_owned())));
         cx.notify();
     }
 
@@ -1651,14 +1652,19 @@ impl Intel {
 
     pub fn diagnostics_for(&self, path: &Path) -> Vec<ide_core::Diagnostic> {
         let mut seen = std::collections::HashSet::new();
-        let shown: Vec<ide_core::Diagnostic> = self
-            .diagnostics
+        self.reports(path).map(|(_, d)| d).filter(|d| seen.insert((d.range, d.severity, d.message.clone()))).collect()
+    }
+
+    pub(crate) fn producers(&self, path: &Path) -> impl Iterator<Item = &str> {
+        self.diagnostics.get(path).into_iter().flat_map(|by| by.keys().map(String::as_str))
+    }
+
+    pub(crate) fn reports(&self, path: &Path) -> impl Iterator<Item = (&str, ide_core::Diagnostic)> {
+        self.diagnostics
             .get(path)
             .into_iter()
-            .flat_map(|by| by.iter())
-            .flat_map(|(source, items)| self.shown(source, items))
-            .collect();
-        shown.into_iter().filter(|d| seen.insert((d.range, d.severity, d.message.clone()))).collect()
+            .flatten()
+            .flat_map(|(source, items)| self.shown(source, items).into_iter().map(move |d| (source.as_str(), d)))
     }
 
     /// `items` reported under `source` as the inspection profile shows them.

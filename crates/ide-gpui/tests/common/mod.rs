@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 
 pub mod gh;
 
+pub const UNDO: &str = if cfg!(target_os = "macos") { "cmd-z" } else { "ctrl-z" };
+
 pub struct Rig {
     pub dir: tempfile::TempDir,
     pub ws: Entity<Workspace>,
