@@ -1213,6 +1213,18 @@ impl Tree {
         if self.rows.is_empty() {
             return;
         }
+        if !extend && !self.query.is_empty() && delta.unsigned_abs() == 1 {
+            let query = self.query.to_lowercase();
+            let len = self.rows.len() as isize;
+            let from = self.current().map_or(if delta > 0 { -1 } else { 0 }, |i| i as isize);
+            let next = (1..=len)
+                .map(|step| (from + delta * step).rem_euclid(len) as usize)
+                .find(|&i| !self.rows[i].new && self.rows[i].name.to_lowercase().contains(&query));
+            if let Some(i) = next {
+                self.go(i, false, cx);
+            }
+            return;
+        }
         let next = self.current().map_or(0, |i| (i as isize + delta).clamp(0, self.rows.len() as isize - 1) as usize);
         self.go(next, extend, cx);
     }
@@ -2548,6 +2560,7 @@ impl Render for Tree {
                     }
                 }))
                 .on_click(cx.listener(move |this, _, window, cx| {
+                    window.focus(&this.focus, cx);
                     this.select(root.clone(), cx);
                     this.toggle(root.clone(), window, cx);
                 }))
@@ -2696,6 +2709,7 @@ impl Render for Tree {
                                 }),
                             )
                             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                                window.focus(&this.focus, cx);
                                 let mods = event.modifiers();
                                 if mods.shift || (mods.platform || mods.control) {
                                     this.click_select(i, mods);

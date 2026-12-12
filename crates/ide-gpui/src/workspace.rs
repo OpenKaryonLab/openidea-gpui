@@ -683,7 +683,7 @@ impl Workspace {
                     window.focus(&focus, cx);
                 }
                 TreeEvent::Peek(path) => {
-                    this.open_file(path.clone(), None, window, cx);
+                    this.editors.update(cx, |area, cx| area.peek(path.clone(), window, cx));
                     let focus = this.tree.read(cx).focus_handle(cx);
                     window.focus(&focus, cx);
                 }

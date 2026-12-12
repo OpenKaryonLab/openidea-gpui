@@ -3935,6 +3935,14 @@ mod cmd {
     pub const TAB: usize = 100;
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpenMode {
+    Focus,
+    KeepTreeFocus,
+    Behind,
+    Restore,
+}
+
 pub struct EditorArea {
     menu: Option<Pop>,
     menu_focus: FocusHandle,
@@ -3950,7 +3958,7 @@ pub struct EditorArea {
     pub project_hidden: bool,
     hint_keys: Vec<Option<String>>,
     /// The file the user asked for last: a slower earlier open must not take the focus from it.
-    wanted: Option<PathBuf>,
+    wanted: Option<(PathBuf, OpenMode)>,
     overlay: Entity<Overlay>,
     services: Services,
     status: std::collections::HashMap<PathBuf, ide_vcs::ChangeKind>,
@@ -4149,7 +4157,7 @@ impl EditorArea {
             view.update(cx, |v, cx| v.request_focus(cx));
             return self.changed(cx);
         }
-        self.open_in(path, None, target, true, false, window, cx);
+        self.open_in(path, None, target, OpenMode::Focus, window, cx);
     }
 
     pub fn focused_id(&self) -> usize {
@@ -4614,8 +4622,9 @@ impl EditorArea {
         self.groups.iter().find(|g| g.tabs.contains(view)).map_or(fallback, |g| g.id)
     }
 
-    /// Puts `view` into group `target` (or the group that already shows it), and gives it the keyboard when `activate`.
-    fn place(&mut self, view: &Entity<DocView>, target: usize, activate: bool, cx: &mut Context<Self>) {
+    /// Puts `view` into group `target` (or the group that already shows it), keeping keyboard focus in the tree for previews.
+    fn place(&mut self, view: &Entity<DocView>, target: usize, mode: OpenMode, cx: &mut Context<Self>) {
+        let activate = matches!(mode, OpenMode::Focus | OpenMode::KeepTreeFocus);
         let target = if activate { self.holder(view, target) } else { target };
         let Some(gi) = self.at(target) else { return };
         let path = view.read(cx).path.clone();
@@ -4645,7 +4654,10 @@ impl EditorArea {
             group.show_files();
             self.focus = target;
             self.reveal = true;
-            view.update(cx, |v, cx| v.request_focus(cx));
+            view.update(cx, |v, cx| {
+                v.focus_pending = mode == OpenMode::Focus;
+                cx.notify();
+            });
         } else if let Some(k) =
             self.restoring.active.get(&target).and_then(|p| group.tabs.iter().position(|t| t.read(cx).path == *p))
         {
@@ -4657,7 +4669,12 @@ impl EditorArea {
     pub fn open_preview(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.want_preview = (!self.tabs.iter().any(|t| t.read(cx).path == path)).then(|| path.clone());
         let group = self.focus;
-        self.open_in(path, None, group, true, false, window, cx);
+        self.open_in(path, None, group, OpenMode::KeepTreeFocus, window, cx);
+    }
+
+    pub(crate) fn peek(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.want_preview.take_if(|p| *p == path);
+        self.open_in(path, None, self.focus, OpenMode::KeepTreeFocus, window, cx);
     }
 
     pub fn preview_path(&self, cx: &App) -> Option<PathBuf> {
@@ -4680,7 +4697,7 @@ impl EditorArea {
         if !self.tabs.iter().any(|t| t.read(cx).path == path) {
             self.diff_wanted.insert(path.clone());
         }
-        self.open_in(path, None, group, false, false, window, cx);
+        self.open_in(path, None, group, OpenMode::Behind, window, cx);
     }
 
     /// A diff viewer holds on to `tab` for as long as it keeps the returned token.
@@ -4750,7 +4767,7 @@ impl EditorArea {
         }
         self.want_preview.take_if(|p| *p == path);
         let group = self.focus;
-        self.open_in(path, pos, group, true, false, window, cx);
+        self.open_in(path, pos, group, OpenMode::Focus, window, cx);
     }
 
     /// Shows `path` in group `gid`: its existing tab when the file is open (in the active group, else where it is),
@@ -4766,11 +4783,12 @@ impl EditorArea {
         path: PathBuf,
         pos: Option<Pos>,
         gid: usize,
-        activate: bool,
-        restore: bool,
+        mode: OpenMode,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let activate = matches!(mode, OpenMode::Focus | OpenMode::KeepTreeFocus);
+        let restore = mode == OpenMode::Restore;
         // A notebook shows its cells; the diff viewer still reads it as text.
         if crate::notebook::is_notebook(&path) && (activate || restore) && !self.diff_wanted.contains(&path) {
             if restore {
@@ -4780,11 +4798,11 @@ impl EditorArea {
             return;
         }
         if activate {
-            self.wanted = Some(path.clone());
+            self.wanted = Some((path.clone(), mode));
         }
         if let Some(view) = self.tabs.iter().find(|t| t.read(cx).path == path).cloned() {
             self.apply_recovered(&view, window, cx);
-            self.place(&view, gid, activate, cx);
+            self.place(&view, gid, mode, cx);
             if let Some(pos) = pos {
                 self.goto_in(&view, gid, pos, window, cx);
             }
@@ -4801,7 +4819,11 @@ impl EditorArea {
             match opened {
                 Ok((info, decompiled, library)) => {
                     this.update_in(cx, |this, window, cx| {
-                        let activate = activate && this.wanted.as_ref() == Some(&path);
+                        let mode = if activate {
+                            this.wanted.as_ref().filter(|(p, _)| p == &path).map_or(OpenMode::Behind, |(_, m)| *m)
+                        } else {
+                            mode
+                        };
                         // The file is open already (two opens raced, or a link to it): the host counted this
                         // open as one more reference, give it back and show the tab that exists.
                         let view = match this.tabs.iter().find(|t| t.read(cx).doc == info.id).cloned() {
@@ -4843,7 +4865,7 @@ impl EditorArea {
                             }
                         };
                         this.apply_recovered(&view, window, cx);
-                        this.place(&view, gid, activate, cx);
+                        this.place(&view, gid, mode, cx);
                         if this.want_preview.take_if(|p| *p == path).is_some() {
                             this.make_preview(&view, window, cx);
                         }
@@ -5469,7 +5491,7 @@ impl EditorArea {
             (groups, layout, focus, next, restoring);
         self.maximized = false;
         for (id, path) in jobs {
-            self.open_in(path, None, id, false, true, window, cx);
+            self.open_in(path, None, id, OpenMode::Restore, window, cx);
         }
         self.changed(cx);
     }
@@ -5660,7 +5682,7 @@ impl EditorArea {
                 let from = leaves.iter().position(|l| *l == gid).unwrap_or(0);
                 let to = leaves[(from + 1) % leaves.len()];
                 if to != gid {
-                    self.place(view, to, true, cx);
+                    self.place(view, to, OpenMode::Focus, cx);
                     if command == MOVE_OPPOSITE {
                         self.detach(view, gid);
                     }
