@@ -1,8 +1,9 @@
 //! The Commit tool window on the left: the changes as a tree of change lists and folders with a
 //! checkbox per row, and the commit message box. The ticks only choose what a commit takes; the
-//! index changes only from Stage and Unstage.
+//! index changes only from Stage and Unstage. With the staging area enabled, the two groups show
+//! the index and working tree separately and Commit takes the index as-is.
 
-use super::{CommitRequest, Git, GitEvent, RepoState, list_of};
+use super::{CommitRequest, Git, GitEvent, RepoState, Staging, list_of};
 use crate::ctxpop::{self, Row as MenuRow};
 use crate::theme::{self, metrics};
 use crate::workspace::Workspace;
@@ -32,6 +33,7 @@ pub enum Item {
 /// One visible row of the changes tree with every file below it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TreeRow {
+    pub staging: Staging,
     pub key: String,
     pub depth: usize,
     pub item: Item,
@@ -68,16 +70,37 @@ pub fn build(
         Item::List { id: UNVERSIONED.into(), name: "Unversioned Files".into(), active: false },
         untracked,
     ));
+    groups.retain(|(_, item, files)| {
+        !files.is_empty() || matches!(item, Item::List { id, .. } if id != UNVERSIONED && id != &lists.active)
+    });
+    tree_rows(groups.into_iter().map(|(k, i, f)| (k, i, f, Staging::All)), by_dir, collapsed)
+}
+
+/// A partially staged file belongs to both groups. Each row has its own key and opens its own diff.
+fn staging_rows(changes: &[FileStatus], by_dir: bool, collapsed: &HashSet<String>) -> Vec<TreeRow> {
+    let groups = [("Staged", Staging::Staged), ("Unstaged", Staging::Unstaged)].into_iter().map(|(name, side)| {
+        let id = name.to_lowercase();
+        let item = Item::List { id: id.clone(), name: name.into(), active: false };
+        let files = changes
+            .iter()
+            .filter(|c| if side == Staging::Staged { c.staged.is_some() } else { c.unstaged.is_some() })
+            .collect();
+        (id, item, files, side)
+    });
+    tree_rows(groups, by_dir, collapsed)
+}
+
+fn tree_rows<'a>(
+    groups: impl Iterator<Item = (String, Item, Vec<&'a FileStatus>, Staging)>,
+    by_dir: bool,
+    collapsed: &HashSet<String>,
+) -> Vec<TreeRow> {
     let mut rows = Vec::new();
-    for (key, item, mut files) in groups {
-        if files.is_empty()
-            && (key == format!("list:{UNVERSIONED}") || matches!(&item, Item::List { id, .. } if id == &lists.active))
-        {
-            continue;
-        }
+    for (key, item, mut files, staging) in groups {
         files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
         let closed = collapsed.contains(&key);
         rows.push(TreeRow {
+            staging,
             key: key.clone(),
             depth: 0,
             item,
@@ -88,7 +111,12 @@ pub fn build(
             continue;
         }
         let file_row = |f: &FileStatus, depth| TreeRow {
-            key: format!("file:{}", f.path.0.display()),
+            staging,
+            key: if staging == Staging::All {
+                format!("file:{}", f.path.0.display())
+            } else {
+                format!("{key}:file:{}", f.path.0.display())
+            },
             depth,
             item: Item::File { path: f.path.0.clone(), rel: f.rel_path.clone() },
             files: vec![f.path.0.clone()],
@@ -117,6 +145,7 @@ pub fn build(
             let dir_key = format!("dir:{key}:{dir}");
             let closed = collapsed.contains(&dir_key);
             rows.push(TreeRow {
+                staging,
                 key: dir_key,
                 depth: 1,
                 item: Item::Dir { name: dir },
@@ -184,6 +213,7 @@ mod cmd {
 }
 
 struct Menu {
+    staging: Staging,
     at: Point<Pixels>,
     /// The list whose header was clicked.
     list: Option<String>,
@@ -273,7 +303,13 @@ impl CommitPanel {
                     if default != this.sign_off_setting {
                         (this.sign_off, this.sign_off_setting) = (default, default);
                     }
-                    this.settings = backend.effective().vcs;
+                    let settings = backend.effective().vcs;
+                    if settings.git.staging_area != this.settings.git.staging_area {
+                        this.built = None;
+                        this.menu = None;
+                        this.selected.clear();
+                    }
+                    this.settings = settings;
                     this.agent_button = Self::agent_button_shown(&backend);
                     cx.notify();
                 }
@@ -444,7 +480,10 @@ impl CommitPanel {
     }
 
     fn rollback_files(&self, cx: &App) -> Vec<PathBuf> {
-        let rows = self.rows.iter().filter(|r| self.selected.is_empty() || self.selected.contains(&r.key));
+        let rows = self
+            .rows
+            .iter()
+            .filter(|r| r.staging != Staging::Staged && (self.selected.is_empty() || self.selected.contains(&r.key)));
         let mut files: Vec<PathBuf> = rows.flat_map(|r| r.files.iter().cloned()).collect();
         files.sort();
         files.dedup();
@@ -482,7 +521,7 @@ impl CommitPanel {
             sign_off: self.sign_off,
             author: Some(self.author.read(cx).value().to_string()),
             no_hooks: !self.hooks,
-            include: (!self.git.read(cx).merging()).then(|| self.checked()),
+            include: (!self.settings.git.staging_area && !self.git.read(cx).merging()).then(|| self.checked()),
             push,
         };
         self.git.update(cx, |g, cx| g.commit_checked(request, window, cx));
@@ -520,7 +559,7 @@ impl CommitPanel {
         let git = self.git.read(cx);
         let request = super::commitmsg::Request {
             roots: git.root_paths(),
-            include: (!git.merging()).then(|| self.checked()),
+            include: (!self.settings.git.staging_area && !git.merging()).then(|| self.checked()),
             draft_agent: self.workspace.upgrade().and_then(|w| w.read(cx).agent_panel().read(cx).provider.clone()),
         };
         let backend = git.backend().clone();
@@ -548,7 +587,9 @@ impl CommitPanel {
                         "Commit message not replaced: the message was edited meanwhile".to_owned(),
                     ),
                     Err(e) if e.kind == ide_core::error::ErrorKind::Cancelled => return cx.notify(),
-                    Err(e) => (crate::prompt::Level::Error, format!("Couldn't generate the commit message: {}", e.message)),
+                    Err(e) => {
+                        (crate::prompt::Level::Error, format!("Couldn't generate the commit message: {}", e.message))
+                    }
                 };
                 if let Some(ws) = this.workspace.upgrade() {
                     ws.update(cx, |w, cx| w.notify(level, text, cx));
@@ -623,18 +664,41 @@ impl CommitPanel {
             }
         }
         self.seen.extend(git.changes.iter().map(|c| c.path.0.clone()));
-        self.rows = build(&git.changes, &git.lists, self.by_dir, &self.collapsed);
+        self.rows = if self.settings.git.staging_area {
+            staging_rows(&git.changes, self.by_dir, &self.collapsed)
+        } else {
+            build(&git.changes, &git.lists, self.by_dir, &self.collapsed)
+        };
         self.selected.retain(|k| self.rows.iter().any(|r| &r.key == k));
     }
 
     fn ticked(&self, row: &TreeRow) -> bool {
-        !row.files.is_empty() && row.files.iter().all(|f| self.checked.contains(f))
+        match row.staging {
+            Staging::Staged => !row.files.is_empty(),
+            Staging::Unstaged => false,
+            Staging::All => !row.files.is_empty() && row.files.iter().all(|f| self.checked.contains(f)),
+        }
     }
 
     fn toggle_row(&mut self, key: &str, cx: &mut Context<Self>) {
         let Some(row) = self.rows.iter().find(|r| r.key == key) else { return };
         let (files, on) = (row.files.clone(), !self.ticked(row));
-        self.set_checked(&files, on, cx);
+        if row.staging == Staging::All {
+            self.set_checked(&files, on, cx);
+        } else {
+            self.change_stage(files, row.staging, cx);
+        }
+    }
+
+    fn change_stage(&self, files: Vec<PathBuf>, from: Staging, cx: &mut Context<Self>) {
+        if files.is_empty() || self.git.read(cx).busy.is_some() {
+            return;
+        }
+        self.git.update(cx, |g, cx| match from {
+            Staging::Staged => g.unstage(files, cx),
+            Staging::Unstaged => g.stage(files, cx),
+            Staging::All => {}
+        });
     }
 
     /// Selects a row; with `add` it joins the selection.
@@ -713,7 +777,24 @@ impl CommitPanel {
 
     /// Opens the diff of `path` as an editor tab.
     pub fn open_diff(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        self.workspace.update(cx, |w, cx| w.open_diff(path, cx)).ok();
+        let staging = self
+            .selected
+            .iter()
+            .rev()
+            .filter_map(|key| self.rows.iter().find(|r| &r.key == key && r.files.contains(&path)))
+            .map(|r| r.staging)
+            .next()
+            .unwrap_or(Staging::All);
+        self.workspace
+            .update(cx, |w, cx| {
+                w.open_diff(path, cx);
+                if staging != Staging::All
+                    && let Some((tab, _)) = w.editors().read(cx).diff_tab()
+                {
+                    tab.update(cx, |t, cx| t.set_staging(staging, cx));
+                }
+            })
+            .ok();
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -724,7 +805,19 @@ impl CommitPanel {
             "enter" => self.open_selected(window, cx),
             "space" => {
                 let keys = self.selected.clone();
-                keys.iter().for_each(|k| self.toggle_row(k, cx));
+                if self.settings.git.staging_area {
+                    let selected = self.rows.iter().filter(|r| keys.contains(&r.key));
+                    if let Some(first) = selected.clone().next()
+                        && selected.clone().all(|r| r.staging == first.staging)
+                    {
+                        let mut files: Vec<_> = selected.flat_map(|r| r.files.iter().cloned()).collect();
+                        files.sort();
+                        files.dedup();
+                        self.change_stage(files, first.staging, cx);
+                    }
+                } else {
+                    keys.iter().for_each(|k| self.toggle_row(k, cx));
+                }
             }
             "left" | "right" => {
                 if let Some(row) = self.selected.last().and_then(|k| self.rows.iter().find(|r| &r.key == k)).cloned() {
@@ -742,15 +835,19 @@ impl CommitPanel {
         if !self.selected.iter().any(|k| k == key) {
             self.selected = vec![key.to_owned()];
         }
-        let rows: Vec<&TreeRow> = self.rows.iter().filter(|r| self.selected.contains(&r.key)).collect();
+        let Some(staging) = self.rows.iter().find(|r| r.key == key).map(|r| r.staging) else { return };
+        let rows: Vec<&TreeRow> =
+            self.rows.iter().filter(|r| r.staging == staging && self.selected.contains(&r.key)).collect();
         let mut files: Vec<PathBuf> = rows.iter().flat_map(|r| r.files.iter().cloned()).collect();
         files.sort();
         files.dedup();
         let list = match rows.as_slice() {
-            [TreeRow { item: Item::List { id, .. }, .. }] if id != UNVERSIONED => Some(id.clone()),
+            [TreeRow { item: Item::List { id, .. }, .. }] if staging == Staging::All && id != UNVERSIONED => {
+                Some(id.clone())
+            }
             _ => None,
         };
-        self.menu = Some(Menu { at, list, files });
+        self.menu = Some(Menu { staging, at, list, files });
         cx.notify();
     }
 
@@ -762,9 +859,9 @@ impl CommitPanel {
         let git = self.git.read(cx);
         let status: Vec<&FileStatus> = git.changes.iter().filter(|c| menu.files.contains(&c.path.0)).collect();
         let (can_stage, can_unstage, can_roll) = (
-            status.iter().any(|c| c.unstaged.is_some()),
-            status.iter().any(|c| c.staged.is_some()),
-            status.iter().any(|c| c.unstaged.is_some()),
+            menu.staging != Staging::Staged && status.iter().any(|c| c.unstaged.is_some()),
+            menu.staging != Staging::Unstaged && status.iter().any(|c| c.staged.is_some()),
+            menu.staging != Staging::Staged && status.iter().any(|c| c.unstaged.is_some()),
         );
         let common = |rows: &mut Vec<MenuRow>| {
             rows.push(MenuRow::Sep);
@@ -794,6 +891,9 @@ impl CommitPanel {
         rows.push(MenuRow::Sep);
         rows.push(MenuRow::item(cmd::COPY_PATH, "Copy Path"));
         rows.push(MenuRow::item(cmd::COPY_NAME, "Copy File Name"));
+        if menu.staging != Staging::All {
+            return rows;
+        }
         rows.push(MenuRow::Sep);
         let mut moves: Vec<MenuRow> =
             git.lists.lists.iter().enumerate().map(|(i, l)| MenuRow::item(cmd::MOVE + i, l.name.clone())).collect();
@@ -939,7 +1039,11 @@ impl CommitPanel {
                     None => name,
                 };
                 let dir = Path::new(rel).parent().filter(|d| !self.by_dir && !d.as_os_str().is_empty());
-                let kind = status(path).and_then(|c| c.unstaged.or(c.staged));
+                let kind = status(path).and_then(|c| match row.staging {
+                    Staging::Staged => c.staged,
+                    Staging::Unstaged => c.unstaged,
+                    Staging::All => c.unstaged.or(c.staged),
+                });
                 let tone = match kind {
                     Some(ChangeKind::Added) => p.vcs_added,
                     Some(ChangeKind::Deleted) => p.vcs_deleted,
@@ -957,6 +1061,11 @@ impl CommitPanel {
             }
         };
         let is_file = matches!(row.item, Item::File { .. });
+        let sel = match row.staging {
+            Staging::Staged if row.depth > 0 => format!("{sel}-staged"),
+            Staging::Unstaged if row.depth > 0 => format!("{sel}-unstaged"),
+            _ => sel,
+        };
         let icon = match &row.item {
             Item::File { path, .. } => {
                 crate::icons::file_icon(&path.file_name().unwrap_or_default().to_string_lossy(), metrics::ICON, cx)
@@ -964,8 +1073,35 @@ impl CommitPanel {
             _ => crate::icons::icon(if row.collapsed { "chevron-right" } else { "chevron-down" }, metrics::ICON, cx),
         };
         let (click_key, menu_key, check_key) = (key.clone(), key.clone(), key.clone());
-        let check_id = SharedString::from(format!("{sel}-check"));
-        let check_sel = format!("{sel}-check");
+        let action = if row.staging == Staging::All {
+            let check_id = SharedString::from(format!("{sel}-check"));
+            let check_sel = format!("{sel}-check");
+            div()
+                .debug_selector(move || check_sel.clone())
+                .child(
+                    Checkbox::new(check_id)
+                        .checked(ticked)
+                        .on_click(cx.listener(move |this, _: &bool, _, cx| this.toggle_row(&check_key, cx))),
+                )
+                .into_any_element()
+        } else if row.files.is_empty() {
+            div().w(metrics::ICON).into_any_element()
+        } else {
+            let (icon, label) = if ticked { ("minus", "Unstage") } else { ("plus", "Stage") };
+            let id = format!("{sel}-action");
+            div()
+                .id(SharedString::from(id.clone()))
+                .debug_selector(move || id.clone())
+                .tooltip(theme::tooltip(label))
+                .rounded(metrics::TAB_RADIUS)
+                .hover(|d| d.bg(p.toolbar_hover))
+                .child(crate::icons::icon(icon, metrics::ICON, cx))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.toggle_row(&check_key, cx);
+                }))
+                .into_any_element()
+        };
         let path = if let Item::File { path, .. } = &row.item { Some(path.clone()) } else { None };
         let (collapsed, focused) = (row.collapsed, self.focus.contains_focused(window, cx));
         div()
@@ -983,13 +1119,7 @@ impl CommitPanel {
             .when(selected, |d| d.bg(if focused { p.selected } else { p.selected_inactive }))
             .when(!selected, |d| d.hover(|d| d.bg(p.hover)))
             .child(icon)
-            .child(
-                div().debug_selector(move || check_sel.clone()).child(
-                    Checkbox::new(check_id)
-                        .checked(ticked)
-                        .on_click(cx.listener(move |this, _: &bool, _, cx| this.toggle_row(&check_key, cx))),
-                ),
-            )
+            .child(action)
             .child(div().truncate().text_color(if is_file { tone } else { p.fg }).child(label))
             .child(div().flex_1().truncate().text_size(metrics::fs_small()).text_color(p.fg_muted).child(hint))
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
@@ -1157,7 +1287,8 @@ impl CommitPanel {
     fn commit_box(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let text = self.message.read(cx).value().to_string();
         let git = self.git.read(cx);
-        let block = git.commit_block_for(&text, self.amend, self.checked.len());
+        let count = if self.settings.git.staging_area { git.staged().len() } else { self.checked.len() };
+        let block = git.commit_block_for(&text, self.amend, count);
         let theme = cx.theme();
         let history: Vec<_> = git
             .history
@@ -1427,15 +1558,18 @@ impl Render for CommitPanel {
                     )))
                     .child(tool("commit-shelve", "shelve", "Shelve Changes\u{2026}", false, cx).on_click(cx.listener(
                         |this, _, window, cx| {
-                            let files = this.checked();
+                            let files =
+                                if this.settings.git.staging_area { this.rollback_files(cx) } else { this.checked() };
                             this.git.update(cx, |g, cx| g.ask_shelve(files, window, cx));
                         },
                     )))
-                    .child(tool("commit-new-list", "changelist", "New Changelist", false, cx).on_click(cx.listener(
-                        |this, _, window, cx| {
-                            this.ask_list("New Changelist", String::new(), None, Vec::new(), window, cx)
-                        },
-                    )))
+                    .when(!self.settings.git.staging_area, |d| {
+                        d.child(tool("commit-new-list", "changelist", "New Changelist", false, cx).on_click(
+                            cx.listener(|this, _, window, cx| {
+                                this.ask_list("New Changelist", String::new(), None, Vec::new(), window, cx)
+                            }),
+                        ))
+                    })
                     .child(tool("commit-update", "git-pull", "Update Project\u{2026}", false, cx).on_click(
                         cx.listener(|this, _, window, cx| {
                             this.git.update(cx, |g, cx| g.popup_action("git-act-update", window, cx))
