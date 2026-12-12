@@ -3730,17 +3730,27 @@ impl LspManager {
         moves: &[(PathBuf, PathBuf)],
         cancel: CancellationToken,
     ) -> IdeResult<FileRenameEdits> {
+        if cancel.is_cancelled() {
+            return Err(IdeError::cancelled());
+        }
         let moves: Vec<(PathBuf, PathBuf, bool)> =
             moves.iter().map(|(f, t)| (f.clone(), t.clone(), f.is_dir())).collect();
         let servers = self.servers_for_paths(&moves.iter().map(|(f, _, d)| (f.clone(), *d)).collect::<Vec<_>>());
         for s in &servers {
             self.ensure_started(s);
         }
-        let ready = join_all(servers.iter().map(|s| s.wait_ready(FILE_OP_START_WAIT))).await;
-        let targets: Vec<Target> =
-            servers.iter().zip(ready).filter_map(|(s, run)| Some(Target::new(s.clone(), run?))).collect();
+        let ready = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(IdeError::cancelled()),
+            runs = join_all(servers.iter().map(|s| s.wait_ready(FILE_OP_START_WAIT))) => runs,
+        };
         let mut out = FileRenameEdits::default();
-        for t in targets {
+        for (server, run) in servers.into_iter().zip(ready) {
+            let Some(run) = run else {
+                out.errors.push(format!("{} was not ready to update imports", server.name));
+                continue;
+            };
+            let t = Target::new(server, run);
             let Some(params) = Self::file_op_params(&t, "willRename", &moves) else {
                 if t.server.config.tsserver_project && t.caps().commands().iter().any(|c| c == ts_file_moves::COMMAND) {
                     out.servers.push(t.server.name.clone());

@@ -6159,6 +6159,39 @@ async fn will_and_did_rename_files_honour_filters() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn will_rename_files_reports_a_server_that_did_not_start() {
+    let h = harness_for("typescript", "ts", &[("vtsls", incremental_caps())], &[]);
+    h.launcher.state("vtsls").missing.store(true, Ordering::SeqCst);
+    let from = h.root.join("money.ts");
+    std::fs::write(&from, "export const one = 1;\n").unwrap();
+    let result = h.mgr.will_rename_files(&[(from, h.root.join("sum.ts"))], Default::default()).await.unwrap();
+    assert_eq!(result.errors, ["vtsls was not ready to update imports"]);
+    assert!(result.servers.is_empty() && result.edit.files.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn will_rename_files_can_be_cancelled_during_server_startup() {
+    let h = harness(&[("mock", incremental_caps())]);
+    let gate = Arc::new(Gate::default());
+    *h.launcher.state("mock").initialize_gate.lock() = Some(gate.clone());
+    let from = h.root.join("util.mk");
+    std::fs::write(&from, "fn util() {}\n").unwrap();
+    let moves = [(from, h.root.join("lib.mk"))];
+    let cancel = ide_core::CancellationToken::new();
+    let request = tokio::spawn({
+        let mgr = h.mgr.clone();
+        let token = cancel.clone();
+        async move { mgr.will_rename_files(&moves, token).await }
+    });
+    eventually(|| gate.entered()).await;
+    cancel.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(2), request).await;
+    gate.open();
+    let error = result.expect("cancellation must not wait for initialization").unwrap().unwrap_err();
+    assert_eq!(error.kind, ide_core::error::ErrorKind::Cancelled);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn will_rename_files_asks_tsserver_when_the_server_has_no_file_operations() {
     // vtsls: no `willRename` filters, but tsserver's `getEditsForFileRename` through its command.
     let mut caps = incremental_caps();

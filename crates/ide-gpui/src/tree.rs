@@ -1569,6 +1569,7 @@ impl Tree {
             let result = task.await;
             this.update_in(cx, |this, window, cx| match result {
                 Ok(value) => done(this, value, window, cx),
+                Err(e) if e.kind == ide_core::error::ErrorKind::Cancelled => {}
                 Err(e) => {
                     this.overlay.update(cx, |o, cx| o.notify(Level::Error, e.message, cx));
                     this.load(reload, window, cx);
@@ -1675,9 +1676,60 @@ impl Tree {
                 }
                 let list = vec![ide_core::FileMove { from: from.into(), to: to.into() }];
                 let request = ide_core::RequestId::next();
-                let found = ops::refactor::refactor_file_move_edits(&host, &w, request, list.clone()).await?;
-                let edited: Vec<PathBuf> = found
-                    .edit
+                ops::refactor::refactor_file_move_edits(&host, &w, request, list).await
+            }
+        });
+        self.after_with(task, parent, window, cx, move |this, found, window, cx| {
+            if found.errors.is_empty() {
+                return this.finish_rename(from, to, was_open, found.edit, window, cx);
+            }
+            // A failed server may have missed references. Do not move anything until the user
+            // decides. Retry asks every server again and discards the previous partial edits.
+            let retry = cx.weak_entity();
+            let proceed = retry.clone();
+            let source = from.clone();
+            let prompt = Prompt {
+                title: "Import updates incomplete".into(),
+                body: format!("{}\n\nNothing has been renamed. Retry checking references for {} or rename with the available updates?",
+                    found.errors.join("\n"), from.display()),
+                input: None,
+                choices: vec![
+                    Choice::new("Retry", move |_, window, cx| {
+                        retry.update(cx, |tree, cx| tree.rename(source, name, window, cx)).ok();
+                    })
+                    .primary(),
+                    Choice::new("Rename Anyway", move |_, window, cx| {
+                        proceed.update(cx, |tree, cx| {
+                            tree.finish_rename(from, to, was_open, found.edit, window, cx);
+                        }).ok();
+                    }),
+                    Choice::cancel(),
+                ],
+            };
+            this.overlay.update(cx, |o, cx| o.ask(prompt, window, cx));
+        });
+    }
+
+    fn finish_rename(
+        &mut self,
+        from: PathBuf,
+        to: PathBuf,
+        was_open: bool,
+        edit: ide_core::WorkspaceEdit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(parent) = from.parent().map(Path::to_path_buf) else { return };
+        let task = self.backend.call(cx, {
+            let list = vec![ide_core::FileMove { from: from.clone().into(), to: to.clone().into() }];
+            move |host, w| async move {
+                if list[0].to.symlink_metadata().is_ok() {
+                    return Err(ide_core::IdeError::new(
+                        ide_core::error::ErrorKind::AlreadyExists,
+                        format!("{} already exists", list[0].to.display()),
+                    ));
+                }
+                let edited: Vec<PathBuf> = edit
                     .files
                     .iter()
                     .filter_map(|f| match f {
@@ -1687,16 +1739,12 @@ impl Tree {
                         _ => None,
                     })
                     .collect();
-                let id = ops::refactor::refactor_move_files(&host, &w, list, found.edit, "Rename".into()).await?;
-                Ok((found.errors, id, edited))
+                let id = ops::refactor::refactor_move_files(&host, &w, list, edit, "Rename".into()).await?;
+                Ok((id, edited))
             }
         });
         let editors = self.editors.clone();
-        self.after_with(task, parent.clone(), window, cx, move |this, (errors, id, edited), window, cx| {
-            if !errors.is_empty() {
-                let message = format!("Some references may not have been updated\n{}", errors.join("\n"));
-                this.overlay.update(cx, |o, cx| o.notify(Level::Warning, message, cx));
-            }
+        self.after_with(task, parent.clone(), window, cx, move |this, (id, edited), window, cx| {
             let open = |cx: &mut Context<Self>| editors.read(cx).tabs().iter().any(|v| v.read(cx).path == from);
             // A tab typed in since the check stays as it is; a clean one comes back under the new name.
             editors.update(cx, |a, cx| a.forget_under(&from, window, cx));
@@ -2424,6 +2472,7 @@ impl Tree {
                     }
                     this.load(dir, window, cx);
                 }
+                Err(e) if e.kind == ide_core::error::ErrorKind::Cancelled => {}
                 Err(e) => {
                     this.overlay.update(cx, |o, cx| o.notify(Level::Error, e.message, cx));
                     this.load(dir, window, cx);
@@ -2682,9 +2731,13 @@ impl Render for Tree {
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::open_selected))
             .on_action(cx.listener(|this, _: &Rename, window, cx| this.rename_selected(window, cx)))
-            .on_action(
-                cx.listener(|this, _: &gpui_kit::base::input::Undo, window, cx| this.undo_rename(None, window, cx)),
-            )
+            .on_action(cx.listener(|this, _: &gpui_kit::base::input::Undo, window, cx| {
+                if this.renamed.is_some() {
+                    this.undo_rename(None, window, cx);
+                } else {
+                    cx.propagate();
+                }
+            }))
             .on_action(cx.listener(|this, _: &MoveTo, window, cx| this.run_command(cmd::MOVE, window, cx)))
             .on_action(cx.listener(|this, _: &CopyTo, window, cx| this.run_command(cmd::COPY_TO, window, cx)))
             .on_action(cx.listener(|this, _: &Delete, window, cx| {
