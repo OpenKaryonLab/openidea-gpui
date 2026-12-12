@@ -206,6 +206,9 @@ pub struct LanguageServerConfig {
     /// this one serves the file.
     #[serde(default)]
     pub replaces: Vec<String>,
+    /// Opt into file-scoped dynamic registrations for documents of other languages within the server root.
+    #[serde(default)]
+    pub dynamic_documents: bool,
     /// What the server is used for (`completion`, `code-action`, `diagnostics`,
     /// … `FEATURES` in `ide-lsp/src/caps.rs`); empty means everything. The other
     /// capabilities it announces are ignored, so a refactoring-only server next
