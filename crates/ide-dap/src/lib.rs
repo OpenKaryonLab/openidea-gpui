@@ -2072,7 +2072,13 @@ impl DebugManager {
         };
         let mut frames: Vec<StackFrame> = raw.iter().map(frame).collect();
         session.kotlin.listed(thread_id, frames.iter().map(|f| f.id));
-        if session.jdwp_link.lock().is_some() && frames.iter().any(|f| f.name.contains("BaseContinuationImpl")) {
+        let resume = session
+            .jdwp_link
+            .lock()
+            .is_some()
+            .then(|| coroutines::resume_index(&session.adapter, &raw, &frames))
+            .flatten();
+        if let Some(at) = resume {
             let name = if kotlin_lsp {
                 let threads = self.threads(s).await.unwrap_or_default();
                 threads.into_iter().find(|t| t.id == thread_id).map(|t| t.name).unwrap_or_default()
@@ -2080,7 +2086,7 @@ impl DebugManager {
                 String::new()
             };
             if let Some(stack) = coroutines::async_stack(&session, thread_id, &name).await {
-                coroutines::stitch(&mut frames, &stack, &session.spec.cwd);
+                coroutines::stitch(&mut frames, &stack, &session.spec.cwd, at);
             }
         }
         Ok(frames)
