@@ -118,7 +118,10 @@ fn reset_to_default_restores_the_original_key(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn the_save_all_row_is_bound_to_save_all(cx: &mut TestAppContext) {
     let (mut rig, _draft, _view) = setup(cx);
-    assert_eq!(keys_for(&mut rig, &ide_gpui::workspace::SaveAll), ["Meta+S"]);
+    let mut keys = keys_for(&mut rig, &ide_gpui::workspace::SaveAll);
+    keys.sort();
+    let expected: &[&str] = if cfg!(target_os = "macos") { &["Meta+S"] } else { &["Ctrl+S", "Meta+S"] };
+    assert_eq!(keys, expected);
 }
 
 #[gpui_kit::test]

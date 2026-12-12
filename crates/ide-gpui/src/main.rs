@@ -1,8 +1,13 @@
+#[cfg(unix)]
 use futures::StreamExt as _;
-use ide_gpui::backend::{Backend, Core, Dirs, IDENTITY};
+#[cfg(unix)]
+use ide_gpui::backend::Core;
+use ide_gpui::backend::{Backend, Dirs, IDENTITY};
+#[cfg(unix)]
 use ide_gpui::instance::{self, Claim};
 use ide_gpui::workspace::Workspace;
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::sync::{Arc, OnceLock};
 
 fn main() {
@@ -17,7 +22,9 @@ fn main() {
     }
     tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).init();
     // A Finder launch has no shell PATH. Both calls change the environment, so they run before any thread starts.
+    #[cfg(unix)]
     ide_gpui::signals::restore_defaults();
+    #[cfg(unix)]
     ide_gpui::daemons::mark_process();
     let dirs = Dirs::from_env();
     let args: Vec<PathBuf> =
@@ -34,7 +41,9 @@ fn main() {
         refresh();
     }
     // Only now may another thread start: the PATH changes above assume there is none.
+    #[cfg(unix)]
     let core = Arc::new(OnceLock::<Arc<Core>>::new());
+    #[cfg(unix)]
     let instance = primary.map(|primary| {
         let (tx, rx) = futures::channel::mpsc::unbounded();
         let core = core.clone();
@@ -49,16 +58,21 @@ fn main() {
             cx.quit();
             return;
         }
+        #[cfg(unix)]
         core.set(Backend::core(cx)).ok();
         ide_gpui::theme::init(cx);
         ide_gpui::look::show_splash(cx);
         ide_gpui::keymap::bind(cx);
-        let core = Backend::core(cx);
-        let ended = ide_gpui::signals::on_terminate(move || {
-            ide_gpui::logcat::stop_streams(std::time::Duration::from_secs(1));
-            futures::executor::block_on(core.shutdown(ide_gpui::backend::SHUTDOWN_LIMIT));
-            std::process::exit(143);
-        });
+        #[cfg(unix)]
+        let ended = {
+            let core = Backend::core(cx);
+            ide_gpui::signals::on_terminate(move || {
+                ide_gpui::logcat::stop_streams(std::time::Duration::from_secs(1));
+                futures::executor::block_on(core.shutdown(ide_gpui::backend::SHUTDOWN_LIMIT));
+                std::process::exit(143);
+            })
+        };
+        #[cfg(unix)]
         if let Err(e) = ended {
             tracing::warn!("cannot handle SIGTERM: {e}");
         }
@@ -74,6 +88,7 @@ fn main() {
         if ide_gpui::whatsnew::check_after_update(&Backend::core(cx).host()) {
             Workspace::show_whats_new_in_first(cx);
         }
+        #[cfg(unix)]
         if let Some(mut rx) = instance {
             cx.spawn(async move |cx: &mut gpui_kit::AsyncApp| {
                 while let Some(args) = rx.next().await {

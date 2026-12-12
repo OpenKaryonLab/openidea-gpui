@@ -12,6 +12,32 @@ fn bound(cx: &mut TestAppContext, key: &'static str, contexts: &[&'static str]) 
     })
 }
 
+#[cfg(not(target_os = "macos"))]
+#[gpui_kit::test]
+fn ctrl_shortcuts_keep_terminal_control_keys_and_bookmarks(cx: &mut TestAppContext) {
+    for (key, action) in [
+        ("ctrl-s", "SaveAll"),
+        ("ctrl-w", "CloseTab"),
+        ("ctrl-shift-o", "OpenFile"),
+        ("ctrl-alt-shift-o", "OpenFolder"),
+        ("ctrl-shift-a", "SearchActions"),
+        ("ctrl-shift-f", "FindInFiles"),
+    ] {
+        assert!(bound(cx, key, &["Workspace"]).is_some_and(|n| n.ends_with(action)), "{key}");
+    }
+    for (key, action) in [
+        ("ctrl-f", "FindInFile"),
+        ("ctrl-/", "CommentLine"),
+        ("alt-shift-insert", "ToggleColumnMode"),
+        ("ctrl-shift-8", "ToggleMnemonic8"),
+    ] {
+        assert!(bound(cx, key, &["Workspace", "Input mode=editor"]).is_some_and(|n| n.ends_with(action)), "{key}");
+    }
+    for key in ["ctrl-s", "ctrl-w", "ctrl-f"] {
+        assert_eq!(bound(cx, key, &["Workspace", "Terminal"]), None, "{key} in a terminal");
+    }
+}
+
 #[gpui_kit::test]
 fn rerun_debug_is_bound_in_the_debug_panel_only(cx: &mut TestAppContext) {
     assert!(bound(cx, "cmd-r", &["Workspace", "DebugPanel"]).is_some_and(|n| n.ends_with("RerunDebug")));

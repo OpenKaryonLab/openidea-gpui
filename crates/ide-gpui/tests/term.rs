@@ -336,6 +336,7 @@ fn composition_is_shown_until_it_is_committed(cx: &mut TestAppContext) {
     assert_eq!(s.view.read_with(&s.cx, |v, _| v.marked().map(str::to_owned)), None);
 }
 
+#[cfg(unix)]
 #[test]
 fn sigterm_runs_the_handler_instead_of_dying() {
     let (tx, rx) = std::sync::mpsc::channel();

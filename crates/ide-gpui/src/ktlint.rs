@@ -299,6 +299,7 @@ mod tests {
         assert!(!configures("root = true\n[*.java]\nindent_size = 2\n"));
     }
 
+    #[cfg(unix)]
     fn shim(script: &str) -> (tempfile::TempDir, PathBuf) {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().unwrap();
@@ -309,6 +310,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn check_reads_the_report_from_stderr() {
         let json = r#"[{"file":"<stdin>","errors":[{"line":1,"column":1,"message":"m","rule":"standard:indent"}]}]"#;
         let (dir, bin) = shim(&format!("echo '{json}' >&2; exit 1"));
@@ -317,6 +319,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_newer_check_of_a_file_stops_the_older_one() {
         let (dir, bin) = shim("sleep 30");
         let file = dir.path().join("A.kt");
@@ -348,6 +351,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn format_refuses_an_empty_answer() {
         let (dir, bin) = shim("echo boom >&2");
         let err = format(&bin, &dir.path().join("A.kt"), "fun f() {}\n").unwrap_err();

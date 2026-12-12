@@ -97,6 +97,7 @@ pub fn rig_opened(
     decided: bool,
     prepare: impl FnOnce(&std::path::Path),
 ) -> Rig {
+    #[cfg(unix)]
     ide_gpui::signals::restore_defaults();
     cx.executor().allow_parking();
     // Not under a `.tmpXYZ` folder: yaml-language-server's file globs skip dot segments.

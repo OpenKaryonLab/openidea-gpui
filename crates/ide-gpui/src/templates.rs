@@ -450,7 +450,10 @@ fn format_date(format: &str) -> String {
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     unsafe {
         libc::time(&mut now);
+        #[cfg(unix)]
         libc::localtime_r(&now, &mut tm);
+        #[cfg(windows)]
+        libc::localtime_s(&mut tm, &now);
     }
     format_tm(format, &tm)
 }

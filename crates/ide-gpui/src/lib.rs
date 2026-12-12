@@ -26,6 +26,7 @@ pub mod compose;
 pub mod coverage;
 pub mod ctxmenu;
 pub mod ctxpop;
+#[cfg(unix)]
 pub mod daemons;
 pub mod db;
 pub mod dbgdata;
@@ -72,6 +73,7 @@ pub mod importpaste;
 pub mod indent;
 pub mod introduce;
 pub mod inspect;
+#[cfg(unix)]
 pub mod instance;
 pub mod inspections;
 pub mod irb;
@@ -143,6 +145,7 @@ pub mod services;
 pub mod session;
 pub mod settings;
 pub mod settingsync;
+#[cfg(unix)]
 pub mod signals;
 pub mod snippet;
 pub mod statusbar;

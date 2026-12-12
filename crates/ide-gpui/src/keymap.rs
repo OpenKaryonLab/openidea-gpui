@@ -41,6 +41,28 @@ pub fn bind(cx: &mut App) {
     crate::indent::install_rules(cx);
     let (ws, ed) = (Some(WS), Some(EDITOR));
     let defaults = vec![
+        // Keep the existing bindings available to saved keymaps. Offer native Ctrl shortcuts
+        // where they do not displace an existing action or a terminal control character.
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-s", SaveAll, ws),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-w", CloseTab, ws),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-f", FindInFile, ed),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-f", FindInFiles, Some("Input")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-f", FindInFiles, ws),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-o", OpenFile, ws),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-alt-shift-o", OpenFolder, ws),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-a", crate::everywhere::SearchActions, ws),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-/", CommentLine, ed),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("alt-shift-insert", ToggleColumnMode, ed),
         // navigate.back / forward (Meta+[ Meta+]) belong to history; the kit's indent on those keys is gone.
         KeyBinding::new("cmd-[", Unbind("input::Outdent".into()), Some("Input")),
         KeyBinding::new("cmd-]", Unbind("input::Indent".into()), Some("Input")),
@@ -361,6 +383,10 @@ pub fn bind(cx: &mut App) {
     cx.bind_keys(defaults);
     // the shell and its programs own these
     for key in [
+        #[cfg(not(target_os = "macos"))]
+        "ctrl-s",
+        #[cfg(not(target_os = "macos"))]
+        "ctrl-w",
         "ctrl-h",
         "ctrl-alt-h",
         "f3",
