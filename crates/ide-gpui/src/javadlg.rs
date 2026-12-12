@@ -65,6 +65,18 @@ fn input(text: &str, window: &mut Window, cx: &mut App) -> Entity<InputState> {
     cx.new(|cx| InputState::new(window, cx).default_value(text.to_owned()))
 }
 
+// Java sends a serialized destination object. Keep it intact for java/getRefactorEdit.
+fn package_label(pkg: &str) -> String {
+    let value = serde_json::from_str::<serde_json::Value>(pkg).unwrap_or_else(|_| pkg.into());
+    ["displayName", "name"]
+        .into_iter()
+        .filter_map(|key| value.get(key)?.as_str())
+        .chain(value.as_str())
+        .find(|name| !name.trim().is_empty())
+        .unwrap_or("(default package)")
+        .to_owned()
+}
+
 fn is_name(s: &str) -> bool {
     let mut chars = s.chars();
     chars.next().is_some_and(|c| c.is_alphabetic() || c == '_' || c == '$')
@@ -728,10 +740,7 @@ impl DocView {
                 )
         });
         let packages = c.info.packages.iter().enumerate().map(|(i, pkg)| {
-            let name = serde_json::from_str::<serde_json::Value>(pkg)
-                .ok()
-                .and_then(|v| v.get("name").and_then(|n| n.as_str()).map(str::to_owned))
-                .unwrap_or_else(|| pkg.clone());
+            let name = package_label(pkg);
             div()
                 .id(("iface-package", i))
                 .debug_selector(move || format!("iface-package-{i}"))
@@ -802,8 +811,21 @@ fn row_button(
 
 #[cfg(test)]
 mod tests {
-    use super::{Next, next};
+    use super::{Next, next, package_label};
     use ide_lsp::types::{ProblemSeverity, RefactoringProblem, ServerRefactored};
+
+    #[test]
+    fn interface_shows_the_destination_label_without_its_uri() {
+        let destination = r#"{"displayName":"demo","name":"fallback","uri":"file:///project/src/demo"}"#;
+        assert_eq!(package_label(destination), "demo");
+        assert_eq!(package_label(r#"{"displayName":"(default package)"}"#), "(default package)");
+        assert_eq!(package_label(r#"{"name":"legacy"}"#), "legacy");
+        assert_eq!(package_label(r#"{"displayName":"","name":"demo"}"#), "demo");
+        assert_eq!(package_label(r#""as.string""#), "as.string");
+        assert_eq!(package_label("plain.package"), "plain.package");
+        assert_eq!(package_label(""), "(default package)");
+        assert_eq!(package_label(r#"{"name":"","kotlin":true}"#), "(default package)");
+    }
 
     #[test]
     fn kotlin_signature_warns_before_the_host_returns_an_edit() {
