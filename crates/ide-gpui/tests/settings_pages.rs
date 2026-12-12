@@ -123,6 +123,70 @@ fn a_language_indent_is_what_reformat_code_asks_for(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn extra_python_paths_belong_to_the_interpreter_even_when_editing_a_project(cx: &mut TestAppContext) {
+    let mut rig = common::rig_with(cx, &[("a.txt", b"a\n")]);
+    let python = rig.project().join("interpreter");
+    std::fs::write(&python, "").unwrap();
+    let library = rig.dir.path().join("library");
+    std::fs::create_dir(&library).unwrap();
+    let key = python.to_string_lossy().into_owned();
+    apply_in(
+        &mut rig,
+        PageScope::Chosen,
+        &[
+            ("languages.python.interpreter", json!(key)),
+            ("languages.python.interpreterPaths", json!({(key): [library]})),
+            ("languages.python.hiddenInterpreters", json!(["other"])),
+        ],
+    );
+    let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    let settings = ide_host::ops::project::settings_get(&backend.host, &backend.window);
+    assert_eq!(ide_sdk::apply::interpreter_user_paths(&python, &settings), [library]);
+    assert_eq!(settings.languages.python.hidden_interpreters, ["other"]);
+    let local = std::fs::read_to_string(rig.project().join(".openidea/settings.toml")).unwrap();
+    assert!(local.contains("interpreter = "), "{local}");
+    assert!(!local.contains("interpreterPaths") && !local.contains("hiddenInterpreters"), "{local}");
+}
+
+#[gpui_kit::test]
+#[ignore = "needs python3 and basedpyright-langserver"]
+fn applying_an_interpreter_path_resolves_an_import_in_the_open_editor(cx: &mut TestAppContext) {
+    let mut rig = common::rig_with(
+        cx,
+        &[
+            ("pyproject.toml", b"[project]\nname = \"demo\"\nversion = \"0\"\n"),
+            ("main.py", b"import fancylib\n\nvalue: int = fancylib.greet()\n"),
+        ],
+    );
+    rig.trust();
+    let output =
+        std::process::Command::new("python3").args(["-c", "import sys; print(sys.executable)"]).output().unwrap();
+    assert!(output.status.success());
+    let python = String::from_utf8(output.stdout).unwrap().trim().to_owned();
+    let library = rig.dir.path().join("library");
+    std::fs::create_dir(&library).unwrap();
+    std::fs::write(library.join("fancylib.py"), "def greet() -> str:\n    return 'hello'\n").unwrap();
+    apply_in(&mut rig, PageScope::Chosen, &[("languages.python.interpreter", json!(python))]);
+    open(&mut rig, "main.py");
+    let file = rig.project().join("main.py");
+    let ws = rig.ws.clone();
+    rig.until("the missing import", |cx| {
+        ws.read_with(cx, |w, cx| {
+            w.intel().read(cx).diagnostics_for(&file).iter().any(|d| d.message.contains("fancylib"))
+        })
+    });
+    apply_in(&mut rig, PageScope::Chosen, &[("languages.python.interpreterPaths", json!({(python): [library]}))]);
+    // A fresh type error proves the new server analysed the library, even if diagnostics momentarily clear.
+    rig.until("basedpyright infers the return type from the added folder", |cx| {
+        ws.read_with(cx, |w, cx| {
+            let issues = w.intel().read(cx).diagnostics_for(&file);
+            issues.iter().any(|d| d.message.contains("str") && d.message.contains("int"))
+                && !issues.iter().any(|d| d.message.contains("fancylib"))
+        })
+    });
+}
+
+#[gpui_kit::test]
 fn an_unset_override_is_removed_not_stored_as_zero(cx: &mut TestAppContext) {
     let mut rig = common::rig_with(cx, &[("a.txt", b"a\n")]);
     apply(&mut rig, &[("editor.codeStyle.languages.kotlin.indent", json!(2))]);
