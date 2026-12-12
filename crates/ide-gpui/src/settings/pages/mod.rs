@@ -107,7 +107,16 @@ pub(crate) fn detected(kind: SdkKind, root: Option<std::path::PathBuf>, cx: &mut
     let run = cache.next;
     cache.entries.push((kind, run, None));
     cx.spawn(async move |cx| {
-        let sdks = cx.background_executor().spawn(async move { ide_sdk::detect(kind, root.as_deref()) }).await;
+        let sdks = cx
+            .background_executor()
+            .spawn(async move {
+                let mut sdks = ide_sdk::detect(kind, root.as_deref());
+                if kind == SdkKind::Jdk {
+                    sdks.retain(|sdk| java::has_compiler(&sdk.path));
+                }
+                sdks
+            })
+            .await;
         cx.update(|cx| {
             // A detection started before the SDKs were forgotten does not fill the new slot.
             let cache = cx.default_global::<Detected>();

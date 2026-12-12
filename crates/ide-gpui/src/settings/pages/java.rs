@@ -109,10 +109,15 @@ const KOTLIN_VERSIONS: &[(&str, &str)] = &[
     ("2.3", "2.3"),
 ];
 
+/// Runtime discovery also serves language servers and can return a JRE without a compiler.
+pub(super) fn has_compiler(home: &std::path::Path) -> bool {
+    home.join("bin").join(format!("javac{}", std::env::consts::EXE_SUFFIX)).is_file()
+}
+
 /// Shown above the Gradle JVM picker when no JDK was found on this machine and none is chosen: Gradle cannot
 /// start. Choose JDK opens the SDKs page, where a JDK is added from disk.
 fn missing_jdk_banner() -> Opt {
-    Opt::custom("No JDK found", &["missing jdk", "java home"], |draft, scope, _, cx| {
+    Opt::custom("", &["No JDK found", "missing jdk", "java home"], |draft, scope, _, cx| {
         let chosen = draft.read(cx).get("languages.java.gradle.jvm", scope);
         let chosen = chosen.as_str().is_some_and(|s| !s.trim().is_empty());
         let backend = draft.read(cx).backend().clone();
@@ -151,6 +156,19 @@ fn missing_jdk(found: Option<&[ide_sdk::Sdk]>, chosen: bool) -> bool {
 mod tests {
     use super::*;
     use core::prelude::v1::test;
+
+    #[test]
+    fn a_runtime_without_javac_does_not_hide_the_jdk_warning() {
+        assert!(missing_jdk_banner().label().is_empty());
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let suffix = std::env::consts::EXE_SUFFIX;
+        std::fs::write(bin.join(format!("java{suffix}")), b"").unwrap();
+        assert!(!has_compiler(home.path()));
+        std::fs::write(bin.join(format!("javac{suffix}")), b"").unwrap();
+        assert!(has_compiler(home.path()));
+    }
 
     #[test]
     fn the_banner_waits_for_detection_and_needs_no_jdk_anywhere() {
