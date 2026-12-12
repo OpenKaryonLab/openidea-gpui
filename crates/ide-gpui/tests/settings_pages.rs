@@ -366,3 +366,69 @@ fn switching_tabs_saves_the_edited_file_only_with_save_on_tab_switch(cx: &mut Te
     assert!(c.read_with(&rig.cx, |v, _| v.is_dirty()), "c.txt keeps its edit unsaved");
     assert_eq!(std::fs::read_to_string(rig.project().join("c.txt")).unwrap(), "c\n");
 }
+
+fn debugger_launches(cx: &mut TestAppContext) -> Vec<Json> {
+    let mut launches = Vec::new();
+    let mut rig = common::rig(cx);
+    for enabled in [false, true] {
+        apply_in(
+            &mut rig,
+            PageScope::Global,
+            &[
+                ("debugger.stepping.skipClassesEnabled", json!(enabled)),
+                ("debugger.stepping.skipClasses", json!(["Worker"])),
+            ],
+        );
+        let settings = rig.ws.read_with(&rig.cx, |w, _| w.backend().effective());
+        let mut launch = ide_dap::LaunchConfig {
+            name: "Example".into(),
+            adapter: "java-debug".into(),
+            request: "launch".into(),
+            program: None,
+            args: Vec::new(),
+            cwd: None,
+            env: Default::default(),
+            extra_json: None,
+        };
+        ide_gpui::python::apply_debugger_settings(&mut launch, &settings.debugger);
+        let args: Json = serde_json::from_str(launch.extra_json.as_deref().unwrap()).unwrap();
+        assert_eq!(args["stepFilters"]["skipClasses"], if enabled { json!(["Worker"]) } else { json!([]) });
+        launches.push(args);
+    }
+    launches
+}
+
+#[gpui_kit::test]
+fn debugger_filters_applied_on_the_settings_page_reach_the_next_java_launch(cx: &mut TestAppContext) {
+    assert_eq!(debugger_launches(cx).len(), 2);
+}
+
+#[gpui_kit::test]
+#[ignore = "requires python3, a JDK, OPENIDEA_TEST_JDTLS and OPENIDEA_TEST_JAVA_DEBUG"]
+fn java_step_into_skips_only_the_class_filtered_on_the_settings_page(cx: &mut TestAppContext) {
+    let launches = debugger_launches(cx);
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/java_step_filters.py");
+    let result = std::process::Command::new("python3")
+        .arg("-I")
+        .arg(fixture)
+        .arg(std::env::var_os("OPENIDEA_TEST_JDTLS").expect("JDT LS home"))
+        .arg(std::env::var_os("OPENIDEA_TEST_JAVA_DEBUG").expect("java-debug bundle"))
+        .arg(serde_json::to_string(&launches).unwrap())
+        .status()
+        .unwrap();
+    assert!(result.success());
+}
+
+#[gpui_kit::test]
+fn adding_jdk_homes_in_a_project_updates_the_global_sdk_registry(cx: &mut TestAppContext) {
+    let mut rig = common::rig(cx);
+    let home = rig.dir.path().join("local jdk");
+    std::fs::create_dir(&home).unwrap();
+    let value = json!([home]);
+    apply_in(&mut rig, PageScope::Chosen, &[("languages.java.addedJdks", value)]);
+    let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    let global = ide_host::ops::project::settings_get_global(&backend.host);
+    assert_eq!(global.languages.java.added_jdks, [home.to_string_lossy().into_owned()]);
+    let local = std::fs::read_to_string(rig.project().join(".openidea/settings.toml")).unwrap_or_default();
+    assert!(!local.contains("addedJdks"));
+}

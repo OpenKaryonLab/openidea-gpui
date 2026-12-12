@@ -14,6 +14,7 @@ mod python;
 mod ruby;
 mod rust;
 pub mod templates;
+mod toolchain_download;
 mod tools;
 mod typescript;
 mod vcs;
@@ -90,7 +91,7 @@ struct Detected {
 impl Global for Detected {}
 
 /// The detected SDKs of `kind`: `None` while the first detection runs (and starts it).
-pub(super) fn detected(kind: SdkKind, root: Option<std::path::PathBuf>, cx: &mut App) -> Option<Vec<Sdk>> {
+pub(crate) fn detected(kind: SdkKind, root: Option<std::path::PathBuf>, cx: &mut App) -> Option<Vec<Sdk>> {
     let cache = cx.default_global::<Detected>();
     if let Some((_, _, list)) = cache.entries.iter().find(|(k, _, _)| *k == kind) {
         return list.clone();
@@ -215,11 +216,12 @@ fn sdks_pending(kind: SdkKind, cx: &App) -> bool {
     cx.try_global::<Detected>().is_some_and(|d| d.entries.iter().any(|(k, _, list)| *k == kind && list.is_none()))
 }
 
-fn sdk_label(sdk: &Sdk) -> String {
+pub(crate) fn sdk_label(sdk: &Sdk) -> String {
     let version = sdk.version.as_deref().filter(|v| !sdk.name.contains(*v));
     let name = match version {
         Some(v) => format!("{} {v}", sdk.name),
         None => sdk.name.clone(),
     };
-    format!("{name} — {}", sdk.path.to_string_lossy())
+    let source = if sdk.source == "JAVA_HOME" { " (JAVA_HOME)" } else { "" };
+    format!("{name}{source} — {}", sdk.path.to_string_lossy())
 }
