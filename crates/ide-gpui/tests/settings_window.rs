@@ -45,6 +45,27 @@ fn cmd_comma_opens_settings_and_the_search_goes_to_the_page(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
+fn choose_jdk_opens_the_sdk_page_even_when_the_gradle_search_hides_it(cx: &mut TestAppContext) {
+    let mut rig = common::rig_with(cx, &[("a.txt", b"a\n")]);
+    rig.cx.update(|_, cx| settings::pages::no_detected_jdks_for_test(cx));
+    let view = open_with_keys(&mut rig);
+    view.update_in(&mut rig.cx, |v, window, cx| v.search("gradle jvm", window, cx));
+    rig.cx.run_until_parked();
+    rig.cx.update(|window, _| window.refresh());
+    rig.cx.run_until_parked();
+    assert_eq!(view.read_with(&rig.cx, |v, cx| v.selected(cx)).as_deref(), Some("build.gradle"));
+    assert!(rig.cx.debug_bounds("sdk-download-jdk").is_none());
+    let choose = rig.cx.debug_bounds("gradle-choose-jdk").expect("Choose JDK is visible without a JDK");
+    rig.cx.simulate_click(choose.center(), Default::default());
+    rig.cx.run_until_parked();
+    rig.cx.update(|window, _| window.refresh());
+    rig.cx.run_until_parked();
+    assert_eq!(view.read_with(&rig.cx, |v, cx| v.selected(cx)).as_deref(), Some("build.sdks"));
+    assert!(rig.cx.debug_bounds("sdk-download-jdk").is_some(), "the SDKs page is rendered");
+    assert!(rig.cx.debug_bounds("gradle-choose-jdk").is_none());
+}
+
+#[gpui_kit::test]
 fn apply_writes_settings_toml_and_the_ui_font_follows(cx: &mut TestAppContext) {
     let mut rig = common::rig_with(cx, &[("a.txt", b"a\n")]);
     let view = open_with_keys(&mut rig);

@@ -97,6 +97,14 @@ struct Detected {
 
 impl Global for Detected {}
 
+/// Supply an empty JDK scan for this test application, independent of the host's installations.
+#[cfg(feature = "test-support")]
+pub fn no_detected_jdks_for_test(cx: &mut App) {
+    let cache = cx.default_global::<Detected>();
+    cache.entries.retain(|(kind, _, _)| *kind != SdkKind::Jdk);
+    cache.entries.push((SdkKind::Jdk, 0, Some(Vec::new())));
+}
+
 /// The detected SDKs of `kind`: `None` while the first detection runs (and starts it).
 pub(crate) fn detected(kind: SdkKind, root: Option<std::path::PathBuf>, cx: &mut App) -> Option<Vec<Sdk>> {
     let cache = cx.default_global::<Detected>();
@@ -207,6 +215,7 @@ pub(super) fn jdk_download() -> crate::settings::Opt {
             menu
         };
         Button::new("sdk-download-jdk")
+            .debug_selector(|| "sdk-download-jdk".into())
             .label("Download JDK\u{2026}")
             .small()
             .outline()
