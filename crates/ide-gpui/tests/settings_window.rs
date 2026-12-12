@@ -223,3 +223,25 @@ fn the_ruby_page_sets_the_interpreter_the_status_bar_shows(cx: &mut TestAppConte
         rubies.read_with(cx, |r, _| !r.busy() && r.status().is_some_and(|s| s.label() == "Ruby 3.9"))
     });
 }
+
+#[gpui_kit::test]
+fn language_and_region_changes_display_and_only_the_global_profile(cx: &mut TestAppContext) {
+    let mut rig = common::rig_with(cx, &[("a.txt", b"a\n")]);
+    let view = open_with_keys(&mut rig);
+    let draft = draft(&rig, &view);
+    assert!(rig.cx.update(|_, cx| view.update(cx, |v, cx| v.select("appearance.language", cx))));
+    let project_file = rig.project().join(".openidea/settings.toml");
+    let project_before = std::fs::read(&project_file).ok();
+    for (locale, label) in [("ru", "Настройки"), ("en", "Settings")] {
+        rig.cx.update(|window, cx| {
+            draft.update(cx, |d, cx| d.set("appearance.locale", json!(locale), PageScope::Global, cx));
+            Draft::apply(&draft, window, cx).detach();
+        });
+        rig.until("the UI language", |_| ide_gpui::locale::text("Settings").as_ref() == label);
+        assert_eq!(std::fs::read(&project_file).ok(), project_before);
+        if locale == "ru" {
+            let saved = std::fs::read_to_string(rig.dir.path().join("config/settings.toml")).unwrap();
+            assert!(saved.contains("locale = \"ru\""));
+        }
+    }
+}

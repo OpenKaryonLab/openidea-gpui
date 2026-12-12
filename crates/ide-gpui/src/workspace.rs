@@ -3335,6 +3335,9 @@ impl Workspace {
                 cx.refresh_windows();
                 crate::settings::keymap::sync(cx);
                 if let Some(all) = Backend::settings(cx) {
+                    if crate::locale::set(&all.appearance.locale) {
+                        cx.set_menus(crate::menus::menus());
+                    }
                     let setting = theme::Setting::from_settings(&all);
                     if setting != *cx.global::<theme::Setting>() {
                         let compact = setting.compact_mode != theme::compact();
@@ -3447,7 +3450,11 @@ impl Workspace {
             (self.editors.clone(), self.editors.clone(), std::rc::Rc::new(std::cell::RefCell::new(Some(then))));
         let (skip, run) = (then.clone(), then);
         let prompt = Prompt {
-            title: format!("{dirty} file{} with unsaved changes", if dirty == 1 { "" } else { "s" }),
+            title: crate::locale::message(
+                if dirty == 1 { "{count} file with unsaved changes" } else { "{count} files with unsaved changes" },
+                "count",
+                &dirty.to_string(),
+            ),
             body: "Save them before continuing?".into(),
             input: None,
             choices: vec![

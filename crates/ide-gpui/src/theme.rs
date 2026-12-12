@@ -1460,6 +1460,8 @@ pub fn init(cx: &mut App) {
         return;
     }
     crate::icons::register_fonts(cx);
+    let locale = crate::backend::Backend::appearance(cx).map(|a| a.locale).unwrap_or_default();
+    crate::locale::set(&locale);
     let setting = saved(cx);
     let (id, red_green) =
         (setting.theme_id(cx.window_appearance() == gpui_kit::WindowAppearance::Dark), setting.red_green);

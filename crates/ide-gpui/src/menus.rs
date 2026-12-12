@@ -775,5 +775,6 @@ pub fn menus() -> Vec<Menu> {
     if !window.is_empty() {
         menus.push(menu("Window", window));
     }
+    crate::locale::menus(&mut menus);
     menus
 }

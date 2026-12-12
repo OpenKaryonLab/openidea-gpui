@@ -4504,7 +4504,11 @@ impl EditorArea {
         let Some(notebook) = notebook.filter(|n| n.read(cx).is_dirty(cx)) else { return self.close_extra(key, cx) };
         let (area, area2, key, key2) = (cx.entity(), cx.entity(), key.to_owned(), key.to_owned());
         let prompt = Prompt {
-            title: format!("Save changes to {}?", notebook.read(cx).path.file_name().unwrap_or_default().to_string_lossy()),
+            title: crate::locale::message(
+                "Save changes to {file}?",
+                "file",
+                &notebook.read(cx).path.file_name().unwrap_or_default().to_string_lossy(),
+            ),
             body: "Your changes will be lost if you do not save them.".into(),
             input: None,
             choices: vec![
@@ -5205,7 +5209,7 @@ impl EditorArea {
         let (area, save_view, drop_view) = (cx.entity(), view.clone(), view.clone());
         let area2 = area.clone();
         let prompt = Prompt {
-            title: format!("Save changes to {}?", view.read(cx).name()),
+            title: crate::locale::message("Save changes to {file}?", "file", &view.read(cx).name()),
             body: "Your changes will be lost if you do not save them.".into(),
             input: None,
             choices: vec![

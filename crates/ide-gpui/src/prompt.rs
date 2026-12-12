@@ -401,7 +401,7 @@ impl Render for Overlay {
             };
             let id = e.id;
             let actions = e.actions.iter().enumerate().map(|(i, (label, _))| {
-                Button::new(("balloon-action", i)).small().label(*label).on_click(cx.listener(
+                Button::new(("balloon-action", i)).small().label(crate::locale::text(label)).on_click(cx.listener(
                     move |this, _, window, cx| {
                         this.dismiss_balloon(id, cx);
                         if let Some(run) = this.take_action(id, i) {
@@ -452,13 +452,14 @@ impl Render for Overlay {
             let rows = self.log.iter().rev().map(|e| {
                 let id = e.id;
                 let actions = e.actions.iter().enumerate().map(|(i, (label, _))| {
-                    Button::new(("log-action", i + id as usize * 100)).small().label(*label).on_click(cx.listener(
-                        move |this, _, window, cx| {
+                    Button::new(("log-action", i + id as usize * 100))
+                        .small()
+                        .label(crate::locale::text(label))
+                        .on_click(cx.listener(move |this, _, window, cx| {
                             if let Some(run) = this.take_action(id, i) {
                                 run(window, cx);
                             }
-                        },
-                    ))
+                        }))
                 });
                 div()
                     .id(("log-entry", id as usize))
@@ -500,7 +501,7 @@ impl Render for Overlay {
                 .absolute()
                 .right(px(8.))
                 .bottom(metrics::statusbar())
-                .w(px(420.))
+                .w(px(420.).min((window.viewport_size().width - px(24.)).max(px(150.))))
                 .max_h(px(360.))
                 .overflow_y_scroll()
                 .rounded(px(6.))
@@ -535,7 +536,7 @@ impl Render for Overlay {
         };
         let buttons = prompt.choices.iter().enumerate().map(|(i, c)| {
             let label = c.label;
-            let mut b = Button::new(("choice", i)).label(label);
+            let mut b = Button::new(("choice", i)).label(crate::locale::text(label));
             if c.primary {
                 b = b.primary();
             }
@@ -571,7 +572,7 @@ impl Render for Overlay {
                     .child(
                         div()
                             .debug_selector(|| "prompt-card".into())
-                            .w(px(420.))
+                            .w(px(420.).min((window.viewport_size().width - px(24.)).max(px(150.))))
                             .p_4()
                             .gap_3()
                             .flex()
@@ -586,12 +587,21 @@ impl Render for Overlay {
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.fg_strong)
-                                    .child(prompt.title.clone()),
+                                    .whitespace_normal()
+                                    .child(crate::locale::text(&prompt.title)),
                             )
-                            .child(div().text_color(p.fg_secondary).child(prompt.body.clone()))
+                            .child(
+                                div()
+                                    .id("prompt-body")
+                                    .max_h(px(240.))
+                                    .overflow_y_scroll()
+                                    .text_color(p.fg_secondary)
+                                    .whitespace_normal()
+                                    .child(crate::locale::text(&prompt.body)),
+                            )
                             .children(self.input.as_ref().map(Input::new))
                             .children(self.area.as_ref().map(|a| Textarea::new(a).h(px(120.))))
-                            .child(div().flex().flex_row().justify_end().gap_2().children(buttons)),
+                            .child(div().flex().flex_row().flex_wrap().justify_end().gap_2().children(buttons)),
                     ),
             )
             .into_any_element()

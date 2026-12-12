@@ -89,6 +89,7 @@ pub mod lane;
 pub mod launch;
 pub mod lens;
 pub mod links;
+pub mod locale;
 pub mod look;
 pub mod logcat;
 pub mod lsp;
