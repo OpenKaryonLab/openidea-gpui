@@ -247,6 +247,8 @@ pub fn flatten(nodes: &[Node]) -> Vec<(Vec<usize>, usize, &Node)> {
 }
 
 struct Session {
+    flutter_ready: bool,
+    flutter_service: Option<String>,
     id: DebugSessionId,
     name: String,
     adapter: String,
@@ -297,6 +299,8 @@ impl Session {
             exit: None,
             config: None,
             stop_run: None,
+            flutter_ready: false,
+            flutter_service: None,
             module: None,
             epoch: 0,
             stops: 0,
@@ -848,6 +852,11 @@ impl Debugger {
             }
             E::Thread { thread_id, started: false } => {
                 self.session_mut(id).threads.retain(|t| t.id != *thread_id);
+            }
+            E::FlutterAppStarted => self.session_mut(id).flutter_ready = true,
+            E::FlutterVmService { uri, .. } => self.session_mut(id).flutter_service = Some(uri.clone()),
+            E::FlutterNavigate { path, line, column } => {
+                self.intel.update(cx, |i, cx| i.open(path.to_path_buf(), Some(Pos::new(*line, *column)), cx));
             }
             E::Continued { .. } => self.session_mut(id).clear_stop(),
             E::Output { category, output } => {
@@ -1461,6 +1470,29 @@ impl Debugger {
             }
         })
         .detach();
+    }
+
+    pub fn flutter_service(&self) -> Option<String> {
+        self.current()?.flutter_service.clone()
+    }
+
+    pub fn flutter_restart(&mut self, full: bool, save: bool, cx: &mut Context<Self>) {
+        let Some(id) = self.current().filter(|s| s.flutter_ready).map(|s| s.id) else {
+            if !save {
+                self.fail("No Flutter debug session is ready for hot reload.".into(), cx);
+            }
+            return;
+        };
+        let task = self.backend.call_trusted(cx, move |host, _| async move {
+            if full {
+                ops::debug::debug_hot_restart(&host, id).await
+            } else {
+                use ide_dap::HotReloadReason;
+                let reason = if save { HotReloadReason::Save } else { HotReloadReason::Manual };
+                ops::debug::debug_hot_reload(&host, id, reason).await
+            }
+        });
+        self.report(task, cx);
     }
 
     fn stopped(&self) -> Option<(DebugSessionId, i64)> {
@@ -2305,7 +2337,8 @@ impl Debugger {
             return self.fail("No run configuration selected.".into(), cx);
         };
         let config = crate::targets::with_project_cargo_options(config, &self.backend.host, &self.backend.window);
-        let config = crate::swift::for_debug(config);
+        let mut config = crate::swift::for_debug(config);
+        crate::flutter::prepare(&mut config, run.read(cx).flutter_device());
         if !steps_done && !config.extras.before_launch.is_empty() {
             if config.kind != "xcode" && config.debug_adapter.is_none() && !crate::jvmagent::debuggable(&config) {
                 return self.fail(
@@ -3833,6 +3866,21 @@ impl Render for DebugPanel {
             .child(
                 self.tool("dbg-rerun", "rerun", "Rerun (\u{2318}R)", can_rerun, false, None, cx, |d, cx| d.rerun(cx)),
             )
+            .when(self.debugger.read(cx).current().is_some_and(|s| s.flutter_ready), |d| {
+                d.child(self.tool("dbg-flutter-reload", "refresh", "Hot Reload", true, false, None, cx, |d, cx| {
+                    d.flutter_restart(false, false, cx)
+                }))
+                .child(self.tool(
+                    "dbg-flutter-restart",
+                    "rerun",
+                    "Hot Restart",
+                    true,
+                    false,
+                    None,
+                    cx,
+                    |d, cx| d.flutter_restart(true, false, cx),
+                ))
+            })
             .child(
                 self.tool("dbg-stop", "stop", "Stop (\u{2318}F2)", live, false, Some(p.danger), cx, |d, cx| d.stop(cx)),
             )

@@ -140,11 +140,12 @@ pub enum ToolId {
     Actions,
     PullRequests,
     Logcat,
+    FlutterProperties,
 }
 
 impl ToolId {
     /// In stripe order: the upper group, then the bottom tools as the web orders them.
-    pub const ALL: [ToolId; 30] = [
+    pub const ALL: [ToolId; 31] = [
         ToolId::Project,
         ToolId::Commit,
         ToolId::Structure,
@@ -164,6 +165,7 @@ impl ToolId {
         ToolId::MergeRequests,
         ToolId::Pipelines,
         ToolId::Logcat,
+        ToolId::FlutterProperties,
         ToolId::Hierarchy,
         ToolId::Gradle,
         ToolId::Coverage,
@@ -209,6 +211,7 @@ impl ToolId {
             ToolId::Agent => "Agent",
             ToolId::Cargo => "Cargo",
             ToolId::Logcat => "Logcat",
+            ToolId::FlutterProperties => "Flutter Property Editor",
         }
     }
 
@@ -231,6 +234,7 @@ impl ToolId {
                 | ToolId::RemoteHost
                 | ToolId::Agent
                 | ToolId::Cargo
+                | ToolId::FlutterProperties
                 | ToolId::Plots
         )
     }
@@ -268,6 +272,7 @@ impl ToolId {
             ToolId::Agent => "toolwindow-agents",
             ToolId::Cargo => "file-cargo",
             ToolId::Logcat => "toolwindow-logcat",
+            ToolId::FlutterProperties => "file-dart",
         }
     }
 
@@ -306,6 +311,7 @@ impl ToolId {
             | ToolId::Gradle
             | ToolId::Inspection
             | ToolId::Coverage
+            | ToolId::FlutterProperties
             | ToolId::Logcat => None,
         }
     }
@@ -630,6 +636,10 @@ impl Workspace {
                     crate::github::pulls::PullRequestsPanel::new(git.clone(), backend.clone(), weak.clone(), window, cx)
                 })
                 .into(),
+            ),
+            (
+                ToolId::FlutterProperties,
+                cx.new(|cx| crate::flutter::properties::Properties::new(editors.clone(), cx)).into(),
             ),
             (ToolId::Logcat, cx.new(|cx| crate::logcat::LogcatPanel::new(window, cx)).into()),
             (ToolId::Search, search_panel.clone().into()),
@@ -976,6 +986,15 @@ impl Workspace {
                         let debugger = this.debugger.clone();
                         let config = this.listed(config, cx);
                         cx.defer(move |cx| debugger.update(cx, |d, cx| d.start_with(Some(config), cx)));
+                    }
+                    AreaEvent::DartSaved(path) => {
+                        if this.backend.effective().debugger.flutter_hot_reload_on_save
+                            && !this.intel().read(cx).has_errors(path)
+                        {
+                            let run = this.run_bar().read(cx).run().clone();
+                            run.update(cx, |r, cx| r.flutter_restart(false, true, cx));
+                            this.debugger().update(cx, |d, cx| d.flutter_restart(false, true, cx));
+                        }
                     }
                     AreaEvent::SwiftPackage(operation, path) => this.swift_package(*operation, Some(path.clone()), cx),
                     AreaEvent::Diff(path) => this.open_diff(path.clone(), cx),
@@ -2303,6 +2322,10 @@ impl Workspace {
 
     pub fn structure(&self) -> Entity<crate::structure::StructurePanel> {
         self.panel(ToolId::Structure).downcast().expect("the structure panel")
+    }
+
+    pub fn flutter_properties(&self) -> Entity<crate::flutter::properties::Properties> {
+        self.panel(ToolId::FlutterProperties).downcast().expect("the Flutter Property Editor")
     }
 
     pub fn git_bar(&self) -> &Entity<GitBar> {

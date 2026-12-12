@@ -51,6 +51,7 @@ pub mod exprfield;
 pub mod filecolor;
 pub mod find;
 pub mod find_popup;
+pub mod flutter;
 pub mod fuzzy;
 pub mod gfx;
 pub mod gototest;

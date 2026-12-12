@@ -2684,6 +2684,12 @@ impl DocView {
 
     fn on_backend(&mut self, event: &BackendEvent, window: &mut Window, cx: &mut Context<Self>) {
         decor::backend_event(self, event, cx);
+        if let BackendEvent::Ide(IdeEvent::LspRefresh { kind: ide_core::event::LspRefreshKind::InlayHints, .. }) = event
+            && self.path.extension().is_some_and(|e| e == "dart")
+            && let Some(provider) = self.provider.clone()
+        {
+            self.hints.lookup_inlay(&provider, &self.state, std::time::Duration::ZERO, 0, cx);
+        }
         self.refactoring_event(event, cx);
         if let BackendEvent::Ide(IdeEvent::ProjectTrustChanged { trusted: true, .. }) = event
             && self.manifest.as_mut().is_some_and(|check| check.again_if_failed())
@@ -3502,6 +3508,11 @@ impl Render for DocView {
                 }
             }))
             .children(note)
+            .children(
+                (self.path.file_name().is_some_and(|p| p == "pubspec.yaml")
+                    && crate::flutter::is_pubspec(&self.path, &self.text(cx)))
+                .then(|| crate::flutter::banner(cx)),
+            )
             .children(self.requirements.clone().and_then(|r| crate::requirements::banner(&r, &self.path, cx)))
             .children(gone)
             .children(self.bundle.clone().and_then(|b| crate::bundler::banner(&b, cx)))
@@ -3856,6 +3867,7 @@ enum DocOp {
 type Then = Box<dyn FnOnce(&mut Window, &mut App)>;
 
 pub enum AreaEvent {
+    DartSaved(PathBuf),
     Changed,
     Diff(PathBuf),
     StageHunk(PathBuf, u32, u32),
@@ -5136,6 +5148,8 @@ impl EditorArea {
                 if view.read(cx).is_dirty() {
                     self.when_clean = None;
                     self.close_when_clean.retain(|v| v != view);
+                } else if view.read(cx).path.extension().is_some_and(|e| e == "dart") {
+                    cx.emit(AreaEvent::DartSaved(view.read(cx).path.clone()));
                 }
                 self.after_save(window, cx)
             }

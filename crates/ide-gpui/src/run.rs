@@ -5,6 +5,7 @@
 //! into the same view, stderr in red. Starting needs a trusted project.
 
 mod automation;
+mod flutter;
 mod imports;
 pub(crate) mod xcode;
 mod xcode_debug;
@@ -49,7 +50,7 @@ use std::rc::Rc;
 /// The files the detected configurations come from (`CONFIG_FILES` of the web's `features/run/index.ts`).
 static CONFIG_FILES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
     regex::Regex::new(
-        r"(?:^|/)(?:\.openidea/run(?:\.local)?\.toml|Package\.swift|project\.pbxproj|[^/]+\.xcscheme|package\.json|deno\.jsonc?|Cargo\.toml|build\.gradle(?:\.kts)?|pom\.xml|go\.(?:mod|work)|pyproject\.toml|setup\.cfg|pytest\.ini|manage\.py|(?:GNU)?[Mm]akefile|justfile|CMakeLists\.txt|CMakeCache\.txt|index-[^/]+\.json|meson\.build|intro-targets\.json)$",
+        r"(?:^|/)(?:\.openidea/run(?:\.local)?\.toml|Package\.swift|project\.pbxproj|[^/]+\.xcscheme|pubspec\.yaml|lib/main\.dart|package\.json|deno\.jsonc?|Cargo\.toml|build\.gradle(?:\.kts)?|pom\.xml|go\.(?:mod|work)|pyproject\.toml|setup\.cfg|pytest\.ini|manage\.py|(?:GNU)?[Mm]akefile|justfile|CMakeLists\.txt|CMakeCache\.txt|index-[^/]+\.json|meson\.build|intro-targets\.json)$",
     )
     .unwrap()
 });
@@ -76,6 +77,7 @@ struct RunTab {
     automatic: Option<Rc<automation::Schedule>>,
     xcode_session: Option<ide_core::DebugSessionId>,
     xcresult: Option<xcresult::Bundle>,
+    flutter: Option<std::sync::Arc<std::sync::Mutex<crate::flutter::Machine>>>,
     view: Entity<TermView>,
     id: Rc<Cell<Option<RunId>>>,
     config: RunConfig,
@@ -176,6 +178,7 @@ fn single_device(found: Result<Vec<ide_android::AndroidDevice>, String>) -> Resu
 }
 
 pub struct Run {
+    flutter: flutter::Devices,
     ios: xcode::Destinations,
     workspace: WeakEntity<Workspace>,
     backend: Backend,
@@ -241,6 +244,10 @@ fn toolchain_setting(key: &str) -> bool {
 impl Run {
     pub fn new(workspace: WeakEntity<Workspace>, backend: Backend, cx: &mut Context<Self>) -> Self {
         let events = cx.subscribe(&backend.events.clone(), |this, _, event: &BackendEvent, cx| match event {
+            BackendEvent::Ide(IdeEvent::FlutterDevices { list }) if matches!(this.key, Some((_, true))) => {
+                this.flutter.update(list.clone());
+                cx.notify();
+            }
             BackendEvent::Saved { result: Ok(()), .. } => this.schedule_tests(cx),
             BackendEvent::Ide(IdeEvent::RunExited { run, code }) => this.exited(*run, *code, cx),
             // Changed CMake profiles or toolchains configure again; the listed configurations carry the selected
@@ -287,6 +294,7 @@ impl Run {
             workspace,
             backend,
             configs: Vec::new(),
+            flutter: Default::default(),
             ios: Default::default(),
             selected: None,
             message: None,
@@ -640,6 +648,7 @@ impl Run {
         }
         let project_changed = self.key.as_ref().map(|k| &k.0) != key.as_ref().map(|k| &k.0);
         self.key = key;
+        self.reset_devices();
         self.reset_ios(cx);
         if project_changed {
             self.clangd_db = cmake::Database::default();
@@ -695,6 +704,9 @@ impl Run {
                         }
                         this.clangd_db = database;
                         this.configs = configs;
+                        if this.flutter.list.status == ide_core::event::FlutterDaemonStatus::Stopped {
+                            this.load_devices(false, cx);
+                        }
                         if std::mem::take(&mut this.reconfigure) {
                             this.configure_all_cmake_projects(cx);
                         } else {
@@ -1463,7 +1475,7 @@ impl Run {
                 return job.fail(self, message, cx);
             }
         };
-        let pty = config.extras.emulate_terminal;
+        let pty = config.kind != "flutter" && config.extras.emulate_terminal;
         let id = Rc::new(Cell::new(None::<RunId>));
         let (sink, feed) = pipe();
         let cwd = config.cwd.clone().map(|p| p.0);
@@ -1531,6 +1543,7 @@ impl Run {
             automatic: None,
             xcode_session: None,
             xcresult,
+            flutter: (config.kind == "flutter").then(Default::default),
             view,
             id,
             config,
@@ -1569,6 +1582,7 @@ impl Run {
         if !keep_active {
             self.active = index;
         }
+        crate::flutter::prepare(&mut config, self.flutter_device());
         self.ios.apply(&mut config);
         if job.update_snapshots {
             config.args.push("-u".into());
@@ -1593,6 +1607,7 @@ impl Run {
         let feed = tab.tests.as_ref().map(|t| t.0.clone());
         let pty = config.extras.emulate_terminal;
         let output = sink.clone();
+        let flutter = tab.flutter.clone();
         let mut watch = watch;
         let xcode_start = match &mut watch {
             Some(OutputWatch::Xcode(w)) => w.started.take(),
@@ -1642,6 +1657,23 @@ impl Run {
                 if let (Some(feed), OutputChunk::Stdout { text } | OutputChunk::Stderr { text }) = (&feed, &chunk) {
                     let stderr = matches!(chunk, OutputChunk::Stderr { .. });
                     feed.lock().unwrap().push_from(stderr, text);
+                }
+                if let Some(machine) = &flutter {
+                    match &mut chunk {
+                        OutputChunk::Stdout { text } => {
+                            *text = machine.lock().unwrap().push(text);
+                            if text.is_empty() {
+                                return;
+                            }
+                        }
+                        OutputChunk::System { .. } => {
+                            let rest = machine.lock().unwrap().finish();
+                            if !rest.is_empty() {
+                                output.send(render_chunk(OutputChunk::Stdout { text: rest }, pty));
+                            }
+                        }
+                        _ => {}
+                    }
                 }
                 // The sanitizers write to stderr; a terminal merges the streams.
                 let report_text = match &chunk {
@@ -2352,6 +2384,16 @@ impl Render for Run {
                 self.tool("run-debug", "debug", "Debug", false, has, None, cx)
                     .when(has, |d| d.on_click(cx.listener(|this, _, _, cx| this.debug_active(cx)))),
             )
+            .when(running && active.is_some_and(|t| t.flutter.is_some()), |d| {
+                d.child(
+                    self.tool("run-flutter-reload", "refresh", "Hot Reload", false, true, None, cx)
+                        .on_click(cx.listener(|this, _, _, cx| this.flutter_restart(false, false, cx))),
+                )
+                .child(
+                    self.tool("run-flutter-restart", "rerun", "Hot Restart", false, true, None, cx)
+                        .on_click(cx.listener(|this, _, _, cx| this.flutter_restart(true, false, cx))),
+                )
+            })
             .child(
                 self.tool("run-stop", "stop", "Stop", false, running, running.then_some(p.danger), cx)
                     .when(running, |d| d.on_click(cx.listener(|this, _, _, cx| this.stop(this.active, cx)))),
@@ -2480,6 +2522,7 @@ impl Render for Run {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Menu {
     Chooser,
+    Devices,
     More,
     /// CLion's CMake profile switcher.
     Profiles,
@@ -2501,6 +2544,7 @@ pub fn config_icon(kind: &str, is_test: bool) -> &'static str {
         "cargo" => "file-cargo",
         "gradle" => "file-gradle",
         "android" => "file-kotlin",
+        "flutter" => "file-dart",
         "maven" => "file-maven",
         "dotnet" | "dotnet-test" => "file-csharp",
         "go" => "file-go",
@@ -2564,6 +2608,8 @@ impl RunBar {
         self.menu = if self.menu == Some(menu) { None } else { Some(menu) };
         if self.menu == Some(Menu::Profiles) {
             self.load_profiles(cx);
+        } else if self.menu == Some(Menu::Devices) {
+            self.run.update(cx, |r, cx| r.load_devices(false, cx));
         }
         cx.notify();
     }
@@ -2904,6 +2950,8 @@ impl Render for RunBar {
         let configs: Vec<(String, String)> = run.configs().iter().map(|c| (c.id.clone(), c.name.clone())).collect();
         let name = selected.as_ref().map(|c| c.name.clone());
         let profile = run.cmake_profile().map(str::to_owned);
+        let flutter = (run.flutter_config().is_some() && matches!(run.key, Some((_, true))))
+            .then(|| (run.flutter.label(), run.flutter.list.clone()));
         let enabled = |on: bool, d: Stateful<Div>| if on { d } else { d.opacity(0.4).cursor_default() };
         // CLion's CMake profile switcher, in projects whose configurations come from a profile.
         let profiles = profile.clone().map(|active| {
@@ -2926,6 +2974,26 @@ impl Render for RunBar {
                 .child(icons::icon_tinted("chevron-down", px(14.), Some(p.fg_muted), cx))
                 .tooltip(theme::tooltip("CMake Profile"))
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_menu(Menu::Profiles, cx)))
+        });
+        let device = flutter.as_ref().map(|(active, _)| {
+            div()
+                .id("flutter-devices")
+                .debug_selector(|| "flutter-devices".into())
+                .h(metrics::toolbar_widget())
+                .max_w(px(180.))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .px(px(8.))
+                .rounded(metrics::toolbar_button_radius())
+                .cursor_pointer()
+                .when(self.menu == Some(Menu::Devices), |d| d.bg(p.toolbar_hover))
+                .hover(|d| d.bg(p.toolbar_hover))
+                .child(icons::icon("file-dart", px(16.), cx))
+                .child(div().truncate().child(active.clone()))
+                .child(icons::icon_tinted("chevron-down", px(14.), Some(p.fg_muted), cx))
+                .tooltip(theme::tooltip("Flutter Device"))
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_menu(Menu::Devices, cx)))
         });
         let chooser = div()
             .id("run-chooser")
@@ -3048,6 +3116,10 @@ impl Render for RunBar {
                 enabled(on, crate::titlebar::popup_row(id, None, text.into(), None, cx))
             };
             let frame = match menu {
+                Menu::Devices => match &flutter {
+                    Some((_, list)) => self.device_popup(frame, list, cx),
+                    None => frame,
+                },
                 Menu::Chooser => frame
                     .children(configs.iter().enumerate().map(|(i, (id, label))| {
                         let id = id.clone();
@@ -3187,10 +3259,11 @@ impl Render for RunBar {
             deferred(frame)
         });
         // Each menu opens under its own button.
-        let (mut profile_popup, mut chooser_popup) = (None, None);
+        let (mut profile_popup, mut chooser_popup, mut device_popup) = (None, None, None);
         match self.menu {
             Some(Menu::Profiles) => profile_popup = popup.take(),
             Some(Menu::Chooser) => chooser_popup = popup.take(),
+            Some(Menu::Devices) => device_popup = popup.take(),
             _ => {}
         }
         div()
@@ -3201,6 +3274,7 @@ impl Render for RunBar {
             .gap(px(2.))
             .children(self.destination(cx))
             .children(profiles.map(|d| div().relative().child(d).children(profile_popup)))
+            .children(device.map(|d| div().relative().child(d).children(device_popup)))
             .child(div().relative().child(chooser).children(chooser_popup))
             .children(resume_button)
             .child(run_button)
@@ -3219,9 +3293,10 @@ fn reports_label(tab: Option<&RunTab>, cx: &App) -> &'static str {
     if memcheck { "Memcheck" } else { "Sanitizers" }
 }
 
-const KINDS: [&str; 19 + cfg!(target_os = "macos") as usize] = [
+const KINDS: [&str; 20 + cfg!(target_os = "macos") as usize] = [
     #[cfg(target_os = "macos")]
     "xcode",
+    "flutter",
     "shell",
     "program",
     "cargo",
@@ -3244,7 +3319,8 @@ const KINDS: [&str; 19 + cfg!(target_os = "macos") as usize] = [
 ];
 
 /// Debug adapters with a launch template (web: `ADAPTERS` of `ConfigForm.tsx`).
-const ADAPTERS: [(&str, &str); 12] = [
+const ADAPTERS: [(&str, &str); 13] = [
+    ("dart", "Dart / Flutter"),
     ("netcoredbg", "netcoredbg (.NET)"),
     ("java-debug", "java-debug (Java)"),
     ("kotlin-debug-adapter", "kotlin-lsp or kotlin-debug-adapter (Kotlin)"),

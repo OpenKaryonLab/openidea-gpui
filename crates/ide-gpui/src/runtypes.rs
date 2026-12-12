@@ -1326,6 +1326,23 @@ pub fn adb() -> String {
     ide_android::adb_executable().map_or_else(|| "adb".to_owned(), |p| p.display().to_string())
 }
 
+static FLUTTER: Type = Type {
+    id: "flutter",
+    label: "Flutter",
+    owns_cwd: false,
+    defaults: &[("entry", "lib/main.dart"), ("mode", "debug")],
+    fields: &[
+        req("entry", "Dart entrypoint"),
+        f("device", "Device ID"),
+        sel("mode", "Build mode", &[("debug", "Debug"), ("profile", "Profile"), ("release", "Release")]),
+        f("flavor", "Flavor"),
+        f("arguments", "Additional run arguments"),
+        f("attachArguments", "Additional attach arguments"),
+    ],
+    line: |q| line("flutter", crate::flutter::arguments(q)),
+    from: crate::flutter::form,
+};
+
 static ANDROID: Type = Type {
     id: "android",
     label: "Android App",
@@ -1576,7 +1593,7 @@ static XCODE: Type = Type {
     },
 };
 
-pub static TYPES: [&Type; 24 + cfg!(target_os = "macos") as usize] = [
+pub static TYPES: [&Type; 25 + cfg!(target_os = "macos") as usize] = [
     #[cfg(target_os = "macos")]
     &XCODE,
     &SHELL,
@@ -1596,6 +1613,7 @@ pub static TYPES: [&Type; 24 + cfg!(target_os = "macos") as usize] = [
     &RAKE,
     &RSPEC,
     &ANDROID,
+    &FLUTTER,
     &CC,
     &CMAKE_APPLICATION,
     &MESON_APPLICATION,
@@ -1634,7 +1652,7 @@ impl Type {
             return Some(own.clone());
         }
         let derived = (self.from)(config)?;
-        if self.id == "go" {
+        if self.id == "go" || (self.id == "flutter" && config.command == "flutter") {
             return Some(derived);
         }
         let line = (self.line)(&derived);
@@ -1685,6 +1703,9 @@ impl Type {
                     config.env.insert("RUST_BACKTRACE".into(), value.to_owned());
                 }
             }
+        }
+        if self.id == "flutter" {
+            config.debug_adapter = Some("dart".into());
         }
         if self.id == "android" {
             let q = &config.extras.params;

@@ -39,7 +39,30 @@ actions!(
         ViewRun,
         ViewDebug,
         RunSelected,
+        FlutterChooseDevice,
+        FlutterRestartDaemon,
+        FlutterAttach,
         AndroidAttach,
+        FlutterHotReload,
+        FlutterHotRestart,
+        FlutterDebugHotReload,
+        FlutterDebugHotRestart,
+        FlutterApk,
+        FlutterBundle,
+        FlutterWeb,
+        FlutterIos,
+        FlutterXcode,
+        FlutterStudio,
+        FlutterGet,
+        FlutterUpgrade,
+        FlutterOutdated,
+        FlutterDoctor,
+        FlutterDevTools,
+        FlutterProperties,
+        FlutterInspector,
+        FlutterExtensions,
+        FlutterDeepLinks,
+        FlutterWidgetPreview,
         RunContext,
         DebugContext,
         StopSelected,
@@ -252,9 +275,83 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
     on!(true, ViewTerminal, |this, window, cx| this.open_tool(ToolId::Terminal, window, cx));
     on!(true, ViewRun, |this, window, cx| this.open_tool(ToolId::Run, window, cx));
     on!(true, ViewDebug, |this, window, cx| this.open_tool(ToolId::Debug, window, cx));
+    let flutter = project == Some(true) && ws.run_bar().read(cx).run().read(cx).flutter_config().is_some();
+    on!(flutter, FlutterChooseDevice, |this, _, cx| {
+        let bar = this.run_bar().clone();
+        cx.defer(move |cx| bar.update(cx, |b, cx| b.toggle_menu(crate::run::Menu::Devices, cx)));
+    });
+    on!(flutter, FlutterRestartDaemon, |this, _, cx| {
+        let r = this.run_bar().read(cx).run().clone();
+        r.update(cx, |r, cx| r.load_devices(true, cx));
+    });
     let android =
         project == Some(true) && ws.run_bar().read(cx).run().read(cx).configs().iter().any(|c| c.kind == "android");
     on!(android, AndroidAttach, |this, window, cx| crate::android::attach::choose(this, window, cx));
+    on!(flutter, FlutterAttach, |this, _, cx| {
+        crate::flutter::attach(this, cx);
+    });
+    on!(flutter, FlutterHotReload, |this, _, cx| {
+        let target = this.run_bar().read(cx).run().clone();
+        target.update(cx, |d, cx| d.flutter_restart(false, false, cx));
+    });
+    on!(flutter, FlutterHotRestart, |this, _, cx| {
+        let target = this.run_bar().read(cx).run().clone();
+        target.update(cx, |d, cx| d.flutter_restart(true, false, cx));
+    });
+    on!(flutter, FlutterDebugHotReload, |this, _, cx| {
+        let target = this.debugger();
+        target.update(cx, |d, cx| d.flutter_restart(false, false, cx));
+    });
+    on!(flutter, FlutterDebugHotRestart, |this, _, cx| {
+        let target = this.debugger();
+        target.update(cx, |d, cx| d.flutter_restart(true, false, cx));
+    });
+    on!(flutter, FlutterApk, |this, _, cx| {
+        crate::flutter::Command::Apk.run(this, cx);
+    });
+    on!(flutter, FlutterBundle, |this, _, cx| {
+        crate::flutter::Command::Bundle.run(this, cx);
+    });
+    on!(flutter, FlutterWeb, |this, _, cx| {
+        crate::flutter::Command::Web.run(this, cx);
+    });
+    on!(flutter && cfg!(target_os = "macos"), FlutterIos, |this, _, cx| {
+        crate::flutter::Command::Ios.run(this, cx);
+    });
+    on!(flutter && cfg!(target_os = "macos"), FlutterXcode, |this, _, cx| {
+        crate::flutter::Command::Xcode.run(this, cx);
+    });
+    on!(flutter && cfg!(any(target_os = "macos", target_os = "linux")), FlutterStudio, |this, _, cx| {
+        crate::flutter::Command::Studio.run(this, cx);
+    });
+    on!(flutter, FlutterGet, |this, _, cx| {
+        crate::flutter::Command::Get.run(this, cx);
+    });
+    on!(flutter, FlutterUpgrade, |this, _, cx| {
+        crate::flutter::Command::Upgrade.run(this, cx);
+    });
+    on!(flutter, FlutterOutdated, |this, _, cx| {
+        crate::flutter::Command::Outdated.run(this, cx);
+    });
+    on!(flutter, FlutterDoctor, |this, _, cx| {
+        crate::flutter::Command::Doctor.run(this, cx);
+    });
+    on!(flutter, FlutterProperties, |this, window, cx| this.open_tool(ToolId::FlutterProperties, window, cx));
+    on!(flutter, FlutterDevTools, |this, _, cx| {
+        crate::flutter::open_devtools(this, "", cx);
+    });
+    on!(flutter, FlutterInspector, |this, _, cx| {
+        crate::flutter::open_devtools(this, "inspector", cx);
+    });
+    on!(flutter, FlutterExtensions, |this, _, cx| {
+        crate::flutter::open_devtools(this, "extensions", cx);
+    });
+    on!(flutter, FlutterDeepLinks, |this, _, cx| {
+        crate::flutter::open_devtools(this, "deepLinks", cx);
+    });
+    on!(flutter, FlutterWidgetPreview, |this, _, cx| {
+        crate::flutter::open_devtools(this, "widget-preview", cx);
+    });
     on!(run, RunSelected, |this, window, cx| {
         let bar = this.run_bar().clone();
         window.defer(cx, move |_, cx| bar.update(cx, |b, cx| b.start(cx)))
@@ -624,6 +721,35 @@ pub fn menus() -> Vec<Menu> {
     let mut run = vec![
         MenuItem::action("Run Anything\u{2026}", crate::runany::RunAnything),
         MenuItem::action("Run", RunSelected),
+        MenuItem::Submenu(Menu {
+            name: "Flutter".into(),
+            items: vec![
+                MenuItem::action("Choose Flutter Device", FlutterChooseDevice),
+                MenuItem::action("Restart Flutter Daemon", FlutterRestartDaemon),
+                MenuItem::action("Flutter Attach", FlutterAttach),
+                MenuItem::action("Hot Reload", FlutterHotReload),
+                MenuItem::action("Hot Restart", FlutterHotRestart),
+                MenuItem::action("Debug: Hot Reload", FlutterDebugHotReload),
+                MenuItem::action("Debug: Hot Restart", FlutterDebugHotRestart),
+                MenuItem::action("Build APK", FlutterApk),
+                MenuItem::action("Build App Bundle", FlutterBundle),
+                MenuItem::action("Build Web", FlutterWeb),
+                MenuItem::action("Build iOS", FlutterIos),
+                MenuItem::action("Open Module in Xcode", FlutterXcode),
+                MenuItem::action("Open Android Module in Android Studio", FlutterStudio),
+                MenuItem::action("Pub Get", FlutterGet),
+                MenuItem::action("Pub Upgrade", FlutterUpgrade),
+                MenuItem::action("Pub Outdated", FlutterOutdated),
+                MenuItem::action("Flutter Doctor", FlutterDoctor),
+                MenuItem::action("Open Flutter DevTools in Browser", FlutterDevTools),
+                MenuItem::action("Flutter Inspector", FlutterInspector),
+                MenuItem::action("Flutter Property Editor", FlutterProperties),
+                MenuItem::action("DevTools Extensions", FlutterExtensions),
+                MenuItem::action("Deep Links", FlutterDeepLinks),
+                MenuItem::action("Widget Preview", FlutterWidgetPreview),
+            ],
+            disabled: false,
+        }),
         MenuItem::action("Run Context Configuration", RunContext),
         MenuItem::action("Debug Context Configuration", DebugContext),
         MenuItem::action("Run with Coverage", crate::coverage::RunWithCoverage),

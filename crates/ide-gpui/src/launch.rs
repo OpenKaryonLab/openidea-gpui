@@ -868,6 +868,17 @@ pub fn launch_config(rc: &RunConfig, root: &str) -> Result<LaunchConfig, String>
         "codelldb" | "lldb-dap" if crate::swifttest::is_test_run(rc) => crate::swift::test_launch(rc, &cwd, adapter)?,
         "codelldb" | "lldb-dap" | "gdb" if rc.kind == "cargo" => cargo_launch(rc, &cwd, adapter),
         "codelldb" | "lldb-dap" | "gdb" => native_launch(rc, &cwd, adapter),
+        "dart" if rc.kind == "flutter" => {
+            let mut out = base(rc, adapter, &cwd);
+            let (attach, entry, extra) = crate::flutter::launch_args(rc);
+            if attach {
+                out.request = "attach".into();
+            } else {
+                out.program = Some(join(&cwd, &entry));
+            }
+            out.extra_json = Some(extra.to_string());
+            out
+        }
         "debugpy" => debugpy_launch(rc, &cwd),
         "js-debug" => js_debug_launch(rc, &cwd),
         "delve" => delve_launch(rc, &cwd),
