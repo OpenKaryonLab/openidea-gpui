@@ -17,6 +17,7 @@ use ide_host::ops::{self, db::StatementOutcome};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+mod network;
 actions!(database, [ViewDatabase, ExecuteQuery, AddSqliteSource]);
 
 /// Rows fetched per query or table page.
@@ -847,6 +848,8 @@ struct Row {
 }
 
 pub struct DatabasePanel {
+    form: Option<network::Form>,
+    form_id: u64,
     backend: Backend,
     pub sources: Vec<DataSource>,
     expanded: HashSet<Node>,
@@ -865,6 +868,8 @@ impl DatabasePanel {
     pub fn new(backend: Backend, cx: &mut Context<Self>) -> Self {
         Self {
             backend,
+            form: None,
+            form_id: 0,
             sources: Vec::new(),
             expanded: HashSet::new(),
             schemas: HashMap::new(),
@@ -1173,6 +1178,12 @@ impl Render for DatabasePanel {
             self.load(cx);
         }
         let p = *theme::palette(cx);
+        if let Some(form) = &self.form {
+            return self.network_form(form, cx);
+        }
+        let editable = self.selected_source().and_then(|id| self.source(&id)).is_some_and(|s| {
+            matches!(s.driver, DbDriver::Postgres | DbDriver::Mysql) && !s.url_only && s.plugin_owner.is_none()
+        });
         let tool = |id: &'static str, icon: &'static str, label: &'static str, cx: &mut Context<Self>| {
             div()
                 .id(id)
@@ -1198,6 +1209,22 @@ impl Render for DatabasePanel {
                 tool("db-add-sqlite", "plus", "Add SQLite Data Source\u{2026}", cx)
                     .on_click(cx.listener(|this, _, window, cx| this.ask_sqlite(window, cx))),
             )
+            .child(
+                Button::new("db-network")
+                    .small()
+                    .ghost()
+                    .label("+ Network")
+                    .on_click(cx.listener(|this, _, window, cx| this.show_network(false, window, cx))),
+            )
+            .when(editable, |d| {
+                d.child(
+                    Button::new("db-edit-source")
+                        .small()
+                        .ghost()
+                        .label("Edit")
+                        .on_click(cx.listener(|this, _, window, cx| this.show_network(true, window, cx))),
+                )
+            })
             .when(source_selected, |d| {
                 d.child(
                     tool("db-remove", "minus", "Remove Data Source", cx)
@@ -1286,8 +1313,14 @@ impl Render for DatabasePanel {
                 d.child(div().debug_selector(|| "db-error".into()).px_3().py_1().text_color(p.danger).child(e))
             })
             .child(div().id("db-tree").flex_1().min_h_0().overflow_y_scroll().children(list).when(empty, |d| {
-                d.child(div().p_3().text_color(p.fg_muted).child("No data sources. Use + to add a SQLite file."))
+                d.child(
+                    div()
+                        .p_3()
+                        .text_color(p.fg_muted)
+                        .child("Add a SQLite file with + or use Network for PostgreSQL and MySQL."),
+                )
             }))
+            .into_any_element()
     }
 }
 

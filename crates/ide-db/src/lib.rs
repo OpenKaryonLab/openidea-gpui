@@ -869,6 +869,14 @@ impl DbManager {
         self.remember(store, key, password, save).await
     }
 
+    /// A keyring may be unavailable or still contain the previous destination's
+    /// secret. Only enable saved-password lookup after verifying this session's write.
+    pub fn password_stored_for_session(&self, source: &DataSource) -> bool {
+        let key = self.password_key(source);
+        let saved = self.store_of(source).get(&key);
+        saved.is_some() && saved.as_ref() == self.session_passwords.lock().get(&key)
+    }
+
     /// [`DbManager::set_password`] for the SSH password / key passphrase.
     /// A data source using an SSH configuration sets that configuration's secret.
     pub async fn set_ssh_secret(&self, id: &str, secret: Option<String>, save: bool) -> IdeResult<()> {
