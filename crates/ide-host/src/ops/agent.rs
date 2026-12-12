@@ -465,6 +465,26 @@ pub async fn agent_external_sessions(host: &Host, window: &str) -> IdeResult<Vec
     blocking_value(move || agents.external_sessions()).await
 }
 
+/// Sessions reported over ACP by the chosen provider for this project.
+#[command(trust = trusted)]
+pub async fn agent_listed_sessions(host: &Host, window: &str, provider: String) -> IdeResult<Vec<ExternalSession>> {
+    let project = host.project(window)?;
+    project.require_trust()?;
+    project.agents.listed_sessions(&provider).await
+}
+
+#[command(trust = trusted)]
+pub async fn agent_import_listed_session(
+    host: &Host,
+    window: &str,
+    provider: String,
+    session_id: String,
+) -> IdeResult<AgentTask> {
+    let project = host.project(window)?;
+    project.require_trust()?;
+    project.agents.import_listed_session(&provider, &session_id).await
+}
+
 /// Imports an external session as a task: its first turn loads and replays it.
 #[command(trust = trusted)]
 pub async fn agent_import_session(
@@ -2834,7 +2854,9 @@ ide_command::domain!(
     agent_gh_login_spawn,
     agent_grouped_changes,
     agent_hermes_profiles,
+    agent_import_listed_session,
     agent_import_session,
+    agent_listed_sessions,
     agent_login_spawn,
     agent_mark_read,
     agent_mcp_discover_sources,

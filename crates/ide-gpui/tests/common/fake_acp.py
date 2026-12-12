@@ -121,12 +121,27 @@ def answer(message):
             "agentCapabilities": {
                 "loadSession": True,
                 "promptCapabilities": {"image": True, "embeddedContext": True},
-                "sessionCapabilities": {"fork": {}},
+                "sessionCapabilities": {"fork": {}, "list": {}},
                 "_meta": {"openidea": {"rollback": True, "steer": True, "backgroundTasks": True, "contextUsage": True}},
             },
             "agentInfo": {"name": NAME, "version": "1.2.3"},
             "authMethods": [],
         }
+    elif method == "session/list":
+        params = message["params"]
+        if LOG and os.path.exists(LOG + ".offline"):
+            send({"jsonrpc": "2.0", "id": message["id"], "error": {"code": -32603, "message": "unavailable"}})
+            return
+        if LOG and os.path.exists(LOG + ".delayed"):
+            time.sleep(0.3)
+        second = params.get("cursor") == "older"
+        rows = [{"sessionId": "saved-%03d" % i, "title": "History %03d" % i,
+                 "cwd": params["cwd"], "updatedAt": "2026-01-01T00:00:00Z"}
+                for i in reversed(range(75, 125) if second else range(75))]
+        result = {"sessions": rows}
+        if not second:
+            rows.append({"sessionId": "outside", "title": "Private", "cwd": os.path.dirname(params["cwd"])})
+            result["nextCursor"] = "older"
     elif method == "session/new":
         result = {"sessionId": "scripted-1", "configOptions": config_options()}
         send({"jsonrpc": "2.0", "id": message["id"], "result": result})
@@ -160,6 +175,9 @@ def answer(message):
     elif method == "session/fork":
         result = {"sessionId": "scripted-fork", "configOptions": config_options()}
     elif method in ("session/load", "session/resume"):
+        if LOG and os.path.exists(LOG + ".reject-load"):
+            send({"jsonrpc": "2.0", "id": message["id"], "error": {"code": -32603, "message": "rejected"}})
+            return
         if method == "session/load":
             replay(message["params"]["sessionId"])
         result = {"configOptions": config_options()}

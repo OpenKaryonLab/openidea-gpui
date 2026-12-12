@@ -3547,6 +3547,54 @@ fn plant_copilot_session(root: &Path, session_id: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn import_picker_rejects_escaped_recordings_and_revoked_trust_before_starting_a_provider() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("project");
+    let elsewhere = temp.path().join("other");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::write(project.join("not-a-folder"), "file").unwrap();
+    let agent = Arc::new(FakeAgent::default());
+    let mgr = manager(&project, agent.clone());
+    let row = |path: PathBuf| ExternalSession {
+        provider: "claude".into(),
+        title: "Private title".into(),
+        session_id: NATIVE_SOURCE.into(),
+        updated_ms: 0.,
+        cwd: Some(path.display().to_string()),
+        in_use: false,
+    };
+    let mut sessions = vec![row(project.join("../other")), row(project.join("not-a-folder"))];
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&elsewhere, project.join("linked")).unwrap();
+        sessions.push(row(project.join("linked")));
+    }
+    mgr.order_sessions(&mut sessions);
+    assert!(sessions.is_empty());
+    mgr.set_dispatch_trust_hook(Arc::new(|_, _| Err("trust revoked".into())));
+    assert!(mgr.listed_sessions("claude").await.unwrap_err().message.contains("trust revoked"));
+    assert!(agent.calls.lock().is_empty());
+    mgr.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn import_picker_keeps_a_local_recording_available_after_session_load_fails() {
+    let tmp = tempfile::tempdir().unwrap();
+    let agent = Arc::new(FakeAgent {
+        load_error: Some((codes::INTERNAL_ERROR, "sign-in required".into())),
+        ..FakeAgent::default()
+    });
+    let mgr = Arc::new(manager(tmp.path(), agent.clone()));
+    plant_copilot_session(tmp.path(), NATIVE_SOURCE);
+    assert!(mgr.import_local_session("copilot".into(), NATIVE_SOURCE.into()).await.is_err());
+    assert!(agent.calls.lock().iter().any(|call| call == "session/load"));
+    assert!(mgr.tasks.read().is_empty(), "a failed import must not leave a blank task");
+    assert!(mgr.external_sessions().iter().any(|s| s.session_id == NATIVE_SOURCE && s.provider == "copilot"));
+    mgr.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn imports_copilot_sessions_and_loads_their_history() {
     let tmp = tempfile::tempdir().unwrap();
     let agent = Arc::new(FakeAgent::default());

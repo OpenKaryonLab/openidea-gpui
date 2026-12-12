@@ -627,6 +627,8 @@ impl AgentPanel {
 
     /// Forgets what belongs to the previous project when the window opens another folder.
     fn reset_project_state(&mut self) {
+        self.import = None;
+        self.review = None;
         self.tasks.clear();
         self.selected = None;
         self.cursor = None;
@@ -1384,6 +1386,9 @@ impl AgentPanel {
                     )
                     .when(provider.installed, |d| {
                         d.on_click(cx.listener(move |this, _, _, cx| {
+                            if this.import.is_some() {
+                                this.load_history(Some(id.clone()), cx);
+                            }
                             this.provider = Some(id.clone());
                             this.load_catalog(cx);
                             this.picker = None;

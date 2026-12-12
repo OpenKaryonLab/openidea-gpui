@@ -18,6 +18,7 @@ mod elicitation;
 mod external;
 pub mod hermes;
 mod images;
+mod listed;
 pub mod mcp;
 pub mod memory;
 mod model;
@@ -1497,8 +1498,15 @@ impl AgentManager {
     }
 
     /// Session ids the tasks already hold (native drivers reuse the CLI's own id).
-    fn imported_session_ids(&self) -> HashSet<String> {
-        self.tasks.read().values().filter_map(|t| t.state.lock().session_id.clone()).collect()
+    fn imported_session_ids(&self) -> HashSet<(String, String)> {
+        self.tasks
+            .read()
+            .values()
+            .filter_map(|t| {
+                let state = t.state.lock();
+                Some((state.task.provider.clone(), state.session_id.clone()?))
+            })
+            .collect()
     }
 
     /// Sessions of this project on this machine that no task holds yet, newest first. Reads
@@ -1520,26 +1528,45 @@ impl AgentManager {
         {
             out.extend(external::copilot_sessions(&dir, home.as_deref(), &root));
         }
-        let known = self.imported_session_ids();
-        out.retain(|s| !known.contains(&s.session_id));
-        out.sort_by(|a, b| b.updated_ms.total_cmp(&a.updated_ms));
+        self.order_sessions(&mut out);
         out
     }
 
-    /// Imports an external session as a task, loading it in the background to show its history (#312).
-    pub fn import_session(&self, provider: &str, session_id: &str) -> IdeResult<AgentTask> {
+    fn local_recording(&self, provider: &str, session_id: &str) -> IdeResult<ExternalSession> {
         if !matches!(provider, "claude" | "codex" | "copilot") {
             return Err(IdeError::invalid(format!("cannot import {provider} sessions")));
-        }
-        let spec = self.shared.spec(provider).ok_or_else(|| IdeError::invalid(format!("unknown agent {provider}")))?;
-        if self.imported_session_ids().contains(session_id) {
-            return Err(IdeError::invalid("that session is already a task"));
         }
         let found = self
             .external_sessions()
             .into_iter()
             .find(|s| s.provider == provider && s.session_id == session_id)
             .ok_or_else(|| IdeError::not_found(format!("unknown {provider} session {session_id}")))?;
+        if found.in_use {
+            return Err(IdeError::invalid("This session is open in another application. Fork it instead."));
+        }
+        Ok(found)
+    }
+
+    /// Imports an external session as a task, loading it in the background to show its history (#312).
+    pub fn import_session(&self, provider: &str, session_id: &str) -> IdeResult<AgentTask> {
+        let found = self.local_recording(provider, session_id)?;
+        let (task, handle, epoch) = self.register_import(found, false)?;
+        handle.emit_task();
+        handle.persist();
+        // Loading the session replays its history into the task, so it shows before a first message.
+        self.shared.runtime.spawn(async move {
+            match handle.ensure_session(epoch).await {
+                Ok(_) => handle.release_when_idle(),
+                Err(e) => tracing::info!("agent task {}: loading the imported session failed: {e}", handle.id),
+            }
+        });
+        Ok(task)
+    }
+
+    fn register_import(&self, found: ExternalSession, provisional: bool) -> IdeResult<(AgentTask, Arc<Task>, u64)> {
+        let provider = &found.provider;
+        let session_id = &found.session_id;
+        let spec = self.shared.spec(provider).ok_or_else(|| IdeError::invalid(format!("unknown agent {provider}")))?;
         let root = self.shared.paths.project_root.clone();
         let cwd = found.cwd.map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| root.clone());
         let config = self.shared.known_config(&spec.id);
@@ -1592,26 +1619,23 @@ impl AgentManager {
             subagents: Vec::new(),
             pending_rollback: 0,
             title_renamed: true,
-            ephemeral: false,
+            ephemeral: provisional,
             pending_native_fork: None,
         };
         let handle = Task::restore(file, self.shared.clone());
         let epoch = {
             let mut tasks = self.tasks.write();
+            if tasks.values().any(|t| {
+                let s = t.state.lock();
+                s.task.provider == *provider && s.session_id.as_ref() == Some(session_id)
+            }) {
+                return Err(IdeError::invalid("that session is already a task"));
+            }
             let epoch = self.shared.shutdown_epoch();
             tasks.insert(task.id.clone(), handle.clone());
             epoch
         };
-        handle.emit_task();
-        handle.persist();
-        // Loading the session replays its history into the task, so it shows before a first message.
-        self.shared.runtime.spawn(async move {
-            match handle.ensure_session(epoch).await {
-                Ok(_) => handle.release_when_idle(),
-                Err(e) => tracing::info!("agent task {}: loading the imported session failed: {e}", handle.id),
-            }
-        });
-        Ok(task)
+        Ok((task, handle, epoch))
     }
 
     /// Forks a recorded external session into a new task: its first turn continues the
@@ -1625,7 +1649,7 @@ impl AgentManager {
             return Err(IdeError::invalid("the recorded session has no canonical id"));
         }
         let spec = self.shared.spec(provider).ok_or_else(|| IdeError::invalid(format!("unknown agent {provider}")))?;
-        if self.imported_session_ids().contains(session_id) {
+        if self.imported_session_ids().contains(&(provider.to_owned(), session_id.to_owned())) {
             return Err(IdeError::invalid("that session is already a task"));
         }
         let found = self
@@ -5458,6 +5482,12 @@ impl Task {
         }
         let sign_in_message = spec.sign_in_message(&init.auth_methods);
         let can_load = init.load_session();
+        if !can_load && saved.is_some() && self.adopts_replay() {
+            return Err(SessionOpenError {
+                message: "The agent no longer supports resuming the selected session.".into(),
+                allow_acp_fallback: false,
+            });
+        }
         let (capabilities, embedded) = capabilities_of(&init);
         let (mcp_overrides, project_root) = {
             let s = self.state.lock();
