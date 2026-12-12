@@ -434,6 +434,13 @@ async fn kotlin_steps_skip_the_runtime_and_expressions_read_the_frame() {
         "Failure(java.lang.IllegalStateException: out of stock)"
     );
     assert_eq!(eval(&inspector, thread, "failed.isFailure").await.unwrap(), "true");
+    assert_eq!(eval(&inspector, thread, "boxedFailure?.isSuccess").await.unwrap(), "false");
+    assert_eq!(eval(&inspector, thread, "boxedFailure?.getOrDefault(5)").await.unwrap(), "5");
+    assert_eq!(eval(&inspector, thread, "boxedSuccess?.getOrNull()").await.unwrap(), "7");
+    let boxed = inspector.kotlin_local_display(thread, 0, "boxedSuccess").await.unwrap().unwrap();
+    assert_eq!(boxed.value, "Success(7)");
+    let boxed = inspector.kotlin_local_display(thread, 0, "boxedFailure").await.unwrap().unwrap();
+    assert_eq!(boxed.value, "Failure(java.lang.IllegalStateException: out of stock)");
     assert_eq!(eval(&inspector, thread, "saved").await.unwrap(), "Cents(amount=250)");
     assert!(eval(&inspector, thread, "discount").await.unwrap_err().contains("not initialized"));
     assert!(eval(&inspector, thread, "basket.total").await.unwrap_err().contains("getters are not called"));
