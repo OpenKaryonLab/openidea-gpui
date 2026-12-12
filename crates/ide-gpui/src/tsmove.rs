@@ -5,6 +5,7 @@ use crate::chooser::{Item, Picked};
 use crate::lsp::{Provider, Slot};
 use gpui_kit::*;
 use ide_lsp::types::Command;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -42,12 +43,10 @@ fn is_target(path: &Path, from: &Path, exts: &[&str]) -> bool {
 pub fn rows(root: &Path, from: &Path, suggested: &[PathBuf], project: &[PathBuf]) -> (Vec<Item>, Vec<PathBuf>) {
     let exts = family(from);
     let mut paths: Vec<(PathBuf, &str)> = Vec::new();
+    let mut seen = HashSet::new();
     for (list, section) in [(suggested, "Suggested"), (project, "Project Files")] {
-        let mut more: Vec<_> = list
-            .iter()
-            .filter(|p| is_target(p, from, exts) && !paths.iter().any(|(q, _)| q == *p))
-            .map(|p| (p.clone(), section))
-            .collect();
+        let mut more: Vec<_> =
+            list.iter().filter(|p| is_target(p, from, exts) && seen.insert(*p)).map(|p| (p.clone(), section)).collect();
         if section != "Suggested" {
             more.sort();
         }
@@ -125,11 +124,12 @@ mod tests {
     fn suggestions_come_first_then_the_other_files_of_the_language() {
         let root = Path::new("/p");
         let from = root.join("src/money.ts");
-        let suggested = [root.join("src/index.ts"), root.join("src/cart.ts")];
+        let suggested = [root.join("src/index.ts"), root.join("src/cart.ts"), root.join("src/index.ts")];
         let project = [
             root.join("src/cart.ts"),
             root.join("src/money.ts"),
             root.join("tests/cart.test.ts"),
+            root.join("src/view.tsx"),
             root.join("src/view.tsx"),
             root.join("src/types.d.ts"),
             root.join("src/legacy.js"),

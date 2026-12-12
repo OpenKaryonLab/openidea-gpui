@@ -804,6 +804,32 @@ fn move_to_file_moves_a_function_and_rewrites_its_imports(cx: &mut TestAppContex
     assert_eq!(cart_text(&rig), before.2);
 }
 
+/// A new-file move resolves to a workspace edit. Only the newly created module should gain focus.
+#[gpui_kit::test]
+#[ignore = "needs vtsls"]
+fn move_to_a_new_file_opens_the_created_module(cx: &mut TestAppContext) {
+    let (mut rig, index) = index_ready(cx);
+    let money = open(&mut rig, "src/money.ts");
+    caret_on(&mut rig, &money, "formatMoney(value", 0);
+    rig.cx.simulate_keystrokes("f6");
+    let titles = listed_actions(&mut rig, &money);
+    let at = titles.iter().position(|t| t == "Move to a new file").unwrap_or_else(|| panic!("{titles:?}"));
+    for _ in 0..at {
+        rig.cx.simulate_keystrokes("down");
+    }
+    rig.cx.simulate_keystrokes("enter");
+    let target = rig.project().join("src/formatMoney.ts");
+    wait_for(&mut rig, "the new module's tab and its rewritten import", 60, |rig| {
+        rig.ws.read_with(&rig.cx, |w, cx| {
+            w.active_editor(cx).is_some_and(|v| {
+                v.read(cx).path == target && v.read(cx).text(cx).contains("export function formatMoney(value: Cents")
+            })
+        }) && text(rig, &index).lines().any(|l| l.starts_with("import") && l.contains("./formatMoney"))
+    });
+    assert!(target.is_file());
+    assert!(!text(&rig, &money).contains("function formatMoney"));
+}
+
 /// Types `typed` at the caret and accepts the completion `label`, waiting for vtsls to offer it.
 fn accept_completion(rig: &mut Rig, view: &Entity<DocView>, typed: &str, label: &str) {
     let state = view.read_with(&rig.cx, |v, _| v.state.clone());
