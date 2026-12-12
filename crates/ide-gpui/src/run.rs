@@ -4,6 +4,7 @@
 //! Output goes into a [`TermView`]: pty runs are raw terminal data, plain runs are lines written
 //! into the same view, stderr in red. Starting needs a trusted project.
 
+mod automation;
 mod imports;
 use crate::backend::{Backend, BackendEvent};
 use crate::cmake;
@@ -16,7 +17,7 @@ use crate::prompt::{Choice, Prompt};
 use crate::runtypes::{self, Control, Params};
 use crate::sanitizers::{self, SanitizerEvent, SanitizerPanel};
 use crate::serial::Serial;
-use crate::term::{Feed, TermView, pipe};
+use crate::term::{Feed, Sink, TermView, pipe};
 use crate::jsrecords::RecordFilter as JsRecordFilter;
 use crate::testtree::{self, TestEvt, TestPanel};
 use crate::theme::{self, metrics};
@@ -44,7 +45,7 @@ use std::rc::Rc;
 /// The files the detected configurations come from (`CONFIG_FILES` of the web's `features/run/index.ts`).
 static CONFIG_FILES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
     regex::Regex::new(
-        r"(?:^|/)(?:\.openidea/run(?:\.local)?\.toml|package\.json|deno\.jsonc?|Cargo\.toml|build\.gradle(?:\.kts)?|pom\.xml|go\.(?:mod|work)|pyproject\.toml|setup\.cfg|pytest\.ini|manage\.py|(?:GNU)?[Mm]akefile|justfile|CMakeLists\.txt|CMakeCache\.txt|index-[^/]+\.json|meson\.build|intro-targets\.json)$",
+        r"(?:^|/)(?:\.openidea/run(?:\.local)?\.toml|Package\.swift|package\.json|deno\.jsonc?|Cargo\.toml|build\.gradle(?:\.kts)?|pom\.xml|go\.(?:mod|work)|pyproject\.toml|setup\.cfg|pytest\.ini|manage\.py|(?:GNU)?[Mm]akefile|justfile|CMakeLists\.txt|CMakeCache\.txt|index-[^/]+\.json|meson\.build|intro-targets\.json)$",
     )
     .unwrap()
 });
@@ -60,7 +61,15 @@ pub fn is_config_file(path: &Path) -> bool {
 
 const RESTRICTED: &str = "Running is off in restricted mode. Trust the project to run configurations.";
 
+/// Rerun Failed derives fresh filters from the original command each time. The plain Rerun button
+/// repeats the filtered command(s), including a separate rustdoc invocation when necessary.
+struct CargoRerun {
+    original: RunConfig,
+    doctests: Option<RunConfig>,
+}
+
 struct RunTab {
+    automatic: Option<Rc<automation::Schedule>>,
     view: Entity<TermView>,
     id: Rc<Cell<Option<RunId>>>,
     config: RunConfig,
@@ -71,6 +80,9 @@ struct RunTab {
     stops: u8,
     started: std::time::SystemTime,
     tests: Option<(testtree::Feed, Entity<TestPanel>, Subscription)>,
+    cargo_rerun: Option<Rc<CargoRerun>>,
+    doctest_output: Option<Sink>,
+    first_failure: Option<i32>,
     sanitizers: (sanitizers::Feed, Entity<SanitizerPanel>, Subscription),
     /// The Sanitizers view is shown instead of the console.
     show_sanitizers: bool,
@@ -92,7 +104,11 @@ pub type Started = Box<dyn FnOnce(&mut Run, Result<(), String>, &mut Context<Run
 /// What a start carries along: the configurations already launching (a cycle is refused) and who waits for the exit.
 #[derive(Default)]
 struct Job {
+    automatic: Option<Rc<automation::Schedule>>,
     chain: Vec<String>,
+    /// Add the snapshot write flag only to this process, never to the tab's normal rerun.
+    update_snapshots: bool,
+    cargo_rerun: Option<Rc<CargoRerun>>,
     done: Option<Done>,
     /// A before launch step: it runs whatever else runs.
     step: bool,
@@ -209,6 +225,7 @@ fn toolchain_setting(key: &str) -> bool {
 impl Run {
     pub fn new(workspace: WeakEntity<Workspace>, backend: Backend, cx: &mut Context<Self>) -> Self {
         let events = cx.subscribe(&backend.events.clone(), |this, _, event: &BackendEvent, cx| match event {
+            BackendEvent::Saved { result: Ok(()), .. } => this.schedule_tests(cx),
             BackendEvent::Ide(IdeEvent::RunExited { run, code }) => this.exited(*run, *code, cx),
             // Changed CMake profiles or toolchains configure again; the listed configurations carry the selected
             // toolchains (interpreter, JDK, Maven home).
@@ -450,13 +467,35 @@ impl Run {
     /// The last result of the gutter target `path`; `python` is its Python file (project-relative), whose name
     /// the results must have too.
     pub fn test_state_in(&self, path: &[String], python: Option<&str>, cx: &App) -> Option<testtree::Status> {
+        self.result_state(cx, |_, panel| match python {
+            Some(file) => panel.state_where(|p| crate::python::result_of_target(p, file, path)),
+            None => panel.state_of(path),
+        })
+    }
+
+    pub fn swift_test_state(
+        &self,
+        module: &str,
+        target: &crate::targets::Target,
+        cx: &App,
+    ) -> Option<testtree::Status> {
+        self.result_state(cx, |config, panel| {
+            if !crate::swifttest::is_test_run(config) {
+                return None;
+            }
+            panel.state_where(|p| crate::swift::result_of_target(p, module, target))
+        })
+    }
+
+    fn result_state(
+        &self,
+        cx: &App,
+        lookup: impl Fn(&RunConfig, &TestPanel) -> Option<testtree::Status>,
+    ) -> Option<testtree::Status> {
         let mut state = None;
-        for panel in self.tabs.iter().filter_map(|t| t.tests.as_ref()).map(|t| t.1.read(cx)) {
-            let found = match python {
-                Some(file) => panel.state_where(|p| crate::python::result_of_target(p, file, path)),
-                None => panel.state_of(path),
-            };
-            match found {
+        for tab in &self.tabs {
+            let Some((_, panel, _)) = &tab.tests else { continue };
+            match lookup(&tab.config, panel.read(cx)) {
                 Some(testtree::Status::Failed) => return Some(testtree::Status::Failed),
                 Some(s) => state = Some(s),
                 None => {}
@@ -1001,24 +1040,27 @@ impl Run {
     }
 
     /// Starts `runs` one after the other, each in a tab of its own (`n` numbers the first), until one is stopped.
-    fn start_in_turn(&mut self, mut runs: std::collections::VecDeque<RunConfig>, n: usize, cx: &mut Context<Self>) {
+    fn start_in_turn(
+        &mut self,
+        mut runs: std::collections::VecDeque<RunConfig>,
+        n: usize,
+        update_snapshots: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(mut config) = runs.pop_front() else { return };
         if n > 1 {
             config.id = format!("{}#{n}", config.id);
             config.name = format!("{} ({n})", config.name);
         }
-        if runs.is_empty() {
-            return self.start(config, cx);
-        }
-        self.start_then(
-            config,
-            move |run, exit, cx| {
-                if exit.is_some_and(|e| !e.stopped) {
-                    run.start_in_turn(runs, n + 1, cx);
+        let mut job = Job { update_snapshots, ..Job::default() };
+        if !runs.is_empty() {
+            job.done = Some(Box::new(move |run, _, cx| {
+                if run.last_exit.take().is_some_and(|e| !e.stopped) {
+                    run.start_in_turn(runs, n + 1, update_snapshots, cx);
                 }
-            },
-            cx,
-        );
+            }));
+        }
+        self.start_job(config, job, cx);
     }
 
     /// Starts `config` and sends each debug port its output announces (a JVM that waits for a debugger) to `ports`.
@@ -1120,6 +1162,24 @@ impl Run {
     /// The before launch steps in order (as the web's `runBeforeLaunch`): a step that runs a process gets its own
     /// tab, the next one starts when it exits with 0, the first failure stops the launch.
     fn steps(&mut self, config: RunConfig, at: usize, job: Job, cx: &mut Context<Self>) {
+        if let Some(state) = &job.automatic
+            && self.scheduled_tab(state).is_none_or(|i| self.tabs[i].exit.is_none())
+        {
+            return job.finish(self, false, cx);
+        }
+        if config.kind == "cmake"
+            && config.args.first().is_some_and(|a| a == "--install")
+            && let Some(profile) = config.extras.params.get("cmakeProfile")
+            && self.cmake_profile() != Some(profile.as_str())
+        {
+            return self.step_failed(
+                &config.name,
+                "CMake Install",
+                &format!("Select the saved CMake profile '{profile}' before installing."),
+                job,
+                cx,
+            );
+        }
         let Some(task) = config.extras.before_launch.get(at).cloned() else {
             return self.proceed(config, job, cx);
         };
@@ -1159,6 +1219,7 @@ impl Run {
             Err(why) => self.step_failed(&config.name, &label, &why, job, cx),
             Ok(sub) => {
                 let (name, failed) = (config.name.clone(), sub.name.clone());
+                let quiet = job.quiet;
                 let chain = job.chain.clone();
                 let done: Done = Box::new(move |this, ok, cx| {
                     if ok {
@@ -1167,7 +1228,7 @@ impl Run {
                         this.step_failed(&name, &label, &format!("'{failed}' failed"), job, cx);
                     }
                 });
-                self.start_job(sub, Job { chain, done: Some(done), step: true, ..Job::default() }, cx);
+                self.start_job(sub, Job { quiet, chain, done: Some(done), step: true, ..Job::default() }, cx);
             }
         }
     }
@@ -1211,7 +1272,7 @@ impl Run {
         self.start_job(config, Job { debug: true, done: Some(done), ..Job::default() }, cx);
     }
 
-    fn proceed(&mut self, mut config: RunConfig, job: Job, cx: &mut Context<Self>) {
+    fn proceed(&mut self, config: RunConfig, job: Job, cx: &mut Context<Self>) {
         if job.debug {
             // The steps have run: the session starts without running them again.
             if let Ok(debugger) = self.workspace.read_with(cx, |w, _| w.debugger().clone()) {
@@ -1344,11 +1405,15 @@ impl Run {
     }
 
     fn launch_on(&mut self, config: RunConfig, mut job: Job, cx: &mut Context<Self>) {
+        if let Some(state) = &job.automatic
+            && self.scheduled_tab(state).is_none_or(|i| self.tabs[i].exit.is_none())
+        {
+            return job.finish(self, false, cx);
+        }
         let root = self.workspace.read_with(cx, |w, _| w.project().map(|p| p.root.clone())).ok().flatten();
         let config = testtree::with_js_report(config, root.as_deref());
         let config = sanitizers::with_defaults(testtree::with_reporting(config));
         let pty = config.extras.emulate_terminal;
-        let watch_sanitizers = sanitizers::watches(&config);
         let id = Rc::new(Cell::new(None::<RunId>));
         let (sink, feed) = pipe();
         let cwd = config.cwd.clone().map(|p| p.0);
@@ -1366,27 +1431,34 @@ impl Run {
             let cwd = testtree::run_dir(config.cwd.as_deref(), root.as_deref());
             let (feed, wake) = testtree::Shared::in_dir(&config, cwd.as_deref());
             let panel = cx.new(|cx| TestPanel::new(feed.clone(), wake, cx));
-            let rerun_of = config.clone();
+            let rerun_of = job.cargo_rerun.as_ref().map_or(&config, |r| &r.original).clone();
             let sub = cx.subscribe(&panel, move |this, panel, event: &TestEvt, cx| match event {
                 TestEvt::Selected => cx.notify(),
                 TestEvt::Jump(target) => {
                     let link = Link::File { start: 0, end: 0, target: target.clone() };
                     open_link(link, &this.workspace, this.window.get(), &this.backend, cwd.clone(), cx);
                 }
+                TestEvt::UpdateSnapshots => {
+                    this.start_in_turn(panel.read(cx).snapshot_runs(&rerun_of), 1, true, cx);
+                }
                 TestEvt::RerunFailed => {
                     let (failed, kotest) = (panel.read(cx).failed(), panel.read(cx).kotest());
                     let runs = testtree::rerun_failed_runs(&rerun_of, &failed, &kotest);
                     if !runs.is_empty() {
                         let nextest = crate::targets::nextest(&this.backend.host, &this.backend.window);
-                        let runs =
-                            runs.into_iter().map(|c| crate::targets::with_rust_test_runner(c, nextest)).collect();
-                        this.start_in_turn(runs, 1, cx);
+                        let mut runs = runs.into_iter().map(|c| crate::targets::with_rust_test_runner(c, nextest));
+                        if testtree::framework_of(&rerun_of) == Some(testtree::Framework::Cargo) {
+                            let first = runs.next().unwrap();
+                            let rerun = CargoRerun { original: rerun_of.clone(), doctests: runs.next() };
+                            this.start_job(first, Job { cargo_rerun: Some(Rc::new(rerun)), ..Job::default() }, cx);
+                        } else {
+                            this.start_in_turn(runs.collect(), 1, false, cx);
+                        }
                     }
                 }
             });
             (feed, panel, sub)
         });
-        let feed = tests.as_ref().map(|t| t.0.clone());
         let run_dir = config.cwd.clone().map(|p| match (&root, p.0.is_absolute()) {
             (Some(root), false) => root.join(&p.0),
             _ => p.0,
@@ -1400,39 +1472,69 @@ impl Run {
                 open_link(link, &this.workspace, this.window.get(), &this.backend, run_dir.clone(), cx);
             }
         });
-        let san = (san_feed.clone(), wake);
-        let tab = RunTab {
-            view: view.clone(),
-            id: id.clone(),
-            config: config.clone(),
+        let san = sanitizers::watches(&config).then(|| (san_feed.clone(), wake));
+        let doctest_output = job.cargo_rerun.as_ref().and_then(|r| r.doctests.as_ref()).map(|_| sink.clone());
+        let mut tab = RunTab {
+            automatic: None,
+            view,
+            id,
+            config,
             serial,
             exit: None,
             stopping: false,
             stops: 0,
             started: std::time::SystemTime::now(),
             tests,
+            cargo_rerun: job.cargo_rerun,
+            doctest_output,
+            first_failure: None,
             sanitizers: (san_feed, san_panel, san_sub),
             show_sanitizers: false,
         };
         // A finished run of the same configuration is replaced; a running one is left alone.
-        let reuse = self.tabs.iter().position(|t| t.config.id == config.id && t.exit.is_some());
+        let mut config = tab.config.clone();
+        let reuse = match &job.automatic {
+            Some(state) => self.scheduled_tab(state),
+            None => self.tabs.iter().position(|t| t.config.id == config.id && t.exit.is_some()),
+        };
         let keep_active = job.quiet && !self.tabs.is_empty();
-        match reuse {
+        let index = match reuse {
             Some(i) => {
-                self.tabs[i] = tab;
-                if !keep_active {
-                    self.active = i;
+                if self.tabs[i].config.args == tab.config.args {
+                    tab.automatic = self.tabs[i].automatic.take();
                 }
+                self.tabs[i] = tab;
+                i
             }
             None => {
                 self.tabs.push(tab);
-                if !keep_active {
-                    self.active = self.tabs.len() - 1;
-                }
+                self.tabs.len() - 1
             }
+        };
+        if !keep_active {
+            self.active = index;
         }
+        if job.update_snapshots {
+            config.args.push("-u".into());
+        }
+        self.start_process(index, config, sink, san, job.ports, cx);
+    }
+
+    fn start_process(
+        &self,
+        index: usize,
+        config: RunConfig,
+        sink: Sink,
+        san: Option<(sanitizers::Feed, sanitizers::Wake)>,
+        ports: Option<(futures::channel::mpsc::UnboundedSender<u16>, crate::jvmagent::PortWatch)>,
+        cx: &mut Context<Self>,
+    ) {
+        let tab = &self.tabs[index];
+        let (serial, id, view) = (tab.serial, tab.id.clone(), tab.view.clone());
+        let feed = tab.tests.as_ref().map(|t| t.0.clone());
+        let pty = config.extras.emulate_terminal;
         let output = sink.clone();
-        let ports = job.ports.take().map(std::sync::Mutex::new);
+        let ports = ports.map(std::sync::Mutex::new);
         let py_records = crate::python::reports_records(&config)
             .then(|| std::sync::Mutex::new(crate::python::RecordFilter::default()));
         // The records of the Ruby test reporter go to the test tree only.
@@ -1444,10 +1546,35 @@ impl Run {
         // The records of the IDE's JS test reporter are the test tree's, not the console's.
         let js_records = testtree::records_runner(&config)
             .map(|_| JsRecordFilter::default())
-            .or_else(|| testtree::js_report(&config).map(|tool| JsRecordFilter::with_mark(tool.report_mark())))
+            .or_else(|| testtree::js_report(&config).map(JsRecordFilter::with_mark))
             .map(std::sync::Mutex::new);
         let started = self.backend.call_trusted(cx, move |host, w| async move {
+            #[cfg(windows)]
+            let (config, stream) = {
+                let mut config = config;
+                let file = crate::swifttest::EventFile::prepare(&mut config, || {
+                    feed.is_some() && crate::swifttest::stream_supported()
+                })?;
+                (config, file.map(|f| std::sync::Mutex::new(Some(f))))
+            };
             let channel = Channel::new(move |mut chunk: OutputChunk| {
+                // The host sends its final system line after both streams drain and before RunExited.
+                #[cfg(windows)]
+                if let (Some(stream), Some(feed)) = (&stream, &feed) {
+                    let done = matches!(&chunk, OutputChunk::System { text } if text.starts_with('\n'));
+                    let mut current = stream.lock().unwrap();
+                    if let Some(file) = current.as_mut() {
+                        let result = file.drain(|line| feed.lock().unwrap().push_record(line));
+                        if done {
+                            if let Err(err) = result
+                                && err.kind() != std::io::ErrorKind::NotFound
+                            {
+                                tracing::warn!("reading the Swift test stream: {err}");
+                            }
+                            current.take();
+                        }
+                    }
+                }
                 if let (Some(feed), OutputChunk::Stdout { text } | OutputChunk::Stderr { text }) = (&feed, &chunk) {
                     let stderr = matches!(chunk, OutputChunk::Stderr { .. });
                     feed.lock().unwrap().push_from(stderr, text);
@@ -1457,15 +1584,23 @@ impl Run {
                     OutputChunk::Stderr { text } => Some(text),
                     OutputChunk::Stdout { text } if pty => Some(text),
                     _ => None,
-                }
-                .filter(|_| watch_sanitizers);
-                if report_text.is_some_and(|text| san.0.lock().unwrap().push(text)) {
-                    san.1.wake();
+                };
+                if let (Some((reports, wake)), Some(text)) = (&san, report_text)
+                    && reports.lock().unwrap().push(text)
+                {
+                    wake.wake();
                 }
                 if let (Some(records), OutputChunk::Stdout { text }) = (&records, &mut chunk) {
                     *text = records.lock().unwrap().filter(text);
                     if text.is_empty() {
                         return;
+                    }
+                }
+                // The host sends the final system message after draining both streams.
+                if let (Some(records), OutputChunk::System { .. }) = (&records, &chunk) {
+                    let rest = records.lock().unwrap().flush();
+                    if !rest.is_empty() {
+                        output.send(render_chunk(OutputChunk::Stdout { text: rest }, pty));
                     }
                 }
                 if let (Some(records), OutputChunk::Stdout { text }) = (&js_records, &mut chunk) {
@@ -1603,11 +1738,30 @@ impl Run {
     }
 
     fn exited(&mut self, run: RunId, code: Option<i32>, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.iter_mut().find(|t| t.id.get() == Some(run)) else {
+        let Some(index) = self.tabs.iter().position(|t| t.id.get() == Some(run)) else {
             self.early.push((run, code));
             return;
         };
-        tab.exit = Some(code);
+        let tab = &mut self.tabs[index];
+        // Rustdoc cannot share --exact with libtest. Keep the tab live across the two processes,
+        // including its input/resize callbacks, and never start the second after a stop.
+        if let Some(sink) = tab.doctest_output.take()
+            && !tab.stopping
+            && let Some(exit) = code
+            && let Some(docs) = tab.cargo_rerun.as_ref().and_then(|r| r.doctests.clone())
+        {
+            if let Some((feed, ..)) = &tab.tests {
+                feed.lock().unwrap().continue_cargo(exit);
+            }
+            tab.first_failure = (exit != 0).then_some(exit);
+            tab.id.set(None);
+            self.serial += 1;
+            tab.serial = self.serial;
+            let docs = crate::targets::with_project_cargo_options(docs, &self.backend.host, &self.backend.window);
+            return self.start_process(index, docs, sink, None, None, cx);
+        }
+        let combined = if code == Some(0) { tab.first_failure.or(code) } else { code };
+        tab.exit = Some(combined);
         if !cmake::configure_configs(std::slice::from_ref(&tab.config)).is_empty() {
             self.configure_ended = Some(std::time::Instant::now());
         }
@@ -1650,6 +1804,7 @@ impl Run {
                 .detach();
             }
         }
+        let automatic = tab.automatic.clone();
         let (id, serial, stopped) = (tab.config.id.clone(), tab.serial, tab.stopping);
         // A configure (or a CMake build that configured) changes the targets.
         if tab.config.kind == "cmake" {
@@ -1662,10 +1817,13 @@ impl Run {
         for at in (0..self.after.len()).rev() {
             if self.after[at].0 == serial {
                 let (_, done) = self.after.remove(at);
-                self.last_exit = Some(Exit { code, stopped });
-                done(self, code == Some(0), cx);
+                self.last_exit = Some(Exit { code: combined, stopped });
+                done(self, combined == Some(0), cx);
                 self.last_exit = None;
             }
+        }
+        if let Some(state) = automatic {
+            self.auto_run(&state, cx);
         }
         cx.emit(());
         cx.notify();
@@ -2059,7 +2217,7 @@ impl Render for Run {
         let running = active.is_some_and(|t| t.exit.is_none());
         let has = active.is_some();
         let at_end = active.is_some_and(|t| t.view.read(cx).following());
-        let rerun = active.map(|t| t.config.clone());
+        let rerun = active.map(|t| (t.config.clone(), t.cargo_rerun.clone()));
         let empty = self.message.clone().unwrap_or_else(|| "Pick a configuration and press Run.".into());
         let toolbar = div()
             .flex_none()
@@ -2078,12 +2236,20 @@ impl Render for Run {
                 has && !running,
                 |d| {
                     d.on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(config) = rerun.clone() {
-                            this.start(config, cx)
+                        if let Some((config, cargo_rerun)) = rerun.clone() {
+                            this.start_job(config, Job { cargo_rerun, ..Job::default() }, cx)
                         }
                     }))
                 },
             ))
+            .when(self.can_auto_run(), |d| {
+                let on = active.is_some_and(|t| t.automatic.is_some());
+                let label = if on { "Stop Automatic Reruns" } else { "Rerun Automatically…" };
+                d.child(
+                    self.tool("run-automatic", "refresh", label, on, true, None, cx)
+                        .on_click(cx.listener(|this, _, window, cx| this.auto_prompt(window, cx))),
+                )
+            })
             .child(
                 self.tool("run-debug", "debug", "Debug", false, has, None, cx)
                     .when(has, |d| d.on_click(cx.listener(|this, _, _, cx| this.debug_active(cx)))),

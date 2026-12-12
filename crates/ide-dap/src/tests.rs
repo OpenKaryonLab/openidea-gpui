@@ -1617,6 +1617,30 @@ fn a_child_session_is_named_by_the_adapter_unless_it_is_a_blank_page() {
     assert_eq!(child_name(&json!({}), "Shop in Chrome"), "Shop in Chrome");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn swiftpm_lldb_keeps_aslr_enabled_unless_requested() {
+    let mut c = LaunchConfig { adapter: "lldb-dap".into(), ..config() };
+    let mut extra = json!({"swiftpm": {"product": "Hello"}});
+    c.extra_json = Some(extra.to_string());
+    let args = launch_arguments(&c).unwrap();
+    assert_eq!(args["disableASLR"], false);
+    let setting = "settings set target.disable-aslr false";
+    assert_eq!(args["initCommands"], json!([setting]));
+
+    extra["initCommands"] = json!(["version"]);
+    c.extra_json = Some(extra.to_string());
+    assert_eq!(launch_arguments(&c).unwrap()["initCommands"], json!([setting, "version"]));
+    extra["disableASLR"] = true.into();
+    c.extra_json = Some(extra.to_string());
+    let args = launch_arguments(&c).unwrap();
+    assert_eq!(args["disableASLR"], true);
+    assert_eq!(args["initCommands"], json!(["version"]));
+
+    c.extra_json = None;
+    assert!(launch_arguments(&c).unwrap().get("disableASLR").is_none());
+}
+
 #[test]
 fn launch_arguments_merge_and_defaults() {
     let mut c = config();

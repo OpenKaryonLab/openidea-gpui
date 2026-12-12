@@ -3345,13 +3345,16 @@ impl Workspace {
         };
         self.show_tool(ToolId::Run, cx);
         let (run, tree) = (self.run_bar.read(cx).run().clone(), self.tree.clone());
+        let package = config.cwd.clone();
         cx.defer(move |cx| {
             run.update(cx, |r, cx| {
                 r.start_then(
                     config,
                     move |r, _, cx| {
                         r.reload(cx);
-                        tree.update(cx, |t, cx| t.reload_libraries(cx));
+                        if let Some(package) = package {
+                            tree.update(cx, |t, cx| t.swift_resolved(package.0, cx));
+                        }
                     },
                     cx,
                 )

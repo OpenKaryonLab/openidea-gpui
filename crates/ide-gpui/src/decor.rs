@@ -475,12 +475,19 @@ fn set_states(view: &DocView, run: &crate::run::Run, cx: &App) {
     let marks = &view.decor.marks;
     let python = python_file(view);
     let python = python.as_deref();
+    let swift = view.path.extension().filter(|e| *e == "swift").and_then(|_| crate::swift::package_of(&rel_of(view)));
     let states = marks
         .run
         .borrow()
         .iter()
         .filter_map(|m| match &m.kind {
-            MarkKind::Run(t) if !t.path.is_empty() => Some((m.row, run.test_state_in(&t.path, python, cx)?)),
+            MarkKind::Run(t) if !t.path.is_empty() => {
+                let state = match &swift {
+                    Some((_, module, true)) => run.swift_test_state(module, t, cx),
+                    _ => run.test_state_in(&t.path, python, cx),
+                };
+                Some((m.row, state?))
+            }
             MarkKind::Run(t) if t.kind == targets::Kind::Script => {
                 let config = targets::config(t, &view.path, &view.rel_path().to_string_lossy())?;
                 Some((m.row, run.config_state(&config.id)?))

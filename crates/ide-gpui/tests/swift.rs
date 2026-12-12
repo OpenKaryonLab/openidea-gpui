@@ -100,7 +100,10 @@ fn gutter_test_runs_fill_the_tree_and_rerun_failed_runs_only_the_failure(cx: &mu
     // XCTest: the class from its gutter icon, with the failing test switched on.
     let xctests = "Tests/TallyTests/TallyXCTests.swift";
     let mut config = gutter_config(&root, xctests, "TallyXCTests");
-    assert_eq!(config.args, ["test", "--filter", r"\.TallyXCTests\b"]);
+    assert_eq!(config.args[..2], ["test", "--filter"]);
+    let filter = regex::Regex::new(&config.args[2]).unwrap();
+    assert!(filter.is_match("TallyTests.TallyXCTests/testTotalAddsPrices"));
+    assert!(!filter.is_match("OtherTests.TallyXCTests/testTotalAddsPrices"));
     config.env.insert("OPENIDEA_FAIL".into(), "1".into());
     rig.cx.update(|_, cx| run.update(cx, |r, cx| r.start(config.clone(), cx)));
     assert_eq!(wait_exit(&mut rig, &run, 0), Some(1));
@@ -334,6 +337,44 @@ fn swift_method_breakpoints_toggle_at_the_caret(cx: &mut TestAppContext) {
     assert_eq!(bps.read_with(&rig.cx, |b, _| b.functions()[0].name.clone()), "App.start");
     rig.cx.update(|_, cx| dbg.update(cx, |d, cx| d.toggle_method_breakpoint(cx)));
     assert!(bps.read_with(&rig.cx, |b, _| b.functions().is_empty()));
+}
+
+#[gpui_kit::test]
+fn new_swift_package_opens_with_its_run_configuration_selected(cx: &mut TestAppContext) {
+    let mut rig = common::rig_with(cx, &[]);
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.new_project(window, cx)));
+    let dialog = rig.ws.read_with(&rig.cx, |w, _| w.new_project_dialog().cloned()).unwrap();
+    let location = rig.dir.path().join("made");
+    std::fs::create_dir_all(&location).unwrap();
+    rig.cx.update(|window, cx| {
+        dialog.update(cx, |d, cx| {
+            d.select_id("swift", window, cx);
+            assert_eq!(d.generator().name, "Swift Package");
+            d.set_name("Hello", window, cx);
+            d.set_location(&location.display().to_string(), window, cx);
+        })
+    });
+    rig.until("Swift requirements", |cx| dialog.read_with(cx, |d, _| d.requirements.is_some()));
+    if !has_swift() {
+        dialog.read_with(&rig.cx, |d, _| {
+            assert!(d.missing().iter().any(|r| r.program == "swift" && r.hint.contains("swift.org/install")));
+        });
+        return;
+    }
+    rig.cx.update(|_, cx| dialog.update(cx, |d, cx| d.create(cx)));
+    let ws = rig.ws.clone();
+    rig.until("new Swift package", |cx| {
+        ws.read_with(cx, |w, _| {
+            w.new_project_dialog().is_none() && w.project().is_some_and(|p| p.root.ends_with("made/Hello"))
+        })
+    });
+    let run = run(&rig);
+    rig.until("Swift run configuration", |cx| {
+        run.read_with(cx, |r, _| {
+            r.selected_config().is_some_and(|c| c.command == "swift" && c.args == ["run", "--skip-build", "Hello"])
+        })
+    });
+    assert!(location.join("Hello/Package.swift").is_file());
 }
 
 #[gpui_kit::test]

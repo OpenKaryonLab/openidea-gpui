@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 /// relative path (`""` for the project folder), and the target folder name: `Sources/<target>/…` or
 /// `Tests/<target>/…`, SwiftPM's layout.
 pub fn package_of(rel: &str) -> Option<(String, String, bool)> {
-    let parts: Vec<&str> = rel.split('/').collect();
+    let parts: Vec<_> = rel.split(['/', '\\']).filter(|s| !s.is_empty() && *s != ".").collect();
     let at = parts.iter().rposition(|p| *p == "Sources" || *p == "Tests")?;
     if parts.len() < at + 3 {
         return None;
@@ -135,7 +135,7 @@ pub fn targets(text: &str, rel: &str) -> Vec<Target> {
     let mut out = Vec::new();
     let Some((_, target, in_tests)) = package_of(rel) else { return out };
     if !in_tests {
-        let file = rel.rsplit('/').next().unwrap_or(rel);
+        let file = rel.rsplit(['/', '\\']).next().unwrap_or(rel);
         if file == "main.swift" {
             let row = text.lines().position(|l| {
                 let t = l.trim();
@@ -236,6 +236,24 @@ pub fn filter(module: &str, path: &[String]) -> String {
     format!(r"(?:^|[^\w.]){}\.{}(?:[^\w]|$)", regex::escape(module), parts.join("/"))
 }
 
+/// Gutter targets omit the labels Swift Testing includes in test IDs. Keep them in the tree and in
+/// rerun filters, and compare the function's base name only when painting a gutter icon.
+pub fn result_of_target(result: &[String], module: &str, target: &Target) -> bool {
+    let path = match result.split_first() {
+        Some((m, path)) if m == module => path,
+        // Corelibs XCTest can omit the module when its class is ambiguous.
+        Some(_) if result.len() == 2 && !result[1].contains('(') => result,
+        _ => return false,
+    };
+    if target.kind == Kind::Suite {
+        return path.len() > target.path.len() && path.starts_with(&target.path);
+    }
+    let (Some((function, suite)), Some((name, owner))) = (path.split_last(), target.path.split_last()) else {
+        return false;
+    };
+    suite == owner && function.split_once('(').map_or(function.as_str(), |(f, _)| f) == name
+}
+
 /// The executable products of a manifest whose targets include `target`; a target no product names
 /// builds a product of its own name.
 fn product_of(manifest: &str, target: &str) -> String {
@@ -256,7 +274,8 @@ fn product_of(manifest: &str, target: &str) -> String {
 /// The configuration that runs `target` of the Swift file `file` (`rel` inside the project).
 pub fn config(target: &Target, file: &Path, rel: &str) -> Option<RunConfig> {
     let (package, module, _) = package_of(rel)?;
-    let depth = rel.split('/').count() - package.split('/').filter(|p| !p.is_empty()).count();
+    let depth = rel.split(['/', '\\']).filter(|s| !s.is_empty() && *s != ".").count()
+        - package.split('/').filter(|p| !p.is_empty()).count();
     let dir: PathBuf = file.ancestors().nth(depth)?.to_path_buf();
     if !dir.join("Package.swift").is_file() {
         return None;
@@ -649,6 +668,37 @@ func launch() {}"#;
     }
 
     #[test]
+    fn swift_gutter_states_match_function_labels_in_the_selected_module() {
+        let found = targets(SWIFT_TESTS, "Tests/TallyTests/TallySwiftTests.swift");
+        let result = ["TallyTests", "TallySuite", "addsPrices(amount:)"].map(String::from);
+        assert!(result_of_target(&result, "TallyTests", &found[0]));
+        assert!(result_of_target(&result, "TallyTests", &found[1]));
+        assert!(!result_of_target(&result, "TallyTests", &found[2]));
+        assert!(!result_of_target(&result, "OtherTests", &found[1]));
+        let free = ["TallyTests", "freeFunctionTest()"].map(String::from);
+        assert!(result_of_target(&free, "TallyTests", &found[4]));
+        let xc = targets(XC_TESTS, "Tests/TallyTests/TallyXCTests.swift");
+        let result = ["TallyXCTests", "testTotalAddsPrices"].map(String::from);
+        assert!(result_of_target(&result, "TallyTests", &xc[2]));
+    }
+
+    #[test]
+    fn swift_targets_and_working_directory_accept_native_windows_separators() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pkg = tmp.path().join("tools/pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(pkg.join("Package.swift"), "").unwrap();
+        let rel = r"tools\pkg\Tests\TallyTests\A.swift";
+        let found = targets(SWIFT_TESTS, rel);
+        let c = config(&found[1], &pkg.join("Tests/TallyTests/A.swift"), rel).unwrap();
+        assert_eq!(c.cwd.unwrap().0, pkg);
+        assert!(c.id.contains("tools/pkg:TallyTests."));
+        let rel = r"tools\pkg\Sources\App\main.swift";
+        let main = targets("print(1)", rel);
+        assert_eq!(config(&main[0], &pkg.join("Sources/App/main.swift"), rel).unwrap().cwd.unwrap().0, pkg);
+    }
+
+    #[test]
     fn a_gutter_filter_selects_its_own_test_module() {
         let path = ["ParserTests".to_owned(), "testEmpty".to_owned()];
         let core = regex::Regex::new(&filter("CoreTests", &path)).unwrap();
@@ -779,7 +829,8 @@ func launch() {}"#;
         }
         let pkg = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/swiftpm-app").canonicalize().unwrap();
         let rel = "Tests/TallyTests/TallySwiftTests.swift";
-        let t = targets(SWIFT_TESTS, rel).into_iter().find(|t| t.path.last().is_some_and(|l| l == "addsPrices")).unwrap();
+        let t =
+            targets(SWIFT_TESTS, rel).into_iter().find(|t| t.path.last().is_some_and(|l| l == "addsPrices")).unwrap();
         let rc = config(&t, &pkg.join(rel), rel).unwrap();
         let l = test_launch(&rc, &pkg.to_string_lossy(), "lldb-dap").unwrap();
         let program = PathBuf::from(l.program.unwrap());

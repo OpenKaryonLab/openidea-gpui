@@ -48,6 +48,7 @@ actions!(
         RebuildProject,
         InstallCMake,
         ImportIdeaRuns,
+        AutoRerunTests,
         ReloadCMakeProject,
         ResetCMakeCache,
         GenerateCompilationDatabase,
@@ -307,6 +308,11 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
     on!(project == Some(true), ImportIdeaRuns, |this, window, cx| {
         let run = this.run_bar().read(cx).run().clone();
         window.defer(cx, move |window, cx| run.update(cx, |r, cx| r.import_idea(window, cx)));
+    });
+    let auto = project == Some(true) && ws.run_bar().read(cx).run().read(cx).can_auto_run();
+    on!(auto, AutoRerunTests, |this, window, cx| {
+        let run = this.run_bar().read(cx).run().clone();
+        window.defer(cx, move |window, cx| run.update(cx, |r, cx| r.auto_prompt(window, cx)));
     });
     on!(cmake, ReloadCMakeProject, |this, _, cx| {
         this.show_tool(ToolId::Run, cx);
@@ -619,6 +625,7 @@ pub fn menus() -> Vec<Menu> {
         MenuItem::action("Open Core Dump\u{2026}", OpenCoreDump),
         MenuItem::separator(),
         MenuItem::action("New Configuration\u{2026}", NewConfiguration),
+        MenuItem::action("Rerun Automatically…", AutoRerunTests),
         MenuItem::action("Import JetBrains Run Configurations…", ImportIdeaRuns),
         MenuItem::action("Edit Configuration\u{2026}", EditConfiguration),
         MenuItem::action("Delete Configuration\u{2026}", DeleteConfiguration),

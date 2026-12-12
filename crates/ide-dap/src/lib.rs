@@ -575,6 +575,23 @@ pub fn launch_arguments(config: &LaunchConfig) -> IdeResult<Value> {
             obj.extend(extra);
         }
     }
+    // Linux containers often forbid the personality(ADDR_NO_RANDOMIZE) syscall.
+    // Swift's lldb-dap defaults both the DAP flag and LLDB's target setting to true.
+    // Keep ASLR on for SwiftPM unless the user explicitly opts out.
+    if cfg!(target_os = "linux")
+        && config.adapter == "lldb-dap"
+        && config.request == "launch"
+        && args.get("swiftpm").is_some()
+        && args.get("disableASLR").is_none_or(|value| value == false)
+    {
+        args["disableASLR"] = false.into();
+        let command = "settings set target.disable-aslr false";
+        match args.get_mut("initCommands") {
+            None => args["initCommands"] = json!([command]),
+            Some(Value::Array(commands)) => commands.insert(0, command.into()),
+            _ => {}
+        }
+    }
     Ok(args)
 }
 

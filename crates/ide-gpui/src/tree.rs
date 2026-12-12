@@ -563,6 +563,8 @@ pub struct Tree {
     libs: Option<Vec<(PathBuf, bool)>>,
     /// Library rows not named after their folder: a Swift dependency and its version.
     lib_names: HashMap<PathBuf, String>,
+    swift_packages: Vec<PathBuf>,
+    libs_request: usize,
     caches: crate::modules::Caches,
     focus: FocusHandle,
     overlay: Entity<Overlay>,
@@ -668,6 +670,8 @@ impl Tree {
             extras: Vec::new(),
             libs: None,
             lib_names: HashMap::new(),
+            swift_packages: Vec::new(),
+            libs_request: 0,
             caches: crate::modules::Caches::from_env(),
             focus: cx.focus_handle(),
             overlay,
@@ -692,6 +696,9 @@ impl Tree {
         self.roots.clear();
         self.extras.clear();
         self.libs = None;
+        self.lib_names.clear();
+        self.swift_packages.clear();
+        self.libs_request += 1;
         if let Some(root) = root {
             self.expanded.insert(root.clone());
             self.load(root, window, cx);
@@ -1139,9 +1146,15 @@ impl Tree {
         matches!(self.menu, Some(Pop::Options(_)))
     }
 
-    /// Reads the library roots again once they were shown, after a build tool resolved dependencies.
-    pub fn reload_libraries(&mut self, cx: &mut Context<Self>) {
-        if self.libs.is_some() {
+    /// Include the package the user just resolved, even if External Libraries has yet to be expanded.
+    pub fn swift_resolved(&mut self, package: PathBuf, cx: &mut Context<Self>) {
+        if self.root.as_ref().is_none_or(|r| !package.starts_with(r)) {
+            return;
+        }
+        if !self.swift_packages.contains(&package) {
+            self.swift_packages.push(package);
+        }
+        if self.libs.is_some() || self.expanded.contains(libraries_node()) {
             self.load_libs(cx);
         }
     }
@@ -1149,15 +1162,14 @@ impl Tree {
     /// The library roots of the project, read off the UI thread.
     fn load_libs(&mut self, cx: &mut Context<Self>) {
         let Some(root) = self.root.clone() else { return };
-        let started = root.clone();
+        self.libs_request += 1;
+        let request = self.libs_request;
+        let packages = self.swift_packages.clone();
         let caches = self.caches.clone();
         let task = self.backend.call(cx, move |host, w| async move {
             let build = ops::build::build_model(&host, &w).await.ok();
             Ok(tokio::task::spawn_blocking(move || {
-                let libs = crate::modules::library_roots(&root, build.as_ref(), &caches);
-                let mut names: HashMap<PathBuf, String> =
-                    crate::modules::swift_dependencies(&root).into_iter().map(|d| (d.dir, d.label)).collect();
-                names.extend(crate::modules::node_dependencies(&root, caches.path.as_deref()));
+                let (libs, names) = crate::modules::libraries(&root, build.as_ref(), &caches, &packages);
                 let libs = libs
                     .into_iter()
                     .map(|l| {
@@ -1173,7 +1185,7 @@ impl Tree {
         cx.spawn(async move |this, cx| {
             let (libs, names) = task.await.unwrap_or_default();
             this.update(cx, |this, cx| {
-                if this.root.as_ref() != Some(&started) {
+                if this.libs_request != request {
                     return;
                 }
                 this.libs = Some(libs);

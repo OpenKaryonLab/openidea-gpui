@@ -1,5 +1,5 @@
 id = "swift"
-name = "Swift"
+name = "Swift Package"
 group = "Swift"
 icon = "project-swift"
 description = "A Swift package from swift package init."

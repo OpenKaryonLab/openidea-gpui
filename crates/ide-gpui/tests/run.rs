@@ -331,6 +331,56 @@ fn the_toolbar_clears_finds_wraps_and_the_tabs_reorder(cx: &mut TestAppContext) 
 }
 
 #[gpui_kit::test]
+fn rerunning_failed_cargo_tests_and_doctests_keeps_one_tab_and_tree(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    rig.trust();
+    let run = run(&rig);
+    let script = r#"
+        unit() {
+            echo '     Running unittests src/lib.rs (target/debug/deps/app-1)'
+            echo 'test tests::a ... FAILED'
+        }
+        docs() {
+            echo '   Doc-tests app'
+            echo "test src/lib.rs - price (line 3) ... $1"
+        }
+        case "$*" in
+            "") unit; docs FAILED ;;
+            "--tests -- tests::a --exact") unit ;;
+            "--doc -- price")
+                if [ -f retried ]; then docs ok; exit 0; fi
+                touch retried
+                docs FAILED ;;
+            *) echo "unexpected filters: $*"; exit 3 ;;
+        esac
+        exit 101
+    "#;
+    let mut config = sh("cargo test", script);
+    config.kind = "cargo".into();
+    config.args.push("test".into());
+    config.is_test = true;
+    config.cwd = Some(rig.project().into());
+    start(&mut rig, config);
+    for (launches, failed) in [(1, 2), (3, 2), (5, 1)] {
+        rig.until("the complete cargo run", |cx| {
+            run.read_with(cx, |r, _| r.launches() == launches && r.exit_code(0).is_some())
+        });
+        let panel = run.read_with(&rig.cx, |r, _| {
+            assert_eq!(r.tab_count(), 1);
+            assert_eq!(r.exit_code(0), Some(Some(101)), "a successful doctest cannot hide a failed unit test");
+            r.tests(0).unwrap().clone()
+        });
+        let counts = panel.read_with(&rig.cx, |p, _| p.counts());
+        assert_eq!((counts.failed, counts.passed), (failed, 2 - failed));
+        wait_text(&mut rig, &run, 0, "test src/lib.rs - price");
+        assert!(text(&rig, &run, 0).contains("test tests::a ... FAILED"));
+        if failed == 2 {
+            rig.cx.update(|_, cx| panel.update(cx, |_, cx| cx.emit(ide_gpui::testtree::TestEvt::RerunFailed)));
+        }
+    }
+}
+
+#[gpui_kit::test]
 fn a_test_run_fills_the_tree_and_a_click_shows_the_output_of_one_test(cx: &mut TestAppContext) {
     let mut rig = common::rig_with(cx, &[("src/math.rs", b"a\nb\n")]);
     rig.trust();
@@ -1411,6 +1461,49 @@ fn closing_the_tab_of_a_run_that_is_still_starting_stops_its_process(cx: &mut Te
     }
     let pids = std::fs::read_to_string(&log).unwrap_or_default();
     rig.until("no process left", |_| pids.lines().all(|p| !alive(p)));
+}
+
+#[gpui_kit::test]
+fn automatic_rerun_coalesces_saves_preserves_the_selection_and_cancels_on_disable(cx: &mut TestAppContext) {
+    use ide_gpui::backend::BackendEvent;
+    use std::time::Duration;
+
+    let mut rig = rig(cx);
+    rig.trust();
+    let run = run(&rig);
+    let mut config = sh("selected", r#"echo "$SUITE/$1" >> runs"#);
+    config.args.extend(["sh".into(), "one test".into()]);
+    config.cwd = Some(rig.project().into());
+    config.env.insert("SUITE".into(), "unit".into());
+    config.is_test = true;
+    start(&mut rig, config);
+    assert_eq!(wait_exit(&mut rig, &run, 0), Some(0));
+    show_run(&mut rig);
+    click(&mut rig, "run-automatic");
+    let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    rig.cx.update(|window, cx| overlay.update(cx, |o, cx| o.choose("Enable", window, cx)));
+    let events = rig.ws.read_with(&rig.cx, |w, _| w.backend().events.clone());
+    let save = |rig: &mut Rig| {
+        rig.cx.update(|_, cx| {
+            events.update(cx, |_, cx| {
+                cx.emit(BackendEvent::Saved { doc: ide_core::DocId::next(), result: Ok(()) });
+            })
+        });
+        rig.cx.run_until_parked();
+    };
+    for _ in 0..3 {
+        save(&mut rig);
+        rig.cx.executor().advance_clock(Duration::from_millis(200));
+    }
+    assert_eq!(run.read_with(&rig.cx, |r, _| r.launches()), 1);
+    rig.cx.executor().advance_clock(Duration::from_secs(1));
+    rig.until("the debounced run", |cx| run.read_with(cx, |r, _| r.launches() == 2 && r.exit_code(0) == Some(Some(0))));
+    assert_eq!(std::fs::read_to_string(rig.project().join("runs")).unwrap(), "unit/one test\nunit/one test\n");
+    save(&mut rig);
+    click(&mut rig, "run-automatic");
+    rig.cx.executor().advance_clock(Duration::from_secs(2));
+    rig.cx.run_until_parked();
+    run.read_with(&rig.cx, |r, _| assert_eq!((r.launches(), r.tab_count()), (2, 1)));
 }
 
 #[gpui_kit::test]

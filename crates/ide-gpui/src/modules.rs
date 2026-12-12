@@ -268,13 +268,19 @@ pub fn swift_resolved_dependencies(package: &Path, resolved: &str) -> Vec<SwiftD
         .collect()
 }
 
-/// The resolved dependencies of the Swift packages of `root` (its own and those of its top-level
-/// folders) that exist on disk: from SwiftPM's workspace state, else from `Package.resolved`.
+/// Resolved dependencies of the project's Swift packages, from workspace state or Package.resolved.
 pub fn swift_dependencies(root: &Path) -> Vec<SwiftDependency> {
-    let children = std::fs::read_dir(root).into_iter().flatten().flatten().map(|e| e.path());
-    let mut packages: Vec<PathBuf> =
-        std::iter::once(root.to_path_buf()).chain(children).filter(|d| d.join("Package.swift").is_file()).collect();
+    swift_dependencies_in(root, &[])
+}
+
+fn swift_dependencies_in(root: &Path, resolved: &[PathBuf]) -> Vec<SwiftDependency> {
+    use ide_core::project_roots::{SEARCH_DEPTH, discover_matching};
+    let is_package = |d: &Path| d.join("Package.swift").is_file();
+    let mut packages = discover_matching(root, SEARCH_DEPTH, false, is_package);
+    // Resolve and Update also work on a manifest deeper than the normal search.
+    packages.extend(resolved.iter().filter(|d| d.starts_with(root) && is_package(d)).cloned());
     packages.sort();
+    packages.dedup();
     let mut deps: Vec<SwiftDependency> = packages
         .iter()
         .flat_map(|p| match std::fs::read_to_string(p.join(".build/workspace-state.json")) {
@@ -358,6 +364,15 @@ impl Caches {
 /// The library roots of `root`: crate sources of its `Cargo.lock`, the Rust std sources, Go modules of its `go.sum`, Gradle and Maven jars,
 /// Swift package dependencies.
 pub fn library_roots(root: &Path, build: Option<&ide_build::BuildModel>, caches: &Caches) -> Vec<PathBuf> {
+    libraries(root, build, caches, &[]).0
+}
+
+pub fn libraries(
+    root: &Path,
+    build: Option<&ide_build::BuildModel>,
+    caches: &Caches,
+    resolved: &[PathBuf],
+) -> (Vec<PathBuf>, std::collections::HashMap<PathBuf, String>) {
     let mut libs = Vec::new();
     if let (Ok(lock), Some(home)) = (std::fs::read_to_string(root.join("Cargo.lock")), &caches.cargo_home) {
         libs.extend(registry_sources(home, &cargo_lock_packages(&lock)));
@@ -374,9 +389,13 @@ pub fn library_roots(root: &Path, build: Option<&ide_build::BuildModel>, caches:
         let maven = ide_build::maven::local_repository_for(&[]);
         libs.extend(dependency_jars(&deps, maven.as_deref().unwrap_or(Path::new("")), &caches.gradle_home.clone().unwrap_or_default()));
     }
-    libs.extend(swift_dependencies(root).into_iter().map(|d| d.dir));
-    libs.extend(node_dependencies(root, caches.path.as_deref()).into_iter().map(|(dir, _)| dir));
-    libs
+    let swift = swift_dependencies_in(root, resolved).into_iter().map(|d| (d.dir, d.label));
+    let mut names = std::collections::HashMap::new();
+    for (dir, label) in swift.chain(node_dependencies(root, caches.path.as_deref())) {
+        names.insert(dir.clone(), label);
+        libs.push(dir);
+    }
+    (libs, names)
 }
 
 /// A JavaScript project's libraries (`ide-sdk` `node_libraries`): Node.js Core (`@types/node`, installed in the
@@ -499,6 +518,29 @@ mod tests {
                 (root.join("App/.build/checkouts/swift-argument-parser"), "swift-argument-parser 1.8.2".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn swift_libraries_refresh_nested_manifests_including_one_beyond_the_search_depth() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("Package.swift"), "").unwrap();
+        let ios = root.join("apps/ios");
+        let deep = ios.join("tools/swift/extra");
+        for package in [&ios, &deep] {
+            std::fs::create_dir_all(package.join(".build/checkouts/Kit")).unwrap();
+            std::fs::write(package.join("Package.swift"), "").unwrap();
+            std::fs::write(
+                package.join("Package.resolved"),
+                r#"{"pins":[{"location":"https://example.org/Kit.git","state":{"version":"1.0.0"}}]}"#,
+            )
+            .unwrap();
+        }
+        let lib = |p: &Path| p.join(".build/checkouts/Kit");
+        assert_eq!(library_roots(root, None, &Caches::default()), [lib(&ios)]);
+        let (roots, names) = libraries(root, None, &Caches::default(), &[ios.clone(), deep.clone()]);
+        assert_eq!(roots, [lib(&ios), lib(&deep)]);
+        assert_eq!(names[&lib(&deep)], "Kit 1.0.0");
     }
 
     #[test]

@@ -348,6 +348,30 @@ fn rerun_failed(rig: &mut Rig, run: &Entity<Run>, tab: usize) -> ide_run::RunCon
 }
 
 #[gpui_kit::test]
+fn update_snapshots_rewrites_only_the_failed_jest_snapshot_once(cx: &mut TestAppContext) {
+    if !installed("js-app", "jest") {
+        return eprintln!("skipped: no npm, or no Jest in fixtures/js-app (npm install there)");
+    }
+    let mut rig = rig_of(cx, "js-app");
+    let file = rig.project().join("test/inline.test.js");
+    let source = r#"test("a (snap)", () => expect("changed").toMatchInlineSnapshot(`"before"`));"#;
+    std::fs::write(&file, source).unwrap();
+    let run = run(&rig);
+    let tab = run_failing_tests(&mut rig, &run);
+    let panel = tree(&rig, &run, tab);
+    rig.until("both failures", |cx| panel.read_with(cx, |p, _| p.counts().failed == 2));
+    rig.ws.update_in(&mut rig.cx, |w, _, cx| w.show_tool(ide_gpui::workspace::ToolId::Run, cx));
+    rig.cx.run_until_parked();
+    click(&mut rig, "tests-update-snapshots", 1);
+    rig.until("the snapshot update", |cx| run.read_with(cx, |r, _| r.exit_code(tab) == Some(Some(0))));
+    assert!(std::fs::read_to_string(&file).unwrap().contains("`\"changed\"`"));
+    let config = run.read_with(&rig.cx, |r, _| r.tab_config(tab).unwrap().clone());
+    assert!(!config.args.iter().any(|a| a == "-u"), "a normal rerun must not update snapshots");
+    let counts = tree(&rig, &run, tab).read_with(&rig.cx, |p, _| p.counts());
+    assert_eq!((counts.passed, counts.failed), (1, 0));
+}
+
+#[gpui_kit::test]
 fn jest_results_fill_the_tree_and_rerun_failed_runs_only_the_failed_test(cx: &mut TestAppContext) {
     if !installed("js-app", "jest") {
         return eprintln!("skipped: no npm, or no Jest in fixtures/js-app (npm install there)");

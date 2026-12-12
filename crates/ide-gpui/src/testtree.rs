@@ -8,6 +8,7 @@
 use crate::icons;
 use crate::jsrecords;
 use crate::links::FileTarget;
+use crate::targets::JsTestRunner;
 use crate::theme::{self, metrics};
 use futures::StreamExt as _;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
@@ -34,6 +35,7 @@ pub enum Status {
 #[derive(Clone, Debug)]
 pub enum Event {
     Result { path: Vec<String>, status: Status, ms: Option<f64> },
+    SnapshotFailure { path: Vec<String> },
     Location { path: Vec<String>, target: FileTarget },
     Output { path: Vec<String>, line: String },
     Summary { passed: u32, failed: u32, skipped: u32, ms: Option<f64> },
@@ -53,6 +55,7 @@ pub struct Node {
 #[derive(Default)]
 pub struct Results {
     nodes: Vec<Node>,
+    snapshot_failures: std::collections::BTreeMap<String, Vec<Vec<String>>>,
     roots: Vec<usize>,
     index: HashMap<Vec<String>, usize>,
     summary: Option<(u32, u32, u32, Option<f64>)>,
@@ -113,6 +116,15 @@ impl Results {
                 Event::Location { path, target } => {
                     let n = self.node(&path);
                     self.nodes[n].location.get_or_insert(target);
+                }
+                Event::SnapshotFailure { path } => {
+                    if let [file, _, ..] = path.as_slice()
+                        && !file.is_empty()
+                        && !file.starts_with('-')
+                        && Path::new(file).components().all(|c| matches!(c, std::path::Component::Normal(_)))
+                    {
+                        self.snapshot_failures.entry(file.clone()).or_default().push(path);
+                    }
                 }
                 Event::Output { path, line } => {
                     let n = self.node(&path);
@@ -222,6 +234,14 @@ impl Results {
             .filter(|n| n.children.is_empty() && n.own == Some(Status::Failed))
             .map(|n| n.path.clone())
             .collect()
+    }
+
+    /// Each file gets its own name filter so tests with the same titles in other files keep their snapshots.
+    fn snapshot_runs(&self, config: &RunConfig) -> std::collections::VecDeque<RunConfig> {
+        if !self.finished || self.snapshot_failures.is_empty() || js_report(config).is_none() {
+            return Default::default();
+        }
+        self.snapshot_failures.values().filter_map(|paths| rerun_failed(config, paths)).collect()
     }
 
     /// Visible rows in tree order: (node, depth). Groups hide when none of their tests pass the filters.
@@ -597,41 +617,16 @@ pub fn recognised(config: &RunConfig) -> bool {
     }
 }
 
-/// Jest or Vitest, whose results come from its own JSON report.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum JsTool {
-    Jest,
-    Vitest,
-}
-
-impl JsTool {
-    fn named(name: &str) -> Option<Self> {
-        match name {
-            "jest" => Some(Self::Jest),
-            "vitest" => Some(Self::Vitest),
-            _ => None,
-        }
-    }
-
-    /// What starts its JSON report line on stdout, which the console hides.
-    pub fn report_mark(self) -> &'static str {
-        match self {
-            Self::Jest => jsrecords::JEST_REPORT,
-            Self::Vitest => jsrecords::VITEST_REPORT,
-        }
-    }
-}
-
-/// The runner of a Jest or Vitest run that prints its JSON report ([`with_js_report`]).
-pub fn js_report(config: &RunConfig) -> Option<JsTool> {
+/// What starts the runner's JSON report line on stdout, which the console hides ([`with_js_report`]).
+pub fn js_report(config: &RunConfig) -> Option<&'static str> {
     if framework_of(config) != Some(Framework::Js) {
         return None;
     }
     let args = || config.args.iter().map(String::as_str);
     if args().any(|a| a == "--json") {
-        Some(JsTool::Jest)
+        Some(jsrecords::JEST_REPORT)
     } else if args().any(|a| a == "--reporter=json") {
-        Some(JsTool::Vitest)
+        Some(jsrecords::VITEST_REPORT)
     } else {
         None
     }
@@ -639,35 +634,32 @@ pub fn js_report(config: &RunConfig) -> Option<JsTool> {
 
 /// The Jest or Vitest a JS run starts: the gutter's runner, `npx jest …`, or a `package.json` script that is the
 /// runner alone (`jest`, `OPENIDEA_FAIL=1 vitest run`), read from the package in the run's folder.
-fn js_tool(config: &RunConfig, root: Option<&std::path::Path>) -> Option<JsTool> {
-    if let Some(tool) = config.extras.test_runner.as_deref().and_then(JsTool::named) {
-        return Some(tool);
+fn js_runner(config: &RunConfig, root: Option<&Path>) -> Option<JsTestRunner> {
+    if let Some(name) = config.extras.test_runner.as_deref() {
+        return JsTestRunner::named(name);
     }
     let program = std::path::Path::new(&config.command).file_stem()?.to_string_lossy().into_owned();
     let mut args = config.args.iter().map(String::as_str);
     let script = match program.as_str() {
-        "npx" | "bunx" => return JsTool::named(args.next()?),
+        "npx" | "bunx" => return JsTestRunner::named(args.next()?),
         "pnpm" | "yarn" if config.args.first().is_some_and(|a| a == "exec") => {
-            return JsTool::named(config.args.get(1)?);
+            return JsTestRunner::named(config.args.get(1)?);
         }
         "npm" | "pnpm" | "yarn" | "bun" => match args.next()? {
             "run" | "run-script" => args.next()?,
             "test" | "t" if program != "bun" => "test",
             _ => return None,
         },
-        other => return JsTool::named(other),
+        other => return JsTestRunner::named(other),
     };
     let dir = run_dir(config.cwd.as_deref(), root)?;
     let json: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("package.json")).ok()?).ok()?;
-    let line = json["scripts"][script].as_str()?;
-    // Arguments after `--` reach the last command of a script: only a script that is the runner alone takes them.
-    if line.contains(['&', '|', ';', '<', '>', '`', '(']) {
+    let script = json["scripts"][script].as_str()?;
+    // Only a single invocation can receive the reporter options safely.
+    if script.contains(['&', '|', ';', '<', '>', '`', '(', '\n', '\r']) {
         return None;
     }
-    let runner = line
-        .split_whitespace()
-        .find(|t| !t.contains('=') && !matches!(*t, "cross-env" | "npx" | "pnpm" | "yarn" | "bunx" | "exec"))?;
-    JsTool::named(runner.rsplit('/').next()?)
+    crate::targets::script_runner(script)
 }
 
 /// A Jest or Vitest run prints its own JSON report on stdout for the test tree, the console keeping its usual output:
@@ -677,10 +669,10 @@ pub fn with_js_report(mut config: RunConfig, root: Option<&std::path::Path>) -> 
     if framework_of(&config) != Some(Framework::Js) || js_report(&config).is_some() {
         return config;
     }
-    let extra: &[&str] = match js_tool(&config, root) {
-        Some(JsTool::Jest) => &["--json", "--testLocationInResults"],
-        Some(JsTool::Vitest) => &["--reporter=default", "--reporter=json"],
-        None => return config,
+    let extra: &[&str] = match js_runner(&config, root) {
+        Some(JsTestRunner::Jest) => &["--json", "--testLocationInResults"],
+        Some(JsTestRunner::Vitest) => &["--reporter=default", "--reporter=json"],
+        _ => return config,
     };
     config.args = append_script_args(&config.command, &config.args, extra.iter().map(|a| (*a).to_owned()).collect());
     config
@@ -2019,14 +2011,10 @@ fn jvm_args(
 }
 
 fn js_args(config: &RunConfig, failed: &[&Vec<String>]) -> Option<Vec<String>> {
-    let files = unique(failed.iter().map(|p| p[0].clone()));
-    let names = unique(failed.iter().filter(|p| p.len() > 1).map(|p| p[1..].join(" ")));
-    if files.is_empty() {
-        return None;
-    }
+    let (mut extra, names) = files_and_names(failed)?;
     let dashes = config.args.iter().position(|a| a == "--");
     let flags = ["-t", "--testNamePattern"];
-    let mut args = match dashes {
+    let args = match dashes {
         None => drop_flag(&config.args, &flags),
         Some(i) => config.args[..i]
             .iter()
@@ -2035,21 +2023,11 @@ fn js_args(config: &RunConfig, failed: &[&Vec<String>]) -> Option<Vec<String>> {
             .chain(drop_flag(&config.args[i + 1..], &flags))
             .collect(),
     };
-    let base =
-        std::path::Path::new(&config.command).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let script = matches!(base.as_str(), "npm" | "pnpm")
-        || (matches!(base.as_str(), "yarn" | "bun") && args.first().is_some_and(|a| a == "run"));
-    if script && dashes.is_none() {
-        args.push("--".into());
-    }
-    args.extend(files);
+    extra.retain(|file| !args.contains(file));
     if !names.is_empty() {
-        args.extend([
-            "-t".to_owned(),
-            format!("^(?:{})$", names.iter().map(|n| escape_regex(n)).collect::<Vec<_>>().join("|")),
-        ]);
+        extra.extend(["-t".to_owned(), format!("^(?:{})$", any_of(&names))]);
     }
-    Some(args)
+    Some(append_script_args(&config.command, &args, extra))
 }
 
 /// The files of `failed` (records start with the file) and the full names of its tests (describe chain and name).
@@ -2066,7 +2044,8 @@ fn any_of(names: &[String]) -> String {
 /// `args` with `extra` appended, after `--` when `command` runs a `package.json` script (`npm run test -- …`).
 fn append_script_args(command: &str, args: &[String], extra: Vec<String>) -> Vec<String> {
     let base = std::path::Path::new(command).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let script = matches!(base.as_str(), "npm" | "pnpm")
+    let script = base == "npm"
+        || (base == "pnpm" && args.first().is_none_or(|a| a != "exec"))
         || (matches!(base.as_str(), "yarn" | "bun") && args.first().is_some_and(|a| a == "run"));
     let mut out = args.to_vec();
     if script && !args.iter().any(|a| a == "--") {
@@ -2265,6 +2244,13 @@ impl Shared {
         self.push_from(false, text)
     }
 
+    /// A complete event-file record, separate from either output stream's unfinished line.
+    #[cfg(any(windows, test))]
+    pub(crate) fn push_record(&mut self, line: &str) {
+        self.results.apply(self.parser.feed(line));
+        self.wake.unbounded_send(()).ok();
+    }
+
     pub fn push_from(&mut self, stderr: bool, text: &str) {
         let s = usize::from(stderr);
         let text = ANSI.replace_all(text, "");
@@ -2289,6 +2275,17 @@ impl Shared {
         }
         self.results.apply(events);
         self.wake.unbounded_send(()).ok();
+    }
+
+    /// Flush libtest's last line and keep its results for the following rustdoc process.
+    pub(crate) fn continue_cargo(&mut self, exit: i32) {
+        self.finish(Some(exit));
+        self.results.finished = false;
+        let (passed, failed, skipped, ms) = self.results.summary.unwrap_or_default();
+        self.parser = Box::new(CargoParser {
+            totals: (passed, failed, skipped, ms.unwrap_or_default()),
+            ..CargoParser::default()
+        });
     }
 
     pub fn finish(&mut self, code: Option<i32>) {
@@ -2366,11 +2363,12 @@ impl Shared {
     }
 }
 
-actions!(testtree, [ExpandAll, CollapseAll]);
+actions!(testtree, [ExpandAll, CollapseAll, UpdateSnapshots]);
 
 pub enum TestEvt {
     Jump(FileTarget),
     RerunFailed,
+    UpdateSnapshots,
     Selected,
 }
 
@@ -2423,6 +2421,10 @@ impl TestPanel {
 
     pub fn failed(&self) -> Vec<Vec<String>> {
         self.feed.lock().unwrap().results.failed_paths()
+    }
+
+    pub(crate) fn snapshot_runs(&self, config: &RunConfig) -> std::collections::VecDeque<RunConfig> {
+        self.feed.lock().unwrap().results.snapshot_runs(config)
     }
 
     /// The classes the run's reports show to be Kotest specs.
@@ -2523,10 +2525,10 @@ impl TestPanel {
 impl Render for TestPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = *theme::palette(cx);
-        let (counts, total, rows, failed_any) = {
+        let (counts, total, rows, failed_any, snapshots, running) = {
             let r = &self.feed.lock().unwrap().results;
             let rows = r.rows(self.show_passed, self.show_ignored, &self.collapsed);
-            (r.counts(), r.total_ms(), rows, !r.failed_paths().is_empty())
+            (r.counts(), r.total_ms(), rows, !r.failed_paths().is_empty(), !r.snapshot_failures.is_empty(), !r.finished)
         };
         let outcome = if counts.failed > 0 {
             Some(Status::Failed)
@@ -2537,7 +2539,6 @@ impl Render for TestPanel {
         } else {
             None
         };
-        let running = !self.feed.lock().unwrap().results.finished;
         let count =
             |n: u32, text: &str, color: Hsla| (n > 0).then(|| div().text_color(color).child(format!("{n} {text}")));
         let status_bar = div()
@@ -2589,6 +2590,12 @@ impl Render for TestPanel {
                         d.on_click(cx.listener(|_, _, _, cx| cx.emit(TestEvt::RerunFailed)))
                     }),
             )
+            .when(snapshots && !running, |d| {
+                d.child(
+                    button("tests-update-snapshots", "refresh", "Update Snapshots", false, true, cx)
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(TestEvt::UpdateSnapshots))),
+                )
+            })
             .child(button("tests-show-passed", "show-passed", "Show Passed", self.show_passed, true, cx).on_click(
                 cx.listener(|this, _, _, cx| {
                     this.show_passed = !this.show_passed;
@@ -2719,6 +2726,7 @@ impl Render for TestPanel {
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &ExpandAll, _, cx| this.set_collapsed(false, cx)))
             .on_action(cx.listener(|this, _: &CollapseAll, _, cx| this.set_collapsed(true, cx)))
+            .on_action(cx.listener(|_, _: &UpdateSnapshots, _, cx| cx.emit(TestEvt::UpdateSnapshots)))
             .child(status_bar)
             .child(toolbar)
             .child(div().flex_1().min_h_0().children(empty.is_none().then_some(list)).children(empty))
@@ -3143,7 +3151,7 @@ mod tests {
         gutter.extras.test_runner = Some("vitest".into());
         let gutter = with_js_report(gutter, None);
         assert_eq!(gutter.args[5..], ["--reporter=default", "--reporter=json"]);
-        assert_eq!(js_report(&gutter), Some(JsTool::Vitest));
+        assert_eq!(js_report(&gutter), Some(jsrecords::VITEST_REPORT));
         assert_eq!(with_js_report(gutter.clone(), None).args, gutter.args, "added once");
         let jest = with_js_report(cfg("node", "npx", &["jest", "a.test.js"]), None);
         assert_eq!(jest.args, ["jest", "a.test.js", "--json", "--testLocationInResults"]);
@@ -3158,7 +3166,65 @@ mod tests {
         let expected = ["run", "test", "--", "--json", "--testLocationInResults", "test/a.test.js", "-t"];
         assert_eq!(rerun.args[..7], expected);
         assert_eq!(rerun.args[7], r"^(?:Ledger fails \(1\))$");
-        assert_eq!(js_report(&rerun), Some(JsTool::Jest));
+        assert_eq!(js_report(&rerun), Some(jsrecords::JEST_REPORT));
+    }
+
+    #[test]
+    fn the_gutter_and_json_report_agree_about_the_package_runner() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("order.test.ts");
+        let run = cfg("npm", "npm", &["run", "test"]);
+        for (script, runner, mark) in [
+            ("env NODE_ENV=test ./node_modules/.bin/jest.cmd --ci", JsTestRunner::Jest, Some(jsrecords::JEST_REPORT)),
+            ("cross-env CI=1 pnpm exec vitest run", JsTestRunner::Vitest, Some(jsrecords::VITEST_REPORT)),
+            ("tsc && jest", JsTestRunner::Jest, None),
+            ("jest\nnpm run clean", JsTestRunner::Jest, None),
+            ("vitest run > out", JsTestRunner::Vitest, None),
+            ("vitest run | tee test.log", JsTestRunner::Vitest, None),
+            ("node --test", JsTestRunner::NodeTest, None),
+            ("mocha", JsTestRunner::Mocha, None),
+        ] {
+            let json = serde_json::json!({"scripts": {"test": script}});
+            std::fs::write(dir.path().join("package.json"), json.to_string()).unwrap();
+            assert_eq!(crate::targets::js_runner(&file), Some(runner), "{script}");
+            let reported = with_js_report(run.clone(), Some(dir.path()));
+            assert_eq!(js_report(&reported), mark, "{script}");
+        }
+    }
+
+    #[test]
+    fn update_snapshots_targets_only_failed_snapshot_assertions_in_each_file() {
+        let config = with_js_report(cfg("node", "npx", &["jest"]), None);
+        let report = serde_json::json!({"testResults": [
+            {"name": "a.test.js", "assertionResults": [
+                {"title":"a (snap)", "status":"failed", "failureMessages":["Error: expect(received).toMatchSnapshot()\n\nSnapshot name: `a (snap) 1`"]},
+                {"title":"other", "status":"failed", "failureMessages":["Error: expected 1 to be 2"]},
+                {"title":"passed", "status":"passed", "failureMessages":[]}
+            ]},
+            {"name": "b.test.js", "assertionResults": [
+                {"title":"second", "status":"failed", "failureMessages":["Error: Snapshot `second 1` mismatched"]}
+            ]}
+        ]});
+        let line = format!("{}1,{}", jsrecords::JEST_REPORT, &report.to_string()[1..]);
+        let mut r = parse(&config, &line);
+        assert!(r.snapshot_runs(&config).is_empty(), "cannot update a running test");
+        r.finish(Some(1));
+        let runs = r.snapshot_runs(&config);
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].args[3..], ["a.test.js", "-t", r"^(?:a \(snap\))$"]);
+        assert_eq!(runs[1].args[3..], ["b.test.js", "-t", "^(?:second)$"]);
+        assert!(r.snapshot_runs(&cfg("node", "node", &["--test"])).is_empty());
+    }
+
+    #[test]
+    fn pnpm_exec_forwards_the_report_and_rerun_flags_directly() {
+        let c = with_js_report(cfg("node", "pnpm", &["exec", "vitest", "run", "order.test.ts"]), None);
+        assert_eq!(c.args, ["exec", "vitest", "run", "order.test.ts", "--reporter=default", "--reporter=json"]);
+        let again = rerun_failed(&c, &[vec!["order.test.ts".into(), "creates".into()]]).unwrap();
+        assert_eq!(
+            again.args,
+            ["exec", "vitest", "run", "order.test.ts", "--reporter=default", "--reporter=json", "-t", "^(?:creates)$"]
+        );
     }
 
     fn parse(config: &RunConfig, text: &str) -> Results {

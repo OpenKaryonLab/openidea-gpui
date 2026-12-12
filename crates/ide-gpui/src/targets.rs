@@ -1616,22 +1616,33 @@ pub enum JsTestRunner {
     Jasmine,
 }
 
-/// The runner a `test` script of a package runs (`cross-env CI=1 jest --ci`, `tsc && mocha`, `node --test`).
-fn script_runner(script: &str) -> Option<JsTestRunner> {
-    let tokens: Vec<&str> = script.split(|c: char| c.is_whitespace() || matches!(c, '&' | '|' | ';')).collect();
-    for (i, t) in tokens.iter().enumerate() {
-        match t.rsplit('/').next().unwrap_or(t) {
-            "vitest" => return Some(JsTestRunner::Vitest),
-            "jest" => return Some(JsTestRunner::Jest),
-            "mocha" | "_mocha" => return Some(JsTestRunner::Mocha),
-            "jasmine" => return Some(JsTestRunner::Jasmine),
-            "node" | "tsx" if tokens[i + 1..].iter().take_while(|o| o.starts_with('-')).any(|o| *o == "--test") => {
-                return Some(JsTestRunner::NodeTest);
-            }
-            _ => {}
+impl JsTestRunner {
+    pub(crate) fn named(name: &str) -> Option<Self> {
+        let name = name.rsplit(['/', '\\']).next()?;
+        match name.strip_suffix(".cmd").or_else(|| name.strip_suffix(".exe")).unwrap_or(name) {
+            "vitest" => Some(Self::Vitest),
+            "jest" => Some(Self::Jest),
+            "mocha" | "_mocha" => Some(Self::Mocha),
+            "jasmine" => Some(Self::Jasmine),
+            "node-test" => Some(Self::NodeTest),
+            _ => None,
         }
     }
-    None
+}
+
+fn command_runner(command: &str) -> Option<JsTestRunner> {
+    let mut words = command.split_whitespace();
+    let program = words
+        .find(|t| !t.contains('=') && !matches!(*t, "cross-env" | "env" | "npx" | "pnpm" | "yarn" | "bunx" | "exec"))?;
+    if matches!(program.rsplit('/').next(), Some("node" | "tsx")) {
+        return words.take_while(|o| o.starts_with('-')).any(|o| o == "--test").then_some(JsTestRunner::NodeTest);
+    }
+    JsTestRunner::named(program)
+}
+
+/// For the gutter even a compound script (`tsc && mocha`) identifies the package's runner.
+pub(crate) fn script_runner(script: &str) -> Option<JsTestRunner> {
+    script.split(['&', '|', ';', '\n', '\r']).find_map(command_runner)
 }
 
 /// The test runner a package declares: its `test` script, its dependencies, a `jest` key or the runner's config file
@@ -3518,5 +3529,7 @@ end
         assert_eq!(script_runner("./node_modules/.bin/jasmine"), Some(JsTestRunner::Jasmine));
         assert_eq!(script_runner("vitest run"), Some(JsTestRunner::Vitest));
         assert_eq!(script_runner("cross-env CI=1 jest --ci"), Some(JsTestRunner::Jest));
+        assert_eq!(script_runner("echo jest"), None);
+        assert_eq!(script_runner("vitest run > out"), Some(JsTestRunner::Vitest));
     }
 }
