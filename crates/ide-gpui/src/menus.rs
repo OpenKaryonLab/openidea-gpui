@@ -29,6 +29,8 @@ actions!(
         ViewStructure,
         ViewBookmarks,
         ViewTerminal,
+        DetachTerminal,
+        DockTerminal,
         ImportJetBrainsSettings,
         ViewRun,
         ViewDebug,
@@ -225,6 +227,10 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
         ToggleMnemonic9 GotoMnemonic9 '9'
     );
     on!(true, ViewStructure, |this, window, cx| this.open_tool(ToolId::Structure, window, cx));
+    on!(ws.project().is_some() && ws.detached_terminal().is_none(), DetachTerminal, |this, window, cx| {
+        this.detach_terminal(window, cx)
+    });
+    on!(ws.detached_terminal().is_some(), DockTerminal, |this, window, cx| this.dock_terminal(window, cx));
     on!(true, ViewTerminal, |this, window, cx| this.open_tool(ToolId::Terminal, window, cx));
     on!(true, ViewRun, |this, window, cx| this.open_tool(ToolId::Run, window, cx));
     on!(true, ViewDebug, |this, window, cx| this.open_tool(ToolId::Debug, window, cx));
@@ -492,6 +498,8 @@ fn tools() -> Vec<MenuItem> {
         MenuItem::action("Bookmarks", ViewBookmarks),
         MenuItem::action("Find in Files", FindInFiles),
         MenuItem::action("Terminal", ViewTerminal),
+        MenuItem::action("Detach Terminal", DetachTerminal),
+        MenuItem::action("Dock Terminal", DockTerminal),
         MenuItem::action("IRB Console", crate::irb::RunIrbConsole),
         MenuItem::action("Run", ViewRun),
         MenuItem::action("Debug", ViewDebug),

@@ -2016,9 +2016,11 @@ impl TermPanel {
         });
         let view =
             self.selected.get(&g).and_then(|s| self.tabs.iter().find(|t| t.serial == *s)).map(|t| t.view.clone());
-        let find = self.find.as_ref().map(|(bar, _)| bar.clone()).filter(|bar| {
-            view.as_ref().is_some_and(|v| bar.read(cx).view_id() == v.entity_id())
-        });
+        let find = self
+            .find
+            .as_ref()
+            .map(|(bar, _)| bar.clone())
+            .filter(|bar| view.as_ref().is_some_and(|v| bar.read(cx).view_id() == v.entity_id()));
         let own_single = cx.try_global::<DragFrom>().is_some_and(|f| self.tab_group(f.0) == Some(g))
             && self.group_tabs(g).len() == 1;
         let dragging = cx.has_active_drag() && !own_single;
@@ -2126,7 +2128,8 @@ impl TermPanel {
 
 impl Render for TermPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.window.set(Some(window.window_handle()));
+        // Links always target the project editor, including while the PTY is detached.
+        self.window.set(Workspace::window_of(&self.workspace, cx).or(Some(window.window_handle())));
         self.sync_project(window, cx);
         let rename = self.rename.as_ref().map(|(_, state, _, at)| {
             deferred(anchored().position(*at).snap_to_window_with_margin(px(8.)).child(

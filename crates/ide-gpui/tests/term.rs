@@ -739,9 +739,8 @@ fn the_cursors_follow_their_text_when_narrowing_gives_the_first_row_back(cx: &mu
     let long: String = ('a'..='z').cycle().take(70).collect();
     s.feed(&format!("{long}\r\nB\x1b[3;1H\x1b7"));
     narrow(&mut s, 40);
-    let (cursor, saved, history) = s.view.read_with(&s.cx, |v, _| {
-        (v.grid().cursor.point.line.0, v.grid().saved_cursor.point.line.0, v.history())
-    });
+    let (cursor, saved, history) =
+        s.view.read_with(&s.cx, |v, _| (v.grid().cursor.point.line.0, v.grid().saved_cursor.point.line.0, v.history()));
     assert_eq!((history, cursor, saved), (0, 3, 3), "history, cursor row, DECSC row");
 }
 
@@ -846,6 +845,46 @@ fn the_scrollback_setting_bounds_the_history(cx: &mut TestAppContext) {
     let lines: String = (0..500).map(|i| format!("line {i}\r\n")).collect();
     s.feed(&lines);
     assert_eq!(s.view.read_with(&s.cx, |v, _| v.history()), 100);
+}
+
+#[gpui_kit::test]
+fn detached_terminal_keeps_running_shell_scrollback_and_focus(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let panel = shown_panel(&mut rig);
+    let view = view(&rig, &panel);
+    let original = panel.read_with(&rig.cx, |p, _| p.terminal_id(0));
+    type_line(&mut rig, &view, r#"printf 'before-%s\n' transfer; read answer; printf 'after-%s\n' "$answer""#);
+    wait_text(&mut rig, &view, "before-transfer");
+    for round in 0..2 {
+        rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.detach_terminal(window, cx)));
+        settle(&mut rig);
+        let child = rig.ws.read_with(&rig.cx, |w, _| w.detached_terminal().expect("detached"));
+        assert!(
+            rig.cx.update(|_, cx| child.update(cx, |_, window, cx| view.focus_handle(cx).is_focused(window)).unwrap())
+        );
+        if round == 0 {
+            type_line(&mut rig, &view, "transfer");
+            wait_text(&mut rig, &view, "after-transfer");
+            rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.dock_terminal(window, cx)));
+        } else {
+            rig.cx.update(|_, cx| child.update(cx, |_, window, _| window.remove_window()).unwrap());
+        }
+        settle(&mut rig);
+        assert!(rig.ws.read_with(&rig.cx, |w, _| w.detached_terminal().is_none()));
+        assert!(rig.cx.update(|window, cx| view.focus_handle(cx).is_focused(window)));
+        panel.read_with(&rig.cx, |p, cx| {
+            assert_eq!(p.tab_count(), 1);
+            assert_eq!(p.terminal_id(0), original);
+            assert_eq!(p.active_view(), Some(&view));
+            assert!(view.read(cx).text().contains("before-transfer"));
+        });
+    }
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.detach_terminal(window, cx)));
+    settle(&mut rig);
+    let child = rig.ws.read_with(&rig.cx, |w, _| w.detached_terminal().unwrap());
+    rig.cx.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+    assert!(!cx.update(|cx| cx.windows().contains(&child)));
 }
 #[cfg(unix)]
 #[gpui_kit::test]

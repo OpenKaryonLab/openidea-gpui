@@ -3,6 +3,8 @@
 //! Panels reach it through its public API (`open_file`, `active_editor`, `show_tool`, `notify`)
 //! and the entity handles they are given; none of them needs the others.
 
+mod detached;
+
 use crate::backend::{Backend, BackendEvent};
 use crate::breakpoints::Breakpoints;
 use crate::debug::{DebugPanel, Debugger};
@@ -344,6 +346,7 @@ pub struct Workspace {
     build: Entity<crate::build::BuildPanel>,
     gradle: Entity<crate::gradle::GradlePanel>,
     term: Entity<TermPanel>,
+    detached_terminal: Option<AnyWindowHandle>,
     overlay: Entity<Overlay>,
     run_bar: Entity<RunBar>,
     /// Widths and heights the user dragged; kept for the session even while a tool window is hidden.
@@ -725,10 +728,8 @@ impl Workspace {
                 }
                 TreeEvent::Terminal(dir) => {
                     this.show_tool(ToolId::Terminal, cx);
-                    let (dir, term) = (dir.clone(), this.term.clone());
-                    window.defer(cx, move |window, cx| {
-                        term.update(cx, |t, cx| t.new_tab_in(None, Some(dir), window, cx))
-                    });
+                    let dir = dir.clone();
+                    this.in_terminal_window(window, cx, move |t, window, cx| t.new_tab_in(None, Some(dir), window, cx));
                 }
                 TreeEvent::Run(config) => {
                     let config = this.listed(config, cx);
@@ -995,6 +996,7 @@ impl Workspace {
             build,
             gradle,
             term,
+            detached_terminal: None,
             side_split: cx.new(|_| ResizableState::default()),
             low_split: cx.new(|_| ResizableState::default()),
             bottom_split: cx.new(|_| ResizableState::default()),
@@ -1074,6 +1076,7 @@ impl Workspace {
         crate::vim::install(cx);
         // Every window hears every keystroke: the assistant shows only those typed in its own window.
         let own = window.window_handle();
+        this.watch_terminal(own, cx);
         this._subscriptions.push(cx.observe_keystrokes(move |this, event, window, cx| {
             let Some(action) = event.action.as_ref().filter(|_| window.window_handle() == own) else { return };
             let keystroke = crate::ctxmenu::keystroke_label(&event.keystroke);
@@ -1101,6 +1104,7 @@ impl Workspace {
             if this.presentation_zoom.is_some() {
                 crate::modes::leave_presentation();
             }
+            this.close_detached_terminal(cx);
             this.backend.close_window(cx)
         })
         .detach();
@@ -2798,9 +2802,8 @@ impl Workspace {
             }
             E::SignIn { agent, name } => {
                 self.open_tool(ToolId::Terminal, window, cx);
-                let (agent, name, term) = (agent.clone(), name.clone(), self.term.clone());
-                // Deferred: the Terminal reads the workspace, which this update holds.
-                window.defer(cx, move |window, cx| term.update(cx, |t, cx| t.sign_in_tab(agent, &name, window, cx)));
+                let (agent, name) = (agent.clone(), name.clone());
+                self.in_terminal_window(window, cx, move |t, window, cx| t.sign_in_tab(agent, &name, window, cx));
             }
         }
     }
@@ -2994,6 +2997,9 @@ impl Workspace {
     }
 
     pub fn show_tool(&mut self, tool: ToolId, cx: &mut Context<Self>) {
+        if self.focus_detached_terminal(tool, cx) {
+            return;
+        }
         *self.slot(tool) = Some(tool);
         self.pinned.insert(tool);
         self.schedule_session_save(cx);
@@ -3219,6 +3225,9 @@ impl Workspace {
 
     /// A tool key: shows the window and gives it the focus; a window without a focus target takes it from the one before.
     pub fn open_tool(&mut self, tool: ToolId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.focus_detached_terminal(tool, cx) {
+            return;
+        }
         self.show_tool(tool, cx);
         let focus = match tool {
             ToolId::Project => self.tree.read(cx).focus_handle(cx),
@@ -3273,6 +3282,9 @@ impl Workspace {
     }
 
     pub fn toggle_tool(&mut self, tool: ToolId, cx: &mut Context<Self>) {
+        if self.focus_detached_terminal(tool, cx) {
+            return;
+        }
         let slot = self.slot(tool);
         *slot = if *slot == Some(tool) { None } else { Some(tool) };
         if *slot == Some(tool) {
@@ -3873,6 +3885,7 @@ impl Workspace {
     pub fn load_project(&mut self, root: PathBuf, file: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         self.save_session(cx);
         self.session_root = None;
+        self.close_detached_terminal(cx);
         self.claim = Some(canonical(&root));
         self.loading = true;
         let task = self.backend.call(cx, {
@@ -5492,20 +5505,25 @@ impl Render for Workspace {
         let options_menu = self.options_menu.map(|(tool, at)| {
             let (pick, close) = (me.clone(), me.clone());
             let maxed = self.maximized == Some(tool);
+            let mut rows = vec![crate::ctxpop::Row::item(0, if maxed { "Restore Size" } else { "Maximize" })];
+            if tool == ToolId::Terminal {
+                rows.push(crate::ctxpop::Row::item(2, "Detach Terminal"));
+            }
+            rows.extend([crate::ctxpop::Row::Sep, crate::ctxpop::Row::item(1, "Hide")]);
             crate::ctxpop::menu(
                 "tool-options-menu",
                 at - point(px(120.), px(0.)),
-                &[
-                    crate::ctxpop::Row::item(0, if maxed { "Restore Size" } else { "Maximize" }),
-                    crate::ctxpop::Row::Sep,
-                    crate::ctxpop::Row::item(1, "Hide"),
-                ],
+                &rows,
                 move |id| {
                     let ws = pick.clone();
-                    Box::new(move |_, _, cx| {
+                    Box::new(move |_, window, cx| {
                         ws.update(cx, |w, cx| {
                             w.options_menu = None;
-                            if id == 0 { w.toggle_maximized(tool, cx) } else { w.toggle_tool(tool, cx) }
+                            match id {
+                                0 => w.toggle_maximized(tool, cx),
+                                2 => w.detach_terminal(window, cx),
+                                _ => w.toggle_tool(tool, cx),
+                            }
                         })
                     })
                 },

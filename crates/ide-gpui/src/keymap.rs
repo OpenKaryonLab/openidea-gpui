@@ -483,6 +483,8 @@ pub fn keymap_actions() -> Vec<KeymapAction> {
         a::<ViewGit>("Tool Windows", "toolwindow.git", "Git"),
         a::<ViewCommit>("Tool Windows", "toolwindow.commit", "Commit"),
         a::<ViewTerminal>("Tool Windows", "toolwindow.terminal", "Terminal"),
+        a::<DetachTerminal>("Tool Windows", "toolwindow.terminal.detach", "Detach Terminal"),
+        a::<DockTerminal>("Tool Windows", "toolwindow.terminal.dock", "Dock Terminal"),
         a::<FindInFile>("Find", "find.inFile", "Find\u{2026}"),
         a::<ReplaceInFile>("Find", "find.replaceInFile", "Replace\u{2026}"),
         a::<FindNext>("Find", "find.next", "Find Next"),
