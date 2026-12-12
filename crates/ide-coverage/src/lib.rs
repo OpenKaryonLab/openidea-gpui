@@ -26,6 +26,7 @@ mod jacoco;
 mod lcov;
 mod llvmcov;
 mod plan;
+mod pytest;
 mod simplecov;
 mod xccov;
 
@@ -33,6 +34,7 @@ pub use coveragepy::is_data_file;
 pub use goprofile::{PackageCoverage, packages as go_packages};
 pub use import::{import, import_data};
 pub use plan::prepare;
+pub use pytest::{CoveringTest, TestLines};
 
 use ide_core::{IdeError, IdeResult, IpcPath};
 use ide_run::RunConfig;
@@ -83,6 +85,9 @@ pub struct CoverageSuite {
     pub has_branches: bool,
     /// Sorted by path.
     pub files: Vec<FileCoverage>,
+    /// Only recorded test contexts, scoped to this report.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tests: Vec<CoveringTest>,
 }
 
 /// Where the report of a prepared run will be, and how to read it.
@@ -198,7 +203,7 @@ impl Accumulator {
                 }
             })
             .collect();
-        CoverageSuite { runner: runner.to_owned(), has_branches: self.has_branches, files }
+        CoverageSuite { runner: runner.to_owned(), has_branches: self.has_branches, files, tests: Vec::new() }
     }
 }
 
@@ -250,7 +255,11 @@ pub fn collect(spec: &CoverageReportSpec) -> IdeResult<CoverageSuite> {
                 return Err(IdeError::not_found(format!("exporting the coverage data failed: {text}")));
             }
             let text = read_report(lcov)?;
-            Ok(lcov::parse(&text, cwd).finish(runner))
+            let mut suite = lcov::parse(&text, cwd).finish(runner);
+            if runner == "coverage.py" {
+                pytest::collect(&mut suite, argv, cwd, env);
+            }
+            Ok(suite)
         }
         CoverageReportSpec::LlvmCov { runner, path, root, exclude, previous } => {
             if previous.is_some() && modified(path) == *previous {

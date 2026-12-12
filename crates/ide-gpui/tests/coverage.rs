@@ -172,3 +172,60 @@ fn a_missing_coverage_tool_is_installed_from_its_balloon_and_the_run_goes_on(cx:
     });
     assert_eq!((name.as_str(), lines), ("main", vec![(1, 2)]));
 }
+
+#[gpui_kit::test]
+fn covering_tests_open_the_test_definition_and_new_suites_replace_the_list(cx: &mut TestAppContext) {
+    use ide_coverage::{CoverageSuite, CoveringTest, FileCoverage, LineCoverage, TestLines};
+    let mut rig = rig_with(
+        cx,
+        &[("app.py", b"answer = 42\n"), ("test_app.py", b"import app\ndef test_answer(): assert app.answer == 42\n")],
+    );
+    rig.trust();
+    rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
+    let app = rig.project().join("app.py");
+    let test = rig.project().join("test_app.py");
+    let panel = rig.ws.read_with(&rig.cx, |w, _| w.coverage());
+    let suite = CoverageSuite {
+        runner: "coverage.py".into(),
+        has_branches: false,
+        files: vec![FileCoverage {
+            path: app.clone().into(),
+            lines: vec![LineCoverage { line: 0, hits: 1, branches_total: 0, branches_covered: 0 }],
+            lines_total: 1,
+            lines_covered: 1,
+            branches_total: 0,
+            branches_covered: 0,
+        }],
+        tests: vec![CoveringTest {
+            id: "test_app.py::test_answer".into(),
+            source: test.clone().into(),
+            line: 1,
+            files: vec![TestLines { path: app.clone().into(), lines: vec![0] }],
+        }],
+    };
+    let ws = rig.ws.clone();
+    panel.update(&mut rig.cx, |p, cx| p.add_suite("first".into(), suite.clone(), cx));
+    rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_file(app.clone(), None, window, cx)));
+    wait_for(&mut rig, "the covered line", |r| {
+        ws.read_with(&r.cx, |w, cx| {
+            w.active_editor(cx).is_some_and(|view| ide_gpui::coverage::covered_stripe(view.read(cx), 0, cx).is_some())
+        })
+    });
+    rig.cx.dispatch_action(ide_gpui::coverage::ShowCoveringTests);
+    rig.until("the test list", |cx| cx.debug_bounds("cov-test-0").is_some());
+    let at = rig.cx.debug_bounds("cov-test-0").unwrap().center();
+    rig.cx.simulate_click(at, gpui_kit::Modifiers::default());
+    wait_for(&mut rig, "the test source at its definition", |r| {
+        ws.read_with(&r.cx, |w, cx| {
+            w.active_editor(cx).is_some_and(|view| view.read(cx).path == test && view.read(cx).cursor(cx).line == 1)
+        })
+    });
+    panel
+        .update(&mut rig.cx, |p, cx| p.add_suite("aggregate".into(), CoverageSuite { tests: Vec::new(), ..suite }, cx));
+    rig.cx.run_until_parked();
+    assert!(rig.cx.debug_bounds("cov-test-0").is_none());
+    panel.update(&mut rig.cx, |p, cx| p.show_covering_tests(&app, 0, cx));
+    rig.cx.run_until_parked();
+    assert!(rig.cx.debug_bounds("cov-tests-unavailable").is_some());
+    assert!(rig.cx.debug_bounds("cov-test-0").is_none());
+}

@@ -578,6 +578,11 @@ pub fn keymap_actions() -> Vec<KeymapAction> {
         a::<StartDebug>("Run", "run.debug", "Debug"),
         a::<StopDebug>("Debugger", "debug.stop", "Stop Debugging"),
         a::<ToggleBreakpoint>("Debugger", "debug.toggleBreakpoint", "Toggle Line Breakpoint"),
+        a::<crate::debug::ToggleMethodBreakpoint>(
+            "Debugger",
+            "debug.toggleMethodBreakpoint",
+            "Toggle Method Breakpoint",
+        ),
         a::<StepOver>("Debugger", "debug.stepOver", "Step Over"),
         a::<StepInto>("Debugger", "debug.stepInto", "Step Into"),
         a::<StepOut>("Debugger", "debug.stepOut", "Step Out"),

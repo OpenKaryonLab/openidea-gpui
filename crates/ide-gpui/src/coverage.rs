@@ -9,6 +9,7 @@ use crate::editor::{DocView, EditorArea};
 use crate::prompt::Level;
 use crate::theme::{self, metrics};
 use crate::workspace::{ToolId, Workspace};
+use gpui_kit::component::input::RopeExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use ide_coverage::{CoveragePrepared, CoverageSuite, FileCoverage, LineCoverage};
@@ -17,10 +18,25 @@ use ide_run::RunConfig;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-actions!(coverage, [RunWithCoverage, ImportCoverageReport, HideCoverage, ShowCoverage]);
+actions!(coverage, [RunWithCoverage, ImportCoverageReport, HideCoverage, ShowCoverage, ShowCoveringTests]);
 
-/// Width of the Line, % and Branch, % columns.
-const METRIC_WIDTH: Pixels = px(116.);
+/// Keep space for the disclosure arrow, icon and filename in the default side dock.
+fn compact_metrics(width: Pixels, branches: bool) -> bool {
+    width < px(if branches { 384. } else { 268. })
+}
+
+fn metric_width(compact: bool) -> Pixels {
+    px(if compact { 64. } else { 116. })
+}
+
+fn metric_text(covered: u32, total: u32, compact: bool) -> String {
+    let mut text = format_percent(covered, total);
+    if compact && let Some(counts) = text.find(" (") {
+        text.truncate(counts);
+    }
+    text
+}
+
 /// Suites kept; the oldest goes first.
 const MAX_SUITES: usize = 10;
 
@@ -256,12 +272,14 @@ pub struct CoveragePanel {
     suites: Vec<Suite>,
     active: Option<u64>,
     serial: u64,
+    compact: bool,
     visible: bool,
     sort: (SortKey, bool),
     /// The open folders of the shown suite; none yet means its top folders.
     expanded: Option<HashSet<PathBuf>>,
     selected: Option<PathBuf>,
     error: Option<String>,
+    covering: Option<(u64, PathBuf, u32)>,
     _editors: Subscription,
 }
 
@@ -275,11 +293,13 @@ impl CoveragePanel {
             suites: Vec::new(),
             active: None,
             serial: 0,
+            compact: true,
             visible: true,
             sort: (SortKey::Name, true),
             expanded: None,
             selected: None,
             error: None,
+            covering: None,
             _editors: sub,
         }
     }
@@ -341,6 +361,7 @@ impl CoveragePanel {
             self.suites.remove(0);
         }
         self.active = Some(self.serial);
+        self.covering = None;
         self.visible = true;
         self.expanded = None;
         self.selected = None;
@@ -352,6 +373,7 @@ impl CoveragePanel {
     pub fn select_suite(&mut self, id: u64, cx: &mut Context<Self>) {
         if self.active != Some(id) && self.suites.iter().any(|s| s.id == id) {
             self.active = Some(id);
+            self.covering = None;
             self.expanded = None;
             self.selected = None;
             self.sync_editors(cx);
@@ -363,6 +385,7 @@ impl CoveragePanel {
         let Some(at) = self.suites.iter().position(|s| s.id == id) else { return };
         self.suites.remove(at);
         if self.active == Some(id) {
+            self.covering = None;
             self.active = self.suites.get(at.min(self.suites.len().saturating_sub(1))).map(|s| s.id);
             self.expanded = None;
             self.selected = None;
@@ -388,6 +411,68 @@ impl CoveragePanel {
         let real = std::fs::canonicalize(path).ok();
         let file = suite.data.files.iter().find(|f| f.path.0 == path || real.as_deref() == Some(f.path.0.as_path()))?;
         Some((suite.id, file))
+    }
+
+    pub fn show_covering_tests(&mut self, path: &Path, stripe: usize, cx: &mut Context<Self>) {
+        // The decoration moves with edits, its index still names the original source line.
+        let Some((suite, file)) = self.file_coverage(path) else { return };
+        let Some(line) = file.lines.get(stripe).filter(|l| l.hits > 0) else { return };
+        self.covering = Some((suite, file.path.0.clone(), line.line));
+        cx.notify();
+    }
+
+    fn covering_view(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let (id, path, line) = self.covering.as_ref()?;
+        let suite = &self.active().filter(|s| s.id == *id)?.data;
+        let palette = *theme::palette(cx);
+        let tests = suite.covering_tests(path, *line).collect::<Vec<_>>();
+        let name = path.file_name()?.to_string_lossy();
+        let empty = if suite.tests.is_empty() {
+            "Per-test coverage is unavailable for this report. Run pytest with coverage to record test IDs."
+        } else {
+            "No test context was recorded for this line."
+        };
+        let header = div()
+            .flex()
+            .items_center()
+            .px_2()
+            .bg(palette.hover)
+            .child(div().flex_1().child(format!("Covering Tests · {name}:{} ({})", line + 1, tests.len())))
+            .child(div().id("cov-tests-close").cursor_pointer().child("Close").on_click(cx.listener(
+                |this, _, _, cx| {
+                    this.covering = None;
+                    cx.notify();
+                },
+            )));
+        let rows = tests.iter().enumerate().map(|(index, test)| {
+            let (path, pos) = (test.source.0.clone(), ide_core::Pos::new(test.line, 0));
+            let editors = self.editors.clone();
+            div()
+                .id(("cov-test", index))
+                .debug_selector(move || format!("cov-test-{index}"))
+                .px_2()
+                .cursor_pointer()
+                .hover(|d| d.bg(palette.hover))
+                .child(test.id.clone())
+                .on_click(move |_, window, cx| {
+                    editors.update(cx, |area, cx| area.open(path.clone(), Some(pos), window, cx));
+                })
+        });
+        Some(
+            div()
+                .child(header)
+                .child(
+                    div()
+                        .id("cov-tests")
+                        .max_h(px(150.))
+                        .overflow_y_scroll()
+                        .when(tests.is_empty(), |d| {
+                            d.child(div().debug_selector(|| "cov-tests-unavailable".into()).px_2().child(empty))
+                        })
+                        .children(rows),
+                )
+                .into_any_element(),
+        )
     }
 
     /// Every open editor shows what the shown suite has for its file.
@@ -525,7 +610,11 @@ impl CoveragePanel {
     }
 
     fn metric(&self, (covered, total): (u32, u32), p: &theme::Palette) -> Div {
-        div().w(METRIC_WIDTH).flex_none().truncate().text_color(p.fg_secondary).child(format_percent(covered, total))
+        div().w(metric_width(self.compact)).flex_none().truncate().text_color(p.fg_secondary).child(metric_text(
+            covered,
+            total,
+            self.compact,
+        ))
     }
 
     fn header(&self, branches: bool, p: &theme::Palette, cx: &mut Context<Self>) -> Div {
@@ -552,11 +641,16 @@ impl CoveragePanel {
             .border_color(p.border)
             .text_color(p.fg_muted)
             .child(div().flex_1().min_w_0().child(cell(SortKey::Name, "Element", "coverage-sort-name", cx)))
-            .child(div().w(METRIC_WIDTH).flex_none().child(cell(SortKey::Lines, "Line, %", "coverage-sort-lines", cx)))
+            .child(div().w(metric_width(self.compact)).flex_none().child(cell(
+                SortKey::Lines,
+                if self.compact { "Line" } else { "Line, %" },
+                "coverage-sort-lines",
+                cx,
+            )))
             .when(branches, |d| {
-                d.child(div().w(METRIC_WIDTH).flex_none().child(cell(
+                d.child(div().w(metric_width(self.compact)).flex_none().child(cell(
                     SortKey::Branches,
-                    "Branch, %",
+                    if self.compact { "Branch" } else { "Branch, %" },
                     "coverage-sort-branches",
                     cx,
                 )))
@@ -589,6 +683,13 @@ impl CoveragePanel {
         div()
             .id(("coverage-row", n))
             .debug_selector(move || format!("coverage-row-{n}"))
+            .when(self.compact, |d| {
+                let mut tip = format!("{} · Line {}", row.name, format_percent(row.lines.0, row.lines.1));
+                if branches {
+                    tip.push_str(&format!(" · Branch {}", format_percent(row.branches.0, row.branches.1)));
+                }
+                d.tooltip(theme::tooltip(tip))
+            })
             .flex()
             .flex_row()
             .items_center()
@@ -747,6 +848,22 @@ impl Render for CoveragePanel {
             None => self.empty(&p, cx).into_any_element(),
             Some(suite) => {
                 let branches = suite.data.has_branches;
+                let panel = cx.entity();
+                let compact = self.compact;
+                let measure = canvas(
+                    move |bounds, _, cx| {
+                        let next = compact_metrics(bounds.size.width, branches);
+                        if compact != next {
+                            panel.update(cx, |panel, cx| {
+                                panel.compact = next;
+                                cx.notify();
+                            });
+                        }
+                    },
+                    |_, _, _, _| (),
+                )
+                .absolute()
+                .size_full();
                 let rows = self.visible_rows();
                 let drawn: Vec<AnyElement> =
                     rows.iter().enumerate().map(|(n, r)| self.row(n, r, branches, &p, cx)).collect();
@@ -758,6 +875,8 @@ impl Render for CoveragePanel {
                     .when(!self.visible, |d| {
                         d.child(div().px_2().py_1().bg(p.hover).child("Coverage is hidden in editors."))
                     })
+                    .relative()
+                    .child(measure)
                     .child(self.header(branches, &p, cx))
                     .when(rows.is_empty(), |d| {
                         d.child(div().p_2().text_color(p.fg_muted).child("The report covers no files"))
@@ -776,9 +895,28 @@ impl Render for CoveragePanel {
             .flex_col()
             .text_size(metrics::fs_ui())
             .child(toolbar)
+            .children(self.covering_view(cx))
             .children(self.error.clone().map(|e| div().px_2().text_color(p.danger).child(e)))
             .child(body)
     }
+}
+
+/// The covered stripe at the current editor row. Decorations move as the document changes.
+pub fn covered_stripe(view: &DocView, row: usize, cx: &App) -> Option<usize> {
+    let text = view.state.read(cx).text();
+    view.decor
+        .coverage_stripes(cx)
+        .iter()
+        .position(|(range, state)| *state != LineState::Uncovered && text.offset_to_point(range.start).row == row)
+}
+
+pub fn show_covering_tests(ws: &mut Workspace, cx: &mut Context<Workspace>) {
+    let Some(editor) = ws.active_editor(cx) else { return };
+    let view = editor.read(cx);
+    let Some(stripe) = covered_stripe(view, view.cursor(cx).line as usize, cx) else { return };
+    let path = view.path.clone();
+    ws.show_tool(ToolId::Coverage, cx);
+    ws.coverage().update(cx, |c, cx| c.show_covering_tests(&path, stripe, cx));
 }
 
 /// The balloon text for a coverage tool `config` needs: what is missing and the command Install runs.
@@ -890,6 +1028,18 @@ mod tests {
         assert!(supports(&config("python3.12", &["main.py"])));
         assert!(supports(&config("mvnw.cmd", &["verify"])));
         assert!(!supports(&config("make", &["all"])));
+    }
+
+    #[test]
+    fn narrow_coverage_keeps_file_names_and_both_rates() {
+        let compact = compact_metrics(px(276.), true);
+        assert!(compact);
+        assert!(px(276.) - metric_width(compact) * 2. >= px(144.));
+        assert_eq!(metric_text(32, 34, compact), "94%");
+        assert_eq!(metric_text(1, 300, compact), "<1%");
+        assert_eq!(metric_text(0, 0, compact), "n/a");
+        assert_eq!(metric_text(32, 34, compact_metrics(px(276.), false)), "94% (32/34)");
+        assert_eq!(metric_text(7, 8, compact_metrics(px(480.), true)), "87% (7/8)");
     }
 
     #[test]

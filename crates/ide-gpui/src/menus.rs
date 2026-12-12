@@ -277,6 +277,11 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
         this.show_tool(ToolId::Coverage, cx);
         this.coverage().update(cx, |c, cx| c.pick_import(window, cx))
     });
+    let covered = ws.active_editor(cx).is_some_and(|editor| {
+        let view = editor.read(cx);
+        crate::coverage::covered_stripe(view, view.cursor(cx).line as usize, cx).is_some()
+    });
+    on!(covered, crate::coverage::ShowCoveringTests, |this, _, cx| crate::coverage::show_covering_tests(this, cx));
     let shown = ws.coverage().read(cx);
     on!(shown.active().is_some() && shown.visible(), crate::coverage::HideCoverage, |this, _, cx| {
         this.coverage().update(cx, |c, cx| c.set_visible(false, cx))
@@ -547,8 +552,8 @@ fn tools() -> Vec<MenuItem> {
 /// Items of the Debug menu; the debugger fills it.
 pub fn debug_items() -> Vec<MenuItem> {
     use crate::debug::{
-        AttachToProcess, PauseDebug, ReloadChangedClasses, Resume, RunToCursor, StartDebug, StepInto, StepOut, StepOver,
-        StopDebug, ToggleBreakpoint, ToggleFieldWatchpoint, ViewBreakpoints,
+        AttachToProcess, PauseDebug, ReloadChangedClasses, Resume, RunToCursor, StartDebug, StepInto, StepOut,
+        StepOver, StopDebug, ToggleBreakpoint, ToggleFieldWatchpoint, ToggleMethodBreakpoint, ViewBreakpoints,
     };
     vec![
         MenuItem::action("Debug", StartDebug),
@@ -564,6 +569,7 @@ pub fn debug_items() -> Vec<MenuItem> {
         MenuItem::separator(),
         MenuItem::action("Toggle Breakpoint", ToggleBreakpoint),
         MenuItem::action("Toggle Field Watchpoint", ToggleFieldWatchpoint),
+        MenuItem::action("Toggle Method Breakpoint", ToggleMethodBreakpoint),
         MenuItem::action("View Breakpoints\u{2026}", ViewBreakpoints),
     ]
 }
@@ -606,6 +612,7 @@ pub fn menus() -> Vec<Menu> {
         MenuItem::separator(),
         MenuItem::action("Import Coverage Report\u{2026}", crate::coverage::ImportCoverageReport),
         MenuItem::action("Show Coverage", crate::coverage::ShowCoverage),
+        MenuItem::action("Show Covering Tests", crate::coverage::ShowCoveringTests),
         MenuItem::action("Hide Coverage", crate::coverage::HideCoverage),
         MenuItem::action("Open Heap Snapshot…", crate::debug::OpenHeapSnapshot),
         MenuItem::action("Open Profiler Snapshot\u{2026}", crate::profiler::OpenProfilerSnapshot),

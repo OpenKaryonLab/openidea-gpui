@@ -18,6 +18,50 @@ pub fn package_of(rel: &str) -> Option<(String, String, bool)> {
     Some((parts[..at].join("/"), parts[at + 1].to_owned(), parts[at] == "Tests"))
 }
 
+/// LLDB's function breakpoint spelling for the declaration on a zero-based line. Qualify methods
+/// with their enclosing types, including extensions, to avoid stopping in a different type.
+pub fn method_at(path: &Path, text: &str, row: u32) -> Option<String> {
+    static SYNTAX: std::sync::LazyLock<ide_language::Syntax> = std::sync::LazyLock::new(ide_language::Syntax::new);
+    if path.extension()? != "swift" || text.len() > crate::targets::MAX_SCAN {
+        return None;
+    }
+    let line = text.lines().nth(row as usize)?;
+    if !line.contains("func") {
+        return None;
+    }
+    SYNTAX
+        .with_parsed(&ide_core::LanguageId::new("swift"), text, &|| false, |p| {
+            line.match_indices("func").find_map(|(col, _)| {
+                let point = tree_sitter::Point::new(row as usize, col);
+                let end = tree_sitter::Point::new(row as usize, col + "func".len());
+                let token = p.tree.root_node().descendant_for_point_range(point, end)?;
+                let function = token.parent()?;
+                if token.kind() != "func" || function.kind() != "function_declaration" {
+                    return None;
+                }
+                let name = function.child_by_field_name("name")?;
+                if name.kind() != "simple_identifier" || name.is_missing() {
+                    return None;
+                }
+                let mut names = vec![text.get(name.byte_range())?.trim_matches('`')];
+                for node in std::iter::successors(function.parent(), |n| n.parent()) {
+                    match node.kind() {
+                        "function_body" | "lambda_literal" => return None,
+                        "class_declaration" => {
+                            let ty = text.get(node.child_by_field_name("name")?.byte_range())?;
+                            names.push(ty.split('<').next()?.trim_matches('`'));
+                        }
+                        _ => {}
+                    }
+                }
+                names.reverse();
+                Some(names.join("."))
+            })
+        })
+        .ok()
+        .flatten()
+}
+
 /// Blanks string literals and drops a line comment, so braces and attributes inside them do not count.
 fn code(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
@@ -476,6 +520,31 @@ fn xcrun_find(tool: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn swift_method_breakpoints_use_qualified_names_only_on_func_lines() {
+        let src = r#"// func comment() {}
+struct Holder {
+    class Worker {
+        static func `default`(_ value: String) -> String {
+            func local() {}
+            return "func string()"
+        }
+    }
+}
+extension Holder.Worker {
+    func start() {}
+}
+func launch() {}"#;
+        let path = Path::new("App.swift");
+        assert_eq!(method_at(path, src, 3).as_deref(), Some("Holder.Worker.default"));
+        assert_eq!(method_at(path, src, 10).as_deref(), Some("Holder.Worker.start"));
+        assert_eq!(method_at(path, src, 12).as_deref(), Some("launch"));
+        for row in [0, 1, 4, 5, 9, 13] {
+            assert_eq!(method_at(path, src, row), None);
+        }
+        assert_eq!(method_at(Path::new("App.go"), src, 3), None);
+    }
 
     #[test]
     fn package_actions_run_in_the_manifests_folder() {

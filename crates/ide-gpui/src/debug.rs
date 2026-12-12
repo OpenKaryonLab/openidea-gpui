@@ -74,6 +74,7 @@ actions!(
         OpenHeapSnapshot,
         ToggleBreakpoint,
         ToggleFieldWatchpoint,
+        ToggleMethodBreakpoint,
         StartDebug,
         AttachToProcess,
         StepOver,
@@ -2151,6 +2152,24 @@ impl Debugger {
         }
     }
 
+    /// Set or remove a function breakpoint on the Swift declaration at the caret.
+    pub fn toggle_method_breakpoint(&mut self, cx: &mut Context<Self>) {
+        let workspace = self.workspace.as_ref();
+        let Some(view) = workspace.and_then(|w| w.read_with(cx, |w, cx| w.active_editor(cx)).ok().flatten()) else {
+            return;
+        };
+        let method = view.read_with(cx, |v, cx| crate::swift::method_at(&v.path, &v.text(cx), v.cursor(cx).line));
+        if let Some(name) = method {
+            self.breakpoints.update(cx, |b, cx| {
+                if let Some(i) = b.functions().iter().position(|f| f.name == name) {
+                    b.remove_function(i, cx);
+                } else {
+                    b.add_function(&name, cx);
+                }
+            });
+        }
+    }
+
     /// A watchpoint on the Java or Kotlin field the caret's line declares: it stops where the field is assigned.
     pub fn toggle_field_watchpoint(&mut self, cx: &mut Context<Self>) {
         let workspace = self.workspace.as_ref();
@@ -2830,6 +2849,8 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
     }
     on!(editor, ToggleBreakpoint, |d, cx| d.toggle_at_cursor(cx));
     on!(editor, ToggleFieldWatchpoint, |d, cx| d.toggle_field_watchpoint(cx));
+    let swift = ws.active_editor(cx).is_some_and(|v| v.read(cx).language.as_str() == "swift");
+    on!(swift, ToggleMethodBreakpoint, |d, cx| d.toggle_method_breakpoint(cx));
     if ws.project().is_some() {
         let debugger = debugger.clone();
         root = root.on_action(cx.listener(move |_, _: &AttachToProcess, window, cx| {

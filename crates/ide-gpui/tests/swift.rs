@@ -325,6 +325,18 @@ fn open_main(rig: &mut Rig) -> PathBuf {
 }
 
 #[gpui_kit::test]
+fn swift_method_breakpoints_toggle_at_the_caret(cx: &mut TestAppContext) {
+    let mut rig = common::rig_with(cx, &[("Sources/App/main.swift", b"struct App { static func start() {} }")]);
+    open_main(&mut rig);
+    let dbg = debugger(&rig);
+    let bps = rig.ws.read_with(&rig.cx, |w, _| w.breakpoints().clone());
+    rig.cx.update(|_, cx| dbg.update(cx, |d, cx| d.toggle_method_breakpoint(cx)));
+    assert_eq!(bps.read_with(&rig.cx, |b, _| b.functions()[0].name.clone()), "App.start");
+    rig.cx.update(|_, cx| dbg.update(cx, |d, cx| d.toggle_method_breakpoint(cx)));
+    assert!(bps.read_with(&rig.cx, |b, _| b.functions().is_empty()));
+}
+
+#[gpui_kit::test]
 fn swiftlint_findings_show_in_the_editor_and_problems_and_follow_edits(cx: &mut TestAppContext) {
     if !has_swiftlint() {
         return;
