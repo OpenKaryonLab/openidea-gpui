@@ -2030,15 +2030,21 @@ impl DocView {
             // The backend holds `\n` only; the editor is fixed up below. Edits arrive from the highest
             // offset down, so the lines the paste adds do not move the offsets still to come.
             let insert = ide_text::normalize_line_endings(&insert);
+            // Only matched JSX tags follow each other. Capture the deleted text before updating the mirror.
+            if !own
+                && event.edits().len() == 1
+                && crate::jsxtags::is_jsx(&self.language)
+                && !self.sync.has_echoes()
+                && let Some(deleted) = self.sync.byte_slice(edit.start_byte..edit.old_end_byte)
+            {
+                typed = Some((edit.start_byte, deleted, insert.to_string()));
+            }
             if self.sync.local_edit(edit.start_byte, edit.old_end_byte, &insert) {
                 if self.host_undo {
                     self.state.update(cx, |s, _| s.clear_history());
                 } else {
                     self.refactor = None;
                 }
-            }
-            if !own && event.edits().len() == 1 {
-                typed = Some((edit.start_byte, edit.old_end_byte, insert.to_string()));
             }
             if !own
                 && event.edits().len() == 1
@@ -2060,8 +2066,8 @@ impl DocView {
             let range = units(&text, span.start)..units(&text, span.end);
             self.state.update(cx, |s, cx| s.replace_text_in_range(Some(range), &indent, window, cx));
         }
-        if let Some((start, old_end, inserted)) = typed {
-            self.follow_tags(start, old_end, &inserted, window, cx);
+        if let Some((start, deleted, inserted)) = typed {
+            self.follow_tags(start, &deleted, &inserted, window, cx);
         }
         if let Some(after) = last
             && pasted_cr
@@ -2108,12 +2114,12 @@ impl DocView {
     fn follow_tags(
         &mut self,
         start: usize,
-        old_end: usize,
+        deleted: &str,
         inserted: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.read_only || self.snippet.is_some() || self.rename_active() || !crate::jsxtags::is_jsx(&self.language) {
+        if self.read_only || self.snippet.is_some() || self.rename_active() {
             return;
         }
         let (text, caret) = {
@@ -2137,7 +2143,7 @@ impl DocView {
                 Ok(project) => project.settings.read_effective(read),
                 Err(_) => self.backend.host.global_settings.read_effective(read),
             };
-            on.then(|| crate::jsxtags::rename_partner(lang, &text, start, end, old_end - start)).flatten()
+            on.then(|| crate::jsxtags::rename_partner(lang, &text, start, end, deleted)).flatten()
         });
         let Some(f) = follow else { return };
         let caret = f.caret.unwrap_or_else(|| {
