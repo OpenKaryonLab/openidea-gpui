@@ -334,7 +334,13 @@ fn the_log_has_a_graph_loads_pages_on_scroll_and_filters(cx: &mut TestAppContext
     });
     wait(&mut rig, &git, "the first page and its graph", |g| g.log.len() == 50 && g.graph.len() == 50);
     let panel = rig.ws.read_with(&rig.cx, |w, _| w.log_panel());
-    rig.cx.update(|_, cx| panel.update(cx, |p, _| p.scroll_to_row(49)));
+    // The scroll handle defers scrolling until the next frame. Request it explicitly
+    // so that loading the next page does not rely on another Git update.
+    rig.cx.update(|window, cx| {
+        panel.update(cx, |p, _| p.scroll_to_row(49));
+        window.refresh();
+    });
+    rig.cx.run_until_parked();
     wait(&mut rig, &git, "the next page from the scroll", |g| g.log.len() > 50 && g.graph.len() == g.log.len());
     git.read_with(&rig.cx, |g, _| {
         assert_eq!(g.log.len(), 64);
