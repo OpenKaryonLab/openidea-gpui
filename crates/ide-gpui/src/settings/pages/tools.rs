@@ -32,6 +32,8 @@ pub(super) fn pages(cx: &App) -> Vec<PageSpec> {
                 vec![
                     Opt::text("terminal.shellPath", "Shell path")
                         .hint("Empty: the login shell. Applies to new tabs; not in an untrusted project."),
+                    Opt::toggle("terminal.shellIntegration", "Shell integration")
+                        .hint("New bash, zsh and fish tabs report their working directory and command status."),
                     Opt::toggle("terminal.mouseReporting", "Mouse reporting")
                         .hint("Clicks and the wheel go to programs that ask for them; Shift keeps them for selection."),
                     Opt::toggle("terminal.copyOnSelection", "Copy to clipboard on selection"),
@@ -455,7 +457,10 @@ mod tests {
         assert_eq!(configs[0], serde_json::from_value(current[0].clone()).unwrap(), "the shown one is kept whole");
         let new = &configs[1];
         assert_eq!((new.name.as_str(), new.port), ("new.example", Some(2200)));
-        assert!(new.id.starts_with("ssh-") && !["ssh-1", "ssh-2"].contains(&new.id.as_str()), "a deleted id is not reused");
+        assert!(
+            new.id.starts_with("ssh-") && !["ssh-1", "ssh-2"].contains(&new.id.as_str()),
+            "a deleted id is not reused"
+        );
         assert_eq!(new.auth, ide_core::remote_settings::SshAuth::KeyPair);
         assert_ne!(configs[2].id, new.id);
         assert_eq!(configs[2].port, None, "not a port: the default");

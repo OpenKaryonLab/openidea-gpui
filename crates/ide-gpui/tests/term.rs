@@ -840,3 +840,39 @@ fn the_scrollback_setting_bounds_the_history(cx: &mut TestAppContext) {
     s.feed(&lines);
     assert_eq!(s.view.read_with(&s.cx, |v, _| v.history()), 100);
 }
+#[cfg(unix)]
+#[gpui_kit::test]
+fn applying_a_terminal_shell_starts_the_next_tab_without_replacing_the_running_one(cx: &mut TestAppContext) {
+    use ide_gpui::settings::{Draft, PageScope};
+    if !std::path::Path::new("/bin/bash").is_file() {
+        return;
+    }
+    let mut rig = rig(cx);
+    let apply_shell = |rig: &mut Rig, shell: &str| {
+        let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+        let draft = rig.cx.update(|_, cx| cx.new(|_| Draft::new(backend)));
+        let complete = Rc::new(std::cell::Cell::new(None));
+        let flag = complete.clone();
+        rig.cx.update(|window, cx| {
+            draft.update(cx, |d, cx| d.set("terminal.shellPath", serde_json::json!(shell), PageScope::Global, cx));
+            let apply = Draft::apply(&draft, window, cx);
+            window.spawn(cx, async move |_| flag.set(Some(apply.await))).detach();
+        });
+        rig.until("saving the new shell", |_| complete.get().is_some());
+        assert_eq!(complete.get(), Some(true));
+    };
+    apply_shell(&mut rig, "/bin/sh");
+    let panel = shown_panel(&mut rig);
+    let first = view(&rig, &panel);
+    type_line(&mut rig, &first, r#"printf 'first-%s\n' "${0##*/}""#);
+    wait_text(&mut rig, &first, "first-sh");
+    apply_shell(&mut rig, "/bin/bash");
+    rig.cx.update(|window, cx| panel.update(cx, |p, cx| p.new_tab(None, window, cx)));
+    rig.until("second shell", |cx| panel.read_with(cx, |p, _| p.terminal_id(1).is_some()));
+    let second = view(&rig, &panel);
+    assert_ne!(first, second);
+    type_line(&mut rig, &second, r#"printf 'second-%s\n' "${0##*/}""#);
+    wait_text(&mut rig, &second, "second-bash");
+    type_line(&mut rig, &first, r#"printf 'still-%s\n' "${0##*/}""#);
+    wait_text(&mut rig, &first, "still-sh");
+}

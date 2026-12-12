@@ -431,6 +431,23 @@ fn switching_tabs_saves_the_edited_file_only_with_save_on_tab_switch(cx: &mut Te
     assert_eq!(std::fs::read_to_string(rig.project().join("c.txt")).unwrap(), "c\n");
 }
 
+#[gpui_kit::test]
+fn shell_integration_is_opt_in_for_new_terminal_tabs(cx: &mut TestAppContext) {
+    let mut rig = common::rig_with(cx, &[]);
+    let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    let root = rig.project();
+    let tab = || ide_gpui::term::tab_options(&backend.effective().terminal, &root, None, None, 80, 24);
+    let config = rig.dir.path().join("config");
+    let persisted = || ide_workspace::SettingsStore::load(&config, Some(&root)).effective().terminal.shell_integration;
+    let first = tab();
+    assert!(!first.shell_integration && !persisted());
+    apply(&mut rig, &[("terminal.shellIntegration", json!(true))]);
+    assert!(tab().shell_integration && persisted());
+    assert!(!first.shell_integration);
+    apply(&mut rig, &[("terminal.shellIntegration", json!(false))]);
+    assert!(!tab().shell_integration && !persisted());
+}
+
 fn debugger_launches(cx: &mut TestAppContext) -> Vec<Json> {
     let mut launches = Vec::new();
     let mut rig = common::rig(cx);

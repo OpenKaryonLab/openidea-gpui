@@ -738,7 +738,7 @@ impl Default for TerminalSettings {
             paste_on_middle_click: true,
             right_click_paste: false,
             override_ide_shortcuts: true,
-            shell_integration: true,
+            shell_integration: false,
             highlight_hyperlinks: true,
             run_commands_using_ide: true,
             option_as_meta: false,

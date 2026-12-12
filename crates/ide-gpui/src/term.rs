@@ -1376,8 +1376,7 @@ pub fn tab_options(
         env: settings.env.clone(),
         cols,
         rows,
-        // Turning it on for every tab changes the default behaviour: left for a maintainer's decision.
-        shell_integration: false,
+        shell_integration: settings.shell_integration,
     }
 }
 
@@ -2293,6 +2292,7 @@ mod tests {
     fn a_new_tab_takes_the_configured_shell_directory_and_environment_unless_the_tab_names_its_own() {
         let settings = TerminalSettings {
             shell_path: "/bin/bash".into(),
+            shell_integration: true,
             start_directory: "sub".into(),
             env: [("A".to_owned(), "1".to_owned())].into(),
             ..Default::default()
@@ -2300,6 +2300,7 @@ mod tests {
         let root = Path::new("/p");
         let options = tab_options(&settings, root, None, None, 80, 24);
         assert_eq!(options.shell.as_deref(), Some("/bin/bash"));
+        assert!(options.shell_integration);
         assert_eq!(options.cwd.0, PathBuf::from("/p/sub"));
         assert_eq!(options.env.get("A").map(String::as_str), Some("1"));
 
@@ -2308,5 +2309,6 @@ mod tests {
         assert_eq!(options.cwd.0, PathBuf::from("/elsewhere"));
         let plain = tab_options(&TerminalSettings::default(), root, None, None, 80, 24);
         assert_eq!((plain.shell, plain.cwd.0), (None, PathBuf::from("/p")));
+        assert!(!plain.shell_integration);
     }
 }

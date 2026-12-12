@@ -10,6 +10,7 @@ mod editor;
 pub mod files;
 mod go;
 mod java;
+mod profiles;
 mod python;
 mod ruby;
 mod rust;
@@ -17,6 +18,7 @@ pub mod templates;
 mod toolchain_download;
 mod tools;
 mod typescript;
+mod updates;
 mod vcs;
 
 use super::{Draft, Registry};
@@ -63,6 +65,7 @@ pub(super) fn ensure_builtins(cx: &mut App) {
     builtins.extend(python::pages());
     builtins.extend(ruby::pages());
     builtins.extend(tools::pages(cx));
+    builtins.push(updates::page());
     let registry = cx.default_global::<Registry>();
     for page in builtins {
         if !registry.pages.iter().any(|p| p.id == page.id) {
