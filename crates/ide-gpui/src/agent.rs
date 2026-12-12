@@ -198,6 +198,8 @@ fn image_element(image: &AgentImage) -> Option<Img> {
     Some(img(Arc::new(Image::from_bytes(format, bytes))).h_full().object_fit(ObjectFit::Contain))
 }
 
+const HANDOFF_ICON: &str = "chevron-right";
+
 /// A toolbar button showing `icon`, with tooltip `tip`.
 fn icon_button(id: &'static str, icon: &'static str, tip: &'static str, cx: &App) -> Stateful<Div> {
     let p = theme::palette(cx);
@@ -2002,7 +2004,7 @@ impl Render for AgentPanel {
                         .child(div().flex_1().min_w_0().truncate().text_color(p.fg_strong).child(task.title.clone()))
                         .when(self.pinned.is_none() && self.entries.contains_key(&task.id), |d| {
                             d.child(
-                                icon_button("agent-handoff", "arrow-right", "Hand off to another agent", cx)
+                                icon_button("agent-handoff", HANDOFF_ICON, "Hand off to another agent", cx)
                                     .on_click(cx.listener(|this, _, window, cx| this.review_attempt(window, cx))),
                             )
                         })
@@ -2336,6 +2338,11 @@ impl Render for AgentPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handoff_uses_a_bundled_icon() {
+        assert!(crate::icons::known(HANDOFF_ICON));
+    }
 
     #[test]
     fn only_the_last_shown_conversations_stay_in_memory() {

@@ -182,7 +182,7 @@ impl AgentPanel {
     }
 
     fn project_root(&self) -> Option<std::path::PathBuf> {
-        self.tasks.iter().find_map(|t| t.project_root.as_ref().map(|r| r.0.clone())).or_else(|| self.cwd())
+        self.import.as_ref()?.project.upgrade().map(|p| p.root.clone())
     }
 
     /// The listed sessions (the batch's own while it runs).
@@ -445,7 +445,8 @@ impl AgentPanel {
                         .when(!place.is_empty(), |d| {
                             d.child(
                                 div()
-                                    .max_w(px(140.))
+                                    .min_w_0()
+                                    .max_w(relative(0.22))
                                     .truncate()
                                     .text_size(metrics::fs_small())
                                     .text_color(p.fg_muted)
