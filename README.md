@@ -147,11 +147,11 @@ git tag v0.1.2
 git push origin v0.1.2
 ```
 
-3. The workflow checks that the tag matches the crate version, builds the macOS arm64 DMG (app bundle with its icon, ad-hoc signed, by `packaging/macos/bundle.sh`) and the Linux x86_64 tarball (`packaging/linux/package.sh`), writes a `.sha256` for each, and publishes the GitHub Release with the version's `CHANGELOG.md` section as notes (or the tag message when there is none). A tag with a suffix, such as `v0.1.2-rc.1`, makes a prerelease.
+3. The workflow checks that the tag matches the crate version, builds the macOS arm64 DMG (app bundle with its icon, by `packaging/macos/bundle.sh`) and the Linux x86_64 tarball (`packaging/linux/package.sh`), writes a `.sha256` for each, and publishes the GitHub Release with the version's `CHANGELOG.md` section as notes (or the tag message when there is none). A tag with a suffix, such as `v0.1.2-rc.1`, makes a prerelease.
 
 Run by hand (Actions > Release > Run workflow), it builds the chosen branch or tag: with an empty release tag it is a dry run and the files are kept as workflow artifacts only; with a release tag it uploads the files into that release, and makes it as a draft when it does not exist yet. Running it again for a published release replaces its files and keeps its notes.
 
-`packaging/macos/bundle.sh` supports Developer ID signing and notarization (see above), but the release workflow does not pass the secrets yet; it lists the ones it needs next to the bundle step.
+To enable Developer ID signing, add the repository secrets `APPLE_CERT_P12` (base64 of the Developer ID Application certificate and private key exported as a .p12), `APPLE_CERT_PASSWORD`, `APPLE_ID`, `APPLE_TEAM_ID` and `APPLE_APP_PASSWORD` (an app-specific password). Restrict release tag creation to trusted maintainers and set the Actions variable `MACOS_SIGN_RELEASE` to `true`. A signed release must run from the matching tag. The workflow imports the certificate into a temporary keychain and verifies both stapled tickets before uploading. Missing credentials or a rejected submission fail the release. Dry runs and builds with signing disabled use ad hoc signing.
 
 ## Data locations
 

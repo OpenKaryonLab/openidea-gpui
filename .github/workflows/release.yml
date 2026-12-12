@@ -44,8 +44,14 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - id: version
+        env:
+          SIGN_RELEASE: ${{ vars.MACOS_SIGN_RELEASE }}
         run: |
           set -euo pipefail
+          if [[ "$SIGN_RELEASE" == true && -n "$TAG" && "$GITHUB_REF" != "refs/tags/$TAG" ]]; then
+            echo "::error::run a signed release from the matching tag"
+            exit 1
+          fi
           version=$(awk '/^version *=/{gsub(/[" ]/,"",$3);print $3;exit}' crates/ide-gpui/Cargo.toml)
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "ide-gpui $version, release tag '${TAG}'"
@@ -70,19 +76,20 @@ jobs:
           save-cache: ${{ github.ref == 'refs/heads/main' }}
       - name: Build
         run: cargo build --release --locked -p ide-gpui -p ide-host --bin openidea-gpui --bin openidea-server
-      # TODO: Developer ID signing and notarization. Until then bundle.sh signs ad hoc and users
-      # clear the quarantine flag (README, Install). Secrets to add to the repository:
-      #   APPLE_CERT_P12           base64 of the "Developer ID Application" certificate with its key (.p12)
-      #   APPLE_CERT_PASSWORD      password of that .p12
-      #   APPLE_ID                 Apple ID email that submits for notarization
-      #   APPLE_TEAM_ID            the 10-character team ID
-      #   APPLE_APP_PASSWORD       app-specific password of APPLE_ID for notarytool
-      # Steps, each skipped while APPLE_CERT_P12 is empty: import the .p12 into a temporary keychain;
-      # sign with "Developer ID Application: … (TEAM_ID)" with --options runtime --timestamp instead of
-      # `-` in bundle.sh; `xcrun notarytool submit <dmg> --apple-id … --team-id … --password … --wait`;
-      # `xcrun stapler staple` the DMG, then write its .sha256 again.
-      - name: App bundle and DMG
+      - name: App bundle and DMG (ad hoc)
+        if: vars.MACOS_SIGN_RELEASE != 'true' || env.TAG == ''
         run: packaging/macos/bundle.sh --dmg
+      - name: Sign, notarize and verify the app and DMG
+        if: vars.MACOS_SIGN_RELEASE == 'true' && env.TAG != '' && github.ref_type == 'tag' && github.ref_name == env.TAG
+        env:
+          APPLE_CERT_P12: ${{ secrets.APPLE_CERT_P12 }}
+          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: bash .github/scripts/sign-macos.sh
+      - name: Check the bundled remote server
+        run: '"dist/OpenIDEA GPUI.app/Contents/MacOS/openidea-server" --version'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: macos-arm64
@@ -149,6 +156,8 @@ jobs:
           ls -l
           sha256sum -c ./*.sha256
       - name: Notes
+        env:
+          SIGN_RELEASE: ${{ vars.MACOS_SIGN_RELEASE }}
         run: |
           set -euo pipefail
           tag_version=${TAG#v}
@@ -160,11 +169,16 @@ jobs:
           if [ -z "$(tr -d '[:space:]' < notes.md)" ]; then
             echo "OpenIDEA GPUI $tag_version." > notes.md
           fi
+          if [[ "$SIGN_RELEASE" == true ]]; then
+            macos_install='The app and DMG are signed with Developer ID and notarized. Verify the installed app with `xcrun stapler validate "/Applications/OpenIDEA GPUI.app"` and `spctl --assess --type execute --verbose "/Applications/OpenIDEA GPUI.app"`.'
+          else
+            macos_install='This build is signed ad hoc. After the first launch, close the warning and choose System Settings > Privacy & Security > Open Anyway.'
+          fi
           cat >> notes.md <<EOF
 
           ## Install
 
-          - macOS (Apple Silicon): download \`OpenIDEA-GPUI-$VERSION-macos-arm64.dmg\` and its \`.sha256\`, check it with \`shasum -a 256 -c OpenIDEA-GPUI-$VERSION-macos-arm64.dmg.sha256\` and drag the app to Applications. The app is signed ad hoc and not notarized: open it once, close the warning, then System Settings > Privacy & Security > Open Anyway, or run \`xattr -dr com.apple.quarantine "/Applications/OpenIDEA GPUI.app"\`.
+          - macOS (Apple Silicon): download \`OpenIDEA-GPUI-$VERSION-macos-arm64.dmg\` and its \`.sha256\`, check it with \`shasum -a 256 -c OpenIDEA-GPUI-$VERSION-macos-arm64.dmg.sha256\` and drag the app to Applications. $macos_install
           - Linux (x86_64): download \`OpenIDEA-GPUI-$VERSION-linux-x86_64.tar.gz\` and its \`.sha256\`, check it with \`sha256sum -c OpenIDEA-GPUI-$VERSION-linux-x86_64.tar.gz.sha256\`, unpack it and run \`./install.sh\` in the folder (or start \`./openidea-gpui\` from there).
           EOF
           cat notes.md
