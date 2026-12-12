@@ -2164,6 +2164,14 @@ impl DebugManager {
                 };
             }
         };
+        // fwcd 0.4.4 reports unsupported expressions as a successful, untyped "unknown".
+        // Only try a read-only JDWP frame inspection, never execute the expression again.
+        if session.adapter == kotlin::ADAPTER
+            && body == json!({"result": "unknown", "variablesReference": 0})
+            && let Some(Ok(read)) = kotlin_frames::evaluate(&session, frame_id, &expression).await
+        {
+            return Ok(read);
+        }
         let result = Variable {
             name: expression.clone(),
             value: body.get("result").and_then(Value::as_str).unwrap_or_default().to_owned(),

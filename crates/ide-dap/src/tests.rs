@@ -175,6 +175,7 @@ struct Script {
     steps_stop: bool,
     /// Refuse `evaluate` (kotlin-debug-adapter evaluates little).
     refuse_evaluate: bool,
+    evaluate_reply: Option<Value>,
     /// Send `invalidated { areas: ["variables"] }` right after the first `stopped` event.
     invalidated_after_stop: bool,
     /// On `threads`: stop again on thread 2 first, then answer with thread 1 of the earlier stop.
@@ -252,6 +253,7 @@ impl Default for Script {
             refuse_next: false,
             steps_stop: false,
             refuse_evaluate: false,
+            evaluate_reply: None,
             invalidated_after_stop: false,
             stop_during_threads: false,
             frame_name: None,
@@ -611,6 +613,7 @@ async fn fake_adapter<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(stream
             "evaluate" if script.refuse_evaluate => send!(
                 json!({"type": "response", "request_seq": msg["seq"], "command": "evaluate", "success": false, "message": "unsupported expression"})
             ),
+            "evaluate" if script.evaluate_reply.is_some() => ok!(msg, script.evaluate_reply),
             "evaluate" => ok!(msg, json!({"result": "42", "type": "int", "variablesReference": 0})),
             "readMemory" => {
                 let args = &msg["arguments"];
@@ -3873,6 +3876,33 @@ async fn a_kotlin_step_goes_on_through_hidden_code_and_stops_once() {
     }
     assert_eq!(requests(&h, "next").len(), 2);
     h.manager.stop(id).await.unwrap();
+}
+
+#[tokio::test]
+async fn only_fwcds_untyped_unknown_uses_the_frame_without_reissuing_evaluate() {
+    let project = tempfile::tempdir().unwrap();
+    let unknown = json!({"result": "unknown", "variablesReference": 0});
+    for (fwcd, reply, expression, expected, reads) in [
+        (true, unknown.clone(), "prices.sum()", "12", 1),
+        (true, unknown.clone(), "basket.total", "unknown", 1),
+        (false, unknown.clone(), "prices.sum()", "unknown", 0),
+        (true, json!({"type":"String","result":"unknown","variablesReference":0}), "prices.sum()", "unknown", 0),
+        (true, json!({"result":"unknown","variablesReference":5}), "prices.sum()", "unknown", 0),
+    ] {
+        let h = harness(Script { evaluate_reply: Some(reply), ..Script::default() });
+        let config =
+            if fwcd { kotlin_attach(project.path(), "127.0.0.1", 5005) } else { kotlin_lsp_attach(project.path()) };
+        let id = h.start(config).await.unwrap();
+        let jvm = Arc::new(KotlinStandIn::default());
+        h.manager.session(id).unwrap().kotlin.install(jvm.clone());
+        h.wait_event(|e| matches!(e, DebugEvent::Stopped { .. })).await;
+        let frames = h.manager.stack_trace(id, 1).await.unwrap();
+        let value = h.manager.evaluate(id, Some(frames[1].id), expression.into()).await.unwrap();
+        assert_eq!(value.value, expected);
+        assert_eq!(jvm.asked.lock().len(), reads);
+        assert_eq!(requests(&h, "evaluate").len(), 1);
+        h.manager.stop(id).await.unwrap();
+    }
 }
 
 #[tokio::test]
