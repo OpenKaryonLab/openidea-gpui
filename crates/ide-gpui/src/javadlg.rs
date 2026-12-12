@@ -235,13 +235,16 @@ fn next(refactored: ServerRefactored) -> Next {
     if let Some(text) = fatal(&refactored.problems) {
         return Next::Fail(text.to_owned());
     }
-    let Some(edit) = refactored.edit.filter(|e| !e.files.is_empty()) else {
-        return Next::Fail("Nothing to change".into());
-    };
-    let found = conflicts(&refactored.problems);
-    match refactored.confirmation {
-        Some(token) if !found.is_empty() => Next::Confirm(found, token),
-        _ => Next::Apply(edit),
+    // Kotlin's name-based caller search returns the edit only after the user confirms the warning.
+    if let Some(token) = refactored.confirmation {
+        let found = conflicts(&refactored.problems);
+        if !found.is_empty() {
+            return Next::Confirm(found, token);
+        }
+    }
+    match refactored.edit {
+        Some(edit) if !edit.files.is_empty() => Next::Apply(edit),
+        _ => Next::Fail("Nothing to change".into()),
     }
 }
 
@@ -795,4 +798,36 @@ fn row_button(
         .when(enabled, |b| b.cursor_pointer().hover(|d| d.bg(p.toolbar_hover)))
         .when(!enabled, |b| b.opacity(0.4))
         .child(crate::icons::icon(icon, metrics::ICON, cx))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Next, next};
+    use ide_lsp::types::{ProblemSeverity, RefactoringProblem, ServerRefactored};
+
+    #[test]
+    fn kotlin_signature_warns_before_the_host_returns_an_edit() {
+        let mut reply = ServerRefactored {
+            problems: vec![RefactoringProblem {
+                severity: ProblemSeverity::Warning,
+                message: "Calls were found by name".into(),
+            }],
+            confirmation: Some("by-name".into()),
+            edit: None,
+        };
+        let Next::Confirm(messages, token) = next(reply.clone()) else {
+            panic!("the warning needs an explicit decision before applying changes");
+        };
+        assert_eq!(messages, ["Calls were found by name"]);
+        assert_eq!(token, "by-name");
+
+        reply
+            .problems
+            .push(RefactoringProblem { severity: ProblemSeverity::Fatal, message: "Invalid signature".into() });
+        assert!(matches!(next(reply.clone()), Next::Fail(message) if message == "Invalid signature"));
+
+        reply.problems.clear();
+        reply.confirmation = None;
+        assert!(matches!(next(reply), Next::Fail(message) if message == "Nothing to change"));
+    }
 }
