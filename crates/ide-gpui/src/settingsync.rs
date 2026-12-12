@@ -33,7 +33,7 @@ pub fn changed(backend: &Backend, cx: &mut App) {
 
 fn schedule(backend: &Backend, always: bool, cx: &mut App) {
     let Some(settings) = Backend::settings(cx) else { return };
-    let repository = settings.settings_sync.repository.trim().to_owned();
+    let repository = ide_host::ops::settings_sync::destination(&settings.settings_sync);
     if !settings.settings_sync.auto || repository.is_empty() {
         cx.default_global::<AutoSync>().due = None;
         return;
@@ -45,10 +45,10 @@ fn schedule(backend: &Backend, always: bool, cx: &mut App) {
             backend.call(cx, move |host, _| async move {
                 tokio::task::spawn_blocking(move || {
                     use ide_host::ops::settings_sync as sync;
-                    if !always && !sync::has_local_settings_changes(&host)? {
+                    if !always && !sync::has_local_native_changes(&host)? {
                         return Ok(None);
                     }
-                    sync::sync_settings_only(&host, &repository, None, false).map(Some)
+                    sync::sync_native(&host, &repository, None, false).map(Some)
                 })
                 .await
                 .map_err(|e| ide_core::IdeError::invalid(e.to_string()))?

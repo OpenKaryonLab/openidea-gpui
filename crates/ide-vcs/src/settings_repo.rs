@@ -139,6 +139,19 @@ impl SettingsRepo {
         files: &BTreeMap<String, String>,
         message: &str,
     ) -> IdeResult<String> {
+        let commit = self.publish_pending(branch, files, message)?;
+        self.mark_synced(&commit)?;
+        Ok(commit)
+    }
+
+    /// Push the commit without advancing this machine's merge base. A caller that also
+    /// writes local settings must call mark_synced only after those writes succeed.
+    pub fn publish_pending(
+        &self,
+        branch: &SettingsBranch,
+        files: &BTreeMap<String, String>,
+        message: &str,
+    ) -> IdeResult<String> {
         let index = self.dir.join("openidea-sync.index");
         let env = [("GIT_INDEX_FILE", index.as_os_str())];
         let _ = std::fs::remove_file(&index);
@@ -172,7 +185,6 @@ impl SettingsRepo {
             }
             return Err(crate::cli::failure(&["push"], &out.stderr, &out.stdout, out.code));
         }
-        self.mark_synced(&commit)?;
         Ok(commit)
     }
 }
@@ -204,7 +216,11 @@ mod tests {
         assert_eq!(seen.commit.as_deref(), Some(first.as_str()));
         assert_eq!(b.files(&first, &["editor.json".into(), "keymaps.json".into()]).unwrap(), files);
         let keymaps = BTreeMap::from([("keymaps.json".to_owned(), "{}\n".to_owned())]);
-        b.publish(&seen, &keymaps, "Sync settings").unwrap();
+        let next = b.publish_pending(&seen, &keymaps, "Sync settings").unwrap();
+        assert_eq!(b.synced(), None, "publishing alone cannot acknowledge the local write");
+        assert_eq!(b.fetch().unwrap().commit.as_ref(), Some(&next));
+        b.mark_synced(&next).unwrap();
+        assert_eq!(b.synced(), Some(next));
 
         // `a` still believes `first` is the tip.
         let stale = SettingsBranch { name: "main".into(), commit: Some(first) };

@@ -110,10 +110,16 @@ pub(super) fn pages(cx: &App) -> Vec<PageSpec> {
             ])),
         PageSpec::new("tools.settingsSync", groups::TOOLS, "Settings Sync")
             .order(90)
-            .keywords(&["sync", "repository", "backup settings", "share settings"])
+            .keywords(&["sync", "repository", "backup settings", "share settings", "WebDAV"])
             .section(Section::plain(vec![
+                Opt::toggle("settingsSync.useWebdav", "Use WebDAV instead of Git")
+                    .hint("Switching keeps the Git repository and WebDAV account."),
                 Opt::text("settingsSync.repository", "Repository URL")
                     .hint("A Git repository the settings are pushed to and pulled from; empty turns sync off. No login or token in the URL: git's credential helper or SSH keys sign in."),
+                Opt::text("settingsSync.webdavUrl", "WebDAV URL")
+                    .hint("HTTPS file URL or folder ending in /. Apply before checking the connection."),
+                Opt::text("settingsSync.webdavLogin", "WebDAV login"),
+                Opt::custom("WebDAV password", &["check connection"], webdav_password),
                 Opt::toggle("settingsSync.auto", "Sync automatically")
                     .hint("On startup and a few seconds after a setting changes; Sync Now answers a first-sync question."),
             ]))
@@ -127,7 +133,12 @@ pub(super) fn pages(cx: &App) -> Vec<PageSpec> {
                     Opt::toggle("settingsSync.other", "System settings"),
                 ],
             ))
-            .section(Section::plain(vec![Opt::custom("Sync now", &["sync now", "push settings"], render_sync)])),
+            .section(Section::plain(vec![Opt::custom("Sync now", &["sync now", "push settings"], render_sync)]))
+            .section(Section::plain(vec![Opt::custom(
+                "Import and Export Settings",
+                &["export settings", "import settings", "profile", "backup", "OpenIDEA"],
+                super::profiles::render,
+            )])),
     ]
 }
 
@@ -246,6 +257,7 @@ struct SyncState {
     needs_choice: bool,
     /// The repository that asked for the choice.
     repository: String,
+    review: Option<String>,
 }
 
 impl SyncState {
@@ -257,7 +269,66 @@ impl SyncState {
 impl Global for SyncState {}
 
 fn current_repository(cx: &App) -> String {
-    crate::backend::Backend::settings(cx).map(|s| s.settings_sync.repository.trim().to_owned()).unwrap_or_default()
+    crate::backend::Backend::settings(cx)
+        .map(|s| ide_host::ops::settings_sync::destination(&s.settings_sync))
+        .unwrap_or_default()
+}
+
+/// Passwords never enter Draft, the settings layer or the sync payload. A changed account gets
+/// a fresh masked input. Only an explicit connection check can save it to the credential store.
+fn webdav_password(draft: &Entity<Draft>, _: PageScope, window: &mut Window, cx: &mut App) -> AnyElement {
+    let current = current_repository(cx);
+    let d = draft.read(cx);
+    if current.is_empty() || d.saved("settingsSync.useWebdav", PageScope::Global) != true || d.modified() {
+        return div().child(crate::locale::text("Enable WebDAV and apply the URL and login first.")).into_any_element();
+    }
+    let backend = d.backend().clone();
+    let input = window.use_keyed_state(SharedString::from(format!("webdav-password-{current}")), cx, |window, cx| {
+        InputState::new(window, cx).masked(true).placeholder(crate::locale::text("Empty uses the saved password"))
+    });
+    let running = cx.default_global::<SyncState>().running;
+    div()
+        .flex()
+        .flex_wrap()
+        .gap_2()
+        .child(div().w(px(230.)).child(Input::new(&input).small()))
+        .child(
+            Button::new("webdav-check")
+                .label(crate::locale::text("Check Connection and Save"))
+                .small()
+                .disabled(running)
+                .on_click(move |_, window, cx| {
+                    let password = input.read(cx).value().to_string();
+                    input.update(cx, |i, cx| i.set_value("", window, cx));
+                    let expected = current.clone();
+                    let state = cx.default_global::<SyncState>();
+                    state.running = true;
+                    state.message = None;
+                    cx.refresh_windows();
+                    let check = backend.call(cx, move |host, _| async move {
+                        tokio::task::spawn_blocking(move || {
+                            ide_host::ops::settings_sync::webdav::check(&host, &expected, &password)
+                        })
+                        .await
+                        .map_err(|_| ide_core::IdeError::invalid("WebDAV check failed."))?
+                    });
+                    cx.spawn(async move |cx| {
+                        let result = check.await;
+                        cx.update(|cx| {
+                            let state = cx.default_global::<SyncState>();
+                            state.running = false;
+                            state.message = Some(match result {
+                                Ok(true) => (true, "Connected to WebDAV.".into()),
+                                Ok(false) => (true, "Server reachable. Sync Now will try to create the file.".into()),
+                                Err(e) => (false, e.message),
+                            });
+                            cx.refresh_windows();
+                        });
+                    })
+                    .detach();
+                }),
+        )
+        .into_any_element()
 }
 
 fn render_sync(draft: &Entity<Draft>, _: PageScope, _: &mut Window, cx: &mut App) -> AnyElement {
@@ -266,14 +337,14 @@ fn render_sync(draft: &Entity<Draft>, _: PageScope, _: &mut Window, cx: &mut App
     let (running, message, needs_choice) = (state.running, state.message.clone(), state.choice_pending(&current));
     let d = draft.read(cx);
     // Sync works on what is saved: Apply first.
-    let unsaved = d.is_modified("settingsSync.repository", PageScope::Global);
-    let configured = !d.saved("settingsSync.repository", PageScope::Global).as_str().unwrap_or_default().is_empty();
+    let unsaved = d.modified() || d.applying();
+    let configured = !current.is_empty();
     let theme = cx.theme();
     let (muted, danger) = (theme.muted_foreground, theme.danger);
     let button = |id: &'static str, label: &'static str, mode: Option<SettingsSyncMode>| {
         let draft = draft.clone();
         Button::new(id)
-            .label(label)
+            .label(crate::locale::text(label))
             .small()
             .disabled(running || !configured || unsaved)
             .on_click(move |_, _, cx| sync(&draft, mode, cx))
@@ -290,11 +361,11 @@ fn render_sync(draft: &Entity<Draft>, _: PageScope, _: &mut Window, cx: &mut App
     let note = if running {
         Some((muted, "Syncing…".to_owned()))
     } else if unsaved {
-        Some((muted, "Apply the repository URL first.".to_owned()))
+        Some((muted, "Apply your changes first.".to_owned()))
     } else {
         message.map(|(ok, text)| (if ok { muted } else { danger }, text))
     };
-    row.children(note.map(|(color, text)| div().text_color(color).child(text))).into_any_element()
+    row.children(note.map(|(color, text)| div().text_color(color).child(crate::locale::text(&text)))).into_any_element()
 }
 
 fn sync(draft: &Entity<Draft>, mode: Option<SettingsSyncMode>, cx: &mut App) {
@@ -306,6 +377,7 @@ fn sync(draft: &Entity<Draft>, mode: Option<SettingsSyncMode>, cx: &mut App) {
         cx.refresh_windows();
         return;
     }
+    let review = state.review.take();
     state.running = true;
     cx.refresh_windows();
     let backend = draft.read(cx).backend().clone();
@@ -313,7 +385,7 @@ fn sync(draft: &Entity<Draft>, mode: Option<SettingsSyncMode>, cx: &mut App) {
     let task = backend.call(cx, move |host, _| async move {
         let host2 = host.clone();
         tokio::task::spawn_blocking(move || {
-            ide_host::ops::settings_sync::sync_settings_only(&host2, &expected, mode, true)
+            ide_host::ops::settings_sync::sync_native_reviewed(&host2, &expected, mode, review.as_deref())
         })
         .await
         .map_err(|e| ide_core::IdeError::invalid(e.to_string()))?
@@ -326,13 +398,17 @@ fn sync(draft: &Entity<Draft>, mode: Option<SettingsSyncMode>, cx: &mut App) {
             state.running = false;
             state.needs_choice = false;
             match result {
-                Ok(SettingsSyncResult { needs_choice: true, .. }) => {
+                Ok((SettingsSyncResult { needs_choice: true, overwritten, .. }, review)) => {
+                    state.review = review;
                     state.needs_choice = true;
                     state.repository = repository;
-                    state.message =
-                        Some((true, "The repository holds other settings: choose how to combine them.".into()));
+                    state.message = Some(if overwritten.is_empty() {
+                        (true, "Choose how to combine local and remote settings.".into())
+                    } else {
+                        (false, format!("Conflicting changes in {}. Merge keeps local values.", overwritten.join(", ")))
+                    });
                 }
-                Ok(result) => {
+                Ok((result, _)) => {
                     let text = if result.overwritten.is_empty() {
                         "Settings synced.".to_owned()
                     } else {
