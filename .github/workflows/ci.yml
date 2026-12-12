@@ -60,19 +60,18 @@ jobs:
           cache-key: ci-linux-gpui
           save-cache: ${{ github.ref == 'refs/heads/main' }}
       - name: rust-analyzer
-        run: rustup component add rust-analyzer
+        run: rustup component add rust-analyzer rust-src
       # The debug tests attach lldb-dap to the programs they start; Ubuntu's default (1) lets only a parent attach.
       - name: Allow ptrace
         run: sudo sysctl -w kernel.yama.ptrace_scope=0
-      # GPUI tests open windows: give them an X server. The tests that fail on Linux so far
-      # (macOS shortcuts and the like) are listed, with the reason, in linux-test-skips.txt.
+      # GPUI tests need an X server. The macOS job covers the remaining Linux exclusions.
       - name: Test ide-gpui
         run: xvfb-run --auto-servernum .github/scripts/cargo-test-each.sh --skips .github/linux-test-skips.txt ide-gpui
 
   macos:
-    name: macOS arm64 (build)
+    name: macOS arm64 (build and Linux exclusions)
     runs-on: macos-15
-    timeout-minutes: 90
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-rust
@@ -81,3 +80,9 @@ jobs:
           save-cache: ${{ github.ref == 'refs/heads/main' }}
       - name: Build
         run: cargo build --locked -p ide-gpui
+      - name: Test cases excluded on Linux
+        run: |
+          rustup component add rust-analyzer rust-src
+          # mapfile requires Bash 4 or newer. macOS ships /bin/bash 3.2.
+          brew list --versions bash >/dev/null || brew install bash
+          "$(brew --prefix bash)/bin/bash" .github/scripts/cargo-test-each.sh --only .github/linux-test-skips.txt ide-gpui

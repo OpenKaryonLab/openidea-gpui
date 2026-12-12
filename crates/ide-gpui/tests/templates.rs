@@ -46,7 +46,7 @@ fn undo_takes_the_whole_expansion_back(cx: &mut TestAppContext) {
     rig.cx.simulate_keystrokes("l o o p");
     rig.cx.simulate_keystrokes("tab");
     assert_eq!(text(&rig, &state).0, "loop {\n    \n}");
-    rig.cx.simulate_keystrokes("cmd-z");
+    rig.cx.simulate_keystrokes(common::UNDO);
     assert_eq!(text(&rig, &state).0, "loop");
     rig.cx.executor().advance_clock(Duration::from_secs(1));
 }
@@ -129,9 +129,12 @@ fn a_tab_switched_before_the_postfix_answer_leaves_both_editors_alone(cx: &mut T
     state.update_in(&mut rig.cx, |s, window, cx| s.focus(window, cx));
     rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
     type_postfix_key(&mut rig, &state);
-    rig.cx.simulate_keystrokes("tab");
     let editors = rig.ws.read_with(&rig.cx, |w, _| w.editors().clone());
-    rig.cx.update(|_, cx| editors.update(cx, |e, cx| e.activate(0, cx)));
+    // simulate_keystrokes would drain the executor, letting a fast reply expand before the tab switch.
+    rig.cx.update(|window, cx| {
+        assert!(window.dispatch_keystroke(gpui_kit::Keystroke::parse("tab").unwrap(), cx));
+        editors.update(cx, |e, cx| e.activate(0, cx));
+    });
     for _ in 0..40 {
         rig.cx.executor().advance_clock(Duration::from_millis(30));
         rig.cx.run_until_parked();
@@ -200,13 +203,13 @@ fn cmd_j_lists_templates_only(cx: &mut TestAppContext) {
 fn surround_with_wraps_the_selection(cx: &mut TestAppContext) {
     let mut rig = rig_with(cx, &[("a.rs", b"foo();\nbar();")]);
     let state = open(&mut rig);
-    rig.cx.simulate_keystrokes("cmd-a cmd-alt-t");
+    rig.cx.simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-a cmd-alt-t" } else { "ctrl-a cmd-alt-t" });
     rig.cx.run_until_parked();
     assert!(rig.cx.debug_bounds("surround-menu-0").is_some(), "the popup is shown");
     rig.cx.simulate_keystrokes("down enter");
     rig.cx.run_until_parked();
     assert_eq!(text(&rig, &state).0, "if  {\n    foo();\n    bar();\n}");
-    rig.cx.simulate_keystrokes("cmd-z");
+    rig.cx.simulate_keystrokes(common::UNDO);
     assert_eq!(text(&rig, &state).0, "foo();\nbar();");
     rig.cx.executor().advance_clock(Duration::from_secs(1));
 }
@@ -226,9 +229,17 @@ fn user_templates_and_disabled_ones_come_from_the_config_files(cx: &mut TestAppC
     let state = open(&mut rig);
     rig.cx.simulate_keystrokes("z z tab");
     assert_eq!(text(&rig, &state), ("hello  ".into(), 6..6));
-    rig.cx.simulate_keystrokes("cmd-a backspace x . i f tab");
+    rig.cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-a backspace x . i f tab"
+    } else {
+        "ctrl-a backspace x . i f tab"
+    });
     assert_eq!(text(&rig, &state).0, "x.if    ", "a disabled postfix template stays text, tab indents");
-    rig.cx.simulate_keystrokes("cmd-a backspace l o o p tab");
+    rig.cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-a backspace l o o p tab"
+    } else {
+        "ctrl-a backspace l o o p tab"
+    });
     assert!(!text(&rig, &state).0.contains('{'), "a deleted template is gone: {:?}", text(&rig, &state));
     rig.cx.executor().advance_clock(Duration::from_secs(1));
 }
@@ -283,7 +294,7 @@ fn tab_with_the_list_open_takes_the_selected_template_row(cx: &mut TestAppContex
     });
     rig.cx.simulate_keystrokes("tab");
     assert_eq!(text(&rig, &state), ("println!(\"{:?}\", );".into(), 17..17));
-    rig.cx.simulate_keystrokes("cmd-z");
+    rig.cx.simulate_keystrokes(common::UNDO);
     rig.cx.run_until_parked();
     assert_eq!(text(&rig, &state).0, "p d".replace(' ', ""), "one undo step");
     rig.cx.executor().advance_clock(Duration::from_secs(1));

@@ -31,7 +31,22 @@ fn every_area_has_a_menu() {
     assert!(
         ["Undo", "Redo", "Cut", "Copy", "Paste", "Select All"].iter().all(|n| items("Edit").contains(&n.to_string()))
     );
-    assert_eq!(items("View").len(), 39);
+    let view = items("View");
+    assert_eq!(view.len(), 44);
+    for name in [
+        "Project",
+        "Problems",
+        "Agent",
+        "IRB Console",
+        "Logcat",
+        "Terminal",
+        "Detach Terminal",
+        "Dock Terminal",
+        "Run",
+        "Debug",
+    ] {
+        assert_eq!(view.iter().filter(|n| *n == name).count(), 1, "{name}");
+    }
     assert!(items("Navigate").iter().any(|n| n.starts_with("Go to Definition")));
     assert!(items("Code").iter().any(|n| n.starts_with("Rename")));
 }

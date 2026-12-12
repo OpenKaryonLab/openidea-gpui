@@ -49,7 +49,7 @@ fn cmd_d_duplicates_the_line_and_undo_is_one_step(cx: &mut TestAppContext) {
     press(&mut rig, "cmd-d");
     assert_eq!(text(&rig), "ab\nab\ncd\n");
     assert_eq!(selected(&rig), 4..4);
-    press(&mut rig, "cmd-z");
+    press(&mut rig, common::UNDO);
     assert_eq!(text(&rig), "ab\ncd\n");
 }
 
@@ -189,12 +189,12 @@ fn commands_work_on_every_caret_and_undo_in_one_step(cx: &mut TestAppContext) {
     press(&mut rig, "cmd-d");
     assert_eq!(text(&rig), "ab\nab\ncd\nef\nef\n");
     assert_eq!(carets(&rig).len(), 2);
-    press(&mut rig, "cmd-z");
+    press(&mut rig, common::UNDO);
     assert_eq!(text(&rig), "ab\ncd\nef\n");
     assert_eq!(carets(&rig).len(), 2, "undo restores both carets");
     press(&mut rig, "cmd-/");
     assert_eq!(text(&rig), "//ab\ncd\n//ef\n");
-    press(&mut rig, "cmd-z");
+    press(&mut rig, common::UNDO);
     assert_eq!(text(&rig), "ab\ncd\nef\n");
     press(&mut rig, "cmd-backspace");
     assert_eq!(text(&rig), "cd\n");
@@ -207,7 +207,7 @@ fn alt_shift_down_moves_the_lines_of_every_caret(cx: &mut TestAppContext) {
     set_carets(&mut rig, &[1..1, 7..7]);
     press(&mut rig, "alt-shift-down");
     assert_eq!(text(&rig), "cd\nab\ngh\nef\n");
-    press(&mut rig, "cmd-z");
+    press(&mut rig, common::UNDO);
     assert_eq!(text(&rig), "ab\ncd\nef\ngh\n");
 }
 
@@ -218,7 +218,7 @@ fn typing_an_opening_bracket_wraps_every_selection(cx: &mut TestAppContext) {
     set_carets(&mut rig, &[0..2, 3..5]);
     rig.cx.simulate_input("(");
     assert_eq!(text(&rig), "(ab) (cd)\n");
-    press(&mut rig, "cmd-z");
+    press(&mut rig, common::UNDO);
     assert_eq!(text(&rig), "ab cd\n");
 }
 
@@ -337,8 +337,8 @@ fn a_late_selection_answer_does_not_select_in_newer_text(cx: &mut TestAppContext
     let v = view(&rig);
     rig.until("synced", |cx| v.read_with(cx, |v, cx| v.text(cx).len() == 13));
     select(&mut rig, 5..6);
-    rig.cx.simulate_keystrokes("alt-up");
-    rig.cx.simulate_input("x");
+    // Dispatch both keys before pumping the executor so the selection reply is always late.
+    rig.cx.simulate_keystrokes("alt-up x");
     for _ in 0..20 {
         rig.cx.executor().advance_clock(std::time::Duration::from_millis(100));
         rig.cx.run_until_parked();
@@ -385,13 +385,13 @@ fn undo_back_to_the_saved_text_clears_the_modified_mark(cx: &mut TestAppContext)
     select(&mut rig, 24..24);
     press(&mut rig, "ctrl-shift-j");
     rig.until("the join", |r| dirty(r));
-    press(&mut rig, "cmd-z");
+    press(&mut rig, common::UNDO);
     assert_eq!(text(&rig), "package a\n\nfunc f() {\n\tx :=\n\t\t1\n}\n");
     rig.until("clean after undo", |r| !dirty(r));
     select(&mut rig, 0..0);
     press(&mut rig, "x");
     rig.until("the typing", |r| dirty(r));
-    press(&mut rig, "cmd-z");
+    press(&mut rig, common::UNDO);
     assert_eq!(text(&rig), "package a\n\nfunc f() {\n\tx :=\n\t\t1\n}\n");
     rig.until("clean after undo of typing", |r| !dirty(r));
 }
@@ -410,7 +410,7 @@ fn several_edits_undone_to_the_saved_text_clear_the_modified_mark(cx: &mut TestA
     press(&mut rig, "cmd-shift-enter");
     rig.until("the edits", |r| dirty(r));
     for _ in 0..3 {
-        press(&mut rig, "cmd-z");
+        press(&mut rig, common::UNDO);
     }
     assert_eq!(text(&rig), src);
     rig.until("clean after undo", |r| !dirty(r));
@@ -435,7 +435,7 @@ fn a_breakpoint_and_an_earlier_save_do_not_keep_the_mark_after_undo(cx: &mut Tes
     select(&mut rig, 24..24);
     press(&mut rig, "ctrl-shift-j");
     rig.until("the join", |r| dirty(r));
-    press(&mut rig, "cmd-z");
+    press(&mut rig, common::UNDO);
     assert_eq!(text(&rig), saved);
     rig.until("clean after undo", |r| !dirty(r));
 }

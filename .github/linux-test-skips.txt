@@ -3,32 +3,6 @@
 # <target> is `lib` for unit tests, else the integration test file. Delete a line once its test
 # passes on Linux (Linux and Windows builds: issue #113).
 
-# The test presses macOS shortcuts (cmd-z, cmd-f, cmd-v, cmd-click) or expects ⌘ in a menu; on Linux
-# gpui-base and gpui-component bind Ctrl instead.
-ide-gpui:bulb cmd_click_in_the_text_puts_the_caret_there_and_goes_to_the_definition # cmd-click
-ide-gpui:codeaction alt_enter_then_enter_applies_the_fix_once_and_undoes_in_one_step # cmd-z
-ide-gpui:edit alt_shift_down_moves_the_lines_of_every_caret # cmd-z
-ide-gpui:edit cmd_d_duplicates_the_line_and_undo_is_one_step # cmd-z
-ide-gpui:edit commands_work_on_every_caret_and_undo_in_one_step # cmd-z
-ide-gpui:edit a_breakpoint_and_an_earlier_save_do_not_keep_the_mark_after_undo # cmd-z
-ide-gpui:edit typing_an_opening_bracket_wraps_every_selection # cmd-z
-ide-gpui:edit undo_back_to_the_saved_text_clears_the_modified_mark # cmd-z
-ide-gpui:edit several_edits_undone_to_the_saved_text_clear_the_modified_mark # cmd-z
-ide-gpui:editormenu the_menu_shows_the_shortcut_of_each_item_that_has_one # ⌃V instead of ⌘V
-ide-gpui:find a_pasted_multiline_query_matches_and_typing_scrolls_to_the_first_result # cmd-v
-ide-gpui:find replace_all_is_one_undo_step_and_exclude_skips_a_match # cmd-z
-ide-gpui:inlay hints_sit_in_the_text_and_follow_edits # cmd-z
-ide-gpui:problems closing_an_edited_and_undone_file_leaves_no_diagnostics_of_the_closed_text # cmd-z
-ide-gpui:recovery undo_to_the_disk_text_deletes_the_file # cmd-z
-ide-gpui:refactor typing_after_a_refactoring_makes_undo_an_ordinary_one # cmd-z
-ide-gpui:refactor undo_after_a_refactoring_reverts_every_file_in_one_step # cmd-z
-ide-gpui:refactor a_refused_host_undo_gives_cmd_z_back_to_the_editor # cmd-z
-ide-gpui:snippet tab_accepts_the_selected_item_as_one_undo_step # cmd-z
-ide-gpui:snippet undo_walks_back_through_a_mirrored_snippet # cmd-z
-ide-gpui:templates surround_with_wraps_the_selection # cmd-z
-ide-gpui:templates undo_takes_the_whole_expansion_back # cmd-z
-ide-gpui:templates tab_with_the_list_open_takes_the_selected_template_row # cmd-z
-
 # A real lldb-dap session: with Ubuntu's lldb-dap 18 the stop often never comes (each test failed in
 # some local Linux runs and passed in others). The tests skip themselves where lldb-dap is missing.
 ide-gpui:debug a_live_adapter_offers_exception_filters_and_accepts_a_choice # lldb-dap
@@ -52,34 +26,3 @@ ide-gpui:gradle_jdk a_gutter_gradle_test_runs_on_the_jdk_gradle_supports # jdk
 ide-gpui:gradle_jdk a_missing_toolchain_jdk_is_offered_at_the_project_open_without_any_server_error # jdk
 ide-gpui:gradle_jdk a_toolchain_the_build_asks_for_is_offered_and_gradle_sees_the_app_jdks # jdk
 ide-gpui:gradle_jdk the_start_balloon_of_a_failed_gradle_sync_offers_the_toolchain_jdk # jdk
-
-# The View menu has 42 items on Linux; the test expects 39.
-ide-gpui:menus every_area_has_a_menu # View item count
-
-# Fail on Linux for reasons not looked into yet.
-ide-gpui:decor long_lines_wrap_clear_of_the_inspection_widget # wrap width with the widget
-ide-gpui:look the_stripe_starts_with_six_tools_and_the_rest_waits_under_more_tool_windows # tool stripe
-ide-gpui:snippet the_import_of_the_accepted_item_is_added_not_of_its_namesake # completion menu times out
-ide-gpui:templates user_templates_and_disabled_ones_come_from_the_config_files # disabled postfix template
-ide-gpui:term a_flood_stays_bounded # times out
-ide-gpui:ui the_tree_lists_the_project_lazily # tree listing
-
-# Failed in the Linux job on main (CI run 48331795731, issue #393) and in a local Linux run under Xvfb.
-ide-gpui:menus edit_items_act_on_the_active_editor_while_a_tool_window_has_the_focus # Undo from the menu leaves the typed text
-ide-gpui:windows a_menu_of_one_window_does_not_take_the_keys_of_another # the tree's context menu does not open
-ide-gpui:windows events_raised_before_the_window_exists_are_not_lost # 3 events arrive instead of 1
-
-# rust-analyzer on the runner (rustup's component) answers differently from the one the tests were written against.
-ide-gpui:lens rust_analyzer_lenses_show_run_debug_and_implementations_and_code_vision_turns_them_off # runnable has `-p shapes`
-ide-gpui:rust_generate optimize_imports_drops_an_unused_one_and_completion_imports_what_it_inserts # unused import never reported
-
-# Failed in the Linux job on main (CI run 48331795731) but passed in other CI runs or locally: timing on the runner.
-ide-gpui:cargo_window the_window_lists_the_package_and_its_choices_reach_a_run # profile settings read empty ([], "release")
-ide-gpui:diff2 the_stage_arrow_takes_the_hunk_of_the_saved_text # times out waiting for the staged change
-ide-gpui:templates a_tab_switched_before_the_postfix_answer_leaves_both_editors_alone # the postfix template expands; passes locally
-ide-gpui:term closing_the_tab_kills_the_shell # times out waiting for the shell to end
-ide-gpui:windows closing_a_window_stops_its_project_and_keeps_the_other # a project's process is gone; passes locally
-
-# Flaky on Linux: failed in some local runs and passed in others.
-ide-gpui:term shell_output_becomes_cells # output row not found
-ide-gpui:term shutting_the_backend_down_kills_the_shells # shell pid

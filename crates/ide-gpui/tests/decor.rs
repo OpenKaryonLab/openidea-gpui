@@ -225,6 +225,10 @@ fn the_outline_feeds_breadcrumbs_sticky_lines_and_the_status_path(cx: &mut TestA
     let view = open(&mut rig, "src/main.rs");
     wait(&mut rig, "the outline", |cx| view.read_with(cx, |v, _| !v.decor.outline.is_empty()));
     let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+    // The editor can finish its background parse after the independent outline request.
+    wait(&mut rig, "syntax colours in the editor", |cx| {
+        state.read_with(cx, |s, _| s.syntax_styles(&(0..RUST.len())).iter().any(|(_, style)| style.color.is_some()))
+    });
     state.update_in(&mut rig.cx, |s, window, cx| s.set_cursor_position(Position::new(5, 4), window, cx));
     let root = rig.project();
     let labels = view.read_with(&rig.cx, |v, cx| {
@@ -483,6 +487,8 @@ fn long_lines_wrap_clear_of_the_inspection_widget(cx: &mut TestAppContext) {
     let mut rig = rig_with(cx, &[("long.rs", long.as_bytes())]);
     let view = open(&mut rig, "long.rs");
     let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+    // Rust source files are outside the default soft-wrap patterns.
+    state.update_in(&mut rig.cx, |s, window, cx| s.set_soft_wrap(true, window, cx));
     let end = long.trim_end().len();
     let widest = |rig: &mut Rig| {
         rig.cx.run_until_parked();

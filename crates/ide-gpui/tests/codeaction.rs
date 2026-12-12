@@ -24,7 +24,7 @@ fn alt_enter_then_enter_applies_the_fix_once_and_undoes_in_one_step(cx: &mut Tes
     let end = std::time::Instant::now() + std::time::Duration::from_millis(500);
     rig.until("the time to pass", |_| std::time::Instant::now() >= end);
     assert_eq!(text(&rig.cx), "_let value = 1;\n");
-    rig.cx.simulate_keystrokes("cmd-z");
+    rig.cx.simulate_keystrokes(common::UNDO);
     rig.until("the undo", |cx| text(cx) == "let value = 1;\n");
     let end = std::time::Instant::now() + std::time::Duration::from_millis(300);
     rig.until("the time to pass", |_| std::time::Instant::now() >= end);

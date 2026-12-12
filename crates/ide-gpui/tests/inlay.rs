@@ -70,7 +70,7 @@ fn hints_sit_in_the_text_and_follow_edits(cx: &mut TestAppContext) {
     });
     rig.cx.simulate_keystrokes("z z");
     assert_eq!(hints(&rig, &state), vec![7, 18]);
-    rig.cx.simulate_keystrokes("cmd-z");
+    rig.cx.simulate_keystrokes(common::UNDO);
     assert_eq!(hints(&rig, &state), vec![5, 16]);
     rig.cx.executor().advance_clock(Duration::from_secs(1));
 }

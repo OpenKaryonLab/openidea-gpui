@@ -295,7 +295,8 @@ fn the_empty_editor_hints_find_their_shortcuts_with_nothing_focused(cx: &mut Tes
     };
     assert_eq!(label(&mut rig, &ide_gpui::quick::RecentFiles).as_deref(), Some("\u{2318}E"));
     assert_eq!(label(&mut rig, &ide_gpui::quick::NavigationBar).as_deref(), Some("\u{2318}\u{2191}"));
-    assert_eq!(label(&mut rig, &ide_gpui::quick::OpenFile).as_deref(), Some("\u{21E7}\u{2318}O"));
+    let open_file = if cfg!(target_os = "macos") { "⇧⌘O" } else { "⌃⇧O" };
+    assert_eq!(label(&mut rig, &ide_gpui::quick::OpenFile).as_deref(), Some(open_file));
 }
 
 fn area<R>(

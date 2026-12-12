@@ -162,7 +162,7 @@ fn saving_deletes_the_file(cx: &mut TestAppContext) {
 fn undo_to_the_disk_text_deletes_the_file(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let mut rig = typed(cx, dir.path());
-    rig.cx.simulate_keystrokes("cmd-z");
+    rig.cx.simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-z" } else { "ctrl-z" });
     rig.until("the text undone", |r| r.text() == "hello\n");
     rig.until("the recovery file to go", |r| r.files().is_empty());
 }
