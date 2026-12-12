@@ -12,6 +12,8 @@ pub struct VcsSettings {
     /// Colour folders that contain changed files (project tree, tabs).
     pub show_dirty_directories: bool,
     pub create_changelists_automatically: bool,
+    /// Save a working context per repository and branch after a successful checkout.
+    pub restore_branch_context: bool,
     /// Diffs the user opens show in an editor tab; off, in a separate window.
     pub diff_as_editor_tab: bool,
     /// Stop file history (Show History) after `history_limit` commits.
@@ -99,6 +101,7 @@ impl Default for VcsSettings {
             // IDEA's VcsConfiguration.SHOW_DIRTY_RECURSIVELY is off by default.
             show_dirty_directories: false,
             create_changelists_automatically: false,
+            restore_branch_context: false,
             diff_as_editor_tab: true,
             limit_history: true,
             history_limit: 1000,

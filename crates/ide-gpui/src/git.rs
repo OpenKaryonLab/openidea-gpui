@@ -822,11 +822,21 @@ impl Git {
         cx.notify();
     }
 
+    /// Keep unsaved buffers in memory for a context switch. Other Git operations retain
+    /// their normal save-before-run behavior. Checkout errors leave the view untouched.
+    fn before_checkout(&mut self, run: impl FnOnce(&mut Self, &mut Context<Self>) + 'static, cx: &mut Context<Self>) {
+        if self.backend.effective().vcs.restore_branch_context {
+            run(self, cx);
+        } else {
+            self.after_saving(run, cx);
+        }
+    }
+
     pub fn checkout(&mut self, branch: String, cx: &mut Context<Self>) {
         if self.busy.is_some() {
             return;
         }
-        self.after_saving(move |this, cx| this.do_checkout(branch, cx), cx);
+        self.before_checkout(move |this, cx| this.do_checkout(branch, cx), cx);
     }
 
     fn do_checkout(&mut self, branch: String, cx: &mut Context<Self>) {
@@ -851,7 +861,7 @@ impl Git {
         if self.busy.is_some() || name.is_empty() {
             return;
         }
-        self.after_saving(move |this, cx| this.do_create_branch(name, cx), cx);
+        self.before_checkout(move |this, cx| this.do_create_branch(name, cx), cx);
     }
 
     fn do_create_branch(&mut self, name: String, cx: &mut Context<Self>) {

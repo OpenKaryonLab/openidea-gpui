@@ -32,6 +32,10 @@ actions!(
         DetachTerminal,
         DockTerminal,
         ImportJetBrainsSettings,
+        SaveContext,
+        RestoreContext,
+        DeleteContext,
+        UndoContext,
         ViewRun,
         ViewDebug,
         RunSelected,
@@ -227,6 +231,10 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
         ToggleMnemonic9 GotoMnemonic9 '9'
     );
     on!(true, ViewStructure, |this, window, cx| this.open_tool(ToolId::Structure, window, cx));
+    on!(ws.project().is_some(), SaveContext, |this, window, cx| this.save_context(window, cx));
+    on!(ws.project().is_some(), RestoreContext, |this, window, cx| this.pick_context(false, window, cx));
+    on!(ws.project().is_some(), DeleteContext, |this, window, cx| this.pick_context(true, window, cx));
+    on!(ws.can_undo_context(), UndoContext, |this, window, cx| this.undo_context(window, cx));
     on!(ws.project().is_some() && ws.detached_terminal().is_none(), DetachTerminal, |this, window, cx| {
         this.detach_terminal(window, cx)
     });
@@ -639,6 +647,16 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::separator(),
                 MenuItem::action("Save", Save),
                 MenuItem::action("Save All", SaveAll),
+                MenuItem::Submenu(Menu {
+                    name: "Working Contexts".into(),
+                    disabled: false,
+                    items: vec![
+                        MenuItem::action("Save Context…", SaveContext),
+                        MenuItem::action("Restore Context…", RestoreContext),
+                        MenuItem::action("Delete Context…", DeleteContext),
+                        MenuItem::action("Undo Context Switch", UndoContext),
+                    ],
+                }),
                 MenuItem::action("Close Tab", CloseTab),
                 MenuItem::action("Reopen Closed Tab", ReopenClosedTab),
             ],

@@ -5561,20 +5561,40 @@ impl EditorArea {
 
     /// Rebuilds the groups of a saved session and opens their files. Does nothing while documents are open.
     pub fn restore(&mut self, session: &crate::session::Session, window: &mut Window, cx: &mut Context<Self>) {
-        use crate::session::Layout;
-        if !self.tabs.is_empty() {
-            return;
+        if self.tabs.is_empty() {
+            self.restore_layout(session, false, window, cx);
         }
+    }
+
+    /// Restores file tabs while keeping the original entities of unsaved documents, including
+    /// deleted files. Extra tabs (notebooks, consoles, etc.) are outside the file layout.
+    pub fn switch_context(&mut self, session: &crate::session::Session, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.restoring() {
+            self.restore_layout(session, true, window, cx);
+        }
+    }
+
+    fn restore_layout(
+        &mut self,
+        session: &crate::session::Session,
+        switching: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::session::Layout;
+        use std::collections::HashSet;
         fn build(
             l: &Layout,
             next: &mut usize,
             groups: &mut Vec<Group>,
             jobs: &mut Vec<(usize, PathBuf)>,
             r: &mut Restoring,
+            dirty: &HashSet<PathBuf>,
         ) -> Option<Node> {
             match l {
                 Layout::Pane { tabs, active } => {
-                    let paths: Vec<PathBuf> = tabs.iter().map(PathBuf::from).filter(|p| p.is_file()).collect();
+                    let paths: Vec<PathBuf> =
+                        tabs.iter().map(PathBuf::from).filter(|p| dirty.contains(p) || p.is_file()).collect();
                     if paths.is_empty() {
                         return None;
                     }
@@ -5589,7 +5609,8 @@ impl EditorArea {
                     Some(Node::Leaf(id))
                 }
                 Layout::Split { dir, children } => {
-                    let mut kids: Vec<Node> = children.iter().filter_map(|c| build(c, next, groups, jobs, r)).collect();
+                    let mut kids: Vec<Node> =
+                        children.iter().filter_map(|c| build(c, next, groups, jobs, r, dirty)).collect();
                     match kids.len() {
                         0 => None,
                         1 => kids.pop(),
@@ -5600,12 +5621,44 @@ impl EditorArea {
         }
         let (mut next, mut groups, mut jobs, mut restoring) =
             (self.next_group, Vec::new(), Vec::new(), Restoring::default());
-        let Some(layout) = build(&session.layout, &mut next, &mut groups, &mut jobs, &mut restoring) else { return };
+        let dirty = self.dirty(cx).iter().map(|t| t.read(cx).path.clone()).collect();
+        let layout = match build(&session.layout, &mut next, &mut groups, &mut jobs, &mut restoring, &dirty) {
+            Some(layout) => layout,
+            None if switching && session.files.is_empty() => {
+                groups.push(Group::new(next));
+                next += 1;
+                Node::Leaf(next - 1)
+            }
+            None => return,
+        };
         let leaves = layout.leaves();
         let focus = leaves[session.active_pane.min(leaves.len() - 1)];
         restoring.views = session.files.iter().map(|(p, v)| (PathBuf::from(p), *v)).collect();
         restoring.open = jobs.len();
-        restoring.focus = Some(focus);
+        if switching {
+            self.preview = None;
+            self.want_preview = None;
+            self.wanted = None;
+            let keep: HashSet<_> = jobs.iter().map(|(_, path)| path.clone()).collect();
+            let first = &mut groups[0];
+            for group in &mut self.groups {
+                first.extras.append(&mut group.extras);
+            }
+            for view in self.tabs.clone() {
+                let path = &view.read(cx).path;
+                if keep.contains(path) {
+                    continue;
+                }
+                if dirty.contains(path) {
+                    first.tabs.push(view);
+                } else {
+                    self.remove(&view, window, cx);
+                }
+            }
+        }
+        if !jobs.is_empty() {
+            restoring.focus = Some(focus);
+        }
         (self.groups, self.layout, self.focus, self.next_group, self.restoring) =
             (groups, layout, focus, next, restoring);
         self.maximized = false;

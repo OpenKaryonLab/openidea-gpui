@@ -264,7 +264,7 @@ impl Git {
     }
 
     pub fn create_branch_from(&mut self, name: String, start: Option<String>, cx: &mut Context<Self>) {
-        self.after_saving(move |this, cx| this.run_create_branch_from(name, start, cx), cx);
+        self.before_checkout(move |this, cx| this.run_create_branch_from(name, start, cx), cx);
     }
 
     fn run_create_branch_from(&mut self, name: String, start: Option<String>, cx: &mut Context<Self>) {

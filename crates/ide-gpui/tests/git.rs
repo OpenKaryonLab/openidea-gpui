@@ -1949,3 +1949,40 @@ fn a_project_protected_branch_stops_a_rewrite_of_its_commits(cx: &mut TestAppCon
     assert_eq!(git_cli(&dir, &["rev-parse", "HEAD"]), before);
     drop(remote);
 }
+
+#[gpui_kit::test]
+fn branch_context_restores_after_success_and_undo_leaves_head_alone(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir) = repo(&mut rig);
+    set_setting(&rig, ide_workspace::settings::SettingsScope::Project, "vcs.restoreBranchContext", "true");
+    let base = git.read_with(&rig.cx, |g, _| g.branch_name().unwrap().to_owned());
+    let ws = rig.ws.clone();
+    let show = |r: &mut Rig, name: &str| {
+        r.cx.update(|window, cx| {
+            ws.update(cx, |w, cx| {
+                w.close_all_tabs(window, cx);
+                w.open_file(dir.join(name), None, window, cx);
+            })
+        });
+        r.until(name, |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some_and(|v| v.read(cx).name() == name)));
+    };
+    let active = |r: &Rig| ws.read_with(&r.cx, |w, cx| w.active_editor(cx).map(|v| v.read(cx).name()));
+    show(&mut rig, "a.txt");
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.create_branch("review".into(), cx)));
+    wait(&mut rig, &git, "review", |g| g.branch_name() == Some("review"));
+    std::fs::write(dir.join("b.txt"), "review\n").unwrap();
+    show(&mut rig, "b.txt");
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.checkout("no-such-branch".into(), cx)));
+    wait(&mut rig, &git, "checkout failure", |g| !g.output.is_empty());
+    assert_eq!(active(&rig).as_deref(), Some("b.txt"));
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.checkout(base.clone(), cx)));
+    wait(&mut rig, &git, "original branch", |g| g.branch_name() == Some(base.as_str()));
+    rig.until("the original tabs", |cx| {
+        ws.read_with(cx, |w, cx| w.active_editor(cx).is_some_and(|v| v.read(cx).name() == "a.txt"))
+    });
+    rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.undo_context(window, cx)));
+    rig.until("undo view", |cx| {
+        ws.read_with(cx, |w, cx| w.active_editor(cx).is_some_and(|v| v.read(cx).name() == "b.txt"))
+    });
+    assert_eq!(git_cli(&dir, &["branch", "--show-current"]).trim(), base);
+}

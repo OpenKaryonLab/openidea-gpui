@@ -527,3 +527,53 @@ fn a_tab_dragged_slowly_with_the_mouse_onto_another_lands_before_it(cx: &mut Tes
     assert_eq!(names_of(&rig)[0], [all[2].clone(), all[0].clone(), all[1].clone()]);
     assert_eq!(rig.tabs(), 3);
 }
+
+#[gpui_kit::test]
+fn named_context_restores_split_caret_and_keeps_unsaved_tab(cx: &mut TestAppContext) {
+    let files = names(3);
+    let mut rig = rig(cx, &files);
+    rig.open(&files[0]);
+    rig.open(&files[1]);
+    let before = area(&mut rig, |a, _, cx| {
+        a.split(ide_gpui::groups::Dir::Row, true, cx);
+        let view = a.active().unwrap().clone();
+        view.update(cx, |v, cx| v.set_view_state(ide_gpui::session::View { anchor: 1, head: 3, top_line: 0 }, cx));
+        a.snapshot(cx).unwrap()
+    });
+    assert_eq!(rig.groups(), 2);
+    let active = rig.active_name().unwrap();
+    rig.cx.update(|window, cx| {
+        rig.ws.update(cx, |w, cx| w.save_context(window, cx));
+        let overlay = rig.ws.read(cx).overlay().clone();
+        let input = overlay.read(cx).input().unwrap().clone();
+        input.update(cx, |i, cx| i.set_value("review", window, cx));
+        overlay.update(cx, |o, cx| o.choose("Save", window, cx));
+    });
+    rig.cx.run_until_parked();
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.close_all_tabs(window, cx)));
+    rig.open(&files[2]);
+    let dirty = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx).unwrap());
+    let state = dirty.read_with(&rig.cx, |v, _| v.state.clone());
+    rig.cx.update(|window, cx| state.update(cx, |s, cx| s.insert("unsaved", window, cx)));
+    rig.until("the edit", |r| dirty.read_with(&r.cx, |v, _| v.is_dirty()));
+    rig.cx.update(|window, cx| {
+        rig.ws.update(cx, |w, cx| w.pick_context(false, window, cx));
+        let quick = rig.ws.read(cx).quick().clone();
+        assert_eq!(quick.read(cx).items()[0].label, "review");
+        quick.update(cx, |q, cx| q.choose(0, window, cx));
+    });
+    rig.until("the layout", |r| r.tabs() == 3 && r.groups() == 2 && r.active_name().as_ref() == Some(&active));
+    let after = area(&mut rig, |a, _, cx| a.snapshot(cx).unwrap());
+    for (path, view) in &before.files {
+        assert_eq!(after.files[path].head, view.head);
+        assert_eq!(after.files[path].anchor, view.anchor);
+    }
+    assert!(dirty.read_with(&rig.cx, |v, _| v.is_dirty()));
+    assert!(!std::fs::read_to_string(rig.project.join(&files[2])).unwrap().contains("unsaved"));
+
+    // The next manual tab switch must still respect the user's Save on tab switch preference.
+    rig.open(&files[2]);
+    rig.open(&files[0]);
+    rig.until("the manual tab switch to save", |r| !dirty.read_with(&r.cx, |v, _| v.is_dirty()));
+    assert!(std::fs::read_to_string(rig.project.join(&files[2])).unwrap().contains("unsaved"));
+}

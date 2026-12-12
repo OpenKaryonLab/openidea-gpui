@@ -3,6 +3,7 @@
 //! Panels reach it through its public API (`open_file`, `active_editor`, `show_tool`, `notify`)
 //! and the entity handles they are given; none of them needs the others.
 
+mod contexts;
 mod detached;
 
 use crate::backend::{Backend, BackendEvent};
@@ -408,6 +409,7 @@ pub struct Workspace {
     window_place: Option<[f32; 4]>,
     /// The project whose editor session is kept up to date; none while it loads.
     session_root: Option<PathBuf>,
+    contexts: contexts::Tracker,
     python_project: Option<Entity<crate::newpyproject::NewPythonProjectDialog>>,
     session_task: Option<Task<()>>,
     /// Settings › Trusted Locations, while open.
@@ -832,7 +834,11 @@ impl Workspace {
                     view.update(cx, |v, cx| crate::decor::adopt_runs(v, &run, cx));
                 }
                 let path = editors.read(cx).active().map(|v| v.read(cx).path.clone());
-                if path.is_some() && path != this.recent_marked {
+                // Restoring a layout changes focus several times while files open. This also
+                // covers the final notification, when the last open has already finished.
+                if this.contexts.switching_layout {
+                    this.contexts.switching_layout = editors.read(cx).restoring();
+                } else if path.is_some() && path != this.recent_marked {
                     this.save_on_switch(this.recent_marked.clone(), cx);
                 }
                 this.mark_recent(path.clone(), cx);
@@ -874,6 +880,9 @@ impl Workspace {
                     view.update(cx, |v, cx| crate::decor::refresh_states(v, &run, cx));
                 }
                 cx.notify()
+            }),
+            cx.observe_in(&git, window, |this, git, window, cx| {
+                this.branch_changed(git, window, cx);
             }),
             cx.observe(&git, {
                 let mut stamp = (u64::MAX, 0);
@@ -926,9 +935,12 @@ impl Workspace {
                 IntelEvent::Diagnostics(..) => cx.notify(),
                 _ => {}
             }),
-            cx.subscribe(&editors, |this, _, event: &AreaEvent, cx| {
-                if matches!(event, AreaEvent::Changed) {
-                    this.schedule_session_save(cx);
+            cx.subscribe_in(&editors, window, |this, _, event: &AreaEvent, window, cx| {
+                if matches!(event, AreaEvent::Changed)
+                    && this.contexts.awaiting_layout
+                    && !this.editors.read(cx).restoring()
+                {
+                    this.branch_changed(this.git(cx), window, cx);
                 }
                 match event {
                     AreaEvent::Http { path, text, index } => {
@@ -1060,6 +1072,7 @@ impl Workspace {
             window_place: None,
             bottom: None,
             session_root: None,
+            contexts: contexts::Tracker::default(),
             new_project: None,
             session_task: None,
             _subscriptions: subscriptions,
@@ -3885,6 +3898,7 @@ impl Workspace {
     pub fn load_project(&mut self, root: PathBuf, file: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         self.save_session(cx);
         self.session_root = None;
+        self.contexts = contexts::Tracker::default();
         self.close_detached_terminal(cx);
         self.claim = Some(canonical(&root));
         self.loading = true;
