@@ -1493,7 +1493,10 @@ fn detect_php(root: &Path, out: &mut Vec<RunConfig>) {
         out.push(config("php:artisan-serve", "artisan serve", "php", "php", &["artisan", "serve"]).debug("php-debug"));
     }
     let scripts = composer.as_ref().and_then(|c| c.get("scripts")).and_then(Json::as_object);
-    for name in scripts.into_iter().flat_map(|m| m.keys()) {
+    // serde_json's map order depends on feature unification with the front end.
+    let mut names: Vec<_> = scripts.into_iter().flat_map(|m| m.keys()).collect();
+    names.sort_unstable();
+    for name in names {
         if is_composer_event(name) {
             continue;
         }

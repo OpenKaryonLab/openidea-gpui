@@ -146,9 +146,13 @@ fn a_missing_coverage_tool_is_installed_from_its_balloon_and_the_run_goes_on(cx:
     rig.cx.update(|_, cx| rig.ws.update(cx, |w, cx| ide_gpui::coverage::run(w, config, cx)));
     let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
     let o = overlay.clone();
-    wait_for(&mut rig, "the install offer", |r| o.read_with(&r.cx, |o, _| !o.log().is_empty()));
+    // Other notifications such as file watcher warnings may arrive first.
+    let offer = "coverage is not installed.";
+    wait_for(&mut rig, "the install offer", |r| {
+        o.read_with(&r.cx, |o, _| o.log().iter().any(|entry| entry.text.starts_with(offer)))
+    });
     let (id, text, labels) = overlay.read_with(&rig.cx, |o, _| {
-        let entry = o.log().last().unwrap();
+        let entry = o.log().iter().rev().find(|entry| entry.text.starts_with(offer)).unwrap();
         (entry.id, entry.text.clone(), entry.actions.iter().map(|a| a.0).collect::<Vec<_>>())
     });
     assert!(text.starts_with("coverage is not installed."), "{text}");

@@ -1549,10 +1549,16 @@ mod tests {
     #[test]
     fn schema_order_is_local_and_duplicate_fields_are_rejected() {
         let raw = r#"{"properties":{"z":{"type":"string"},"a":{"type":"boolean"}}}"#;
+        // GPUI enables serde_json's preserve_order via Cargo feature unification.
+        // Ordinary JSON should retain the build's own ordering across schema parsing.
+        let ordinary_keys = || {
+            let value: Value = serde_json::from_str(raw).unwrap();
+            value["properties"].as_object().unwrap().keys().cloned().collect::<Vec<_>>()
+        };
+        let before = ordinary_keys();
         let fields = parse_settings_schema(raw).unwrap();
         assert_eq!(fields.iter().map(|p| p.key.as_str()).collect::<Vec<_>>(), ["z", "a"]);
-        let ordinary: Value = serde_json::from_str(raw).unwrap();
-        assert_eq!(ordinary["properties"].as_object().unwrap().keys().collect::<Vec<_>>(), ["a", "z"]);
+        assert_eq!(ordinary_keys(), before);
         for raw in [
             r#"{"properties":{"x":{"type":"string"},"x":{"type":"boolean"}}}"#,
             r#"{"properties":{"rows":{"type":"array","items":{"type":"object","properties":{"x":{"type":"string"},"x":{"type":"boolean"}}}}}}"#,

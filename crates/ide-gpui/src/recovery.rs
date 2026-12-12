@@ -207,6 +207,7 @@ fn write_atomic(dir: &Path, file: &Path, entry: &Entry) -> std::io::Result<()> {
     let mut out = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&temp)?;
     out.write_all(&serde_json::to_vec(entry).map_err(std::io::Error::other)?)?;
     out.sync_all()?;
+    drop(out);
     std::fs::rename(&temp, file)
 }
 

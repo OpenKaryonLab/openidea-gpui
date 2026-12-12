@@ -334,7 +334,7 @@ fn rust_analyzer_lenses_show_run_debug_and_implementations_and_code_vision_turns
         })
         .detach()
     });
-    let test = ["test", "--", "tests::adds", "--exact"].map(String::from).to_vec();
+    let test = ["test", "-p", "shapes", "--", "tests::adds", "--exact"].map(String::from).to_vec();
     rig.cx.simulate_keystrokes("escape");
     let state = view.read_with(&rig.cx, |v, _| v.state.clone());
     state.update_in(&mut rig.cx, |s, window, cx| {

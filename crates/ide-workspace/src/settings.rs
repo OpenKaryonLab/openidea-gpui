@@ -300,9 +300,12 @@ fn set_in_document(doc: &mut DocumentMut, segments: &[&str], value: Option<toml_
         table = item.as_table_like_mut().expect("table just ensured");
     }
     match value {
-        Some(toml_edit::Value::InlineTable(t))
+        Some(toml_edit::Value::InlineTable(mut t))
             if map_entry && !in_inline && !matches!(table.get(last), Some(Item::Value(_))) =>
         {
+            // The GUI enables serde_json's preserve_order. Keep generated entries
+            // identical to those written by the standalone settings backend.
+            t.sort_values();
             table.insert(last, Item::Table(t.into_table()));
         }
         Some(v) => match table.get_mut(last) {

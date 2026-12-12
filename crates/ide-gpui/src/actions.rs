@@ -1232,8 +1232,19 @@ fn column_step(view: &mut DocView, d_line: isize, d_col: isize, cx: &mut Context
     state.update(cx, |s, cx| set_selections(s, &list, cx));
 }
 
+mod rust_imports;
+
 pub(crate) fn optimize_imports(view: &mut DocView, window: &mut Window, cx: &mut Context<DocView>) {
     let script = crate::editor::is_script_language(&view.language);
+    // Rustc diagnostics carry no document version. A later edit can make an import
+    // necessary without touching its line, even after saving. Use the quick fix
+    // only for the unedited document. Native organize actions remain available.
+    let rust = (view.language == "rust"
+        && view.sync_version() == 0
+        && view.decor.rev == 0
+        && !view.is_dirty()
+        && !view.has_stale_reports())
+    .then(|| view.intel.read(cx).diagnostics_for(&view.path));
     view.ask(
         move |host, w, _, doc, _| async move {
             // TypeScript and JavaScript: unused imports go first, as the web version does.
@@ -1244,8 +1255,26 @@ pub(crate) fn optimize_imports(view: &mut DocView, window: &mut Window, cx: &mut
             let found =
                 ide_host::ops::lsp::lsp_code_actions(&host, &w, doc, ide_core::Range { start: at, end: at }, kinds)
                     .await?;
-            // vtsls leaves the edit to `codeAction/resolve`: applying the action resolves it.
-            let Some(action) = crate::editor::organize_imports_action(found) else {
+            // Keep this fallback exclusive to the explicit command. Never run quick fixes on save.
+            let action = if let Some(diagnostics) = rust
+                && let [fix] = found.as_slice()
+                && fix.kind.as_deref() == Some("quickfix")
+            {
+                let project = host.project(&w)?;
+                let snapshot = project.documents.snapshot(doc)?;
+                if snapshot.language.0 != "rust"
+                    || snapshot.version != 0
+                    || snapshot.dirty
+                    || snapshot.read_only
+                    || !project.lsp.servers().iter().any(|s| s.id == fix.server && s.name == "rust-analyzer")
+                    || !rust_imports::unused_import(&found, &diagnostics, &snapshot.path.0, &snapshot.text)
+                {
+                    return Ok(false);
+                }
+                fix.clone()
+            } else if let Some(action) = crate::editor::organize_imports_action(found) {
+                action
+            } else {
                 return Ok(removed);
             };
             ide_host::ops::lsp::lsp_apply_code_action(&host, &w, doc, action).await?;
