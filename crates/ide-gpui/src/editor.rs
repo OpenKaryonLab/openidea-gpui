@@ -1,5 +1,7 @@
 //! Editor tabs. One tab is one backend document; [`DocSync`] keeps its text and the editor's in step.
 
+mod delimited;
+
 use crate::backend::{Backend, BackendEvent};
 use crate::breakpoints::{Breakpoints, RowEdit};
 use crate::ctxpop::{self, Row};
@@ -148,6 +150,7 @@ fn reveal_caret(state: &mut EditorState, cx: &mut Context<EditorState>) {
 pub const TYPESCRIPT_SERVERS: [&str; 2] = ["vtsls", "typescript-language-server"];
 
 pub struct DocView {
+    delimited: delimited::State,
     pub blame: Entity<crate::blame::Blame>,
     pub path: PathBuf,
     /// The project folder the area was opened on: gutter runs name their file relative to it.
@@ -450,6 +453,7 @@ impl DocView {
             cx.new(|cx| crate::blame::Blame::new(info.path.to_path_buf(), info.id, state.clone(), backend.clone(), cx));
         let mut this = Self {
             blame,
+            delimited: delimited::State::load(&info.path, &backend.dirs.data),
             path: info.path.to_path_buf(),
             root: None,
             doc: info.id,
@@ -3060,6 +3064,8 @@ impl DocView {
 
 impl Render for DocView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (delimited_bar, delimited_grid) = self.delimited_views(cx);
+        let show_text = delimited_grid.is_none();
         self.list_open = self.state.read(cx).completion_menu_state().open;
         if self.decor.run_menu.is_some() && !self.focused(window, cx) {
             self.decor.run_menu = None;
@@ -3458,38 +3464,48 @@ impl Render for DocView {
             .children(tidy)
             .children(find_bar)
             .map(|d| crate::actions::attach(d, cx))
-            .child(
-                div().flex_1().min_h_0().flex().flex_row().children(crate::blame::Blame::strip(&self.blame, cx)).child(
+            .children(delimited_bar)
+            .children(delimited_grid)
+            .when(show_text, |d| {
+                d.child(
                     div()
                         .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .relative()
-                        .font_features(self.features.clone())
-                        .capture_any_mouse_down(cx.listener(Self::gutter_click))
+                        .min_h_0()
+                        .flex()
+                        .flex_row()
+                        .children(crate::blame::Blame::strip(&self.blame, cx))
                         .child(
-                            Editor::new(&self.state)
-                                .h(relative(1.))
-                                .bordered(false)
-                                .text_size(crate::viewopts::code_size())
-                                .line_height(crate::viewopts::code_line_height())
-                                .gutter_style(theme::gutter_style(theme::palette(cx))),
-                        )
-                        .child(lens::paint(self, cx))
-                        .child(self.hints.paint_bulb(&self.state, cx))
-                        .children(signature)
-                        .children(quick_doc)
-                        .children(macro_popup)
-                        .children(self.hierarchy_view(cx))
-                        .children(self.java_card_view(cx))
-                        .children(self.chooser_view(cx))
-                        .children(crate::cppcode::chooser_view(self, cx))
-                        .children(deco_ui::overlays(self, cx))
-                        .children(crate::ctxmenu::menu_view(self, window, cx))
-                        .children(self.surround.as_ref().map(|s| crate::tplui::view(s, &cx.entity(), cx)))
-                        .child(self.blame.clone()),
-                ),
-            )
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .relative()
+                                .font_features(self.features.clone())
+                                .capture_any_mouse_down(cx.listener(Self::gutter_click))
+                                .child(
+                                    Editor::new(&self.state)
+                                        .h(relative(1.))
+                                        .bordered(false)
+                                        .text_size(crate::viewopts::code_size())
+                                        .line_height(crate::viewopts::code_line_height())
+                                        .gutter_style(theme::gutter_style(theme::palette(cx))),
+                                )
+                                .child(lens::paint(self, cx))
+                                .child(self.hints.paint_bulb(&self.state, cx))
+                                .children(signature)
+                                .children(quick_doc)
+                                .children(macro_popup)
+                                .children(self.hierarchy_view(cx))
+                                .children(self.java_card_view(cx))
+                                .children(self.chooser_view(cx))
+                                .children(crate::cppcode::chooser_view(self, cx))
+                                .children(deco_ui::overlays(self, cx))
+                                .children(crate::ctxmenu::menu_view(self, window, cx))
+                                .children(self.surround.as_ref().map(|s| crate::tplui::view(s, &cx.entity(), cx)))
+                                .child(self.blame.clone()),
+                        ),
+                )
+            })
             .children(rename_hint)
             .children(crumbs)
     }
