@@ -514,3 +514,45 @@ fn alt_drag_selects_the_same_columns_on_every_row(cx: &mut TestAppContext) {
         assert_eq!(range.start - row * 13, list[0].start, "{list:?}");
     }
 }
+
+#[gpui_kit::test]
+fn java_conversion_keeps_its_warning_and_destination_when_the_watcher_wins(cx: &mut TestAppContext) {
+    use std::time::{Duration, Instant};
+
+    let source = "class Limits {\n    void reset(int a, int b) {\n        a = b = 0;\n    }\n}\n";
+    let mut rig = rig_with(cx, &files(&[("Limits.java", source)]));
+    rig.trust();
+    open(&mut rig, "Limits.java");
+    let java = rig.project().join("Limits.java");
+    let kotlin = java.with_extension("kt");
+    let ws = rig.ws.clone();
+    let events = ws.read_with(&rig.cx, |w, _| w.backend().events.clone());
+    rig.cx.update(|window, cx| window.dispatch_action(Box::new(ide_gpui::lsp::ConvertJavaToKotlin), cx));
+
+    // The host runs on its own runtime. Do not pump GPUI futures until after the removal event
+    // has been delivered. Holding a DocView here would mask the dropped weak callback.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while java.exists() || !kotlin.is_file() {
+        assert!(Instant::now() < deadline, "the host did not convert Limits.java");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let event = ide_core::IdeEvent::FsChanged {
+        created: vec![kotlin.clone().into()],
+        modified: vec![],
+        removed: vec![java.clone().into()],
+        ignore_rules: vec![],
+    };
+    rig.cx.update(|_, cx| events.update(cx, |_, cx| cx.emit(ide_gpui::backend::BackendEvent::Ide(event))));
+    assert_eq!(view(&rig).read_with(&rig.cx, |v, _| v.path.clone()), java);
+    rig.until("the converted tab", |cx| {
+        ws.read_with(cx, |w, cx| w.active_editor(cx).is_some_and(|v| v.read(cx).path == kotlin))
+    });
+    assert!(text(&rig).contains("// a = b = 0;"));
+    assert!(ws.read_with(&rig.cx, |w, cx| {
+        w.overlay()
+            .read(cx)
+            .log()
+            .iter()
+            .any(|e| e.text.contains("could not be converted") && e.text.contains("chained assignment"))
+    }));
+}

@@ -183,6 +183,8 @@ pub struct DocView {
     /// `edits` when the last action on save was asked for: its answer is dropped if the text moved since.
     step_at: u64,
     pub(crate) pasted: Option<crate::importpaste::Pasted>,
+    /// The conversion callback owns the transition from the Java tab to the Kotlin tab.
+    pub(crate) converting_to_kotlin: bool,
     pub hier: Option<crate::pullup::Dialog>,
     pub sig: Option<crate::javadlg::SignatureCard>,
     pub iface: Option<crate::javadlg::InterfaceCard>,
@@ -475,6 +477,7 @@ impl DocView {
             save_steps: None,
             step_at: 0,
             pasted: None,
+            converting_to_kotlin: false,
             hier: None,
             cpp: Default::default(),
             sig: None,

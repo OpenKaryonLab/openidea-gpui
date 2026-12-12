@@ -22,9 +22,10 @@ fn not_converted(problems: &[String]) -> String {
 impl DocView {
     /// Rewrites this Java file as Kotlin, renames it to `.kt` and opens it in place of this tab.
     pub(crate) fn convert_to_kotlin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.language != "java" || self.read_only {
+        if self.language != "java" || self.read_only || self.converting_to_kotlin {
             return;
         }
+        self.converting_to_kotlin = true;
         let path = self.path.clone();
         let task = self.backend.call_trusted(cx, move |host, w| async move {
             let out = ide_host::ops::syntax::syntax_java_file_to_kotlin(&host, &w, path).await?;
@@ -33,14 +34,17 @@ impl DocView {
         });
         cx.spawn_in(window, async move |this, cx| {
             let done = task.await;
-            this.update_in(cx, |this, _, cx| match done {
-                Ok((target, problems)) => {
-                    if !problems.is_empty() {
-                        this.say(Level::Warning, not_converted(&problems), cx);
+            this.update_in(cx, |this, _, cx| {
+                this.converting_to_kotlin = false;
+                match done {
+                    Ok((target, problems)) => {
+                        if !problems.is_empty() {
+                            this.say(Level::Warning, not_converted(&problems), cx);
+                        }
+                        cx.emit(DocEvent::Converted(target));
                     }
-                    cx.emit(DocEvent::Converted(target));
+                    Err(e) => this.say(Level::Error, format!("Cannot convert to Kotlin: {}", e.message), cx),
                 }
-                Err(e) => this.say(Level::Error, format!("Cannot convert to Kotlin: {}", e.message), cx),
             })
             .ok();
         })

@@ -829,8 +829,17 @@ impl Workspace {
                 if let BackendEvent::Ide(IdeEvent::FsChanged { created, modified, removed, .. }) = event {
                     // The web closes the unmodified tabs of removed files; a path that is back (an atomic save) keeps its tab.
                     let back: Vec<PathBuf> = created.iter().chain(modified).map(|p| p.to_path_buf()).collect();
-                    let open: Vec<PathBuf> =
-                        this.editors.read(cx).tabs().iter().map(|t| t.read(cx).path.clone()).collect();
+                    // Java conversion removes the source before its callback can report warnings and open
+                    // the Kotlin file. Only suppress the watcher close, not an explicit close or project switch.
+                    let open: Vec<PathBuf> = this
+                        .editors
+                        .read(cx)
+                        .tabs()
+                        .iter()
+                        .map(|tab| tab.read(cx))
+                        .filter(|view| !view.converting_to_kotlin)
+                        .map(|view| view.path.clone())
+                        .collect();
                     let manifests: Vec<PathBuf> =
                         back.iter().filter(|p| crate::npminstall::watched(p)).cloned().collect();
                     if !manifests.is_empty() {
