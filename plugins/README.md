@@ -1293,6 +1293,23 @@ its purpose) and a trusted project. Without the grant the call returns `error::d
 An unknown session, a malformed id, a session another task already holds, or a `cwd` that
 does not match the recording is an invalid or not-found error, not a fork.
 
+### Read-only code semantics (GPUI extension to API 1.20)
+
+Declare `code.semantics` in the manifest and use `engines.openidea = "^1.20"`.
+Queries require a grant and a trusted project. They use the project's language
+servers and accept zero-based positions with UTF-16 columns.
+
+The Rust SDK exposes `lsp_definition`, `lsp_type_definition`, `lsp_implementations`,
+`lsp_references`, `lsp_hover_info` and `lsp_document_symbols` on the project.
+Pass a workspace-relative file path and a `Position` for point queries. Pass
+a result limit for references. Document symbols need only the path.
+A missing server may yield an empty result or an error. Handle cancellation
+and timeouts as well. These methods grant no permission to edit a file or
+send arbitrary LSP requests.
+
+See the [fixture](../crates/ide-plugin/tests/fixtures/code-semantics)
+for a plugin that handles the capability as optional.
+
 ### Database table menus and schema inspection (API 1.20)
 
 With `engines.openidea = "^1.20"`, contribute a command to
