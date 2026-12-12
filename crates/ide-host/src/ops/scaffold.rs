@@ -1,5 +1,4 @@
-//! File › New Project (`ide-scaffold`). Its commands run in Restricted Mode: New Project writes
-//! only where the user chose and runs no code of an open project.
+//! File › New Project (`ide-scaffold`). Probing a typed executable needs the same trust as SDK detection.
 use super::{blocking, blocking_value};
 use crate::Host;
 use crate::ops::Channel;
@@ -32,8 +31,14 @@ pub async fn scaffold_options(
 }
 
 /// The programs a generator needs for `values`, and whether they are installed.
-#[command(trust = always)]
-pub async fn scaffold_requirements(generator: String, values: Values) -> IdeResult<Vec<Requirement>> {
+#[command(trust = outside_restricted)]
+pub async fn scaffold_requirements(
+    host: &Host,
+    window: &str,
+    generator: String,
+    values: Values,
+) -> IdeResult<Vec<Requirement>> {
+    host.require_trust_if_project(window)?;
     blocking(move || ide_scaffold::requirements(&generator, &values)).await
 }
 
@@ -51,7 +56,7 @@ pub async fn scaffold_free_name(location: PathBuf, base: String) -> IdeResult<St
 }
 
 /// Creates a project, streaming progress through `on_event`, and returns its directory,
-/// trusted. Cancellable with `cancel_request(request)`; a failed or cancelled run leaves nothing.
+/// trusted. Cancellable with `cancel_request(request)`; rollback preserves new or changed files.
 #[command(trust = always)]
 pub async fn scaffold_create(
     host: &Host,
@@ -59,7 +64,7 @@ pub async fn scaffold_create(
     request: RequestId,
     on_event: Channel<ScaffoldEvent>,
 ) -> IdeResult<IpcPath> {
-    // Trusted because the user just created it; a failed or cancelled run leaves no files behind.
+    // Trust is granted only after the generator succeeds.
     let cancel = host.begin_request(request);
     let result = blocking(move || {
         ide_scaffold::create(&req, &cancel, &|e| {

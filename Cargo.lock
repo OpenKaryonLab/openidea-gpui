@@ -6570,6 +6570,7 @@ dependencies = [
 name = "ide-scaffold"
 version = "0.1.56"
 dependencies = [
+ "blake3",
  "ide-core",
  "ide-tools",
  "ide-vcs",

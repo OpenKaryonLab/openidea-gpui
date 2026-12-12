@@ -68,6 +68,8 @@ label = "Running uv init"
 program = "uv"
 args = [
     "init", "{{kind}}", "--name", "{{name|kebab}}", "--vcs", "none", "--no-workspace",
+    # Newer uv versions package applications by default. The plain application runs main.py directly.
+    { when = { kind = "--app" }, args = ["--no-package"] },
     { if-set = "python", args = ["--python", "{{python}}"] },
 ]
 when = { environment = "uv" }

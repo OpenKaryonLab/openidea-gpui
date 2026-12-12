@@ -41,5 +41,5 @@ default = "{{group}}.{{artifact|ident}}"
 [service]
 provider = "spring-initializr"
 
-[settings.java]
+[settings.languages.java]
 jdk = "{{jdk}}"

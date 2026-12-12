@@ -91,3 +91,54 @@ fn the_welcome_screen_shows_the_new_project_dialog(cx: &mut TestAppContext) {
     rig.cx.run_until_parked();
     assert!(rig.cx.debug_bounds("np-gen-empty").is_some(), "the generator list is on screen");
 }
+
+#[gpui_kit::test]
+fn spring_initializr_options_reach_the_creation_request_and_reset_on_switch(cx: &mut TestAppContext) {
+    use std::io::{Read as _, Write as _};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut request = [0_u8; 4096];
+        assert!(socket.read(&mut request).unwrap() > 0);
+        let body = r#"{
+          "bootVersion":{"default":"3.4","values":[{"id":"3.4","name":"3.4"},{"id":"3.5","name":"3.5"}]},
+          "dependencies":{"values":[{"name":"Testing","values":[{"id":"web","name":"Web"},{"id":"data","name":"Data"}]}]}
+        }"#;
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+    });
+
+    let mut rig = rig_with(cx, &[]);
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.new_project(window, cx)));
+    let dialog = rig.ws.read_with(&rig.cx, |w, _| w.new_project_dialog().cloned()).unwrap();
+    rig.cx.update(|window, cx| {
+        dialog.update(cx, |d, cx| {
+            let spring = d.generators.iter_mut().find(|g| g.id == "spring-boot").unwrap();
+            // Keep the options inside the test window and serve metadata entirely offline.
+            spring.fields.retain(|f| matches!(f.id.as_str(), "server" | "jdk"));
+            spring.fields.iter_mut().find(|f| f.id == "server").unwrap().default = url;
+            d.select_id("spring-boot", window, cx);
+        })
+    });
+    rig.until("the Spring Boot choices", |cx| {
+        dialog.read_with(cx, |d, _| {
+            assert!(d.options_error.is_none(), "{:?}", d.options_error);
+            d.values.contains_key("bootVersion")
+        })
+    });
+    server.join().unwrap();
+    click(&mut rig, "np-choice-bootVersion-3.5".into());
+    assert!(rig.cx.debug_bounds("np-sdk-jdk").is_some());
+    click(&mut rig, "np-dependency-web".into());
+    click(&mut rig, "np-dependency-data".into());
+    let values = dialog.read_with(&rig.cx, |d, cx| d.collect(cx));
+    assert_eq!(values["bootVersion"], "3.5");
+    assert_eq!(values["dependencies"], "web,data");
+    click(&mut rig, "np-dependency-web".into());
+    assert_eq!(dialog.read_with(&rig.cx, |d, cx| d.collect(cx))["dependencies"], "data");
+
+    rig.cx.update(|window, cx| dialog.update(cx, |d, cx| d.select_id("empty", window, cx)));
+    let values = dialog.read_with(&rig.cx, |d, cx| d.collect(cx));
+    assert!(!values.contains_key("dependencies") && !values.contains_key("bootVersion"));
+}

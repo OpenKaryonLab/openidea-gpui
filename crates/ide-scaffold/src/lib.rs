@@ -10,8 +10,11 @@ mod providers;
 mod template;
 
 pub use catalog::catalog;
-pub use engine::{Emit, create, free_name, name_error, options, requirements, requirements_in, target_taken};
+pub use engine::{
+    Emit, create, free_name, name_error, options, requirements, requirements_in, target_taken, version_at_least,
+};
 pub use model::{
     ChoiceOption, CreateRequest, Dependency, DependencyGroup, Field, FieldKind, GeneratorInfo, Requirement,
     ScaffoldEvent, Values,
 };
+pub use template::render as render_template;

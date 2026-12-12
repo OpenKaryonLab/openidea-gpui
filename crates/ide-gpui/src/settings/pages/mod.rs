@@ -127,6 +127,14 @@ pub(super) fn sdk_picker(
 ) -> crate::settings::Opt {
     crate::settings::Opt::custom(label, &["sdk", "toolchain", "detected"], move |draft, scope, _, cx| {
         let backend = draft.read(cx).backend().clone();
+        // Python discovery probes project-local virtual environments. Match the host's sdk_detect
+        // trust check here too, before starting the background scan or reading its cached result.
+        if kind == SdkKind::Python && backend.host.require_trust_if_project(&backend.window).is_err() {
+            return div()
+                .text_color(cx.theme().muted_foreground)
+                .child("Trust this project to detect Python interpreters.")
+                .into_any_element();
+        }
         let root = backend.host.project(&backend.window).ok().map(|p| p.root.clone());
         let sdks = detected(kind, root, cx);
         let current = draft.read(cx).get(key, scope);

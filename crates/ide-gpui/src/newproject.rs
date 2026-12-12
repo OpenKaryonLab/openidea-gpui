@@ -9,7 +9,7 @@ use crate::theme::{self, metrics};
 use futures::StreamExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -18,6 +18,8 @@ use ide_host::ops::{self, Channel};
 use ide_scaffold::{CreateRequest, Field, FieldKind, GeneratorInfo, Requirement, ScaffoldEvent, Values};
 use std::collections::HashMap;
 use std::path::PathBuf;
+
+mod options;
 
 actions!(new_project, [NewProject, EditFileTemplates]);
 
@@ -62,7 +64,14 @@ pub struct NewProjectDialog {
     location: Entity<InputState>,
     /// The text fields of the chosen generator.
     inputs: HashMap<String, Entity<InputState>>,
-    /// Choices and check boxes.
+    provider_fields: Vec<Field>,
+    options_request: Option<RequestId>,
+    pub options_error: Option<String>,
+    options_task: Option<Task<()>>,
+    server_subscription: Option<Subscription>,
+    dependency_filter: Entity<InputState>,
+    _filter_subscription: Subscription,
+    /// Choices, SDKs, dependency ids and check boxes.
     pub values: Values,
     pub git: bool,
     pub requirements: Option<Vec<Requirement>>,
@@ -79,7 +88,20 @@ impl NewProjectDialog {
         let name = cx.new(|cx| InputState::new(window, cx).default_value("untitled"));
         let location = cx.new(|cx| InputState::new(window, cx).default_value(home.display().to_string()));
         let generators = ops::scaffold::scaffold_catalog();
+        let dependency_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Search dependencies"));
+        let filter_subscription = cx.subscribe_in(&dependency_filter, window, |_, _, event: &InputEvent, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
         let mut this = Self {
+            provider_fields: Vec::new(),
+            options_request: None,
+            options_error: None,
+            options_task: None,
+            server_subscription: None,
+            dependency_filter,
+            _filter_subscription: filter_subscription,
             backend,
             generators,
             selected: 0,
@@ -114,6 +136,9 @@ impl NewProjectDialog {
         self.selected = index.min(self.generators.len().saturating_sub(1));
         self.values.clear();
         self.inputs.clear();
+        self.provider_fields.clear();
+        self.server_subscription = None;
+        self.dependency_filter.update(cx, |input, cx| input.set_value("", window, cx));
         self.error = None;
         let g = self.generator().clone();
         self.git = g.git;
@@ -123,6 +148,15 @@ impl NewProjectDialog {
                     let shown = if f.default.contains("{{") { placeholder.clone() } else { String::new() };
                     let value = initial(f);
                     let input = cx.new(|cx| InputState::new(window, cx).placeholder(shown).default_value(value));
+                    // Only the Initializr URL changes the metadata returned by the current providers.
+                    if g.dynamic && f.id == "server" {
+                        self.server_subscription =
+                            Some(cx.subscribe_in(&input, window, |this, _, event: &InputEvent, _, cx| {
+                                if matches!(event, InputEvent::Change) {
+                                    this.load_options(true, cx);
+                                }
+                            }));
+                    }
                     self.inputs.insert(f.id.clone(), input);
                 }
                 FieldKind::Choice { .. } | FieldKind::Checkbox => {
@@ -131,6 +165,7 @@ impl NewProjectDialog {
                 _ => {}
             }
         }
+        self.load_options(false, cx);
         self.check_requirements(cx);
         cx.notify();
     }
@@ -171,7 +206,14 @@ impl NewProjectDialog {
         let values = self.collect(cx);
         let dirs = self.tool_dirs(cx);
         self.requirements = None;
-        let task = cx.background_spawn(async move { ide_scaffold::requirements_in(&generator, &values, &dirs) });
+        // Changing an option can trigger a probe of the interpreter typed into the form.
+        let task = if generator == "python" {
+            self.backend.call(cx, move |host, w| async move {
+                ops::scaffold::scaffold_requirements(&host, &w, generator, values).await
+            })
+        } else {
+            cx.background_spawn(async move { ide_scaffold::requirements_in(&generator, &values, &dirs) })
+        };
         self._requirements = Some(cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
@@ -188,7 +230,7 @@ impl NewProjectDialog {
     }
 
     pub fn create(&mut self, cx: &mut Context<Self>) {
-        if self.running {
+        if self.running || self.options_request.is_some() || self.options_error.is_some() {
             return;
         }
         let name = self.name.read(cx).value().trim().to_owned();
@@ -290,8 +332,8 @@ impl NewProjectDialog {
                     }))
                     .into_any_element()
             }
-            // SDKs and dependency lists keep the generator's defaults here.
-            _ => return None,
+            FieldKind::Sdk { sdk, version, min } => self.sdk_picker(f, sdk, *version, min.as_deref(), cx),
+            FieldKind::Dependencies { groups } => self.dependencies(f, groups, cx),
         };
         Some(
             div()
@@ -349,8 +391,13 @@ impl Render for NewProjectDialog {
         }
         let g = self.generator().clone();
         let values = self.collect(cx);
-        let fields: Vec<AnyElement> =
-            g.fields.iter().filter(|f| visible(f, &g.fields, &values)).filter_map(|f| self.field_row(f, cx)).collect();
+        let fields: Vec<AnyElement> = g
+            .fields
+            .iter()
+            .chain(&self.provider_fields)
+            .filter(|f| visible(f, &g.fields, &values))
+            .filter_map(|f| self.field_row(f, cx))
+            .collect();
         let row = |label: &str, control: AnyElement| {
             div()
                 .flex()
@@ -393,7 +440,7 @@ impl Render for NewProjectDialog {
                 }))
                 .into_any_element(),
         };
-        let blocked = !self.missing().is_empty();
+        let blocked = !self.missing().is_empty() || self.options_request.is_some() || self.options_error.is_some();
         let right = div()
             .flex_1()
             .min_w_0()
@@ -417,6 +464,17 @@ impl Render for NewProjectDialog {
                 ))
             })
             .children(fields)
+                .when(self.options_request.is_some(), |d| {
+                    d.child(div().text_color(p.fg_muted).child("Loading project options…"))
+                })
+                .when_some(self.options_error.clone(), |d, error| {
+                    d.child(div().text_color(p.danger).child(error)).child(
+                        Button::new("np-retry")
+                            .small()
+                            .label("Retry")
+                            .on_click(cx.listener(|this, _, _, cx| this.load_options(false, cx))),
+                    )
+                })
             .child(requirements)
             .when_some(self.error.clone(), |d, e| {
                 d.child(div().debug_selector(|| "np-error".into()).text_color(p.danger).child(e))

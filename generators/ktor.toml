@@ -133,5 +133,5 @@ args = ["wrapper", "--no-daemon", "-q"]
 env = { JAVA_HOME = "{{jdk}}" }
 optional = true
 
-[settings.java]
+[settings.languages.java]
 jdk = "{{jdk}}"
