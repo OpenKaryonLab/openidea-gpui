@@ -1403,7 +1403,11 @@ pub fn attach(root: Div, cx: &mut Context<DocView>) -> Div {
         } else if let [one] = sels.as_slice() {
             let text = text.replace("\r\n", "\n");
             let start = one.range().start;
-            crate::importpaste::note(this, vec![(start..start + text.len(), text)], cx);
+            // A plain paste (including a one-line Java method) is inserted by the input widget.
+            // The conversion offer rechecks the pasted range before opening and again before editing.
+            let ranges = vec![(start..start + text.len(), text)];
+            crate::j2k::pasted(this, &ranges, w, cx);
+            crate::importpaste::note(this, ranges, cx);
         }
     }))
     .on_action(cx.listener(|this, _: &JoinLines, w, cx| edit(this, w, cx, |t, s, _| join_lines(t, s))))

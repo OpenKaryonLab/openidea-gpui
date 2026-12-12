@@ -263,3 +263,33 @@ fn the_kotlin_superclass_card_moves_the_chosen_members_to_a_new_class(cx: &mut T
     let written = opened.unwrap_or_else(|| std::fs::read_to_string(&base).unwrap_or_default());
     assert!(written.contains("open class AbstractShop {\n    protected val items"), "{written}");
 }
+
+#[gpui_kit::test]
+fn pasting_a_one_line_java_method_into_kotlin_offers_conversion(cx: &mut TestAppContext) {
+    use gpui_kit::ClipboardItem;
+    use gpui_kit::component::input::{Paste, Position};
+
+    let mut rig = common::rig_with(cx, &[("Box.kt", b"class Box {\n    \n}\n")]);
+    let file = rig.project().join("Box.kt");
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(file, None, window, cx)));
+    let ws = rig.ws.clone();
+    rig.until("the Kotlin editor", |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some()));
+    let view = ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+    let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+    let overlay = ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    let java = "public int twice(int x) { return x * 2; }";
+    rig.cx.update(|window, cx| {
+        state.update(cx, |s, cx| {
+            s.set_cursor_position(Position::new(1, 4), window, cx);
+            s.focus(window, cx);
+        });
+        cx.write_to_clipboard(ClipboardItem::new_string(java.into()));
+    });
+    rig.cx.run_until_parked();
+    rig.cx.dispatch_action(Paste);
+    rig.until("the conversion offer", |cx| overlay.read_with(cx, |o, _| o.title() == Some("Convert Code from Java")));
+    assert!(view.read_with(&rig.cx, |v, cx| v.text(cx).contains(java)));
+    rig.cx.update(|window, cx| overlay.update(cx, |o, cx| o.choose("Convert", window, cx)));
+    let kotlin = view.read_with(&rig.cx, |v, cx| v.text(cx));
+    assert_eq!(kotlin, "class Box {\n    fun twice(x: Int): Int {\n        return x * 2\n    }\n}\n");
+}
