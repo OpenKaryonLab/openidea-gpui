@@ -593,7 +593,9 @@ pub fn toggle_case(t: &str, sels: &[Sel]) -> Option<Out> {
         })
         .collect();
     let lower = targets.iter().any(|r| t[r.clone()] != t[r.clone()].to_lowercase());
-    let (mut edits, mut out, mut shift): (Vec<(Range<usize>, String)>, Vec<Sel>, isize) = (Vec::new(), Vec::new(), 0);
+    let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+    let mut out = Vec::new();
+    let mut shift = 0isize;
     for (s, r) in sels.iter().zip(&targets) {
         let new = if lower { t[r.clone()].to_lowercase() } else { t[r.clone()].to_uppercase() };
         let start = (r.start as isize + shift) as usize;
@@ -792,6 +794,7 @@ where
 
 /// What pasting `text` does: a copied line by `line_mode`, a block re-indented when `reformat`, and with `force` (the history
 /// list) a plain replacement of every selection. `None` leaves the paste to the kit.
+#[allow(clippy::too_many_arguments, reason = "Keep the public paste planner signature stable")]
 pub fn plan_paste(
     t: &str,
     sels: &[Sel],

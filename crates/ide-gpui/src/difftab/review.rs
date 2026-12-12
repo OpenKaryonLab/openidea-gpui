@@ -79,6 +79,8 @@ pub enum ReviewPost {
 
 pub type Poster = Rc<dyn Fn(ReviewPost, &mut App) -> Task<IdeResult<()>>>;
 
+type AnnotationRenderer = Rc<dyn Fn(&DiffAnnotation, &mut Window, &mut App) -> AnyElement>;
+
 pub struct Review {
     threads: Vec<ReviewThread>,
     post: Poster,
@@ -203,7 +205,7 @@ impl DiffTab {
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<(Vec<DiffAnnotation>, Rc<dyn Fn(&DiffAnnotation, &mut Window, &mut App) -> AnyElement>)> {
+    ) -> Option<(Vec<DiffAnnotation>, AnnotationRenderer)> {
         let state = self.state.clone();
         let review = self.review.as_mut()?;
         for thread in &review.threads {

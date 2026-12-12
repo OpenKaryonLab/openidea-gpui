@@ -20,12 +20,14 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+type EditBreakpoint = Rc<dyn Fn(PathBuf, u32, &mut Window, &mut App)>;
+
 pub struct BreakpointsDialog {
     debugger: Entity<Debugger>,
     breakpoints: Entity<Breakpoints>,
     intel: Entity<Intel>,
     filters: Vec<SessionExceptionFilters>,
-    edit: Rc<dyn Fn(PathBuf, u32, &mut Window, &mut App)>,
+    edit: EditBreakpoint,
     /// The Java exception breakpoint form: class, class filters, and the entry it edits.
     pub class_input: Entity<InputState>,
     pub filter_input: Entity<InputState>,

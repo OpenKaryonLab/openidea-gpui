@@ -59,8 +59,7 @@ pub fn parse(text: &str) -> Vec<Block> {
             continue;
         }
         let (mut base, mut sep, mut end) = (None, None, None);
-        for j in i + 1..lines.len() {
-            let t = lines[j].1;
+        for (j, &(_, t)) in lines.iter().enumerate().skip(i + 1) {
             if marker(t, "<<<<<<<") {
                 break;
             }

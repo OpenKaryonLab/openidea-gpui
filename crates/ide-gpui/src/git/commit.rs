@@ -820,10 +820,10 @@ impl CommitPanel {
                 }
             }
             "left" | "right" => {
-                if let Some(row) = self.selected.last().and_then(|k| self.rows.iter().find(|r| &r.key == k)).cloned() {
-                    if !matches!(row.item, Item::File { .. }) {
-                        self.fold(&row.key, key == "left", cx);
-                    }
+                if let Some(row) = self.selected.last().and_then(|k| self.rows.iter().find(|r| &r.key == k)).cloned()
+                    && !matches!(row.item, Item::File { .. })
+                {
+                    self.fold(&row.key, key == "left", cx);
                 }
             }
             _ => return,
@@ -962,7 +962,14 @@ impl CommitPanel {
             }
             cmd::DELETE_LIST => {
                 let id = menu.list.clone().unwrap_or_default();
-                git.update(cx, |g, cx| g.edit_lists(|s| drop(super::remove_list(s, &id)), cx));
+                git.update(cx, |g, cx| {
+                    g.edit_lists(
+                        |s| {
+                            super::remove_list(s, &id);
+                        },
+                        cx,
+                    )
+                });
             }
             n if n >= cmd::MOVE => {
                 let id = git.read(cx).lists.lists.get(n - cmd::MOVE).map(|l| l.id.clone());

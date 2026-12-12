@@ -83,17 +83,18 @@ pub fn short_author(author: &str) -> String {
     let raw = author.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut name = raw.clone();
     let mut from_email = false;
-    if let (Some(lt), Some(gt), Some(at)) = (name.find('<'), name.find('>'), name.find('@')) {
-        if lt < at && at < gt {
-            let email = name[lt + 1..gt].trim().to_owned();
-            let around = [name[..lt].trim(), name[gt + 1..].trim()]
-                .into_iter()
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join(" ");
-            from_email = around.is_empty();
-            name = if around.is_empty() { email } else { around };
-        }
+    if let (Some(lt), Some(gt), Some(at)) = (name.find('<'), name.find('>'), name.find('@'))
+        && lt < at
+        && at < gt
+    {
+        let email = name[lt + 1..gt].trim().to_owned();
+        let around = [name[..lt].trim(), name[gt + 1..].trim()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        from_email = around.is_empty();
+        name = if around.is_empty() { email } else { around };
     }
     if let Some(at) = name.find('@').filter(|at| *at > 0 && !name.contains(' ')) {
         from_email = true;

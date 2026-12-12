@@ -624,7 +624,7 @@ impl Vim {
             }
             ("c", Kind::Linewise) => {
                 self.store(reg, format!("{}\n", &t[range.clone()]), true, true);
-                let indent = indent_of(&t, range.start).to_owned();
+                let indent = indent_of(t, range.start).to_owned();
                 Rc::make_mut(&mut self.text).replace_range(range.clone(), &indent);
                 self.cur = range.start + indent.len();
                 self.mode = Mode::Insert;
@@ -636,7 +636,7 @@ impl Vim {
                 self.mode = Mode::Insert;
             }
             (">" | "<", _) => {
-                let (first, last) = (line_of(&t, range.start), line_of(&t, range.end.max(range.start)));
+                let (first, last) = (line_of(t, range.start), line_of(t, range.end.max(range.start)));
                 let mut out = String::new();
                 for (n, line) in t.split('\n').enumerate() {
                     if n > 0 {

@@ -63,7 +63,7 @@ struct Active {
     root: String,
     rows: Vec<Row>,
     picks: std::rc::Rc<Vec<(usize, Pick)>>,
-    close: std::rc::Rc<dyn Fn(&mut Window, &mut App)>,
+    close: CloseMenu,
 }
 
 impl Keys {
@@ -197,6 +197,7 @@ fn over(path: String) -> impl Fn(&bool, &mut Window, &mut App) + 'static {
 }
 
 pub type Pick = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+type CloseMenu = std::rc::Rc<dyn Fn(&mut Window, &mut App)>;
 
 fn rows(
     root: &str,

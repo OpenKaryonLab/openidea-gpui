@@ -155,7 +155,7 @@ impl RemoteWindow {
 
     fn dirty(&self, cx: &App) -> bool {
         self.document.as_ref().is_some_and(|doc| {
-            doc.attempted.is_some() || doc.recovered.is_some() || doc.editor.read(cx).text().to_string() != doc.original
+            doc.attempted.is_some() || doc.recovered.is_some() || *doc.editor.read(cx).text() != doc.original
         })
     }
 

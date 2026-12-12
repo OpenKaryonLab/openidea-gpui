@@ -102,7 +102,7 @@ enum FilterKind {
 }
 
 enum Menu {
-    Branch(Branch, Point<Pixels>),
+    Branch(Box<Branch>, Point<Pixels>),
     Filter(FilterKind, Point<Pixels>),
     Commit(String, Point<Pixels>),
     Sort(Point<Pixels>),
@@ -164,7 +164,15 @@ struct PaneCache {
 const MIN_COL: f32 = 40.;
 const MAX_COL: f32 = 800.;
 
-struct ColDrag(Col);
+struct ColDrag;
+
+#[derive(Clone, Copy)]
+struct ColResize {
+    start_x: f32,
+    col: Col,
+    start_w: f32,
+    prev: Option<(Col, f32)>,
+}
 
 struct Ghost;
 
@@ -220,7 +228,7 @@ pub struct LogPanel {
     signatures_epoch: u64,
     /// The order of the columns right of the subject; hidden ones keep their place.
     order: Vec<Col>,
-    resize: Option<(f32, Col, f32, Option<(Col, f32)>)>,
+    resize: Option<ColResize>,
     debounce: Option<Task<()>>,
     users_asked: bool,
     browser: Option<Entity<RevisionBrowser>>,
@@ -1083,10 +1091,10 @@ impl LogPanel {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, e: &MouseDownEvent, _, _| {
-                    this.resize = Some((f32::from(e.position.x), col, width, prev))
+                    this.resize = Some(ColResize { start_x: f32::from(e.position.x), col, start_w: width, prev })
                 }),
             )
-            .on_drag(ColDrag(col), |_, _, _, cx| cx.new(|_| Ghost))
+            .on_drag(ColDrag, |_, _, _, cx| cx.new(|_| Ghost))
     }
 
     fn header(&self, graph_width: f32, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1105,7 +1113,7 @@ impl LogPanel {
             .text_color(p.fg_muted)
             .text_size(metrics::fs_small())
             .on_drag_move(cx.listener(|this, e: &DragMoveEvent<ColDrag>, _, cx| {
-                let Some((start_x, col, start_w, prev)) = this.resize else { return };
+                let Some(ColResize { start_x, col, start_w, prev }) = this.resize else { return };
                 let dx = f32::from(e.event.position.x) - start_x;
                 match prev {
                     Some((left, left_w)) => {
@@ -1658,7 +1666,7 @@ impl LogPanel {
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                            this.menu = Some(Menu::Branch(menu_branch.clone(), e.position));
+                            this.menu = Some(Menu::Branch(Box::new(menu_branch.clone()), e.position));
                             cx.notify();
                         }),
                     )
@@ -1712,7 +1720,7 @@ impl LogPanel {
         let mut files = git.commit_files.clone();
         files.sort_by(|a, b| a.path.cmp(&b.path));
         let mut dir = String::new();
-        let mut file_rows: Vec<(String, Option<(String, ChangeKind, usize)>)> = Vec::new();
+        let mut file_rows = Vec::new();
         let base = git.root().map(Path::to_path_buf).unwrap_or_default();
         let chain: Vec<ChainFile> = files
             .iter()
@@ -1862,7 +1870,7 @@ impl LogPanel {
                     let favorite = self.git.read(cx).is_favorite(branch);
                     super::branch_menu_rows(branch, current.as_deref(), favorite)
                 };
-                let branch = branch.clone();
+                let branch = branch.as_ref().clone();
                 let pick = move |id| -> ctxpop::Pick {
                     let (me, branch) = (me.clone(), branch.clone());
                     Box::new(move |_, window, cx| {

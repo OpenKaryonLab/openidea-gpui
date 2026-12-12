@@ -141,10 +141,10 @@ fn reveal_caret(state: &mut EditorState, cx: &mut Context<EditorState>) {
             at.character as usize,
         ))
         .row;
-    if let (Some(rows), Some(line)) = (state.visible_row_range(), state.line_height()) {
-        if row < rows.start + 5 || row + 5 > rows.end {
-            state.set_scroll_y_f64(-(row.saturating_sub(rows.len() / 2) as f64) * f64::from(line), cx);
-        }
+    if let (Some(rows), Some(line)) = (state.visible_row_range(), state.line_height())
+        && (row < rows.start + 5 || row + 5 > rows.end)
+    {
+        state.set_scroll_y_f64(-(row.saturating_sub(rows.len() / 2) as f64) * f64::from(line), cx);
     }
 }
 
@@ -1001,7 +1001,7 @@ impl DocView {
         let outline = &self.decor.outline;
         let found = (0..outline.len())
             .map(|i| outline.node(i))
-            .filter(|n| {
+            .rfind(|n| {
                 n.at.0 == row
                     && matches!(
                         n.kind,
@@ -1018,7 +1018,6 @@ impl DocView {
                             | Constant
                     )
             })
-            .last()
             .map(|n| (n.name.clone(), n.kind, n.start, n.end, Pos::new(n.at.0, n.at.1)));
         let Some((name, kind, start, end, at)) = found else {
             return cannot(self, "Caret should be positioned at the name of the element to be refactored", cx);
@@ -2164,7 +2163,7 @@ impl DocView {
             self.late_edits(index, before, end, window, cx);
         }
         if let Some((span, indent)) = dedent
-            && self.state.read(cx).selected_range().len() == 0
+            && self.state.read(cx).selected_range().is_empty()
         {
             let units = |t: &str, b: usize| t[..b].encode_utf16().count();
             let text = self.state.read(cx).text().to_string();
@@ -2441,7 +2440,7 @@ impl DocView {
         let (Some(provider), Some(entry)) = (self.provider.clone(), pop.entries.get(id)) else { return };
         let state = self.state.read(cx);
         let text = state.text().clone();
-        if text.slice(pop.range.clone()).to_string() != pop.selection {
+        if text.slice(pop.range.clone()) != pop.selection {
             return;
         }
         let (unit, path) = (self.indent.unit(), self.path.to_string_lossy().into_owned());
@@ -2962,9 +2961,9 @@ impl DocView {
                     let edits = edits.clone();
                     let before = self.edits;
                     let changed = self.state.update(cx, |state, cx| {
-                        let old = state.text().to_string();
+                        let old = state.text().clone();
                         apply_text_edits(state, &edits, window, cx);
-                        old != state.text().to_string()
+                        &old != state.text()
                     });
                     // The next step waits for `on_edits`, which sends this text to the host first.
                     if changed && self.edits == before {
@@ -3274,7 +3273,7 @@ impl Render for DocView {
         }
         if self.fold_open && !self.state.read(cx).fold_candidates().is_empty() {
             self.fold_open = false;
-            self.state.update(cx, |s, cx| crate::actions::fold_imports(s, cx));
+            self.state.update(cx, crate::actions::fold_imports);
         }
         if self.pending_top.is_some() && self.state.read(cx).visible_row_range().is_some() {
             let top = self.pending_top.take().unwrap_or(0);
@@ -6337,35 +6336,33 @@ impl EditorArea {
         let lone = self.groups[gi].tabs.len() < 2;
         let dragging =
             dragged_tab(cx).is_some_and(|f| !lone || self.groups[gi].tabs.iter().all(|t| t.entity_id() != f));
-        let edges: Vec<_> = dragging
-            .then(|| {
-                [
-                    ("left", Dir::Row, true),
-                    ("right", Dir::Row, false),
-                    ("top", Dir::Column, true),
-                    ("bottom", Dir::Column, false),
-                ]
-                .into_iter()
-                .map(|(name, dir, before)| {
-                    let row = dir == Dir::Row;
-                    div()
-                        .id(format!("tab-edge-{id}-{name}"))
-                        .debug_selector(move || format!("tab-edge-{id}-{name}"))
-                        .absolute()
-                        .when(row, |d| d.top_0().bottom_0().w(relative(0.25)))
-                        .when(!row, |d| d.left(relative(0.25)).right(relative(0.25)).h(relative(0.25)))
-                        .when(name == "left", |d| d.left_0())
-                        .when(name == "right", |d| d.right_0())
-                        .when(name == "top", |d| d.top_0())
-                        .when(name == "bottom", |d| d.bottom_0())
-                        .drag_over::<DraggedDocTab>(move |d, _, _, _| d.bg(p.hover))
-                        .on_drop(
-                            cx.listener(move |this, d: &DraggedDocTab, _, cx| this.drop_split(d, id, dir, before, cx)),
-                        )
-                })
-                .collect()
+        let edges: Vec<_> = if dragging {
+            [
+                ("left", Dir::Row, true),
+                ("right", Dir::Row, false),
+                ("top", Dir::Column, true),
+                ("bottom", Dir::Column, false),
+            ]
+            .into_iter()
+            .map(|(name, dir, before)| {
+                let row = dir == Dir::Row;
+                div()
+                    .id(format!("tab-edge-{id}-{name}"))
+                    .debug_selector(move || format!("tab-edge-{id}-{name}"))
+                    .absolute()
+                    .when(row, |d| d.top_0().bottom_0().w(relative(0.25)))
+                    .when(!row, |d| d.left(relative(0.25)).right(relative(0.25)).h(relative(0.25)))
+                    .when(name == "left", |d| d.left_0())
+                    .when(name == "right", |d| d.right_0())
+                    .when(name == "top", |d| d.top_0())
+                    .when(name == "bottom", |d| d.bottom_0())
+                    .drag_over::<DraggedDocTab>(move |d, _, _, _| d.bg(p.hover))
+                    .on_drop(cx.listener(move |this, d: &DraggedDocTab, _, cx| this.drop_split(d, id, dir, before, cx)))
             })
-            .unwrap_or_default();
+            .collect()
+        } else {
+            Vec::new()
+        };
         let diff_body = self.groups[gi].diff.clone().filter(|_| self.groups[gi].diff_front);
         let extra_body =
             self.groups[gi].extra_front.and_then(|i| self.groups[gi].extras.get(i)).map(|e| e.view.clone());

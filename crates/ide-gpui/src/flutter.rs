@@ -310,7 +310,8 @@ pub fn banner(cx: &App) -> gpui_kit::AnyElement {
     use crate::menus::*;
     use gpui_kit::component::{Sizable as _, button::Button};
     use gpui_kit::*;
-    let actions: [(&str, &str, fn() -> Box<dyn Action>); 4] = [
+    type BannerAction = (&'static str, &'static str, fn() -> Box<dyn Action>);
+    let actions: [BannerAction; 4] = [
         ("dart-get", "Pub Get", || Box::new(FlutterGet)),
         ("dart-upgrade", "Pub Upgrade", || Box::new(FlutterUpgrade)),
         ("dart-outdated", "Pub Outdated", || Box::new(FlutterOutdated)),

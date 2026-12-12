@@ -213,12 +213,12 @@ pub fn targets(text: &str, rel: &str) -> Vec<Target> {
                 '{' => depth += 1,
                 '}' => {
                     depth -= 1;
-                    if let Some(t) = types.pop_if(|t| depth == t.depth) {
-                        if t.tests > 0 || t.suite {
-                            let mut path: Vec<String> = types.iter().map(|o| o.name.clone()).collect();
-                            path.push(t.name);
-                            out.push(Target { row: t.row, kind: Kind::Suite, name: path.join("."), path });
-                        }
+                    if let Some(t) = types.pop_if(|t| depth == t.depth)
+                        && (t.tests > 0 || t.suite)
+                    {
+                        let mut path: Vec<String> = types.iter().map(|o| o.name.clone()).collect();
+                        path.push(t.name);
+                        out.push(Target { row: t.row, kind: Kind::Suite, name: path.join("."), path });
                     }
                 }
                 _ => {}

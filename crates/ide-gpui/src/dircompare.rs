@@ -212,7 +212,7 @@ impl DirCompareDialog {
         self.selected = Some(i);
         let (left, right) = (self.left.join(&row.path), self.right.join(&row.path));
         let (read_left, read_right) = (row.status != Status::RightOnly, row.status != Status::LeftOnly);
-        let task = self.backend.call(cx, move |host, w| async move {
+        let task = self.backend.call(cx, move |_, _| async move {
             let read = |path: PathBuf| async move {
                 ide_host::ops::blocking(move || Ok(ide_vfs::load_text(&path)?.text)).await
             };

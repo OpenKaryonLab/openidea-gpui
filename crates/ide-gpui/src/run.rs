@@ -2157,6 +2157,7 @@ pub(crate) fn open_link(
 }
 
 impl Run {
+    #[allow(clippy::too_many_arguments, reason = "Toolbar buttons take display attributes and GPUI bindings together")]
     fn tool(
         &self,
         id: &'static str,
@@ -2784,13 +2785,12 @@ impl ConfigDialog {
             (r.templates.clone(), r.configs().to_vec(), r.backend.clone())
         };
         let root = workspace.read_with(cx, |w, _| w.project().map(|p| p.root.clone())).ok().flatten();
-        let form = cx.new(|cx| {
+        cx.new(|cx| {
             let mut form = ConfigForm::new(base, templates, all, backend, false, window, cx);
             form.root = root;
             form.detect_package_manager();
             form
-        });
-        form
+        })
     }
 
     fn show(&mut self, base: Option<RunConfig>, window: &mut Window, cx: &mut Context<Self>) {
@@ -3204,7 +3204,7 @@ impl Render for RunBar {
                         |d, config| {
                             let text = format!("Run '{}' with Coverage", config.name);
                             d.child(
-                                crate::titlebar::popup_row("run-coverage", Some("run-coverage"), text.into(), None, cx)
+                                crate::titlebar::popup_row("run-coverage", Some("run-coverage"), text, None, cx)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.menu = None;
                                         let config = config.clone();
@@ -3218,8 +3218,8 @@ impl Render for RunBar {
                         |d, config| {
                             let text = format!("Profile '{}'", config.name);
                             d.child(
-                                crate::titlebar::popup_row("run-profile", Some("profile"), text.into(), None, cx)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                crate::titlebar::popup_row("run-profile", Some("profile"), text, None, cx).on_click(
+                                    cx.listener(move |this, _, _, cx| {
                                         this.menu = None;
                                         let config = config.clone();
                                         this.workspace
@@ -3227,7 +3227,8 @@ impl Render for RunBar {
                                                 crate::profiler::run(w, config, ide_profiler::ProfileMode::Cpu, cx)
                                             })
                                             .ok();
-                                    })),
+                                    }),
+                                ),
                             )
                         },
                     )
@@ -4340,14 +4341,14 @@ impl Render for ConfigForm {
                         }),
                     )),
             )
-            .child(div().flex().flex_row().flex_wrap().gap_x_3().children(FLAGS.iter().filter_map(
-                |&(flag, id, label)| {
-                    (!compound && (flag != Flag::Watch || self.is_test)).then(|| {
+            .child(div().flex().flex_row().flex_wrap().gap_x_3().children(
+                FLAGS.iter().filter(|&&(flag, _, _)| !compound && (flag != Flag::Watch || self.is_test)).map(
+                    |&(flag, id, label)| {
                         check(id, label, self.flag(flag))
                             .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| this.toggle(flag, cx)))
-                    })
-                },
-            )))
+                    },
+                ),
+            ))
             .child(div().text_color(muted).child("Before launch"))
             .children(steps)
             .children(error("beforeLaunch"))

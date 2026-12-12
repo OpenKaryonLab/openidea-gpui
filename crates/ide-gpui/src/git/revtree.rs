@@ -3,7 +3,7 @@
 
 use super::Git;
 use crate::backend::Backend;
-use crate::theme::{self, metrics};
+use crate::theme;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -44,6 +44,8 @@ pub fn visible(dirs: &HashMap<String, Vec<String>>, expanded: &HashSet<String>) 
     out
 }
 
+type CachedRows = (String, u64, Rc<Vec<(String, usize)>>);
+
 pub struct RevisionBrowser {
     backend: Backend,
     root: Option<PathBuf>,
@@ -54,7 +56,7 @@ pub struct RevisionBrowser {
     query: Entity<InputState>,
     all_files: Option<Vec<String>>,
     /// The rows of the last render, kept while the query, the folders and the file list stay as they were.
-    shown: std::cell::RefCell<Option<(String, u64, Rc<Vec<(String, usize)>>)>>,
+    shown: std::cell::RefCell<Option<CachedRows>>,
     /// Counts every change of the folders, the expanded set and the file list.
     version: u64,
     searching: Option<Task<()>>,
@@ -123,10 +125,11 @@ impl RevisionBrowser {
     /// The paths shown, with their depth; a search shows the matching files flat.
     pub fn rows(&self, cx: &App) -> Rc<Vec<(String, usize)>> {
         let query = self.query.read(cx).value().trim().to_lowercase();
-        if let Some((q, v, rows)) = self.shown.borrow().as_ref() {
-            if *q == query && *v == self.version {
-                return rows.clone();
-            }
+        if let Some((q, v, rows)) = self.shown.borrow().as_ref()
+            && *q == query
+            && *v == self.version
+        {
+            return rows.clone();
         }
         let rows = Rc::new(if query.is_empty() {
             visible(&self.dirs, &self.expanded)

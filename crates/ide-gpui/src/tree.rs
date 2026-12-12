@@ -802,7 +802,7 @@ impl Tree {
             } else {
                 all.push(path.clone());
             }
-            self.selected = Some(path.clone()).filter(|_| all.contains(&path)).or_else(|| all.last().cloned());
+            self.selected = all.contains(&path).then(|| path.clone()).or_else(|| all.last().cloned());
             self.multi = all.into_iter().collect();
             self.anchor = Some(path);
         } else {
@@ -1383,10 +1383,9 @@ impl Tree {
     pub fn select_opened(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.root.clone().filter(|r| path.starts_with(r)) else { return };
         for dir in path.ancestors().skip(1).take_while(|d| d.starts_with(&root)) {
-            if self.expanded.insert(dir.to_path_buf()) || !self.children.contains_key(dir) {
-                if !self.children.contains_key(dir) {
-                    self.load(dir.to_path_buf(), window, cx);
-                }
+            self.expanded.insert(dir.to_path_buf());
+            if !self.children.contains_key(dir) {
+                self.load(dir.to_path_buf(), window, cx);
             }
         }
         self.reveal = Some(path.to_path_buf());
@@ -1406,10 +1405,11 @@ impl Tree {
 
     /// With "Always Select Opened File" on, the tree follows the editor.
     pub fn follow(&mut self, path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.autoscroll && path != self.followed {
-            if let Some(path) = path.clone() {
-                self.select_opened(&path, window, cx);
-            }
+        if self.autoscroll
+            && path != self.followed
+            && let Some(path) = path.as_deref()
+        {
+            self.select_opened(path, window, cx);
         }
         self.followed = path;
     }
@@ -1524,11 +1524,9 @@ impl Tree {
                     }
                 }
             }
-            InputEvent::Blur => {
-                if this.inline.take().is_some() {
-                    this.rebuild();
-                    cx.notify();
-                }
+            InputEvent::Blur if this.inline.take().is_some() => {
+                this.rebuild();
+                cx.notify();
             }
             _ => {}
         });
@@ -1559,10 +1557,10 @@ impl Tree {
             },
             None => name,
         };
-        if package.is_none() {
-            if let Err(message) = valid_name(&name) {
-                return self.overlay.update(cx, |o, cx| o.notify(Level::Error, message, cx));
-            }
+        if package.is_none()
+            && let Err(message) = valid_name(&name)
+        {
+            return self.overlay.update(cx, |o, cx| o.notify(Level::Error, message, cx));
         }
         let path = dir.join(&name);
         let task = self.backend.call(cx, {

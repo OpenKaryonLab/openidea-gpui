@@ -177,8 +177,8 @@ impl User {
     /// and `postfix-templates.json` (`{enabled, expandWithTab, showInCompletion, disabled}`) in `config`; re-read when a
     /// file changed, nothing is held per document.
     pub fn load(config: &Path) -> std::sync::Arc<User> {
-        static CACHE: Mutex<Option<(std::path::PathBuf, [Option<SystemTime>; 3], std::sync::Arc<User>)>> =
-            Mutex::new(None);
+        type CachedUser = (std::path::PathBuf, [Option<SystemTime>; FILES.len()], std::sync::Arc<User>);
+        static CACHE: Mutex<Option<CachedUser>> = Mutex::new(None);
         let stamp = FILES.map(|f| std::fs::metadata(config.join(f)).and_then(|m| m.modified()).ok());
         let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((dir, s, user)) = cache.as_ref()
@@ -288,7 +288,7 @@ pub fn parse_body(body: &str) -> Vec<Seg> {
 }
 
 pub fn uses_selection(body: &str) -> bool {
-    parse_body(body).iter().any(|s| *s == Seg::Selection)
+    parse_body(body).contains(&Seg::Selection)
 }
 
 #[derive(Debug)]
@@ -1000,8 +1000,7 @@ pub fn scan_expression_start(t: &[char], end: usize, language: &str) -> usize {
     let ops = postfix_ops(language);
     loop {
         let start = i;
-        loop {
-            let Some(&c) = i.checked_sub(1).map(|p| &t[p]) else { break };
+        while let Some(&c) = i.checked_sub(1).map(|p| &t[p]) {
             if open_of(c).is_some() {
                 match match_open(t, i) {
                     Some(o) => {
@@ -1060,10 +1059,12 @@ pub fn scan_expression_start(t: &[char], end: usize, language: &str) -> usize {
     }
     let tail: String = t[i.saturating_sub(12)..i].iter().collect();
     let trimmed = tail.trim_end();
-    if tail.len() > trimmed.len() && trimmed.ends_with("new") && !trimmed[..trimmed.len() - 3].ends_with(ident) {
-        if !matches!(language, "kotlin" | "rust" | "go" | "python") {
-            return i - (tail.chars().count() - trimmed.chars().count() + 3);
-        }
+    if tail.len() > trimmed.len()
+        && trimmed.ends_with("new")
+        && !trimmed[..trimmed.len() - 3].ends_with(ident)
+        && !matches!(language, "kotlin" | "rust" | "go" | "python")
+    {
+        return i - (tail.chars().count() - trimmed.chars().count() + 3);
     }
     i
 }

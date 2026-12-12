@@ -771,7 +771,6 @@ fn ruby(text: &str) -> Vec<Target> {
         indent: usize,
         name: String,
         test: bool,
-        at: usize,
         has: bool,
     }
     let (mut frames, mut out): (Vec<Frame>, Vec<(Target, Option<usize>)>) = (Vec::new(), Vec::new());
@@ -797,7 +796,7 @@ fn ruby(text: &str) -> Vec<Target> {
                     || last.ends_with("Test")
                     || last.ends_with("Tests")
                     || last.ends_with("TestCase"));
-            frames.push(Frame { indent, name, test, at: row, has: false });
+            frames.push(Frame { indent, name, test, has: false });
             let full = frames.iter().map(|f| f.name.clone()).collect::<Vec<_>>().join("::");
             out.push((
                 Target { row: row as u32, kind: Kind::Suite, name: full.clone(), path: vec![full] },
@@ -823,7 +822,6 @@ fn ruby(text: &str) -> Vec<Target> {
             ));
         }
     }
-    let _ = frames.iter().map(|f| f.at).count();
     let has: Vec<bool> = {
         let mut flags = vec![false; out.len()];
         for (i, (t, _)) in out.iter().enumerate() {
@@ -1804,8 +1802,7 @@ fn npm_script_config(target: &Target, file: &Path, rel: &str) -> Option<RunConfi
         None => (format!("npm:{script}"), format!("{pm} run {script}")),
     };
     let cwd = (!folder.as_os_str().is_empty()).then(|| folder.to_path_buf());
-    let mut extras = ide_run::RunExtras::default();
-    extras.module = cwd.as_deref().map(ide_core::ipc_path::to_ipc);
+    let extras = ide_run::RunExtras { module: cwd.as_deref().map(ide_core::ipc_path::to_ipc), ..Default::default() };
     Some(RunConfig {
         id,
         name,
@@ -1857,8 +1854,7 @@ fn main_config(target: &Target, file: &Path, project: &Path, module_dir: &Path) 
     };
     let module = module_dir.strip_prefix(project).ok()?.to_string_lossy().into_owned();
     let name = class.rsplit('.').next().unwrap_or(&class).to_owned();
-    let mut extras = ide_run::RunExtras::default();
-    extras.module = Some(module.clone());
+    let extras = ide_run::RunExtras { module: Some(module.clone()), ..Default::default() };
     Some(RunConfig {
         id: format!("application:{module}:{class}"),
         name,

@@ -414,6 +414,10 @@ impl DiffTab {
         Self::build(git, workspace, vec![ChainFile { path, old: None }], 0, None, true, None, None, cx)
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Shared by the constructors for revision, history and three-way diffs"
+    )]
     fn build(
         git: Entity<Git>,
         workspace: WeakEntity<Workspace>,

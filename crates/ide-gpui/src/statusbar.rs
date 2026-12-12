@@ -256,6 +256,7 @@ pub struct StatusBar {
 }
 
 impl StatusBar {
+    #[allow(clippy::too_many_arguments, reason = "Keep the existing constructor for workspace-owned views")]
     pub fn new(
         workspace: WeakEntity<Workspace>,
         editors: Entity<EditorArea>,
@@ -556,7 +557,7 @@ impl StatusBar {
             ide_host::ops::doc::commands::doc_set_bom(&host, &w, doc, has_bom).await
         });
         let overlay = self.overlay.clone();
-        cx.spawn(async move |this, cx| match task.await {
+        cx.spawn(async move |_, cx| match task.await {
             Ok(enc) => {
                 view.update(cx, |v, cx| {
                     v.has_bom = enc.has_bom;
@@ -1564,7 +1565,7 @@ impl Render for StatusBar {
             let element = if item == Item::Branch {
                 self.branch.clone().into_any_element()
             } else {
-                div().relative().flex_none().child(button).children(popup.map(|p| deferred(p))).into_any_element()
+                div().relative().flex_none().child(button).children(popup.map(deferred)).into_any_element()
             };
             if hidden.contains(&item) {
                 overflow.push(element);

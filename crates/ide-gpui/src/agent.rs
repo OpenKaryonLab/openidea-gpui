@@ -933,10 +933,10 @@ impl AgentPanel {
             Some((path, line, column)) => {
                 let cwd = self.cwd().unwrap_or_default();
                 let Some(path) = within(&cwd, &path) else { return };
-                if let (Ok(real), Ok(root)) = (path.canonicalize(), cwd.canonicalize()) {
-                    if !real.starts_with(root) {
-                        return;
-                    }
+                if let (Ok(real), Ok(root)) = (path.canonicalize(), cwd.canonicalize())
+                    && !real.starts_with(root)
+                {
+                    return;
                 }
                 cx.emit(AgentPanelEvent::OpenFile { path, line, column });
             }

@@ -64,13 +64,15 @@ const STICKY_MS: u64 = 5 * 60 * 1000;
 const MAX_BALLOONS: usize = 3;
 const MAX_LOG: usize = 200;
 
+type NoticeAction = Rc<dyn Fn(&mut Window, &mut App)>;
+
 /// A notification as the log keeps it; the balloon on screen is the same entry until its time runs out.
 pub struct Entry {
     pub id: u64,
     pub level: Level,
     pub text: String,
     pub read: bool,
-    pub actions: Vec<(&'static str, Rc<dyn Fn(&mut Window, &mut App)>)>,
+    pub actions: Vec<(&'static str, NoticeAction)>,
     /// Milliseconds the balloon still shows; `None` once it is gone.
     pub left: Option<u64>,
     pub hover: bool,
@@ -156,7 +158,7 @@ impl Overlay {
         &mut self,
         level: Level,
         text: impl Into<String>,
-        actions: Vec<(&'static str, Rc<dyn Fn(&mut Window, &mut App)>)>,
+        actions: Vec<(&'static str, NoticeAction)>,
         cx: &mut Context<Self>,
     ) {
         self.push(level, text.into(), actions, false, cx);
@@ -167,7 +169,7 @@ impl Overlay {
         &mut self,
         level: Level,
         text: impl Into<String>,
-        actions: Vec<(&'static str, Rc<dyn Fn(&mut Window, &mut App)>)>,
+        actions: Vec<(&'static str, NoticeAction)>,
         cx: &mut Context<Self>,
     ) {
         self.push(level, text.into(), actions, true, cx);
@@ -177,7 +179,7 @@ impl Overlay {
         &mut self,
         level: Level,
         text: String,
-        actions: Vec<(&'static str, Rc<dyn Fn(&mut Window, &mut App)>)>,
+        actions: Vec<(&'static str, NoticeAction)>,
         stay: bool,
         cx: &mut Context<Self>,
     ) {
@@ -263,7 +265,7 @@ impl Overlay {
     }
 
     /// An offer is taken once: the log entry keeps its text but not the buttons.
-    pub fn take_action(&mut self, id: u64, index: usize) -> Option<Rc<dyn Fn(&mut Window, &mut App)>> {
+    pub fn take_action(&mut self, id: u64, index: usize) -> Option<NoticeAction> {
         let e = self.log.iter_mut().find(|e| e.id == id)?;
         let run = e.actions.get(index).map(|a| a.1.clone());
         e.actions.clear();

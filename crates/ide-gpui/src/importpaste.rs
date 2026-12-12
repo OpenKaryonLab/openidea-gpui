@@ -116,10 +116,10 @@ pub fn merge(path: &Path, fixes: &[&CodeAction]) -> Option<WorkspaceEdit> {
             if !same_file(&p.0, path) || list.is_empty() {
                 return None;
             }
-            if let (Some(a), Some(b)) = (version, v) {
-                if a != *b {
-                    return None;
-                }
+            if let (Some(a), Some(b)) = (version, v)
+                && a != *b
+            {
+                return None;
             }
             version = version.or(*v);
             for e in list {

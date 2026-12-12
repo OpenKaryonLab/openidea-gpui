@@ -2698,10 +2698,8 @@ impl Render for TestPanel {
                                         this.jump(i, cx);
                                         return;
                                     }
-                                    if group && e.position().x < px(20. + 14.) {
-                                        if !this.collapsed.remove(&i) {
-                                            this.collapsed.insert(i);
-                                        }
+                                    if group && e.position().x < px(20. + 14.) && !this.collapsed.remove(&i) {
+                                        this.collapsed.insert(i);
                                     }
                                     this.selected = Some(i);
                                     cx.emit(TestEvt::Selected);

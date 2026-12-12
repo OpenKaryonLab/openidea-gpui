@@ -125,11 +125,10 @@ impl Run {
             return self.tell("Configure the CMake build directory before installing.".into(), cx);
         };
         let Ok(overlay) = self.workspace.read_with(cx, |w, _| w.overlay().clone()) else { return };
-        let prefix = config
-            .args
-            .iter()
-            .position(|a| a == "--prefix")
-            .and_then(|at| (at + 1 < config.args.len()).then(|| config.args.drain(at..=at + 1).last().unwrap()));
+        let prefix =
+            config.args.iter().position(|a| a == "--prefix").and_then(|at| {
+                (at + 1 < config.args.len()).then(|| config.args.drain(at..=at + 1).next_back().unwrap())
+            });
         let run = cx.weak_entity();
         let project = self.key.clone();
         let choice = |save: bool| {

@@ -177,8 +177,11 @@ pub fn count_label(total: usize, limit_hit: bool) -> String {
     format!("{total} TODO item{}{limit}", if total == 1 { "" } else { "s" })
 }
 
-/// The TODO items of the lines the search found: (line, text, UTF-16 ranges, column offset of the text).
-fn items_of(lines: &[(u32, String, Vec<(u32, u32)>, u32)], patterns: &[Pattern]) -> Vec<Item> {
+/// Line number, text, UTF-16 ranges and column offset of the text.
+type SearchLine = (u32, String, Vec<(u32, u32)>, u32);
+type ShownItem = (u32, String, String);
+
+fn items_of(lines: &[SearchLine], patterns: &[Pattern]) -> Vec<Item> {
     let mut out: Vec<Item> = Vec::new();
     for (line, text, ranges, offset) in lines {
         for &(from, to) in ranges {
@@ -356,7 +359,7 @@ impl TodoPanel {
     }
 
     /// (relative path, [(line, keyword, text)]) as the list shows them.
-    pub fn shown(&self, cx: &App) -> Vec<(String, Vec<(u32, String, String)>)> {
+    pub fn shown(&self, cx: &App) -> Vec<(String, Vec<ShownItem>)> {
         let item = |i: Item| (i.line, i.keyword, i.text);
         self.visible(cx).into_iter().map(|(_, rel, items)| (rel, items.into_iter().map(item).collect())).collect()
     }

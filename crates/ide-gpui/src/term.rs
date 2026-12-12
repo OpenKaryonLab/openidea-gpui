@@ -434,7 +434,7 @@ impl TermView {
         let slot = image.clone();
         let task = cx.background_spawn(async move {
             let mut rgba = picture.decode()?;
-            for pixel in rgba.chunks_exact_mut(4) {
+            for pixel in rgba.as_chunks_mut::<4>().0 {
                 pixel.swap(0, 2); // GPUI stores BGRA.
             }
             Some(Arc::new(RenderImage::new(vec![::image::Frame::new(rgba)])))
@@ -1418,11 +1418,11 @@ impl Layout {
                 true
             }
             Layout::Split { horizontal: h, children } => {
-                if *h == horizontal {
-                    if let Some(i) = children.iter().position(|c| *c == Layout::Group(anchor)) {
-                        children.insert(if before { i } else { i + 1 }, Layout::Group(new));
-                        return true;
-                    }
+                if *h == horizontal
+                    && let Some(i) = children.iter().position(|c| *c == Layout::Group(anchor))
+                {
+                    children.insert(if before { i } else { i + 1 }, Layout::Group(new));
+                    return true;
                 }
                 children.iter_mut().any(|c| c.split(anchor, new, horizontal, before))
             }
@@ -1443,11 +1443,10 @@ impl Layout {
                     .collect();
             }
         }
-        if let Layout::Split { children, .. } = self {
-            if children.len() == 1 {
-                let only = children.pop().unwrap();
-                *self = only;
-            }
+        if let Layout::Split { children, .. } = self
+            && children.len() == 1
+        {
+            *self = children.pop().unwrap();
         }
     }
 }

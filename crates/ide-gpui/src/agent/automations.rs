@@ -23,7 +23,7 @@ use ide_agent::{
 };
 use ide_core::{IdeResult, IpcPath};
 use ide_host::ops;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 /// The Automations page.
 pub struct AutomationsPage {

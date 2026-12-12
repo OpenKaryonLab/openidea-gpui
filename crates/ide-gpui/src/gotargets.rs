@@ -102,8 +102,8 @@ fn scan(text: &str) -> Vec<Raw<'_>> {
             i + rest.find(|c: char| !c.is_whitespace()).unwrap_or(rest.len())
         } else if rest.starts_with("//") {
             i + rest.find('\n').unwrap_or(rest.len())
-        } else if rest.starts_with("/*") {
-            rest[2..].find("*/").map_or(text.len(), |e| i + 2 + e + 2)
+        } else if let Some(comment) = rest.strip_prefix("/*") {
+            comment.find("*/").map_or(text.len(), |e| i + 2 + e + 2)
         } else if matches!(c, '"' | '`' | '\'') {
             quoted_end(text, i, c)
         } else if is_ident_start(c) {

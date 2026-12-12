@@ -1493,10 +1493,10 @@ impl Git {
             return;
         }
         self.filter = filter;
-        if let (Some(path), Some(root)) = (self.filter.path.as_mut(), &self.key) {
-            if Path::new(path.as_str()).is_relative() {
-                *path = root.join(&*path).to_string_lossy().into_owned();
-            }
+        if let (Some(path), Some(root)) = (self.filter.path.as_mut(), &self.key)
+            && Path::new(path.as_str()).is_relative()
+        {
+            *path = root.join(&*path).to_string_lossy().into_owned();
         }
         self.load_log(true, cx);
         cx.notify();

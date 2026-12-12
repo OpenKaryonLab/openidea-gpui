@@ -121,7 +121,7 @@ pub fn delta_tokens(
         .fold(0, |mask, (i, _)| mask | 1 << i);
     let (mut out, mut prev) = (Vec::with_capacity(data.len() / 5), (0u32, 0u32));
     let mut cached: Option<(u32, String)> = None;
-    for t in data.chunks_exact(5) {
+    for t in data.as_chunks::<5>().0 {
         let Some(kind) = types.get(t[3] as usize).and_then(|n| token_name(n, t[4] & declares != 0, c_family)) else {
             continue;
         };
@@ -474,7 +474,7 @@ impl CodeActionProvider for Fixes {
             let Some(before) = before else { return Ok(()) };
             // The edit reaches the editor through the host's sync, possibly in more than one step.
             for _ in 0..75 {
-                if cx.update(|cx| state.read(cx).text().to_string() != before) {
+                if cx.update(|cx| *state.read(cx).text() != before) {
                     break;
                 }
                 cx.background_executor().timer(std::time::Duration::from_millis(20)).await;
@@ -536,6 +536,12 @@ fn shorten(label: &str) -> String {
         return label.to_owned();
     }
     label.chars().take(INLAY_MAX - 1).chain(std::iter::once('\u{2026}')).collect()
+}
+
+impl Default for Hints {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Hints {
@@ -653,10 +659,11 @@ impl Hints {
         self.lookup_bulb(provider, state, len, cursor, cx);
         if self.shown.is_some() {
             self.lookup_signature(provider, state, len, cursor, SIGNATURE_DELAY, cx);
-        } else if typed && edited {
-            if let Some(delay) = provider.parameter_info_delay() {
-                self.lookup_signature(provider, state, len, cursor, delay, cx);
-            }
+        } else if typed
+            && edited
+            && let Some(delay) = provider.parameter_info_delay()
+        {
+            self.lookup_signature(provider, state, len, cursor, delay, cx);
         }
     }
 
@@ -899,7 +906,7 @@ pub fn usage_items(found: &[ide_core::Location]) -> Vec<crate::quick::Item> {
 pub fn method_in(s: &ide_lsp::types::HierarchyItem, method: &str) -> Option<(String, std::path::PathBuf, Pos)> {
     // jdtls names a method with its parameter types (`charge(String, Money)`).
     let method = method.split('(').next().unwrap_or(method).trim();
-    let text = std::fs::read_to_string(s.path.to_path_buf()).ok()?;
+    let text = std::fs::read_to_string(&s.path).ok()?;
     let (from, to) = (s.range.start.line as usize, s.range.end.line as usize);
     text.lines().enumerate().skip(from).take(to + 1 - from).find_map(|(row, line)| {
         let col = line.match_indices(method).find_map(|(i, _)| {

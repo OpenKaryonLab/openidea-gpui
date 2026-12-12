@@ -145,13 +145,12 @@ impl DiffTab {
         let Some((base, _)) = self.sides.clone() else { return };
         let language = tab.read(cx).language.clone();
         let left = cx.new(|cx| {
-            let state = EditorState::new(window, cx)
+            EditorState::new(window, cx)
                 .line_number(true)
                 .gutter_order(theme::GUTTER_ORDER)
                 .searchable(false)
                 .language(language)
-                .default_value(base);
-            state
+                .default_value(base)
         });
         left.update(cx, |s, cx| s.set_readonly(true, cx));
         let left_fill = left.update(cx, |s, cx| s.create_range_decorations_collection(Vec::new(), cx));
@@ -174,7 +173,7 @@ impl DiffTab {
         }
         self.panes = Some(Panes { left, right, left_fill, right_fill, left_gutter, _subs: subs });
         self.last_scroll = (0., 0.);
-        self.from_doc(cx);
+        self.rebuild_from_doc(cx);
     }
 
     fn right_changed(&mut self, cx: &mut Context<Self>) {
@@ -185,7 +184,7 @@ impl DiffTab {
             changed = true;
             self.debounce = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(DEBOUNCE).await;
-                this.update(cx, |this, cx| this.from_doc(cx)).ok();
+                this.update(cx, |this, cx| this.rebuild_from_doc(cx)).ok();
             }));
         }
         if changed {
@@ -194,7 +193,7 @@ impl DiffTab {
     }
 
     /// Diffs the text the document holds now against the other side; a newer edit drops what is still running.
-    pub(super) fn from_doc(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn rebuild_from_doc(&mut self, cx: &mut Context<Self>) {
         let Some(text) = self.panes.as_ref().map(|p| p.right.read(cx).text(cx)) else { return };
         self.rebuild_with(Some(text), None, cx);
     }

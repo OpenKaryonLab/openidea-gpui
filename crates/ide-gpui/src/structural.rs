@@ -157,6 +157,8 @@ impl Drop for Panel {
 }
 
 impl Panel {
+    // The launch parameters belong to the caller. GPUI also supplies the window and entity context.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         workspace: WeakEntity<Workspace>,
         backend: Backend,

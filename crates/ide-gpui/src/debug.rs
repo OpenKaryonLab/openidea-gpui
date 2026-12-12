@@ -4102,7 +4102,7 @@ impl Render for DebugPanel {
                 let debugger = self.debugger.clone();
                 let f = &frames[i];
                 let place = f.path.as_deref().map(|p| format!(", {}", short(p))).unwrap_or_default();
-                let line = f.path.is_some().then(|| format!(":{}", f.line + 1)).unwrap_or_default();
+                let line = if f.path.is_some() { format!(":{}", f.line + 1) } else { String::new() };
                 div()
                     .id(("dbg-frame", i))
                     .px_2()

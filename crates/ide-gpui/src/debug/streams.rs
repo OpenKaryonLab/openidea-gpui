@@ -294,7 +294,7 @@ impl DebugPanel {
             .child(bar)
             .child(div().px_2().py_1().when(choosing, |d| d.text_color(cx.theme().warning)).child(status));
         if current && let Some((_, chains)) = &state.found {
-            let choices = chains.iter().cloned().map(|chain| {
+            let choices = chains.iter().map(|chain| {
                 let debugger = self.debugger.clone();
                 div()
                     .flex()
@@ -305,7 +305,7 @@ impl DebugPanel {
                         let selected = chain.clone();
                         move |_, _, cx| debugger.update(cx, |d, cx| d.trace_chain(selected.clone(), cx))
                     }))
-                    .child(chain_label(&chain))
+                    .child(chain_label(chain))
             });
             panel = panel.child(div().id("stream-choices").flex_1().overflow_y_scroll().children(choices));
         } else if !state.rows.is_empty() {
