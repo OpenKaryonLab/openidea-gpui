@@ -266,27 +266,141 @@ fn debug_attaches_the_java_debugger_to_the_forwarded_port(cx: &mut TestAppContex
     let mut rig = project(cx);
     let mut config = detected(&mut rig);
     config.extras.params.insert("device".into(), "emulator-5554".into());
+    let (server, attached) = common::dap::java_adapter(false);
+    config.extras.params.insert("testJavaDebugServer".into(), server.to_string());
     let debugger = rig.ws.read_with(&rig.cx, |w, _| w.debugger().clone());
     rig.cx.update(|_, cx| debugger.update(cx, |d, cx| d.start_with(Some(config), cx)));
-    let d = debugger.clone();
-    rig.until("the attach", move |cx| {
-        d.read_with(cx, |d, _| d.message().is_some() || d.missing().is_some() || !d.sessions().is_empty())
+    rig.until("a running Java debugger session", |cx| {
+        debugger.read_with(cx, |d, _| {
+            assert!(d.message().is_none(), "{:?}", d.message());
+            assert!(d.missing().is_none(), "the recording adapter should not need a download");
+            d.is_live() && d.active().is_some() && d.can_rerun()
+        })
     });
-    // In this box the Java debugger is not installed: the attach to the forwarded port is what failed, if anything.
-    let message = debugger.read_with(&rig.cx, |d, _| d.message().map(str::to_owned));
-    assert!(
-        message.as_ref().is_none_or(|m| !m.contains("starts no JVM") && !m.contains("ended without")),
-        "{message:?}"
-    );
+    let attach = attached.try_recv().expect("the Java adapter received an attach request");
+    assert_eq!(attach["hostName"], "127.0.0.1");
+    assert_eq!(attach["port"], 45123);
+    assert_eq!(attach["projectName"], "app");
     let made = calls();
     assert!(
         made.contains(&"[emulator-5554] shell am start -D -n 'com.example.app/.MainActivity'".to_owned()),
         "{made:#?}"
     );
     assert!(made.contains(&"[emulator-5554] forward tcp:0 jdwp:4242".to_owned()), "{made:#?}");
-    // The app still waits for a debugger: Stop ends it and removes the forward.
+    // Debugger Stop must also retire the paired adb forward.
     let run = run(&rig);
-    rig.cx.update(|_, cx| run.update(cx, |r, cx| r.stop(0, cx)));
+    rig.cx.update(|_, cx| debugger.update(cx, |d, cx| d.stop(cx)));
+    rig.until("the debug session to end", |cx| debugger.read_with(cx, |d, _| !d.is_live()));
     wait_exit(&mut rig, &run);
     assert!(calls().contains(&"[emulator-5554] forward --remove tcp:45123".to_owned()), "{:#?}", calls());
+}
+
+#[cfg(unix)]
+fn install(apks: &[&str], metadata: Option<&str>) -> std::process::Output {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("the apks");
+    std::fs::create_dir(&folder).unwrap();
+    for apk in apks {
+        std::fs::write(folder.join(apk), b"").unwrap();
+    }
+    if let Some(metadata) = metadata {
+        std::fs::write(folder.join("output-metadata.json"), metadata).unwrap();
+    }
+    std::process::Command::new("sh")
+        .current_dir(dir.path())
+        .env("TMPDIR", dir.path())
+        .env("ANDROID_SERIAL", "s1")
+        .args([
+            "-c",
+            ide_gpui::runtypes::ANDROID_SCRIPT,
+            "android-run",
+            "true",
+            ":app:assembleDebug",
+            "the apks",
+            "com.example.app",
+            "none",
+            "",
+        ])
+        .arg(fake().join("fake-adb"))
+        .args(["false", env!("CARGO_BIN_EXE_openidea-gpui")])
+        .output()
+        .unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn apk_metadata_overrides_filenames_and_prevents_installing_an_unrelated_artifact() {
+    let _guard = lock();
+    let metadata = r#"{"elements":[
+        {"type":"UNIVERSAL","filters":[],"outputFile":"universal.apk"},
+        {"type":"ONE_OF_MANY","filters":[{"filterType":"ABI","value":"x86"}],"outputFile":"app-arm64-v8a-debug.apk"},
+        {"type":"ONE_OF_MANY","filters":[{"filterType":"ABI","value":"armeabi-v7a"}],"outputFile":"second.apk"},
+        {"type":"ONE_OF_MANY","filters":[{"filterType":"ABI","value":"arm64-v8a"}],"outputFile":"best match.apk"}
+    ]}"#;
+    let result = install(&["universal.apk", "app-arm64-v8a-debug.apk", "second.apk", "best match.apk"], Some(metadata));
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(calls().last().unwrap(), "[s1] install -r -t the apks/best match.apk");
+
+    let bad = install(&["other.apk"], Some(r#"{"elements":[{"filters":[],"outputFile":"../outside.apk"}]}"#));
+    assert!(!bad.status.success());
+    assert_eq!(calls().iter().filter(|c| c.contains(" install ")).count(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn extracted_bundle_splits_install_together_for_the_device() {
+    let _guard = lock();
+    let result = install(
+        &["base-master.apk", "base-arm64_v8a.apk", "base-x86.apk", "base-xxhdpi.apk", "base-en.apk", "base-de.apk"],
+        None,
+    );
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(
+        calls().last().unwrap(),
+        "[s1] install-multiple -r -t the apks/base-master.apk the apks/base-arm64_v8a.apk the apks/base-xxhdpi.apk the apks/base-en.apk"
+    );
+    assert!(!install(&["base-master.apk", "base-x86.apk"], None).status.success());
+    assert_eq!(calls().iter().filter(|c| c.contains("install-multiple")).count(), 1);
+}
+
+#[gpui_kit::test]
+fn android_attach_lists_jdwp_only_and_detaches_without_stopping_the_existing_app(cx: &mut TestAppContext) {
+    use ide_gpui::android::attach;
+    let _guard = lock();
+    let mut rig = project(cx);
+    let mut config = detected(&mut rig);
+    let serial = "emulator-5554";
+    let logcat = rig.ws.read_with(&rig.cx, |w, _| w.logcat());
+    rig.cx.update(|_, cx| logcat.update(cx, |l, cx| l.select(Some(serial.into()), cx)));
+    std::fs::write(fake().join("app-running"), "").unwrap();
+    let processes = attach::debuggable(serial).unwrap();
+    assert_eq!(processes, vec![(4242, "com.example.app".to_owned())]);
+    assert!(attach::Forward::open(serial.into(), &(4290, "com.example.app:remote".into())).is_err());
+    let chooser = rig.ws.read_with(&rig.cx, |w, _| w.chooser().clone());
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| attach::choose(w, window, cx)));
+    rig.until("the Android process chooser", |cx| chooser.read_with(cx, |c, _| c.is_open()));
+    assert_eq!(
+        chooser.read_with(&rig.cx, |c, _| c.selected_label().map(str::to_owned)).as_deref(),
+        Some("com.example.app")
+    );
+    let (server, attached) = common::dap::java_adapter(false);
+    config.extras.params.insert("testJavaDebugServer".into(), server.to_string());
+    let debugger = rig.ws.read_with(&rig.cx, |w, _| w.debugger().clone());
+    rig.cx
+        .update(|_, cx| rig.ws.update(cx, |w, cx| attach::attach(w, config, serial.into(), processes[0].clone(), cx)));
+    rig.until("the Java debugger to attach", |cx| {
+        debugger.read_with(cx, |d, _| {
+            assert!(d.message().is_none(), "{:?}", d.message());
+            d.is_live() && d.active().is_some()
+        })
+    });
+    let request = attached.try_recv().expect("the Android process attach request");
+    assert_eq!(request["port"], 45123);
+    assert_eq!(request["projectName"], "app");
+    rig.cx.update(|_, cx| debugger.update(cx, |d, cx| d.stop(cx)));
+    rig.until("JDWP forwarding cleanup", |_| {
+        calls().contains(&"-s emulator-5554 forward --remove tcp:45123".to_owned())
+    });
+    assert!(fake().join("app-running").exists(), "detach should leave the app running");
+    assert!(!calls().iter().any(|line| line.contains("am start ") || line.contains(" install ")));
 }

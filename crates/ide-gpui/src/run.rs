@@ -101,6 +101,12 @@ pub struct Exit {
 /// Called once the process started, or with why it did not (an MCP client waits for that answer).
 pub type Started = Box<dyn FnOnce(&mut Run, Result<(), String>, &mut Context<Run>)>;
 
+pub type StopAndroidRun = Box<dyn FnOnce(&mut App)>;
+
+enum OutputWatch {
+    Jvm(futures::channel::mpsc::UnboundedSender<u16>, crate::jvmagent::PortWatch),
+}
+
 /// What a start carries along: the configurations already launching (a cycle is refused) and who waits for the exit.
 #[derive(Default)]
 struct Job {
@@ -112,8 +118,10 @@ struct Job {
     done: Option<Done>,
     /// A before launch step: it runs whatever else runs.
     step: bool,
-    /// Where the debug ports the output announces go, and the watch that finds them.
-    ports: Option<(futures::channel::mpsc::UnboundedSender<u16>, crate::jvmagent::PortWatch)>,
+    /// The JVM debug ports or simulator pid announced on the console.
+    watch: Option<OutputWatch>,
+    /// Android Debug owns exactly this launch, even if another run later reuses its tab.
+    android_serial: Option<Rc<Cell<Option<usize>>>>,
     /// The steps end in a debug session of the configuration, not a run.
     debug: bool,
     started: Option<Started>,
@@ -1064,15 +1072,28 @@ impl Run {
     }
 
     /// Starts `config` and sends each debug port its output announces (a JVM that waits for a debugger) to `ports`.
+    /// On Android the returned action stops that launch and removes its JDWP forward when debugging ends.
     pub fn start_watched(
         &mut self,
         config: RunConfig,
         ports: futures::channel::mpsc::UnboundedSender<u16>,
         pinned: Option<u16>,
         cx: &mut Context<Self>,
-    ) {
-        let ports = Some((ports, crate::jvmagent::PortWatch::new(pinned)));
-        self.start_job(config, Job { ports, ..Job::default() }, cx);
+    ) -> Option<StopAndroidRun> {
+        let watch = Some(OutputWatch::Jvm(ports, crate::jvmagent::PortWatch::new(pinned)));
+        let android_serial = (config.kind == "android").then(|| Rc::new(Cell::new(None)));
+        self.start_job(config, Job { watch, android_serial: android_serial.clone(), ..Job::default() }, cx);
+        let serial = android_serial?;
+        let run = cx.weak_entity();
+        Some(Box::new(move |cx| {
+            let Some(serial) = serial.get() else { return };
+            run.update(cx, |run, cx| {
+                if let Some(tab) = run.tabs.iter().position(|t| t.serial == serial && t.exit.is_none() && !t.stopping) {
+                    run.stop(tab, cx);
+                }
+            })
+            .ok();
+        }))
     }
 
     /// An Android run goes to the device its configuration names (the Device field, else `ANDROID_SERIAL` in its
@@ -1420,6 +1441,9 @@ impl Run {
         let view = self.output_view(id.clone(), feed, pty, cwd, cx);
         self.serial += 1;
         let serial = self.serial;
+        if let Some(owner) = job.android_serial {
+            owner.set(Some(serial));
+        }
         if let Some(done) = job.done {
             self.after.push((serial, done));
         }
@@ -1517,7 +1541,7 @@ impl Run {
         if job.update_snapshots {
             config.args.push("-u".into());
         }
-        self.start_process(index, config, sink, san, job.ports, cx);
+        self.start_process(index, config, sink, san, job.watch, cx);
     }
 
     fn start_process(
@@ -1526,7 +1550,7 @@ impl Run {
         config: RunConfig,
         sink: Sink,
         san: Option<(sanitizers::Feed, sanitizers::Wake)>,
-        ports: Option<(futures::channel::mpsc::UnboundedSender<u16>, crate::jvmagent::PortWatch)>,
+        watch: Option<OutputWatch>,
         cx: &mut Context<Self>,
     ) {
         let tab = &self.tabs[index];
@@ -1534,7 +1558,7 @@ impl Run {
         let feed = tab.tests.as_ref().map(|t| t.0.clone());
         let pty = config.extras.emulate_terminal;
         let output = sink.clone();
-        let ports = ports.map(std::sync::Mutex::new);
+        let watch = watch.map(std::sync::Mutex::new);
         let py_records = crate::python::reports_records(&config)
             .then(|| std::sync::Mutex::new(crate::python::RecordFilter::default()));
         // The records of the Ruby test reporter go to the test tree only.
@@ -1609,9 +1633,14 @@ impl Run {
                         return;
                     }
                 }
-                if let (Some(ports), OutputChunk::Stdout { text } | OutputChunk::Stderr { text }) = (&ports, &chunk) {
-                    let (tx, watch) = &mut *ports.lock().unwrap();
-                    watch.push(text).into_iter().for_each(|p| tx.unbounded_send(p).unwrap_or_default());
+                if let Some(watch) = &watch {
+                    match &mut *watch.lock().unwrap() {
+                        OutputWatch::Jvm(tx, ports) => {
+                            if let OutputChunk::Stdout { text } | OutputChunk::Stderr { text } = &chunk {
+                                ports.push(text).into_iter().for_each(|p| tx.unbounded_send(p).unwrap_or_default());
+                            }
+                        }
+                    }
                 }
                 let chunk = match (&py_records, &swift, chunk) {
                     (Some(f), _, OutputChunk::Stdout { text }) => {

@@ -16,6 +16,21 @@ fn main() {
         std::process::exit(code);
     }
     let raw: Vec<String> = std::env::args_os().map(|a| a.to_string_lossy().into_owned()).collect();
+    if let [_, flag, dir, abis, density, locale] = raw.as_slice()
+        && flag == "--openidea-android-apks"
+    {
+        match ide_gpui::android::apk::select(std::path::Path::new(dir), abis, density, locale) {
+            Ok(names) => println!("{}", names.join("\n")),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        ide_gpui::android::apk::register(exe);
+    }
     if let Some(project) = ide_mcp::stdio_request(&raw) {
         let data = Dirs::from_env().data;
         std::process::exit(ide_mcp::stdio::run(&ide_mcp::discovery_path(&data), project));

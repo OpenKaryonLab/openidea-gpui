@@ -39,6 +39,7 @@ actions!(
         ViewRun,
         ViewDebug,
         RunSelected,
+        AndroidAttach,
         RunContext,
         DebugContext,
         StopSelected,
@@ -245,6 +246,9 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
     on!(true, ViewTerminal, |this, window, cx| this.open_tool(ToolId::Terminal, window, cx));
     on!(true, ViewRun, |this, window, cx| this.open_tool(ToolId::Run, window, cx));
     on!(true, ViewDebug, |this, window, cx| this.open_tool(ToolId::Debug, window, cx));
+    let android =
+        project == Some(true) && ws.run_bar().read(cx).run().read(cx).configs().iter().any(|c| c.kind == "android");
+    on!(android, AndroidAttach, |this, window, cx| crate::android::attach::choose(this, window, cx));
     on!(run, RunSelected, |this, window, cx| {
         let bar = this.run_bar().clone();
         window.defer(cx, move |_, cx| bar.update(cx, |b, cx| b.start(cx)))
@@ -574,6 +578,7 @@ pub fn debug_items() -> Vec<MenuItem> {
     };
     vec![
         MenuItem::action("Debug", StartDebug),
+        MenuItem::action("Attach Debugger to Android Process…", AndroidAttach),
         MenuItem::action("Attach to Process\u{2026}", AttachToProcess),
         MenuItem::action("Resume", Resume),
         MenuItem::action("Pause", PauseDebug),

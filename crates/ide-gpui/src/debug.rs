@@ -263,6 +263,7 @@ struct Session {
     exit: Option<i32>,
     /// The run configuration this session was started from, as it was when it started: Rerun starts that again.
     config: Option<ide_run::RunConfig>,
+    stop_run: Option<crate::run::StopAndroidRun>,
     /// The Java module whose jdtls built the program: HotSwap compiles it again.
     module: Option<String>,
     /// Answers that arrive for a stop or frame the user has moved on from are dropped.
@@ -294,6 +295,7 @@ impl Session {
             console: Vec::new(),
             exit: None,
             config: None,
+            stop_run: None,
             module: None,
             epoch: 0,
             stops: 0,
@@ -876,6 +878,9 @@ impl Debugger {
     fn end(&mut self, id: DebugSessionId, cx: &mut Context<Self>) {
         let Some(i) = self.sessions.iter().position(|s| s.id == id) else { return };
         let s = self.sessions.remove(i);
+        if let Some(stop) = s.stop_run {
+            stop(cx);
+        }
         self.ended.push(id);
         if self.ended.len() > 64 {
             self.ended.remove(0);
@@ -2624,14 +2629,16 @@ impl Debugger {
                 }
             };
             let (tx, mut ports) = futures::channel::mpsc::unbounded();
-            if this.update(cx, |_, cx| run.update(cx, |r, cx| r.start_watched(launch, tx, pinned, cx))).is_err() {
+            let Ok(mut stop) = this.update(cx, |_, cx| run.update(cx, |r, cx| r.start_watched(launch, tx, pinned, cx)))
+            else {
                 return;
-            }
+            };
             let mut seen = Vec::new();
             while let Some(port) = ports.next().await {
                 if !seen.contains(&port) {
                     seen.push(port);
-                    this.update(cx, |this, cx| this.attach_jvm(config.clone(), root.clone(), port, cx)).ok();
+                    this.update(cx, |this, cx| this.attach_jvm(config.clone(), root.clone(), port, stop.take(), cx))
+                        .ok();
                 }
             }
             if seen.is_empty() {
@@ -2643,10 +2650,35 @@ impl Debugger {
         cx.notify();
     }
 
-    fn attach_jvm(&mut self, config: ide_run::RunConfig, root: PathBuf, port: u16, cx: &mut Context<Self>) {
+    pub(crate) fn attach_android(
+        &mut self,
+        config: ide_run::RunConfig,
+        root: PathBuf,
+        port: u16,
+        stop: crate::run::StopAndroidRun,
+        cx: &mut Context<Self>,
+    ) {
+        if self.starting {
+            return stop(cx);
+        }
+        self.starting = true;
+        self.message = None;
+        self.missing = None;
+        self.attach_jvm(config, root, port, Some(stop), cx);
+    }
+
+    fn attach_jvm(
+        &mut self,
+        config: ide_run::RunConfig,
+        root: PathBuf,
+        port: u16,
+        stop_android_run: Option<crate::run::StopAndroidRun>,
+        cx: &mut Context<Self>,
+    ) {
         let files = self.breakpoints.read(cx).for_host();
         let kotlin_breakpoint = crate::javadebug::has_kotlin_breakpoint(&files);
-        let launched = config.clone();
+        // Attaching to an already running app does not give Rerun permission to reinstall it.
+        let launched = (config.id != "android:attach").then(|| config.clone());
         let task = self.backend.call_trusted(cx, move |host, w| async move {
             let (launch, module) =
                 match crate::javadebug::attach_launch(&host, &w, &root, &config, port, kotlin_breakpoint).await {
@@ -2669,7 +2701,18 @@ impl Debugger {
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
-            this.update(cx, |this, cx| this.started(result, Some(launched), cx)).ok();
+            this.update(cx, |this, cx| {
+                if let Some(stop) = stop_android_run {
+                    match &result {
+                        Ok(Started::Session(id, ..)) if !this.ended.contains(id) => {
+                            this.session_mut(*id).stop_run = Some(stop);
+                        }
+                        _ => stop(cx),
+                    }
+                }
+                this.started(result, launched, cx);
+            })
+            .ok();
         })
         .detach();
     }

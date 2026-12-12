@@ -2,6 +2,9 @@
 //! read from `build.gradle(.kts)` (the Android Gradle plugin is not run for this), and the "Android App" run
 //! configuration detected for each.
 
+pub mod apk;
+pub mod attach;
+
 use regex::Regex;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;

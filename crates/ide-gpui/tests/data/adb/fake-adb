@@ -30,6 +30,7 @@ case "$1" in
     cat "$dir/avd-$serial.name" 2>/dev/null
     echo OK
     ;;
+  jdwp) [ -f "$dir/app-running" ] && echo 4242 ;;
   forward)
     # `forward tcp:0 jdwp:<pid>` prints the local port adb chose.
     case "$2" in
@@ -38,7 +39,7 @@ case "$1" in
       *) echo "fake adb: unexpected forward: $*" >&2; exit 1 ;;
     esac
     ;;
-  install)
+  install|install-multiple)
     if [ -f "$dir/install.exit" ]; then
       echo "Performing Streamed Install"
       cat "$dir/install.exit" >&2
@@ -50,6 +51,9 @@ case "$1" in
   shell)
     last=$(eval echo "\${$#}" | tr -d "'")
     case "$*" in
+      "shell getprop ro.product.cpu.abilist") echo 'arm64-v8a,armeabi-v7a' ;;
+      "shell getprop persist.sys.locale") echo 'en-US' ;;
+      "shell wm density") echo 'Physical density: 480' ;;
       "shell ps -A -o PID,NAME") cat "$dir/ps-$serial.txt" ;;
       "shell cmd package resolve-activity --brief -c android.intent.category.LAUNCHER "*)
         echo "priority=0 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=true"

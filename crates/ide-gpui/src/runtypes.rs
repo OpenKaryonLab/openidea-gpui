@@ -1116,7 +1116,7 @@ static CARGO: Type = Type {
 /// starts it, then runs while the app does. Arguments: Gradle, its task, the APK folder, the package, the launch
 /// (`default`, `activity` or `none`), the activity, adb, and `true` to debug: the app then waits for a debugger, its
 /// JDWP port is forwarded to a free local one, announced as a JVM agent announces its port, and removed at the end.
-/// It leaves its state where [`ANDROID_STOP_SCRIPT`] finds it.
+/// A ninth argument names the APK selector. It leaves its state where [`ANDROID_STOP_SCRIPT`] finds it.
 pub const ANDROID_SCRIPT: &str = r#"gradle=$1 task=$2 apks=$3 package=$4 launch=$5 activity=$6 adb=$7 debug=$8
 # What a Stop finds (see ANDROID_STOP_SCRIPT): this run's process group, whether it started the app, its forward.
 state=${TMPDIR:-/tmp}/openidea-android-$(id -u)-${ANDROID_SERIAL:-any}-$package
@@ -1134,25 +1134,39 @@ esac; fi
 # One argument for the device's shell, which joins and re-reads what adb shell passes it.
 quote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
 if [ -f "$gradle" ] && [ ! -x "$gradle" ]; then sh "$gradle" "$task"; else "$gradle" "$task"; fi || exit
-newest() { ls -t "$@" 2>/dev/null | head -n 1; }
-all=$(newest "$apks"/*.apk)
-if [ -z "$all" ]; then echo "No APK in $apks" >&2; exit 1; fi
-apk=$all
-# Several APKs: per-ABI splits of one variant; install the one the device runs, else a universal one.
-if [ "$(ls "$apks"/*.apk | wc -l)" -gt 1 ]; then
-  apk=
-  for abi in $("$adb" shell getprop ro.product.cpu.abilist 2>/dev/null | tr -d '\r' | tr ',' ' '); do
-    apk=$(newest "$apks"/*-"$abi"-*.apk "$apks"/*-"$abi".apk)
-    [ -n "$apk" ] && break
-  done
-  [ -n "$apk" ] || apk=$(newest "$apks"/*-universal-*.apk "$apks"/*-universal.apk)
-  if [ -z "$apk" ]; then
-    apk=$(ls -t "$apks"/*.apk | grep -v -E -e '-(armeabi|armeabi-v7a|arm64-v8a|x86|x86_64)[-.][^/]*$' | head -n 1)
+if [ -f "$apks/output-metadata.json" ] || [ -f "$apks/base-master.apk" ]; then
+  abis=$("$adb" shell getprop ro.product.cpu.abilist | tr -d '\r')
+  density=$("$adb" shell wm density 2>/dev/null | tr -d '\r')
+  locale=$("$adb" shell getprop persist.sys.locale 2>/dev/null | tr -d '\r')
+  names=$("$9" --openidea-android-apks "$apks" "$abis" "$density" "$locale") || exit
+  set --
+  while IFS= read -r name; do set -- "$@" "$apks/$name"; done <<APKS
+$names
+APKS
+  if [ "$#" -gt 1 ]; then install=install-multiple; else install=install; fi
+  echo "Installing $*"
+  "$adb" "$install" -r -t "$@" || exit
+else
+  newest() { ls -t "$@" 2>/dev/null | head -n 1; }
+  all=$(newest "$apks"/*.apk)
+  if [ -z "$all" ]; then echo "No APK in $apks" >&2; exit 1; fi
+  apk=$all
+  # Several APKs: per-ABI splits of one variant; install the one the device runs, else a universal one.
+  if [ "$(ls "$apks"/*.apk | wc -l)" -gt 1 ]; then
+    apk=
+    for abi in $("$adb" shell getprop ro.product.cpu.abilist 2>/dev/null | tr -d '\r' | tr ',' ' '); do
+      apk=$(newest "$apks"/*-"$abi"-*.apk "$apks"/*-"$abi".apk)
+      [ -n "$apk" ] && break
+    done
+    [ -n "$apk" ] || apk=$(newest "$apks"/*-universal-*.apk "$apks"/*-universal.apk)
+    if [ -z "$apk" ]; then
+      apk=$(ls -t "$apks"/*.apk | grep -v -E -e '-(armeabi|armeabi-v7a|arm64-v8a|x86|x86_64)[-.][^/]*$' | head -n 1)
+    fi
+    if [ -z "$apk" ]; then echo "No APK in $apks for the device's ABIs" >&2; exit 1; fi
   fi
-  if [ -z "$apk" ]; then echo "No APK in $apks for the device's ABIs" >&2; exit 1; fi
+  echo "Installing $apk"
+  "$adb" install -r -t "$apk" || exit
 fi
-echo "Installing $apk"
-"$adb" install -r -t "$apk" || exit
 case $launch in
   none) exit 0 ;;
   activity) component=$package/$activity ;;
@@ -1180,22 +1194,39 @@ case $component in */*)
 esac
 case $process in "$package"|"$package":*) ;; *) process=$package ;; esac
 if [ "$debug" = true ]; then
+  # pidof can return several PIDs, including ones that have not yet registered with JDWP.
+  debug_pid() {
+    pids=$("$adb" shell pidof "$(quote "$process")" 2>/dev/null) || return 1
+    advertised=$("$adb" jdwp 2>/dev/null) || return 1
+    printf '%s\n' "$advertised" | tr -d '\r' | awk -v pids="$(printf '%s' "$pids" | tr -d '\r')" '
+      BEGIN { n = split(pids, ids, " ") }
+      /^[0-9]+$/ { for (i = 1; i <= n; i++) if ($0 == ids[i]) { print $0; exit } }
+    '
+  }
   tries=0
-  while [ -z "$port" ] && [ $tries -lt 20 ]; do
+  while [ -z "$port" ] && [ "$tries" -lt 20 ]; do
     tries=$((tries + 1))
-    pid=$("$adb" shell pidof "$(quote "$process")" 2>/dev/null | tr -d '\r' | cut -d ' ' -f 1)
+    pid=$(debug_pid)
     if [ -z "$pid" ]; then sleep 1; continue; fi
-    forwarded=$("$adb" forward tcp:0 "jdwp:$pid" 2>&1 | tr -d '\r')
-    case $forwarded in ''|*[!0-9]*) echo "Cannot forward the debug port of $process: $forwarded" >&2; exit 1 ;; esac
-    # The process can end between finding it and forwarding to it: then look again.
-    if [ "$("$adb" shell pidof "$(quote "$process")" 2>/dev/null | tr -d '\r' | cut -d ' ' -f 1)" = "$pid" ]; then
-      port=$forwarded
-      echo "$port" > "$state.port"
-    else
-      "$adb" forward --remove "tcp:$forwarded" >/dev/null 2>&1
+    forwarded=$("$adb" forward tcp:0 "jdwp:$pid" 2>&1)
+    status=$?
+    forwarded=$(printf '%s' "$forwarded" | tr -d '\r')
+    case $forwarded in ''|*[!0-9]*|0) status=1 ;; esac
+    if [ "$status" -ne 0 ]; then
+      [ "$(debug_pid)" = "$pid" ] || continue
+      echo "Cannot forward the debug port of $process: $forwarded" >&2
+      exit 1
+    fi
+    port=$forwarded
+    echo "$port" > "$state.port"
+    # The process can exit or lose its JDWP registration before the forward completes.
+    if [ "$(debug_pid)" != "$pid" ]; then
+      "$adb" forward --remove "tcp:$port" >/dev/null 2>&1
+      port=
+      rm -f "$state.port"
     fi
   done
-  if [ -z "$port" ]; then echo "$process did not start" >&2; exit 1; fi
+  if [ -z "$port" ]; then echo "No debuggable process for $process" >&2; exit 1; fi
   echo "Listening for transport dt_socket at address: $port"
 fi
 sleep 1
@@ -1335,6 +1366,7 @@ static ANDROID: Type = Type {
             p(q, "activity").trim(),
             &adb(),
             p(q, "debug"),
+            crate::android::apk::executable(),
         ];
         Line {
             command: "sh".into(),
@@ -2000,7 +2032,10 @@ case "$*" in
   "shell am start "*)
     if [ -f "$d/started" ]; then cat "$d/started"; else echo "Starting: Intent { cmp=$last }"; fi
     exit "$(cat "$d/start.exit" 2>/dev/null || echo 0)" ;;
-  "shell pidof "*) [ -f "$d/running" ] && [ "$last" = "$(cat "$d/process")" ] && echo 4242 || exit 1 ;;
+  "shell pidof "*) [ -f "$d/running" ] && [ "$last" = "$(cat "$d/process")" ] && { cat "$d/pids" 2>/dev/null || echo 4242; } || exit 1 ;;
+  jdwp)
+    if [ -f "$d/first-jdwp" ]; then cat "$d/first-jdwp"; rm "$d/first-jdwp"
+    else cat "$d/jdwp" 2>/dev/null || echo 4242; fi ;;
   "forward tcp:0 "*) echo 45123 ;;
 esac
 "#;
@@ -2143,6 +2178,31 @@ esac
             device.calls().contains(&"install -r -t apks/app-arm64-v8a-debug.apk".to_owned()),
             "{:#?}",
             device.calls()
+        );
+    }
+
+    #[test]
+    fn debug_retries_a_disappearing_jdwp_process_and_never_forwards_a_non_debuggable_pid() {
+        let device = Device::new();
+        device.apk("app-debug.apk", 0);
+        device.write("running", "");
+        device.write("pids", "42 4242 8989\r\n");
+        device.write("first-jdwp", "4242\r\n");
+        device.write("jdwp", "8989\r\n");
+        let mut child = device.run("default", "", "true").stdout(Stdio::piped()).spawn().unwrap();
+        let mut out = BufReader::new(child.stdout.take().unwrap()).lines();
+        assert!(out.by_ref().map_while(Result::ok).any(|l| l == "Listening for transport dt_socket at address: 45123"));
+        std::fs::remove_file(device.path("running")).unwrap();
+        assert!(child.wait().unwrap().success());
+        let forwards: Vec<_> = device.calls().into_iter().filter(|c| c.starts_with("forward ")).collect();
+        assert_eq!(
+            forwards,
+            [
+                "forward tcp:0 jdwp:4242",
+                "forward --remove tcp:45123",
+                "forward tcp:0 jdwp:8989",
+                "forward --remove tcp:45123"
+            ]
         );
     }
 

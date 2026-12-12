@@ -167,6 +167,8 @@ impl Core {
             if tokio::time::timeout(limit, stop).await.is_err() {
                 tracing::warn!("the host did not stop within {limit:?}");
             }
+            crate::android::attach::close_all();
+            #[cfg(unix)]
             crate::daemons::stop_owned();
             done.send(()).ok();
         });
