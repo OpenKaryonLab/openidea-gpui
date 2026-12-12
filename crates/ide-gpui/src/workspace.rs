@@ -793,6 +793,7 @@ impl Workspace {
             }),
             cx.subscribe_in(&welcome, window, |this, _, event: &WelcomeEvent, window, cx| match event {
                 WelcomeEvent::Browse => this.browse(window, cx),
+                WelcomeEvent::Remote => crate::remote::open(cx),
                 WelcomeEvent::TrustedLocations => this.manage_trusted_locations(window, cx),
                 WelcomeEvent::NewProject => this.new_project(window, cx),
                 WelcomeEvent::NewPythonProject => this.new_python_project(window, cx),

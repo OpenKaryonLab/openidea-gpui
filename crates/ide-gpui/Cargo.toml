@@ -16,6 +16,7 @@ path = "src/main.rs"
 [dependencies]
 alacritty_terminal = "0.26"
 base64.workspace = true
+blake3.workspace = true
 dirs.workspace = true
 futures.workspace = true
 gpui-kit = { version = "=0.12.0", features = ["tree-sitter-languages"] }
@@ -29,6 +30,7 @@ ide-github.workspace = true
 ide-gitlab.workspace = true
 ide-extension.workspace = true
 ide-host.workspace = true
+ide-jsonrpc.workspace = true
 ide-mcp.workspace = true
 ide-http.workspace = true
 ide-db.workspace = true

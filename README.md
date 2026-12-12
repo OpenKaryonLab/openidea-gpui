@@ -97,16 +97,18 @@ sha256sum -c OpenIDEA-GPUI-*-linux-x86_64.tar.gz.sha256
 tar xzf OpenIDEA-GPUI-*-linux-x86_64.tar.gz
 ```
 
-Run `openidea-gpui` from the unpacked folder, or run its `install.sh`, which copies the binary to `~/.local/bin` and adds the menu entry and the icon under `~/.local/share` (`sudo PREFIX=/usr/local ./install.sh` installs system-wide). The binary needs glibc 2.35 or later (Ubuntu 22.04, Debian 12, Fedora 36 or newer), X11 or Wayland, and a Vulkan driver.
+Run `openidea-gpui` from the unpacked folder, or run its `install.sh`, which copies `openidea-gpui` and `openidea-server` to `~/.local/bin` and adds the menu entry and the icon under `~/.local/share` (`sudo PREFIX=/usr/local ./install.sh` installs system-wide). The app needs glibc 2.35 or later (Ubuntu 22.04, Debian 12, Fedora 36 or newer), X11 or Wayland, and a Vulkan driver.
 
 ## Building
 
 You need the Rust toolchain pinned in `mise.toml` (currently 1.100.0 with rustfmt and clippy; `mise install rust` sets it up). A clean build takes a long time: gpui, gpui-component and the OpenIDEA crates are compiled from source. Later builds are incremental.
 
-On macOS you also need the Xcode command line tools (`xcode-select --install`); full Xcode is not needed, because GPUI's shaders are compiled at run time.
+The Linux and macOS packages include `openidea-server` beside the desktop executable for remote hosts with the same operating system and CPU architecture. Build both binaries from the same checkout before packaging.
+
+On macOS you also need the Xcode command line tools (`xcode-select --install`). GPUI's shaders are compiled at run time.
 
 ```sh
-cargo build --release -p ide-gpui
+cargo build --release -p ide-gpui -p ide-host --bin openidea-gpui --bin openidea-server
 packaging/macos/bundle.sh          # dist/OpenIDEA GPUI.app
 packaging/macos/bundle.sh --dmg    # also writes a .dmg and its .sha256
 ```
@@ -125,7 +127,7 @@ On Linux you need a C toolchain, `pkg-config` and the development files of the l
 
 ```sh
 sudo apt-get install build-essential pkg-config libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev
-cargo build --release -p ide-gpui
+cargo build --release -p ide-gpui -p ide-host --bin openidea-gpui --bin openidea-server
 packaging/linux/package.sh         # dist/OpenIDEA-GPUI-<version>-linux-<arch>.tar.gz and its .sha256
 ```
 

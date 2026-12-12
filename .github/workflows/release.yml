@@ -69,7 +69,7 @@ jobs:
           cache-key: release-macos
           save-cache: ${{ github.ref == 'refs/heads/main' }}
       - name: Build
-        run: cargo build --release --locked -p ide-gpui
+        run: cargo build --release --locked -p ide-gpui -p ide-host --bin openidea-gpui --bin openidea-server
       # TODO: Developer ID signing and notarization. Until then bundle.sh signs ad hoc and users
       # clear the quarantine flag (README, Install). Secrets to add to the repository:
       #   APPLE_CERT_P12           base64 of the "Developer ID Application" certificate with its key (.p12)
@@ -109,9 +109,16 @@ jobs:
           cache-key: release-linux
           save-cache: ${{ github.ref == 'refs/heads/main' }}
       - name: Build
-        run: cargo build --release --locked -p ide-gpui
+        run: cargo build --release --locked -p ide-gpui -p ide-host --bin openidea-gpui --bin openidea-server
       - name: Tarball
         run: packaging/linux/package.sh
+      - name: Check the installed remote server
+        run: |
+          stage=$(mktemp -d)
+          tar -xzf dist/*.tar.gz -C "$stage"
+          PREFIX="$stage/install" "$stage"/openidea-gpui-*/install.sh
+          test -x "$stage/install/bin/openidea-gpui"
+          "$stage/install/bin/openidea-server" --version
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: linux-x86_64

@@ -9,17 +9,25 @@ set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$here/../.." && pwd)"
 dist="$root/dist"
-bin="${CARGO_TARGET_DIR:-$root/target}/release/openidea-gpui"
-[ -x "$bin" ] || { echo "missing $bin; run: cargo build --release -p ide-gpui" >&2; exit 1; }
+release="${CARGO_TARGET_DIR:-$root/target}/release"
+for bin in openidea-gpui openidea-server; do
+  if [ ! -f "$release/$bin" ] || [ ! -x "$release/$bin" ]; then
+    echo "missing executable $release/$bin; run: cargo build --release -p ide-gpui -p ide-host --bin openidea-gpui --bin openidea-server" >&2
+    exit 1
+  fi
+done
 
 # ide-gpui has its own version in its Cargo.toml
 version="${VERSION:-$(awk '/^version *=/{gsub(/[" ]/,"",$3);print $3;exit}' "$root/crates/ide-gpui/Cargo.toml")}"
 [ -n "$version" ] || { echo "cannot read version from $root/crates/ide-gpui/Cargo.toml" >&2; exit 1; }
 
-app="$dist/OpenIDEA GPUI.app"
-rm -rf "$app"
+# Keep the previous package intact until its replacement has passed signing and verification.
+mkdir -p "$dist"
+scratch="$(mktemp -d "$dist/.bundle.XXXXXXXX")"
+trap 'rm -rf "$scratch"' EXIT
+app="$scratch/OpenIDEA GPUI.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp "$bin" "$app/Contents/MacOS/openidea-gpui"
+install -m755 "$release/openidea-gpui" "$release/openidea-server" "$app/Contents/MacOS/"
 cp "$here/AppIcon.icns" "$app/Contents/Resources/AppIcon.icns"
 for f in LICENSE NOTICE THIRD_PARTY_LICENSES.md; do cp "$root/$f" "$app/Contents/Resources/$f"; done
 sed "s/@VERSION@/$version/g" "$here/Info.plist" > "$app/Contents/Info.plist"

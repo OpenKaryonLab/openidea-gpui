@@ -62,6 +62,8 @@ actions!(
         GitHubAccounts,
         GitHubIssues,
         GetFromVcs,
+        RemoteDevelopment,
+        ReopenInContainer,
         GitShareGitHub,
         GitCreatePatch,
         GitApplyPatch,
@@ -311,6 +313,12 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
         window.defer(cx, move |window, cx| {
             crate::git::open_remotes(git, window, cx);
         });
+    });
+    on!(true, RemoteDevelopment, |_this, _, cx| crate::remote::open(cx));
+    on!(project == Some(true), ReopenInContainer, |this, _, cx| {
+        if let Some(project) = this.project() {
+            crate::remote::reopen_container(project.root.clone(), cx);
+        }
     });
     on!(true, GetFromVcs, |this, window, cx| {
         this.get_from_vcs(window, cx);
@@ -596,6 +604,8 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action("New Window", NewWindow),
                 MenuItem::action("New Scratch File\u{2026}", crate::scratch::NewScratchFile),
                 MenuItem::action("Open Folder\u{2026}", OpenFolder),
+                MenuItem::action("Remote Development\u{2026}", RemoteDevelopment),
+                MenuItem::action("Reopen in Container", ReopenInContainer),
                 MenuItem::action("Open in New Window\u{2026}", OpenInNewWindow),
                 MenuItem::action("Get from Version Control\u{2026}", GetFromVcs),
                 MenuItem::separator(),

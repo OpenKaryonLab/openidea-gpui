@@ -113,6 +113,8 @@ impl LifecycleCommand {
                         None => {}
                     }
                 }
+                // Keep the launch list stable even with serde_json's preserve_order feature.
+                named.sort_unstable_by(|a, b| a.0.cmp(&b.0));
                 (!named.is_empty()).then_some(Self::Parallel(named))
             }
             _ => return Err("expected a string, an array or an object".into()),

@@ -10,6 +10,7 @@ use std::path::PathBuf;
 
 pub enum WelcomeEvent {
     Browse,
+    Remote,
     NewPythonProject,
     /// Clone Repository: Get from Version Control.
     Clone,
@@ -114,6 +115,12 @@ impl Render for Welcome {
                         Button::new("new-python-project")
                             .label("New Python Project\u{2026}")
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(WelcomeEvent::NewPythonProject))),
+                    )
+                    .child(
+                        Button::new("remote-development")
+                            .debug_selector(|| "remote-development".into())
+                            .label("Remote Development\u{2026}")
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(WelcomeEvent::Remote))),
                     )
                     .child(
                         Button::new("clone-repository")
