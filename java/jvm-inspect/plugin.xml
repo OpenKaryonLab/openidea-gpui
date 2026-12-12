@@ -3,6 +3,7 @@
   <extension point="org.eclipse.jdt.ls.core.delegateCommandHandler">
     <delegateCommandHandler class="ai.openidea.jvminspect.InspectCommand">
       <command id="openidea.jvm.vms"/>
+      <command id="openidea.jvm.thread"/>
       <command id="openidea.jvm.classes"/>
       <command id="openidea.jvm.instances"/>
       <command id="openidea.jvm.fields"/>

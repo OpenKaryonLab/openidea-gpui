@@ -317,6 +317,19 @@ fn expandable(v: &JvmValue) -> bool {
 }
 
 impl Memory {
+    pub(super) fn live_objects(&self, id: DebugSessionId) -> Vec<(JvmObjectRef, String)> {
+        let Some(instances) = self.instances.as_ref().filter(|_| self.session == Some(id)) else { return Vec::new() };
+        instances
+            .rows
+            .iter()
+            .filter(|r| r.depth == 0)
+            .filter_map(|r| {
+                let id = r.value.object_id()?;
+                Some((JvmObjectRef { generation: instances.generation, id }, value_text(&r.value)))
+            })
+            .collect()
+    }
+
     fn reset(&mut self, session: Option<DebugSessionId>) {
         *self = Self { visible: self.visible, session, ..Self::default() };
     }
@@ -428,7 +441,12 @@ impl Debugger {
     /// A stop while the Memory tab shows: the counts and the open instances are read again.
     pub(super) fn heap_on_stop(&mut self, id: DebugSessionId, cx: &mut Context<Self>) {
         self.sync_heap();
-        if self.heap.session != Some(id) || !self.heap.visible || !self.has_heap() {
+        if self.heap.session != Some(id) || !self.has_heap() {
+            return;
+        }
+        if !self.heap.visible {
+            // A breakpoint's object picker must never offer the previous stop's handles.
+            self.heap.instances = None;
             return;
         }
         self.load_classes(cx);

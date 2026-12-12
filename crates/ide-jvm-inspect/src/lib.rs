@@ -138,7 +138,29 @@ pub enum InspectError {
 
 pub type InspectFuture<'a, T> = BoxFuture<'a, Result<T, InspectError>>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThreadCommand {
+    Freeze,
+    Thaw,
+    ContinueFrozen,
+    Receiver,
+}
+
 pub trait JvmInspector: Send + Sync {
+    fn supports_thread_control(&self) -> bool {
+        false
+    }
+
+    /// The thread id for freeze/thaw, the top frame's this for receiver. Zero if absent.
+    fn thread_control<'a>(
+        &'a self,
+        _target: &'a VmTarget,
+        _thread: i64,
+        _command: ThreadCommand,
+    ) -> InspectFuture<'a, u64> {
+        Box::pin(async { Err(InspectError::Unsupported("JVM thread control is unavailable".into())) })
+    }
+
     fn class_counts<'a>(&'a self, target: &'a VmTarget) -> InspectFuture<'a, Vec<ClassCount>>;
     fn instances<'a>(
         &'a self,

@@ -38,7 +38,11 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 mod coroutines;
+mod edit;
+mod jvm;
 mod memory;
+mod snapshot;
+mod streams;
 pub use memory::{Dump, DumpThread, Memory, StackLine, find_source, parse_dump, size, stack_line};
 
 const RESTRICTED: &str = "Debugging is off in restricted mode. Trust the project to debug.";
@@ -67,6 +71,7 @@ const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(15);
 actions!(
     debug,
     [
+        OpenHeapSnapshot,
         ToggleBreakpoint,
         ToggleFieldWatchpoint,
         StartDebug,
@@ -121,6 +126,8 @@ pub struct Node {
     /// The adapter's name of a variable listed under another one (a map entry's `key` and `value`): requests about
     /// it name this.
     pub variable: Option<String>,
+    pub evaluate_name: Option<String>,
+    pub read_only: bool,
 }
 
 impl Node {
@@ -133,6 +140,8 @@ impl Node {
             children: None,
             open: false,
             memory: v.memory_reference,
+            evaluate_name: v.evaluate_name,
+            read_only: v.read_only,
             variable: None,
         }
     }
@@ -147,6 +156,8 @@ impl Node {
             open: false,
             memory: None,
             variable: None,
+            evaluate_name: None,
+            read_only: true,
         }
     }
 
@@ -261,6 +272,7 @@ struct Session {
     /// The stop `threads` were listed at; also read by a wait-reason lookup under way, which ends when it moves on.
     threads_stop: u64,
     current_stop: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    edit_pending: bool,
 }
 
 impl Session {
@@ -287,6 +299,7 @@ impl Session {
             waits: (0, BTreeMap::new()),
             threads_stop: 0,
             current_stop: Default::default(),
+            edit_pending: false,
         }
     }
 
@@ -314,6 +327,7 @@ impl Session {
         self.running = true;
         self.frames.clear();
         self.scopes.clear();
+        self.edit_pending = false;
         self.watches.clear();
         self.epoch += 1;
     }
@@ -386,6 +400,8 @@ pub struct Debugger {
     eval: Option<Node>,
     menu: Option<(Point<Pixels>, DbgMenu)>,
     heap: Memory,
+    snapshots: snapshot::Snapshots,
+    streams: streams::Streams,
     coroutines: coroutines::Coroutines,
     dump: Option<Dump>,
     /// What tests say the active session can do, in place of asking the host.
@@ -412,6 +428,14 @@ pub enum DbgMenu {
     /// A row of Variables, by its path in the tree.
     Variable(Vec<usize>),
     Targets(Vec<StepInTarget>),
+    Workers(DebugSessionId, Vec<(i64, String, bool)>),
+    Receivers {
+        session: DebugSessionId,
+        path: PathBuf,
+        line: u32,
+        objects: Vec<(ide_dap::JvmObjectRef, String)>,
+        selected: Vec<u64>,
+    },
 }
 
 const FORCE_OVER: usize = 1;
@@ -430,6 +454,13 @@ const WATCH_READ: usize = 13;
 const STEP_OVER_INSTRUCTION: usize = 14;
 const STEP_INTO_INSTRUCTION: usize = 15;
 const SHOW_MEMORY: usize = 16;
+const SET_VALUE: usize = 17;
+const PICK_THREAD: usize = 18;
+const SHOW_INSTANCES: usize = 19;
+const CLEAR_FILTER: usize = 20;
+const OPEN_HEAP: usize = 21;
+const CAPTURE_HEAP: usize = 22;
+const TRACE_CHAIN: usize = 23;
 const TARGET: usize = 100;
 
 /// How many of the first scopes hold the frame's own variables, opened at a stop and shown at the line ends: the
@@ -462,17 +493,51 @@ pub fn menu_rows(menu: &DbgMenu, paused: bool, has_path: bool, caps: &DebugCapab
             on(RESET_FRAME, "Reset Frame").when(paused && caps.restart_frame),
             Row::Sep,
             Row::item(THREAD_DUMP, "Dump Threads").when(caps.jvm_memory),
+            Row::item(OPEN_HEAP, "Open Heap Snapshot…"),
+            Row::item(CAPTURE_HEAP, "Capture Heap Snapshot").when(caps.jvm_memory),
         ],
         DbgMenu::Frame(_) => vec![
             Row::item(JUMP_SOURCE, "Jump to Source").when(has_path),
             on(RESET_FRAME, "Reset Frame").when(paused && caps.restart_frame),
         ],
-        DbgMenu::Variable(_) => vec![
-            on(WATCH_WRITE, "Break When Value Changes").when(paused && caps.data_breakpoints),
-            on(WATCH_READ, "Break When Value Is Read").when(paused && caps.data_breakpoints),
-            Row::Sep,
-            on(SHOW_MEMORY, "Show in Memory View").when(paused && caps.read_memory),
-        ],
+        DbgMenu::Variable(path) => {
+            let mut rows = vec![];
+            if paused && caps.set_value && path.len() > 1 {
+                rows.push(on(SET_VALUE, "Set Value…"));
+                rows.push(Row::Sep);
+            }
+            rows.extend([
+                on(WATCH_WRITE, "Break When Value Changes").when(paused && caps.data_breakpoints),
+                on(WATCH_READ, "Break When Value Is Read").when(paused && caps.data_breakpoints),
+                Row::Sep,
+                on(SHOW_MEMORY, "Show in Memory View").when(paused && caps.read_memory),
+            ]);
+            rows
+        }
+        DbgMenu::Workers(_, threads) => threads
+            .iter()
+            .enumerate()
+            .map(|(i, (id, name, frozen))| {
+                let action = if *frozen { "Thaw" } else { "Freeze" };
+                Row::item(TARGET + i, format!("{action} {name} · {id}"))
+            })
+            .collect(),
+        DbgMenu::Receivers { objects, selected, .. } => {
+            let mut rows = vec![Row::item(SHOW_INSTANCES, "Show Live Instances…")];
+            if !selected.is_empty() {
+                let ids = selected.iter().map(|id| format!("@{id:x}")).collect::<Vec<_>>().join(", ");
+                rows.push(Row::item(CLEAR_FILTER, format!("Clear Instance Filter ({ids})")));
+            }
+            if !objects.is_empty() {
+                rows.push(Row::Sep);
+                rows.extend(objects.iter().enumerate().map(|(i, (object, label))| {
+                    Row::item(TARGET + i, label.clone())
+                        .hint(&format!("@{:x}", object.id))
+                        .active(selected.contains(&object.id))
+                }));
+            }
+            rows
+        }
         DbgMenu::Targets(list) => {
             list.iter().enumerate().map(|(i, t)| Row::item(TARGET + i, t.label.clone())).collect()
         }
@@ -517,6 +582,8 @@ impl Debugger {
             eval: None,
             menu: None,
             heap: Memory::default(),
+            snapshots: Default::default(),
+            streams: Default::default(),
             coroutines: Default::default(),
             dump: None,
             test_caps: None,
@@ -544,6 +611,13 @@ impl Debugger {
         }
         let root_changed = key.as_ref().map(|k| &k.0) != self.key.as_ref().map(|k| &k.0);
         self.key = key.clone();
+        // The host closes project snapshots. Forget their rows and any trace text as
+        // well, so neither can be displayed in another project or in restricted mode.
+        if root_changed || key.as_ref().is_none_or(|(_, trusted)| !trusted) {
+            self.snapshots = Default::default();
+            self.streams = Default::default();
+            self.menu = None;
+        }
         if root_changed {
             self.saved = self.key.as_ref().map(|k| dbgdata::load(&self.store, &k.0)).unwrap_or_default();
         }
@@ -768,6 +842,9 @@ impl Debugger {
                 self.fetch_stack(id, *thread_id, cx);
                 self.heap_on_stop(id, cx);
             }
+            E::Thread { thread_id, started: false } => {
+                self.session_mut(id).threads.retain(|t| t.id != *thread_id);
+            }
             E::Continued { .. } => self.session_mut(id).clear_stop(),
             E::Output { category, output } => {
                 let kind = match category.as_str() {
@@ -883,6 +960,7 @@ impl Debugger {
         }
         s.frame = index;
         s.scopes.clear();
+        s.edit_pending = false;
         s.watches.clear();
         s.epoch += 1;
         let epoch = s.epoch;
@@ -940,6 +1018,12 @@ impl Debugger {
     pub fn select_thread(&mut self, thread: i64, cx: &mut Context<Self>) {
         let Some(id) = self.active else { return };
         let s = self.session_mut(id);
+        if s.thread != Some(thread) {
+            s.frames.clear();
+            s.scopes.clear();
+            s.watches.clear();
+        }
+        s.edit_pending = false;
         s.thread = Some(thread);
         s.epoch += 1;
         self.fetch_stack(id, thread, cx);
@@ -1373,7 +1457,7 @@ impl Debugger {
     }
 
     fn stopped(&self) -> Option<(DebugSessionId, i64)> {
-        let s = self.current().filter(|s| !s.running)?;
+        let s = self.current().filter(|s| !s.running && !self.streams.running(s.id))?;
         Some((s.id, s.thread?))
     }
 
@@ -1518,6 +1602,9 @@ impl Debugger {
     pub fn open_menu(&mut self, at: Point<Pixels>, menu: DbgMenu, cx: &mut Context<Self>) {
         if let DbgMenu::Frame(i) = menu {
             self.select_frame(i, cx);
+        }
+        if matches!(&menu, DbgMenu::More | DbgMenu::Frame(_)) {
+            self.find_streams(cx);
         }
         self.menu = Some((at, menu));
         cx.notify();
@@ -1877,7 +1964,15 @@ impl Debugger {
     /// Runs a row of the More, frame or targets menu. Evaluate needs a window and is run by the panel.
     pub fn menu_pick(&mut self, id: usize, cx: &mut Context<Self>) {
         let menu = self.menu.take();
+        if let Some((_, receivers @ DbgMenu::Receivers { .. })) = menu {
+            return self.receiver_pick(receivers, id, cx);
+        }
         match id {
+            PICK_THREAD => {
+                if let Some((at, _)) = menu {
+                    self.thread_picker(at, cx);
+                }
+            }
             FORCE_OVER => {
                 if let Some((s, thread)) = self.stopped() {
                     let task = self.backend.call_trusted(cx, move |host, _| async move {
@@ -1893,7 +1988,15 @@ impl Debugger {
             EXEC_POINT => self.show_execution_point(cx),
             RESET_FRAME => self.reset_frame(cx),
             THREAD_DUMP => self.thread_dump(cx),
+            OPEN_HEAP => self.open_heap_snapshot(cx),
+            CAPTURE_HEAP => self.load_snapshot(None, cx),
+            TRACE_CHAIN => self.choose_stream(cx),
             RAW_VIEW => self.toggle_rust_raw_view(cx),
+            SET_VALUE => {
+                if let Some((_, DbgMenu::Variable(path))) = menu {
+                    self.edit_variable(path, cx);
+                }
+            }
             WATCH_WRITE | WATCH_READ => {
                 if let Some((_, DbgMenu::Variable(path))) = menu {
                     self.add_watchpoint(path, if id == WATCH_READ { "read" } else { "write" }, cx);
@@ -1908,7 +2011,11 @@ impl Debugger {
                 }
             }
             n if n >= TARGET => {
-                if let (Some((_, DbgMenu::Targets(list))), Some((id, thread))) = (menu, self.stopped())
+                if let Some((_, DbgMenu::Workers(session, threads))) = &menu
+                    && let Some((thread, _, frozen)) = threads.get(n - TARGET)
+                {
+                    self.freeze_thread(*session, *thread, !frozen, cx);
+                } else if let (Some((_, DbgMenu::Targets(list))), Some((id, thread))) = (menu, self.stopped())
                     && let Some(t) = list.get(n - TARGET)
                 {
                     self.step_in_target(id, thread, t.id, cx);
@@ -3058,6 +3165,8 @@ pub enum DebugTab {
     Breakpoints,
     Memory,
     Heap,
+    Snapshot,
+    Streams,
     Dump,
     Disassembly,
 }
@@ -3079,6 +3188,7 @@ pub struct DebugPanel {
     console_len: usize,
     focus: FocusHandle,
     memory_filter: Entity<InputState>,
+    snapshot_filter: Entity<InputState>,
     memory_scroll: UniformListScrollHandle,
     memory_focus: FocusHandle,
     dump_scroll: ScrollHandle,
@@ -3103,7 +3213,13 @@ impl DebugPanel {
             cx.new(|cx| InputState::new(window, cx).placeholder("Address or expression, such as 0x7ffd5a10 or bytes"));
         let goroutine_query = cx.new(|cx| InputState::new(window, cx).placeholder("Filter goroutines"));
         let memory_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter classes"));
+        let snapshot_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter snapshot classes"));
         let subscriptions = vec![
+            cx.subscribe(&snapshot_filter, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
             cx.subscribe(&memory_filter, |_, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
@@ -3160,6 +3276,7 @@ impl DebugPanel {
             console_scroll: ScrollHandle::new(),
             console_len: 0,
             memory_filter,
+            snapshot_filter,
             memory_scroll: UniformListScrollHandle::new(),
             memory_focus: cx.focus_handle(),
             dump_scroll: ScrollHandle::new(),
@@ -3530,7 +3647,13 @@ impl Render for DebugPanel {
             let d = self.debugger.read(cx);
             (live && d.has_heap(), d.dump().is_some())
         };
-        if (self.tab == DebugTab::Heap && !has_heap) || (self.tab == DebugTab::Dump && !has_dump) {
+        let has_snapshot = self.debugger.read(cx).snapshots.visible();
+        let has_streams = self.debugger.read(cx).streams.visible;
+        if (self.tab == DebugTab::Heap && !has_heap)
+            || (self.tab == DebugTab::Dump && !has_dump)
+            || (self.tab == DebugTab::Snapshot && !has_snapshot)
+            || (self.tab == DebugTab::Streams && !has_streams)
+        {
             self.tab = DebugTab::Threads;
         }
         let heap_on = self.tab == DebugTab::Heap;
@@ -3584,12 +3707,26 @@ impl Render for DebugPanel {
             (self.tab == DebugTab::Breakpoints).then(|| tab("dbg-tab-bps", "Breakpoints", DebugTab::Breakpoints)),
             has_heap.then(|| tab("dbg-tab-heap", "Heap", DebugTab::Heap)),
             has_dump.then(|| tab("dbg-tab-dump", "Thread Dump", DebugTab::Dump)),
+            has_snapshot.then(|| tab("dbg-tab-snapshot", "Heap Snapshots", DebugTab::Snapshot)),
+            has_streams.then(|| tab("dbg-tab-stream", "Stream Trace", DebugTab::Streams)),
         ];
         let menu = self.debugger.read(cx).menu.clone().map(|(at, which)| {
             let d = self.debugger.read(cx);
             let has_path =
                 matches!(which, DbgMenu::Frame(i) if d.frame_list().get(i).is_some_and(|f| f.path.is_some()));
-            let mut rows = menu_rows(&which, stopped, has_path, &d.caps());
+            let mut caps = d.caps();
+            if let DbgMenu::Variable(path) = &which {
+                caps.set_value &= d.variable_edit(path).is_some();
+            }
+            let mut rows = menu_rows(&which, stopped, has_path, &caps);
+            if matches!(which, DbgMenu::More | DbgMenu::Frame(_)) && caps.stream_trace {
+                rows.push(Row::item(TRACE_CHAIN, "Trace Current Stream Chain…").when(d.can_trace()));
+            }
+            if matches!(which, DbgMenu::More)
+                && d.active.is_some_and(|id| d.backend.host.debugger.supports_jvm_controls(id))
+            {
+                rows.push(Row::item(PICK_THREAD, "Freeze or Thaw Thread…"));
+            }
             if matches!(which, DbgMenu::More)
                 && let Some(raw) = d.rust_raw_view(cx)
             {
@@ -3779,7 +3916,11 @@ impl Render for DebugPanel {
                 .children(m.error.map(|e| div().text_color(theme.danger).child(e)))
         });
 
-        let thread_name = threads.iter().find(|t| Some(t.0) == selected_thread).map(|t| t.1.clone());
+        let frozen =
+            active.map(|id| self.debugger.read(cx).backend.host.debugger.jvm_frozen_threads(id)).unwrap_or_default();
+        let thread_label =
+            |id: i64, name: &str| if frozen.contains(&id) { format!("{name} · Frozen") } else { name.to_owned() };
+        let thread_name = threads.iter().find(|t| Some(t.0) == selected_thread).map(|t| thread_label(t.0, &t.1));
         let thread_icon = |state: ThreadState| match state {
             ThreadState::Running => "thread-running",
             ThreadState::Suspended => "thread-suspended",
@@ -3799,7 +3940,7 @@ impl Render for DebugPanel {
                     .when(Some(id) == selected_thread, |d| d.bg(theme.list_active))
                     .hover(|s| s.bg(theme.list_hover))
                     .child(icons::icon(thread_icon(*state), px(16.), cx))
-                    .child(div().truncate().child(name.clone()))
+                    .child(div().truncate().child(thread_label(id, name)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.threads_open = false;
                         debugger.update(cx, |d, cx| d.select_thread(id, cx));
@@ -4095,6 +4236,22 @@ impl Render for DebugPanel {
                     let (goto_path, remove_path, toggle_path) = (path.clone(), path.clone(), path.clone());
                     let (breakpoints, toggle_bps, line) = (self.breakpoints.clone(), self.breakpoints.clone(), bp.line);
                     let (edit_bps, edit_path) = (self.breakpoints.clone(), path.clone());
+                    let instance_filter = bp.log_message.is_none().then(|| {
+                        let debugger = self.debugger.clone();
+                        let count = active
+                            .map(|id| {
+                                debugger.read(cx).backend.host.debugger.jvm_instance_filter(id, &path, line).len()
+                            })
+                            .unwrap_or(0);
+                        let label = if count == 0 { "Instances…".to_owned() } else { format!("Instances ({count})") };
+                        let target = path.clone();
+                        Button::new(("dbg-bp-instances", i)).ghost().small().label(label).on_click(
+                            move |event, _, cx| {
+                                debugger
+                                    .update(cx, |d, cx| d.receiver_picker(event.position(), target.clone(), line, cx));
+                            },
+                        )
+                    });
                     let note = match &bp.state {
                         Some(Verified { ok: false, message }) if live => {
                             Some(message.clone().unwrap_or_else(|| "not verified".into()))
@@ -4133,6 +4290,7 @@ impl Render for DebugPanel {
                                 }),
                         )
                         .children(note.map(|n| div().text_color(theme.warning).truncate().child(n)))
+                        .children(instance_filter)
                         .child(div().debug_selector(move || format!("dbg-bp-edit-{i}")).child(
                             Button::new(("dbg-bp-edit", i)).ghost().small().label("Edit").on_click(
                                 move |_, window, cx| {
@@ -4159,6 +4317,8 @@ impl Render for DebugPanel {
             }
             DebugTab::Heap => self.heap_body(stopped, cx),
             DebugTab::Dump => self.dump_body(cx),
+            DebugTab::Snapshot => self.snapshot_body(cx),
+            DebugTab::Streams => self.stream_body(cx),
         };
         div()
             .key_context("DebugPanel")

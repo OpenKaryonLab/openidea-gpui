@@ -476,6 +476,10 @@ async fn fake_adapter<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(stream
                 let reason = script.step_reason.unwrap_or("step");
                 send!(json!({"type": "event", "event": "stopped", "body": {"reason": reason, "threadId": 1}}));
             }
+            "setVariable" if msg["arguments"]["value"] == "bad value" => {
+                send!(json!({"type": "response", "request_seq": msg["seq"], "command": "setVariable",
+                    "success": false, "message": "Expected an integer"}));
+            }
             "setVariable" => {
                 ok!(msg, json!({"value": format!("{}!", msg["arguments"]["value"].as_str().unwrap()), "type": "int"}))
             }
@@ -1695,6 +1699,11 @@ async fn exception_filters_and_set_variable() {
     assert_eq!((v.value.as_str(), v.type_name.as_deref()), ("5!", Some("int")));
     let req = h.request("setVariable");
     assert_eq!(req["arguments"], json!({"variablesReference": 100, "name": "x", "value": "5"}));
+    let err = h.manager.set_variable(id, 100, "x".into(), None, Some(10), "bad value".into()).await.unwrap_err();
+    assert!(err.message.contains("Expected an integer"), "{}", err.message);
+    let constant = variable_from(&json!({"name":"LIMIT","presentationHint":{"attributes":["static","readOnly"]}}));
+    assert!(constant.read_only);
+    assert!(!variable_from(&json!({"name":"x"})).read_only);
     // No setExpression support: a variable without a container cannot be changed.
     assert!(h.manager.set_variable(id, 0, "y".into(), Some("y".into()), None, "1".into()).await.is_err());
     h.manager.stop(id).await.unwrap();

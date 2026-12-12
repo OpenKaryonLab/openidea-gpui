@@ -2363,3 +2363,127 @@ fn debug_pressed_again_while_its_steps_run_does_not_run_them_twice(cx: &mut Test
     let c = count.clone();
     rig.until("the step again", move |_| ran(&c) == 2);
 }
+
+#[gpui_kit::test]
+fn editing_a_local_over_dap_refreshes_the_watch_and_keeps_the_old_value_on_rejection(cx: &mut TestAppContext) {
+    use ide_dap::{SessionOwner, adapter::AdapterIo};
+    use ide_jsonrpc::framing;
+    use serde_json::{Value, json};
+
+    let mut rig = rig(cx);
+    rig.trust();
+    let dbg = debugger(&mut rig);
+    dbg.update(&mut rig.cx, |d, cx| d.add_watch("x * 2".into(), cx));
+    let (backend, overlay) = rig.ws.read_with(&rig.cx, |w, _| (w.backend().clone(), w.overlay().clone()));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let task = rig.cx.update(|_, cx| backend.call_trusted(cx, move |host, w| async move {
+        let (client, server) = tokio::io::duplex(16384);
+        let (reader, writer) = tokio::io::split(client);
+        let io = AdapterIo { launch_after_configuration: false, reader: Box::new(reader), writer: Box::new(writer),
+            child: None, port: None, stderr: Default::default(), program_output: None };
+        tokio::spawn(async move {
+            let (reader, mut writer) = tokio::io::split(server);
+            let mut reader = tokio::io::BufReader::new(reader);
+            let mut value = 2;
+            let mut seq = 1;
+            while let Ok(Some(bytes)) = framing::read_message(&mut reader).await {
+                let msg: Value = serde_json::from_slice(&bytes).unwrap();
+                let command = msg["command"].as_str().unwrap();
+                let mut success = true;
+                let body = match command {
+                    "initialize" => json!({"supportsConfigurationDoneRequest":true,"supportsSetVariable":true}),
+                    "threads" => json!({"threads":[{"id":1,"name":"main"}]}),
+                    "stackTrace" => json!({"stackFrames":[{"id":12,"name":"main","line":1,"column":1}],"totalFrames":1}),
+                    "scopes" => json!({"scopes":[{"name":"Locals","variablesReference":88,"expensive":false}]}),
+                    "variables" => json!({"variables":[{"name":"x","value":value.to_string(),"variablesReference":0}]}),
+                    "evaluate" => json!({"result":(value*2).to_string(),"variablesReference":0}),
+                    "setVariable" => {
+                        let args = &msg["arguments"];
+                        tx.send(args.clone()).unwrap();
+                        match args["value"].as_str().unwrap().parse::<i32>() {
+                            Ok(n) => value = n,
+                            Err(_) => success = false,
+                        }
+                        json!({"value":value.to_string()})
+                    }
+                    _ => json!({}),
+                };
+                let reply = json!({"seq":seq,"type":"response","command":command,"request_seq":msg["seq"],
+                    "body":body,"success":success,"message":if success { "" } else { "Expected an integer" }});
+                framing::write_message(&mut writer, reply.to_string().as_bytes()).await.unwrap();
+                seq += 1;
+                let event = match command {
+                    "attach" => json!({"seq":seq,"type":"event","event":"initialized"}),
+                    "configurationDone" => json!({"seq":seq,"type":"event","event":"stopped","body":{"threadId":1,"reason":"breakpoint"}}),
+                    "disconnect" => break,
+                    _ => continue,
+                };
+                framing::write_message(&mut writer, event.to_string().as_bytes()).await.unwrap();
+                seq += 1;
+            }
+        });
+        let owner = SessionOwner::new(w.to_string(), host.project(&w)?.sink.clone());
+        host.debugger.start_over(io, "Set Value".into(), "fixture".into(), json!({}), owner, None).await
+    }));
+    rig.cx.update(|_, cx| {
+        cx.spawn(async move |_| {
+            task.await.unwrap();
+        })
+        .detach()
+    });
+    rig.until("the local and watch", |cx| {
+        dbg.read_with(cx, |d, _| {
+            row(d, "x").is_some_and(|r| r.value == "2") && d.watch_rows().iter().any(|(_, v)| v == "4")
+        })
+    });
+    show_debug(&mut rig);
+    let edit = |rig: &mut Rig, text: &str| {
+        dbg.update(&mut rig.cx, |d, cx| {
+            let path = row(d, "x").unwrap().path;
+            d.open_menu(point(px(300.), px(300.)), ide_gpui::debug::DbgMenu::Variable(path), cx);
+        });
+        rig.until("the Set Value action", |cx| cx.debug_bounds("dbg-menu-17").is_some());
+        let button = at(rig, "dbg-menu-17").center();
+        rig.cx.simulate_click(button, Modifiers::default());
+        rig.until("the value prompt", |cx| overlay.read_with(cx, |o, _| o.title() == Some("Set Value")));
+        rig.cx.update(|window, cx| {
+            let input = overlay.read(cx).input().unwrap().clone();
+            input.update(cx, |s, cx| s.set_value(text.to_owned(), window, cx));
+            overlay.update(cx, |o, cx| o.choose("Set Value", window, cx));
+        });
+    };
+    edit(&mut rig, "21");
+    rig.until("the assigned value and evaluated watch", |cx| {
+        dbg.read_with(cx, |d, _| {
+            row(d, "x").is_some_and(|r| r.value == "21") && d.watch_rows().iter().any(|(_, v)| v == "42")
+        })
+    });
+    assert_eq!(rx.try_recv().unwrap(), json!({"variablesReference":88,"name":"x","value":"21"}));
+    edit(&mut rig, "bad");
+    rig.until("the adapter error", |cx| {
+        dbg.read_with(cx, |d, _| d.message().is_some_and(|s| s.contains("Expected an integer")))
+    });
+    assert_eq!(dbg.read_with(&rig.cx, |d, _| row(d, "x").unwrap().value), "21");
+    dbg.update(&mut rig.cx, |d, cx| d.stop(cx));
+    rig.until("the end", |cx| dbg.read_with(cx, |d, _| !d.is_live()));
+}
+
+#[gpui_kit::test]
+fn opening_a_broken_heap_snapshot_offline_reports_the_error_and_allows_dismissal(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    rig.trust();
+    let dbg = debugger(&mut rig);
+    let dump = rig.project().join("broken.hprof");
+    std::fs::write(&dump, b"partial dump").unwrap();
+    let chosen = dump.clone();
+    rig.cx.update(|_, cx| dbg.update(cx, |d, cx| d.open_heap_snapshot(cx)));
+    rig.cx.simulate_path_prompt_response(move |_| Some(vec![chosen]));
+    rig.until("the heap error", |cx| cx.debug_bounds("dbg-snapshot-dismiss").is_some());
+    assert!(rig.cx.debug_bounds("dbg-tab-snapshot").is_some());
+    assert!(debug_shown(&mut rig));
+    let dismiss = rig.cx.debug_bounds("dbg-snapshot-dismiss").unwrap().center();
+    rig.cx.simulate_click(dismiss, Modifiers::default());
+    rig.until("the snapshot tab to close", |cx| cx.debug_bounds("dbg-tab-snapshot").is_none());
+    assert!(rig.cx.debug_bounds("dbg-tab-threads").is_some());
+    assert_eq!(std::fs::read(dump).unwrap(), b"partial dump");
+}

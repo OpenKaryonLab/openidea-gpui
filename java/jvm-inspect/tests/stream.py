@@ -992,7 +992,12 @@ def real_run_abort():
                        class_filters=('java.util.stream.*',), step_kinds=('sync',)))['traceId']
         resume(dbg)
         first = ok(stream('wait', dbg, traceId=trace, ms=500))
-        check('abort: the endless terminal is running', first['state'] == 'running', first)
+        # A cold JVM can still be preparing the chain. Aborting before any record
+        # cancels cleanly, but this case specifically exercises interrupting a running terminal.
+        deadline = time.monotonic() + 20
+        while first['state'] == 'running' and not first['records'] and time.monotonic() < deadline:
+            first = ok(stream('wait', dbg, traceId=trace, ms=500))
+        check('abort: the endless terminal is running', first['state'] == 'running' and first['records'] > 0, first)
         t = time.time()
         r = ok(stream('abort', dbg, traceId=trace, timeout=30))
         report('NOTE', f'abort: {r} in {(time.time() - t) * 1000:.0f} ms')

@@ -56,6 +56,15 @@ public final class InspectCommand implements IDelegateCommandHandler {
             VirtualMachine vm = select(vms, target);
             Handles<ObjectReference> handles = handlesFor(vm);
             synchronized (handles) {
+                if (command.equals("openidea.jvm.thread")) {
+                    try {
+                        return ok(ThreadControl.command(vm, number(arguments.get(1)).longValue(), (String) arguments.get(2)));
+                    } catch (com.sun.jdi.IncompatibleThreadStateException e) {
+                        throw new Failure("notSuspended", "the thread is running");
+                    } catch (UnsupportedOperationException e) {
+                        throw new Failure("unsupported", "the VM cannot control this thread");
+                    }
+                }
                 if (!vm.canGetInstanceInfo()) throw new Failure("unsupported", "the VM cannot list instances");
                 if (vm.allThreads().stream().noneMatch(ThreadReference::isSuspended)) {
                     throw new Failure("notSuspended", "no thread is suspended");

@@ -270,6 +270,9 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
     on!(project.is_some(), crate::profiler::OpenProfilerSnapshot, |this, window, cx| {
         crate::profiler::pick_snapshot(this, window, cx)
     });
+    on!(project.is_some(), crate::debug::OpenHeapSnapshot, |this, _, cx| {
+        this.debugger().update(cx, |d, cx| d.open_heap_snapshot(cx))
+    });
     on!(project.is_some(), crate::coverage::ImportCoverageReport, |this, window, cx| {
         this.show_tool(ToolId::Coverage, cx);
         this.coverage().update(cx, |c, cx| c.pick_import(window, cx))
@@ -604,6 +607,7 @@ pub fn menus() -> Vec<Menu> {
         MenuItem::action("Import Coverage Report\u{2026}", crate::coverage::ImportCoverageReport),
         MenuItem::action("Show Coverage", crate::coverage::ShowCoverage),
         MenuItem::action("Hide Coverage", crate::coverage::HideCoverage),
+        MenuItem::action("Open Heap Snapshot…", crate::debug::OpenHeapSnapshot),
         MenuItem::action("Open Profiler Snapshot\u{2026}", crate::profiler::OpenProfilerSnapshot),
         MenuItem::action("Rust Test Runner\u{2026}", RustTestRunner),
     ];

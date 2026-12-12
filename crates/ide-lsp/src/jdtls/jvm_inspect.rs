@@ -5,7 +5,8 @@ use super::missing_bundle;
 use crate::LspManager;
 use ide_core::IdeError;
 use ide_jvm_inspect::{
-    ClassCount, InspectError, InspectFuture, JvmField, JvmInspector, JvmReferrer, JvmValue, ObjectId, VmTarget,
+    ClassCount, InspectError, InspectFuture, JvmField, JvmInspector, JvmReferrer, JvmValue, ObjectId, ThreadCommand,
+    VmTarget,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -113,6 +114,25 @@ pub(super) fn decode<T: DeserializeOwned>(mut reply: Value) -> Result<T, Inspect
 }
 
 impl JvmInspector for JdtJvmInspector {
+    fn supports_thread_control(&self) -> bool {
+        true
+    }
+
+    fn thread_control<'a>(
+        &'a self,
+        target: &'a VmTarget,
+        thread: i64,
+        command: ThreadCommand,
+    ) -> InspectFuture<'a, u64> {
+        let operation = match command {
+            ThreadCommand::Freeze => "freeze",
+            ThreadCommand::Thaw => "thaw",
+            ThreadCommand::ContinueFrozen => "continueFrozen",
+            ThreadCommand::Receiver => "receiver",
+        };
+        Box::pin(self.call("thread", target, vec![json!(thread), json!(operation)], FIELDS_TIMEOUT))
+    }
+
     fn class_counts<'a>(&'a self, target: &'a VmTarget) -> InspectFuture<'a, Vec<ClassCount>> {
         Box::pin(self.call("classes", target, Vec::new(), CLASSES_TIMEOUT))
     }

@@ -19,6 +19,7 @@ mod exception_classes;
 pub mod jdwp;
 mod js_cdp;
 mod js_debug;
+mod jvm_controls;
 mod jvm_memory;
 pub mod kotlin;
 mod kotlin_frames;
@@ -277,6 +278,10 @@ pub struct Variable {
     /// > 0 when expandable.
     pub variables_reference: i64,
     pub evaluate_name: Option<String>,
+    /// DAP presentationHint.attributes includes readOnly.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[specta(optional)]
+    pub read_only: bool,
     /// `value` is not computed yet (DAP `presentationHint.lazy`): the single variable that
     /// `variables` returns for `variables_reference` holds the value and its children.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -850,6 +855,10 @@ pub(crate) fn variable_from(v: &Value) -> Variable {
         type_name: s("type").filter(|t| !t.is_empty()),
         variables_reference: v.get("variablesReference").and_then(Value::as_i64).unwrap_or(0),
         evaluate_name: s("evaluateName"),
+        read_only: v
+            .pointer("/presentationHint/attributes")
+            .and_then(Value::as_array)
+            .is_some_and(|attrs| attrs.iter().any(|a| a == "readOnly")),
         lazy: v.pointer("/presentationHint/lazy").and_then(Value::as_bool).unwrap_or(false),
         memory_reference: memory_reference(v),
     }
@@ -883,6 +892,7 @@ async fn resolve_in(session: &Session, variable: Variable) -> IdeResult<Variable
             value: value.value,
             variables_reference: value.variables_reference,
             lazy: value.lazy,
+            read_only: value.read_only || variable.read_only,
             memory_reference: value.memory_reference.or(variable.memory_reference),
         },
         _ => variable,
@@ -1687,6 +1697,7 @@ impl DebugManager {
 
     /// Ends a session: `terminate` (when asked and supported) → `disconnect` → kill.
     pub(crate) async fn shutdown(&self, s: &Arc<Session>, terminate: bool) {
+        jvm_controls::release(s).await;
         if terminate {
             crate::session::remember_debuggee(s).await;
         }
@@ -1825,17 +1836,25 @@ impl DebugManager {
         breakpoints: Vec<Breakpoint>,
     ) -> IdeResult<Vec<BreakpointState>> {
         let mut result: Option<Vec<BreakpointState>> = None;
+        let mut refused = None;
         for s in self.configured_sessions(owner).into_iter().filter(|s| s.takes(&path)) {
+            s.jvm_controls.retain(&path, &breakpoints);
             match s.send_breakpoints(&path, &breakpoints, None).await {
                 Ok(states) => {
                     result.get_or_insert(states);
                 }
-                Err(e) if s.adapter == kotlin::ADAPTER => return Err(e.into()),
-                Err(e) => tracing::debug!("setBreakpoints on session {} failed: {e}", s.id.0),
+                Err(e) => {
+                    tracing::debug!("setBreakpoints on session {} failed: {e}", s.id.0);
+                    refused.get_or_insert(e);
+                }
             }
         }
         let states = result.unwrap_or_else(|| unsent(&breakpoints));
         self.states.lock().insert(path, states.clone());
+        // Still update every session, but a waiting client must hear about a rejected request.
+        if let Some(e) = refused {
+            return Err(e.into());
+        }
         Ok(states)
     }
 
@@ -1950,6 +1969,7 @@ impl DebugManager {
             variables_reference: body.get("variablesReference").and_then(Value::as_i64).unwrap_or(0),
             evaluate_name: evaluate_name.or(Some(name)),
             lazy: false,
+            read_only: false,
             memory_reference: memory_reference(&body),
         })
     }
@@ -2128,6 +2148,7 @@ impl DebugManager {
             variables_reference: body.get("variablesReference").and_then(Value::as_i64).unwrap_or(0),
             evaluate_name: Some(expression),
             lazy: body.pointer("/presentationHint/lazy").and_then(Value::as_bool).unwrap_or(false),
+            read_only: false,
             memory_reference: memory_reference(&body),
         };
         if !session.spec.resolve_lazy_variables {
@@ -2184,6 +2205,10 @@ impl DebugManager {
             quirks.resume_sent();
         }
         let ticket = session.suspended.ticket();
+        if jvm_controls::continue_frozen(&session, thread_id).await? {
+            session.finish_resume(ticket, thread_id, false);
+            return Ok(());
+        }
         let body = session.conn.request_timeout("continue", json!({ "threadId": thread_id }), REQUEST_TIMEOUT).await?;
         // DAP: a response without the flag continued every thread.
         let all = body.get("allThreadsContinued").and_then(Value::as_bool).unwrap_or(true);
@@ -2243,6 +2268,7 @@ impl DebugManager {
         };
         let session = self.session(s)?;
         session.check_thread(thread_id)?;
+        session.jvm_controls.check_step(thread_id)?;
         if let Some(quirks) = session.kotlin_lsp_quirks() {
             quirks.step_sent();
         }
@@ -2269,6 +2295,7 @@ impl DebugManager {
         let session = self.session(s)?;
         // Before touching breakpoints: a refused `continue` would leave them replaced.
         session.check_thread(thread_id)?;
+        session.jvm_controls.check_step(thread_id)?;
         if force {
             self.suspend_breakpoints(&session, Some(&path)).await?;
         }
@@ -2353,6 +2380,7 @@ impl DebugManager {
     pub async fn force_step_over(&self, s: DebugSessionId, thread_id: i64) -> IdeResult<()> {
         let session = self.session(s)?;
         session.check_thread(thread_id)?;
+        session.jvm_controls.check_step(thread_id)?;
         self.suspend_breakpoints(&session, None).await?;
         self.step(s, thread_id, StepKind::Over).await
     }
@@ -2361,6 +2389,7 @@ impl DebugManager {
     pub async fn step_in_target(&self, s: DebugSessionId, thread_id: i64, target_id: i64) -> IdeResult<()> {
         let session = self.session(s)?;
         session.check_thread(thread_id)?;
+        session.jvm_controls.check_step(thread_id)?;
         if let Some(quirks) = session.kotlin_lsp_quirks() {
             quirks.step_sent();
         }
