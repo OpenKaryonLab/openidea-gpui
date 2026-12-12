@@ -98,6 +98,7 @@ smoke! {
     rails: "rails", [], ["bin/rails", "about"];
     dart: "dart", [], ["dart", "analyze"];
     flutter: "flutter", [], ["flutter", "analyze"];
+    swift_library: "swift", [("type", "library")], ["swift", "build"];
     apple_app_ios: "apple-app", [("platform", "ios")], ["xcodebuild", "-scheme", "smoke-app", "-destination", "generic/platform=iOS Simulator", "build"];
     apple_app_macos: "apple-app", [("platform", "macos")], ["xcodebuild", "-scheme", "smoke-app", "-destination", "platform=macOS", "build"];
     apple_framework: "apple-framework", [("platform", "ios")], ["xcodebuild", "-scheme", "smoke-app", "-destination", "generic/platform=iOS Simulator", "build"];
