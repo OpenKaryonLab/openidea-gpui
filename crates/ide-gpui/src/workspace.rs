@@ -581,8 +581,10 @@ impl Workspace {
             ),
             (
                 ToolId::Inspection,
-                cx.new(|cx| crate::inspect::InspectPanel::new(backend.clone(), editors.clone(), intel.clone(), cx))
-                    .into(),
+                cx.new(|cx| {
+                    crate::inspect::InspectPanel::new(weak.clone(), backend.clone(), editors.clone(), intel.clone(), cx)
+                })
+                .into(),
             ),
             (
                 ToolId::Coverage,
@@ -2680,6 +2682,17 @@ impl Workspace {
         cx: &mut Context<Self>,
         run: impl Fn(&Entity<DocView>, &mut Window, &mut App) + 'static,
     ) {
+        self.when_synced_or(path, window, cx, run, |_| {});
+    }
+
+    pub(crate) fn when_synced_or(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        run: impl Fn(&Entity<DocView>, &mut Window, &mut App) + 'static,
+        timeout: impl FnOnce(&mut App) + 'static,
+    ) {
         cx.spawn_in(window, async move |this, cx| {
             for _ in 0..100 {
                 let done = this.update_in(cx, |this, window, cx| {
@@ -2704,10 +2717,11 @@ impl Workspace {
                     true
                 });
                 if done.unwrap_or(true) {
-                    break;
+                    return;
                 }
                 cx.background_executor().timer(Duration::from_millis(50)).await;
             }
+            this.update(cx, |_, cx| timeout(cx)).ok();
         })
         .detach();
     }
@@ -3435,7 +3449,7 @@ impl Workspace {
     /// A language server's `window/showDocument` (sourcekit-lsp's Expand Macro): the file opens with the
     /// selection selected, read-only when it is outside the project; a web address opens in the browser.
     /// Without `take_focus` the focus stays where it is.
-    fn show_document(
+    pub(crate) fn show_document(
         &mut self,
         uri: &str,
         path: Option<PathBuf>,
@@ -5067,6 +5081,24 @@ impl Render for Workspace {
                     this.editors.update(cx, |a, cx| a.close_active(window, cx))
                 }),
             )
+            .on_action(cx.listener(|this, _: &crate::structural::SearchStructurally, window, cx| {
+                crate::structural::show(this, crate::structural::Mode::Search, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &crate::structural::ReplaceStructurally, window, cx| {
+                crate::structural::show(this, crate::structural::Mode::Replace, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &crate::structural::LocateDuplicates, window, cx| {
+                crate::structural::show(this, crate::structural::Mode::Duplicates, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &crate::structural::PackageCycles, window, cx| {
+                crate::structural::show(this, crate::structural::Mode::Cycles, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &crate::structural::DataFlowTo, window, cx| {
+                crate::structural::show(this, crate::structural::Mode::Sources, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &crate::structural::DataFlowFrom, window, cx| {
+                crate::structural::show(this, crate::structural::Mode::Consumers, window, cx)
+            }))
             .on_action(cx.listener(|this, _: &crate::inspect::InspectCode, window, cx| {
                 crate::inspect::choose_scope(this, window, cx)
             }))

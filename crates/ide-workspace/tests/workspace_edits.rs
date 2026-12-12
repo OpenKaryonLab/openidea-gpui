@@ -866,3 +866,33 @@ fn an_overwritten_open_file_keeps_the_editorconfig_charset() {
 
     assert_eq!(docs.snapshot(doc.id).unwrap().encoding, "utf-8");
 }
+
+#[cfg(unix)]
+#[test]
+fn preview_rejects_a_redirected_parent_even_with_identical_contents() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = dir.path().join("project/src");
+    let external = dir.path().join("external");
+    let first = dir.path().join("project/a.rs");
+    std::fs::create_dir_all(&local).unwrap();
+    std::fs::create_dir_all(&external).unwrap();
+    for path in [first.clone(), local.join("b.rs"), external.join("b.rs")] {
+        std::fs::write(path, "old\n").unwrap();
+    }
+    let docs = documents();
+    let mut preview =
+        WorkspaceEdit { files: vec![edit(&first, "new"), edit(&local.join("b.rs"), "new")], ..Default::default() };
+    docs.prepare_workspace_edit(&mut preview).unwrap();
+    std::fs::rename(&local, dir.path().join("original")).unwrap();
+    std::os::unix::fs::symlink(&external, &local).unwrap();
+    assert_eq!(docs.apply_workspace_edit(&preview).unwrap_err().kind, ErrorKind::OutOfSync);
+    for path in [first, external.join("b.rs"), dir.path().join("original/b.rs")] {
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "old\n");
+    }
+
+    // A link that already pointed outside at preview time is a legitimate edit.
+    let mut through_link = WorkspaceEdit { files: vec![edit(&local.join("b.rs"), "new")], ..Default::default() };
+    docs.prepare_workspace_edit(&mut through_link).unwrap();
+    docs.apply_workspace_edit(&through_link).unwrap();
+    assert_eq!(std::fs::read_to_string(external.join("b.rs")).unwrap(), "new\n");
+}

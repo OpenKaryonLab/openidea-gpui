@@ -11,5 +11,7 @@ ide-language.workspace = true
 serde.workspace = true
 specta.workspace = true
 rayon.workspace = true
+tree-sitter.workspace = true
+blake3.workspace = true
 # Pinned: later releases need a newer tree-sitter than the workspace uses.
 ast-grep-core = "=0.40.5"

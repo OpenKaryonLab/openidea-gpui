@@ -78,12 +78,29 @@ pub struct SpellingSettings {
     pub default_dictionary: Option<String>,
 }
 
+/// A syntax-tree inspection saved with the active inspection profile.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct StructuralInspection {
+    pub pattern: String,
+    pub language: String,
+    #[specta(optional)]
+    pub replacement: Option<String>,
+    #[specta(optional)]
+    pub capture: Option<String>,
+    #[specta(optional)]
+    pub expression_type: Option<String>,
+}
+
 /// Changes to one inspection; absent fields keep the inspection's defaults.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(default, rename_all = "camelCase")]
 pub struct InspectionOverride {
     #[specta(optional)]
     pub enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[specta(optional)]
+    pub structural: Option<StructuralInspection>,
     #[specta(optional)]
     pub severity: Option<InspectionLevel>,
     /// The inspection's own options (Typo: `processCode`, `processLiterals`,

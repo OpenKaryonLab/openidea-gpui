@@ -36,6 +36,17 @@ pub struct StructuralQuery {
     pub replacement: Option<String>,
     /// Stop after this many matches (0 = 5 000).
     pub max_matches: u32,
+    /// Optional Java constraint on one captured expression.
+    #[serde(default)]
+    #[specta(optional)]
+    pub condition: Option<TypeCondition>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct TypeCondition {
+    pub capture: String,
+    pub expression_type: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
@@ -56,6 +67,9 @@ pub struct StructuralFile {
     pub path: IpcPath,
     pub rel_path: String,
     pub matches: Vec<StructuralMatch>,
+    /// Covers all normalized text, including the part beyond a capped result snippet.
+    #[serde(default)]
+    pub source_hash: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, Type)]
@@ -64,6 +78,8 @@ pub struct StructuralSummary {
     pub files: u32,
     pub matches: u32,
     pub limit_hit: bool,
+    #[serde(default)]
+    pub unknown_types: u32,
     pub cancelled: bool,
     pub elapsed_ms: u32,
 }
@@ -168,6 +184,26 @@ fn compile(syntax: &Syntax, query: &StructuralQuery) -> IdeResult<(Lang, Pattern
         return Err(IdeError::invalid("the search template is empty"));
     }
     let pattern = Pattern::try_new(&source, lang.clone()).map_err(|e| IdeError::invalid(pattern_error(&e)))?;
+    if pattern.has_error() {
+        return Err(IdeError::invalid("Enter a complete expression or statement in the chosen language"));
+    }
+    let vars = pattern.defined_vars();
+    if let Some(c) = &query.condition
+        && (query.language.as_str() != "java"
+            || c.expression_type.trim().is_empty()
+            || !vars.contains(c.capture.trim_matches('$').to_ascii_uppercase().as_str()))
+    {
+        return Err(IdeError::invalid("Choose Java and specify a capture in the pattern and its declared type"));
+    }
+    if let Some(replacement) = &query.replacement {
+        let normalized = normalize_placeholders(replacement);
+        for variable in normalized.split('$').skip(1) {
+            let name = variable.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().unwrap_or("");
+            if name.starts_with(|c: char| c.is_ascii_uppercase()) && !vars.contains(name) {
+                return Err(IdeError::invalid(format!("Replacement uses unknown capture ${name}")));
+            }
+        }
+    }
     Ok((lang, pattern))
 }
 
@@ -187,30 +223,66 @@ pub fn validate_structural(syntax: &Syntax, query: &StructuralQuery) -> IdeResul
     compile(syntax, query).map(|_| ())
 }
 
-/// Matches of `query` in one text.
-fn search_text(lang: &Lang, pattern: &Pattern, replacement: Option<&str>, text: &str) -> Vec<StructuralMatch> {
-    let root = lang.ast_grep(text);
-    let lines = Lines::new(text);
-    root.root()
-        .find_all(pattern)
-        .map(|m| {
-            let range = m.range();
-            let mut cap = range.end.min(range.start + MAX_MATCH_TEXT);
-            while !text.is_char_boundary(cap) {
-                cap -= 1;
-            }
-            let replacement = replacement.map(|r| {
-                let edit = m.replace_by(r);
-                String::from_utf8_lossy(&edit.inserted_text).into_owned()
-            });
-            StructuralMatch {
-                range: lines.range(range.start, range.end),
-                text: text[range.start..cap].to_owned(),
-                line_text: lines.line_text(range.start).to_owned(),
-                replacement,
-            }
-        })
-        .collect()
+struct Search<'a> {
+    lang: &'a Lang,
+    pattern: &'a Pattern,
+    replacement: Option<&'a str>,
+    condition: Option<&'a TypeCondition>,
+    syntax: &'a Syntax,
+    cancel: &'a CancellationToken,
+    unknown: AtomicU32,
+    known: crate::java::KnownTypes,
+}
+
+impl Search<'_> {
+    fn search_text(&self, text: &str, limit: usize) -> Vec<StructuralMatch> {
+        let (condition, cancel) = (self.condition, self.cancel);
+        let declarations = condition.and_then(|_| crate::java::Bindings::parse(self.syntax, text, cancel));
+        let capture = condition.map(|c| c.capture.trim_matches('$').to_ascii_uppercase());
+        if cancel.is_cancelled() {
+            return vec![];
+        }
+        let root = self.lang.ast_grep(text);
+        let lines = Lines::new(text);
+        root.root()
+            .find_all(self.pattern)
+            .take_while(|_| !cancel.is_cancelled())
+            .filter(|m| {
+                let (Some(c), Some(capture)) = (condition, &capture) else { return true };
+                let resolved = m.get_env().get_match(capture).and_then(|expr| {
+                    let range = expr.range();
+                    declarations.as_ref()?.matches(
+                        &text[range.clone()],
+                        range.start,
+                        c.expression_type.trim(),
+                        &self.known,
+                    )
+                });
+                if resolved.is_none() {
+                    self.unknown.fetch_add(1, Relaxed);
+                }
+                resolved == Some(true)
+            })
+            .take(limit)
+            .map(|m| {
+                let range = m.range();
+                let mut cap = range.end.min(range.start + MAX_MATCH_TEXT);
+                while !text.is_char_boundary(cap) {
+                    cap -= 1;
+                }
+                let replacement = self.replacement.map(|r| {
+                    let edit = m.replace_by(r);
+                    String::from_utf8_lossy(&edit.inserted_text).into_owned()
+                });
+                StructuralMatch {
+                    range: lines.range(range.start, range.end),
+                    text: text[range.start..cap].to_owned(),
+                    line_text: lines.line_text(range.start).to_owned(),
+                    replacement,
+                }
+            })
+            .collect()
+    }
 }
 
 /// Searches `files` (those of the query's language) in parallel, calling
@@ -229,6 +301,20 @@ pub fn search_structurally(
     let max = if query.max_matches == 0 { DEFAULT_MAX_MATCHES } else { query.max_matches };
     let found = AtomicU32::new(0);
     let file_count = AtomicU32::new(0);
+    let search = Search {
+        lang: &lang,
+        pattern: &pattern,
+        replacement: replacement.as_deref(),
+        condition: query.condition.as_ref(),
+        syntax,
+        cancel,
+        unknown: AtomicU32::new(0),
+        known: if query.condition.is_some() {
+            crate::java::KnownTypes::index(syntax, files, load, cancel)
+        } else {
+            Default::default()
+        },
+    };
     let limit_hit = AtomicBool::new(false);
     files.par_iter().for_each(|file| {
         if cancel.is_cancelled() || limit_hit.load(Relaxed) {
@@ -238,8 +324,8 @@ pub fn search_structurally(
         if syntax.grammar_name(&language) != Some(lang.grammar) {
             return;
         }
-        let mut matches = search_text(&lang, &pattern, replacement.as_deref(), &text);
-        if matches.is_empty() {
+        let mut matches = search.search_text(&text, max as usize + 1);
+        if matches.is_empty() || cancel.is_cancelled() {
             return;
         }
         let before = found.fetch_add(matches.len() as u32, Relaxed);
@@ -252,12 +338,18 @@ pub fn search_structurally(
             limit_hit.store(true, Relaxed);
         }
         file_count.fetch_add(1, Relaxed);
-        on_file(StructuralFile { path: IpcPath(file.path.clone()), rel_path: file.rel_path.clone(), matches });
+        on_file(StructuralFile {
+            path: IpcPath(file.path.clone()),
+            rel_path: file.rel_path.clone(),
+            matches,
+            source_hash: blake3::hash(text.as_bytes()).to_hex().to_string(),
+        });
     });
     Ok(StructuralSummary {
         files: file_count.load(Relaxed),
         matches: found.load(Relaxed).min(max),
         limit_hit: limit_hit.load(Relaxed),
+        unknown_types: search.unknown.load(Relaxed),
         cancelled: cancel.is_cancelled(),
         elapsed_ms: u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX),
     })
@@ -275,6 +367,7 @@ mod tests {
             language: LanguageId::new(lang),
             replacement: replacement.map(Into::into),
             max_matches: 0,
+            condition: None,
         }
     }
 
@@ -282,7 +375,17 @@ mod tests {
         let syntax = Syntax::new();
         let (l, p) = compile(&syntax, &query(lang, pattern, replacement)).unwrap();
         let replacement = replacement.map(normalize_placeholders);
-        search_text(&l, &p, replacement.as_deref(), text)
+        Search {
+            lang: &l,
+            pattern: &p,
+            replacement: replacement.as_deref(),
+            condition: None,
+            syntax: &syntax,
+            cancel: &CancellationToken::new(),
+            unknown: AtomicU32::new(0),
+            known: Default::default(),
+        }
+        .search_text(text, 5000)
     }
 
     #[test]
@@ -324,6 +427,8 @@ mod tests {
         assert!(validate_structural(&syntax, &query("typescript", "", None)).is_err());
         assert!(validate_structural(&syntax, &query("no-such-language", "a", None)).is_err());
         assert!(validate_structural(&syntax, &query("typescript", "foo($a$)", None)).is_ok());
+        assert!(validate_structural(&syntax, &query("rust", "$e$.unwrap(", None)).is_err());
+        assert!(validate_structural(&syntax, &query("rust", "$e$.unwrap()", Some("$other$.expect()"))).is_err());
     }
 
     #[test]

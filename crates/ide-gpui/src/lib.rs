@@ -151,6 +151,7 @@ pub mod settingsync;
 pub mod signals;
 pub mod snippet;
 pub mod statusbar;
+pub mod structural;
 pub mod structure;
 pub mod swift;
 pub mod swifttest;

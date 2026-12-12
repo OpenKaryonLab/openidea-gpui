@@ -5853,11 +5853,13 @@ name = "ide-analysis"
 version = "0.1.56"
 dependencies = [
  "ast-grep-core",
+ "blake3",
  "ide-core",
  "ide-language",
  "rayon",
  "serde",
  "specta",
+ "tree-sitter",
 ]
 
 [[package]]
@@ -6092,6 +6094,7 @@ dependencies = [
  "futures",
  "gpui-kit",
  "ide-agent",
+ "ide-analysis",
  "ide-android",
  "ide-build",
  "ide-core",
