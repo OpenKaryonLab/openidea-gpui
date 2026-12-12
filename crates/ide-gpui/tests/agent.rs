@@ -578,7 +578,7 @@ fn a_worktree_task_starts_from_the_chosen_branch(cx: &mut TestAppContext) {
     assert_eq!(std::fs::read_to_string(notes).unwrap(), "local notes");
 }
 
-/// What the composer holds stays with its task: another task gets neither the draft nor its file references.
+/// Files, images and deferred picker results belong to the task that requested them.
 #[gpui_kit::test]
 fn the_composer_draft_and_its_references_stay_with_their_task(cx: &mut TestAppContext) {
     let mut a = agent_rig(cx, &[("README.md", b"# demo\n")], false);
@@ -587,16 +587,85 @@ fn the_composer_draft_and_its_references_stay_with_their_task(cx: &mut TestAppCo
     a.update(|p, _, cx| p.select(Some(first.clone()), cx));
     a.cx().run_until_parked();
     a.type_text("draft for one");
-    let readme = a.rig.dir.path().join("README.md");
-    a.update(|p, _, _| p.files.push(readme.clone()));
+    let readme = a.rig.project().join("README.md");
+    let image = a.rig.project().join("one.png");
+    std::fs::write(&image, [1u8, 2, 3]).unwrap();
+    click(a.cx(), "agent-attach");
+    a.cx().simulate_path_prompt_response(|options| {
+        assert!(options.files && options.multiple);
+        assert_eq!(options.directories, !cfg!(target_os = "linux"));
+        Some(vec![readme.clone(), image.clone()])
+    });
+    a.wait("the first attachment", |p| p.images.len() == 1 && p.files.len() == 1);
+
+    // A second chooser returns after the user has moved to a different task.
+    click(a.cx(), "agent-attach");
     a.update(|p, _, cx| p.select(Some(second.clone()), cx));
+    a.cx().simulate_path_prompt_response(|_| Some(vec![image]));
     a.cx().run_until_parked();
     assert_eq!(a.composer_text(), "");
-    assert!(a.read(|p, _| p.files.is_empty()), "the other task gets no reference");
+    assert!(a.read(|p, _| p.files.is_empty() && p.images.is_empty()), "the other task gets no attachments");
+    a.turn("echo second only");
+    let sent = a.received("session/prompt");
+    let blocks = sent.last().unwrap()["params"]["prompt"].as_array().unwrap();
+    assert!(!blocks.iter().any(|b| b["type"] == "image"));
+
+    a.update(|p, _, cx| p.select(None, cx));
+    a.cx().run_until_parked();
+    assert_eq!(a.composer_text(), "");
+    assert!(a.read(|p, _| p.files.is_empty() && p.images.is_empty()));
+    a.type_text("draft for a new task");
+    #[cfg(target_os = "linux")]
+    {
+        let folder = a.rig.project();
+        click(a.cx(), "agent-attach-folder");
+        a.cx().simulate_path_prompt_response(|options| {
+            assert!(options.directories && !options.files);
+            Some(vec![folder])
+        });
+        a.wait("the new task's folder", |p| p.files.len() == 1);
+    }
     a.update(|p, _, cx| p.select(Some(first.clone()), cx));
     a.cx().run_until_parked();
     assert_eq!(a.composer_text(), "draft for one");
     assert_eq!(a.read(|p, _| p.files.clone()), [readme]);
+    assert_eq!(a.read(|p, _| p.images.iter().map(|i| i.data.clone()).collect::<Vec<_>>()), ["AQID"]);
+    a.update(|p, _, cx| p.select(None, cx));
+    a.cx().run_until_parked();
+    assert_eq!(a.composer_text(), "draft for a new task");
+    assert!(a.read(|p, _| p.images.is_empty()));
+    #[cfg(target_os = "linux")]
+    assert_eq!(a.read(|p, _| p.files.clone()), [a.rig.project()]);
+}
+
+#[gpui_kit::test]
+fn a_failed_new_task_restores_its_image_only_to_its_own_draft(cx: &mut TestAppContext) {
+    let mut a = agent_rig(cx, &[("README.md", b"# demo\n")], true);
+    let existing = a.new_task("echo existing");
+    let image = a.rig.project().join("draft.png");
+    std::fs::write(&image, [1u8, 2, 3]).unwrap();
+    a.update(|p, _, cx| p.select(None, cx));
+    a.cx().run_until_parked();
+    a.type_text("private draft");
+    a.update(|p, window, cx| {
+        p.isolation = ide_agent::Isolation::Worktree;
+        p.base = Some("no-such-branch".into());
+        p.attach_paths(vec![image], cx);
+        p.send(window, cx);
+        p.select(Some(existing), cx);
+    });
+    let panel = a.panel.clone();
+    until(a.cx(), "failed creation", |cx| panel.read_with(cx, |p, _| p.error.is_some()));
+    assert_eq!(a.composer_text(), "");
+    assert!(a.read(|p, _| p.images.is_empty()));
+    a.update(|p, _, cx| p.select(None, cx));
+    a.cx().run_until_parked();
+    assert_eq!(a.composer_text(), "private draft");
+    assert_eq!(a.read(|p, _| p.images.len()), 1);
+    a.update(|p, window, cx| p.send(window, cx));
+    until(a.cx(), "failed retry", |cx| panel.read_with(cx, |p, _| p.error.is_some()));
+    assert_eq!(a.composer_text(), "private draft");
+    assert_eq!(a.read(|p, _| p.images.len()), 1);
 }
 
 /// A new task that fails to start leaves the settings chosen for it: the retry gets them.
