@@ -43,6 +43,7 @@ mod jvm;
 mod memory;
 mod snapshot;
 mod streams;
+mod xcode;
 pub use memory::{Dump, DumpThread, Memory, StackLine, find_source, parse_dump, size, stack_line};
 
 const RESTRICTED: &str = "Debugging is off in restricted mode. Trust the project to debug.";
@@ -2306,7 +2307,7 @@ impl Debugger {
         let config = crate::targets::with_project_cargo_options(config, &self.backend.host, &self.backend.window);
         let config = crate::swift::for_debug(config);
         if !steps_done && !config.extras.before_launch.is_empty() {
-            if config.debug_adapter.is_none() && !crate::jvmagent::debuggable(&config) {
+            if config.kind != "xcode" && config.debug_adapter.is_none() && !crate::jvmagent::debuggable(&config) {
                 return self.fail(
                     format!(
                         "\"{}\" has no debugger. Debugging is not supported yet for this kind of configuration.",
@@ -2338,6 +2339,9 @@ impl Debugger {
                 ended.send(ok).ok();
             });
             return run.update(cx, |r, cx| r.debug_after_steps(config, done, cx));
+        }
+        if config.kind == "xcode" {
+            return self.start_xcode(config, root, run, cx);
         }
         if config.debug_adapter.is_none() && crate::jvmagent::debuggable(&config) {
             return self.start_agent(config, root, run, cx);

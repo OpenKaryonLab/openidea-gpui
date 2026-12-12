@@ -468,6 +468,7 @@ pub enum Framework {
     Records,
     Ruby,
     Swift,
+    Xcode,
     Cpp(crate::cpptests::CppFramework),
 }
 
@@ -487,6 +488,9 @@ pub fn framework_of(config: &RunConfig) -> Option<Framework> {
         .chain(config.args.iter().map(String::as_str))
         .collect::<Vec<_>>()
         .join(" ");
+    if config.kind == "xcode-test" {
+        return Some(Framework::Xcode);
+    }
     if crate::swifttest::is_test_run(config) {
         return Some(Framework::Swift);
     }
@@ -727,6 +731,7 @@ pub fn parser_in(config: &RunConfig, dir: Option<PathBuf>) -> Box<dyn LineParser
         Some(Framework::NodeTest | Framework::Mocha | Framework::Jasmine) => Box::<jsrecords::RecordsParser>::default(),
         Some(Framework::Records) => Box::<crate::python::RecordsParser>::default(),
         Some(Framework::Ruby) => Box::<RubyParser>::default(),
+        Some(Framework::Xcode) => Box::new(crate::run::xcresult::Console),
         Some(Framework::Swift) => Box::new(crate::swifttest::TestParser::new(dir)),
         Some(Framework::Cpp(f)) => crate::cpptests::parser(f),
         _ => Box::<CargoParser>::default(),
@@ -1803,6 +1808,7 @@ fn rerun_failed_once(
         Framework::Jasmine => jasmine_args(config, &failed)?,
         Framework::Records => crate::python::rerun_args(&config.args, &failed)?,
         Framework::Ruby => ruby_args(config, &failed)?,
+        Framework::Xcode => crate::run::xcresult::rerun_args(&config.args, &failed)?,
         Framework::Swift => crate::swifttest::rerun_args(&config.args, &failed)?,
         Framework::Cpp(f) => crate::cpptests::rerun_args(f, &config.args, &failed)?,
     };

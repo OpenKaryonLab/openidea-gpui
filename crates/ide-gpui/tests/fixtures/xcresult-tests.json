@@ -1,0 +1,37 @@
+{
+  "testNodes": [{
+    "nodeType": "Test Plan",
+    "name": "Cart",
+    "children": [{
+      "nodeType": "Unit test bundle",
+      "name": "CartTests",
+      "children": [{
+        "nodeType": "Test Suite",
+        "name": "Cart",
+        "children": [
+          {
+            "nodeType": "Test Case",
+            "name": "testTotal()",
+            "nodeIdentifier": "Cart/testTotal()",
+            "nodeIdentifierURL": "test://com.apple.xcode/Cart/CartTests/Cart/testTotal",
+            "result": "Failed",
+            "duration": "0.1s",
+            "children": [{
+              "nodeType": "Failure Message",
+              "name": "XCTAssertEqual failed",
+              "sourceLocation": { "filePath": "CartTests.swift", "lineNumber": 14 }
+            }]
+          },
+          {
+            "nodeType": "Test Case",
+            "name": "Adding an item",
+            "nodeIdentifier": "Cart/addsItem()",
+            "nodeIdentifierURL": "test://com.apple.xcode/Cart/CartTests/Cart/addsItem%28%29",
+            "result": "Passed",
+            "durationInSeconds": 0.025
+          }
+        ]
+      }]
+    }]
+  }]
+}

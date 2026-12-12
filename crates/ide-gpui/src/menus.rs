@@ -44,6 +44,12 @@ actions!(
         DebugContext,
         StopSelected,
         BuildProject,
+        XcodeClean,
+        XcodeDelete,
+        XcodeRegenerate,
+        XcodeCheck,
+        PodInstall,
+        PodUpdate,
         SwiftResolvePackages,
         SwiftUpdatePackages,
         RebuildProject,
@@ -297,6 +303,23 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
         this.show_tool(ToolId::Coverage, cx);
         this.coverage().update(cx, |c, cx| c.set_visible(true, cx))
     });
+    let xcode = project == Some(true) && ws.run_bar().read(cx).run().read(cx).has_xcode();
+    macro_rules! xcode_action {
+        ($action:ty, $op:ident) => {
+            on!(xcode, $action, |this, window, cx| {
+                let run = this.run_bar().read(cx).run().clone();
+                window.defer(cx, move |_, cx| {
+                    run.update(cx, |r, cx| r.xcode_action(crate::run::xcode::Operation::$op, cx));
+                });
+            });
+        };
+    }
+    xcode_action!(XcodeClean, Clean);
+    xcode_action!(XcodeDelete, Delete);
+    xcode_action!(XcodeRegenerate, Regenerate);
+    xcode_action!(XcodeCheck, Check);
+    xcode_action!(PodInstall, Install);
+    xcode_action!(PodUpdate, Update);
     on!(project == Some(true), SwiftResolvePackages, |this, _, cx| {
         this.swift_package(crate::swift::PackageOperation::Resolve, None, cx)
     });
@@ -609,6 +632,19 @@ pub fn menus() -> Vec<Menu> {
         MenuItem::action("Stop", StopSelected),
         MenuItem::action("Build Project", BuildProject),
         MenuItem::action("Rebuild Project", RebuildProject),
+        #[cfg(target_os = "macos")]
+        MenuItem::Submenu(Menu {
+            name: "Xcode".into(),
+            items: vec![
+                MenuItem::action("Clean Build Folder", XcodeClean),
+                MenuItem::action("Delete DerivedData", XcodeDelete),
+                MenuItem::action("Regenerate Xcode Project", XcodeRegenerate),
+                MenuItem::action("Check Xcode Build Server", XcodeCheck),
+                MenuItem::action("Pod Install", PodInstall),
+                MenuItem::action("Pod Update", PodUpdate),
+            ],
+            disabled: false,
+        }),
         MenuItem::Submenu(Menu {
             name: "Swift Packages".into(),
             items: vec![

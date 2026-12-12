@@ -6,6 +6,10 @@
 
 mod automation;
 mod imports;
+pub(crate) mod xcode;
+mod xcode_debug;
+pub(crate) mod xcresult;
+
 use crate::backend::{Backend, BackendEvent};
 use crate::cmake;
 use crate::debug::Debugger;
@@ -45,7 +49,7 @@ use std::rc::Rc;
 /// The files the detected configurations come from (`CONFIG_FILES` of the web's `features/run/index.ts`).
 static CONFIG_FILES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
     regex::Regex::new(
-        r"(?:^|/)(?:\.openidea/run(?:\.local)?\.toml|Package\.swift|package\.json|deno\.jsonc?|Cargo\.toml|build\.gradle(?:\.kts)?|pom\.xml|go\.(?:mod|work)|pyproject\.toml|setup\.cfg|pytest\.ini|manage\.py|(?:GNU)?[Mm]akefile|justfile|CMakeLists\.txt|CMakeCache\.txt|index-[^/]+\.json|meson\.build|intro-targets\.json)$",
+        r"(?:^|/)(?:\.openidea/run(?:\.local)?\.toml|Package\.swift|project\.pbxproj|[^/]+\.xcscheme|package\.json|deno\.jsonc?|Cargo\.toml|build\.gradle(?:\.kts)?|pom\.xml|go\.(?:mod|work)|pyproject\.toml|setup\.cfg|pytest\.ini|manage\.py|(?:GNU)?[Mm]akefile|justfile|CMakeLists\.txt|CMakeCache\.txt|index-[^/]+\.json|meson\.build|intro-targets\.json)$",
     )
     .unwrap()
 });
@@ -70,6 +74,8 @@ struct CargoRerun {
 
 struct RunTab {
     automatic: Option<Rc<automation::Schedule>>,
+    xcode_session: Option<ide_core::DebugSessionId>,
+    xcresult: Option<xcresult::Bundle>,
     view: Entity<TermView>,
     id: Rc<Cell<Option<RunId>>>,
     config: RunConfig,
@@ -105,6 +111,7 @@ pub type StopAndroidRun = Box<dyn FnOnce(&mut App)>;
 
 enum OutputWatch {
     Jvm(futures::channel::mpsc::UnboundedSender<u16>, crate::jvmagent::PortWatch),
+    Xcode(xcode_debug::Watch),
 }
 
 /// What a start carries along: the configurations already launching (a cycle is refused) and who waits for the exit.
@@ -169,6 +176,7 @@ fn single_device(found: Result<Vec<ide_android::AndroidDevice>, String>) -> Resu
 }
 
 pub struct Run {
+    ios: xcode::Destinations,
     workspace: WeakEntity<Workspace>,
     backend: Backend,
     configs: Vec<RunConfig>,
@@ -238,12 +246,21 @@ impl Run {
             // Changed CMake profiles or toolchains configure again; the listed configurations carry the selected
             // toolchains (interpreter, JDK, Maven home).
             BackendEvent::Ide(IdeEvent::SettingsChanged { key }) => {
+                if key.starts_with("languages.swift") && this.has_xcode() {
+                    this.load_ios(cx);
+                }
                 if !this.cmake_settings_changed(cx) && toolchain_setting(key) {
                     this.reload(cx);
                 }
             }
             BackendEvent::Ide(IdeEvent::FsChanged { created, modified, removed, .. }) => {
                 let changed = || created.iter().chain(modified).chain(removed);
+                if this.has_xcode() {
+                    this.xcode_files(created, removed, cx);
+                    if changed().any(|p| p.file_name().is_some_and(|n| n == "Podfile" || n == "Podfile.lock")) {
+                        this.check_pods(cx);
+                    }
+                }
                 if changed().any(|p| is_config_file(p)) {
                     this.schedule_reload(cx);
                 }
@@ -270,6 +287,7 @@ impl Run {
             workspace,
             backend,
             configs: Vec::new(),
+            ios: Default::default(),
             selected: None,
             message: None,
             tabs: Vec::new(),
@@ -622,6 +640,7 @@ impl Run {
         }
         let project_changed = self.key.as_ref().map(|k| &k.0) != key.as_ref().map(|k| &k.0);
         self.key = key;
+        self.reset_ios(cx);
         if project_changed {
             self.clangd_db = cmake::Database::default();
             self.configs.clear();
@@ -666,6 +685,7 @@ impl Run {
                 match result {
                     Ok(mut configs) => {
                         let (android, hidden) = android;
+                        configs.retain(xcode::visible);
                         add_detected(&mut configs, android, &hidden);
                         let keep = this.selected.clone().filter(|id| configs.iter().any(|c| &c.id == id));
                         this.selected = keep.or_else(|| configs.first().map(|c| c.id.clone()));
@@ -1434,6 +1454,15 @@ impl Run {
         let root = self.workspace.read_with(cx, |w, _| w.project().map(|p| p.root.clone())).ok().flatten();
         let config = testtree::with_js_report(config, root.as_deref());
         let config = sanitizers::with_defaults(testtree::with_reporting(config));
+        let mut launch = config.clone();
+        let xcresult = match xcresult::Bundle::prepare(&mut launch) {
+            Ok(bundle) => bundle,
+            Err(e) => {
+                let message = format!("Cannot prepare the Xcode test results folder. {e}");
+                self.tell(message.clone(), cx);
+                return job.fail(self, message, cx);
+            }
+        };
         let pty = config.extras.emulate_terminal;
         let id = Rc::new(Cell::new(None::<RunId>));
         let (sink, feed) = pipe();
@@ -1500,6 +1529,8 @@ impl Run {
         let doctest_output = job.cargo_rerun.as_ref().and_then(|r| r.doctests.as_ref()).map(|_| sink.clone());
         let mut tab = RunTab {
             automatic: None,
+            xcode_session: None,
+            xcresult,
             view,
             id,
             config,
@@ -1516,7 +1547,7 @@ impl Run {
             show_sanitizers: false,
         };
         // A finished run of the same configuration is replaced; a running one is left alone.
-        let mut config = tab.config.clone();
+        let mut config = launch;
         let reuse = match &job.automatic {
             Some(state) => self.scheduled_tab(state),
             None => self.tabs.iter().position(|t| t.config.id == config.id && t.exit.is_some()),
@@ -1538,8 +1569,12 @@ impl Run {
         if !keep_active {
             self.active = index;
         }
+        self.ios.apply(&mut config);
         if job.update_snapshots {
             config.args.push("-u".into());
+        }
+        if matches!(job.watch, Some(OutputWatch::Xcode(_))) {
+            config.extras.params.insert(ide_run::xcode::WAIT_FOR_DEBUGGER_PARAM.into(), "true".into());
         }
         self.start_process(index, config, sink, san, job.watch, cx);
     }
@@ -1558,6 +1593,11 @@ impl Run {
         let feed = tab.tests.as_ref().map(|t| t.0.clone());
         let pty = config.extras.emulate_terminal;
         let output = sink.clone();
+        let mut watch = watch;
+        let xcode_start = match &mut watch {
+            Some(OutputWatch::Xcode(w)) => w.started.take(),
+            _ => None,
+        };
         let watch = watch.map(std::sync::Mutex::new);
         let py_records = crate::python::reports_records(&config)
             .then(|| std::sync::Mutex::new(crate::python::RecordFilter::default()));
@@ -1640,6 +1680,7 @@ impl Run {
                                 ports.push(text).into_iter().for_each(|p| tx.unbounded_send(p).unwrap_or_default());
                             }
                         }
+                        OutputWatch::Xcode(w) => w.push(&chunk),
                     }
                 }
                 let chunk = match (&py_records, &swift, chunk) {
@@ -1668,6 +1709,9 @@ impl Run {
             this.update(cx, |this, cx| match result {
                 Ok(info) => {
                     id.set(Some(info.id));
+                    if let Some(tx) = xcode_start {
+                        tx.send(info.id).ok();
+                    }
                     if let Some(at) = this.reporting.iter().position(|(s, _)| *s == serial) {
                         let (_, started) = this.reporting.remove(at);
                         started(this, Ok(()), cx);
@@ -1701,6 +1745,7 @@ impl Run {
                     sink.try_send(format!("\x1b[31m{}\x1b[0m\r\n", e.message));
                     if let Some(tab) = this.tabs.iter_mut().find(|t| t.serial == serial) {
                         tab.exit = Some(None);
+                        tab.xcresult.take();
                         if let Some((feed, ..)) = &tab.tests {
                             feed.lock().unwrap().finish(None);
                         }
@@ -1811,7 +1856,22 @@ impl Run {
             }
         }
         if let Some((feed, ..)) = &tab.tests {
-            feed.lock().unwrap().finish(code);
+            if let Some(bundle) = tab.xcresult.take() {
+                let feed = feed.clone();
+                let task = self.backend.call_trusted(cx, move |host, w| async move { bundle.read(&host, &w).await });
+                cx.spawn(async move |this, cx| {
+                    match task.await {
+                        Ok(events) => feed.lock().unwrap().results.apply(events),
+                        Err(e) => {
+                            this.update(cx, |r, cx| r.tell(e.message, cx)).ok();
+                        }
+                    }
+                    feed.lock().unwrap().finish(code);
+                })
+                .detach();
+            } else {
+                feed.lock().unwrap().finish(code);
+            }
             let cwd = tab.config.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
             let modules = testtree::gradle_test_modules(&tab.config, &cwd);
             let since_ms =
@@ -1870,7 +1930,16 @@ impl Run {
     }
 
     fn send_stop(&self, id: RunId, cx: &mut Context<Self>) {
-        self.backend.call(cx, move |host, w| async move { ops::run::run_stop(&host, &w, id) }).detach();
+        let session = self.tabs.iter().find(|t| t.id.get() == Some(id)).and_then(|t| t.xcode_session);
+        self.backend
+            .call(cx, move |host, w| async move {
+                // A suspended simulator app cannot handle the run's interrupt until LLDB disconnects.
+                if let Some(session) = session {
+                    ops::debug::debug_stop(&host, session).await.ok();
+                }
+                ops::run::run_stop(&host, &w, id)
+            })
+            .detach();
     }
 
     pub fn stop_selected(&mut self, cx: &mut Context<Self>) {
@@ -3130,6 +3199,7 @@ impl Render for RunBar {
             .flex_row()
             .items_center()
             .gap(px(2.))
+            .children(self.destination(cx))
             .children(profiles.map(|d| div().relative().child(d).children(profile_popup)))
             .child(div().relative().child(chooser).children(chooser_popup))
             .children(resume_button)
@@ -3149,7 +3219,9 @@ fn reports_label(tab: Option<&RunTab>, cx: &App) -> &'static str {
     if memcheck { "Memcheck" } else { "Sanitizers" }
 }
 
-const KINDS: [&str; 19] = [
+const KINDS: [&str; 19 + cfg!(target_os = "macos") as usize] = [
+    #[cfg(target_os = "macos")]
+    "xcode",
     "shell",
     "program",
     "cargo",
@@ -4060,9 +4132,10 @@ impl Render for ConfigForm {
         let env_files_row = browse_row(".env files", &self.env_files, Browse::EnvFiles, cx);
         let stdin_row = browse_row("Redirect input", &self.stdin_file, Browse::Stdin, cx);
         let kinds = KINDS.iter().filter(|&&k| !self.template || k != "compound").map(|&k| {
-            chip(format!("cfg-kind-{k}"), k, self.kind == k).when(self.base.is_none() || self.template, |d| {
-                d.on_click(cx.listener(move |this, _, window, cx| this.set_kind(k, window, cx)))
-            })
+            chip(format!("cfg-kind-{k}"), if k == "xcode" { "Xcode App" } else { k }, self.kind == k)
+                .when(self.base.is_none() || self.template, |d| {
+                    d.on_click(cx.listener(move |this, _, window, cx| this.set_kind(k, window, cx)))
+                })
         });
         let steps = self.before_launch.iter().enumerate().map(|(i, t)| {
             div()

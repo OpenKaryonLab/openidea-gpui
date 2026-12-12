@@ -578,6 +578,18 @@ pub fn keymap_actions() -> Vec<KeymapAction> {
         a::<RunContext>("Run", "run.runContext", "Run Context Configuration"),
         a::<DebugContext>("Run", "run.debugContext", "Debug Context Configuration"),
         a::<StopSelected>("Run", "run.stop", "Stop"),
+        #[cfg(target_os = "macos")]
+        a::<XcodeClean>("Build", "xcode.cleanBuildFolder", "Clean Build Folder"),
+        #[cfg(target_os = "macos")]
+        a::<XcodeDelete>("Build", "xcode.deleteDerivedData", "Delete DerivedData"),
+        #[cfg(target_os = "macos")]
+        a::<XcodeRegenerate>("Build", "xcode.regenerateProject", "Regenerate Xcode Project"),
+        #[cfg(target_os = "macos")]
+        a::<XcodeCheck>("Build", "xcode.bsp.check", "Check Xcode Build Server"),
+        #[cfg(target_os = "macos")]
+        a::<PodInstall>("Build", "cocoapods.install", "Pod Install"),
+        #[cfg(target_os = "macos")]
+        a::<PodUpdate>("Build", "cocoapods.update", "Pod Update"),
         a::<BuildProject>("Run", "build.buildProject", "Build Project"),
         a::<StartDebug>("Run", "run.debug", "Debug"),
         a::<StopDebug>("Debugger", "debug.stop", "Stop Debugging"),

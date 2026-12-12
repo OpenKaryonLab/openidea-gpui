@@ -20,6 +20,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 mod options;
+mod xcode;
 
 actions!(new_project, [NewProject, EditFileTemplates]);
 
@@ -60,6 +61,8 @@ pub struct NewProjectDialog {
     backend: Backend,
     pub generators: Vec<GeneratorInfo>,
     pub selected: usize,
+    choosing_xcode: bool,
+    bundle_subscriptions: Vec<Subscription>,
     name: Entity<InputState>,
     location: Entity<InputState>,
     /// The text fields of the chosen generator.
@@ -105,6 +108,8 @@ impl NewProjectDialog {
             backend,
             generators,
             selected: 0,
+            choosing_xcode: false,
+            bundle_subscriptions: Vec::new(),
             name,
             location,
             inputs: HashMap::new(),
@@ -142,8 +147,14 @@ impl NewProjectDialog {
         self.error = None;
         let g = self.generator().clone();
         self.git = g.git;
+        self.bundle_subscriptions.clear();
+        self.choosing_xcode = !g.platforms.is_empty();
+        if let Some(platform) = g.platforms.first() {
+            self.values.insert("platform".into(), platform.clone());
+        }
         for f in &g.fields {
             match &f.kind {
+                FieldKind::Text { readonly: true, .. } => {}
                 FieldKind::Text { placeholder, .. } => {
                     let shown = if f.default.contains("{{") { placeholder.clone() } else { String::new() };
                     let value = initial(f);
@@ -163,6 +174,15 @@ impl NewProjectDialog {
                     self.values.insert(f.id.clone(), initial(f));
                 }
                 _ => {}
+            }
+        }
+        if self.choosing_xcode {
+            for input in std::iter::once(&self.name).chain(self.inputs.get("org")) {
+                self.bundle_subscriptions.push(cx.subscribe_in(input, window, |_, _, event: &InputEvent, _, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        cx.notify();
+                    }
+                }));
             }
         }
         self.load_options(false, cx);
@@ -295,6 +315,20 @@ impl NewProjectDialog {
         let p = *theme::palette(cx);
         let label = div().w(px(150.)).flex_none().text_color(p.fg_secondary).child(f.label.clone());
         let control: AnyElement = match &f.kind {
+            FieldKind::Text { readonly: true, .. } => {
+                let mut values = self.collect(cx);
+                values.insert("name".into(), self.name.read(cx).value().trim().to_owned());
+                for field in &self.generator().fields {
+                    if field.id == f.id {
+                        break;
+                    }
+                    values.entry(field.id.clone()).or_insert_with(|| initial(field));
+                }
+                div()
+                    .debug_selector(|| "np-xcode-bundle".into())
+                    .child(ide_scaffold::render_template(&f.default, &values))
+                    .into_any_element()
+            }
             FieldKind::Text { .. } => Input::new(self.inputs.get(&f.id)?).small().into_any_element(),
             FieldKind::Checkbox => {
                 let id = f.id.clone();
@@ -356,7 +390,13 @@ impl Render for NewProjectDialog {
         let p = *theme::palette(cx);
         let mut list: Vec<AnyElement> = Vec::new();
         let mut group = String::new();
+        let xcode = !self.generator().platforms.is_empty();
+        let mut listed_xcode = false;
         for (i, g) in self.generators.iter().enumerate() {
+            let template = !g.platforms.is_empty();
+            if template && std::mem::replace(&mut listed_xcode, true) {
+                continue;
+            }
             if g.group != group {
                 group = g.group.clone();
                 list.push(
@@ -369,8 +409,8 @@ impl Render for NewProjectDialog {
                         .into_any_element(),
                 );
             }
-            let selected = i == self.selected;
-            let selector = format!("np-gen-{}", g.id);
+            let selected = i == self.selected || template && xcode;
+            let selector = format!("np-gen-{}", if template { "xcode" } else { &g.id });
             list.push(
                 div()
                     .id(("np-gen", i))
@@ -384,7 +424,7 @@ impl Render for NewProjectDialog {
                     .when(selected, |d| d.bg(p.selected))
                     .when(!selected, |d| d.hover(|d| d.bg(p.hover)))
                     .child(icons::icon(if icons::known(&g.icon) { &g.icon } else { "folder" }, px(16.), cx))
-                    .child(g.name.clone())
+                    .child(if template { "Xcode Project".to_owned() } else { g.name.clone() })
                     .on_click(cx.listener(move |this, _, window, cx| this.select(i, window, cx)))
                     .into_any_element(),
             );
@@ -441,29 +481,35 @@ impl Render for NewProjectDialog {
                 .into_any_element(),
         };
         let blocked = !self.missing().is_empty() || self.options_request.is_some() || self.options_error.is_some();
-        let right = div()
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(div().text_color(p.fg_muted).child(g.description.clone()))
-            .child(row("Name:", Input::new(&self.name).small().into_any_element()))
-            .child(row("Location:", Input::new(&self.location).small().into_any_element()))
-            .when(g.git, |d| {
-                d.child(row(
-                    "",
-                    Checkbox::new("np-git")
-                        .label("Create Git repository")
-                        .checked(self.git)
-                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                            this.git = *checked;
-                            cx.notify();
-                        }))
-                        .into_any_element(),
+        let right = if self.choosing_xcode {
+            self.xcode_templates(cx)
+        } else {
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(div().text_color(p.fg_muted).child(g.description.clone()))
+                .child(row(
+                    if xcode { "Product name:" } else { "Name:" },
+                    Input::new(&self.name).small().into_any_element(),
                 ))
-            })
-            .children(fields)
+                .child(row("Location:", Input::new(&self.location).small().into_any_element()))
+                .when(g.git, |d| {
+                    d.child(row(
+                        "",
+                        Checkbox::new("np-git")
+                            .label("Create Git repository")
+                            .checked(self.git)
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                this.git = *checked;
+                                cx.notify();
+                            }))
+                            .into_any_element(),
+                    ))
+                })
+                .children(fields)
                 .when(self.options_request.is_some(), |d| {
                     d.child(div().text_color(p.fg_muted).child("Loading project options…"))
                 })
@@ -475,6 +521,8 @@ impl Render for NewProjectDialog {
                             .on_click(cx.listener(|this, _, _, cx| this.load_options(false, cx))),
                     )
                 })
+        };
+        let right = right
             .child(requirements)
             .when_some(self.error.clone(), |d, e| {
                 d.child(div().debug_selector(|| "np-error".into()).text_color(p.danger).child(e))
@@ -516,7 +564,7 @@ impl Render for NewProjectDialog {
             .small()
             .primary()
             .label(if self.running { "Creating\u{2026}" } else { "Create" })
-            .disabled(self.running || blocked)
+            .disabled(self.running || blocked || (xcode && self.requirements.is_none()))
             .on_click(cx.listener(|this, _, _, cx| this.create(cx)))
             .into_any_element();
         let me = cx.weak_entity();
@@ -526,7 +574,7 @@ impl Render for NewProjectDialog {
             px(820.),
             &self.focus,
             body,
-            vec![cancel, create],
+            if xcode { self.xcode_footer(cancel, create, cx) } else { vec![cancel, create] },
             move |_, cx| {
                 me.update(cx, |_, cx| cx.emit(NewProjectEvent::Close)).ok();
             },

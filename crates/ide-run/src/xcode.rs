@@ -432,7 +432,17 @@ fn watch_exits(udid: &str) -> String {
         "exits=$(mktemp); launched=$(mktemp)\n\
          watch() {{ xcrun simctl spawn {udid} log stream --style compact --predicate 'process == \"runningboardd\" AND (eventMessage CONTAINS \"termination reported by launchd\" OR eventMessage BEGINSWITH \"Now tracking process\")' >\"$exits\" 2>/dev/null & watcher=$!; }}\n\
          watch\n\
-         unwatch() {{ kill $watcher 2>/dev/null; rm -f \"$exits\" \"$launched\"; }}\n\
+         unwatch() {{\n\
+         trap - EXIT\n\
+         # Reap the log reader even if it ignores TERM. Never let cleanup change the run's status.\n\
+         kill \"$watcher\" 2>/dev/null || :\n\
+         for attempt in 1 2 3 4 5; do\n\
+         kill -0 \"$watcher\" 2>/dev/null || break\n\
+         if [ \"$attempt\" = 5 ]; then kill -KILL \"$watcher\" 2>/dev/null || :; else sleep 0.05; fi\n\
+         done\n\
+         wait \"$watcher\" 2>/dev/null || :\n\
+         rm -f \"$exits\" \"$launched\"\n\
+         }}\n\
          trap unwatch EXIT\n\
          trap 'unwatch; trap - INT; kill -INT $$' INT\n\
          trap 'unwatch; trap - TERM; kill -TERM $$' TERM\n"

@@ -448,6 +448,44 @@ fn shell_integration_is_opt_in_for_new_terminal_tabs(cx: &mut TestAppContext) {
     assert!(!tab().shell_integration && !persisted());
 }
 
+#[gpui_kit::test]
+fn choosing_xcode_restarts_sourcekit_and_sets_the_project_developer_dir(cx: &mut TestAppContext) {
+    // The same protocol as the real server, without requiring a particular Xcode installation.
+    let (mut rig, log) = common::rig_fake_with(cx, &[("main.fk", b"let x = 0\n")], |root| {
+        let language = root.parent().unwrap().join("config/languages/fake.toml");
+        let config = std::fs::read_to_string(&language).unwrap().replace("fake-ls", "sourcekit-lsp");
+        std::fs::write(language, config).unwrap();
+    });
+    let pages = rig.cx.update(|_, cx| ide_gpui::settings::pages(cx));
+    let swift = pages.iter().find(|page| page.id == "languages.swift").unwrap();
+    let key = "languages.swift.xcode";
+    assert!(swift.keys().iter().any(|k| k == key));
+    open(&mut rig, "main.fk");
+    let opens = || {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.starts_with("textDocument/didOpen "))
+            .count()
+    };
+    rig.until("sourcekit-lsp opened the document", |_| opens() == 1);
+    let app = "/Applications/Xcode-Beta.app";
+    apply_in(&mut rig, PageScope::Chosen, &[(key, json!(app))]);
+    rig.until("sourcekit-lsp reopened the document", |_| opens() >= 2);
+    let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    let project = backend.host.project(&backend.window).unwrap();
+    assert_eq!(project.settings.effective().languages.swift.xcode, app);
+    let developer_dir = || {
+        ide_core::project_env::for_dir(&project.root)
+            .iter()
+            .find(|(k, _)| k == "DEVELOPER_DIR")
+            .and_then(|(_, v)| v.clone())
+    };
+    assert_eq!(developer_dir(), Some(Path::new(app).join("Contents/Developer").into_os_string()));
+    apply_in(&mut rig, PageScope::Chosen, &[(key, json!(""))]);
+    rig.until("the default Xcode", |_| opens() >= 3 && developer_dir().is_none());
+}
+
 fn debugger_launches(cx: &mut TestAppContext) -> Vec<Json> {
     let mut launches = Vec::new();
     let mut rig = common::rig(cx);

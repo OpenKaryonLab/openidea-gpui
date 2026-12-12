@@ -104,6 +104,8 @@ pub mod cmd {
     pub const COMPARE_WITH: usize = 52;
     pub const SWIFT_RESOLVE: usize = 53;
     pub const SWIFT_UPDATE: usize = 54;
+    pub const XCODE_CLEAN: usize = 55;
+    pub const XCODE_DELETE_DATA: usize = 56;
     pub const FILE_NESTING: usize = 57;
     pub const NESTING_RULES: usize = 58;
     pub const COMPARE_FILES: usize = 59;
@@ -251,6 +253,10 @@ pub enum TreeEvent {
     GoModule(crate::golang::ModOp, PathBuf),
     /// Resolve or Update Swift Packages on this `Package.swift`.
     SwiftPackage(crate::swift::PackageOperation, PathBuf),
+    XcodeContainer {
+        path: PathBuf,
+        delete_derived_data: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2066,6 +2072,20 @@ impl Tree {
                 ],
             );
         }
+        if single
+            && dirs == 1
+            && self.root.as_ref().is_some_and(|root| sel[0].starts_with(root))
+            && crate::run::xcode::container_actions(&sel[0])
+            && self.backend.host.require_trust(&self.backend.window).is_ok()
+        {
+            rows.push(MenuRow::Sub {
+                label: "Xcode".into(),
+                rows: vec![
+                    MenuRow::item(XCODE_CLEAN, "Clean Build Folder"),
+                    MenuRow::item(XCODE_DELETE_DATA, "Delete DerivedData…"),
+                ],
+            });
+        }
         if file && sel.first().is_some_and(|p| p.file_name().is_some_and(|n| n == "Package.swift")) {
             let at =
                 rows.iter().position(|r| matches!(r, MenuRow::Item { id, .. } if *id == BESIDE)).unwrap_or(rows.len());
@@ -2350,6 +2370,14 @@ impl Tree {
                     if command == GO_GENERATE_FILE { crate::golang::Scope::File } else { crate::golang::Scope::Package };
                 if let Some(config) = paths.first().and_then(|p| crate::golang::generate(p, scope, &[])) {
                     cx.emit(TreeEvent::Run(Box::new(config)));
+                }
+            }
+            XCODE_CLEAN | XCODE_DELETE_DATA => {
+                if let Some(path) = paths.first() {
+                    cx.emit(TreeEvent::XcodeContainer {
+                        path: path.clone(),
+                        delete_derived_data: command == XCODE_DELETE_DATA,
+                    });
                 }
             }
             SWIFT_RESOLVE | SWIFT_UPDATE => {

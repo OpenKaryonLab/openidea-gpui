@@ -1547,7 +1547,38 @@ static MAKE: Type = Type {
     },
 };
 
-pub static TYPES: [&Type; 24] = [
+#[cfg(any(target_os = "macos", test))]
+static XCODE: Type = Type {
+    id: "xcode",
+    label: "Xcode App",
+    owns_cwd: false,
+    defaults: &[],
+    fields: &[
+        req("container", "Project or workspace"),
+        req("scheme", "Scheme"),
+        f("configuration", "Build configuration"),
+        f("simulator", "Destination (UDID or macos)"),
+        f("arguments", "Launch arguments"),
+    ],
+    line: |params| line("xcodebuild", ide_run::xcode::build_args(params, None).unwrap_or_default()),
+    from: |c| {
+        let mut result = Params::new();
+        for pair in c.args.chunks_exact(2) {
+            let key = match pair[0].as_str() {
+                "-workspace" | "-project" => "container",
+                "-scheme" => "scheme",
+                "-configuration" => "configuration",
+                _ => return None,
+            };
+            result.insert(key.to_owned(), pair[1].clone());
+        }
+        Some(result)
+    },
+};
+
+pub static TYPES: [&Type; 24 + cfg!(target_os = "macos") as usize] = [
+    #[cfg(target_os = "macos")]
+    &XCODE,
     &SHELL,
     &PROGRAM,
     &CARGO,
@@ -1662,7 +1693,7 @@ impl Type {
         if self.id == "remote-debug" {
             config.debug_adapter = Some(p(&config.extras.params, "debugger").to_owned()).filter(|d| !d.is_empty());
         }
-        if self.id == "core-dump" {
+        if matches!(self.id, "core-dump" | "xcode") {
             config.debug_adapter = Some("lldb-dap".into());
         }
         if self.id == "node-attach" {
@@ -1708,6 +1739,25 @@ mod tests {
             allow_parallel: false,
             extras: Default::default(),
         }
+    }
+
+    #[test]
+    fn xcode_app_forms_preserve_launch_arguments_for_the_host() {
+        let mut p = XCODE.new_params();
+        p.insert("container".into(), "App.xcworkspace".into());
+        p.insert("scheme".into(), "App".into());
+        p.insert("configuration".into(), "Debug".into());
+        p.insert("arguments".into(), "--name 'A B'".into());
+        p.insert("simulator".into(), "U1".into());
+        let c = XCODE.apply(config("xcode", "", &[]), p.clone());
+        assert_eq!(c.command, "xcodebuild");
+        assert_eq!(c.args, ["-workspace", "App.xcworkspace", "-scheme", "App", "-configuration", "Debug"]);
+        assert_eq!(c.debug_adapter.as_deref(), Some("lldb-dap"));
+        assert_eq!(XCODE.form_params(&c), Some(p));
+        assert_eq!(
+            ide_run::xcode::build_args(&c.extras.params, Some("id=U1")).unwrap()[6..],
+            ["-destination", "id=U1"]
+        );
     }
 
     #[test]

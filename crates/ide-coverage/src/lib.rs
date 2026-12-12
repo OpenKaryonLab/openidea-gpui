@@ -282,8 +282,8 @@ pub fn collect(spec: &CoverageReportSpec) -> IdeResult<CoverageSuite> {
             if !bundle.exists() {
                 return Err(IdeError::not_found(format!("the run produced no result bundle ({})", bundle.display())));
             }
-            let report = xccov_json(&["--report", "--json"], bundle)?;
-            let archive = xccov_json(&["--archive", "--json"], bundle)?;
+            let report = xccov_json(&["--report", "--json"], bundle, root)?;
+            let archive = xccov_json(&["--archive", "--json"], bundle, root)?;
             Ok(xccov::parse(&report, &archive, root)
                 .map_err(|e| IdeError::invalid(format!("unexpected xccov output: {e}")))?
                 .finish("xccov"))
@@ -304,10 +304,13 @@ fn is_excluded(p: &Path, root: &Path, real_root: &Path, exclude: &[IpcPath], rea
 }
 
 /// `xcrun xccov view <args> <bundle>`'s output.
-fn xccov_json(args: &[&str], bundle: &Path) -> IdeResult<String> {
-    let out = ide_core::process::prepare(Command::new("xcrun").args(["xccov", "view"]).args(args).arg(bundle))
-        .output()
-        .map_err(|e| IdeError::unavailable(format!("cannot run xcrun xccov: {e}")))?;
+fn xccov_json(args: &[&str], bundle: &Path, root: &Path) -> IdeResult<String> {
+    // Use the project's selected Xcode, just as xcodebuild and xcresulttool do.
+    let out = ide_core::process::prepare(
+        Command::new("xcrun").current_dir(root).args(["xccov", "view"]).args(args).arg(bundle),
+    )
+    .output()
+    .map_err(|e| IdeError::unavailable(format!("cannot run xcrun xccov: {e}")))?;
     if !out.status.success() {
         let text = ide_core::output_encoding::decode_tool_output(&out.stderr).trim().to_owned();
         return Err(IdeError::not_found(format!("the result bundle has no coverage data: {text}")));

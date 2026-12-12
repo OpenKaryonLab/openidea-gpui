@@ -15,6 +15,7 @@ mod profiles;
 mod python;
 mod ruby;
 mod rust;
+mod swift;
 pub mod templates;
 mod toolchain_download;
 mod tools;
@@ -61,6 +62,7 @@ pub(super) fn ensure_builtins(cx: &mut App) {
     builtins.extend(cmake::pages());
     builtins.extend(java::pages());
     builtins.extend(rust::pages());
+    builtins.push(swift::page());
     builtins.extend(go::pages());
     builtins.extend(typescript::pages());
     builtins.extend(python::pages());

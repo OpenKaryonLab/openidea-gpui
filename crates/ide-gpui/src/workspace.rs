@@ -746,6 +746,13 @@ impl Workspace {
                     cx.defer(move |cx| debugger.update(cx, |d, cx| d.start_with(Some(config), cx)));
                 }
                 TreeEvent::SwiftPackage(operation, path) => this.swift_package(*operation, Some(path.clone()), cx),
+                TreeEvent::XcodeContainer { path, delete_derived_data } => {
+                    use crate::run::xcode::Operation;
+                    let action = if *delete_derived_data { Operation::Delete } else { Operation::Clean };
+                    let run = this.run_bar.read(cx).run().clone();
+                    let path = path.clone();
+                    cx.defer(move |cx| run.update(cx, |r, cx| r.xcode_action_on(action, Some(&path), cx)));
+                }
             }),
             cx.subscribe(&cargo, |this, _, event: &crate::cargo::CargoEvent, cx| match event {
                 crate::cargo::CargoEvent::Run(config) => {
