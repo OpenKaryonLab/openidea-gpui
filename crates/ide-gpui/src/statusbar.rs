@@ -693,6 +693,13 @@ impl StatusBar {
         self.editors.read(cx).active().cloned()
     }
 
+    fn index_pause(&self, task: &Task, pause: Option<bool>) -> Option<bool> {
+        if task.done || task.title != "Indexing" {
+            return None;
+        }
+        ide_host::ops::nav::index_pause(&self.backend.host, &self.backend.window, task.id, pause).ok().flatten()
+    }
+
     fn label(&self, item: Item, cx: &App) -> Option<String> {
         let view = self.view(cx);
         let v = view.as_ref().map(|v| v.read(cx));
@@ -701,7 +708,9 @@ impl StatusBar {
                 let running: Vec<_> = self.tasks.iter().filter(|t| t.shown && !t.done).collect();
                 let current = running.last().copied().or(self.tasks.iter().rfind(|t| t.shown))?;
                 let more = running.len().saturating_sub(1);
-                Some(if more > 0 { format!("{} +{more}", current.title) } else { current.title.clone() })
+                let title =
+                    if self.index_pause(current, None) == Some(true) { "Indexing paused" } else { &current.title };
+                Some(if more > 0 { format!("{title} +{more}") } else { title.to_string() })
             }
             Item::Caret => v.map(|v| {
                 let c = v.cursor(cx);
@@ -1320,6 +1329,20 @@ impl StatusBar {
                                     .children(t.fraction.map(|f| {
                                         div().text_color(p.fg_muted).child(format!("{}%", (f * 100.).round()))
                                     }))
+                                    .children(self.index_pause(t, None).map(|paused| {
+                                        div()
+                                            .id("index-pause")
+                                            .debug_selector(|| "index-pause".to_owned())
+                                            .cursor_pointer()
+                                            .text_color(p.accent)
+                                            .child(if paused { "Resume" } else { "Pause" })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(task) = this.tasks.iter().find(|task| task.id == id) {
+                                                    this.index_pause(task, Some(!paused));
+                                                    cx.notify();
+                                                }
+                                            }))
+                                    }))
                                     .when(t.cancellable && !t.done, |d| {
                                         d.child(
                                             div()
@@ -1429,7 +1452,6 @@ impl StatusBar {
                     )))
                     .into_any_element()
             }
-            Item::Caret | Item::ReadOnly | Item::Branch => return None,
         })
     }
 }

@@ -81,6 +81,7 @@ struct Queue {
     jobs: VecDeque<Job>,
     busy: bool,
     started: bool,
+    scan: Option<TaskId>,
 }
 
 pub(crate) struct Shared {
@@ -93,6 +94,7 @@ pub(crate) struct Shared {
     pub recent: Mutex<Vec<PathBuf>>,
     pub store: Option<Store>,
     pub indexing: AtomicBool,
+    paused: AtomicBool,
     pub cancelled: AtomicBool,
     /// Non-cached content reads, including binary/unsupported files; used by tests.
     pub parsed: std::sync::atomic::AtomicUsize,
@@ -126,6 +128,7 @@ impl Shared {
             recent: Mutex::default(),
             store,
             indexing: AtomicBool::new(true),
+            paused: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
             parsed: Default::default(),
             queue: Mutex::default(),
@@ -155,6 +158,33 @@ impl Shared {
         let _q = self.queue.lock();
         self.wake.notify_all();
         self.idle.notify_all();
+    }
+
+    /// A request for a finished scan cannot pause a later pass in the same project.
+    pub(crate) fn scan_pause(&self, id: TaskId, set: Option<bool>) -> Option<bool> {
+        let q = self.queue.lock();
+        if q.scan != Some(id) || self.is_cancelled() {
+            return None;
+        }
+        if let Some(pause) = set {
+            self.paused.store(pause, Ordering::Release);
+            if !pause {
+                self.wake.notify_all();
+            }
+        }
+        Some(self.paused.load(Ordering::Acquire))
+    }
+
+    /// Wait on the project's worker, never while holding the data lock or a Rayon thread.
+    fn checkpoint(&self, finish: bool) {
+        let mut q = self.queue.lock();
+        while self.paused.load(Ordering::Acquire) && !self.is_cancelled() {
+            self.wake.wait(&mut q);
+        }
+        if finish {
+            q.scan = None;
+            self.paused.store(false, Ordering::Release);
+        }
     }
 
     fn is_cancelled(&self) -> bool {
@@ -519,6 +549,7 @@ impl Shared {
     /// A cancelled scan (project closed) still ends its progress task and the indexing state.
     fn end_scan(&self, task: Option<TaskId>) {
         let Some(task) = task else { return };
+        self.checkpoint(true);
         self.indexing.store(false, Ordering::SeqCst);
         self.sink.emit(IdeEvent::Task {
             id: task,
@@ -555,6 +586,7 @@ impl Shared {
         self.indexing.store(true, Ordering::SeqCst);
         self.emit_state();
         let task = TaskId::next();
+        self.queue.lock().scan = Some(task);
         self.sink.emit(IdeEvent::Task {
             id: task,
             title: "Indexing".into(),
@@ -582,6 +614,7 @@ impl Shared {
     ) -> Option<ScanCounts> {
         let started = Instant::now();
         let mut task = dirs.is_none().then(|| self.start_scan());
+        self.checkpoint(false);
 
         let filter = self.filter();
         let walk_started = Instant::now();
@@ -629,62 +662,70 @@ impl Shared {
         let update_started = Instant::now();
         let mut laps = ChunkLaps::default();
         {
-            // One streaming parallel pass: parse on `INDEX_POOL` without
-            // per-chunk joins (a straggler file at a join's tail idles every
-            // other core), while parsed files flow to this thread to be
-            // inserted and persisted in batches. `filter` moves into the
-            // parse thread; this thread keeps the outer one.
             let filter = self.filter();
-            // Bounded: when inserting and persisting fall behind, the parse waits instead
-            // of holding the whole project's records (and their bytes) in the channel.
-            let (tx, rx) = std::sync::mpsc::sync_channel::<ParsedFile>(2 * SCAN_BATCH);
-            let cancelled = &self.cancelled;
             let mut done = 0usize;
             let mut last_progress = Instant::now();
             let pass_started = Instant::now();
-            std::thread::scope(|scope| -> () {
-                scope.spawn(move || {
-                    INDEX_POOL.install(|| {
-                        todo.par_iter().for_each(|&(f, prev_hash)| {
-                            if cancelled.load(Ordering::Relaxed) {
-                                return;
-                            }
-                            let Some(out) = self.parse_found(f, prev_hash, &filter) else { return };
-                            let _ = tx.send(out);
+            let mut todo = todo;
+            while !todo.is_empty() && !self.is_cancelled() {
+                self.checkpoint(false);
+                // Stream a pass without per-chunk joins. On pause, let other projects keep
+                // using the pool: defer unstarted files and drain just the bounded in-flight
+                // records before parking the consumer.
+                let (tx, rx) = std::sync::mpsc::sync_channel::<ParsedFile>(2 * SCAN_BATCH);
+                let pending = Mutex::new(Vec::new());
+                let mut batch: Vec<ParsedFile> = Vec::with_capacity(SCAN_BATCH);
+                std::thread::scope(|scope| {
+                    let pending = &pending;
+                    let filter = &filter;
+                    let todo = &todo;
+                    scope.spawn(move || {
+                        INDEX_POOL.install(|| {
+                            todo.par_iter().for_each(|&(f, prev_hash)| {
+                                if self.is_cancelled() {
+                                    return;
+                                }
+                                if self.paused.load(Ordering::Acquire) {
+                                    pending.lock().push((f, prev_hash));
+                                    return;
+                                }
+                                let Some(out) = self.parse_found(f, prev_hash, filter) else { return };
+                                let _ = tx.send(out);
+                            });
                         });
                     });
-                    // `tx` drops here: the consumer's loop ends with the channel.
+                    for out in rx {
+                        if self.is_cancelled() {
+                            break;
+                        }
+                        batch.push(out);
+                        if batch.len() < SCAN_BATCH || self.paused.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        done += batch.len();
+                        laps.add(self.publish(batch.drain(..)));
+                        if let Some(task) = task
+                            && last_progress.elapsed() >= PROGRESS_EVERY
+                        {
+                            last_progress = Instant::now();
+                            self.sink.emit(IdeEvent::Task {
+                                id: task,
+                                title: "Indexing".into(),
+                                message: Some(format!("{done} / {total} files")),
+                                fraction: Some(done as f32 / total.max(1) as f32),
+                                done: false,
+                                cancellable: false,
+                            });
+                        }
+                    }
                 });
-                let mut batch: Vec<ParsedFile> = Vec::with_capacity(SCAN_BATCH);
-                for out in rx {
-                    if self.is_cancelled() {
-                        break;
-                    }
-                    batch.push(out);
-                    if batch.len() < SCAN_BATCH {
-                        continue;
-                    }
-                    done += batch.len();
-                    laps.add(self.publish(batch.drain(..)));
-                    if let Some(task) = task
-                        && last_progress.elapsed() >= PROGRESS_EVERY
-                    {
-                        last_progress = Instant::now();
-                        self.sink.emit(IdeEvent::Task {
-                            id: task,
-                            title: "Indexing".into(),
-                            message: Some(format!("{done} / {total} files")),
-                            fraction: Some(done as f32 / total.max(1) as f32),
-                            done: false,
-                            cancellable: false,
-                        });
-                    }
-                }
+                self.checkpoint(false);
                 if !batch.is_empty() && !self.is_cancelled() {
                     done += batch.len();
                     laps.add(self.publish(batch.drain(..)));
                 }
-            });
+                todo = pending.into_inner();
+            }
             laps.extract = pass_started.elapsed();
         }
         if self.is_cancelled() {
@@ -722,6 +763,7 @@ impl Shared {
             self.schedule_snapshot();
         }
         if let Some(task) = task {
+            self.checkpoint(true);
             self.indexing.store(false, Ordering::SeqCst);
             self.sink.emit(IdeEvent::Task {
                 id: task,

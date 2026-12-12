@@ -1361,3 +1361,48 @@ fn reconciling_a_root_change_lists_only_that_folder() {
     assert!(files(&idx, "main.rs").contains(&"src/main.rs".to_owned()), "other folders keep their files");
     assert!(files(&idx, "Unreported").is_empty(), "known subfolders are not re-walked");
 }
+
+fn pause_next_scan(f: &Fixture) -> (Arc<ProjectIndex>, ide_core::TaskId) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let owner = Arc::new(Mutex::new(None::<std::sync::Weak<ProjectIndex>>));
+    let active = owner.clone();
+    let idx = f.open_with(Arc::new(move |e| {
+        if let IdeEvent::Task { id, done: false, .. } = e
+            && let Some(index) = active.lock().take().and_then(|w| w.upgrade())
+        {
+            assert_eq!(index.scan_pause(id, Some(true)), Some(true));
+            tx.send(id).unwrap();
+        }
+    }));
+    *owner.lock() = Some(Arc::downgrade(&idx));
+    assert!(idx.set_scope(Vec::new(), vec!["**/excluded".into()]));
+    (idx, rx.recv_timeout(WAIT).unwrap())
+}
+
+#[test]
+fn paused_scan_keeps_results_and_replays_file_changes_on_resume() {
+    let f = Fixture::new(&[("src/lib.rs", "fn old_name() {}")]);
+    let (idx, task) = pause_next_scan(&f);
+    let path = f.write("src/lib.rs", "fn after_resume() {}");
+    idx.update(&[path], &[]);
+    assert!(!idx.wait_idle(Duration::from_millis(50)));
+    assert!(idx.status().indexing);
+    assert_eq!(idx.scan_pause(task, None), Some(true));
+    assert_eq!(symbols(&idx, "old_name", SymbolFilter::All), ["old_name"]);
+    assert_eq!(idx.scan_pause(task, Some(false)), Some(false));
+    assert!(idx.wait_idle(WAIT));
+    assert_eq!(symbols(&idx, "after_resume", SymbolFilter::All), ["after_resume"]);
+    assert_eq!(idx.scan_pause(task, Some(true)), None, "a stale task cannot pause a new scan");
+}
+
+#[test]
+fn project_close_interrupts_a_paused_scan() {
+    let f = Fixture::new(&[("src/lib.rs", "fn foo() {}")]);
+    let (idx, _) = pause_next_scan(&f);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        drop(idx);
+        tx.send(()).unwrap();
+    });
+    rx.recv_timeout(Duration::from_secs(5)).expect("index worker stopped without Resume");
+}
