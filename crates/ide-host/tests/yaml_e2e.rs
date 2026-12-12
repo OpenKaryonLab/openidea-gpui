@@ -651,6 +651,35 @@ async fn reformat_keeps_comments_and_documents_and_a_selection_says_it_cannot() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs yaml-language-server"]
+async fn a_per_file_choice_masks_only_that_file_in_a_global_schema() {
+    use ide_host::ops::yaml::{SchemaChoice, choose_schema};
+    let file = "deploy/ci.yaml";
+    let sibling = "deploy/prod.yaml";
+    let y = Yaml::start(&[
+        (file, "replicas: one\n"),
+        (sibling, "replicas: two\n"),
+        ("deploy.json", r#"{"type":"object","properties":{"replicas":{"type":"integer"}}}"#),
+    ])
+    .await;
+    ops::project::settings_set(
+        &y.host,
+        WINDOW,
+        ide_workspace::SettingsScope::Global,
+        "jsonSchemas".into(),
+        serde_json::json!([{"name":"Deploy","schema":"deploy.json","files":["deploy/*.yaml"]}]).to_string(),
+    )
+    .unwrap();
+    y.diagnostic(file, "Incorrect type").await;
+    let path = y.root.join(file);
+    choose_schema(&y.host, WINDOW, &path, SchemaChoice::NoSchema).unwrap();
+    y.no_diagnostic(file, "Incorrect type").await;
+    y.diagnostic(sibling, "Incorrect type").await;
+    choose_schema(&y.host, WINDOW, &path, SchemaChoice::Automatic).unwrap();
+    y.diagnostic(file, "Incorrect type").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs yaml-language-server and network access to SchemaStore"]
 async fn a_schema_chosen_for_a_file_replaces_the_one_it_has() {
     use ide_host::ops::yaml::{SchemaChoice, choose_schema, chosen_schema, schemas};

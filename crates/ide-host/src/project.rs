@@ -299,6 +299,9 @@ impl Host {
                 ide_sdk::apply::server_launch_overrides(cfg, &effective);
                 ide_sdk::apply::configure_server(cfg, root, server_root, &effective);
                 configure_clangd_database(cfg, root, &effective);
+                if cfg.name == ide_sdk::json_schemas::YAML_SERVER {
+                    crate::ops::yaml::apply_overrides(&mut effective);
+                }
                 ide_sdk::json_schemas::configure(cfg, root, &effective.json_schemas);
                 crate::ts_code_style::configure(cfg, server_root, &effective);
                 crate::ts_code_style::configure_inlay_hints(cfg, &effective);

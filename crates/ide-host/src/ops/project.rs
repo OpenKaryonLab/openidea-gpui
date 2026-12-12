@@ -529,6 +529,8 @@ pub fn set_settings(
         || key == "files"
         || key == "files.composeFileOverrides"
         || key.starts_with("files.composeFileOverrides.")
+        || key == "files.schemaOverrides"
+        || key.starts_with("files.schemaOverrides.")
         // JSON Schema Mappings reach the JSON and YAML servers as settings.
         || key == "jsonSchemas"
         || key.starts_with("jsonSchemas.");

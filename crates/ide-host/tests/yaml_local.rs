@@ -31,8 +31,40 @@ async fn a_choice_names_only_its_own_file() {
     for other in ["config1.yaml", "settings.yaml", "aXb.yaml"] {
         assert_eq!(chosen_schema(&host, "main", &root.join(other)), None, "{other}");
     }
-    let settings = std::fs::read_to_string(root.join(".openidea/settings.toml")).unwrap();
-    assert!(!settings.contains("\"!settings.yaml\""), "not an exclusion: {settings}");
+    let settings = ops::project::settings_get(&host, "main");
+    assert_eq!(settings.files.schema_overrides["!settings.yaml"], "ci.json");
+    assert!(settings.json_schemas.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn picking_then_clearing_a_schema_preserves_global_mappings_without_copying_them() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = dunce::canonicalize(tmp.path()).unwrap();
+    let (host, root) = host(&base);
+    host.open_project("main", &root).unwrap();
+    let global = |schema: &str| {
+        ops::project::settings_set(
+            &host,
+            "main",
+            ide_workspace::SettingsScope::Global,
+            "jsonSchemas".into(),
+            serde_json::json!([{"name":"Deploy", "schema":schema, "files":["deploy/*.yaml"]}]).to_string(),
+        )
+        .unwrap();
+    };
+    global("/private/path.json");
+    let file = root.join("ci.yml");
+    choose_schema(&host, "main", &file, SchemaChoice::NoSchema).unwrap();
+    let effective = || ops::project::settings_get(&host, "main");
+    assert_eq!(effective().json_schemas[0].schema, "/private/path.json");
+    assert_eq!(effective().files.schema_overrides["ci.yml"], ide_lsp::NO_SCHEMA_URL);
+    global("/private/updated.json");
+    assert_eq!(effective().json_schemas[0].schema, "/private/updated.json");
+    let saved = || std::fs::read_to_string(root.join(".openidea/settings.toml")).unwrap();
+    assert!(!saved().contains("jsonSchemas") && !saved().contains("/private/"));
+    choose_schema(&host, "main", &file, SchemaChoice::Automatic).unwrap();
+    assert!(effective().files.schema_overrides.is_empty() && !saved().contains("ci.yml"));
+    assert_eq!(effective().json_schemas[0].schema, "/private/updated.json");
 }
 
 #[tokio::test(flavor = "multi_thread")]

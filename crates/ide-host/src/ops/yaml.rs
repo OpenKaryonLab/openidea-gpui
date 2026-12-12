@@ -683,12 +683,7 @@ fn owner(root: &Path, path: &Path) -> PathBuf {
     member.unwrap_or_else(|| root.to_path_buf())
 }
 
-/// The project's own mappings with `choice` for `rel`.
-fn chosen_mappings(store: &ide_workspace::SettingsStore, rel: &str, choice: &SchemaChoice) -> Vec<JsonSchemaMapping> {
-    with_choice(store.layer(ide_workspace::SettingsScope::Project).json_schemas, rel, choice)
-}
-
-/// The schema chosen for the file at `path` with [`choose_schema`]: a project mapping that names it.
+/// A picker choice belongs to the file. Ordinary mappings (including legacy exact matches) are automatic.
 pub fn chosen_schema(host: &Host, window: &str, path: &Path) -> Option<String> {
     let project = host.project(window).ok()?;
     let owner = owner(&project.root, path);
@@ -700,38 +695,24 @@ pub fn chosen_schema(host: &Host, window: &str, path: &Path) -> Option<String> {
         member = project.settings.for_project(&owner);
         &member
     };
-    let mappings = store.layer(ide_workspace::SettingsScope::Project).json_schemas;
-    mappings.into_iter().find(|m| m.files.iter().any(|f| f.trim() == rel)).map(|m| m.schema)
+    store.layer(ide_workspace::SettingsScope::Project).files.schema_overrides.remove(&rel)
 }
 
-/// Held while a choice reads and rewrites a project's mappings, so choices made at once in
-/// different windows of a project all stay.
-static CHOOSING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+const OVERRIDES: &str = "files.schemaOverrides";
 
-/// Stores the choice for the file at `path` as a JSON Schema mapping of the project holding it; the
-/// servers get it with their settings.
+/// Store only the choice in the project. Writing `jsonSchemas` here would replace the entire inherited array.
 pub fn choose_schema(host: &Arc<Host>, window: &str, path: &Path, choice: SchemaChoice) -> IdeResult<()> {
     let project = host.project(window)?;
     let owner = owner(&project.root, path);
     let rel =
         project_relative(&owner, path).ok_or_else(|| ide_core::IdeError::invalid("The file is outside the project"))?;
-    let _choosing = CHOOSING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if owner == project.root {
-        let value = serde_json::to_string(&chosen_mappings(&project.settings, &rel, &choice))
-            .map_err(|e| ide_core::IdeError::internal(e.to_string()))?;
-        return super::project::settings_set(
-            host,
-            window,
-            ide_workspace::SettingsScope::Project,
-            "jsonSchemas".into(),
-            value,
-        )
-        .map(drop);
-    }
+    let value = match choice {
+        SchemaChoice::Automatic => serde_json::Value::Null,
+        SchemaChoice::NoSchema => serde_json::Value::String(NO_SCHEMA_URL.into()),
+        SchemaChoice::Schema { uri, .. } => serde_json::Value::String(uri),
+    };
     let store = project.settings.for_project(&owner);
-    let value = serde_json::to_value(chosen_mappings(&store, &rel, &choice))
-        .map_err(|e| ide_core::IdeError::internal(e.to_string()))?;
-    store.set(ide_workspace::SettingsScope::Project, "jsonSchemas", value)?;
+    store.set_map_entry(ide_workspace::SettingsScope::Project, OVERRIDES, &rel, value)?;
     for open in host.projects().into_iter().filter(|p| p.root == owner || Arc::ptr_eq(p, &project)) {
         if open.root == owner {
             open.settings.reload();
@@ -739,18 +720,23 @@ pub fn choose_schema(host: &Arc<Host>, window: &str, path: &Path, choice: Schema
         let lsp = open.lsp.clone();
         host.runtime.spawn(async move { lsp.reconfigure().await });
     }
-    host.window_sink(window).emit(ide_core::IdeEvent::SettingsChanged { key: "jsonSchemas".into() });
+    host.window_sink(window).emit(ide_core::IdeEvent::SettingsChanged { key: OVERRIDES.into() });
     Ok(())
 }
 
-/// `path` from `root` as a mapping pattern that matches only that file: each glob character
-/// (and a leading `!`, which would exclude) in a one-character class, `[[]`, which the servers'
-/// glob matching reads as that character.
 fn project_relative(root: &Path, path: &Path) -> Option<String> {
-    let rel = path.strip_prefix(root).ok()?.to_string_lossy().replace('\\', "/");
-    Some(literal_glob(&rel))
+    let rel = path.strip_prefix(root).ok()?;
+    if !is_relative_file(rel) {
+        return None;
+    }
+    Some(rel.to_str()?.replace('\\', "/"))
 }
 
+fn is_relative_file(path: &Path) -> bool {
+    !path.as_os_str().is_empty() && path.components().all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
+/// Only server file patterns need escaping. The picker stores literal paths.
 fn literal_glob(path: &str) -> String {
     let mut out = String::with_capacity(path.len());
     for c in path.chars() {
@@ -761,6 +747,25 @@ fn literal_glob(path: &str) -> String {
         }
     }
     out
+}
+
+/// Build the YAML server's mappings from the effective array and the per-file choices. Other matching
+/// schemas must exclude that file, as yaml-language-server otherwise applies all of them.
+pub(crate) fn apply_overrides(settings: &mut ide_core::settings::Settings) {
+    for (path, uri) in &settings.files.schema_overrides {
+        if uri.trim().is_empty() || !is_relative_file(Path::new(path)) {
+            continue;
+        }
+        let rel = literal_glob(path);
+        let choice = SchemaChoice::Schema { name: String::new(), uri: uri.clone() };
+        settings.json_schemas = with_choice(std::mem::take(&mut settings.json_schemas), &rel, &choice);
+        let exclude = format!("!{rel}");
+        for mapping in &mut settings.json_schemas {
+            if mapping.schema.trim() != uri && !mapping.files.contains(&exclude) {
+                mapping.files.push(exclude.clone());
+            }
+        }
+    }
 }
 
 /// `mappings` with `rel` taken out of each (a mapping left without files goes) and put in the
@@ -794,7 +799,7 @@ fn with_choice(mappings: Vec<JsonSchemaMapping>, rel: &str, choice: &SchemaChoic
 #[cfg(test)]
 mod tests {
     use super::{
-        ScalarContext, SchemaChoice, chosen_mappings, compose_completion, dialect, entry_word, has_ref_key,
+        ScalarContext, SchemaChoice, apply_overrides, compose_completion, dialect, entry_word, has_ref_key,
         job_completion, literal_glob, local_target, owner, read_linked, refs_to, with_choice, yaml_scalar,
     };
     use ide_core::settings::JsonSchemaMapping;
@@ -969,7 +974,7 @@ mod tests {
     }
 
     #[test]
-    fn a_choice_writes_only_the_project_mappings_and_the_choice() {
+    fn a_choice_overrides_one_file_and_keeps_inherited_schema_patterns_active() {
         let config = tempfile::tempdir().unwrap();
         std::fs::write(
             config.path().join("settings.toml"),
@@ -978,9 +983,14 @@ mod tests {
         .unwrap();
         let project = tempfile::tempdir().unwrap();
         let store = ide_workspace::SettingsStore::load(config.path(), Some(project.path()));
-        let choice = SchemaChoice::Schema { name: "CI".into(), uri: "ci.json".into() };
-        let own = chosen_mappings(&store, "ci.yml", &choice);
-        assert_eq!(own.iter().map(|m| m.files.clone()).collect::<Vec<_>>(), [["ci.yml"]]);
+        let mut effective = store.effective();
+        effective.files.schema_overrides.insert("deploy/ci[1].yaml".into(), "ci.json".into());
+        effective.files.schema_overrides.insert("../outside.yml".into(), "ignored.json".into());
+        apply_overrides(&mut effective);
+        assert_eq!(effective.json_schemas.len(), 2);
+        assert_eq!(effective.json_schemas[0].files, ["deploy/*.yaml", "!deploy/ci[[]1[]].yaml"]);
+        assert_eq!(effective.json_schemas[1].files, ["deploy/ci[[]1[]].yaml"]);
+        assert_eq!(store.effective().json_schemas[0].files, ["deploy/*.yaml"]);
     }
 
     #[test]

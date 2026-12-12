@@ -1589,6 +1589,8 @@ pub struct FileSettings {
     pub associated_applications: Vec<String>,
     /// Compose detection choices, keyed by project-relative file path.
     pub compose_file_overrides: BTreeMap<String, ComposeFileOverride>,
+    /// YAML schema picked for a file, keyed by its project-relative path.
+    pub schema_overrides: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -1633,6 +1635,7 @@ impl Default for FileSettings {
                 "*.pdf".into(),
             ],
             compose_file_overrides: BTreeMap::new(),
+            schema_overrides: BTreeMap::new(),
         }
     }
 }
