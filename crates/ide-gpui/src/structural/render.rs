@@ -207,12 +207,19 @@ impl Render for Panel {
                 ),
             );
         }
+        let retry = self.mode.structural() && self.languages.is_empty() && !self.loading_languages;
         let count = self.hits().len().saturating_sub(self.disabled.len());
         tools = tools
             .child(
                 Button::new("analysis-run")
                     .debug_selector(|| "analysis-run".into())
-                    .label(if self.mode == Mode::Replace { "Preview" } else { "Run" })
+                    .label(if retry {
+                        "Retry"
+                    } else if self.mode == Mode::Replace {
+                        "Preview"
+                    } else {
+                        "Run"
+                    })
                     .small()
                     .primary()
                     .disabled(self.running())
@@ -275,12 +282,14 @@ impl Render for Panel {
                         .label("Save as Inspection")
                         .small()
                         .outline()
-                        .disabled(self.running())
+                        .disabled(self.running() || retry)
                         .on_click(cx.listener(|p, _, _, cx| p.save(cx))),
                 );
             body = body.child(options);
         }
-        let status = if self.running() {
+        let status = if self.loading_languages {
+            "Loading syntax languages…"
+        } else if self.running() {
             "Working…"
         } else if let Some(msg) = &self.error {
             msg

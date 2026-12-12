@@ -66,6 +66,28 @@ struct Results {
     summary: String,
 }
 
+enum AfterLanguages {
+    Run,
+    Save,
+}
+
+fn preferred_language(
+    languages: &[analysis::StructuralLanguage],
+    current: &LanguageId,
+    restricted: bool,
+) -> Result<LanguageId, String> {
+    let Some(first) = languages.first() else {
+        return Err("No syntax languages are available. Check installed languages and retry.".into());
+    };
+    if languages.iter().any(|l| &l.id == current) {
+        return Ok(current.clone());
+    }
+    if restricted {
+        return Err(format!("The inspection language {current} is unavailable. Restore its syntax support and retry."));
+    }
+    Ok(languages.iter().find(|l| l.id.as_str() == "rust").unwrap_or(first).id.clone())
+}
+
 pub struct Panel {
     workspace: WeakEntity<Workspace>,
     backend: Backend,
@@ -80,6 +102,8 @@ pub struct Panel {
     pub severity: InspectionLevel,
     pub language: LanguageId,
     languages: Vec<analysis::StructuralLanguage>,
+    loading_languages: bool,
+    after_languages: Option<AfterLanguages>,
     scopes: Vec<Scope>,
     pub scope: Scope,
     pub options: DuplicateOptions,
@@ -162,28 +186,8 @@ impl Panel {
                 })
             })
             .collect();
-        if mode.structural() {
-            let languages = backend.call(cx, |host, _| async move { analysis::structural_languages(&host).await });
-            cx.spawn(async move |this, cx| {
-                let result = languages.await;
-                this.update(cx, |this, cx| {
-                    match result {
-                        Ok(langs) => {
-                            this.languages = langs;
-                            if !this.languages.iter().any(|l| l.id == this.language) {
-                                this.language = LanguageId::new("rust");
-                            }
-                        }
-                        Err(e) => this.error = Some(e.message),
-                    }
-                    cx.notify()
-                })
-                .ok();
-            })
-            .detach();
-        }
         let root = backend.host.project(&backend.window).map(|p| p.root.clone()).unwrap_or_default();
-        Self {
+        let mut panel = Self {
             workspace,
             backend,
             root,
@@ -197,6 +201,8 @@ impl Panel {
             severity: InspectionLevel::Warning,
             language,
             languages: vec![],
+            loading_languages: false,
+            after_languages: None,
             scopes,
             scope: Scope::Project,
             caret,
@@ -213,14 +219,64 @@ impl Panel {
             error: None,
             restrict: None,
             _subscriptions: subscriptions,
+        };
+        if mode.structural() {
+            panel.load_languages(cx);
         }
+        panel
+    }
+
+    fn load_languages(&mut self, cx: &mut Context<Self>) {
+        if self.loading_languages {
+            return;
+        }
+        self.loading_languages = true;
+        self.error = None;
+        let task = self.backend.call(cx, |host, _| async move { analysis::structural_languages(&host).await });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                this.loading_languages = false;
+                let pending = this.after_languages.take();
+                let resolved = result.map_err(|e| e.message).and_then(|langs| {
+                    let selected = preferred_language(&langs, &this.language, this.restrict.is_some())?;
+                    Ok((langs, selected))
+                });
+                match resolved {
+                    Ok((langs, selected)) => {
+                        this.languages = langs;
+                        this.language = selected;
+                        match pending {
+                            Some(AfterLanguages::Run) => this.run(cx),
+                            Some(AfterLanguages::Save) => this.save(cx),
+                            None => {}
+                        }
+                    }
+                    Err(message) => this.error = Some(message),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    // Enter and inspection fixes can request a preview before the selector has loaded.
+    fn wait_for_languages(&mut self, action: AfterLanguages, cx: &mut Context<Self>) -> bool {
+        if !self.mode.structural() || !self.languages.is_empty() {
+            return false;
+        }
+        self.after_languages = Some(action);
+        self.load_languages(cx);
+        cx.notify();
+        true
     }
 
     pub fn hits(&self) -> &[Hit] {
         &self.results.hits
     }
     pub fn running(&self) -> bool {
-        self.request.is_some() || self.applying || self.saving
+        self.loading_languages || self.request.is_some() || self.applying || self.saving
     }
     pub fn summary(&self) -> &str {
         &self.results.summary
@@ -252,6 +308,7 @@ impl Panel {
             self.backend.host.cancel_request(id);
         }
         self.task = None;
+        self.after_languages = None;
         self.disabled.clear();
         self.selected = 0;
         self.page = 0;
@@ -312,7 +369,7 @@ impl Panel {
     }
 
     pub fn run(&mut self, cx: &mut Context<Self>) {
-        if self.applying || self.saving {
+        if self.applying || self.saving || self.wait_for_languages(AfterLanguages::Run, cx) {
             return;
         }
         self.clear(cx);
@@ -473,7 +530,7 @@ impl Panel {
     }
 
     pub fn save(&mut self, cx: &mut Context<Self>) {
-        if self.running() {
+        if self.wait_for_languages(AfterLanguages::Save, cx) || self.running() {
             return;
         }
         let name = self.rule.read(cx).value().trim().to_string();
@@ -628,5 +685,23 @@ impl Panel {
             .ok();
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod language_tests {
+    use super::{analysis::StructuralLanguage, preferred_language};
+    use ide_core::LanguageId;
+
+    #[test]
+    fn selection_waits_for_available_languages_and_never_retargets_a_fix() {
+        let make = |id: &str| StructuralLanguage { id: LanguageId::new(id), name: id.into() };
+        let text = LanguageId::new("plaintext");
+        assert!(preferred_language(&[], &text, false).is_err());
+        let langs = [make("java"), make("rust")];
+        assert_eq!(preferred_language(&langs, &text, false).unwrap().as_str(), "rust");
+        assert_eq!(preferred_language(&langs[..1], &text, false).unwrap().as_str(), "java");
+        assert_eq!(preferred_language(&langs, &langs[0].id, false).unwrap(), langs[0].id);
+        assert!(preferred_language(&langs, &text, true).is_err());
     }
 }

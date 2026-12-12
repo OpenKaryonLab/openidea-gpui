@@ -63,6 +63,23 @@ const A: &str = "fn a(){ x . unwrap(); y.unwrap(); }\n// z.unwrap()\n";
 const B: &str = "fn b(){ w.unwrap(); }\n";
 
 #[gpui_kit::test]
+fn preview_from_plain_text_uses_the_supported_language_shown_in_the_picker(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("note.txt", b"no syntax here"), ("a.rs", A.as_bytes())]);
+    let note = rig.project().join("note.txt");
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(note.clone(), None, window, cx)));
+    wait(&mut rig, "plain text editor", |r| {
+        r.ws.read_with(&r.cx, |w, cx| w.active_editor(cx).is_some_and(|v| v.read(cx).path == note))
+    });
+    let panel = replace(&mut rig);
+    run(&mut rig, &panel);
+    panel.read_with(&rig.cx, |p, _| {
+        assert_eq!(p.language.as_str(), "rust");
+        assert_eq!(p.hits().len(), 2);
+    });
+    assert_eq!(std::fs::read_to_string(note).unwrap(), "no syntax here");
+}
+
+#[gpui_kit::test]
 fn replace_structurally_honours_selection_and_undoes_two_files_at_once(cx: &mut TestAppContext) {
     let mut rig = rig_with(cx, &[("a.rs", A.as_bytes()), ("b.rs", B.as_bytes())]);
     let panel = replace(&mut rig);
