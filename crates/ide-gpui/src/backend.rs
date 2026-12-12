@@ -419,6 +419,7 @@ impl Backend {
             }
         })
         .detach();
+        crate::recorder::init(dirs.data.join("macros.json"), cx);
         cx.set_global(Shared {
             recent: Arc::new(RecentProjects::load(&dirs.config)),
             store: Store::new(dirs.data.join("recovery")),

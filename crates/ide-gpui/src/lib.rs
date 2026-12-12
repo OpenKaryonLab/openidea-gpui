@@ -126,6 +126,7 @@ pub mod quickdoc;
 pub mod rainbow;
 pub mod rails;
 pub mod recovery;
+pub mod recorder;
 pub mod remote;
 pub mod rename;
 pub mod plots;

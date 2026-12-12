@@ -2035,6 +2035,9 @@ impl DocView {
     }
 
     fn on_edits(&mut self, event: &InputEditsEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mirrored == 0 {
+            crate::recorder::edits(self, event, window, cx);
+        }
         crate::importpaste::edited(self, cx);
         crate::depupdates::schedule(self, false, cx);
         let mut last = None;
@@ -3485,6 +3488,7 @@ impl Render for DocView {
             .children(bar)
             .children(tidy)
             .children(find_bar)
+            .map(|d| crate::recorder::observe(d, cx))
             .map(|d| crate::actions::attach(d, cx))
             .children(delimited_bar)
             .children(delimited_grid)

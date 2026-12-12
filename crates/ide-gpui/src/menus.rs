@@ -182,6 +182,12 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
     on!(true, ViewLogcat, |this, window, cx| this.open_tool(ToolId::Logcat, window, cx));
     on!(true, ViewBookmarks, |this, window, cx| this.open_tool(ToolId::Bookmarks, window, cx));
     let editing = ws.active_editor(cx).is_some();
+    on!(editing, crate::recorder::StartRecordingMacro, |this, window, cx| this.start_macro(window, cx));
+    on!(true, crate::recorder::StopRecordingMacro, |this, _, cx| this.stop_macro(cx));
+    on!(editing, crate::recorder::PlayLastMacro, |this, window, cx| this.play_macro(None, window, cx));
+    on!(true, crate::recorder::NameLastMacro, |this, window, cx| this.name_macro(window, cx));
+    root = root
+        .on_action(cx.listener(|this, a: &crate::recorder::NamedMacro, window, cx| this.named_macro(a, window, cx)));
     on!(editing, crate::bookmarks::ToggleBookmark, |this, _, cx| {
         this.bookmarks_panel().update(cx, |b, cx| b.toggle_at_caret(None, cx))
     });
@@ -625,6 +631,16 @@ pub fn menus() -> Vec<Menu> {
             vec![
                 MenuItem::action("Undo", Undo),
                 MenuItem::action("Redo", Redo),
+                MenuItem::Submenu(Menu {
+                    name: "Macros".into(),
+                    disabled: false,
+                    items: vec![
+                        MenuItem::action("Start Recording Macro", crate::recorder::StartRecordingMacro),
+                        MenuItem::action("Stop Recording Macro", crate::recorder::StopRecordingMacro),
+                        MenuItem::action("Play Last Macro", crate::recorder::PlayLastMacro),
+                        MenuItem::action("Name Last Macro…", crate::recorder::NameLastMacro),
+                    ],
+                }),
                 MenuItem::separator(),
                 MenuItem::action("Cut", Cut),
                 MenuItem::action("Copy", Copy),

@@ -1095,7 +1095,8 @@ impl Workspace {
         let windows = cx.default_global::<Windows>();
         windows.list.retain(|(_, w)| w.upgrade().is_some());
         windows.list.push(me);
-        cx.on_release(|this, cx| {
+        cx.on_release(move |this, cx| {
+            crate::recorder::release(own, cx);
             if this.presentation_zoom.is_some() {
                 crate::modes::leave_presentation();
             }
