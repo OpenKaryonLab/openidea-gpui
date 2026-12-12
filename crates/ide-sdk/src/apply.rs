@@ -3379,7 +3379,7 @@ mod maven_linkage_tests {
         let shell = crate::java::jdk_at(&jdk);
         let mut kept = custom_server("kotlin-lsp", &LanguageServerSettings::default());
         kotlin_gradle_jvm(&mut kept, root, root, &settings, shell);
-        assert!(kept.env.get("JAVA_HOME").is_none(), "{:?}", kept.env);
+        assert!(!kept.env.contains_key("JAVA_HOME"), "{:?}", kept.env);
 
         let mut own = custom_server("kotlin-lsp", &LanguageServerSettings::default());
         own.env.insert("JAVA_HOME".into(), "/mine".into());
@@ -3388,7 +3388,7 @@ mod maven_linkage_tests {
 
         let mut other = custom_server("jdtls", &LanguageServerSettings::default());
         configure_kotlin_gradle_jvm(&mut other, root, root, &settings);
-        assert!(other.env.get("JAVA_HOME").is_none());
+        assert!(!other.env.contains_key("JAVA_HOME"));
     }
 
     #[test]

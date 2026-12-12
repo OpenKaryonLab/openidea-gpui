@@ -465,7 +465,7 @@ fn dependency_closure<'a>(
             continue;
         };
         for part in script.split("project(").skip(1) {
-            let path = part.trim_start().trim_start_matches(|c| c == '"' || c == '\'');
+            let path = part.trim_start().trim_start_matches(['"', '\'']);
             let path = path.split(['"', '\'']).next().unwrap_or_default();
             if let Some(dep) = all.iter().find(|p| p.path == path)
                 && !seen.iter().any(|p| p.path == dep.path)

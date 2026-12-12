@@ -228,20 +228,20 @@ pub(crate) fn endpoints_in(path: &Path, text: &str) -> Vec<Endpoint> {
             pending.clear();
             continue;
         }
-        if !pending.is_empty() {
-            if let Some(c) = function.captures(trimmed) {
-                for (method, url, at) in pending.drain(..) {
-                    out.push(Endpoint {
-                        method,
-                        framework: "spring".into(),
-                        url: join_url(&prefix, &url),
-                        controller: controller.clone(),
-                        method_name: c[1].to_owned(),
-                        path: path.to_path_buf().into(),
-                        line: at,
-                        col: 0,
-                    });
-                }
+        if !pending.is_empty()
+            && let Some(c) = function.captures(trimmed)
+        {
+            for (method, url, at) in pending.drain(..) {
+                out.push(Endpoint {
+                    method,
+                    framework: "spring".into(),
+                    url: join_url(&prefix, &url),
+                    controller: controller.clone(),
+                    method_name: c[1].to_owned(),
+                    path: path.to_path_buf().into(),
+                    line: at,
+                    col: 0,
+                });
             }
         }
     }
