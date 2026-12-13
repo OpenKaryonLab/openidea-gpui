@@ -3,7 +3,6 @@ use crate::difftab::{DiffTab, ThreeWay};
 use crate::prompt::Level;
 use crate::workspace::Workspace;
 use gpui_kit::*;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 // ClipboardItem::text also converts file paths. Comparing them as text would enable the action for copied files.
@@ -22,19 +21,23 @@ fn clipboard(cx: &App) -> Option<String> {
     result
 }
 
+/// Decoded as the editor opens it: BOM, UTF-16 and legacy encodings.
 fn read_input(path: &Path) -> Result<String, String> {
-    let fail = |e: std::io::Error| format!("Cannot compare {}: {e}", path.display());
-    let metadata = path.metadata().map_err(fail)?;
+    let metadata = path.metadata().map_err(|e| format!("Cannot compare {}: {e}", path.display()))?;
     if !metadata.is_file() {
         return Err(format!("Not a regular file: {}", path.display()));
     }
-    let mut text = String::new();
     let limit = ide_vfs::LARGE_FILE_THRESHOLD;
-    std::fs::File::open(path).map_err(fail)?.take(limit + 1).read_to_string(&mut text).map_err(fail)?;
-    if text.len() as u64 > limit || text.contains('\0') {
-        return Err(format!("Cannot compare a binary or large file: {}", path.display()));
+    let unfit = || format!("Cannot compare a binary or large file: {}", path.display());
+    if metadata.len() > limit {
+        return Err(unfit());
     }
-    Ok(text)
+    let loaded = ide_vfs::load_text_bounded(path, None, limit as usize)
+        .map_err(|e| format!("Cannot compare {}: {}", path.display(), e.message))?;
+    if loaded.binary || loaded.text.contains('\0') {
+        return Err(unfit());
+    }
+    Ok(loaded.text)
 }
 
 enum Comparison {
@@ -148,5 +151,31 @@ mod tests {
             matches!(read_files(vec![a.clone(),b.clone()]),Ok(Comparison::Pair(_, (l,r), _)) if l == "left" && r == "right")
         );
         assert!(matches!(read_files(vec![a,b,dir.path().join("missing")]), Err(e) if e.contains("missing")));
+    }
+
+    #[test]
+    fn inputs_are_decoded_like_the_editor_and_a_bom_is_no_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, bytes: &[u8]| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let text = "Привет, мир\nвторая строка\n";
+        let utf16: Vec<u8> = [0xFF, 0xFE].into_iter().chain(text.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        // Windows-1251 puts А…я at 0xC0…0xFF.
+        let cp1251: Vec<u8> = text
+            .repeat(8)
+            .chars()
+            .map(|c| if c.is_ascii() { c as u8 } else { (0xC0 + c as u32 - 0x410) as u8 })
+            .collect();
+        let bom = [&[0xEF, 0xBB, 0xBF][..], text.as_bytes()].concat();
+        assert_eq!(read_input(&file("utf16.txt", &utf16)).unwrap(), text);
+        assert_eq!(read_input(&file("cp1251.txt", &cp1251)).unwrap(), text.repeat(8));
+        assert_eq!(
+            read_input(&file("bom.txt", &bom)).unwrap(),
+            read_input(&file("plain.txt", text.as_bytes())).unwrap()
+        );
+        assert!(read_input(&file("bin", b"\x00\x01\x02binary")).unwrap_err().contains("binary"));
     }
 }
