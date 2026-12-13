@@ -34,7 +34,7 @@ pub fn index_need(objects: u64) -> u64 {
 }
 
 /// Bytes available to this process on the volume holding `dir`; `None` where it is not checked
-/// (not unix) or cannot be read, so callers go ahead rather than refuse.
+/// (neither unix nor Windows) or cannot be read, so callers go ahead rather than refuse.
 pub fn free_bytes(dir: &Path) -> Option<u64> {
     #[cfg(unix)]
     {
@@ -53,7 +53,24 @@ pub fn free_bytes(dir: &Path) -> Option<u64> {
         #[allow(clippy::unnecessary_cast)]
         Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+
+        let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let mut available = 0u64;
+        // SAFETY: `wide` is NUL-terminated; the totals it may leave out are optional out-pointers.
+        let ok = unsafe {
+            windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut available,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        (ok != 0).then_some(available)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = dir;
         None

@@ -144,6 +144,22 @@ async fn cancelled_open_leaves_nothing() {
     assert!(f.host.heap.list().is_empty());
 }
 
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn a_cancel_stops_the_private_copy_of_a_dump() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("big.hprof");
+    std::fs::write(&source, vec![7u8; (COPY_CHUNK + 1) as usize]).unwrap();
+    let cancel = CancellationToken::new();
+    let Copied::Done(copy) = private_copy(&source, temp.path(), &cancel).unwrap() else { panic!("not copied") };
+    assert_eq!(std::fs::metadata(&copy).unwrap().len(), COPY_CHUNK + 1);
+    cancel.cancel();
+    let dir = temp.path().join("cancelled");
+    std::fs::create_dir(&dir).unwrap();
+    assert!(matches!(private_copy(&source, &dir, &cancel).unwrap(), Copied::Cancelled));
+    assert_eq!(std::fs::metadata(dir.join("opened.hprof")).unwrap().len(), 0);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn not_a_dump_is_an_error() {
     let f = Fixture::new().await;

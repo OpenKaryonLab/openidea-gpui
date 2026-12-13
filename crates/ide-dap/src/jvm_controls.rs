@@ -179,14 +179,22 @@ pub(crate) async fn skip_instance(manager: &DebugManager, s: &Session, thread: i
         .is_ok()
 }
 
+/// Stop waits for the thaws once, briefly: the disconnect that follows resumes the VM's threads anyway.
 pub(crate) async fn release(s: &Session) {
-    let _turn = s.jvm_controls.turn.lock().await;
-    s.jvm_controls.filters.lock().clear();
-    let frozen = std::mem::take(&mut *s.jvm_controls.frozen.lock());
-    if let Ok(inspector) = inspector(s) {
-        for thread in frozen {
-            let _ = inspector.thread_control(&jvm_memory::vm_target(s), thread, ThreadCommand::Thaw).await;
+    let thaw = async {
+        let _turn = s.jvm_controls.turn.lock().await;
+        s.jvm_controls.filters.lock().clear();
+        let frozen = std::mem::take(&mut *s.jvm_controls.frozen.lock());
+        if let Ok(inspector) = inspector(s) {
+            for thread in frozen {
+                let _ = inspector.thread_control(&jvm_memory::vm_target(s), thread, ThreadCommand::Thaw).await;
+            }
         }
+    };
+    if tokio::time::timeout(crate::SHUTDOWN_TIMEOUT, thaw).await.is_err() {
+        tracing::debug!("the JVM inspector did not thaw the frozen threads in time");
+        s.jvm_controls.filters.lock().clear();
+        s.jvm_controls.frozen.lock().clear();
     }
 }
 
@@ -225,6 +233,18 @@ mod tests {
         *other.session.jvm_inspector.lock() = Some(fake);
         mgr.sessions.lock().insert(s.id, other.session.clone());
         assert!(!mgr.supports_jvm_controls(s.id));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_waits_for_an_unanswered_thaw_once_and_briefly() {
+        let bare = bare_session("launch");
+        let s = &bare.session;
+        *s.jvm_inspector.lock() = Some(Arc::new(FakeInspector { hold: true, ..FakeInspector::default() }));
+        s.jvm_controls.frozen.lock().extend([4, 6, 8]);
+        let started = tokio::time::Instant::now();
+        tokio::time::timeout(std::time::Duration::from_secs(60), release(s)).await.expect("Stop is not held up");
+        assert!(started.elapsed() <= crate::SHUTDOWN_TIMEOUT, "{:?}", started.elapsed());
+        assert!(s.jvm_controls.frozen.lock().is_empty());
     }
 
     #[tokio::test]

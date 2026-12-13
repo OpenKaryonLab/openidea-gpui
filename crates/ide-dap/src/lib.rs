@@ -1833,10 +1833,14 @@ impl DebugManager {
             *lines = files;
             changed
         };
+        // A file the adapter refuses does not keep the others from the sessions.
+        let mut refused = None;
         for (path, breakpoints) in changed {
-            self.send_file_breakpoints(owner, path, breakpoints).await?;
+            if let Err(e) = self.send_file_breakpoints(owner, path, breakpoints).await {
+                refused.get_or_insert(e);
+            }
         }
-        Ok(())
+        refused.map_or(Ok(()), Err)
     }
 
     /// Drops `owner`'s breakpoints (its window closed).

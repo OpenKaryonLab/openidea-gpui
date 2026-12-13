@@ -318,6 +318,8 @@ async fn fake_adapter<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(stream
     let mut thread_requests = 0;
     let mut unity = false;
     let mut breakpoints_left = script.breakpoints_after_continue;
+    // A source this adapter refuses breakpoints in, named by the launch (one session of several).
+    let mut refused_source: Option<String> = None;
     macro_rules! send {
         ($v:expr) => {{
             let mut v: Value = $v;
@@ -376,6 +378,7 @@ async fn fake_adapter<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(stream
                 }
             }
             "launch" | "attach" => {
+                refused_source = msg["arguments"]["refuseBreakpointsIn"].as_str().map(str::to_owned);
                 if unity {
                     ok!(msg, Value::Null);
                     continue;
@@ -420,6 +423,12 @@ async fn fake_adapter<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(stream
                     continue;
                 }
                 for msg in std::mem::take(&mut held) {
+                    let path = msg["arguments"]["source"]["path"].as_str().unwrap_or_default();
+                    if refused_source.as_deref().is_some_and(|refused| path.ends_with(refused)) {
+                        send!(json!({"type": "response", "request_seq": msg["seq"], "command": "setBreakpoints",
+                            "success": false, "message": "refused"}));
+                        continue;
+                    }
                     let bps: Vec<Value> = msg["arguments"]["breakpoints"]
                         .as_array()
                         .unwrap()
@@ -1170,6 +1179,27 @@ async fn unity_attach_waits_for_mono_and_disconnects_without_terminating_editor(
     h.manager.stop(id).await.unwrap();
     assert!(!h.commands().iter().any(|c| c == "launch" || c == "terminate"));
     assert_eq!(h.request("disconnect")["arguments"]["terminateDebuggee"], false);
+}
+
+#[tokio::test]
+async fn a_refused_file_keeps_neither_the_other_files_nor_the_other_session_from_their_breakpoints() {
+    let h = harness(Script::default());
+    let refusing = LaunchConfig { extra_json: Some(r#"{"refuseBreakpointsIn": "a.py"}"#.into()), ..config() };
+    let a = h.start(refusing).await.unwrap();
+    let b = h.start(config()).await.unwrap();
+    let files = BTreeMap::from([(PathBuf::from("/p/a.py"), vec![bp(1)]), (PathBuf::from("/p/b.py"), vec![bp(2)])]);
+    let err = h.manager.replace_breakpoints("main", files).await.unwrap_err();
+    assert!(err.message.contains("refused"), "{}", err.message);
+    let sent = |file: &str| {
+        let log = h.log.lock();
+        let requests = log.iter().filter(|m| m["type"] == "request" && m["command"] == "setBreakpoints");
+        requests.filter(|m| m["arguments"]["source"]["path"].as_str().is_some_and(|p| p.ends_with(file))).count()
+    };
+    assert_eq!((sent("a.py"), sent("b.py")), (2, 2));
+    assert!(h.manager.breakpoint_states(Path::new("/p/a.py")).iter().all(|s| s.verified), "the other session's answer");
+    assert!(h.manager.breakpoint_states(Path::new("/p/b.py")).iter().all(|s| s.verified));
+    h.manager.stop(a).await.unwrap();
+    h.manager.stop(b).await.unwrap();
 }
 
 #[tokio::test]
