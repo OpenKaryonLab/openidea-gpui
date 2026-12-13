@@ -28,6 +28,9 @@ public static class CaseWindow {
 }
 '@
 
+# The display adapters the runner has: with no GPU, DirectX renders on the Basic Render Driver (WARP).
+Get-CimInstance Win32_VideoController | ForEach-Object { Write-Host "display adapter: $($_.Name) ($($_.VideoProcessor))" }
+
 $evidence = Join-Path $env:RUNNER_TEMP 'openidea-cases-results'
 New-Item -ItemType Directory -Force -Path $evidence | Out-Null
 $archive = Get-Item "$PSScriptRoot/../../dist/*.zip"
