@@ -950,3 +950,41 @@ fn applying_a_terminal_shell_starts_the_next_tab_without_replacing_the_running_o
     type_line(&mut rig, &first, r#"printf 'still-%s\n' "${0##*/}""#);
     wait_text(&mut rig, &first, "still-sh");
 }
+
+#[gpui_kit::test]
+fn pictures_that_leave_the_grid_leave_the_gpu_atlas(cx: &mut TestAppContext) {
+    let mut s = standalone(cx);
+    let picture = "\x1b_Ga=T,f=24,s=1,v=1;/wAA\x1b\\";
+    s.feed(picture);
+    let images = |s: &Standalone| s.view.read_with(&s.cx, |v, _| v.picture_images());
+    let first = images(&s).remove(0);
+    let in_atlas = |s: &mut Standalone, image: &std::sync::Arc<gpui_kit::RenderImage>| {
+        s.cx.update(|window, _| window.has_image_atlas_entry(image))
+    };
+    assert!(in_atlas(&mut s, &first));
+
+    // The ninth picture evicts the first one.
+    s.feed(&picture.repeat(8));
+    assert!(!in_atlas(&mut s, &first));
+    let last = images(&s).pop().unwrap();
+    assert!(in_atlas(&mut s, &last));
+
+    // Reflow drops every anchor, and so do a reset and the view's release.
+    let (cols, rows) = s.view.read_with(&s.cx, |v, _| v.size());
+    s.cx.update(|_, cx| s.view.update(cx, |v, cx| v.resize(cols + 1, rows, cx)));
+    s.cx.update(|window, _| window.refresh());
+    s.cx.run_until_parked();
+    assert!(!in_atlas(&mut s, &last));
+    s.feed(picture);
+    let again = images(&s).pop().unwrap();
+    s.feed("\x1b[2J");
+    assert!(!in_atlas(&mut s, &again));
+}
+
+#[gpui_kit::test]
+fn kitty_queries_are_answered_on_the_pty(cx: &mut TestAppContext) {
+    let mut s = standalone(cx);
+    s.feed("\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\");
+    assert_eq!(*s.sent.borrow(), ["\x1b_Gi=31;OK\x1b\\"]);
+    assert!(s.view.read_with(&s.cx, |v, _| v.picture_positions().is_empty()));
+}
