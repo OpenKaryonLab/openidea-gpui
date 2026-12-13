@@ -5,9 +5,23 @@ use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Step {
+    /// Replaces the selection (macros saved before `Edit`).
     Text(String),
     Action(String),
     Call(u64),
+    /// Replaces the selection widened by `start` and `end` (UTF-16, relative to its ends) and puts
+    /// the caret `caret` after the start of the replacement.
+    Edit {
+        start: i64,
+        end: i64,
+        text: String,
+        caret: i64,
+    },
+    /// Selects from `tail` to `head`, relative to the caret (UTF-16).
+    Move {
+        tail: i64,
+        head: i64,
+    },
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -75,7 +89,7 @@ impl Library {
                     visit(lib, &saved.steps, path, out, bytes)?;
                     path.remove(id);
                 } else {
-                    if let Step::Text(text) = step {
+                    if let Step::Text(text) | Step::Edit { text, .. } = step {
                         *bytes += text.len();
                     }
                     if out.len() >= 10_000 || *bytes > 8 * 1024 * 1024 {
