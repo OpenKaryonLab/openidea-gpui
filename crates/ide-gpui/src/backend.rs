@@ -90,6 +90,10 @@ pub enum BackendEvent {
         doc: DocId,
         result: IdeResult<()>,
     },
+    /// An automatic save wrote nothing: the file changed on disk after the buffer was edited.
+    SaveRefused {
+        doc: DocId,
+    },
     Reloaded {
         doc: DocId,
         result: IdeResult<()>,

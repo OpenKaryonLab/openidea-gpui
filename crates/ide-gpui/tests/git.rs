@@ -1992,3 +1992,42 @@ fn branch_context_restores_after_success_and_undo_leaves_head_alone(cx: &mut Tes
     });
     assert_eq!(git_cli(&dir, &["branch", "--show-current"]).trim(), base);
 }
+
+#[gpui_kit::test]
+fn an_automatic_save_after_a_context_checkout_keeps_the_checked_out_file(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir) = repo(&mut rig);
+    set_setting(&rig, ide_workspace::settings::SettingsScope::Project, "vcs.restoreBranchContext", "true");
+    let base = git.read_with(&rig.cx, |g, _| g.branch_name().unwrap().to_owned());
+    git_cli(&dir, &["checkout", "-q", "-b", "other"]);
+    std::fs::write(dir.join("a.txt"), "other\n").unwrap();
+    git_cli(&dir, &["commit", "-qam", "other"]);
+    git_cli(&dir, &["checkout", "-q", &base]);
+    refresh(&mut rig, &git);
+    wait(&mut rig, &git, "the base branch", |g| g.branch_name() == Some(base.as_str()));
+    let ws = rig.ws.clone();
+    rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_file(dir.join("a.txt"), None, window, cx)));
+    rig.until("a.txt", |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some()));
+    let view = ws.read_with(&rig.cx, |w, cx| w.active_editor(cx).unwrap());
+    let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+    rig.cx.update(|window, cx| state.update(cx, |s, cx| s.insert("unsaved ", window, cx)));
+    rig.until("the edit", |cx| view.read_with(cx, |v, _| v.is_dirty()));
+
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.checkout("other".into(), cx)));
+    wait(&mut rig, &git, "the other branch", |g| g.branch_name() == Some("other"));
+    // An operation's automatic save (and so leaving the window or the tab) must not write
+    // the base branch's unsaved text over the file the checkout wrote.
+    let ran = std::rc::Rc::new(std::cell::Cell::new(false));
+    rig.cx.update(|_, cx| {
+        let ran = ran.clone();
+        ws.read(cx).editors().clone().update(cx, |e, cx| e.save_all_then(move |_, _| ran.set(true), cx));
+    });
+    let overlay = ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    let refused = |cx: &mut gpui_kit::VisualTestContext| {
+        overlay.read_with(cx, |o, _| o.log().iter().any(|e| e.text.contains("a.txt changed on disk")))
+    };
+    rig.until("the save to finish", |cx| ran.get() || refused(cx));
+    assert!(!ran.get(), "the operation ran after overwriting the file");
+    assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "other\n");
+    rig.until("the conflict bar", |cx| view.read_with(cx, |v, _| v.is_dirty() && v.conflict.is_some()));
+}

@@ -44,8 +44,9 @@ fn empty() -> Session {
     }
 }
 
-/// Drop missing and out-of-project files, preserving the active tab and pane indices as tabs
-/// disappear. A dirty deleted file is already open and can still be placed in its saved pane.
+/// Drop missing files and project paths that resolve outside the project, preserving the active tab
+/// and pane indices as tabs disappear. A file opened from outside the project stays while it exists.
+/// A dirty deleted file is already open and can still be placed in its saved pane.
 fn prepare(mut snapshot: Session, root: &Path, dirty: &HashSet<PathBuf>) -> (Option<Session>, Vec<String>) {
     let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let mut missing = vec![];
@@ -61,9 +62,11 @@ fn prepare(mut snapshot: Session, root: &Path, dirty: &HashSet<PathBuf>) -> (Opt
             if !unique.insert(s.clone()) {
                 return false;
             }
-            if p.starts_with(root)
+            let inside = p.starts_with(root);
+            if p.is_absolute()
                 && !p.components().any(|c| c == std::path::Component::ParentDir)
-                && (dirty.contains(p) || p.is_file() && p.canonicalize().is_ok_and(|p| p.starts_with(&canonical)))
+                && (dirty.contains(p)
+                    || p.is_file() && (!inside || p.canonicalize().is_ok_and(|p| p.starts_with(&canonical))))
             {
                 kept.insert(s.clone());
                 true
@@ -385,6 +388,30 @@ mod tests {
         let (none, missing) = prepare(session.clone(), &root, &HashSet::new());
         assert!(none.is_none() && missing.contains(&name));
         assert_eq!(prepare(session.clone(), &root, &HashSet::from([file])).0, Some(session));
+    }
+
+    #[test]
+    fn an_existing_file_outside_the_project_is_kept_and_a_missing_one_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let (inner, outer, gone) = (root.join("in.txt"), dir.path().join("notes.txt"), dir.path().join("gone.txt"));
+        std::fs::write(&inner, "in").unwrap();
+        std::fs::write(&outer, "out").unwrap();
+        let names = [&inner, &outer, &gone].map(|p| p.display().to_string());
+        let mut session = empty();
+        session.layout = Layout::Pane { tabs: names.to_vec(), active: 1 };
+        for name in &names {
+            session.files.insert(name.clone(), View { head: 1, anchor: 1, top_line: 0 });
+        }
+        let (kept, missing) = prepare(session, &root, &HashSet::new());
+        let kept = kept.unwrap();
+        assert_eq!(kept.layout, Layout::Pane { tabs: names[..2].to_vec(), active: 1 });
+        assert_eq!(
+            kept.files.keys().cloned().collect::<HashSet<_>>(),
+            HashSet::from([names[0].clone(), names[1].clone()])
+        );
+        assert_eq!(missing, [names[2].clone()]);
     }
 
     #[test]
