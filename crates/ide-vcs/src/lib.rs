@@ -1086,12 +1086,12 @@ mod write;
 
 pub use backend::{Backend, BackendProvider};
 pub use cherry_pick_plan::CherryPickOptions;
-#[cfg(target_os = "linux")]
-pub use cli::git_http_transport;
 pub use cli::{
     GitCommandObserver, askpass_env, detected_git_executable, filter_overrides_from, git_version, restrict,
     set_askpass_env, set_default_git_executable, set_git_command_observer,
 };
+#[cfg(target_os = "linux")]
+pub use cli::{git_http_transport, git_lfs_program};
 pub use diff::build_partial_patch;
 pub use external_diff::{ExternalDiffSide, launch_external_diff};
 pub use github_credential::{github_credential_env, github_unavailable_env, is_github_login};

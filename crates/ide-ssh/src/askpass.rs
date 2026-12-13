@@ -53,29 +53,65 @@ pub fn remembers(prompt: &str) -> bool {
 
 struct Password {
     #[cfg(target_os = "linux")]
-    transport: std::path::PathBuf,
-    prompt: String,
+    transports: Vec<std::path::PathBuf>,
+    prefixes: Vec<String>,
     secret: String,
+}
+
+impl Password {
+    /// The answer to Git's or Git LFS's HTTPS prompt for a repository under one of the prefixes.
+    fn answer(&self, prompt: &str) -> Option<String> {
+        let prompt = prompt.trim();
+        // Git quotes the URL as 'url': and Git LFS as "url".
+        let url = |kind: &str| {
+            let rest = prompt.strip_prefix(kind)?;
+            rest.strip_prefix('\'')
+                .and_then(|r| r.strip_suffix("':"))
+                .or_else(|| rest.strip_prefix('"').and_then(|r| r.strip_suffix('"')))
+        };
+        if let Some(url) = url("Password for ") {
+            return self.prefixes.iter().any(|prefix| under(prefix, url)).then(|| self.secret.clone());
+        }
+        // Git LFS asks for the user name when the URL has none.
+        let (scheme, rest) = url("Username for ")?.split_once("://")?;
+        self.prefixes.iter().find_map(|prefix| {
+            let user = prefix.split_once("://")?.1.split_once('@')?.0;
+            under(prefix, &format!("{scheme}://{user}@{rest}")).then(|| user.to_owned())
+        })
+    }
+}
+
+fn under(prefix: &str, url: &str) -> bool {
+    url.strip_prefix(prefix).is_some_and(|path| {
+        !path.is_empty()
+            && !path.chars().any(char::is_control)
+            && path.split('/').all(|segment| !matches!(segment, "." | ".."))
+    })
 }
 
 static SCOPED: std::sync::LazyLock<Mutex<HashMap<String, Password>>> = std::sync::LazyLock::new(Mutex::default);
 
-/// A password exposed only to one operation's exact Git HTTPS prompt. Git is run
-/// with LC_ALL=C and credential.useHttpPath=true. Dropping the guard on error,
+/// A password exposed only to one operation's Git HTTPS prompts for repositories
+/// on one server, so its submodules and LFS objects there authenticate too. Git is
+/// run with LC_ALL=C and credential.useHttpPath=true. Dropping the guard on error,
 /// cancellation or success revokes the ticket even if Git never asked for it.
 pub struct ScopedPassword(String);
 
 impl ScopedPassword {
-    pub fn new(user_url: &str, secret: String, #[cfg(target_os = "linux")] transport: std::path::PathBuf) -> Self {
+    /// `prefixes`: each `scheme://user@host[:port]/path/`, how every URL the prompt may name starts.
+    pub fn new(
+        prefixes: Vec<String>,
+        secret: String,
+        #[cfg(target_os = "linux")] transports: Vec<std::path::PathBuf>,
+    ) -> Self {
         let ticket = uuid::Uuid::new_v4().to_string();
-        let prompt = format!("Password for '{}':", user_url.trim_end_matches('/'));
         SCOPED.lock().insert(
             ticket.clone(),
             Password {
-                prompt,
+                prefixes,
                 secret,
                 #[cfg(target_os = "linux")]
-                transport,
+                transports,
             },
         );
         Self(ticket)
@@ -83,6 +119,11 @@ impl ScopedPassword {
 
     pub fn env(&self) -> (String, String) {
         (ASKPASS_SCOPE_ENV.to_owned(), self.0.clone())
+    }
+
+    /// Whether Git's `prompt` would get an answer now.
+    pub fn answers(&self, prompt: &str) -> bool {
+        SCOPED.lock().get(&self.0).and_then(|p| p.answer(prompt)).is_some()
     }
 }
 
@@ -92,12 +133,8 @@ impl Drop for ScopedPassword {
     }
 }
 
-fn take_password(ticket: &str, prompt: &str) -> Option<String> {
-    let mut passwords = SCOPED.lock();
-    if passwords.get(ticket)?.prompt != prompt.trim() {
-        return None;
-    }
-    passwords.remove(ticket).map(|p| p.secret)
+fn scoped_answer(ticket: &str, prompt: &str) -> Option<String> {
+    SCOPED.lock().get(ticket)?.answer(prompt)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -216,7 +253,7 @@ fn serve(
         // No fallback to the user's saved passwords or UI for a mismatched operation.
         #[cfg(not(target_os = "linux"))]
         {
-            take_password(&scope, &req.prompt)
+            scoped_answer(&scope, &req.prompt)
         }
         #[cfg(target_os = "linux")]
         {
@@ -304,43 +341,67 @@ pub fn run_helper() -> Option<i32> {
 mod tests {
     use super::*;
 
-    fn sample(url: &str, value: &str) -> ScopedPassword {
+    fn sample(prefix: &str, value: &str) -> ScopedPassword {
         ScopedPassword::new(
-            url,
+            vec![prefix.into()],
             value.into(),
             #[cfg(target_os = "linux")]
-            "/test/git-remote-http".into(),
+            vec!["/test/git-remote-http".into()],
         )
     }
 
     #[test]
-    fn a_scoped_password_is_bound_to_the_exact_operation_and_used_only_once() {
-        let url = "https://oauth2@git.example:8443/team/app.git";
-        let prompt = format!("Password for '{url}': ");
-        let guard = sample(url, "one");
-        let other = sample(url, "two");
+    fn a_scoped_password_answers_only_its_servers_prompts_while_the_operation_runs() {
+        let prompt = |url: &str| format!("Password for '{url}': ");
+        let guard = sample("https://oauth2@git.example:8443/gitlab/", "one");
+        let other = sample("https://oauth2@git.example:8443/gitlab/", "two");
         let (_, ticket) = guard.env();
+        let repo = prompt("https://oauth2@git.example:8443/gitlab/team/app.git");
         for wrong in [
-            prompt.replace("team/", "other/"),
-            prompt.replace("8443", "443"),
-            prompt.replace("git.example", "git.example.com"),
-            prompt.replace("https:", "http:"),
-            prompt.replace("Password", "Username"),
+            repo.replace("8443", "443"),
+            repo.replace("git.example", "git.example.com"),
+            repo.replace("https:", "http:"),
+            repo.replace("oauth2@", "alice@"),
+            repo.replace("/gitlab/", "/other/"),
+            repo.replace("team/", "../"),
+            repo.replace("Password", "Username"),
+            prompt("https://oauth2@git.example:8443/gitlab/"),
+            prompt("https://oauth2@git.example:8443/gitlab"),
         ] {
-            assert_eq!(take_password(&ticket, &wrong), None);
+            assert_eq!(scoped_answer(&ticket, &wrong), None, "{wrong}");
         }
-        assert_eq!(take_password(&ticket, &prompt).as_deref(), Some("one"));
-        assert_eq!(take_password(&ticket, &prompt), None);
+        // The repository, a submodule and LFS objects on the same server, as often as Git asks.
+        for url in [
+            "https://oauth2@git.example:8443/gitlab/team/app.git",
+            "https://oauth2@git.example:8443/gitlab/team/app.git",
+            "https://oauth2@git.example:8443/gitlab/libs/core.git",
+            "https://oauth2@git.example:8443/gitlab/team/app.git/info/lfs",
+        ] {
+            assert_eq!(scoped_answer(&ticket, &prompt(url)).as_deref(), Some("one"));
+        }
+        // Git LFS words its prompts its own way and asks for the user name first.
+        let lfs = "\"https://git.example:8443/gitlab/team/app.git\"";
+        assert_eq!(scoped_answer(&ticket, &format!("Username for {lfs}")).as_deref(), Some("oauth2"));
+        let lfs = lfs.replace("://", "://oauth2@");
+        assert_eq!(scoped_answer(&ticket, &format!("Password for {lfs}")).as_deref(), Some("one"));
+        for wrong in [
+            "Username for \"https://git.example.com/gitlab/team/app.git\"",
+            "Username for \"https://alice@git.example:8443/gitlab/team/app.git\"",
+            "Username for 'https://git.example:8443': ",
+        ] {
+            assert_eq!(scoped_answer(&ticket, wrong), None, "{wrong}");
+        }
         let (_, unused) = other.env();
         drop(other);
-        assert_eq!(take_password(&unused, &prompt), None);
+        assert_eq!(scoped_answer(&unused, &repo), None);
+        drop(guard);
+        assert_eq!(scoped_answer(&ticket, &repo), None);
     }
 
     #[test]
     fn scoped_requests_reach_only_the_intended_git_prompt() {
         let server = AskpassServer::start("helper".into(), Arc::new(|_| panic!("unexpected prompt"))).unwrap();
-        let url = "https://oauth2@git.example:8443/team/app.git";
-        let grant = sample(url, "sample");
+        let grant = sample("https://oauth2@git.example:8443/", "sample");
         let (_, ticket) = grant.env();
         let ask = |token: &str, prompt: &str| {
             let mut stream = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
@@ -357,19 +418,24 @@ mod tests {
             BufReader::new(stream).read_line(&mut line).unwrap();
             serde_json::from_str::<Response>(&line).unwrap().answer
         };
-        let prompt = format!("Password for '{url}': ");
+        let prompt = "Password for 'https://oauth2@git.example:8443/team/app.git': ".to_owned();
         assert_eq!(ask("wrong", &prompt), None);
-        assert_eq!(ask(&server.token, &prompt.replace("app.git", "other.git")), None);
+        assert_eq!(ask(&server.token, &prompt.replace("git.example", "other.example")), None);
         #[cfg(not(target_os = "linux"))]
-        assert_eq!(ask(&server.token, &prompt).as_deref(), Some("sample"));
-        assert_eq!(ask(&server.token, &prompt), None);
+        {
+            assert_eq!(ask(&server.token, &prompt).as_deref(), Some("sample"));
+            assert_eq!(ask(&server.token, &prompt.replace("app.git", "lib.git")).as_deref(), Some("sample"));
+        }
         #[cfg(target_os = "linux")]
         {
             // Even with the operation's ticket and the right prompt, a process
-            // outside Git's HTTP transport cannot claim or consume the password.
+            // outside Git's HTTP transport cannot claim the password.
+            assert_eq!(ask(&server.token, &prompt), None);
             assert!(linux::ask(server.port, &ticket, &prompt).ok().flatten().is_none());
-            assert_eq!(take_password(&ticket, &prompt).as_deref(), Some("sample"));
+            assert_eq!(scoped_answer(&ticket, &prompt).as_deref(), Some("sample"));
         }
+        drop(grant);
+        assert_eq!(ask(&server.token, &prompt), None);
         assert!(server.pending.lock().is_empty());
     }
 

@@ -167,6 +167,16 @@ pub fn git_http_transport(https: bool) -> IdeResult<PathBuf> {
     dir.join(program).canonicalize().map_err(|_| IdeError::unavailable("Git's HTTP transport is unavailable"))
 }
 
+/// Git LFS as Git's filters find it on `PATH`, if installed: it asks for the credentials of LFS objects itself.
+#[cfg(target_os = "linux")]
+pub fn git_lfs_program() -> Option<PathBuf> {
+    let mut cmd = Command::new("git-lfs");
+    ide_core::process::prepare(&mut cmd);
+    let path = cmd.get_envs().find(|(key, _)| *key == "PATH").and_then(|(_, value)| value.map(Into::into));
+    let path = path.or_else(|| std::env::var_os("PATH"))?;
+    std::env::split_paths(&path).map(|dir| dir.join("git-lfs")).find(|p| p.is_file())?.canonicalize().ok()
+}
+
 /// `git --version` of `executable` (or the default / detected one), e.g. `git version 2.44.0`.
 pub fn git_version(executable: Option<&Path>) -> IdeResult<String> {
     let exe = match executable.filter(|p| !p.as_os_str().is_empty()) {

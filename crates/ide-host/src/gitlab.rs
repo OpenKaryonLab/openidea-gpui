@@ -336,10 +336,14 @@ impl GitLab {
     fn git_auth(&self, account: &Account, url: Option<&str>) -> IdeResult<GitAuth> {
         use std::io::Write as _;
         let Some(url) = url else { return Ok(GitAuth::default()) };
-        let url = url.trim_end_matches('/');
-        let mut parsed = url::Url::parse(url).map_err(|_| off_server(url))?;
+        let mut parsed = url::Url::parse(url.trim_end_matches('/')).map_err(|_| off_server(url))?;
         let user = parsed.username().to_owned();
         let _ = parsed.set_username("");
+        // GitLab redirects a project path without `.git` to the one with it, and Git follows no redirect here.
+        if !parsed.path().ends_with(".git") {
+            let path = format!("{}.git", parsed.path());
+            parsed.set_path(&path);
+        }
         if !ide_gitlab::repository_url_on(&account.server, parsed.as_str()) {
             return Err(off_server(url));
         }
@@ -348,41 +352,64 @@ impl GitLab {
             Some(Credential::OAuth { access_token, .. }) => access_token,
             None => return Err(IdeError::not_found("the GitLab credential was removed")),
         };
-        let user_url = if user.is_empty() { url.replacen("://", "://oauth2@", 1) } else { url.to_owned() };
+        let repo = parsed.as_str().to_owned();
+        // The server as Git names it: this operation's submodules and LFS objects there authenticate too.
+        let mut server = parsed.clone();
+        server.set_path(url::Url::parse(&account.server).map_err(|_| off_server(url))?.path());
+        let server = server.as_str().trim_end_matches('/').to_owned();
+        let prefix = |user: &str| format!("{}/", server.replacen("://", &format!("://{user}@"), 1));
+        let mut prefixes = vec![prefix("oauth2")];
+        if !user.is_empty() {
+            let _ = parsed.set_username(&user);
+            if user != "oauth2" {
+                prefixes.push(prefix(&user));
+            }
+        }
         let password = ide_ssh::askpass::ScopedPassword::new(
-            &user_url,
+            prefixes,
             secret,
             #[cfg(target_os = "linux")]
-            ide_vcs::git_http_transport(parsed.scheme() == "https")?,
+            std::iter::once(ide_vcs::git_http_transport(parsed.scheme() == "https")?)
+                .chain(ide_vcs::git_lfs_program())
+                .collect(),
         );
         let mut config = vec![
-            (format!("credential.{url}.helper"), String::new()),
-            (format!("credential.{url}.useHttpPath"), "true".to_owned()),
-            (format!("credential.{url}.username"), "oauth2".to_owned()),
-            (format!("http.{url}.followRedirects"), "false".to_owned()),
-            (format!("http.{url}.sslVerify"), "true".to_owned()),
+            (format!("credential.{server}.helper"), String::new()),
+            (format!("credential.{server}.useHttpPath"), "true".to_owned()),
+            (format!("credential.{server}.username"), "oauth2".to_owned()),
+            (format!("http.{repo}.followRedirects"), "false".to_owned()),
         ];
         let ca_file = if let Some(pem) = &account.ca_pem {
             ide_gitlab::ca_roots(pem)?;
             let mut file = tempfile::NamedTempFile::new()?;
             file.write_all(pem.as_bytes())?;
-            config.push((format!("http.{url}.sslCAInfo"), file.path().to_string_lossy().into_owned()));
             Some(file)
         } else {
             None
         };
+        // The repository's own keys keep it ahead of a more specific setting elsewhere.
+        for scope in [&server, &repo] {
+            config.push((format!("http.{scope}.sslVerify"), "true".to_owned()));
+            if let Some(file) = &ca_file {
+                config.push((format!("http.{scope}.sslCAInfo"), file.path().to_string_lossy().into_owned()));
+                // Git for Windows' schannel backend otherwise ignores sslCAInfo.
+                config.push((format!("http.{scope}.schannelUseSSLCAInfo"), "true".to_owned()));
+            }
+        }
         let mut env = vec![password.env(), ("GIT_CONFIG_COUNT".into(), config.len().to_string())];
         for (i, (key, value)) in config.into_iter().enumerate() {
             env.push((format!("GIT_CONFIG_KEY_{i}"), key));
             env.push((format!("GIT_CONFIG_VALUE_{i}"), value));
         }
-        Ok(GitAuth { env, _password: Some(password), _ca_file: ca_file })
+        Ok(GitAuth { env, url: Some(parsed.into()), _password: Some(password), _ca_file: ca_file })
     }
 }
 
 #[derive(Default)]
 struct GitAuth {
     env: Vec<(String, String)>,
+    /// The repository URL to give Git: the one the ticket and settings name.
+    url: Option<String>,
     _password: Option<ide_ssh::askpass::ScopedPassword>,
     _ca_file: Option<tempfile::NamedTempFile>,
 }
@@ -519,7 +546,7 @@ async fn clone_from(
     host.gitlab.client(&account).await?;
     let auth = host.gitlab.git_auth(&account, (!url.starts_with("file:")).then_some(url))?;
     let recurse_submodules = settings.vcs.git.clone_submodules;
-    let url = url.to_owned();
+    let url = auth.url.clone().unwrap_or_else(|| url.to_owned());
     tokio::task::spawn_blocking(move || {
         ide_vcs::clone_with_env(
             &url,
@@ -628,6 +655,7 @@ pub async fn share(
         return Err(off_server(&url));
     }
     let auth = host.gitlab.git_auth(&account, Some(&url))?;
+    let url = auth.url.clone().unwrap_or(url);
     crate::ops::blocking(move || {
         let repo = match existing {
             Some(repo) => repo,
@@ -677,7 +705,8 @@ pub async fn fetch_merge_request(
             IdeError::not_found(format!("{} is no longer a repository of the project", link.root.display()))
         })?;
     let (refspec, tracking) = merge_request_refspec(&link.remote_name, iid, source_branch, from_fork)?;
-    let remote = link.remote_name;
+    // Over HTTPS from the URL the ticket names; the refspec still updates the remote's branches.
+    let remote = auth.url.clone().unwrap_or(link.remote_name);
     crate::ops::blocking(move || repo.fetch_refspecs_with_env(&remote, &[refspec], auth.env(), &cancel, &|_| {}))
         .await?;
     Ok(tracking)
@@ -906,22 +935,36 @@ mod tests {
         assert!(gl.account("a").is_none());
     }
 
-    #[test]
-    fn git_gets_a_single_request_ticket_scoped_to_the_repository() {
-        use_memory_store();
-        let dir = tempfile::tempdir().unwrap();
-        let gl = GitLab::new(dir.path());
-        let a = Account {
-            id: "x".into(),
-            server: "https://gl.example/gitlab".into(),
+    fn token_account(id: &str, server: &str, ca_pem: Option<&str>) -> Account {
+        Account {
+            id: id.into(),
+            server: server.into(),
             username: "u".into(),
             name: String::new(),
             avatar_url: None,
             auth: AuthMethod::Token,
             scopes: vec![],
-            ca_pem: None,
+            ca_pem: ca_pem.map(str::to_owned),
             oauth_app_id: None,
-        };
+        }
+    }
+
+    /// The `GIT_CONFIG_*` settings of `auth`, by key.
+    fn git_config(auth: &GitAuth) -> BTreeMap<String, String> {
+        let env: BTreeMap<_, _> = auth.env().iter().cloned().collect();
+        (0..env["GIT_CONFIG_COUNT"].parse().unwrap())
+            .map(|i: usize| {
+                (env[&format!("GIT_CONFIG_KEY_{i}")].clone(), env[&format!("GIT_CONFIG_VALUE_{i}")].clone())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn git_gets_a_ticket_and_settings_for_the_accounts_server_only() {
+        use_memory_store();
+        let dir = tempfile::tempdir().unwrap();
+        let gl = GitLab::new(dir.path());
+        let a = token_account("x", "https://gl.example/gitlab", None);
         let url = "https://gl.example/gitlab/team/app.git";
         assert!(gl.git_auth(&a, Some(url)).is_err());
         gl.save(a.clone(), &Credential::Token { token: "glpat-sample".into() }).unwrap();
@@ -933,13 +976,180 @@ mod tests {
         let auth = gl.git_auth(&a, Some(url)).unwrap();
         let env: BTreeMap<_, _> = auth.env().iter().cloned().collect();
         assert!(!env[ide_core::process::ASKPASS_SCOPE_ENV].is_empty());
-        assert_eq!(env["GIT_CONFIG_KEY_0"], format!("credential.{url}.helper"));
-        assert!(env["GIT_CONFIG_VALUE_0"].is_empty());
-        assert_eq!(env["GIT_CONFIG_KEY_4"], format!("http.{url}.sslVerify"));
-        assert_eq!(env["GIT_CONFIG_VALUE_4"], "true");
+        let config = git_config(&auth);
+        let server = "https://gl.example/gitlab";
+        assert_eq!(config[&format!("credential.{server}.helper")], "");
+        assert_eq!(config[&format!("credential.{server}.useHttpPath")], "true");
+        assert_eq!(config[&format!("credential.{server}.username")], "oauth2");
+        assert_eq!(config[&format!("http.{url}.followRedirects")], "false");
+        for scope in [server, url] {
+            assert_eq!(config[&format!("http.{scope}.sslVerify")], "true");
+        }
         for value in env.values() {
             assert!(!value.contains("glpat-") && !value.contains("Basic ") && !value.contains("extraHeader"));
         }
+        let password = auth._password.as_ref().unwrap();
+        assert!(password.answers("Password for 'https://oauth2@gl.example/gitlab/team/app.git': "));
+        assert!(password.answers("Password for 'https://oauth2@gl.example/gitlab/libs/core.git': "));
+        assert!(!password.answers("Password for 'https://oauth2@gl.example/other/app.git': "));
+        assert!(!password.answers("Password for 'https://oauth2@gl.example.com/gitlab/team/app.git': "));
+    }
+
+    #[test]
+    fn a_project_path_without_git_is_given_to_git_with_it() {
+        use_memory_store();
+        let dir = tempfile::tempdir().unwrap();
+        let gl = GitLab::new(dir.path());
+        let a = token_account("x", "https://gl.example", None);
+        gl.save(a.clone(), &Credential::Token { token: "glpat-sample".into() }).unwrap();
+        for (given, used) in [
+            ("https://gl.example/team/app", "https://gl.example/team/app.git"),
+            ("https://gl.example/team/app/", "https://gl.example/team/app.git"),
+            ("https://gl.example/team/app.wiki", "https://gl.example/team/app.wiki.git"),
+            ("https://alice@gl.example/team/app", "https://alice@gl.example/team/app.git"),
+        ] {
+            let auth = gl.git_auth(&a, Some(given)).unwrap();
+            assert_eq!(auth.url.as_deref(), Some(used));
+            let repo = used.replace("alice@", "");
+            assert_eq!(git_config(&auth)[&format!("http.{repo}.followRedirects")], "false");
+            let user = if given.contains("alice@") { "alice" } else { "oauth2" };
+            let prompt = format!("Password for '{}': ", repo.replace("://", &format!("://{user}@")));
+            assert!(auth._password.as_ref().unwrap().answers(&prompt), "{prompt}");
+        }
+    }
+
+    // Git for Windows' schannel backend reads sslCAInfo only when asked to.
+    #[test]
+    fn a_private_ca_is_also_used_by_schannel() {
+        const CA: &str = "-----BEGIN CERTIFICATE-----
+MIIBezCCASGgAwIBAgIUC3tgkUGjPYjqaDYrhKBtgzVFDh4wCgYIKoZIzj0EAwIw
+EjEQMA4GA1UEAwwHdGVzdC1jYTAgFw0yNjEyMTMwODAyMjFaGA8yMTI2MTExOTA4
+MDIyMVowEjEQMA4GA1UEAwwHdGVzdC1jYTBZMBMGByqGSM49AgEGCCqGSM49AwEH
+A0IABGvQKkqvQPEdQIxPOuj+n1+WeFjYrOorYoNuXfA/sKx/qmMB7kZViscVND+r
+hwi/B9jLbN1cvJ3IATUBnMIok6OjUzBRMB0GA1UdDgQWBBS7ZzJQavWc85NH5EmY
+H7/EHbygfjAfBgNVHSMEGDAWgBS7ZzJQavWc85NH5EmYH7/EHbygfjAPBgNVHRMB
+Af8EBTADAQH/MAoGCCqGSM49BAMCA0gAMEUCIBCc2Pyri8Zudt5OcThYPnqjGN3G
+B/IH5NMS4kiErbD5AiEA4Wk0F+vxMVJd7sengAP1g8tF/qxaLfK1xNwN8AVElc8=
+-----END CERTIFICATE-----
+";
+        use_memory_store();
+        let dir = tempfile::tempdir().unwrap();
+        let gl = GitLab::new(dir.path());
+        let a = token_account("ca", "https://gl.example", Some(CA));
+        gl.save(a.clone(), &Credential::Token { token: "glpat-sample".into() }).unwrap();
+        let url = "https://gl.example/team/app.git";
+        let auth = gl.git_auth(&a, Some(url)).unwrap();
+        let config = git_config(&auth);
+        for scope in ["https://gl.example", url] {
+            assert_eq!(std::fs::read_to_string(&config[&format!("http.{scope}.sslCAInfo")]).unwrap(), CA);
+            assert_eq!(config[&format!("http.{scope}.schannelUseSSLCAInfo")], "true");
+        }
+    }
+
+    /// The credential Git asks for a submodule or LFS objects on the account's server, as Git words it.
+    #[cfg(unix)]
+    #[test]
+    fn git_asks_the_ticket_for_other_repositories_on_the_server_only() {
+        use std::io::Write as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        use_memory_store();
+        let dir = tempfile::tempdir().unwrap();
+        let gl = GitLab::new(dir.path());
+        let a = token_account("x", "https://gl.example/gitlab", None);
+        gl.save(a.clone(), &Credential::Token { token: "glpat-sample".into() }).unwrap();
+        let auth = gl.git_auth(&a, Some("https://gl.example/gitlab/team/app.git")).unwrap();
+        // Answers each prompt with the prompt itself.
+        let askpass = dir.path().join("askpass");
+        std::fs::write(&askpass, "#!/bin/sh\nprintf '%s\\n' \"$1\"\n").unwrap();
+        std::fs::set_permissions(&askpass, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let fill = |url: &str| {
+            let mut git = std::process::Command::new("git")
+                .args(["credential", "fill"])
+                .current_dir(dir.path())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("GIT_ASKPASS", &askpass)
+                .env("LC_ALL", "C")
+                .envs(auth.env().iter().map(|(k, v)| (k, v)))
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            writeln!(git.stdin.take().unwrap(), "url={url}\n").unwrap();
+            let out = git.wait_with_output().unwrap();
+            assert!(out.status.success());
+            let out = String::from_utf8(out.stdout).unwrap();
+            out.lines().find_map(|l| l.strip_prefix("password=")).unwrap().to_owned()
+        };
+        let password = auth._password.as_ref().unwrap();
+        for url in ["https://gl.example/gitlab/libs/core.git", "https://gl.example/gitlab/team/app.git/info/lfs"] {
+            let prompt = fill(url);
+            assert_eq!(prompt, format!("Password for '{}': ", url.replace("://", "://oauth2@")));
+            assert!(password.answers(&prompt), "{prompt}");
+        }
+        assert!(!password.answers(&fill("https://other.example/gitlab/libs/core.git")));
+    }
+
+    /// GitLab answers a project path without `.git` with a redirect, which Git does not follow with the account.
+    #[tokio::test]
+    async fn a_clone_from_a_project_path_without_git_needs_no_redirect() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use_memory_store();
+        let dir = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(dir.path()).unwrap();
+        let host = Host::new(crate::HostConfig::for_test(&base));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let requests = std::sync::Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let seen = requests.clone();
+        tokio::spawn(async move {
+            // An empty repository, as GitLab serves it.
+            let pkt = |s: &str| format!("{:04x}{s}", s.len() + 4);
+            let refs = format!(
+                "{}0000{}0000",
+                pkt("# service=git-upload-pack\n"),
+                pkt(&format!("{} capabilities^{{}}\0agent=test\n", "0".repeat(40)))
+            );
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => request.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let line = String::from_utf8_lossy(&request).lines().next().unwrap_or_default().to_owned();
+                let path = line.split(' ').nth(1).unwrap_or_default().to_owned();
+                seen.lock().push(path.clone());
+                let response = match path.as_str() {
+                    "/team/app/info/refs?service=git-upload-pack" => {
+                        "HTTP/1.1 301 Moved Permanently\r\nLocation: /team/app.git/info/refs?service=git-upload-pack\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
+                    }
+                    "/team/app.git/info/refs?service=git-upload-pack" => format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/x-git-upload-pack-advertisement\r\nCache-Control: no-cache\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{refs}",
+                        refs.len()
+                    ),
+                    _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
+                };
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        host.gitlab
+            .save(token_account("a", &server, None), &Credential::Token { token: "glpat-clone".into() })
+            .unwrap();
+        let dest = base.join("app");
+        let url = format!("{server}/team/app");
+        clone(&host, "a", &url, dest.clone(), CancellationToken::new(), |_| {}).await.unwrap();
+        assert_eq!(*requests.lock(), ["/team/app.git/info/refs?service=git-upload-pack"]);
+        let origin = std::process::Command::new("git")
+            .args(["config", "remote.origin.url"])
+            .current_dir(&dest)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&origin.stdout).trim(), format!("{url}.git"));
     }
 
     /// Generate a throwaway self-signed end-entity certificate for localhost only.
@@ -1032,9 +1242,7 @@ mod tests {
         std::fs::write(&file, "untrusted replacement").unwrap();
         let account = gl.account("local-ca").unwrap();
         let auth = gl.git_auth(&account, Some(&format!("{server}/team/app.git"))).unwrap();
-        let env: BTreeMap<_, _> = auth.env().iter().cloned().collect();
-        assert!(env["GIT_CONFIG_KEY_5"].ends_with(".sslCAInfo"));
-        let temp = PathBuf::from(&env["GIT_CONFIG_VALUE_5"]);
+        let temp = PathBuf::from(&git_config(&auth)[&format!("http.{server}.sslCAInfo")]);
         assert_eq!(std::fs::read_to_string(&temp).unwrap(), ca_pem);
         drop(auth);
         assert!(!temp.exists());

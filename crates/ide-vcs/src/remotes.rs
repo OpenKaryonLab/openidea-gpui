@@ -307,7 +307,12 @@ impl Repo {
         if refspecs.iter().any(|r| r.trim().is_empty() || r.starts_with('-') || r.contains(char::is_whitespace)) {
             return Err(IdeError::invalid("invalid refspec"));
         }
-        let mut args = vec!["fetch", "--progress", "--no-tags", "--", remote];
+        let mut args = Vec::new();
+        // Off Linux a credential ticket's caller is not verified: no hook may redeem it.
+        if env.iter().any(|(key, _)| key == ide_core::process::ASKPASS_SCOPE_ENV) {
+            args.extend(["-c", "core.hooksPath="]);
+        }
+        args.extend(["fetch", "--progress", "--no-tags", "--", remote]);
         args.extend(refspecs.iter().map(String::as_str));
         let env: Vec<(&str, &std::ffi::OsStr)> =
             env.iter().map(|(k, v)| (k.as_str(), std::ffi::OsStr::new(v))).collect();
@@ -352,6 +357,43 @@ mod tests {
                 Remote { name: "upstream/test".into(), url: "C:/Git Remote/app.git".into(), resolved_url: None },
             ]
         );
+    }
+
+    #[test]
+    fn a_fetch_with_a_credential_ticket_runs_no_hook() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git = |cwd: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        };
+        let (origin, work) = (root.join("origin"), root.join("work"));
+        for repo in [&origin, &work] {
+            std::fs::create_dir_all(repo).unwrap();
+            git(repo, &["init", "-q", "-b", "main"]);
+        }
+        git(&origin, &["commit", "-q", "--allow-empty", "-m", "first"]);
+        let hook = work.join(".git/hooks/reference-transaction");
+        std::fs::write(&hook, "#!/bin/sh\necho ran >> hook-ran\n").unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let repo = Repo::discover(&work).unwrap().unwrap();
+        repo.set_execution_allowed(true);
+        let source = origin.to_string_lossy().into_owned();
+        let fetch = |to: &str, env: &[(String, String)]| {
+            let refspec = format!("+refs/heads/main:refs/remotes/origin/{to}");
+            repo.fetch_refspecs_with_env(&source, &[refspec], env, &CancellationToken::new(), &|_| {}).unwrap();
+        };
+        fetch("plain", &[]);
+        assert!(std::fs::remove_file(work.join("hook-ran")).is_ok(), "the hook runs for an ordinary fetch");
+        fetch("scoped", &[(ide_core::process::ASKPASS_SCOPE_ENV.to_owned(), "ticket".to_owned())]);
+        git(&work, &["rev-parse", "--verify", "-q", "refs/remotes/origin/scoped"]);
+        assert!(!work.join("hook-ran").exists());
     }
 
     #[test]
