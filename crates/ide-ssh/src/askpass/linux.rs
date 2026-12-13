@@ -1,5 +1,5 @@
 //! On Linux a hook can inherit the operation id. Require a local peer that
-//! the kernel identifies as our helper, running for Git's HTTP transport.
+//! the kernel identifies as our helper, running for Git's HTTP transport or Git LFS.
 use super::*;
 use std::io;
 use std::os::linux::net::SocketAddrExt;
@@ -61,10 +61,10 @@ async fn respond(mut socket: tokio::net::UnixStream, transport: PathBuf) -> io::
     let mut line = String::new();
     tokio::io::BufReader::new((&mut socket).take(16 * 1024)).read_line(&mut line).await?;
     let (ticket, prompt): (String, String) = serde_json::from_str(&line)?;
-    if !SCOPED.lock().get(&ticket).is_some_and(|entry| entry.transport == transport) {
+    if !SCOPED.lock().get(&ticket).is_some_and(|entry| entry.transports.contains(&transport)) {
         return Ok(());
     }
-    let answer = take_password(&ticket, &prompt);
+    let answer = scoped_answer(&ticket, &prompt);
     socket.write_all(&serde_json::to_vec(&Response { answer })?).await
 }
 
