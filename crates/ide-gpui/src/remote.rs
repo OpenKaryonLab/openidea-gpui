@@ -793,6 +793,7 @@ mod tests {
     }
 
     /// A host as `openidea-server` runs it, under `base`; call it on a Tokio runtime.
+    #[cfg(unix)]
     fn server_host(base: &std::path::Path) -> (Arc<ide_host::Host>, Arc<std::sync::OnceLock<ide_jsonrpc::Peer>>) {
         let slot = Arc::new(std::sync::OnceLock::new());
         let sink = slot.clone();
@@ -825,6 +826,9 @@ mod tests {
         assert_eq!(prepared.container_folder(), Some(opened.as_path()));
     }
 
+    // The server host runs in this process, on this file system: Windows hosts are not supported, and a Windows
+    // folder is no remote folder (`client::absolute`), as in the tests of `client.rs`.
+    #[cfg(unix)]
     #[gpui_kit::test]
     fn a_save_asked_for_during_a_request_runs_when_it_finishes(cx: &mut TestAppContext) {
         use ide_host::rpc;
