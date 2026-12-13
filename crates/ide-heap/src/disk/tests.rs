@@ -18,6 +18,13 @@ fn dir_with_owner(root: &Path, name: &str, owner: Option<&str>) {
     }
 }
 
+#[cfg(any(unix, windows))]
+#[test]
+fn free_space_is_read_on_unix_and_windows() {
+    let tmp = tempfile::tempdir().unwrap();
+    assert!(free_bytes(tmp.path()).is_some_and(|bytes| bytes > 0));
+}
+
 #[test]
 fn estimates() {
     assert_eq!(capture_need(664_018_520, 20_087_506), 664_018_520 + 106 * 20_087_506 + (1 << 30));
