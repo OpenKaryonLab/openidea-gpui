@@ -1157,7 +1157,7 @@ impl AgentPanel {
                         this.select(Some(id.clone()), cx);
                     },
                     move |this, window, cx| {
-                        if !this.same_project(&project) || this.provider.as_ref() != Some(&provider) {
+                        if !this.same_project(&project) {
                             return;
                         }
                         // Keep a failed submission with the new-task draft. Never merge its
@@ -1282,10 +1282,10 @@ impl AgentPanel {
         let expected = Arc::downgrade(&project);
         let task = self.selected.clone();
         let provider = self.provider.clone();
-        // The Linux file chooser portal treats directory=true as folders only.
+        // Where a chooser picks files or folders but not both (Linux portals, Windows), Folder… asks for folders.
         let chosen = cx.prompt_for_paths(PathPromptOptions {
             files: !folder,
-            directories: folder || !cfg!(target_os = "linux"),
+            directories: folder || cx.can_select_mixed_files_and_dirs(),
             multiple: true,
             prompt: Some("Attach".into()),
         });
@@ -2303,7 +2303,7 @@ impl Render for AgentPanel {
                                         cx.listener(|this, _, window, cx| this.pick_attachments(false, window, cx)),
                                     ),
                             )
-                            .when(cfg!(target_os = "linux"), |d| {
+                            .when(!cx.can_select_mixed_files_and_dirs(), |d| {
                                 d.child(
                                     Button::new("agent-attach-folder")
                                         .debug_selector(|| "agent-attach-folder".into())
