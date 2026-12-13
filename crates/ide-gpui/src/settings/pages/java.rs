@@ -118,8 +118,8 @@ fn missing_jdk_banner() -> Opt {
         let backend = draft.read(cx).backend().clone();
         let root = backend.host.project(&backend.window).ok().map(|p| p.root.clone());
         let found = super::detected(SdkKind::Jdk, root, cx);
-        let java_home = std::env::var_os("JAVA_HOME").is_some_and(|h| !h.is_empty());
-        if !missing_jdk(found.as_deref(), chosen, java_home) {
+        // Detection already checks JAVA_HOME first. A stale environment variable is not a JDK.
+        if !missing_jdk(found.as_deref(), chosen) {
             return div().into_any_element();
         }
         let theme = cx.theme();
@@ -142,9 +142,9 @@ fn missing_jdk_banner() -> Opt {
     })
 }
 
-/// The banner shows once detection finished without a JDK, none is chosen and `JAVA_HOME` is unset.
-fn missing_jdk(found: Option<&[ide_sdk::Sdk]>, chosen: bool, java_home: bool) -> bool {
-    found.is_some_and(<[_]>::is_empty) && !chosen && !java_home
+/// A manually selected Gradle JVM can be outside the directories scanned by SDK detection.
+fn missing_jdk(found: Option<&[ide_sdk::Sdk]>, chosen: bool) -> bool {
+    found.is_some_and(<[_]>::is_empty) && !chosen
 }
 
 #[cfg(test)]
@@ -154,10 +154,9 @@ mod tests {
 
     #[test]
     fn the_banner_waits_for_detection_and_needs_no_jdk_anywhere() {
-        assert!(!missing_jdk(None, false, false), "still detecting");
-        assert!(missing_jdk(Some(&[]), false, false));
-        assert!(!missing_jdk(Some(&[]), true, false), "a Gradle JVM is chosen");
-        assert!(!missing_jdk(Some(&[]), false, true), "JAVA_HOME is set");
+        assert!(!missing_jdk(None, false), "still detecting");
+        assert!(missing_jdk(Some(&[]), false), "no valid JDK detected, including via JAVA_HOME");
+        assert!(!missing_jdk(Some(&[]), true), "a Gradle JVM is chosen");
         let jdk = ide_sdk::Sdk {
             path: std::path::PathBuf::from("/jdk").into(),
             name: "JDK".into(),
@@ -166,7 +165,7 @@ mod tests {
             home: None,
             extra: None,
         };
-        assert!(!missing_jdk(Some(&[jdk]), false, false));
+        assert!(!missing_jdk(Some(&[jdk]), false));
     }
 
     #[test]
