@@ -87,11 +87,11 @@ impl AgentManager {
         self.check_import_trust()?;
         let (task, handle, epoch) = self.register_import(found, true)?;
         if handle.ensure_session(epoch).await.is_err() {
-            let _ = self.delete(&task.id, false).await;
+            let _ = self.delete(&task.id, None).await;
             return Err(IdeError::unavailable("The agent could not load the selected session. Try again."));
         }
         if let Err(error) = self.check_import_trust() {
-            let _ = self.delete(&task.id, false).await;
+            let _ = self.delete(&task.id, None).await;
             return Err(error);
         }
         handle.state.lock().ephemeral = false;

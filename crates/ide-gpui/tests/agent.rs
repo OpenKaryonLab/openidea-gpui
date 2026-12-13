@@ -2421,3 +2421,18 @@ fn comparing_agents_pins_the_commit_and_isolates_edits_and_cancellation(cx: &mut
     }
     assert_eq!(std::fs::read_to_string(checkout).unwrap(), "user draft\n");
 }
+
+#[gpui_kit::test]
+fn handoff_from_a_worktree_task_says_the_new_task_starts_in_the_project_folder(cx: &mut TestAppContext) {
+    let mut a = agent_rig(cx, &[("shared.txt", b"starting point\n")], true);
+    a.update(|p, _, cx| p.set_isolation(ide_agent::Isolation::Worktree, cx));
+    a.wait("the branches", |p| p.branches.is_some());
+    a.new_task("plan");
+    let task = a.task().unwrap();
+    a.wait("the worktree task", |p| p.selected_task().is_some_and(|t| t.status == AgentStatus::Ready));
+    a.update(|p, window, cx| p.review_attempt(window, cx));
+    let worktree = a.read(|p, _| p.review.as_ref().unwrap().worktree.clone());
+    assert!(task.branch.is_some());
+    assert_eq!(worktree, task.branch);
+    a.click_until("agent-review-cancel", "cancelled handoff", |p, _| p.review.is_none());
+}

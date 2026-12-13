@@ -3217,28 +3217,57 @@ impl AgentManager {
         read_changes(&self.shared, move || worktree::removal_preview(&worktrees, &cwd)).await
     }
 
-    /// Forgets the task; with `remove_worktree` also deletes its worktree (the branch stays).
-    pub async fn delete(&self, id: &str, remove_worktree: bool) -> IdeResult<()> {
+    /// Forgets the task; with `remove_worktree`, the files [`Self::worktree_removal_preview`] listed,
+    /// also deletes its worktree (the branch stays), unless the worktree's files changed since then.
+    pub async fn delete(&self, id: &str, remove_worktree: Option<Vec<String>>) -> IdeResult<()> {
         let task = self.task(id)?;
         let comparison = task.state.lock().task.comparison.is_some();
         // The preview may be stale by confirmation. Revalidate ownership, HEAD, index and files
-        // before forgetting the task. Comparisons never use force or recursive fallback removal.
-        if comparison && remove_worktree && !self.remove_idle_worktree(&task, true, true).await? {
+        // before forgetting the task. A clean comparison never uses force or recursive fallback removal.
+        let clean = comparison && remove_worktree.as_ref().is_some_and(Vec::is_empty);
+        if clean && !self.remove_idle_worktree(&task, true, true).await? {
             return Err(IdeError::invalid(
                 "Cannot remove this comparison worktree. Stop the agent and check for changes or keep the folder.",
             ));
         }
-        let live = task.kill();
         let (isolation, cwd, root) = {
-            let s = task.state.lock();
+            let mut s = task.state.lock();
+            if remove_worktree.is_some() && !clean {
+                // Discarding an attempt's listed edits needs it idle; no prompt may start meanwhile.
+                let idle = !s.busy
+                    && s.background_tasks.is_empty()
+                    && !matches!(s.task.status, AgentStatus::Starting | AgentStatus::Running | AgentStatus::NeedsInput);
+                if s.removing_worktree || comparison && !idle {
+                    return Err(IdeError::invalid("Stop the agent before removing this worktree."));
+                }
+                s.removing_worktree = true;
+            }
             (
                 s.task.isolation,
                 s.task.cwd.0.clone(),
                 s.task.project_root.clone().map(|p| p.0).unwrap_or_else(|| self.shared.paths.project_root.clone()),
             )
         };
+        let mut live = task.kill();
         // A copy of the task (a fork) may work in the same worktree.
         let shared = self.tasks.read().values().any(|t| t.id != id && t.state.lock().task.cwd.0 == cwd);
+        let forced = remove_worktree.filter(|_| !clean && !shared && isolation == Isolation::Worktree && cwd.exists());
+        if let Some(previewed) = &forced {
+            // On Windows the agent's processes lock the folder (their working directory,
+            // open files) until they have exited; until then they may also still write.
+            if let Some(peer) = live.take() {
+                let _ = tokio::time::timeout(EXIT_WAIT, peer.exited()).await;
+            }
+            let (worktrees, at) = (self.shared.paths.worktrees_dir.clone(), cwd.clone());
+            let now = read_changes(&self.shared, move || worktree::removal_preview(&worktrees, &at)).await;
+            if !matches!(&now, Ok(files) if files == previewed) {
+                task.state.lock().removing_worktree = false;
+                now?;
+                return Err(IdeError::invalid(
+                    "The worktree's files changed after they were listed. Delete the task again to review them.",
+                ));
+            }
+        }
         self.tasks.write().remove(id);
         task.file.lock().deleted = true;
         let _ = std::fs::remove_file(self.shared.paths.store_dir.join(format!("{id}.json")));
@@ -3253,12 +3282,7 @@ impl AgentManager {
         }
         // The list drops the task now; removing a large worktree's folder can take a while.
         self.shared.emit(AgentEvent::Removed { id: id.to_owned() });
-        if remove_worktree && !comparison && !shared && isolation == Isolation::Worktree && cwd.exists() {
-            // On Windows the agent's processes lock the folder (their working directory,
-            // open files) until they have exited.
-            if let Some(peer) = live {
-                let _ = tokio::time::timeout(EXIT_WAIT, peer.exited()).await;
-            }
+        if forced.is_some() {
             let worktrees = self.shared.paths.worktrees_dir.clone();
             vcs(&self.shared, move || worktree::remove(&root, &worktrees, &cwd)).await?;
         }

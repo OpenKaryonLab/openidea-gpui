@@ -188,19 +188,18 @@ impl AgentPanel {
         }
         let Some(t) = self.task(task).cloned() else { return };
         let worktree = t.isolation == Isolation::Worktree;
-        let can_remove = worktree
-            && files.as_ref().is_some_and(|files| {
-                t.comparison.is_none() || (!super::busy(&t) && t.background.is_empty() && files.is_empty())
-            });
+        // Removal sends the listed files back: the host refuses it when they changed meanwhile.
+        let can_remove =
+            worktree && files.is_some() && (t.comparison.is_none() || (!super::busy(&t) && t.background.is_empty()));
         let body = if worktree {
             let mut text = format!(
                 "Delete \u{201c}{}\u{201d}? Delete keeps the branch {} and the worktree folder.",
                 t.title,
                 t.branch.clone().unwrap_or_default()
             );
-            if t.comparison.is_some() && !can_remove {
-                text.push_str("\n\nOnly an idle comparison with a verified clean worktree can remove its folder.");
-            } else if let Some(files) = files {
+            if t.comparison.is_some() && files.is_some() && !can_remove {
+                text.push_str("\n\nStop this attempt before removing its worktree folder.");
+            } else if let Some(files) = files.clone() {
                 text.push_str("\n\nDelete with Worktree removes the entire folder, including ignored files.");
                 if !files.is_empty() {
                     text.push_str("\n\nUncommitted, untracked and ignored files that will be lost");
@@ -218,11 +217,12 @@ impl AgentPanel {
         };
         let run = |remove_worktree: bool| {
             let (panel, id) = (cx.entity(), t.id.clone());
+            let listed = files.clone().filter(|_| remove_worktree);
             move |_: Option<String>, _: &mut Window, cx: &mut App| {
                 panel.update(cx, |this, cx| {
-                    let call = this.backend.call(cx, move |host, w| async move {
-                        ops::agent::agent_delete(&host, &w, id, remove_worktree).await
-                    });
+                    let call = this
+                        .backend
+                        .call(cx, move |host, w| async move { ops::agent::agent_delete(&host, &w, id, listed).await });
                     this.after(call, |_, _, _| {}, cx);
                 })
             }

@@ -571,6 +571,12 @@ impl Handler for FakeAgent {
     }
 }
 
+/// Deletes `id` with its worktree after listing its files, as confirming the deletion does.
+async fn delete_with_worktree(mgr: &AgentManager, id: &str) -> IdeResult<()> {
+    let listed = mgr.worktree_removal_preview(id).await.unwrap_or_default();
+    mgr.delete(id, Some(listed)).await
+}
+
 fn manager(dir: &Path, agent: Arc<FakeAgent>) -> AgentManager {
     manager_at(dir, &dir.join("models.json"), agent)
 }
@@ -1880,7 +1886,7 @@ async fn shutdown_writes_the_saves_still_waiting_and_a_delete_drops_them() {
     }
     // This runtime runs one thing at a time and nothing has yielded to it: the saves wait.
     assert_eq!(saved_title(&kept_path).as_deref(), Some("kept"));
-    mgr.delete(&gone.id, false).await.unwrap();
+    mgr.delete(&gone.id, None).await.unwrap();
     mgr.shutdown();
     assert_eq!(saved_title(&kept_path).as_deref(), Some("renamed"), "shutdown left the task unsaved");
 
@@ -3092,7 +3098,7 @@ async fn cancelling_resolves_the_open_permission_and_delete_forgets_the_task() {
     assert_eq!(entries.last(), Some(&AgentEntry::Agent { text: "chose none".into() }));
     assert_eq!(mgr.task(&task.id).unwrap().state.lock().task.model.as_deref(), Some("big"), "the agent's default");
 
-    mgr.delete(&task.id, false).await.unwrap();
+    mgr.delete(&task.id, None).await.unwrap();
     assert!(mgr.entries(&task.id, None).is_err());
     assert!(!tmp.path().join("store").join(format!("{}.json", task.id)).exists());
     assert!(
@@ -4530,7 +4536,7 @@ async fn task_project_root_controls_local_and_worktree_repositories() {
         let mut old = serde_json::to_value(&task).unwrap();
         old.as_object_mut().unwrap().remove("projectRoot");
         assert!(serde_json::from_value::<AgentTask>(old).unwrap().project_root.is_none());
-        mgr.delete(&task.id, true).await.unwrap();
+        delete_with_worktree(&mgr, &task.id).await.unwrap();
         if isolation == Isolation::Worktree {
             assert!(!task.cwd.0.exists());
         }
@@ -4863,13 +4869,13 @@ async fn deleting_a_comparison_rechecks_changes_after_preview_and_preserves_the_
     assert!(mgr.worktree_removal_preview(&task.id).await.unwrap().is_empty());
 
     attempt.state.lock().busy = true;
-    assert!(mgr.delete(&task.id, true).await.is_err());
+    assert!(mgr.delete(&task.id, Some(Vec::new())).await.is_err());
     assert!(task.cwd.0.is_dir());
     attempt.state.lock().busy = false;
 
     let edit = task.cwd.0.join("late.txt");
     std::fs::write(&edit, "after preview").unwrap();
-    assert!(mgr.delete(&task.id, true).await.is_err());
+    assert!(mgr.delete(&task.id, Some(Vec::new())).await.is_err());
     assert_eq!(std::fs::read_to_string(&edit).unwrap(), "after preview");
     assert_eq!(mgr.task_snapshot(&task.id).unwrap().cwd, task.cwd);
     std::fs::remove_file(edit).unwrap();
@@ -4877,11 +4883,118 @@ async fn deleting_a_comparison_rechecks_changes_after_preview_and_preserves_the_
     let ignored = task.cwd.0.join("draft.private");
     std::fs::write(&ignored, "ignored user draft").unwrap();
     assert_eq!(mgr.worktree_removal_preview(&task.id).await.unwrap(), ["draft.private"]);
-    assert!(mgr.delete(&task.id, true).await.is_err());
+    assert!(mgr.delete(&task.id, Some(Vec::new())).await.is_err());
     assert_eq!(std::fs::read_to_string(&ignored).unwrap(), "ignored user draft");
     std::fs::remove_file(ignored).unwrap();
 
-    mgr.delete(&task.id, true).await.unwrap();
+    mgr.delete(&task.id, Some(Vec::new())).await.unwrap();
+    assert!(!task.cwd.0.exists());
+    assert!(mgr.task_snapshot(&task.id).is_none());
+    mgr.shutdown();
+}
+
+/// The second attempt gets the first's task settings and permission mode; a retry after the
+/// second failed to prepare reuses the first attempt and its worktree.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn comparing_carries_the_task_settings_and_reuses_a_prepared_first_attempt() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let repo = Checkout::new(Eol::Lf);
+    repo.write("file.txt", "original\n");
+    repo.commit("initial");
+    // FakeAgent answers; the configured command only has to be installed.
+    let command = repo.dir.join("missing-claude");
+    std::fs::write(&command, "").unwrap();
+    std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mgr = manager(&repo.dir, Arc::default());
+    let request = || NewAgentTask {
+        prompt: text("Compare edits"),
+        provider: "claude".into(),
+        config: vec![AgentConfigChoice { id: "mode".into(), value: "code".into() }],
+        mcp_overrides: [("docs".to_owned(), false)].into(),
+        skill_overrides: [("review".to_owned(), ide_core::settings::AgentSkillMode::Off)].into(),
+        ..Default::default()
+    };
+    let prepared = NewAgentTask { isolation: Isolation::Worktree, idle: true, ..request() };
+    let first = mgr.create_with_meta(prepared, Some("A".into()), None, Some("pair".into())).await.unwrap();
+    mgr.task(&first.id).unwrap().set_status(AgentStatus::Failed, Some("Could not prepare claude".into()));
+
+    let attempts = mgr.compare(request(), "claude".into(), None, Some(first.id.clone())).await.unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0].id, first.id);
+    assert_eq!(attempts[1].comparison.as_deref(), Some("pair"));
+    assert_eq!(attempts[1].base_commit, first.base_commit);
+    assert_eq!(std::fs::read_dir(repo.dir.join("worktrees")).unwrap().count(), 2, "no third worktree");
+    for attempt in &attempts {
+        assert_eq!(attempt.mcp_overrides, request().mcp_overrides, "{}", attempt.title);
+        assert_eq!(attempt.skill_overrides, request().skill_overrides, "{}", attempt.title);
+        let wanted = mgr.task(&attempt.id).unwrap().state.lock().wanted.clone();
+        assert!(wanted.iter().any(|c| c.id == "mode" && c.value == "code"), "{}: {wanted:?}", attempt.title);
+    }
+    // A reused attempt is no longer alone: it cannot seed another comparison.
+    assert!(mgr.compare(request(), "claude".into(), None, Some(first.id.clone())).await.is_err());
+    mgr.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_a_worktree_task_refuses_when_its_files_changed_after_the_preview() {
+    let repo = Checkout::new(Eol::Lf);
+    repo.write("file.txt", "original\n");
+    repo.commit("initial");
+    let mgr = manager(&repo.dir, Arc::default());
+    let task = mgr
+        .create(NewAgentTask {
+            prompt: text("Edit"),
+            provider: "claude".into(),
+            isolation: Isolation::Worktree,
+            idle: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    std::fs::write(task.cwd.0.join("draft.txt"), "listed").unwrap();
+    let listed = mgr.worktree_removal_preview(&task.id).await.unwrap();
+    assert_eq!(listed, ["draft.txt"]);
+    let late = task.cwd.0.join("late.txt");
+    std::fs::write(&late, "written after the preview").unwrap();
+    assert!(mgr.delete(&task.id, Some(listed)).await.is_err());
+    assert_eq!(std::fs::read_to_string(&late).unwrap(), "written after the preview");
+    assert!(mgr.task_snapshot(&task.id).is_some());
+
+    let listed = mgr.worktree_removal_preview(&task.id).await.unwrap();
+    assert_eq!(listed, ["draft.txt", "late.txt"]);
+    mgr.delete(&task.id, Some(listed)).await.unwrap();
+    assert!(!task.cwd.0.exists());
+    assert!(mgr.task_snapshot(&task.id).is_none());
+    mgr.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_idle_comparison_attempt_discards_exactly_the_listed_edits() {
+    let repo = Checkout::new(Eol::Lf);
+    repo.write("file.txt", "original\n");
+    repo.commit("initial");
+    let mgr = manager(&repo.dir, Arc::default());
+    let request = NewAgentTask {
+        prompt: text("Compare edits"),
+        provider: "claude".into(),
+        isolation: Isolation::Worktree,
+        idle: true,
+        ..Default::default()
+    };
+    let task = mgr.create_with_meta(request, None, None, Some("pair".into())).await.unwrap();
+    std::fs::write(task.cwd.0.join("file.txt"), "attempt\n").unwrap();
+    let listed = mgr.worktree_removal_preview(&task.id).await.unwrap();
+    assert_eq!(listed, ["file.txt"]);
+
+    let attempt = mgr.task(&task.id).unwrap();
+    attempt.state.lock().busy = true;
+    assert!(mgr.delete(&task.id, Some(listed.clone())).await.is_err());
+    attempt.state.lock().busy = false;
+    assert!(mgr.delete(&task.id, Some(Vec::new())).await.is_err(), "an edited attempt is not clean");
+    assert_eq!(std::fs::read_to_string(task.cwd.0.join("file.txt")).unwrap(), "attempt\n");
+
+    mgr.delete(&task.id, Some(listed)).await.unwrap();
     assert!(!task.cwd.0.exists());
     assert!(mgr.task_snapshot(&task.id).is_none());
     mgr.shutdown();
@@ -4988,7 +5101,7 @@ async fn delete_running_agent(no_load: bool) {
         );
     }
 
-    mgr.delete(&task.id, true).await.unwrap();
+    delete_with_worktree(&mgr, &task.id).await.unwrap();
     assert!(!task.cwd.0.exists());
     // Killed and reaped: not even a zombie is left.
     #[cfg(unix)]
@@ -5434,7 +5547,7 @@ async fn rolling_back_restores_the_start_of_the_task_and_keeps_the_users_own_edi
     assert_eq!(read("later.txt"), "mine\n", "not the task's to roll back");
     assert!(changed(&mgr, &task.id).await.is_empty());
 
-    mgr.delete(&task.id, false).await.unwrap();
+    mgr.delete(&task.id, None).await.unwrap();
     assert!(!dir.join("store").join(format!("{}.before", task.id)).exists());
 }
 
@@ -5756,7 +5869,7 @@ async fn the_last_turn_lists_and_rolls_back_only_its_own_changes() {
             let whole: Vec<String> = changed(&mgr, &task.id).await;
             assert!(["a.txt", "one.txt"].iter().all(|f| whole.iter().any(|w| w == f)), "{case}: {whole:?}");
 
-            mgr.delete(&task.id, true).await.unwrap();
+            delete_with_worktree(&mgr, &task.id).await.unwrap();
             assert!(!repo.dir.join("store").join(format!("{}.turn", task.id)).exists(), "{case}");
         }
     }
@@ -5824,7 +5937,7 @@ async fn rolling_back_to_a_message_puts_back_the_files_as_it_was_sent() {
         assert!(mgr.task(&task.id).unwrap().state.lock().history.turns.is_empty(), "{case}");
         let left = std::fs::read_dir(repo.dir.join("store").join(format!("{}.turn", task.id)));
         assert!(left.map_or(true, |mut d| d.next().is_none()), "{case}: no copies left");
-        mgr.delete(&task.id, true).await.unwrap();
+        delete_with_worktree(&mgr, &task.id).await.unwrap();
     }
 }
 
@@ -5969,7 +6082,7 @@ async fn a_commit_made_in_the_last_turn_is_among_its_changes() {
     mgr.rollback_changes(&task.id, None, AgentChangesView::LastTurn).await.unwrap();
     assert_eq!(std::fs::read_to_string(cwd.join("a.txt")).unwrap(), "base\n");
     assert!(!cwd.join("new.txt").exists());
-    mgr.delete(&task.id, true).await.unwrap();
+    delete_with_worktree(&mgr, &task.id).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -6593,7 +6706,7 @@ async fn per_session_memory_overrides_deliver_across_claude_codex_copilot_acp_cu
         assert_eq!(method, "session/fork");
         assert_eq!(payload.unwrap()["autoMemory"], "off");
     }
-    mgr.delete(&claude_task.id, false).await.unwrap();
+    mgr.delete(&claude_task.id, None).await.unwrap();
     assert!(!memory::farm_dir(&mgr.shared.paths.store_dir, &claude_task.id).exists());
 
     // 2. Codex, Copilot, Cursor (ACP), and Hermes (ACP) each receive their normalized `_meta.openidea.memory`.

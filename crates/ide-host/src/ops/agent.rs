@@ -526,7 +526,8 @@ pub async fn agent_create(host: &Host, window: &str, request: NewAgentTask) -> I
     project.agents.create(request).await
 }
 
-/// Starts two independent worktree attempts at the same revision.
+/// Starts two independent worktree attempts at the same revision; `first` reuses the prepared
+/// attempt returned alone when the second could not be prepared.
 #[command(trust = trusted)]
 pub async fn agent_compare(
     host: &Host,
@@ -534,10 +535,11 @@ pub async fn agent_compare(
     request: NewAgentTask,
     other: String,
     model: Option<ide_agent::AgentConfigChoice>,
+    first: Option<String>,
 ) -> IdeResult<Vec<AgentTask>> {
     let project = host.project(window)?;
     project.require_trust()?;
-    project.agents.compare(request, other, model).await
+    project.agents.compare(request, other, model, first).await
 }
 
 /// Starts a fresh task. The reviewed message is the only transferred context.
@@ -827,8 +829,15 @@ pub async fn agent_worktree_removal_preview(host: &Host, window: &str, task: Str
     }
 }
 
+/// With `remove_worktree`, the files `agent_worktree_removal_preview` listed: the worktree is
+/// removed too, unless its files changed since.
 #[command(trust = trusted)]
-pub async fn agent_delete(host: &Host, window: &str, task: String, remove_worktree: bool) -> IdeResult<()> {
+pub async fn agent_delete(
+    host: &Host,
+    window: &str,
+    task: String,
+    remove_worktree: Option<Vec<String>>,
+) -> IdeResult<()> {
     host.require_trust_if_project(window)?;
     match host.automations.authorized_local_manager(host, window, &task, true)? {
         Some(mgr) => mgr.delete(&task, remove_worktree).await,
