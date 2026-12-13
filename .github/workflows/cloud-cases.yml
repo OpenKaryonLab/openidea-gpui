@@ -126,3 +126,64 @@ jobs:
           git log -1 --format='main at %h %s'
           CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" \
             cargo test --locked -p ide-host --test vcs_roots patches_read_and_write_the_requested_repository -- --exact
+
+  # main's CI runs no tests on macOS or Windows. These are the tests that fail on this branch there and
+  # also exist on main: each runs once on main, on the same runner image, to tell old failures from new.
+  main-compare:
+    name: ${{ matrix.os }} failing tests on main
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            cache: ci-macos
+            tests: |
+              ide-gpui --lib instance::tests::a_launch_with_another_runtime_folder_still_finds_the_first
+              ide-gpui --test=agent memory_is_listed_set_off_added_promoted_and_deleted
+              ide-gpui --test=diff2 the_ignore_whitespace_switch_takes_the_stage_buttons_away
+              ide-gpui --test=gototest cmd_shift_t_goes_from_a_kotlin_class_to_its_test_and_back
+              ide-gpui --test=gototest create_test_writes_nothing_through_a_test_root_that_leads_out_of_the_project
+              ide-gpui --test=gototest in_rust_the_key_reaches_the_tests_module_and_the_tests_folder
+              ide-gpui --test=gototest python_goes_to_its_test_and_back_and_create_test_extends_the_test_file
+              ide-gpui --test=gototest ruby_goes_between_classes_and_tests_and_create_test_writes_a_minitest_test
+              ide-gpui --test=imagediff a_deleted_or_added_image_shows_one_side_only
+              ide-gpui --test=look the_splash_screen_closes_when_the_window_paints
+              ide-gpui --test=nav cmd_b_on_a_catalog_accessor_of_a_build_without_settings_opens_its_alias
+              ide-gpui --test=showdoc a_shown_document_opens_with_its_range_selected
+              ide-gpui --test=submodules both_repositories_are_listed_and_each_commits_its_own_files
+              ide-gpui --test=debug attach_to_process_lists_filters_and_stops_a_running_rust_program_and_drops_one_that_exits
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          path: main
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: ${{ matrix.cache }}
+          save-cache: "false"
+      - name: Test tools
+        run: rustup component add rust-analyzer rust-src
+      - name: The listed tests on main
+        working-directory: main
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+          TESTS: ${{ matrix.tests }}
+        run: |
+          git log -1 --format='main at %h %s'
+          echo "### main at $(git rev-parse --short HEAD) on $RUNNER_OS" >> "$GITHUB_STEP_SUMMARY"
+          status=0
+          while read -r pkg target name; do
+            [ -n "$pkg" ] || continue
+            echo "::group::$pkg $target $name"
+            if cargo test --locked -p "$pkg" "$target" "$name" -- --exact; then result=passed; else result=FAILED; status=1; fi
+            echo "::endgroup::"
+            echo "$result $pkg $target $name"
+            echo "- **$result** \`$pkg $target $name\`" >> "$GITHUB_STEP_SUMMARY"
+          done <<< "$TESTS"
+          exit "$status"
