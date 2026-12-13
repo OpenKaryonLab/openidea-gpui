@@ -490,7 +490,11 @@ impl Git {
         self.exec("Staging\u{2026}", task, cx, |_, (), _| {});
     }
 
-    pub fn unstage(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+    pub fn unstage(&mut self, mut paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        // Unstaging only the new name of a staged rename would leave the old name staged as deleted.
+        let renamed = self.changes.iter().filter(|c| c.staged.is_some() && paths.contains(&c.path.0));
+        let old: Vec<PathBuf> = renamed.filter_map(renamed_from).filter(|old| !paths.contains(old)).collect();
+        paths.extend(old);
         let task =
             self.backend.call_trusted(cx, move |host, w| async move { vcs::vcs_unstage(&host, &w, paths).await });
         self.exec("Unstaging\u{2026}", task, cx, |_, (), _| {});
