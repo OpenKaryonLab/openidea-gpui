@@ -168,7 +168,8 @@ fn debug_to(rig: &mut Rig, config: ide_run::RunConfig, file: &Path, line: u32) {
     }
     let location = dbg.read_with(&rig.cx, |d, _| d.location());
     let frames = dbg.read_with(&rig.cx, |d, _| d.frames());
-    assert_eq!(location, Some((file.to_path_buf(), line)), "{frames:?}");
+    let console = dbg.read_with(&rig.cx, |d, _| d.console_text());
+    assert_eq!(location, Some((file.to_path_buf(), line)), "{frames:?}\n{console}");
     rig.cx.update(|_, cx| dbg.update(cx, |d, cx| d.stop(cx)));
     let d = dbg.clone();
     rig.until("the session to end", |cx| d.read_with(cx, |d, _| !d.is_live()));

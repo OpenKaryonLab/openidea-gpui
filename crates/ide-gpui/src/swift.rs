@@ -487,7 +487,11 @@ fn test_launch_on(rc: &RunConfig, cwd: &str, adapter: &str, macos: bool) -> Resu
     } else if let Some(selection) = rc.extras.params.get(XCTEST) {
         args.push(selection.clone());
     }
-    let env: Vec<String> = rc.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    let mut vars = rc.env.clone();
+    if macos && swift_testing {
+        helper_env(&mut vars, xcrun_platform().as_deref());
+    }
+    let env: Vec<String> = vars.iter().map(|(k, v)| format!("{k}={v}")).collect();
     let mut extra = serde_json::json!({});
     if adapter == "lldb-dap" {
         extra["env"] = serde_json::json!(env);
@@ -522,9 +526,33 @@ fn test_launch_on(rc: &RunConfig, cwd: &str, adapter: &str, macos: bool) -> Resu
         program: Some(program),
         args,
         cwd: Some(PathBuf::from(cwd).into()),
-        env: rc.env.clone(),
+        env: vars,
         extra_json: Some(extra.to_string()),
     })
+}
+
+/// What `swift test` adds for the Swift Testing helper on macOS: the macOS platform's developer frameworks and
+/// libraries (Testing, XCTest), which the test binary the helper dlopens links against.
+fn helper_env(vars: &mut std::collections::BTreeMap<String, String>, platform: Option<&Path>) {
+    let Some(platform) = platform else { return };
+    for (key, dir) in
+        [("DYLD_FRAMEWORK_PATH", "Developer/Library/Frameworks"), ("DYLD_LIBRARY_PATH", "Developer/usr/lib")]
+    {
+        let dir = platform.join(dir).to_string_lossy().into_owned();
+        let value = match vars.get(key).filter(|v| !v.is_empty()) {
+            Some(own) => format!("{own}:{dir}"),
+            None => dir,
+        };
+        vars.insert(key.to_owned(), value);
+    }
+}
+
+/// `xcrun --sdk macosx --show-sdk-platform-path`: the macOS platform of the selected Xcode.
+fn xcrun_platform() -> Option<PathBuf> {
+    let out =
+        std::process::Command::new("xcrun").args(["--sdk", "macosx", "--show-sdk-platform-path"]).output().ok()?;
+    let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (out.status.success() && !path.is_empty()).then(|| PathBuf::from(path))
 }
 
 fn which(tool: &str) -> Option<PathBuf> {
@@ -825,6 +853,24 @@ func launch() {}"#;
             arguments["args"][1],
             "/tmp/swift-build/release/TallyPackageTests.xctest/Contents/MacOS/TallyPackageTests"
         );
+    }
+
+    #[test]
+    fn the_swift_testing_helper_gets_the_platform_frameworks_after_the_configurations_own_paths() {
+        let platform = Path::new("/X.app/Contents/Developer/Platforms/MacOSX.platform");
+        let mut vars = std::collections::BTreeMap::from([("DYLD_LIBRARY_PATH".to_owned(), "/mine".to_owned())]);
+        helper_env(&mut vars, Some(platform));
+        assert_eq!(
+            vars["DYLD_FRAMEWORK_PATH"],
+            "/X.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/Frameworks"
+        );
+        assert_eq!(
+            vars["DYLD_LIBRARY_PATH"],
+            "/mine:/X.app/Contents/Developer/Platforms/MacOSX.platform/Developer/usr/lib"
+        );
+        let mut none = std::collections::BTreeMap::new();
+        helper_env(&mut none, None);
+        assert!(none.is_empty());
     }
 
     #[cfg(target_os = "macos")]
