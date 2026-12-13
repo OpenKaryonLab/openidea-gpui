@@ -1858,9 +1858,7 @@ pub(crate) fn open_link(
     let workspace = workspace.clone();
     cx.spawn(async move |cx| {
         let Ok(paths) = found.await else { return };
-        let suffix = target.path.replace('\\', "/");
-        let best = paths.iter().map(|p| p.0.clone()).find(|p| p.to_string_lossy().ends_with(&suffix));
-        if let Some(path) = best.or_else(|| paths.into_iter().next().map(|p| p.0)) {
+        if let Some(path) = links::best_match(paths.into_iter().map(|p| p.0).collect(), &target.path) {
             cx.update(|cx| show(workspace, window, path, pos, cx));
         }
     })

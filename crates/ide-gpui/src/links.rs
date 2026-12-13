@@ -305,6 +305,14 @@ fn is_drive(path: &str) -> bool {
     b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
 }
 
+/// Of `paths`, the files named as `target` ends, the one whose folders `target` names too, else the first. Folders
+/// are compared with `/`, whichever separator the paths and the tool use.
+pub fn best_match(paths: Vec<PathBuf>, target: &str) -> Option<PathBuf> {
+    let suffix = target.replace('\\', "/");
+    let named = paths.iter().position(|p| p.to_string_lossy().replace('\\', "/").ends_with(&suffix));
+    paths.into_iter().nth(named.unwrap_or(0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -369,6 +377,17 @@ mod tests {
         assert_eq!(join(r"C:\proj", r"\x.rs", true), r"C:\x.rs");
         assert_eq!(join(r"C:\", "..", true), r"C:\");
         assert_eq!(join(r"\\host\share\p", r"..\..\a.rs", true), r"\\host\share\a.rs");
+    }
+
+    #[test]
+    fn a_file_found_by_name_is_the_one_in_the_folders_the_output_names() {
+        let found = vec![PathBuf::from(r"C:\p\a\main.rs"), PathBuf::from(r"C:\p\b\main.rs")];
+        assert_eq!(best_match(found.clone(), "b/main.rs"), Some(found[1].clone()));
+        assert_eq!(best_match(found.clone(), r"b\main.rs"), Some(found[1].clone()));
+        assert_eq!(best_match(found.clone(), "c/main.rs"), Some(found[0].clone()));
+        let found = vec![PathBuf::from("/p/a/main.rs"), PathBuf::from("/p/b/main.rs")];
+        assert_eq!(best_match(found.clone(), "b/main.rs"), Some(found[1].clone()));
+        assert_eq!(best_match(Vec::new(), "b/main.rs"), None);
     }
 
     /// The real platform: on Windows a run directory or a tree folder keeps its drive.
