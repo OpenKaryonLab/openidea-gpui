@@ -363,6 +363,7 @@ fn ruby_label(rig: &mut Rig, rubies: &Entity<ide_gpui::rubies::Rubies>) -> Strin
     rubies.read_with(&rig.cx, |r, _| r.status().unwrap().label())
 }
 
+#[cfg(unix)] // the chosen Ruby is a sh script
 #[gpui_kit::test]
 #[ignore = "needs ruby"]
 fn the_status_bar_names_the_project_ruby_and_a_chosen_one_runs_the_project(cx: &mut TestAppContext) {

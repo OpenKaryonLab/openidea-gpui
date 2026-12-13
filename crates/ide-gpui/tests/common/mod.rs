@@ -3,7 +3,7 @@
 use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext, WindowOptions};
 use ide_gpui::backend::{Backend, Dirs};
 use ide_gpui::workspace::Workspace;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub mod dap;
@@ -150,4 +150,44 @@ pub fn rig_opened(
     let ws = rig.ws.clone();
     rig.until("the project", |cx| ws.read_with(cx, |w, _| w.project().is_some()));
     rig
+}
+
+/// Links the directory `link` to `target`: a symlink, on Windows a junction (which needs no privilege).
+pub fn dir_link(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    {
+        let output = std::process::Command::new("cmd")
+            .args(["/D", "/C", "mklink", "/J"])
+            .arg(link.to_string_lossy().replace('/', "\\"))
+            .arg(target.to_string_lossy().replace('/', "\\"))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
+}
+
+/// Recreates the symlink `from` at `to`; on Windows a junction to its directory, or a copy of its file.
+pub fn copy_link(from: &Path, to: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(std::fs::read_link(from).unwrap(), to).unwrap();
+    #[cfg(windows)]
+    if from.is_dir() {
+        let target = from.parent().unwrap().join(std::fs::read_link(from).unwrap());
+        dir_link(&std::path::absolute(target).unwrap(), to);
+    } else {
+        std::fs::copy(from, to).unwrap();
+    }
+}
+
+/// Marks a script executable; Windows has no such bit.
+pub fn make_executable(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }

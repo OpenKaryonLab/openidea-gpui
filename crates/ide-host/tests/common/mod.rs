@@ -21,3 +21,34 @@ pub fn host_config(base: &Path) -> HostConfig {
         project_environment: false,
     }
 }
+
+/// Links the directory `link` to `target`: a symlink, on Windows a junction (which needs no privilege).
+#[allow(dead_code)]
+pub fn dir_link(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    {
+        let output = std::process::Command::new("cmd")
+            .args(["/D", "/C", "mklink", "/J"])
+            .arg(link.to_string_lossy().replace('/', "\\"))
+            .arg(target.to_string_lossy().replace('/', "\\"))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
+}
+
+/// Recreates the symlink `from` at `to`; on Windows a junction to its directory, or a copy of its file.
+#[allow(dead_code)]
+pub fn copy_link(from: &Path, to: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(std::fs::read_link(from).unwrap(), to).unwrap();
+    #[cfg(windows)]
+    if from.is_dir() {
+        let target = from.parent().unwrap().join(std::fs::read_link(from).unwrap());
+        dir_link(&std::path::absolute(target).unwrap(), to);
+    } else {
+        std::fs::copy(from, to).unwrap();
+    }
+}
