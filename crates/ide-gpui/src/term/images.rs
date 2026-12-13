@@ -18,6 +18,8 @@ pub(super) enum Part {
     Text(Vec<u8>),
     Picture(Picture),
     Clear,
+    /// The answer to a Kitty query, written back to the program.
+    Reply(String),
 }
 
 pub(super) struct Picture {
@@ -92,6 +94,14 @@ impl Decoder {
         !self.pending.is_empty()
     }
 
+    /// Inside a Kitty, iTerm2 or Sixel frame, where line breaks (wrapped base64, Sixel bands) are not data.
+    fn in_graphics(&self) -> bool {
+        let p = &self.pending[..];
+        p.starts_with(KITTY)
+            || p.starts_with(ITERM)
+            || p.strip_prefix(DCS).is_some_and(|d| d.iter().find(|b| !b.is_ascii_digit() && **b != b';') == Some(&b'q'))
+    }
+
     pub fn feed(&mut self, input: &[u8]) -> Vec<Part> {
         let mut out = Vec::new();
         let mut ordinary = Vec::new();
@@ -99,6 +109,9 @@ impl Decoder {
         for &b in input {
             if !self.active() && b != 27 {
                 ordinary.push(b);
+                continue;
+            }
+            if matches!(b, b'\n' | b'\r') && self.in_graphics() {
                 continue;
             }
             self.pending.push(b);
@@ -119,12 +132,9 @@ impl Decoder {
                 ordinary.append(&mut self.pending);
                 continue;
             }
-            if p.ends_with(b"\x1b\\") || b == 7 || matches!(b, 0x18 | 0x1a | b'\n' | b'\r') {
+            if p.ends_with(b"\x1b\\") || b == 7 || matches!(b, 0x18 | 0x1a) {
                 let mut control = std::mem::take(&mut self.pending);
                 let discard = std::mem::take(&mut self.dropping);
-                if matches!(b, b'\n' | b'\r') {
-                    ordinary.push(b);
-                }
                 if discard || !matches!(b, 7 | b'\\') || frames >= 32 {
                     self.kitty = None;
                     continue;
@@ -137,9 +147,9 @@ impl Decoder {
                     continue;
                 }
                 control.truncate(control.len() - if b == 7 { 1 } else { 2 });
-                if let Some(picture) = self.picture(&control) {
+                if let Some(part) = self.picture(&control) {
                     out.push(Part::Text(std::mem::take(&mut ordinary)));
-                    out.push(Part::Picture(picture));
+                    out.push(part);
                     frames += 1;
                 }
                 continue;
@@ -158,7 +168,7 @@ impl Decoder {
         out
     }
 
-    fn picture(&mut self, frame: &[u8]) -> Option<Picture> {
+    fn picture(&mut self, frame: &[u8]) -> Option<Part> {
         if let Some(dcs) = frame.strip_prefix(DCS) {
             let n = dcs.iter().position(|b| *b == b'q')?;
             if !dcs[..n].iter().all(|b| b.is_ascii_digit() || *b == b';') {
@@ -166,7 +176,7 @@ impl Decoder {
             }
             let data = &dcs[n + 1..];
             let (w, h) = sixel(data, None)?;
-            return Picture::new(Data::Sixel(data.to_vec()), w, h);
+            return Picture::new(Data::Sixel(data.to_vec()), w, h).map(Part::Picture);
         }
         if let Some(rest) = frame.strip_prefix(ITERM) {
             let (header, payload) = std::str::from_utf8(rest).ok()?.split_once(':')?;
@@ -179,7 +189,7 @@ impl Decoder {
             let mut p = Picture::encoded(STANDARD.decode(payload).ok()?)?;
             p.cols = option("width").and_then(|v| v.parse().ok());
             p.rows = option("height").and_then(|v| v.parse().ok());
-            return Some(p);
+            return Some(Part::Picture(p));
         }
         let (header, payload) = std::str::from_utf8(frame.strip_prefix(KITTY)?).ok()?.split_once(';')?;
         let (key, mut encoded) = self.kitty.take().unwrap_or_else(|| (header.to_owned(), vec![]));
@@ -193,28 +203,48 @@ impl Decoder {
         }
         let value =
             |name: &str| key.split(',').filter_map(|s| s.split_once('=')).find(|(k, _)| *k == name).map(|(_, v)| v);
-        if !matches!(value("a"), None | Some("T")) || !matches!(value("t"), None | Some("d")) || value("o").is_some() {
-            return None;
-        }
-        let bytes = STANDARD.decode(encoded).ok()?;
-        let mut p = match value("f").unwrap_or("32") {
-            "100" => Picture::encoded(bytes)?,
-            f @ ("24" | "32") => {
-                let w = value("s")?.parse().ok()?;
-                let h = value("v")?.parse().ok()?;
-                let channels = if f == "24" { 3 } else { 4 };
-                if !size_ok(w, h) || w * h * channels != bytes.len() {
-                    return None;
-                }
-                Picture::new(Data::Raw(bytes, channels), w, h)?
+        let picture = || {
+            if !matches!(value("t"), None | Some("d")) || value("o").is_some() {
+                return None;
             }
-            _ => return None,
+            let bytes = STANDARD.decode(&encoded).ok()?;
+            let mut p = match value("f").unwrap_or("32") {
+                "100" => Picture::encoded(bytes)?,
+                f @ ("24" | "32") => {
+                    let w = value("s")?.parse().ok()?;
+                    let h = value("v")?.parse().ok()?;
+                    let channels = if f == "24" { 3 } else { 4 };
+                    if !size_ok(w, h) || w * h * channels != bytes.len() {
+                        return None;
+                    }
+                    Picture::new(Data::Raw(bytes, channels), w, h)?
+                }
+                _ => return None,
+            };
+            p.cols = value("c").and_then(|v| v.parse().ok());
+            p.rows = value("r").and_then(|v| v.parse().ok());
+            p.advance = value("C") != Some("1");
+            Some(p)
         };
-        p.cols = value("c").and_then(|v| v.parse().ok());
-        p.rows = value("r").and_then(|v| v.parse().ok());
-        p.advance = value("C") != Some("1");
-        Some(p)
+        match value("a") {
+            None | Some("T") => picture().map(Part::Picture),
+            Some("q") => kitty_reply(&value, picture().is_some()),
+            _ => None,
+        }
     }
+}
+
+/// Kitty answers only a query that names its image, and `q=1` / `q=2` silence OK / every answer.
+fn kitty_reply<'a>(value: &impl Fn(&str) -> Option<&'a str>, ok: bool) -> Option<Part> {
+    let number = |v: &&str| !v.is_empty() && v.len() <= 10 && v.bytes().all(|b| b.is_ascii_digit());
+    let ids = [("i", value("i").filter(number)), ("I", value("I").filter(number))];
+    let ids: Vec<String> = ids.iter().filter_map(|(k, v)| v.map(|v| format!("{k}={v}"))).collect();
+    let quiet = value("q").unwrap_or("0");
+    if ids.is_empty() || quiet == "2" || ok && quiet == "1" {
+        return None;
+    }
+    let message = if ok { "OK" } else { "ENOTSUPPORTED:only direct PNG and RGB(A) data" };
+    Some(Part::Reply(format!("\x1b_G{};{message}\x1b\\", ids.join(","))))
 }
 
 fn number(bytes: &[u8], at: &mut usize) -> Option<usize> {
@@ -323,7 +353,7 @@ mod tests {
                 match part {
                     Part::Picture(picture) => images.push(picture.decode().unwrap()),
                     Part::Text(bytes) => plain.extend(bytes),
-                    Part::Clear => (),
+                    Part::Clear | Part::Reply(_) => (),
                 }
             }
         }
@@ -347,6 +377,42 @@ mod tests {
             assert_eq!(images, [red.clone()]);
             assert_eq!(plain, b"before\x1b[33mafter");
         }
+    }
+
+    #[test]
+    fn line_breaks_inside_frames_are_skipped() {
+        let mut png = Cursor::new(vec![]);
+        let red = RgbaImage::from_pixel(1, 1, image::Rgba([255, 0, 0, 255]));
+        red.write_to(&mut png, ImageFormat::Png).unwrap();
+        let encoded = STANDARD.encode(png.into_inner());
+        let (head, tail) = encoded.split_at(encoded.len() / 2);
+        for frame in [
+            "\x1bPq\r\n#1;2;100;0;0\n@\r\n\x1b\\".to_string(),
+            "\x1b_Ga=T,f=24,s=1,v=1;/w\r\nAA\x1b\\".to_string(),
+            format!("\x1b]1337;File=inline=1:{head}\n{tail}\x07"),
+        ] {
+            let (images, plain) = chunks(format!("before{frame}after\r\n").as_bytes());
+            assert_eq!(images, [red.clone()]);
+            assert_eq!(plain, b"beforeafter\r\n");
+        }
+    }
+
+    #[test]
+    fn kitty_queries_are_answered_and_never_drawn() {
+        let mut d = Decoder::default();
+        let replies = |parts: Vec<Part>| {
+            parts.into_iter().filter_map(|p| if let Part::Reply(r) = p { Some(r) } else { None }).collect::<Vec<_>>()
+        };
+        let parts = d.feed(b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c");
+        assert!(!parts.iter().any(|p| matches!(p, Part::Picture(_))));
+        assert_eq!(replies(parts), ["\x1b_Gi=31;OK\x1b\\"]);
+        assert_eq!(
+            replies(d.feed(b"\x1b_Gi=7,a=q,t=f,f=100;L3RtcA==\x1b\\"))[0],
+            "\x1b_Gi=7;ENOTSUPPORTED:only direct PNG and RGB(A) data\x1b\\"
+        );
+        assert!(replies(d.feed(b"\x1b_Ga=q,s=1,v=1,t=d,f=24;AAAA\x1b\\")).is_empty());
+        assert!(replies(d.feed(b"\x1b_Gi=1,q=1,a=q,s=1,v=1,f=24;AAAA\x1b\\")).is_empty());
+        assert!(replies(d.feed(b"\x1b_Gi=1x,a=q,s=1,v=1,f=24;AAAA\x1b\\")).is_empty());
     }
 
     #[test]

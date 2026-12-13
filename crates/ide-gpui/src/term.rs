@@ -160,6 +160,8 @@ struct InlinePicture {
 pub struct TermView {
     graphics: images::Decoder,
     pictures: Vec<InlinePicture>,
+    /// Painted pictures that left the grid, until their textures leave the GPU atlas.
+    evicted: Vec<Arc<RenderImage>>,
     term: Term<Proxy>,
     parser: Processor,
     events: Rc<RefCell<Vec<Event>>>,
@@ -272,6 +274,11 @@ impl Focusable for TermView {
 impl TermView {
     pub fn new(send: Send_, resized: Resized, line_mode: bool, cx: &mut Context<Self>) -> Self {
         bind_keys(cx);
+        cx.on_release(|this, cx| {
+            this.evict(|_| false);
+            this.release_pictures(None, cx);
+        })
+        .detach();
         let proxy = Proxy::default();
         let config = Config { scrolling_history: SCROLLBACK, ..Config::default() };
         Self {
@@ -280,6 +287,7 @@ impl TermView {
             parser: Processor::new(),
             graphics: images::Decoder::default(),
             pictures: Vec::new(),
+            evicted: Vec::new(),
             send,
             resized,
             line_mode,
@@ -397,21 +405,39 @@ impl TermView {
             let lines = bytes.iter().filter(|b| **b == b'\n').count();
             let capacity = history + self.size().1 as usize;
             if lines >= capacity {
-                self.pictures.clear();
+                self.evict(|_| false);
                 return;
             }
             let Some(moved) =
                 (shift..capacity).take(bytes.len() + 1).find(|&n| cell(self.grid(), last - n as i32) == bottom)
             else {
-                self.pictures.clear();
+                self.evict(|_| false);
                 return;
             };
             shift = moved;
         }
-        self.pictures.retain_mut(|picture| {
+        self.evict(|picture| {
             picture.row -= shift as i32;
             picture.row + picture.rows as i32 > -(history as i32)
         });
+    }
+
+    fn evict(&mut self, mut keep: impl FnMut(&mut InlinePicture) -> bool) {
+        let evicted = &mut self.evicted;
+        self.pictures.retain_mut(|picture| {
+            let kept = keep(picture);
+            if !kept && let Some(image) = picture.image.borrow().clone() {
+                evicted.push(image);
+            }
+            kept
+        });
+    }
+
+    /// `window` is the one being updated, which `App::drop_image` cannot reach on its own.
+    fn release_pictures(&mut self, mut window: Option<&mut Window>, cx: &mut App) {
+        for image in self.evicted.drain(..) {
+            cx.drop_image(image, window.as_deref_mut());
+        }
     }
 
     fn place_picture(&mut self, picture: images::Picture, cx: &mut Context<Self>) {
@@ -428,7 +454,8 @@ impl TermView {
         let advance = picture.advance;
         // Drop the task together with its anchor. No detached queue of pending decodes.
         if self.pictures.len() >= 8 {
-            self.pictures.remove(0);
+            let mut first = true;
+            self.evict(|_| !std::mem::take(&mut first));
         }
         let image = Rc::new(RefCell::new(None));
         let slot = image.clone();
@@ -458,6 +485,11 @@ impl TermView {
     }
 
     #[cfg(feature = "test-support")]
+    pub fn picture_images(&self) -> Vec<Arc<RenderImage>> {
+        self.pictures.iter().filter_map(|p| p.image.borrow().clone()).collect()
+    }
+
+    #[cfg(feature = "test-support")]
     pub fn picture_positions(&self) -> Vec<(i32, usize)> {
         self.pictures.iter().filter(|p| p.image.borrow().is_some()).map(|p| (p.row, p.col)).collect()
     }
@@ -469,7 +501,8 @@ impl TermView {
             for part in self.graphics.feed(text.as_bytes()) {
                 match part {
                     images::Part::Text(bytes) => self.advance_text(&bytes),
-                    images::Part::Clear => self.pictures.clear(),
+                    images::Part::Clear => self.evict(|_| false),
+                    images::Part::Reply(reply) => (self.send)(reply, cx),
                     images::Part::Picture(picture) => self.place_picture(picture, cx),
                 }
             }
@@ -500,6 +533,10 @@ impl TermView {
                 }
                 _ => {}
             }
+        }
+        // A hidden view does not paint, so it does not release its pictures either.
+        if self.evicted.len() > 8 {
+            self.release_pictures(None, cx);
         }
         cx.emit(());
         cx.notify();
@@ -545,7 +582,7 @@ impl TermView {
         if self.size() != (cols, rows) {
             if cols != self.size().0 {
                 // Reflow can split the anchor's logical line at an arbitrary cell.
-                self.pictures.clear();
+                self.evict(|_| false);
             }
             let cursor = self.grid().cursor.point.line.0;
             let before = self.history();
@@ -553,7 +590,7 @@ impl TermView {
             self.reclaim_blank_rows(before, cols as usize, rows as usize);
             let shift = self.grid().cursor.point.line.0 - cursor;
             let history = self.history() as i32;
-            self.pictures.retain_mut(|picture| {
+            self.evict(|picture| {
                 picture.row += shift;
                 picture.row < rows as i32 && picture.row + picture.rows as i32 > -history
             });
@@ -918,6 +955,7 @@ impl TermView {
 
 impl Render for TermView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.release_pictures(Some(window), cx);
         let theme = cx.theme();
         let view = cx.entity();
         let (font, size) = self.prefs.font(theme);
