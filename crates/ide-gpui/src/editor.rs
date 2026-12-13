@@ -71,6 +71,8 @@ pub enum DocEvent {
     HttpRequest(u32),
     Saved,
     SaveFailed(String),
+    /// An automatic save left the file alone: it changed on disk after this text was edited.
+    SaveRefused,
     /// The text was written to this other file (Save As of a recovered file that no longer exists): open it there.
     SavedAs(PathBuf),
     /// The Java file of this view became this Kotlin file: open it in place of the view.
@@ -264,6 +266,8 @@ pub struct DocView {
     unsent: Rc<Cell<Unsent>>,
     siblings: Vec<std::rc::Weak<Cell<Unsent>>>,
     save_wanted: bool,
+    /// The wanted save is automatic: it does not overwrite a file that changed on disk.
+    save_auto: bool,
     saving: bool,
     reload_wanted: bool,
     /// Backend events that arrived while an input method was composing, in order.
@@ -545,6 +549,7 @@ impl DocView {
             unsent: Rc::default(),
             siblings: Vec::new(),
             save_wanted: false,
+            save_auto: false,
             saving: false,
             reload_wanted: false,
             held: Vec::new(),
@@ -1901,6 +1906,19 @@ impl DocView {
             return owner.update(cx, |v, cx| v.save(cx));
         }
         self.save_wanted = true;
+        self.save_auto = false;
+        self.sync.retry();
+        self.pump(cx);
+    }
+
+    /// An automatic save (tab switch, leaving the window, before an operation): a file that changed
+    /// on disk keeps its text and the conflict bar shows; an explicit save already asked for stays explicit.
+    pub fn autosave(&mut self, cx: &mut Context<Self>) {
+        if let Some(owner) = self.owner.as_ref().and_then(|o| o.upgrade()) {
+            return owner.update(cx, |v, cx| v.autosave(cx));
+        }
+        self.save_auto = !self.save_wanted || self.save_auto;
+        self.save_wanted = true;
         self.sync.retry();
         self.pump(cx);
     }
@@ -2940,6 +2958,13 @@ impl DocView {
                     }
                 }
             }
+            BackendEvent::SaveRefused { doc } if *doc == self.doc && self.owner.is_none() => {
+                self.saving = false;
+                self.save_base = None;
+                // The host reports whether the file was deleted; until then, it changed.
+                self.conflict.get_or_insert(false);
+                cx.emit(DocEvent::SaveRefused);
+            }
             BackendEvent::SaveEdits { doc, result } if *doc == self.doc && self.owner.is_none() => {
                 self.saving = false;
                 // A failed action (no language server) or text typed meanwhile leaves the file as it is.
@@ -3096,10 +3121,19 @@ impl DocView {
             self.save_wanted = false;
             self.saving = true;
             self.save_base = Some(recovery::hash(&self.text(cx)));
-            self.backend.call_ordered(move |host, w| async move {
-                let result = ops::doc::doc_save(&host, &w, doc).await;
-                BackendEvent::Saved { doc, result }
-            });
+            if std::mem::take(&mut self.save_auto) {
+                self.backend.call_ordered(move |host, w| async move {
+                    match ops::doc::doc_autosave(&host, &w, doc).await {
+                        Ok(false) => BackendEvent::SaveRefused { doc },
+                        result => BackendEvent::Saved { doc, result: result.map(drop) },
+                    }
+                });
+            } else {
+                self.backend.call_ordered(move |host, w| async move {
+                    let result = ops::doc::doc_save(&host, &w, doc).await;
+                    BackendEvent::Saved { doc, result }
+                });
+            }
         }
     }
 }
@@ -5145,6 +5179,15 @@ impl EditorArea {
                 let message = format!("Not saved: {message}");
                 self.overlay.update(cx, |o, cx| o.notify(Level::Error, message, cx));
             }
+            // The editor shows the conflict bar; an operation waiting for the save does not run.
+            DocEvent::SaveRefused => {
+                if self.when_clean.take().is_some() {
+                    let name = view.read(cx).name();
+                    let message =
+                        format!("Not saved: {name} changed on disk. Load it from disk or save it to overwrite.");
+                    self.overlay.update(cx, |o, cx| o.notify(Level::Warning, message, cx));
+                }
+            }
         }
     }
 
@@ -5171,7 +5214,7 @@ impl EditorArea {
     /// The automatic saves (leaving the window, starting a debug session): [`Self::to_save`].
     pub fn save_all(&mut self, cx: &mut Context<Self>) {
         for view in self.to_save(cx) {
-            view.update(cx, |v, cx| v.save(cx));
+            view.update(cx, |v, cx| v.autosave(cx));
         }
     }
 

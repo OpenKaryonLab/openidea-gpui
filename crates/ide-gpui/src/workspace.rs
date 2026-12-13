@@ -2732,7 +2732,7 @@ impl Workspace {
         }
         let dirty = self.editors.read(cx).to_save(cx).into_iter().find(|v| v.read(cx).path == left);
         if let Some(view) = dirty {
-            view.update(cx, |v, cx| v.save(cx));
+            view.update(cx, |v, cx| v.autosave(cx));
         }
     }
 
