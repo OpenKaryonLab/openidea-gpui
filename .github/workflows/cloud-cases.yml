@@ -58,3 +58,41 @@ jobs:
           else
             cargo test --locked -p ide-gpui --lib remote::tests
           fi
+
+  # The lldb-dap sessions of the Linux exclusions time out on macOS. main's CI never runs them there,
+  # so this runs one of them on main and on this branch, after a plain lldb session on the runner.
+  macos-debug:
+    name: macOS lldb-dap on main and on this branch
+    runs-on: macos-15
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: ci-macos
+          save-cache: "false"
+      - name: lldb on this runner
+        run: |
+          DevToolsSecurity -status || true
+          xcrun -f lldb-dap
+          printf 'int main(void) { int x = 41; x++; return x == 42 ? 0 : 1; }\n' > probe.c
+          cc -g -O0 probe.c -o probe
+          lldb --batch -o 'breakpoint set -n main' -o run -o 'thread backtrace' -o kill ./probe 2>&1 | tee lldb.txt
+          grep -q 'stop reason = breakpoint' lldb.txt
+      - name: This branch
+        if: always()
+        timeout-minutes: 60
+        run: RUST_TEST_NOCAPTURE=1 cargo test --locked -p ide-gpui --test debug a_real_session_stops_steps_evaluates_and_ends -- --exact
+      - name: main
+        if: always()
+        timeout-minutes: 60
+        run: |
+          git fetch --no-tags --depth=1 origin main
+          git worktree add --detach "$RUNNER_TEMP/main" FETCH_HEAD
+          cd "$RUNNER_TEMP/main"
+          git log -1 --format='main at %h %s'
+          RUST_TEST_NOCAPTURE=1 CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" \
+            cargo test --locked -p ide-gpui --test debug a_real_session_stops_steps_evaluates_and_ends -- --exact
