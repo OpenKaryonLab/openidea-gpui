@@ -92,9 +92,9 @@ pub fn complete_close(language: &str, text: &str, at: usize) -> Option<Follow> {
     Some(Follow { range: at..at, insert, caret: Some(caret) })
 }
 
-/// An edit of `start..end` (the text it put there, after `deleted` bytes went) inside the name of a tag:
+/// An edit of `start..end` (the text it put there, replacing `deleted`) inside the name of a tag:
 /// the same name for the other tag of the pair, when that one still has the name before the edit.
-pub fn rename_partner(language: &str, text: &str, start: usize, end: usize, deleted: usize) -> Option<Follow> {
+pub fn rename_partner(language: &str, text: &str, start: usize, end: usize, deleted: &str) -> Option<Follow> {
     parsed(language, text, |root, text| {
         let ident = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '-' | '.' | ':');
         // A deletion at the end of a name is found by the character before it.
@@ -108,8 +108,7 @@ pub fn rename_partner(language: &str, text: &str, start: usize, end: usize, dele
         let other = partner(&tag)?.child_by_field_name("name").filter(|n| !n.is_missing())?;
         let (renamed, old) = (text.get(name.byte_range())?, text.get(other.byte_range())?);
         let (prefix, suffix) = (&text[name.start_byte()..start], &text[end..name.end_byte()]);
-        let was =
-            old.len() == prefix.len() + deleted + suffix.len() && old.starts_with(prefix) && old.ends_with(suffix);
+        let was = old.strip_prefix(prefix).and_then(|s| s.strip_suffix(suffix)) == Some(deleted);
         (was && old != renamed).then(|| Follow { range: other.byte_range(), insert: renamed.to_owned(), caret: None })
     })
 }
@@ -167,7 +166,7 @@ mod tests {
     /// `text` before, the edit as `[old|new]` in `edited`; the text once the other tag follows.
     fn renamed(lang: &str, edited: &str) -> Option<String> {
         let (open, bar, close) = (edited.find('[').unwrap(), edited.find('|').unwrap(), edited.find(']').unwrap());
-        let deleted = bar - open - 1;
+        let deleted = &edited[open + 1..bar];
         let new = &edited[bar + 1..close];
         let text = format!("{}{new}{}", &edited[..open], &edited[close + 1..]);
         let follow = rename_partner(lang, &text, open, open + new.len(), deleted)?;
@@ -188,6 +187,7 @@ mod tests {
             );
             // Tags that did not match stay as they are; an attribute is no tag name.
             assert_eq!(renamed(lang, "const a = <d[|x]iv>a</span>;"), None);
+            assert_eq!(renamed(lang, "const a = <[div|span]>a</nav>;"), None);
             assert_eq!(renamed(lang, "const a = <div id=\"[|x]\">a</div>;"), None);
         }
     }

@@ -335,6 +335,10 @@ impl DocSync {
         self.mirror.text()
     }
 
+    pub fn byte_slice(&self, range: std::ops::Range<usize>) -> Option<String> {
+        self.mirror.rope().get_byte_slice(range).map(|slice| slice.to_string())
+    }
+
     pub fn len_bytes(&self) -> usize {
         self.mirror.rope().len_bytes()
     }

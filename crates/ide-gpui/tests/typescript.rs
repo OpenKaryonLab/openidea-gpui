@@ -193,6 +193,16 @@ fn typing_in_an_opening_tag_renames_its_closing_tag(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn replacing_a_mismatched_tag_preserves_the_other_tag_of_the_same_length(cx: &mut TestAppContext) {
+    let (mut rig, view) = open_at(cx, "a.tsx", "export const A = () => <div|>x</nav>;\n");
+    let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+    let name = "export const A = () => <".len();
+    rig.cx.update(|_, cx| state.update(cx, |s, cx| s.set_selected_range(name..name + 3, cx)));
+    type_text(&mut rig, "p");
+    assert_eq!(shown(&rig, &view), "export const A = () => <p|>x</nav>;\n");
+}
+
+#[gpui_kit::test]
 fn typing_in_a_closing_tag_renames_its_opening_tag(cx: &mut TestAppContext) {
     let (mut rig, view) = open_at(cx, "a.tsx", "export const A = () => (\n  <main>\n    <b>x</b>\n  </main|>\n);\n");
     type_text(&mut rig, "s");
