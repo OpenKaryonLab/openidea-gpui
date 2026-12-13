@@ -53,9 +53,9 @@ fn free_bytes_of_a_missing_dir_is_unknown() {
     assert_eq!(free_bytes(&dir.path().join("missing")), None);
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 #[test]
-fn free_space_is_not_checked_off_unix() {
+fn free_space_is_not_checked_off_unix_and_windows() {
     assert_eq!(free_bytes(Path::new(".")), None);
 }
 
