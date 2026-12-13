@@ -1,3 +1,6 @@
+// A release build on Windows is a GUI program: no console window opens with it.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 #[cfg(unix)]
 use futures::StreamExt as _;
 #[cfg(unix)]
@@ -11,6 +14,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 fn main() {
+    #[cfg(windows)]
+    let attached = console::attach();
     // Started by `ssh` or `git` as their askpass program: hand the prompt to the running app and print its answer.
     if let Some(code) = ide_ssh::askpass::run_helper() {
         std::process::exit(code);
@@ -76,6 +81,8 @@ fn main() {
         primary.serve(move |args| core.get().is_none_or(|c| !c.quitting()) && tx.unbounded_send(args).is_ok());
         rx
     });
+    #[cfg(windows)]
+    attached.detach();
     gpui_kit::application().with_assets(ide_gpui::icons::Assets).run(move |cx| {
         gpui_kit::init(cx);
         if let Err(e) = Backend::init(cx, dirs) {
@@ -127,4 +134,52 @@ fn main() {
         }
         cx.activate(true);
     });
+}
+
+/// A GUI program started from a console has none: it writes its command-line output (a usage error, a helper's
+/// answer) to that console once attached to it, and lets it go before the window opens, so that a Ctrl+C typed there
+/// later does not end the IDE. Output redirected to a file or a pipe needs neither.
+#[cfg(windows)]
+mod console {
+    use std::ffi::c_void;
+
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    const STD_HANDLES: [u32; 3] = [-10i32 as u32, -11i32 as u32, -12i32 as u32];
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn AttachConsole(process: u32) -> i32;
+        fn FreeConsole() -> i32;
+        fn GetStdHandle(which: u32) -> *mut c_void;
+        fn SetStdHandle(which: u32, handle: *mut c_void) -> i32;
+    }
+
+    /// The standard handles that had none before the console came.
+    pub struct Attached(Vec<u32>);
+
+    pub fn attach() -> Attached {
+        // SAFETY: plain Win32 calls on the process's own standard handles.
+        unsafe {
+            let unset: Vec<u32> = STD_HANDLES.into_iter().filter(|&h| GetStdHandle(h).is_null()).collect();
+            if !unset.contains(&STD_HANDLES[1]) || AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
+                return Attached(Vec::new());
+            }
+            Attached(unset)
+        }
+    }
+
+    impl Attached {
+        pub fn detach(self) {
+            if self.0.is_empty() {
+                return;
+            }
+            // SAFETY: as in `attach`; the handles the console filled in are cleared again.
+            unsafe {
+                FreeConsole();
+                for h in self.0 {
+                    SetStdHandle(h, std::ptr::null_mut());
+                }
+            }
+        }
+    }
 }

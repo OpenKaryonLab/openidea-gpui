@@ -150,37 +150,12 @@ fn char_range(text: &Rope, range: ide_core::Range) -> lsp_types::Range {
 
 /// `file:` URI of an absolute path; the editor's definition API wants one.
 pub fn uri_of(path: &Path) -> Option<lsp_types::Uri> {
-    let mut uri = String::from("file://");
-    for b in path.to_str()?.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => uri.push(b as char),
-            b => uri.push_str(&format!("%{b:02X}")),
-        }
-    }
-    uri.parse().ok()
+    ide_lsp::path_to_uri_string(path).parse().ok()
 }
 
+/// The path of a `file:` URI, with its drive or share on Windows; another URI stands for itself (a virtual document).
 pub fn path_of(uri: &lsp_types::Uri) -> PathBuf {
-    let raw = uri.path().as_str().as_bytes();
-    let mut bytes = Vec::with_capacity(raw.len());
-    let mut i = 0;
-    while i < raw.len() {
-        let hex = raw
-            .get(i + 1..i + 3)
-            .and_then(|h| std::str::from_utf8(h).ok())
-            .and_then(|h| u8::from_str_radix(h, 16).ok());
-        match (raw[i], hex) {
-            (b'%', Some(b)) => {
-                bytes.push(b);
-                i += 3;
-            }
-            (b, _) => {
-                bytes.push(b);
-                i += 1;
-            }
-        }
-    }
-    PathBuf::from(String::from_utf8_lossy(&bytes).into_owned())
+    ide_lsp::uri_target(uri.as_str()).0
 }
 
 /// Where `range` ends up after the text `start..old_end` was replaced by `start..new_end`.
@@ -2059,6 +2034,19 @@ mod tests {
         let uri = uri_of(&path).unwrap();
         assert_eq!(uri.as_str(), "file:///tmp/my%20dir/%D0%BF%D1%80%231.rs");
         assert_eq!(path_of(&uri), path);
+    }
+
+    /// A drive or a share survives the round trip: Go to Definition with one target opens it.
+    #[cfg(windows)]
+    #[test]
+    fn windows_paths_round_trip() {
+        for (path, uri) in
+            [(r"C:\p\a b.rs", "file:///C:/p/a%20b.rs"), (r"\\server\share\p\a.rs", "file://server/share/p/a.rs")]
+        {
+            let got = uri_of(Path::new(path)).unwrap();
+            assert_eq!(got.as_str(), uri);
+            assert_eq!(path_of(&got), Path::new(path));
+        }
     }
 
     #[test]

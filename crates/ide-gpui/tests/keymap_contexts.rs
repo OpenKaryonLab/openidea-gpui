@@ -55,6 +55,15 @@ fn a_terminal_keeps_the_keys_of_the_hierarchy_and_the_bookmarks(cx: &mut TestApp
     }
 }
 
+/// Ctrl+Left and Ctrl+Right switch editor tabs, but in a shell they move by word.
+#[gpui_kit::test]
+fn a_terminal_keeps_ctrl_left_and_right_for_its_word_motion(cx: &mut TestAppContext) {
+    for key in ["ctrl-left", "ctrl-right"] {
+        assert!(bound(cx, key, &["Workspace"]).is_some_and(|n| n.ends_with("Tab")), "{key} in the workspace");
+        assert_eq!(bound(cx, key, &["Workspace", "Terminal"]), None, "{key} in a terminal");
+    }
+}
+
 #[gpui_kit::test]
 fn cmd_t_pulls_in_the_workspace_and_opens_a_tab_in_a_terminal(cx: &mut TestAppContext) {
     assert!(bound(cx, "cmd-t", &["Workspace"]).is_some_and(|n| n.ends_with("GitPull")));

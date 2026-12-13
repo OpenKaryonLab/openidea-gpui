@@ -217,6 +217,26 @@ fn the_tree_creates_and_renames_items(cx: &mut TestAppContext) {
     rig.until("the rename", |_, _| b.is_file() && !a.exists());
 }
 
+/// The default disks of macOS and Windows ignore case: README.md is Readme.md itself, not a file in the way.
+#[cfg(any(target_os = "macos", windows))]
+#[gpui_kit::test]
+fn a_rename_that_changes_only_the_case_goes_through(cx: &mut TestAppContext) {
+    let mut rig = rig(cx, &[("Readme.md", "x")]);
+    rig.until("the listing", |ws, cx| ws.read_with(cx, |w, cx| w.tree().read(cx).visible() == ["Readme.md"]));
+    let from = rig.project().join("Readme.md");
+    rig.cx.update(|_, cx| rig.ws.update(cx, |w, cx| w.tree().update(cx, |t, cx| t.select(from.clone(), cx))));
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.tree().update(cx, |t, cx| t.rename_selected(window, cx))));
+    rig.type_into_prompt("README.md");
+    rig.answer("Rename");
+    let dir = rig.project();
+    let names = move || -> Vec<String> {
+        let names = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned());
+        names.filter(|n| n.eq_ignore_ascii_case("readme.md")).collect()
+    };
+    rig.until("the new case on disk", |_, _| names() == ["README.md"]);
+    rig.until("the listing", |ws, cx| ws.read_with(cx, |w, cx| w.tree().read(cx).visible() == ["README.md"]));
+}
+
 #[gpui_kit::test]
 fn a_renamed_tab_comes_back_when_the_watcher_closed_it_during_the_move(cx: &mut TestAppContext) {
     let mut rig = rig(cx, &[("a.txt", "x")]);

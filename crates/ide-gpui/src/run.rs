@@ -2141,7 +2141,7 @@ pub(crate) fn open_link(
     let root = workspace.read_with(cx, |w, _| w.project().map(|p| p.root.clone())).ok().flatten();
     let base = cwd.map(|c| if c.is_absolute() { c } else { root.clone().unwrap_or_default().join(c) }).or(root);
     let pos = target.line.map(|l| Pos::new(l.saturating_sub(1), target.col.unwrap_or(1).saturating_sub(1)));
-    let direct = PathBuf::from(links::join_path(&base.unwrap_or_default().to_string_lossy(), &target.path));
+    let direct = links::join_path(&base.unwrap_or_default(), &target.path);
     if !target.by_name && direct.exists() {
         return show(workspace.clone(), window, direct, pos, cx);
     }
@@ -2150,9 +2150,7 @@ pub(crate) fn open_link(
     let workspace = workspace.clone();
     cx.spawn(async move |cx| {
         let Ok(paths) = found.await else { return };
-        let suffix = target.path.replace('\\', "/");
-        let best = paths.iter().map(|p| p.0.clone()).find(|p| p.to_string_lossy().ends_with(&suffix));
-        if let Some(path) = best.or_else(|| paths.into_iter().next().map(|p| p.0)) {
+        if let Some(path) = links::best_match(paths.into_iter().map(|p| p.0).collect(), &target.path) {
             cx.update(|cx| show(workspace, window, path, pos, cx));
         }
     })

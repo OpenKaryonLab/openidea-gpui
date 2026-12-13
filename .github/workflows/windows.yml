@@ -36,6 +36,8 @@ jobs:
           retention-days: 7
       - name: Verify native shortcuts
         run: cargo test --locked --release -p ide-gpui --test keymap_contexts --test settings_keymap
+      - name: Verify that the release build opens no console window
+        run: cargo test --locked --release -p ide-gpui --test windows_console
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-x86_64
@@ -43,3 +45,6 @@ jobs:
             dist/*.zip
             dist/*.zip.sha256
           if-no-files-found: error
+      # Every test target of the app and the host builds here, so none breaks on Windows unseen.
+      - name: Build the test targets
+        run: cargo test --locked --release --no-run -p ide-gpui -p ide-host
