@@ -2477,7 +2477,7 @@ impl Tree {
                     let typed = typed.unwrap_or_default();
                     let typed = typed.trim();
                     let dir = if typed.is_empty() { root.clone() } else { root.join(typed) };
-                    let dir = PathBuf::from(crate::links::join_path(&dir.to_string_lossy(), ""));
+                    let dir = crate::links::join_path(&dir, "");
                     this.update(cx, |t, cx| {
                         if let Some(p) = paths.iter().find(|p| dir.starts_with(p)) {
                             let message = format!("Cannot place '{}' inside itself", p.display());
