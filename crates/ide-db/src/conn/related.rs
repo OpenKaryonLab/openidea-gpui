@@ -33,7 +33,7 @@ impl DbManager {
         // The bound value is cast to the column's type, never the column to text, so its index is used.
         let pg_types: Vec<(String, String)> = match &mut conn {
             Held::Postgres(c) => sqlx::query_as(
-                "SELECT attname::text, format_type(atttypid, NULL) FROM pg_attribute \
+                "SELECT attname::text, format_type(atttypid, -1) FROM pg_attribute \
                  WHERE attrelid = CAST(format('%I.%I', CAST($1 AS TEXT), CAST($2 AS TEXT)) AS regclass) \
                  AND attnum > 0 AND NOT attisdropped",
             )
@@ -52,19 +52,35 @@ impl DbManager {
             };
             let param = if d == DbDriver::Postgres { format!("${}", i + 1) } else { "?".into() };
             let pg_type = pg_types.iter().find(|(name, _)| *name == k.column).map(|(_, t)| t.as_str());
-            let binary = pg_type.map_or_else(|| binary_type(&column.data_type, false), |t| t == "bytea");
+            let binary = binary_type(&column.data_type, false);
             let value = k.value.as_deref().unwrap_or_default();
             let column = sql::quote_ident(d, &k.column);
-            if binary {
-                // Grids show bytes that are not UTF-8 as `0x…` hex.
-                values.push(Bound::Bytes(unhex(value).unwrap_or_else(|| value.as_bytes().to_vec())));
-                predicates.push(format!("{column} = {param}"));
-            } else {
-                values.push(Bound::Text(value));
-                predicates.push(match pg_type {
-                    Some(t) => format!("{column} = CAST({param} AS {t})"),
-                    None => format!("{column} = {param}"),
-                });
+            let bytes = unhex(value);
+            match (d, pg_type) {
+                (DbDriver::Postgres, Some(t)) => match bytes.filter(|_| t == "bytea") {
+                    Some(b) => {
+                        values.push(Bound::Bytes(b));
+                        predicates.push(format!("{column} = {param}"));
+                    }
+                    None => {
+                        values.push(Bound::Text(value));
+                        predicates.push(format!("{column} = CAST({param} AS {t})"));
+                    }
+                },
+                // SQLite stores what it is given, and the grid shows a UTF-8 BLOB and TEXT alike: match either.
+                (DbDriver::Sqlite, _) if binary || bytes.is_some() => {
+                    values.push(Bound::Text(value));
+                    values.push(Bound::Bytes(bytes.unwrap_or_else(|| value.as_bytes().to_vec())));
+                    predicates.push(format!("{column} IN (?, ?)"));
+                }
+                (DbDriver::Mysql, _) if binary && bytes.is_some() => {
+                    values.push(Bound::Bytes(bytes.unwrap_or_default()));
+                    predicates.push(format!("{column} = {param}"));
+                }
+                _ => {
+                    values.push(Bound::Text(value));
+                    predicates.push(format!("{column} = {param}"));
+                }
             }
         }
         let fields = details.columns.iter().map(|c| text(&c.name)).collect::<Vec<_>>().join(", ");
@@ -121,8 +137,9 @@ enum Bound<'a> {
     Bytes(Vec<u8>),
 }
 
+/// `0x…` as result grids show bytes, or `\x…` as PostgreSQL writes `bytea`.
 fn unhex(text: &str) -> Option<Vec<u8>> {
-    let digits = text.strip_prefix("0x")?;
+    let digits = text.strip_prefix("0x").or_else(|| text.strip_prefix("\\x"))?;
     if digits.len() % 2 != 0 {
         return None;
     }

@@ -1002,3 +1002,28 @@ async fn related_rows_cast_the_bound_key_to_the_column_type() -> IdeResult<()> {
     db.execute("p", "DROP SCHEMA oi_rel CASCADE", 1, &c).await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn related_rows_match_char_bit_and_bytea_keys_as_the_grid_shows_them() -> IdeResult<()> {
+    let tmp = tempfile::tempdir()?;
+    let Some(db) = manager(&tmp).await else { return Ok(()) };
+    let c = CancellationToken::new();
+    for stmt in [
+        "DROP SCHEMA IF EXISTS oi_rel_len CASCADE",
+        "CREATE SCHEMA oi_rel_len",
+        "CREATE TABLE oi_rel_len.k (country CHAR(2), flags BIT(4), raw BYTEA)",
+        r"INSERT INTO oi_rel_len.k VALUES ('US', B'1010', '\x04d2ff'), ('UK', B'0110', '\x00')",
+    ] {
+        db.execute("p", stmt, 10, &c).await?;
+    }
+    let shown = db.table_page("p", "oi_rel_len", "k", None, &[], 0, 10, &c).await?;
+    let row = shown.result.rows.iter().find(|r| r[0].as_deref() == Some("US")).expect("the US row");
+    assert_eq!(row[2].as_deref(), Some(r"\x04d2ff"));
+    for (i, column) in ["country", "flags", "raw"].into_iter().enumerate() {
+        let key = [ide_db::CellValue { column: column.into(), value: row[i].clone() }];
+        let page = db.related_page("p", "oi_rel_len", "k", &key, 10).await?;
+        assert_eq!(page.result.rows.len(), 1, "{column} = {:?}: {}", row[i], page.result.statement);
+    }
+    db.execute("p", "DROP SCHEMA oi_rel_len CASCADE", 1, &c).await?;
+    Ok(())
+}

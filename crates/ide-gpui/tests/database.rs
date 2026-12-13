@@ -481,14 +481,46 @@ fn a_table_loads_relationships_once_and_keeps_their_error_off_the_page(cx: &mut 
     assert!(pets.read_with(&rig.cx, |t, _| t.error.is_none() && t.page.is_some()));
     assert!(on_screen(&mut rig, "db-relations-error"));
 
-    // Reloading people reads its rows again, not the metadata it already has.
+    // Following a link in people reads the related rows, not the metadata it already has.
     let ws = rig.ws.clone();
     rig.cx.update(|window, cx| {
         ws.update(cx, |w, cx| w.open_db_table(source, "main".into(), "people".into(), window, cx))
     });
+    click(&mut rig, "db-cell-0-0", 1);
+    click(&mut rig, "db-link-0-1", 1);
+    let t = people.clone();
+    rig.until("the related rows", |cx| t.read_with(cx, |t, _| !t.loading && !t.relations_loading()));
+    assert!(people.read_with(&rig.cx, |t, _| t.error.is_none() && t.relations_error().is_none()));
+    // An explicit Reload reads it again, and its error still leaves the page alone.
+    click(&mut rig, "db-table-reload", 1);
+    rig.until("the reload", |cx| t.read_with(cx, |t, _| !t.loading && !t.relations_loading()));
+    assert!(people.read_with(&rig.cx, |t, _| t.error.is_none() && t.page.is_some() && t.relations_error().is_some()));
+}
+
+#[gpui_kit::test]
+fn reload_reads_foreign_keys_added_since_the_table_opened(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("app.db", b"")]);
+    rig.trust();
+    let ws = rig.ws.clone();
+    rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_tool(ToolId::Database, window, cx)));
+    let panel: Entity<DatabasePanel> = rig.ws.read_with(&rig.cx, |w, _| w.database_panel());
+    let console = console_on(&mut rig, &panel);
+    let id = panel.read_with(&rig.cx, |p, _| p.sources[0].id.clone());
+    run(&mut rig, &console, "create table people(id integer primary key, name text)");
+    run(&mut rig, &console, "create table pets(id integer primary key, owner integer references people(id))");
+    let people = open_table(&mut rig, &panel, &id, "people");
+    assert!(on_screen(&mut rig, "db-link-0-1"));
+    assert!(!on_screen(&mut rig, "db-link-1-1"));
+    rig.cx.update(|window, cx| {
+        console.update(cx, |c, cx| {
+            c.set_text("create table toys(id integer primary key, owner integer references people(id))", window, cx);
+            c.execute(cx);
+        })
+    });
+    let c = console.clone();
+    rig.until("the statement", |cx| c.read_with(cx, |c, _| !c.running));
     click(&mut rig, "db-table-reload", 1);
     let t = people.clone();
     rig.until("the reload", |cx| t.read_with(cx, |t, _| !t.loading && !t.relations_loading()));
-    assert!(people.read_with(&rig.cx, |t, _| t.error.is_none() && t.relations_error().is_none()));
-    assert!(on_screen(&mut rig, "db-link-0-1"), "the links stay");
+    assert!(on_screen(&mut rig, "db-link-1-1"), "the new foreign key is listed");
 }
