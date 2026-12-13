@@ -665,4 +665,40 @@ mod tests {
             .unwrap();
         });
     }
+
+    #[gpui_kit::test]
+    fn quitting_with_an_unsaved_remote_draft_asks_before_the_app_quits(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let tmp = tempfile::tempdir().unwrap();
+        let quit = std::rc::Rc::new(std::cell::Cell::new(false));
+        let remote = cx.update(|cx| {
+            gpui_kit::init(cx);
+            Backend::init(cx, crate::backend::Dirs::under(tmp.path())).unwrap();
+            crate::theme::init(cx);
+            let seen = quit.clone();
+            crate::workspace::Workspace::on_quit(cx, move |_| seen.set(true));
+            let mut remote = None;
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                let view = cx.new(|cx| RemoteWindow::new(window, cx));
+                view.update(cx, |this, cx| {
+                    this.show_document("/srv/app/main.rs".into(), "fn main() {}\n".into(), "rust", None, window, cx);
+                    let editor = this.document.as_ref().unwrap().editor.clone();
+                    editor.update(cx, |s, cx| s.insert("// draft\n", window, cx));
+                    assert!(this.dirty(cx));
+                });
+                remote = Some(view.clone());
+                view
+            })
+            .unwrap();
+            remote.unwrap()
+        });
+        cx.update(crate::workspace::Workspace::quit);
+        cx.run_until_parked();
+        let asked = remote.read_with(cx, |this, _| this.confirm_discard);
+        assert!(
+            !quit.get() && asked,
+            "Quit with an unsaved remote draft: quit ran = {}, the remote window asked = {asked}",
+            quit.get()
+        );
+    }
 }
