@@ -110,7 +110,10 @@ async fn execute(script: &str, response: &HttpResponse, globals: &Globals) -> Re
     let node = ide_core::process::find_executable("node", &path)
         .filter(|path| path.is_absolute())
         .ok_or("Install Node.js to run response handlers")?;
-    let mut child = tokio::process::Command::new(node)
+    let mut command = tokio::process::Command::new(node);
+    // No console window on Windows; the environment it adds is cleared next.
+    ide_core::process::prepare(command.as_std_mut());
+    let mut child = command
         .args(["--max-old-space-size=48", "--disable-proto=throw", "-e", include_str!("handler.js")])
         .env_clear()
         .stdin(Stdio::piped())

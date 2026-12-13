@@ -26,7 +26,7 @@ pub struct Container {
 
 impl Container {
     pub async fn listeners(&self) -> IdeResult<BTreeSet<u16>> {
-        let output = Command::new(&self.docker)
+        let output = docker(&self.docker)
             .args(["exec", self.exec.container(), "sh", "-c", ssh::PORTS])
             .kill_on_drop(true)
             .output()
@@ -59,8 +59,15 @@ fn server_args(up: &Up, bin: &str) -> Vec<String> {
     args
 }
 
-fn command(docker: &Path, up: &Up) -> Command {
+/// `docker`, readied like every child (on Windows: no console window).
+fn docker(docker: &Path) -> Command {
     let mut cmd = Command::new(docker);
+    ide_core::process::prepare(cmd.as_std_mut());
+    cmd
+}
+
+fn command(docker: &Path, up: &Up) -> Command {
+    let mut cmd = self::docker(docker);
     cmd.args(["exec", "-i", "-u", &up.user, &up.container, "sh", "-c"]).kill_on_drop(true);
     cmd
 }
@@ -172,6 +179,23 @@ pub async fn connect(host: &Host, folder: PathBuf, location: String, data: PathB
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `docker` is readied like every child (on Windows: no console window): it gets the environment overlay.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn docker_runs_prepared() {
+        use std::os::unix::fs::PermissionsExt as _;
+        ide_core::process::set_env_overlay(vec![("OPENIDEA_TEST_PREPARED".into(), Some("yes".into()))]);
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("docker");
+        std::fs::write(&bin, "#!/bin/sh\necho \"prepared=$OPENIDEA_TEST_PREPARED\"\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let up = Up { container: "c".into(), user: "dev".into(), folder: "/work".into() };
+        for mut cmd in [docker(&bin), command(&bin, &up)] {
+            let out = cmd.output().await.unwrap();
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "prepared=yes");
+        }
+    }
 
     #[test]
     fn container_attach_uses_workspace_as_one_argument_and_skips_completed_lifecycle() {
