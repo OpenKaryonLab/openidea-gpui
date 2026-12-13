@@ -33,6 +33,7 @@ enum Phase {
     Then,
     Else,
     Head,
+    Continued,
     Again,
     Case,
     CaseEnd,
@@ -43,13 +44,17 @@ enum Phase {
     FinallyAgain,
 }
 
-/// Definitions saved at a branch point (`before`), joined where branches meet (`out`),
-/// and carried to the next part (`next`: a fall-through case, a catch, a loop's second pass).
+/// Definitions saved at a branch point (`before`), joined where branches meet (`out`, also
+/// where a `break` or `yield` lands), and carried to the next part (`next`: a fall-through case,
+/// a catch, a loop's second pass). A loop joins `continued` after its body; a try sends `jumps`
+/// (target, continues) on once its finally block has run.
 #[derive(Default)]
 struct Region {
     before: Definitions,
     out: Definitions,
     next: Option<Definitions>,
+    continued: Definitions,
+    jumps: Vec<(usize, bool)>,
 }
 
 fn join(into: &mut Definitions, from: &Definitions) {
@@ -82,6 +87,66 @@ fn loop_parts(n: Node<'_>) -> (Vec<Node<'_>>, Vec<Node<'_>>) {
         "do_statement" => (vec![], [field("body"), field("condition")].concat()),
         _ => (vec![], children(n)),
     }
+}
+
+/// The repeating parts of a loop, with the point a `continue` returns to after the body.
+fn repeat(n: Node<'_>) -> Vec<(Node<'_>, Phase)> {
+    let body = n.child_by_field_name("body");
+    let mut plan = vec![];
+    for part in loop_parts(n).1 {
+        plan.push((part, Phase::Enter));
+        if Some(part) == body {
+            plan.push((n, Phase::Continued));
+        }
+    }
+    plan
+}
+
+/// The statement a `break`, `continue` or `yield` leaves, and whether it continues that loop.
+fn jump_target<'a>(jump: Node<'a>, src: &str) -> Option<(Node<'a>, bool)> {
+    let label = children(jump).into_iter().find(|c| c.kind() == "identifier").map(|c| text(c, src));
+    let continues = jump.kind() == "continue_statement";
+    let mut at = jump;
+    while let Some(p) = at.parent() {
+        let k = p.kind();
+        if METHODS.contains(&k) || TYPES.contains(&k) || k == "lambda_expression" {
+            return None;
+        }
+        let hit = match label {
+            Some(l) => k == "labeled_statement" && children(p).first().is_some_and(|c| text(*c, src) == l),
+            None if jump.kind() == "yield_statement" => k == "switch_expression",
+            None => LOOPS.contains(&k) || (!continues && k == "switch_expression"),
+        };
+        if hit {
+            if label.is_some() && continues {
+                return children(p).last().copied().filter(|l| LOOPS.contains(&l.kind())).map(|l| (l, true));
+            }
+            return Some((p, continues));
+        }
+        at = p;
+    }
+    None
+}
+
+/// Joins the definitions of a jump from `from` into `target`, or hands them to the first try
+/// on the way whose finally block runs before the jump lands.
+fn send(regions: &mut BTreeMap<usize, Region>, from: Node<'_>, target: usize, continues: bool, defs: &Definitions) {
+    let mut at = from;
+    while let Some(p) = at.parent() {
+        if p.id() == target {
+            break;
+        }
+        if TRIES.contains(&p.kind())
+            && at.kind() != "finally_clause"
+            && children(p).iter().any(|c| c.kind() == "finally_clause")
+        {
+            regions.entry(p.id()).or_default().jumps.push((target, continues));
+            return;
+        }
+        at = p;
+    }
+    let region = regions.entry(target).or_default();
+    join(if continues { &mut region.continued } else { &mut region.out }, defs);
 }
 
 impl Graph {
@@ -156,10 +221,9 @@ impl Graph {
                                 plan.extend(n.child_by_field_name("alternative").map(enter));
                             }
                             k if LOOPS.contains(&k) => {
-                                let (once, repeat) = loop_parts(n);
-                                plan.extend(once.into_iter().map(enter));
+                                plan.extend(loop_parts(n).0.into_iter().map(enter));
                                 plan.push((n, Phase::Head));
-                                plan.extend(repeat.into_iter().map(enter));
+                                plan.extend(repeat(n));
                                 plan.push((n, Phase::Again));
                             }
                             "switch_expression" => {
@@ -179,6 +243,9 @@ impl Graph {
                                 }
                                 plan.push((n, Phase::Finally));
                             }
+                            // Labels are not values.
+                            "break_statement" | "continue_statement" => {}
+                            "labeled_statement" => plan.extend(children(n).into_iter().skip(1).map(enter)),
                             _ => plan.extend(children(n).into_iter().map(enter)),
                         }
                         plan.push((n, Phase::Exit));
@@ -189,13 +256,11 @@ impl Graph {
                         let Some(switch) = n.parent().and_then(|b| b.parent()) else { continue };
                         let last_case = n.parent().and_then(|b| children(b).last().copied()) == Some(n);
                         let region = regions.entry(switch.id()).or_default();
-                        match children(n).last().map(|s| s.kind()) {
-                            Some("return_statement" | "throw_statement" | "continue_statement") => {}
-                            Some("break_statement" | "yield_statement") => join(&mut region.out, &defs),
-                            _ if n.kind() == "switch_block_statement_group" && !last_case => {
-                                region.next = Some(defs.clone())
-                            }
-                            _ => join(&mut region.out, &defs),
+                        // A case that ends in a jump has nothing left to fall through with.
+                        if n.kind() == "switch_block_statement_group" && !last_case {
+                            region.next = Some(defs.clone());
+                        } else {
+                            join(&mut region.out, &defs);
                         }
                         continue;
                     }
@@ -217,6 +282,10 @@ impl Graph {
                                 }
                                 continue;
                             }
+                            Phase::Continued => {
+                                join(&mut defs, &region.continued);
+                                continue;
+                            }
                             Phase::Again => {
                                 // One more pass from the entry joined with the end of the first
                                 // reaches every assignment a read in the loop can see.
@@ -225,7 +294,7 @@ impl Graph {
                                     region.before = defs.clone();
                                     region.next = Some(Definitions::new());
                                     stack.push((n, Phase::Again));
-                                    stack.extend(loop_parts(n).1.into_iter().rev().map(enter));
+                                    stack.extend(repeat(n).into_iter().rev());
                                 }
                                 continue;
                             }
@@ -264,7 +333,13 @@ impl Graph {
                                 continue;
                             }
                             Phase::FinallyAgain => {
-                                defs = std::mem::take(&mut region.out);
+                                // `defs` is where the finally block ends: jumps through it land from there.
+                                let jumps = std::mem::take(&mut region.jumps);
+                                let normal = std::mem::take(&mut region.out);
+                                for (target, continues) in jumps {
+                                    send(&mut regions, n, target, continues, &defs);
+                                }
+                                defs = normal;
                                 stack.extend(children(n).into_iter().find(|c| c.kind() == "finally_clause").map(enter));
                                 continue;
                             }
@@ -275,9 +350,18 @@ impl Graph {
                 }
                 let region = regions.remove(&n.id()).unwrap_or_default();
                 match n.kind() {
-                    "if_statement" => join(&mut defs, &region.out),
-                    "do_statement" => {}
-                    k if LOOPS.contains(&k) => join(&mut defs, &region.before),
+                    "if_statement" | "labeled_statement" | "do_statement" => join(&mut defs, &region.out),
+                    k if LOOPS.contains(&k) => {
+                        join(&mut defs, &region.before);
+                        join(&mut defs, &region.out);
+                    }
+                    "break_statement" | "continue_statement" | "yield_statement" => {
+                        if let Some((target, continues)) = jump_target(n, src) {
+                            send(&mut regions, n, target.id(), continues, &defs);
+                        }
+                        defs.clear();
+                    }
+                    "return_statement" | "throw_statement" => defs.clear(),
                     "switch_expression" => {
                         let default = children(n.child_by_field_name("body").unwrap_or(n)).into_iter().any(|case| {
                             children(case).into_iter().any(|label| {

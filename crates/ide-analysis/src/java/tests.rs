@@ -227,6 +227,46 @@ fn loops_switches_and_try_blocks_join_definitions() {
 }
 
 #[test]
+fn break_continue_and_yield_carry_definitions_to_their_target() {
+    let back = |src: &str| flow_labels(src, src.rfind("return").unwrap(), false);
+    let has = |src: &str, values: &[&str], absent: &[&str]| {
+        let (steps, unresolved) = back(src);
+        assert!(values.iter().all(|v| steps.contains(&v.to_string())), "{src}: {steps:?}");
+        assert!(absent.iter().all(|v| !steps.contains(&v.to_string())), "{src}: {steps:?}");
+        assert_eq!(unresolved, 0, "{src}: {steps:?}");
+    };
+    has(
+        "class T { int f(int k) {int x=1; switch(k) {case 1: { x=2; break; } default: x=3;} return x;} }",
+        &["2", "3"],
+        &["1"],
+    );
+    has(
+        "class T { int f(boolean c, boolean d) {int x=1; while(c){ x=2; if(d) break; x=3; } return x;} }",
+        &["1", "2", "3"],
+        &[],
+    );
+    // `continue` reaches the update, and a labeled `break` leaves both loops.
+    has(
+        "class T { int f(int n) {int s=0; for(int i=0; i<n; i=s){ s=1; if(n>2) continue; s=2; } return s;} }",
+        &["1"],
+        &[],
+    );
+    let src = "class T { int f(boolean c, boolean d) {int x=1; out: while(c){ while(d){ x=2; if(c) break out; x=3; } x=4; } return x;} }";
+    has(src, &["1", "2", "4"], &[]);
+    let src = "class T { int f(int n) {int x=1; out: for(int i=0; i<n; i++){ for(int j=0; j<n; j++){ x=2; if(j>i) continue out; x=3; } x=4; } return x;} }";
+    has(src, &["1", "2", "4"], &[]);
+    // After a jump nothing flows on: a returning branch adds nothing after the `if`.
+    has("class T { int f(boolean c) {int x=1; if(c) { x=2; return 0; } return x;} }", &["1"], &["2"]);
+    let src = "class T { int f(int k) {int x=1; int y=switch(k) {case 1 -> { if(k>0) { x=2; yield 0; } x=4; yield 1; } default -> { x=3; yield 1; }}; return x;} }";
+    has(src, &["2", "3", "4"], &["1"]);
+    // A jump out of a try runs its finally block first.
+    let src = "class T { int f(boolean c, boolean d) {int x=1; while(c){ try { x=2; if(d) break; x=3; } finally { c=d; } } return x;} }";
+    has(src, &["1", "2", "3"], &[]);
+    let src = "class T { int f(boolean c) {int x=1; while(c){ try { x=2; break; } finally { x=5; } } return x;} }";
+    has(src, &["1", "5"], &["2"]);
+}
+
+#[test]
 fn array_and_field_reads_lambdas_and_method_references_are_unresolved() {
     for (src, value) in [
         ("class T { int f(int[] a) {int y=a[0]; return y;} }", "a[0]"),
