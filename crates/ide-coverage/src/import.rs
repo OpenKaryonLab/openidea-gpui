@@ -58,7 +58,8 @@ pub fn import(path: &Path, root: &Path) -> IdeResult<CoverageSuite> {
         Some(Format::LlvmCov) => {
             // Map before accumulating so local and CI spellings of a source share their hits.
             let real_root = root.canonicalize()?;
-            let keep = |file: &Path| llvm_source(file, root, &real_root);
+            let dirs = std::cell::RefCell::new(HashMap::new());
+            let keep = |file: &Path| llvm_source(file, root, &real_root, &mut dirs.borrow_mut());
             return llvmcov::parse(text.trim_start_matches('\u{feff}'), keep)
                 .map(|acc| acc.finish("llvm-cov"))
                 .map_err(|e| IdeError::invalid(format!("{}: {e}", path.display())));
@@ -145,13 +146,15 @@ pub(crate) fn relocate(path: &Path, root: &Path) -> Option<PathBuf> {
 
 /// A CI checkout can still exist locally. Keep only real files in this checkout,
 /// including when a suffix found by relocation goes through a symlink.
-fn llvm_source(file: &Path, root: &Path, real_root: &Path) -> Option<PathBuf> {
+fn llvm_source(file: &Path, root: &Path, real_root: &Path, dirs: &mut HashMap<PathBuf, bool>) -> Option<PathBuf> {
     let local = |path: &Path| {
         let real = path.canonicalize().ok()?;
         let relative = real.strip_prefix(real_root).ok()?;
         real.is_file().then(|| root.join(relative))
     };
-    let path = local(&root.join(file)).or_else(|| {
+    let path = root.join(file);
+    let here = path.parent().is_none_or(|d| dir_exists(d, dirs));
+    let path = here.then(|| local(&path)).flatten().or_else(|| {
         // Stripping ".." during relocation could attribute an external file to a namesake.
         if file.components().any(|c| c == Component::ParentDir) {
             return None;
@@ -308,12 +311,27 @@ mod tests {
         symlink("inside.swift", root.join("alias.swift")).unwrap();
         symlink("../outside.swift", root.join("leak.swift")).unwrap();
         let real = root.canonicalize().unwrap();
-        let map = |path: &str| llvm_source(Path::new(path), &root, &real);
+        let map = |path: &str| llvm_source(Path::new(path), &root, &real, &mut HashMap::new());
         assert_eq!(map("alias.swift"), Some(root.join("inside.swift")));
         assert_eq!(map("/build/ci/alias.swift"), Some(root.join("inside.swift")));
         assert_eq!(map("leak.swift"), None);
         assert_eq!(map("/build/ci/leak.swift"), None);
         assert_eq!(map("../outside.swift"), None);
+    }
+
+    /// A CI path (`/home/runner/…`, autofs on macOS) is looked up once per missing directory, not once per file.
+    #[test]
+    fn llvm_cov_ci_paths_go_through_the_missing_directory_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("app");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "").unwrap();
+        let real = root.canonicalize().unwrap();
+        let runner = tmp.path().join("runner");
+        let mut dirs = HashMap::new();
+        let file = runner.join("work/app/app/src/lib.rs");
+        assert_eq!(llvm_source(&file, &root, &real, &mut dirs), Some(root.join("src/lib.rs")));
+        assert_eq!((dirs.get(&runner), dirs.get(&runner.join("work/app/app/src"))), (Some(&false), Some(&false)));
     }
 
     #[test]
