@@ -311,8 +311,28 @@ fn unstaging_a_renamed_file_then_committing_leaves_the_rename_out(cx: &mut TestA
         g.changes.iter().find(|c| c.renamed_from.is_some()).map(|c| c.path.0.clone()).expect("a staged rename row")
     });
     rig.cx.update(|_, cx| git_model.update(cx, |g, cx| g.unstage(vec![renamed], cx)));
-    wait(&mut rig, "the unstage", &|g| !g.staged().iter().any(|c| c.renamed_from.is_some()));
     let dir = rig.project();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    loop {
+        let (idle, renamed, rows) = git_model.read_with(&rig.cx, |g, _| {
+            let staged = g.staged();
+            let rows: Vec<String> = staged.iter().map(|c| format!("{} from {:?}", c.rel_path, c.renamed_from)).collect();
+            (g.busy.is_none(), staged.iter().any(|c| c.renamed_from.is_some()), rows)
+        });
+        if idle && !renamed {
+            break;
+        }
+        if std::time::Instant::now() > end {
+            let prompt = rig.ws.read_with(&rig.cx, |w, cx| {
+                let o = w.overlay().read(cx);
+                (o.title().map(str::to_owned), o.body().map(str::to_owned))
+            });
+            let status = git_out(&dir, &["status", "--porcelain"]);
+            panic!("the rename is still staged after 120 s: idle {idle}, staged {rows:?}, git status {status:?}, prompt {prompt:?}");
+        }
+        rig.cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
     let staged = git_out(&dir, &["diff", "--cached", "--name-status"]);
     rig.cx.update(|_, cx| git_model.update(cx, |g, cx| g.commit("only c".into(), false, cx)));
     wait(&mut rig, "the commit", &|g| g.staged().is_empty());
