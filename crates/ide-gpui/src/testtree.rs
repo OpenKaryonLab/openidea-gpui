@@ -241,7 +241,13 @@ impl Results {
         if !self.finished || self.snapshot_failures.is_empty() || js_report(config).is_none() {
             return Default::default();
         }
-        self.snapshot_failures.values().filter_map(|paths| rerun_failed(config, paths)).collect()
+        self.snapshot_failures
+            .values()
+            .filter_map(|paths| {
+                let failed: Vec<&Vec<String>> = paths.iter().filter(|p| !p.is_empty()).collect();
+                Some(RunConfig { args: js_file_args(config, &failed)?, ..config.clone() })
+            })
+            .collect()
     }
 
     /// Visible rows in tree order: (node, depth). Groups hide when none of their tests pass the filters.
@@ -2030,6 +2036,73 @@ fn js_args(config: &RunConfig, failed: &[&Vec<String>]) -> Option<Vec<String>> {
     Some(append_script_args(&config.command, &args, extra))
 }
 
+/// Jest's and Vitest's options that take the next argument as their value; the rest that are not flags filter files.
+const JS_VALUE_FLAGS: &[&str] = &[
+    "-c",
+    "--config",
+    "-w",
+    "--maxWorkers",
+    "--reporter",
+    "--reporters",
+    "--outputFile",
+    "--rootDir",
+    "--roots",
+    "-r",
+    "--root",
+    "--dir",
+    "--selectProjects",
+    "--project",
+    "--shard",
+    "--testTimeout",
+    "--seed",
+    "--env",
+    "--environment",
+    "--testEnvironment",
+    "--pool",
+    "--mode",
+    "--coverageDirectory",
+    "--testPathIgnorePatterns",
+    "--exclude",
+];
+
+/// [`js_args`] for the failed tests of one file alone, as `-u` needs: the run's own file filters would add their
+/// files (the filters are alternatives), so they go, and Jest takes the file as an exact path. Vitest has no exact
+/// form: it matches the path, folders included, as part of the file's path.
+fn js_file_args(config: &RunConfig, failed: &[&Vec<String>]) -> Option<Vec<String>> {
+    let (files, names) = files_and_names(failed)?;
+    let jest = js_report(config)? == jsrecords::JEST_REPORT;
+    let args = &config.args;
+    let first = |n: usize| args.get(n).map(String::as_str);
+    let mut start = match args.iter().position(|a| a == "--") {
+        Some(i) => i + 1,
+        None => match std::path::Path::new(&config.command).file_stem().and_then(|s| s.to_str()) {
+            Some("npx" | "bunx") => 1,
+            Some("pnpm" | "yarn") if first(0) == Some("exec") => 2,
+            Some("npm" | "pnpm" | "yarn" | "bun") if matches!(first(0), Some("run" | "run-script")) => 2,
+            Some("npm" | "pnpm" | "yarn" | "bun") => 1,
+            _ => 0,
+        },
+    };
+    if !jest && matches!(first(start), Some("run" | "watch" | "dev" | "related" | "bench")) {
+        start += 1;
+    }
+    let start = start.min(args.len());
+    let mut value = false;
+    let options = drop_flag(&args[start..], &["-t", "--testNamePattern", "--testPathPattern", "--testPathPatterns"])
+        .into_iter()
+        .filter(|a| {
+            let keep = value || a.starts_with('-');
+            value = !value && JS_VALUE_FLAGS.contains(&a.as_str());
+            keep
+        });
+    let kept: Vec<String> = args[..start].iter().cloned().chain(options).collect();
+    let mut extra: Vec<String> = jest.then(|| "--runTestsByPath".to_owned()).into_iter().chain(files).collect();
+    if !names.is_empty() {
+        extra.extend(["-t".to_owned(), format!("^(?:{})$", any_of(&names))]);
+    }
+    Some(append_script_args(&config.command, &kept, extra))
+}
+
 /// The files of `failed` (records start with the file) and the full names of its tests (describe chain and name).
 fn files_and_names(failed: &[&Vec<String>]) -> Option<(Vec<String>, Vec<String>)> {
     let files = unique(failed.iter().map(|p| p[0].clone()));
@@ -3211,9 +3284,48 @@ mod tests {
         r.finish(Some(1));
         let runs = r.snapshot_runs(&config);
         assert_eq!(runs.len(), 2);
-        assert_eq!(runs[0].args[3..], ["a.test.js", "-t", r"^(?:a \(snap\))$"]);
-        assert_eq!(runs[1].args[3..], ["b.test.js", "-t", "^(?:second)$"]);
+        assert_eq!(runs[0].args[3..], ["--runTestsByPath", "a.test.js", "-t", r"^(?:a \(snap\))$"]);
+        assert_eq!(runs[1].args[3..], ["--runTestsByPath", "b.test.js", "-t", "^(?:second)$"]);
         assert!(r.snapshot_runs(&cfg("node", "node", &["--test"])).is_empty());
+    }
+
+    #[test]
+    fn update_snapshots_runs_the_failed_file_alone_without_the_runs_own_file_filters() {
+        let report = |name: &str| {
+            let tests =
+                serde_json::json!([{"title":"a", "status":"failed", "failureMessages":["Snapshot name: `a 1`"]}]);
+            serde_json::json!({"testResults": [{"name": "src/a.test.js", "assertionResults": tests}]})
+                .to_string()
+                .replacen('{', &format!("{name}1,"), 1)
+        };
+        let snapshot_args = |config: RunConfig, mark: &str| {
+            let mut r = parse(&config, &report(mark));
+            r.finish(Some(1));
+            r.snapshot_runs(&config).pop_front().unwrap().args
+        };
+        let jest = with_js_report(cfg("node", "npx", &["jest", "--config", "jest.config.js", "src", "-t", "x"]), None);
+        assert_eq!(
+            snapshot_args(jest, jsrecords::JEST_REPORT),
+            ["jest", "--config", "jest.config.js", "--json", "--testLocationInResults", "--runTestsByPath"]
+                .into_iter()
+                .chain(["src/a.test.js", "-t", "^(?:a)$"])
+                .collect::<Vec<_>>()
+        );
+        let mut script = cfg("npm", "npm", &["test", "--", "src", "lib"]);
+        script.extras.test_runner = Some("jest".into());
+        let script = with_js_report(script, None);
+        assert_eq!(
+            snapshot_args(script, jsrecords::JEST_REPORT),
+            ["test", "--", "--json", "--testLocationInResults", "--runTestsByPath", "src/a.test.js", "-t", "^(?:a)$"]
+        );
+        let vitest = with_js_report(cfg("node", "npx", &["vitest", "run", "src", "--reporter", "dot"]), None);
+        assert_eq!(
+            snapshot_args(vitest, jsrecords::VITEST_REPORT),
+            ["vitest", "run", "--reporter", "dot", "--reporter=default", "--reporter=json", "src/a.test.js", "-t"]
+                .into_iter()
+                .chain(["^(?:a)$"])
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]
