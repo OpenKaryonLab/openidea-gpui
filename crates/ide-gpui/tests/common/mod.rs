@@ -191,3 +191,12 @@ pub fn make_executable(path: &Path) {
     #[cfg(not(unix))]
     let _ = path;
 }
+
+/// Set where a test must not pass without running: the CI job that runs the tests excluded on Linux.
+pub const NO_SKIP: &str = "OPENIDEA_TEST_NO_SKIP";
+
+/// Says why the test skips itself (it then returns); where [`NO_SKIP`] is set, fails it instead.
+pub fn skipped(reason: &str) {
+    assert!(std::env::var_os(NO_SKIP).is_none(), "{reason}, and {NO_SKIP} is set: the test has to run here");
+    println!("SKIPPED: {reason}");
+}
