@@ -51,6 +51,8 @@ struct FakeAgent {
     empty_config: AtomicBool,
     /// Blocks `session/new` until discovery times out (see `acp::discover` test timeout).
     hold_session_new: AtomicBool,
+    /// Leaves `initialize` unanswered until the connection closes, for up to ten seconds.
+    hold_initialize: AtomicBool,
     /// Sleeps this long at the start of `session/set_config_option`, after noting the time.
     delay_config: Duration,
     config_entered: Mutex<Option<std::time::Instant>>,
@@ -199,6 +201,13 @@ impl Handler for FakeAgent {
         let session = params.get("sessionId").and_then(Value::as_str).unwrap_or("s1").to_owned();
         match method {
             "initialize" => {
+                if self.hold_initialize.load(Ordering::Acquire) {
+                    let peer = self.latest();
+                    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                    while !peer.is_closed() && std::time::Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
                 if params.pointer("/clientCapabilities/subagents").is_some_and(Value::is_object) {
                     self.calls.lock().push("subagents".into());
                 }
@@ -3575,6 +3584,20 @@ async fn import_picker_rejects_escaped_recordings_and_revoked_trust_before_start
     mgr.set_dispatch_trust_hook(Arc::new(|_, _| Err("trust revoked".into())));
     assert!(mgr.listed_sessions("claude").await.unwrap_err().message.contains("trust revoked"));
     assert!(agent.calls.lock().is_empty());
+    mgr.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_import_the_agent_never_answers_times_out_and_leaves_no_task() {
+    let tmp = tempfile::tempdir().unwrap();
+    let agent = Arc::new(FakeAgent { hold_initialize: AtomicBool::new(true), ..FakeAgent::default() });
+    let mgr = Arc::new(manager(tmp.path(), agent.clone()));
+    plant_copilot_session(tmp.path(), NATIVE_SOURCE);
+    let import = mgr.import_local_session("copilot".into(), NATIVE_SOURCE.into());
+    let err = tokio::time::timeout(Duration::from_secs(8), import).await.expect("the import gives up").unwrap_err();
+    assert!(err.message.contains("in time"), "{}", err.message);
+    assert!(mgr.tasks.read().is_empty(), "the provisional task is deleted");
+    assert!(mgr.external_sessions().iter().any(|s| s.session_id == NATIVE_SOURCE && s.provider == "copilot"));
     mgr.shutdown();
 }
 
