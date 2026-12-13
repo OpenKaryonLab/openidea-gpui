@@ -1169,6 +1169,9 @@ impl Run {
                 step.kind
             ));
         }
+        if let Some(why) = runtypes::unavailable(&config.kind, cfg!(windows)) {
+            return Err(why.to_owned());
+        }
         if config.kind == "compound" {
             for id in &config.extras.compound {
                 let member = self.configs.iter().find(|c| &c.id == id);
