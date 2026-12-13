@@ -27,25 +27,57 @@ impl DbManager {
                 _ => column,
             }
         };
+        let start = Instant::now();
+        let mut conn = Held::acquire(&pool).await?;
+        conn.apply_context(None).await?;
+        // The bound value is cast to the column's type, never the column to text, so its index is used.
+        let pg_types: Vec<(String, String)> = match &mut conn {
+            Held::Postgres(c) => sqlx::query_as(
+                "SELECT attname::text, format_type(atttypid, NULL) FROM pg_attribute \
+                 WHERE attrelid = CAST(format('%I.%I', CAST($1 AS TEXT), CAST($2 AS TEXT)) AS regclass) \
+                 AND attnum > 0 AND NOT attisdropped",
+            )
+            .bind(schema)
+            .bind(table)
+            .fetch_all(&mut ****c)
+            .await
+            .map_err(db_err)?,
+            _ => Vec::new(),
+        };
         let mut predicates = Vec::new();
+        let mut values = Vec::new();
         for (i, k) in key.iter().enumerate() {
-            if !details.columns.iter().any(|c| c.name == k.column) {
+            let Some(column) = details.columns.iter().find(|c| c.name == k.column) else {
                 return Err(IdeError::invalid("Key column changed. Refresh the table."));
-            }
+            };
             let param = if d == DbDriver::Postgres { format!("${}", i + 1) } else { "?".into() };
-            predicates.push(format!("{} = {param}", text(&k.column)));
+            let pg_type = pg_types.iter().find(|(name, _)| *name == k.column).map(|(_, t)| t.as_str());
+            let binary = pg_type.map_or_else(|| binary_type(&column.data_type, false), |t| t == "bytea");
+            let value = k.value.as_deref().unwrap_or_default();
+            let column = sql::quote_ident(d, &k.column);
+            if binary {
+                // Grids show bytes that are not UTF-8 as `0x…` hex.
+                values.push(Bound::Bytes(unhex(value).unwrap_or_else(|| value.as_bytes().to_vec())));
+                predicates.push(format!("{column} = {param}"));
+            } else {
+                values.push(Bound::Text(value));
+                predicates.push(match pg_type {
+                    Some(t) => format!("{column} = CAST({param} AS {t})"),
+                    None => format!("{column} = {param}"),
+                });
+            }
         }
         let fields = details.columns.iter().map(|c| text(&c.name)).collect::<Vec<_>>().join(", ");
         let max = limit.clamp(1, 10000) as usize;
         let statement = format!("SELECT {fields} FROM {name} WHERE {} LIMIT {}", predicates.join(" AND "), max + 1);
-        let start = Instant::now();
-        let mut conn = Held::acquire(&pool).await?;
-        conn.apply_context(None).await?;
         macro_rules! fetch_bound {
             ($conn:expr) => {{
                 let mut query = sqlx::query(sqlx::AssertSqlSafe(statement.clone()));
-                for k in key {
-                    query = query.bind(k.value.as_deref());
+                for v in &values {
+                    query = match v {
+                        Bound::Text(s) => query.bind(*s),
+                        Bound::Bytes(b) => query.bind(b.as_slice()),
+                    };
                 }
                 query
                     .fetch_all(&mut **$conn)
@@ -82,4 +114,17 @@ impl DbManager {
         };
         Ok(TablePage { result, details, offset: 0. })
     }
+}
+
+enum Bound<'a> {
+    Text(&'a str),
+    Bytes(Vec<u8>),
+}
+
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    let digits = text.strip_prefix("0x")?;
+    if digits.len() % 2 != 0 {
+        return None;
+    }
+    (0..digits.len()).step_by(2).map(|i| u8::from_str_radix(digits.get(i..i + 2)?, 16).ok()).collect()
 }
