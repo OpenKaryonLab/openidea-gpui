@@ -690,8 +690,8 @@ fn a_failed_new_task_restores_its_draft_after_the_agent_was_changed(cx: &mut Tes
         p.provider = Some("another-agent".into());
     });
     let panel = a.panel.clone();
-    until(a.cx(), "failed creation", |cx| panel.read_with(cx, |p, _| p.error.is_some()));
-    a.cx().run_until_parked();
+    // The made-up agent's model catalog fails on its own, maybe first: only the failed creation gives the image back.
+    until(a.cx(), "the draft back", |cx| panel.read_with(cx, |p, _| !p.images.is_empty()));
     assert_eq!(a.composer_text(), "private draft");
     assert_eq!(a.read(|p, _| p.images.len()), 1);
 }
