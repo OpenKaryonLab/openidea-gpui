@@ -1,7 +1,8 @@
 //! Cases from the Windows and macOS review that had no test: a CRLF CSV through the data view, a
 //! case-only rename, a run output link among two `main.rs`, Ctrl+F2 for Stop, Ctrl+Left in a terminal,
-//! autosave after a branch switch, unstage of a renamed file. They run on every system (the keymap
-//! ones off macOS); the case-insensitive file systems of macOS and Windows are where the rename matters.
+//! autosave after a branch switch, unstage of a renamed file, Choose JDK, go to definition in another file.
+//! They run on every system (the keymap ones off macOS); the case-insensitive file systems of macOS and
+//! Windows are where the rename matters.
 
 mod common;
 
@@ -288,10 +289,10 @@ fn unstaging_a_renamed_file_then_committing_leaves_the_rename_out(cx: &mut TestA
     );
 }
 
-/// Choose JDK on the Gradle page reached without a search (the filtered "gradle jvm" search is in
-/// settings_window.rs): it opens the SDKs page.
-#[gpui_kit::test]
-fn choose_jdk_from_the_gradle_page_without_a_search_opens_the_sdk_page(cx: &mut TestAppContext) {
+/// Choose JDK on the Gradle page opens the SDKs page, whether the page was reached without a search or
+/// through the "gradle jvm" search that hides the SDKs page (settings_window.rs has the second too, but
+/// does not build on Windows).
+fn choose_jdk(cx: &mut TestAppContext, search: Option<&str>) {
     let mut rig = rig_with(cx, &[("a.txt", b"a\n")]);
     rig.cx.update(|_, cx| ide_gpui::settings::pages::no_detected_jdks_for_test(cx));
     let file = rig.project().join("a.txt");
@@ -306,9 +307,14 @@ fn choose_jdk_from_the_gradle_page_without_a_search_opens_the_sdk_page(cx: &mut 
     rig.cx.simulate_keystrokes("cmd-,");
     rig.cx.run_until_parked();
     let settings = rig.cx.update(|_, cx| ide_gpui::settings::dialog_view(cx)).expect("Cmd+, opens Settings");
-    assert!(settings.update(&mut rig.cx, |v, cx| v.select("build.gradle", cx)));
+    match search {
+        Some(query) => settings.update_in(&mut rig.cx, |v, window, cx| v.search(query, window, cx)),
+        None => assert!(settings.update(&mut rig.cx, |v, cx| v.select("build.gradle", cx))),
+    }
+    rig.cx.run_until_parked();
     rig.cx.update(|window, _| window.refresh());
     rig.cx.run_until_parked();
+    assert_eq!(settings.read_with(&rig.cx, |v, cx| v.selected(cx)).as_deref(), Some("build.gradle"));
     let choose = rig.cx.debug_bounds("gradle-choose-jdk").expect("Choose JDK is visible without a JDK");
     rig.cx.simulate_click(choose.center(), Default::default());
     rig.cx.run_until_parked();
@@ -316,4 +322,65 @@ fn choose_jdk_from_the_gradle_page_without_a_search_opens_the_sdk_page(cx: &mut 
     rig.cx.run_until_parked();
     assert_eq!(settings.read_with(&rig.cx, |v, cx| v.selected(cx)).as_deref(), Some("build.sdks"));
     assert!(rig.cx.debug_bounds("sdk-download-jdk").is_some(), "the SDKs page is rendered");
+}
+
+#[gpui_kit::test]
+fn choose_jdk_from_the_gradle_page_without_a_search_opens_the_sdk_page(cx: &mut TestAppContext) {
+    choose_jdk(cx, None);
+}
+
+#[gpui_kit::test]
+fn choose_jdk_from_the_gradle_jvm_search_opens_the_sdk_page(cx: &mut TestAppContext) {
+    choose_jdk(cx, Some("gradle jvm"));
+}
+
+fn wait(rig: &mut common::Rig, secs: u64, what: &str, mut done: impl FnMut(&mut gpui_kit::VisualTestContext) -> bool) {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    while !done(&mut rig.cx) {
+        assert!(std::time::Instant::now() < end, "timed out after {secs} s waiting for {what}");
+        rig.cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// Go to definition crosses into another file with the real rust-analyzer. intel.rs has this as well, but
+/// looks for a file named `rust-analyzer` on PATH and so passes without running on Windows, where it is
+/// `rust-analyzer.exe`. Here a missing server fails the test.
+#[gpui_kit::test]
+fn go_to_definition_with_rust_analyzer_opens_the_other_file(cx: &mut TestAppContext) {
+    let exe = format!("rust-analyzer{}", std::env::consts::EXE_SUFFIX);
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    assert!(std::env::split_paths(&path).any(|dir| dir.join(&exe).is_file()), "{exe} is on PATH");
+    let manifest = "[package]\nname = \"tiny\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+    let main = "mod shapes;\nuse shapes::Point;\n\nfn main() {\n    let p = Point { alpha: 1 };\n    let n: i32 = \"text\";\n    println!(\"{}\", p.alpha + n);\n}\n";
+    let shapes = "pub struct Point {\n    pub alpha: i32,\n}\n";
+    let mut rig = rig_with(
+        cx,
+        &[("Cargo.toml", manifest.as_bytes()), ("src/main.rs", main.as_bytes()), ("src/shapes.rs", shapes.as_bytes())],
+    );
+    rig.trust();
+    let file = rig.project().join("src/main.rs");
+    let ws = rig.ws.clone();
+    let open = file.clone();
+    rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_file(open, None, window, cx)));
+    rig.until("the tab", |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some()));
+    let view = ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+    let intel = ws.read_with(&rig.cx, |w, _| w.intel().clone());
+    wait(&mut rig, 300, "rust-analyzer's type error in main.rs", |cx| {
+        intel.read_with(cx, |i, _| i.diagnostics_for(&file).iter().any(|d| d.message.contains("mismatched")))
+    });
+    let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+    let at = main.find("Point {").unwrap() + 1;
+    state.update_in(&mut rig.cx, |s, window, cx| {
+        s.set_selected_range(at..at, cx);
+        s.focus(window, cx);
+    });
+    let mut asked = std::time::Instant::now() - std::time::Duration::from_secs(60);
+    wait(&mut rig, 120, "shapes.rs as the active tab", |cx| {
+        if asked.elapsed() > std::time::Duration::from_secs(3) {
+            cx.dispatch_action(gpui_kit::component::input::GoToDefinition);
+            asked = std::time::Instant::now();
+        }
+        ws.read_with(cx, |w, cx| w.editors().read(cx).active().is_some_and(|v| v.read(cx).path.ends_with("src/shapes.rs")))
+    });
 }
