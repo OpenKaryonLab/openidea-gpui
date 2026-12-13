@@ -13,7 +13,7 @@ use gpui_kit::component::input::{EditorState, InputState};
 use gpui_kit::*;
 use ide_core::IdeResult;
 use ide_vfs::FileEntry;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 use transport::{Connected, Port, Prepared, Target, Transport, Tunnel};
@@ -39,6 +39,52 @@ fn open_window(start: Option<Target>, cx: &mut App) {
     }) {
         tracing::error!("Could not open remote development window: {e}");
     }
+}
+
+/// The open remote windows, so that a quit asks about their drafts too.
+#[derive(Default)]
+struct Windows(Vec<(AnyWindowHandle, WeakEntity<RemoteWindow>)>);
+
+impl Global for Windows {}
+
+/// What a quit does once a window's draft is dealt with.
+type QuitNext = Box<dyn FnOnce(&mut App)>;
+
+fn live(cx: &App) -> Vec<(AnyWindowHandle, WeakEntity<RemoteWindow>)> {
+    cx.try_global::<Windows>()
+        .map(|w| w.0.iter().filter(|(_, r)| r.upgrade().is_some()).cloned().collect())
+        .unwrap_or_default()
+}
+
+/// Whether a quit waits for a remote window's answer.
+pub(crate) fn asking(cx: &App) -> bool {
+    live(cx).iter().any(|(_, r)| r.read_with(cx, |r, _| r.quit.is_some()).unwrap_or(false))
+}
+
+/// Asks each remote window with an unsaved draft in turn, then runs `then`. Keep Editing ends the chain
+/// and nothing is lost.
+pub(crate) fn confirm_quit(then: fn(&mut App), cx: &mut App) {
+    ask_next(live(cx).into(), then, cx)
+}
+
+fn ask_next(mut queue: VecDeque<(AnyWindowHandle, WeakEntity<RemoteWindow>)>, then: fn(&mut App), cx: &mut App) {
+    while let Some((handle, remote)) = queue.pop_front() {
+        if !remote.read_with(cx, |r, cx| r.dirty(cx)).unwrap_or(false) {
+            continue;
+        }
+        handle
+            .update(cx, |_, window, cx| {
+                window.activate_window();
+                remote.update(cx, |r, cx| {
+                    r.quit = Some(Box::new(move |cx| ask_next(queue, then, cx)));
+                    r.confirm_discard = true;
+                    cx.notify();
+                })
+            })
+            .ok();
+        return;
+    }
+    then(cx)
 }
 
 #[derive(Clone, Copy)]
@@ -90,6 +136,10 @@ struct RemoteWindow {
     // A window is bound to one trusted location. Keep its explicit choices across reconnects.
     port_choices: BTreeMap<Port, bool>,
     confirm_discard: bool,
+    /// The rest of a quit that waits for this window's draft.
+    quit: Option<QuitNext>,
+    /// Save was asked for while another request was running.
+    save_queued: bool,
 }
 
 impl RemoteWindow {
@@ -115,6 +165,10 @@ impl RemoteWindow {
             .unwrap_or(true)
         });
         cx.on_release(|this, cx| this.local.close_window(cx)).detach();
+        let me = (window.window_handle(), cx.weak_entity());
+        let windows = &mut cx.default_global::<Windows>().0;
+        windows.retain(|(_, r)| r.upgrade().is_some());
+        windows.push(me);
         let host = cx.new(|cx| InputState::new(window, cx).placeholder("user@host or SSH alias"));
         cx.subscribe_in(&host, window, |this, _, event: &gpui_kit::component::input::InputEvent, window, cx| {
             if matches!(event, gpui_kit::component::input::InputEvent::Change) {
@@ -150,6 +204,8 @@ impl RemoteWindow {
             ports: BTreeSet::new(),
             port_choices: BTreeMap::new(),
             confirm_discard: false,
+            quit: None,
+            save_queued: false,
         }
     }
 
@@ -189,6 +245,9 @@ impl RemoteWindow {
                     this.status = e.message.clone();
                 }
                 then(this, result, window, cx);
+                if this.save_queued && !this.busy {
+                    this.save(window, cx);
+                }
                 cx.notify();
             })
             .ok();
@@ -520,6 +579,7 @@ impl RemoteWindow {
         let editor =
             cx.new(|cx| EditorState::new(window, cx).line_number(true).language(grammar).default_value(text.clone()));
         self.status = path.clone();
+        self.save_queued = false;
         self.document = Some(Document {
             path,
             original: text,
@@ -527,7 +587,24 @@ impl RemoteWindow {
             attempted: None,
             recovered: recovered.map(|id| (self.generation, id)),
         });
+        self.keep_editing();
+    }
+
+    /// Dismisses the unsaved-draft question; a quit waiting for it is cancelled.
+    fn keep_editing(&mut self) {
         self.confirm_discard = false;
+        self.quit = None;
+    }
+
+    fn discard_draft(&mut self, cx: &mut Context<Self>) {
+        self.release_recovered(cx);
+        self.document = None;
+        self.save_queued = false;
+        self.confirm_discard = false;
+        if let Some(next) = self.quit.take() {
+            cx.defer(next);
+        }
+        cx.notify();
     }
 
     fn release_recovered(&mut self, cx: &mut Context<Self>) {
@@ -541,8 +618,11 @@ impl RemoteWindow {
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_queued = false;
         let (Some(live), Some(doc)) = (&self.live, &mut self.document) else { return };
         if self.busy {
+            // Runs when the current request finishes, e.g. a refresh after a remote change.
+            self.save_queued = true;
             return;
         }
         let server = live.server.clone();
@@ -558,7 +638,7 @@ impl RemoteWindow {
                     doc.original = saved.text;
                     doc.attempted = None;
                     this.status = format!("Saved {}", doc.path);
-                    this.confirm_discard = false;
+                    this.keep_editing();
                     this.release_recovered(cx);
                 }
             },
@@ -627,6 +707,177 @@ impl RemoteWindow {
 mod tests {
     use super::*;
     use core::prelude::v1::test;
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::time::Instant;
+
+    fn open_remote(cx: &mut TestAppContext, data: &std::path::Path) -> (AnyWindowHandle, Entity<RemoteWindow>) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            Backend::init(cx, crate::backend::Dirs::under(data)).unwrap();
+            crate::theme::init(cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| cx.new(|cx| RemoteWindow::new(window, cx)))
+                .unwrap()
+        })
+    }
+
+    fn draft(cx: &mut TestAppContext, handle: AnyWindowHandle, remote: &Entity<RemoteWindow>, path: &str, text: &str) {
+        cx.update_window(handle, |_, window, cx| {
+            remote.update(cx, |this, cx| {
+                this.show_document(path.into(), text.into(), "text", None, window, cx);
+                let editor = this.document.as_ref().unwrap().editor.clone();
+                editor.update(cx, |s, cx| s.insert("draft ", window, cx));
+                assert!(this.dirty(cx));
+            })
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn quit_asks_about_a_remote_draft_and_keep_editing_keeps_it(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let tmp = tempfile::tempdir().unwrap();
+        let (handle, remote) = open_remote(cx, tmp.path());
+        let quits = Rc::new(Cell::new(0));
+        let seen = quits.clone();
+        cx.update(|cx| crate::workspace::Workspace::on_quit(cx, move |_| seen.set(seen.get() + 1)));
+        draft(cx, handle, &remote, "/a", "text");
+
+        cx.update(crate::workspace::Workspace::quit);
+        cx.run_until_parked();
+        assert_eq!(quits.get(), 0, "an unsaved remote draft stops the quit");
+        assert!(remote.read_with(cx, |this, _| this.confirm_discard));
+        assert!(cx.update(|cx| asking(cx)));
+        cx.update(crate::workspace::Workspace::quit);
+        cx.run_until_parked();
+        assert_eq!(quits.get(), 0, "a second quit while the window asks does nothing");
+
+        remote.update(cx, |this, _| this.keep_editing());
+        cx.run_until_parked();
+        assert_eq!(quits.get(), 0, "Keep Editing cancels the quit");
+        assert_eq!(cx.update(|cx| cx.windows().len()), 1);
+        remote.read_with(cx, |this, cx| {
+            assert_eq!(this.document.as_ref().unwrap().editor.read(cx).text().to_string(), "draft text")
+        });
+
+        cx.update(crate::workspace::Workspace::quit);
+        cx.run_until_parked();
+        assert_eq!(quits.get(), 0);
+        remote.update(cx, |this, cx| this.discard_draft(cx));
+        cx.run_until_parked();
+        assert_eq!(quits.get(), 1, "Discard Draft lets the quit go on");
+    }
+
+    /// A host as `openidea-server` runs it, under `base`; call it on a Tokio runtime.
+    fn server_host(base: &std::path::Path) -> (Arc<ide_host::Host>, Arc<std::sync::OnceLock<ide_jsonrpc::Peer>>) {
+        let slot = Arc::new(std::sync::OnceLock::new());
+        let sink = slot.clone();
+        let host = Arc::new(ide_host::Host::new(ide_host::HostConfig {
+            config_dir: base.join("config"),
+            data_dir: base.join("data"),
+            local_data_dir: base.join("data"),
+            languages: Arc::new(ide_language::LanguageRegistry::load(None).unwrap()),
+            syntax: Arc::default(),
+            sink_for: Box::new(move |w| ide_host::rpc::event_sink(sink.clone(), Some(w.to_string()))),
+            owner: |w| w,
+            runtime: tokio::runtime::Handle::current(),
+            project_environment: false,
+        }));
+        (host, slot)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_container_is_built_for_the_folder_as_opened() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let opened = tmp.path().join("opened");
+        std::os::unix::fs::symlink(&real, &opened).unwrap();
+        let (host, _) = server_host(tmp.path());
+        host.trust.inherit(&real).unwrap();
+        let prepared = Target::Container(opened.clone()).prepare(&host).await.unwrap();
+        // Not canonicalised: on Windows that would name `\\?\C:\…` to the Dev Containers CLI.
+        assert_eq!(prepared.container_folder(), Some(opened.as_path()));
+    }
+
+    #[gpui_kit::test]
+    fn a_save_asked_for_during_a_request_runs_when_it_finishes(cx: &mut TestAppContext) {
+        use ide_host::rpc;
+        cx.executor().allow_parking();
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let file = project.join("note.txt");
+        std::fs::write(&file, "text").unwrap();
+        std::fs::create_dir(tmp.path().join("config")).unwrap();
+        std::fs::write(tmp.path().join("config/settings.toml"), "[files]\nsyncOnFocus = false\n").unwrap();
+        let root = project.canonicalize().unwrap().to_string_lossy().into_owned();
+        let (handle, remote) = open_remote(cx, &tmp.path().join("local"));
+
+        // The remote end is a host in this process, behind the same RPC boundary.
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let trust = remote.read_with(cx, |this, _| this.local.host.trust.clone());
+        let location = "test-host:/project".to_owned();
+        trust.decide_remote(&location, true).unwrap();
+        let base = tmp.path().to_owned();
+        let server = runtime.block_on({
+            let root = root.clone();
+            async move {
+                let (host, slot) = server_host(&base);
+                let (client, server) = tokio::io::duplex(1 << 20);
+                let (sr, sw) = tokio::io::split(server);
+                tokio::spawn(rpc::serve(host, rpc::Dispatcher::standard(), slot, sr, sw));
+                let (cr, cw) = tokio::io::split(client);
+                let (server, _) = RemoteBackend::open(
+                    |handler| Ok(ide_jsonrpc::Peer::connect(cr, cw, handler)),
+                    trust,
+                    location,
+                    root,
+                )
+                .await
+                .unwrap();
+                server
+            }
+        });
+
+        let path = format!("{root}/note.txt");
+        let release = cx
+            .update_window(handle, |_, window, cx| {
+                remote.update(cx, |this, cx| {
+                    let session = Transport::Container(Arc::new(container::Container::for_test(&this.local.host)));
+                    this.live = Some(Live { server, session, tunnels: BTreeMap::new() });
+                    let (release, released) = futures::channel::oneshot::channel::<()>();
+                    // E.g. the folder refresh after a change on the remote disk.
+                    let request = cx.background_spawn(async move {
+                        released.await.ok();
+                        Ok(())
+                    });
+                    this.wait(request, |_, _, _, _| {}, window, cx);
+                    release
+                })
+            })
+            .unwrap();
+        draft(cx, handle, &remote, &path, "text");
+        cx.update_window(handle, |_, window, cx| remote.update(cx, |this, cx| this.save(window, cx))).unwrap();
+        cx.run_until_parked();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "text", "nothing is sent while a request runs");
+
+        release.send(()).unwrap();
+        let end = Instant::now() + Duration::from_secs(20);
+        // The file is written before the reply arrives.
+        while std::fs::read_to_string(&file).unwrap() != "draft text"
+            || remote.read_with(cx, |this, cx| this.busy || this.dirty(cx))
+        {
+            assert!(Instant::now() < end, "the save asked for while busy never ran");
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        remote.read_with(cx, |this, _| assert_eq!(this.status, format!("Saved {path}")));
+        cx.update_window(handle, |_, window, _| window.remove_window()).unwrap();
+        cx.run_until_parked();
+        runtime.shutdown_background();
+    }
 
     #[gpui_kit::test]
     fn changing_auth_clears_input_and_a_delayed_read_preserves_new_edits(cx: &mut TestAppContext) {

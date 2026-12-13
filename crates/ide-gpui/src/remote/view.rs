@@ -241,17 +241,13 @@ impl RemoteWindow {
                         .items_center()
                         .child("This draft has unsaved changes.")
                         .child(button("remote-keep", "Keep Editing", false).on_click(cx.listener(|this, _, _, cx| {
-                            this.confirm_discard = false;
+                            this.keep_editing();
                             cx.notify();
                         })))
-                        .child(button("remote-discard", "Discard Draft", self.busy).on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.release_recovered(cx);
-                                this.document = None;
-                                this.confirm_discard = false;
-                                cx.notify();
-                            },
-                        ))),
+                        .child(
+                            button("remote-discard", "Discard Draft", self.busy)
+                                .on_click(cx.listener(|this, _, _, cx| this.discard_draft(cx))),
+                        ),
                 )
             })
             .into_any_element()

@@ -3489,8 +3489,8 @@ impl Workspace {
     /// chain and nothing is lost; a second quit while a prompt is up does nothing.
     pub fn quit(cx: &mut App) {
         let windows = Workspace::live(cx);
-        let asking =
-            windows.iter().any(|(_, ws)| ws.read_with(cx, |w, cx| w.overlay.read(cx).is_open()).unwrap_or(false));
+        let asking = crate::remote::asking(cx)
+            || windows.iter().any(|(_, ws)| ws.read_with(cx, |w, cx| w.overlay.read(cx).is_open()).unwrap_or(false));
         let state = cx.default_global::<Windows>();
         if state.closing || (state.quitting && asking) {
             return;
@@ -3512,6 +3512,11 @@ impl Workspace {
                 .ok();
             return;
         }
+        // Remote windows keep their drafts outside the editor areas.
+        crate::remote::confirm_quit(Workspace::finish_quit, cx);
+    }
+
+    fn finish_quit(cx: &mut App) {
         match cx.default_global::<Windows>().quit.clone() {
             Some(quit) => quit(cx),
             None => Workspace::shutdown_and_quit(cx),

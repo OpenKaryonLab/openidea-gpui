@@ -73,11 +73,14 @@ async fn ensure_server(docker: &Path, up: &Up, data: &Path) -> IdeResult<String>
     if let Some(bin) = lines.find(|s| client::absolute(s)) {
         return Ok(bin.to_owned());
     }
-    let path = ssh::server_binary(data, platform).ok_or_else(|| {
-        IdeError::unavailable(
-            "Install openidea-server in the container or set OPENIDEA_SERVER_BINARY to a compatible local binary.",
-        )
-    })?;
+    let path = ssh::server_binary(data, platform)
+        .ok_or_else(|| {
+            IdeError::unavailable(
+                "Install openidea-server in the container or set OPENIDEA_SERVER_BINARY to a compatible local binary.",
+            )
+        })?
+        .path(data)
+        .await?;
     let bytes = tokio::fs::read(path).await?;
     let build = blake3::hash(&bytes).to_hex();
     let install = r#"set -eu
@@ -167,6 +170,20 @@ pub async fn connect(host: &Host, folder: PathBuf, location: String, data: PathB
         }
     }
     Ok(Connected { server, events, session, tunnels })
+}
+
+#[cfg(test)]
+impl Container {
+    /// A container session that runs nothing: for views that only need one to exist.
+    pub fn for_test(host: &Host) -> Self {
+        let up = Up { container: "test".into(), user: "dev".into(), folder: "/work".into() };
+        Self {
+            docker: "docker".into(),
+            folder: PathBuf::new(),
+            exec: Arc::new(Exec::new("docker".into(), up, "/bin/true".into())),
+            _attached: host.dev_containers_attached.hold("test"),
+        }
+    }
 }
 
 #[cfg(test)]

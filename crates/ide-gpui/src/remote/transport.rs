@@ -89,13 +89,14 @@ impl Target {
                 })
             }
             Self::Container(folder) => {
-                let folder = tokio::fs::canonicalize(folder).await?;
-                if !host.trust.trusted(&folder)? {
+                let canonical = tokio::fs::canonicalize(folder).await?;
+                if !host.trust.trusted(&canonical)? {
                     return Err(IdeError::invalid("Trust the local project before reopening it in a container."));
                 }
-                let root = ide_core::ipc_path::to_ipc(&folder);
+                let root = ide_core::ipc_path::to_ipc(&canonical);
                 let location = serde_json::json!([{"kind":"devContainer","folder":root,"config":""}]).to_string();
-                Ok(Prepared { location, root, endpoint: Endpoint::Container(folder) })
+                // The Dev Containers CLI and the container's labels name the folder as it was opened.
+                Ok(Prepared { location, root, endpoint: Endpoint::Container(folder.clone()) })
             }
         }
     }
@@ -113,6 +114,14 @@ pub struct Prepared {
 }
 
 impl Prepared {
+    #[cfg(test)]
+    pub fn container_folder(&self) -> Option<&std::path::Path> {
+        match &self.endpoint {
+            Endpoint::Container(folder) => Some(folder),
+            Endpoint::Ssh(_) => None,
+        }
+    }
+
     pub async fn connect(self, host: &Host, data: PathBuf) -> IdeResult<Connected> {
         match self.endpoint {
             Endpoint::Ssh(ssh) => {
