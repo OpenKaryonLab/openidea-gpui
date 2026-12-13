@@ -325,10 +325,11 @@ fn unstaging_a_renamed_file_then_committing_leaves_the_rename_out(cx: &mut TestA
         if std::time::Instant::now() > end {
             let prompt = rig.ws.read_with(&rig.cx, |w, cx| {
                 let o = w.overlay().read(cx);
-                (o.title().map(str::to_owned), o.body().map(str::to_owned))
+                let said: Vec<String> = o.log().iter().map(|e| e.text.clone()).collect();
+                (o.title().map(str::to_owned), said)
             });
             let status = git_out(&dir, &["status", "--porcelain"]);
-            panic!("the rename is still staged after 120 s: idle {idle}, staged {rows:?}, git status {status:?}, prompt {prompt:?}");
+            panic!("the rename is still staged after 120 s: idle {idle}, staged {rows:?}, git status {status:?}, the IDE said {prompt:?}");
         }
         rig.cx.run_until_parked();
         std::thread::sleep(std::time::Duration::from_millis(50));
