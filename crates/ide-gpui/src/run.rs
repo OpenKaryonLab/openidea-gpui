@@ -176,8 +176,9 @@ pub struct Run {
     after: Vec<(usize, Done)>,
     /// Who waits for the start of a launch, by its serial.
     reporting: Vec<(usize, Started)>,
-    /// Documents a launch saves first: their saves start no automatic rerun.
-    launch_saves: std::collections::HashSet<ide_core::DocId>,
+    /// Documents a launch saves first, with the automatic reruns of the launched configuration: that save reruns
+    /// the other automatic tabs, not the one the launch runs anyway.
+    launch_saves: std::collections::HashMap<ide_core::DocId, Vec<Rc<automation::Schedule>>>,
     key: Option<(PathBuf, bool)>,
     templates: Vec<RunConfig>,
     soft_wrap: bool,
@@ -228,8 +229,9 @@ impl Run {
     pub fn new(workspace: WeakEntity<Workspace>, backend: Backend, cx: &mut Context<Self>) -> Self {
         let events = cx.subscribe(&backend.events.clone(), |this, _, event: &BackendEvent, cx| match event {
             BackendEvent::Saved { doc, result } => {
-                if !this.launch_saves.remove(doc) && result.is_ok() {
-                    this.schedule_tests(cx);
+                let launched = this.launch_saves.remove(doc).unwrap_or_default();
+                if result.is_ok() {
+                    this.schedule_tests(&launched, cx);
                 }
             }
             BackendEvent::Ide(IdeEvent::RunExited { run, code }) => this.exited(*run, *code, cx),
@@ -1139,7 +1141,11 @@ impl Run {
         let Some(editors) = editors.filter(|e| !job.quiet && !e.read(cx).to_save(cx).is_empty()) else {
             return self.steps(config, 0, job, cx);
         };
-        self.launch_saves.extend(editors.read(cx).to_save(cx).iter().map(|v| v.read(cx).doc));
+        let launched = self.tabs.iter().filter(|t| t.config.id == config.id).filter_map(|t| t.automatic.clone());
+        let launched: Vec<_> = launched.chain(job.automatic.clone()).collect();
+        for view in editors.read(cx).to_save(cx) {
+            self.launch_saves.entry(view.read(cx).doc).or_default().extend(launched.iter().cloned());
+        }
         let run = cx.entity();
         editors
             .update(cx, |e, cx| e.save_all_then(move |_, cx| run.update(cx, |r, cx| r.steps(config, 0, job, cx)), cx));
@@ -1446,9 +1452,10 @@ impl Run {
                     let link = Link::File { start: 0, end: 0, target: target.clone() };
                     open_link(link, &this.workspace, this.window.get(), &this.backend, cwd.clone(), cx);
                 }
-                TestEvt::UpdateSnapshots => {
-                    this.start_in_turn(panel.read(cx).snapshot_runs(&rerun_of), 1, true, cx);
-                }
+                TestEvt::UpdateSnapshots => match panel.read(cx).snapshot_runs(&rerun_of) {
+                    Ok(runs) => this.start_in_turn(runs, 1, true, cx),
+                    Err(why) => this.tell(why, cx),
+                },
                 TestEvt::RerunFailed => {
                     let (failed, kotest) = (panel.read(cx).failed(), panel.read(cx).kotest());
                     let runs = testtree::rerun_failed_runs(&rerun_of, &failed, &kotest);

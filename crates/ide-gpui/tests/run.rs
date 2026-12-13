@@ -1575,6 +1575,34 @@ fn a_rerun_that_saves_the_open_editors_starts_no_automatic_run(cx: &mut TestAppC
 }
 
 #[gpui_kit::test]
+fn a_launch_of_another_configuration_that_saves_still_reruns_the_automatic_tests(cx: &mut TestAppContext) {
+    use std::time::Duration;
+
+    let mut rig = common::rig_with(cx, &[("a.txt", b"hello\n")]);
+    rig.trust();
+    let file = rig.project().join("a.txt");
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(file, None, window, cx)));
+    let ws = rig.ws.clone();
+    rig.until("the tab", |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some()));
+    let run = run(&rig);
+    let mut tests = sh("cat", "cat a.txt >> runs");
+    tests.cwd = Some(rig.project().into());
+    tests.is_test = true;
+    start(&mut rig, tests);
+    assert_eq!(wait_exit(&mut rig, &run, 0), Some(0));
+    enable_automatic(&mut rig);
+    let state = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx).unwrap().read(cx).state.clone());
+    rig.cx.update(|window, cx| state.update(cx, |s, cx| s.insert("X".to_owned(), window, cx)));
+    rig.cx.run_until_parked();
+    start(&mut rig, sh("app", "true"));
+    rig.until("the app", |cx| run.read_with(cx, |r, _| r.launches() == 2));
+    rig.cx.executor().advance_clock(Duration::from_secs(2));
+    rig.until("the automatic rerun", |cx| run.read_with(cx, |r, _| r.launches() == 3));
+    let runs = rig.project().join("runs");
+    rig.until("its output", |_| std::fs::read_to_string(&runs).is_ok_and(|t| t == "hello\nXhello\n"));
+}
+
+#[gpui_kit::test]
 fn import_preview_can_cancel_and_select_a_sibling_without_launching_it(cx: &mut TestAppContext) {
     let xml = br#"<component name="ProjectRunConfigurationManager">
         <configuration name="Serve" type="PythonConfigurationType" factoryName="Python">
