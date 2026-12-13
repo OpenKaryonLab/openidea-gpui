@@ -1189,3 +1189,23 @@ fn staging_area_separates_partial_changes_and_checks_and_commits_only_the_index(
     let _ = bounds(&mut rig, "commit-file-a.txt-check");
     assert!(rig.cx.debug_bounds("commit-group-Staged").is_none());
 }
+
+#[gpui_kit::test]
+fn unstaging_a_staged_rename_also_unstages_its_old_name(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir) = repo(&mut rig);
+    let _panel = panel(&mut rig);
+    apply_settings(&mut rig, &[("vcs.git.stagingArea", serde_json::json!(true))]);
+    git_cli(&dir, &["mv", "a.txt", "moved.txt"]);
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.refresh(cx)));
+    wait(&mut rig, &git, "a staged rename", |g| {
+        g.staged().iter().any(|c| c.rel_path == "moved.txt" && c.renamed_from.as_deref() == Some("a.txt"))
+    });
+    let at = bounds(&mut rig, "commit-file-moved.txt-staged-action").center();
+    rig.cx.simulate_click(at, Modifiers::default());
+    wait(&mut rig, &git, "the rename unstaged", |g| !g.staged().iter().any(|c| c.rel_path == "moved.txt"));
+    // A commit now must not delete a.txt without adding moved.txt.
+    assert_eq!(git_cli(&dir, &["diff", "--cached", "--name-status"]), "");
+    assert!(git.read_with(&rig.cx, |g, _| g.staged().is_empty()));
+    assert!(git_cli(&dir, &["status", "--porcelain"]).contains("?? moved.txt"));
+}
