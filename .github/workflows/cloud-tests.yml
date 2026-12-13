@@ -6,8 +6,8 @@ name: Cloud tests
 on:
   push:
     branches: [openidea/cloud-tests, "cloud-tests/**"]
-    # The app smoke has its own workflow.
-    paths-ignore: [.github/workflows/cloud-app.yml, .github/scripts/app-smoke.sh, .github/scripts/*.ps1]
+    # The app smoke and the cases have their own workflows.
+    paths-ignore: [.github/workflows/cloud-app.yml, .github/workflows/cloud-cases.yml, .github/scripts/app-smoke.sh, .github/scripts/*.ps1, .github/scripts/diag/**]
 
 permissions:
   contents: read
