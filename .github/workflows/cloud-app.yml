@@ -7,7 +7,7 @@ on:
   push:
     branches: [openidea/cloud-tests, "cloud-tests/**"]
     # Changes to tests and to the test workflow do not change the app.
-    paths-ignore: [.github/workflows/cloud-tests.yml, .github/scripts/cargo-test-each.sh, .github/scripts/test-summary.py, "crates/*/tests/**"]
+    paths-ignore: [.github/workflows/cloud-tests.yml, .github/workflows/cloud-cases.yml, .github/scripts/cargo-test-each.sh, .github/scripts/test-summary.py, "crates/*/tests/**"]
 
 permissions:
   contents: read

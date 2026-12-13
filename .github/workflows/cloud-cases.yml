@@ -1,0 +1,50 @@
+name: Cloud cases
+# The GPUI tests written for the Windows and macOS review (crates/ide-gpui/tests/platform_cases.rs) on
+# Linux, Windows and macOS, without waiting for the whole suite of cloud-tests.yml.
+on:
+  push:
+    branches: [openidea/cloud-tests, "cloud-tests/**"]
+    paths-ignore: [.github/workflows/cloud-app.yml, .github/workflows/cloud-tests.yml, .github/scripts/**]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cloud-cases-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_DEV_STRIP: debuginfo
+  RUST_BACKTRACE: 1
+
+jobs:
+  cases:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, cache: ci-linux-gpui }
+          - { os: windows-2025, cache: cloud-tests-windows }
+          - { os: macos-15, cache: ci-macos }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: ${{ matrix.cache }}
+          save-cache: "false"
+      - name: platform_cases
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            xvfb-run --auto-servernum cargo test --locked -p ide-gpui --test platform_cases
+          else
+            cargo test --locked -p ide-gpui --test platform_cases
+          fi
