@@ -143,6 +143,11 @@ run)
     echo '[{"event":"app.log","params":{"appId":"app42","log":"Hello from Flutter!"}}]'
     read -r request
     echo "$request" >reload
+    # An app that does not stop on its device: the tool runs until it is signalled.
+    if [ -f ignore-stop ]; then while :; do sleep 1; done; fi
+    ;;
+debug_adapter)
+    exec python3 "$(dirname "$0")/dap.py"
     ;;
 devtools)
     echo '{"event":"server.started","params":{"port":4242}}'
@@ -150,6 +155,129 @@ devtools)
     ;;
 esac
 "#;
+
+/// `flutter debug_adapter`: answers every request and records each launch's arguments in `launches`.
+#[cfg(unix)]
+const DAP: &[u8] = br#"import json, sys
+seq = 0
+def send(message):
+    global seq
+    seq += 1
+    data = json.dumps(dict(seq=seq, **message)).encode()
+    sys.stdout.buffer.write(b"Content-Length: %d\r\n\r\n" % len(data) + data)
+    sys.stdout.buffer.flush()
+while True:
+    size = 0
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            sys.exit(0)
+        if not line.strip():
+            break
+        if line.lower().startswith(b"content-length:"):
+            size = int(line.split(b":")[1])
+    request = json.loads(sys.stdin.buffer.read(size))
+    command = request["command"]
+    body = {"supportsConfigurationDoneRequest": True} if command == "initialize" else {}
+    if command == "launch":
+        with open("launches", "a") as f:
+            f.write(json.dumps(request["arguments"]) + "\n")
+        send({"type": "event", "event": "initialized"})
+    send({"type": "response", "request_seq": request["seq"], "command": command, "success": True, "body": body})
+    if command == "disconnect":
+        sys.exit(0)
+"#;
+
+/// A Flutter project whose SDK is the fake [`TOOL`], trusted.
+#[cfg(unix)]
+fn fake_flutter(cx: &mut TestAppContext) -> (common::Rig, gpui_kit::Entity<Run>, RunConfig) {
+    use std::os::unix::fs::PermissionsExt;
+    let mut rig = common::rig_prepared(
+        cx,
+        &[
+            ("pubspec.yaml", b"dependencies:\n  flutter:\n    sdk: flutter\n"),
+            ("lib/main.dart", b"void main() {}\n"),
+            (".openidea/settings.toml", b"[languages.flutter]\nsdk = 'fake-sdk'\n"),
+            ("fake-sdk/bin/flutter", TOOL),
+            ("fake-sdk/bin/dart", TOOL),
+            ("fake-sdk/bin/dap.py", DAP),
+        ],
+        false,
+        |root| {
+            for tool in ["flutter", "dart"] {
+                std::fs::set_permissions(root.join("fake-sdk/bin").join(tool), std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+            }
+        },
+    );
+    rig.trust();
+    let run = rig.ws.read_with(&rig.cx, |w, cx| w.run_bar().read(cx).run().clone());
+    let r = run.clone();
+    rig.until("the Flutter configuration", move |cx| r.read_with(cx, |r, _| r.flutter_config().is_some()));
+    let config = run.read_with(&rig.cx, |r, _| r.flutter_config().cloned().unwrap());
+    (rig, run, config)
+}
+
+#[cfg(unix)]
+fn started_app(rig: &mut common::Rig, run: &gpui_kit::Entity<Run>, config: RunConfig) {
+    rig.cx.update(|_, cx| run.update(cx, |r, cx| r.start(config, cx)));
+    rig.until("the Flutter app", |cx| {
+        run.read_with(cx, |r, cx| r.view(0).is_some_and(|v| v.read(cx).text().contains("Hello from Flutter!")))
+    });
+}
+
+#[cfg(unix)]
+#[gpui_kit::test]
+fn stop_asks_flutter_to_stop_the_app_on_its_device(cx: &mut TestAppContext) {
+    let (mut rig, run, config) = fake_flutter(cx);
+    started_app(&mut rig, &run, config);
+    rig.cx.update(|_, cx| run.update(cx, |r, cx| r.stop(0, cx)));
+    rig.until("the Flutter app to stop", |cx| run.read_with(cx, |r, _| r.exit_code(0).is_some()));
+    let request: Value = serde_json::from_slice(&std::fs::read(rig.project().join("reload")).unwrap()).unwrap();
+    assert_eq!(request[0]["method"], "app.stop");
+    assert_eq!(request[0]["params"]["appId"], "app42");
+}
+
+#[cfg(unix)]
+#[gpui_kit::test]
+fn stop_signals_flutter_when_the_app_does_not_stop(cx: &mut TestAppContext) {
+    let (mut rig, run, config) = fake_flutter(cx);
+    std::fs::write(rig.project().join("ignore-stop"), "").unwrap();
+    started_app(&mut rig, &run, config);
+    rig.cx.update(|_, cx| run.update(cx, |r, cx| r.stop(0, cx)));
+    let reload = rig.project().join("reload");
+    rig.until("the stop request", |_| std::fs::read_to_string(&reload).is_ok_and(|r| r.contains("app.stop")));
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    rig.cx.run_until_parked();
+    assert_eq!(run.read_with(&rig.cx, |r, _| r.exit_code(0)), None, "signalled before the app had time to stop");
+    rig.cx.executor().advance_clock(std::time::Duration::from_secs(5));
+    rig.until("Stop to end the tool", |cx| run.read_with(cx, |r, _| r.exit_code(0).is_some()));
+}
+
+#[cfg(unix)]
+#[gpui_kit::test]
+fn debug_rerun_runs_on_the_device_chosen_since(cx: &mut TestAppContext) {
+    let (mut rig, run, config) = fake_flutter(cx);
+    let debugger = rig.ws.read_with(&rig.cx, |w, _| w.debugger().clone());
+    let launches = rig.project().join("launches");
+    let launched = move |n: usize| std::fs::read_to_string(&launches).unwrap_or_default().lines().count() >= n;
+    rig.cx.update(|_, cx| {
+        run.update(cx, |r, cx| r.select_flutter_device(Some("chrome".into()), cx));
+        debugger.update(cx, |d, cx| d.start_with(Some(config), cx));
+    });
+    let first = launched.clone();
+    rig.until("the first launch", move |_| first(1));
+    rig.until("the session", |cx| debugger.read_with(cx, |d, _| d.is_live() && d.can_rerun()));
+    rig.cx.update(|_, cx| {
+        run.update(cx, |r, cx| r.select_flutter_device(Some("desktop".into()), cx));
+        debugger.update(cx, |d, cx| d.rerun(cx));
+    });
+    rig.until("the rerun's launch", move |_| launched(2));
+    let text = std::fs::read_to_string(rig.project().join("launches")).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(lines[0].contains("\"chrome\"") && !lines[0].contains("\"desktop\""), "{}", lines[0]);
+    assert!(lines[1].contains("\"desktop\"") && !lines[1].contains("\"chrome\""), "{}", lines[1]);
+}
 
 #[cfg(unix)]
 #[gpui_kit::test]

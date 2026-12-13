@@ -2347,6 +2347,8 @@ impl Debugger {
         };
         let config = crate::targets::with_project_cargo_options(config, &self.backend.host, &self.backend.window);
         let mut config = crate::swift::for_debug(config);
+        // Rerun prepares it again: a Flutter session reruns on the device chosen then, not the one it ran on.
+        let rerun = config.clone();
         crate::flutter::prepare(&mut config, run.read(cx).flutter_device());
         if !steps_done && !config.extras.before_launch.is_empty() {
             if config.kind != "xcode" && config.debug_adapter.is_none() && !crate::jvmagent::debuggable(&config) {
@@ -2380,7 +2382,7 @@ impl Debugger {
             let done = Box::new(move |_: &mut crate::run::Run, ok: bool, _: &mut Context<crate::run::Run>| {
                 ended.send(ok).ok();
             });
-            return run.update(cx, |r, cx| r.debug_after_steps(config, done, cx));
+            return run.update(cx, |r, cx| r.debug_after_steps(rerun, done, cx));
         }
         if config.kind == "xcode" {
             return self.start_xcode(config, root, run, cx);
@@ -2401,7 +2403,7 @@ impl Debugger {
             .filter(|s| s.config.as_ref().is_some_and(|c| c.id == config.id))
             .map(|s| s.id)
             .collect();
-        let launched = config.clone();
+        let launched = rerun;
         let task = self.backend.call_trusted(cx, move |host, w| async move {
             stop_and_wait(&host, &w, &stale).await?;
             let mut config = crate::python::with_project_interpreter(&host, &w, config).await;
