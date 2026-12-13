@@ -453,12 +453,22 @@ pub(crate) fn remove_owned_automation_worktree(
         if !wt_repo.diff_with_worktree(base)?.is_empty() {
             return Ok(false);
         }
-        main_repo.remove_worktree(&canon_wt_root, false)?;
-        return Ok(true);
+        return finish_owned_removal(main_repo.remove_worktree(&canon_wt_root, false), &canon_git_dir, &canon_wt_root);
     }
 
-    main_repo.remove_worktree(&canon_wt_root, true)?;
-    Ok(true)
+    finish_owned_removal(main_repo.remove_worktree(&canon_wt_root, true), &canon_git_dir, &canon_wt_root)
+}
+
+/// Git unregisters a worktree even when it cannot delete all of its folder (a process holds a file
+/// open on Windows). The folder was verified as this task's above, so its deletion is retried
+/// instead of leaving an unregistered checkout that no later removal can verify.
+fn finish_owned_removal(removed: IdeResult<()>, git_dir: &Path, root: &Path) -> IdeResult<bool> {
+    match removed {
+        Err(e) if git_dir.exists() => Err(e),
+        _ => retrying(REMOVE_ATTEMPTS, REMOVE_PAUSE, || std::fs::remove_dir_all(root))
+            .map(|()| true)
+            .map_err(|e| IdeError::internal(format!("{}: {e}", root.display()))),
+    }
 }
 
 /// On Windows a folder can't be deleted while a process still has a file in it open
@@ -2269,6 +2279,36 @@ mod tests {
                 .is_err()
         );
         assert!(manual_wt.exists(), "worktree without OpenIDEA ownership marker must never be deleted");
+    }
+
+    /// A held file stops Git deleting the folder after it already dropped the registration (and the
+    /// ownership marker with it); the verified folder is still deleted once the holder lets go.
+    #[cfg(unix)]
+    #[test]
+    fn owned_worktree_removal_retries_a_folder_git_could_not_delete_at_once() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("root.txt"), "root\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-q", "-m", "init"]);
+        let wt_dir = tmp.path().join("wt");
+        let created = create_for_task(&repo, &wt_dir, "task-1", "Held", None).unwrap();
+        let held = created.path.join("held");
+        std::fs::create_dir_all(&held).unwrap();
+        std::fs::write(held.join("open.log"), "busy").unwrap();
+        std::fs::set_permissions(&held, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // Root ignores the mode, so there nothing holds the folder and it is gone already.
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            let _ = std::fs::set_permissions(&held, std::fs::Permissions::from_mode(0o755));
+        });
+        let removed = remove_owned_automation_worktree(&repo, &wt_dir, &created.cwd, "task-1", None, false);
+        release.join().unwrap();
+        assert!(removed.unwrap());
+        assert!(!created.path.exists());
     }
 
     #[cfg(unix)]
