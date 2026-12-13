@@ -5861,7 +5861,9 @@ impl EditorArea {
             .child(
                 div()
                     .absolute()
-                    .left(px(-3.))
+                    .left_0()
+                    // A group drag style is evaluated only for a child with a hitbox.
+                    .cursor_pointer()
                     .top_0()
                     .bottom_0()
                     .w(px(2.))
