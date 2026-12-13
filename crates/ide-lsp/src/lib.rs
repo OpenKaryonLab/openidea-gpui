@@ -3739,11 +3739,11 @@ impl LspManager {
         for s in &servers {
             self.ensure_started(s);
         }
-        // A server that gave up (missing binary, repeated crashes) or may not start (Restricted
-        // Mode) has no edits to offer, and retrying the rename cannot change that.
+        // A server that is not installed or may not start (Restricted Mode) has no edits to offer,
+        // and retrying the rename cannot change that. One that crashed is reported below.
         let allowed = self.execution_allowed.load(Ordering::Acquire);
         let servers: Vec<_> =
-            servers.into_iter().filter(|s| !s.gave_up() && (allowed || s.may_become_ready())).collect();
+            servers.into_iter().filter(|s| !s.is_missing() && (allowed || s.may_become_ready())).collect();
         let ready = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(IdeError::cancelled()),
@@ -3752,8 +3752,8 @@ impl LspManager {
         let mut out = FileRenameEdits::default();
         for (server, run) in servers.into_iter().zip(ready) {
             let Some(run) = run else {
-                // It started and then failed or timed out, unless it gave up meanwhile.
-                if !server.gave_up() {
+                // It failed or timed out, unless its binary turned out to be missing.
+                if !server.is_missing() {
                     out.errors.push(format!("{} was not ready to update imports", server.name));
                 }
                 continue;
