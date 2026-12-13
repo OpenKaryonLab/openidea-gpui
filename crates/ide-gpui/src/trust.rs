@@ -69,7 +69,8 @@ pub fn record_restricted(data: &Path, root: &Path) {
     if file.exists() {
         return;
     }
-    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    // The form `TrustStore` compares: `canonicalize` adds `\\?\` on Windows, which no lookup matches.
+    let root = dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let decisions = TrustDecisions { restricted: vec![root], ..TrustDecisions::default() };
     if let Ok(bytes) = serde_json::to_vec_pretty(&decisions) {
         std::fs::create_dir_all(data).ok();
@@ -378,8 +379,8 @@ mod tests {
         let (data, project) = (t.path().join("data"), t.path().join("p"));
         std::fs::create_dir_all(&project).unwrap();
         record_restricted(&data, &project);
-        let text = std::fs::read_to_string(data.join("project-trust.json")).unwrap();
-        assert!(text.contains(&project.canonicalize().unwrap().display().to_string()));
+        let status = ide_host::trust::TrustStore::load(&t.path().join("config"), &data).status(&project).unwrap();
+        assert!(status.decided && !status.trusted, "the host does not see the restriction: the first open would ask");
         std::fs::write(data.join("project-trust.json"), "{}").unwrap();
         record_restricted(&data, &project);
         assert_eq!(std::fs::read_to_string(data.join("project-trust.json")).unwrap(), "{}");

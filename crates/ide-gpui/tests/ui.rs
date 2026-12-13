@@ -156,7 +156,8 @@ fn the_tree_lists_the_project_lazily(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn the_compact_tree_prefetches_only_until_the_first_branch(cx: &mut TestAppContext) {
     let mut rig = rig(cx, &[("a.txt", "x"), ("sub/b.txt", "y"), ("sub/deep/c.txt", "z")]);
-    let sub = rig.project().join("sub").canonicalize().unwrap();
+    // The tree's own form of the path: real, without the `\\?\` that `canonicalize` adds on Windows.
+    let sub = ide_core::real_path::resolve_real(&rig.project().join("sub"));
     // The default Compact Middle Packages option looks ahead for single-child folders.
     rig.until("the compact tree to inspect sub", |ws, cx| ws.read_with(cx, |w, cx| w.tree().read(cx).is_loaded(&sub)));
     assert_eq!(rig.visible(), ["sub", "a.txt"]);
