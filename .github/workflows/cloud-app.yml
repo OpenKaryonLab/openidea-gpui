@@ -152,3 +152,34 @@ jobs:
           path: ${{ runner.temp }}/openidea-smoke-results/
           if-no-files-found: warn
           retention-days: 14
+
+  # Android on an emulator needs KVM. This records whether the runner offers it and whether an
+  # x86_64 emulator boots; the IDE flow on a real emulator (attach, breakpoint, Stop) has no test yet.
+  android-kvm:
+    name: Linux KVM and Android emulator
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: KVM
+        run: |
+          ls -l /dev/kvm
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+      - name: Boot an emulator
+        timeout-minutes: 20
+        run: |
+          sdk="$ANDROID_SDK_ROOT"
+          export PATH="$sdk/cmdline-tools/latest/bin:$sdk/emulator:$sdk/platform-tools:$PATH"
+          image='system-images;android-34;google_apis;x86_64'
+          yes | sdkmanager --install emulator "$image" > /dev/null
+          echo no | avdmanager create avd -n ci -k "$image" --force
+          emulator -avd ci -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -no-snapshot > emulator.log 2>&1 &
+          adb wait-for-device
+          until [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; do sleep 5; done
+          adb devices -l
+          adb shell getprop ro.build.version.release
+      - name: Emulator log
+        if: always()
+        run: tail -n 40 emulator.log || true
