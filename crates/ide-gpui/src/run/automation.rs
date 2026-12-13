@@ -100,8 +100,10 @@ impl Run {
         }
     }
 
-    pub(super) fn schedule_tests(&self, cx: &mut Context<Self>) {
-        for state in self.tabs.iter().filter_map(|tab| tab.automatic.clone()) {
+    /// After a save: every automatic rerun but `launched`, those of the configuration the save's launch runs.
+    pub(super) fn schedule_tests(&self, launched: &[Rc<Schedule>], cx: &mut Context<Self>) {
+        let automatic = self.tabs.iter().filter_map(|tab| tab.automatic.clone());
+        for state in automatic.filter(|s| !launched.iter().any(|l| Rc::ptr_eq(l, s))) {
             let generation = state.saved();
             let timer = cx.background_executor().timer(state.delay);
             cx.spawn(async move |this, cx| {
