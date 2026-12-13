@@ -21,7 +21,12 @@ fn click(rig: &mut common::Rig, selector: &'static str, count: usize) {
             click_count,
             first_mouse: false,
         });
-        rig.cx.simulate_event(MouseUpEvent { position: at, button: MouseButton::Left, modifiers: Modifiers::none(), click_count });
+        rig.cx.simulate_event(MouseUpEvent {
+            position: at,
+            button: MouseButton::Left,
+            modifiers: Modifiers::none(),
+            click_count,
+        });
     }
     rig.cx.run_until_parked();
 }
@@ -100,7 +105,12 @@ fn a_case_only_rename_changes_the_name_on_disk_and_of_the_open_tab(cx: &mut Test
         }
         // A case-insensitive file system reports the new name as existing: the rename must not stop there.
         let said: Vec<String> = overlay.read_with(&rig.cx, |o, _| {
-            o.log().iter().map(|e| e.text.clone()).chain(o.title().map(str::to_owned)).chain(o.body().map(str::to_owned)).collect()
+            o.log()
+                .iter()
+                .map(|e| e.text.clone())
+                .chain(o.title().map(str::to_owned))
+                .chain(o.body().map(str::to_owned))
+                .collect()
         });
         assert!(std::time::Instant::now() < end, "the file is still {:?}; the IDE said {said:?}", names(&project));
         rig.cx.run_until_parked();
@@ -110,7 +120,12 @@ fn a_case_only_rename_changes_the_name_on_disk_and_of_the_open_tab(cx: &mut Test
     // The move may close the tab and open it again: the open tabs show the new name only.
     let tabs = |cx: &mut gpui_kit::VisualTestContext| -> Vec<String> {
         ws.read_with(cx, |w, cx| {
-            w.editors().read(cx).tabs().iter().map(|v| v.read(cx).path.file_name().unwrap().to_string_lossy().into_owned()).collect()
+            w.editors()
+                .read(cx)
+                .tabs()
+                .iter()
+                .map(|v| v.read(cx).path.file_name().unwrap().to_string_lossy().into_owned())
+                .collect()
         })
     };
     let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
@@ -160,7 +175,19 @@ fn a_run_output_link_opens_the_main_rs_its_path_names_among_two(cx: &mut TestApp
     let at = view.read_with(&rig.cx, |v, _| v.position_of(row, 3));
     rig.cx.simulate_click(at, Modifiers::default());
     let ws = rig.ws.clone();
-    rig.until("a main.rs tab", |cx| ws.read_with(cx, |w, cx| w.editors().read(cx).active().is_some()));
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while ws.read_with(&rig.cx, |w, cx| w.editors().read(cx).active().is_none()) {
+        if std::time::Instant::now() > end {
+            let said: Vec<String> =
+                ws.read_with(&rig.cx, |w, cx| w.overlay().read(cx).log().iter().map(|e| e.text.clone()).collect());
+            let line = view.read_with(&rig.cx, |v, _| v.text().lines().nth(row).map(str::to_owned));
+            panic!(
+                "a click on the link opened no tab in 60 s; the line {line:?}, clicked at {at:?}, the IDE said {said:?}"
+            );
+        }
+        rig.cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
     let opened = ws.read_with(&rig.cx, |w, cx| w.editors().read(cx).active().unwrap().read(cx).path.clone());
     assert!(opened.ends_with("b/src/main.rs"), "opened {}", opened.display());
     let line = ws.read_with(&rig.cx, |w, cx| {
@@ -224,7 +251,10 @@ fn ctrl_left_in_a_terminal_is_left_to_the_shell(cx: &mut TestAppContext) {
         let (found, _) = keymap.borrow().bindings_for_input(&[Keystroke::parse("ctrl-left").unwrap()], &stack);
         found.first().map(|b| b.action().name().to_owned())
     });
-    assert!(action.is_none() || action.as_deref().is_some_and(|n| n.ends_with("NoAction")), "ctrl-left in a terminal runs {action:?}");
+    assert!(
+        action.is_none() || action.as_deref().is_some_and(|n| n.ends_with("NoAction")),
+        "ctrl-left in a terminal runs {action:?}"
+    );
 }
 
 fn git(dir: &std::path::Path, args: &[&str]) {
@@ -275,7 +305,11 @@ fn autosave_after_a_branch_switch_does_not_overwrite_the_checked_out_file(cx: &m
     rig.cx.run_until_parked();
     let settled = std::time::Instant::now() + std::time::Duration::from_secs(3);
     rig.until("the autosave", |_| std::time::Instant::now() >= settled);
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), "other\n", "the autosave overwrote the checked-out branch's file");
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "other\n",
+        "the autosave overwrote the checked-out branch's file"
+    );
 }
 
 fn git_out(dir: &std::path::Path, args: &[&str]) -> String {
@@ -316,7 +350,8 @@ fn unstaging_a_renamed_file_then_committing_leaves_the_rename_out(cx: &mut TestA
     loop {
         let (idle, renamed, rows) = git_model.read_with(&rig.cx, |g, _| {
             let staged = g.staged();
-            let rows: Vec<String> = staged.iter().map(|c| format!("{} from {:?}", c.rel_path, c.renamed_from)).collect();
+            let rows: Vec<String> =
+                staged.iter().map(|c| format!("{} from {:?}", c.rel_path, c.renamed_from)).collect();
             (g.busy.is_none(), staged.iter().any(|c| c.renamed_from.is_some()), rows)
         });
         if idle && !renamed {
@@ -329,7 +364,9 @@ fn unstaging_a_renamed_file_then_committing_leaves_the_rename_out(cx: &mut TestA
                 (o.title().map(str::to_owned), said)
             });
             let status = git_out(&dir, &["status", "--porcelain"]);
-            panic!("the rename is still staged after 120 s: idle {idle}, staged {rows:?}, git status {status:?}, the IDE said {prompt:?}");
+            panic!(
+                "the rename is still staged after 120 s: idle {idle}, staged {rows:?}, git status {status:?}, the IDE said {prompt:?}"
+            );
         }
         rig.cx.run_until_parked();
         std::thread::sleep(std::time::Duration::from_millis(50));
@@ -431,7 +468,9 @@ fn go_to_definition_with_rust_analyzer_opens_the_other_file(cx: &mut TestAppCont
                 println!("intel: {now}");
                 last = now;
             }
-            i.files().iter().any(|(p, d)| p.ends_with("src/main.rs") && d.iter().any(|d| d.message.contains("mismatched")))
+            i.files()
+                .iter()
+                .any(|(p, d)| p.ends_with("src/main.rs") && d.iter().any(|d| d.message.contains("mismatched")))
         })
     });
     let state = view.read_with(&rig.cx, |v, _| v.state.clone());
@@ -446,6 +485,8 @@ fn go_to_definition_with_rust_analyzer_opens_the_other_file(cx: &mut TestAppCont
             cx.dispatch_action(gpui_kit::component::input::GoToDefinition);
             asked = std::time::Instant::now();
         }
-        ws.read_with(cx, |w, cx| w.editors().read(cx).active().is_some_and(|v| v.read(cx).path.ends_with("src/shapes.rs")))
+        ws.read_with(cx, |w, cx| {
+            w.editors().read(cx).active().is_some_and(|v| v.read(cx).path.ends_with("src/shapes.rs"))
+        })
     });
 }
