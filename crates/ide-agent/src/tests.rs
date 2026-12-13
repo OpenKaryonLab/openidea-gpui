@@ -5023,6 +5023,41 @@ async fn an_idle_comparison_attempt_discards_exactly_the_listed_edits() {
     mgr.shutdown();
 }
 
+/// An attempt whose agent committed lists no files but is no longer at its base: Delete with
+/// Worktree names its commits, removes the folder and keeps the branch.
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_a_comparison_attempt_that_committed_removes_its_folder_and_keeps_the_branch() {
+    let repo = Checkout::new(Eol::Lf);
+    repo.write("file.txt", "original\n");
+    repo.commit("initial");
+    let mgr = manager(&repo.dir, Arc::default());
+    let request = NewAgentTask {
+        prompt: text("Compare edits"),
+        provider: "claude".into(),
+        isolation: Isolation::Worktree,
+        idle: true,
+        ..Default::default()
+    };
+    let task = mgr.create_with_meta(request, None, None, Some("pair".into())).await.unwrap();
+    let attempt = Checkout { _tmp: tempfile::tempdir().unwrap(), dir: task.cwd.0.clone(), eol: Eol::Lf };
+    attempt.write("file.txt", "attempt\n");
+    attempt.commit("Attempt's fix");
+    assert!(mgr.worktree_removal_preview(&task.id).await.unwrap().is_empty());
+    let commits = mgr.worktree_commits(&task.id).await.unwrap();
+    assert!(commits.len() == 1 && commits[0].ends_with("Attempt's fix"), "{commits:?}");
+
+    mgr.delete(&task.id, Some(Vec::new())).await.unwrap();
+    assert!(!task.cwd.0.exists());
+    let branch = task.branch.clone().unwrap();
+    let log = std::process::Command::new("git")
+        .args(["log", "-1", "--format=%s", &branch])
+        .current_dir(&repo.dir)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&log.stdout).trim(), "Attempt's fix", "the branch keeps the commit");
+    mgr.shutdown();
+}
+
 /// Deleting a task whose agent still runs in the worktree removes both and leaves no
 /// process behind, whether it is waiting for permission or idle without session/load.
 #[tokio::test(flavor = "multi_thread")]

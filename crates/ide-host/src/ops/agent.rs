@@ -829,6 +829,19 @@ pub async fn agent_worktree_removal_preview(host: &Host, window: &str, task: Str
     }
 }
 
+/// The commits a worktree task's branch has gained since its base, which removing the worktree keeps.
+#[command(trust = trusted)]
+pub async fn agent_worktree_commits(host: &Host, window: &str, task: String) -> IdeResult<Vec<String>> {
+    host.require_trust_if_project(window)?;
+    match host.automations.authorized_local_manager(host, window, &task, true)? {
+        Some(mgr) => mgr.worktree_commits(&task).await,
+        None => {
+            host.require_trust(window)?;
+            host.project(window)?.agents.worktree_commits(&task).await
+        }
+    }
+}
+
 /// With `remove_worktree`, the files `agent_worktree_removal_preview` listed: the worktree is
 /// removed too, unless its files changed since.
 #[command(trust = trusted)]
@@ -2974,5 +2987,6 @@ ide_command::domain!(
     agent_unarchive,
     agent_unqueue,
     agent_unsubscribe,
+    agent_worktree_commits,
     agent_worktree_removal_preview,
 );

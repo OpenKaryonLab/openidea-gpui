@@ -3217,6 +3217,21 @@ impl AgentManager {
         read_changes(&self.shared, move || worktree::removal_preview(&worktrees, &cwd)).await
     }
 
+    /// Commits the task's worktree branch has gained since its base; removing the worktree keeps them.
+    pub async fn worktree_commits(&self, id: &str) -> IdeResult<Vec<String>> {
+        let task = self.task(id)?;
+        let (cwd, base) = {
+            let state = task.state.lock();
+            if state.task.isolation != Isolation::Worktree {
+                return Err(IdeError::invalid("this task has no worktree"));
+            }
+            (state.task.cwd.0.clone(), state.task.base_commit.clone())
+        };
+        let Some(base) = base else { return Ok(Vec::new()) };
+        let worktrees = self.shared.paths.worktrees_dir.clone();
+        read_changes(&self.shared, move || worktree::commits_since(&worktrees, &cwd, &base)).await
+    }
+
     /// Forgets the task; with `remove_worktree`, the files [`Self::worktree_removal_preview`] listed,
     /// also deletes its worktree (the branch stays), unless the worktree's files changed since then.
     pub async fn delete(&self, id: &str, remove_worktree: Option<Vec<String>>) -> IdeResult<()> {
@@ -3224,7 +3239,17 @@ impl AgentManager {
         let comparison = task.state.lock().task.comparison.is_some();
         // The preview may be stale by confirmation. Revalidate ownership, HEAD, index and files
         // before forgetting the task. A clean comparison never uses force or recursive fallback removal.
-        let clean = comparison && remove_worktree.as_ref().is_some_and(Vec::is_empty);
+        let mut clean = comparison && remove_worktree.as_ref().is_some_and(Vec::is_empty);
+        if clean {
+            // An attempt whose agent committed is clean but no longer at its base: its folder goes
+            // the checked way below, and the branch keeps the commits.
+            let (cwd, base) = {
+                let s = task.state.lock();
+                (s.task.cwd.0.clone(), s.task.base_commit.clone())
+            };
+            let head = read_changes(&self.shared, move || worktree::head_of(&cwd)).await.ok().map(|(_, commit)| commit);
+            clean = head.is_none() || head == base;
+        }
         if clean && !self.remove_idle_worktree(&task, true, true).await? {
             return Err(IdeError::invalid(
                 "Cannot remove this comparison worktree. Stop the agent and check for changes or keep the folder.",
