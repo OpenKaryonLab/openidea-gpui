@@ -716,7 +716,6 @@ impl TableView {
         self.loading = true;
         self.refresh += 1;
         let refresh = self.refresh;
-        self.nav.model = None;
         self.metadata(cx);
         self.error = None;
         let task = self.backend.call_trusted(cx, move |host, w| async move {
