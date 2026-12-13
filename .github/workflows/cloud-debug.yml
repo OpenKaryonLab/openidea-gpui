@@ -1,0 +1,75 @@
+name: Cloud debug
+# cloud-tests/mac: the macOS tests that debug a program the test builds with cargo (the Linux exclusions and the
+# attach test of ide-gpui 1/2). Run 49121659608 set CARGO_PROFILE_DEV_DEBUG=0 and CARGO_PROFILE_DEV_STRIP in the
+# environment to save disk, as ci.yml on main does; the tests' own cargo builds inherit them, so the debugged
+# programs have no debug info and no breakpoint stops. Here the profile is set for this checkout's builds only
+# (.cargo/config.toml), and the programs the tests build in their own folders keep their debug info.
+# Runs when this file changes.
+on:
+  push:
+    branches: [openidea/cloud-tests, "cloud-tests/**"]
+    paths: [.github/workflows/cloud-debug.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cloud-debug-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  # Part of the cache key, as in cloud-tests.yml; unset where the tests run.
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_DEV_STRIP: debuginfo
+  RUST_BACKTRACE: 1
+
+jobs:
+  debug:
+    name: macOS debug tests with debug info
+    runs-on: macos-15
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: ci-macos
+          save-cache: "false"
+      - name: The dev profile of this checkout's builds only
+        run: |
+          # The values the cache was built with, so its fingerprints stay the same; after the restore, whose key
+          # may hash this file.
+          printf '\n[profile.dev]\ndebug = 0\nstrip = "debuginfo"\n' >> .cargo/config.toml
+          cat .cargo/config.toml
+      - name: Test tools
+        run: |
+          rustup component add rust-analyzer rust-src
+          # mapfile requires Bash 4 or newer. macOS ships /bin/bash 3.2.
+          brew list --versions bash >/dev/null || brew install bash
+          echo "$(brew --prefix bash)/bin" >> "$GITHUB_PATH"
+          # As in cloud-tests.yml: a temp folder that is its own real path, and no system JDK for gradle_jdk.
+          mkdir -p "$RUNNER_TEMP/tmp"
+          tmp=$(cd "$RUNNER_TEMP/tmp" && pwd -P)
+          echo "TMPDIR=$tmp/" >> "$GITHUB_ENV"
+          for d in /Library/Java/JavaVirtualMachines "$HOME/Library/Java/JavaVirtualMachines"; do
+            if [ -d "$d" ]; then ls "$d"; sudo mv "$d" "$d.hidden"; fi
+          done
+      - name: The Linux exclusions
+        env:
+          OPENIDEA_TEST_NO_SKIP: "1"
+          RUST_TEST_NOCAPTURE: "1"
+        run: |
+          unset JAVA_HOME CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_DEV_STRIP
+          bash .github/scripts/cargo-test-each.sh --only .github/linux-test-skips.txt ide-gpui
+      - name: Attach to a running Rust program (ide-gpui 1/2)
+        if: always()
+        env:
+          OPENIDEA_TEST_NO_SKIP: "1"
+        run: |
+          unset CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_DEV_STRIP
+          cargo test --locked -p ide-gpui --test debug \
+            attach_to_process_lists_filters_and_stops_a_running_rust_program_and_drops_one_that_exits -- --exact

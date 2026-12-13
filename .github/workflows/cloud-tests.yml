@@ -20,6 +20,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  # Part of the cache key. This checkout's builds get them from .cargo/config.toml instead (see below).
   CARGO_PROFILE_DEV_DEBUG: 0
   CARGO_PROFILE_DEV_STRIP: debuginfo
   RUST_BACKTRACE: 1
@@ -50,6 +51,11 @@ jobs:
         with:
           cache-key: ${{ matrix.cache }}
           save-cache: ${{ matrix.save == true }}
+      # No debug info for this checkout's builds, to save disk, set in its .cargo/config.toml rather than as
+      # CARGO_PROFILE_DEV_* in the environment (unset in the Test step), which the tests' own cargo builds would
+      # inherit: a program a debug test builds keeps its debug info. After the cache is restored.
+      - name: The dev profile of this checkout's builds only
+        run: printf '\n[profile.dev]\ndebug = 0\nstrip = "debuginfo"\n' >> .cargo/config.toml
       - name: Test tools
         run: |
           rustup component add rust-analyzer rust-src
@@ -93,6 +99,7 @@ jobs:
           PART: ${{ matrix.part }}
           SHARD: ${{ matrix.shard }}
         run: |
+          unset CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_DEV_STRIP
           mkdir -p test-logs
           log="test-logs/${RUNNER_OS}-${PART}-${SHARD/\//of}.log"
           echo "LOG=$log" >> "$GITHUB_ENV"
