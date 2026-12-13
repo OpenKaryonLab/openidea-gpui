@@ -1,0 +1,141 @@
+name: Cloud app smoke
+# The release app on Linux, Windows and macOS runners: open a Rust project, run it with Ctrl+R, use the
+# terminal, with screenshots as artifacts. Windows runs packaging/windows/smoke.ps1 on the packaged zip,
+# macOS and Linux .github/scripts/app-smoke.sh on the app bundle and on the binary under Xvfb. The
+# runners have no GPU: a window that does not open shows in the log and the failure screenshot.
+on:
+  push:
+    branches: [openidea/cloud-tests, "cloud-tests/**"]
+    # Changes to tests and to the test workflow do not change the app.
+    paths-ignore: [.github/workflows/cloud-tests.yml, .github/scripts/cargo-test-each.sh, .github/scripts/test-summary.py, "crates/*/tests/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cloud-app-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+  CARGO_PROFILE_RELEASE_LTO: "false"
+
+jobs:
+  windows:
+    name: Windows app
+    runs-on: windows-2025
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: cloud-app-windows
+      - name: Build
+        run: cargo build --release --locked -p ide-gpui
+      - name: Package
+        run: ./packaging/windows/package.ps1
+      - name: Run Rust, open the folder dialog and use the terminal
+        id: smoke
+        shell: pwsh
+        timeout-minutes: 6
+        run: ./packaging/windows/smoke.ps1
+      # smoke.ps1 closes the app when it fails: start it again with its log and capture the whole screen.
+      - name: Window and renderer diagnostics
+        if: failure() && steps.smoke.conclusion == 'failure'
+        shell: pwsh
+        run: |
+          $evidence = Join-Path $env:RUNNER_TEMP 'openidea-smoke-results'
+          New-Item -ItemType Directory -Force $evidence | Out-Null
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $root = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid())
+          $env:OPENIDEA_GPUI_CONFIG_DIR = "$root/config"
+          $env:OPENIDEA_GPUI_DATA_DIR = "$root/data"
+          $env:RUST_LOG = 'info'
+          $exe = "$PWD/target/release/openidea-gpui.exe"
+          $app = Start-Process $exe -PassThru -RedirectStandardOutput "$evidence/app-stdout.log" -RedirectStandardError "$evidence/app-stderr.log"
+          Start-Sleep -Seconds 30
+          $app.Refresh()
+          "exited=$($app.HasExited) title='$($app.MainWindowTitle)' responding=$(if (!$app.HasExited) { $app.Responding })" |
+            Tee-Object "$evidence/app-state.txt"
+          if ($app.HasExited) { "exit code $($app.ExitCode)" | Tee-Object -Append "$evidence/app-state.txt" }
+          Get-CimInstance Win32_VideoController | Format-List Name, DriverVersion, AdapterCompatibility | Out-String |
+            Tee-Object -Append "$evidence/app-state.txt"
+          $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $image = [System.Drawing.Bitmap]::new($bounds.Width, $bounds.Height)
+          $graphics = [System.Drawing.Graphics]::FromImage($image)
+          $graphics.CopyFromScreen($bounds.Left, $bounds.Top, 0, 0, $image.Size)
+          $image.Save("$evidence/99-screen.png", [System.Drawing.Imaging.ImageFormat]::Png)
+          if (!$app.HasExited) { $app.Kill($true) }
+          Get-Content "$evidence/app-stderr.log" -Tail 80
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: windows-app-screenshots
+          path: ${{ runner.temp }}/openidea-smoke-results/
+          if-no-files-found: warn
+          retention-days: 14
+
+  linux:
+    name: Linux app (Xvfb)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: cloud-app-linux
+      - name: Build
+        run: cargo build --release --locked -p ide-gpui -p ide-host --bin openidea-gpui --bin openidea-server
+      - name: Package
+        run: packaging/linux/package.sh
+      # Software Vulkan (lavapipe) and GL (llvmpipe): the runner has no GPU.
+      - name: X server, input and screenshot tools
+        run: |
+          sudo apt-get install -y --no-install-recommends xvfb xdotool imagemagick \
+            libxkbcommon-x11-0 libwayland-client0 libvulkan1 mesa-vulkan-drivers libegl1 libgl1-mesa-dri
+      - name: Run Rust and use the terminal
+        timeout-minutes: 8
+        run: |
+          mkdir -p app
+          tar -xzf dist/*.tar.gz -C app
+          xvfb-run --auto-servernum --server-args="-screen 0 1600x1000x24" \
+            .github/scripts/app-smoke.sh "$(echo app/*/openidea-gpui)" "$RUNNER_TEMP/openidea-smoke-results"
+      - name: App log
+        if: always()
+        run: tail -n 120 "$RUNNER_TEMP/openidea-smoke-results/app.log" || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: linux-app-screenshots
+          path: ${{ runner.temp }}/openidea-smoke-results/
+          if-no-files-found: warn
+          retention-days: 14
+
+  macos:
+    name: macOS app
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: cloud-app-macos
+      - name: Build
+        run: cargo build --release --locked -p ide-gpui -p ide-host --bin openidea-gpui --bin openidea-server
+      - name: App bundle (ad hoc signature)
+        run: packaging/macos/bundle.sh
+      - name: Run Rust and use the terminal
+        timeout-minutes: 8
+        run: .github/scripts/app-smoke.sh "dist/OpenIDEA GPUI.app/Contents/MacOS/openidea-gpui" "$RUNNER_TEMP/openidea-smoke-results"
+      - name: App log
+        if: always()
+        run: tail -n 120 "$RUNNER_TEMP/openidea-smoke-results/app.log" || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: macos-app-screenshots
+          path: ${{ runner.temp }}/openidea-smoke-results/
+          if-no-files-found: warn
+          retention-days: 14
