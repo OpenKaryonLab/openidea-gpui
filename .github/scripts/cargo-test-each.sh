@@ -1,5 +1,5 @@
 #!/bin/bash
-# Usage: .github/scripts/cargo-test-each.sh [--skips <file> | --only <file>] <package>... [-- <test binary args>]
+# Usage: .github/scripts/cargo-test-each.sh [--shard <k>/<n>] [--skips <file> | --only <file>] <package>... [-- <test binary args>]
 # Runs the tests of each package one test binary at a time (the library's unit tests, every
 # integration test, then the doctests) and deletes each binary after its run. ide-host and ide-gpui
 # have some 80 test binaries each, of several hundred MB; all of them at once need more disk than a
@@ -7,8 +7,29 @@
 # --skips names tests not to run, one per line: `<package>:<target> <test>` (target `lib` for the
 # unit tests, else the test file's name); `#` starts a comment.
 # --only runs just those names, for the macOS job that covers the Linux exclusions.
+# --shard k/n runs every n-th test target, starting with the k-th, so n jobs share the targets.
 set -uo pipefail
 
+# jq.exe on Windows ends its lines with CRLF.
+case "${OSTYPE:-}" in
+  msys* | cygwin*) jq() { command jq "$@" | tr -d '\r'; } ;;
+esac
+
+shard=1 shards=1
+if [ "${1:-}" = --shard ]; then
+  if ! [[ "${2:-}" =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]] || [ "${BASH_REMATCH[1]}" -gt "${BASH_REMATCH[2]}" ]; then
+    echo "::error::--shard takes <k>/<n> with 1 <= k <= n"
+    exit 1
+  fi
+  shard=${BASH_REMATCH[1]} shards=${BASH_REMATCH[2]}
+  shift 2
+fi
+target_index=0
+# in_shard: whether the next test target belongs to this shard.
+in_shard() {
+  target_index=$((target_index + 1))
+  [ $(((target_index - 1) % shards + 1)) -eq "$shard" ]
+}
 skips_file=
 only=false
 if [ "${1:-}" = --skips ] || [ "${1:-}" = --only ]; then
@@ -63,6 +84,7 @@ test_flags() {
 run() { # <package> <target> <cargo target flags...>
   local pkg=$1 target=$2
   shift 2
+  in_shard || return 0
   local skip=()
   if [ -n "$skips_file" ]; then
     local name
@@ -135,7 +157,7 @@ for pkg in "${pkgs[@]}"; do
       test) run "$pkg" "$name" --test "$name" ;;
     esac
   done <<< "$kinds"
-  if grep -Eq '^(lib|rlib)[ ,]' <<< "$kinds"; then
+  if grep -Eq '^(lib|rlib)[ ,]' <<< "$kinds" && in_shard; then
     echo "::group::$pkg --doc"
     cargo test --locked -p "$pkg" --doc || failed+=("$pkg --doc")
     echo "::endgroup::"
