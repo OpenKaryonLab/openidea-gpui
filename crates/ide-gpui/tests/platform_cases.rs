@@ -48,6 +48,14 @@ fn a_crlf_csv_keeps_its_bytes_through_the_data_view(cx: &mut TestAppContext) {
     rig.cx.run_until_parked();
     assert_eq!(std::fs::read(&file).unwrap(), original, "showing the data view changed the file");
 
+    rig.cx.update(|window, _| window.refresh());
+    rig.cx.run_until_parked();
+    if rig.cx.debug_bounds("data-cell-2-0").is_none() {
+        let text = view.read_with(&rig.cx, |v, cx| v.text(cx));
+        let prompt = ws.read_with(&rig.cx, |w, cx| w.overlay().read(cx).title().map(str::to_owned));
+        let grid = rig.cx.debug_bounds("data-column-0").is_some();
+        panic!("the data view shows no row 3: grid on screen {grid}, prompt {prompt:?}, document text {text:?}");
+    }
     click(&mut rig, "data-cell-2-0", 2);
     let overlay = ws.read_with(&rig.cx, |w, _| w.overlay().clone());
     rig.cx.update(|window, cx| {
@@ -392,8 +400,18 @@ fn go_to_definition_with_rust_analyzer_opens_the_other_file(cx: &mut TestAppCont
     rig.until("the tab", |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some()));
     let view = ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
     let intel = ws.read_with(&rig.cx, |w, _| w.intel().clone());
+    // Diagnostics are kept under the host's canonical path (/private/var on macOS, the long user folder
+    // name on Windows), not the temporary path the test opened.
+    let mut last = String::new();
     wait(&mut rig, 300, "rust-analyzer's type error in main.rs", |cx| {
-        intel.read_with(cx, |i, _| i.diagnostics_for(&file).iter().any(|d| d.message.contains("mismatched")))
+        intel.read_with(cx, |i, _| {
+            let now = i.status_text();
+            if now != last {
+                println!("intel: {now}");
+                last = now;
+            }
+            i.files().iter().any(|(p, d)| p.ends_with("src/main.rs") && d.iter().any(|d| d.message.contains("mismatched")))
+        })
     });
     let state = view.read_with(&rig.cx, |v, _| v.state.clone());
     let at = main.find("Point {").unwrap() + 1;
