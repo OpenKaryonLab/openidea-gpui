@@ -10,6 +10,10 @@ pub struct Review {
     original: String,
     project: std::sync::Weak<ide_host::Project>,
     submitting: bool,
+    /// The first attempt, kept when the second could not be prepared; a retry reuses it.
+    pub first: Option<String>,
+    /// The branch of the handed-off task's worktree: the new task does not start there.
+    pub worktree: Option<String>,
 }
 
 fn context(entries: &[AgentEntry], provider: Option<&AgentProvider>) -> String {
@@ -34,6 +38,9 @@ impl AgentPanel {
     pub fn review_attempt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Ok(project) = self.backend.host.project(&self.backend.window) else { return };
         let source = self.selected.clone();
+        let worktree = self.selected_task().filter(|t| t.isolation == Isolation::Worktree).map(|t| {
+            t.branch.clone().unwrap_or_else(|| t.cwd.0.file_name().unwrap_or_default().to_string_lossy().into_owned())
+        });
         let (original, from) = match self.selected_task() {
             Some(t) => {
                 let provider = self.providers.iter().find(|p| p.id == t.provider);
@@ -65,6 +72,8 @@ impl AgentPanel {
             model: None,
             submitting: false,
             project: Arc::downgrade(&project),
+            first: None,
+            worktree,
         });
         cx.notify();
     }
@@ -87,6 +96,7 @@ impl AgentPanel {
         }
         let source = review.source.clone();
         let model = review.model.clone();
+        let first = review.first.clone();
         let request = self.new_task_request(
             AgentPrompt { text: text.clone(), ..Default::default() },
             self.provider.clone().unwrap_or_default(),
@@ -105,7 +115,7 @@ impl AgentPanel {
             if let Some(source) = source {
                 project.agents.handoff(&source, target, text).await.map(|task| vec![task])
             } else {
-                project.agents.compare(request, target, model).await
+                project.agents.compare(request, target, model, first).await
             }
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -115,6 +125,15 @@ impl AgentPanel {
                 review.submitting = false;
                 match result {
                     Err(error) => this.error = Some(error.message),
+                    // The second attempt could not be prepared: the first waits for the retry.
+                    Ok(mut tasks) if compare && tasks.len() == 1 => {
+                        let first = tasks.remove(0);
+                        this.error = first.error.clone();
+                        review.first = Some(first.id.clone());
+                        if this.task(&first.id).is_none() {
+                            this.tasks.insert(0, first);
+                        }
+                    }
                     Ok(tasks) => {
                         if compare && review.original == composer_text(&this.composer, cx) {
                             this.composer.update(cx, |c, cx| c.set_value("", window, cx));
@@ -152,7 +171,13 @@ impl AgentPanel {
                 self.base.as_deref().unwrap_or("HEAD")
             )
         } else {
-            "Review the message for a new task in this project. Only this text is sent. Remove anything private. The destination uses its own permissions.".to_owned()
+            let mut text = "Review the message for a new task in this project. Only this text is sent. Remove anything private. The destination uses its own permissions.".to_owned();
+            if let Some(branch) = &review.worktree {
+                text.push_str(&format!(
+                    " The new task starts in the project folder, not in this task's worktree ({branch})."
+                ));
+            }
+            text
         };
         Some(
             div()
