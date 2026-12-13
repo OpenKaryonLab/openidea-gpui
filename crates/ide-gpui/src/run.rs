@@ -195,6 +195,8 @@ pub struct Run {
     after: Vec<(usize, Done)>,
     /// Who waits for the start of a launch, by its serial.
     reporting: Vec<(usize, Started)>,
+    /// Documents a launch saves first: their saves start no automatic rerun.
+    launch_saves: std::collections::HashSet<ide_core::DocId>,
     key: Option<(PathBuf, bool)>,
     templates: Vec<RunConfig>,
     soft_wrap: bool,
@@ -248,7 +250,11 @@ impl Run {
                 this.flutter.update(list.clone());
                 cx.notify();
             }
-            BackendEvent::Saved { result: Ok(()), .. } => this.schedule_tests(cx),
+            BackendEvent::Saved { doc, result } => {
+                if !this.launch_saves.remove(doc) && result.is_ok() {
+                    this.schedule_tests(cx);
+                }
+            }
             BackendEvent::Ide(IdeEvent::RunExited { run, code }) => this.exited(*run, *code, cx),
             // Changed CMake profiles or toolchains configure again; the listed configurations carry the selected
             // toolchains (interpreter, JDK, Maven home).
@@ -305,6 +311,7 @@ impl Run {
             restarting: Vec::new(),
             after: Vec::new(),
             reporting: Vec::new(),
+            launch_saves: Default::default(),
             key: None,
             templates: Vec::new(),
             soft_wrap: false,
@@ -1185,6 +1192,7 @@ impl Run {
         let Some(editors) = editors.filter(|e| !job.quiet && !e.read(cx).to_save(cx).is_empty()) else {
             return self.steps(config, 0, job, cx);
         };
+        self.launch_saves.extend(editors.read(cx).to_save(cx).iter().map(|v| v.read(cx).doc));
         let run = cx.entity();
         editors
             .update(cx, |e, cx| e.save_all_then(move |_, cx| run.update(cx, |r, cx| r.steps(config, 0, job, cx)), cx));
@@ -1946,8 +1954,11 @@ impl Run {
                 self.last_exit = None;
             }
         }
-        if let Some(state) = automatic {
-            self.auto_run(&state, cx);
+        // A stop also drops the rerun a save queued while the test ran.
+        match automatic {
+            Some(state) if stopped => state.cancel(),
+            Some(state) => self.auto_run(&state, cx),
+            None => {}
         }
         cx.emit(());
         cx.notify();

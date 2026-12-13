@@ -29,6 +29,12 @@ impl Schedule {
         true
     }
 
+    /// Forgets a due run and the saves whose delay has not passed yet.
+    pub(super) fn cancel(&self) {
+        self.due.set(false);
+        self.generation.set(self.generation.get().wrapping_add(1));
+    }
+
     fn claim(&self, running: bool) -> bool {
         if running || self.starting.get() || !self.due.replace(false) {
             return false;
