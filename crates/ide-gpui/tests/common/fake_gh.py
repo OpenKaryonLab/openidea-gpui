@@ -133,6 +133,8 @@ def main():
         save(state)
         print(json.dumps({"full_name": full, "description": fields.get("description"), "private": bool(fields.get("private")),
                           "clone_url": bare, "ssh_url": bare, "html_url": f"https://github.com/{full}"}))
+    elif endpoint.startswith("search/issues"):
+        search_issues(state, me, endpoint)
     elif endpoint.startswith("repos/") and "/issues" in endpoint:
         issues(state, me, endpoint, method, fields)
     elif "/pulls/" in endpoint:
@@ -153,6 +155,25 @@ def main():
         fail(f"fake gh: unsupported endpoint {endpoint}")
 
 
+def search_issues(state, me, endpoint):
+    from urllib.parse import parse_qs
+    params = {k: v[0] for k, v in parse_qs(endpoint.partition("?")[2]).items()}
+    words = params.get("q", "").split()
+    qualifiers = dict(w.split(":", 1) for w in words if ":" in w)
+    terms = [w.lower() for w in words if ":" not in w]
+    full = qualifiers.get("repo", "")
+    if full not in state.get("access", {}).get(me, []):
+        fail("gh: Not Found (HTTP 404)")
+    state.setdefault("searches", []).append(params.get("q", ""))
+    save(state)
+    wanted = qualifiers.get("state")
+    found = [i for i in state.get("issues", {}).get(full, []) if "pull_request" not in i
+             and (wanted is None or i.get("state", "open") == wanted)
+             and all(t in (i.get("title", "") + " " + i.get("body", "")).lower() for t in terms)]
+    page = int(params.get("page", 1))
+    print(json.dumps({"total_count": len(found), "items": found[(page - 1) * 100:page * 100]}))
+
+
 def issues(state, me, endpoint, method, fields):
     path, _, query = endpoint.partition("?")
     parts = path.split("/")
@@ -167,6 +188,12 @@ def issues(state, me, endpoint, method, fields):
     if method == "GET":
         params = dict(p.split("=", 1) for p in query.split("&") if "=" in p)
         page = int(params.get("page", 1))
+        if len(parts) == 5:
+            found = next((i for i in items if i["number"] == int(parts[4])), None)
+            if found is None:
+                fail("gh: Not Found (HTTP 404)")
+            print(json.dumps(found))
+            return
         if len(parts) == 6:
             items = state.get("comments", {}).get(parts[4], [])
         else:

@@ -570,3 +570,67 @@ fn a_public_repository_takes_new_issues_without_triage_access_but_keeps_their_st
     wait_for_issues(&mut rig, &page);
     assert_eq!(gh.read()["issues"]["me/app"][0]["state"], "open", "closing needs triage access");
 }
+
+#[gpui_kit::test]
+fn the_issue_search_asks_github_for_issues_that_are_not_loaded(cx: &mut TestAppContext) {
+    let mut rig = github_project(cx);
+    let mut state = two_accounts();
+    let items: Vec<_> = (1..=150)
+        .rev()
+        .map(|n| {
+            let title = if n == 30 { "Needle in the haystack".to_owned() } else { format!("Issue {n}") };
+            serde_json::json!({"number":n, "title":title, "body":"", "state":"open"})
+        })
+        .collect();
+    state["issues"] = serde_json::json!({"me/app": items});
+    let (page, gh) = issues_page(&mut rig, state);
+    assert_eq!(page.read_with(&rig.cx, |p, _| p.numbers().len()), 100);
+    click_issues(&mut rig, "issues-search");
+    rig.cx.simulate_input("#12");
+    rig.cx.run_until_parked();
+    assert!(rig.cx.debug_bounds("issues-search-hint").is_some(), "the field says Enter searches GitHub");
+    rig.cx.simulate_keystrokes("enter");
+    wait_for_issues(&mut rig, &page);
+    assert_eq!(page.read_with(&rig.cx, |p, _| p.numbers()), [12]);
+    rig.cx.simulate_input("34");
+    rig.cx.simulate_keystrokes("enter");
+    wait_for_issues(&mut rig, &page);
+    assert!(page.read_with(&rig.cx, |p, _| p.numbers().is_empty()), "no issue #1234");
+    for _ in 0..5 {
+        rig.cx.simulate_keystrokes("backspace");
+    }
+    wait_for_issues(&mut rig, &page);
+    rig.cx.simulate_input("needle");
+    rig.cx.simulate_keystrokes("enter");
+    wait_for_issues(&mut rig, &page);
+    assert_eq!(page.read_with(&rig.cx, |p, _| p.numbers()), [30]);
+    assert!(gh.read()["searches"][0].as_str().unwrap().contains("repo:me/app is:issue state:open needle"));
+    for _ in 0..6 {
+        rig.cx.simulate_keystrokes("backspace");
+    }
+    wait_for_issues(&mut rig, &page);
+    assert_eq!(page.read_with(&rig.cx, |p, _| p.numbers().len()), 100, "an empty field lists the issues again");
+}
+
+#[gpui_kit::test]
+fn load_more_after_closing_a_loaded_issue_skips_no_issue(cx: &mut TestAppContext) {
+    let mut rig = github_project(cx);
+    let mut state = two_accounts();
+    let items: Vec<_> = (1..=150)
+        .rev()
+        .map(|n| serde_json::json!({"number":n, "title":format!("Issue {n}"), "body":"", "state":"open"}))
+        .collect();
+    state["issues"] = serde_json::json!({"me/app": items});
+    let (page, _gh) = issues_page(&mut rig, state);
+    click_issues(&mut rig, "issue-row-150");
+    wait_for_issues(&mut rig, &page);
+    click_issues(&mut rig, "issue-state");
+    wait_for_issues(&mut rig, &page);
+    while page.read_with(&rig.cx, |p, _| p.has_more()) {
+        click_issues(&mut rig, "issues-more");
+        wait_for_issues(&mut rig, &page);
+    }
+    let mut numbers = page.read_with(&rig.cx, |p, _| p.numbers());
+    numbers.sort_unstable();
+    assert_eq!(numbers, (1..=150).collect::<Vec<_>>());
+}
