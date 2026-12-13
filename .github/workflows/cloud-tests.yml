@@ -1,11 +1,11 @@
 name: Cloud tests
-# The whole test suite of the openidea/* stack on Linux, Windows and macOS. Each test binary is built,
+# cloud-tests/mac: the macOS jobs only. The whole test suite of the openidea/* stack; each test binary is built,
 # run and deleted on its own (.github/scripts/cargo-test-each.sh): a target that fails to build or
 # crashes does not hide the others, and the binaries fit on the runner's disk. Each job's summary
 # lists the failed tests (.github/scripts/test-summary.py); the full table is in its artifact.
 on:
   push:
-    branches: [openidea/cloud-tests, "cloud-tests/**", "!cloud-tests/mac"]
+    branches: [openidea/cloud-tests, "cloud-tests/**"]
     # The app smoke has its own workflow.
     paths-ignore: [.github/workflows/cloud-app.yml, .github/scripts/app-smoke.sh, .github/scripts/*.ps1]
 
@@ -31,15 +31,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Linux as ci.yml runs it: ide-gpui under Xvfb without the Linux exclusions.
-          - { name: Linux workspace, os: ubuntu-24.04, part: workspace, shard: 1/1, cache: ci-linux }
-          - { name: Linux ide-gpui 1/2, os: ubuntu-24.04, part: gpui, shard: 1/2, cache: ci-linux-gpui }
-          - { name: Linux ide-gpui 2/2, os: ubuntu-24.04, part: gpui, shard: 2/2, cache: ci-linux-gpui }
-          - { name: Windows workspace 1/2, os: windows-2025, part: workspace, shard: 1/2, cache: cloud-tests-windows }
-          - { name: Windows workspace 2/2, os: windows-2025, part: workspace, shard: 2/2, cache: cloud-tests-windows }
-          - { name: Windows ide-gpui 1/3, os: windows-2025, part: gpui, shard: 1/3, cache: cloud-tests-windows, save: true }
-          - { name: Windows ide-gpui 2/3, os: windows-2025, part: gpui, shard: 2/3, cache: cloud-tests-windows }
-          - { name: Windows ide-gpui 3/3, os: windows-2025, part: gpui, shard: 3/3, cache: cloud-tests-windows }
           - { name: macOS workspace, os: macos-15, part: workspace, shard: 1/1, cache: ci-macos }
           - { name: macOS ide-gpui Linux exclusions, os: macos-15, part: exclusions, shard: 1/1, cache: ci-macos }
           - { name: macOS ide-gpui 1/2, os: macos-15, part: gpui, shard: 1/2, cache: ci-macos }
@@ -73,6 +64,21 @@ jobs:
             # The Subversion tests fail in CI without svn, svnadmin and svnserve; the macOS image has none.
             brew list --versions subversion >/dev/null || brew install subversion
             svn --version --quiet
+            # macOS's own temp folder (/var/folders/...) is behind the /var -> /private/var symlink: the
+            # compilers, lldb and the language servers report the real path, the tests the linked one. The
+            # tests here run in a temp folder that is its own real path (with the default, many fail on main too).
+            mkdir -p "$RUNNER_TEMP/tmp"
+            tmp=$(cd "$RUNNER_TEMP/tmp" && pwd -P)
+            echo "TMPDIR=$tmp/" >> "$GITHUB_ENV"
+            echo "TMPDIR=$tmp/ (was ${TMPDIR:-unset})"
+          fi
+          if [ "$RUNNER_OS" = macOS ] && [ "${{ matrix.part }}" = exclusions ]; then
+            # The gradle_jdk tests are about a Mac without a system JDK; the image has several, and JAVA_HOME.
+            for d in /Library/Java/JavaVirtualMachines "$HOME/Library/Java/JavaVirtualMachines"; do
+              if [ -d "$d" ]; then ls "$d"; sudo mv "$d" "$d.hidden"; fi
+            done
+            ls -d /opt/homebrew/opt/openjdk* 2>/dev/null || true
+            command -v java || true
           fi
           if [ "$RUNNER_OS" = Windows ] && ! python3 --version 2>/dev/null; then
             # The tests start their fake language servers with python3; the runner's Python has only python.exe.
@@ -109,6 +115,8 @@ jobs:
                 "${each[@]}" --skips .github/linux-test-skips.txt ide-gpui 2>&1 | tee "$log" || status=$?
               fi ;;
             exclusions)
+              # No system JDK (see Test tools): JAVA_HOME of the image goes too.
+              [ "$RUNNER_OS" != macOS ] || unset JAVA_HOME
               # Output not captured, so a test that skips itself (no lldb-dap, no swift) shows below; with
               # OPENIDEA_TEST_NO_SKIP (as in ci.yml) a test that uses common::skipped fails instead.
               OPENIDEA_TEST_NO_SKIP=1 RUST_TEST_NOCAPTURE=1 "${each[@]}" --only .github/linux-test-skips.txt ide-gpui 2>&1 |
