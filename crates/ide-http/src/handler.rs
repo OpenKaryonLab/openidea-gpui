@@ -4,7 +4,7 @@ use crate::{
 };
 use parking_lot::Mutex;
 use serde::Deserialize;
-use std::{collections::BTreeMap, path::Path, process::Stdio, time::Duration};
+use std::{collections::BTreeMap, ffi::OsString, path::Path, process::Stdio, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 type Globals = BTreeMap<String, String>;
@@ -98,7 +98,52 @@ struct Output {
     values: Option<Globals>,
 }
 
+/// What `node` and the shims of version managers (asdf, mise, Volta) need. Nothing else of the IDE's
+/// environment reaches a handler.
+const NODE_ENV: [&str; 22] = [
+    "PATH",
+    "HOME",
+    "USERPROFILE",
+    "SystemRoot",
+    "PATHEXT",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_STATE_HOME",
+    "ASDF_DIR",
+    "ASDF_DATA_DIR",
+    "ASDF_CONFIG_FILE",
+    "ASDF_NODEJS_VERSION",
+    "MISE_DATA_DIR",
+    "MISE_CONFIG_DIR",
+    "MISE_NODE_VERSION",
+    "VOLTA_HOME",
+];
+
+fn node_env(vars: impl Iterator<Item = (OsString, OsString)>) -> impl Iterator<Item = (OsString, OsString)> {
+    vars.filter(|(key, _)| key.to_str().is_some_and(|key| NODE_ENV.iter().any(|name| name.eq_ignore_ascii_case(key))))
+}
+
 async fn execute(script: &str, response: &HttpResponse, globals: &Globals) -> Result<Output, &'static str> {
+    let path = ide_core::process::host_var_os("PATH").unwrap_or_default();
+    let node = ide_core::process::find_executable("node", &path)
+        .filter(|path| path.is_absolute())
+        .ok_or("Install Node.js to run response handlers")?;
+    run(&node, ide_core::process::spawnable_host_vars(), script, response, globals).await
+}
+
+async fn run(
+    node: &Path,
+    vars: impl Iterator<Item = (OsString, OsString)>,
+    script: &str,
+    response: &HttpResponse,
+    globals: &Globals,
+) -> Result<Output, &'static str> {
     let failed = "Response handler failed or exceeded the resource limit";
     if response.body.as_ref().is_some_and(|s| s.len() > 2 * 1024 * 1024) {
         return Err("Handler response exceeds 2 MiB");
@@ -106,13 +151,10 @@ async fn execute(script: &str, response: &HttpResponse, globals: &Globals) -> Re
     let input =
         serde_json::to_vec(&serde_json::json!({"script":script,"data":{"response":response,"globals":globals}}))
             .map_err(|_| failed)?;
-    let path = ide_core::process::host_var_os("PATH").unwrap_or_default();
-    let node = ide_core::process::find_executable("node", &path)
-        .filter(|path| path.is_absolute())
-        .ok_or("Install Node.js to run response handlers")?;
     let mut child = tokio::process::Command::new(node)
         .args(["--max-old-space-size=48", "--disable-proto=throw", "-e", include_str!("handler.js")])
         .env_clear()
+        .envs(node_env(vars))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -141,6 +183,36 @@ mod tests {
         assert!(load("../outside.js", Some(&root), None).is_err());
         assert!(load("{% x", Some(&root), None).is_err());
         assert_eq!(load("ok.js", Some(&root), None).unwrap(), "client.log(1)");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_version_manager_shim_gets_its_variables_and_nothing_else() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = ide_core::process::host_var_os("PATH").unwrap_or_default();
+        let Some(real) = ide_core::process::find_executable("node", &path) else { return };
+        let tmp = tempfile::tempdir().unwrap();
+        let shim = tmp.path().join("node");
+        let check = r#"[ -n "$HOME" ] && [ -n "$VOLTA_HOME" ] && [ -z "$API_TOKEN" ] || exit 3"#;
+        std::fs::write(&shim, format!("#!/bin/sh\n{check}\nexec '{}' \"$@\"\n", real.display())).unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let vars = [("PATH", "/usr/bin:/bin"), ("HOME", "/home/u"), ("VOLTA_HOME", "/v"), ("API_TOKEN", "secret")]
+            .map(|(k, v)| (OsString::from(k), OsString::from(v)));
+        let response = HttpResponse {
+            status: 200,
+            status_text: "OK".into(),
+            version: "HTTP/1.1".into(),
+            headers: vec![],
+            content_type: None,
+            redirects: vec![],
+            body: None,
+            size: 0.,
+            truncated: false,
+            ttfb_ms: 0.,
+            total_ms: 0.,
+        };
+        let out = run(&shim, vars.into_iter(), "client.log('ran')", &response, &Globals::new()).await.unwrap();
+        assert_eq!(out.lines, ["ran"]);
     }
 
     #[tokio::test]

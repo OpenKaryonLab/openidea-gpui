@@ -121,6 +121,14 @@ fn looks_like_url(t: &str) -> bool {
     t.starts_with("http://") || t.starts_with("https://") || t.starts_with("{{") || t.starts_with('/')
 }
 
+/// `> {% … %}` or `> handler.js`. Any other line starting with `> ` is body text.
+fn is_handler(line: &str) -> bool {
+    line.trim_start()
+        .strip_prefix("> ")
+        .map(str::trim)
+        .is_some_and(|rest| rest.starts_with("{%") || rest.ends_with(".js"))
+}
+
 fn header(line: &str) -> Option<(String, String)> {
     let (name, value) = line.split_once(':')?;
     let name = name.trim();
@@ -185,7 +193,7 @@ pub fn parse(text: &str) -> HttpFile {
             }
         }
         // Handlers can immediately follow the request line, without a blank line.
-        let start_handler = (i..lines.len()).find(|&n| lines[n].trim_start().starts_with("> "));
+        let start_handler = (i..lines.len()).find(|&n| is_handler(lines[n]));
         let handler = start_handler.map(|n| {
             let first = lines[n].trim_start()[2..].trim();
             if first.starts_with("{%") && !first.ends_with("%}") {
@@ -249,7 +257,7 @@ fn body_parts(lines: &[&str]) -> Vec<BodyPart> {
     let mut out = Vec::new();
     for &l in lines {
         let t = l.trim_start();
-        if t.starts_with("<>") || t.starts_with(">>") || t.starts_with("> ") {
+        if t.starts_with("<>") || t.starts_with(">>") || is_handler(t) {
             continue;
         }
         if let Some(path) = t.strip_prefix("< ") {
@@ -309,6 +317,14 @@ https://example.com/health
         let parsed = parse("POST https://localhost/\n\nhello\n>   {%\nclient.log('private');\n%}");
         assert_eq!(parsed.requests[0].body, [BodyPart::Text("hello".into())]);
         assert!(parsed.requests[0].handler.as_ref().unwrap().contains("private"));
+    }
+
+    #[test]
+    fn a_quoted_body_line_is_not_a_handler() {
+        let parsed = parse("POST https://localhost/\n\n> quoted reply\nmore\n> notes.txt\n> handler.js");
+        let body = ["> quoted reply", "more", "> notes.txt"].map(|l| BodyPart::Text(l.into()));
+        assert_eq!(parsed.requests[0].body, body);
+        assert_eq!(parsed.requests[0].handler.as_deref(), Some("handler.js"));
     }
 
     #[test]
