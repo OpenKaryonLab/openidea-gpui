@@ -23,6 +23,8 @@ public static class CaseWindow {
     [DllImport("user32.dll")] public static extern IntPtr GetKeyboardLayout(uint thread);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr LoadKeyboardLayout(string id, uint flags);
     [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+    [DllImport("user32.dll")] public static extern uint MapVirtualKey(uint code, uint mapType);
 }
 '@
 
@@ -48,6 +50,21 @@ function Wait-Case([string]$Name, [scriptblock]$Check, [int]$Seconds = 20) {
 function Send-Keys([string]$Keys) {
     if ([CaseWindow]::GetForegroundWindow() -ne $script:main) { throw "OpenIDEA lost focus before the keys $Keys" }
     [System.Windows.Forms.SendKeys]::SendWait($Keys)
+}
+
+# AltGr as the keyboard sends it: the right Alt key (extended), which Windows turns into Ctrl+Alt for the
+# layout. SendKeys cannot press the right Alt key.
+function Send-AltGr([int[]]$Keys) {
+    if ([CaseWindow]::GetForegroundWindow() -ne $script:main) { throw 'OpenIDEA lost focus before the AltGr keys' }
+    $extended, $up = 1, 2
+    foreach ($vk in $Keys) {
+        $scan = [byte][CaseWindow]::MapVirtualKey($vk, 0)
+        [CaseWindow]::keybd_event(0xA5, 0x38, $extended, [UIntPtr]::Zero)
+        [CaseWindow]::keybd_event([byte]$vk, $scan, 0, [UIntPtr]::Zero)
+        [CaseWindow]::keybd_event([byte]$vk, $scan, $up, [UIntPtr]::Zero)
+        [CaseWindow]::keybd_event(0xA5, 0x38, $extended -bor $up, [UIntPtr]::Zero)
+        Start-Sleep -Milliseconds 100
+    }
 }
 
 function Save-Screen([string]$Name) {
@@ -189,8 +206,8 @@ Invoke-Case 'terminal: Ctrl+V pastes, Ctrl+Left moves a word back, Ctrl+E stays 
 # app shortcuts Ctrl+Alt+O (Optimize Imports), Ctrl+Alt+S (Settings) and Ctrl+Alt+0 (Reset Zoom) share
 # those keys. A new process starts with the user's default input locale.
 foreach ($locale in @(
-        @{ Tag = 'pl-PL'; Layout = '0415:00000415'; Keys = '^%l^%o^%s'; Text = 'łóś' },
-        @{ Tag = 'de-DE'; Layout = '0407:00000407'; Keys = '^%0^%q'; Text = '}@' })) {
+        @{ Tag = 'pl-PL'; Layout = '0415:00000415'; Keys = @(0x4C, 0x4F, 0x53); Text = 'łóś' },
+        @{ Tag = 'de-DE'; Layout = '0407:00000407'; Keys = @(0x30, 0x51); Text = '}@' })) {
     Invoke-Case "AltGr characters $($locale.Text) on the $($locale.Tag) keyboard reach the editor" {
         $languages = New-WinUserLanguageList $locale.Tag
         $languages[0].InputMethodTips.Clear()
@@ -215,7 +232,7 @@ fn main() {
         }
         # Into the string literal: Ctrl+Home, then the caret before the closing quote of line 2.
         Send-Keys '^{HOME}{DOWN}{END}{LEFT}{LEFT}'
-        Send-Keys $locale.Keys
+        Send-AltGr $locale.Keys
         Start-Sleep -Milliseconds 500
         Save-Screen "altgr-$($locale.Tag)-01-typed"
         Send-Keys '^s'
