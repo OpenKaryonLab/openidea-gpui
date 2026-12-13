@@ -46,6 +46,9 @@ jobs:
           echo "TMPDIR=$tmp/" >> "$GITHUB_ENV"
           xcrun -f lldb-dap
           swift --version
+          # Where the frameworks the test binary links against are (run 49135347765: XCTestCore not found).
+          find "$(xcrun --sdk macosx --show-sdk-platform-path)/Developer" -maxdepth 4 -name '*.framework' -path '*XCTest*'
+          find "$(xcrun --sdk macosx --show-sdk-platform-path)/Developer" -maxdepth 4 -name 'Testing.framework'
       - name: Debug a product, an XCTest method and a Swift Testing function
         env:
           OPENIDEA_TEST_NO_SKIP: "1"

@@ -532,13 +532,17 @@ fn test_launch_on(rc: &RunConfig, cwd: &str, adapter: &str, macos: bool) -> Resu
 }
 
 /// What `swift test` adds for the Swift Testing helper on macOS: the macOS platform's developer frameworks and
-/// libraries (Testing, XCTest), which the test binary the helper dlopens links against.
+/// libraries (Testing, XCTest and, since Xcode 16, XCTestCore among the private frameworks), which the test binary
+/// the helper dlopens links against.
 fn helper_env(vars: &mut std::collections::BTreeMap<String, String>, platform: Option<&Path>) {
     let Some(platform) = platform else { return };
-    for (key, dir) in
-        [("DYLD_FRAMEWORK_PATH", "Developer/Library/Frameworks"), ("DYLD_LIBRARY_PATH", "Developer/usr/lib")]
-    {
-        let dir = platform.join(dir).to_string_lossy().into_owned();
+    let paths =
+        |dirs: &[&str]| dirs.iter().map(|d| platform.join(d).to_string_lossy().into_owned()).collect::<Vec<_>>();
+    for (key, dirs) in [
+        ("DYLD_FRAMEWORK_PATH", paths(&["Developer/Library/Frameworks", "Developer/Library/PrivateFrameworks"])),
+        ("DYLD_LIBRARY_PATH", paths(&["Developer/usr/lib"])),
+    ] {
+        let dir = dirs.join(":");
         let value = match vars.get(key).filter(|v| !v.is_empty()) {
             Some(own) => format!("{own}:{dir}"),
             None => dir,
@@ -862,7 +866,8 @@ func launch() {}"#;
         helper_env(&mut vars, Some(platform));
         assert_eq!(
             vars["DYLD_FRAMEWORK_PATH"],
-            "/X.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/Frameworks"
+            "/X.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/Frameworks:\
+             /X.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/PrivateFrameworks"
         );
         assert_eq!(
             vars["DYLD_LIBRARY_PATH"],
