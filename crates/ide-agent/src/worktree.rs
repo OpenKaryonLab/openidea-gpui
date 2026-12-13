@@ -364,6 +364,14 @@ pub(crate) fn removal_preview(worktrees_dir: &Path, cwd: &Path) -> IdeResult<Vec
     Ok(entries.into_iter().map(|f| f.rel_path).collect())
 }
 
+/// The commits on the worktree's branch since `base`, newest first, as `short id  summary`.
+pub(crate) fn commits_since(worktrees_dir: &Path, cwd: &Path, base: &str) -> IdeResult<Vec<String>> {
+    let cwd = verify_confined_worktree_cwd(worktrees_dir, cwd)?;
+    let (root, _) = worktree_checkout_root(worktrees_dir, &cwd);
+    let query = LogQuery { range: Some(format!("{base}..HEAD")), limit: 100, ..Default::default() };
+    Ok(repo_at(&root)?.log(&query)?.into_iter().map(|c| format!("{}  {}", c.short_id, c.summary)).collect())
+}
+
 /// `git worktree remove --force -- <path>`. When git no longer recognizes the
 /// worktree (a pruned registration, a moved repository, a deleted `.git` file)
 /// it fails with "is not a working tree". A folder under `worktrees_dir` is still

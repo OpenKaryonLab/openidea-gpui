@@ -166,23 +166,32 @@ impl AgentPanel {
     pub fn delete(&mut self, task: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(t) = self.task(task) else { return };
         if t.isolation != Isolation::Worktree {
-            return self.confirm_delete(task, None, window, cx);
+            return self.confirm_delete(task, None, Vec::new(), window, cx);
         }
         let id = task.to_owned();
-        let call = self
-            .backend
-            .call(cx, move |host, w| async move { ops::agent::agent_worktree_removal_preview(&host, &w, id).await });
+        let call = self.backend.call(cx, move |host, w| async move {
+            let files = ops::agent::agent_worktree_removal_preview(&host, &w, id.clone()).await?;
+            let commits = ops::agent::agent_worktree_commits(&host, &w, id).await.unwrap_or_default();
+            Ok((files, commits))
+        });
         let (found, unavailable) = (task.to_owned(), task.to_owned());
         self.after_or(
             call,
-            move |this, files, window, cx| this.confirm_delete(&found, Some(files), window, cx),
-            move |this, window, cx| this.confirm_delete(&unavailable, None, window, cx),
+            move |this, (files, commits), window, cx| this.confirm_delete(&found, Some(files), commits, window, cx),
+            move |this, window, cx| this.confirm_delete(&unavailable, None, Vec::new(), window, cx),
             window,
             cx,
         );
     }
 
-    fn confirm_delete(&mut self, task: &str, files: Option<Vec<String>>, window: &mut Window, cx: &mut Context<Self>) {
+    fn confirm_delete(
+        &mut self,
+        task: &str,
+        files: Option<Vec<String>>,
+        commits: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.overlay.read(cx).is_open() {
             return;
         }
@@ -201,6 +210,13 @@ impl AgentPanel {
                 text.push_str("\n\nStop this attempt before removing its worktree folder.");
             } else if let Some(files) = files.clone() {
                 text.push_str("\n\nDelete with Worktree removes the entire folder, including ignored files.");
+                if !commits.is_empty() {
+                    text.push_str("\n\nCommits that stay on the branch");
+                    for commit in &commits {
+                        text.push_str("\n• ");
+                        text.push_str(&commit.replace(['\r', '\n'], " "));
+                    }
+                }
                 if !files.is_empty() {
                     text.push_str("\n\nUncommitted, untracked and ignored files that will be lost");
                     for file in files {
