@@ -3,7 +3,7 @@ name: Cloud cases
 # Linux, Windows and macOS, without waiting for the whole suite of cloud-tests.yml.
 on:
   push:
-    branches: [openidea/cloud-tests, "cloud-tests/**"]
+    branches: [openidea/cloud-tests, "cloud-tests/**", "!cloud-tests/mac"]
     paths-ignore: [.github/workflows/cloud-app.yml, .github/workflows/cloud-tests.yml, .github/scripts/**]
 
 permissions:

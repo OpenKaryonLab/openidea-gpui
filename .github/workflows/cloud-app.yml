@@ -1,8 +1,7 @@
 name: Cloud app smoke
-# The release app on Linux, Windows and macOS runners: open a Rust project, run it with Ctrl+R, use the
-# terminal, with screenshots as artifacts. Windows runs packaging/windows/smoke.ps1 on the packaged zip,
-# macOS and Linux .github/scripts/app-smoke.sh on the app bundle and on the binary under Xvfb. The
-# runners have no GPU: a window that does not open shows in the log and the failure screenshot.
+# cloud-tests/mac: the macOS release app only. bundle.sh --dmg builds the ad hoc signed app and its disk
+# image; the .dmg and its .sha256 are an artifact to download. .github/scripts/app-smoke.sh then opens a
+# Rust project in the app, runs it with Ctrl+R and uses the terminal, with screenshots as artifacts.
 on:
   push:
     branches: [openidea/cloud-tests, "cloud-tests/**"]
@@ -23,109 +22,6 @@ env:
   CARGO_PROFILE_RELEASE_LTO: "false"
 
 jobs:
-  windows:
-    name: Windows app
-    runs-on: windows-2025
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/setup-rust
-        with:
-          cache-key: cloud-app-windows
-      - name: Build
-        run: cargo build --release --locked -p ide-gpui
-      - name: Package
-        id: package
-        run: ./packaging/windows/package.ps1
-      - name: Run Rust, open the folder dialog and use the terminal
-        id: smoke
-        shell: pwsh
-        timeout-minutes: 6
-        run: ./packaging/windows/smoke.ps1
-      # smoke.ps1 closes the app when it fails: start it again with its log and capture the whole screen.
-      - name: Window and renderer diagnostics
-        if: failure() && steps.smoke.conclusion == 'failure'
-        shell: pwsh
-        run: |
-          $evidence = Join-Path $env:RUNNER_TEMP 'openidea-smoke-results'
-          New-Item -ItemType Directory -Force $evidence | Out-Null
-          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-          $root = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid())
-          $env:OPENIDEA_GPUI_CONFIG_DIR = "$root/config"
-          $env:OPENIDEA_GPUI_DATA_DIR = "$root/data"
-          $env:RUST_LOG = 'info'
-          $exe = "$PWD/target/release/openidea-gpui.exe"
-          $app = Start-Process $exe -PassThru -RedirectStandardOutput "$evidence/app-stdout.log" -RedirectStandardError "$evidence/app-stderr.log"
-          Start-Sleep -Seconds 30
-          $app.Refresh()
-          "exited=$($app.HasExited) title='$($app.MainWindowTitle)' responding=$(if (!$app.HasExited) { $app.Responding })" |
-            Tee-Object "$evidence/app-state.txt"
-          if ($app.HasExited) { "exit code $($app.ExitCode)" | Tee-Object -Append "$evidence/app-state.txt" }
-          Get-CimInstance Win32_VideoController | Format-List Name, DriverVersion, AdapterCompatibility | Out-String |
-            Tee-Object -Append "$evidence/app-state.txt"
-          $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-          $image = [System.Drawing.Bitmap]::new($bounds.Width, $bounds.Height)
-          $graphics = [System.Drawing.Graphics]::FromImage($image)
-          $graphics.CopyFromScreen($bounds.Left, $bounds.Top, 0, 0, $image.Size)
-          $image.Save("$evidence/99-screen.png", [System.Drawing.Imaging.ImageFormat]::Png)
-          if (!$app.HasExited) { $app.Kill($true) }
-          Get-Content "$evidence/app-stderr.log" -Tail 80
-      - name: Stop, terminal keys, AltGr and a non-ASCII path in the real app
-        if: always() && steps.package.conclusion == 'success'
-        shell: pwsh
-        timeout-minutes: 15
-        run: ./.github/scripts/windows-app-cases.ps1
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
-        with:
-          name: windows-app-cases
-          path: ${{ runner.temp }}/openidea-cases-results/
-          if-no-files-found: warn
-          retention-days: 14
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
-        with:
-          name: windows-app-screenshots
-          path: ${{ runner.temp }}/openidea-smoke-results/
-          if-no-files-found: warn
-          retention-days: 14
-
-  linux:
-    name: Linux app (Xvfb)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/setup-rust
-        with:
-          cache-key: cloud-app-linux
-      - name: Build
-        run: cargo build --release --locked -p ide-gpui -p ide-host --bin openidea-gpui --bin openidea-server
-      - name: Package
-        run: packaging/linux/package.sh
-      # Software Vulkan (lavapipe) and GL (llvmpipe): the runner has no GPU.
-      - name: X server, input and screenshot tools
-        run: |
-          sudo apt-get install -y --no-install-recommends xvfb xdotool imagemagick \
-            libxkbcommon-x11-0 libwayland-client0 libvulkan1 mesa-vulkan-drivers libegl1 libgl1-mesa-dri
-      - name: Run Rust and use the terminal
-        timeout-minutes: 8
-        run: |
-          mkdir -p app
-          tar -xzf dist/*.tar.gz -C app
-          xvfb-run --auto-servernum --server-args="-screen 0 1600x1000x24" \
-            .github/scripts/app-smoke.sh "$(echo app/*/openidea-gpui)" "$RUNNER_TEMP/openidea-smoke-results"
-      - name: App log
-        if: always()
-        run: tail -n 120 "$RUNNER_TEMP/openidea-smoke-results/app.log" || true
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
-        with:
-          name: linux-app-screenshots
-          path: ${{ runner.temp }}/openidea-smoke-results/
-          if-no-files-found: warn
-          retention-days: 14
-
   macos:
     name: macOS app
     runs-on: macos-15
@@ -137,8 +33,19 @@ jobs:
           cache-key: cloud-app-macos
       - name: Build
         run: cargo build --release --locked -p ide-gpui -p ide-host --bin openidea-gpui --bin openidea-server
-      - name: App bundle (ad hoc signature)
-        run: packaging/macos/bundle.sh
+      - name: App bundle and disk image (ad hoc signature)
+        run: |
+          packaging/macos/bundle.sh --dmg
+          cd dist && shasum -a 256 -c ./*.dmg.sha256
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: openidea-gpui-macos-dmg
+          path: |
+            dist/*.dmg
+            dist/*.dmg.sha256
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
       - name: Run Rust and use the terminal
         timeout-minutes: 8
         run: .github/scripts/app-smoke.sh "dist/OpenIDEA GPUI.app/Contents/MacOS/openidea-gpui" "$RUNNER_TEMP/openidea-smoke-results"
@@ -152,52 +59,3 @@ jobs:
           path: ${{ runner.temp }}/openidea-smoke-results/
           if-no-files-found: warn
           retention-days: 14
-
-  # Android on an emulator needs KVM. This records whether the runner offers it and whether an
-  # x86_64 emulator boots; the IDE flow on a real emulator (attach, breakpoint, Stop) has no test yet.
-  android-kvm:
-    name: Linux KVM and Android emulator
-    runs-on: ubuntu-24.04
-    timeout-minutes: 50
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: KVM
-        run: |
-          ls -l /dev/kvm
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
-          ls -l /dev/kvm
-      - name: Boot an emulator
-        timeout-minutes: 20
-        run: |
-          sdk="$ANDROID_SDK_ROOT"
-          export PATH="$sdk/cmdline-tools/latest/bin:$sdk/emulator:$sdk/platform-tools:$PATH"
-          image='system-images;android-34;google_apis;x86_64'
-          # avdmanager and the emulator look for AVDs in different default folders: name one for both.
-          export ANDROID_AVD_HOME="$HOME/.android/avd"
-          mkdir -p "$ANDROID_AVD_HOME"
-          yes | sdkmanager --install emulator "$image" > /dev/null
-          echo no | avdmanager create avd -n ci -k "$image" --force
-          emulator -list-avds
-          emulator -avd ci -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -no-snapshot > emulator.log 2>&1 &
-          pid=$!
-          until [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; do
-            kill -0 "$pid" 2>/dev/null || { echo "::error::the emulator exited before it booted"; exit 1; }
-            sleep 5
-          done
-          adb devices -l
-          adb shell getprop ro.build.version.release
-      - uses: ./.github/actions/setup-rust
-        with:
-          cache-key: ci-linux
-          save-cache: "false"
-      # The repository's real-device tests (adb, device list, Logcat stream and its cancel) on the emulator.
-      - name: Device tests on the emulator
-        timeout-minutes: 20
-        run: |
-          export PATH="$ANDROID_SDK_ROOT/platform-tools:$PATH"
-          cargo test --locked -p ide-android --test device -- --ignored --nocapture
-      - name: Emulator log
-        if: always()
-        run: tail -n 40 emulator.log || true

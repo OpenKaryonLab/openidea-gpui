@@ -5,7 +5,7 @@ name: Cloud tests
 # lists the failed tests (.github/scripts/test-summary.py); the full table is in its artifact.
 on:
   push:
-    branches: [openidea/cloud-tests, "cloud-tests/**"]
+    branches: [openidea/cloud-tests, "cloud-tests/**", "!cloud-tests/mac"]
     # The app smoke has its own workflow.
     paths-ignore: [.github/workflows/cloud-app.yml, .github/scripts/app-smoke.sh, .github/scripts/*.ps1]
 
