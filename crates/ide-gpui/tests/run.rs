@@ -1414,6 +1414,31 @@ fn closing_the_tab_of_a_run_that_is_still_starting_stops_its_process(cx: &mut Te
 }
 
 #[gpui_kit::test]
+fn import_preview_lists_the_settings_each_row_leaves_out(cx: &mut TestAppContext) {
+    let xml = br#"<component name="ProjectRunConfigurationManager">
+        <configuration name="Feed" type="PythonConfigurationType" factoryName="Python">
+            <option name="SCRIPT_NAME" value="$PROJECT_DIR$/feed.py"/>
+            <option name="REDIRECT_INPUT" value="true"/>
+        </configuration>
+        <configuration name="Serve" type="PythonConfigurationType" factoryName="Python">
+            <option name="SCRIPT_NAME" value="$PROJECT_DIR$/serve.py"/>
+        </configuration>
+    </component>"#;
+    let mut rig = common::rig_with(cx, &[(".run/All.run.xml", xml)]);
+    rig.trust();
+    let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    rig.cx.run_until_parked();
+    rig.cx.update(|window, cx| window.dispatch_action(Box::new(ide_gpui::menus::ImportIdeaRuns), cx));
+    rig.until("the import preview", |cx| {
+        overlay.read_with(cx, |o, _| o.title() == Some("Import JetBrains Run Configurations"))
+    });
+    let body = overlay.read_with(&rig.cx, |o, _| o.body().unwrap().to_owned());
+    let row = |name: &str| body.lines().find(|l| l.contains(name)).unwrap_or_default().to_owned();
+    assert!(row("Feed").ends_with(" · ignored: REDIRECT_INPUT"), "{body}");
+    assert!(!row("Serve").contains("ignored"), "{body}");
+}
+
+#[gpui_kit::test]
 fn import_preview_can_cancel_and_select_a_sibling_without_launching_it(cx: &mut TestAppContext) {
     let xml = br#"<component name="ProjectRunConfigurationManager">
         <configuration name="Serve" type="PythonConfigurationType" factoryName="Python">

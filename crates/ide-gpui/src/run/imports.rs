@@ -18,7 +18,8 @@ impl Run {
                     Ok(import) => import,
                     Err(e) => return r.tell(e.message, cx),
                 };
-                let configs: Vec<_> = import.imported.into_iter().map(|item| item.config).collect();
+                let (configs, ignored): (Vec<_>, Vec<_>) =
+                    import.imported.into_iter().map(|item| (item.config, item.ignored)).unzip();
                 if configs.is_empty() {
                     return r.tell(
                         format!(
@@ -34,9 +35,12 @@ impl Run {
                     configs.len(),
                     import.skipped.len()
                 );
-                for (i, c) in configs.iter().enumerate() {
+                for (i, (c, ignored)) in configs.iter().zip(&ignored).enumerate() {
                     let folder = c.cwd.as_deref().unwrap_or(Path::new("."));
                     body.push_str(&format!("\n{}. {} · {} · {}", i + 1, c.name, c.kind, folder.display()));
+                    if !ignored.is_empty() {
+                        body.push_str(&format!(" · ignored: {}", ignored.join(", ")));
+                    }
                 }
                 let run = cx.weak_entity();
                 let prompt = Prompt {
