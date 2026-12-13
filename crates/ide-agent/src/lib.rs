@@ -4715,6 +4715,8 @@ impl Task {
                 (changed, next, archived)
             };
             self.mark_dirty(changed);
+            // The turn's end goes out ahead of the status that announces it, not one flush later.
+            self.flush();
             if archived {
                 self.persist_for_epoch(epoch);
                 return;
