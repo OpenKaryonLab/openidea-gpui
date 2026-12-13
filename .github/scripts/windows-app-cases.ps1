@@ -106,7 +106,11 @@ function Start-App([string]$Name, [string]$Main) {
     # The project title appears before Cargo run configurations have been discovered.
     Start-Sleep -Seconds 5
     # The renderer: the runner has no GPU, so DirectX 11 runs on an adapter like the Basic Render Driver (WARP).
-    Select-String -LiteralPath $log -Pattern 'Using GPU' -SimpleMatch | Select-Object -First 1 | ForEach-Object { Write-Host $_.Line }
+    $gpu = Select-String -LiteralPath $log -Pattern 'Using GPU' -SimpleMatch | Select-Object -First 1
+    if ($gpu) { Write-Host $gpu.Line } else {
+        Write-Host "no 'Using GPU' line in $log ($((Get-Item -LiteralPath $log).Length) bytes); its first lines:"
+        Get-Content -LiteralPath $log -TotalCount 15 | ForEach-Object { Write-Host "  $_" }
+    }
 }
 
 function Stop-App {
