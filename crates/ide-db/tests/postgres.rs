@@ -967,3 +967,38 @@ async fn tested_network_source_reopens_without_writing_the_password_to_project_f
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn related_rows_cast_the_bound_key_to_the_column_type() -> IdeResult<()> {
+    let tmp = tempfile::tempdir()?;
+    let Some(db) = manager(&tmp).await else { return Ok(()) };
+    let c = CancellationToken::new();
+    for stmt in [
+        "DROP SCHEMA IF EXISTS oi_rel CASCADE",
+        "CREATE SCHEMA oi_rel",
+        "CREATE TYPE oi_rel.mood AS ENUM ('calm', 'busy')",
+        "CREATE TABLE oi_rel.t (id INT PRIMARY KEY, code VARCHAR(5), raw BYTEA UNIQUE, m oi_rel.mood, tags INT[])",
+        "INSERT INTO oi_rel.t SELECT n, 'c' || n, decode(lpad(to_hex(n), 4, '0') || 'ff', 'hex'), 'busy', ARRAY[n] \
+         FROM generate_series(1, 2000) n",
+        "ANALYZE oi_rel.t",
+    ] {
+        db.execute("p", stmt, 10, &c).await?;
+    }
+    let find = |column: &str, value: &str| {
+        let key = [ide_db::CellValue { column: column.into(), value: Some(value.into()) }];
+        let db = &db;
+        async move { db.related_page("p", "oi_rel", "t", &key, 10).await }
+    };
+    let page = find("id", "1234").await?;
+    assert_eq!(page.result.rows.len(), 1);
+    assert!(page.result.statement.contains(r#""id" = CAST($1 AS integer)"#), "{}", page.result.statement);
+    let plan = db.execute("p", &format!("EXPLAIN {}", page.result.statement.replace("$1", "'1234'")), 20, &c).await?;
+    assert!(format!("{:?}", plan.rows).contains("Index"), "{:?}", plan.rows);
+    assert_eq!(find("raw", "0x04D2FF").await?.result.rows.len(), 1);
+    assert_eq!(find("code", "c1234").await?.result.rows.len(), 1);
+    assert_eq!(find("code", "c12345").await?.result.rows.len(), 0, "a longer key is not truncated to the column");
+    assert_eq!(find("m", "busy").await?.result.rows.len(), 10);
+    assert_eq!(find("tags", "{7}").await?.result.rows.len(), 1);
+    db.execute("p", "DROP SCHEMA oi_rel CASCADE", 1, &c).await?;
+    Ok(())
+}

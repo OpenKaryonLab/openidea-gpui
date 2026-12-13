@@ -5,7 +5,11 @@ type Name = (String, String);
 
 #[derive(Default)]
 pub(super) struct Navigation {
+    /// The source's tables and foreign keys, loaded once: a page reload does not change them.
     pub(super) model: Option<CompletionModel>,
+    /// Why `model` did not load. The page keeps its own error.
+    error: Option<String>,
+    loading: bool,
     pub(super) diagram: bool,
     seeds: HashSet<Name>,
     pub(super) current: Option<Destination>,
@@ -49,25 +53,36 @@ impl TableView {
     }
 
     pub(super) fn metadata(&mut self, cx: &mut Context<Self>) {
+        if self.nav.model.is_some() || self.nav.loading {
+            return;
+        }
+        self.nav.loading = true;
         let id = self.source.id.clone();
-        let seq = self.refresh;
         let task =
             self.backend.call_trusted(cx, move |host, w| async move { ops::db::db_completion(&host, &w, id).await });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
-                if seq != this.refresh {
-                    return;
-                }
+                this.nav.loading = false;
                 match result {
-                    Ok(m) => this.nav.model = Some(m),
-                    Err(e) => this.error = Some(e.message),
+                    Ok(m) => (this.nav.model, this.nav.error) = (Some(m), None),
+                    Err(e) => this.nav.error = Some(e.message),
                 }
                 cx.notify();
             })
             .ok();
         })
         .detach();
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn relations_loading(&self) -> bool {
+        self.nav.loading
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn relations_error(&self) -> Option<&str> {
+        self.nav.error.as_deref()
     }
 
     fn back(&mut self, cx: &mut Context<Self>) {
@@ -149,6 +164,15 @@ impl TableView {
             );
         }
         bar = bar.child(format!("{}.{}", name.0, name.1));
+        if let Some(e) = &self.nav.error {
+            let p = *theme::palette(cx);
+            bar = bar.child(
+                div()
+                    .debug_selector(|| "db-relations-error".into())
+                    .text_color(p.danger)
+                    .child(format!("Relationships unavailable: {e}")),
+            );
+        }
         if let Some(model) = &self.nav.model {
             bar = bar.child(
                 Button::new("db-diagram")

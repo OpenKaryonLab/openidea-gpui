@@ -431,3 +431,64 @@ fn related_rows_restore_selection_and_diagram_nodes_open_data(cx: &mut TestAppCo
     ready(&mut rig);
     assert_eq!(table.read_with(&rig.cx, |t, _| t.page.as_ref().unwrap().result.columns[0].name.clone()), "region");
 }
+
+fn open_table(rig: &mut common::Rig, panel: &Entity<DatabasePanel>, id: &str, table: &str) -> Entity<TableView> {
+    click(rig, "db-refresh", 1);
+    let p = panel.clone();
+    rig.until("the sources", |cx| p.read_with(cx, |p, _| !p.sources.is_empty()));
+    panel.update(&mut rig.cx, |p, cx| p.toggle(ide_gpui::db::Node::Source(id.to_owned()), cx));
+    let (p, i, t) = (panel.clone(), id.to_owned(), table.to_owned());
+    rig.until("the tables", |cx| p.read_with(cx, |p, _| p.tables(&i, "main").is_some_and(|ts| ts.contains(&t))));
+    let node: &'static str = format!("db-node-app.db/main/{table}").leak();
+    click(rig, node, 2);
+    let key = ide_gpui::db::table_key(id, "main", table);
+    let view: Entity<TableView> =
+        rig.ws.read_with(&rig.cx, |w, cx| w.editors().read(cx).extra(&key)).expect("the table tab").downcast().unwrap();
+    let v = view.clone();
+    rig.until("the rows and relationships", |cx| v.read_with(cx, |v, _| !v.loading && !v.relations_loading()));
+    view
+}
+
+#[gpui_kit::test]
+fn a_table_loads_relationships_once_and_keeps_their_error_off_the_page(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("app.db", b"")]);
+    rig.trust();
+    let ws = rig.ws.clone();
+    rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_tool(ToolId::Database, window, cx)));
+    let panel: Entity<DatabasePanel> = rig.ws.read_with(&rig.cx, |w, _| w.database_panel());
+    let console = console_on(&mut rig, &panel);
+    let source = panel.read_with(&rig.cx, |p, _| p.sources[0].clone());
+    let id = source.id.clone();
+    run(&mut rig, &console, "create table people(id integer primary key, name text)");
+    run(&mut rig, &console, "create table pets(id integer primary key, owner integer references people(id))");
+    run(&mut rig, &console, "insert into people(name) values ('Ann')");
+    let people = open_table(&mut rig, &panel, &id, "people");
+    assert!(on_screen(&mut rig, "db-link-0-1"), "people links to its pets");
+
+    // A view of a missing table breaks the whole database's metadata, not a table's page.
+    // The table tab is in front, so the console runs its statement without its button.
+    rig.cx.update(|window, cx| {
+        console.update(cx, |c, cx| {
+            c.set_text("create view broken as select x from gone", window, cx);
+            c.execute(cx);
+        })
+    });
+    let c = console.clone();
+    rig.until("the statement", |cx| c.read_with(cx, |c, _| !c.running));
+    let pets = open_table(&mut rig, &panel, &id, "pets");
+    let error = pets.read_with(&rig.cx, |t, _| t.relations_error().map(str::to_owned));
+    assert!(error.as_deref().is_some_and(|e| e.contains("gone")), "{error:?}");
+    assert!(pets.read_with(&rig.cx, |t, _| t.error.is_none() && t.page.is_some()));
+    assert!(on_screen(&mut rig, "db-relations-error"));
+
+    // Reloading people reads its rows again, not the metadata it already has.
+    let ws = rig.ws.clone();
+    rig.cx.update(|window, cx| {
+        ws.update(cx, |w, cx| w.open_db_table(source, "main".into(), "people".into(), window, cx))
+    });
+    click(&mut rig, "db-table-reload", 1);
+    let t = people.clone();
+    rig.until("the reload", |cx| t.read_with(cx, |t, _| !t.loading && !t.relations_loading()));
+    assert!(people.read_with(&rig.cx, |t, _| t.error.is_none() && t.relations_error().is_none()));
+    assert!(on_screen(&mut rig, "db-link-0-1"), "the links stay");
+}
