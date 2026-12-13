@@ -2,12 +2,12 @@
 //! goes through the same project-account-aware gh transport as pull requests.
 use crate::backend::Backend;
 use crate::theme;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::{Disableable as _, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use ide_core::{IdeError, IdeResult};
+use ide_core::{CancellationToken, IdeError, IdeResult};
 use ide_github::GhApiRequest;
 use ide_host::{Host, ops};
 use serde_json::{Value, json};
@@ -57,26 +57,62 @@ fn append_page(out: &mut Vec<Value>, page: Value) -> IdeResult<bool> {
     Ok(more)
 }
 
-async fn pages(host: &Host, w: &str, repo: &str, path: &str) -> IdeResult<Vec<Value>> {
+async fn pages(host: &Host, w: &str, repo: &str, path: &str, cancel: &CancellationToken) -> IdeResult<Vec<Value>> {
     let mut out = Vec::new();
     for page in 1.. {
+        if cancel.is_cancelled() {
+            return Err(IdeError::cancelled());
+        }
         let sep = if path.contains('?') { '&' } else { '?' };
         let route = format!("{path}{sep}per_page=100&page={page}");
         if !append_page(&mut out, api(host, w, request(repo, &route, "GET", None)).await?)? {
             break;
         }
     }
-    // Creating a new issue while the next page loads can shift the last
-    // issue of the previous page to the first row of the next one.
-    let mut seen = std::collections::HashSet::new();
-    out.retain(|item| item["number"].as_u64().is_none_or(|number| seen.insert(number)));
     Ok(out)
 }
 
-fn writable(meta: &Value) -> bool {
+/// How many pages of only pull requests one load skips before it stops and offers more.
+const PULL_ONLY_PAGES: u32 = 5;
+
+/// One page of issues in `state`, from `page` on; returns them and the page to load next, if any.
+async fn issue_page(
+    host: &Host,
+    w: &str,
+    repo: &str,
+    state: &str,
+    mut page: u32,
+    cancel: &CancellationToken,
+) -> IdeResult<(Vec<Value>, Option<u32>)> {
+    let mut out = Vec::new();
+    for _ in 0..PULL_ONLY_PAGES {
+        if cancel.is_cancelled() {
+            return Err(IdeError::cancelled());
+        }
+        let route = format!("/issues?state={state}&per_page=100&page={page}");
+        let more = append_page(&mut out, api(host, w, request(repo, &route, "GET", None)).await?)?;
+        page += 1;
+        if !more {
+            return Ok((out, None));
+        }
+        if !out.is_empty() {
+            break;
+        }
+    }
+    Ok((out, Some(page)))
+}
+
+/// Anyone who can read a repository may open issues and comment, unless it is archived or has issues turned off.
+fn can_post(meta: &Value) -> bool {
     meta["archived"] != true
         && meta["has_issues"] != false
-        && ["push", "maintain", "admin", "triage"].iter().any(|name| meta["permissions"][*name] == true)
+        && (meta["private"] == false
+            || ["pull", "triage", "push", "maintain", "admin"].iter().any(|name| meta["permissions"][*name] == true))
+}
+
+/// Closing and reopening issues needs triage access.
+fn can_triage(meta: &Value) -> bool {
+    can_post(meta) && ["triage", "push", "maintain", "admin"].iter().any(|name| meta["permissions"][*name] == true)
 }
 
 fn matches_issue(issue: &Value, state: &str, needle: &str) -> bool {
@@ -113,8 +149,11 @@ pub struct Issues {
     remotes: Vec<Remote>,
     remote: Option<Remote>,
     writable: bool,
+    triage: bool,
     items: Vec<Value>,
     state: &'static str,
+    next: Option<u32>,
+    cancel: CancellationToken,
     selected: Option<u64>,
     comments: Vec<Value>,
     search: Entity<InputState>,
@@ -134,8 +173,11 @@ pub fn open(backend: Backend, window: &mut Window, cx: &mut App) -> Entity<Issue
             remotes: vec![],
             remote: None,
             writable: false,
+            triage: false,
             items: vec![],
             state: "open",
+            next: None,
+            cancel: CancellationToken::new(),
             selected: None,
             comments: vec![],
             search,
@@ -150,9 +192,21 @@ pub fn open(backend: Backend, window: &mut Window, cx: &mut App) -> Entity<Issue
     });
     let content = page.clone();
     window.open_dialog(cx, move |d, _, _| {
-        d.title("GitHub Issues").w(px(900.)).on_ok(|_, _, _| true).child(content.clone())
+        let page = content.clone();
+        // Enter in the search or title field reaches the dialog; it must not close it.
+        d.title("GitHub Issues")
+            .w(px(900.))
+            .on_ok(|_, _, _| false)
+            .on_cancel(move |_, window, cx| page.update(cx, |p, cx| p.may_close(window, cx)))
+            .child(content.clone())
     });
     page
+}
+
+impl Drop for Issues {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
 }
 
 impl Issues {
@@ -176,18 +230,70 @@ impl Issues {
         self.writable
     }
 
+    pub fn can_triage(&self) -> bool {
+        self.triage
+    }
+
+    pub fn has_more(&self) -> bool {
+        self.next.is_some()
+    }
+
+    fn has_draft(&self, cx: &App) -> bool {
+        self.compose
+            .as_ref()
+            .is_some_and(|f| !f.title.read(cx).value().trim().is_empty() || !f.body.read(cx).value().trim().is_empty())
+    }
+
+    /// Closing the dialog with an unsent issue or comment asks first.
+    fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.has_draft(cx) {
+            return true;
+        }
+        let page = cx.entity();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let page = page.clone();
+            alert
+                .title("Discard the draft?")
+                .description("The issue or comment you are writing has not been sent to GitHub.")
+                .ok_text("Discard")
+                .ok_variant(ButtonVariant::Danger)
+                .show_cancel(true)
+                .cancel_text("Keep Editing")
+                .on_ok(move |_, window, cx| {
+                    page.update(cx, |p, cx| {
+                        p.compose = None;
+                        cx.notify();
+                    });
+                    // This alert closes first; then the issues dialog under it.
+                    window.defer(cx, |window, cx| window.close_dialog(cx));
+                    true
+                })
+        });
+        false
+    }
+
+    /// Stops the load in flight; its result is dropped by `seq` as well.
+    fn restart(&mut self) -> CancellationToken {
+        self.cancel.cancel();
+        self.cancel = CancellationToken::new();
+        self.seq += 1;
+        self.cancel.clone()
+    }
+
     fn reload(&mut self, want: Option<Remote>, cx: &mut Context<Self>) {
         if self.sending {
             return;
         }
-        self.seq += 1;
+        self.restart();
         let seq = self.seq;
         self.selected = None;
         self.compose = None;
         self.comments.clear();
         self.items.clear();
+        self.next = None;
         self.remote = want.clone();
         self.writable = false;
+        self.triage = false;
         self.loading = true;
         self.error = None;
         cx.notify();
@@ -226,19 +332,26 @@ impl Issues {
     }
 
     fn fetch(&mut self, repo: String, number: Option<u64>, cx: &mut Context<Self>) {
-        self.seq += 1;
+        let cancel = self.restart();
         let seq = self.seq;
         self.selected = number;
         self.loading = true;
         self.compose = None;
         self.comments.clear();
         self.error = None;
+        if number.is_none() {
+            self.items.clear();
+            self.next = None;
+        }
+        let state = self.state;
         let task = self.backend.call_trusted(cx, move |host, w| async move {
             if let Some(n) = number {
-                return Ok((false, pages(&host, &w, &repo, &format!("/issues/{n}/comments")).await?));
+                let comments = pages(&host, &w, &repo, &format!("/issues/{n}/comments"), &cancel).await?;
+                return Ok((None, comments, None));
             }
             let meta = api(&host, &w, request(&repo, "", "GET", None)).await?;
-            Ok((writable(&meta), pages(&host, &w, &repo, "/issues?state=all").await?))
+            let (items, next) = issue_page(&host, &w, &repo, state, 1, &cancel).await?;
+            Ok((Some((can_post(&meta), can_triage(&meta))), items, next))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -249,10 +362,11 @@ impl Issues {
                 this.loading = false;
                 match result {
                     Err(e) => this.error = Some(e.message),
-                    Ok((_, comments)) if number.is_some() => this.comments = comments,
-                    Ok((can_write, items)) => {
-                        this.writable = can_write;
+                    Ok((_, comments, _)) if number.is_some() => this.comments = comments,
+                    Ok((access, items, next)) => {
+                        (this.writable, this.triage) = access.unwrap_or_default();
                         this.items = items;
+                        this.next = next;
                     }
                 }
                 cx.notify();
@@ -260,6 +374,58 @@ impl Issues {
             .ok();
         })
         .detach();
+        cx.notify();
+    }
+
+    /// Loads the next page of the list on request.
+    fn more(&mut self, cx: &mut Context<Self>) {
+        let (Some(page), Some(remote)) = (self.next, self.remote.clone()) else { return };
+        if self.busy() {
+            return;
+        }
+        let cancel = self.restart();
+        let seq = self.seq;
+        self.loading = true;
+        self.error = None;
+        let state = self.state;
+        let task = self.backend.call_trusted(cx, move |host, w| async move {
+            issue_page(&host, &w, &remote.1, state, page, &cancel).await
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                if seq != this.seq {
+                    return;
+                }
+                this.loading = false;
+                match result {
+                    Err(e) => this.error = Some(e.message),
+                    Ok((items, next)) => {
+                        // An issue created meanwhile shifts the last one of the previous page onto this one.
+                        let seen: std::collections::HashSet<_> =
+                            this.items.iter().filter_map(|i| i["number"].as_u64()).collect();
+                        this.items.extend(
+                            items.into_iter().filter(|i| i["number"].as_u64().is_none_or(|n| !seen.contains(&n))),
+                        );
+                        this.next = next;
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn show_state(&mut self, state: &'static str, cx: &mut Context<Self>) {
+        if self.state == state || self.sending || self.compose.is_some() {
+            return;
+        }
+        self.state = state;
+        if let Some(remote) = self.remote.clone() {
+            self.fetch(remote.1, None, cx);
+        }
         cx.notify();
     }
 
@@ -278,7 +444,8 @@ impl Issues {
     }
 
     fn send(&mut self, op: Write, cx: &mut Context<Self>) {
-        if self.sending || !self.writable || self.loading {
+        let allowed = if matches!(op, Write::State(..)) { self.triage } else { self.writable };
+        if self.sending || !allowed || self.loading {
             return;
         }
         let Some(remote) = self.remote.clone() else { return };
@@ -313,8 +480,13 @@ impl Issues {
                         match op {
                             Write::Create => {
                                 this.selected = value["number"].as_u64();
+                                if this.state == "closed" {
+                                    // The closed list makes way for the new issue; the open ones load on request.
+                                    this.items.clear();
+                                    this.next = Some(1);
+                                    this.state = "open";
+                                }
                                 this.items.insert(0, value);
-                                this.state = "open";
                             }
                             Write::Comment(_) => this.comments.push(value),
                             Write::State(n, _) => {
@@ -380,12 +552,13 @@ impl Render for Issues {
             .gap_2()
             .child(Input::new(&self.search).small())
             .child(div().flex().gap_1().children(["open", "closed", "all"].into_iter().map(|state| {
-                Button::new(state).small().when(self.state == state, |b| b.primary()).label(state).on_click(
-                    cx.listener(move |this, _, _, cx| {
-                        this.state = state;
-                        cx.notify()
-                    }),
-                )
+                Button::new(state)
+                    .debug_selector(move || format!("issues-state-{state}"))
+                    .small()
+                    .when(self.state == state, |b| b.primary())
+                    .disabled(self.sending || composing)
+                    .label(state)
+                    .on_click(cx.listener(move |this, _, _, cx| this.show_state(state, cx)))
             })))
             .child(div().flex_1().min_h_0().id("issues-list").overflow_y_scroll().children(
                 self.items.iter().filter(|issue| matches_issue(issue, self.state, &needle)).map(|issue| {
@@ -407,7 +580,18 @@ impl Render for Issues {
                             }
                         }))
                 }),
-            ));
+            ))
+            .when(self.next.is_some(), |d| {
+                d.child(
+                    Button::new("issues-more")
+                        .debug_selector(|| "issues-more".into())
+                        .small()
+                        .ghost()
+                        .disabled(busy)
+                        .label("Load more")
+                        .on_click(cx.listener(|this, _, _, cx| this.more(cx))),
+                )
+            });
         let mut detail = div().flex_1().min_w_0().id("issue-detail").overflow_y_scroll().pl_3();
         if let Some(n) = self.selected
             && let Some(issue) = self.items.iter().find(|v| v["number"] == n)
@@ -429,7 +613,10 @@ impl Render for Issues {
                             Button::new("issue-state")
                                 .debug_selector(|| "issue-state".into())
                                 .small()
-                                .disabled(busy || !self.writable || self.compose.is_some())
+                                .disabled(busy || !self.triage || self.compose.is_some())
+                                .when(!self.triage && self.writable, |b| {
+                                    b.tooltip("Closing and reopening issues needs triage access")
+                                })
                                 .label(if closed { "Reopen" } else { "Close issue" })
                                 .on_click(cx.listener(move |this, _, _, cx| this.send(Write::State(n, closed), cx))),
                         )
@@ -508,7 +695,7 @@ impl Render for Issues {
             .child(top)
             .when(busy, |d| d.child("Contacting GitHub…"))
             .when(!busy && !self.writable && self.error.is_none(), |d| {
-                d.child("Read only · This account has no issue write access or the repository is archived.")
+                d.child("Read only · The repository is archived or has issues turned off, or this account cannot open issues there.")
             })
             .when_some(self.error.clone(), |d, e| d.child(div().text_color(p.danger).child(e)))
             .child(div().flex_1().min_h_0().flex().child(list).child(detail))
@@ -532,10 +719,20 @@ mod tests {
         assert!(matches_issue(&items[0], "all", "#5"));
     }
     #[test]
+    fn a_public_repository_takes_issues_and_comments_without_triage_access() {
+        let public = json!({"private":false,"permissions":{"push":false}});
+        assert!(can_post(&public) && !can_triage(&public));
+        assert!(!can_post(&json!({"private":false,"has_issues":false})));
+        assert!(!can_post(&json!({"private":false,"archived":true})));
+        assert!(!can_post(&json!({"private":true,"permissions":{}})));
+        assert!(can_triage(&json!({"private":true,"permissions":{"triage":true}})));
+    }
+    #[test]
     fn writes_are_repository_scoped_and_send_text_on_stdin() {
-        assert!(!writable(&json!({"permissions":{"pull":true}})));
-        assert!(writable(&json!({"permissions":{"push":true}})));
-        assert!(!writable(&json!({"archived":true,"permissions":{"admin":true}})));
+        assert!(can_post(&json!({"permissions":{"pull":true}})));
+        assert!(!can_triage(&json!({"permissions":{"pull":true}})));
+        assert!(can_triage(&json!({"permissions":{"push":true}})));
+        assert!(!can_post(&json!({"archived":true,"permissions":{"admin":true}})));
         assert_eq!(repository("git@github.com:org/project.git").as_deref(), Some("org/project"));
         assert!(repository("git@github.com:org/..").is_none());
         for (op, method, path) in [
