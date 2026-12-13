@@ -1607,6 +1607,43 @@ impl Drop for ShutDown<'_> {
     }
 }
 
+/// A window told the task is Ready already has the transcript as the turn left it, its end included.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finished_turn_records_its_end_before_the_task_is_ready() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = manager(tmp.path(), Arc::new(FakeAgent::default()));
+    let _shut_down = ShutDown(&mgr);
+    let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let sink = order.clone();
+    mgr.subscribe_as(
+        "",
+        Arc::new(move |event| match event {
+            AgentEvent::Entry { entry: AgentEntry::User { done_ms: Some(_), .. }, .. } => sink.lock().push("end"),
+            AgentEvent::Task { task } if task.status == AgentStatus::Ready => sink.lock().push("ready"),
+            _ => {}
+        }),
+    );
+    let task = mgr
+        .create(NewAgentTask {
+            prompt: text("again"),
+            provider: "claude".into(),
+            isolation: Isolation::Local,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    wait_for(&mgr, &task.id, AgentStatus::Ready).await;
+    for _ in 0..100 {
+        if order.lock().contains(&"end") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let order = order.lock().clone();
+    let at = |what| order.iter().position(|e| *e == what);
+    assert!(at("end").is_some() && at("end") < at("ready"), "{order:?}");
+}
+
 /// A turn does not rewrite the whole task file for every step it goes through, and where the
 /// task stops for the user (a question, the end) the file already holds everything, as the
 /// window that was told finds it.
