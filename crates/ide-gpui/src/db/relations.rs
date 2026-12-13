@@ -5,11 +5,14 @@ type Name = (String, String);
 
 #[derive(Default)]
 pub(super) struct Navigation {
-    /// The source's tables and foreign keys, loaded once: a page reload does not change them.
+    /// The source's tables and foreign keys, loaded once and again on an explicit Reload: paging and
+    /// following links do not change them.
     pub(super) model: Option<CompletionModel>,
     /// Why `model` did not load. The page keeps its own error.
     error: Option<String>,
     loading: bool,
+    /// The latest load of `model`; an earlier one that answers late is dropped.
+    asked: u64,
     pub(super) diagram: bool,
     seeds: HashSet<Name>,
     pub(super) current: Option<Destination>,
@@ -52,17 +55,22 @@ impl TableView {
             .unwrap_or_else(|| Destination { name: (self.schema.clone(), self.table.clone()), key: vec![] })
     }
 
-    pub(super) fn metadata(&mut self, cx: &mut Context<Self>) {
-        if self.nav.model.is_some() || self.nav.loading {
+    pub(super) fn metadata(&mut self, fresh: bool, cx: &mut Context<Self>) {
+        if !fresh && (self.nav.model.is_some() || self.nav.loading) {
             return;
         }
         self.nav.loading = true;
+        self.nav.asked += 1;
+        let asked = self.nav.asked;
         let id = self.source.id.clone();
         let task =
             self.backend.call_trusted(cx, move |host, w| async move { ops::db::db_completion(&host, &w, id).await });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
+                if this.nav.asked != asked {
+                    return;
+                }
                 this.nav.loading = false;
                 match result {
                     Ok(m) => (this.nav.model, this.nav.error) = (Some(m), None),

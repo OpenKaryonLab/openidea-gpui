@@ -716,7 +716,7 @@ impl TableView {
         self.loading = true;
         self.refresh += 1;
         let refresh = self.refresh;
-        self.metadata(cx);
+        self.metadata(false, cx);
         self.error = None;
         let task = self.backend.call_trusted(cx, move |host, w| async move {
             if !key.is_empty() {
@@ -817,7 +817,10 @@ impl Render for TableView {
                     .ghost()
                     .label("Reload")
                     .disabled(self.loading)
-                    .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.metadata(true, cx);
+                        this.reload(cx)
+                    })),
             )
             .when_some(count, |d, c| d.child(div().text_color(p.fg_muted).child(c)))
             .child(div().text_color(p.fg_muted).child(if self.nav.current.is_some() || self.source.read_only {
