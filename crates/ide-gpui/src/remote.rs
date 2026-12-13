@@ -768,6 +768,30 @@ mod tests {
         assert_eq!(quits.get(), 1, "Discard Draft lets the quit go on");
     }
 
+    #[gpui_kit::test]
+    fn a_waiting_quit_can_discard_a_draft_while_a_request_runs(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let tmp = tempfile::tempdir().unwrap();
+        let (handle, remote) = open_remote(cx, tmp.path());
+        let quits = Rc::new(Cell::new(0));
+        let seen = quits.clone();
+        cx.update(|cx| crate::workspace::Workspace::on_quit(cx, move |_| seen.set(seen.get() + 1)));
+        draft(cx, handle, &remote, "/a", "text");
+        remote.update(cx, |this, _| {
+            this.target = Some(Target::Container(tmp.path().into()));
+            // A container build, for one, keeps the window busy for many minutes.
+            this.busy = true;
+        });
+
+        cx.update(crate::workspace::Workspace::quit);
+        let mut window = VisualTestContext::from_window(handle, cx);
+        window.run_until_parked();
+        let at = window.debug_bounds("remote-discard").expect("the draft question is shown").center();
+        window.simulate_click(at, Modifiers::default());
+        window.run_until_parked();
+        assert_eq!(quits.get(), 1, "Discard Draft lets the quit go on");
+    }
+
     /// A host as `openidea-server` runs it, under `base`; call it on a Tokio runtime.
     fn server_host(base: &std::path::Path) -> (Arc<ide_host::Host>, Arc<std::sync::OnceLock<ide_jsonrpc::Peer>>) {
         let slot = Arc::new(std::sync::OnceLock::new());

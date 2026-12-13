@@ -245,7 +245,8 @@ impl RemoteWindow {
                             cx.notify();
                         })))
                         .child(
-                            button("remote-discard", "Discard Draft", self.busy)
+                            // A quit that waits for this answer must not wait for a request too.
+                            button("remote-discard", "Discard Draft", self.busy && self.quit.is_none())
                                 .on_click(cx.listener(|this, _, _, cx| this.discard_draft(cx))),
                         ),
                 )
