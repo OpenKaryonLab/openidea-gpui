@@ -147,7 +147,7 @@ fn create_test_writes_nothing_through_a_test_root_that_leads_out_of_the_project(
     let outside = rig.dir.path().join("outside");
     std::fs::create_dir_all(&outside).unwrap();
     std::fs::create_dir_all(rig.project().join("src/test")).unwrap();
-    std::os::unix::fs::symlink(&outside, rig.project().join("src/test/kotlin")).unwrap();
+    common::dir_link(&outside, &rig.project().join("src/test/kotlin"));
     let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
     open(&mut rig, "src/main/kotlin/shop/Foo.kt");
 

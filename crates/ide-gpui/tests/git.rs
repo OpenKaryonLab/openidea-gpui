@@ -109,8 +109,7 @@ fn a_failing_hook_is_shown_in_full(cx: &mut TestAppContext) {
     let hook = dir.join(".git/hooks/pre-commit");
     std::fs::write(&hook, "#!/bin/sh\necho 'hook says no: line one'\necho 'hook says no: line two' >&2\nexit 1\n")
         .unwrap();
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    common::make_executable(&hook);
     std::fs::write(dir.join("b.txt"), "b\n").unwrap();
     refresh(&mut rig, &git);
     wait(&mut rig, &git, "untracked", |g| g.untracked().len() == 1);

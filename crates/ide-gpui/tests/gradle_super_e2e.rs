@@ -5,6 +5,8 @@
 //!
 //! `cargo test -p ide-gpui --test gradle_debug_e2e -- --ignored --nocapture`; `GPUI_KOTLIN_BP=0` sets no Kotlin breakpoint (java-debug), `GPUI_SETTLE=<s>` waits before the debug.
 
+mod common;
+
 use ide_core::{DocId, IdeEvent, Pos};
 use ide_host::{Host, HostConfig, ops};
 use ide_lsp::types::GotoKind;
@@ -21,7 +23,7 @@ fn copy_dir(from: &Path, to: &Path) {
         let target = to.join(entry.file_name());
         let kind = entry.file_type().unwrap();
         if kind.is_symlink() {
-            std::os::unix::fs::symlink(std::fs::read_link(entry.path()).unwrap(), target).unwrap();
+            common::copy_link(&entry.path(), &target);
         } else if kind.is_dir() {
             copy_dir(&entry.path(), &target);
         } else {
@@ -80,11 +82,11 @@ async fn setup() -> Env {
     {
         std::fs::copy(jar.path(), data.join(jar.file_name())).unwrap();
     }
-    std::os::unix::fs::symlink(source.join("tools/kotlin-lsp"), data.join("tools/kotlin-lsp")).unwrap();
-    std::os::unix::fs::symlink(source.join("language-server-runtimes"), data.join("language-server-runtimes")).unwrap();
+    common::dir_link(&source.join("tools/kotlin-lsp"), &data.join("tools/kotlin-lsp"));
+    common::dir_link(&source.join("language-server-runtimes"), &data.join("language-server-runtimes"));
     let jdks = data.join("tools/jdks");
-    std::os::unix::fs::symlink(jdk(&source, 21), jdks.join("temurin-21")).unwrap();
-    std::os::unix::fs::symlink(jdk(&source, 17), jdks.join("temurin-17")).unwrap();
+    common::dir_link(&jdk(&source, 21), &jdks.join("temurin-21"));
+    common::dir_link(&jdk(&source, 17), &jdks.join("temurin-17"));
     let root = base.join("gshop");
     copy_dir(&project, &root);
     std::fs::write(root.join("feature/billing/src/main/kotlin/shop/billing/Broken.kt"), "package shop.billing\n")

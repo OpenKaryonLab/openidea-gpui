@@ -1130,6 +1130,7 @@ fn before_launch_steps_run_in_order_in_their_own_tabs_and_a_failing_one_stops_th
     wait_notice(&mut rig, "run in a cycle");
 }
 
+#[cfg(unix)] // runs the sh `mvnw`
 #[gpui_kit::test]
 fn a_maven_step_runs_the_wrapper_of_its_project_and_the_build_step_waits_for_the_build(cx: &mut TestAppContext) {
     use std::os::unix::fs::PermissionsExt;

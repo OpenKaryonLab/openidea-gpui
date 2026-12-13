@@ -41,7 +41,7 @@ fn rig_with(cx: &mut TestAppContext, files: &[(&str, &[u8])], modules: bool, set
     }
     let mut rig = rig_prepared(cx, files, false, |project| {
         if modules {
-            std::os::unix::fs::symlink(&installed, project.join("node_modules")).unwrap();
+            common::dir_link(&installed, &project.join("node_modules"));
         }
         if let Some(settings) = settings {
             let config = project.parent().unwrap().join("config");

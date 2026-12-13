@@ -5,7 +5,6 @@ mod common;
 
 use common::rig_fake_with;
 use gpui_kit::TestAppContext;
-use std::os::unix::fs::PermissionsExt;
 
 fn alive(pid: &str) -> bool {
     std::process::Command::new("kill").args(["-0", pid]).output().is_ok_and(|o| o.status.success())
@@ -61,7 +60,7 @@ fn quitting_stops_only_the_gradle_daemons_the_app_started(cx: &mut TestAppContex
         std::fs::write(project.join("settings.gradle.kts"), "").unwrap();
         let script = project.join("gradlew");
         std::fs::write(&script, "#!/bin/sh\necho \"$@\" > stopped\n").unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        common::make_executable(&script);
     });
     let (mut ours, mut foreign) = (fake_daemon(Some(std::process::id())), fake_daemon(None));
     let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());

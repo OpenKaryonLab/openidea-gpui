@@ -1,5 +1,6 @@
 //! The gutter of a test in a module of a multi-module Gradle build (the layout of the gshop check project):
-//! the click runs the build's `./gradlew` with the module's task.
+//! the click runs the build's `./gradlew` with the module's task. Its only test runs a sh `gradlew`.
+#![cfg(unix)]
 
 mod common;
 

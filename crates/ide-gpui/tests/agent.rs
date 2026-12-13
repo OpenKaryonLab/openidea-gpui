@@ -1571,24 +1571,29 @@ fn agents_are_tested_added_configured_removed_and_signed_in(cx: &mut TestAppCont
     a.wait("the reset", |p| p.providers.iter().any(|q| q.id == "codex" && !q.command_overridden));
     assert_eq!(codex(&a).program.rsplit('/').next(), Some("codex"));
 
-    // Sign In runs the agent's sign-in (`codex login`) in a Terminal tab.
-    let fake = a.rig.dir.path().join("fake-codex");
-    std::fs::write(&fake, "#!/bin/sh\necho \"signing in with $*\"\n").unwrap();
-    std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-    click(a.cx(), "agent-agents-configure-codex");
-    click(a.cx(), "agent-agents-details-command");
-    a.cx().simulate_input(&fake.display().to_string());
-    click(a.cx(), "agent-agents-details-apply");
-    a.wait("the installed agent", |p| p.providers.iter().any(|q| q.id == "codex" && q.installed && q.can_sign_in));
-    rig::refresh(a.cx());
-    click(a.cx(), "agent-agents-sign-in-codex");
-    let term = a.rig.ws.read_with(&a.rig.cx, |w, _| w.terminal().clone());
-    let t = term.clone();
-    until(a.cx(), "the sign-in output", |cx| {
-        t.read_with(cx, |t, cx| t.active_view().is_some_and(|v| v.read(cx).text().contains("signing in with login")))
-    });
-    let title = term.read_with(&a.rig.cx, |t, _| t.tab_title(t.active_tab()).map(str::to_owned));
-    assert_eq!(title.as_deref(), Some("Sign In: Codex"));
+    // Sign In runs the agent's sign-in (`codex login`) in a Terminal tab; the fake agent is a sh script.
+    #[cfg(unix)]
+    {
+        let fake = a.rig.dir.path().join("fake-codex");
+        std::fs::write(&fake, "#!/bin/sh\necho \"signing in with $*\"\n").unwrap();
+        common::make_executable(&fake);
+        click(a.cx(), "agent-agents-configure-codex");
+        click(a.cx(), "agent-agents-details-command");
+        a.cx().simulate_input(&fake.display().to_string());
+        click(a.cx(), "agent-agents-details-apply");
+        a.wait("the installed agent", |p| p.providers.iter().any(|q| q.id == "codex" && q.installed && q.can_sign_in));
+        rig::refresh(a.cx());
+        click(a.cx(), "agent-agents-sign-in-codex");
+        let term = a.rig.ws.read_with(&a.rig.cx, |w, _| w.terminal().clone());
+        let t = term.clone();
+        until(a.cx(), "the sign-in output", |cx| {
+            t.read_with(cx, |t, cx| {
+                t.active_view().is_some_and(|v| v.read(cx).text().contains("signing in with login"))
+            })
+        });
+        let title = term.read_with(&a.rig.cx, |t, _| t.tab_title(t.active_tab()).map(str::to_owned));
+        assert_eq!(title.as_deref(), Some("Sign In: Codex"));
+    }
 }
 
 /// #260: with a local ACP Registry index, Agents offers its agent under Available. Install runs npm on the agent's
@@ -1609,7 +1614,7 @@ fn registry_agents_are_installed_and_removed(cx: &mut TestAppContext) {
     let script =
         format!("#!/bin/sh\nexec python3 {:?} {:?} \"$@\"\n", rig::script("fake_acp.py"), log.display().to_string());
     std::fs::write(package.join("agent.sh"), script).unwrap();
-    std::fs::set_permissions(package.join("agent.sh"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    common::make_executable(&package.join("agent.sh"));
     let index = dir.join("registry-index.json");
     let entry = serde_json::json!({ "agents": [{
         "id": "fake-registry-agent",
@@ -1694,7 +1699,7 @@ fn skills_are_listed_set_off_installed_and_picked_per_session(cx: &mut TestAppCo
     std::fs::create_dir_all(repo.join("scripts")).unwrap();
     std::fs::write(repo.join("SKILL.md"), "---\nname: helper\ndescription: Helps out\n---\nRun the script.\n").unwrap();
     std::fs::write(repo.join("scripts/run.sh"), "#!/bin/sh\necho hi\n").unwrap();
-    std::fs::set_permissions(repo.join("scripts/run.sh"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    common::make_executable(&repo.join("scripts/run.sh"));
     ide_agent::skill_installer::use_local_source(Some(dir.join("source")));
     struct Reset;
     impl Drop for Reset {

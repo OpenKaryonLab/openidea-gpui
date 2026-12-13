@@ -4,7 +4,8 @@
 # passes on Linux (Linux and Windows builds: issue #113).
 
 # A real lldb-dap session: with Ubuntu's lldb-dap 18 the stop often never comes (each test failed in
-# some local Linux runs and passed in others). The tests skip themselves where lldb-dap is missing.
+# some local Linux runs and passed in others). The tests skip themselves where lldb-dap is missing,
+# except in the macOS job (OPENIDEA_TEST_NO_SKIP).
 ide-gpui:debug a_live_adapter_offers_exception_filters_and_accepts_a_choice # lldb-dap
 ide-gpui:debug a_real_session_stops_steps_evaluates_and_ends # lldb-dap
 ide-gpui:debug cmd_r_in_the_debug_window_reruns_a_session_that_has_ended # lldb-dap

@@ -196,7 +196,7 @@ fn alive(pid: &str) -> bool {
 #[gpui_kit::test]
 fn a_real_session_stops_steps_evaluates_and_ends(cx: &mut TestAppContext) {
     if ide_dap::adapter::resolve_binary("lldb-dap", Path::new("/")).is_none() {
-        println!("SKIPPED: lldb-dap is not installed on this machine");
+        common::skipped("lldb-dap is not installed on this machine");
         return;
     }
     let mut rig = rig(cx);
@@ -220,7 +220,7 @@ fn a_real_session_stops_steps_evaluates_and_ends(cx: &mut TestAppContext) {
     rig.until("a stop or a start failure", |cx| d.read_with(cx, |d, _| d.is_stopped() || d.message().is_some()));
     if let Some(message) = dbg.read_with(&rig.cx, |d, _| d.message().map(str::to_owned)) {
         // macOS refuses debugging until developer-tools access is on; the message has to say why.
-        println!("DEBUGGING REFUSED BY THE HOST: {message}");
+        common::skipped(&format!("debugging is refused by the host: {message}"));
         assert!(!message.trim().is_empty());
         return;
     }
@@ -372,7 +372,7 @@ fn a_restricted_project_does_not_debug(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn several_sessions_keep_their_own_state_and_can_be_selected(cx: &mut TestAppContext) {
     if ide_dap::adapter::resolve_binary("lldb-dap", Path::new("/")).is_none() {
-        println!("SKIPPED: lldb-dap is not installed on this machine");
+        common::skipped("lldb-dap is not installed on this machine");
         return;
     }
     let mut rig = rig(cx);
@@ -432,7 +432,7 @@ fn several_sessions_keep_their_own_state_and_can_be_selected(cx: &mut TestAppCon
 #[gpui_kit::test]
 fn a_session_over_a_rebuilt_running_binary_stops_or_can_be_stopped(cx: &mut TestAppContext) {
     if ide_dap::adapter::resolve_binary("lldb-dap", Path::new("/")).is_none() {
-        println!("SKIPPED: lldb-dap is not installed on this machine");
+        common::skipped("lldb-dap is not installed on this machine");
         return;
     }
     let mut rig = rig(cx);
@@ -471,7 +471,7 @@ fn a_session_over_a_rebuilt_running_binary_stops_or_can_be_stopped(cx: &mut Test
 #[gpui_kit::test]
 fn run_to_cursor_stops_at_the_cursor_line(cx: &mut TestAppContext) {
     if ide_dap::adapter::resolve_binary("lldb-dap", Path::new("/")).is_none() {
-        println!("SKIPPED: lldb-dap is not installed on this machine");
+        common::skipped("lldb-dap is not installed on this machine");
         return;
     }
     let mut rig = rig(cx);
@@ -540,7 +540,7 @@ fn run_to_cursor_stops_at_the_cursor_line(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn pause_stops_a_running_program(cx: &mut TestAppContext) {
     if ide_dap::adapter::resolve_binary("lldb-dap", Path::new("/")).is_none() {
-        println!("SKIPPED: lldb-dap is not installed on this machine");
+        common::skipped("lldb-dap is not installed on this machine");
         return;
     }
     let mut rig = rig(cx);
@@ -576,7 +576,7 @@ fn pause_stops_a_running_program(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_missing_adapter_offers_its_install_and_leaves_no_session(cx: &mut TestAppContext) {
     if ide_dap::adapter::resolve_binary("dlv", Path::new("/")).is_some() {
-        println!("SKIPPED: delve is installed on this machine");
+        common::skipped("delve is installed on this machine");
         return;
     }
     let mut rig = rig(cx);
@@ -604,7 +604,7 @@ fn a_detected_codelldb_configuration_runs_under_lldb_dap_when_codelldb_is_missin
     if ide_dap::adapter::resolve_binary("lldb-dap", Path::new("/")).is_none()
         || ide_dap::adapter::resolve_binary("codelldb", Path::new("/")).is_some()
     {
-        println!("SKIPPED: needs lldb-dap and no codelldb");
+        common::skipped("needs lldb-dap and no codelldb");
         return;
     }
     let mut rig = rig(cx);
@@ -630,7 +630,7 @@ fn a_detected_codelldb_configuration_runs_under_lldb_dap_when_codelldb_is_missin
 #[gpui_kit::test]
 fn a_launch_the_adapter_rejects_returns_to_not_started_with_the_full_reason(cx: &mut TestAppContext) {
     if ide_dap::adapter::resolve_binary("lldb-dap", Path::new("/")).is_none() {
-        println!("SKIPPED: lldb-dap is not installed on this machine");
+        common::skipped("lldb-dap is not installed on this machine");
         return;
     }
     let mut rig = rig(cx);
@@ -670,6 +670,7 @@ fn debug_menu_items_are_available_only_when_they_can_run(cx: &mut TestAppContext
         assert!(!available(&mut rig, idle), "{idle:?}", idle = idle.name());
     }
     if ide_dap::adapter::resolve_binary("lldb-dap", Path::new("/")).is_none() {
+        common::skipped("lldb-dap is not installed on this machine");
         return;
     }
     let bps = breakpoints(&mut rig);
@@ -689,7 +690,7 @@ fn debug_menu_items_are_available_only_when_they_can_run(cx: &mut TestAppContext
 #[gpui_kit::test]
 fn debug_pressed_again_replaces_the_session_of_the_same_configuration(cx: &mut TestAppContext) {
     if ide_dap::adapter::resolve_binary("lldb-dap", Path::new("/")).is_none() {
-        println!("SKIPPED: lldb-dap is not installed on this machine");
+        common::skipped("lldb-dap is not installed on this machine");
         return;
     }
     let mut rig = rig(cx);
@@ -711,7 +712,7 @@ fn debug_pressed_again_replaces_the_session_of_the_same_configuration(cx: &mut T
         d.read_with(cx, |d, _| (d.is_stopped() && has_var(d, "pid")) || d.message().is_some())
     });
     if let Some(message) = dbg.read_with(&rig.cx, |d, _| d.message().map(str::to_owned)) {
-        println!("DEBUGGING REFUSED BY THE HOST: {message}");
+        common::skipped(&format!("debugging is refused by the host: {message}"));
         return;
     }
     assert_eq!(dbg.read_with(&rig.cx, |d, _| d.sessions().len()), 1, "a second press while starting does nothing");
@@ -743,7 +744,7 @@ fn debug_pressed_again_replaces_the_session_of_the_same_configuration(cx: &mut T
 #[gpui_kit::test]
 fn cmd_r_in_the_debug_window_reruns_a_session_that_has_ended(cx: &mut TestAppContext) {
     if ide_dap::adapter::resolve_binary("lldb-dap", Path::new("/")).is_none() {
-        println!("SKIPPED: lldb-dap is not installed on this machine");
+        common::skipped("lldb-dap is not installed on this machine");
         return;
     }
     let mut rig = rig(cx);
@@ -760,7 +761,7 @@ fn cmd_r_in_the_debug_window_reruns_a_session_that_has_ended(cx: &mut TestAppCon
         d.read_with(cx, |d, _| (d.is_stopped() && has_var(d, "pid")) || d.message().is_some())
     });
     if let Some(message) = dbg.read_with(&rig.cx, |d, _| d.message().map(str::to_owned)) {
-        println!("DEBUGGING REFUSED BY THE HOST: {message}");
+        common::skipped(&format!("debugging is refused by the host: {message}"));
         return;
     }
     rig.cx.update(|_, cx| dbg.update(cx, |d, cx| d.stop(cx)));
@@ -1038,7 +1039,7 @@ fn on_path(name: &str) -> bool {
 #[gpui_kit::test]
 fn a_gutter_test_session_that_ended_is_rerun_from_the_kept_configuration(cx: &mut TestAppContext) {
     if !on_path("dlv") || !on_path("go") {
-        println!("SKIPPED: needs delve and go");
+        common::skipped("needs delve and go");
         return;
     }
     let mut rig = rig(cx);
@@ -1224,7 +1225,7 @@ fn saving_the_edit_of_a_removed_exception_breakpoint_adds_it_again(cx: &mut Test
 #[gpui_kit::test]
 fn a_live_adapter_offers_exception_filters_and_accepts_a_choice(cx: &mut TestAppContext) {
     if ide_dap::adapter::resolve_binary("lldb-dap", Path::new("/")).is_none() {
-        println!("SKIPPED: lldb-dap is not installed on this machine");
+        common::skipped("lldb-dap is not installed on this machine");
         return;
     }
     let mut rig = rig(cx);
@@ -1238,7 +1239,7 @@ fn a_live_adapter_offers_exception_filters_and_accepts_a_choice(cx: &mut TestApp
     let d = dbg.clone();
     rig.until("a stop or a start failure", |cx| d.read_with(cx, |d, _| d.is_stopped() || d.message().is_some()));
     if let Some(message) = dbg.read_with(&rig.cx, |d, _| d.message().map(str::to_owned)) {
-        println!("DEBUGGING REFUSED BY THE HOST: {message}");
+        common::skipped(&format!("debugging is refused by the host: {message}"));
         return;
     }
     rig.cx.update(|window, cx| ide_gpui::debug::open_breakpoints(dbg.clone(), window, cx));
@@ -1305,7 +1306,7 @@ fn expand_at(rig: &mut Rig, dbg: &Entity<Debugger>, path: Vec<usize>, name: &str
 #[gpui_kit::test]
 fn rust_collections_show_their_items_and_short_types_and_raw_view_shows_their_fields(cx: &mut TestAppContext) {
     if ide_dap::adapter::resolve_binary("lldb-dap", Path::new("/")).is_none() {
-        println!("SKIPPED: lldb-dap is not installed on this machine");
+        common::skipped("lldb-dap is not installed on this machine");
         return;
     }
     let mut rig = rig(cx);
@@ -1390,7 +1391,7 @@ fn stop_frame(d: &Debugger) -> Option<(String, u32)> {
 #[gpui_kit::test]
 fn a_function_breakpoint_and_a_watchpoint_from_variables_stop_where_they_should_and_are_kept(cx: &mut TestAppContext) {
     if ide_dap::adapter::resolve_binary("lldb-dap", Path::new("/")).is_none() {
-        println!("SKIPPED: lldb-dap is not installed on this machine");
+        common::skipped("lldb-dap is not installed on this machine");
         return;
     }
     let mut rig = rig(cx);
@@ -1570,7 +1571,7 @@ fn memory_bytes(rig: &mut Rig, dbg: &Entity<Debugger>, what: &str, start: &'stat
 #[gpui_kit::test]
 fn the_memory_tab_shows_a_slice_and_follows_a_pointer_and_disassembly_steps_an_instruction(cx: &mut TestAppContext) {
     if ide_dap::adapter::resolve_binary("lldb-dap", Path::new("/")).is_none() {
-        println!("SKIPPED: lldb-dap is not installed on this machine");
+        common::skipped("lldb-dap is not installed on this machine");
         return;
     }
     let mut rig = rig(cx);
@@ -1736,11 +1737,11 @@ fn at_bounds(rig: &mut Rig, s: &str) -> gpui_kit::Point<gpui_kit::Pixels> {
 #[gpui_kit::test]
 fn attach_to_process_lists_filters_and_stops_a_running_rust_program_and_drops_one_that_exits(cx: &mut TestAppContext) {
     if std::fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope").is_ok_and(|scope| scope.trim() != "0") {
-        eprintln!("skipped: ptrace_scope is not 0, so attaching to another process is refused");
+        common::skipped("ptrace_scope is not 0, so attaching to another process is refused");
         return;
     }
     if ide_dap::adapter::resolve_binary("lldb-dap", Path::new("/")).is_none() {
-        println!("SKIPPED: lldb-dap is not installed on this machine");
+        common::skipped("lldb-dap is not installed on this machine");
         return;
     }
     let mut rig = rig(cx);
@@ -1788,7 +1789,7 @@ fn attach_to_process_tags_a_go_program_and_stops_it_with_delve(cx: &mut TestAppC
         .into_iter()
         .find(|g| std::process::Command::new(g).arg("version").output().is_ok());
     let (Some(go), Some(_)) = (go, ide_dap::adapter::resolve_binary("dlv", Path::new("/"))) else {
-        println!("SKIPPED: go or dlv is not installed on this machine");
+        common::skipped("go or dlv is not installed on this machine");
         return;
     };
     let mut rig = rig(cx);
@@ -1854,7 +1855,7 @@ fn goroutine_rows(rig: &Rig, dbg: &Entity<Debugger>) -> Vec<(i64, String, String
 #[gpui_kit::test]
 fn goroutines_are_listed_filtered_and_switch_the_frames(cx: &mut TestAppContext) {
     if !on_path("dlv") || !on_path("go") {
-        println!("SKIPPED: needs delve and go");
+        common::skipped("needs delve and go");
         return;
     }
     let mut rig = rig(cx);
@@ -1970,7 +1971,7 @@ func main() {
 #[gpui_kit::test]
 fn a_go_remote_configuration_attaches_to_a_delve_server_and_stops_at_a_breakpoint(cx: &mut TestAppContext) {
     if !on_path("dlv") || !on_path("go") {
-        println!("SKIPPED: needs delve and go");
+        common::skipped("needs delve and go");
         return;
     }
     let mut rig = rig(cx);
@@ -2022,7 +2023,7 @@ fn a_go_remote_configuration_attaches_to_a_delve_server_and_stops_at_a_breakpoin
 #[gpui_kit::test]
 fn a_go_remote_configuration_without_a_server_shows_the_connection_error(cx: &mut TestAppContext) {
     if !on_path("dlv") {
-        println!("SKIPPED: needs delve");
+        common::skipped("needs delve");
         return;
     }
     let mut rig = rig(cx);
@@ -2055,7 +2056,7 @@ func main() {
 #[gpui_kit::test]
 fn a_go_core_dump_configuration_opens_the_dump_at_the_crash(cx: &mut TestAppContext) {
     if !on_path("dlv") || !on_path("go") || !cfg!(target_os = "linux") {
-        println!("SKIPPED: needs delve, go and Linux core dumps");
+        common::skipped("needs delve, go and Linux core dumps");
         return;
     }
     let mut rig = rig(cx);
@@ -2082,7 +2083,7 @@ fn a_go_core_dump_configuration_opens_the_dump_at_the_crash(cx: &mut TestAppCont
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .find(|n| n == "core" || n.starts_with("core."))
     else {
-        println!("SKIPPED: the system keeps core dumps elsewhere (kernel.core_pattern)");
+        common::skipped("the system keeps core dumps elsewhere (kernel.core_pattern)");
         return;
     };
 
@@ -2110,7 +2111,7 @@ fn a_go_core_dump_configuration_opens_the_dump_at_the_crash(cx: &mut TestAppCont
 #[gpui_kit::test]
 fn a_rerun_runs_the_before_launch_steps_again(cx: &mut TestAppContext) {
     if ide_dap::adapter::resolve_binary("lldb-dap", Path::new("/")).is_none() {
-        println!("SKIPPED: lldb-dap is not installed on this machine");
+        common::skipped("lldb-dap is not installed on this machine");
         return;
     }
     let mut rig = rig(cx);
@@ -2488,4 +2489,26 @@ fn opening_a_broken_heap_snapshot_offline_reports_the_error_and_allows_dismissal
     rig.until("the snapshot tab to close", |cx| cx.debug_bounds("dbg-tab-snapshot").is_none());
     assert!(rig.cx.debug_bounds("dbg-tab-threads").is_some());
     assert_eq!(std::fs::read(dump).unwrap(), b"partial dump");
+}
+
+/// The body of a test that skips itself, for the next test.
+#[test]
+#[ignore = "run by a_test_that_skips_itself_fails_where_skips_are_refused"]
+fn skips_itself() {
+    common::skipped("the tool is not installed on this machine");
+}
+
+/// The macOS job that runs the tests excluded on Linux sets `NO_SKIP`: a test whose tool is missing fails there.
+#[test]
+fn a_test_that_skips_itself_fails_where_skips_are_refused() {
+    let passes = |refused: bool| {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command.args(["--ignored", "--exact", "skips_itself"]).env_remove(common::NO_SKIP);
+        if refused {
+            command.env(common::NO_SKIP, "1");
+        }
+        command.output().unwrap().status.success()
+    };
+    assert!(passes(false), "a skip passes");
+    assert!(!passes(true), "a refused skip fails");
 }

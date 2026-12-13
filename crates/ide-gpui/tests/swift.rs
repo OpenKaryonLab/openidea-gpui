@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 fn has_swift() -> bool {
     let found = ide_core::process::find_executable("swift", &ide_core::tool_path::search_path()).is_some();
     if !found {
-        println!("SKIPPED: swift is not installed on this machine");
+        common::skipped("swift is not installed on this machine");
     }
     found
 }
@@ -138,7 +138,7 @@ fn gutter_test_runs_fill_the_tree_and_rerun_failed_runs_only_the_failure(cx: &mu
 fn has_lldb_dap() -> bool {
     let found = ide_dap::adapter::resolve_binary("lldb-dap", Path::new("/")).is_some();
     if !found {
-        println!("SKIPPED: lldb-dap is not installed on this machine");
+        common::skipped("lldb-dap is not installed on this machine");
     }
     found
 }
@@ -299,7 +299,7 @@ fn the_swift_throw_breakpoint_stops_where_an_error_is_thrown(cx: &mut TestAppCon
 fn has_swiftlint() -> bool {
     let found = ide_core::process::find_executable("swiftlint", &ide_core::tool_path::search_path()).is_some();
     if !found {
-        println!("SKIPPED: swiftlint is not installed on this machine");
+        common::skipped("swiftlint is not installed on this machine");
     }
     found
 }

@@ -26,7 +26,7 @@ fn copy_dir(from: &Path, to: &Path) {
         let target = to.join(entry.file_name());
         let kind = entry.file_type().unwrap();
         if kind.is_symlink() {
-            std::os::unix::fs::symlink(std::fs::read_link(entry.path()).unwrap(), target).unwrap();
+            common::copy_link(&entry.path(), &target);
         } else if kind.is_dir() {
             copy_dir(&entry.path(), &target);
         } else {
@@ -84,10 +84,10 @@ async fn start() -> Fixture {
     {
         std::fs::copy(jar.path(), data.join(jar.file_name())).unwrap();
     }
-    std::os::unix::fs::symlink(source.join("tools/kotlin-lsp"), data.join("tools/kotlin-lsp")).unwrap();
-    std::os::unix::fs::symlink(source.join("language-server-runtimes"), data.join("language-server-runtimes")).unwrap();
+    common::dir_link(&source.join("tools/kotlin-lsp"), &data.join("tools/kotlin-lsp"));
+    common::dir_link(&source.join("language-server-runtimes"), &data.join("language-server-runtimes"));
     let jdks = data.join("tools/jdks");
-    std::os::unix::fs::symlink(jdk(&source, 21), jdks.join("temurin-21")).unwrap();
+    common::dir_link(&jdk(&source, 21), &jdks.join("temurin-21"));
     let root = base.join("gshop");
     copy_dir(&project, &root);
 
@@ -162,7 +162,7 @@ async fn the_servers_import_again_when_the_toolchain_jdk_is_installed() {
     assert!(k.is_empty() && j.is_empty(), "navigation worked without the toolchain JDK");
 
     // 2. JDK 17 becomes visible the way Download JDK does it, and the servers are told.
-    std::os::unix::fs::symlink(jdk(&source, 17), jdks.join("temurin-17")).unwrap();
+    common::dir_link(&jdk(&source, 17), &jdks.join("temurin-17"));
     let seen: Vec<u32> = ide_sdk::java::rescan_jdks().iter().map(|j| j.major).collect();
     println!("JDKs visible after the install: {seen:?}");
     for project in host.projects() {
@@ -295,7 +295,7 @@ async fn kotlin_lsp_answers_implementations_usages_and_completion_after_the_jdk_
         tokio::time::sleep(Duration::from_secs(10)).await;
     }
     println!("bin dirs before JDK 17 exists: {}", bin_dirs(&root));
-    std::os::unix::fs::symlink(jdk(&source, 17), jdks.join("temurin-17")).unwrap();
+    common::dir_link(&jdk(&source, 17), &jdks.join("temurin-17"));
     ide_sdk::java::rescan_jdks();
     for project in host.projects() {
         project.lsp.reconfigure().await;

@@ -147,7 +147,7 @@ fn rig_of(cx: &mut TestAppContext, name: &str) -> Rig {
     let modules =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures").join(name).join("node_modules");
     if modules.is_dir() {
-        std::os::unix::fs::symlink(modules, rig.project().join("node_modules")).unwrap();
+        common::dir_link(&modules, &rig.project().join("node_modules"));
     }
     rig.trust();
     rig

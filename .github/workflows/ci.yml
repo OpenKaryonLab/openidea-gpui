@@ -81,6 +81,9 @@ jobs:
       - name: Build
         run: cargo build --locked -p ide-gpui
       - name: Test cases excluded on Linux
+        # A test that skips itself for a missing tool (lldb-dap, Swift) fails here instead of passing unrun.
+        env:
+          OPENIDEA_TEST_NO_SKIP: "1"
         run: |
           rustup component add rust-analyzer rust-src
           # mapfile requires Bash 4 or newer. macOS ships /bin/bash 3.2.

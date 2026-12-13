@@ -283,8 +283,7 @@ fn share_continues_with_the_created_repository_after_a_failed_push(cx: &mut Test
         git_cli(dir, &["commit", "-q", "-m", "first"]);
         let hook = dir.join(".git/hooks/pre-push");
         std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        common::make_executable(&hook);
     });
     let gh = alice_gh(&rig);
     rig.trust();
