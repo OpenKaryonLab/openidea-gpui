@@ -407,6 +407,11 @@ impl Server {
         matches!(self.state.lock().conn, Conn::Missing | Conn::Failed)
     }
 
+    /// Its binary was not found: it has nothing to offer until it is installed.
+    pub fn is_missing(&self) -> bool {
+        matches!(self.state.lock().conn, Conn::Missing)
+    }
+
     /// The instance told `initialized`, ready or not.
     pub fn instance(&self) -> Option<Running> {
         self.running().or_else(|| self.initializing.lock().clone())

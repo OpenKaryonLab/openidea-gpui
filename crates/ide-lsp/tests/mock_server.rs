@@ -6193,6 +6193,22 @@ async fn will_rename_files_reports_a_server_that_started_and_failed() {
     assert_eq!(result.errors, ["mock was not ready to update imports"]);
 }
 
+/// A server that crashed until it gave up is not left out quietly: its imports stay stale.
+#[tokio::test(flavor = "multi_thread")]
+async fn will_rename_files_reports_a_server_that_crashed_for_good() {
+    let h = harness(&[("mock", incremental_caps())]);
+    h.launcher.state("mock").errors.lock().insert("initialize".into(), (-32603, "no workspace".into()));
+    h.open("a.mk", "x");
+    eventually(|| h.statuses("mock").iter().filter(|s| **s == ServerStatus::Crashed).count() == 4).await;
+    let from = h.root.join("util.mk");
+    std::fs::write(&from, "fn util() {}\n").unwrap();
+    for _ in 0..2 {
+        let result =
+            h.mgr.will_rename_files(&[(from.clone(), h.root.join("lib.mk"))], Default::default()).await.unwrap();
+        assert_eq!(result.errors, ["mock was not ready to update imports"]);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn will_rename_files_can_be_cancelled_during_server_startup() {
     let h = harness(&[("mock", incremental_caps())]);
