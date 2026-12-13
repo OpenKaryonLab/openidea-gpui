@@ -36,20 +36,12 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # ide-run's xcode::tests::the_log_stream_ends_with_a_failed_or_stopped_build passes with dash as sh and fails
-      # here: a Stop during the build does not end the run script by SIGINT. Its script, run under this /bin/sh.
-      - name: The Stop of an Xcode run script under macOS /bin/sh
-        if: always()
-        run: python3 .github/scripts/diag/xcode-stop.py
       - uses: ./.github/actions/setup-rust
         with:
           cache-key: ${{ matrix.cache }}
           save-cache: "false"
       - name: Test tools
         run: rustup component add rust-analyzer rust-src
-      - name: The Stop of an Xcode run script (ide-run)
-        if: always()
-        run: cargo test --locked -p ide-run --lib xcode::tests::the_log_stream_ends_with_a_failed_or_stopped_build -- --exact
       - name: platform_cases
         if: always()
         run: |
@@ -81,6 +73,27 @@ jobs:
           TMPDIR="$(cd "$RUNNER_TEMP/tmp" && pwd -P)/"
           export TMPDIR
           cargo test --locked -p ide-gpui --test xcode_e2e -- --ignored --test-threads=1
+
+  # ide-run's xcode::tests::the_log_stream_ends_with_a_failed_or_stopped_build passes with dash as sh and fails on
+  # macOS: a Stop during the build does not end the run script by SIGINT. Its script under this /bin/sh, then the test.
+  xcode-stop:
+    name: macos-15 Xcode run script Stop
+    runs-on: macos-15
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The run script under /bin/sh
+        run: python3 .github/scripts/diag/xcode-stop.py
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: ci-macos
+          save-cache: "false"
+      - name: ide-run xcode::tests::the_log_stream_ends_with_a_failed_or_stopped_build
+        if: always()
+        run: cargo test --locked -p ide-run --lib xcode::tests::the_log_stream_ends_with_a_failed_or_stopped_build -- --exact
 
   # main's CI runs no tests on macOS. These are the macOS failures of run 49099721917 that exist on main and
   # were not compared yet: each runs once on main, on the same runner image and with the same environment
