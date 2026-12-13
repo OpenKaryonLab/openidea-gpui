@@ -36,6 +36,47 @@ async fn a_choice_names_only_its_own_file() {
     assert!(settings.json_schemas.is_empty());
 }
 
+/// A choice saved by an older version is a project mapping of exactly that file: Automatic clears it
+/// and leaves the project's other patterns alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn automatic_clears_a_choice_saved_by_an_older_version() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (host, root) = host(&dunce::canonicalize(tmp.path()).unwrap());
+    std::fs::create_dir_all(root.join(".openidea")).unwrap();
+    let legacy = r#"
+[[jsonSchemas]]
+name = "CI"
+schema = "ci.json"
+files = ["ci[[]1[]].yml"]
+
+[[jsonSchemas]]
+name = "Deploy"
+schema = "deploy.json"
+files = ["deploy/*.yaml", "other.yml"]
+"#;
+    std::fs::write(root.join(".openidea/settings.toml"), legacy).unwrap();
+    host.open_project("main", &root).unwrap();
+    let schemas = || ops::project::settings_get(&host, "main").json_schemas;
+    assert_eq!(schemas().len(), 2);
+    choose_schema(&host, "main", &root.join("ci[1].yml"), SchemaChoice::Automatic).unwrap();
+    assert_eq!(schemas().len(), 1);
+    assert_eq!(schemas()[0].files, ["deploy/*.yaml", "other.yml"]);
+    choose_schema(&host, "main", &root.join("deploy/a.yaml"), SchemaChoice::Automatic).unwrap();
+    assert_eq!(schemas()[0].files, ["deploy/*.yaml", "other.yml"]);
+    choose_schema(&host, "main", &root.join("other.yml"), SchemaChoice::Automatic).unwrap();
+    assert_eq!(schemas()[0].files, ["deploy/*.yaml"]);
+    std::fs::write(
+        root.join(".openidea/settings.toml"),
+        &legacy[..legacy.find("\n[[jsonSchemas]]\nname = \"Deploy\"").unwrap()],
+    )
+    .unwrap();
+    host.project("main").unwrap().settings.reload();
+    choose_schema(&host, "main", &root.join("ci[1].yml"), SchemaChoice::Automatic).unwrap();
+    assert!(schemas().is_empty());
+    let saved = std::fs::read_to_string(root.join(".openidea/settings.toml")).unwrap();
+    assert!(!saved.contains("jsonSchemas"), "{saved}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn picking_then_clearing_a_schema_preserves_global_mappings_without_copying_them() {
     let tmp = tempfile::tempdir().unwrap();
