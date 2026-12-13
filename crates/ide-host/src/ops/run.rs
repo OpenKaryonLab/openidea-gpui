@@ -611,7 +611,8 @@ async fn start_inner(
     }
     if config.kind == "xcode-test" {
         let bundles = project.cache_dir.join("xcresult");
-        let dir = project.root.clone();
+        // Its container is relative to where it runs; so are the build settings that place it.
+        let dir = run_dir.clone();
         config = host
             .blocking(move || {
                 ide_run::xcode::prepare_test(&mut config, &dir, &bundles)?;

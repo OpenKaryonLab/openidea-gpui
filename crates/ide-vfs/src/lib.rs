@@ -327,6 +327,10 @@ pub fn validate_rename(from: &Path, to: &Path) -> IdeResult<()> {
 pub fn delete(path: &Path) -> IdeResult<()> {
     ops::delete(path, !cfg!(test))
 }
+/// Moves to the OS trash; fails, deleting nothing, when the trash is unavailable.
+pub fn move_to_trash(path: &Path) -> IdeResult<()> {
+    ops::move_to_trash(path)
+}
 /// Deletes without going through the trash.
 pub fn delete_permanently(path: &Path) -> IdeResult<()> {
     ops::delete(path, false)

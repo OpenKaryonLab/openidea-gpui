@@ -62,7 +62,8 @@ pub async fn delete_confirmed(
 
 async fn trash(host: &Host, window: &str, found: Vec<PathBuf>) -> IdeResult<Vec<String>> {
     let deleted = found.clone();
-    super::blocking(move || found.iter().try_for_each(|d| ide_vfs::delete(d))).await?;
+    // The prompt said Move to Trash: a folder the trash refuses stays where it is.
+    super::blocking(move || found.iter().try_for_each(|d| ide_vfs::move_to_trash(d))).await?;
     let project = host.project(window)?;
     for server in project.lsp.servers().into_iter().filter(|s| s.name == "sourcekit-lsp") {
         project.lsp.restart(server.id).await?;
