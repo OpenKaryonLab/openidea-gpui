@@ -302,8 +302,13 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("cmd-f", crate::term::Find, Some("Terminal")),
         KeyBinding::new("cmd-t", crate::term::NewTab, Some("Terminal")),
         KeyBinding::new("escape", QuickClose, Some("FindBar")),
+        // Ctrl+F2 off macOS, where cmd is the Windows/Super key; menus show the first binding.
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-f2", StopSelected, ws),
         KeyBinding::new("cmd-f2", StopSelected, ws),
         KeyBinding::new("cmd-f9", BuildProject, ws),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-f2", StopDebug, ws),
         KeyBinding::new("cmd-f2", StopDebug, ws),
         // debug.toggleBreakpoint, stepOver, stepInto, stepOut, resume, runToCursor
         KeyBinding::new("cmd-f8", ToggleBreakpoint, ws),

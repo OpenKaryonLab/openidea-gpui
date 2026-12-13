@@ -1687,10 +1687,20 @@ impl Run {
     }
 
     pub fn stop_selected(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.selected.clone() else { return };
-        if let Some(i) = self.tabs.iter().rposition(|t| t.config.id == id && t.exit.is_none()) {
+        if let Some(i) = self.stop_target() {
             self.stop(i, cx);
         }
+    }
+
+    /// The tab Stop ends: the selected configuration's, else the active one while it runs (CMake Install starts a
+    /// configuration other than the selected one).
+    pub fn stop_target(&self) -> Option<usize> {
+        let running = |t: &RunTab| t.exit.is_none();
+        let selected = self.selected.as_ref();
+        self.tabs
+            .iter()
+            .rposition(|t| Some(&t.config.id) == selected && running(t))
+            .or_else(|| self.tabs.get(self.active).filter(|t| running(t)).map(|_| self.active))
     }
 
     pub fn close_tab(&mut self, index: usize, cx: &mut Context<Self>) {
