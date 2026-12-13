@@ -270,6 +270,7 @@ fn server_cfg(name: &str) -> LanguageServerConfig {
         connect: None,
         fallback: false,
         replaces: Vec::new(),
+        dynamic_documents: false,
         features: Vec::new(),
         code_action_kinds: Vec::new(),
         max_java: None,
@@ -9672,5 +9673,100 @@ async fn razor_registrations_apply_to_razor_documents_and_not_to_csharp_ones_on_
     for doc in [razor, csharp] {
         assert!(h.mgr.format(doc, Some(rng(0, 0, 0, 1)), options()).await.is_err());
     }
+    h.mgr.shutdown_all().await;
+}
+
+/// A `dynamic-documents` server registers for documents of another language by selector:
+/// it is sent those, opened before or after, and keeps the capabilities it started with
+/// when it takes the registrations back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_is_sent_the_documents_it_registers_a_selector_for() {
+    let mut caps = incremental_caps();
+    caps["textDocumentSync"]["openClose"] = json!(false);
+    let h =
+        harness_languages(&[("code", "cd", &[("fw", caps)]), ("data", "dt", &[("own", incremental_caps())])], |cfg| {
+            cfg.dynamic_documents = cfg.name == "fw";
+        });
+    let data = LanguageId::new("data");
+    let open_data = |name: &str| {
+        let path = h.root.join(name);
+        std::fs::write(&path, "x").unwrap();
+        let id = DocId::next();
+        h.mgr.did_open(id, &path, &data, 1, "x");
+        (id, path)
+    };
+    let (code, _) = h.open("a.cd", "x");
+    let (doc, before) = open_data("before.dt");
+    let (_, unrelated) = open_data("notes.txt");
+    h.wait_status("fw", ServerStatus::Ready).await;
+    h.wait_status("own", ServerStatus::Ready).await;
+    let (fw, own) = (h.launcher.state("fw"), h.launcher.state("own"));
+    let dynamic = |s: &MockState| {
+        s.requested("initialize")[0]["capabilities"]["textDocument"]["synchronization"]["dynamicRegistration"].clone()
+    };
+    assert_eq!((dynamic(&fw), dynamic(&own)), (json!(true), json!(false)));
+    eventually(|| own.docs.lock().contains_key(&uri_of(&before))).await;
+    assert!(!fw.docs.lock().contains_key(&uri_of(&before)));
+
+    let selector = json!({ "documentSelector": [{ "scheme": "file", "pattern": "**/*.dt" }] });
+    let registrations: Vec<Value> = ["textDocument/didOpen", "textDocument/hover"]
+        .iter()
+        .map(|method| json!({ "id": format!("data:{method}"), "method": method, "registerOptions": selector }))
+        .collect();
+    fw.peer()
+        .request::<_, Value>("client/registerCapability", json!({ "registrations": registrations }), None)
+        .await
+        .unwrap();
+    eventually(|| fw.docs.lock().contains_key(&uri_of(&before))).await;
+    let told = fw.notified("textDocument/didOpen");
+    let opened = told.iter().find(|o| o["textDocument"]["uri"] == json!(uri_of(&before))).unwrap();
+    assert_eq!(opened["textDocument"]["languageId"], "data");
+    h.mgr.did_change(doc, 2, &[change(rng(0, 0, 0, 1), "y")], &|| "y".into());
+    eventually(|| fw.notified("textDocument/didChange").len() == 1).await;
+    let (_, after) = open_data("after.dt");
+    eventually(|| fw.docs.lock().contains_key(&uri_of(&after))).await;
+    // Its own server keeps the documents, and one the selector doesn't name stays with it alone.
+    assert!(own.docs.lock().contains_key(&uri_of(&after)) && own.docs.lock().contains_key(&uri_of(&unrelated)));
+    assert!(!fw.docs.lock().contains_key(&uri_of(&unrelated)));
+    // The server list names the language among the ones it serves.
+    let served = h.mgr.servers().into_iter().find(|s| s.name == "fw").unwrap().languages;
+    assert!(served.contains(&data), "{served:?}");
+
+    // Taken back: existing documents close, later ones stay local, and hover still works for code.
+    let gone: Vec<Value> = registrations.iter().map(|r| json!({ "id": r["id"], "method": r["method"] })).collect();
+    fw.peer()
+        .request::<_, Value>("client/unregisterCapability", json!({ "unregisterations": gone }), None)
+        .await
+        .unwrap();
+    eventually(|| !fw.docs.lock().contains_key(&uri_of(&before)) && !fw.docs.lock().contains_key(&uri_of(&after)))
+        .await;
+    h.mgr.did_change(doc, 3, &[change(rng(0, 0, 0, 1), "z")], &|| "z".into());
+    eventually(|| own.notified("textDocument/didChange").len() == 2).await;
+    assert_eq!(fw.notified("textDocument/didChange").len(), 1);
+    let (_, later) = open_data("later.dt");
+    eventually(|| own.docs.lock().contains_key(&uri_of(&later))).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!fw.docs.lock().contains_key(&uri_of(&later)));
+    let asked = fw.requested("textDocument/hover").len();
+    assert!(h.mgr.hover(code, Pos::new(0, 0), Default::default()).await.is_ok());
+    assert_eq!(fw.requested("textDocument/hover").len(), asked + 1);
+
+    // Selectors belong to a process generation. After a restart, only a fresh
+    // registration may subscribe to the already open buffer and its next edit.
+    let register = || async {
+        fw.peer()
+            .request::<_, Value>("client/registerCapability", json!({ "registrations": registrations }), None)
+            .await
+            .unwrap();
+        eventually(|| fw.docs.lock().contains_key(&uri_of(&before))).await;
+    };
+    register().await;
+    h.mgr.restart(server_id(&h, "fw")).await.unwrap();
+    assert!(!fw.docs.lock().contains_key(&uri_of(&before)));
+    register().await;
+    h.mgr.did_change(doc, 4, &[change(rng(0, 0, 0, 1), "w")], &|| "w".into());
+    eventually(|| fw.notified("textDocument/didChange").len() == 2).await;
+    eventually(|| own.notified("textDocument/didChange").len() == 3).await;
+    assert!(!fw.docs.lock().contains_key(&uri_of(&unrelated)));
     h.mgr.shutdown_all().await;
 }

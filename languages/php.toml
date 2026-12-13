@@ -19,6 +19,8 @@ resync-on-configuration = true
 
 [[language-servers]]
 name = "phpantom"
+# PHPantom registers project-scoped selectors for Drupal YAML.
+dynamic-documents = true
 # PHPantom 1.1.0 can cancel these operations without ending server-created progress.
 ignored-progress-token-prefixes = ["find_references", "goto_implementation"]
 fallback = true

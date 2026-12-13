@@ -13,6 +13,7 @@ mod clang_tidy;
 mod closing_labels;
 mod compose;
 mod convert;
+mod doc_selectors;
 mod expand_macro;
 mod external_project;
 mod file_ops;
@@ -915,6 +916,17 @@ impl LspManager {
             }
             out.push(server);
         }
+        if self.execution_allowed.load(Ordering::Acquire) {
+            for server in self.servers.lock().iter().filter(|s| s.config.dynamic_documents && path.starts_with(&s.root))
+            {
+                if !out.iter().any(|s| s.id == server.id)
+                    && server.instance().is_some_and(|run| run.documents.read().opens(language.as_str(), path))
+                {
+                    server.add_language(language);
+                    out.push(server.clone());
+                }
+            }
+        }
         out
     }
 
@@ -956,7 +968,7 @@ impl LspManager {
                     }
                     let mut attached = Attached { server: server.clone(), opened_gen: None };
                     if let Some(run) = server.running() {
-                        if run.caps.read().open_close {
+                        if run.opens_document(&d.language, &d.path) {
                             user_did_open(server, &run, &d.path, &d.uri, d.did_open_params());
                         }
                         attached.opened_gen = Some(run.generation);
@@ -981,6 +993,13 @@ impl LspManager {
         }
         for server in &start {
             self.ensure_started(server);
+        }
+    }
+
+    /// Reconciles open documents when a server registers or withdraws a selector.
+    fn document_selectors_changed(&self) {
+        if let Some(me) = self.me.upgrade() {
+            self.runtime.spawn(async move { me.fallbacks_take_over().await });
         }
     }
 
@@ -1201,8 +1220,13 @@ impl LspManager {
                 return;
             }
         };
-        let run =
-            Running { generation, peer: peer.clone(), caps: Arc::new(RwLock::new(caps)), watchers: Default::default() };
+        let run = Running {
+            generation,
+            peer: peer.clone(),
+            caps: Arc::new(RwLock::new(caps)),
+            watchers: Default::default(),
+            documents: Default::default(),
+        };
         if !server.set_initializing(run.clone()) {
             Self::kill_peer(&server, &peer).await;
             return;
@@ -1230,8 +1254,8 @@ impl LspManager {
             if !server.mark_ready(generation, run.clone()) {
                 false
             } else {
-                let open_close = run.caps.read().open_close;
                 for (id, d) in docs.iter_mut().filter(|(_, d)| d.notebook.is_none()) {
+                    let open_close = run.opens_document(&d.language, &d.path);
                     let params = d.did_open_params();
                     for a in
                         d.servers.iter_mut().filter(|a| a.server.id == server.id && a.opened_gen != Some(generation))
@@ -1277,6 +1301,9 @@ impl LspManager {
         }
         let Some(delay) = server.on_closed(generation, &self.sink, code) else { return };
         self.file_watch_roots_changed();
+        if server.config.dynamic_documents {
+            self.document_selectors_changed();
+        }
         if !server.root.is_dir() {
             self.forget(std::slice::from_ref(&server));
             return;
@@ -1354,6 +1381,9 @@ impl LspManager {
         }
         if server.name == "csharp-ls" {
             params["capabilities"]["experimental"]["csharp"]["metadataUris"] = json!(true);
+        }
+        if cfg.dynamic_documents {
+            params["capabilities"]["textDocument"]["synchronization"]["dynamicRegistration"] = json!(true);
         }
         if server.name == razor::ROSLYN {
             razor::configure_client_capabilities(&mut params["capabilities"]);
@@ -1491,7 +1521,7 @@ impl LspManager {
             let params = state.did_open_params();
             for a in &mut state.servers {
                 if let Some(run) = a.server.running() {
-                    if run.caps.read().open_close {
+                    if run.opens_document(&state.language, &state.path) {
                         user_did_open(&a.server, &run, &state.path, &state.uri, params.clone());
                     }
                     a.opened_gen = Some(run.generation);
@@ -1687,7 +1717,7 @@ impl LspManager {
             self.forget_pulled(&a.server, &d.path, a.server.running().as_ref());
             let Some(run) = a.server.running() else { continue };
             if a.opened_gen == Some(run.generation)
-                && run.caps.read().open_close
+                && run.opens_document(&d.language, &d.path)
                 && let Err(e) = run.peer.notify("textDocument/didClose", json!({ "textDocument": { "uri": d.uri } }))
             {
                 tracing::debug!("{}: didClose: {e}", a.server.name);
@@ -4992,7 +5022,8 @@ impl LspManager {
                 .iter()
                 .filter(|a| {
                     !wanted.iter().any(|w| w.id == a.server.id)
-                        && (configs.iter().any(|c| c.fallback && c.name == a.server.name)
+                        && (a.server.config.dynamic_documents
+                            || configs.iter().any(|c| c.fallback && c.name == a.server.name)
                             || configs.iter().any(|c| c.replaces.contains(&a.server.name))
                             || (a.server.name == "clangd" && wanted.iter().any(|s| s.name == arduino::SERVER)))
                 })
@@ -5016,7 +5047,7 @@ impl LspManager {
                 for a in leaving {
                     if let Some(run) = a.server.running()
                         && a.opened_gen == Some(run.generation)
-                        && run.caps.read().open_close
+                        && (a.server.config.dynamic_documents || run.caps.read().open_close)
                         && let Err(e) =
                             run.peer.notify("textDocument/didClose", json!({ "textDocument": { "uri": d.uri } }))
                     {
