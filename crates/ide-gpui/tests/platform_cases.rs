@@ -163,19 +163,45 @@ fn a_run_output_link_opens_the_main_rs_its_path_names_among_two(cx: &mut TestApp
     assert_eq!(line, 2);
 }
 
-/// Windows and Linux stop the selected run with Ctrl+F2, as the IDE's Windows and Linux keymap does; the
-/// default binding `cmd-f2` is the Windows key there.
+/// Windows and Linux stop the running program with Ctrl+F2, the IDE's Stop key there (the default `cmd-f2` is
+/// the Windows key on those systems). The key is pressed in an editor, as a user does.
 #[cfg(not(target_os = "macos"))]
 #[gpui_kit::test]
-fn ctrl_f2_stops_the_selected_run(cx: &mut TestAppContext) {
-    let action = cx.update(|cx| {
-        ide_gpui::keymap::bind(cx);
-        let stack = [KeyContext::parse("Workspace").unwrap()];
-        let keymap = cx.key_bindings();
-        let (found, _) = keymap.borrow().bindings_for_input(&[Keystroke::parse("ctrl-f2").unwrap()], &stack);
-        found.first().map(|b| b.action().name().to_owned())
+fn ctrl_f2_stops_the_running_program(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("a.txt", b"a\n")]);
+    rig.trust();
+    rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
+    let file = rig.project().join("a.txt");
+    let ws = rig.ws.clone();
+    rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_file(file, None, window, cx)));
+    rig.until("the tab", |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some()));
+    let run = ws.read_with(&rig.cx, |w, cx| w.run_bar().read(cx).run().clone());
+    let config = ide_run::RunConfig {
+        id: "test:sleep".into(),
+        name: "sleep".into(),
+        kind: "shell".into(),
+        command: "sh".into(),
+        args: vec!["-c".into(), "echo started; exec sleep 300".into()],
+        cwd: None,
+        env: Default::default(),
+        detected: false,
+        is_test: false,
+        debug_adapter: None,
+        allow_parallel: false,
+        extras: Default::default(),
+    };
+    rig.cx.update(|_, cx| run.update(cx, |r, cx| r.start(config, cx)));
+    let started = run.clone();
+    rig.until("the program", |cx| {
+        started.read_with(cx, |r, cx| r.view(0).is_some_and(|v| v.read(cx).text().contains("started")))
     });
-    assert!(action.as_deref().is_some_and(|n| n.ends_with("StopSelected")), "ctrl-f2 runs {action:?}");
+    let view = ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+    let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+    state.update_in(&mut rig.cx, |s, window, cx| s.focus(window, cx));
+    rig.cx.run_until_parked();
+    rig.cx.simulate_keystrokes("ctrl-f2");
+    let stopped = run.clone();
+    wait(&mut rig, 20, "Ctrl+F2 to end the program", |cx| stopped.read_with(cx, |r, _| r.exit_code(0).is_some()));
 }
 
 /// In a terminal Ctrl+Left moves the shell's caret a word back (Windows and Linux shells): the
