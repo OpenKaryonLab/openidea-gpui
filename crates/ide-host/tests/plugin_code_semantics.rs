@@ -201,3 +201,73 @@ async fn code_semantics_enforces_capability_trust_and_location_confinement() {
     .unwrap();
     assert!(!matches!(outcome, Ok(Some(_))), "{outcome:?}");
 }
+
+/// A query the server does not answer in time ends with a timed-out error before the plugin's own
+/// limit, also while a `jdt://` class file is still loading.
+#[tokio::test(flavor = "multi_thread")]
+async fn code_semantics_queries_time_out_within_the_plugin_limit() {
+    struct SlowServer;
+    impl Handler for SlowServer {
+        fn on_notification(&self, _: &str, _: Value) {}
+        fn on_request(&self, method: &str, _: Value) -> Result<Value, (i64, String)> {
+            Ok(match method {
+                "initialize" => json!({"capabilities": {
+                    "textDocumentSync": {"openClose": true, "change": 1},
+                    "hoverProvider": true
+                }}),
+                "textDocument/hover" | "java/classFileContents" => {
+                    std::thread::sleep(Duration::from_secs(4));
+                    Value::Null
+                }
+                _ => Value::Null,
+            })
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = dunce::canonicalize(tmp.path()).unwrap().join("project");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("main.txt"), "sym\n").unwrap();
+    std::fs::write(root.join("Main.java"), "class Main {}\n").unwrap();
+    let host =
+        Arc::new(Host::new(HostConfig { local_data_dir: tmp.path().join("local"), ..common::host_config(tmp.path()) }));
+    host.open_project("main", &root).unwrap();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let peers = Arc::new(Mutex::new(Vec::<Peer>::new()));
+    let accepted = peers.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let (r, w) = stream.into_split();
+            accepted.lock().push(Peer::connect(r, w, Arc::new(SlowServer)));
+        }
+    });
+    let cfg: ide_language::LanguageServerConfig =
+        toml::from_str(&format!("name='text-server'\ncommand='no-process-required'\nconnect='127.0.0.1:{port}'"))
+            .unwrap();
+    host.project("main").unwrap().lsp.set_servers_hook(Box::new(move |_, _| vec![cfg.clone()]));
+    ops::project::project_trust_set(&host, root.clone(), true, false).await.unwrap();
+    // The server also serves Java, so it is asked for class file contents.
+    let _java = ops::doc::doc_open(&host, "main", root.join("Main.java")).await.unwrap();
+    let _doc = ops::doc::doc_open(&host, "main", root.join("main.txt")).await.unwrap();
+    let plugins = Arc::new(
+        PluginHost::new(
+            tmp.path().join("plugins"),
+            Arc::new(|_: Option<&str>, _| {}),
+            Limits { timeout: Duration::from_millis(2000), ..Default::default() },
+        )
+        .unwrap(),
+    );
+    plugins.set_workspace(Some(Arc::new(HostWorkspace(Arc::downgrade(&host)))));
+    plugins.install_from_dir(&fixture(), &Consent::all()).unwrap();
+    for path in ["main.txt", "jdt://contents/rt.jar/java.lang/String.class?=project/rt.jar"] {
+        let (p, i) = (
+            plugins.clone(),
+            Invocation { client: Some("main".into()), workspace_root: Some(root.clone()), ..Default::default() },
+        );
+        let started = std::time::Instant::now();
+        let err =
+            tokio::task::spawn_blocking(move || p.run_command(ID, "hover", Some(path), i)).await.unwrap().unwrap_err();
+        assert!(err.message.contains("the language server query timed out"), "{path}: {err:?}");
+        assert!(started.elapsed() < Duration::from_secs(3), "{path}: {:?}", started.elapsed());
+    }
+}

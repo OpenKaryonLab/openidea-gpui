@@ -2896,16 +2896,12 @@ impl HostApi for PluginApi {
         cancel: &CancellationToken,
         timeout: Duration,
     ) -> Result<Vec<ide_plugin::Location>, HostError> {
-        let (host, project, doc) = self.open_semantic_doc(root, path, true)?;
-        let res = host.runtime.block_on(async {
-            let fut = project.lsp.references_streaming(doc.1, at, true, true, false, cancel.clone(), None);
-            tokio::select! {
-                _ = cancel.cancelled() => Err(ide_core::IdeError::cancelled()),
-                out = tokio::time::timeout(timeout, fut) => out.map_err(|_| ide_core::IdeError::cancelled())?,
-            }
-        });
+        let deadline = Instant::now() + timeout;
+        let (host, project, doc) = self.open_semantic_doc(root, path, true, cancel, deadline)?;
+        let fut = project.lsp.references_streaming(doc.1, at, true, true, false, cancel.clone(), None);
+        let res = semantic_query(&host, cancel, deadline, fut);
         drop(doc);
-        let refs = res.map_err(map_lsp_err)?;
+        let refs = res?;
         Ok(refs
             .locations
             .into_iter()
@@ -2923,16 +2919,11 @@ impl HostApi for PluginApi {
         cancel: &CancellationToken,
         timeout: Duration,
     ) -> Result<Option<String>, HostError> {
-        let (host, project, doc) = self.open_semantic_doc(root, path, true)?;
-        let res = host.runtime.block_on(async {
-            let fut = project.lsp.hover(doc.1, at, cancel.clone());
-            tokio::select! {
-                _ = cancel.cancelled() => Err(ide_core::IdeError::cancelled()),
-                out = tokio::time::timeout(timeout, fut) => out.map_err(|_| ide_core::IdeError::cancelled())?,
-            }
-        });
+        let deadline = Instant::now() + timeout;
+        let (host, project, doc) = self.open_semantic_doc(root, path, true, cancel, deadline)?;
+        let res = semantic_query(&host, cancel, deadline, project.lsp.hover(doc.1, at, cancel.clone()));
         drop(doc);
-        let hover = res.map_err(map_lsp_err)?;
+        let hover = res?;
         Ok(hover.map(|h| h.contents.value))
     }
 
@@ -2943,17 +2934,12 @@ impl HostApi for PluginApi {
         cancel: &CancellationToken,
         timeout: Duration,
     ) -> Result<Vec<ide_plugin::SymbolInfo>, HostError> {
-        let (host, project, doc) = self.open_semantic_doc(root, path, true)?;
+        let deadline = Instant::now() + timeout;
+        let (host, project, doc) = self.open_semantic_doc(root, path, true, cancel, deadline)?;
         let resolved_path = doc.2.clone();
-        let res = host.runtime.block_on(async {
-            let fut = project.lsp.document_symbols(doc.1);
-            tokio::select! {
-                _ = cancel.cancelled() => Err(ide_core::IdeError::cancelled()),
-                out = tokio::time::timeout(timeout, fut) => out.map_err(|_| ide_core::IdeError::cancelled())?,
-            }
-        });
+        let res = semantic_query(&host, cancel, deadline, project.lsp.document_symbols(doc.1));
         drop(doc);
-        let items = res.map_err(map_lsp_err)?.unwrap_or_default();
+        let items = res?.unwrap_or_default();
         let mut out = Vec::new();
         flatten_outline_symbols(&resolved_path, None, &items, &mut out);
         Ok(out)
@@ -5576,6 +5562,8 @@ impl PluginApi {
         root: &Path,
         path: &str,
         allow_virtual_jdt: bool,
+        cancel: &CancellationToken,
+        deadline: Instant,
     ) -> Result<(Arc<crate::Host>, Arc<crate::project::Project>, SemanticDocGuard), HostError> {
         self.require_api("language server semantic queries", 20)?;
         let workspace = self.shared.workspace().ok_or_else(|| HostError::NotFound("no project is open".into()))?;
@@ -5588,7 +5576,7 @@ impl PluginApi {
         let project = HostWorkspace::project_covering(&HostWorkspace(Arc::downgrade(&host)), root)
             .ok_or_else(|| HostError::NotFound("the project is no longer open".into()))?;
         if allow_virtual_jdt && path.starts_with("jdt://") {
-            let vd = host.runtime.block_on(project.lsp.virtual_document(path)).map_err(map_lsp_err)?;
+            let vd = semantic_query(&host, cancel, deadline, project.lsp.virtual_document(path))?;
             let doc = project
                 .documents
                 .open_virtual(&vd.uri, vd.language_id, &vd.text, &vd.encoding, vd.has_bom, vd.can_reload_encoding)
@@ -5611,16 +5599,11 @@ impl PluginApi {
         cancel: &CancellationToken,
         timeout: Duration,
     ) -> Result<Vec<ide_plugin::Location>, HostError> {
-        let (host, project, doc) = self.open_semantic_doc(root, path, true)?;
-        let res = host.runtime.block_on(async {
-            let fut = project.lsp.goto(doc.1, at, kind);
-            tokio::select! {
-                _ = cancel.cancelled() => Err(ide_core::IdeError::cancelled()),
-                out = tokio::time::timeout(timeout, fut) => out.map_err(|_| ide_core::IdeError::cancelled())?,
-            }
-        });
+        let deadline = Instant::now() + timeout;
+        let (host, project, doc) = self.open_semantic_doc(root, path, true, cancel, deadline)?;
+        let res = semantic_query(&host, cancel, deadline, project.lsp.goto(doc.1, at, kind));
         drop(doc);
-        let locs = res.map_err(map_lsp_err)?;
+        let locs = res?;
         Ok(locs
             .into_iter()
             .filter(|l| location_allowed_for_semantics(root, &project, l))
@@ -5658,6 +5641,24 @@ fn flatten_outline_symbols(
         });
         flatten_outline_symbols(path, Some(&item.name), &item.children, out);
     }
+}
+
+/// A language server query for a plugin, ended by its cancel token or deadline.
+fn semantic_query<T>(
+    host: &crate::Host,
+    cancel: &CancellationToken,
+    deadline: Instant,
+    query: impl std::future::Future<Output = ide_core::IdeResult<T>>,
+) -> Result<T, HostError> {
+    host.runtime.block_on(async {
+        tokio::select! {
+            _ = cancel.cancelled() => Err(HostError::Cancelled),
+            out = tokio::time::timeout_at(deadline.into(), query) => match out {
+                Ok(result) => result.map_err(map_lsp_err),
+                Err(_) => Err(HostError::Failed("the language server query timed out".into())),
+            },
+        }
+    })
 }
 
 fn map_lsp_err(e: ide_core::IdeError) -> HostError {
