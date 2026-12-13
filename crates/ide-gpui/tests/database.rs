@@ -114,7 +114,8 @@ fn a_sqlite_file_connects_runs_queries_keeps_errors_in_the_console_edits_cells_a
     rig.until("the rows", |cx| t.read_with(cx, |t, _| t.page.is_some()));
     click(&mut rig, "db-cell-0-1", 2);
     assert!(on_screen(&mut rig, "db-cell-editor"));
-    rig.cx.simulate_keystrokes("ctrl-a");
+    // Select All; on macOS ctrl-a moves to the line start.
+    rig.cx.simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-a" } else { "ctrl-a" });
     rig.cx.simulate_input("Anna");
     rig.cx.simulate_keystrokes("enter");
     rig.cx.run_until_parked();
