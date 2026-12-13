@@ -655,6 +655,28 @@ fn attach_offers_folders_in_its_own_chooser_only_where_the_platform_cannot_mix_t
 }
 
 #[gpui_kit::test]
+fn where_one_chooser_cannot_pick_both_folders_have_their_own(cx: &mut TestAppContext) {
+    cx.set_can_select_mixed_files_and_dirs(false);
+    let mut a = agent_rig(cx, &[("README.md", b"# demo\n")], false);
+    a.cx().update(|window, _| window.refresh());
+    a.cx().run_until_parked();
+    assert!(a.cx().debug_bounds("agent-attach-folder").is_some(), "Folder\u{2026} picks folders");
+    let (folder, file) = (a.rig.project(), a.rig.project().join("README.md"));
+    click(a.cx(), "agent-attach");
+    a.cx().simulate_path_prompt_response(|options| {
+        assert!(options.files && !options.directories, "Attach\u{2026} asks for files");
+        Some(vec![file.clone()])
+    });
+    a.wait("the file", |p| p.files == [file.clone()]);
+    click(a.cx(), "agent-attach-folder");
+    a.cx().simulate_path_prompt_response(|options| {
+        assert!(options.directories && !options.files, "Folder\u{2026} asks for folders");
+        Some(vec![folder.clone()])
+    });
+    a.wait("the folder", |p| p.files == [file.clone(), folder.clone()]);
+}
+
+#[gpui_kit::test]
 fn a_failed_new_task_restores_its_draft_after_the_agent_was_changed(cx: &mut TestAppContext) {
     let mut a = agent_rig(cx, &[("README.md", b"# demo\n")], true);
     let image = a.rig.project().join("draft.png");

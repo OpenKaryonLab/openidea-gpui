@@ -51,6 +51,8 @@ pub(crate) struct TestPlatform {
     idle_sleep_prevention_count: Arc<AtomicUsize>,
     idle_sleep_prevention_delay: Cell<Duration>,
     idle_sleep_prevention_fails: Cell<bool>,
+    // OpenIDEA: a test can stand in for a platform whose chooser picks files or folders, not both.
+    mixed_files_and_dirs: Cell<bool>,
     headless_renderer_factory:
         Option<Box<dyn Fn() -> anyhow::Result<Option<Box<dyn PlatformHeadlessRenderer>>>>>,
     weak: Weak<Self>,
@@ -258,6 +260,7 @@ impl TestPlatform {
             idle_sleep_prevention_count: Arc::new(AtomicUsize::new(0)),
             idle_sleep_prevention_delay: Cell::new(Duration::ZERO),
             idle_sleep_prevention_fails: Cell::new(false),
+            mixed_files_and_dirs: Cell::new(true),
             weak: weak.clone(),
             opened_url: Default::default(),
             system_notifications: Default::default(),
@@ -426,6 +429,11 @@ impl TestPlatform {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn set_idle_sleep_prevention_fails(&self, fails: bool) {
         self.idle_sleep_prevention_fails.set(fails);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn set_can_select_mixed_files_and_dirs(&self, mixed: bool) {
+        self.mixed_files_and_dirs.set(mixed);
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -685,7 +693,7 @@ impl Platform for TestPlatform {
     }
 
     fn can_select_mixed_files_and_dirs(&self) -> bool {
-        true
+        self.mixed_files_and_dirs.get()
     }
 
     fn reveal_path(&self, _path: &std::path::Path) {

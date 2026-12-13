@@ -247,6 +247,12 @@ impl TestAppContext {
         self.test_platform.set_idle_sleep_prevention_fails(fails);
     }
 
+    /// OpenIDEA: whether the path chooser picks files and folders at once (by default it does).
+    pub fn set_can_select_mixed_files_and_dirs(&self, mixed: bool) {
+        self.test_platform
+            .set_can_select_mixed_files_and_dirs(mixed);
+    }
+
     /// returns a new `TestAppContext` re-using the same executors to interleave tasks.
     pub fn new_app(&self) -> TestAppContext {
         Self::build(self.dispatcher.clone(), self.fn_name)
