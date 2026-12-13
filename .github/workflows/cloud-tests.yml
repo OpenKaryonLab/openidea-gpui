@@ -106,8 +106,9 @@ jobs:
                 "${each[@]}" --skips .github/linux-test-skips.txt ide-gpui 2>&1 | tee "$log" || status=$?
               fi ;;
             exclusions)
-              # Output not captured, so a test that skips itself (no lldb-dap, no swift) shows below.
-              RUST_TEST_NOCAPTURE=1 "${each[@]}" --only .github/linux-test-skips.txt ide-gpui 2>&1 |
+              # Output not captured, so a test that skips itself (no lldb-dap, no swift) shows below; with
+              # OPENIDEA_TEST_NO_SKIP (as in ci.yml) a test that uses common::skipped fails instead.
+              OPENIDEA_TEST_NO_SKIP=1 RUST_TEST_NOCAPTURE=1 "${each[@]}" --only .github/linux-test-skips.txt ide-gpui 2>&1 |
                 tee "$log" || status=$?
               if grep -nE '^(SKIPPED|skipped):' "$log"; then
                 echo "::error::a Linux exclusion skipped itself on macOS instead of running"
