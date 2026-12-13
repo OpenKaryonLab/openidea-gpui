@@ -1269,6 +1269,25 @@ fn the_run_widget_offers_rerun_while_active_kill_while_stopping_and_resume_while
 }
 
 #[gpui_kit::test]
+fn stop_ends_a_run_of_another_configuration_than_the_selected_one(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    rig.trust();
+    let run = run(&rig);
+    rig.cx.update(|_, cx| run.update(cx, |r, cx| r.save(sh("Picked", "true"), cx)));
+    let r = run.clone();
+    rig.until("the saved configuration", |cx| {
+        r.read_with(cx, |r, _| r.selected_config().is_some_and(|c| c.name == "Picked"))
+    });
+    start(&mut rig, sh("CMake Install", "exec sleep 300"));
+    rig.until("the install", |cx| run.read_with(cx, |r, _| r.run_id(0).is_some()));
+    assert!(rig.ws.read_with(&rig.cx, |w, cx| w.run_state(cx).2), "Stop is enabled");
+    rig.cx.update(|window, _| window.refresh());
+    rig.cx.run_until_parked();
+    rig.cx.update(|window, cx| window.dispatch_action(Box::new(ide_gpui::menus::StopSelected), cx));
+    wait_exit(&mut rig, &run, 0);
+}
+
+#[gpui_kit::test]
 fn the_stop_button_cancels_a_running_build(cx: &mut TestAppContext) {
     let manifest = b"[package]\nname = \"slow\"\nversion = \"0.1.0\"\nedition = \"2021\"\nbuild = \"build.rs\"\n";
     let slow = b"fn main() { std::thread::sleep(std::time::Duration::from_secs(60)); }\n";

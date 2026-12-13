@@ -105,3 +105,24 @@ fn execute_selection_in_irb_console_is_bound_in_ruby_editors_only(cx: &mut TestA
     assert_eq!(bound(cx, "alt-shift-e", &plain), None);
     assert!(bound(cx, "alt-shift-e", &ruby).is_some_and(|n| n.ends_with("ExecuteSelectionInIrbConsole")));
 }
+
+#[cfg(not(target_os = "macos"))]
+#[gpui_kit::test]
+fn ctrl_f2_stops_the_run_and_the_debugger_and_is_the_key_menus_show(cx: &mut TestAppContext) {
+    use gpui_kit::Action;
+    let ctrl_f2 = Keystroke::parse("ctrl-f2").unwrap();
+    let (stops, shown) = cx.update(|cx| {
+        ide_gpui::keymap::bind(cx);
+        let keymap = cx.key_bindings();
+        let keymap = keymap.borrow();
+        let (found, _) =
+            keymap.bindings_for_input(std::slice::from_ref(&ctrl_f2), &[KeyContext::parse("Workspace").unwrap()]);
+        let stops: Vec<String> =
+            found.iter().map(|b| b.action().name().rsplit("::").next().unwrap().to_owned()).collect();
+        let first =
+            |action: &dyn Action| keymap.bindings_for_action(action).next().map(|b| b.keystrokes()[0].inner().clone());
+        (stops, [first(&ide_gpui::menus::StopSelected), first(&ide_gpui::debug::StopDebug)])
+    });
+    assert!(stops.contains(&"StopSelected".to_owned()) && stops.contains(&"StopDebug".to_owned()), "{stops:?}");
+    assert_eq!(shown, [Some(ctrl_f2.clone()), Some(ctrl_f2)]);
+}

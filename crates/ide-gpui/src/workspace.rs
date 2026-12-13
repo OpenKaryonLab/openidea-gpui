@@ -1252,12 +1252,12 @@ impl Workspace {
         &self.overlay
     }
 
-    /// Whether Run can start, whether a configuration is selected, and whether it is running.
+    /// Whether Run can start, whether a configuration is selected, and whether Stop has a run to end.
     pub fn run_state(&self, cx: &App) -> (bool, bool, bool) {
         let run = self.run_bar.read(cx).run().read(cx);
         let trusted = self.project.as_ref().is_some_and(|p| p.trusted);
         let selected = run.selected_config().map(|c| c.id.clone());
-        (trusted && selected.is_some(), selected.is_some(), selected.is_some_and(|id| run.is_running(&id)))
+        (trusted && selected.is_some(), selected.is_some(), run.stop_target().is_some())
     }
 
     /// The CMake build of the selected run configuration (a target's), which Build Project runs (web: `run.cmakeBuild`).

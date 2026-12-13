@@ -145,13 +145,7 @@ impl Run {
                     }
                     if save {
                         if config.detected {
-                            config.id = format!(
-                                "user:{}:{}",
-                                config.id,
-                                config.extras.params.get("cmakeProfile").map(String::as_str).unwrap_or("default")
-                            );
-                            config.name.push_str(" (saved)");
-                            config.detected = false;
+                            config = saved_install(config, &r.configs);
                         }
                         r.save(config.clone(), cx);
                     }
@@ -177,9 +171,45 @@ fn choice(text: &str, count: usize) -> Option<std::collections::BTreeSet<usize>>
     text.split(',').map(|part| part.trim().parse::<usize>().ok()?.checked_sub(1).filter(|i| *i < count)).collect()
 }
 
+/// A detected install saved as a configuration of its own: a new id each time, so an earlier saved install of the
+/// same profile stays.
+fn saved_install(mut config: RunConfig, configs: &[RunConfig]) -> RunConfig {
+    let mut stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    while configs.iter().any(|c| c.id == format!("user:{stamp:x}")) {
+        stamp += 1;
+    }
+    config.id = format!("user:{stamp:x}");
+    config.name.push_str(" (saved)");
+    config.detected = false;
+    config
+}
+
 #[cfg(test)]
 mod tests {
-    use super::choice;
+    use super::*;
+    use core::prelude::v1::test;
+
+    #[test]
+    fn saving_an_install_again_keeps_the_earlier_saved_one() {
+        let detected = RunConfig {
+            id: "cmake:install:debug".into(),
+            name: "CMake Install".into(),
+            kind: "cmake".into(),
+            command: "cmake".into(),
+            args: vec!["--install".into(), "build".into()],
+            cwd: None,
+            env: Default::default(),
+            detected: true,
+            is_test: false,
+            debug_adapter: None,
+            allow_parallel: false,
+            extras: Default::default(),
+        };
+        let first = saved_install(detected.clone(), &[detected.clone()]);
+        let second = saved_install(detected.clone(), &[detected.clone(), first.clone()]);
+        assert_ne!(first.id, second.id);
+        assert!(!first.detected && first.id.starts_with("user:") && first.name == "CMake Install (saved)");
+    }
 
     #[test]
     fn preview_selections_are_unique_and_validate_every_row() {
