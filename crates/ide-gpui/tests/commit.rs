@@ -1209,3 +1209,23 @@ fn unstaging_a_staged_rename_also_unstages_its_old_name(cx: &mut TestAppContext)
     assert!(git.read_with(&rig.cx, |g, _| g.staged().is_empty()));
     assert!(git_cli(&dir, &["status", "--porcelain"]).contains("?? moved.txt"));
 }
+
+#[gpui_kit::test]
+fn unstage_during_another_git_operation_says_why_nothing_happened(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir) = repo(&mut rig);
+    let _panel = panel(&mut rig);
+    apply_settings(&mut rig, &[("vcs.git.stagingArea", serde_json::json!(true))]);
+    std::fs::write(dir.join("a.txt"), "changed\n").unwrap();
+    git_cli(&dir, &["add", "a.txt"]);
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.refresh(cx)));
+    wait(&mut rig, &git, "a staged file", |g| g.staged().iter().any(|c| c.rel_path == "a.txt"));
+    rig.cx.update(|_, cx| git.update(cx, |g, _| g.busy = Some("Fetching\u{2026}".into())));
+    let at = bounds(&mut rig, "commit-file-a.txt-staged-action").center();
+    rig.cx.simulate_click(at, Modifiers::default());
+    let said = rig
+        .ws
+        .read_with(&rig.cx, |w, cx| w.overlay().read(cx).log().iter().map(|e| e.text.clone()).collect::<Vec<_>>());
+    assert!(said.iter().any(|t| t.contains("Fetching") && t.contains("Try again")), "{said:?}");
+    assert_eq!(git_cli(&dir, &["diff", "--cached", "--name-only"]).trim(), "a.txt");
+}
