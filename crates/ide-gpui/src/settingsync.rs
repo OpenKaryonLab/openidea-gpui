@@ -76,6 +76,11 @@ fn schedule(backend: &Backend, always: bool, cx: &mut App) {
     cx.default_global::<AutoSync>().due = Some(task);
 }
 
+/// A sync from Settings got through: the next question from an automatic sync is told again.
+pub fn synced(cx: &mut App) {
+    cx.default_global::<AutoSync>().asked = false;
+}
+
 /// Automatic syncs stop until the user answers in Settings › Settings Sync.
 fn ask(backend: &Backend, cx: &mut App) {
     let windows = crate::workspace::Workspace::open_windows(cx);

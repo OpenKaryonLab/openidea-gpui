@@ -341,8 +341,9 @@ fn applied_file(host: &Host) -> std::path::PathBuf {
     host.data_dir.join("settings-sync").join("openidea-applied.json")
 }
 
-/// The files of `commit` this profile applied. Without a record an earlier build synced: only the
-/// global settings count, as every build applied them. A record of another commit proves nothing.
+/// The files of `commit` this profile applied. Without a record an earlier build synced, and it
+/// also marked commits synced while a category was off: none counts. A record of another commit
+/// proves nothing either.
 fn applied_here(host: &Host, commit: &str) -> IdeResult<Vec<String>> {
     match std::fs::read(applied_file(host)) {
         Ok(data) => Ok(serde_json::from_slice::<Applied>(&data)
@@ -350,9 +351,7 @@ fn applied_here(host: &Host, commit: &str) -> IdeResult<Vec<String>> {
             .filter(|applied| applied.commit == commit)
             .map(|applied| applied.files)
             .unwrap_or_default()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            Ok(CATEGORIES.into_iter().filter(|c| !STORAGE_CATEGORIES.contains(c)).map(sync::file_name).collect())
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(e.into()),
     }
 }

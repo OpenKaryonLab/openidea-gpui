@@ -456,3 +456,47 @@ async fn native_git_sync_asks_before_merging_a_category_never_applied_here() {
     sync_native(&a, target, None, false).unwrap();
     assert_eq!(std::fs::read_to_string(a.config_dir.join("live-templates.json")).unwrap(), edited);
 }
+
+/// An earlier build marked commits synced while a category was off and kept no record of what it
+/// applied. Switching the category on after the upgrade asks, so this computer's empty keymaps
+/// never replace the ones other computers have.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_git_sync_asks_after_an_upgrade_before_merging_a_category_that_was_off() {
+    use ide_host::ops::settings_sync::sync_native;
+    use ide_workspace::settings::SettingsScope::Global;
+    use_memory_store();
+    let tmp = tempfile::tempdir().unwrap();
+    let remote = tmp.path().join("settings.git");
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "--bare", "-q", "-b", "main"])
+            .arg(&remote)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let a = machine(&tmp.path().join("a"), &remote, "[keymapOverrides]\n\"editor.action.x\" = [\"Meta+K\"]\n");
+    let b = machine(&tmp.path().join("b"), &remote, "templates = false\nkeymaps = false\n");
+    let target = remote.to_str().unwrap();
+    let show = || {
+        let out = std::process::Command::new("git")
+            .current_dir(&remote)
+            .args(["show", "main:keymaps.json"])
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    sync_native(&a, target, None, false).unwrap();
+    let published = show();
+    assert!(published.contains("Meta+K"), "{published}");
+
+    sync_native(&b, target, Some(SettingsSyncMode::Merge), false).unwrap();
+    std::fs::remove_file(b.data_dir.join("settings-sync/openidea-applied.json")).unwrap();
+    b.global_settings.set(Global, "settingsSync.keymaps", true.into()).unwrap();
+    assert!(sync_native(&b, target, None, false).unwrap().needs_choice);
+    assert_eq!(show(), published);
+    sync_native(&b, target, Some(SettingsSyncMode::Merge), false).unwrap();
+    assert_eq!(b.global_settings.effective().keymap_overrides["editor.action.x"], ["Meta+K"]);
+    assert_eq!(show(), published);
+    assert!(!sync_native(&b, target, None, false).unwrap().needs_choice, "asked once");
+}

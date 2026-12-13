@@ -346,6 +346,7 @@ fn render_sync(draft: &Entity<Draft>, _: PageScope, _: &mut Window, cx: &mut App
     let button = |id: &'static str, label: &'static str, mode: Option<SettingsSyncMode>| {
         let draft = draft.clone();
         Button::new(id)
+            .debug_selector(move || id.to_owned())
             .label(crate::locale::text(label))
             .small()
             .disabled(running || !configured || unsaved)
@@ -417,6 +418,7 @@ fn sync(draft: &Entity<Draft>, mode: Option<SettingsSyncMode>, cx: &mut App) {
                         format!("Settings synced; this computer's values replaced: {}", result.overwritten.join(", "))
                     };
                     state.message = Some((true, text));
+                    crate::settingsync::synced(cx);
                     if result.settings_changed {
                         let backend = draft.read(cx).backend().clone();
                         draft.update(cx, |d, cx| {
