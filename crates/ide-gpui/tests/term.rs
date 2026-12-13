@@ -854,7 +854,13 @@ fn detached_terminal_keeps_running_shell_scrollback_and_focus(cx: &mut TestAppCo
     let panel = shown_panel(&mut rig);
     let view = view(&rig, &panel);
     let original = panel.read_with(&rig.cx, |p, _| p.terminal_id(0));
-    type_line(&mut rig, &view, r#"printf 'before-%s\n' transfer; read answer; printf 'after-%s\n' "$answer""#);
+    // The shell the host starts: PowerShell on Windows, a POSIX shell elsewhere.
+    let script = if cfg!(windows) {
+        "'before-' + 'transfer'; $answer = Read-Host; 'after-' + $answer"
+    } else {
+        r#"printf 'before-%s\n' transfer; read answer; printf 'after-%s\n' "$answer""#
+    };
+    type_line(&mut rig, &view, script);
     wait_text(&mut rig, &view, "before-transfer");
     for round in 0..2 {
         rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.detach_terminal(window, cx)));
