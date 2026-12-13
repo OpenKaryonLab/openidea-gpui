@@ -45,3 +45,6 @@ jobs:
             dist/*.zip
             dist/*.zip.sha256
           if-no-files-found: error
+      # Every test target of the app and the host builds here, so none breaks on Windows unseen.
+      - name: Build the test targets
+        run: cargo test --locked --release --no-run -p ide-gpui -p ide-host
