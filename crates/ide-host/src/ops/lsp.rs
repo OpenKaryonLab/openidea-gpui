@@ -1501,8 +1501,23 @@ pub async fn lsp_apply_code_action(host: &Host, window: &str, doc: DocId, action
     }
     if let Some(edit) = &action.edit {
         let documents = project.documents.clone();
-        let edit = edit.clone();
-        blocking(move || documents.apply_workspace_edit(&edit)).await?;
+        let to_apply = edit.clone();
+        blocking(move || documents.apply_workspace_edit(&to_apply)).await?;
+        // vtsls includes a create-if-missing operation for every affected file. The LSP converter
+        // filters out the existing ones, leaving only the new module to show after a successful move.
+        if action.kind.as_deref() == Some("refactor.move.newFile")
+            && let Some(path) = edit.files.iter().find_map(|file| match file {
+                ide_core::FileEdit::Create { path, .. } => Some(path),
+                _ => None,
+            })
+        {
+            host.window_sink(window).emit(ide_core::IdeEvent::LspShowDocument {
+                uri: ide_lsp::path_to_uri_string(path),
+                path: Some(path.clone()),
+                selection: None,
+                take_focus: true,
+            });
+        }
     }
     open_plugin_action_target(&action, window);
     if let Some(command) = &action.command
