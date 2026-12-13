@@ -4,7 +4,10 @@ mod table;
 use super::*;
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::button::ButtonVariants as _;
+use gpui_kit::component::input::{Redo, Undo};
 use table::Table;
+
+type Parsed = Rc<Result<Table, &'static str>>;
 
 #[derive(Default)]
 pub(super) struct State {
@@ -12,6 +15,11 @@ pub(super) struct State {
     row: usize,
     col: usize,
     page: usize,
+    /// The table of the text at (edit count, length): a frame does not parse the document again.
+    parsed: Option<((u64, usize), Parsed)>,
+    scroll: ScrollHandle,
+    /// The grid's own: the editor that has the text's focus is not drawn in the Data view.
+    focus: Option<FocusHandle>,
 }
 
 fn separator(path: &Path) -> Option<char> {
@@ -46,8 +54,40 @@ impl Render for Drag {
 }
 
 const PAGE: usize = 100;
+const ROW: f32 = 28.;
+const CELL: f32 = 148.;
+const NUMBER: f32 = 52.;
+
+/// The part of `0..count` items of `size` px, after a `lead` px, that is visible from `scrolled` over `viewport` px.
+fn visible(scrolled: f32, viewport: f32, lead: f32, size: f32, count: usize) -> std::ops::Range<usize> {
+    let first = ((scrolled - lead) / size).floor().max(0.) as usize;
+    let last = ((scrolled + viewport - lead) / size).ceil().max(0.) as usize + 1;
+    first.min(count)..last.min(count)
+}
 
 impl DocView {
+    fn table(&mut self, sep: char, cx: &App) -> Parsed {
+        let version = (self.edit_count(), self.state.read(cx).text().len());
+        match &self.delimited.parsed {
+            Some((v, table)) if *v == version => table.clone(),
+            _ => {
+                let table = Rc::new(Table::parse(&self.text(cx), sep));
+                self.delimited.parsed = Some((version, table.clone()));
+                table
+            }
+        }
+    }
+
+    pub(super) fn grid_focus(&self) -> Option<FocusHandle> {
+        self.delimited.focus.clone()
+    }
+
+    fn grid_history(&mut self, undo: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.read_only {
+            self.state.update(cx, |s, cx| s.replay_history_step(undo, window, cx));
+        }
+    }
+
     fn change_grid(
         &mut self,
         window: &mut Window,
@@ -106,9 +146,14 @@ impl DocView {
         self.overlay.update(cx, |o, cx| o.ask_message(prompt, &grid.value(r, c), window, cx));
     }
 
-    pub(super) fn delimited_views(&mut self, cx: &mut Context<Self>) -> (Option<AnyElement>, Option<AnyElement>) {
+    pub(super) fn delimited_views(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Option<AnyElement>, Option<AnyElement>) {
         let Some(sep) = separator(&self.path) else { return (None, None) };
         let p = *theme::palette(cx);
+        let focus = self.delimited.focus.get_or_insert_with(|| cx.focus_handle()).clone();
         let mut bar =
             div().id("delimited-toolbar").flex().items_center().gap_1().px_2().py_1().overflow_x_scroll().flex_none();
         for (label, data) in [("Text", false), ("Data", true)] {
@@ -121,17 +166,15 @@ impl DocView {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.delimited.data = data;
                         crate::session::ui_store(&this.backend.dirs.data, &pref(&this.path), &data);
-                        if !data {
-                            this.request_focus(cx);
-                        }
-                        cx.notify();
+                        this.request_focus(cx);
                     })),
             );
         }
         if !self.delimited.data {
             return (Some(bar.into_any_element()), None);
         }
-        let grid = match Table::parse(&self.text(cx), sep) {
+        let parsed = self.table(sep, cx);
+        let grid = match &*parsed {
             Ok(t) => t,
             Err(e) => {
                 return (
@@ -188,35 +231,55 @@ impl DocView {
             }
         }
         let cell = || {
-            div().flex_none().w(px(148.)).h(px(28.)).px_2().border_r_1().border_b_1().border_color(p.border).truncate()
+            div().flex_none().w(px(CELL)).h(px(ROW)).px_2().border_r_1().border_b_1().border_color(p.border).truncate()
         };
+        // Only the cells in view are built: the scroll area is never larger than the window.
+        let scroll = self.delimited.scroll.clone();
+        let (offset, mut viewport) = (scroll.offset(), scroll.bounds().size);
+        if viewport.width <= px(0.) || viewport.height <= px(0.) {
+            viewport = window.viewport_size();
+        }
+        let shown = nr.min(start + PAGE) - start;
+        let cols = visible(-f32::from(offset.x), f32::from(viewport.width), NUMBER, CELL, nc);
+        let lines = visible(-f32::from(offset.y), f32::from(viewport.height), ROW, ROW, shown);
+        let skip = |n: usize| div().flex_none().w(px(CELL * n as f32));
         let doc = cx.entity().entity_id();
-        let header = div().flex().flex_none().bg(p.tab_selected).child(cell().w(px(52.))).children((0..nc).map(|c| {
-            cell()
-                .id(("data-column", c))
-                .debug_selector(move || format!("data-column-{c}"))
-                .child(format!("Column {}", c + 1))
-                .drag_over::<Drag>(move |d, _, _, _| d.border_color(p.accent))
-                .on_drag(Drag { doc, from: c }, |d, _, _, cx| cx.new(|_| d.clone()))
-                .on_drop(cx.listener(move |this, d: &Drag, window, cx| {
-                    if d.doc == doc && d.from != c {
-                        this.change_grid(window, cx, |t, _, _| {
-                            if d.from < t.rows[0].len() && c < t.rows[0].len() {
-                                t.move_column(d.from, c)
+        let header =
+            div().flex().flex_none().bg(p.tab_selected).child(cell().w(px(NUMBER))).child(skip(cols.start)).children(
+                cols.clone().map(|c| {
+                    cell()
+                        .id(("data-column", c))
+                        .debug_selector(move || format!("data-column-{c}"))
+                        .child(format!("Column {}", c + 1))
+                        .drag_over::<Drag>(move |d, _, _, _| d.border_color(p.accent))
+                        .on_drag(Drag { doc, from: c }, |d, _, _, cx| cx.new(|_| d.clone()))
+                        .on_drop(cx.listener(move |this, d: &Drag, window, cx| {
+                            if d.doc == doc && d.from != c {
+                                this.change_grid(window, cx, |t, _, _| {
+                                    if d.from < t.rows[0].len() && c < t.rows[0].len() {
+                                        t.move_column(d.from, c)
+                                    }
+                                });
+                                this.delimited.col = c;
                             }
-                        });
-                        this.delimited.col = c;
-                    }
-                }))
-        }));
-        let mut rows = div().w(px(52. + 148. * nc as f32)).flex().flex_col().child(header);
-        for r in start..nr.min(start + PAGE) {
+                        }))
+                }),
+            );
+        let mut rows = div()
+            .w(px(NUMBER + CELL * nc as f32))
+            .h(px(ROW * (shown + 1) as f32))
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(div().flex_none().h(px(ROW * lines.start as f32)));
+        for r in lines.start + start..lines.end + start {
             rows = rows.child(
                 div()
                     .flex()
                     .flex_none()
-                    .child(cell().w(px(52.)).text_color(p.fg_muted).child((r + 1).to_string()))
-                    .children((0..nc).map(|c| {
+                    .child(cell().w(px(NUMBER)).text_color(p.fg_muted).child((r + 1).to_string()))
+                    .child(skip(cols.start))
+                    .children(cols.clone().map(|c| {
                         cell()
                             .id(("data-cell", r * nc + c))
                             .debug_selector(move || format!("data-cell-{r}-{c}"))
@@ -233,7 +296,18 @@ impl DocView {
                     })),
             );
         }
-        let view = div().id("delimited-data").flex_1().min_h_0().overflow_scroll().child(rows);
+        let view = div()
+            .id("delimited-data")
+            .debug_selector(|| "delimited-data".into())
+            .key_context("DelimitedGrid")
+            .track_focus(&focus)
+            .on_action(cx.listener(|this, _: &Undo, window, cx| this.grid_history(true, window, cx)))
+            .on_action(cx.listener(|this, _: &Redo, window, cx| this.grid_history(false, window, cx)))
+            .flex_1()
+            .min_h_0()
+            .overflow_scroll()
+            .track_scroll(&scroll)
+            .child(rows);
         (Some(bar.into_any_element()), Some(view.into_any_element()))
     }
 }

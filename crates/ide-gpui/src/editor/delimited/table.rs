@@ -75,12 +75,13 @@ impl Table {
         if self.value(r, c) == value {
             return;
         }
-        self.rows[r][c] = if value.contains([self.sep, '\r', '\n', '"']) || value.is_empty() && self.rows[r].len() == 1
-        {
-            format!("\"{}\"", value.replace('"', "\"\""))
-        } else {
-            value
-        };
+        let quoted = self.rows[r][c].starts_with('"');
+        self.rows[r][c] =
+            if quoted || value.contains([self.sep, '\r', '\n', '"']) || value.is_empty() && self.rows[r].len() == 1 {
+                format!("\"{}\"", value.replace('"', "\"\""))
+            } else {
+                value
+            };
     }
 
     pub fn insert(&mut self, r: usize) {
@@ -144,6 +145,14 @@ mod tests {
         t.set(1, 3, "new,\"name\"".into());
         t.move_column(3, 0);
         assert_eq!(t.text(), ",id,\"x,x\",note\r\n\"new,\"\"name\"\"\",1,\"a\"\"b\",\"hello\r\nthere\"\r\n");
+    }
+
+    #[test]
+    fn an_edited_quoted_field_stays_quoted() {
+        let mut t = Table::parse("id,code\n1,\"007\"\n", ',').unwrap();
+        t.set(1, 1, "008".into());
+        t.set(1, 0, "2".into());
+        assert_eq!(t.text(), "id,code\n2,\"008\"\n");
     }
 
     #[test]

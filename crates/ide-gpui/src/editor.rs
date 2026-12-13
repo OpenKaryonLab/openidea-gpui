@@ -3154,7 +3154,7 @@ impl DocView {
 
 impl Render for DocView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (delimited_bar, delimited_grid) = self.delimited_views(cx);
+        let (delimited_bar, delimited_grid) = self.delimited_views(window, cx);
         let show_text = delimited_grid.is_none();
         self.list_open = self.state.read(cx).completion_menu_state().open;
         if self.decor.run_menu.is_some() && !self.focused(window, cx) {
@@ -3303,7 +3303,8 @@ impl Render for DocView {
         let quick_doc = self.quick.view(&self.state.clone(), cx);
         let macro_popup = crate::macroexp::view(self, cx);
         if std::mem::take(&mut self.focus_pending) {
-            let handle = self.state.read(cx).focus_handle(cx);
+            let grid = self.grid_focus().filter(|_| !show_text);
+            let handle = grid.unwrap_or_else(|| self.state.read(cx).focus_handle(cx));
             if !self.overlay.update(cx, |o, _| o.keep_focus_for(handle.clone())) {
                 handle.focus(window, cx);
             }
