@@ -9,7 +9,8 @@
 
 use crate::lines::Lines;
 use crate::{Loader, SourceFile};
-use ast_grep_core::matcher::PatternBuilder;
+use ast_grep_core::matcher::{PatternBuilder, PatternNode};
+use ast_grep_core::meta_var::MetaVariable;
 use ast_grep_core::tree_sitter::{LanguageExt, StrDoc, TSLanguage};
 use ast_grep_core::{Language, Pattern, PatternError};
 use ide_core::{CancellationToken, IdeError, IdeResult, IpcPath, LanguageId, Range};
@@ -18,6 +19,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::time::Instant;
 
@@ -196,15 +198,52 @@ fn compile(syntax: &Syntax, query: &StructuralQuery) -> IdeResult<(Lang, Pattern
         return Err(IdeError::invalid("Choose Java and specify a capture in the pattern and its declared type"));
     }
     if let Some(replacement) = &query.replacement {
-        let normalized = normalize_placeholders(replacement);
-        for variable in normalized.split('$').skip(1) {
-            let name = variable.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().unwrap_or("");
-            if name.starts_with(|c: char| c.is_ascii_uppercase()) && !vars.contains(name) {
-                return Err(IdeError::invalid(format!("Replacement uses unknown capture ${name}")));
+        let mut lists = HashSet::new();
+        list_captures(&pattern.node, &mut lists);
+        for (name, list) in template_vars(&normalize_placeholders(replacement)) {
+            let written = format!("{}{name}", if list { "$$$" } else { "$" });
+            if !vars.contains(name) {
+                return Err(IdeError::invalid(format!("Replacement uses unknown capture {written}")));
+            }
+            if list != lists.contains(name) {
+                let (kind, other) = if list { ("one node", "$") } else { ("a list", "$$$") };
+                return Err(IdeError::invalid(format!(
+                    "{written} matches {kind} in the search template; write {other}{name}"
+                )));
             }
         }
     }
     Ok((lang, pattern))
+}
+
+fn list_captures<'p>(node: &'p PatternNode, out: &mut HashSet<&'p str>) {
+    match node {
+        PatternNode::MetaVar { meta_var: MetaVariable::MultiCapture(name) } => {
+            out.insert(name);
+        }
+        PatternNode::Internal { children, .. } => children.iter().for_each(|c| list_captures(c, out)),
+        _ => {}
+    }
+}
+
+/// Variables as ast-grep's template reads them: up to three `$` and then `[A-Z0-9_]+`.
+/// Any other `$` is literal text.
+fn template_vars(template: &str) -> Vec<(&str, bool)> {
+    let is_name = |c: char| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_';
+    let mut vars = vec![];
+    let mut rest = template;
+    while let Some(at) = rest.find('$') {
+        let dollars = rest[at..].chars().take(3).take_while(|&c| c == '$').count();
+        let tail = &rest[at + dollars..];
+        let len = tail.find(|c: char| !is_name(c)).unwrap_or(tail.len());
+        if len == 0 {
+            rest = &rest[at + 1..];
+            continue;
+        }
+        vars.push((&tail[..len], dollars == 3));
+        rest = &tail[len..];
+    }
+    vars
 }
 
 fn pattern_error(e: &PatternError) -> String {
@@ -244,6 +283,9 @@ impl Search<'_> {
         }
         let root = self.lang.ast_grep(text);
         let lines = Lines::new(text);
+        // Matches come in document order, outer first. Replacing a match already rewrites
+        // what lies inside it, so a nested match would be a second, overlapping edit.
+        let mut replaced_to = 0;
         root.root()
             .find_all(self.pattern)
             .take_while(|_| !cancel.is_cancelled())
@@ -262,6 +304,17 @@ impl Search<'_> {
                     self.unknown.fetch_add(1, Relaxed);
                 }
                 resolved == Some(true)
+            })
+            .filter(|m| {
+                if self.replacement.is_none() {
+                    return true;
+                }
+                let range = m.range();
+                let outside = range.start >= replaced_to;
+                if outside {
+                    replaced_to = range.end;
+                }
+                outside
             })
             .take(limit)
             .map(|m| {
@@ -429,6 +482,32 @@ mod tests {
         assert!(validate_structural(&syntax, &query("typescript", "foo($a$)", None)).is_ok());
         assert!(validate_structural(&syntax, &query("rust", "$e$.unwrap(", None)).is_err());
         assert!(validate_structural(&syntax, &query("rust", "$e$.unwrap()", Some("$other$.expect()"))).is_err());
+    }
+
+    #[test]
+    fn replacements_skip_matches_inside_a_replaced_match() {
+        let rust = "fn main() {\n    a.unwrap().b().unwrap();\n    c.unwrap();\n}\n";
+        let m = matches("rust", rust, "$e$.unwrap()", Some("$e$.expect(\"x\")"));
+        let replaced: Vec<_> = m.iter().map(|m| m.replacement.as_deref().unwrap()).collect();
+        assert_eq!(replaced, ["a.unwrap().b().expect(\"x\")", "c.expect(\"x\")"]);
+        assert_eq!(matches("rust", rust, "$e$.unwrap()", None).len(), 3);
+    }
+
+    #[test]
+    fn replacement_captures_must_match_their_kind_in_the_pattern() {
+        let syntax = Syntax::new();
+        let check = |pattern: &str, replacement: &str| {
+            validate_structural(&syntax, &query("typescript", pattern, Some(replacement))).map_err(|e| e.message)
+        };
+        assert!(check("foo($$$ARGS)", "bar($ARGS)").unwrap_err().contains("$$$ARGS"));
+        assert!(check("foo($A)", "bar($$$A)").unwrap_err().contains("$A"));
+        assert!(check("foo($A)", "bar($1)").is_err());
+        assert!(check("foo($A)", "bar($_X)").is_err());
+        assert!(check("foo($A)", "bar($A, $$B)").is_err());
+        assert!(check("foo($A, $$$REST)", "bar($A, $$$REST, $x$, 'cost: $')").is_err());
+        assert!(check("foo($A, $$$REST)", "bar($A, $$$REST, 'cost: $', $$A)").is_ok());
+        let m = matches("typescript", "foo(1, 2);", "foo($$$ARGS)", Some("bar($$$ARGS)"));
+        assert_eq!(m[0].replacement.as_deref(), Some("bar(1, 2)"));
     }
 
     #[test]
