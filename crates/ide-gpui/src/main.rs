@@ -29,6 +29,7 @@ fn main() {
     let dirs = Dirs::from_env();
     let args: Vec<PathBuf> =
         std::env::args_os().skip(1).map(PathBuf::from).map(|p| std::path::absolute(&p).unwrap_or(p)).collect();
+    #[cfg(unix)]
     let primary = match instance::claim(&dirs.data, &args) {
         Claim::Forwarded => return,
         Claim::Primary(primary) => Some(primary),
