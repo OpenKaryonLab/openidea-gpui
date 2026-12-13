@@ -298,7 +298,15 @@ fn sync_once(repo: &SettingsRepo, merge: Merge<'_>, rejected: &mut bool) -> IdeR
         Some(commit) => repo.files(commit, &names)?,
         None => BTreeMap::new(),
     };
-    let base_files = repo.synced().map(|commit| repo.files(&commit, &names)).transpose()?;
+    let base_files = repo
+        .synced()
+        .map(|commit| {
+            let applied = applied_here(merge.host, &commit)?;
+            let mut files = repo.files(&commit, &names)?;
+            files.retain(|name, _| applied.contains(name));
+            Ok::<_, IdeError>(files)
+        })
+        .transpose()?;
     let mut pending = None;
     let result = merge.apply(remote_files, base_files, |files, changed| {
         if changed {
@@ -311,9 +319,42 @@ fn sync_once(repo: &SettingsRepo, merge: Merge<'_>, rejected: &mut bool) -> IdeR
         Ok(())
     })?;
     if let Some(commit) = pending {
+        let files = merge.enabled.iter().map(|c| sync::file_name(c)).collect();
+        let record = serde_json::to_vec(&Applied { commit: commit.clone(), files })
+            .map_err(|e| IdeError::internal(e.to_string()))?;
+        ide_vfs::write_atomic(&applied_file(merge.host), &record)?;
         repo.mark_synced(&commit)?;
     }
     Ok(result)
+}
+
+/// The category files this profile applied at the commit it last synced with. That commit also
+/// holds the categories that were off here or that an earlier build did not sync, which are no
+/// merge base: a merge with them would remove what other computers have.
+#[derive(Serialize, Deserialize)]
+struct Applied {
+    commit: String,
+    files: Vec<String>,
+}
+
+fn applied_file(host: &Host) -> std::path::PathBuf {
+    host.data_dir.join("settings-sync").join("openidea-applied.json")
+}
+
+/// The files of `commit` this profile applied. Without a record an earlier build synced: only the
+/// global settings count, as every build applied them. A record of another commit proves nothing.
+fn applied_here(host: &Host, commit: &str) -> IdeResult<Vec<String>> {
+    match std::fs::read(applied_file(host)) {
+        Ok(data) => Ok(serde_json::from_slice::<Applied>(&data)
+            .ok()
+            .filter(|applied| applied.commit == commit)
+            .map(|applied| applied.files)
+            .unwrap_or_default()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok(CATEGORIES.into_iter().filter(|c| !STORAGE_CATEGORIES.contains(c)).map(sync::file_name).collect())
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 #[derive(Clone, Copy)]

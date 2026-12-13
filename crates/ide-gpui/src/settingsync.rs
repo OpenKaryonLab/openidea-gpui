@@ -1,6 +1,6 @@
 //! Settings › Settings Sync › Sync automatically: a sync on startup and a few seconds after the
 //! settings change, without prompts. A change that does not touch the synced settings stays off the
-//! network; a repository that asks how to combine its settings waits for Sync Now.
+//! network; a repository that asks how to combine its settings waits for Sync Now, and says so once.
 
 use crate::backend::Backend;
 use gpui_kit::*;
@@ -13,6 +13,9 @@ struct AutoSync {
     started: bool,
     /// The next sync; a newer change replaces it.
     due: Option<Task<()>>,
+    /// The repository asked how to combine its settings and the user was told; told again only
+    /// after a sync gets through.
+    asked: bool,
 }
 
 impl Global for AutoSync {}
@@ -55,12 +58,46 @@ fn schedule(backend: &Backend, always: bool, cx: &mut App) {
             })
         });
         match run.await {
-            Ok(Some(result)) if result.settings_changed => {
-                backend.emit(ide_core::IdeEvent::SettingsChanged { key: "settings.toml".into() })
+            Ok(Some(result)) => {
+                if result.settings_changed {
+                    backend.emit(ide_core::IdeEvent::SettingsChanged { key: "settings.toml".into() })
+                }
+                cx.update(|cx| {
+                    let asked = &mut cx.default_global::<AutoSync>().asked;
+                    if !std::mem::replace(asked, result.needs_choice) && result.needs_choice {
+                        ask(&backend, cx);
+                    }
+                });
             }
-            Ok(_) => {}
+            Ok(None) => {}
             Err(e) => tracing::warn!("automatic settings sync: {}", e.message),
         }
     });
     cx.default_global::<AutoSync>().due = Some(task);
+}
+
+/// Automatic syncs stop until the user answers in Settings › Settings Sync.
+fn ask(backend: &Backend, cx: &mut App) {
+    let windows = crate::workspace::Workspace::open_windows(cx);
+    let Some(ws) = windows
+        .iter()
+        .filter_map(|w| w.upgrade())
+        .find(|w| w.read(cx).backend().window == backend.window)
+        .or_else(|| windows.iter().find_map(|w| w.upgrade()))
+    else {
+        return;
+    };
+    let backend = ws.read(cx).backend().clone();
+    let open = std::rc::Rc::new(move |window: &mut Window, cx: &mut App| {
+        crate::settings::open(backend.clone(), Some("tools.settingsSync"), window, cx)
+    });
+    let overlay = ws.read(cx).overlay().clone();
+    overlay.update(cx, |o, cx| {
+        o.notify_with(
+            crate::prompt::Level::Warning,
+            "Settings Sync is paused: choose how to combine local and remote settings.",
+            vec![("Open Settings", open as _)],
+            cx,
+        )
+    });
 }

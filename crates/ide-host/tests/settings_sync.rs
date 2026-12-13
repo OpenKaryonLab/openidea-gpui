@@ -397,3 +397,62 @@ async fn native_git_local_change_during_push_does_not_advance_the_merge_base() {
     assert_eq!(repo.synced(), None);
     assert_eq!(h.global_settings.global_layer().unwrap()["general"]["confirmExit"], false);
 }
+
+/// The commit a profile last synced with also holds categories it never applied: an earlier build
+/// synced the global settings only, or the category was off. Those files are no merge base, so
+/// this computer's empty templates never replace the ones other computers have.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_git_sync_asks_before_merging_a_category_never_applied_here() {
+    use ide_host::ops::settings_sync::sync_native;
+    use ide_workspace::settings::SettingsScope::Global;
+    use_memory_store();
+    let tmp = tempfile::tempdir().unwrap();
+    let remote = tmp.path().join("settings.git");
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "--bare", "-q", "-b", "main"])
+            .arg(&remote)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let a = machine(&tmp.path().join("a"), &remote, "[editor]\nfontSize = 15\n");
+    let b = machine(&tmp.path().join("b"), &remote, "[editor]\nfontSize = 15\n");
+    let target = remote.to_str().unwrap();
+    let show = || {
+        let out = std::process::Command::new("git")
+            .current_dir(&remote)
+            .args(["show", "main:templates.json"])
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let templates = r#"{"templates":{"custom":{"body":"hello"}}}"#;
+    std::fs::write(a.config_dir.join("live-templates.json"), templates).unwrap();
+    sync_native(&a, target, None, false).unwrap();
+    let published = show();
+    assert!(published.contains("hello"), "{published}");
+
+    // An earlier build synced the global settings only and left no record of what it applied.
+    sync_settings_only(&b, target, Some(SettingsSyncMode::ReplaceLocal), false).unwrap();
+    let _ = std::fs::remove_file(b.data_dir.join("settings-sync/openidea-applied.json"));
+    assert!(sync_native(&b, target, None, false).unwrap().needs_choice);
+    assert_eq!(show(), published);
+    sync_native(&b, target, Some(SettingsSyncMode::Merge), false).unwrap();
+    assert_eq!(std::fs::read_to_string(b.config_dir.join("live-templates.json")).unwrap(), templates);
+    assert!(!sync_native(&b, target, None, false).unwrap().needs_choice);
+
+    // Templates were off here while another computer changed them.
+    b.global_settings.set(Global, "settingsSync.templates", false.into()).unwrap();
+    let edited = r#"{"templates":{"custom":{"body":"edited"}}}"#;
+    std::fs::write(a.config_dir.join("live-templates.json"), edited).unwrap();
+    sync_native(&a, target, None, false).unwrap();
+    let published = show();
+    assert!(published.contains("edited"), "{published}");
+    sync_native(&b, target, None, false).unwrap();
+    b.global_settings.set(Global, "settingsSync.templates", true.into()).unwrap();
+    assert!(sync_native(&b, target, None, false).unwrap().needs_choice);
+    assert_eq!(show(), published);
+    sync_native(&a, target, None, false).unwrap();
+    assert_eq!(std::fs::read_to_string(a.config_dir.join("live-templates.json")).unwrap(), edited);
+}
