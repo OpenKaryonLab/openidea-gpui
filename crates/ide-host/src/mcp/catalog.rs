@@ -38,6 +38,26 @@ fn name(value: &str) -> bool {
     value.len() <= 256 && value.split('/').all(plain)
 }
 
+/// An OCI image reference, `[host[:port]/]name[/name…][:tag]`, and its tag.
+fn image(id: &str) -> Option<(&str, Option<&str>)> {
+    let (path, tag) = match id.rsplit_once(':') {
+        Some((path, tag)) if !tag.contains('/') => (path, Some(tag)),
+        _ => (id, None),
+    };
+    let mut segments = path.split('/');
+    let first = segments.next()?;
+    let host = match first.split_once(':') {
+        Some((host, port)) => {
+            path.contains('/')
+                && plain(host)
+                && (1..=5).contains(&port.len())
+                && port.bytes().all(|c| c.is_ascii_digit())
+        }
+        None => plain(first),
+    };
+    (id.len() <= 256 && host && segments.all(plain) && tag.is_none_or(plain)).then_some((path, tag))
+}
+
 fn inputs(data: &Value, headers: bool) -> Option<(Vec<String>, Vec<McpKeyValue>)> {
     let mut names = Vec::new();
     let mut values = Vec::new();
@@ -82,19 +102,22 @@ fn package(server: &Value, pkg: &Value) -> Option<Entry> {
     }
     let kind = pkg["registryType"].as_str()?;
     let id = pkg["identifier"].as_str()?;
-    let version = pkg["version"].as_str().or_else(|| server["version"].as_str()).filter(|s| plain(s))?;
+    // The registry gives an image with its tag and no version.
+    let tag = if kind == "oci" { image(id)?.1 } else { None };
+    let version =
+        tag.or_else(|| pkg["version"].as_str()).or_else(|| server["version"].as_str()).filter(|s| plain(s))?;
     let (mut required, env) = inputs(&pkg["environmentVariables"], false)?;
     let (cmd, mut args) = match kind {
         "npm" if plain(id) || id.strip_prefix('@').is_some_and(|s| name(s) && s.split('/').count() == 2) => {
             ("npx", vec!["-y".into(), format!("{id}@{version}")])
         }
         "pypi" if plain(id) => ("uvx", vec![format!("{id}=={version}")]),
-        "oci" if name(id) => {
+        "oci" => {
             let mut args = vec!["run".into(), "--rm".into(), "-i".into()];
             for v in &env {
                 args.extend(["-e".into(), v.name.clone()]);
             }
-            args.push(format!("{id}:{version}"));
+            args.push(if tag.is_some() { id.into() } else { format!("{id}:{version}") });
             ("docker", args)
         }
         _ => return None,
@@ -241,4 +264,33 @@ pub async fn browse(base: String, search: String, cursor: Option<String>) -> Ide
         return Err(invalid());
     }
     Ok(page)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oci_images_keep_their_tag_and_registry_port() {
+        let page = |id: &str, version: Option<&str>| {
+            let mut pkg = serde_json::json!({ "registryType": "oci", "identifier": id });
+            if let Some(v) = version {
+                pkg["version"] = v.into();
+            }
+            let record =
+                serde_json::json!({ "servers": [{ "server": { "name": "io.github.x/y", "packages": [pkg] } }] });
+            parse(record.to_string().as_bytes()).unwrap().entries.into_iter().next()
+        };
+        let launch = |id, version| page(id, version).map(|e| (e.launch, e.version));
+        let run = |image: &str, version: &str| Some((format!("docker run --rm -i {image}"), version.to_owned()));
+        assert_eq!(launch("ghcr.io/x/y:1.0.1", None), run("ghcr.io/x/y:1.0.1", "1.0.1"));
+        assert_eq!(launch("localhost:5000/team/tool:2.0", None), run("localhost:5000/team/tool:2.0", "2.0"));
+        assert_eq!(launch("localhost:5000/team/tool", Some("3")), run("localhost:5000/team/tool:3", "3"));
+        assert_eq!(launch("docker.io/acme/tool", Some("4.1")), run("docker.io/acme/tool:4.1", "4.1"));
+        for rejected in
+            ["x/y", "ghcr.io/x/y:", "host:port/x:1", "x/y:--privileged", "-x/y:1", "x//y:1", "x/y@sha256:00"]
+        {
+            assert!(page(rejected, None).is_none(), "{rejected}");
+        }
+    }
 }
