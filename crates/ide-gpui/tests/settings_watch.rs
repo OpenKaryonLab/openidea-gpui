@@ -88,6 +88,9 @@ fn schema_mappings_and_server_settings_reconfigure_the_servers_other_keys_do_not
         files: vec!["config.yaml".into()],
     })));
     assert!(follow(&|s| {
+        s.files.schema_overrides.insert("ci.yml".into(), "ci.json".into());
+    }));
+    assert!(follow(&|s| {
         s.files.compose_file_overrides.insert("stack.yml".into(), ComposeFileOverride::Kept);
     }));
     assert!(follow(&|s| {

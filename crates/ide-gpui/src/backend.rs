@@ -305,6 +305,7 @@ async fn watch_settings(core: Arc<Core>, label: Arc<str>, tx: UnboundedSender<Ta
 /// does the same).
 pub fn servers_follow(before: &ide_core::settings::Settings, after: &ide_core::settings::Settings) -> bool {
     before.json_schemas != after.json_schemas
+        || before.files.schema_overrides != after.files.schema_overrides
         || before.files.compose_file_overrides != after.files.compose_file_overrides
         || before.language_servers != after.language_servers
         || before.languages.go != after.languages.go
