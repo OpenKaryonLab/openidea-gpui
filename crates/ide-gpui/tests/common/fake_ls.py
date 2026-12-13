@@ -133,8 +133,18 @@ def handle(req):
             "documentFormattingProvider": True,
             "documentRangeFormattingProvider": True,
             "renameProvider": {"prepareProvider": True},
+            "workspace": {"fileOperations": {"willRename": {"filters": [
+                {"scheme": "file", "pattern": {"glob": "**/rename-retry.fk", "matches": "file"}}
+            ]}}},
             "executeCommandProvider": {"commands": ["fake.apply"] + (["typescript.tsserverRequest"] if os.environ.get("FAKE_LS_TSSERVER") else [])},
         }})
+    elif method == "workspace/willRenameFiles":
+        if not log or not os.path.isfile(log.name + ".ready"):
+            send({"jsonrpc": "2.0", "id": req["id"], "error": {"code": -32603, "message": "Index unavailable"}})
+        else:
+            main = params["files"][0]["oldUri"].rsplit("/", 1)[0] + "/main.fk"
+            reply(req, {"changes": {main: [{"newText": "price", "range": {
+                "start": {"line": 0, "character": 4}, "end": {"line": 0, "character": 16}}}]}})
     elif method == "textDocument/didOpen":
         d = params["textDocument"]
         docs[d["uri"]] = d["text"]

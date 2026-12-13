@@ -39,7 +39,27 @@ pub async fn refactor_file_move_edits(
     moves: Vec<FileMove>,
 ) -> IdeResult<FileRenameEdits> {
     let project = host.project(window)?;
-    let token = host.begin_request(request);
+    let token = host.begin_project_read_request(window, request);
+    let sink = host.window_sink(window);
+    let id = ide_core::TaskId::next();
+    let title = match moves.as_slice() {
+        [m] if m.from.parent() == m.to.parent() => {
+            format!("Renaming {}", m.from.file_name().unwrap_or_default().to_string_lossy())
+        }
+        _ => "Moving files".to_owned(),
+    };
+    let progress = |done: bool| ide_core::IdeEvent::Task {
+        id,
+        title: title.clone(),
+        message: (!done).then(|| "Checking references".into()),
+        fraction: None,
+        done,
+        cancellable: !done,
+    };
+    let cancel = token.clone();
+    let handle = ide_core::task::on_cancel(id, move || cancel.cancel());
+    sink.emit(progress(false));
+    let check = token.clone();
     let syntax = host.syntax();
     let result = async {
         let mut result = project.lsp.will_rename_files(&pairs(&moves), token.clone()).await?;
@@ -69,8 +89,10 @@ pub async fn refactor_file_move_edits(
         .await
     }
     .await;
+    drop(handle);
+    sink.emit(progress(true));
     host.end_request(request);
-    result
+    if check.is_cancelled() { Err(ide_core::IdeError::cancelled()) } else { result }
 }
 
 /// The project folder and its content roots.

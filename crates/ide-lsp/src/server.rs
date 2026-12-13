@@ -407,6 +407,11 @@ impl Server {
         matches!(self.state.lock().conn, Conn::Missing | Conn::Failed)
     }
 
+    /// Its binary was not found: it has nothing to offer until it is installed.
+    pub fn is_missing(&self) -> bool {
+        matches!(self.state.lock().conn, Conn::Missing)
+    }
+
     /// The instance told `initialized`, ready or not.
     pub fn instance(&self) -> Option<Running> {
         self.running().or_else(|| self.initializing.lock().clone())
@@ -436,6 +441,12 @@ impl Server {
     pub fn is_live(&self, generation: u64) -> bool {
         let st = self.state.lock();
         st.generation == generation && matches!(st.conn, Conn::Starting | Conn::Ready(_))
+    }
+
+    /// Ready, starting or restarting: worth waiting for. Not a server that gave up, was never
+    /// started or may not start (Restricted Mode).
+    pub fn may_become_ready(&self) -> bool {
+        *self.phase.borrow() != Phase::Down
     }
 
     /// Waits through startup or a planned restart; returns the instance once ready.

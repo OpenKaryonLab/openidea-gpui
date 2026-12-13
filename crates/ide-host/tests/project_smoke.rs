@@ -18,6 +18,39 @@ use std::time::{Duration, Instant};
 
 const WINDOW: &str = "main";
 
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelling_the_rename_task_keeps_the_original_file() {
+    #[derive(Default)]
+    struct CancelRename(std::sync::Mutex<Vec<(bool, bool)>>);
+    impl ide_core::EventSink for CancelRename {
+        fn emit(&self, event: ide_core::IdeEvent) {
+            if let ide_core::IdeEvent::Task { id, title, done, cancellable, .. } = event
+                && title == "Renaming money.ts"
+            {
+                self.0.lock().unwrap().push((done, cancellable));
+                assert_eq!(ops::project::cancel_task(id), !done);
+            }
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = dunce::canonicalize(tmp.path()).unwrap().join("app");
+    std::fs::create_dir(&root).unwrap();
+    let (from, to) = (root.join("money.ts"), root.join("price.ts"));
+    std::fs::write(&from, "export const one = 1;").unwrap();
+    let sink = Arc::new(CancelRename::default());
+    let events = sink.clone();
+    let host = Arc::new(Host::new(ide_host::HostConfig {
+        sink_for: Box::new(move |_| events.clone()),
+        ..common::host_config(tmp.path())
+    }));
+    host.open_project(WINDOW, &root).unwrap();
+    let moves = vec![ide_core::FileMove { from: from.clone().into(), to: to.clone().into() }];
+    let result = ops::refactor::refactor_file_move_edits(&host, WINDOW, ide_core::RequestId::next(), moves).await;
+    assert_eq!(result.unwrap_err().kind, ide_core::error::ErrorKind::Cancelled);
+    assert_eq!(*sink.0.lock().unwrap(), [(false, true), (true, false)]);
+    assert!(from.is_file() && !to.exists());
+}
+
 struct Fixture {
     dir: &'static str,
     /// Detected roots: (project-relative path, kind).
