@@ -712,6 +712,9 @@ pub fn choose_schema(host: &Arc<Host>, window: &str, path: &Path, choice: Schema
         SchemaChoice::Schema { uri, .. } => serde_json::Value::String(uri),
     };
     let store = project.settings.for_project(&owner);
+    if value.is_null() {
+        clear_legacy_choice(&store, &rel)?;
+    }
     store.set_map_entry(ide_workspace::SettingsScope::Project, OVERRIDES, &rel, value)?;
     for open in host.projects().into_iter().filter(|p| p.root == owner || Arc::ptr_eq(p, &project)) {
         if open.root == owner {
@@ -722,6 +725,24 @@ pub fn choose_schema(host: &Arc<Host>, window: &str, path: &Path, choice: Schema
     }
     host.window_sink(window).emit(ide_core::IdeEvent::SettingsChanged { key: OVERRIDES.into() });
     Ok(())
+}
+
+/// Older versions saved a choice as a project mapping that names exactly this file. Automatic takes
+/// the file out of the project's own mappings, and the key out once none are left, so inherited
+/// mappings apply again.
+fn clear_legacy_choice(store: &ide_workspace::SettingsStore, rel: &str) -> IdeResult<()> {
+    let own = store.layer(ide_workspace::SettingsScope::Project).json_schemas;
+    let exact = literal_glob(rel);
+    if !own.iter().any(|m| m.files.iter().any(|f| f.trim() == exact)) {
+        return Ok(());
+    }
+    let kept = with_choice(own, &exact, &SchemaChoice::Automatic);
+    let value = if kept.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::to_value(kept).map_err(|e| ide_core::IdeError::internal(e.to_string()))?
+    };
+    store.set(ide_workspace::SettingsScope::Project, "jsonSchemas", value).map(drop)
 }
 
 fn project_relative(root: &Path, path: &Path) -> Option<String> {
