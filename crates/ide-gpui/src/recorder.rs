@@ -5,7 +5,7 @@ use crate::prompt::{Choice, Level, Prompt};
 use crate::workspace::Workspace;
 use gpui_kit::base::input;
 use gpui_kit::component::input::InputEditsEvent;
-use gpui_kit::component::input::{InputEdit, Rope, RopeExt as _};
+use gpui_kit::component::input::{Rope, RopeExt as _};
 use gpui_kit::*;
 use library::{Library, Step};
 use std::ops::Range;
@@ -104,57 +104,79 @@ fn settle(view: &Entity<DocView>, cx: &mut App) {
     rec.acting = false;
 }
 
-/// One range of the text before `edits` (start, old end) and its end after them, in bytes.
-fn span(edits: &[(InputEdit, Rope)]) -> Option<(usize, usize, usize)> {
-    edits.iter().fold(None, |span, (e, _)| {
-        let (s, old, new) = (e.start_byte, e.old_end_byte, e.new_end_byte);
-        Some(match span {
-            None => (s, old, new),
-            Some((start, old_end, new_end)) => {
-                let end = new_end.max(old);
-                (start.min(s), end - new_end + old_end, end + new - old)
-            }
-        })
-    })
-}
-
 pub(crate) fn edits(view: &DocView, event: &InputEditsEvent, window: &Window, cx: &mut Context<DocView>) {
     if !capturing(view, window, cx) {
         return;
     }
     let me = cx.weak_entity();
     let state = view.state.read(cx);
-    let (after, selection, head) = (state.text().clone(), state.selected_range(), state.cursor());
+    let Some((last_edit, last)) = event.edits().last() else { return };
+    // Changes made in one update (Undo puts back each change) arrive together: each edit is read from the
+    // text it carries, and the input's selection belongs to the last event only.
+    let now =
+        (last.len() == state.text().len() && last == state.text()).then(|| (state.selected_range(), state.cursor()));
     let Some(rec) = cx.global_mut::<Recorder>().recording.as_mut() else { return };
-    let before = rec.before.take().filter(|_| rec.view == me);
-    let caret = units(&after, head);
-    (rec.view, rec.before) = (me, Some((after.clone(), selection)));
+    let mut before = rec.before.take().filter(|_| rec.view == me);
+    rec.view = me;
+    let end = last_edit.new_end_byte;
     if rec.acting {
+        rec.before = Some((last.clone(), now.map_or(end..end, |(selection, _)| selection)));
         return;
     }
-    rec.at = Some((caret, caret));
-    let Some((start, old_end, new_end)) = span(event.edits()) else { return };
-    let value = after.slice(start..new_end).to_string();
-    let step = match before {
-        Some((text, sel)) if text.len() + new_end == after.len() + old_end && old_end <= text.len() => {
-            let start16 = units(&text, start) as i64;
-            Step::Edit {
-                start: start16 - units(&text, sel.start) as i64,
-                end: units(&text, old_end) as i64 - units(&text, sel.end) as i64,
-                text: value,
-                caret: caret as i64 - start16,
+    let mut steps = Vec::new();
+    // The last edit at the caret: its step and its start in the newest text.
+    let mut at_caret = None;
+    for (edit, after) in event.edits() {
+        let (s, old, new) = (edit.start_byte, edit.old_end_byte, edit.new_end_byte);
+        let shift = |at: usize| if at >= old { at - old + new } else { at.min(new) };
+        match before.take() {
+            Some((text, sel)) if text.len() + new == after.len() + old && old <= text.len() => {
+                // An edit away from the caret (a completion's import, another caret) has no place at the caret
+                // the macro is played at.
+                if old < sel.start || s > sel.end {
+                    at_caret = at_caret.map(|(i, start)| (i, shift(start)));
+                    before = Some((after.clone(), shift(sel.start)..shift(sel.end)));
+                    continue;
+                }
+                let start16 = units(&text, s) as i64;
+                at_caret = Some((steps.len(), s));
+                steps.push(Step::Edit {
+                    start: start16 - units(&text, sel.start) as i64,
+                    end: units(&text, old) as i64 - units(&text, sel.end) as i64,
+                    text: after.slice(s..new).to_string(),
+                    caret: (units(after, new) - units(after, s)) as i64,
+                });
             }
+            _ => steps.push(Step::Text(after.slice(s..new).to_string())),
         }
-        _ => Step::Text(value),
+        before = Some((after.clone(), new..new));
+    }
+    let (selection, head) = match now {
+        Some((selection, head)) => {
+            if let Some((i, start)) = at_caret
+                && let Some(Step::Edit { caret, .. }) = steps.get_mut(i)
+            {
+                *caret = units(last, head) as i64 - units(last, start.min(last.len())) as i64;
+            }
+            (selection, head)
+        }
+        None => {
+            let selection = before.map_or(end..end, |(_, selection)| selection);
+            (selection.clone(), selection.end)
+        }
     };
-    match (rec.steps.last_mut(), step) {
-        (Some(Step::Edit { text, caret, .. }), Step::Edit { start: 0, end: 0, text: more, caret: moved })
-            if *caret == text.encode_utf16().count() as i64 =>
-        {
-            text.push_str(&more);
-            *caret += moved;
+    let caret = units(last, head);
+    (rec.at, rec.before) = (Some((caret, caret)), Some((last.clone(), selection)));
+    for step in steps {
+        match (rec.steps.last_mut(), step) {
+            (Some(Step::Edit { text, caret, .. }), Step::Edit { start: 0, end: 0, text: more, caret: moved })
+                if *caret == text.encode_utf16().count() as i64 =>
+            {
+                text.push_str(&more);
+                *caret += moved;
+            }
+            (_, step) => rec.steps.push(step),
         }
-        (_, step) => rec.steps.push(step),
     }
 }
 
@@ -189,6 +211,9 @@ pub(crate) fn observe(mut root: Div, cx: &Context<DocView>) -> Div {
                 {
                     rec.steps.push(Step::Action(action.name().into()));
                     (rec.at, rec.acting) = (None, true);
+                    // The action's edits are delivered after it, as queued events; settle once they are in.
+                    let view = cx.entity();
+                    cx.defer(move |cx| cx.defer(move |cx| settle(&view, cx)));
                 }
             }));)*
         }
