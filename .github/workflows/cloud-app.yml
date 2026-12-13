@@ -158,8 +158,9 @@ jobs:
   android-kvm:
     name: Linux KVM and Android emulator
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 50
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: KVM
         run: |
           ls -l /dev/kvm
@@ -187,6 +188,16 @@ jobs:
           done
           adb devices -l
           adb shell getprop ro.build.version.release
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: ci-linux
+          save-cache: "false"
+      # The repository's real-device tests (adb, device list, Logcat stream and its cancel) on the emulator.
+      - name: Device tests on the emulator
+        timeout-minutes: 20
+        run: |
+          export PATH="$ANDROID_SDK_ROOT/platform-tools:$PATH"
+          cargo test --locked -p ide-android --test device -- --ignored --nocapture
       - name: Emulator log
         if: always()
         run: tail -n 40 emulator.log || true
