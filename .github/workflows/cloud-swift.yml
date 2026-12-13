@@ -1,0 +1,52 @@
+name: Cloud Swift debug
+# cloud-tests/mac: the Swift package debug test, which read the stop's location before its stack trace had
+# arrived (run 49099721917 failed at the XCTest step, run 49121659608 at the Swift Testing step, both with None).
+# Runs when this file or the test changes.
+on:
+  push:
+    branches: [openidea/cloud-tests, "cloud-tests/**"]
+    paths: [.github/workflows/cloud-swift.yml, crates/ide-gpui/tests/swift.rs]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cloud-swift-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  # Part of the cache key, as in cloud-tests.yml.
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_DEV_STRIP: debuginfo
+  RUST_BACKTRACE: 1
+
+jobs:
+  swift:
+    name: macOS Swift package debug
+    runs-on: macos-15
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: ci-macos
+          save-cache: "false"
+      - name: Test tools
+        run: |
+          # As in cloud-tests.yml: a temp folder that is its own real path.
+          mkdir -p "$RUNNER_TEMP/tmp"
+          tmp=$(cd "$RUNNER_TEMP/tmp" && pwd -P)
+          echo "TMPDIR=$tmp/" >> "$GITHUB_ENV"
+          xcrun -f lldb-dap
+          swift --version
+      - name: Debug a product, an XCTest method and a Swift Testing function
+        env:
+          OPENIDEA_TEST_NO_SKIP: "1"
+          RUST_TEST_NOCAPTURE: "1"
+        run: |
+          cargo test --locked -p ide-gpui --test swift debugging_a_product_and_tests_stops_at_their_breakpoints -- --exact

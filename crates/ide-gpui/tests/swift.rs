@@ -160,8 +160,15 @@ fn debug_to(rig: &mut Rig, config: ide_run::RunConfig, file: &Path, line: u32) {
     }
     let message = dbg.read_with(&rig.cx, |d, _| d.message().map(str::to_owned));
     assert_eq!(message, None);
+    // The stop's stack trace is requested once the stop arrives and comes back later.
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while d.read_with(&rig.cx, |d, _| d.location().is_none()) && std::time::Instant::now() < end {
+        rig.cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     let location = dbg.read_with(&rig.cx, |d, _| d.location());
-    assert_eq!(location, Some((file.to_path_buf(), line)));
+    let frames = dbg.read_with(&rig.cx, |d, _| d.frames());
+    assert_eq!(location, Some((file.to_path_buf(), line)), "{frames:?}");
     rig.cx.update(|_, cx| dbg.update(cx, |d, cx| d.stop(cx)));
     let d = dbg.clone();
     rig.until("the session to end", |cx| d.read_with(cx, |d, _| !d.is_live()));
