@@ -438,6 +438,12 @@ impl Server {
         st.generation == generation && matches!(st.conn, Conn::Starting | Conn::Ready(_))
     }
 
+    /// Ready, starting or restarting: worth waiting for. Not a server that gave up, was never
+    /// started or may not start (Restricted Mode).
+    pub fn may_become_ready(&self) -> bool {
+        *self.phase.borrow() != Phase::Down
+    }
+
     /// Waits through startup or a planned restart; returns the instance once ready.
     pub async fn wait_ready(&self, timeout: Duration) -> Option<Running> {
         let mut rx = self.phase.subscribe();
