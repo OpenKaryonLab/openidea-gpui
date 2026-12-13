@@ -165,7 +165,7 @@ impl Prepared {
 
 /// Keep the remote machine from choosing which local file gets uploaded. Only known platforms
 /// can select a package, and a site's explicit override takes precedence over a bundled server.
-pub(super) fn server_binary(data: &Path, uname: &str) -> Option<PathBuf> {
+pub(super) fn server_binary(data: &Path, uname: &str) -> Option<Server> {
     let mut parts = uname.split_whitespace();
     let os = match parts.next()? {
         "Darwin" => "macos",
@@ -177,7 +177,7 @@ pub(super) fn server_binary(data: &Path, uname: &str) -> Option<PathBuf> {
         "amd64" | "x86_64" => "x86_64",
         _ => return None,
     };
-    std::env::var_os("OPENIDEA_SERVER_BINARY")
+    let local = std::env::var_os("OPENIDEA_SERVER_BINARY")
         .map(PathBuf::from)
         .or_else(|| {
             if os != std::env::consts::OS || arch != std::env::consts::ARCH {
@@ -187,7 +187,43 @@ pub(super) fn server_binary(data: &Path, uname: &str) -> Option<PathBuf> {
         })
         .or_else(|| {
             Some(ide_tools::server::cached_path(data, env!("CARGO_PKG_VERSION"), os, arch)).filter(|p| p.is_file())
+        });
+    Some(local.map_or(Server::Release { os, arch }, Server::Local))
+}
+
+/// The local server build to upload.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Server {
+    Local(PathBuf),
+    /// No build for this platform here yet: the verified release download.
+    Release {
+        os: &'static str,
+        arch: &'static str,
+    },
+}
+
+impl Server {
+    pub(super) async fn path(self, data: &Path) -> IdeResult<PathBuf> {
+        let (os, arch) = match self {
+            Self::Local(path) => return Ok(path),
+            Self::Release { os, arch } => (os, arch),
+        };
+        let data = data.to_owned();
+        let cancel = ide_core::CancellationToken::new();
+        let _stop = cancel.clone().drop_guard();
+        tokio::task::spawn_blocking(move || {
+            let source = ide_tools::server::ReleaseSource::default();
+            ide_tools::server::fetch(&data, env!("CARGO_PKG_VERSION"), os, arch, &source, &cancel, &|_| {})
         })
+        .await
+        .map_err(|e| IdeError::internal(e.to_string()))?
+        .map_err(|e| {
+            IdeError::unavailable(format!(
+                "Could not download openidea-server for {os}-{arch}: {}. Set OPENIDEA_SERVER_BINARY to a compatible local binary.",
+                e.message.trim_end_matches('.')
+            ))
+        })
+    }
 }
 
 async fn ensure_server(session: &Session, data: &Path) -> IdeResult<String> {
@@ -196,12 +232,17 @@ async fn ensure_server(session: &Session, data: &Path) -> IdeResult<String> {
         .await?
         .into_stdout("checking the server")?;
     let mut lines = probe.lines();
-    let Some(path) = server_binary(data, lines.next().unwrap_or_default()) else {
-        return lines.find(|s| client::absolute(s)).map(String::from).ok_or_else(|| {
+    let installed = |mut lines: std::str::Lines| lines.find(|s| client::absolute(s)).map(String::from);
+    let Some(server) = server_binary(data, lines.next().unwrap_or_default()) else {
+        return installed(lines).ok_or_else(|| {
             IdeError::unavailable(
                 "Install openidea-server on the host or set OPENIDEA_SERVER_BINARY to a compatible local binary.",
             )
         });
+    };
+    let path = match server.path(data).await {
+        Ok(path) => path,
+        Err(e) => return installed(lines).ok_or(e),
     };
     let fs = RemoteFs::new(session.sftp().await?);
     let home = fs.resolve("~").await;
@@ -250,6 +291,27 @@ mod tests {
         );
         assert_eq!(parse_ports("*:3000\n[::1]:8080\nn127.0.0.1:3000\np35\n*:0\n"), BTreeSet::from([3000, 8080]));
         assert!(server_binary(Path::new("/"), "Linux ../../etc").is_none());
+    }
+
+    #[test]
+    fn a_platform_without_a_local_build_gets_the_release_server() {
+        if std::env::var_os("OPENIDEA_SERVER_BINARY").is_some() {
+            return;
+        }
+        let data = tempfile::tempdir().unwrap();
+        // This app never bundles a server for another operating system.
+        let (uname, os, arch) = if cfg!(target_os = "macos") {
+            ("Linux x86_64", "linux", "x86_64")
+        } else {
+            ("Darwin arm64", "macos", "aarch64")
+        };
+        assert!(server_binary(data.path(), uname).is_some(), "a supported host must get a server");
+        assert_eq!(server_binary(data.path(), uname), Some(Server::Release { os, arch }));
+        let cached = ide_tools::server::cached_path(data.path(), env!("CARGO_PKG_VERSION"), os, arch);
+        std::fs::create_dir_all(cached.parent().unwrap()).unwrap();
+        std::fs::write(&cached, b"server").unwrap();
+        assert_eq!(server_binary(data.path(), uname), Some(Server::Local(cached)));
+        assert_eq!(server_binary(data.path(), "Plan9 x86_64"), None);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
