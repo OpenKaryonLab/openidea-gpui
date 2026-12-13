@@ -163,6 +163,14 @@ impl Machine {
         std::mem::take(&mut self.pending)
     }
 
+    /// The request that stops the app on its device; a signal ends only the tool. None before the app has an id.
+    pub fn stop(&mut self) -> Option<String> {
+        let app = self.app.as_deref()?;
+        self.next += 1;
+        let message = json!([{"id": self.next, "method": "app.stop", "params": {"appId": app}}]);
+        Some(format!("{message}\n"))
+    }
+
     pub fn restart(&mut self, full: bool, save: bool) -> Option<String> {
         if !self.ready {
             return None;

@@ -58,6 +58,8 @@ const RELOAD_AFTER: std::time::Duration = std::time::Duration::from_millis(300);
 /// How long after a configure its own file changes (`.cmake` scripts, `CMakeLists.txt`) are ignored.
 const CONFIGURE_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
 const CMAKE_RELOAD_AFTER: std::time::Duration = std::time::Duration::from_millis(800);
+/// How long a Flutter app gets to stop on its device before Stop signals `flutter run`.
+const FLUTTER_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Whether a change of `path` can change the detected configurations.
 pub fn is_config_file(path: &Path) -> bool {
@@ -1950,15 +1952,34 @@ impl Run {
         cx.notify();
     }
 
-    /// A process still starting is stopped once the host gives its id.
+    /// A process still starting is stopped once the host gives its id. A first Stop of `flutter run --machine` asks
+    /// it to stop the app on the device, and signals it only if it is still running [`FLUTTER_STOP_GRACE`] later.
     pub fn stop(&mut self, tab: usize, cx: &mut Context<Self>) {
         let Some(t) = self.tabs.get_mut(tab).filter(|t| t.exit.is_none()) else { return };
+        let first = !t.stopping;
         t.stopping = true;
         match t.id.get() {
-            Some(id) => self.send_stop(id, cx),
+            Some(id) => match t.flutter.as_ref().filter(|_| first).and_then(|m| m.lock().unwrap().stop()) {
+                Some(request) => self.stop_flutter(id, request, cx),
+                None => self.send_stop(id, cx),
+            },
             None => t.stops = t.stops.saturating_add(1),
         }
         cx.notify();
+    }
+
+    fn stop_flutter(&mut self, id: RunId, request: String, cx: &mut Context<Self>) {
+        self.backend.call_trusted(cx, move |host, _| async move { ops::run::run_stdin(&host, id, request) }).detach();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(FLUTTER_STOP_GRACE).await;
+            this.update(cx, |this, cx| {
+                if this.tabs.iter().find(|t| t.id.get() == Some(id)).is_none_or(|t| t.exit.is_none()) {
+                    this.send_stop(id, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn send_stop(&self, id: RunId, cx: &mut Context<Self>) {
