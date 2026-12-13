@@ -410,7 +410,12 @@ fn retryable_index_conflict(args: &[&str], out: &Output) -> bool {
     // a lock error there can follow partial work. Interactive modes are excluded too.
     let args = args.strip_prefix(&["--literal-pathspecs"]).unwrap_or(args);
     let Some((sub, options)) = args.split_first() else { return false };
-    if !matches!(*sub, "switch" | "add" | "rm" | "reset")
+    let flags = || options.iter().take_while(|arg| **arg != "--");
+    // `restore --staged` alone changes only the index, like reset; restoring files does not.
+    let unstage = *sub == "restore"
+        && flags().any(|arg| matches!(*arg, "--staged" | "-S"))
+        && !flags().any(|arg| matches!(*arg, "--worktree" | "-W"));
+    if !(matches!(*sub, "switch" | "add" | "rm" | "reset") || unstage)
         || options
             .iter()
             .take_while(|arg| **arg != "--")
@@ -1306,6 +1311,37 @@ mod index_lock_tests {
         result.unwrap();
         assert!(start.elapsed() >= Duration::from_millis(300));
         assert_eq!(run(dir.path(), &["branch", "--show-current"], None).unwrap().stdout_str().trim(), "other");
+    }
+
+    #[test]
+    fn unstaging_retries_until_index_lock_is_released() {
+        let dir = repo();
+        std::fs::write(dir.path().join("new"), "new\n").unwrap();
+        run(dir.path(), &["add", "new"], None).unwrap();
+        let lock = dir.path().join(".git/index.lock");
+        std::fs::write(&lock, "held").unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            std::fs::remove_file(lock).unwrap();
+        });
+        let result = run(dir.path(), &["--literal-pathspecs", "restore", "--staged", "--", "new"], None);
+        release.join().unwrap();
+        result.unwrap();
+        let staged = run(dir.path(), &["diff", "--cached", "--name-only"], None).unwrap();
+        assert_eq!(staged.stdout_str().trim(), "");
+        // Restoring files may have changed some of them before it failed, so it is not repeated.
+        let out = Output {
+            stdout: Vec::new(),
+            stderr: b"fatal: Unable to create '/repo/.git/index.lock': File exists.".to_vec(),
+            code: Some(128),
+        };
+        for args in [
+            &["restore", "--staged", "--worktree", "--", "a"][..],
+            &["restore", "-W", "-S"],
+            &["restore", "--", "--staged"],
+        ] {
+            assert!(!retryable_index_conflict(args, &out), "{args:?}");
+        }
     }
 
     #[test]

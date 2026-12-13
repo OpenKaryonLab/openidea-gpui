@@ -691,7 +691,14 @@ impl CommitPanel {
     }
 
     fn change_stage(&self, files: Vec<PathBuf>, from: Staging, cx: &mut Context<Self>) {
-        if files.is_empty() || self.git.read(cx).busy.is_some() {
+        if files.is_empty() {
+            return;
+        }
+        if let Some(busy) = self.git.read(cx).busy.clone() {
+            if let Ok(overlay) = self.workspace.read_with(cx, |w, _| w.overlay().clone()) {
+                let text = format!("{busy} Try again when it finishes.");
+                overlay.update(cx, |o, cx| o.notify(crate::prompt::Level::Warning, text, cx));
+            }
             return;
         }
         self.git.update(cx, |g, cx| match from {
