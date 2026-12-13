@@ -144,7 +144,11 @@ def main():
         if full not in state.get("access", {}).get(me, []):
             fail("gh: Not Found (HTTP 404)")
         writable = full not in state.get("read_only", [])
-        print(jq({"full_name": full, "permissions": {"push": writable}}, expr))
+        meta = {"full_name": full, "permissions": {"push": writable}}
+        if full in state.get("public", []):
+            meta["private"] = False
+            meta["permissions"]["pull"] = True
+        print(jq(meta, expr))
     else:
         fail(f"fake gh: unsupported endpoint {endpoint}")
 
@@ -155,13 +159,19 @@ def issues(state, me, endpoint, method, fields):
     full = "/".join(parts[1:3])
     if full not in state.get("access", {}).get(me, []):
         fail("gh: Not Found (HTTP 404)")
-    if method != "GET" and full in state.get("read_only", []):
+    # Anyone may open issues and comment on a public repository; changing their state needs triage.
+    public_post = method == "POST" and full in state.get("public", [])
+    if method != "GET" and full in state.get("read_only", []) and not public_post:
         fail("gh: Forbidden (HTTP 403)")
     items = state.setdefault("issues", {}).setdefault(full, [])
     if method == "GET":
-        page = int(dict(p.split("=", 1) for p in query.split("&") if "=" in p).get("page", 1))
+        params = dict(p.split("=", 1) for p in query.split("&") if "=" in p)
+        page = int(params.get("page", 1))
         if len(parts) == 6:
             items = state.get("comments", {}).get(parts[4], [])
+        else:
+            wanted = params.get("state", "open")
+            items = [i for i in items if wanted == "all" or i.get("state", "open") == wanted]
         print(json.dumps(items[(page - 1) * 100:page * 100]))
         return
     if method == "POST" and len(parts) == 4:
