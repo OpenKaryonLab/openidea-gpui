@@ -1,5 +1,5 @@
 //! `openidea-server` builds for remote development: the release of this
-//! version publishes one per supported host platform (see `release-build.yml`).
+//! version publishes one per supported host platform (see `release.yml`).
 
 use crate::process::Http;
 use crate::{InstallEvent, fetch_verified, sources};
@@ -9,30 +9,26 @@ use ide_core::{IdeError, IdeResult};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-const RELEASES: &str = "https://github.com/l0ng-ai/openidea/releases/download";
-/// The CNB copy of every published release (`cnb-mirror.yml`), the updater's other source.
-const CNB_RELEASES: &str = "https://cnb.cool/l0ng-ai/openidea/-/releases/download";
+/// This repository's releases: a server is never installed from another project's builds.
+const RELEASES: &str = "https://github.com/Pecnikas/openidea-gpui/releases/download";
 
 /// Where [`fetch`] downloads a server from.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct ReleaseSource {
-    /// Try the CNB mirror before GitHub (the app's update source is CNB).
-    pub prefer_mirror: bool,
-    /// The updater's minisign public key (tauri.conf.json `plugins.updater.pubkey`). Releases
-    /// sign each server archive with the updater key, so a signed archive verifies whichever
-    /// source served it.
+    /// Release downloads, `<base>/v<version>/<asset>`.
+    pub base: String,
+    /// The updater's minisign public key, if releases sign each server archive with it.
     pub updater_pubkey: Option<String>,
 }
 
-impl ReleaseSource {
-    fn bases(&self) -> [&'static str; 2] {
-        if self.prefer_mirror { [CNB_RELEASES, RELEASES] } else { [RELEASES, CNB_RELEASES] }
+impl Default for ReleaseSource {
+    fn default() -> Self {
+        Self { base: RELEASES.into(), updater_pubkey: None }
     }
 }
 
 /// Host platforms with a published server (Rust's `OS`-`ARCH` names).
-pub const PLATFORMS: &[(&str, &str)] =
-    &[("linux", "x86_64"), ("linux", "aarch64"), ("macos", "aarch64"), ("macos", "x86_64")];
+pub const PLATFORMS: &[(&str, &str)] = &[("linux", "x86_64"), ("linux", "aarch64"), ("macos", "aarch64")];
 
 /// The release asset of the server for `os`-`arch` (gzip-compressed binary).
 pub fn asset_name(os: &str, arch: &str) -> String {
@@ -45,9 +41,8 @@ pub fn cached_path(app_data: &Path, version: &str, os: &str, arch: &str) -> Path
 }
 
 /// The server of `version` for `os`-`arch`: the cached download, or the release
-/// asset downloaded now. A signed archive (`.sig`, the updater key) is taken from `source`'s
-/// preferred host first, then the other; a release without signatures falls back to GitHub
-/// and its `.sha256`.
+/// asset downloaded now. A signed archive (`.sig`, the updater key) is verified with that key;
+/// a release without signatures is checked against its `.sha256`.
 pub fn fetch(
     app_data: &Path,
     version: &str,
@@ -65,14 +60,15 @@ pub fn fetch(
         return Err(IdeError::unavailable(format!("remote development does not support {os}-{arch} hosts")));
     }
     let name = asset_name(os, arch);
-    let url = format!("{RELEASES}/v{version}/{name}");
+    let url = format!("{}/v{version}/{name}", source.base);
     let dir = dest.parent().expect("cached path has a parent");
     std::fs::create_dir_all(dir)?;
     let staging = tempfile_dir(dir)?;
     let result = (|| {
         let http = Http::new(&ide_core::tool_path::search_path())?;
         if let Some(pubkey) = source.updater_pubkey.as_deref()
-            && let Some(archive) = fetch_signed(&http, source.bases(), version, &name, pubkey, &staging, cancel, emit)?
+            && let Some(archive) =
+                fetch_signed(&http, &[source.base.as_str()], version, &name, pubkey, &staging, cancel, emit)?
         {
             return install(&archive, &staging, &dest);
         }
@@ -103,7 +99,7 @@ pub fn fetch(
 #[allow(clippy::too_many_arguments)]
 fn fetch_signed(
     http: &Http,
-    bases: [&str; 2],
+    bases: &[&str],
     version: &str,
     name: &str,
     pubkey: &str,
@@ -226,11 +222,45 @@ mod tests {
     }
 
     #[test]
-    fn the_preferred_source_comes_first() {
-        let github = ReleaseSource::default();
-        assert_eq!(github.bases(), [RELEASES, CNB_RELEASES]);
-        let cnb = ReleaseSource { prefer_mirror: true, updater_pubkey: None };
-        assert_eq!(cnb.bases(), [CNB_RELEASES, RELEASES]);
+    fn servers_come_from_this_repositorys_releases_only() {
+        assert_eq!(ReleaseSource::default().base, "https://github.com/Pecnikas/openidea-gpui/releases/download");
+    }
+
+    #[test]
+    fn the_release_publishes_a_checked_server_for_every_platform() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let workflow = std::fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap();
+        for (os, arch) in PLATFORMS {
+            assert!(workflow.contains(&format!("packaging/server.sh {os} {arch}")), "no server for {os}-{arch}");
+        }
+        let uploads = workflow.lines().filter(|l| l.trim().trim_start_matches("path: ") == "dist/openidea-server-*");
+        assert_eq!(uploads.count(), PLATFORMS.len(), "every server build is published");
+
+        // What the script writes is what `fetch` verifies and installs.
+        #[cfg(unix)]
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let binary = tmp.path().join("openidea-server");
+            std::fs::write(&binary, b"#!/bin/sh\necho server\n").unwrap();
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let release = tmp.path().join("releases/v1.2.3");
+            let status = std::process::Command::new(root.join("packaging/server.sh"))
+                .args(["linux", "x86_64"])
+                .arg(&binary)
+                .env("DIST", &release)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let source = ReleaseSource {
+                base: format!("file://{}", tmp.path().join("releases").display()),
+                ..Default::default()
+            };
+            let data = tmp.path().join("data");
+            let installed =
+                fetch(&data, "1.2.3", "linux", "x86_64", &source, &CancellationToken::new(), &|_| {}).unwrap();
+            assert_eq!(std::fs::read(installed).unwrap(), std::fs::read(&binary).unwrap());
+        }
     }
 
     #[test]

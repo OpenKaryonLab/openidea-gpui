@@ -204,26 +204,39 @@ pub(super) enum Server {
 
 impl Server {
     pub(super) async fn path(self, data: &Path) -> IdeResult<PathBuf> {
+        let data = data.to_owned();
+        let cancel = ide_core::CancellationToken::new();
+        let _stop = cancel.clone().drop_guard();
+        tokio::task::spawn_blocking(move || self.fetch(&data, &ide_tools::server::ReleaseSource::default(), &cancel))
+            .await
+            .map_err(|e| IdeError::internal(e.to_string()))?
+    }
+
+    /// [`Self::path`] on a thread that may block.
+    pub(super) fn fetch(
+        self,
+        data: &Path,
+        source: &ide_tools::server::ReleaseSource,
+        cancel: &ide_core::CancellationToken,
+    ) -> IdeResult<PathBuf> {
         let (os, arch) = match self {
             Self::Local(path) => return Ok(path),
             Self::Release { os, arch } => (os, arch),
         };
-        let data = data.to_owned();
-        let cancel = ide_core::CancellationToken::new();
-        let _stop = cancel.clone().drop_guard();
-        tokio::task::spawn_blocking(move || {
-            let source = ide_tools::server::ReleaseSource::default();
-            ide_tools::server::fetch(&data, env!("CARGO_PKG_VERSION"), os, arch, &source, &cancel, &|_| {})
-        })
-        .await
-        .map_err(|e| IdeError::internal(e.to_string()))?
-        .map_err(|e| {
+        let version = env!("CARGO_PKG_VERSION");
+        ide_tools::server::fetch(data, version, os, arch, source, cancel, &|_| {}).map_err(|e| {
             IdeError::unavailable(format!(
-                "Could not download openidea-server for {os}-{arch}: {}. Set OPENIDEA_SERVER_BINARY to a compatible local binary.",
+                "Could not download openidea-server {version} for {os}-{arch}: {}. Install openidea-server on the remote machine or set OPENIDEA_SERVER_BINARY to a build for {os}-{arch}.",
                 e.message.trim_end_matches('.')
             ))
         })
     }
+}
+
+/// Whether `openidea-server --version` names this client's protocol, which `initialize` requires.
+fn speaks_protocol(version: &str) -> bool {
+    let protocol = version.trim().strip_suffix(')').and_then(|s| s.rsplit_once("(protocol ")).map(|(_, n)| n);
+    protocol.and_then(|n| n.parse().ok()) == Some(ide_host::rpc::PROTOCOL_VERSION)
 }
 
 async fn ensure_server(session: &Session, data: &Path) -> IdeResult<String> {
@@ -232,18 +245,28 @@ async fn ensure_server(session: &Session, data: &Path) -> IdeResult<String> {
         .await?
         .into_stdout("checking the server")?;
     let mut lines = probe.lines();
-    let installed = |mut lines: std::str::Lines| lines.find(|s| client::absolute(s)).map(String::from);
-    let Some(server) = server_binary(data, lines.next().unwrap_or_default()) else {
-        return installed(lines).ok_or_else(|| {
-            IdeError::unavailable(
-                "Install openidea-server on the host or set OPENIDEA_SERVER_BINARY to a compatible local binary.",
-            )
-        });
+    let server = server_binary(data, lines.next().unwrap_or_default());
+    let installed = lines.find(|s| client::absolute(s)).map(String::from);
+    let server = match (server, installed) {
+        (Some(Server::Local(path)), _) => Server::Local(path),
+        (None, installed) => {
+            return installed.ok_or_else(|| {
+                IdeError::unavailable(
+                    "Install openidea-server on the host or set OPENIDEA_SERVER_BINARY to a compatible local binary.",
+                )
+            });
+        }
+        // A download can wait long behind a firewall: a server already there that speaks this protocol comes first.
+        (Some(release), Some(bin)) => {
+            let version = session.exec(&format!("{} --version", quote(&bin)), None).await?;
+            if version.success() && speaks_protocol(&version.stdout_str()) {
+                return Ok(bin);
+            }
+            release
+        }
+        (Some(release), None) => release,
     };
-    let path = match server.path(data).await {
-        Ok(path) => path,
-        Err(e) => return installed(lines).ok_or(e),
-    };
+    let path = server.path(data).await?;
     let fs = RemoteFs::new(session.sftp().await?);
     let home = fs.resolve("~").await;
     fs.close().await;
@@ -312,6 +335,48 @@ mod tests {
         std::fs::write(&cached, b"server").unwrap();
         assert_eq!(server_binary(data.path(), uname), Some(Server::Local(cached)));
         assert_eq!(server_binary(data.path(), "Plan9 x86_64"), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_compatible_server_on_the_host_is_used_without_a_download() {
+        if std::env::var_os("OPENIDEA_SERVER_BINARY").is_some() {
+            return;
+        }
+        let uname = if cfg!(target_os = "macos") { "Linux x86_64" } else { "Darwin arm64" };
+        let tmp = tempfile::tempdir().unwrap();
+        let port = ide_ssh::testing::sshd(
+            tmp.path().into(),
+            Arc::new(move |cmd| match cmd {
+                "uname -sm; command -v openidea-server || true" => (format!("{uname}\n/opt/bin/openidea-server\n"), 0),
+                "/opt/bin/openidea-server --version" => {
+                    (format!("openidea-server 0.1.0 (protocol {})\n", ide_host::rpc::PROTOCOL_VERSION), 0)
+                }
+                _ => (String::new(), 127),
+            }),
+        )
+        .await;
+        let target = SshTarget {
+            host: "127.0.0.1".into(),
+            port: Some(port),
+            user: "dev".into(),
+            auth: SshAuth::Password,
+            key_file: String::new(),
+        };
+        let files = ide_ssh::SshFiles { known_hosts: tmp.path().join("known_hosts"), config: None };
+        let session = match Session::connect(&target, Some("secret"), &files).await {
+            Err(ide_ssh::ConnectError::UnknownHostKey(key)) => {
+                key.trust(&files.known_hosts).unwrap();
+                Session::connect(&target, Some("secret"), &files).await.ok().unwrap()
+            }
+            other => other.ok().unwrap(),
+        };
+        let data = tmp.path().join("data");
+        assert_eq!(ensure_server(&session, &data).await.unwrap(), "/opt/bin/openidea-server");
+        assert!(!data.join("server").exists(), "nothing was downloaded");
+
+        assert!(speaks_protocol(&format!("openidea-server 0.2.0 (protocol {})", ide_host::rpc::PROTOCOL_VERSION)));
+        assert!(!speaks_protocol(&format!("openidea-server 0.2.0 (protocol {})", ide_host::rpc::PROTOCOL_VERSION + 1)));
+        assert!(!speaks_protocol("openidea-server 0.2.0"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

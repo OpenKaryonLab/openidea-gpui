@@ -107,11 +107,35 @@ printf '%s' "$d/openidea-server""#;
     Ok(bin)
 }
 
+/// The containers' platform as `uname -sm` names it: the local Docker daemon's.
+fn daemon_platform(docker: &Path) -> Option<String> {
+    let output =
+        std::process::Command::new(docker).args(["info", "--format", "{{.OSType}} {{.Architecture}}"]).output().ok()?;
+    match String::from_utf8_lossy(&output.stdout).split_whitespace().collect::<Vec<_>>()[..] {
+        ["linux", arch] if output.status.success() => Some(format!("Linux {arch}")),
+        _ => None,
+    }
+}
+
+/// A build can take many minutes: the server it needs is found, or downloaded, first.
+fn server_before_build(
+    docker: &Path,
+    data: &Path,
+    source: &ide_tools::server::ReleaseSource,
+    cancel: &ide_core::CancellationToken,
+) -> IdeResult<()> {
+    if let Some(server) = daemon_platform(docker).and_then(|platform| ssh::server_binary(data, &platform)) {
+        server.fetch(data, source, cancel)?;
+    }
+    Ok(())
+}
+
 pub async fn connect(host: &Host, folder: PathBuf, location: String, data: PathBuf) -> IdeResult<Connected> {
     client::check_trust(&host.trust, &location)?;
     let local = folder.clone();
     let trust = host.trust.clone();
     let tools = host.local_data_dir.clone();
+    let server_data = data.clone();
     let cancel = ide_core::CancellationToken::new();
     let _stop = cancel.clone().drop_guard();
     let (docker, up, config) = tokio::task::spawn_blocking(move || -> IdeResult<_> {
@@ -133,6 +157,7 @@ pub async fn connect(host: &Host, folder: PathBuf, location: String, data: PathB
                 limits.shortfalls.into_iter().map(|s| s.message).collect::<Vec<_>>().join(" "),
             ));
         }
+        server_before_build(&docker, &server_data, &Default::default(), &cancel)?;
         let cli = ide_host::devcontainer::cli(&tools)?;
         let target = devcontainer::Target::new(local, None);
         let up = devcontainer::up(&cli, &docker, &target, &[], Duration::from_secs(1200), &mut |_| {}, &cancel)?;
@@ -189,6 +214,40 @@ impl Container {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_container_without_a_server_to_install_fails_before_its_build() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if std::env::var_os("OPENIDEA_SERVER_BINARY").is_some() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        // An architecture this machine has no local server build for.
+        let arch = if std::env::consts::ARCH == "aarch64" { "x86_64" } else { "aarch64" };
+        let docker = tmp.path().join("docker");
+        std::fs::write(&docker, format!("#!/bin/sh\necho 'linux {arch}'\n")).unwrap();
+        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(daemon_platform(&docker).as_deref(), Some(format!("Linux {arch}").as_str()));
+
+        let unpublished = ide_tools::server::ReleaseSource {
+            base: format!("file://{}", tmp.path().join("releases").display()),
+            ..Default::default()
+        };
+        let cancel = ide_core::CancellationToken::new();
+        let e = server_before_build(&docker, &tmp.path().join("data"), &unpublished, &cancel).unwrap_err();
+        assert!(e.message.contains(&format!("for linux-{arch}")), "{e}");
+        assert!(e.message.contains("OPENIDEA_SERVER_BINARY"), "{e}");
+
+        let cached = ide_tools::server::cached_path(&tmp.path().join("data"), env!("CARGO_PKG_VERSION"), "linux", arch);
+        std::fs::create_dir_all(cached.parent().unwrap()).unwrap();
+        std::fs::write(&cached, b"server").unwrap();
+        server_before_build(&docker, &tmp.path().join("data"), &unpublished, &cancel).unwrap();
+
+        std::fs::write(&docker, "#!/bin/sh\nexit 1\n").unwrap();
+        assert_eq!(daemon_platform(&docker), None, "the build itself reports a daemon that does not answer");
+        server_before_build(&docker, tmp.path(), &unpublished, &cancel).unwrap();
+    }
 
     #[test]
     fn container_attach_uses_workspace_as_one_argument_and_skips_completed_lifecycle() {
