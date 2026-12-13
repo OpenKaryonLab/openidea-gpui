@@ -340,6 +340,15 @@ pub fn bind(cx: &mut App) {
         // lists of the quick open and the search results
         KeyBinding::new("up", crate::logcat::OlderFilter, Some("LogcatFilter > Input")),
         KeyBinding::new("down", crate::logcat::NewerFilter, Some("LogcatFilter > Input")),
+        // The CSV / TSV grid edits the document, so undo and redo take the text editor's keys.
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-z", gpui_kit::component::input::Undo, Some("DelimitedGrid")),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-shift-z", gpui_kit::component::input::Redo, Some("DelimitedGrid")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-z", gpui_kit::component::input::Undo, Some("DelimitedGrid")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-y", gpui_kit::component::input::Redo, Some("DelimitedGrid")),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-c", crate::logcat::CopyLines, Some("Logcat")),
         #[cfg(not(target_os = "macos"))]

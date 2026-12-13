@@ -3013,6 +3013,11 @@ impl<M: InputModeKind> InputBaseState<M> {
         }
     }
 
+    /// OpenIDEA: undoes (or redoes) a step while another view of the text has the focus (the CSV grid).
+    pub fn replay_history_step(&mut self, undo: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.replay_history(undo, window, cx);
+    }
+
     /// OpenIDEA: column mode, a plain drag makes a block.
     pub fn set_column_mode(&mut self, on: bool, cx: &mut Context<Self>) {
         self.column_mode = on;
