@@ -1284,14 +1284,36 @@ pub fn android_errors(q: &Params) -> Vec<(&'static str, &'static str)> {
     errors
 }
 
-/// Why a configuration of `kind` cannot start on this platform. An Android App run's build, install, launch and debug
-/// forward are a POSIX shell script: a Windows IDE has no `sh` to run it, and with Git's the script takes the IDE for
-/// gone at once.
-pub fn unavailable(kind: &str, windows: bool) -> Option<&'static str> {
-    (kind == "android" && windows).then_some(
-        "Android Run and Debug are not available on Windows yet. To debug an app already running on the device, \
-         use Attach Debugger to Android Process.",
+/// Why `config` cannot start on this platform; `debug` for the steps of a Debug, `has_sh` whether the run finds `sh`.
+/// An Android App run's build, install, launch and debug forward are a POSIX shell script: on Windows Git's `sh`
+/// builds, installs and starts the app, but the script takes the IDE for gone at once, so a debug session would lose
+/// its forward.
+pub fn unavailable(
+    config: &RunConfig,
+    debug: bool,
+    windows: bool,
+    has_sh: impl FnOnce() -> bool,
+) -> Option<&'static str> {
+    if config.kind != "android" || !windows {
+        return None;
+    }
+    // A Debug without before launch steps starts the run with the debug field set.
+    if debug || p(&config.extras.params, "debug") == "true" {
+        return Some(
+            "Android Debug is not available on Windows yet. To debug an app already running on the device, use \
+             Attach Debugger to Android Process.",
+        );
+    }
+    (!has_sh()).then_some(
+        "Android Run on Windows needs sh. Install Git for Windows and add its bin folder (usually \
+         C:\\Program Files\\Git\\bin) to PATH.",
     )
+}
+
+/// Whether `sh` is on the `PATH` a run of `config` gets, in its directory or else in `root`.
+pub fn finds_sh(config: &RunConfig, root: &std::path::Path) -> bool {
+    let dir = config.cwd.as_deref().map_or_else(|| root.to_path_buf(), |d| root.join(d));
+    ide_core::process::find_executable("sh", &ide_run::wrap::search_path_in(config, &dir)).is_some()
 }
 
 /// The Stop of an Android run as one command line for the platform shell; none for an invalid application ID.
@@ -2078,12 +2100,42 @@ mod tests {
         assert_eq!(apk_dir("freeArmDebug"), "freeArm/debug");
     }
 
+    fn android_app() -> RunConfig {
+        let mut params = Params::new();
+        params.insert("module".into(), ":app".into());
+        params.insert("package".into(), "com.example.app".into());
+        type_for("android").unwrap().apply(config("android", "", &[]), params)
+    }
+
     #[test]
-    fn android_run_and_debug_are_refused_on_windows_with_the_way_to_attach() {
-        let why = unavailable("android", true).expect("refused on Windows");
-        assert!(why.contains("Windows") && why.contains("Attach Debugger to Android Process"), "{why}");
-        assert_eq!(unavailable("android", false), None);
-        assert_eq!(unavailable("shell", true), None);
+    fn android_debug_is_refused_on_windows_with_the_way_to_attach() {
+        let run = android_app();
+        let launched = crate::jvmagent::launch(&run, None, None).expect("an Android debug launch");
+        for (config, debug) in [(&run, true), (&launched, false)] {
+            let why = unavailable(config, debug, true, || true).expect("refused on Windows");
+            assert!(why.contains("Debug") && why.contains("Attach Debugger to Android Process"), "{why}");
+            assert_eq!(unavailable(config, debug, false, || false), None);
+        }
+        assert_eq!(unavailable(&config("shell", "sh", &[]), true, true, || false), None);
+    }
+
+    #[test]
+    fn android_run_on_windows_is_refused_only_without_sh() {
+        let run = android_app();
+        assert_eq!(unavailable(&run, false, true, || true), None);
+        let why = unavailable(&run, false, true, || false).expect("refused without sh");
+        assert!(why.contains("needs sh") && why.contains("Git for Windows") && why.contains("PATH"), "{why}");
+        assert_eq!(unavailable(&run, false, false, || false), None);
+    }
+
+    #[test]
+    fn sh_is_looked_up_on_the_path_the_run_gets() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config("android", "sh", &[]);
+        config.env.insert("PATH".into(), dir.path().display().to_string());
+        assert!(!finds_sh(&config, dir.path()));
+        std::fs::write(dir.path().join(if cfg!(windows) { "sh.exe" } else { "sh" }), "").unwrap();
+        assert!(finds_sh(&config, dir.path()));
     }
 
     #[test]

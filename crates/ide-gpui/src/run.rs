@@ -1186,7 +1186,7 @@ impl Run {
             cx.notify();
             return job.fail(self, RESTRICTED.into(), cx);
         }
-        if let Err(why) = self.supported(&config, 0) {
+        if let Err(why) = self.supported(&config, job.debug, 0) {
             self.tell(why.clone(), cx);
             return job.fail(self, why, cx);
         }
@@ -1206,7 +1206,7 @@ impl Run {
             .update(cx, |e, cx| e.save_all_then(move |_, cx| run.update(cx, |r, cx| r.steps(config, 0, job, cx)), cx));
     }
 
-    fn supported(&self, config: &RunConfig, depth: usize) -> Result<(), String> {
+    fn supported(&self, config: &RunConfig, debug: bool, depth: usize) -> Result<(), String> {
         let name = &config.name;
         if depth > 8 {
             return Err(format!("The compound '{name}' includes itself."));
@@ -1217,7 +1217,9 @@ impl Run {
                 step.kind
             ));
         }
-        if let Some(why) = runtypes::unavailable(&config.kind, cfg!(windows)) {
+        let root = self.key.as_ref().map(|k| PathBuf::from(&k.0)).unwrap_or_default();
+        let has_sh = || runtypes::finds_sh(config, &root);
+        if let Some(why) = runtypes::unavailable(config, debug, cfg!(windows), has_sh) {
             return Err(why.to_owned());
         }
         if config.kind == "compound" {
@@ -1225,7 +1227,7 @@ impl Run {
                 let member = self.configs.iter().find(|c| &c.id == id);
                 member
                     .ok_or_else(|| format!("A configuration of '{name}' no longer exists."))
-                    .and_then(|m| self.supported(m, depth + 1))?;
+                    .and_then(|m| self.supported(m, debug, depth + 1))?;
             }
         }
         Ok(())
