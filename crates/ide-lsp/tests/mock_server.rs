@@ -6158,15 +6158,39 @@ async fn will_and_did_rename_files_honour_filters() {
     );
 }
 
+/// A missing server, or one Restricted Mode keeps from starting, has nothing to add: the rename
+/// is not incomplete, and Retry could not help.
 #[tokio::test(flavor = "multi_thread")]
-async fn will_rename_files_reports_a_server_that_did_not_start() {
+async fn will_rename_files_skips_servers_that_cannot_start() {
     let h = harness_for("typescript", "ts", &[("vtsls", incremental_caps())], &[]);
     h.launcher.state("vtsls").missing.store(true, Ordering::SeqCst);
     let from = h.root.join("money.ts");
     std::fs::write(&from, "export const one = 1;\n").unwrap();
-    let result = h.mgr.will_rename_files(&[(from, h.root.join("sum.ts"))], Default::default()).await.unwrap();
-    assert_eq!(result.errors, ["vtsls was not ready to update imports"]);
-    assert!(result.servers.is_empty() && result.edit.files.is_empty());
+    let moves = [(from, h.root.join("sum.ts"))];
+    for _ in 0..2 {
+        let result = h.mgr.will_rename_files(&moves, Default::default()).await.unwrap();
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert!(result.servers.is_empty() && result.edit.files.is_empty());
+    }
+    let h = harness(&[("mock", incremental_caps())]);
+    h.mgr.set_execution_allowed(false);
+    let from = h.root.join("util.mk");
+    std::fs::write(&from, "fn util() {}\n").unwrap();
+    let started = std::time::Instant::now();
+    let result = h.mgr.will_rename_files(&[(from, h.root.join("lib.mk"))], Default::default()).await.unwrap();
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(h.launcher.state("mock").launches.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn will_rename_files_reports_a_server_that_started_and_failed() {
+    let h = harness(&[("mock", incremental_caps())]);
+    h.launcher.state("mock").errors.lock().insert("initialize".into(), (-32603, "no workspace".into()));
+    let from = h.root.join("util.mk");
+    std::fs::write(&from, "fn util() {}\n").unwrap();
+    let result = h.mgr.will_rename_files(&[(from, h.root.join("lib.mk"))], Default::default()).await.unwrap();
+    assert_eq!(result.errors, ["mock was not ready to update imports"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
