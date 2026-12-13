@@ -80,7 +80,9 @@ function Start-App([string]$Name, [string]$Main) {
     $log = Join-Path $evidence (($Name -replace '[^A-Za-z0-9]+', '-') + '.log')
     $script:app = Start-Process $exe -ArgumentList "`"$project`" `"$project/src/main.rs`"" -Environment $environment -PassThru `
         -RedirectStandardError $log -RedirectStandardOutput "$log.out"
-    Wait-Case "the window of $Name" { $script:app.MainWindowTitle -like "$Name * OpenIDEA GPUI" -and $script:app.Responding } 60
+    # Checks run inside Wait-Case, whose own $Name would hide this one.
+    $windowTitle = "$Name * OpenIDEA GPUI"
+    Wait-Case "the window of $Name" { $script:app.MainWindowTitle -like $windowTitle -and $script:app.Responding } 60
     $script:main = $script:app.MainWindowHandle
     $null = [CaseWindow]::SetForegroundWindow($script:main)
     Wait-Case 'foreground IDE window' { [CaseWindow]::GetForegroundWindow() -eq $script:main }
