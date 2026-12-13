@@ -595,22 +595,32 @@ const RUBY_TEST_LOADER: &str = include_str!("rake_debug.rb");
 /// The path of [`RUBY_TEST_LOADER`], written once per content: a `-e` script would lose its line breaks to the
 /// `.bat` shims of Windows (`bundle.bat`).
 fn ruby_test_loader() -> Result<String, String> {
+    let dir = dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("openidea").join("ruby");
+    write_ruby_test_loader(&dir).map(|file| file.to_string_lossy().into_owned())
+}
+
+/// Writes [`RUBY_TEST_LOADER`] under `dir` unless it is there; launches that write it at once each use a temporary
+/// file of their own.
+fn write_ruby_test_loader(dir: &Path) -> Result<std::path::PathBuf, String> {
     use std::hash::{Hash, Hasher};
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let mut h = std::collections::hash_map::DefaultHasher::new();
     RUBY_TEST_LOADER.hash(&mut h);
-    let dir = dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("openidea").join("ruby");
     let file = dir.join(format!("rake_debug-{:016x}.rb", h.finish()));
-    if !std::fs::read_to_string(&file).is_ok_and(|t| t == RUBY_TEST_LOADER) {
-        let tmp = file.with_extension(format!("{}.tmp", std::process::id()));
-        std::fs::create_dir_all(&dir)
+    let written = || std::fs::read_to_string(&file).is_ok_and(|t| t == RUBY_TEST_LOADER);
+    if !written() {
+        let write = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = file.with_extension(format!("{}-{write}.tmp", std::process::id()));
+        std::fs::create_dir_all(dir)
             .and_then(|()| std::fs::write(&tmp, RUBY_TEST_LOADER))
             .and_then(|()| std::fs::rename(&tmp, &file))
-            .map_err(|e| {
+            .or_else(|e| {
                 let _ = std::fs::remove_file(&tmp);
-                format!("Could not write the Rake test loader {}: {e}", file.display())
-            })?;
+                if written() { Ok(()) } else { Err(e) }
+            })
+            .map_err(|e| format!("Could not write the Rake test loader {}: {e}", file.display()))?;
     }
-    Ok(file.to_string_lossy().into_owned())
+    Ok(file)
 }
 
 /// `rake` (or `bundle exec rake`) with its task and the rest of its arguments.
@@ -1004,6 +1014,29 @@ mod tests {
         let l = launch(&rc("rake", "bundle", &["exec", "rake", "test", "TEST=test/a_test.rb"], Some("rdbg")));
         assert!(l.args.iter().all(|a| !a.contains(['\n', '\r'])), "{:?}", l.args);
         assert_eq!(std::fs::read_to_string(&l.args[2]).unwrap(), RUBY_TEST_LOADER);
+    }
+
+    /// Launches on a machine without the loader (a new cache folder) write it at once.
+    #[test]
+    fn the_rake_test_loader_is_written_by_launches_at_once_into_a_new_cache_folder() {
+        let cache = tempfile::tempdir().unwrap();
+        let dir = cache.path().join("openidea").join("ruby");
+        let start = std::sync::Barrier::new(16);
+        let written: Vec<_> = std::thread::scope(|scope| {
+            let writers: Vec<_> = (0..16)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        write_ruby_test_loader(&dir)
+                    })
+                })
+                .collect();
+            writers.into_iter().map(|w| w.join().unwrap()).collect()
+        });
+        for file in written {
+            assert_eq!(std::fs::read_to_string(file.unwrap()).unwrap(), RUBY_TEST_LOADER);
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary file left");
     }
 
     /// The names a Rake run passes through its shell reach the debugged Ruby as the run's Ruby gets them: quoted
