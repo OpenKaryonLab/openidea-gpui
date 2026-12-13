@@ -636,6 +636,11 @@ pub fn kotlin_call_edits(
                     .iter()
                     .position(|p| p.name == *n)
                     .ok_or_else(|| format!("a call names `{n}`, which is not a parameter"))?;
+                // Kotlin permits positional arguments after named ones that are still in declaration
+                // order. Advance the cursor or the next argument would overwrite this named argument.
+                if i == position {
+                    position += 1;
+                }
                 given[i] = Some((arg.text.clone(), true));
             }
             // Positional arguments fill the parameters in order; a vararg takes all that follow.
@@ -1304,6 +1309,17 @@ fun main() {
         assert!(text.contains("s.price(\"a\", Item(), 2)"), "{text}");
         assert!(text.contains("s.price(note = \"b\", item = Item())"), "{text}");
         assert!(text.contains("s.price(note = \"c\", item = Item())"), "{text}");
+    }
+
+    #[test]
+    fn positional_arguments_after_an_in_order_named_argument_survive_reordering() {
+        let s = Syntax::new();
+        let f = s.kotlin_function_at(&lang(), SHOP, SHOP.find("price").unwrap()).unwrap();
+        let new =
+            params(&[("note", "String", Some(2), ""), ("item", "Item", Some(0), ""), ("qty", "Int", Some(1), "1")]);
+        let caller = "fun main() { Shop().price(item = Item(), 2, \"paid\") }";
+        let text = calls(caller, "price", None, &f, &new).unwrap();
+        assert_eq!(text, "fun main() { Shop().price(\"paid\", item = Item(), qty = 2) }");
     }
 
     #[test]
