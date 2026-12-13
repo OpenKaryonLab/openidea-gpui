@@ -1,9 +1,9 @@
 //! Git › GitHub Issues. Every request addresses the selected repository and
 //! goes through the same project-account-aware gh transport as pull requests.
 use crate::backend::Backend;
-use crate::theme;
+use crate::theme::{self, metrics};
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::{Disableable as _, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -75,22 +75,63 @@ async fn pages(host: &Host, w: &str, repo: &str, path: &str, cancel: &Cancellati
 /// How many pages of only pull requests one load skips before it stops and offers more.
 const PULL_ONLY_PAGES: u32 = 5;
 
-/// One page of issues in `state`, from `page` on; returns them and the page to load next, if any.
+/// `#12` or `12`: the issue number a search names.
+fn issue_number(query: &str) -> Option<u64> {
+    query.trim().trim_start_matches('#').parse().ok()
+}
+
+fn encode(text: &str) -> String {
+    text.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// GitHub's issue search over the whole repository, in `state` unless that is `all`.
+fn search_request(repo: &str, state: &str, query: &str, page: u32) -> GhApiRequest {
+    let state = if state == "all" { String::new() } else { format!(" state:{state}") };
+    let q = encode(&format!("repo:{repo} is:issue{state} {query}"));
+    GhApiRequest {
+        method: "GET".into(),
+        endpoint: format!("search/issues?q={q}&per_page=100&page={page}"),
+        host: Some("github.com".into()),
+        body: None,
+        paginate: false,
+    }
+}
+
+/// One page of issues in `state`, or of those matching `query`, from `page` on; returns them and the
+/// page to load next, if any.
 async fn issue_page(
     host: &Host,
     w: &str,
     repo: &str,
     state: &str,
+    query: Option<&str>,
     mut page: u32,
     cancel: &CancellationToken,
 ) -> IdeResult<(Vec<Value>, Option<u32>)> {
+    if let Some(n) = query.and_then(issue_number) {
+        let found = api(host, w, request(repo, &format!("/issues/{n}"), "GET", None)).await;
+        let issue = match found {
+            Err(e) if e.message.contains("404") => None,
+            found => Some(found?).filter(|i| i.get("pull_request").is_none()),
+        };
+        return Ok((issue.into_iter().collect(), None));
+    }
     let mut out = Vec::new();
     for _ in 0..PULL_ONLY_PAGES {
         if cancel.is_cancelled() {
             return Err(IdeError::cancelled());
         }
         let route = format!("/issues?state={state}&per_page=100&page={page}");
-        let more = append_page(&mut out, api(host, w, request(repo, &route, "GET", None)).await?)?;
+        let found = match query {
+            Some(query) => api(host, w, search_request(repo, state, query, page)).await?["items"].take(),
+            None => api(host, w, request(repo, &route, "GET", None)).await?,
+        };
+        let more = append_page(&mut out, found)?;
         page += 1;
         if !more {
             return Ok((out, None));
@@ -152,7 +193,11 @@ pub struct Issues {
     triage: bool,
     items: Vec<Value>,
     state: &'static str,
+    /// What the list was searched for on GitHub; `None` lists every issue in `state`.
+    query: Option<String>,
     next: Option<u32>,
+    /// Loaded issues that left the list's state since its last page: the later pages moved up as many places.
+    shifted: u32,
     cancel: CancellationToken,
     selected: Option<u64>,
     comments: Vec<Value>,
@@ -167,7 +212,19 @@ pub struct Issues {
 pub fn open(backend: Backend, window: &mut Window, cx: &mut App) -> Entity<Issues> {
     let page = cx.new(|cx| {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search title, body or #number"));
-        cx.observe(&search, |_, _, cx| cx.notify()).detach();
+        cx.observe(&search, |this: &mut Issues, search, cx| {
+            if this.query.is_some() && search.read(cx).value().trim().is_empty() {
+                this.search_github(cx);
+            }
+            cx.notify()
+        })
+        .detach();
+        cx.subscribe(&search, |this: &mut Issues, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.search_github(cx);
+            }
+        })
+        .detach();
         let mut page = Issues {
             backend,
             remotes: vec![],
@@ -176,7 +233,9 @@ pub fn open(backend: Backend, window: &mut Window, cx: &mut App) -> Entity<Issue
             triage: false,
             items: vec![],
             state: "open",
+            query: None,
             next: None,
+            shifted: 0,
             cancel: CancellationToken::new(),
             selected: None,
             comments: vec![],
@@ -342,15 +401,17 @@ impl Issues {
         if number.is_none() {
             self.items.clear();
             self.next = None;
+            self.shifted = 0;
         }
         let state = self.state;
+        let query = self.query.clone();
         let task = self.backend.call_trusted(cx, move |host, w| async move {
             if let Some(n) = number {
                 let comments = pages(&host, &w, &repo, &format!("/issues/{n}/comments"), &cancel).await?;
                 return Ok((None, comments, None));
             }
             let meta = api(&host, &w, request(&repo, "", "GET", None)).await?;
-            let (items, next) = issue_page(&host, &w, &repo, state, 1, &cancel).await?;
+            let (items, next) = issue_page(&host, &w, &repo, state, query.as_deref(), 1, &cancel).await?;
             Ok((Some((can_post(&meta), can_triage(&meta))), items, next))
         });
         cx.spawn(async move |this, cx| {
@@ -387,9 +448,11 @@ impl Issues {
         let seq = self.seq;
         self.loading = true;
         self.error = None;
-        let state = self.state;
+        let (state, query) = (self.state, self.query.clone());
+        // The first issue not loaded yet moved up by as many places as loaded ones left the list.
+        let page = ((page - 1) * 100).saturating_sub(self.shifted) / 100 + 1;
         let task = self.backend.call_trusted(cx, move |host, w| async move {
-            issue_page(&host, &w, &remote.1, state, page, &cancel).await
+            issue_page(&host, &w, &remote.1, state, query.as_deref(), page, &cancel).await
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -408,6 +471,7 @@ impl Issues {
                             items.into_iter().filter(|i| i["number"].as_u64().is_none_or(|n| !seen.contains(&n))),
                         );
                         this.next = next;
+                        this.shifted = 0;
                     }
                 }
                 cx.notify();
@@ -415,6 +479,19 @@ impl Issues {
             .ok();
         })
         .detach();
+        cx.notify();
+    }
+
+    /// Searches all of the repository's issues on GitHub for the search field's text; an empty field lists them again.
+    fn search_github(&mut self, cx: &mut Context<Self>) {
+        let query = Some(self.search.read(cx).value().trim().to_owned()).filter(|q| !q.is_empty());
+        if self.sending || self.compose.is_some() || query == self.query {
+            return;
+        }
+        self.query = query;
+        if let Some(remote) = self.remote.clone() {
+            self.fetch(remote.1, None, cx);
+        }
         cx.notify();
     }
 
@@ -490,6 +567,9 @@ impl Issues {
                             }
                             Write::Comment(_) => this.comments.push(value),
                             Write::State(n, _) => {
+                                if this.state != "all" && value["state"] != this.state {
+                                    this.shifted += 1;
+                                }
                                 if let Some(old) = this.items.iter_mut().find(|i| i["number"] == n) {
                                     *old = value;
                                 }
@@ -544,13 +624,25 @@ impl Render for Issues {
                     .on_click(cx.listener(|this, _, window, cx| this.compose(true, window, cx))),
             );
         let needle = self.search.read(cx).value().trim().to_lowercase();
+        // GitHub already matched what was searched for; the field filters only what was listed.
+        let searched = self.query.as_ref().is_some_and(|q| q.to_lowercase() == needle);
+        let needle = if searched { String::new() } else { needle };
         let list = div()
             .w(px(326.))
             .flex_none()
             .flex()
             .flex_col()
             .gap_2()
-            .child(Input::new(&self.search).small())
+            .child(div().debug_selector(|| "issues-search".into()).child(Input::new(&self.search).small()))
+            .when(!needle.is_empty() && !searched, |d| {
+                d.child(
+                    div()
+                        .debug_selector(|| "issues-search-hint".into())
+                        .text_size(metrics::fs_small())
+                        .text_color(p.fg_muted)
+                        .child("Filtering loaded issues · Enter searches all of them on GitHub"),
+                )
+            })
             .child(div().flex().gap_1().children(["open", "closed", "all"].into_iter().map(|state| {
                 Button::new(state)
                     .debug_selector(move || format!("issues-state-{state}"))
@@ -717,6 +809,18 @@ mod tests {
         assert!(matches_issue(&items[0], "open", "loss"));
         assert!(!matches_issue(&items[0], "closed", "crash"));
         assert!(matches_issue(&items[0], "all", "#5"));
+    }
+    #[test]
+    fn a_search_names_an_issue_or_asks_github_across_the_repository() {
+        assert_eq!(issue_number("#12"), Some(12));
+        assert_eq!(issue_number("12 crash"), None);
+        let req = search_request("org/repo", "open", "data loss", 2);
+        assert_eq!(req.method, "GET");
+        assert_eq!(
+            req.endpoint,
+            "search/issues?q=repo%3Aorg%2Frepo%20is%3Aissue%20state%3Aopen%20data%20loss&per_page=100&page=2"
+        );
+        assert!(!search_request("org/repo", "all", "x", 1).endpoint.contains("state"));
     }
     #[test]
     fn a_public_repository_takes_issues_and_comments_without_triage_access() {
