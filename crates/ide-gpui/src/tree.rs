@@ -1752,12 +1752,8 @@ impl Tree {
         let task = self.backend.call(cx, {
             let (from, to) = (from.clone(), to.clone());
             move |host, w| async move {
-                if to.exists() {
-                    return Err(ide_core::IdeError::new(
-                        ide_core::error::ErrorKind::AlreadyExists,
-                        format!("{} already exists", to.display()),
-                    ));
-                }
+                // A change of case only, on a disk that ignores case, names the file itself.
+                ide_vfs::validate_rename(&from, &to)?;
                 let list = vec![ide_core::FileMove { from: from.into(), to: to.into() }];
                 let request = ide_core::RequestId::next();
                 ops::refactor::refactor_file_move_edits(&host, &w, request, list).await
@@ -1807,12 +1803,7 @@ impl Tree {
         let task = self.backend.call(cx, {
             let list = vec![ide_core::FileMove { from: from.clone().into(), to: to.clone().into() }];
             move |host, w| async move {
-                if list[0].to.symlink_metadata().is_ok() {
-                    return Err(ide_core::IdeError::new(
-                        ide_core::error::ErrorKind::AlreadyExists,
-                        format!("{} already exists", list[0].to.display()),
-                    ));
-                }
+                ide_vfs::validate_rename(&list[0].from, &list[0].to)?;
                 let edited: Vec<PathBuf> = edit
                     .files
                     .iter()
