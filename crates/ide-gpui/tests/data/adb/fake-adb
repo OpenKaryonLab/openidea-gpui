@@ -5,6 +5,7 @@
 # `devices` adds what `devices-started.txt` holds: the emulator the fake emulator started.
 # `install` succeeds, or prints `install.exit` and fails; `am start` starts the app, `pidof` finds it until
 # `am force-stop`. A call made for the device `ANDROID_SERIAL` names is logged as `[serial] args`.
+# `forward --remove` takes as many seconds as `forward-remove.delay` holds.
 dir=$(dirname "$0")
 echo "${ANDROID_SERIAL:+[$ANDROID_SERIAL] }$*" >> "$dir/calls"
 serial=
@@ -35,7 +36,7 @@ case "$1" in
     # `forward tcp:0 jdwp:<pid>` prints the local port adb chose.
     case "$2" in
       tcp:0) echo 45123 ;;
-      --remove) ;;
+      --remove) [ -f "$dir/forward-remove.delay" ] && sleep "$(cat "$dir/forward-remove.delay")" ;;
       *) echo "fake adb: unexpected forward: $*" >&2; exit 1 ;;
     esac
     ;;

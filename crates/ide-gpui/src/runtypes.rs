@@ -1284,6 +1284,16 @@ pub fn android_errors(q: &Params) -> Vec<(&'static str, &'static str)> {
     errors
 }
 
+/// Why a configuration of `kind` cannot start on this platform. An Android App run's build, install, launch and debug
+/// forward are a POSIX shell script: a Windows IDE has no `sh` to run it, and with Git's the script takes the IDE for
+/// gone at once.
+pub fn unavailable(kind: &str, windows: bool) -> Option<&'static str> {
+    (kind == "android" && windows).then_some(
+        "Android Run and Debug are not available on Windows yet. To debug an app already running on the device, \
+         use Attach Debugger to Android Process.",
+    )
+}
+
 /// The Stop of an Android run as one command line for the platform shell; none for an invalid application ID.
 fn android_stop(package: &str) -> Option<String> {
     if !valid_application_id(package) {
@@ -2066,6 +2076,14 @@ mod tests {
         assert_eq!(apk_dir("debug"), "debug");
         assert_eq!(apk_dir("freeRelease"), "free/release");
         assert_eq!(apk_dir("freeArmDebug"), "freeArm/debug");
+    }
+
+    #[test]
+    fn android_run_and_debug_are_refused_on_windows_with_the_way_to_attach() {
+        let why = unavailable("android", true).expect("refused on Windows");
+        assert!(why.contains("Windows") && why.contains("Attach Debugger to Android Process"), "{why}");
+        assert_eq!(unavailable("android", false), None);
+        assert_eq!(unavailable("shell", true), None);
     }
 
     #[test]

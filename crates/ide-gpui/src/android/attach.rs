@@ -73,17 +73,31 @@ impl Forward {
     fn remove(&self) {
         let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
         if *active {
-            if let Err(e) = adb(&self.serial, &["forward", "--remove", &format!("tcp:{}", self.port)]) {
-                tracing::warn!("could not remove Android JDWP forward: {e}");
-            }
+            remove_forward(&self.serial, self.port);
             *active = false;
         }
     }
 }
 
+fn remove_forward(serial: &str, port: u16) {
+    if let Err(e) = adb(serial, &["forward", "--remove", &format!("tcp:{port}")]) {
+        tracing::warn!("could not remove Android JDWP forward: {e}");
+    }
+}
+
 impl Drop for Forward {
     fn drop(&mut self) {
-        self.remove();
+        // The last owner can be the UI thread (a session the debugger let go of): adb runs on its own thread.
+        let active = self.active.get_mut().unwrap_or_else(|e| e.into_inner());
+        if std::mem::take(active) {
+            let (serial, port) = (std::mem::take(&mut self.serial), self.port);
+            let spawned = std::thread::Builder::new()
+                .name("adb-forward-remove".into())
+                .spawn(move || remove_forward(&serial, port));
+            if let Err(e) = spawned {
+                tracing::warn!("could not remove Android JDWP forward: {e}");
+            }
+        }
     }
 }
 
@@ -103,7 +117,7 @@ pub fn choose(ws: &Workspace, window: &mut Window, cx: &mut Context<Workspace>) 
     if configs.is_empty() {
         return;
     }
-    let serial = ws.logcat().read(cx).serial().map(str::to_owned);
+    let serial = ws.logcat().read(cx).android_serial().map(str::to_owned);
     let task = ws.backend().call_trusted(cx, move |_, _| async move {
         ops::blocking(move || {
             let serial = match serial {
@@ -114,7 +128,7 @@ pub fn choose(ws: &Workspace, window: &mut Window, cx: &mut Context<Workspace>) 
                         return Err(IdeError::unavailable("No Android device connected."));
                     };
                     if devices.next().is_some() {
-                        return Err(IdeError::unavailable("Choose a device in Logcat first."));
+                        return Err(IdeError::unavailable("Choose an Android device in Logcat first."));
                     }
                     d.serial
                 }

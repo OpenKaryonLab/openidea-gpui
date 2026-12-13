@@ -30,7 +30,7 @@ fn fake() -> &'static Path {
 fn lock() -> MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
     let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    for name in ["calls", "install.exit", "app-running"] {
+    for name in ["calls", "install.exit", "app-running", "forward-remove.delay"] {
         let _ = std::fs::remove_file(fake().join(name));
     }
     guard
@@ -403,4 +403,45 @@ fn android_attach_lists_jdwp_only_and_detaches_without_stopping_the_existing_app
     });
     assert!(fake().join("app-running").exists(), "detach should leave the app running");
     assert!(!calls().iter().any(|line| line.contains("am start ") || line.contains(" install ")));
+}
+
+#[gpui_kit::test]
+fn android_attach_does_not_point_adb_at_the_simulator_logcat_watches(cx: &mut TestAppContext) {
+    use ide_gpui::android::attach;
+    let _guard = lock();
+    let mut rig = project(cx);
+    detected(&mut rig);
+    let logcat = rig.ws.read_with(&rig.cx, |w, _| w.logcat());
+    rig.cx.update(|_, cx| logcat.update(cx, |l, cx| l.select(Some("ios:SIM-UDID".into()), cx)));
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| attach::choose(w, window, cx)));
+    let ws = rig.ws.clone();
+    let notice = move |cx: &mut gpui_kit::VisualTestContext| {
+        let log =
+            ws.read_with(cx, |w, cx| w.overlay().read(cx).log().iter().map(|e| e.text.clone()).collect::<Vec<_>>());
+        log.into_iter().find(|t| t.contains("Logcat") || t.contains("adb"))
+    };
+    let shown = notice.clone();
+    rig.until("why there is nothing to attach to", move |cx| shown(cx).is_some());
+    assert!(!calls().iter().any(|c| c.contains("ios:")), "adb was given the simulator: {:#?}", calls());
+    // Two Android devices are online: the simulator Logcat watches chooses none of them.
+    assert_eq!(notice(&mut rig.cx).as_deref(), Some("Choose an Android device in Logcat first."));
+}
+
+#[test]
+fn dropping_a_jdwp_forward_does_not_wait_for_adb() {
+    use ide_gpui::android::attach;
+    let _guard = lock();
+    std::fs::write(fake().join("app-running"), "").unwrap();
+    let forward = attach::Forward::open("emulator-5554".into(), &(4242, "com.example.app".into())).unwrap();
+    std::fs::write(fake().join("forward-remove.delay"), "3").unwrap();
+    let start = std::time::Instant::now();
+    drop(forward);
+    let took = start.elapsed();
+    assert!(took < std::time::Duration::from_secs(1), "the drop waited {took:?} for adb");
+    let removed = "-s emulator-5554 forward --remove tcp:45123".to_owned();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !calls().contains(&removed) {
+        assert!(std::time::Instant::now() < deadline, "the forward was never removed: {:#?}", calls());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }

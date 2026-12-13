@@ -1143,7 +1143,7 @@ impl Run {
         let named = config.extras.params.get("device").map(|d| d.trim().to_owned()).filter(|d| !d.is_empty());
         let serial = named.or_else(|| config.env.get("ANDROID_SERIAL").cloned()).or_else(|| {
             let logcat = self.workspace.upgrade().map(|w| w.read(cx).logcat())?;
-            logcat.read(cx).serial().filter(|s| crate::logcat::simulator_udid(s).is_none()).map(str::to_owned)
+            logcat.read(cx).android_serial().map(str::to_owned)
         });
         if let Some(serial) = serial {
             config.env.insert("ANDROID_SERIAL".into(), serial);
@@ -1200,6 +1200,9 @@ impl Run {
                 "The before launch step '{}' of '{name}' is not supported here yet; it was not started.",
                 step.kind
             ));
+        }
+        if let Some(why) = runtypes::unavailable(&config.kind, cfg!(windows)) {
+            return Err(why.to_owned());
         }
         if config.kind == "compound" {
             for id in &config.extras.compound {
