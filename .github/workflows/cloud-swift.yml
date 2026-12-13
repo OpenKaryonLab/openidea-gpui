@@ -1,11 +1,13 @@
 name: Cloud Swift debug
 # cloud-tests/mac: the Swift package debug test, which read the stop's location before its stack trace had
 # arrived (run 49099721917 failed at the XCTest step, run 49121659608 at the Swift Testing step, both with None).
-# Runs when this file or the test changes.
+# With the stack read, run 49128610688 stopped in swiftpm-testing-helper's fatalError: it was given the bundle,
+# not the binary inside it, to dlopen.
+# Runs when this file, the test or the launch changes.
 on:
   push:
     branches: [openidea/cloud-tests, "cloud-tests/**"]
-    paths: [.github/workflows/cloud-swift.yml, crates/ide-gpui/tests/swift.rs]
+    paths: [.github/workflows/cloud-swift.yml, crates/ide-gpui/tests/swift.rs, crates/ide-gpui/src/swift.rs]
 
 permissions:
   contents: read

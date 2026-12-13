@@ -493,7 +493,9 @@ fn test_launch_on(rc: &RunConfig, cwd: &str, adapter: &str, macos: bool) -> Resu
         extra["env"] = serde_json::json!(env);
     }
     let program = if macos {
-        extra["swiftpm"] = serde_json::json!({ "product": bundle, "buildArgs": build, "argument": BUNDLE_ARG });
+        // As `swift test`: xctest loads the bundle, the Swift Testing helper dlopens the binary inside it.
+        let product = if swift_testing { format!("{bundle}/Contents/MacOS/{name}PackageTests") } else { bundle };
+        extra["swiftpm"] = serde_json::json!({ "product": product, "buildArgs": build, "argument": BUNDLE_ARG });
         if swift_testing {
             args.splice(0..0, ["--test-bundle-path".to_owned(), BUNDLE_ARG.to_owned()]);
             // /usr/bin/swift is a shim; the helper sits beside the selected toolchain.
@@ -810,15 +812,19 @@ func launch() {}"#;
         let l = test_launch_on(&st, &cwd, "lldb-dap", true).unwrap();
         assert_eq!(l.args[..2], ["--test-bundle-path", BUNDLE_ARG]);
         let extra: serde_json::Value = serde_json::from_str(l.extra_json.as_deref().unwrap()).unwrap();
-        assert_eq!(extra["swiftpm"], swiftpm);
-        // The host puts the bundle where the build options put it.
+        // The helper dlopens what follows --test-bundle-path: the bundle's binary, not the bundle.
+        let binary = "TallyPackageTests.xctest/Contents/MacOS/TallyPackageTests";
+        let mut helper = swiftpm.clone();
+        helper["product"] = binary.into();
+        assert_eq!(extra["swiftpm"], helper);
+        // The host puts the binary where the build options put it.
         let mut arguments = serde_json::json!({ "args": l.args });
-        ide_dap::swiftpm::apply(
-            &mut arguments,
-            &swiftpm,
-            Path::new("/tmp/swift-build/release/TallyPackageTests.xctest"),
+        let built = Path::new("/tmp/swift-build/release").join(binary);
+        ide_dap::swiftpm::apply(&mut arguments, &helper, &built);
+        assert_eq!(
+            arguments["args"][1],
+            "/tmp/swift-build/release/TallyPackageTests.xctest/Contents/MacOS/TallyPackageTests"
         );
-        assert_eq!(arguments["args"][1], "/tmp/swift-build/release/TallyPackageTests.xctest");
     }
 
     #[cfg(target_os = "macos")]
