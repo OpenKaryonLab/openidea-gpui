@@ -141,6 +141,18 @@ pub fn inspection_query(rule: &ide_core::inspection_settings::StructuralInspecti
     }
 }
 
+/// The file a structural edit changes: inside the project and not a link. Another spelling of
+/// the same file, such as different letter case on a case-insensitive disk, is that file.
+fn edit_target(root: &Path, file: &Path, rel_path: &str) -> IdeResult<PathBuf> {
+    let path = dunce::canonicalize(file)?;
+    if !path.starts_with(root) || std::fs::symlink_metadata(file)?.file_type().is_symlink() {
+        return Err(ide_core::IdeError::invalid(format!(
+            "{rel_path} no longer resolves to a file inside the project. Run the search again."
+        )));
+    }
+    Ok(path)
+}
+
 /// Prepare the same grouped workspace edit used by refactorings. Check the normalized text
 /// after capturing disk/buffer fingerprints, to cover changes during the search too.
 pub async fn structural_preview(
@@ -152,13 +164,11 @@ pub async fn structural_preview(
     blocking(move || {
         let mut edit = ide_core::WorkspaceEdit::default();
         let root = dunce::canonicalize(&project.root)?;
+        let mut targets = std::collections::BTreeSet::new();
         for file in &files {
-            let path = dunce::canonicalize(&file.path)?;
-            if !path.starts_with(&root) || path != file.path.to_path_buf() {
-                return Err(ide_core::IdeError::invalid(format!(
-                    "{} no longer resolves to a file inside the project. Run the search again.",
-                    file.rel_path
-                )));
+            let path = edit_target(&root, &file.path, &file.rel_path)?;
+            if !targets.insert(path.clone()) {
+                continue;
             }
             let edits = file
                 .matches
@@ -421,3 +431,36 @@ ide_command::domain!(
     structural_search,
     structural_validate,
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn structural_edits_accept_another_spelling_of_a_project_file_but_not_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap().join("project");
+        let outside = root.with_file_name("outside");
+        for folder in [root.join("src"), outside.clone()] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let file = root.join("src/A.java");
+        std::fs::write(&file, "class A {}").unwrap();
+        std::fs::write(outside.join("B.java"), "class B {}").unwrap();
+        let target = |path: &Path| edit_target(&root, path, "file");
+        assert_eq!(target(&file).unwrap(), file);
+        assert_eq!(target(&root.join("src/../src/A.java")).unwrap(), file);
+        #[cfg(any(target_os = "macos", windows))]
+        assert_eq!(target(&root.join("SRC/a.JAVA")).unwrap(), file);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(root.join("src"), root.join("alias")).unwrap();
+            symlink(&file, root.join("link.java")).unwrap();
+            symlink(&outside, root.join("out")).unwrap();
+            assert_eq!(target(&root.join("alias/A.java")).unwrap(), file);
+            assert!(target(&root.join("link.java")).is_err());
+            assert!(target(&root.join("out/B.java")).is_err());
+        }
+    }
+}

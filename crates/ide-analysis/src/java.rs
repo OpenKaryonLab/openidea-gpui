@@ -119,8 +119,32 @@ fn type_name(name: &str) -> &str {
     if name.ends_with('>') { name.split('<').next().unwrap_or("").trim() } else { name }
 }
 
-const TYPES: &[&str] = &["class_declaration", "interface_declaration", "record_declaration", "enum_declaration"];
+const TYPES: &[&str] = &[
+    "class_declaration",
+    "interface_declaration",
+    "record_declaration",
+    "enum_declaration",
+    "annotation_type_declaration",
+];
 const METHODS: &[&str] = &["method_declaration", "constructor_declaration"];
+
+/// Parents in which an unbound identifier is read as a value.
+const VALUES: &[&str] = &[
+    "argument_list",
+    "binary_expression",
+    "unary_expression",
+    "assignment_expression",
+    "variable_declarator",
+    "return_statement",
+    "parenthesized_expression",
+    "ternary_expression",
+    "array_access",
+    "cast_expression",
+    "update_expression",
+    "array_initializer",
+    "element_value_pair",
+    "annotation_argument_list",
+];
 
 #[derive(Default)]
 struct Imports {
@@ -128,6 +152,8 @@ struct Imports {
     exact: BTreeMap<String, String>,
     stars: Vec<String>,
     ambiguous: BTreeSet<String>,
+    /// `import static p.T.m` as `(p.T, Some(m))`, `import static p.T.*` as `(p.T, None)`.
+    statics: Vec<(String, Option<String>)>,
 }
 
 impl Imports {
@@ -137,7 +163,14 @@ impl Imports {
             let Some(name) = n.named_child(0).map(|id| text(id, src)) else { continue };
             match n.kind() {
                 "package_declaration" => imports.package = name.to_owned(),
-                "import_declaration" if !text(n, src).starts_with("import static") => {
+                "import_declaration" if text(n, src).starts_with("import static") => {
+                    if text(n, src).contains('*') {
+                        imports.statics.push((name.to_owned(), None));
+                    } else if let Some((ty, member)) = name.rsplit_once('.') {
+                        imports.statics.push((ty.to_owned(), Some(member.to_owned())));
+                    }
+                }
+                "import_declaration" => {
                     if text(n, src).contains('*') {
                         if !imports.stars.iter().any(|star| star == name) {
                             imports.stars.push(name.to_owned());
@@ -171,18 +204,8 @@ impl<'a> Unit<'a> {
         Self { file, source, lines: Lines::new(source), imports: Imports::new(root, source) }
     }
 
-    fn qualified_type(&self, mut declaration: Node<'_>) -> Option<String> {
-        let mut names = Vec::new();
-        loop {
-            names.push(text(declaration.child_by_field_name("name")?, self.source));
-            let Some(owner) = parent(declaration, TYPES) else { break };
-            declaration = owner;
-        }
-        if !self.imports.package.is_empty() {
-            names.push(&self.imports.package);
-        }
-        names.reverse();
-        Some(names.join("."))
+    fn qualified_type(&self, declaration: Node<'_>) -> Option<String> {
+        qualified_type(declaration, self.source, &self.imports.package)
     }
 
     fn step(&self, n: Node<'_>, label: String) -> Step {
@@ -194,6 +217,45 @@ impl<'a> Unit<'a> {
             depth: 0,
         }
     }
+}
+
+fn qualified_type(mut declaration: Node<'_>, src: &str, package: &str) -> Option<String> {
+    let mut names = Vec::new();
+    loop {
+        names.push(text(declaration.child_by_field_name("name")?, src));
+        let Some(owner) = parent(declaration, TYPES) else { break };
+        declaration = owner;
+    }
+    if !package.is_empty() {
+        names.push(package);
+    }
+    names.reverse();
+    Some(names.join("."))
+}
+
+/// Where a pattern or resource variable is visible, when narrower than its block: a
+/// positive `instanceof` in an `if` or `while` condition covers that statement's body,
+/// a switch pattern its case, and a resource its `try` block.
+fn narrow_scope(node: Node<'_>) -> Option<usize> {
+    if node.kind() == "resource" {
+        return parent(node, &["try_with_resources_statement"])?.child_by_field_name("body").map(|b| b.end_byte());
+    }
+    let mut negated = false;
+    let mut n = node;
+    while let Some(p) = n.parent() {
+        match p.kind() {
+            "unary_expression" if p.child_by_field_name("operator").is_some_and(|o| o.kind() == "!") => negated = true,
+            "switch_rule" | "switch_block_statement_group" => return Some(p.end_byte()),
+            "if_statement" | "while_statement" if p.child_by_field_name("condition") == Some(n) => {
+                let body = p.child_by_field_name(if p.kind() == "if_statement" { "consequence" } else { "body" });
+                return body.filter(|_| !negated).map(|b| b.end_byte());
+            }
+            "block" | "class_body" | "lambda_expression" => return None,
+            _ => {}
+        }
+        n = p;
+    }
+    None
 }
 
 struct Declaration {
@@ -208,14 +270,15 @@ struct Declaration {
 pub(crate) struct Bindings {
     imports: Imports,
     locals: BTreeMap<String, Vec<Declaration>>,
-    types: BTreeSet<String>,
+    /// Simple names of the file's types, with their qualified name when unique.
+    types: BTreeMap<String, Option<String>>,
     expressions: BTreeMap<(usize, usize), String>,
 }
 
 impl Bindings {
     fn collect(root: Node<'_>, src: &str, cancel: &CancellationToken) -> Self {
         let mut locals = BTreeMap::<String, Vec<Declaration>>::new();
-        let mut types = BTreeSet::new();
+        let mut types = BTreeMap::<String, Option<String>>::new();
         let mut imports = Imports::new(root, src);
         for node in descendants(root, cancel) {
             if node.kind() == "type_parameter" {
@@ -227,7 +290,8 @@ impl Bindings {
             }
             if TYPES.contains(&node.kind()) {
                 if let Some(id) = node.child_by_field_name("name") {
-                    types.insert(text(id, src).to_owned());
+                    let qualified = qualified_type(node, src, &imports.package);
+                    types.entry(text(id, src).to_owned()).and_modify(|old| *old = None).or_insert(qualified);
                 }
                 continue;
             }
@@ -243,8 +307,14 @@ impl Bindings {
                 "variable_declarator" => {
                     (node.child_by_field_name("name"), node.parent().and_then(|p| p.child_by_field_name("type")))
                 }
-                "formal_parameter" | "enhanced_for_statement" | "catch_formal_parameter" => {
+                "formal_parameter" | "enhanced_for_statement" | "catch_formal_parameter" | "resource" => {
                     (node.child_by_field_name("name"), node.child_by_field_name("type"))
+                }
+                "instanceof_expression" => (node.child_by_field_name("name"), node.child_by_field_name("right")),
+                "record_pattern_component" | "type_pattern" => {
+                    let parts = children(node);
+                    let name = parts.last().copied().filter(|n| n.kind() == "identifier");
+                    (name, parts.first().copied().filter(|_| parts.len() > 1))
                 }
                 _ => continue,
             };
@@ -275,10 +345,11 @@ impl Bindings {
                     .map(|n| type_name(text(n, src)));
             }
             let start = if block.kind() == "class_body" { block.start_byte() } else { name.start_byte() };
+            let end = narrow_scope(node).unwrap_or(block.end_byte());
             locals.entry(text(name, src).into()).or_default().push(Declaration {
                 field: block.kind() == "class_body",
                 at: name.start_byte(),
-                scope: start..block.end_byte(),
+                scope: start..end,
                 ty: ty.map(str::to_owned),
             });
         }
@@ -357,8 +428,8 @@ impl Bindings {
             return None;
         } else if ty.contains('.') {
             known.contains(ty).then(|| ty.to_owned())?
-        } else if self.types.contains(ty) {
-            self.imports.qualified(ty)
+        } else if let Some(local) = self.types.get(ty) {
+            local.clone()?
         } else if let Some(import) = self.imports.exact.get(ty) {
             known.contains(import).then(|| import.clone())?
         } else if known.contains(&self.imports.qualified(ty)) {

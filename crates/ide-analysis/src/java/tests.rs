@@ -195,3 +195,107 @@ fn ambiguous_or_shadowed_java_types_cannot_authorize_replacements() {
         assert_eq!(bindings.matches("x", pos, "java.util.List", &KnownTypes::default()), None, "{source}");
     }
 }
+
+fn flow_labels(src: &str, at: usize, forward: bool) -> (Vec<String>, usize) {
+    let mut report =
+        run(&[("T.java", src)], Analysis::Flow { path: "T.java".into(), caret: Pos::new(0, at as u32), forward });
+    (report.groups.remove(0).steps.into_iter().map(|s| s.label).collect(), report.unresolved)
+}
+
+#[test]
+fn loops_switches_and_try_blocks_join_definitions() {
+    let back = |src: &str| flow_labels(src, src.rfind("return").unwrap(), false).0;
+    let src = "class T { int f(boolean c) {int x=1; while(c) x=2; return x;} }";
+    assert!(["1", "2"].iter().all(|v| back(src).contains(&v.to_string())), "{:?}", back(src));
+    // A read early in the body sees the previous iteration's assignment.
+    let src = "class T { int f(boolean c) {int x=1; int y=0; while(c) {y=x; x=2;} return y;} }";
+    assert!(["0", "1", "2"].iter().all(|v| back(src).contains(&v.to_string())), "{:?}", back(src));
+    let src = "class T { int f(int n) {int s=-1; for(int i=0; i<n; i++) s=i; return s;} }";
+    assert!(["-1", "0", "i++"].iter().all(|v| back(src).contains(&v.to_string())), "{:?}", back(src));
+    let src = "class T { int f(boolean c) {int x=1; do { x=2; } while(c); return x;} }";
+    assert!(back(src).contains(&"2".into()) && !back(src).contains(&"1".into()), "{:?}", back(src));
+    let src = "class T { int f(int k) {int x=1; switch(k) {case 1: x=2; break; default: x=3;} return x;} }";
+    let sources = back(src);
+    assert!(sources.contains(&"2".into()) && sources.contains(&"3".into()) && !sources.contains(&"1".into()));
+    let src = "class T { int f(int k) {int x=1; switch(k) {case 1 -> x=2; case 2 -> x=3;} return x;} }";
+    assert!(["1", "2", "3"].iter().all(|v| back(src).contains(&v.to_string())), "{:?}", back(src));
+    let src = "class T { int f() {int x=1; try { x=2; x=4; } catch (Exception e) { return x; } return 0;} }";
+    let caught = flow_labels(src, src.find("return x").unwrap(), false).0;
+    assert!(["1", "2", "4"].iter().all(|v| caught.contains(&v.to_string())), "{caught:?}");
+    let src = "class T { int f() {int x=1; try { x=2; } finally { x++; } return x;} }";
+    assert!(back(src).contains(&"2".into()) && back(src).contains(&"x++".into()), "{:?}", back(src));
+}
+
+#[test]
+fn array_and_field_reads_lambdas_and_method_references_are_unresolved() {
+    for (src, value) in [
+        ("class T { int f(int[] a) {int y=a[0]; return y;} }", "a[0]"),
+        ("class T { int v; int f() {int y=this.v; return y;} }", "this.v"),
+        ("class T { Object f() {Runnable y=() -> {}; return y;} }", "() -> {}"),
+        ("class T { Object f() {Runnable y=T::f; return y;} }", "T::f"),
+    ] {
+        let (steps, unresolved) = flow_labels(src, src.find("return").unwrap(), false);
+        assert!(steps.iter().any(|s| s.starts_with(value) && s.contains("Unresolved")), "{steps:?}");
+        assert!(unresolved > 0, "{src}");
+    }
+}
+
+#[test]
+fn static_imports_annotations_and_method_references_are_package_dependencies() {
+    let cycle = |a: &str| {
+        let files = [
+            ("A.java", a),
+            ("B.java", "package b; import a.A; public class B { A a; public static int max() { return 1; } }"),
+        ];
+        let report = run(&files, Analysis::Cycles);
+        report.groups.iter().any(|g| g.title.starts_with("Package cycle"))
+    };
+    assert!(cycle("package a; import static b.B.max; class A { int f() { return max(); } }"));
+    assert!(cycle("package a; import static b.B.*; class A { int f() { return max(); } }"));
+    assert!(cycle("package a; @b.B class A {}"));
+    assert!(cycle("package a; import b.B; class A { Object f = (java.util.function.Supplier<Object>) B::new; }"));
+    assert!(!cycle("package a; import static b.B.max; class A { int f() { return 2; } }"));
+    assert!(!cycle("package a; import static b.B.*; class A { int f() { return min(); } int min() { return 0; } }"));
+    let files = [(
+        "A.java",
+        "package a; import static org.junit.Assert.assertTrue; class A { void f() { assertTrue(true); } }",
+    )];
+    assert_eq!(run(&files, Analysis::Cycles).unresolved, 1);
+}
+
+#[test]
+fn annotation_types_nested_types_and_type_parameters_resolve() {
+    let files = [
+        (
+            "A.java",
+            "package a; class A<T> { T value; Inner inner; <U> U pick(U u) { return u; } static class Inner { Deep deep; static class Deep {} } }",
+        ),
+        (
+            "Ann.java",
+            "package a; @interface Ann { @interface Nested {} } @Ann class Use { Ann.Nested n; Inside i; @interface Inside {} }",
+        ),
+    ];
+    let report = run(&files, Analysis::Cycles);
+    let names: Vec<_> = report.groups.iter().flat_map(|g| &g.steps).map(|s| s.label.clone()).collect();
+    assert_eq!(report.unresolved, 0, "{names:?}");
+}
+
+#[test]
+fn pattern_and_resource_variables_shadow_fields() {
+    let src = "import java.util.List; class C { String s; String r; void f(Object o) { \
+        if (o instanceof List s) { s.clear(); } s.clear(); \
+        try (List r = make()) { r.clear(); } r.clear(); \
+        if (o instanceof P(List s)) { s.clear(); } \
+        switch (o) { case List s -> s.clear(); default -> {} } } }";
+    let bindings = Bindings::parse(&Syntax::new(), src, &CancellationToken::new()).unwrap();
+    let check = |nth: usize, name: &str| {
+        let pos = src.match_indices(&format!("{name}.clear")).nth(nth).unwrap().0;
+        bindings.matches(name, pos, "java.util.List", &KnownTypes::default())
+    };
+    assert_eq!(check(0, "s"), Some(true));
+    assert_eq!(check(1, "s"), Some(false));
+    assert_eq!(check(0, "r"), Some(true));
+    assert_eq!(check(1, "r"), Some(false));
+    assert_eq!(check(2, "s"), Some(true));
+    assert_eq!(check(3, "s"), Some(true));
+}
