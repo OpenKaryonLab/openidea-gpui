@@ -584,13 +584,34 @@ fn delve_launch(rc: &RunConfig, cwd: &str) -> LaunchConfig {
 
 /// rdbg starts the command itself (`rdbg -c -- <command> <args>`, through the bundle in a Bundler project): the
 /// host puts the program and its arguments on rdbg's command line (web: the generic launch of `launchConfigFor`).
-fn rdbg_launch(rc: &RunConfig, cwd: &str) -> LaunchConfig {
-    let (command, args) = rake_test_in_process(rc).unwrap_or_else(|| (rc.command.clone(), rc.args.clone()));
-    LaunchConfig { program: Some(resolve_command(&command, cwd)), args, ..base(rc, "rdbg", cwd) }
+fn rdbg_launch(rc: &RunConfig, cwd: &str) -> Result<LaunchConfig, String> {
+    let (command, args) = rake_test_in_process(rc)?.unwrap_or_else(|| (rc.command.clone(), rc.args.clone()));
+    Ok(LaunchConfig { program: Some(resolve_command(&command, cwd)), args, ..base(rc, "rdbg", cwd) })
 }
 
 /// Fixed code only. Rake receives the task name and variables as separate arguments.
 const RUBY_TEST_LOADER: &str = include_str!("rake_debug.rb");
+
+/// The path of [`RUBY_TEST_LOADER`], written once per content: a `-e` script would lose its line breaks to the
+/// `.bat` shims of Windows (`bundle.bat`).
+fn ruby_test_loader() -> Result<String, String> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    RUBY_TEST_LOADER.hash(&mut h);
+    let dir = dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("openidea").join("ruby");
+    let file = dir.join(format!("rake_debug-{:016x}.rb", h.finish()));
+    if !std::fs::read_to_string(&file).is_ok_and(|t| t == RUBY_TEST_LOADER) {
+        let tmp = file.with_extension(format!("{}.tmp", std::process::id()));
+        std::fs::create_dir_all(&dir)
+            .and_then(|()| std::fs::write(&tmp, RUBY_TEST_LOADER))
+            .and_then(|()| std::fs::rename(&tmp, &file))
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                format!("Could not write the Rake test loader {}: {e}", file.display())
+            })?;
+    }
+    Ok(file.to_string_lossy().into_owned())
+}
 
 /// `rake` (or `bundle exec rake`) with its task and the rest of its arguments.
 fn rake_task(rc: &RunConfig) -> Option<(bool, &String, &[String])> {
@@ -618,11 +639,11 @@ fn sibling(launcher: &str, program: &str) -> String {
 /// Rake's TestTask runs the tests in a child Ruby that rdbg does not follow. Keep the task in
 /// charge of file selection and setup, then load the tests in the debugger's Ruby. For RSpec,
 /// run the examples directly as its Rake task does.
-fn rake_test_in_process(rc: &RunConfig) -> Option<(String, Vec<String>)> {
-    let (bundled, task, vars) = rake_task(rc)?;
+fn rake_test_in_process(rc: &RunConfig) -> Result<Option<(String, Vec<String>)>, String> {
+    let Some((bundled, task, vars)) = rake_task(rc) else { return Ok(None) };
     let (tool, mut args) = match task.as_str() {
         "test" => {
-            let mut args = ["-e", RUBY_TEST_LOADER, "--", "test"].map(str::to_owned).to_vec();
+            let mut args = vec![ruby_test_loader()?, "test".to_owned()];
             args.extend_from_slice(vars);
             ("ruby", args)
         }
@@ -633,19 +654,20 @@ fn rake_test_in_process(rc: &RunConfig) -> Option<(String, Vec<String>)> {
                 if let Some(value) = var.strip_prefix("SPEC=") {
                     files = Some(value.to_owned());
                 } else {
-                    options.extend(crate::testtree::rake_words(var.strip_prefix("SPEC_OPTS=")?));
+                    let Some(opts) = var.strip_prefix("SPEC_OPTS=") else { return Ok(None) };
+                    options.extend(crate::testtree::rake_words(opts));
                 }
             }
             options.extend(files);
             ("rspec", options)
         }
-        _ => return None,
+        _ => return Ok(None),
     };
     if bundled {
         args.splice(0..0, ["exec".to_owned(), tool.to_owned()]);
-        Some((rc.command.clone(), args))
+        Ok(Some((rc.command.clone(), args)))
     } else {
-        Some((sibling(&rc.command, tool), args))
+        Ok(Some((sibling(&rc.command, tool), args)))
     }
 }
 
@@ -871,7 +893,7 @@ pub fn launch_config(rc: &RunConfig, root: &str) -> Result<LaunchConfig, String>
         "debugpy" => debugpy_launch(rc, &cwd),
         "js-debug" => js_debug_launch(rc, &cwd),
         "delve" => delve_launch(rc, &cwd),
-        "rdbg" => rdbg_launch(rc, &cwd),
+        "rdbg" => rdbg_launch(rc, &cwd)?,
         other => return Err(format!("Debugging with {other} is not supported yet in this editor.")),
     })
 }
@@ -965,14 +987,23 @@ mod tests {
             Some("rdbg"),
         );
         let l = launch(&one);
+        let loader = ruby_test_loader().unwrap();
         assert_eq!(l.program.as_deref(), Some("bundle"));
-        assert_eq!(l.args[..5], ["exec", "ruby", "-e", RUBY_TEST_LOADER, "--"]);
-        assert_eq!(l.args[5..], ["test", "TEST=test/a_test.rb", "TESTOPTS=--name=A#test_x -v"]);
+        assert_eq!(l.args[..3], ["exec", "ruby", loader.as_str()]);
+        assert_eq!(l.args[3..], ["test", "TEST=test/a_test.rb", "TESTOPTS=--name=A#test_x -v"]);
         let all = launch(&rc("rake", "rake", &["test"], Some("rdbg")));
         assert_eq!(all.program.as_deref(), Some("ruby"));
-        assert_eq!(all.args, ["-e", RUBY_TEST_LOADER, "--", "test"]);
+        assert_eq!(all.args, [loader.as_str(), "test"]);
         let other = launch(&rc("rake", "bundle", &["exec", "rake", "report"], Some("rdbg")));
         assert_eq!(other.args, ["exec", "rake", "report"]);
+    }
+
+    /// A Windows `.bat` shim (`bundle.bat`) cuts an argument at its first line break: the loader goes as a file.
+    #[test]
+    fn rdbg_rake_tests_pass_the_loader_as_a_file_without_line_breaks() {
+        let l = launch(&rc("rake", "bundle", &["exec", "rake", "test", "TEST=test/a_test.rb"], Some("rdbg")));
+        assert!(l.args.iter().all(|a| !a.contains(['\n', '\r'])), "{:?}", l.args);
+        assert_eq!(std::fs::read_to_string(&l.args[2]).unwrap(), RUBY_TEST_LOADER);
     }
 
     /// The names a Rake run passes through its shell reach the debugged Ruby as the run's Ruby gets them: quoted
@@ -981,10 +1012,10 @@ mod tests {
     fn rdbg_rake_tests_keep_quoted_options_file_names_and_the_launchers_ruby() {
         let quoted = rc("rake", "rake", &["test", "TESTOPTS=--name='Cart spec#test_total' -v"], Some("rdbg"));
         let l = launch(&quoted);
-        assert_eq!(l.args[l.args.len() - 3..], ["--", "test", "TESTOPTS=--name='Cart spec#test_total' -v"]);
+        assert_eq!(l.args[l.args.len() - 2..], ["test", "TESTOPTS=--name='Cart spec#test_total' -v"]);
         let odd = rc("rake", "rake", &["test", "TEST=test/#{season}_test.rb"], Some("rdbg"));
         let l = launch(&odd);
-        assert_eq!(l.args, ["-e", RUBY_TEST_LOADER, "--", "test", "TEST=test/#{season}_test.rb"]);
+        assert_eq!(l.args, [ruby_test_loader().unwrap().as_str(), "test", "TEST=test/#{season}_test.rb"]);
         let pinned = rc("rake", "/opt/rubies/3.3/bin/rake", &["test", "TEST=test/a_test.rb"], Some("rdbg"));
         assert_eq!(launch(&pinned).program.as_deref(), Some("/opt/rubies/3.3/bin/ruby"));
         let bundle = rc("rake", "/opt/rubies/3.3/bin/bundle", &["exec", "rake", "test"], Some("rdbg"));
