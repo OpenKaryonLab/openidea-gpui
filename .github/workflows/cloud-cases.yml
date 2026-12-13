@@ -41,10 +41,20 @@ jobs:
         with:
           cache-key: ${{ matrix.cache }}
           save-cache: "false"
+      - name: Test tools
+        run: rustup component add rust-analyzer rust-src
       - name: platform_cases
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
             xvfb-run --auto-servernum cargo test --locked -p ide-gpui --test platform_cases
           else
             cargo test --locked -p ide-gpui --test platform_cases
+          fi
+      - name: Remote window cases (unit tests in remote.rs)
+        if: always()
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            xvfb-run --auto-servernum cargo test --locked -p ide-gpui --lib remote::tests
+          else
+            cargo test --locked -p ide-gpui --lib remote::tests
           fi
