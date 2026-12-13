@@ -451,15 +451,17 @@ fn go_to_definition_with_rust_analyzer_opens_the_other_file(cx: &mut TestAppCont
         &[("Cargo.toml", manifest.as_bytes()), ("src/main.rs", main.as_bytes()), ("src/shapes.rs", shapes.as_bytes())],
     );
     rig.trust();
-    let file = rig.project().join("src/main.rs");
+    // Opened under its real path, as intel.rs does: the temporary folder is reached through a link on macOS
+    // (/var -> /private/var) and an 8.3 short name on Windows (RUNNER~1), which the server never sees.
+    let real = std::fs::canonicalize(rig.project()).unwrap();
+    let real = real.to_str().and_then(|p| p.strip_prefix(r"\\?\")).map(std::path::PathBuf::from).unwrap_or(real);
+    let file = real.join("src/main.rs");
     let ws = rig.ws.clone();
     let open = file.clone();
     rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_file(open, None, window, cx)));
     rig.until("the tab", |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some()));
     let view = ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
     let intel = ws.read_with(&rig.cx, |w, _| w.intel().clone());
-    // Diagnostics are kept under the host's canonical path (/private/var on macOS, the long user folder
-    // name on Windows), not the temporary path the test opened.
     let mut last = String::new();
     wait(&mut rig, 300, "rust-analyzer's type error in main.rs", |cx| {
         intel.read_with(cx, |i, _| {
