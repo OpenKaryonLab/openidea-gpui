@@ -70,7 +70,6 @@ fn a_case_only_rename_changes_the_name_on_disk_and_of_the_open_tab(cx: &mut Test
     let ws = rig.ws.clone();
     rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_file(source.clone(), None, window, cx)));
     rig.until("the Readme tab", |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some()));
-    let view = ws.read_with(&rig.cx, |w, cx| w.active_editor(cx).unwrap());
     let tree = ws.read_with(&rig.cx, |w, _| w.tree().clone());
     let overlay = ws.read_with(&rig.cx, |w, _| w.overlay().clone());
     rig.cx.update(|window, cx| {
@@ -79,22 +78,38 @@ fn a_case_only_rename_changes_the_name_on_disk_and_of_the_open_tab(cx: &mut Test
             t.rename_selected(window, cx);
         });
     });
+    assert_eq!(overlay.read_with(&rig.cx, |o, _| o.title().map(str::to_owned)).as_deref(), Some("Rename"));
     let input = overlay.read_with(&rig.cx, |o, _| o.input().cloned().unwrap());
     rig.cx.update(|window, cx| input.update(cx, |s, cx| s.set_value("README.md".to_owned(), window, cx)));
     rig.cx.update(|window, cx| overlay.update(cx, |o, cx| o.choose("Rename", window, cx)));
     let project = rig.project();
     let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
     while names(&project) != ["README.md"] {
+        // No Markdown server on the machine: the IDE asks about the import updates first.
+        if overlay.read_with(&rig.cx, |o, _| o.title() == Some("Import updates incomplete")) {
+            rig.cx.update(|window, cx| overlay.update(cx, |o, cx| o.choose("Rename Anyway", window, cx)));
+        }
         // A case-insensitive file system reports the new name as existing: the rename must not stop there.
-        let said: Vec<String> = overlay.read_with(&rig.cx, |o, _| o.log().iter().map(|e| e.text.clone()).collect());
+        let said: Vec<String> = overlay.read_with(&rig.cx, |o, _| {
+            o.log().iter().map(|e| e.text.clone()).chain(o.title().map(str::to_owned)).chain(o.body().map(str::to_owned)).collect()
+        });
         assert!(std::time::Instant::now() < end, "the file is still {:?}; the IDE said {said:?}", names(&project));
         rig.cx.run_until_parked();
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     assert_eq!(std::fs::read_to_string(project.join("README.md")).unwrap(), "# Notes\n");
-    rig.until("the tab to follow the rename", |cx| {
-        view.read_with(cx, |v, _| v.path.file_name().is_some_and(|n| n == "README.md"))
-    });
+    // The move may close the tab and open it again: the open tabs show the new name only.
+    let tabs = |cx: &mut gpui_kit::VisualTestContext| -> Vec<String> {
+        ws.read_with(cx, |w, cx| {
+            w.editors().read(cx).tabs().iter().map(|v| v.read(cx).path.file_name().unwrap().to_string_lossy().into_owned()).collect()
+        })
+    };
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while tabs(&mut rig.cx) != ["README.md"] {
+        assert!(std::time::Instant::now() < end, "the open tabs are {:?}", tabs(&mut rig.cx));
+        rig.cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }
 
 /// `b/src/main.rs:3` printed by a run whose folder is `a`: the path is not under the run folder, so
