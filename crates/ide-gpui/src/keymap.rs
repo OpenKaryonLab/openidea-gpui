@@ -389,6 +389,8 @@ pub fn bind(cx: &mut App) {
         "ctrl-w",
         "ctrl-h",
         "ctrl-alt-h",
+        "ctrl-left",
+        "ctrl-right",
         "f3",
         "alt-f3",
         "ctrl-0",
