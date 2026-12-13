@@ -334,6 +334,16 @@ impl GitLab {
     /// Only a ticket and public settings go into Git's environment. An SSH
     /// operation doesn't need this broker or the account's trust roots.
     fn git_auth(&self, account: &Account, url: Option<&str>) -> IdeResult<GitAuth> {
+        self.git_auth_with(account, url, false)
+    }
+
+    /// For a Git command that runs the project's hooks: the ticket answers Git's one prompt for
+    /// the repository, which comes before the hooks.
+    fn git_auth_once(&self, account: &Account, url: &str) -> IdeResult<GitAuth> {
+        self.git_auth_with(account, Some(url), true)
+    }
+
+    fn git_auth_with(&self, account: &Account, url: Option<&str>, once: bool) -> IdeResult<GitAuth> {
         use std::io::Write as _;
         let Some(url) = url else { return Ok(GitAuth::default()) };
         let mut parsed = url::Url::parse(url.trim_end_matches('/')).map_err(|_| off_server(url))?;
@@ -365,14 +375,27 @@ impl GitLab {
                 prefixes.push(prefix(&user));
             }
         }
-        let password = ide_ssh::askpass::ScopedPassword::new(
-            prefixes,
-            secret,
-            #[cfg(target_os = "linux")]
-            std::iter::once(ide_vcs::git_http_transport(parsed.scheme() == "https")?)
-                .chain(ide_vcs::git_lfs_program())
-                .collect(),
-        );
+        #[cfg(target_os = "linux")]
+        let transport = ide_vcs::git_http_transport(parsed.scheme() == "https")?;
+        let password = if once {
+            let mut asked = parsed.clone();
+            if user.is_empty() {
+                let _ = asked.set_username("oauth2");
+            }
+            ide_ssh::askpass::ScopedPassword::once(
+                asked.as_str(),
+                secret,
+                #[cfg(target_os = "linux")]
+                transport,
+            )
+        } else {
+            ide_ssh::askpass::ScopedPassword::new(
+                prefixes,
+                secret,
+                #[cfg(target_os = "linux")]
+                std::iter::once(transport).chain(ide_vcs::git_lfs_program()).collect(),
+            )
+        };
         let mut config = vec![
             (format!("credential.{server}.helper"), String::new()),
             (format!("credential.{server}.useHttpPath"), "true".to_owned()),
@@ -654,7 +677,10 @@ pub async fn share(
     if !ide_gitlab::repository_url_on(&account.server, &url) {
         return Err(off_server(&url));
     }
-    let auth = host.gitlab.git_auth(&account, Some(&url))?;
+    // The push runs the project's hooks, so its ticket is spent before them. LFS objects, which
+    // Git LFS's pre-push hook would upload, go first with the server's ticket and no hooks.
+    let lfs = host.gitlab.git_auth(&account, Some(&url))?;
+    let auth = host.gitlab.git_auth_once(&account, &url)?;
     let url = auth.url.clone().unwrap_or(url);
     crate::ops::blocking(move || {
         let repo = match existing {
@@ -676,7 +702,13 @@ pub async fn share(
             repo.commit("Initial commit", false, false)?;
         }
         repo.edit_remote(&ide_vcs::RemoteEdit::Add { name: remote.clone(), url })?;
-        repo.push_upstream_with_env(&remote, &branch, auth.env(), &cancel, &on_output)
+        let mut env = auth.env().to_vec();
+        if repo.uses_lfs() {
+            repo.push_lfs_objects_with_env(&remote, &branch, lfs.env(), &cancel, &on_output)?;
+            env.push(("GIT_LFS_SKIP_PUSH".into(), "1".into()));
+        }
+        drop(lfs);
+        repo.push_upstream_with_env(&remote, &branch, &env, &cancel, &on_output)
     })
     .await?;
     Ok(created)
@@ -1407,6 +1439,267 @@ echo "$result" > .git/hook-config
         let err = share(&host, "main", request("app", "gitlab"), CancellationToken::new(), |_| {}).await.unwrap_err();
         assert!(err.message.contains("has already been taken"), "{}", err.message);
         assert!(!git(&project, &["remote"]).contains("gitlab"));
+    }
+
+    /// A server that asks for `auth` on Git's smart HTTP (through `git http-backend` on the bare
+    /// repositories under `root`) and on a minimal LFS API, and creates projects as `created`.
+    #[cfg(unix)]
+    async fn git_server(
+        listener: tokio::net::TcpListener,
+        root: PathBuf,
+        created: String,
+        auth: String,
+        uploaded: std::sync::Arc<parking_lot::Mutex<Vec<String>>>,
+    ) {
+        use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        while let Ok((stream, _)) = listener.accept().await {
+            let (root, created, auth, uploaded, server) =
+                (root.clone(), created.clone(), auth.clone(), uploaded.clone(), server.clone());
+            tokio::spawn(async move {
+                let mut stream = tokio::io::BufReader::new(stream);
+                let mut head = Vec::new();
+                loop {
+                    let mut line = String::new();
+                    if stream.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    if line == "\r\n" {
+                        break;
+                    }
+                    head.push(line.trim_end().to_owned());
+                }
+                let mut start = head[0].split(' ');
+                let (method, target) = (start.next().unwrap().to_owned(), start.next().unwrap().to_owned());
+                let headers: std::collections::HashMap<String, String> = head[1..]
+                    .iter()
+                    .filter_map(|l| l.split_once(": "))
+                    .map(|(k, v)| (k.to_ascii_lowercase(), v.to_owned()))
+                    .collect();
+                if headers.get("expect").is_some_and(|v| v == "100-continue") {
+                    stream.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await.unwrap();
+                }
+                let mut body = Vec::new();
+                if let Some(length) = headers.get("content-length").and_then(|n| n.parse().ok()) {
+                    body.resize(length, 0);
+                    stream.read_exact(&mut body).await.unwrap();
+                } else if headers.get("transfer-encoding").is_some_and(|v| v == "chunked") {
+                    loop {
+                        let mut size = String::new();
+                        stream.read_line(&mut size).await.unwrap();
+                        let size = usize::from_str_radix(size.trim(), 16).unwrap();
+                        let mut chunk = vec![0; size + 2];
+                        stream.read_exact(&mut chunk).await.unwrap();
+                        if size == 0 {
+                            break;
+                        }
+                        body.extend_from_slice(&chunk[..size]);
+                    }
+                }
+                let (path, query) = target.split_once('?').unwrap_or((&target, ""));
+                let json = |status, value: serde_json::Value| {
+                    (
+                        status,
+                        vec![("Content-Type".to_owned(), "application/vnd.git-lfs+json".to_owned())],
+                        value.to_string().into_bytes(),
+                    )
+                };
+                let (status, response_headers, response) = if path == "/api/v4/projects" {
+                    (201, vec![("Content-Type".to_owned(), "application/json".to_owned())], created.into_bytes())
+                } else if headers.get("authorization") != Some(&auth) {
+                    (401, vec![("WWW-Authenticate".to_owned(), "Basic realm=\"GitLab\"".to_owned())], Vec::new())
+                } else if path.ends_with("/info/lfs/locks/verify") {
+                    json(200, serde_json::json!({ "ours": [], "theirs": [] }))
+                } else if path.ends_with("/info/lfs/objects/batch") {
+                    let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    let objects: Vec<_> = request["objects"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|o| {
+                            let href = format!("{server}/upload/{}", o["oid"].as_str().unwrap());
+                            let upload = serde_json::json!({ "href": href, "header": { "Authorization": auth } });
+                            serde_json::json!({ "oid": o["oid"], "size": o["size"], "actions": { "upload": upload } })
+                        })
+                        .collect();
+                    json(200, serde_json::json!({ "transfer": "basic", "objects": objects }))
+                } else if let Some(oid) = path.strip_prefix("/upload/") {
+                    uploaded.lock().push(oid.to_owned());
+                    (200, Vec::new(), Vec::new())
+                } else {
+                    let mut cgi = tokio::process::Command::new("git");
+                    cgi.arg("http-backend")
+                        .env("GIT_PROJECT_ROOT", &root)
+                        .env("GIT_HTTP_EXPORT_ALL", "1")
+                        .env("REMOTE_USER", "oauth2")
+                        .env("REQUEST_METHOD", &method)
+                        .env("PATH_INFO", path)
+                        .env("QUERY_STRING", query)
+                        .env("CONTENT_TYPE", headers.get("content-type").map_or("", String::as_str))
+                        .env("CONTENT_LENGTH", body.len().to_string())
+                        .stdin(std::process::Stdio::piped())
+                        .stdout(std::process::Stdio::piped())
+                        .stderr(std::process::Stdio::null());
+                    if let Some(encoding) = headers.get("content-encoding") {
+                        cgi.env("HTTP_CONTENT_ENCODING", encoding);
+                    }
+                    let mut child = cgi.spawn().unwrap();
+                    let mut stdin = child.stdin.take().unwrap();
+                    tokio::spawn(async move { stdin.write_all(&body).await });
+                    let out = child.wait_with_output().await.unwrap().stdout;
+                    let split = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+                    let mut status = 200;
+                    let mut cgi_headers = Vec::new();
+                    for line in String::from_utf8_lossy(&out[..split]).lines() {
+                        let (key, value) = line.split_once(": ").unwrap();
+                        if key.eq_ignore_ascii_case("Status") {
+                            status = value.split(' ').next().unwrap().parse().unwrap();
+                        } else {
+                            cgi_headers.push((key.to_owned(), value.to_owned()));
+                        }
+                    }
+                    (status, cgi_headers, out[split + 4..].to_vec())
+                };
+                let mut reply =
+                    format!("HTTP/1.1 {status} Reply\r\nContent-Length: {}\r\nConnection: close\r\n", response.len());
+                for (key, value) in response_headers {
+                    reply.push_str(&format!("{key}: {value}\r\n"));
+                }
+                reply.push_str("\r\n");
+                let stream = stream.get_mut();
+                let _ = stream.write_all(reply.as_bytes()).await;
+                let _ = stream.write_all(&response).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    }
+
+    /// Share's push runs the project's pre-push hook, which cannot authenticate as the account,
+    /// and the branch's LFS objects reach the server all the same.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn share_uploads_lfs_objects_and_no_pre_push_hook_authenticates_as_the_account() {
+        use base64::Engine as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        let runs = |program: &str, arg: &str| {
+            std::process::Command::new(program).arg(arg).output().is_ok_and(|out| out.status.success())
+        };
+        if !runs("git-lfs", "version") || !runs("python3", "--version") {
+            eprintln!("git-lfs or python3 is not installed; skipping");
+            return;
+        }
+        use_memory_store();
+        let dir = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(dir.path()).unwrap();
+        let host = Host::new(crate::HostConfig::for_test(&base));
+        let git = |cwd: &Path, args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        let root = base.join("server");
+        let server_repo = root.join("team/app.git");
+        git(&base, &["init", "-q", "--bare", server_repo.to_str().unwrap()]);
+        let project = base.join("app");
+        std::fs::create_dir_all(&project).unwrap();
+        git(&project, &["init", "-q", "-b", "main"]);
+        git(&project, &["lfs", "install", "--local"]);
+        git(&project, &["lfs", "track", "*.bin"]);
+        std::fs::write(project.join("model.bin"), "weights\n").unwrap();
+        git(&project, &["add", "-A"]);
+        git(&project, &["commit", "-qm", "first"]);
+        let oid = git(&project, &["lfs", "ls-files", "-l"]).split(' ').next().unwrap().to_owned();
+        // Git LFS's hook, then a check whether the hook can reach the repository as the account.
+        let hook = project.join(".git/hooks/pre-push");
+        let mut script = std::fs::read_to_string(&hook).unwrap();
+        script.push_str(
+            "if git ls-remote \"$2\" >/dev/null 2>&1; then echo authenticated; else echo refused; fi > .git/hook-result\n",
+        );
+        std::fs::write(&hook, script).unwrap();
+        host.trust.inherit(&project).unwrap();
+        host.open_project("main", &project).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let created = format!(
+            r#"{{"id":9,"name":"app","path_with_namespace":"team/app","web_url":"{0}/team/app","http_url_to_repo":"{0}/team/app.git","default_branch":"main"}}"#,
+            server
+        );
+        let auth = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("oauth2:glpat-share-secret"));
+        let uploaded = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+        tokio::spawn(git_server(listener, root, created, auth, uploaded.clone()));
+        host.gitlab
+            .save(token_account("a", &server, None), &Credential::Token { token: "glpat-share-secret".into() })
+            .unwrap();
+
+        // The app's askpass helper, as a script the askpass server accepts in its place.
+        let python = std::process::Command::new("python3").args(["-c", "import sys; print(sys.executable)"]).output();
+        let python = PathBuf::from(String::from_utf8(python.unwrap().stdout).unwrap().trim());
+        let helper = base.join("askpass");
+        std::fs::write(
+            &helper,
+            format!(
+                r#"#!{python}
+import json, os, socket, sys
+port = int(os.environ["{port}"])
+ticket = os.environ.get("{scope}")
+prompt = sys.argv[1]
+if sys.platform.startswith("linux") and ticket:
+    s = socket.socket(socket.AF_UNIX)
+    s.connect("\0openidea-git-%d" % port)
+    s.sendall((json.dumps([ticket, prompt]) + "\n").encode())
+else:
+    s = socket.create_connection(("127.0.0.1", port))
+    request = {{"scope": ticket, "token": os.environ.get("{token}", ""), "prompt": prompt}}
+    s.sendall((json.dumps(request) + "\n").encode())
+answer = json.loads(s.makefile().readline() or "{{}}").get("answer")
+if answer is None:
+    sys.exit(1)
+print(answer)
+"#,
+                python = python.display(),
+                port = ide_ssh::askpass::PORT_ENV,
+                scope = ide_core::process::ASKPASS_SCOPE_ENV,
+                token = ide_ssh::askpass::TOKEN_ENV,
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let askpass = ide_ssh::askpass::AskpassServer::start(
+            python,
+            std::sync::Arc::new(|prompt| panic!("asked the user: {}", prompt.prompt)),
+        )
+        .unwrap();
+        struct Installed;
+        impl Drop for Installed {
+            fn drop(&mut self) {
+                ide_vcs::set_askpass_env(Vec::new());
+            }
+        }
+        let mut env = askpass.env();
+        env.retain(|(key, _)| [ide_ssh::askpass::PORT_ENV, ide_ssh::askpass::TOKEN_ENV].contains(&key.as_str()));
+        env.push(("GIT_ASKPASS".into(), helper.display().to_string()));
+        ide_vcs::set_askpass_env(env);
+        let _installed = Installed;
+
+        let request = ShareRequest {
+            account: "a".into(),
+            namespace_id: Some(7),
+            name: "app".into(),
+            visibility: "private".into(),
+            description: String::new(),
+            remote: "origin".into(),
+        };
+        share(&host, "main", request, CancellationToken::new(), |_| {}).await.unwrap();
+        assert_eq!(git(&server_repo, &["rev-parse", "main"]), git(&project, &["rev-parse", "HEAD"]));
+        assert_eq!(*uploaded.lock(), [oid]);
+        let hook = std::fs::read_to_string(project.join(".git/hook-result")).unwrap();
+        assert_eq!(hook.trim(), "refused", "the pre-push hook authenticated as the account");
     }
 
     #[tokio::test]
