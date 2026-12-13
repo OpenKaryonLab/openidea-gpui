@@ -34,6 +34,7 @@ async fn sysroot(rustc: &Path, toolchain: Option<&str>, cwd: &Path, timeout: Dur
         .current_dir(cwd)
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
+    ide_core::process::prepare(command.as_std_mut());
     let out = tokio::time::timeout(timeout, command.output()).await.ok()?.ok()?;
     if !out.status.success() {
         return None;
@@ -82,6 +83,20 @@ fn py_string(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `rustc` is readied like every child (on Windows: no console window): it gets the environment overlay.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_sysroot_probe_runs_prepared() {
+        use std::os::unix::fs::PermissionsExt;
+        ide_core::process::set_env_overlay(vec![("OPENIDEA_TEST_PREPARED".into(), Some("yes".into()))]);
+        let dir = tempfile::tempdir().unwrap();
+        let rustc = dir.path().join("rustc");
+        std::fs::write(&rustc, "#!/bin/sh\necho \"/prepared=$OPENIDEA_TEST_PREPARED\"\n").unwrap();
+        std::fs::set_permissions(&rustc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let found = sysroot(&rustc, None, dir.path(), Duration::from_secs(10)).await;
+        assert_eq!(found, Some(PathBuf::from("/prepared=yes")));
+    }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]

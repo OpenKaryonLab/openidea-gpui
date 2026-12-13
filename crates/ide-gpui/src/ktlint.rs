@@ -100,7 +100,8 @@ fn run_until(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = command.spawn().map_err(|e| IdeError::unavailable(format!("ktlint: {e}")))?;
+    let mut child =
+        ide_core::process::prepare(&mut command).spawn().map_err(|e| IdeError::unavailable(format!("ktlint: {e}")))?;
     let mut stdin = child.stdin.take().ok_or_else(|| IdeError::internal("ktlint: no stdin"))?;
     let input = text.to_owned();
     let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
@@ -282,6 +283,20 @@ impl DocView {
 mod tests {
     use super::*;
     use core::prelude::v1::test;
+
+    /// ktlint is readied like every child (on Windows: no console window): it gets the environment overlay.
+    #[cfg(unix)]
+    #[test]
+    fn ktlint_runs_prepared() {
+        use std::os::unix::fs::PermissionsExt as _;
+        ide_core::process::set_env_overlay(vec![("OPENIDEA_TEST_PREPARED".into(), Some("yes".into()))]);
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("ktlint");
+        std::fs::write(&bin, "#!/bin/sh\ncat > /dev/null\necho \"prepared=$OPENIDEA_TEST_PREPARED\"\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = run(&bin, &dir.path().join("A.kt"), "fun a() = 1\n", &[]).unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "prepared=yes");
+    }
 
     #[test]
     fn reads_the_report_and_the_configuration() {

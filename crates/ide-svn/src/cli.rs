@@ -626,8 +626,10 @@ fn utf8_locale() -> &'static str {
             return "en_US.UTF-8".into();
         }
         // `C.UTF-8` is missing from older glibc: take what is installed.
+        let mut command = Command::new("locale");
+        command.arg("-a");
         let installed =
-            Command::new("locale").arg("-a").output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+            ide_core::process::prepare(&mut command).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
         pick_utf8_locale(&installed.unwrap_or_default()).unwrap_or_else(|| "C.UTF-8".into())
     })
 }

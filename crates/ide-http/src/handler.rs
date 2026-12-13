@@ -151,7 +151,10 @@ async fn run(
     let input =
         serde_json::to_vec(&serde_json::json!({"script":script,"data":{"response":response,"globals":globals}}))
             .map_err(|_| failed)?;
-    let mut child = tokio::process::Command::new(node)
+    let mut command = tokio::process::Command::new(node);
+    // No console window on Windows; the environment it adds is cleared next.
+    ide_core::process::prepare(command.as_std_mut());
+    let mut child = command
         .args(["--max-old-space-size=48", "--disable-proto=throw", "-e", include_str!("handler.js")])
         .env_clear()
         .envs(node_env(vars))

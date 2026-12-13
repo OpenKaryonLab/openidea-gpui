@@ -93,21 +93,15 @@ pub(crate) fn create_dir(path: &Path) -> IdeResult<()> {
     Ok(())
 }
 
-#[cfg(unix)]
-fn same_file(a: &Path, b: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    match (fs::symlink_metadata(a), fs::symlink_metadata(b)) {
-        (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
-        _ => false,
-    }
-}
-
-#[cfg(not(unix))]
-fn same_file(a: &Path, b: &Path) -> bool {
-    match (fs::canonicalize(a), fs::canonicalize(b)) {
-        (Ok(x), Ok(y)) => x == y,
-        _ => false,
-    }
+/// Whether `to` is the directory entry of `from` itself, under another case of its name: both in one folder, the
+/// names differ in case alone, and the folder has no entry of exactly the new name (a file system that ignores case
+/// finds `from` under it). A link and its target, or two hard links, are two entries.
+fn is_case_change(from: &Path, to: &Path) -> bool {
+    let (Some(dir), Some(old), Some(new)) = (from.parent(), from.file_name(), to.file_name()) else { return false };
+    to.parent() == Some(dir)
+        && old != new
+        && old.to_string_lossy().to_lowercase() == new.to_string_lossy().to_lowercase()
+        && fs::read_dir(dir).is_ok_and(|mut entries| entries.all(|e| e.is_ok_and(|e| e.file_name() != new)))
 }
 
 pub(crate) fn validate_rename(from: &Path, to: &Path) -> IdeResult<()> {
@@ -119,7 +113,7 @@ pub(crate) fn validate_rename(from: &Path, to: &Path) -> IdeResult<()> {
     }
     validate_destination(to)?;
     // A case-only rename on a case-insensitive file system sees `to` as existing.
-    if exists(to) && !same_file(from, to) {
+    if exists(to) && !is_case_change(from, to) {
         return Err(already_exists(to));
     }
     Ok(())
