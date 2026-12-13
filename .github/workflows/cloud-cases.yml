@@ -11,7 +11,7 @@ permissions:
 
 concurrency:
   group: cloud-cases-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -96,3 +96,33 @@ jobs:
           git log -1 --format='main at %h %s'
           RUST_TEST_NOCAPTURE=1 CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" \
             cargo test --locked -p ide-gpui --test debug a_real_session_stops_steps_evaluates_and_ends -- --exact
+
+  # vcs_roots::patches_read_and_write_the_requested_repository fails in the Linux workspace job of this
+  # branch (runner Git 2.56) but passed in main's last CI run and passes locally with Git 2.43; the series
+  # does not change ide-vcs/src/patch. This runs it on main and on this branch on the same runner.
+  linux-vcs-roots:
+    name: Linux vcs_roots on main and on this branch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: ci-linux
+          save-cache: "false"
+      - name: This branch
+        run: |
+          git --version
+          cargo test --locked -p ide-host --test vcs_roots patches_read_and_write_the_requested_repository -- --exact
+      - name: main
+        if: always()
+        run: |
+          git fetch --no-tags --depth=1 origin main
+          git worktree add --detach "$RUNNER_TEMP/main" FETCH_HEAD
+          cd "$RUNNER_TEMP/main"
+          git log -1 --format='main at %h %s'
+          CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" \
+            cargo test --locked -p ide-host --test vcs_roots patches_read_and_write_the_requested_repository -- --exact
