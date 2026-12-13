@@ -93,15 +93,22 @@ pub(crate) fn create_dir(path: &Path) -> IdeResult<()> {
     Ok(())
 }
 
-/// Whether `to` is the directory entry of `from` itself, under another case of its name: both in one folder, the
-/// names differ in case alone, and the folder has no entry of exactly the new name (a file system that ignores case
-/// finds `from` under it). A link and its target, or two hard links, are two entries.
-fn is_case_change(from: &Path, to: &Path) -> bool {
-    let (Some(dir), Some(old), Some(new)) = (from.parent(), from.file_name(), to.file_name()) else { return false };
-    to.parent() == Some(dir)
-        && old != new
-        && old.to_string_lossy().to_lowercase() == new.to_string_lossy().to_lowercase()
-        && fs::read_dir(dir).is_ok_and(|mut entries| entries.all(|e| e.is_ok_and(|e| e.file_name() != new)))
+/// Whether `to` is the directory entry of `from` itself: both in one folder (also when one path reaches it through a
+/// link or junction), under the same name, or under another case of it when the folder has no entry of exactly the
+/// new name (a file system that ignores case finds `from` under it). A link and its target, or two hard links, are
+/// two entries.
+fn is_same_entry(from: &Path, to: &Path) -> bool {
+    let (Some(dir), Some(to_dir), Some(old), Some(new)) =
+        (from.parent(), to.parent(), from.file_name(), to.file_name())
+    else {
+        return false;
+    };
+    let one_folder =
+        dir == to_dir || fs::canonicalize(dir).is_ok_and(|d| fs::canonicalize(to_dir).is_ok_and(|t| d == t));
+    one_folder
+        && (old == new
+            || old.to_string_lossy().to_lowercase() == new.to_string_lossy().to_lowercase()
+                && fs::read_dir(dir).is_ok_and(|mut entries| entries.all(|e| e.is_ok_and(|e| e.file_name() != new))))
 }
 
 pub(crate) fn validate_rename(from: &Path, to: &Path) -> IdeResult<()> {
@@ -112,8 +119,9 @@ pub(crate) fn validate_rename(from: &Path, to: &Path) -> IdeResult<()> {
         return Ok(());
     }
     validate_destination(to)?;
-    // A case-only rename on a case-insensitive file system sees `to` as existing.
-    if exists(to) && !is_case_change(from, to) {
+    // `to` also exists when it names `from` itself: a case-only rename on a case-insensitive file system, a path
+    // through an alias of the folder.
+    if exists(to) && !is_same_entry(from, to) {
         return Err(already_exists(to));
     }
     Ok(())
