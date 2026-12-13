@@ -111,6 +111,20 @@ impl Decoder {
                 ordinary.push(b);
                 continue;
             }
+            // ESC not followed by `\` ends a string (ECMA-48): a frame cut short by `head` or Ctrl+C gives way to
+            // the output after it instead of swallowing it until the next terminator.
+            if b != b'\\' && self.pending.len() > 2 && self.pending.last() == Some(&27) {
+                let frame = &self.pending[..self.pending.len() - 1];
+                if [KITTY, ITERM, DCS].iter().any(|r| frame.starts_with(r)) {
+                    let graphics = self.in_graphics();
+                    let mut frame = std::mem::replace(&mut self.pending, vec![27]);
+                    frame.pop();
+                    if !graphics {
+                        ordinary.extend(frame);
+                    }
+                    (self.dropping, self.kitty) = (false, None);
+                }
+            }
             if matches!(b, b'\n' | b'\r') && self.in_graphics() {
                 continue;
             }
@@ -392,9 +406,21 @@ mod tests {
             format!("\x1b]1337;File=inline=1:{head}\n{tail}\x07"),
         ] {
             let (images, plain) = chunks(format!("before{frame}after\r\n").as_bytes());
-            assert_eq!(images, [red.clone()]);
+            assert_eq!(images, std::slice::from_ref(&red));
             assert_eq!(plain, b"beforeafter\r\n");
         }
+    }
+
+    #[test]
+    fn a_cut_off_frame_gives_way_to_the_output_after_it() {
+        let red = "\x1bPq#1;2;100;0;0@\x1b\\";
+        for cut in ["\x1bPq#1;2;100;0;0@@", "\x1b_Ga=T,f=24,s=1,v=1;/wAA/w", "\x1b]1337;File=inline=1:iVBORw0KGgo"] {
+            let (images, plain) = chunks(format!("{cut}\r\n^C\r\n\x1b[32muser$ \x1b[0mls\r\n{red}done").as_bytes());
+            assert_eq!(images.len(), 1, "{cut:?}");
+            assert_eq!(String::from_utf8(plain).unwrap(), "\x1b[32muser$ \x1b[0mls\r\ndone", "{cut:?}");
+        }
+        // A device control string that is not an image reaches the VT engine as it came.
+        assert_eq!(chunks(b"\x1bP$qm\x1b[0mok"), (vec![], b"\x1bP$qm\x1b[0mok".to_vec()));
     }
 
     #[test]
