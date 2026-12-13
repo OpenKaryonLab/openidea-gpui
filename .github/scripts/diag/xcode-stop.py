@@ -16,7 +16,9 @@ variants = {
     "main's unwatch": base[:start] + MAIN_UNWATCH + base[end:],
     "no wait": base.replace('wait "$watcher" 2>/dev/null || :\n', ""),
     "no kill -0 loop": base.replace(base[base.index("for attempt"):base.index("done\nwait") + 5], ""),
-    "no trap - EXIT": base.replace("unwatch() {\ntrap - EXIT\n", "unwatch() {\n"),
+    "before the fix (trap - EXIT, no guard)": base.replace(
+        base[base.index("unwatch() {\n") : base.index("# Reap")], "unwatch() {\ntrap - EXIT\n"
+    ),
 }
 
 def stubs(d):

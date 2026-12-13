@@ -2,7 +2,10 @@ exits=$(mktemp); launched=$(mktemp)
 watch() { xcrun simctl spawn 'U1' log stream --style compact --predicate 'process == "runningboardd" AND (eventMessage CONTAINS "termination reported by launchd" OR eventMessage BEGINSWITH "Now tracking process")' >"$exits" 2>/dev/null & watcher=$!; }
 watch
 unwatch() {
-trap - EXIT
+# Once, though a signal's trap and then EXIT both call it: bash 3.2, macOS's sh, exits with 130 instead of
+# by the signal when the signal's trap removed the EXIT trap.
+[ -z "$unwatched" ] || return 0
+unwatched=1
 # Reap the log reader even if it ignores TERM. Never let cleanup change the run's status.
 kill "$watcher" 2>/dev/null || :
 for attempt in 1 2 3 4 5; do
