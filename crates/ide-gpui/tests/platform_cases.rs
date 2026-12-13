@@ -1,0 +1,304 @@
+//! Cases from the Windows and macOS review that had no test: a CRLF CSV through the data view, a
+//! case-only rename, a run output link among two `main.rs`, Ctrl+F2 for Stop, Ctrl+Left in a terminal,
+//! autosave after a branch switch, unstage of a renamed file. They run on every system (the keymap
+//! ones off macOS); the case-insensitive file systems of macOS and Windows are where the rename matters.
+
+mod common;
+
+use common::rig_with;
+use gpui_kit::{KeyContext, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, TestAppContext};
+
+fn click(rig: &mut common::Rig, selector: &'static str, count: usize) {
+    rig.cx.update(|window, _| window.refresh());
+    rig.cx.run_until_parked();
+    let at = rig.cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} is on screen")).center();
+    for click_count in 1..=count {
+        rig.cx.simulate_event(MouseDownEvent {
+            position: at,
+            button: MouseButton::Left,
+            modifiers: Modifiers::none(),
+            click_count,
+            first_mouse: false,
+        });
+        rig.cx.simulate_event(MouseUpEvent { position: at, button: MouseButton::Left, modifiers: Modifiers::none(), click_count });
+    }
+    rig.cx.run_until_parked();
+}
+
+fn names(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> =
+        std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    names
+}
+
+#[gpui_kit::test]
+fn a_crlf_csv_keeps_its_bytes_through_the_data_view(cx: &mut TestAppContext) {
+    let original: &[u8] = b"id,code\r\n1,\"007\"\r\n2,008\r\n";
+    let mut rig = rig_with(cx, &[("codes.csv", original)]);
+    rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
+    let file = rig.project().join("codes.csv");
+    let ws = rig.ws.clone();
+    rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_file(file.clone(), None, window, cx)));
+    rig.until("the CSV tab", |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some()));
+    let view = ws.read_with(&rig.cx, |w, cx| w.active_editor(cx).unwrap());
+    click(&mut rig, "delimited-Data", 1);
+    rig.cx.dispatch_action(ide_gpui::workspace::SaveAll);
+    rig.cx.run_until_parked();
+    assert_eq!(std::fs::read(&file).unwrap(), original, "showing the data view changed the file");
+
+    click(&mut rig, "data-cell-2-0", 2);
+    let overlay = ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    rig.cx.update(|window, cx| {
+        let area = overlay.read(cx).area().unwrap().clone();
+        area.update(cx, |s, cx| s.set_value("3".to_owned(), window, cx));
+        overlay.update(cx, |o, cx| o.choose("Apply", window, cx));
+    });
+    rig.cx.run_until_parked();
+    rig.until("the edited cell", |cx| view.read_with(cx, |v, _| v.is_dirty()));
+    rig.cx.dispatch_action(ide_gpui::workspace::SaveAll);
+    rig.until("the edited CSV on disk", |cx| !view.read_with(cx, |v, _| v.is_dirty()));
+    // Only the edited field changes: the quoted "007" and every CRLF stay as they were.
+    assert_eq!(String::from_utf8(std::fs::read(&file).unwrap()).unwrap(), "id,code\r\n1,\"007\"\r\n3,008\r\n");
+}
+
+#[gpui_kit::test]
+fn a_case_only_rename_changes_the_name_on_disk_and_of_the_open_tab(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("Readme.md", b"# Notes\n")]);
+    rig.trust();
+    let source = rig.project().join("Readme.md");
+    let ws = rig.ws.clone();
+    rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_file(source.clone(), None, window, cx)));
+    rig.until("the Readme tab", |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some()));
+    let view = ws.read_with(&rig.cx, |w, cx| w.active_editor(cx).unwrap());
+    let tree = ws.read_with(&rig.cx, |w, _| w.tree().clone());
+    let overlay = ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    rig.cx.update(|window, cx| {
+        tree.update(cx, |t, cx| {
+            t.select(source.clone(), cx);
+            t.rename_selected(window, cx);
+        });
+    });
+    let input = overlay.read_with(&rig.cx, |o, _| o.input().cloned().unwrap());
+    rig.cx.update(|window, cx| input.update(cx, |s, cx| s.set_value("README.md".to_owned(), window, cx)));
+    rig.cx.update(|window, cx| overlay.update(cx, |o, cx| o.choose("Rename", window, cx)));
+    let project = rig.project();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while names(&project) != ["README.md"] {
+        // A case-insensitive file system reports the new name as existing: the rename must not stop there.
+        let said: Vec<String> = overlay.read_with(&rig.cx, |o, _| o.log().iter().map(|e| e.text.clone()).collect());
+        assert!(std::time::Instant::now() < end, "the file is still {:?}; the IDE said {said:?}", names(&project));
+        rig.cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(std::fs::read_to_string(project.join("README.md")).unwrap(), "# Notes\n");
+    rig.until("the tab to follow the rename", |cx| {
+        view.read_with(cx, |v, _| v.path.file_name().is_some_and(|n| n == "README.md"))
+    });
+}
+
+/// `b/src/main.rs:3` printed by a run whose folder is `a`: the path is not under the run folder, so
+/// it is looked up by name, and of the two `main.rs` the one whose path ends with it opens (Windows
+/// paths use backslashes).
+#[gpui_kit::test]
+fn a_run_output_link_opens_the_main_rs_its_path_names_among_two(cx: &mut TestAppContext) {
+    let main = b"fn main() {\n    let x = 1;\n    println!(\"{x}\");\n}\n";
+    let mut rig = rig_with(cx, &[("a/src/main.rs", main), ("b/src/main.rs", main)]);
+    rig.trust();
+    let run = rig.ws.read_with(&rig.cx, |w, cx| w.run_bar().read(cx).run().clone());
+    let config = ide_run::RunConfig {
+        id: "test:links".into(),
+        name: "links".into(),
+        kind: "shell".into(),
+        command: "sh".into(),
+        args: vec!["-c".into(), "echo b/src/main.rs:3:5: boom".into()],
+        cwd: Some("a".into()),
+        env: Default::default(),
+        detected: false,
+        is_test: false,
+        debug_adapter: None,
+        allow_parallel: false,
+        extras: Default::default(),
+    };
+    rig.cx.update(|_, cx| run.update(cx, |r, cx| r.start(config, cx)));
+    rig.cx.update(|_, cx| rig.ws.update(cx, |w, cx| w.show_tool(ide_gpui::workspace::ToolId::Run, cx)));
+    let printed = run.clone();
+    rig.until("the printed link", |cx| {
+        printed.read_with(cx, |r, cx| {
+            r.view(0).is_some_and(|v| v.read(cx).text().lines().any(|l| l.starts_with("b/src/main.rs:3")))
+        })
+    });
+    rig.cx.run_until_parked();
+    let (row, view) = run.read_with(&rig.cx, |r, cx| {
+        let v = r.view(0).unwrap().clone();
+        (v.read(cx).text().lines().position(|l| l.starts_with("b/src/main.rs:3")).unwrap(), v)
+    });
+    let at = view.read_with(&rig.cx, |v, _| v.position_of(row, 3));
+    rig.cx.simulate_click(at, Modifiers::default());
+    let ws = rig.ws.clone();
+    rig.until("a main.rs tab", |cx| ws.read_with(cx, |w, cx| w.editors().read(cx).active().is_some()));
+    let opened = ws.read_with(&rig.cx, |w, cx| w.editors().read(cx).active().unwrap().read(cx).path.clone());
+    assert!(opened.ends_with("b/src/main.rs"), "opened {}", opened.display());
+    let line = ws.read_with(&rig.cx, |w, cx| {
+        let v = w.editors().read(cx).active().unwrap().read(cx);
+        let s = v.state.read(cx);
+        ide_gpui::lsp::pos_at(s.text(), s.cursor()).line
+    });
+    assert_eq!(line, 2);
+}
+
+/// Windows and Linux stop the selected run with Ctrl+F2, as the IDE's Windows and Linux keymap does; the
+/// default binding `cmd-f2` is the Windows key there.
+#[cfg(not(target_os = "macos"))]
+#[gpui_kit::test]
+fn ctrl_f2_stops_the_selected_run(cx: &mut TestAppContext) {
+    let action = cx.update(|cx| {
+        ide_gpui::keymap::bind(cx);
+        let stack = [KeyContext::parse("Workspace").unwrap()];
+        let keymap = cx.key_bindings();
+        let (found, _) = keymap.borrow().bindings_for_input(&[Keystroke::parse("ctrl-f2").unwrap()], &stack);
+        found.first().map(|b| b.action().name().to_owned())
+    });
+    assert!(action.as_deref().is_some_and(|n| n.ends_with("StopSelected")), "ctrl-f2 runs {action:?}");
+}
+
+/// In a terminal Ctrl+Left moves the shell's caret a word back (Windows and Linux shells): the
+/// workspace's Ctrl+Left (previous tab) must not take it.
+#[cfg(not(target_os = "macos"))]
+#[gpui_kit::test]
+fn ctrl_left_in_a_terminal_is_left_to_the_shell(cx: &mut TestAppContext) {
+    let action = cx.update(|cx| {
+        ide_gpui::keymap::bind(cx);
+        let stack = [KeyContext::parse("Workspace").unwrap(), KeyContext::parse("Terminal").unwrap()];
+        let keymap = cx.key_bindings();
+        let (found, _) = keymap.borrow().bindings_for_input(&[Keystroke::parse("ctrl-left").unwrap()], &stack);
+        found.first().map(|b| b.action().name().to_owned())
+    });
+    assert!(action.is_none() || action.as_deref().is_some_and(|n| n.ends_with("NoAction")), "ctrl-left in a terminal runs {action:?}");
+}
+
+fn git(dir: &std::path::Path, args: &[&str]) {
+    let out = std::process::Command::new("git").args(args).current_dir(dir).output().unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// A branch switch outside the IDE while a tab has unsaved text, then the window loses the focus: the
+/// autosave must not write the edit made on the old branch over the file of the checked-out branch.
+#[gpui_kit::test]
+fn autosave_after_a_branch_switch_does_not_overwrite_the_checked_out_file(cx: &mut TestAppContext) {
+    let mut rig = common::rig_prepared(cx, &[("a.txt", b"main\n")], false, |dir| {
+        git(dir, &["init", "-q", "-b", "main"]);
+        git(dir, &["config", "user.email", "test@example.com"]);
+        git(dir, &["config", "user.name", "Test"]);
+        git(dir, &["config", "core.autocrlf", "false"]);
+        git(dir, &["add", "a.txt"]);
+        git(dir, &["commit", "-q", "-m", "main"]);
+        git(dir, &["checkout", "-q", "-b", "other"]);
+        std::fs::write(dir.join("a.txt"), "other\n").unwrap();
+        git(dir, &["commit", "-q", "-am", "other"]);
+        git(dir, &["checkout", "-q", "main"]);
+    });
+    rig.trust();
+    let file = rig.project().join("a.txt");
+    let ws = rig.ws.clone();
+    rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_file(file.clone(), None, window, cx)));
+    rig.until("the tab", |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some()));
+    let view = ws.read_with(&rig.cx, |w, cx| w.active_editor(cx).unwrap());
+    rig.cx.update(|window, _| window.activate_window());
+    rig.cx.run_until_parked();
+    let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+    rig.cx.update(|window, cx| state.update(cx, |s, cx| s.insert("edit ".to_owned(), window, cx)));
+    rig.until("the unsaved edit", |cx| view.read_with(cx, |v, _| v.is_dirty()));
+    git(&rig.project(), &["checkout", "-q", "other"]);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "other\n");
+    let seen = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    rig.until("the IDE to see the checkout", |_| std::time::Instant::now() >= seen);
+
+    // Another window takes the focus: Files › Autosave (on by default) saves when the window is left.
+    let (other, _) = rig.cx.update(|_, cx| {
+        gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |_, cx| {
+            gpui_kit::AppContext::new(cx, |_| gpui_kit::Empty)
+        })
+        .unwrap()
+    });
+    other.update(&mut rig.cx, |_, window, _| window.activate_window()).unwrap();
+    rig.cx.run_until_parked();
+    let settled = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    rig.until("the autosave", |_| std::time::Instant::now() >= settled);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "other\n", "the autosave overwrote the checked-out branch's file");
+}
+
+fn git_out(dir: &std::path::Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git").args(args).current_dir(dir).output().unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// Unstage on the row of a staged rename (what the Commit panel passes: the new path), then a commit of
+/// another staged file: the rename stays out of the commit whole, the old file is not deleted in it.
+#[gpui_kit::test]
+fn unstaging_a_renamed_file_then_committing_leaves_the_rename_out(cx: &mut TestAppContext) {
+    let mut rig = common::rig_prepared(cx, &[("a.txt", b"a\n")], false, |dir| {
+        git(dir, &["init", "-q", "-b", "main"]);
+        git(dir, &["config", "user.email", "test@example.com"]);
+        git(dir, &["config", "user.name", "Test"]);
+        git(dir, &["config", "commit.gpgsign", "false"]);
+        git(dir, &["add", "a.txt"]);
+        git(dir, &["commit", "-q", "-m", "first"]);
+        git(dir, &["mv", "a.txt", "b.txt"]);
+        std::fs::write(dir.join("c.txt"), "c\n").unwrap();
+        git(dir, &["add", "c.txt"]);
+    });
+    rig.trust();
+    let git_model = rig.ws.read_with(&rig.cx, |w, cx| w.git_bar().read(cx).git().clone());
+    let wait = |rig: &mut common::Rig, what: &str, done: &dyn Fn(&ide_gpui::git::Git) -> bool| {
+        let g = git_model.clone();
+        rig.until(what, |cx| g.read_with(cx, |g, _| g.busy.is_none() && done(g)));
+    };
+    rig.cx.update(|_, cx| git_model.update(cx, |g, cx| g.refresh(cx)));
+    wait(&mut rig, "the staged rename and c", &|g| g.staged().len() == 2);
+    let renamed = git_model.read_with(&rig.cx, |g, _| {
+        g.changes.iter().find(|c| c.renamed_from.is_some()).map(|c| c.path.0.clone()).expect("a staged rename row")
+    });
+    rig.cx.update(|_, cx| git_model.update(cx, |g, cx| g.unstage(vec![renamed], cx)));
+    wait(&mut rig, "the unstage", &|g| !g.staged().iter().any(|c| c.renamed_from.is_some()));
+    let dir = rig.project();
+    let staged = git_out(&dir, &["diff", "--cached", "--name-status"]);
+    rig.cx.update(|_, cx| git_model.update(cx, |g, cx| g.commit("only c".into(), false, cx)));
+    wait(&mut rig, "the commit", &|g| g.staged().is_empty());
+    let tree = git_out(&dir, &["ls-tree", "--name-only", "HEAD"]);
+    assert!(
+        tree.lines().any(|l| l == "a.txt") && tree.lines().any(|l| l == "c.txt") && !tree.lines().any(|l| l == "b.txt"),
+        "HEAD has {tree:?}; staged before the commit: {staged:?}"
+    );
+}
+
+/// Choose JDK on the Gradle page reached without a search (the filtered "gradle jvm" search is in
+/// settings_window.rs): it opens the SDKs page.
+#[gpui_kit::test]
+fn choose_jdk_from_the_gradle_page_without_a_search_opens_the_sdk_page(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("a.txt", b"a\n")]);
+    rig.cx.update(|_, cx| ide_gpui::settings::pages::no_detected_jdks_for_test(cx));
+    let file = rig.project().join("a.txt");
+    let ws = rig.ws.clone();
+    rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_file(file, None, window, cx)));
+    rig.until("the tab", |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some()));
+    rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
+    let view = ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+    let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+    state.update_in(&mut rig.cx, |s, window, cx| s.focus(window, cx));
+    rig.cx.run_until_parked();
+    rig.cx.simulate_keystrokes("cmd-,");
+    rig.cx.run_until_parked();
+    let settings = rig.cx.update(|_, cx| ide_gpui::settings::dialog_view(cx)).expect("Cmd+, opens Settings");
+    assert!(settings.update(&mut rig.cx, |v, cx| v.select("build.gradle", cx)));
+    rig.cx.update(|window, _| window.refresh());
+    rig.cx.run_until_parked();
+    let choose = rig.cx.debug_bounds("gradle-choose-jdk").expect("Choose JDK is visible without a JDK");
+    rig.cx.simulate_click(choose.center(), Default::default());
+    rig.cx.run_until_parked();
+    rig.cx.update(|window, _| window.refresh());
+    rig.cx.run_until_parked();
+    assert_eq!(settings.read_with(&rig.cx, |v, cx| v.selected(cx)).as_deref(), Some("build.sdks"));
+    assert!(rig.cx.debug_bounds("sdk-download-jdk").is_some(), "the SDKs page is rendered");
+}
