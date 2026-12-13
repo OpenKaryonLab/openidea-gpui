@@ -54,14 +54,25 @@ pub fn remembers(prompt: &str) -> bool {
 struct Password {
     #[cfg(target_os = "linux")]
     transports: Vec<std::path::PathBuf>,
-    prefixes: Vec<String>,
+    scope: Scope,
     secret: String,
+}
+
+enum Scope {
+    /// Each `scheme://user@host[:port]/path/`, how every URL the prompt may name starts.
+    Server(Vec<String>),
+    /// Git's own prompt for one repository, answered once.
+    Once(String),
 }
 
 impl Password {
     /// The answer to Git's or Git LFS's HTTPS prompt for a repository under one of the prefixes.
     fn answer(&self, prompt: &str) -> Option<String> {
         let prompt = prompt.trim();
+        let prefixes = match &self.scope {
+            Scope::Once(exact) => return (prompt == exact).then(|| self.secret.clone()),
+            Scope::Server(prefixes) => prefixes,
+        };
         // Git quotes the URL as 'url': and Git LFS as "url".
         let url = |kind: &str| {
             let rest = prompt.strip_prefix(kind)?;
@@ -70,11 +81,11 @@ impl Password {
                 .or_else(|| rest.strip_prefix('"').and_then(|r| r.strip_suffix('"')))
         };
         if let Some(url) = url("Password for ") {
-            return self.prefixes.iter().any(|prefix| under(prefix, url)).then(|| self.secret.clone());
+            return prefixes.iter().any(|prefix| under(prefix, url)).then(|| self.secret.clone());
         }
         // Git LFS asks for the user name when the URL has none.
         let (scheme, rest) = url("Username for ")?.split_once("://")?;
-        self.prefixes.iter().find_map(|prefix| {
+        prefixes.iter().find_map(|prefix| {
             let user = prefix.split_once("://")?.1.split_once('@')?.0;
             under(prefix, &format!("{scheme}://{user}@{rest}")).then(|| user.to_owned())
         })
@@ -92,8 +103,8 @@ fn under(prefix: &str, url: &str) -> bool {
 static SCOPED: std::sync::LazyLock<Mutex<HashMap<String, Password>>> = std::sync::LazyLock::new(Mutex::default);
 
 /// A password exposed only to one operation's Git HTTPS prompts for repositories
-/// on one server, so its submodules and LFS objects there authenticate too. Git is
-/// run with LC_ALL=C and credential.useHttpPath=true. Dropping the guard on error,
+/// on one server, so its submodules and LFS objects there authenticate too, or once
+/// to Git's prompt for one repository. Git is run with LC_ALL=C and credential.useHttpPath=true. Dropping the guard on error,
 /// cancellation or success revokes the ticket even if Git never asked for it.
 pub struct ScopedPassword(String);
 
@@ -104,16 +115,28 @@ impl ScopedPassword {
         secret: String,
         #[cfg(target_os = "linux")] transports: Vec<std::path::PathBuf>,
     ) -> Self {
+        Self::insert(Password {
+            scope: Scope::Server(prefixes),
+            secret,
+            #[cfg(target_os = "linux")]
+            transports,
+        })
+    }
+
+    /// A password for Git's own prompt for one repository (`user_url`), answered once. Git's
+    /// transport asks before Git runs a hook, so a hook of the operation finds it spent.
+    pub fn once(user_url: &str, secret: String, #[cfg(target_os = "linux")] transport: std::path::PathBuf) -> Self {
+        Self::insert(Password {
+            scope: Scope::Once(format!("Password for '{}':", user_url.trim_end_matches('/'))),
+            secret,
+            #[cfg(target_os = "linux")]
+            transports: vec![transport],
+        })
+    }
+
+    fn insert(password: Password) -> Self {
         let ticket = uuid::Uuid::new_v4().to_string();
-        SCOPED.lock().insert(
-            ticket.clone(),
-            Password {
-                prefixes,
-                secret,
-                #[cfg(target_os = "linux")]
-                transports,
-            },
-        );
+        SCOPED.lock().insert(ticket.clone(), password);
         Self(ticket)
     }
 
@@ -134,7 +157,13 @@ impl Drop for ScopedPassword {
 }
 
 fn scoped_answer(ticket: &str, prompt: &str) -> Option<String> {
-    SCOPED.lock().get(ticket)?.answer(prompt)
+    let mut passwords = SCOPED.lock();
+    let password = passwords.get(ticket)?;
+    let answer = password.answer(prompt)?;
+    if matches!(password.scope, Scope::Once(_)) {
+        passwords.remove(ticket);
+    }
+    Some(answer)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -396,6 +425,30 @@ mod tests {
         assert_eq!(scoped_answer(&unused, &repo), None);
         drop(guard);
         assert_eq!(scoped_answer(&ticket, &repo), None);
+    }
+
+    #[test]
+    fn a_single_use_password_answers_gits_prompt_for_its_repository_once() {
+        let url = "https://oauth2@git.example:8443/gitlab/team/app.git";
+        let guard = ScopedPassword::once(
+            url,
+            "one".into(),
+            #[cfg(target_os = "linux")]
+            "/test/git-remote-http".into(),
+        );
+        let (_, ticket) = guard.env();
+        let prompt = format!("Password for '{url}': ");
+        for wrong in [
+            prompt.replace("app.git", "lib.git"),
+            prompt.replace("app.git", "app.git/info/lfs"),
+            format!("Password for \"{url}\""),
+            format!("Username for \"{}\"", url.replace("oauth2@", "")),
+        ] {
+            assert_eq!(scoped_answer(&ticket, &wrong), None, "{wrong}");
+        }
+        assert_eq!(scoped_answer(&ticket, &prompt).as_deref(), Some("one"));
+        assert_eq!(scoped_answer(&ticket, &prompt), None, "a second request");
+        assert!(!guard.answers(&prompt));
     }
 
     #[test]
