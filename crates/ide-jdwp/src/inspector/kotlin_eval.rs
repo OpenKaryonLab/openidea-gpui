@@ -558,6 +558,11 @@ impl LinkInspector {
     fn special<'a>(&'a self, id: u64, class: &'a str) -> BoxFuture<'a, Result<Option<String>, InspectError>> {
         Box::pin(async move {
             match class {
+                "kotlin.Result" => {
+                    let value = self.object_field(id, "value").await?;
+                    let text = self.show(&value, false).await?;
+                    return Ok(Some(if self.is_failure(&value) { text } else { format!("Success({text})") }));
+                }
                 "kotlin.Result$Failure" => {
                     let exception = self.object_field(id, "exception").await?;
                     return Ok(Some(format!("Failure({})", self.throwable_text(&exception).await?)));
@@ -890,8 +895,10 @@ impl LinkInspector {
             (KValue::List(l), "indices") => {
                 return Ok(KValue::List(Arc::new((0..l.len() as i64).map(KValue::Int).collect())));
             }
-            (_, "isSuccess") => return Ok(KValue::Bool(!self.is_failure(t))),
-            (_, "isFailure") => return Ok(KValue::Bool(self.is_failure(t))),
+            (_, "isSuccess" | "isFailure") => {
+                let failed = self.is_failure(&self.result_value(t).await?);
+                return Ok(KValue::Bool(failed == (name == "isFailure")));
+            }
             _ => {}
         }
         if let KValue::Obj { id, class } = t {
@@ -915,6 +922,14 @@ impl LinkInspector {
             )));
         }
         Err(fail(format!("{} has no property `{name}`", t.type_name())))
+    }
+
+    /// A nullable or generic Result is boxed, unlike a direct local whose value is already unboxed.
+    async fn result_value(&self, value: &KValue) -> Result<KValue, InspectError> {
+        match value {
+            KValue::Obj { id, class } if &**class == "kotlin.Result" => self.object_field(*id, "value").await,
+            _ => Ok(value.clone()),
+        }
     }
 
     fn is_failure(&self, v: &KValue) -> bool {
@@ -1064,18 +1079,22 @@ impl LinkInspector {
                 return Ok(if keep == (name == "takeIf") { r } else { KValue::Null });
             }
             "getOrNull" if args.is_empty() && !matches!(r, KValue::List(_)) && self.as_list(&r).await?.is_none() => {
-                return Ok(if self.is_failure(&r) { KValue::Null } else { r });
+                let value = self.result_value(&r).await?;
+                return Ok(if self.is_failure(&value) { KValue::Null } else { value });
             }
             "exceptionOrNull" => {
+                let r = self.result_value(&r).await?;
                 return match &r {
                     KValue::Obj { id, .. } if self.is_failure(&r) => self.object_field(*id, "exception").await,
                     _ => Ok(KValue::Null),
                 };
             }
             "getOrDefault" if self.as_map(&r).await?.is_none() => {
-                return Ok(if self.is_failure(&r) { arg(0)? } else { r });
+                let value = self.result_value(&r).await?;
+                return Ok(if self.is_failure(&value) { arg(0)? } else { value });
             }
             "getOrThrow" => {
+                let r = self.result_value(&r).await?;
                 return match &r {
                     KValue::Obj { id, .. } if self.is_failure(&r) => {
                         let e = self.object_field(*id, "exception").await?;
