@@ -528,3 +528,24 @@ async fn related_rows_match_binary_keys_shown_as_hex() -> IdeResult<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn related_rows_match_a_blob_key_by_the_type_each_value_is_stored_as() -> IdeResult<()> {
+    let (_tmp, db) = setup().await;
+    let c = CancellationToken::new();
+    for stmt in [
+        "CREATE TABLE tag (id BLOB PRIMARY KEY, name TEXT)",
+        "INSERT INTO tag VALUES ('abc', 'text'), (x'00FF', 'bytes'), (x'6869', 'utf-8 bytes')",
+    ] {
+        db.execute("s1", stmt, 10, &c).await?;
+    }
+    let shown = db.table_page("s1", "main", "tag", None, &[], 0, 10, &c).await?;
+    assert_eq!(shown.result.rows.len(), 3);
+    for row in &shown.result.rows {
+        let key = [CellValue { column: "id".into(), value: row[0].clone() }];
+        let page = db.related_page("s1", "main", "tag", &key, 10).await?;
+        assert_eq!(page.result.rows.len(), 1, "{:?}", row[0]);
+        assert_eq!(page.result.rows[0][1], row[1]);
+    }
+    Ok(())
+}
