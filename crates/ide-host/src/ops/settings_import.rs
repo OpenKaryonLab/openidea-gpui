@@ -73,21 +73,40 @@ pub fn preview(path: &Path) -> IdeResult<Preview> {
             continue;
         }
         let limit = remaining.min(MAX_ENTRY);
-        if entry.size() > limit {
-            return Err(invalid());
-        }
         let mut xml = String::new();
-        entry.take(limit + 1).read_to_string(&mut xml).map_err(|_| invalid())?;
-        if xml.len() as u64 > limit {
-            return Err(invalid());
+        if entry.size() > limit || entry.take(limit + 1).read_to_string(&mut xml).is_err() || xml.len() as u64 > limit {
+            out.skipped.push(format!("{name} (too large or not text)"));
+            continue;
         }
         remaining -= xml.len() as u64;
-        parse(&name, &xml, &mut out)?;
+        // A file is taken whole or not at all.
+        let mut part = Preview::default();
+        if parse(&name, &xml, out.templates.len() + out.skipped.len(), &mut part).is_err() {
+            out.skipped.push(format!("{name} (invalid XML)"));
+            continue;
+        }
+        for (id, keys) in part.shortcuts {
+            let list = out.shortcuts.entry(id).or_default();
+            for k in keys {
+                if !list.contains(&k) {
+                    list.push(k);
+                }
+            }
+        }
+        out.editor.extend(part.editor);
+        out.templates.extend(part.templates);
+        out.skipped.extend(part.skipped);
     }
     Ok(out)
 }
 
-fn parse(path: &str, xml: &str, out: &mut Preview) -> IdeResult<()> {
+/// Only the editor font settings and colour schemes name the editor font; other `options/*.xml`
+/// files (console, terminal, presentation) use the same option names for their own fonts.
+fn font_file(path: &str) -> bool {
+    path == "options/editor-font.xml" || path.starts_with("colors/")
+}
+
+fn parse(path: &str, xml: &str, seen: usize, out: &mut Preview) -> IdeResult<()> {
     let invalid = || IdeError::invalid(format!("Invalid settings XML in {path}."));
     let mut reader = Reader::from_str(xml);
     let mut depth: usize = 0;
@@ -103,7 +122,7 @@ fn parse(path: &str, xml: &str, out: &mut Preview) -> IdeResult<()> {
                 if depth == 0 && std::mem::replace(&mut root, true) {
                     return Err(invalid());
                 }
-                if depth > 64 || out.templates.len() + out.skipped.len() > 8192 {
+                if depth > 64 || seen + out.templates.len() + out.skipped.len() > 8192 {
                     return Err(invalid());
                 }
                 let name = tag.local_name().as_ref().to_owned();
@@ -181,7 +200,7 @@ fn parse(path: &str, xml: &str, out: &mut Preview) -> IdeResult<()> {
                             });
                         }
                     }
-                    "option" => {
+                    "option" if font_file(path) => {
                         let value = attr("value").trim();
                         match attr("name") {
                             "FONT_FAMILY" | "EDITOR_FONT_NAME" | "EDITOR_FONT_FAMILY"
@@ -361,17 +380,50 @@ mod tests {
     }
 
     #[test]
-    fn rejects_broken_xml_or_unsafe_paths() {
+    fn rejects_unsafe_paths_and_skips_broken_or_oversized_xml() {
         let dir = tempfile::tempdir().unwrap();
         let broken = dir.path().join("settings.zip");
         std::fs::write(&broken, "bad").unwrap();
         assert!(preview(&broken).is_err());
-        for (name, xml) in [
-            ("../outside.xml", "<app/>"),
-            ("options/editor.xml", "<unclosed>"),
-            ("options/editor.xml", "<!DOCTYPE xml><app/>"),
-        ] {
-            assert!(preview(archive(&[(name, xml)]).path()).is_err());
+        assert!(preview(archive(&[("../outside.xml", "<app/>")]).path()).is_err());
+        let big = format!("<application>{}</application>", " ".repeat(MAX_ENTRY as usize));
+        let keymap =
+            r#"<keymap><action id="GotoFile"><keyboard-shortcut first-keystroke="control shift N"/></action><bad"#;
+        let plan = preview(
+            archive(&[
+                ("options/a.xml", "<unclosed>"),
+                ("options/b.xml", "<!DOCTYPE xml><app/>"),
+                ("options/c.xml", &big),
+                ("keymaps/k.xml", keymap),
+                ("options/editor-font.xml", r#"<application><option name="FONT_SIZE" value="15"/></application>"#),
+            ])
+            .path(),
+        )
+        .unwrap();
+        assert_eq!(plan.editor["editor.fontSize"], 15.0);
+        assert!(plan.shortcuts.is_empty(), "a broken file is not taken in part");
+        for name in ["options/a.xml", "options/b.xml", "options/c.xml", "keymaps/k.xml"] {
+            assert!(plan.skipped.iter().any(|s| s.starts_with(name)), "{name} is listed");
         }
+    }
+
+    #[test]
+    fn font_keys_come_only_from_the_editor_font_and_schemes() {
+        let font = |size: &str| {
+            format!(
+                r#"<application><component><option name="FONT_SIZE" value="{size}"/><option name="FONT_FAMILY" value="Console {size}"/></component></application>"#
+            )
+        };
+        let (console, terminal) = (font("21"), font("9"));
+        let plan = preview(
+            archive(&[("options/console-font.xml", &console), ("options/terminal-font.xml", &terminal)]).path(),
+        )
+        .unwrap();
+        assert!(plan.editor.is_empty());
+        let scheme = r#"<scheme name="Dark"><option name="EDITOR_FONT_SIZE" value="13"/><option name="EDITOR_FONT_NAME" value="Fira Code"/></scheme>"#;
+        let plan =
+            preview(archive(&[("options/console-font.xml", &console), ("colors/Dark.icls", scheme)]).path()).unwrap();
+        assert_eq!(plan.editor["editor.fontSize"], 13.0);
+        assert_eq!(plan.editor["editor.fontFamily"], "Fira Code");
     }
 }
