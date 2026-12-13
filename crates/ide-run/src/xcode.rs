@@ -199,9 +199,9 @@ fn resolve(reference: &str, container: &Path) -> PathBuf {
 /// itself in [`RESULT_BUNDLE_PARAM`]. `xcodebuild` runs with [`XCODEBUILD_ENV`].
 pub fn prepare_test(config: &mut crate::RunConfig, dir: &Path, bundles: &Path) -> std::io::Result<()> {
     if !config.args.iter().any(|a| a == "-destination")
-        && let Some(udid) = default_simulator(dir)
+        && let Some(destination) = test_destination(dir, config)
     {
-        config.args.extend(["-destination".to_owned(), format!("id={udid}")]);
+        config.args.extend(["-destination".to_owned(), destination]);
     }
     set_xcodebuild_env(&mut config.env);
     if let Some(at) = config.args.iter().position(|a| a == "-resultBundlePath") {
@@ -222,6 +222,31 @@ pub fn prepare_test(config: &mut crate::RunConfig, dir: &Path, bundles: &Path) -
     let bundle = bundles.join(format!("{prefix}-{stamp}.xcresult"));
     config.args.extend(["-resultBundlePath".to_owned(), bundle.to_string_lossy().into_owned()]);
     Ok(())
+}
+
+/// Where `xcodebuild test` of `config` runs: where a run of its scheme builds ([`run_target`]), for the
+/// simulator the toolbar chose ([`SIMULATOR_PARAM`]), so a Mac app's scheme is tested on the Mac. A scheme
+/// without an application keeps the chosen simulator, else the default one.
+fn test_destination(dir: &Path, config: &crate::RunConfig) -> Option<String> {
+    let mut params = config.extras.params.clone();
+    for (flag, key) in [
+        ("-workspace", "container"),
+        ("-project", "container"),
+        ("-scheme", "scheme"),
+        ("-configuration", "configuration"),
+    ] {
+        if let Some(value) = config.args.iter().position(|a| a == flag).and_then(|at| config.args.get(at + 1)) {
+            params.insert(key.to_owned(), value.clone());
+        }
+    }
+    if let Ok((destination, _)) = run_target(dir, &params, &|_| {}, None) {
+        return Some(destination);
+    }
+    match params.get(SIMULATOR_PARAM).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        Some(MAC) => Some(MAC_DESTINATION.to_owned()),
+        Some(udid) => Some(format!("id={udid}")),
+        None => default_simulator(dir).map(|udid| format!("id={udid}")),
+    }
 }
 
 /// The booted iOS simulator, otherwise the first iPhone of the newest iOS runtime. `dir` (inside
@@ -757,6 +782,9 @@ pub fn prepare(dir: &Path, config: &mut crate::RunConfig, progress: Progress) ->
         return Err(IdeError::unavailable(reason));
     }
     let (destination, settings) = run_target(dir, params, progress, None)?;
+    if let Some(why) = debug_unsupported(&destination, params) {
+        return Err(IdeError::unavailable(why));
+    }
     if destination == MAC_DESTINATION {
         let args = build_args(params, Some(MAC_DESTINATION)).map_err(IdeError::invalid)?;
         let executable = mac_executable(&settings).map_err(IdeError::invalid)?;
@@ -809,6 +837,14 @@ pub fn prepare(dir: &Path, config: &mut crate::RunConfig, progress: Progress) ->
     let name = simulators.into_iter().find(|d| d.udid == udid).map_or(udid, |d| d.name);
     config.extras.display = Some(command_line(&args, "", &format!("install & launch {bundle_id} on {name}")));
     Ok(())
+}
+
+/// Why Debug cannot launch `params` at `destination`. A debugger attaches to the app a simulator launch holds and
+/// announces ([`WAIT_FOR_DEBUGGER_PARAM`]); a Mac app runs directly, neither waiting nor announcing its pid.
+fn debug_unsupported(destination: &str, params: &BTreeMap<String, String>) -> Option<&'static str> {
+    let wait = params.get(WAIT_FOR_DEBUGGER_PARAM).is_some_and(|v| !v.trim().is_empty());
+    (wait && destination == MAC_DESTINATION)
+        .then_some("This scheme runs on the Mac, and debugging a macOS app is not supported yet")
 }
 
 /// The command line an Xcode run's console shows in place of its generated script: the
@@ -1342,6 +1378,69 @@ mod tests {
         config.extras.params.insert(RESULT_BUNDLE_PARAM.into(), "/cov/r.xcresult".into());
         prepare_test(&mut config, dir.path(), dir.path()).unwrap();
         assert_eq!(config.args[3..], ["-resultBundlePath", "/cov/r.xcresult"]);
+    }
+
+    #[test]
+    fn a_test_launch_runs_where_a_run_of_its_scheme_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = |platforms: &str, platform: &str| {
+            serde_json::json!([{"buildSettings": {
+                "PRODUCT_TYPE": "com.apple.product-type.application",
+                "SUPPORTED_PLATFORMS": platforms,
+                "PLATFORM_NAME": platform,
+            }}])
+            .to_string()
+        };
+        // Build settings as `xcodebuild -showBuildSettings` gave them: no Xcode runs here.
+        let seed = |scheme: &str, destination: Option<&str>, settings: &str| {
+            let params: BTreeMap<String, String> =
+                [("container", "App.xcodeproj"), ("scheme", scheme)].map(|(k, v)| (k.into(), v.into())).into();
+            let args = [build_args(&params, destination).unwrap(), vec!["-showBuildSettings".into(), "-json".into()]];
+            cached_settings((dir.path().to_path_buf(), args.concat()), project_stamp(dir.path()), || {
+                Ok(settings.to_owned())
+            })
+            .unwrap();
+        };
+        let mac = app("macosx", "macosx");
+        for destination in [None, Some(MAC_DESTINATION), Some("id=PHONE")] {
+            seed("Mac", destination, &mac);
+        }
+        seed("Phone", Some("id=PHONE"), &app("iphoneos iphonesimulator", "iphonesimulator"));
+        let destination = |scheme: &str, simulator: Option<&str>| {
+            let mut config = crate::RunConfig {
+                id: format!("xcode:test:{scheme}"),
+                name: String::new(),
+                kind: "xcode-test".into(),
+                command: "xcodebuild".into(),
+                args: ["test", "-project", "App.xcodeproj", "-scheme", scheme].map(String::from).into(),
+                cwd: None,
+                env: Default::default(),
+                detected: true,
+                is_test: true,
+                debug_adapter: None,
+                allow_parallel: false,
+                extras: Default::default(),
+            };
+            if let Some(simulator) = simulator {
+                config.extras.params.insert(SIMULATOR_PARAM.into(), simulator.into());
+            }
+            prepare_test(&mut config, dir.path(), &dir.path().join("bundles")).unwrap();
+            let at = config.args.iter().position(|a| a == "-destination").expect("a destination");
+            config.args[at + 1].clone()
+        };
+        // Whichever simulator the toolbar shows, a Mac app's scheme is tested on the Mac.
+        assert_eq!(destination("Mac", Some("PHONE")), MAC_DESTINATION);
+        assert_eq!(destination("Mac", None), MAC_DESTINATION);
+        assert_eq!(destination("Phone", Some("PHONE")), "id=PHONE");
+    }
+
+    #[test]
+    fn debug_refuses_a_mac_app_instead_of_running_it_without_a_debugger() {
+        let mut params = BTreeMap::new();
+        assert_eq!(debug_unsupported(MAC_DESTINATION, &params), None);
+        params.insert(WAIT_FOR_DEBUGGER_PARAM.to_owned(), "true".to_owned());
+        assert!(debug_unsupported(MAC_DESTINATION, &params).is_some_and(|why| why.contains("macOS")));
+        assert_eq!(debug_unsupported("id=PHONE", &params), None);
     }
 
     #[test]

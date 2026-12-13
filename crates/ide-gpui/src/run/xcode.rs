@@ -4,7 +4,7 @@ use super::*;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{Sizable as _, button::ButtonVariants as _};
 use ide_run::simulator::{AVAILABLE, IosSimulator};
-use ide_run::xcode::{MAC, MAC_DESTINATION, SIMULATOR_PARAM};
+use ide_run::xcode::{MAC, SIMULATOR_PARAM};
 
 #[derive(Default)]
 pub(super) struct Destinations {
@@ -35,18 +35,12 @@ impl Destinations {
 
     pub(super) fn apply(&self, config: &mut RunConfig) {
         let Some(id) = self.active() else { return };
-        match config.kind.as_str() {
-            "xcode" | ide_run::xcode_clean::KIND => {
-                let configured = config.extras.params.entry(SIMULATOR_PARAM.into()).or_default();
-                if configured.trim().is_empty() {
-                    *configured = id.to_owned();
-                }
+        // A test, too, runs where its scheme does: the host resolves the destination as for a run.
+        if matches!(config.kind.as_str(), "xcode" | "xcode-test" | ide_run::xcode_clean::KIND) {
+            let configured = config.extras.params.entry(SIMULATOR_PARAM.into()).or_default();
+            if configured.trim().is_empty() {
+                *configured = id.to_owned();
             }
-            "xcode-test" if !config.args.iter().any(|a| a == "-destination") => {
-                let target = if id == MAC { MAC_DESTINATION.to_owned() } else { format!("id={id}") };
-                config.args.extend(["-destination".into(), target]);
-            }
-            _ => {}
         }
     }
 }
@@ -648,10 +642,18 @@ mod tests {
         choices.preferred = Some(MAC.into());
         choices.apply(&mut c);
         assert_eq!(c.extras.params[SIMULATOR_PARAM], "My Phone", "an explicit configuration wins");
-        c.kind = "xcode-test".into();
-        choices.apply(&mut c);
-        choices.apply(&mut c);
-        assert_eq!(c.args, ["-destination", MAC_DESTINATION]);
+        let mut test = command(Path::new("."), "xcodebuild", &[]);
+        test.kind = "xcode-test".into();
+        choices.apply(&mut test);
+        choices.apply(&mut test);
+        assert_eq!(test.extras.params[SIMULATOR_PARAM], MAC);
+        assert!(test.args.is_empty(), "the host picks the destination: {:?}", test.args);
+        choices.preferred = None;
+        let mut test = command(Path::new("."), "xcodebuild", &[]);
+        test.kind = "xcode-test".into();
+        choices.apply(&mut test);
+        assert_eq!(test.extras.params[SIMULATOR_PARAM], "iPad Pro");
+        assert!(test.args.is_empty(), "the host resolves where the scheme runs: {:?}", test.args);
     }
 
     #[test]
