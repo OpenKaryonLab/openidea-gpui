@@ -949,6 +949,8 @@ fn asked(rig: &mut Rig) -> (bool, Vec<&'static str>) {
     std::thread::sleep(std::time::Duration::from_millis(300));
     rig.cx.run_until_parked();
     let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    // The git work before the question can take longer than that (on Windows): every caller expects one.
+    rig.until("the question", |cx| overlay.read_with(cx, |o, _| o.is_open()));
     overlay.read_with(&rig.cx, |o, _| (o.is_open(), o.labels()))
 }
 
