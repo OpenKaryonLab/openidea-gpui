@@ -957,10 +957,10 @@ fn a_jvm_configuration_keeps_its_jre_when_saved(cx: &mut TestAppContext) {
     let mut rig = rig(cx);
     rig.trust();
     let args = ["-cp", "${classpath}", "a.B"];
-    saved(
-        &mut rig,
-        java("application", &args, &[("mainClass", "a.B"), ("classpath", "${classpath}"), ("jre", "/jdk17")]),
-    );
+    let mut app = java("application", &args, &[("mainClass", "a.B"), ("classpath", "${classpath}"), ("jre", "/jdk17")]);
+    // What the form writes for a JRE home: `bin/java.exe` on Windows.
+    app.command = format!("/jdk17/bin/java{}", std::env::consts::EXE_SUFFIX);
+    saved(&mut rig, app);
     let before = run_toml(&rig);
     let form = open_form(&mut rig, false);
     rename_and_save(&mut rig, &form, "Jvm 2");
