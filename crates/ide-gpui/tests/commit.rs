@@ -92,11 +92,13 @@ fn the_tree_has_groups_folders_and_ticks_that_choose_the_commit(cx: &mut TestApp
     let keys = panel.read_with(&rig.cx, |p, _| p.visible());
     assert!(keys.iter().any(|(k, d, _)| k == "list:default" && *d == 0), "{keys:?}");
     assert!(keys.iter().any(|(k, d, _)| k.starts_with("dir:list:unversioned:sub") && *d == 1), "{keys:?}");
-    assert!(keys.iter().any(|(k, d, _)| k.ends_with("sub/c.txt") && *d == 2), "{keys:?}");
+    // The file rows are keyed by the file's path, with the platform's separator.
+    let c_txt = Path::new("sub").join("c.txt").display().to_string();
+    assert!(keys.iter().any(|(k, d, _)| k.ends_with(&c_txt) && *d == 2), "{keys:?}");
     assert_eq!(ticked(&rig, &panel, "b.txt"), Some(true), "a staged file starts ticked");
     assert_eq!(ticked(&rig, &panel, "a.txt"), Some(true), "a changed tracked file starts ticked");
     assert_eq!(ticked(&rig, &panel, "n.txt"), Some(false), "an unversioned file is opt-in");
-    assert_eq!(ticked(&rig, &panel, "sub/c.txt"), Some(false));
+    assert_eq!(ticked(&rig, &panel, &c_txt), Some(false));
 
     let at = bounds(&mut rig, "commit-collapse-all").center();
     rig.cx.simulate_click(at, Modifiers::none());

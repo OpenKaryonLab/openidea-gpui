@@ -241,8 +241,8 @@ mod tests {
         assert_eq!(traces, [("Stack trace", 2), ("Address 0x4e1c0a8 is 0 bytes after a block of size 8 alloc'd", 1)]);
         let top = &read.traces[0].frames[0];
         assert_eq!(
-            (top.index, top.function.as_str(), top.file.as_deref(), top.line, top.module.as_deref()),
-            (0, "read_past(int*)", Some("/p/main.cpp"), Some(5), Some("/p/build/app"))
+            (top.index, top.function.as_str(), top.file.as_deref().map(Path::new), top.line, top.module.as_deref()),
+            (0, "read_past(int*)", Some(Path::new("/p/main.cpp")), Some(5), Some("/p/build/app"))
         );
         let malloc = &read.traces[1].frames[0];
         assert_eq!((malloc.function.as_str(), malloc.file.as_deref(), malloc.line), ("malloc", None, None));
