@@ -2032,6 +2032,24 @@ mod tests {
         }
     }
 
+    /// The exit status of the process group led by `child`; after `secs` seconds the group is killed
+    /// and the test fails with `what`.
+    #[cfg(unix)]
+    fn wait_for_group(child: &mut std::process::Child, secs: u64, what: &str) -> std::process::ExitStatus {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                return status;
+            }
+            if std::time::Instant::now() >= deadline {
+                unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+                let _ = child.wait();
+                panic!("the run script did not end within {secs} s {what}");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
     /// The log stream starts before the build and ends with the run however it ends: a failed
     /// build, or a Stop (SIGINT to the run's process group, which a background job ignores)
     /// during the build. The run still ends as the build did.
@@ -2047,9 +2065,12 @@ mod tests {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         };
         stub("xcrun", "[ \"$2\" = spawn ] || exit 0\necho $$ > \"$HOME/watcher\"\nwhile :; do sleep 0.05; done\n");
+        // Ends on SIGINT as xcodebuild does. Without the trap, bash (macOS's sh) would carry on when the
+        // signal came while a command it waits for ended by itself (`touch`, a `sleep`): it takes that
+        // command to have handled it.
         stub(
             "xcodebuild",
-            "while [ ! -f \"$HOME/watcher\" ]; do sleep 0.02; done\ntouch \"$HOME/building\"\n[ -z \"$FAIL\" ] || exit 65\nwhile :; do sleep 0.05; done\n",
+            "trap 'exit 130' INT\nwhile [ ! -f \"$HOME/watcher\" ]; do sleep 0.02; done\ntouch \"$HOME/building\"\n[ -z \"$FAIL\" ] || exit 65\nwhile :; do sleep 0.05; done\n",
         );
         let script = launch_script(&[], "U1", Path::new("/dd/A.app"), "dev.example.App", false);
         let run = |fail: &str| {
@@ -2065,16 +2086,22 @@ mod tests {
                 .unwrap()
         };
 
-        assert_eq!(run("1").wait().unwrap().code(), Some(65));
+        let mut child = run("1");
+        assert_eq!(wait_for_group(&mut child, 20, "after a failed build").code(), Some(65));
         assert_ended(&dir.path().join("watcher"));
 
         let mut child = run("");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !dir.path().join("building").exists() && std::time::Instant::now() < deadline {
+        while !dir.path().join("building").exists() {
+            if std::time::Instant::now() >= deadline {
+                unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+                let _ = child.wait();
+                panic!("the build did not start within 10 s");
+            }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         unsafe { libc::kill(-(child.id() as i32), libc::SIGINT) };
-        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGINT));
+        assert_eq!(wait_for_group(&mut child, 20, "after a Stop during the build").signal(), Some(libc::SIGINT));
         assert_ended(&dir.path().join("watcher"));
     }
 }
