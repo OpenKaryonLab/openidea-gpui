@@ -280,8 +280,11 @@ mod tests {
              make: Leaving directory '/p'",
         );
         let entries = from_make_output(&printed, Path::new("/p"));
-        let files: Vec<(&str, &str)> = entries.iter().map(|e| (e.directory.as_str(), e.file.as_str())).collect();
-        assert_eq!(files, [("/p", "/p/src/main.c"), ("/p/lib", "/p/lib/util.cpp"), ("/p/tools", "/p/tools/gen.c")]);
+        // Paths compare by component: on Windows the joined parts are separated by `\`.
+        let files: Vec<(&Path, &Path)> =
+            entries.iter().map(|e| (Path::new(e.directory.as_str()), Path::new(e.file.as_str()))).collect();
+        let expected = [("/p", "/p/src/main.c"), ("/p/lib", "/p/lib/util.cpp"), ("/p/tools", "/p/tools/gen.c")];
+        assert_eq!(files, expected.map(|(d, f)| (Path::new(d), Path::new(f))));
         assert_eq!(entries[0].arguments, ["cc", "-Iinclude", "-Wall", "-c", "-o", "src/main.o", "src/main.c"]);
         assert_eq!(entries[1].arguments, ["g++-13", "-std=c++17", "-DNAME=a b", "-c", "util.cpp", "-o", "util.o"]);
     }
@@ -319,7 +322,7 @@ mod tests {
         }
         let json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&db.path).unwrap()).unwrap();
         let file = json[0]["file"].as_str().unwrap();
-        assert!(file.ends_with("src/a.c"), "{file}");
+        assert!(Path::new(file).ends_with("src/a.c"), "{file}");
         assert!(json[0]["arguments"].as_array().unwrap().iter().any(|a| a == "-Iinclude"));
     }
 }

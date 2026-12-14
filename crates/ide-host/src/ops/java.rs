@@ -1200,8 +1200,9 @@ mod tests {
         let kept = "/m2/a.jar".to_owned();
         let by_name = "/lib/build/eclipse/default".to_owned();
         let got = gradle_outputs_for_eclipse(vec![eclipse, by_name, kept.clone()], root, &model);
-        let out = out.to_string_lossy().into_owned();
-        assert_eq!(got, [out.clone(), out, kept]);
+        // By component: on Windows the output folder is joined with `\`.
+        let got: Vec<PathBuf> = got.into_iter().map(PathBuf::from).collect();
+        assert_eq!(got, [out.clone(), out, PathBuf::from(kept)]);
     }
 
     #[tokio::test(start_paused = true)]

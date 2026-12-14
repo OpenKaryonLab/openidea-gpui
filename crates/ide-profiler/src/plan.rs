@@ -360,12 +360,16 @@ mod tests {
         let ProfilePrepared::Ready { launch, spec, .. } = prepare(out, &c, out, ProfileMode::Cpu, "auto") else {
             panic!()
         };
-        assert_eq!(launch.args, ["test", "-cpuprofile=/tmp/p/cpu.pprof", "-o=/tmp/p/go.test", "-run", "^TestA$"]);
+        let file = |name: &str| path(&out.join(name));
+        assert_eq!(
+            launch.args,
+            [s("test"), format!("-cpuprofile={}", file("cpu.pprof")), format!("-o={}", file("go.test")), s("-run"), s("^TestA$")]
+        );
         assert!(matches!(spec, ProfileSpec::SnapshotFile { path, .. } if path.ends_with("cpu.pprof")));
         let ProfilePrepared::Ready { launch, .. } = prepare(out, &c, out, ProfileMode::Allocations, "auto") else {
             panic!()
         };
-        assert_eq!(launch.args[1], "-memprofile=/tmp/p/mem.pprof");
+        assert_eq!(launch.args[1], format!("-memprofile={}", file("mem.pprof")));
         for (c, mode) in [
             (cfg("go", "go", &["test", "./..."]), ProfileMode::Cpu),
             (cfg("go", "go", &["run", "."]), ProfileMode::Cpu),

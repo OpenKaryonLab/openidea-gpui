@@ -139,16 +139,16 @@ mod tests {
         assert!(line.starts_with("script if all("), "{line}");
         assert!(line.contains("for n in ['GetSyntheticValue']"), "{line}");
         let import = format!(
-            "lldb.debugger.HandleCommand('command script import \"{}\"')",
-            etc.join("lldb_lookup.py").display()
+            "lldb.debugger.HandleCommand({})",
+            py_string(&format!("command script import \"{}\"", etc.join("lldb_lookup.py").display()))
         );
         assert!(line.ends_with(&import), "{line}");
         std::fs::write(etc.join("lldb_commands"), "type synthetic add -l lldb_lookup.synthetic_lookup -x \".*\"\n")
             .unwrap();
         let line = commands(&etc).unwrap().remove(0);
         assert!(line.contains(&format!(
-            "; lldb.debugger.HandleCommand('command source -s 1 \"{}\"')",
-            etc.join("lldb_commands").display()
+            "; lldb.debugger.HandleCommand({})",
+            py_string(&format!("command source -s 1 \"{}\"", etc.join("lldb_commands").display()))
         )));
         std::fs::remove_dir_all(&etc).ok();
     }
