@@ -53,6 +53,7 @@ impl LineEnding {
     }
 
     /// The dominant line ending of `text`, and whether `text` also has another one.
+    #[inline]
     fn counted(text: &str) -> (Self, bool) {
         // Without `\r` both other counts are zero and `Lf` wins outright.
         if !text.contains('\r') {
@@ -423,7 +424,18 @@ impl Document {
             if self.line_ending == LineEnding::Lf {
                 return self.text();
             }
-            return self.text_with_breaks(&[]);
+            let sep = self.line_ending.as_str();
+            let mut out = String::with_capacity(self.rope.len_bytes() + self.rope.len_lines());
+            for chunk in self.rope.chunks() {
+                let mut rest = chunk;
+                while let Some(i) = rest.find('\n') {
+                    out.push_str(&rest[..i]);
+                    out.push_str(sep);
+                    rest = &rest[i + 1..];
+                }
+                out.push_str(rest);
+            }
+            return out;
         };
         if self.rope == kept.base {
             return self.text_with_breaks(&kept.others);
