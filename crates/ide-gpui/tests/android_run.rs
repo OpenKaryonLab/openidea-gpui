@@ -229,6 +229,9 @@ fn the_device_field_wins_over_the_watched_device(cx: &mut TestAppContext) {
     assert_eq!(calls(), ["[emulator-5554] install -r -t app/build/outputs/apk/debug/app-debug.apk"]);
 }
 
+// Android Debug is not available on Windows (`runtypes::unavailable`): the script that keeps the
+// forward takes the IDE for gone at once there.
+#[cfg(unix)]
 #[gpui_kit::test]
 fn debug_starts_the_app_waiting_and_announces_its_forwarded_jdwp_port_until_it_ends(cx: &mut TestAppContext) {
     let _guard = lock();
@@ -277,6 +280,9 @@ fn an_app_that_is_only_installed_has_nothing_to_debug() {
     assert!(!ide_gpui::jvmagent::debuggable(&config));
 }
 
+// Android Debug is not available on Windows (`runtypes::unavailable`): the script that keeps the
+// forward takes the IDE for gone at once there.
+#[cfg(unix)]
 #[gpui_kit::test]
 fn debug_attaches_the_java_debugger_to_the_forwarded_port(cx: &mut TestAppContext) {
     let _guard = lock();
