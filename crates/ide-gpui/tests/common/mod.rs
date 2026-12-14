@@ -105,21 +105,19 @@ pub fn rig_opened(
     if fake {
         let languages = dir.path().join("config/languages");
         std::fs::create_dir_all(&languages).unwrap();
-        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/common/fake_ls.py");
-        let log = dir.path().join("fake_ls.log");
+        let script = toml_str(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/common/fake_ls.py"));
+        let log = toml_str(dir.path().join("fake_ls.log").display().to_string());
         std::fs::write(
             languages.join("fake.toml"),
             format!(
-                "id = \"fake\"\nname = \"Fake\"\nextensions = [\"fk\"]\n\n[[language-servers]]\nname = \"fake-ls\"\ncommand = \"python3\"\nargs = [\"{script}\"]\nenv = {{ FAKE_LS_LOG = \"{}\" }}\n",
-                log.display()
+                "id = \"fake\"\nname = \"Fake\"\nextensions = [\"fk\"]\n\n[[language-servers]]\nname = \"fake-ls\"\ncommand = \"python3\"\nargs = [{script}]\nenv = {{ FAKE_LS_LOG = {log} }}\n"
             ),
         )
         .unwrap();
         std::fs::write(
             languages.join("fakets.toml"),
             format!(
-                "id = \"fakets\"\nname = \"Fake TS\"\nextensions = [\"fkt\"]\n\n[[language-servers]]\nname = \"fake-ts\"\ncommand = \"python3\"\nargs = [\"{script}\"]\ntsserver-project = true\nenv = {{ FAKE_LS_LOG = \"{}\", FAKE_LS_TSSERVER = \"1\" }}\n",
-                log.display()
+                "id = \"fakets\"\nname = \"Fake TS\"\nextensions = [\"fkt\"]\n\n[[language-servers]]\nname = \"fake-ts\"\ncommand = \"python3\"\nargs = [{script}]\ntsserver-project = true\nenv = {{ FAKE_LS_LOG = {log}, FAKE_LS_TSSERVER = \"1\" }}\n"
             ),
         )
         .unwrap();
@@ -150,6 +148,11 @@ pub fn rig_opened(
     let ws = rig.ws.clone();
     rig.until("the project", |cx| ws.read_with(cx, |w, _| w.project().is_some()));
     rig
+}
+
+/// `text` as a TOML string, quoted and escaped: Windows paths hold backslashes.
+pub fn toml_str(text: impl Into<String>) -> String {
+    toml::Value::String(text.into()).to_string()
 }
 
 /// Links the directory `link` to `target`: a symlink, on Windows a junction (which needs no privilege).
