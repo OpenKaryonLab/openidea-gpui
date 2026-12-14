@@ -1449,6 +1449,11 @@ pub fn cc_output(file: &str) -> String {
 
 /// The shell line that compiles a C/C++ Single File configuration: its before launch step.
 pub fn cc_build_line(q: &Params) -> String {
+    cc_line(q, cfg!(windows))
+}
+
+/// `sh` runs the line, or `cmd` on Windows, whose `mkdir` has no `-p` and fails on a folder that exists.
+fn cc_line(q: &Params, windows: bool) -> String {
     let file = p(q, "file").trim();
     let compiler = match p(q, "compiler").trim() {
         "" if file.ends_with(".c") => "cc",
@@ -1462,6 +1467,14 @@ pub fn cc_build_line(q: &Params) -> String {
         vec!["-o".to_owned(), cc_output(file), file.to_owned()],
     ]
     .concat();
+    if windows {
+        let quote = |w: &str| {
+            let plain = !w.is_empty() && !w.contains(|c: char| c.is_whitespace() || "\"&|<>^()".contains(c));
+            if plain { w.to_owned() } else { format!("\"{}\"", w.replace('"', "\\\"")) }
+        };
+        let words = words.iter().map(|w| quote(w)).collect::<Vec<_>>().join(" ");
+        return format!("(if not exist {0} mkdir {0}) && {words}", quote(&dir));
+    }
     format!("mkdir -p {} && {}", join_args(&[dir]), join_args(&words))
 }
 
@@ -1698,8 +1711,10 @@ impl Type {
         if self.id == "cc" {
             // The compile step follows the file, compiler and flags.
             let old = cc_build_line(&config.extras.params);
+            // A Windows configuration saved before its line was cmd's has the `sh` one.
+            let saved = cc_line(&config.extras.params, false);
             let steps = &mut config.extras.before_launch;
-            steps.retain(|t| !(t.kind == "command" && t.target == old));
+            steps.retain(|t| !(t.kind == "command" && (t.target == old || t.target == saved)));
             let build =
                 ide_run::BeforeLaunchTask { kind: "command".into(), target: cc_build_line(&params), project_dir: None };
             steps.insert(0, build);
@@ -1881,8 +1896,9 @@ mod tests {
         assert!(cc.command.ends_with(&format!("hello-{}", cc.command.rsplit('-').next().unwrap())));
         let step = &cc.extras.before_launch[0];
         assert_eq!(step.kind, "command");
+        let mkdir = if cfg!(windows) { "(if not exist " } else { "mkdir -p " };
         assert!(
-            step.target.starts_with("mkdir -p ")
+            step.target.starts_with(mkdir)
                 && step.target.ends_with(&format!("gcc -g -O1 -o {} /p/hello.c", cc.command)),
             "{}",
             step.target
@@ -1890,9 +1906,24 @@ mod tests {
         assert_eq!(CC.form_params(&cc).unwrap(), q);
         let mut faster = q;
         faster.insert("flags".into(), "-O2".into());
-        let cc = CC.apply(cc, faster);
+        let mut saved = cc.clone();
+        saved.extras.before_launch[0].target = cc_line(&saved.extras.params, false);
+        let cc = CC.apply(cc, faster.clone());
         assert_eq!(cc.extras.before_launch.len(), 1, "the compile step was replaced");
         assert!(cc.extras.before_launch[0].target.contains("-O2"));
+        assert_eq!(CC.apply(saved, faster).extras.before_launch, cc.extras.before_launch, "a step saved as sh's");
+    }
+
+    #[test]
+    fn the_cc_compile_step_is_a_cmd_line_on_windows() {
+        let file = r"C:\my src\hello.c";
+        let q: Params = [("file", file), ("compiler", "gcc"), ("flags", "-O1")]
+            .iter()
+            .map(|(k, v)| ((*k).into(), (*v).into()))
+            .collect();
+        let line = cc_line(&q, true);
+        assert!(line.starts_with("(if not exist ") && !line.contains("mkdir -p"), "{line}");
+        assert!(line.contains(") && gcc -g -O1 -o ") && line.ends_with(&format!(" \"{file}\"")), "{line}");
     }
 
     #[test]
