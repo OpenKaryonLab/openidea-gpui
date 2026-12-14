@@ -260,7 +260,8 @@ fn the_kotlin_superclass_card_moves_the_chosen_members_to_a_new_class(cx: &mut T
     let opened = rig.ws.read_with(&rig.cx, |w, cx| {
         w.editors().read(cx).tabs().iter().find(|v| v.read(cx).path == base).map(|v| v.read(cx).text(cx))
     });
-    let written = opened.unwrap_or_else(|| std::fs::read_to_string(&base).unwrap_or_default());
+    // A new file gets the system line separator: CRLF on Windows.
+    let written = opened.unwrap_or_else(|| std::fs::read_to_string(&base).unwrap_or_default()).replace("\r\n", "\n");
     assert!(written.contains("open class AbstractShop {\n    protected val items"), "{written}");
 }
 
