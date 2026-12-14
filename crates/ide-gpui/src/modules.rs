@@ -469,9 +469,8 @@ mod tests {
         let v3 = r#"{"originHash":"ab","pins":[{"identity":"swift-log","kind":"remoteSourceControl","location":"git@github.com:apple/swift-log.git",
             "state":{"branch":"main","revision":"6a52f3251125d74daf04fcbd5e6f08a75d074382"}},
             {"identity":"pinned","kind":"remoteSourceControl","location":"https://example.com/pinned","state":{"revision":"0123456789abcdef"}}],"version":3}"#;
-        let found = |text: &str| {
-            swift_resolved_dependencies(p, text).into_iter().map(|d| (d.dir, d.label)).collect::<Vec<_>>()
-        };
+        let found =
+            |text: &str| swift_resolved_dependencies(p, text).into_iter().map(|d| (d.dir, d.label)).collect::<Vec<_>>();
         let checkout = |name: &str| PathBuf::from(format!("/w/App/.build/checkouts/{name}"));
         assert_eq!(found(v1), [(checkout("swift-argument-parser"), "ArgumentParser 1.2.0".to_owned())]);
         assert_eq!(found(v2), [(checkout("swift-argument-parser"), "swift-argument-parser 1.8.2".to_owned())]);

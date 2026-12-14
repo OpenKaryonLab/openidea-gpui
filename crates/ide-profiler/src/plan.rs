@@ -363,7 +363,13 @@ mod tests {
         let file = |name: &str| path(&out.join(name));
         assert_eq!(
             launch.args,
-            [s("test"), format!("-cpuprofile={}", file("cpu.pprof")), format!("-o={}", file("go.test")), s("-run"), s("^TestA$")]
+            [
+                s("test"),
+                format!("-cpuprofile={}", file("cpu.pprof")),
+                format!("-o={}", file("go.test")),
+                s("-run"),
+                s("^TestA$")
+            ]
         );
         assert!(matches!(spec, ProfileSpec::SnapshotFile { path, .. } if path.ends_with("cpu.pprof")));
         let ProfilePrepared::Ready { launch, .. } = prepare(out, &c, out, ProfileMode::Allocations, "auto") else {
