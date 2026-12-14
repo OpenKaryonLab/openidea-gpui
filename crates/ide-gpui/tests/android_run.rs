@@ -21,10 +21,16 @@ fn fake() -> &'static Path {
             let entry = entry.unwrap();
             std::fs::copy(entry.path(), dir.join(entry.file_name())).unwrap();
         }
+        let adb = common::python_program(&dir.join("fake-adb"), &dir, "fake-adb");
         // SAFETY: set once, before any adb lookup, by the first test that gets here.
-        unsafe { std::env::set_var("OPENIDEA_ADB", dir.join("fake-adb")) };
+        unsafe { std::env::set_var("OPENIDEA_ADB", adb) };
         dir
     })
+}
+
+/// The fake adb as a program (see `common::python_program`).
+fn adb() -> PathBuf {
+    fake().join(if cfg!(windows) { "fake-adb.exe" } else { "fake-adb" })
 }
 
 fn lock() -> MutexGuard<'static, ()> {
@@ -100,6 +106,12 @@ fn wait_exit(rig: &mut Rig, run: &Entity<Run>) -> Option<i32> {
     run.read_with(&rig.cx, |r, _| r.exit_code(0).unwrap())
 }
 
+/// The force-stop adb gets from Stop: on Windows straight from the platform shell, elsewhere from `sh`.
+fn force_stop(serial: &str) -> String {
+    let package = if cfg!(windows) { "com.example.app" } else { "'com.example.app'" };
+    format!("[{serial}] shell am force-stop {package}")
+}
+
 fn calls() -> Vec<String> {
     std::fs::read_to_string(fake().join("calls")).unwrap_or_default().lines().map(str::to_owned).collect()
 }
@@ -114,12 +126,17 @@ fn run_builds_installs_and_starts_the_app_on_the_watched_device_and_stop_force_s
     assert_eq!(params.get("package").map(String::as_str), Some("com.example.app"));
     assert_eq!(params.get("module").map(String::as_str), Some(":app"));
     assert_eq!(params.get("wrapper").map(String::as_str), Some("true"));
-    let adb = fake().join("fake-adb").display().to_string();
+    let adb = adb().display().to_string();
     let stop = config.extras.stop_command.clone().unwrap();
-    assert!(
-        stop.starts_with("'sh' '-c' ") && stop.ends_with(&format!("'android-stop' '{adb}' 'com.example.app'")),
-        "{stop}"
-    );
+    if cfg!(windows) {
+        // Windows stops the app with adb alone, in the platform shell.
+        assert!(stop.contains(&adb) && stop.ends_with(" shell am force-stop com.example.app"), "{stop}");
+    } else {
+        assert!(
+            stop.starts_with("'sh' '-c' ") && stop.ends_with(&format!("'android-stop' '{adb}' 'com.example.app'")),
+            "{stop}"
+        );
+    }
 
     watch_phone(&mut rig);
     let _ = std::fs::remove_file(fake().join("calls"));
@@ -148,7 +165,7 @@ fn run_builds_installs_and_starts_the_app_on_the_watched_device_and_stop_force_s
     rig.cx.update(|_, cx| run.update(cx, |r, cx| r.stop(0, cx)));
     assert_eq!(wait_exit(&mut rig, &run), Some(0));
     wait_text(&mut rig, &run, "com.example.app is no longer running");
-    assert!(calls().contains(&"[0a1b2c3d] shell am force-stop 'com.example.app'".to_owned()), "{:#?}", calls());
+    assert!(calls().contains(&force_stop("0a1b2c3d")), "{:#?}", calls());
 }
 
 #[gpui_kit::test]
@@ -238,7 +255,7 @@ fn debug_starts_the_app_waiting_and_announces_its_forwarded_jdwp_port_until_it_e
     rig.cx.update(|_, cx| run.update(cx, |r, cx| r.stop(0, cx)));
     assert_eq!(wait_exit(&mut rig, &run), Some(0));
     let made = calls();
-    assert!(made.contains(&"[emulator-5554] shell am force-stop 'com.example.app'".to_owned()), "{made:#?}");
+    assert!(made.contains(&force_stop("emulator-5554")), "{made:#?}");
     assert!(made.contains(&"[emulator-5554] forward --remove tcp:45123".to_owned()), "the forward goes: {made:#?}");
 }
 
@@ -321,7 +338,7 @@ fn install(apks: &[&str], metadata: Option<&str>) -> std::process::Output {
             "none",
             "",
         ])
-        .arg(fake().join("fake-adb"))
+        .arg(adb())
         .args(["false", env!("CARGO_BIN_EXE_openidea-gpui")])
         .output()
         .unwrap()

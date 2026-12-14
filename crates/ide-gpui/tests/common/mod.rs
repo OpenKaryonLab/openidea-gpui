@@ -184,6 +184,51 @@ pub fn copy_link(from: &Path, to: &Path) {
     }
 }
 
+/// A program that runs the Python `script` with its arguments: on Unix the script itself (its `#!` line runs it); on
+/// Windows, which runs no script as a program, `dir/<name>.exe`, a launcher that runs `python3` with `dir/<name>.py`,
+/// a copy of the script.
+pub fn python_program(script: &Path, dir: &Path, name: &str) -> PathBuf {
+    if cfg!(unix) {
+        return script.to_path_buf();
+    }
+    std::fs::copy(script, dir.join(format!("{name}.py"))).unwrap();
+    let exe = dir.join(format!("{name}.exe"));
+    std::fs::copy(launcher(), &exe).unwrap();
+    exe
+}
+
+/// `common/launcher.rs` built by `rustc` into Cargo's temporary folder, once per version of its source: test binaries
+/// that run at the same time share it.
+fn launcher() -> &'static Path {
+    static EXE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    EXE.get_or_init(|| {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/common/launcher.rs");
+        let hash = std::fs::read(&source)
+            .unwrap()
+            .iter()
+            .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3));
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+        let exe = dir.join(format!("launcher-{hash:016x}{}", std::env::consts::EXE_SUFFIX));
+        if !exe.is_file() {
+            let build = tempfile::Builder::new().prefix("launcher-").tempdir_in(dir).unwrap();
+            let built = build.path().join(format!("launcher{}", std::env::consts::EXE_SUFFIX));
+            let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+            let out = std::process::Command::new(rustc)
+                .args(["--edition", "2024", "-o"])
+                .arg(&built)
+                .arg(&source)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "building the launcher: {}", String::from_utf8_lossy(&out.stderr));
+            // Another test binary may have put it there first.
+            if std::fs::rename(&built, &exe).is_err() {
+                assert!(exe.is_file(), "the launcher was not moved to {}", exe.display());
+            }
+        }
+        exe
+    })
+}
+
 /// Marks a script executable; Windows has no such bit.
 pub fn make_executable(path: &Path) {
     #[cfg(unix)]

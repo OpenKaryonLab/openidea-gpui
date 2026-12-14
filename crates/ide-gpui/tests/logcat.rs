@@ -23,11 +23,14 @@ fn fake() -> &'static Path {
             std::fs::copy(entry.path(), dir.join(entry.file_name())).unwrap();
         }
         // The SDK root: its emulator is the fake one.
-        std::fs::create_dir(dir.join("emulator")).unwrap();
-        std::fs::copy(data.join("fake-emulator"), dir.join("emulator/emulator")).unwrap();
+        let emulator = dir.join("emulator");
+        std::fs::create_dir(&emulator).unwrap();
+        std::fs::copy(data.join("fake-emulator"), emulator.join("emulator")).unwrap();
+        common::python_program(&emulator.join("emulator"), &emulator, "emulator");
+        let adb = common::python_program(&dir.join("fake-adb"), &dir, "fake-adb");
         // SAFETY: set once, before any adb or emulator lookup, by the first test that gets here.
         unsafe {
-            std::env::set_var("OPENIDEA_ADB", dir.join("fake-adb"));
+            std::env::set_var("OPENIDEA_ADB", adb);
             std::env::set_var("ANDROID_HOME", &dir);
         }
         dir
@@ -40,7 +43,7 @@ fn lock() -> MutexGuard<'static, ()> {
     let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = fake();
     if let Ok(pid) = std::fs::read_to_string(dir.join("emulator.pid")) {
-        std::process::Command::new("kill").arg(pid.trim()).status().unwrap();
+        kill(pid.trim());
     }
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
@@ -55,6 +58,14 @@ fn lock() -> MutexGuard<'static, ()> {
         }
     }
     guard
+}
+
+/// Stops the fake emulator as a user closing it would.
+fn kill(pid: &str) {
+    #[cfg(unix)]
+    std::process::Command::new("kill").arg(pid).status().unwrap();
+    #[cfg(windows)]
+    ide_core::process::kill_tree_of(pid.parse().unwrap());
 }
 
 fn alive(pid: u32) -> bool {
@@ -635,7 +646,7 @@ fn the_picker_starts_an_avd_and_watches_its_emulator_once_online(cx: &mut TestAp
     assert!(calls.lines().any(|c| c == "emulator -avd Pixel_7_API_35"), "{calls}");
     // The emulator outlives the window, as a real one does: stop it.
     let pid = std::fs::read_to_string(fake().join("emulator.pid")).unwrap();
-    std::process::Command::new("kill").arg(pid.trim()).status().unwrap();
+    kill(pid.trim());
     gone(pid.trim().parse().unwrap());
     std::fs::remove_file(fake().join("emulator.pid")).unwrap();
 }
