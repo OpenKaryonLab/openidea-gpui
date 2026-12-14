@@ -125,14 +125,37 @@ async fn expand_macro_shows_the_expansion() {
     let at = ide_core::Pos::new(line, col);
     let range = ide_core::Range { start: at, end: at };
 
-    // The first answers come before the package is loaded and the macro plugin is known.
+    // The first answers come before the package is loaded and the macro plugin is known. sourcekit-lsp offers
+    // Expand Macro where sourcekitd can inline the macro, which not every toolchain can for `#expect` (Xcode
+    // 16.4's cannot): once a hover on `total` shows the package loaded, a minute without the action skips the test.
+    let total_at = ide_core::Pos::new(line, col + "expect(".len() as u32);
     let end = std::time::Instant::now() + std::time::Duration::from_secs(300);
+    let mut loaded: Option<std::time::Instant> = None;
+    let mut offered = std::collections::BTreeSet::new();
     let action = loop {
         let actions = ops::lsp::lsp_code_actions(&host, "main", doc, range, Vec::new()).await.unwrap_or_default();
+        offered.extend(actions.iter().map(|a| a.title.clone()));
         if let Some(a) = actions.into_iter().find(|a| a.title == "Expand Macro") {
             break a;
         }
-        assert!(std::time::Instant::now() < end, "no Expand Macro action");
+        if loaded.is_none()
+            && let Ok(Some(hover)) = ops::lsp::lsp_hover(&host, "main", RequestId::next(), doc, total_at).await
+            && hover.contents.value.contains("func total")
+        {
+            loaded = Some(std::time::Instant::now());
+        }
+        if loaded.is_some_and(|at| at.elapsed() > std::time::Duration::from_secs(60)) {
+            eprintln!(
+                "skipped: sourcekit-lsp offers no Expand Macro on #expect once the package is loaded: {offered:?}"
+            );
+            host.shutdown().await;
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < end,
+            "no Expand Macro action, package loaded: {}, actions: {offered:?}",
+            loaded.is_some()
+        );
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     };
     ops::lsp::lsp_execute_code_action(&host, "main", RequestId::next(), doc, action, Vec::new()).await.unwrap();
