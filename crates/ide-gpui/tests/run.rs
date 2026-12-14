@@ -1114,7 +1114,9 @@ fn before_launch_steps_run_in_order_in_their_own_tabs_and_a_failing_one_stops_th
     wait_notice(&mut rig, "'bad' was not started. Before launch: Run 'exit 3': 'exit 3' failed");
     assert_eq!(tabs(&rig), 1, "the step has a tab, the configuration was not started");
     let mut good = sh("good", "cat first.marker >/dev/null && touch ran.marker");
-    good.extras.before_launch = vec![step("command", "touch first.marker"), step("run", "test:second")];
+    // A command step runs in cmd on Windows, which has no `touch`.
+    let touch = if cfg!(windows) { "type nul > first.marker" } else { "touch first.marker" };
+    good.extras.before_launch = vec![step("command", touch), step("run", "test:second")];
     saved(&mut rig, sh("second", "test -f first.marker && touch second.marker"));
     saved(&mut rig, good.clone());
     start(&mut rig, good);
