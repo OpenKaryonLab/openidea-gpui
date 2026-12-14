@@ -1186,13 +1186,14 @@ echo "$started"
 # Older devices end adb shell with 0 whatever the command did: their diagnostics start a line.
 if printf '%s\n' "$started" | grep -q -e '^Error' -e '^\*\* No activities found'; then exit 1; fi
 touch "$state.launched"
-# The process the activity runs in: `android:process` can name another one than the package.
+# The process the activity runs in: `android:process` can name another one than the package, private to it
+# (`<package>:name`) or global (`com.example.remote`). Without a process name from the device, the package's.
 process=
 case $component in */*)
   process=$("$adb" shell cmd package resolve-activity -n "$(quote "$component")" 2>/dev/null | tr -d '\r' \
     | sed -n 's/^ *processName=\([^ ]*\).*/\1/p' | head -n 1) ;;
 esac
-case $process in "$package"|"$package":*) ;; *) process=$package ;; esac
+case $process in ""|[!A-Za-z]*|*[!A-Za-z0-9_.:]*|*:*:*|*:|*.) process=$package ;; esac
 if [ "$debug" = true ]; then
   # pidof can return several PIDs, including ones that have not yet registered with JDWP.
   debug_pid() {
@@ -2378,6 +2379,56 @@ esac
         let calls = device.calls();
         assert!(calls.contains(&"shell am force-stop 'com.example.app'".to_owned()), "{calls:#?}");
         assert!(calls.contains(&"forward --remove tcp:45123".to_owned()), "{calls:#?}");
+    }
+
+    #[test]
+    fn debug_forwards_an_activity_in_a_process_with_a_global_name() {
+        let device = Device::new();
+        device.apk("app-debug.apk", 0);
+        device.write("resolved", "  name=.MainActivity\n  processName=com.example.remote\n");
+        device.write("process", "com.example.remote");
+        device.write("running", "");
+        let mut child = device.run("default", "", "true").stdout(Stdio::piped()).spawn().unwrap();
+        let mut out = BufReader::new(child.stdout.take().unwrap()).lines();
+        let announced =
+            out.by_ref().map_while(Result::ok).any(|l| l == "Listening for transport dt_socket at address: 45123");
+        assert!(announced, "{:#?}", device.calls());
+        std::fs::remove_file(device.path("running")).unwrap();
+        assert!(child.wait().unwrap().success());
+        let calls = device.calls();
+        assert!(calls.contains(&"shell pidof 'com.example.remote'".to_owned()), "{calls:#?}");
+        assert!(calls.contains(&"forward tcp:0 jdwp:4242".to_owned()), "{calls:#?}");
+    }
+
+    #[test]
+    fn a_process_name_the_device_cannot_give_falls_back_to_the_package() {
+        let answers = [
+            None,
+            Some("/system/bin/sh: cmd: not found\n"),
+            Some("  processName=\n"),
+            Some("  processName=:ui\n"),
+            Some("  processName=com.example.app:\n"),
+            Some("  processName=1st.process\n"),
+            Some("  processName=com.example;reboot\n"),
+            Some("  processName=$(reboot)\n"),
+        ];
+        let runs: Vec<_> = answers
+            .iter()
+            .map(|answer| {
+                let device = Device::new();
+                device.apk("app-debug.apk", 0);
+                if let Some(answer) = answer {
+                    device.write("resolved", answer);
+                }
+                let child = device.run("default", "", "false").stdout(Stdio::null()).spawn().unwrap();
+                (device, child)
+            })
+            .collect();
+        for ((device, mut child), answer) in runs.into_iter().zip(answers) {
+            assert!(child.wait().unwrap().success(), "{answer:?}");
+            let watched: Vec<_> = device.calls().into_iter().filter(|c| c.starts_with("shell pidof ")).collect();
+            assert_eq!(watched, ["shell pidof 'com.example.app'"], "{answer:?}");
+        }
     }
 
     #[test]
