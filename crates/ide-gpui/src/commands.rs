@@ -195,8 +195,9 @@ mod tests {
 
     #[test]
     fn parses_known_lines_and_ignores_the_rest() {
-        assert_eq!(parse("open /a/b.rs"), Some(Command::Open("/a/b.rs".into())));
-        assert_eq!(parse("  project /a b \n"), Some(Command::Project("/a b".into())));
+        let (file, folder) = if cfg!(windows) { (r"C:\a\b.rs", r"C:\a b") } else { ("/a/b.rs", "/a b") };
+        assert_eq!(parse(&format!("open {file}")), Some(Command::Open(file.into())));
+        assert_eq!(parse(&format!("  project {folder} \n")), Some(Command::Project(folder.into())));
         assert_eq!(parse("close-all-tabs"), Some(Command::CloseAllTabs));
         assert_eq!(parse("open relative.rs"), None);
         assert_eq!(parse("frobnicate /a"), None);

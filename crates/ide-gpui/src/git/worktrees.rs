@@ -565,11 +565,9 @@ mod tests {
         assert_eq!(worktree_problem("", None, &[]).as_deref(), Some("Choose a location"));
         assert_eq!(worktree_problem("rel", None, &[]).as_deref(), Some("The location must be an absolute path"));
         let branches = ["main".to_owned()];
-        assert_eq!(
-            worktree_problem("/nowhere/x", Some("main"), &branches).as_deref(),
-            Some("Branch 'main' already exists")
-        );
-        assert_eq!(worktree_problem("/nowhere/x", Some("a b"), &branches).as_deref(), Some("Not a valid branch name"));
-        assert_eq!(worktree_problem("/nowhere/x", Some("topic"), &branches), None);
+        let nowhere = if cfg!(windows) { r"C:\nowhere\x" } else { "/nowhere/x" };
+        assert_eq!(worktree_problem(nowhere, Some("main"), &branches).as_deref(), Some("Branch 'main' already exists"));
+        assert_eq!(worktree_problem(nowhere, Some("a b"), &branches).as_deref(), Some("Not a valid branch name"));
+        assert_eq!(worktree_problem(nowhere, Some("topic"), &branches), None);
     }
 }

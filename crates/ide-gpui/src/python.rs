@@ -1233,7 +1233,8 @@ mod tests {
         };
         assert_eq!(interpreter_choice(&params(&[("command", "python3")])), "");
         assert_eq!(interpreter_choice(&params(&[])), "");
-        assert_eq!(interpreter_choice(&params(&[("command", "/p/.venv/bin/python3.12")])), "/p/.venv/bin/python3.12");
+        let venv = if cfg!(windows) { r"C:\p\.venv\Scripts\python.exe" } else { "/p/.venv/bin/python3.12" };
+        assert_eq!(interpreter_choice(&params(&[("command", venv)])), venv);
         assert_eq!(interpreter_choice(&params(&[("command", ".venv/bin/python")])), CUSTOM_INTERPRETER);
         assert_eq!(interpreter_choice(&params(&[("command", "uv")])), CUSTOM_INTERPRETER);
         assert_eq!(interpreter_choice(&params(&[("command", "/opt/py"), ("interpreter", "/opt/py")])), "/opt/py");
@@ -1312,10 +1313,11 @@ mod tests {
         let unittest =
             "import unittest\n\nclass StockTest(unittest.TestCase):\n    def test_take(self):\n        pass\n";
         let found = targets(unittest);
-        let file = Path::new("/elsewhere/checks/test_stock.py");
-        let c = target_config(&found[1], file, "/elsewhere/checks/test_stock.py", unittest).unwrap();
+        let folder = if cfg!(windows) { r"C:\elsewhere\checks" } else { "/elsewhere/checks" };
+        let file = Path::new(folder).join("test_stock.py");
+        let c = target_config(&found[1], &file, &file.to_string_lossy(), unittest).unwrap();
         assert_eq!(c.args, ["-m", "unittest", "test_stock.StockTest.test_take"]);
-        assert_eq!(c.cwd.as_ref().unwrap().0, Path::new("/elsewhere/checks"));
+        assert_eq!(c.cwd.as_ref().unwrap().0, Path::new(folder));
         let pytest = with_test_runner(c, "pytest");
         let back = with_test_runner(pytest, "unittest");
         assert_eq!(back.args, ["-m", "unittest", "test_stock.StockTest.test_take"]);
