@@ -1642,8 +1642,9 @@ async fn a_finished_turn_records_its_end_before_the_task_is_ready() {
         .await
         .unwrap();
     wait_for(&mgr, &task.id, AgentStatus::Ready).await;
-    for _ in 0..100 {
-        if order.lock().contains(&"end") {
+    // The state turns Ready before the task file is saved and the Ready event goes out.
+    for _ in 0..500 {
+        if order.lock().contains(&"ready") {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
