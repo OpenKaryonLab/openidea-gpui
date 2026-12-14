@@ -414,6 +414,27 @@ mod tests {
         assert_eq!(missing, [names[2].clone()]);
     }
 
+    /// The project root is canonical; a tab can be spelled through a link to it, as `/var/…` is
+    /// to `/private/var/…` for every temporary folder on macOS.
+    #[cfg(unix)]
+    #[test]
+    fn a_project_file_spelled_through_a_link_to_the_project_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir_all(real.join("root")).unwrap();
+        std::os::unix::fs::symlink(&real, dir.path().join("link")).unwrap();
+        let file = dir.path().join("link/root/a.txt");
+        std::fs::write(&file, "a").unwrap();
+        let name = file.display().to_string();
+        let mut session = empty();
+        session.layout = Layout::Pane { tabs: vec![name.clone()], active: 0 };
+        session.files.insert(name, View { head: 1, anchor: 1, top_line: 0 });
+        let root = real.join("root").canonicalize().unwrap();
+        let (kept, missing) = prepare(session.clone(), &root, &HashSet::new());
+        assert!(missing.is_empty(), "{missing:?}");
+        assert_eq!(kept, Some(session));
+    }
+
     #[test]
     fn branch_tracker_only_transitions_after_head_changes() {
         let mut tracker = Tracker::default();
