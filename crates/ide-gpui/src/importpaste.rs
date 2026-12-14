@@ -28,6 +28,8 @@ pub struct Pasted {
     ranges: Vec<(Range<usize>, String)>,
     settle: u64,
     running: bool,
+    /// Diagnostics came while the host was still taking the pasted text: they may be about it.
+    early: bool,
     slot: Slot,
     pub found: Vec<Fix>,
 }
@@ -243,7 +245,8 @@ pub fn note(view: &mut DocView, ranges: Vec<(Range<usize>, String)>, cx: &mut Co
     }
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    view.pasted = Some(Pasted { id, ranges, settle: 0, running: false, slot: Slot::default(), found: Vec::new() });
+    view.pasted =
+        Some(Pasted { id, ranges, settle: 0, running: false, early: false, slot: Slot::default(), found: Vec::new() });
     cx.spawn(async move |this, cx| {
         cx.background_executor().timer(WAIT).await;
         this.update(cx, |this, _| {
@@ -265,11 +268,16 @@ fn current(view: &DocView, cx: &App) -> bool {
 /// The host reported diagnostics for the file: once they stop coming, look for imports.
 pub fn published(view: &mut DocView, cx: &mut Context<DocView>) {
     let len = view.state.read(cx).text().len();
-    // Only what the host reports after it holds the pasted text counts.
+    // Only what the host reports after it holds the pasted text counts. A server can report on it before the
+    // host has answered the edit: then [`synced`] looks once the answer is in.
     if view.sync_state(len) != Some(true) {
+        if let Some(p) = view.pasted.as_mut() {
+            p.early = true;
+        }
         return;
     }
     let Some(p) = view.pasted.as_mut().filter(|p| !p.running && p.found.is_empty()) else { return };
+    p.early = false;
     p.settle += 1;
     let (id, settle) = (p.id, p.settle);
     cx.spawn(async move |this, cx| {
@@ -277,6 +285,13 @@ pub fn published(view: &mut DocView, cx: &mut Context<DocView>) {
         this.update(cx, |this, cx| collect(this, id, settle, cx)).ok();
     })
     .detach();
+}
+
+/// The host has answered an edit: diagnostics that came before it are looked at now.
+pub fn synced(view: &mut DocView, cx: &mut Context<DocView>) {
+    if view.pasted.as_ref().is_some_and(|p| p.early) {
+        published(view, cx);
+    }
 }
 
 fn collect(view: &mut DocView, id: u64, settle: u64, cx: &mut Context<DocView>) {

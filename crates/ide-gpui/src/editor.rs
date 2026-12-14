@@ -2931,6 +2931,7 @@ impl DocView {
                         if let Some((base_version, version, changes)) = self.sync.take_acked() {
                             cx.emit(DocEvent::Acked { base_version, version, changes });
                         }
+                        crate::importpaste::synced(self, cx);
                         replaces
                     }
                     Err(e) => {
