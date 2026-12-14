@@ -740,7 +740,9 @@ fn m4_commits_svn_refuses() {
         use std::os::unix::fs::PermissionsExt;
         perms.set_mode(perms.mode() | 0o200);
     }
+    // Windows only: it clears the read-only attribute (the lint is about Unix, where it makes the file world writable).
     #[cfg(not(unix))]
+    #[allow(clippy::permissions_set_readonly_false)]
     perms.set_readonly(false);
     std::fs::set_permissions(p("locked.txt"), perms).unwrap();
     std::fs::write(p("locked.txt"), "mine\n").unwrap();

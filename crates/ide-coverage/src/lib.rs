@@ -359,11 +359,10 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let real = tmp.path().canonicalize().unwrap();
         std::fs::create_dir_all(real.join("Tests")).unwrap();
-        let link = real.join("link");
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&real, &link).unwrap();
         #[cfg(unix)]
         {
+            let link = real.join("link");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
             let exclude: Vec<IpcPath> = vec![real.join("Tests").into()];
             let real_exclude = vec![real.join("Tests")];
             assert!(is_excluded(&link.join("Tests/a.swift"), &link, &real, &exclude, &real_exclude));

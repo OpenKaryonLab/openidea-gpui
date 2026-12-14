@@ -709,6 +709,7 @@ mod tests {
     use core::prelude::v1::test;
     use std::cell::Cell;
     use std::rc::Rc;
+    #[cfg(unix)]
     use std::time::Instant;
 
     fn open_remote(cx: &mut TestAppContext, data: &std::path::Path) -> (AnyWindowHandle, Entity<RemoteWindow>) {

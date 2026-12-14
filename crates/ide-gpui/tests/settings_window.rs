@@ -195,6 +195,7 @@ fn the_typescript_page_edits_the_typescript_service(cx: &mut TestAppContext) {
 }
 
 /// Applies `key = value` at project scope, as a page of the window writes it.
+#[cfg(unix)]
 fn apply_project(rig: &mut common::Rig, draft: &gpui_kit::Entity<Draft>, key: &str, value: serde_json::Value) {
     rig.cx.update(|_, cx| {
         draft.update(cx, |d, cx| {

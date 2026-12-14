@@ -1,9 +1,13 @@
 //! Flutter run/debug commands and recorded daemon / machine streams.
 mod common;
 
+// The tests that run the fake flutter script are Unix only.
+#[cfg(unix)]
 use gpui_kit::{AppContext as _, TestAppContext};
 use ide_gpui::flutter::{self, Command, Machine};
-use ide_gpui::{launch, run::Run, runtypes};
+#[cfg(unix)]
+use ide_gpui::run::Run;
+use ide_gpui::{launch, runtypes};
 use ide_run::RunConfig;
 use serde_json::{Value, json};
 use std::path::Path;

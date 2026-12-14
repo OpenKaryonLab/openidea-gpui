@@ -204,7 +204,8 @@ pub async fn connect(host: &Host, folder: PathBuf, location: String, data: PathB
     Ok(Connected { server, events, session, tunnels })
 }
 
-#[cfg(test)]
+// For the tests that run a server host in this process: Unix only.
+#[cfg(all(test, unix))]
 impl Container {
     /// A container session that runs nothing: for views that only need one to exist.
     pub fn for_test(host: &Host) -> Self {

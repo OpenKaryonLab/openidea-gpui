@@ -114,7 +114,7 @@ pub struct Prepared {
 }
 
 impl Prepared {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn container_folder(&self) -> Option<&std::path::Path> {
         match &self.endpoint {
             Endpoint::Container(folder) => Some(folder),
