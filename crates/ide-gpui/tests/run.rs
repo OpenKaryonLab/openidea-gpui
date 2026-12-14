@@ -725,7 +725,7 @@ fn the_form_browses_for_a_folder_and_files_and_writes_them_project_relative(cx: 
         assert!(rig.cx.debug_bounds(button).is_some(), "{button}");
     }
     let form = bar.read_with(&rig.cx, |b, _| b.form().unwrap().clone());
-    let root = rig.project().canonicalize().unwrap();
+    let root = dunce::canonicalize(rig.project()).unwrap();
     rig.cx.update(|window, cx| {
         form.update(cx, |f, cx| {
             f.picked(ide_gpui::run::Browse::Cwd, &root.join("sub"), window, cx);

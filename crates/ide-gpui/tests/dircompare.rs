@@ -25,7 +25,7 @@ const FILES: &[(&str, &[u8])] = &[
 fn two_folders_list_their_differences_and_copy_to_the_right(cx: &mut TestAppContext) {
     let mut rig = rig_with(cx, FILES);
     rig.trust();
-    let dir = rig.project().canonicalize().unwrap();
+    let dir = dunce::canonicalize(rig.project()).unwrap();
     let (left, right) = (dir.join("left"), dir.join("right"));
 
     // The project tree's Compare Directories with the two folders selected.

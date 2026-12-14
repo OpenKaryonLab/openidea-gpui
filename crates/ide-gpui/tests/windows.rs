@@ -106,7 +106,7 @@ fn project(dir: &Path, name: &str, only: &str) -> PathBuf {
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(root.join("same.txt"), format!("{name}\n")).unwrap();
     std::fs::write(root.join(only), "x\n").unwrap();
-    root.canonicalize().unwrap()
+    dunce::canonicalize(&root).unwrap()
 }
 
 fn setup(cx: &mut TestAppContext) -> (tempfile::TempDir, PathBuf, PathBuf) {
