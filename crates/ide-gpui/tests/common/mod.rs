@@ -153,6 +153,34 @@ pub fn rig_opened(
 }
 
 /// Links the directory `link` to `target`: a symlink, on Windows a junction (which needs no privilege).
+/// Runs git in `dir`, as a user would in a terminal next to the IDE, and returns its output; panics if it fails.
+///
+/// The IDE writes the stat data its status refreshed back to the index, as `git status` does, and holds
+/// `index.lock` meanwhile. git refuses to start then; the commands run here take the lock before they change
+/// anything, so the command runs again once the lock is gone.
+pub fn git_cli(dir: &Path, args: &[&str]) -> String {
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("LC_ALL", "C")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let locked = stderr.lines().next().is_some_and(|line| {
+            line.starts_with("fatal: Unable to create '") && line.ends_with("index.lock': File exists.")
+        });
+        if out.status.success() || !locked || Instant::now() >= end {
+            assert!(out.status.success(), "git {args:?}: {stderr}");
+            return String::from_utf8_lossy(&out.stdout).into_owned();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 pub fn dir_link(target: &Path, link: &Path) {
     #[cfg(unix)]
     std::os::unix::fs::symlink(target, link).unwrap();
