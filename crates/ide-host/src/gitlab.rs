@@ -1705,6 +1705,16 @@ print(answer)
 
     #[tokio::test]
     async fn share_refuses_a_subfolder_and_a_taken_name_leaves_no_commit_or_remote() {
+        // The repositories of an opened folder are found in the background: share decides by them.
+        async fn repository_found(host: &Host) {
+            for _ in 0..200 {
+                if host.project("main").unwrap().repos().primary().is_some() {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            panic!("no repository found");
+        }
         use_memory_store();
         let dir = tempfile::tempdir().unwrap();
         let base = dunce::canonicalize(dir.path()).unwrap();
@@ -1752,6 +1762,7 @@ print(answer)
         };
 
         host.open_project("main", &sub).unwrap();
+        repository_found(&host).await;
         let err = share(&host, "main", request.clone(), CancellationToken::new(), |_| {}).await.unwrap_err();
         assert!(err.message.contains("inside the repository"), "{}", err.message);
         assert!(s.requests_to("POST", "/api/v4/projects").is_empty());
@@ -1760,6 +1771,7 @@ print(answer)
         git(&plain, &["config", "user.name", "T"]);
         git(&plain, &["config", "user.email", "t@example.com"]);
         host.open_project("main", &plain).unwrap();
+        repository_found(&host).await;
         let err = share(&host, "main", request.clone(), CancellationToken::new(), |_| {}).await.unwrap_err();
         assert!(err.message.contains("folder is empty"), "{}", err.message);
         assert!(s.requests_to("POST", "/api/v4/projects").is_empty());
@@ -1776,6 +1788,7 @@ print(answer)
         git(&parent.join("child"), &["init", "-q", "-b", "main"]);
         host.trust.inherit(&parent).unwrap();
         host.open_project("main", &parent).unwrap();
+        repository_found(&host).await;
         let err = share(&host, "main", request, CancellationToken::new(), |_| {}).await.unwrap_err();
         assert!(err.message.contains("contains the repository"), "{}", err.message);
     }
