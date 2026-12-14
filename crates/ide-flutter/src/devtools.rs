@@ -130,12 +130,18 @@ mod tests {
         #[test]
         fn a_server_that_exits_is_not_restarted_until_asked() {
             let dir = tempfile::tempdir().unwrap();
-            let devtools = server(dir.path(), STARTED, Duration::from_secs(10));
+            // Exits once told to: a server gone before `url` has read its address is reported stopped.
+            let script = format!(
+                "{STARTED}\ni=0\nwhile [ ! -e quit ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done\nrm -f quit"
+            );
+            let devtools = server(dir.path(), &script, Duration::from_secs(10));
             devtools.url(&[]).unwrap();
+            std::fs::write(dir.path().join("quit"), "").unwrap();
             wait_for("the exit to be noticed", || devtools.is_stopped());
             assert_eq!(runs(dir.path()), 1);
             devtools.url(&[]).unwrap();
             assert_eq!(runs(dir.path()), 2);
+            devtools.stop();
         }
 
         #[test]
