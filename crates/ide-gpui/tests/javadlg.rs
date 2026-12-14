@@ -243,18 +243,13 @@ fn the_kotlin_superclass_card_moves_the_chosen_members_to_a_new_class(cx: &mut T
     click(&mut rig, "iface-member-1");
     click(&mut rig, "iface-ok");
     let base = rig.project().join("AbstractShop.kt");
-    let mut done = false;
-    for _ in 0..200 {
-        rig.cx.executor().advance_clock(std::time::Duration::from_millis(50));
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        rig.cx.run_until_parked();
-        done = view.read_with(&rig.cx, |v, cx| v.text(cx)).contains("class Shop : AbstractShop() {");
-        if done {
-            break;
-        }
-    }
+    // The host writes the new class off the UI thread: wait for it in real time, as `Rig::until` does.
+    let (executor, v) = (rig.cx.executor(), view.clone());
+    rig.until("the members moved to AbstractShop", move |cx| {
+        executor.advance_clock(std::time::Duration::from_millis(50));
+        v.read_with(cx, |v, cx| v.text(cx)).contains("class Shop : AbstractShop() {")
+    });
     let text = view.read_with(&rig.cx, |v, cx| v.text(cx));
-    assert!(done, "{text}");
     assert_eq!(text, "package shop\n\nclass Shop : AbstractShop() {\n    fun count() = items.size\n}\n");
     assert!(view.read_with(&rig.cx, |v, _| v.iface.is_none()), "the card closes");
     let opened = rig.ws.read_with(&rig.cx, |w, cx| {
