@@ -651,7 +651,7 @@ mod tests {
     #[test]
     fn a_js_project_lists_node_js_core_and_its_installed_direct_dependencies() {
         let dir = tempfile::tempdir().unwrap();
-        let base = dir.path().canonicalize().unwrap();
+        let base = dunce::canonicalize(dir.path()).unwrap();
         let root = base.join("app");
         let package = r#"{"name": "app", "dependencies": {"lodash": "^4.17.21", "missing": "1"},
             "devDependencies": {"@types/node": "^22", "jest": "^30"}, "peerDependencies": {"react": "*"}}"#;
@@ -673,12 +673,17 @@ mod tests {
 
         // Without its own @types/node, Node.js Core is the one installed beside the runtime on PATH.
         std::fs::remove_dir_all(modules.join("@types/node")).unwrap();
-        std::fs::create_dir_all(base.join("node/bin")).unwrap();
-        std::fs::write(base.join("node/bin/node"), "").unwrap();
-        std::fs::create_dir_all(base.join("node/lib/node_modules/@types/node")).unwrap();
-        let path = std::ffi::OsString::from(base.join("node/bin"));
+        let (bin, node, global) = if cfg!(windows) {
+            ("node", "node.exe", "node/node_modules/@types/node")
+        } else {
+            ("node/bin", "node", "node/lib/node_modules/@types/node")
+        };
+        std::fs::create_dir_all(base.join(bin)).unwrap();
+        std::fs::write(base.join(bin).join(node), "").unwrap();
+        std::fs::create_dir_all(base.join(global)).unwrap();
+        let path = std::ffi::OsString::from(base.join(bin));
         let found = node_dependencies(&root, Some(&path));
-        assert_eq!(found[0], (base.join("node/lib/node_modules/@types/node"), "Node.js Core".to_owned()));
+        assert_eq!(found[0], (base.join(global), "Node.js Core".to_owned()));
         assert_eq!(
             found[1..].iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>(),
             ["jest", "lodash", "react"],
