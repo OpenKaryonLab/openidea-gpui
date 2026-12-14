@@ -521,8 +521,8 @@ mod tests {
         }
         let dep = |kind: &str, name: &str, path: &Path| {
             format!(
-                r#"{{"packageRef":{{"identity":"{name}","kind":"{kind}","location":"x","name":"{name}"}},"state":{{"name":"fileSystem","path":"{}"}},"subpath":"{name}"}}"#,
-                path.display()
+                r#"{{"packageRef":{{"identity":"{name}","kind":"{kind}","location":"x","name":"{name}"}},"state":{{"name":"fileSystem","path":{}}},"subpath":"{name}"}}"#,
+                serde_json::Value::from(path.display().to_string())
             )
         };
         let state = format!(
