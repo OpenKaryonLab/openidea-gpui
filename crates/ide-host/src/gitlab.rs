@@ -1320,7 +1320,8 @@ B/IH5NMS4kiErbD5AiEA4Wk0F+vxMVJd7sengAP1g8tF/qxaLfK1xNwN8AVElc8=
         assert!(err.message.contains("outside the server"), "{}", err.message);
         assert!(!dest.exists());
         clone_from(&host, "a", &url, dest.clone(), CancellationToken::new(), |_| {}).await.unwrap();
-        assert_eq!(std::fs::read_to_string(dest.join("README.md")).unwrap(), "hello\n");
+        // As checked out: Git for Windows converts line endings by default.
+        assert_eq!(std::fs::read_to_string(dest.join("README.md")).unwrap().replace("\r\n", "\n"), "hello\n");
         let config = std::fs::read_to_string(dest.join(".git/config")).unwrap();
         assert!(!config.contains("glpat-clone-secret") && !config.contains("extraHeader"), "{config}");
 

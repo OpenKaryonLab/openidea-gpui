@@ -2298,6 +2298,9 @@ fn save_copy_writes_like_save_and_refuses_a_target_open_elsewhere() {
 #[test]
 fn a_missing_file_opens_empty_in_conflict_and_only_an_explicit_save_writes_it() {
     let f = fixture();
+    let mut defaults = f.docs.file_defaults();
+    defaults.line_ending = LineEnding::Lf;
+    f.docs.set_file_defaults(defaults);
     let path = f.root.join("gone/lib.rs");
     let info = f.docs.open_missing(&path, None).unwrap();
     assert_eq!((info.text.as_str(), info.language.as_str(), info.dirty), ("", "rust", false));

@@ -552,6 +552,10 @@ fn a_versioned_edit_of_a_file_the_same_edit_creates_applies() {
     let tmp = tempfile::tempdir().unwrap();
     let created = tmp.path().join("main_test.go");
     let docs = documents();
+    // Not the system line separator, which a new file gets.
+    let mut defaults = docs.file_defaults();
+    defaults.line_ending = ide_text::LineEnding::Lf;
+    docs.set_file_defaults(defaults);
     let insert = FileEdit::Edit {
         path: created.clone().into(),
         version: Some(0),

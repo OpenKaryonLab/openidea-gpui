@@ -99,6 +99,7 @@ pub fn rig_opened(
 ) -> Rig {
     #[cfg(unix)]
     ide_gpui::signals::restore_defaults();
+    keep_git_line_endings();
     cx.executor().allow_parking();
     // Not under a `.tmpXYZ` folder: yaml-language-server's file globs skip dot segments.
     let dir = tempfile::Builder::new().prefix("gpui-test-").tempdir().unwrap();
@@ -148,6 +149,21 @@ pub fn rig_opened(
     let ws = rig.ws.clone();
     rig.until("the project", |cx| ws.read_with(cx, |w, _| w.project().is_some()));
     rig
+}
+
+/// Git, the backend's included, checks files out with the line endings they were committed with. Git for Windows turns
+/// `core.autocrlf` on in its system configuration, so the LF the tests commit would come back as CRLF.
+pub fn keep_git_line_endings() {
+    #[cfg(windows)]
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        // SAFETY: Windows serializes access to the environment; every test of the binary sets the same values.
+        ONCE.call_once(|| unsafe {
+            std::env::set_var("GIT_CONFIG_COUNT", "1");
+            std::env::set_var("GIT_CONFIG_KEY_0", "core.autocrlf");
+            std::env::set_var("GIT_CONFIG_VALUE_0", "false");
+        });
+    }
 }
 
 /// `text` as a TOML string, quoted and escaped: Windows paths hold backslashes.

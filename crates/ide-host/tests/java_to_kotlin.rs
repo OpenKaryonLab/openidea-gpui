@@ -48,7 +48,9 @@ async fn a_java_file_of_the_gradle_fixture_becomes_kotlin_that_compiles() {
     assert!(!java.exists());
     let info = ops::doc::doc_open(&host, WINDOW, kotlin.clone()).await.unwrap();
     let text = ops::doc::doc_snapshot(&host, WINDOW, info.id).await.unwrap().text;
-    assert_eq!(std::fs::read_to_string(&kotlin).unwrap(), text, "the converted text is saved");
+    // The editor's text has LF line endings, the file those of its platform (or of the Java file).
+    let saved = std::fs::read_to_string(&kotlin).unwrap().replace("\r\n", "\n");
+    assert_eq!(saved, text, "the converted text is saved");
     println!("{text}");
     for wanted in [
         "class Shelf(private val label: String) {",
