@@ -1728,7 +1728,9 @@ fn attach_and_stop(rig: &mut Rig, pid: u32, name: &str, file: &Path, line: u32, 
     println!("attached to {name} ({pid}): {:?} {message:?}", frames.first());
     assert!(message.is_none(), "{message:?}");
     assert!(frames.iter().any(|f| f.0.contains(function) && f.2 == line), "{frames:?}");
-    assert_eq!(dbg.read_with(&rig.cx, |d, _| d.attach_history().to_vec()), [name.to_owned()]);
+    // The process list names a Windows program with its `.exe`.
+    let process = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    assert_eq!(dbg.read_with(&rig.cx, |d, _| d.attach_history().to_vec()), [process]);
     rig.cx.update(|_, cx| dbg.update(cx, |d, cx| d.stop(cx)));
     rig.until("the end of the session", |cx| d.read_with(cx, |d, _| !d.is_live()));
 }
