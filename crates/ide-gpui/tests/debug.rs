@@ -188,6 +188,9 @@ fn has_var(d: &Debugger, name: &str) -> bool {
 
 /// A killed program can linger as a zombie until its parent is reaped; that is dead.
 fn alive(pid: &str) -> bool {
+    if cfg!(windows) {
+        return ide_core::process::process_alive(pid.trim().parse().unwrap());
+    }
     let out = std::process::Command::new("ps").args(["-o", "stat=", "-p", pid]).output().unwrap();
     let stat = String::from_utf8_lossy(&out.stdout);
     !stat.trim().is_empty() && !stat.trim().starts_with('Z')
@@ -2117,10 +2120,16 @@ fn a_rerun_runs_the_before_launch_steps_again(cx: &mut TestAppContext) {
     let mut rig = rig(cx);
     rig.trust();
     write_project(&rig);
-    let dir = rig.project().canonicalize().unwrap();
+    let dir = dunce::canonicalize(rig.project()).unwrap();
     let marker = dir.join("steps.log");
-    let script = dir.join("step.sh");
-    std::fs::write(&script, format!("#!/bin/sh\necho step >> '{}'\n", marker.display())).unwrap();
+    // A step that names a file runs it as a program: on Windows a batch file, as Windows runs no `#!` script.
+    let script = dir.join(if cfg!(windows) { "step.cmd" } else { "step.sh" });
+    let body = if cfg!(windows) {
+        format!("@echo step>> \"{}\"\r\n", marker.display())
+    } else {
+        format!("#!/bin/sh\necho step >> '{}'\n", marker.display())
+    };
+    std::fs::write(&script, body).unwrap();
     #[cfg(unix)]
     std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     let mut config = config(&["run", "--target-dir", "target"]);
@@ -2347,7 +2356,13 @@ fn debug_pressed_again_while_its_steps_run_does_not_run_them_twice(cx: &mut Test
     // The step fails, so no session starts; it only counts how often it ran.
     slow.extras.before_launch = vec![ide_run::BeforeLaunchTask {
         kind: "command".into(),
-        target: "echo x >> steps.count; sleep 1; exit 1".into(),
+        // A shell line, cmd's on Windows: it counts, waits a second and fails.
+        target: if cfg!(windows) {
+            "echo x>>steps.count& ping -n 2 127.0.0.1 >nul& exit 1"
+        } else {
+            "echo x >> steps.count; sleep 1; exit 1"
+        }
+        .into(),
         project_dir: None,
     }];
     let dbg = debugger(&mut rig);
