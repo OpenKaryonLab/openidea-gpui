@@ -2015,7 +2015,9 @@ fn within(cwd: &Path, path: &str) -> Option<PathBuf> {
     if path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
         return None;
     }
-    if path.is_absolute() { path.starts_with(cwd).then(|| path.to_owned()) } else { Some(cwd.join(path)) }
+    // A Windows `\x` has a root and no drive: joined, it is at the root of the drive, outside `cwd`.
+    let path = cwd.join(path);
+    path.starts_with(cwd).then_some(path)
 }
 
 impl Render for AgentPanel {
@@ -2420,6 +2422,12 @@ mod tests {
         assert_eq!(within(cwd, "/work/app/a.rs"), Some(PathBuf::from("/work/app/a.rs")));
         assert_eq!(within(cwd, "/net/host/a.rs"), None);
         assert_eq!(within(cwd, "../x"), None);
+        if cfg!(windows) {
+            let cwd = Path::new(r"C:\work\app");
+            assert_eq!(within(cwd, r"src\a.rs"), Some(PathBuf::from(r"C:\work\app\src\a.rs")));
+            assert_eq!(within(cwd, r"\Windows\win.ini"), None, "the root of the task folder's drive");
+            assert_eq!(within(cwd, "D:x"), None, "a folder on another drive");
+        }
     }
 
     #[test]
