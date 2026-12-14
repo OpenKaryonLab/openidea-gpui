@@ -1665,14 +1665,18 @@ fn registry_agents_are_installed_and_removed(cx: &mut TestAppContext) {
     std::fs::create_dir_all(&package).unwrap();
     std::fs::write(
         package.join("package.json"),
-        r#"{ "name": "fake-registry-agent", "version": "0.1.0", "bin": { "fake-registry-agent": "agent.sh" } }"#,
+        r#"{ "name": "fake-registry-agent", "version": "0.1.0", "bin": { "fake-registry-agent": "agent.js" } }"#,
     )
     .unwrap();
     let log = dir.join("registry.log");
-    let script =
-        format!("#!/bin/sh\nexec python3 {:?} {:?} \"$@\"\n", rig::script("fake_acp.py"), log.display().to_string());
-    std::fs::write(package.join("agent.sh"), script).unwrap();
-    common::make_executable(&package.join("agent.sh"));
+    // A Node bin, as registry agents ship: npm's Windows shim would run a `#!/bin/sh` one with `/bin/sh`.
+    let script = format!(
+        "#!/usr/bin/env node\nconst run = require(\"child_process\").spawnSync(\"python3\", [{}, {}, ...process.argv.slice(2)], {{ stdio: \"inherit\" }});\nprocess.exit(run.status ?? 1);\n",
+        serde_json::Value::from(rig::script("fake_acp.py")),
+        serde_json::Value::from(log.display().to_string()),
+    );
+    std::fs::write(package.join("agent.js"), script).unwrap();
+    common::make_executable(&package.join("agent.js"));
     let index = dir.join("registry-index.json");
     let entry = serde_json::json!({ "agents": [{
         "id": "fake-registry-agent",
