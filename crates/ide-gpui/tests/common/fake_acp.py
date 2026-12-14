@@ -31,8 +31,9 @@ mode, effort). It can fork a session, roll back turns, and take messages into a 
 import glob
 import json
 import os
-import select
+import queue
 import sys
+import threading
 import time
 
 LOG = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("FAKE_ACP_LOG")
@@ -66,23 +67,27 @@ def say(session, text):
 
 
 class Reader:
-    """Reads stdin a line at a time, with a timeout."""
+    """Reads stdin a line at a time, with a timeout. A thread reads, as select() takes no pipe on Windows."""
 
     def __init__(self):
-        self.buffer = b""
+        self.lines = queue.Queue()
+        threading.Thread(target=self.pump, daemon=True).start()
+
+    def pump(self):
+        for line in sys.stdin.buffer:
+            self.lines.put(line)
+        self.lines.put(None)
 
     def poll(self, timeout=None):
-        while b"\n" not in self.buffer:
-            ready, _, _ = select.select([sys.stdin.fileno()], [], [], timeout)
-            if not ready:
+        while True:
+            try:
+                line = self.lines.get(timeout=timeout)
+            except queue.Empty:
                 return None
-            chunk = os.read(sys.stdin.fileno(), 65536)
-            if not chunk:
+            if line is None:
                 sys.exit(0)
-            self.buffer += chunk
-        line, self.buffer = self.buffer.split(b"\n", 1)
-        if not line.strip():
-            return self.poll(timeout)
+            if line.strip():
+                break
         message = json.loads(line)
         log(message)
         return message
