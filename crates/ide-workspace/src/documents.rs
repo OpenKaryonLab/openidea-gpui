@@ -205,6 +205,20 @@ impl DocState {
         self.clean_text = clean_snapshot(&self.doc, source_bytes);
     }
 
+    /// The buffer holds `text` again, its file as just read: a save writes back the line breaks of `text` where their
+    /// lines are unchanged. `detect`: the line ending becomes the most common one of `text`, or `.editorconfig`'s
+    /// `end_of_line`, which applies to every line.
+    fn reread(&mut self, text: &str, detect: bool) {
+        match self.editorconfig.as_ref().and_then(|ec| ec.end_of_line) {
+            Some(le) if detect => self.doc.set_line_ending(le),
+            Some(_) => {}
+            None => {
+                let le = if detect { LineEnding::detect(text) } else { self.doc.line_ending() };
+                self.doc.reread(text, le);
+            }
+        }
+    }
+
     /// The bytes saving `doc` with this document's encoding, BOM and conversion would write.
     fn bytes_for_save(&self, doc: &Document) -> IdeResult<Vec<u8>> {
         let text = doc.text_for_save();
@@ -376,6 +390,7 @@ impl Documents {
                 }
                 let loaded = Self::load_as(&st.path, &st.encoding, enabled)?;
                 self.replace_locked(id, st, &loaded.text)?;
+                st.reread(&loaded.text, false);
                 st.native_to_ascii = enabled;
                 st.synced(loaded.mtime_ms, loaded.source_bytes);
                 Ok(())
@@ -1208,6 +1223,7 @@ impl Documents {
             } else {
                 ide_vfs::save_text(&st.path, &text, &st.encoding, st.has_bom)?
             };
+            st.doc.saved(&text);
             st.synced(mtime, disk_len(&st.path));
             self.set_dirty(doc, st, false);
             if st.observed {
@@ -1502,7 +1518,8 @@ impl Documents {
     /// Changes the line ending used on save; marks the document dirty.
     pub fn set_line_ending(&self, doc: DocId, le: LineEnding) -> IdeResult<()> {
         self.with_doc(doc, |st| {
-            if st.doc.line_ending() == le {
+            // Choosing the most common ending of a file with several converts its other line breaks.
+            if st.doc.line_ending() == le && !st.doc.has_mixed_line_endings() {
                 return Ok(());
             }
             if st.read_only {
@@ -1539,6 +1556,7 @@ impl Documents {
                 st.encoding_chosen = true;
                 st.has_bom = loaded.has_bom;
                 self.replace_locked(doc, st, &loaded.text)?;
+                st.reread(&loaded.text, false);
                 st.synced(loaded.mtime_ms, loaded.source_bytes);
                 // Reloading is not an edit: the buffer matches the file again.
                 self.set_dirty(doc, st, false);
@@ -1616,6 +1634,7 @@ impl Documents {
             st.has_bom = loaded.has_bom;
             st.encoding_unsaved = false;
             self.replace_locked(doc, st, &loaded.text)?;
+            st.reread(&loaded.text, false);
             st.synced(loaded.mtime_ms, loaded.source_bytes);
             self.set_dirty(doc, st, false);
             self.announce_encoding(doc, st, before);
@@ -1805,9 +1824,8 @@ impl Documents {
                 let before = Self::encoding_state(st);
                 st.encoding = loaded.encoding;
                 st.has_bom = loaded.has_bom;
-                let ec_eol = st.editorconfig.as_ref().and_then(|ec| ec.end_of_line);
-                st.doc.set_line_ending(ec_eol.unwrap_or_else(|| LineEnding::detect(&loaded.text)));
                 self.replace_locked(id, st, &loaded.text)?;
+                st.reread(&loaded.text, true);
                 st.synced(loaded.mtime_ms, loaded.source_bytes);
                 self.announce_encoding(id, st, before);
                 Ok(())

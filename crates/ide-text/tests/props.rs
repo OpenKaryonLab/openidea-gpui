@@ -211,6 +211,50 @@ proptest! {
     }
 }
 
+const BREAKS: &[&str] = &["\n", "\r\n", "\r"];
+
+/// Non-empty lines without breaks, each with one of [`BREAKS`] (the last one maybe none).
+fn lines_strategy() -> impl Strategy<Value = Vec<(String, &'static str)>> {
+    let line = prop::collection::vec(prop::sample::select(&['a', 'b', ' ', 'é', '😀'][..]), 1..6)
+        .prop_map(|cs| cs.into_iter().collect::<String>());
+    prop::collection::vec((line, prop::sample::select(BREAKS)), 1..12)
+}
+
+fn joined(lines: &[(String, &str)]) -> String {
+    lines.iter().map(|(line, end)| format!("{line}{end}")).collect()
+}
+
+proptest! {
+    #[test]
+    fn any_line_breaks_round_trip(text in prop::collection::vec(prop::sample::select(&['a', '\n', '\r', 'é'][..]), 0..40)) {
+        let text: String = text.into_iter().collect();
+        prop_assert_eq!(Document::new(&text).text_for_save(), text);
+    }
+
+    /// An edit inside one line changes no line break, whatever the mix.
+    #[test]
+    fn an_edit_inside_a_line_keeps_every_break(
+        mut lines in lines_strategy(),
+        pick in any::<prop::sample::Index>(),
+        cut in any::<(prop::sample::Index, prop::sample::Index)>(),
+        insert in "[xy😀]{0,3}",
+    ) {
+        let original = joined(&lines);
+        let mut doc = Document::new(&original);
+        let k = pick.index(lines.len());
+        let line_chars: Vec<char> = lines[k].0.chars().collect();
+        let (a, b) = (cut.0.index(line_chars.len() + 1), cut.1.index(line_chars.len() + 1));
+        let (a, b) = (a.min(b), a.max(b));
+        let line_start: usize = lines[..k].iter().map(|(l, _)| l.encode_utf16().count() + 1).sum();
+        let units = |n: usize| line_chars[..n].iter().map(|c| c.len_utf16()).sum::<usize>();
+        let (from, to) = ((line_start + units(a)) as u32, (line_start + units(b)) as u32);
+        doc.apply(0, &ChangeSet { changes: vec![TextChange { from, to, insert: insert.clone() }] }).unwrap();
+        let edited: String = line_chars[..a].iter().chain(insert.chars().collect::<Vec<_>>().iter()).chain(&line_chars[b..]).collect();
+        lines[k].0 = edited;
+        prop_assert_eq!(doc.text_for_save(), joined(&lines));
+    }
+}
+
 /// Guards against quadratic paths on huge single-line documents (minified
 /// bundles): edits and conversions far into a 10 MB line stay fast.
 #[test]

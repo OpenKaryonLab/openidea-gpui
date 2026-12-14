@@ -14,6 +14,7 @@ use ide_core::{ChangeSet, IdeError, IdeResult, Pos, Range, TextChange, TextEdit}
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::borrow::Cow;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub use ropey;
@@ -48,9 +49,14 @@ impl LineEnding {
     /// The dominant line ending of `text`; ties and text without any line
     /// break resolve to [`LineEnding::Lf`].
     pub fn detect(text: &str) -> Self {
+        Self::counted(text).0
+    }
+
+    /// The dominant line ending of `text`, and whether `text` also has another one.
+    fn counted(text: &str) -> (Self, bool) {
         // Without `\r` both other counts are zero and `Lf` wins outright.
         if !text.contains('\r') {
-            return Self::Lf;
+            return (Self::Lf, false);
         }
         let (mut lf, mut crlf, mut cr) = (0usize, 0usize, 0usize);
         let bytes = text.as_bytes();
@@ -70,13 +76,15 @@ impl LineEnding {
             }
             i += 1;
         }
-        if lf >= crlf && lf >= cr {
+        let mixed = [lf, crlf, cr].iter().filter(|&&n| n > 0).count() > 1;
+        let dominant = if lf >= crlf && lf >= cr {
             Self::Lf
         } else if crlf >= cr {
             Self::CrLf
         } else {
             Self::Cr
-        }
+        };
+        (dominant, mixed)
     }
 }
 
@@ -220,25 +228,147 @@ pub struct ByteEdit {
     pub new_end: BytePoint,
 }
 
-/// Text normalized to `\n` line endings internally; the original line ending is
+/// Line breaks of `text` whose ending is not `line_ending`, by line number.
+fn other_breaks(text: &str, line_ending: LineEnding) -> Vec<(u32, LineEnding)> {
+    let mut others = Vec::new();
+    if line_ending == LineEnding::Lf && !text.contains('\r') {
+        return others;
+    }
+    let bytes = text.as_bytes();
+    let (mut line, mut i) = (0u32, 0usize);
+    while let Some(n) = bytes[i..].iter().position(|&b| b == b'\n' || b == b'\r') {
+        let at = i + n;
+        let (ending, len) = match bytes[at] {
+            b'\n' => (LineEnding::Lf, 1),
+            _ if bytes.get(at + 1) == Some(&b'\n') => (LineEnding::CrLf, 2),
+            _ => (LineEnding::Cr, 1),
+        };
+        if ending != line_ending {
+            others.push((line, ending));
+        }
+        line += 1;
+        i = at + len;
+    }
+    others
+}
+
+/// The line breaks of a file with more than one line ending, so a save writes each back.
+#[derive(Debug)]
+struct KeptBreaks {
+    /// The text as last read from or written to the file.
+    base: ropey::Rope,
+    /// The line breaks of `base` (by line number, ascending) that end otherwise than the document's line ending.
+    others: Vec<(u32, LineEnding)>,
+}
+
+impl KeptBreaks {
+    /// `others` moved to the line breaks of `now`. A break keeps its ending where its line is unchanged,
+    /// or changed in place: a changed run of lines with as many breaks as before keeps them in order,
+    /// otherwise the breaks in the run's unchanged start and end keep theirs. Other breaks are new.
+    fn carried_to(&self, now: &ropey::Rope, deadline: Instant) -> Vec<(u32, LineEnding)> {
+        let base = &self.base;
+        let new = now.to_string();
+        let (prefix, suffix) = rope_common_ends(base, &new);
+        let old_rest = String::from(base.byte_slice(prefix..base.len_bytes() - suffix));
+        let new_rest = &new[prefix..new.len() - suffix];
+        let (old_breaks, new_breaks) = (base.len_lines() - 1, now.len_lines() - 1);
+        // Breaks before the changed part: the same in both texts.
+        let first = base.byte_to_line(prefix);
+        // Runs of `base`'s breaks and how far their numbers move in `now`, in order.
+        let mut runs: Vec<(LineRange, isize)> = vec![(0..first, 0)];
+
+        let old_lines: Vec<&str> = old_rest.split_inclusive('\n').collect();
+        let new_lines: Vec<&str> = new_rest.split_inclusive('\n').collect();
+        let (old_starts, new_starts) = (line_starts(&old_lines), line_starts(&new_lines));
+        // A changed part ends inside the line its suffix finishes: that last line has no break of its own.
+        let breaks = |lines: &[&str]| lines.iter().filter(|l| l.ends_with('\n')).count();
+        let flush = |runs: &mut Vec<(LineRange, isize)>, old: LineRange, new: LineRange| {
+            let (o, n) = (first + old.start, first + new.start);
+            let (ob, nb) = (breaks(&old_lines[old.clone()]), breaks(&new_lines[new.clone()]));
+            let shift = n as isize - o as isize;
+            if ob == nb {
+                runs.push((o..o + ob, shift));
+                return;
+            }
+            let region_old = &old_rest[old_starts[old.start]..old_starts[old.end]];
+            let region_new = &new_rest[new_starts[new.start]..new_starts[new.end]];
+            let (head, tail) = common_ends(region_old, region_new);
+            let head_breaks = region_old[..head].matches('\n').count();
+            let tail_breaks = region_old[region_old.len() - tail..].matches('\n').count();
+            runs.push((o..o + head_breaks, shift));
+            runs.push((o + ob - tail_breaks..o + ob, (n + nb) as isize - (o + ob) as isize));
+        };
+        let ops =
+            similar::capture_diff_slices_deadline(similar::Algorithm::Myers, &old_lines, &new_lines, Some(deadline));
+        let (mut old_line, mut new_line) = (0, 0);
+        let mut region: Option<(LineRange, LineRange)> = None;
+        for op in ops {
+            let old_end = old_line + op.old_range().len();
+            let new_end = new_line + op.new_range().len();
+            if op.tag() == similar::DiffTag::Equal {
+                if let Some((old, new)) = region.take() {
+                    flush(&mut runs, old, new);
+                }
+                let o = first + old_line;
+                runs.push((o..o + breaks(&old_lines[old_line..old_end]), new_line as isize - old_line as isize));
+            } else {
+                region = Some(match region.take() {
+                    Some((o, n)) => (o.start..old_end, n.start..new_end),
+                    None => (old_line..old_end, new_line..new_end),
+                });
+            }
+            (old_line, new_line) = (old_end, new_end);
+        }
+        if let Some((old, new)) = region {
+            flush(&mut runs, old, new);
+        }
+        let last = old_breaks - base.byte_to_line(base.len_bytes() - suffix);
+        runs.push((old_breaks - last..old_breaks, new_breaks as isize - old_breaks as isize));
+
+        let mut runs = runs.into_iter().filter(|(r, _)| !r.is_empty()).peekable();
+        let mut carried = Vec::new();
+        for &(line, ending) in &self.others {
+            let line = line as usize;
+            while runs.peek().is_some_and(|(r, _)| r.end <= line) {
+                runs.next();
+            }
+            if let Some((r, shift)) = runs.peek()
+                && r.start <= line
+            {
+                carried.push(((line as isize + shift) as u32, ending));
+            }
+        }
+        carried
+    }
+}
+
+/// Text normalized to `\n` line endings internally; the original line endings are
 /// remembered and restored on save.
 #[derive(Clone, Debug)]
 pub struct Document {
     rope: ropey::Rope,
     version: u32,
+    /// The dominant line ending, or the one chosen for every line.
     line_ending: LineEnding,
+    /// The file's line breaks that end otherwise than `line_ending`; `None` when every line ends with it.
+    kept: Option<Arc<KeptBreaks>>,
 }
 
 impl Document {
     /// Builds a document from text with any line endings; detects and normalizes them.
+    /// A text with several line endings keeps each line's for [`Document::text_for_save`].
     pub fn new(text: &str) -> Self {
         // One `\r` scan decides both: LF text needs no normalization pass.
-        let (line_ending, rope) = if text.contains('\r') {
-            (LineEnding::detect(text), ropey::Rope::from_str(&normalize_line_endings(text)))
-        } else {
-            (LineEnding::Lf, ropey::Rope::from_str(text))
-        };
-        Self { rope, version: 0, line_ending }
+        if !text.contains('\r') {
+            return Self { rope: ropey::Rope::from_str(text), version: 0, line_ending: LineEnding::Lf, kept: None };
+        }
+        let (line_ending, mixed) = LineEnding::counted(text);
+        let mut doc =
+            Self { rope: ropey::Rope::from_str(&normalize_line_endings(text)), version: 0, line_ending, kept: None };
+        if mixed {
+            doc.reread(text, line_ending);
+        }
+        doc
     }
 
     pub fn version(&self) -> u32 {
@@ -249,8 +379,36 @@ impl Document {
         self.line_ending
     }
 
+    /// Chooses the line ending of every line, the file's other line breaks included.
     pub fn set_line_ending(&mut self, le: LineEnding) {
         self.line_ending = le;
+        self.kept = None;
+    }
+
+    /// Whether the file has line breaks that end otherwise than [`Document::line_ending`] and a save keeps.
+    pub fn has_mixed_line_endings(&self) -> bool {
+        self.kept.is_some()
+    }
+
+    /// The document holds `text` again, its file as read: a save writes back the line breaks of `text`
+    /// where their lines are unchanged, and `line_ending` elsewhere.
+    pub fn reread(&mut self, text: &str, line_ending: LineEnding) {
+        self.line_ending = line_ending;
+        let others = other_breaks(text, line_ending);
+        self.kept = (!others.is_empty()).then(|| Arc::new(KeptBreaks { base: self.rope.clone(), others }));
+    }
+
+    /// The document was written as `text`, its [`Document::text_for_save`]: those line breaks are the file's now.
+    pub fn saved(&mut self, text: &str) {
+        if self.kept.is_some() {
+            self.reread(text, self.line_ending);
+        }
+    }
+
+    /// Takes the line ending and the file's line breaks of `other`, an earlier state of this document.
+    pub fn take_line_breaks(&mut self, other: &Document) {
+        self.line_ending = other.line_ending;
+        self.kept = other.kept.clone();
     }
 
     /// Normalized text (`\n`).
@@ -258,18 +416,36 @@ impl Document {
         self.rope.to_string()
     }
 
-    /// Text with the document's original line endings, for writing to disk.
+    /// Text with the document's original line endings, for writing to disk. In a file with several
+    /// line endings, a line the user did not change keeps its own.
     pub fn text_for_save(&self) -> String {
-        if self.line_ending == LineEnding::Lf {
-            return self.text();
+        let Some(kept) = &self.kept else {
+            if self.line_ending == LineEnding::Lf {
+                return self.text();
+            }
+            return self.text_with_breaks(&[]);
+        };
+        if self.rope == kept.base {
+            return self.text_with_breaks(&kept.others);
         }
+        self.text_with_breaks(&kept.carried_to(&self.rope, Instant::now() + DIFF_BUDGET))
+    }
+
+    /// The text with `line_ending` after each line, except the lines of `others` (ascending).
+    fn text_with_breaks(&self, others: &[(u32, LineEnding)]) -> String {
         let sep = self.line_ending.as_str();
+        let mut others = others.iter().peekable();
+        let mut line = 0u32;
         let mut out = String::with_capacity(self.rope.len_bytes() + self.rope.len_lines());
         for chunk in self.rope.chunks() {
             let mut rest = chunk;
             while let Some(i) = rest.find('\n') {
                 out.push_str(&rest[..i]);
-                out.push_str(sep);
+                match others.next_if(|&&(at, _)| at == line) {
+                    Some((_, ending)) => out.push_str(ending.as_str()),
+                    None => out.push_str(sep),
+                }
+                line += 1;
                 rest = &rest[i + 1..];
             }
             out.push_str(rest);
@@ -615,6 +791,78 @@ mod tests {
         assert_eq!(doc.text_for_save(), "x\ry");
         doc.set_line_ending(LineEnding::Lf);
         assert_eq!(doc.text_for_save(), "x\ny");
+    }
+
+    /// Opens `text`, replaces the first `find` with `replace` in one change, and returns the text a save writes.
+    fn saved_after(text: &str, edits: &[(&str, &str)]) -> String {
+        let mut doc = Document::new(text);
+        for (find, replace) in edits {
+            let now = doc.text();
+            let at = now.find(find).unwrap_or_else(|| panic!("{find:?} in {now:?}")) as u32;
+            doc.apply(doc.version(), &cs(vec![tc(at, at + find.len() as u32, replace)])).unwrap();
+        }
+        doc.text_for_save()
+    }
+
+    #[test]
+    fn mixed_line_endings_are_written_back() {
+        for text in ["a\r\nb\nc\r\n", "a\nb\r\nc\n", "a\rb\r\nc\n\r", "\r\r\n\n\n\r", "x\ny\r\n"] {
+            let doc = Document::new(text);
+            assert!(doc.has_mixed_line_endings(), "{text:?}");
+            assert_eq!(doc.text_for_save(), text);
+        }
+        for text in ["a\nb\n", "a\r\nb\r\n", "a\rb", "", "no break"] {
+            assert!(!Document::new(text).has_mixed_line_endings(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn an_edit_keeps_the_line_breaks_of_the_lines_it_leaves() {
+        let csv = "id,note\r\n1,\"first\nsecond\"\r\n2,plain\r\n";
+        assert_eq!(saved_after(csv, &[("2,", "3,")]), "id,note\r\n1,\"first\nsecond\"\r\n3,plain\r\n");
+        assert_eq!(saved_after(csv, &[("1,", "7,")]), "id,note\r\n7,\"first\nsecond\"\r\n2,plain\r\n");
+        assert_eq!(saved_after(csv, &[("id,note", "")]), "\r\n1,\"first\nsecond\"\r\n2,plain\r\n");
+        // A line split in two: the second half keeps the break, the new one gets the dominant ending.
+        assert_eq!(saved_after(csv, &[("first", "fi\nrst")]), "id,note\r\n1,\"fi\r\nrst\nsecond\"\r\n2,plain\r\n");
+        // Two lines joined: the break that is left is the second line's.
+        assert_eq!(
+            saved_after(csv, &[("first\nsecond", "first second")]),
+            "id,note\r\n1,\"first second\"\r\n2,plain\r\n"
+        );
+        assert_eq!(
+            saved_after(csv, &[("\"\n2", "\"\n0,new\n2")]),
+            "id,note\r\n1,\"first\nsecond\"\r\n0,new\r\n2,plain\r\n"
+        );
+        // Every line replaced with as many lines: each keeps its break in order.
+        assert_eq!(
+            saved_after(csv, &[(&normalize_line_endings(csv), "note,id\n\"first\nsecond\",1\nplain,2\n")]),
+            "note,id\r\n\"first\nsecond\",1\r\nplain,2\r\n"
+        );
+        // A lone CR is kept as well.
+        assert_eq!(saved_after("a\rb\nc\nd\n", &[("c", "C")]), "a\rb\nC\nd\n");
+    }
+
+    #[test]
+    fn a_save_or_reread_makes_the_written_breaks_the_files() {
+        let mut doc = Document::new("a\r\nb\nc\r\n");
+        doc.apply(0, &cs(vec![tc(0, 1, "A")])).unwrap();
+        let written = doc.text_for_save();
+        assert_eq!(written, "A\r\nb\nc\r\n");
+        doc.saved(&written);
+        doc.apply(1, &cs(vec![tc(2, 3, "B")])).unwrap();
+        assert_eq!(doc.text_for_save(), "A\r\nB\nc\r\n");
+
+        doc.reread("A\nB\r\nc\n", LineEnding::Lf);
+        assert_eq!(doc.text_for_save(), "A\nB\r\nc\n");
+        doc.reread("A\nB\nc\n", LineEnding::Lf);
+        assert!(!doc.has_mixed_line_endings());
+
+        let before = Document::new("x\ny\r\n");
+        doc.take_line_breaks(&before);
+        assert_eq!((doc.line_ending(), doc.has_mixed_line_endings()), (LineEnding::Lf, true));
+        doc.set_line_ending(LineEnding::CrLf);
+        assert!(!doc.has_mixed_line_endings());
+        assert_eq!(doc.text_for_save(), "A\r\nB\r\nc\r\n");
     }
 
     #[test]
