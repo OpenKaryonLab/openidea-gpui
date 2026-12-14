@@ -2379,11 +2379,16 @@ mod tests {
         }
     }
 
+    /// `node_modules/.bin/<name>` under `dir` as npm names it for the platform.
+    fn npm_bin(dir: &Path, name: &str) -> PathBuf {
+        dir.join("node_modules").join(".bin").join(if cfg!(windows) { format!("{name}.cmd") } else { name.to_owned() })
+    }
+
     #[test]
     fn a_script_with_an_enum_runs_with_the_project_runner_even_where_node_strips_types() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("package.json"), "{}").unwrap();
-        let tsx = dir.path().join("node_modules/.bin/tsx");
+        let tsx = npm_bin(dir.path(), "tsx");
         std::fs::create_dir_all(tsx.parent().unwrap()).unwrap();
         std::fs::write(&tsx, "").unwrap();
         let file = dir.path().join("colors.ts");
@@ -2469,7 +2474,7 @@ mod tests {
         let target = script("src/cli.tsx").unwrap();
         let c = config(&target, &file, "src/cli.tsx").unwrap();
         assert_eq!((c.command.as_str(), c.args.clone()), ("npx", vec!["tsx".to_owned(), "src/cli.tsx".into()]));
-        let tsx = dir.path().join("node_modules/.bin/tsx");
+        let tsx = npm_bin(dir.path(), "tsx");
         std::fs::create_dir_all(tsx.parent().unwrap()).unwrap();
         std::fs::write(&tsx, "").unwrap();
         let c = config(&target, &file, "src/cli.tsx").unwrap();
@@ -2533,15 +2538,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().join("proj");
         std::fs::create_dir_all(project.join("src")).unwrap();
-        std::fs::create_dir_all(dir.path().join("node_modules/.bin")).unwrap();
-        std::fs::write(dir.path().join("node_modules/.bin/tsx"), "").unwrap();
+        let outside = npm_bin(dir.path(), "tsx");
+        std::fs::create_dir_all(outside.parent().unwrap()).unwrap();
+        std::fs::write(&outside, "").unwrap();
         std::fs::write(dir.path().join("package.json"), "{}").unwrap();
         let file = project.join("src/a.ts");
         std::fs::write(&file, "").unwrap();
         let c = script_config(&script("src/a.ts").unwrap(), &file, "src/a.ts", None).unwrap();
         assert_eq!(c.cwd.as_ref().map(|p| p.to_path_buf()), Some(project.join("src")));
         assert!(!c.command.starts_with(dir.path().to_str().unwrap()), "{}", c.command);
-        let local = project.join("node_modules/.bin/tsx");
+        let local = npm_bin(&project, "tsx");
         std::fs::create_dir_all(local.parent().unwrap()).unwrap();
         std::fs::write(&local, "").unwrap();
         let c = script_config(&script("src/a.ts").unwrap(), &file, "src/a.ts", None).unwrap();

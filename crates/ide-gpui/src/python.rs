@@ -1279,7 +1279,8 @@ mod tests {
         let found = targets(pytest);
         let file = Path::new("/p/tests/test_x.py");
         let method = target_config(&found[1], file, "tests/test_x.py", pytest).unwrap();
-        assert_eq!((method.kind.as_str(), method.command.as_str()), ("pytest", "python3"));
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        assert_eq!((method.kind.as_str(), method.command.as_str()), ("pytest", python));
         assert_eq!(method.args, ["-m", "pytest", "tests/test_x.py::TestX::test_add"]);
         assert_eq!(method.cwd.unwrap().0, Path::new("/p"));
         assert_eq!(method.extras.module.as_deref(), Some("/p/tests"), "the interpreter is looked up from the file");
