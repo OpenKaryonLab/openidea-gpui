@@ -1,5 +1,5 @@
 name: Cloud tests
-# cloud-tests/mac: the macOS jobs only. The whole test suite of the openidea/* stack; each test binary is built,
+# cloud-tests/mac: the macOS jobs and the Linux workspace. The whole test suite of the openidea/* stack; each test binary is built,
 # run and deleted on its own (.github/scripts/cargo-test-each.sh): a target that fails to build or
 # crashes does not hide the others, and the binaries fit on the runner's disk. Each job's summary
 # lists the failed tests (.github/scripts/test-summary.py); the full table is in its artifact.
@@ -32,6 +32,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Linux as ci.yml runs it; its ide-gpui part runs in the CI of the combined PR.
+          - { name: Linux workspace, os: ubuntu-24.04, part: workspace, shard: 1/1, cache: ci-linux }
           - { name: macOS workspace, os: macos-15, part: workspace, shard: 1/1, cache: ci-macos }
           - { name: macOS ide-gpui Linux exclusions, os: macos-15, part: exclusions, shard: 1/1, cache: ci-macos }
           - { name: macOS ide-gpui 1/2, os: macos-15, part: gpui, shard: 1/2, cache: ci-macos }
@@ -70,9 +72,12 @@ jobs:
             # The Subversion tests fail in CI without svn, svnadmin and svnserve; the macOS image has none.
             brew list --versions subversion >/dev/null || brew install subversion
             svn --version --quiet
+          fi
+          if [ "$RUNNER_OS" = macOS ] && [ "${{ matrix.part }}" != workspace ]; then
             # macOS's own temp folder (/var/folders/...) is behind the /var -> /private/var symlink: the
-            # compilers, lldb and the language servers report the real path, the tests the linked one. The
-            # tests here run in a temp folder that is its own real path (with the default, many fail on main too).
+            # compilers, lldb and the language servers report the real path, the ide-gpui tests the linked one.
+            # They run in a temp folder that is its own real path (with the default, many fail on main too). The
+            # workspace tests keep the default: vcs_worktrees tmp_alias_is_protected needs it under /private.
             mkdir -p "$RUNNER_TEMP/tmp"
             tmp=$(cd "$RUNNER_TEMP/tmp" && pwd -P)
             echo "TMPDIR=$tmp/" >> "$GITHUB_ENV"
