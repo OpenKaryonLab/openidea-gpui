@@ -769,7 +769,7 @@ mod tests {
     #[test]
     fn project_frames_are_told_apart_and_lines_split_across_chunks_are_whole() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
         std::fs::write(root.join("a.cpp"), "").unwrap();
         let mut r = Reports::new(Some(root.clone()), Some(root.clone()));
         let text = format!(

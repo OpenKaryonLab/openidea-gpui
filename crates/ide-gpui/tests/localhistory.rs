@@ -73,7 +73,7 @@ fn the_editor_menu_opens_the_history_and_revert_writes_a_revision_back(cx: &mut 
 }
 
 fn save_as(rig: &mut Rig, name: &str, keys: &str, text: &str) {
-    let file = rig.project().canonicalize().unwrap().join(name);
+    let file = dunce::canonicalize(rig.project()).unwrap().join(name);
     let open = file.clone();
     rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(open, None, window, cx)));
     let ws = rig.ws.clone();
@@ -123,7 +123,7 @@ fn recent_changes_open_a_file_history_whose_selected_revisions_diff_each_other(c
     let root = tab.read_with(&rig.cx, |t, _| t.history.as_ref().map(|h| h.root.clone())).unwrap();
     assert!(root.ends_with("b.txt"), "the newest event is the save of b.txt: {root:?}");
 
-    let dir = rig.project().canonicalize().unwrap();
+    let dir = dunce::canonicalize(rig.project()).unwrap();
     rig.cx.update(|_, cx| rig.ws.update(cx, |w, cx| w.open_local_history(dir.clone(), cx)));
     let mut rows = Vec::new();
     for _ in 0..200 {

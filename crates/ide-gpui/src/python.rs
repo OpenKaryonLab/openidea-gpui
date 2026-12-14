@@ -1480,7 +1480,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cancelling_find_usages_cancels_its_fixture_scan() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap().join("proj");
+        let root = dunce::canonicalize(dir.path()).unwrap().join("proj");
         std::fs::create_dir_all(root.join("tests")).unwrap();
         let conftest = "import pytest\n\n\n@pytest.fixture\ndef tasks():\n    return []\n";
         std::fs::write(root.join("tests/conftest.py"), conftest).unwrap();

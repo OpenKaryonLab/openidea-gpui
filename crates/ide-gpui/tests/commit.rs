@@ -1029,7 +1029,7 @@ fn the_commit_settings_keep_a_chosen_sign_off_warn_about_the_message_and_ask_bef
     std::fs::write(dir.join("n.txt"), vec![b'x'; 1_200_000]).unwrap();
     rig.cx.update(|_, cx| git.update(cx, |g, cx| g.refresh(cx)));
     rig.cx.run_until_parked();
-    let n = dir.join("n.txt").canonicalize().unwrap();
+    let n = dunce::canonicalize(dir.join("n.txt")).unwrap();
     rig.cx.update(|_, cx| panel.update(cx, |p, cx| p.set_checked(std::slice::from_ref(&n), true, cx)));
     rig.cx.update(|window, cx| panel.update(cx, |p, cx| p.commit(window, cx)));
     let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
@@ -1102,7 +1102,7 @@ fn check_todo_asks_first_and_the_message_stays_unless_cleared(cx: &mut TestAppCo
     std::fs::write(dir.join("a.txt"), "a\n// TODO: finish\n").unwrap();
     rig.cx.update(|_, cx| git.update(cx, |g, cx| g.refresh(cx)));
     rig.cx.run_until_parked();
-    let a = dir.join("a.txt").canonicalize().unwrap();
+    let a = dunce::canonicalize(dir.join("a.txt")).unwrap();
     rig.cx.update(|_, cx| panel.update(cx, |p, cx| p.set_checked(std::slice::from_ref(&a), true, cx)));
     set_message(&mut rig, "Add a todo");
     rig.cx.update(|window, cx| panel.update(cx, |p, cx| p.commit(window, cx)));
@@ -1121,7 +1121,7 @@ fn check_todo_asks_first_and_the_message_stays_unless_cleared(cx: &mut TestAppCo
 
     // A change that adds no TODO item commits without asking; on, the box is emptied.
     apply_settings(&mut rig, &[("vcs.commit.clearInitialMessage", serde_json::json!(true))]);
-    let n = dir.join("n.txt").canonicalize().unwrap();
+    let n = dunce::canonicalize(dir.join("n.txt")).unwrap();
     rig.cx.update(|_, cx| git.update(cx, |g, cx| g.refresh(cx)));
     rig.cx.run_until_parked();
     rig.cx.update(|_, cx| panel.update(cx, |p, cx| p.set_checked(std::slice::from_ref(&n), true, cx)));

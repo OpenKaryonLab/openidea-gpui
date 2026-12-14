@@ -290,7 +290,7 @@ fn commit_and_push_pushes_the_submodule_that_was_committed(cx: &mut TestAppConte
     settle(&mut rig, &git, "the change", |g| g.changes.iter().any(|c| c.rel_path.ends_with("x.txt")));
     let request = CommitRequest {
         message: "lib change".into(),
-        include: Some(vec![lib.canonicalize().unwrap().join("x.txt")]),
+        include: Some(vec![dunce::canonicalize(&lib).unwrap().join("x.txt")]),
         push: true,
         ..Default::default()
     };
@@ -370,7 +370,7 @@ fn commit_and_push_in_the_primary_repository_reports_a_plain_push(cx: &mut TestA
     settle(&mut rig, &git, "the change", |g| g.changes.iter().any(|c| c.rel_path == "a.txt"));
     let request = CommitRequest {
         message: "parent change".into(),
-        include: Some(vec![dir.canonicalize().unwrap().join("a.txt")]),
+        include: Some(vec![dunce::canonicalize(&dir).unwrap().join("a.txt")]),
         push: true,
         ..Default::default()
     };

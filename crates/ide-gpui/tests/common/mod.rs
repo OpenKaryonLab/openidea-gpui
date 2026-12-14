@@ -102,7 +102,7 @@ pub fn rig_opened(
     keep_git_line_endings();
     cx.executor().allow_parking();
     // Not under a `.tmpXYZ` folder: yaml-language-server's file globs skip dot segments.
-    let dir = tempfile::Builder::new().prefix("gpui-test-").tempdir().unwrap();
+    let dir = tempfile::Builder::new().prefix("gpui-test-").tempdir_in(temp_dir()).unwrap();
     if fake {
         let languages = dir.path().join("config/languages");
         std::fs::create_dir_all(&languages).unwrap();
@@ -173,6 +173,13 @@ pub fn add_git_config(key: &str, value: &str) {
         std::env::set_var(format!("GIT_CONFIG_VALUE_{count}"), value);
         std::env::set_var("GIT_CONFIG_COUNT", (count + 1).to_string());
     }
+}
+
+/// The folder for the tests' projects. On Windows the long form of `%TEMP%`, which can hold 8.3 short names
+/// (`RUNNER~1`): the IDE spells a project with long names, so paths the tests build from it match the IDE's.
+pub fn temp_dir() -> PathBuf {
+    let temp = std::env::temp_dir();
+    if cfg!(windows) { dunce::canonicalize(&temp).unwrap_or(temp) } else { temp }
 }
 
 /// `text` as a TOML string, quoted and escaped: Windows paths hold backslashes.
