@@ -1318,13 +1318,18 @@ pub fn finds_sh(config: &RunConfig, root: &std::path::Path) -> bool {
 
 /// The Stop of an Android run as one command line for the platform shell; none for an invalid application ID.
 fn android_stop(package: &str) -> Option<String> {
+    android_stop_with(&adb(), package, cfg!(windows))
+}
+
+fn android_stop_with(adb: &str, package: &str, windows: bool) -> Option<String> {
     if !valid_application_id(package) {
         return None;
     }
-    if cfg!(windows) {
-        return Some(join_args(&[adb(), "shell".into(), "am".into(), "force-stop".into(), package.to_owned()]));
+    if windows {
+        // cmd takes `\` as it is: only the path is quoted (an application ID has nothing to quote).
+        return Some(format!("\"{adb}\" shell am force-stop {package}"));
     }
-    let words = ["sh", "-c", ANDROID_STOP_SCRIPT, "android-stop", &adb(), package];
+    let words = ["sh", "-c", ANDROID_STOP_SCRIPT, "android-stop", adb, package];
     Some(words.iter().map(|w| sh_quote(w)).collect::<Vec<_>>().join(" "))
 }
 
@@ -2295,7 +2300,18 @@ esac
         q.insert("activity".into(), ".Outer$Inner".into());
         assert_eq!(android_errors(&q), [("package", "Not a valid application ID")]);
         assert_eq!(android_stop("com.example;reboot"), None);
+        assert_eq!(android_stop_with("adb", "com.example;reboot", true), None);
         assert!(valid_application_id("com.example.app_2") && !valid_application_id("app") && !valid_activity("a b"));
+    }
+
+    /// cmd runs the Stop on Windows: `\` stays single, as the path is written there.
+    #[test]
+    fn the_windows_android_stop_is_a_cmd_line_with_the_path_as_written() {
+        let adb = r"C:\Users\me\AppData\Local\Android\Sdk\platform-tools\adb.exe";
+        assert_eq!(
+            android_stop_with(adb, "com.example.app", true).unwrap(),
+            format!("\"{adb}\" shell am force-stop com.example.app")
+        );
     }
 
     #[test]
