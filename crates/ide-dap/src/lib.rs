@@ -505,11 +505,18 @@ fn flutter_navigation(body: &Value) -> Option<ide_core::event::DebugEvent> {
 /// How the adapter process ended, once it has: on Windows one that could not load prints nothing, and its exit
 /// code is all that says why. A process still running is kept for the shutdown that follows.
 async fn exit_note(session: &Session) -> Option<String> {
-    let mut child = session.adapter_process.lock().take()?;
+    let running = session.adapter_process.lock().take();
+    // The closed connection may have ended the session's processes first: the adapter is then kept, ended.
+    let (mut child, ended) = match running {
+        Some(child) => (child, false),
+        None => (session.ended_adapter.lock().take()?, true),
+    };
     match tokio::time::timeout(Duration::from_millis(500), child.wait()).await {
         Ok(Ok(status)) => status.code().map(adapter::windows_exit_note),
         _ => {
-            *session.adapter_process.lock() = Some(child);
+            if !ended {
+                *session.adapter_process.lock() = Some(child);
+            }
             None
         }
     }

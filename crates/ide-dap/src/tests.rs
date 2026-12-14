@@ -289,7 +289,7 @@ impl AdapterLauncher for FakeLauncher {
         let log = self.log.clone();
         let script = self.script.clone();
         let launch_after_configuration = script.launch_after_configuration;
-        let child = script.exit_code.map(|code| {
+        let mut child = script.exit_code.map(|code| {
             let mut command =
                 if cfg!(windows) { tokio::process::Command::new("cmd") } else { tokio::process::Command::new("sh") };
             if cfg!(windows) {
@@ -302,6 +302,10 @@ impl AdapterLauncher for FakeLauncher {
         tokio::spawn(fake_adapter(server, log, script));
         let (r, w) = tokio::io::split(client);
         Box::pin(async move {
+            // Ended before the session starts, as an adapter the loader refuses.
+            if let Some(child) = child.as_mut() {
+                child.wait().await.unwrap();
+            }
             Ok(AdapterIo {
                 launch_after_configuration,
                 reader: Box::new(r),

@@ -44,6 +44,9 @@ pub(crate) struct Session {
     pub port: Option<u16>,
     pub caps: Mutex<Value>,
     pub adapter_process: Mutex<Option<Child>>,
+    /// On Windows, the adapter [`Self::kill_processes`] ended. One that had ended by itself keeps its exit
+    /// code, which is all that says why it could not start.
+    pub ended_adapter: Mutex<Option<Child>>,
     /// Processes started for `runInTerminal`.
     pub debuggees: Mutex<Vec<Child>>,
     /// The terminal a `runInTerminal` program runs in: typed input goes to it.
@@ -333,6 +336,7 @@ impl Session {
             port,
             caps: Mutex::new(Value::Null),
             adapter_process: Mutex::new(child),
+            ended_adapter: Mutex::new(None),
             debuggees: Mutex::new(Vec::new()),
             program: Mutex::new(None),
             rust_crate: None,
@@ -629,6 +633,10 @@ impl Session {
                 ide_core::process::kill_tree_of(pid);
             }
             let _ = c.start_kill();
+            #[cfg(windows)]
+            {
+                *self.ended_adapter.lock() = Some(c);
+            }
         }
         for mut c in std::mem::take(&mut *self.debuggees.lock()) {
             let _ = c.start_kill();
