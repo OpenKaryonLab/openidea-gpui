@@ -702,6 +702,28 @@ impl Everywhere {
                         })
                     })
                     .collect();
+                // Ask the platform only when a matching command is requested. Never read the
+                // clipboard from the workspace's per-frame render path.
+                let title = "Compare with Clipboard";
+                if self.active.is_some()
+                    && let Some((score, at)) = match_text(title, &query)
+                    && crate::compare::clipboard_has_text(cx)
+                {
+                    let marks = marks_of(title, &at.iter().map(|&a| a as u32).collect::<Vec<_>>());
+                    hits.push((score, action_entry(title, crate::actions::CompareWithClipboard.name(), marks)));
+                }
+                for (id, name) in crate::recorder::names(cx) {
+                    for delete in [false, true] {
+                        let title = format!("{} Macro · {name}", if delete { "Delete" } else { "Play" });
+                        if let Some((score, at)) = match_text(&title, &query) {
+                            let marks = marks_of(&title, &at.iter().map(|&a| a as u32).collect::<Vec<_>>());
+                            let action = crate::recorder::NamedMacro { id, delete };
+                            let mut entry = action_entry(&title, action.name(), marks);
+                            entry.args = serde_json::to_value(action).ok();
+                            hits.push((score, entry));
+                        }
+                    }
+                }
                 hits.extend(crate::plugins::commands(cx).into_iter().filter_map(|c| {
                     let title = c.title();
                     match_text(&title, &query).map(|(score, at)| {
@@ -917,8 +939,10 @@ impl Everywhere {
                         self.recent_actions.insert(0, name);
                         self.recent_actions.truncate(RECENT_LIMIT);
                     }
-                    crate::plugins::choose_command(entry.args.clone(), cx);
-                    if let Ok(action) = cx.build_action(name, None) {
+                    if name == crate::plugins::RUN_COMMAND {
+                        crate::plugins::choose_command(entry.args.clone(), cx);
+                    }
+                    if let Some(action) = entry.build_action(cx) {
                         window.defer(cx, move |window, cx| window.dispatch_action(action, cx));
                     }
                 } else {
@@ -980,6 +1004,16 @@ impl Everywhere {
                     )
             }))
             .into_any_element()
+    }
+}
+
+impl Entry {
+    fn build_action(&self, cx: &App) -> Option<Box<dyn Action>> {
+        let name = self.action?;
+        if name == crate::recorder::NamedMacro::name_for_type() {
+            return Some(Box::new(serde_json::from_value::<crate::recorder::NamedMacro>(self.args.clone()?).ok()?));
+        }
+        cx.build_action(name, None).ok()
     }
 }
 
@@ -1119,10 +1153,8 @@ impl Render for Everywhere {
                                     HighlightStyle { font_weight: Some(FontWeight::BOLD), ..Default::default() },
                                 )
                             });
-                            let keys = e
-                                .action
-                                .and_then(|name| cx.build_action(name, None).ok())
-                                .and_then(|a| crate::ctxmenu::shortcut(window, a.as_ref(), None));
+                            let keys =
+                                e.build_action(cx).and_then(|a| crate::ctxmenu::shortcut(window, a.as_ref(), None));
                             div()
                                 .id(("entry", i))
                                 .w_full()

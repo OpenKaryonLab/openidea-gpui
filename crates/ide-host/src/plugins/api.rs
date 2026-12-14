@@ -2854,6 +2854,97 @@ impl HostApi for PluginApi {
         Ok(result.to_string())
     }
 
+    fn lsp_definition(
+        &self,
+        root: &Path,
+        path: &str,
+        at: ide_core::Pos,
+        cancel: &CancellationToken,
+        timeout: Duration,
+    ) -> Result<Vec<ide_plugin::Location>, HostError> {
+        self.lsp_semantic_goto(root, path, at, ide_lsp::types::GotoKind::Definition, cancel, timeout)
+    }
+
+    fn lsp_type_definition(
+        &self,
+        root: &Path,
+        path: &str,
+        at: ide_core::Pos,
+        cancel: &CancellationToken,
+        timeout: Duration,
+    ) -> Result<Vec<ide_plugin::Location>, HostError> {
+        self.lsp_semantic_goto(root, path, at, ide_lsp::types::GotoKind::TypeDefinition, cancel, timeout)
+    }
+
+    fn lsp_implementations(
+        &self,
+        root: &Path,
+        path: &str,
+        at: ide_core::Pos,
+        cancel: &CancellationToken,
+        timeout: Duration,
+    ) -> Result<Vec<ide_plugin::Location>, HostError> {
+        self.lsp_semantic_goto(root, path, at, ide_lsp::types::GotoKind::Implementation, cancel, timeout)
+    }
+
+    fn lsp_references(
+        &self,
+        root: &Path,
+        path: &str,
+        at: ide_core::Pos,
+        limit: usize,
+        cancel: &CancellationToken,
+        timeout: Duration,
+    ) -> Result<Vec<ide_plugin::Location>, HostError> {
+        let deadline = Instant::now() + timeout;
+        let (host, project, doc) = self.open_semantic_doc(root, path, true, cancel, deadline)?;
+        let fut = project.lsp.references_streaming(doc.1, at, true, true, false, cancel.clone(), None);
+        let res = semantic_query(&host, cancel, deadline, fut);
+        drop(doc);
+        let refs = res?;
+        Ok(refs
+            .locations
+            .into_iter()
+            .filter(|l| location_allowed_for_semantics(root, &project, l))
+            .take(limit)
+            .map(|l| ide_plugin::Location { path: l.path.0, range: l.range })
+            .collect())
+    }
+
+    fn lsp_hover_info(
+        &self,
+        root: &Path,
+        path: &str,
+        at: ide_core::Pos,
+        cancel: &CancellationToken,
+        timeout: Duration,
+    ) -> Result<Option<String>, HostError> {
+        let deadline = Instant::now() + timeout;
+        let (host, project, doc) = self.open_semantic_doc(root, path, true, cancel, deadline)?;
+        let res = semantic_query(&host, cancel, deadline, project.lsp.hover(doc.1, at, cancel.clone()));
+        drop(doc);
+        let hover = res?;
+        Ok(hover.map(|h| h.contents.value))
+    }
+
+    fn lsp_document_symbols(
+        &self,
+        root: &Path,
+        path: &str,
+        cancel: &CancellationToken,
+        timeout: Duration,
+    ) -> Result<Vec<ide_plugin::SymbolInfo>, HostError> {
+        let deadline = Instant::now() + timeout;
+        let (host, project, doc) = self.open_semantic_doc(root, path, true, cancel, deadline)?;
+        let resolved_path = doc.2.clone();
+        let res = semantic_query(&host, cancel, deadline, project.lsp.document_symbols(doc.1));
+        drop(doc);
+        let items = res?.unwrap_or_default();
+        let mut out = Vec::new();
+        flatten_outline_symbols(&resolved_path, None, &items, &mut out);
+        Ok(out)
+    }
+
     fn build_dependencies(
         &self,
         root: &Path,
@@ -5455,6 +5546,129 @@ impl Shared {
     }
     pub(super) fn console_rules(&self) -> BTreeMap<String, Vec<ide_plugin::ConsoleRule>> {
         self.console_rules.lock().clone()
+    }
+}
+
+struct SemanticDocGuard(Arc<crate::project::Project>, ide_core::DocId, PathBuf);
+impl Drop for SemanticDocGuard {
+    fn drop(&mut self) {
+        self.0.documents.close(self.1);
+    }
+}
+
+impl PluginApi {
+    fn open_semantic_doc(
+        &self,
+        root: &Path,
+        path: &str,
+        allow_virtual_jdt: bool,
+        cancel: &CancellationToken,
+        deadline: Instant,
+    ) -> Result<(Arc<crate::Host>, Arc<crate::project::Project>, SemanticDocGuard), HostError> {
+        self.require_api("language server semantic queries", 20)?;
+        let workspace = self.shared.workspace().ok_or_else(|| HostError::NotFound("no project is open".into()))?;
+        if !workspace.trusted(root) {
+            return Err(HostError::Denied("project is not trusted".into()));
+        }
+        let host = workspace
+            .database_host()
+            .ok_or_else(|| HostError::Failed("semantic queries unavailable on this host".into()))?;
+        let project = HostWorkspace::project_covering(&HostWorkspace(Arc::downgrade(&host)), root)
+            .ok_or_else(|| HostError::NotFound("the project is no longer open".into()))?;
+        if allow_virtual_jdt && path.starts_with("jdt://") {
+            let vd = semantic_query(&host, cancel, deadline, project.lsp.virtual_document(path))?;
+            let doc = project
+                .documents
+                .open_virtual(&vd.uri, vd.language_id, &vd.text, &vd.encoding, vd.has_bom, vd.can_reload_encoding)
+                .map_err(failed)?;
+            return Ok((host, project.clone(), SemanticDocGuard(project, doc.id, PathBuf::from(&vd.uri))));
+        }
+        let mut roots = vec![root.to_path_buf()];
+        roots.extend(workspace.member_roots(root));
+        let resolved = ide_plugin::resolve_in_roots(&roots, path).map_err(HostError::Invalid)?;
+        let doc = project.documents.open(&resolved).map_err(failed)?;
+        Ok((host, project.clone(), SemanticDocGuard(project, doc.id, resolved)))
+    }
+
+    fn lsp_semantic_goto(
+        &self,
+        root: &Path,
+        path: &str,
+        at: ide_core::Pos,
+        kind: ide_lsp::types::GotoKind,
+        cancel: &CancellationToken,
+        timeout: Duration,
+    ) -> Result<Vec<ide_plugin::Location>, HostError> {
+        let deadline = Instant::now() + timeout;
+        let (host, project, doc) = self.open_semantic_doc(root, path, true, cancel, deadline)?;
+        let res = semantic_query(&host, cancel, deadline, project.lsp.goto(doc.1, at, kind));
+        drop(doc);
+        let locs = res?;
+        Ok(locs
+            .into_iter()
+            .filter(|l| location_allowed_for_semantics(root, &project, l))
+            .map(|l| ide_plugin::Location { path: l.path.0, range: l.range })
+            .collect())
+    }
+}
+
+fn location_allowed_for_semantics(root: &Path, project: &crate::project::Project, loc: &ide_core::Location) -> bool {
+    if loc.uri.as_deref().is_some_and(|u| u.starts_with("jdt://")) || loc.path.0.to_string_lossy().starts_with("jdt://")
+    {
+        return true;
+    }
+    let mut roots = vec![root.to_path_buf()];
+    roots.extend(crate::project::workspace_member_roots(&project.root));
+    ide_plugin::inside_roots(&roots, &loc.path.0.to_string_lossy()).unwrap_or(false)
+}
+
+fn flatten_outline_symbols(
+    path: &Path,
+    container: Option<&str>,
+    items: &[ide_core::OutlineItem],
+    out: &mut Vec<ide_plugin::SymbolInfo>,
+) {
+    for item in items {
+        let kind = serde_json::to_value(item.kind)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_else(|| "unknown".into());
+        out.push(ide_plugin::SymbolInfo {
+            name: item.name.clone(),
+            kind,
+            container: container.map(str::to_owned),
+            location: ide_plugin::Location { path: path.to_path_buf(), range: item.range },
+        });
+        flatten_outline_symbols(path, Some(&item.name), &item.children, out);
+    }
+}
+
+/// A language server query for a plugin, ended by its cancel token or deadline.
+fn semantic_query<T>(
+    host: &crate::Host,
+    cancel: &CancellationToken,
+    deadline: Instant,
+    query: impl std::future::Future<Output = ide_core::IdeResult<T>>,
+) -> Result<T, HostError> {
+    host.runtime.block_on(async {
+        tokio::select! {
+            _ = cancel.cancelled() => Err(HostError::Cancelled),
+            out = tokio::time::timeout_at(deadline.into(), query) => match out {
+                Ok(result) => result.map_err(map_lsp_err),
+                Err(_) => Err(HostError::Failed("the language server query timed out".into())),
+            },
+        }
+    })
+}
+
+fn map_lsp_err(e: ide_core::IdeError) -> HostError {
+    use ide_core::error::ErrorKind;
+    match e.kind {
+        ErrorKind::NotFound | ErrorKind::Unavailable => HostError::NotFound(e.message),
+        ErrorKind::InvalidInput => HostError::Invalid(e.message),
+        ErrorKind::Cancelled => HostError::Cancelled,
+        ErrorKind::PermissionDenied => HostError::Denied(e.message),
+        _ => HostError::Failed(e.message),
     }
 }
 

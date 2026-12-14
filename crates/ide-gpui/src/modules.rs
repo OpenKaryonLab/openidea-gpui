@@ -31,7 +31,9 @@ pub fn outside_roots(root: &Path, dirs: Vec<PathBuf>) -> Vec<PathBuf> {
 pub fn cargo_members(manifest: &str) -> Vec<String> {
     let Some(table) = manifest.split("[workspace]").nth(1) else { return Vec::new() };
     let table = table.split("\n[").next().unwrap_or(table);
-    let start = table.match_indices("members").find(|(i, _)| !table[..*i].ends_with(|c: char| c == '-' || c.is_alphanumeric() || c == '_'));
+    let start = table
+        .match_indices("members")
+        .find(|(i, _)| !table[..*i].ends_with(|c: char| c == '-' || c.is_alphanumeric() || c == '_'));
     let Some(list) = start.and_then(|(i, _)| table[i..].split_once('[')).and_then(|(_, r)| r.split_once(']')) else {
         return Vec::new();
     };
@@ -82,7 +84,10 @@ pub fn cargo_lock_packages(lock: &str) -> Vec<(String, String)> {
     let mut found = Vec::new();
     for block in lock.split("[[package]]").skip(1) {
         let value = |key: &str| {
-            block.lines().find_map(|l| l.strip_prefix(key)?.trim_start().strip_prefix('=')).map(|v| v.trim().trim_matches('"').to_owned())
+            block
+                .lines()
+                .find_map(|l| l.strip_prefix(key)?.trim_start().strip_prefix('='))
+                .map(|v| v.trim().trim_matches('"').to_owned())
         };
         if let (Some(name), Some(version), Some(source)) = (value("name"), value("version"), value("source"))
             && source.starts_with("registry+")
@@ -109,7 +114,12 @@ pub fn registry_sources(cargo_home: &Path, packages: &[(String, String)]) -> Vec
 /// The standard library sources (`rust-src` component) of the default toolchain of `settings.toml`, else of every installed one.
 pub fn rust_std_sources(rustup_home: &Path) -> Vec<PathBuf> {
     let default = std::fs::read_to_string(rustup_home.join("settings.toml")).ok().and_then(|s| {
-        s.lines().find_map(|l| l.strip_prefix("default_toolchain")?.trim_start().strip_prefix('=').map(|v| v.trim().trim_matches('"').to_owned()))
+        s.lines().find_map(|l| {
+            l.strip_prefix("default_toolchain")?
+                .trim_start()
+                .strip_prefix('=')
+                .map(|v| v.trim().trim_matches('"').to_owned())
+        })
     });
     let Ok(toolchains) = std::fs::read_dir(rustup_home.join("toolchains")) else { return Vec::new() };
     let mut dirs: Vec<PathBuf> = toolchains
@@ -134,7 +144,12 @@ fn pinned_toolchain(root: &Path) -> Option<String> {
         let name = text
             .lines()
             .map(|l| l.split('#').next().unwrap_or("").trim())
-            .find_map(|l| l.strip_prefix("channel")?.trim_start().strip_prefix('=').map(|v| v.trim().trim_matches(['"', '\'']).to_owned()))
+            .find_map(|l| {
+                l.strip_prefix("channel")?
+                    .trim_start()
+                    .strip_prefix('=')
+                    .map(|v| v.trim().trim_matches(['"', '\'']).to_owned())
+            })
             .or_else(|| {
                 let first = text.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#'))?;
                 (!first.contains(['=', '[', ' '])).then(|| first.to_owned())
@@ -147,7 +162,8 @@ fn pinned_toolchain(root: &Path) -> Option<String> {
 fn standalone_rust_std(path: &std::ffi::OsStr) -> Option<PathBuf> {
     let found = ide_core::process::find_executable("rustc", path)?;
     let real = found.canonicalize().ok()?;
-    let proxy = real.file_stem().is_some_and(|n| n == "rustup") || found.parent().is_some_and(|d| d.join("rustup").is_file());
+    let proxy =
+        real.file_stem().is_some_and(|n| n == "rustup") || found.parent().is_some_and(|d| d.join("rustup").is_file());
     if proxy {
         return None;
     }
@@ -159,7 +175,9 @@ fn rust_std_for_project(root: &Path, rustup_home: Option<&Path>, path: Option<&s
     if let Some(std) = path.and_then(standalone_rust_std) {
         return vec![std];
     }
-    let (Some(pinned), Some(home)) = (pinned_toolchain(root), rustup_home) else { return rustup_home.map(rust_std_sources).unwrap_or_default() };
+    let (Some(pinned), Some(home)) = (pinned_toolchain(root), rustup_home) else {
+        return rustup_home.map(rust_std_sources).unwrap_or_default();
+    };
     let Ok(toolchains) = std::fs::read_dir(home.join("toolchains")) else { return Vec::new() };
     let mut dirs: Vec<PathBuf> = toolchains
         .flatten()
@@ -180,7 +198,10 @@ pub fn go_module_dirs(mod_cache: &Path, go_sum: &str) -> Vec<PathBuf> {
         .filter_map(|l| {
             let mut parts = l.split_whitespace();
             let (module, version) = (parts.next()?, parts.next()?.trim_end_matches("/go.mod"));
-            let escaped: String = module.chars().flat_map(|c| if c.is_ascii_uppercase() { vec!['!', c.to_ascii_lowercase()] } else { vec![c] }).collect();
+            let escaped: String = module
+                .chars()
+                .flat_map(|c| if c.is_ascii_uppercase() { vec!['!', c.to_ascii_lowercase()] } else { vec![c] })
+                .collect();
             Some(mod_cache.join(format!("{escaped}@{version}")))
         })
         .filter(|d| d.is_dir())
@@ -268,13 +289,19 @@ pub fn swift_resolved_dependencies(package: &Path, resolved: &str) -> Vec<SwiftD
         .collect()
 }
 
-/// The resolved dependencies of the Swift packages of `root` (its own and those of its top-level
-/// folders) that exist on disk: from SwiftPM's workspace state, else from `Package.resolved`.
+/// Resolved dependencies of the project's Swift packages, from workspace state or Package.resolved.
 pub fn swift_dependencies(root: &Path) -> Vec<SwiftDependency> {
-    let children = std::fs::read_dir(root).into_iter().flatten().flatten().map(|e| e.path());
-    let mut packages: Vec<PathBuf> =
-        std::iter::once(root.to_path_buf()).chain(children).filter(|d| d.join("Package.swift").is_file()).collect();
+    swift_dependencies_in(root, &[])
+}
+
+fn swift_dependencies_in(root: &Path, resolved: &[PathBuf]) -> Vec<SwiftDependency> {
+    use ide_core::project_roots::{SEARCH_DEPTH, discover_matching};
+    let is_package = |d: &Path| d.join("Package.swift").is_file();
+    let mut packages = discover_matching(root, SEARCH_DEPTH, false, is_package);
+    // Resolve and Update also work on a manifest deeper than the normal search.
+    packages.extend(resolved.iter().filter(|d| d.starts_with(root) && is_package(d)).cloned());
     packages.sort();
+    packages.dedup();
     let mut deps: Vec<SwiftDependency> = packages
         .iter()
         .flat_map(|p| match std::fs::read_to_string(p.join(".build/workspace-state.json")) {
@@ -358,6 +385,15 @@ impl Caches {
 /// The library roots of `root`: crate sources of its `Cargo.lock`, the Rust std sources, Go modules of its `go.sum`, Gradle and Maven jars,
 /// Swift package dependencies.
 pub fn library_roots(root: &Path, build: Option<&ide_build::BuildModel>, caches: &Caches) -> Vec<PathBuf> {
+    libraries(root, build, caches, &[]).0
+}
+
+pub fn libraries(
+    root: &Path,
+    build: Option<&ide_build::BuildModel>,
+    caches: &Caches,
+    resolved: &[PathBuf],
+) -> (Vec<PathBuf>, std::collections::HashMap<PathBuf, String>) {
     let mut libs = Vec::new();
     if let (Ok(lock), Some(home)) = (std::fs::read_to_string(root.join("Cargo.lock")), &caches.cargo_home) {
         libs.extend(registry_sources(home, &cargo_lock_packages(&lock)));
@@ -372,11 +408,19 @@ pub fn library_roots(root: &Path, build: Option<&ide_build::BuildModel>, caches:
     if let Some(build) = build {
         let deps = ide_build::dependency_coordinates(root, build);
         let maven = ide_build::maven::local_repository_for(&[]);
-        libs.extend(dependency_jars(&deps, maven.as_deref().unwrap_or(Path::new("")), &caches.gradle_home.clone().unwrap_or_default()));
+        libs.extend(dependency_jars(
+            &deps,
+            maven.as_deref().unwrap_or(Path::new("")),
+            &caches.gradle_home.clone().unwrap_or_default(),
+        ));
     }
-    libs.extend(swift_dependencies(root).into_iter().map(|d| d.dir));
-    libs.extend(node_dependencies(root, caches.path.as_deref()).into_iter().map(|(dir, _)| dir));
-    libs
+    let swift = swift_dependencies_in(root, resolved).into_iter().map(|d| (d.dir, d.label));
+    let mut names = std::collections::HashMap::new();
+    for (dir, label) in swift.chain(node_dependencies(root, caches.path.as_deref())) {
+        names.insert(dir.clone(), label);
+        libs.push(dir);
+    }
+    (libs, names)
 }
 
 /// A JavaScript project's libraries (`ide-sdk` `node_libraries`): Node.js Core (`@types/node`, installed in the
@@ -502,6 +546,29 @@ mod tests {
     }
 
     #[test]
+    fn swift_libraries_refresh_nested_manifests_including_one_beyond_the_search_depth() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("Package.swift"), "").unwrap();
+        let ios = root.join("apps/ios");
+        let deep = ios.join("tools/swift/extra");
+        for package in [&ios, &deep] {
+            std::fs::create_dir_all(package.join(".build/checkouts/Kit")).unwrap();
+            std::fs::write(package.join("Package.swift"), "").unwrap();
+            std::fs::write(
+                package.join("Package.resolved"),
+                r#"{"pins":[{"location":"https://example.org/Kit.git","state":{"version":"1.0.0"}}]}"#,
+            )
+            .unwrap();
+        }
+        let lib = |p: &Path| p.join(".build/checkouts/Kit");
+        assert_eq!(library_roots(root, None, &Caches::default()), [lib(&ios)]);
+        let (roots, names) = libraries(root, None, &Caches::default(), &[ios.clone(), deep.clone()]);
+        assert_eq!(roots, [lib(&ios), lib(&deep)]);
+        assert_eq!(names[&lib(&deep)], "Kit 1.0.0");
+    }
+
+    #[test]
     fn go_work_uses_come_from_lines_and_blocks() {
         assert_eq!(
             go_work_uses("go 1.22\nuse ./shop\nuse (\n\t./tools // t\n\t../lib\n)\n"),
@@ -533,31 +600,51 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path();
         let lock = "[[package]]\nname = \"serde\"\nversion = \"1.0.1\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"mine\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"gone\"\nversion = \"2.0.0\"\nsource = \"registry+x\"\n";
-        assert_eq!(cargo_lock_packages(lock), [("serde".to_owned(), "1.0.1".to_owned()), ("gone".to_owned(), "2.0.0".to_owned())]);
+        assert_eq!(
+            cargo_lock_packages(lock),
+            [("serde".to_owned(), "1.0.1".to_owned()), ("gone".to_owned(), "2.0.0".to_owned())]
+        );
         std::fs::create_dir_all(base.join("cargo/registry/src/idx-1/serde-1.0.1")).unwrap();
-        assert_eq!(registry_sources(&base.join("cargo"), &cargo_lock_packages(lock)), [base.join("cargo/registry/src/idx-1/serde-1.0.1")]);
+        assert_eq!(
+            registry_sources(&base.join("cargo"), &cargo_lock_packages(lock)),
+            [base.join("cargo/registry/src/idx-1/serde-1.0.1")]
+        );
 
         assert_eq!(std_library_in(&base.join("rustup/toolchains/stable")), None);
         std::fs::create_dir_all(base.join("rustup/toolchains/stable/lib/rustlib/src/rust/library")).unwrap();
-        assert_eq!(std_library_in(&base.join("rustup/toolchains/stable")), Some(base.join("rustup/toolchains/stable/lib/rustlib/src/rust/library")));
+        assert_eq!(
+            std_library_in(&base.join("rustup/toolchains/stable")),
+            Some(base.join("rustup/toolchains/stable/lib/rustlib/src/rust/library"))
+        );
         assert_eq!(rust_std_sources(&base.join("rustup")).len(), 1);
         std::fs::create_dir_all(base.join("rustup/toolchains/nightly/lib/rustlib/src/rust/library")).unwrap();
         assert_eq!(rust_std_sources(&base.join("rustup")).len(), 2);
         std::fs::write(base.join("rustup/settings.toml"), "default_toolchain = \"stable\"\n").unwrap();
-        assert_eq!(rust_std_sources(&base.join("rustup")), [base.join("rustup/toolchains/stable/lib/rustlib/src/rust/library")]);
+        assert_eq!(
+            rust_std_sources(&base.join("rustup")),
+            [base.join("rustup/toolchains/stable/lib/rustlib/src/rust/library")]
+        );
 
         std::fs::create_dir_all(base.join("mod/github.com/!burnt!sushi/toml@v1.0.0")).unwrap();
         let sum = "github.com/BurntSushi/toml v1.0.0 h1:x=\ngithub.com/BurntSushi/toml v1.0.0/go.mod h1:y=\ngithub.com/none/x v1.0.0 h1:z=\n";
         assert_eq!(go_module_dirs(&base.join("mod"), sum), [base.join("mod/github.com/!burnt!sushi/toml@v1.0.0")]);
 
-        let dep = |gradle| ide_build::DependencyCoordinate { gradle, group_id: "org.acme".into(), artifact_id: "lib".into(), version: "1.0".into() };
+        let dep = |gradle| ide_build::DependencyCoordinate {
+            gradle,
+            group_id: "org.acme".into(),
+            artifact_id: "lib".into(),
+            version: "1.0".into(),
+        };
         std::fs::create_dir_all(base.join("m2/org/acme/lib/1.0")).unwrap();
         std::fs::write(base.join("m2/org/acme/lib/1.0/lib-1.0.jar"), "").unwrap();
         std::fs::create_dir_all(base.join("gr/caches/modules-2/files-2.1/org.acme/lib/1.0/abc")).unwrap();
         std::fs::write(base.join("gr/caches/modules-2/files-2.1/org.acme/lib/1.0/abc/lib-1.0.jar"), "").unwrap();
         assert_eq!(
             dependency_jars(&[dep(false), dep(true)], &base.join("m2"), &base.join("gr")),
-            [base.join("gr/caches/modules-2/files-2.1/org.acme/lib/1.0/abc/lib-1.0.jar"), base.join("m2/org/acme/lib/1.0/lib-1.0.jar")]
+            [
+                base.join("gr/caches/modules-2/files-2.1/org.acme/lib/1.0/abc/lib-1.0.jar"),
+                base.join("m2/org/acme/lib/1.0/lib-1.0.jar")
+            ]
         );
     }
 
@@ -608,7 +695,8 @@ mod tests {
         for t in ["stable-aarch64-apple-darwin", "nightly-aarch64-apple-darwin", "1.75.0-aarch64-apple-darwin"] {
             std::fs::create_dir_all(lib(t)).unwrap();
         }
-        std::fs::write(base.join("rustup/settings.toml"), "default_toolchain = \"stable-aarch64-apple-darwin\"\n").unwrap();
+        std::fs::write(base.join("rustup/settings.toml"), "default_toolchain = \"stable-aarch64-apple-darwin\"\n")
+            .unwrap();
         let (proj, rustup) = (base.join("proj"), base.join("rustup"));
         std::fs::create_dir_all(proj.join("tc/lib/rustlib/src/rust/library")).unwrap();
         assert_eq!(rust_std_for_project(&proj, Some(&rustup), None), [lib("stable-aarch64-apple-darwin")]);
@@ -644,6 +732,9 @@ mod tests {
         std::os::unix::fs::symlink(base.join("cargo/bin/rustup"), base.join("cargo/bin/rustc")).unwrap();
         std::fs::create_dir_all(sources("cargo")).unwrap();
         let proxy = std::ffi::OsString::from(base.join("cargo/bin"));
-        assert_eq!(rust_std_for_project(&proj, Some(&rustup), Some(&proxy)), [rustup.join("toolchains/stable/lib/rustlib/src/rust/library")]);
+        assert_eq!(
+            rust_std_for_project(&proj, Some(&rustup), Some(&proxy)),
+            [rustup.join("toolchains/stable/lib/rustlib/src/rust/library")]
+        );
     }
 }

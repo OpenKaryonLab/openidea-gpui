@@ -20,6 +20,23 @@ fn open(rig: &mut Rig, name: &str) -> Entity<DocView> {
 }
 
 #[gpui_kit::test]
+fn opening_a_disabled_typescript_log_offers_settings_without_changing_them(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("a.ts", b"const value = 1;")]);
+    let view = open(&mut rig, "a.ts");
+    view.update_in(&mut rig.cx, |v, window, cx| {
+        v.open_typescript_file(ide_lsp::types::TypeScriptFile::ServerLog, window, cx);
+    });
+    let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    overlay.update_in(&mut rig.cx, |o, window, cx| {
+        assert_eq!(o.title(), Some("TypeScript Server Log"));
+        assert_eq!(o.labels(), ["Open Settings", "Cancel"]);
+        o.choose("Cancel", window, cx);
+    });
+    let level = rig.ws.read_with(&rig.cx, |w, _| w.backend().effective().languages.typescript.tsserver_log);
+    assert_eq!(level, ide_core::settings::TsServerLog::Off);
+}
+
+#[gpui_kit::test]
 fn tsx_and_module_files_get_their_grammar(cx: &mut TestAppContext) {
     let mut rig = rig_with(
         cx,

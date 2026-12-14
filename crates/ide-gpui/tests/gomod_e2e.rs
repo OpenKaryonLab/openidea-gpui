@@ -42,10 +42,7 @@ fn vuln_db(dir: &std::path::Path) {
 
 fn gopls_dir() -> Option<PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();
-    let found = std::env::split_paths(&path)
-        .chain(dirs::home_dir().map(|h| h.join("go/bin")))
-        .find(|d| d.join("gopls").is_file());
-    found
+    std::env::split_paths(&path).chain(dirs::home_dir().map(|h| h.join("go/bin"))).find(|d| d.join("gopls").is_file())
 }
 
 #[gpui_kit::test]

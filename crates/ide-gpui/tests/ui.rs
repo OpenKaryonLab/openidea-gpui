@@ -58,6 +58,10 @@ impl Rig {
 }
 
 fn rig(cx: &mut TestAppContext, files: &[(&str, &str)]) -> Rig {
+    rig_with(cx, files, |_| {})
+}
+
+fn rig_with(cx: &mut TestAppContext, files: &[(&str, &str)], prepare: impl FnOnce(&Dirs)) -> Rig {
     cx.executor().allow_parking();
     let dir = tempfile::tempdir().unwrap();
     let project = dir.path().join("project");
@@ -66,11 +70,12 @@ fn rig(cx: &mut TestAppContext, files: &[(&str, &str)]) -> Rig {
         std::fs::create_dir_all(project.join(name).parent().unwrap()).unwrap();
         std::fs::write(project.join(name), text).unwrap();
     }
-    let base = dir.path().to_path_buf();
+    let dirs = Dirs::under(dir.path());
+    prepare(&dirs);
     let start = project.clone();
     let (handle, ws) = cx.update(|cx| {
         gpui_kit::init(cx);
-        Backend::init(cx, Dirs::under(&base)).unwrap();
+        Backend::init(cx, dirs).unwrap();
         gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| Workspace::new(Some(start), window, cx))
         })
@@ -136,9 +141,27 @@ fn an_untrusted_project_stays_restricted_until_asked(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn the_tree_lists_the_project_lazily(cx: &mut TestAppContext) {
-    let mut rig = rig(cx, &[("a.txt", "x"), ("sub/b.txt", "y")]);
+    let mut rig = rig_with(cx, &[("a.txt", "x"), ("sub/b.txt", "y")], |dirs| {
+        ide_gpui::session::ui_store(&dirs.data, "tree", &serde_json::json!({"compact": false}));
+    });
     rig.until("the root listing", |ws, cx| ws.read_with(cx, |w, cx| w.tree().read(cx).visible() == ["sub", "a.txt"]));
-    assert!(!rig.ws.read_with(&rig.cx, |w, cx| w.tree().read(cx).is_loaded(&rig.project().join("sub"))));
+    let sub = rig.project().join("sub").canonicalize().unwrap();
+    assert!(!rig.ws.read_with(&rig.cx, |w, cx| w.tree().read(cx).is_loaded(&sub)));
+    rig.cx.update(|window, cx| rig.ws.read(cx).tree().clone().update(cx, |t, cx| t.open_folder(&sub, window, cx)));
+    rig.until("the expanded listing", |ws, cx| {
+        ws.read_with(cx, |w, cx| w.tree().read(cx).visible() == ["sub", "b.txt", "a.txt"])
+    });
+}
+
+#[gpui_kit::test]
+fn the_compact_tree_prefetches_only_until_the_first_branch(cx: &mut TestAppContext) {
+    let mut rig = rig(cx, &[("a.txt", "x"), ("sub/b.txt", "y"), ("sub/deep/c.txt", "z")]);
+    // The tree's own form of the path: real, without the `\\?\` that `canonicalize` adds on Windows.
+    let sub = ide_core::real_path::resolve_real(&rig.project().join("sub"));
+    // The default Compact Middle Packages option looks ahead for single-child folders.
+    rig.until("the compact tree to inspect sub", |ws, cx| ws.read_with(cx, |w, cx| w.tree().read(cx).is_loaded(&sub)));
+    assert_eq!(rig.visible(), ["sub", "a.txt"]);
+    assert!(!rig.ws.read_with(&rig.cx, |w, cx| { w.tree().read(cx).is_loaded(&sub.join("deep")) }));
 }
 
 impl Rig {
@@ -193,6 +216,26 @@ fn the_tree_creates_and_renames_items(cx: &mut TestAppContext) {
     rig.answer("Rename");
     let b = rig.project().join("b.txt");
     rig.until("the rename", |_, _| b.is_file() && !a.exists());
+}
+
+/// The default disks of macOS and Windows ignore case: README.md is Readme.md itself, not a file in the way.
+#[cfg(any(target_os = "macos", windows))]
+#[gpui_kit::test]
+fn a_rename_that_changes_only_the_case_goes_through(cx: &mut TestAppContext) {
+    let mut rig = rig(cx, &[("Readme.md", "x")]);
+    rig.until("the listing", |ws, cx| ws.read_with(cx, |w, cx| w.tree().read(cx).visible() == ["Readme.md"]));
+    let from = rig.project().join("Readme.md");
+    rig.cx.update(|_, cx| rig.ws.update(cx, |w, cx| w.tree().update(cx, |t, cx| t.select(from.clone(), cx))));
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.tree().update(cx, |t, cx| t.rename_selected(window, cx))));
+    rig.type_into_prompt("README.md");
+    rig.answer("Rename");
+    let dir = rig.project();
+    let names = move || -> Vec<String> {
+        let names = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned());
+        names.filter(|n| n.eq_ignore_ascii_case("readme.md")).collect()
+    };
+    rig.until("the new case on disk", |_, _| names() == ["README.md"]);
+    rig.until("the listing", |ws, cx| ws.read_with(cx, |w, cx| w.tree().read(cx).visible() == ["README.md"]));
 }
 
 #[gpui_kit::test]

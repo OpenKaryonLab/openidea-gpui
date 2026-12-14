@@ -2,8 +2,8 @@
 
 use gpui_kit::component::diff::{Diff, DiffFile, DiffInlineUnit, DiffMode, DiffSide, DiffState};
 use gpui_kit::{
-    AppContext as _, Context, Entity, ParentElement as _, div, IntoElement, Modifiers, Render, Styled as _, TestAppContext, VisualTestContext,
-    Window, WindowOptions, point, px,
+    AppContext as _, Context, Entity, IntoElement, Modifiers, ParentElement as _, Render, Styled as _, TestAppContext,
+    VisualTestContext, Window, WindowOptions, div, point, px,
 };
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -64,7 +64,9 @@ fn sweep_via(cx: &mut TestAppContext, patch: &str, first: DiffMode, mode: DiffMo
         });
         let heard = heard.clone();
         let kept = state.clone();
-        let (handle, _) = gpui_kit::open_window(WindowOptions::default(), cx, move |_, cx| cx.new(|_| Host { state, heard })).unwrap();
+        let (handle, _) =
+            gpui_kit::open_window(WindowOptions::default(), cx, move |_, cx| cx.new(|_| Host { state, heard }))
+                .unwrap();
         (handle, kept)
     });
     let mut cx = VisualTestContext::from_window(handle, cx);
@@ -149,7 +151,8 @@ fn first_frame(cx: &mut TestAppContext, before: usize) -> Vec<String> {
         let state = cx.new(|cx| DiffState::new(Vec::new(), cx).with_mode(DiffMode::Split));
         let kept = state.clone();
         let (handle, _) =
-            gpui_kit::open_window(WindowOptions::default(), cx, move |_, cx| cx.new(|_| Host { state, heard })).unwrap();
+            gpui_kit::open_window(WindowOptions::default(), cx, move |_, cx| cx.new(|_| Host { state, heard }))
+                .unwrap();
         (handle, kept)
     });
     let mut cx = VisualTestContext::from_window(handle, cx);
@@ -169,7 +172,7 @@ fn the_first_frame_after_the_load_already_paints_the_text_side_by_side(cx: &mut 
 }
 
 fn sorted_in_order() -> Vec<&'static str> {
-    GO.iter().copied().collect()
+    GO.to_vec()
 }
 
 /// Shows the Diff only once the state has files, as the diff tab does while it loads.
@@ -195,8 +198,10 @@ fn a_paint_that_records_a_new_viewport_is_followed_by_a_frame(cx: &mut TestAppCo
         let state = cx.new(|cx| DiffState::new(Vec::new(), cx).with_mode(DiffMode::Split).with_context_lines(Some(3)));
         let kept = state.clone();
         let renders = renders.clone();
-        let (handle, _) =
-            gpui_kit::open_window(WindowOptions::default(), cx, move |_, cx| cx.new(|_| LoadingHost { state, renders })).unwrap();
+        let (handle, _) = gpui_kit::open_window(WindowOptions::default(), cx, move |_, cx| {
+            cx.new(|_| LoadingHost { state, renders })
+        })
+        .unwrap();
         (handle, kept)
     });
     let mut cx = VisualTestContext::from_window(handle, cx);
@@ -209,7 +214,10 @@ fn a_paint_that_records_a_new_viewport_is_followed_by_a_frame(cx: &mut TestAppCo
     cx.simulate_resize(gpui_kit::size(size.width / 2., size.height));
     cx.run_until_parked();
     let drawn = renders.get() - before;
-    assert!(drawn >= 2, "the resize drew {drawn} frame(s); the paint recorded the new viewport but no frame laid out again");
+    assert!(
+        drawn >= 2,
+        "the resize drew {drawn} frame(s); the paint recorded the new viewport but no frame laid out again"
+    );
     let painted = state.read_with(&cx, |s, _| s.painted_lines(DiffSide::Modified));
     assert_eq!(painted, GO);
 }

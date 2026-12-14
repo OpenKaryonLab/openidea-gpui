@@ -1,5 +1,6 @@
 //! Built-in IDE tools. Transport and discovery live in `ide-mcp`.
 mod background;
+pub mod catalog;
 mod check;
 mod debug;
 mod devcontainer;
@@ -41,23 +42,35 @@ impl Registry {
     }
 }
 
-fn tools(local_desktop: bool) -> Vec<tool::Tool> {
-    let mut tools = files::tools();
-    tools.extend(search::tools());
-    tools.extend(editors::tools());
-    tools.push(check::check_files());
-    tools.extend(debug::tools());
-    tools.push(symbols::get_symbol_info());
-    tools.push(symbols::find_references());
-    tools.push(symbols::get_call_hierarchy());
-    tools.extend(edit::tools());
-    tools.extend(run::tools());
-    tools.extend(vcs::tools());
-    tools.extend(http::tools());
+fn areas(local_desktop: bool) -> Vec<(&'static str, Vec<tool::Tool>)> {
+    let mut areas = vec![
+        ("Files", files::tools()),
+        ("Search", search::tools()),
+        ("Editors", editors::tools()),
+        ("Diagnostics", vec![check::check_files()]),
+        ("Debug", debug::tools()),
+        ("Symbols", vec![symbols::get_symbol_info(), symbols::find_references(), symbols::get_call_hierarchy()]),
+        ("Editing", edit::tools()),
+        ("Run", run::tools()),
+        ("Version control", vcs::tools()),
+        ("HTTP", http::tools()),
+    ];
     if local_desktop {
-        tools.extend(devcontainer::tools());
+        areas.push(("Dev containers", devcontainer::tools()));
     }
-    tools
+    areas
+}
+
+fn tools(local_desktop: bool) -> Vec<tool::Tool> {
+    areas(local_desktop).into_iter().flat_map(|(_, tools)| tools).collect()
+}
+
+/// All built-ins, including disabled ones. Displaying their switches never grants access.
+pub fn tool_groups(host: &Host) -> Vec<(&'static str, Vec<ide_mcp::Tool>)> {
+    areas(host.local_desktop)
+        .into_iter()
+        .map(|(area, tools)| (area, tools.into_iter().map(|tool| tool.metadata).collect()))
+        .collect()
 }
 
 // What a project lists. A call checks the trust it has then (`call_with_client`), so a later
@@ -71,7 +84,8 @@ fn tools_for(host: &Host, root: &Path, trusted: bool) -> Vec<ide_mcp::Tool> {
     if let Some(plugins) = host.plugin_host() {
         all.extend(plugins.mcp_tools(root).into_iter().map(|(_, _, tool)| with_project_path(tool)));
     }
-    all.into_iter().filter(|t| allowed(t, trusted)).collect()
+    let disabled = host.global_settings.effective().mcp_server.disabled_tools;
+    all.into_iter().filter(|t| allowed(t, trusted) && !disabled.contains(&t.name)).collect()
 }
 
 /// A plugin's tool as clients see it: it takes `projectPath` like every other tool, which the
@@ -143,6 +157,10 @@ impl Registry {
 
     /// The tool `name` for `root`: a plugin's first. Loads nothing.
     fn find(&self, root: &Path, name: &str) -> Option<Found> {
+        // Check before resolving a plugin of the same name and before opening a background project.
+        if self.0.global_settings.effective().mcp_server.disabled_tools.iter().any(|n| n == name) {
+            return None;
+        }
         if let Some(plugins) = self.0.plugin_host()
             && let Some((plugin, tool, metadata)) = plugins.mcp_tools(root).into_iter().find(|(_, _, t)| t.name == name)
         {

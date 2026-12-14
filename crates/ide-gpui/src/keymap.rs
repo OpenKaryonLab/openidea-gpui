@@ -5,8 +5,8 @@
 
 use crate::actions::*;
 use crate::debug::{
-    AttachToProcess, EvaluateDialog, RerunDebug, Resume, RunToCursor, ShowExecutionPoint, StartDebug, StepInto, StepOut,
-    StepOver, StopDebug, ToggleBreakpoint, ViewBreakpoints,
+    AttachToProcess, EvaluateDialog, RerunDebug, Resume, RunToCursor, ShowExecutionPoint, StartDebug, StepInto,
+    StepOut, StepOver, StopDebug, ToggleBreakpoint, ViewBreakpoints,
 };
 use crate::find::{FindInFile, ReplaceInFile};
 use crate::lsp::{
@@ -41,6 +41,32 @@ pub fn bind(cx: &mut App) {
     crate::indent::install_rules(cx);
     let (ws, ed) = (Some(WS), Some(EDITOR));
     let defaults = vec![
+        // Keep the existing bindings available to saved keymaps. Offer native Ctrl shortcuts
+        // where they do not displace an existing action or a terminal control character.
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-s", SaveAll, ws),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-w", CloseTab, ws),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-f", FindInFile, ed),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-f", FindInFiles, Some("Input")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-f", FindInFiles, ws),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-o", OpenFile, ws),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-e", RecentFiles, ws),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("alt-home", NavigationBar, ws),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-alt-shift-o", OpenFolder, ws),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-a", crate::everywhere::SearchActions, ws),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-/", CommentLine, ed),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("alt-shift-insert", ToggleColumnMode, ed),
         // navigate.back / forward (Meta+[ Meta+]) belong to history; the kit's indent on those keys is gone.
         KeyBinding::new("cmd-[", Unbind("input::Outdent".into()), Some("Input")),
         KeyBinding::new("cmd-]", Unbind("input::Indent".into()), Some("Input")),
@@ -85,6 +111,7 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("cmd-e", RecentFiles, ws),
         KeyBinding::new("cmd-shift-e", crate::lsp::RecentLocations, ws),
         KeyBinding::new("cmd-up", NavigationBar, ws),
+        #[cfg(target_os = "macos")]
         KeyBinding::new("alt-home", NavigationBar, ws),
         KeyBinding::new("cmd-l", GoToLine, ws),
         // navigate.declaration
@@ -280,8 +307,13 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("cmd-f", crate::term::Find, Some("Terminal")),
         KeyBinding::new("cmd-t", crate::term::NewTab, Some("Terminal")),
         KeyBinding::new("escape", QuickClose, Some("FindBar")),
+        // Ctrl+F2 off macOS, where cmd is the Windows/Super key; menus show the first binding.
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-f2", StopSelected, ws),
         KeyBinding::new("cmd-f2", StopSelected, ws),
         KeyBinding::new("cmd-f9", BuildProject, ws),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-f2", StopDebug, ws),
         KeyBinding::new("cmd-f2", StopDebug, ws),
         // debug.toggleBreakpoint, stepOver, stepInto, stepOut, resume, runToCursor
         KeyBinding::new("cmd-f8", ToggleBreakpoint, ws),
@@ -340,6 +372,15 @@ pub fn bind(cx: &mut App) {
         // lists of the quick open and the search results
         KeyBinding::new("up", crate::logcat::OlderFilter, Some("LogcatFilter > Input")),
         KeyBinding::new("down", crate::logcat::NewerFilter, Some("LogcatFilter > Input")),
+        // The CSV / TSV grid edits the document, so undo and redo take the text editor's keys.
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-z", gpui_kit::component::input::Undo, Some("DelimitedGrid")),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-shift-z", gpui_kit::component::input::Redo, Some("DelimitedGrid")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-z", gpui_kit::component::input::Undo, Some("DelimitedGrid")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-y", gpui_kit::component::input::Redo, Some("DelimitedGrid")),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-c", crate::logcat::CopyLines, Some("Logcat")),
         #[cfg(not(target_os = "macos"))]
@@ -361,8 +402,16 @@ pub fn bind(cx: &mut App) {
     cx.bind_keys(defaults);
     // the shell and its programs own these
     for key in [
+        #[cfg(not(target_os = "macos"))]
+        "ctrl-s",
+        #[cfg(not(target_os = "macos"))]
+        "ctrl-w",
+        #[cfg(not(target_os = "macos"))]
+        "ctrl-e",
         "ctrl-h",
         "ctrl-alt-h",
+        "ctrl-left",
+        "ctrl-right",
         "f3",
         "alt-f3",
         "ctrl-0",
@@ -411,6 +460,11 @@ pub fn keymap_actions() -> Vec<KeymapAction> {
     vec![
         a::<crate::settings::OpenSettings>("File", "file.settings", "Settings\u{2026}"),
         a::<SaveAll>("File", "file.save", "Save All"),
+        a::<ImportJetBrainsSettings>("File", "file.importJetBrainsSettings", "Import JetBrains Settings…"),
+        a::<SaveContext>("File", "context.save", "Save Context…"),
+        a::<RestoreContext>("File", "context.restore", "Restore Context…"),
+        a::<DeleteContext>("File", "context.delete", "Delete Context…"),
+        a::<UndoContext>("File", "context.undo", "Undo Context Switch"),
         a::<OpenFolder>("File", "file.openProject", "Open\u{2026}"),
         a::<CloseTab>("File", "editor.closeTab", "Close Tab"),
         a::<ReopenClosedTab>("File", "editor.reopenClosedTab", "Reopen Closed Tab"),
@@ -456,12 +510,28 @@ pub fn keymap_actions() -> Vec<KeymapAction> {
         a::<ViewGit>("Tool Windows", "toolwindow.git", "Git"),
         a::<ViewCommit>("Tool Windows", "toolwindow.commit", "Commit"),
         a::<ViewTerminal>("Tool Windows", "toolwindow.terminal", "Terminal"),
+        a::<DetachTerminal>("Tool Windows", "toolwindow.terminal.detach", "Detach Terminal"),
+        a::<DockTerminal>("Tool Windows", "toolwindow.terminal.dock", "Dock Terminal"),
         a::<FindInFile>("Find", "find.inFile", "Find\u{2026}"),
         a::<ReplaceInFile>("Find", "find.replaceInFile", "Replace\u{2026}"),
         a::<FindNext>("Find", "find.next", "Find Next"),
         a::<FindPrevious>("Find", "find.previous", "Find Previous"),
         a::<FindInFiles>("Find", "find.inPath", "Find in Files\u{2026}"),
         a::<crate::find_popup::ReplaceInFiles>("Find", "find.replaceInPath", "Replace in Files\u{2026}"),
+        a::<crate::structural::SearchStructurally>(
+            "Find",
+            "analysis.searchStructurally",
+            "Search Structurally\u{2026}",
+        ),
+        a::<crate::structural::ReplaceStructurally>(
+            "Find",
+            "analysis.replaceStructurally",
+            "Replace Structurally\u{2026}",
+        ),
+        a::<crate::structural::LocateDuplicates>("Code", "analysis.locateDuplicates", "Locate Duplicates\u{2026}"),
+        a::<crate::structural::PackageCycles>("Code", "analysis.packageCycles", "Analyze Java Package Cycles\u{2026}"),
+        a::<crate::structural::DataFlowTo>("Code", "analysis.dataFlowTo", "Data Flow to Here\u{2026}"),
+        a::<crate::structural::DataFlowFrom>("Code", "analysis.dataFlowFrom", "Data Flow from Here\u{2026}"),
         a::<FindReferences>("Find", "find.usages", "Find Usages"),
         a::<ShowUsages>("Find", "find.showUsages", "Show Usages"),
         a::<ParameterInfo>("Code", "code.parameterInfo", "Parameter Info"),
@@ -470,6 +540,13 @@ pub fn keymap_actions() -> Vec<KeymapAction> {
         a::<ToggleCodeActions>("Code", "code.showIntentions", "Show Context Actions"),
         a::<ApplyQuickFix>("Code", "code.applyQuickFix", "Apply Quick Fix"),
         a::<FormatDocument>("Code", "code.reformat", "Reformat Code"),
+        a::<ReformatChangedText>("Code", "code.reformatChangedText", "Reformat Changed Text"),
+        a::<crate::recorder::StartRecordingMacro>("Macros", "macros.start", "Start Recording Macro"),
+        a::<crate::recorder::StopRecordingMacro>("Macros", "macros.stop", "Stop Recording Macro"),
+        a::<crate::recorder::PlayLastMacro>("Macros", "macros.last", "Play Last Macro"),
+        a::<crate::recorder::NameLastMacro>("Macros", "macros.name", "Name Last Macro…"),
+        a::<CompareFiles>("File", "file.compare", "Compare Files…"),
+        a::<CompareWithClipboard>("Edit", "compare.withClipboard", "Compare with Clipboard"),
         a::<ReformatWithPrettier>("Code", "code.reformatWithPrettier", "Reformat with Prettier"),
         a::<OptimizeImports>("Code", "code.optimizeImports", "Optimize Imports"),
         a::<GenerateCode>("Code", "code.generate", "Generate\u{2026}"),
@@ -517,13 +594,57 @@ pub fn keymap_actions() -> Vec<KeymapAction> {
         a::<crate::viewopts::ZoomIdeOut>("View", "view.zoomOut", "Zoom IDE Out"),
         a::<crate::viewopts::ZoomIdeReset>("View", "view.resetZoom", "Reset IDE Zoom"),
         a::<RunSelected>("Run", "run.run", "Run"),
+        a::<InstallCMake>("Run", "run.cmakeInstall", "CMake Install…"),
+        a::<ImportIdeaRuns>("Run", "run.importJetBrains", "Import JetBrains Run Configurations…"),
+        a::<AutoRerunTests>("Run", "run.autoRerunTests", "Rerun Automatically…"),
+        a::<FlutterChooseDevice>("Flutter", "run.flutterChooseDevice", "Choose Flutter Device"),
+        a::<FlutterRestartDaemon>("Flutter", "run.flutterRestartDaemon", "Restart Flutter Daemon"),
+        a::<AndroidAttach>("Run", "debug.androidAttach", "Attach Debugger to Android Process"),
+        a::<FlutterAttach>("Flutter", "run.flutterAttach", "Flutter Attach"),
+        a::<FlutterHotReload>("Flutter", "run.flutterHotReload", "Hot Reload"),
+        a::<FlutterHotRestart>("Flutter", "run.flutterHotRestart", "Hot Restart"),
+        a::<FlutterDebugHotReload>("Flutter", "debug.hotReload", "Debug: Hot Reload"),
+        a::<FlutterDebugHotRestart>("Flutter", "debug.hotRestart", "Debug: Hot Restart"),
+        a::<FlutterApk>("Flutter", "flutter.build.apk", "Build APK"),
+        a::<FlutterBundle>("Flutter", "flutter.build.aab", "Build App Bundle"),
+        a::<FlutterWeb>("Flutter", "flutter.build.web", "Build Web"),
+        a::<FlutterIos>("Flutter", "flutter.build.ios", "Build iOS"),
+        a::<FlutterXcode>("Flutter", "flutter.xcode.open", "Open Module in Xcode"),
+        a::<FlutterStudio>("Flutter", "flutter.androidstudio.open", "Open Android Module in Android Studio"),
+        a::<FlutterGet>("Flutter", "dart.pubGet", "Pub Get"),
+        a::<FlutterUpgrade>("Flutter", "dart.pubUpgrade", "Pub Upgrade"),
+        a::<FlutterOutdated>("Flutter", "dart.pubOutdated", "Pub Outdated"),
+        a::<FlutterDoctor>("Flutter", "flutter.doctor", "Flutter Doctor"),
+        a::<FlutterDevTools>("Flutter", "flutter.devTools", "Open Flutter DevTools in Browser"),
+        a::<FlutterProperties>("Flutter", "flutter.propertyEditor", "Flutter Property Editor"),
+        a::<FlutterInspector>("Flutter", "flutter.inspector", "Flutter Inspector"),
+        a::<FlutterExtensions>("Flutter", "flutter.extensions", "DevTools Extensions"),
+        a::<FlutterDeepLinks>("Flutter", "flutter.deepLinks", "Deep Links"),
+        a::<FlutterWidgetPreview>("Flutter", "flutter.widgetPreview", "Widget Preview"),
         a::<RunContext>("Run", "run.runContext", "Run Context Configuration"),
         a::<DebugContext>("Run", "run.debugContext", "Debug Context Configuration"),
         a::<StopSelected>("Run", "run.stop", "Stop"),
+        #[cfg(target_os = "macos")]
+        a::<XcodeClean>("Build", "xcode.cleanBuildFolder", "Clean Build Folder"),
+        #[cfg(target_os = "macos")]
+        a::<XcodeDelete>("Build", "xcode.deleteDerivedData", "Delete DerivedData"),
+        #[cfg(target_os = "macos")]
+        a::<XcodeRegenerate>("Build", "xcode.regenerateProject", "Regenerate Xcode Project"),
+        #[cfg(target_os = "macos")]
+        a::<XcodeCheck>("Build", "xcode.bsp.check", "Check Xcode Build Server"),
+        #[cfg(target_os = "macos")]
+        a::<PodInstall>("Build", "cocoapods.install", "Pod Install"),
+        #[cfg(target_os = "macos")]
+        a::<PodUpdate>("Build", "cocoapods.update", "Pod Update"),
         a::<BuildProject>("Run", "build.buildProject", "Build Project"),
         a::<StartDebug>("Run", "run.debug", "Debug"),
         a::<StopDebug>("Debugger", "debug.stop", "Stop Debugging"),
         a::<ToggleBreakpoint>("Debugger", "debug.toggleBreakpoint", "Toggle Line Breakpoint"),
+        a::<crate::debug::ToggleMethodBreakpoint>(
+            "Debugger",
+            "debug.toggleMethodBreakpoint",
+            "Toggle Method Breakpoint",
+        ),
         a::<StepOver>("Debugger", "debug.stepOver", "Step Over"),
         a::<StepInto>("Debugger", "debug.stepInto", "Step Into"),
         a::<StepOut>("Debugger", "debug.stepOut", "Step Out"),
@@ -534,7 +655,11 @@ pub fn keymap_actions() -> Vec<KeymapAction> {
         a::<EvaluateDialog>("Debugger", "debug.evaluate", "Evaluate Expression\u{2026}"),
         a::<GitCommit>("Version Control", "vcs.commit", "Commit\u{2026}"),
         a::<GitCommitAndPush>("Version Control", "vcs.commitAndPush", "Commit and Push\u{2026}"),
-        a::<GitGenerateCommitMessage>("Version Control", "agents.generateCommitMessage", "Generate Commit Message with Agent"),
+        a::<GitGenerateCommitMessage>(
+            "Version Control",
+            "agents.generateCommitMessage",
+            "Generate Commit Message with Agent",
+        ),
         a::<GitPull>("Version Control", "vcs.update", "Update Project\u{2026}"),
         a::<GitPush>("Version Control", "vcs.push", "Push\u{2026}"),
         a::<RecentChanges>("Version Control", "localHistory.recentChanges", "Recent Changes"),

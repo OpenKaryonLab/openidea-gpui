@@ -156,7 +156,8 @@ fn in_comment(prefix: &str, cut: bool) -> bool {
     if cut {
         return ANY.iter().chain(&[";", "%", "\"\"\"", "'''"]).any(|m| prefix.contains(m));
     }
-    let after_space = |m: &str| prefix.match_indices(m).any(|(i, _)| i == 0 || prefix[..i].ends_with(char::is_whitespace));
+    let after_space =
+        |m: &str| prefix.match_indices(m).any(|(i, _)| i == 0 || prefix[..i].ends_with(char::is_whitespace));
     let lead = prefix.trim_start();
     ANY[..7].iter().any(|m| after_space(m)) || [";", "%", "*", "\"\"\"", "'''"].iter().any(|m| lead.starts_with(m))
 }
@@ -176,8 +177,11 @@ pub fn count_label(total: usize, limit_hit: bool) -> String {
     format!("{total} TODO item{}{limit}", if total == 1 { "" } else { "s" })
 }
 
-/// The TODO items of the lines the search found: (line, text, UTF-16 ranges, column offset of the text).
-fn items_of(lines: &[(u32, String, Vec<(u32, u32)>, u32)], patterns: &[Pattern]) -> Vec<Item> {
+/// Line number, text, UTF-16 ranges and column offset of the text.
+type SearchLine = (u32, String, Vec<(u32, u32)>, u32);
+type ShownItem = (u32, String, String);
+
+fn items_of(lines: &[SearchLine], patterns: &[Pattern]) -> Vec<Item> {
     let mut out: Vec<Item> = Vec::new();
     for (line, text, ranges, offset) in lines {
         for &(from, to) in ranges {
@@ -250,9 +254,8 @@ impl TodoPanel {
                     this.refresh(cx);
                 }
                 if let BackendEvent::Ide(IdeEvent::FsChanged { created, modified, removed, .. }) = event {
-                    let keep = |p: &&ide_core::IpcPath| {
-                        !p.components().any(|c| IGNORED.iter().any(|i| c.as_os_str() == *i))
-                    };
+                    let keep =
+                        |p: &&ide_core::IpcPath| !p.components().any(|c| IGNORED.iter().any(|i| c.as_os_str() == *i));
                     let changed = created.iter().chain(modified).filter(keep).map(|p| p.to_path_buf()).collect();
                     let gone = removed.iter().filter(keep).map(|p| p.to_path_buf()).collect();
                     this.queue_rescan(changed, gone, RESCAN_AFTER, cx);
@@ -344,7 +347,10 @@ impl TodoPanel {
     fn visible(&self, cx: &App) -> Vec<(PathBuf, String, Vec<Item>)> {
         let needle = self.filter.read(cx).value().to_string();
         let lower = needle.to_lowercase();
-        let keep = |i: &Item| needle.is_empty() || if self.case { i.text.contains(&needle) } else { i.text.to_lowercase().contains(&lower) };
+        let keep = |i: &Item| {
+            needle.is_empty()
+                || if self.case { i.text.contains(&needle) } else { i.text.to_lowercase().contains(&lower) }
+        };
         self.groups
             .iter()
             .map(|g| (g.path.clone(), g.rel.clone(), g.items.iter().filter(|i| keep(i)).cloned().collect::<Vec<_>>()))
@@ -353,7 +359,7 @@ impl TodoPanel {
     }
 
     /// (relative path, [(line, keyword, text)]) as the list shows them.
-    pub fn shown(&self, cx: &App) -> Vec<(String, Vec<(u32, String, String)>)> {
+    pub fn shown(&self, cx: &App) -> Vec<(String, Vec<ShownItem>)> {
         let item = |i: Item| (i.line, i.keyword, i.text);
         self.visible(cx).into_iter().map(|(_, rel, items)| (rel, items.into_iter().map(item).collect())).collect()
     }
@@ -461,11 +467,8 @@ impl TodoPanel {
         }
         let path = file.path.to_path_buf();
         let root = self.backend.host.project(&self.backend.window).ok().map(|p| p.root.clone());
-        let rel = if file.rel_path.starts_with('/') {
-            crate::problems::shown(&path, root.as_deref())
-        } else {
-            file.rel_path
-        };
+        let rel =
+            if file.rel_path.starts_with('/') { crate::problems::shown(&path, root.as_deref()) } else { file.rel_path };
         Some(Group { rel, path, items })
     }
 
@@ -605,7 +608,8 @@ impl Render for TodoPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.started {
             self.started = true;
-            cx.spawn(async move |this, cx| this.update(cx, |this, cx| this.refresh(cx)).ok().unwrap_or_default()).detach();
+            cx.spawn(async move |this, cx| this.update(cx, |this, cx| this.refresh(cx)).ok().unwrap_or_default())
+                .detach();
         }
         let p = *theme::palette(cx);
         let files = self.visible(cx);
@@ -718,9 +722,9 @@ impl Render for TodoPanel {
                         .child(crate::icons::icon(icon_of(&item.icon), metrics::ICON, cx))
                         .child(div().flex_1().min_w_0().truncate().child(item.text.clone()))
                         .child(div().flex_none().text_color(p.fg_muted).child(format!("{}:{}", line + 1, col + 1)))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.select(target.clone(), line, col, window, cx)
-                        }))
+                        .on_click(
+                            cx.listener(move |this, _, window, cx| this.select(target.clone(), line, col, window, cx)),
+                        )
                         .into_any_element(),
                 );
             }

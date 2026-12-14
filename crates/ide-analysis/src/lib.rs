@@ -6,12 +6,14 @@
 //! * [`structural`]: Search / Replace Structurally — code patterns with
 //!   `$VAR$` placeholders matched against syntax trees (ast-grep's matcher on
 //!   the bundled grammars).
+//! * [`java`]: package dependencies, local data flow and declared expression types.
 //!
-//! Both work on whole files supplied by the caller (unsaved buffers first),
-//! run on rayon and honour a [`CancellationToken`]: call them from a blocking
+//! These work on whole files supplied by the caller (unsaved buffers first)
+//! and honour a [`CancellationToken`]: call them from a blocking
 //! thread. Positions are 0-based lines and UTF-16 columns.
 
 pub mod duplicates;
+pub mod java;
 mod lines;
 pub mod structural;
 

@@ -57,9 +57,11 @@ pub struct Item {
     pub pinned: bool,
 }
 
+type ItemCallback = dyn Fn(&mut Window, &mut App) + Send + Sync;
+
 /// What a chooser item does when picked.
 #[derive(Clone)]
-pub struct ItemRun(pub std::sync::Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>);
+pub struct ItemRun(pub std::sync::Arc<ItemCallback>);
 
 impl ItemRun {
     pub fn new(f: impl Fn(&mut Window, &mut App) + Send + Sync + 'static) -> Self {
@@ -117,6 +119,8 @@ pub fn preview_lines(text: &str, line: usize) -> (Vec<(usize, String)>, usize) {
     (lines, line - first)
 }
 
+type OpenText = dyn Fn(&Path, &App) -> Option<String>;
+
 pub struct QuickOpen {
     input: Entity<InputState>,
     mode: Mode,
@@ -132,7 +136,7 @@ pub struct QuickOpen {
     tool_selected: usize,
     preview: Option<(Vec<(usize, String)>, usize)>,
     preview_task: Option<Task<()>>,
-    open_text: Option<Box<dyn Fn(&Path, &App) -> Option<String>>>,
+    open_text: Option<Box<OpenText>>,
     active: Option<PathBuf>,
     generation: u64,
     task: Option<Task<()>>,

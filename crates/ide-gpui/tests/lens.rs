@@ -127,7 +127,7 @@ fn a_lens_scrolled_under_the_top_edge_is_cut_there(cx: &mut TestAppContext) {
     wait(&mut rig, "the painted lens", 100, |cx| v.read_with(cx, |v, _| !v.lens.hits.borrow().is_empty()));
     let area = view.read_with(&rig.cx, |v, cx| v.state.read(cx).input_bounds());
     for _ in 0..24 {
-        rig.cx.simulate_event(gpui_kit::ScrollWheelEvent {
+        rig.cx.simulate_event(gpui_kit::ScrollEvent {
             position: area.center(),
             delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(-5.))),
             ..Default::default()
@@ -171,7 +171,7 @@ fn the_pinned_lines_painted_in_a_frame_follow_a_scroll_requested_in_it(cx: &mut 
         -22. * 31.,
     ] {
         state.update_in(&mut rig.cx, |s, _, cx| s.set_scroll_y_f64(y, cx));
-        rig.cx.update(|window, cx| window.draw(cx));
+        rig.cx.update(|window, cx| window.draw(cx).clear(cx));
         let drawn = painted(&mut rig);
         rig.cx.run_until_parked();
         let wanted = view.update(&mut rig.cx, |v, cx| ide_gpui::deco_ui::pinned(v, cx).len());
@@ -334,7 +334,7 @@ fn rust_analyzer_lenses_show_run_debug_and_implementations_and_code_vision_turns
         })
         .detach()
     });
-    let test = ["test", "--", "tests::adds", "--exact"].map(String::from).to_vec();
+    let test = ["test", "-p", "shapes", "--", "tests::adds", "--exact"].map(String::from).to_vec();
     rig.cx.simulate_keystrokes("escape");
     let state = view.read_with(&rig.cx, |v, _| v.state.clone());
     state.update_in(&mut rig.cx, |s, window, cx| {

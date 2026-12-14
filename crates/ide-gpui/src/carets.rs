@@ -146,7 +146,7 @@ pub fn extend_block(t: &str, tab: usize, last: Option<Block>, main: Sel, d_line:
 /// Unselect occurrence: drops the active selection, the closest one before it (else the last) becomes active; a single
 /// selection collapses to its caret.
 pub fn unselect(sels: &[Sel]) -> Option<Vec<Sel>> {
-    let Some((main, rest)) = sels.split_first() else { return None };
+    let (main, rest) = sels.split_first()?;
     if rest.is_empty() {
         return (!main.range().is_empty()).then(|| vec![Sel::caret(main.head)]);
     }

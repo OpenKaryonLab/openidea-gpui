@@ -43,7 +43,7 @@ fn mtime(path: &Path) -> f64 {
 }
 
 /// Short display text: collapsed whitespace, truncated to `MAX_TITLE` chars.
-fn short(text: &str) -> String {
+pub(super) fn short(text: &str) -> String {
     const MAX_TITLE: usize = 80;
     let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if flat.chars().count() <= MAX_TITLE {

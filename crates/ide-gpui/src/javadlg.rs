@@ -10,7 +10,7 @@ use crate::theme::{self, metrics};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
+use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use ide_core::Range as PosRange;
@@ -63,6 +63,18 @@ pub struct InterfaceCard {
 
 fn input(text: &str, window: &mut Window, cx: &mut App) -> Entity<InputState> {
     cx.new(|cx| InputState::new(window, cx).default_value(text.to_owned()))
+}
+
+// Java sends a serialized destination object. Keep it intact for java/getRefactorEdit.
+fn package_label(pkg: &str) -> String {
+    let value = serde_json::from_str::<serde_json::Value>(pkg).unwrap_or_else(|_| pkg.into());
+    ["displayName", "name"]
+        .into_iter()
+        .filter_map(|key| value.get(key)?.as_str())
+        .chain(value.as_str())
+        .find(|name| !name.trim().is_empty())
+        .unwrap_or("(default package)")
+        .to_owned()
 }
 
 fn is_name(s: &str) -> bool {
@@ -235,13 +247,16 @@ fn next(refactored: ServerRefactored) -> Next {
     if let Some(text) = fatal(&refactored.problems) {
         return Next::Fail(text.to_owned());
     }
-    let Some(edit) = refactored.edit.filter(|e| !e.files.is_empty()) else {
-        return Next::Fail("Nothing to change".into());
-    };
-    let found = conflicts(&refactored.problems);
-    match refactored.confirmation {
-        Some(token) if !found.is_empty() => Next::Confirm(found, token),
-        _ => Next::Apply(edit),
+    // Kotlin's name-based caller search returns the edit only after the user confirms the warning.
+    if let Some(token) = refactored.confirmation {
+        let found = conflicts(&refactored.problems);
+        if !found.is_empty() {
+            return Next::Confirm(found, token);
+        }
+    }
+    match refactored.edit {
+        Some(edit) if !edit.files.is_empty() => Next::Apply(edit),
+        _ => Next::Fail("Nothing to change".into()),
     }
 }
 
@@ -725,10 +740,7 @@ impl DocView {
                 )
         });
         let packages = c.info.packages.iter().enumerate().map(|(i, pkg)| {
-            let name = serde_json::from_str::<serde_json::Value>(pkg)
-                .ok()
-                .and_then(|v| v.get("name").and_then(|n| n.as_str()).map(str::to_owned))
-                .unwrap_or_else(|| pkg.clone());
+            let name = package_label(pkg);
             div()
                 .id(("iface-package", i))
                 .debug_selector(move || format!("iface-package-{i}"))
@@ -795,4 +807,49 @@ fn row_button(
         .when(enabled, |b| b.cursor_pointer().hover(|d| d.bg(p.toolbar_hover)))
         .when(!enabled, |b| b.opacity(0.4))
         .child(crate::icons::icon(icon, metrics::ICON, cx))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Next, next, package_label};
+    use ide_lsp::types::{ProblemSeverity, RefactoringProblem, ServerRefactored};
+
+    #[test]
+    fn interface_shows_the_destination_label_without_its_uri() {
+        let destination = r#"{"displayName":"demo","name":"fallback","uri":"file:///project/src/demo"}"#;
+        assert_eq!(package_label(destination), "demo");
+        assert_eq!(package_label(r#"{"displayName":"(default package)"}"#), "(default package)");
+        assert_eq!(package_label(r#"{"name":"legacy"}"#), "legacy");
+        assert_eq!(package_label(r#"{"displayName":"","name":"demo"}"#), "demo");
+        assert_eq!(package_label(r#""as.string""#), "as.string");
+        assert_eq!(package_label("plain.package"), "plain.package");
+        assert_eq!(package_label(""), "(default package)");
+        assert_eq!(package_label(r#"{"name":"","kotlin":true}"#), "(default package)");
+    }
+
+    #[test]
+    fn kotlin_signature_warns_before_the_host_returns_an_edit() {
+        let mut reply = ServerRefactored {
+            problems: vec![RefactoringProblem {
+                severity: ProblemSeverity::Warning,
+                message: "Calls were found by name".into(),
+            }],
+            confirmation: Some("by-name".into()),
+            edit: None,
+        };
+        let Next::Confirm(messages, token) = next(reply.clone()) else {
+            panic!("the warning needs an explicit decision before applying changes");
+        };
+        assert_eq!(messages, ["Calls were found by name"]);
+        assert_eq!(token, "by-name");
+
+        reply
+            .problems
+            .push(RefactoringProblem { severity: ProblemSeverity::Fatal, message: "Invalid signature".into() });
+        assert!(matches!(next(reply.clone()), Next::Fail(message) if message == "Invalid signature"));
+
+        reply.problems.clear();
+        reply.confirmation = None;
+        assert!(matches!(next(reply), Next::Fail(message) if message == "Nothing to change"));
+    }
 }

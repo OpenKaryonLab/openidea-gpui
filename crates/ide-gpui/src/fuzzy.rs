@@ -30,9 +30,7 @@ enum Kind {
 fn kind(c: char) -> Kind {
     if c.is_ascii_digit() || c.is_ascii_lowercase() {
         Kind::Lower
-    } else if c.is_ascii_uppercase() {
-        Kind::Upper
-    } else if !c.is_ascii() && c.to_lowercase().next() != Some(c) {
+    } else if c.is_ascii_uppercase() || (!c.is_ascii() && c.to_lowercase().next() != Some(c)) {
         Kind::Upper
     } else if !c.is_ascii() && c.to_uppercase().next() != Some(c) {
         Kind::Lower
@@ -56,6 +54,7 @@ pub fn fuzzy(pattern: &str, word: &str) -> Option<Match> {
     let chars: Vec<char> = pattern.chars().collect();
     let w: Vec<char> = word.chars().collect();
     let ret = |score: i32, ranges: Vec<Range<usize>>| Some(Match { score, ranges });
+    let single_span = |score, range| ret(score, std::iter::once(range).collect());
     let result = |score: i32, positions: &[usize]| ret(score - w.len() as i32, spans(positions));
     let len = chars.len();
     if len == 0 {
@@ -73,11 +72,11 @@ pub fn fuzzy(pattern: &str, word: &str) -> Option<Match> {
         } else {
             return None;
         }
-        return ret(score, vec![0..1]);
+        return single_span(score, 0..1);
     }
     let direct = w.windows(len).position(|win| win == chars.as_slice());
     if direct == Some(0) {
-        return ret(if w.len() == len { 0 } else { NOT_FULL }, vec![0..len]);
+        return single_span(if w.len() == len { 0 } else { NOT_FULL }, 0..len);
     }
     let mut any = Vec::new();
     if direct.is_none() {
@@ -133,14 +132,14 @@ pub fn fuzzy(pattern: &str, word: &str) -> Option<Match> {
     }
     if adjacent_to == len && adjacent_start == Some(0) {
         let tail = if adjacent_end == w.len() { 0 } else { NOT_FULL };
-        return ret(CASE_FOLD - w.len() as i32 + tail, vec![0..adjacent_end]);
+        return single_span(CASE_FOLD - w.len() as i32 + tail, 0..adjacent_end);
     }
     if let Some(d) = direct {
-        return ret(NOT_START - w.len() as i32, vec![d..d + len]);
+        return single_span(NOT_START - w.len() as i32, d..d + len);
     }
     if adjacent_to == len {
         let start = adjacent_start.unwrap_or(0);
-        return ret(CASE_FOLD + NOT_START - w.len() as i32, vec![start..adjacent_end]);
+        return single_span(CASE_FOLD + NOT_START - w.len() as i32, start..adjacent_end);
     }
     if by_word_full {
         return result(word_penalty + NOT_START + if word_adjacent { 0 } else { GAP }, &by_word);

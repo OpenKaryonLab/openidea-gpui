@@ -133,6 +133,10 @@ def main():
         save(state)
         print(json.dumps({"full_name": full, "description": fields.get("description"), "private": bool(fields.get("private")),
                           "clone_url": bare, "ssh_url": bare, "html_url": f"https://github.com/{full}"}))
+    elif endpoint.startswith("search/issues"):
+        search_issues(state, me, endpoint)
+    elif endpoint.startswith("repos/") and "/issues" in endpoint:
+        issues(state, me, endpoint, method, fields)
     elif "/pulls/" in endpoint:
         pull_api(state, me, endpoint.replace("{owner}/{repo}", state.get("repo", "me/app")), method, fields)
     elif endpoint.startswith("repos/") and "/actions/" in endpoint:
@@ -141,9 +145,75 @@ def main():
         full = endpoint[len("repos/"):]
         if full not in state.get("access", {}).get(me, []):
             fail("gh: Not Found (HTTP 404)")
-        print(jq({"full_name": full, "permissions": {"push": True}}, expr))
+        writable = full not in state.get("read_only", [])
+        meta = {"full_name": full, "permissions": {"push": writable}}
+        if full in state.get("public", []):
+            meta["private"] = False
+            meta["permissions"]["pull"] = True
+        print(jq(meta, expr))
     else:
         fail(f"fake gh: unsupported endpoint {endpoint}")
+
+
+def search_issues(state, me, endpoint):
+    from urllib.parse import parse_qs
+    params = {k: v[0] for k, v in parse_qs(endpoint.partition("?")[2]).items()}
+    words = params.get("q", "").split()
+    qualifiers = dict(w.split(":", 1) for w in words if ":" in w)
+    terms = [w.lower() for w in words if ":" not in w]
+    full = qualifiers.get("repo", "")
+    if full not in state.get("access", {}).get(me, []):
+        fail("gh: Not Found (HTTP 404)")
+    state.setdefault("searches", []).append(params.get("q", ""))
+    save(state)
+    wanted = qualifiers.get("state")
+    found = [i for i in state.get("issues", {}).get(full, []) if "pull_request" not in i
+             and (wanted is None or i.get("state", "open") == wanted)
+             and all(t in (i.get("title", "") + " " + i.get("body", "")).lower() for t in terms)]
+    page = int(params.get("page", 1))
+    print(json.dumps({"total_count": len(found), "items": found[(page - 1) * 100:page * 100]}))
+
+
+def issues(state, me, endpoint, method, fields):
+    path, _, query = endpoint.partition("?")
+    parts = path.split("/")
+    full = "/".join(parts[1:3])
+    if full not in state.get("access", {}).get(me, []):
+        fail("gh: Not Found (HTTP 404)")
+    # Anyone may open issues and comment on a public repository; changing their state needs triage.
+    public_post = method == "POST" and full in state.get("public", [])
+    if method != "GET" and full in state.get("read_only", []) and not public_post:
+        fail("gh: Forbidden (HTTP 403)")
+    items = state.setdefault("issues", {}).setdefault(full, [])
+    if method == "GET":
+        params = dict(p.split("=", 1) for p in query.split("&") if "=" in p)
+        page = int(params.get("page", 1))
+        if len(parts) == 5:
+            found = next((i for i in items if i["number"] == int(parts[4])), None)
+            if found is None:
+                fail("gh: Not Found (HTTP 404)")
+            print(json.dumps(found))
+            return
+        if len(parts) == 6:
+            items = state.get("comments", {}).get(parts[4], [])
+        else:
+            wanted = params.get("state", "open")
+            items = [i for i in items if wanted == "all" or i.get("state", "open") == wanted]
+        print(json.dumps(items[(page - 1) * 100:page * 100]))
+        return
+    if method == "POST" and len(parts) == 4:
+        out = {"number": len(items) + 1, "state": "open", **fields}
+        items.insert(0, out)
+    elif method == "POST" and len(parts) == 6:
+        out = {"user": {"login": me}, **fields}
+        state.setdefault("comments", {}).setdefault(parts[4], []).append(out)
+    elif method == "PATCH":
+        out = next(item for item in items if item["number"] == int(parts[4]))
+        out.update(fields)
+    else:
+        fail("unexpected issue API call")
+    save(state)
+    print(json.dumps(out))
 
 
 def actions(state, me, endpoint, method):

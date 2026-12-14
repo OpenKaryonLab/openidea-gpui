@@ -51,6 +51,26 @@ pub fn set_enabled(backend: &Backend, on: bool, cx: &App) -> Task<IdeResult<()>>
     })
 }
 
+/// Changes discovery and invocation for existing clients without restarting the server.
+pub fn set_tool_enabled(backend: &Backend, name: String, on: bool, cx: &App) -> Task<IdeResult<()>> {
+    backend.call(cx, move |host, w| async move {
+        let mut disabled = host.global_settings.effective().mcp_server.disabled_tools;
+        disabled.retain(|n| n != &name);
+        if !on {
+            disabled.push(name);
+            disabled.sort();
+        }
+        ide_host::ops::project::settings_set(
+            &host,
+            &w,
+            SettingsScope::Global,
+            "mcpServer.disabledTools".into(),
+            serde_json::json!(disabled).to_string(),
+        )
+        .map(|_| ())
+    })
+}
+
 /// The server's state for the status bar: listening port, or why it is off.
 pub fn status(backend: &Backend, cx: &App) -> Task<IdeResult<mcp::McpServerStatus>> {
     backend.call(cx, |host, w| async move { mcp::mcp_server_status(&host, &w) })

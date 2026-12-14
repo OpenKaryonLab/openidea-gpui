@@ -5,12 +5,11 @@
 //!
 //! `cargo test -p ide-gpui --test gradle_debug_e2e -- --ignored --nocapture`; `GPUI_KOTLIN_BP=0` sets no Kotlin breakpoint (java-debug), `GPUI_SETTLE=<s>` waits before the debug.
 
+mod common;
+
 use ide_core::{DocId, IdeEvent, Pos};
-use ide_dap::Breakpoint;
-use ide_gpui::{javadebug, jvmagent};
 use ide_host::{Host, HostConfig, ops};
 use ide_lsp::types::GotoKind;
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -24,7 +23,7 @@ fn copy_dir(from: &Path, to: &Path) {
         let target = to.join(entry.file_name());
         let kind = entry.file_type().unwrap();
         if kind.is_symlink() {
-            std::os::unix::fs::symlink(std::fs::read_link(entry.path()).unwrap(), target).unwrap();
+            common::copy_link(&entry.path(), &target);
         } else if kind.is_dir() {
             copy_dir(&entry.path(), &target);
         } else {
@@ -50,38 +49,6 @@ async fn goto(host: &Host, root: &Path, file: &str, line_has: &str, word: &str) 
     let pos = Pos::new(line as u32, content[..col].encode_utf16().count() as u32);
     let found = ops::lsp::lsp_goto(host, WINDOW, DocId(info.id.0), pos, GotoKind::Definition).await;
     found.map(|l| l.iter().map(|l| l.path.display().to_string()).collect()).unwrap_or_default()
-}
-
-fn bp(line: u32) -> Breakpoint {
-    Breakpoint { line, condition: None, hit_condition: None, log_message: None, enabled: true }
-}
-
-async fn run_to_end(
-    host: &Host,
-    config: ide_run::RunConfig,
-    events: &Arc<Mutex<Vec<IdeEvent>>>,
-) -> (Option<i32>, String) {
-    let out = Arc::new(Mutex::new(String::new()));
-    let sink = out.clone();
-    let before = events.lock().unwrap().len();
-    let channel = ops::Channel::new(move |chunk: ide_run::OutputChunk| {
-        if let ide_run::OutputChunk::Stdout { text } | ide_run::OutputChunk::Stderr { text } = chunk {
-            sink.lock().unwrap().push_str(&text);
-        }
-    });
-    ops::run::run_start(host, WINDOW, config, channel, None).await.unwrap();
-    let deadline = Instant::now() + Duration::from_secs(420);
-    loop {
-        let exit = events.lock().unwrap()[before..].iter().find_map(|e| match e {
-            IdeEvent::RunExited { code, .. } => Some(*code),
-            _ => None,
-        });
-        if let Some(code) = exit {
-            return (code, out.lock().unwrap().clone());
-        }
-        assert!(Instant::now() < deadline, "the run did not end: {}", out.lock().unwrap());
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
 }
 
 struct Env {
@@ -115,11 +82,11 @@ async fn setup() -> Env {
     {
         std::fs::copy(jar.path(), data.join(jar.file_name())).unwrap();
     }
-    std::os::unix::fs::symlink(source.join("tools/kotlin-lsp"), data.join("tools/kotlin-lsp")).unwrap();
-    std::os::unix::fs::symlink(source.join("language-server-runtimes"), data.join("language-server-runtimes")).unwrap();
+    common::dir_link(&source.join("tools/kotlin-lsp"), &data.join("tools/kotlin-lsp"));
+    common::dir_link(&source.join("language-server-runtimes"), &data.join("language-server-runtimes"));
     let jdks = data.join("tools/jdks");
-    std::os::unix::fs::symlink(jdk(&source, 21), jdks.join("temurin-21")).unwrap();
-    std::os::unix::fs::symlink(jdk(&source, 17), jdks.join("temurin-17")).unwrap();
+    common::dir_link(&jdk(&source, 21), &jdks.join("temurin-21"));
+    common::dir_link(&jdk(&source, 17), &jdks.join("temurin-17"));
     let root = base.join("gshop");
     copy_dir(&project, &root);
     std::fs::write(root.join("feature/billing/src/main/kotlin/shop/billing/Broken.kt"), "package shop.billing\n")
@@ -204,8 +171,28 @@ async fn super_methods_of(host: &Host, root: &Path, id: ide_core::DocId, row: u3
             let at = outline.node(*owner).at;
             let name = outline.node(*method).name.clone();
             println!("owner at {at:?} method {name}");
-            let raw = ops::lsp::lsp_type_hierarchy(host, WINDOW, DocId(id.0), Pos::new(at.0, at.1), ide_lsp::types::HierarchyDirection::Incoming).await;
-            println!("raw {:?}", raw.map(|v| v.iter().map(|i| format!("{} {} uri={:?} range={:?} sel={:?}", i.name, i.path.display(), i.uri, i.range, i.selection_range)).collect::<Vec<_>>()));
+            let raw = ops::lsp::lsp_type_hierarchy(
+                host,
+                WINDOW,
+                DocId(id.0),
+                Pos::new(at.0, at.1),
+                ide_lsp::types::HierarchyDirection::Incoming,
+            )
+            .await;
+            println!(
+                "raw {:?}",
+                raw.map(|v| v
+                    .iter()
+                    .map(|i| format!(
+                        "{} {} uri={:?} range={:?} sel={:?}",
+                        i.name,
+                        i.path.display(),
+                        i.uri,
+                        i.range,
+                        i.selection_range
+                    ))
+                    .collect::<Vec<_>>())
+            );
             found = ide_gpui::hints::super_methods(host, WINDOW, DocId(id.0), Pos::new(at.0, at.1), &name)
                 .await
                 .unwrap_or_default();

@@ -300,9 +300,12 @@ fn set_in_document(doc: &mut DocumentMut, segments: &[&str], value: Option<toml_
         table = item.as_table_like_mut().expect("table just ensured");
     }
     match value {
-        Some(toml_edit::Value::InlineTable(t))
+        Some(toml_edit::Value::InlineTable(mut t))
             if map_entry && !in_inline && !matches!(table.get(last), Some(Item::Value(_))) =>
         {
+            // The GUI enables serde_json's preserve_order. Keep generated entries
+            // identical to those written by the standalone settings backend.
+            t.sort_values();
             table.insert(last, Item::Table(t.into_table()));
         }
         Some(v) => match table.get_mut(last) {
@@ -1804,6 +1807,7 @@ mod tests {
         assert_eq!(settings.effective().mcp_server, ide_core::settings::McpServerSettings::default());
         assert!(settings.set(SettingsScope::Project, "mcpServer.enabled", serde_json::json!(true)).is_err());
         for (key, value) in [
+            ("disabledTools", serde_json::json!(["read_file"])),
             ("backgroundProjects", serde_json::json!("trusted")),
             ("backgroundProjectPaths", serde_json::json!(["/projects/inventory"])),
             ("backgroundIdleMinutes", serde_json::json!(0)),
@@ -1811,6 +1815,9 @@ mod tests {
         ] {
             assert!(settings.set(SettingsScope::Project, &format!("mcpServer.{key}"), value).is_err(), "{key}");
         }
+        settings.set(SettingsScope::Global, "mcpServer.disabledTools", serde_json::json!(["run_command"])).unwrap();
+        let reopened = SettingsStore::load(&config, Some(&project));
+        assert_eq!(reopened.effective().mcp_server.disabled_tools, ["run_command"]);
         assert!(
             settings
                 .set(SettingsScope::Global, "mcpServer.enabled", serde_json::json!(true))

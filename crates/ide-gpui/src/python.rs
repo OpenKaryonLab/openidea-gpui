@@ -573,7 +573,7 @@ pub fn target_config(target: &Target, file: &Path, rel: &str, text: &str) -> Opt
         debug_adapter: Some("debugpy".into()),
         allow_parallel: false,
         extras: ide_run::RunExtras {
-            module: test.then(|| file.parent().map(|d| ide_core::ipc_path::to_ipc(d))).flatten(),
+            module: test.then(|| file.parent().map(ide_core::ipc_path::to_ipc)).flatten(),
             ..Default::default()
         },
     })
@@ -1724,7 +1724,10 @@ mod tests {
         let s = Status {
             visible: true,
             python: Some(venv.clone()),
-            sdks: vec![sdk(base.to_str().unwrap(), "Python 3.12", "system"), sdk(venv.to_str().unwrap(), "Python 3.12 (venv)", "venv")],
+            sdks: vec![
+                sdk(base.to_str().unwrap(), "Python 3.12", "system"),
+                sdk(venv.to_str().unwrap(), "Python 3.12 (venv)", "venv"),
+            ],
             ..Default::default()
         };
         assert_eq!(s.choices(&[]).len(), 2);

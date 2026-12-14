@@ -36,6 +36,7 @@ pub async fn term_spawn(
         options.shell = None;
         options.args.clear();
         options.env = global.env;
+        options.shell_integration &= global.shell_integration;
     }
     let (shell, args) = ide_terminal::resolve_shell(options.shell.as_deref(), &options.args);
     options.shell = Some(shell.clone());

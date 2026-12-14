@@ -45,10 +45,11 @@ fn shell_output_becomes_cells(cx: &mut TestAppContext) {
     rig.trust();
     let panel = panel(&mut rig);
     let view = view(&rig, &panel);
+    // A shell may paint its first prompt after echoing our input. Start the output on a fresh row.
     type_line(
         &mut rig,
         &view,
-        r"printf '\033[31mred\033[0m \344\270\226\347\225\214 \360\237\230\200 \033[1;4;38;2;1;2;3mX\033[0m\n'",
+        r"printf '\n\033[31mred\033[0m \344\270\226\347\225\214 \360\237\230\200 \033[1;4;38;2;1;2;3mX\033[0m\n'",
     );
     wait_text(&mut rig, &view, "red 世界");
     view.read_with(&rig.cx, |v, _| {
@@ -110,7 +111,7 @@ fn closing_the_tab_kills_the_shell(cx: &mut TestAppContext) {
     rig.trust();
     let panel = panel(&mut rig);
     let view = view(&rig, &panel);
-    type_line(&mut rig, &view, "echo PID=$$");
+    type_line(&mut rig, &view, r#"printf '\nPID=%s\n' "$$""#);
     let v = view.clone();
     let mut pid = String::new();
     rig.until("the pid", |cx| {
@@ -130,7 +131,12 @@ fn a_flood_stays_bounded(cx: &mut TestAppContext) {
     let panel = panel(&mut rig);
     let view = view(&rig, &panel);
     type_line(&mut rig, &view, "yes 0123456789 | head -c 40000000; echo FLOOD-$((1+1))");
-    wait_text(&mut rig, &view, "FLOOD-2");
+    // TermView yields to a frame timer between full batches. Waiting for the PTY
+    // alone never advances that timer in the deterministic test executor.
+    rig.until("FLOOD-2", |cx| {
+        cx.executor().advance_clock(std::time::Duration::from_millis(16));
+        view.read_with(cx, |v, _| v.text().contains("FLOOD-2"))
+    });
     view.read_with(&rig.cx, |v, _| {
         assert_eq!(v.history(), SCROLLBACK);
         assert!(v.text().len() < 4_000_000);
@@ -336,6 +342,7 @@ fn composition_is_shown_until_it_is_committed(cx: &mut TestAppContext) {
     assert_eq!(s.view.read_with(&s.cx, |v, _| v.marked().map(str::to_owned)), None);
 }
 
+#[cfg(unix)]
 #[test]
 fn sigterm_runs_the_handler_instead_of_dying() {
     let (tx, rx) = std::sync::mpsc::channel();
@@ -350,7 +357,7 @@ fn shutting_the_backend_down_kills_the_shells(cx: &mut TestAppContext) {
     rig.trust();
     let panel = panel(&mut rig);
     let view = view(&rig, &panel);
-    type_line(&mut rig, &view, "echo PID=$$");
+    type_line(&mut rig, &view, r#"printf '\nPID=%s\n' "$$""#);
     let v = view.clone();
     let mut pid = String::new();
     rig.until("the pid", |cx| {
@@ -529,6 +536,7 @@ fn the_chevron_of_a_group_opens_its_shell_in_that_group_and_a_body_drop_on_its_o
     let g0 = panel.read_with(&rig.cx, |p, _| p.tab_group(0).unwrap());
     panel.update(&mut rig.cx, |p, cx| p.move_to_new_group(1, g0, true, false, cx));
     let g1 = panel.read_with(&rig.cx, |p, _| p.tab_group(1).unwrap());
+    assert_ne!(g0, g1, "the second shell moved to a different group");
     assert_eq!(panel.read_with(&rig.cx, |p, _| p.active_tab()), 1, "the active tab is in the new group");
 
     panel.update(&mut rig.cx, |p, cx| p.open_shell_menu(Default::default(), g0, cx));
@@ -732,9 +740,8 @@ fn the_cursors_follow_their_text_when_narrowing_gives_the_first_row_back(cx: &mu
     let long: String = ('a'..='z').cycle().take(70).collect();
     s.feed(&format!("{long}\r\nB\x1b[3;1H\x1b7"));
     narrow(&mut s, 40);
-    let (cursor, saved, history) = s.view.read_with(&s.cx, |v, _| {
-        (v.grid().cursor.point.line.0, v.grid().saved_cursor.point.line.0, v.history())
-    });
+    let (cursor, saved, history) =
+        s.view.read_with(&s.cx, |v, _| (v.grid().cursor.point.line.0, v.grid().saved_cursor.point.line.0, v.history()));
     assert_eq!((history, cursor, saved), (0, 3, 3), "history, cursor row, DECSC row");
 }
 
@@ -839,4 +846,145 @@ fn the_scrollback_setting_bounds_the_history(cx: &mut TestAppContext) {
     let lines: String = (0..500).map(|i| format!("line {i}\r\n")).collect();
     s.feed(&lines);
     assert_eq!(s.view.read_with(&s.cx, |v, _| v.history()), 100);
+}
+
+#[gpui_kit::test]
+fn detached_terminal_keeps_running_shell_scrollback_and_focus(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let panel = shown_panel(&mut rig);
+    let view = view(&rig, &panel);
+    let original = panel.read_with(&rig.cx, |p, _| p.terminal_id(0));
+    type_line(&mut rig, &view, r#"printf 'before-%s\n' transfer; read answer; printf 'after-%s\n' "$answer""#);
+    wait_text(&mut rig, &view, "before-transfer");
+    for round in 0..2 {
+        rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.detach_terminal(window, cx)));
+        settle(&mut rig);
+        let child = rig.ws.read_with(&rig.cx, |w, _| w.detached_terminal().expect("detached"));
+        assert!(
+            rig.cx.update(|_, cx| child.update(cx, |_, window, cx| view.focus_handle(cx).is_focused(window)).unwrap())
+        );
+        if round == 0 {
+            type_line(&mut rig, &view, "transfer");
+            wait_text(&mut rig, &view, "after-transfer");
+            rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.dock_terminal(window, cx)));
+        } else {
+            rig.cx.update(|_, cx| child.update(cx, |_, window, _| window.remove_window()).unwrap());
+        }
+        settle(&mut rig);
+        assert!(rig.ws.read_with(&rig.cx, |w, _| w.detached_terminal().is_none()));
+        assert!(rig.cx.update(|window, cx| view.focus_handle(cx).is_focused(window)));
+        panel.read_with(&rig.cx, |p, cx| {
+            assert_eq!(p.tab_count(), 1);
+            assert_eq!(p.terminal_id(0), original);
+            assert_eq!(p.active_view(), Some(&view));
+            assert!(view.read(cx).text().contains("before-transfer"));
+        });
+    }
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.detach_terminal(window, cx)));
+    settle(&mut rig);
+    let child = rig.ws.read_with(&rig.cx, |w, _| w.detached_terminal().unwrap());
+    rig.cx.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+    assert!(!cx.update(|cx| cx.windows().contains(&child)));
+}
+
+#[gpui_kit::test]
+fn inline_images_follow_the_grid_and_release_on_reflow_and_reset(cx: &mut TestAppContext) {
+    let mut s = standalone(cx);
+    s.feed("aa\x1bPq#1;2;100;0;0@\x1b\\bb\x1b_Ga=T,f=24,s=1,v=1;/wAA\x1b\\ok");
+    s.view.read_with(&s.cx, |v, _| {
+        assert_eq!(v.picture_positions(), [(0, 2), (1, 2)]);
+        assert_eq!(v.grid().cursor.point.line.0, 2);
+        assert_eq!(v.grid().cursor.point.column.0, 2);
+        assert!(v.text().contains("ok"));
+    });
+    let (cols, rows) = s.view.read_with(&s.cx, |v, _| v.size());
+    s.feed(&"\r\n".repeat(rows as usize - 2));
+    s.view.read_with(&s.cx, |v, _| assert_eq!(v.picture_positions(), [(-1, 2), (0, 2)]));
+    s.cx.update(|_, cx| {
+        s.view.update(cx, |v, cx| {
+            v.resize(cols + 1, rows, cx);
+            assert!(v.picture_positions().is_empty());
+        })
+    });
+    s.feed("\x1bPq@\x1b\\\x1b[2J\x1bPq!999999~\x1b\\prompt");
+    s.view.read_with(&s.cx, |v, _| {
+        assert!(v.picture_positions().is_empty());
+        assert!(v.text().contains("prompt"));
+    });
+}
+
+#[cfg(unix)]
+#[gpui_kit::test]
+fn applying_a_terminal_shell_starts_the_next_tab_without_replacing_the_running_one(cx: &mut TestAppContext) {
+    use ide_gpui::settings::{Draft, PageScope};
+    if !std::path::Path::new("/bin/bash").is_file() {
+        return;
+    }
+    let mut rig = rig(cx);
+    let apply_shell = |rig: &mut Rig, shell: &str| {
+        let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+        let draft = rig.cx.update(|_, cx| cx.new(|_| Draft::new(backend)));
+        let complete = Rc::new(std::cell::Cell::new(None));
+        let flag = complete.clone();
+        rig.cx.update(|window, cx| {
+            draft.update(cx, |d, cx| d.set("terminal.shellPath", serde_json::json!(shell), PageScope::Global, cx));
+            let apply = Draft::apply(&draft, window, cx);
+            window.spawn(cx, async move |_| flag.set(Some(apply.await))).detach();
+        });
+        rig.until("saving the new shell", |_| complete.get().is_some());
+        assert_eq!(complete.get(), Some(true));
+    };
+    apply_shell(&mut rig, "/bin/sh");
+    let panel = shown_panel(&mut rig);
+    let first = view(&rig, &panel);
+    type_line(&mut rig, &first, r#"printf 'first-%s\n' "${0##*/}""#);
+    wait_text(&mut rig, &first, "first-sh");
+    apply_shell(&mut rig, "/bin/bash");
+    rig.cx.update(|window, cx| panel.update(cx, |p, cx| p.new_tab(None, window, cx)));
+    rig.until("second shell", |cx| panel.read_with(cx, |p, _| p.terminal_id(1).is_some()));
+    let second = view(&rig, &panel);
+    assert_ne!(first, second);
+    type_line(&mut rig, &second, r#"printf 'second-%s\n' "${0##*/}""#);
+    wait_text(&mut rig, &second, "second-bash");
+    type_line(&mut rig, &first, r#"printf 'still-%s\n' "${0##*/}""#);
+    wait_text(&mut rig, &first, "still-sh");
+}
+
+#[gpui_kit::test]
+fn pictures_that_leave_the_grid_leave_the_gpu_atlas(cx: &mut TestAppContext) {
+    let mut s = standalone(cx);
+    let picture = "\x1b_Ga=T,f=24,s=1,v=1;/wAA\x1b\\";
+    s.feed(picture);
+    let images = |s: &Standalone| s.view.read_with(&s.cx, |v, _| v.picture_images());
+    let first = images(&s).remove(0);
+    let in_atlas = |s: &mut Standalone, image: &std::sync::Arc<gpui_kit::RenderImage>| {
+        s.cx.update(|window, _| window.has_image_atlas_entry(image))
+    };
+    assert!(in_atlas(&mut s, &first));
+
+    // The ninth picture evicts the first one.
+    s.feed(&picture.repeat(8));
+    assert!(!in_atlas(&mut s, &first));
+    let last = images(&s).pop().unwrap();
+    assert!(in_atlas(&mut s, &last));
+
+    // Reflow drops every anchor, and so do a reset and the view's release.
+    let (cols, rows) = s.view.read_with(&s.cx, |v, _| v.size());
+    s.cx.update(|_, cx| s.view.update(cx, |v, cx| v.resize(cols + 1, rows, cx)));
+    s.cx.update(|window, _| window.refresh());
+    s.cx.run_until_parked();
+    assert!(!in_atlas(&mut s, &last));
+    s.feed(picture);
+    let again = images(&s).pop().unwrap();
+    s.feed("\x1b[2J");
+    assert!(!in_atlas(&mut s, &again));
+}
+
+#[gpui_kit::test]
+fn kitty_queries_are_answered_on_the_pty(cx: &mut TestAppContext) {
+    let mut s = standalone(cx);
+    s.feed("\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\");
+    assert_eq!(*s.sent.borrow(), ["\x1b_Gi=31;OK\x1b\\"]);
+    assert!(s.view.read_with(&s.cx, |v, _| v.picture_positions().is_empty()));
 }

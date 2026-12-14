@@ -231,6 +231,29 @@ fn file_operations() {
     assert_eq!(delete_permanently(&r.join("tree-copy")).unwrap_err().kind, ErrorKind::NotFound);
 }
 
+/// Another name of the same file (a hard link, a symlink to it) is another entry: a rename onto it would replace it.
+#[test]
+fn a_rename_onto_another_name_of_its_file_is_refused() {
+    let (_t, r) = root();
+    let target = r.join("b.txt");
+    fs::write(&target, "content").unwrap();
+    let hard = r.join("a.txt");
+    fs::hard_link(&target, &hard).unwrap();
+    let link = r.join("link.txt");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    // Needs the symlink privilege, which the CI runners have.
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_file(&target, &link).unwrap();
+    for from in [&hard, &link] {
+        assert_eq!(validate_rename(from, &target).unwrap_err().kind, ErrorKind::AlreadyExists, "{from:?}");
+        assert_eq!(rename(from, &target).unwrap_err().kind, ErrorKind::AlreadyExists, "{from:?}");
+        assert!(from.symlink_metadata().is_ok());
+    }
+    assert!(!target.symlink_metadata().unwrap().file_type().is_symlink());
+    assert_eq!(fs::read_to_string(&target).unwrap(), "content");
+}
+
 #[test]
 fn walk_honours_ignores() {
     let (_t, r) = root();

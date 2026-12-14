@@ -2,6 +2,9 @@
 //! read from `build.gradle(.kts)` (the Android Gradle plugin is not run for this), and the "Android App" run
 //! configuration detected for each.
 
+pub mod apk;
+pub mod attach;
+
 use regex::Regex;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -72,11 +75,7 @@ pub fn read_script(text: &str) -> Option<(Option<String>, Option<String>)> {
 /// React Native keep theirs in `android/`), else `root`.
 fn gradle_root(dir: &Path, root: &Path) -> PathBuf {
     let has_settings = |d: &Path| ["settings.gradle.kts", "settings.gradle"].iter().any(|f| d.join(f).is_file());
-    dir.ancestors()
-        .take_while(|d| d.starts_with(root))
-        .find(|d| has_settings(d))
-        .unwrap_or(root)
-        .to_path_buf()
+    dir.ancestors().take_while(|d| d.starts_with(root)).find(|d| has_settings(d)).unwrap_or(root).to_path_buf()
 }
 
 /// The application modules under `root`, by Gradle path (relative to the Gradle project they belong to).
@@ -204,7 +203,10 @@ android {
         };
         write("android/settings.gradle", "include ':app'");
         write("android/gradlew", "");
-        write("android/app/build.gradle", "apply plugin: 'com.android.application'\nandroid { defaultConfig { applicationId 'org.demo' } }");
+        write(
+            "android/app/build.gradle",
+            "apply plugin: 'com.android.application'\nandroid { defaultConfig { applicationId 'org.demo' } }",
+        );
         let modules = app_modules(dir.path());
         assert_eq!(modules[0].path, ":app");
         let config = run_config(dir.path(), &modules[0]).unwrap();

@@ -110,6 +110,7 @@ fn project(dir: &Path, name: &str, only: &str) -> PathBuf {
 }
 
 fn setup(cx: &mut TestAppContext) -> (tempfile::TempDir, PathBuf, PathBuf) {
+    #[cfg(unix)]
     ide_gpui::signals::restore_defaults();
     cx.executor().allow_parking();
     let dir = tempfile::tempdir().unwrap();
@@ -323,20 +324,25 @@ fn closing_a_window_stops_its_project_and_keeps_the_other(cx: &mut TestAppContex
     let pid = |t: &mut Two, b: bool| -> String {
         let (panel, win) = if b { (&pb, &mut t.b) } else { (&pa, &mut t.a) };
         let view = panel.read_with(&win.cx, |p, _| p.active_view().unwrap().clone());
-        win.cx.update(|_, cx| view.update(cx, |v, cx| v.write("echo PID=$$\r".into(), cx)));
-        let mut pid = String::new();
+        // If stdin arrives before the login prompt, the prompt and the first output share a line.
+        // Delimit both ends of the PID, including when a terminal event only contains part of it.
+        win.cx.update(|_, cx| {
+            view.update(cx, |v, cx| v.write("printf '\\nPID=%s.\\n' \"$$\"\r".into(), cx));
+        });
         for _ in 0..4000 {
             win.cx.run_until_parked();
             let text = view.read_with(&win.cx, |v, _| v.text());
-            pid = text.lines().filter_map(|l| l.strip_prefix("PID=")).collect();
-            if !pid.is_empty() {
-                break;
+            if let Some(pid) = text.lines().find_map(|l| l.strip_prefix("PID=")?.strip_suffix('.'))
+                && pid.parse::<u32>().is_ok_and(|n| n > 0)
+            {
+                return pid.to_owned();
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        pid
+        panic!("no PID printed in the terminal: {:?}", view.read_with(&win.cx, |v, _| v.text()));
     };
     let (ida, idb) = (pid(&mut t, false), pid(&mut t, true));
+    assert_ne!(ida, idb);
     assert!(alive(&ida) && alive(&idb));
     t.a.cx.update(|window, _| window.remove_window());
     let Two { a: Win { ws, cx: vcx, .. }, mut b, .. } = t;
@@ -528,8 +534,13 @@ fn events_raised_before_the_window_exists_are_not_lost(cx: &mut TestAppContext) 
     let backend = cx.update(|cx| {
         let backend = Backend::for_window(cx);
         let sink = seen.clone();
-        cx.subscribe(&backend.events, move |_, _: &ide_gpui::backend::BackendEvent, _| sink.set(sink.get() + 1))
-            .detach();
+        // The backend also reports changes to settings and available tools while starting up.
+        cx.subscribe(&backend.events, move |_, event: &ide_gpui::backend::BackendEvent, _| {
+            if let ide_gpui::backend::BackendEvent::Ide(IdeEvent::IndexState { .. }) = event {
+                sink.set(sink.get() + 1);
+            }
+        })
+        .detach();
         backend
     });
     backend.emit(IdeEvent::IndexState { indexing: true, files: 0, symbols: 0 });
@@ -574,6 +585,17 @@ fn a_window_closed_while_its_project_loads_leaves_nothing_open_in_the_host(cx: &
 fn a_menu_of_one_window_does_not_take_the_keys_of_another(cx: &mut TestAppContext) {
     use gpui_kit::{Modifiers, MouseButton};
     let mut t = two(cx);
+    // Dismiss the first-open dialogs that would otherwise intercept the mouse and keyboard.
+    t.until("both trust questions", |t| {
+        [&t.a, &t.b].into_iter().all(|w| w.ws.read_with(&w.cx, |w, _| w.trust_question().is_some()))
+    });
+    for w in [&mut t.a, &mut t.b] {
+        w.cx.simulate_keystrokes("escape");
+        assert!(w.ws.read_with(&w.cx, |w, _| w.trust_question().is_none()));
+    }
+    t.until("the listing in window A", |t| {
+        t.a.ws.read_with(&t.a.cx, |w, cx| w.tree().read(cx).visible() == ["only_a.txt", "same.txt"])
+    });
     t.b.open("same.txt");
     t.a.cx.run_until_parked();
     t.a.cx.update(|window, _| window.refresh());

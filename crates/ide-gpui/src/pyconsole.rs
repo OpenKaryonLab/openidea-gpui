@@ -193,8 +193,8 @@ pub fn needs_more(code: &str) -> bool {
         while i < bytes.len() {
             let rest = &line[i..];
             if let Some(q) = quote {
-                if rest.starts_with('\\') {
-                    i += 1 + rest[1..].chars().next().map_or(0, char::len_utf8);
+                if let Some(escaped) = rest.strip_prefix('\\') {
+                    i += 1 + escaped.chars().next().map_or(0, char::len_utf8);
                     continue;
                 }
                 if rest.starts_with(q) {

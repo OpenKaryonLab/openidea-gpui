@@ -444,7 +444,9 @@ fn python(config: &RunConfig, dir: &Path, out: &Path, py: wrap::PythonCommand) -
     }
     let lcov = out.join("lcov.info");
     let mut argv = with(&["-m", "coverage", "run", "--branch"]);
-    argv.extend(py.target.iter().cloned());
+    if !crate::pytest::install(out, &mut config.env, &py.target, &mut argv) {
+        argv.extend(py.target.iter().cloned());
+    }
     let report = CoverageReportSpec::Exported {
         runner: s("coverage.py"),
         // `--fail-under=0`: a `[report] fail_under` the run misses must not lose its report.

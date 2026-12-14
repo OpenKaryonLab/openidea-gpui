@@ -41,7 +41,7 @@ cargo run -p ide-gpui
 
 | 命令                                                       | 作用                                              |
 | ---------------------------------------------------------- | ------------------------------------------------- |
-| `cargo build --release -p ide-gpui`                        | 应用的 release 构建。                             |
+| `cargo build --release -p ide-gpui -p ide-host --bin openidea-gpui --bin openidea-server` | 构建打包所需的应用和远程开发服务端。 |
 | `packaging/macos/bundle.sh [--dmg]`                        | 把 release 构建打包成 `dist/OpenIDEA GPUI.app`。  |
 | `cargo build -p ide-host --bin openidea-server`            | 远程开发服务端。                                  |
 | `cargo nextest run --workspace` / `cargo test --workspace` | 测试。GPUI 测试会打开窗口：没有显示器的 Linux 上用 `xvfb-run`。 |

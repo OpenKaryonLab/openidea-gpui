@@ -45,7 +45,7 @@ fn the_analyzer_shows_a_version_conflict_and_opens_the_declaration(cx: &mut Test
         let tabs = w.editors().read(cx).view_tabs();
         let tab = tabs.into_iter().find(|t| t.key.starts_with("dependencies:")).expect("the analyzer tab");
         assert_eq!(tab.title.as_ref(), "Dependencies: app");
-        tab.view.downcast::<DepAnalyzer>().ok().expect("a DepAnalyzer")
+        tab.view.downcast::<DepAnalyzer>().expect("a DepAnalyzer")
     });
     rig.until("the tree", |cx| analyzer.read_with(cx, |a, _| !a.is_loading()));
     let error = analyzer.read_with(&rig.cx, |a, _| a.error().map(str::to_owned));

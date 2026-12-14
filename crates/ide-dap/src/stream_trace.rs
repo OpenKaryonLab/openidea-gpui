@@ -185,6 +185,9 @@ pub(crate) async fn run(
     cancel: &CancellationToken,
     progress: &(impl Fn(TraceProgress) + Send + Sync),
 ) -> TraceRun {
+    if let Err(e) = s.jvm_controls.check_step(thread_id) {
+        return TraceRun::Failed { detail: e.message };
+    }
     let unavailable = |reason| TraceRun::Unavailable { reason };
     let Some(tracer) = tracer(s) else { return unavailable(TraceUnavailable::NoBackend) };
     let target = vm_target(s);

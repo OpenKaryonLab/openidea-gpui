@@ -465,6 +465,26 @@ pub async fn agent_external_sessions(host: &Host, window: &str) -> IdeResult<Vec
     blocking_value(move || agents.external_sessions()).await
 }
 
+/// Sessions reported over ACP by the chosen provider for this project.
+#[command(trust = trusted)]
+pub async fn agent_listed_sessions(host: &Host, window: &str, provider: String) -> IdeResult<Vec<ExternalSession>> {
+    let project = host.project(window)?;
+    project.require_trust()?;
+    project.agents.listed_sessions(&provider).await
+}
+
+#[command(trust = trusted)]
+pub async fn agent_import_listed_session(
+    host: &Host,
+    window: &str,
+    provider: String,
+    session_id: String,
+) -> IdeResult<AgentTask> {
+    let project = host.project(window)?;
+    project.require_trust()?;
+    project.agents.import_listed_session(&provider, &session_id).await
+}
+
 /// Imports an external session as a task: its first turn loads and replays it.
 #[command(trust = trusted)]
 pub async fn agent_import_session(
@@ -504,6 +524,36 @@ pub async fn agent_create(host: &Host, window: &str, request: NewAgentTask) -> I
         host.blocking(move || validate_project_root(&root, requested.as_ref().map(|p| p.0.as_path()))).await?,
     ));
     project.agents.create(request).await
+}
+
+/// Starts two independent worktree attempts at the same revision; `first` reuses the prepared
+/// attempt returned alone when the second could not be prepared.
+#[command(trust = trusted)]
+pub async fn agent_compare(
+    host: &Host,
+    window: &str,
+    request: NewAgentTask,
+    other: String,
+    model: Option<ide_agent::AgentConfigChoice>,
+    first: Option<String>,
+) -> IdeResult<Vec<AgentTask>> {
+    let project = host.project(window)?;
+    project.require_trust()?;
+    project.agents.compare(request, other, model, first).await
+}
+
+/// Starts a fresh task. The reviewed message is the only transferred context.
+#[command(trust = trusted)]
+pub async fn agent_handoff(
+    host: &Host,
+    window: &str,
+    source: String,
+    provider: String,
+    text: String,
+) -> IdeResult<AgentTask> {
+    let project = host.project(window)?;
+    project.require_trust()?;
+    project.agents.handoff(&source, provider, text).await
 }
 
 /// Sends a message; while the agent works it is queued, or with `now` it interrupts the turn.
@@ -768,7 +818,39 @@ pub fn agent_rename(host: &Host, window: &str, task: String, title: String) -> I
 }
 
 #[command(trust = trusted)]
-pub async fn agent_delete(host: &Host, window: &str, task: String, remove_worktree: bool) -> IdeResult<()> {
+pub async fn agent_worktree_removal_preview(host: &Host, window: &str, task: String) -> IdeResult<Vec<String>> {
+    host.require_trust_if_project(window)?;
+    match host.automations.authorized_local_manager(host, window, &task, true)? {
+        Some(mgr) => mgr.worktree_removal_preview(&task).await,
+        None => {
+            host.require_trust(window)?;
+            host.project(window)?.agents.worktree_removal_preview(&task).await
+        }
+    }
+}
+
+/// The commits a worktree task's branch has gained since its base, which removing the worktree keeps.
+#[command(trust = trusted)]
+pub async fn agent_worktree_commits(host: &Host, window: &str, task: String) -> IdeResult<Vec<String>> {
+    host.require_trust_if_project(window)?;
+    match host.automations.authorized_local_manager(host, window, &task, true)? {
+        Some(mgr) => mgr.worktree_commits(&task).await,
+        None => {
+            host.require_trust(window)?;
+            host.project(window)?.agents.worktree_commits(&task).await
+        }
+    }
+}
+
+/// With `remove_worktree`, the files `agent_worktree_removal_preview` listed: the worktree is
+/// removed too, unless its files changed since.
+#[command(trust = trusted)]
+pub async fn agent_delete(
+    host: &Host,
+    window: &str,
+    task: String,
+    remove_worktree: Option<Vec<String>>,
+) -> IdeResult<()> {
     host.require_trust_if_project(window)?;
     match host.automations.authorized_local_manager(host, window, &task, true)? {
         Some(mgr) => mgr.delete(&task, remove_worktree).await,
@@ -1064,6 +1146,22 @@ pub fn agent_mcp_save(host: &Host, window: &str, input: McpServerInput) -> IdeRe
     let approve: Vec<String> =
         (input.scope == McpScope::Workspace).then(|| input.name.trim().to_owned()).into_iter().collect();
     update_mcp_maps(host, window, &approve, |user, workspace, project_root| {
+        ide_agent::mcp::apply_save(user, workspace, project_root.is_some(), input).map(|()| Vec::new())
+    })
+}
+
+/// Insert one previewed registry connection, disabled and ready to edit.
+/// A second click or a name collision must never replace an existing connection.
+pub fn add_registry_connection(
+    host: &Host,
+    window: &str,
+    entry: crate::mcp::catalog::Entry,
+) -> IdeResult<Vec<McpServer>> {
+    let input = entry.connection;
+    update_mcp_maps(host, window, &[], |user, workspace, project_root| {
+        if user.contains_key(&input.name) || workspace.contains_key(&input.name) {
+            return Err("A connection with that name already exists.".into());
+        }
         ide_agent::mcp::apply_save(user, workspace, project_root.is_some(), input).map(|()| Vec::new())
     })
 }
@@ -2808,6 +2906,7 @@ ide_command::domain!(
     agent_cli_update_check,
     agent_commands,
     agent_copilot_auth_status,
+    agent_compare,
     agent_create,
     agent_delete,
     agent_dismiss_interrupted,
@@ -2817,8 +2916,11 @@ ide_command::domain!(
     agent_fork_session,
     agent_gh_login_spawn,
     agent_grouped_changes,
+    agent_handoff,
     agent_hermes_profiles,
+    agent_import_listed_session,
     agent_import_session,
+    agent_listed_sessions,
     agent_login_spawn,
     agent_mark_read,
     agent_mcp_discover_sources,
@@ -2885,4 +2987,6 @@ ide_command::domain!(
     agent_unarchive,
     agent_unqueue,
     agent_unsubscribe,
+    agent_worktree_commits,
+    agent_worktree_removal_preview,
 );

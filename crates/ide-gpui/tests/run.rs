@@ -331,6 +331,56 @@ fn the_toolbar_clears_finds_wraps_and_the_tabs_reorder(cx: &mut TestAppContext) 
 }
 
 #[gpui_kit::test]
+fn rerunning_failed_cargo_tests_and_doctests_keeps_one_tab_and_tree(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    rig.trust();
+    let run = run(&rig);
+    let script = r#"
+        unit() {
+            echo '     Running unittests src/lib.rs (target/debug/deps/app-1)'
+            echo 'test tests::a ... FAILED'
+        }
+        docs() {
+            echo '   Doc-tests app'
+            echo "test src/lib.rs - price (line 3) ... $1"
+        }
+        case "$*" in
+            "") unit; docs FAILED ;;
+            "--tests -- tests::a --exact") unit ;;
+            "--doc -- price")
+                if [ -f retried ]; then docs ok; exit 0; fi
+                touch retried
+                docs FAILED ;;
+            *) echo "unexpected filters: $*"; exit 3 ;;
+        esac
+        exit 101
+    "#;
+    let mut config = sh("cargo test", script);
+    config.kind = "cargo".into();
+    config.args.push("test".into());
+    config.is_test = true;
+    config.cwd = Some(rig.project().into());
+    start(&mut rig, config);
+    for (launches, failed) in [(1, 2), (3, 2), (5, 1)] {
+        rig.until("the complete cargo run", |cx| {
+            run.read_with(cx, |r, _| r.launches() == launches && r.exit_code(0).is_some())
+        });
+        let panel = run.read_with(&rig.cx, |r, _| {
+            assert_eq!(r.tab_count(), 1);
+            assert_eq!(r.exit_code(0), Some(Some(101)), "a successful doctest cannot hide a failed unit test");
+            r.tests(0).unwrap().clone()
+        });
+        let counts = panel.read_with(&rig.cx, |p, _| p.counts());
+        assert_eq!((counts.failed, counts.passed), (failed, 2 - failed));
+        wait_text(&mut rig, &run, 0, "test src/lib.rs - price");
+        assert!(text(&rig, &run, 0).contains("test tests::a ... FAILED"));
+        if failed == 2 {
+            rig.cx.update(|_, cx| panel.update(cx, |_, cx| cx.emit(ide_gpui::testtree::TestEvt::RerunFailed)));
+        }
+    }
+}
+
+#[gpui_kit::test]
 fn a_test_run_fills_the_tree_and_a_click_shows_the_output_of_one_test(cx: &mut TestAppContext) {
     let mut rig = common::rig_with(cx, &[("src/math.rs", b"a\nb\n")]);
     rig.trust();
@@ -1080,6 +1130,7 @@ fn before_launch_steps_run_in_order_in_their_own_tabs_and_a_failing_one_stops_th
     wait_notice(&mut rig, "run in a cycle");
 }
 
+#[cfg(unix)] // runs the sh `mvnw`
 #[gpui_kit::test]
 fn a_maven_step_runs_the_wrapper_of_its_project_and_the_build_step_waits_for_the_build(cx: &mut TestAppContext) {
     use std::os::unix::fs::PermissionsExt;
@@ -1218,6 +1269,25 @@ fn the_run_widget_offers_rerun_while_active_kill_while_stopping_and_resume_while
 }
 
 #[gpui_kit::test]
+fn stop_ends_a_run_of_another_configuration_than_the_selected_one(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    rig.trust();
+    let run = run(&rig);
+    rig.cx.update(|_, cx| run.update(cx, |r, cx| r.save(sh("Picked", "true"), cx)));
+    let r = run.clone();
+    rig.until("the saved configuration", |cx| {
+        r.read_with(cx, |r, _| r.selected_config().is_some_and(|c| c.name == "Picked"))
+    });
+    start(&mut rig, sh("CMake Install", "exec sleep 300"));
+    rig.until("the install", |cx| run.read_with(cx, |r, _| r.run_id(0).is_some()));
+    assert!(rig.ws.read_with(&rig.cx, |w, cx| w.run_state(cx).2), "Stop is enabled");
+    rig.cx.update(|window, _| window.refresh());
+    rig.cx.run_until_parked();
+    rig.cx.update(|window, cx| window.dispatch_action(Box::new(ide_gpui::menus::StopSelected), cx));
+    wait_exit(&mut rig, &run, 0);
+}
+
+#[gpui_kit::test]
 fn the_stop_button_cancels_a_running_build(cx: &mut TestAppContext) {
     let manifest = b"[package]\nname = \"slow\"\nversion = \"0.1.0\"\nedition = \"2021\"\nbuild = \"build.rs\"\n";
     let slow = b"fn main() { std::thread::sleep(std::time::Duration::from_secs(60)); }\n";
@@ -1243,7 +1313,7 @@ fn a_watched_run_reports_the_debug_port_its_output_announces(cx: &mut TestAppCon
     let config = sh("jdwp", "printf 'Listening for tran'; printf 'sport dt_socket at address: 41233\\n'");
     rig.cx.update(|_, cx| run.update(cx, |r, cx| r.start_watched(config, tx, None, cx)));
     wait_exit(&mut rig, &run, 0);
-    assert_eq!(ports.try_next().unwrap(), Some(41233));
+    assert_eq!(ports.try_recv().unwrap(), 41233);
 }
 
 #[gpui_kit::test]
@@ -1411,4 +1481,207 @@ fn closing_the_tab_of_a_run_that_is_still_starting_stops_its_process(cx: &mut Te
     }
     let pids = std::fs::read_to_string(&log).unwrap_or_default();
     rig.until("no process left", |_| pids.lines().all(|p| !alive(p)));
+}
+
+#[gpui_kit::test]
+fn automatic_rerun_coalesces_saves_preserves_the_selection_and_cancels_on_disable(cx: &mut TestAppContext) {
+    use ide_gpui::backend::BackendEvent;
+    use std::time::Duration;
+
+    let mut rig = rig(cx);
+    rig.trust();
+    let run = run(&rig);
+    let mut config = sh("selected", r#"echo "$SUITE/$1" >> runs"#);
+    config.args.extend(["sh".into(), "one test".into()]);
+    config.cwd = Some(rig.project().into());
+    config.env.insert("SUITE".into(), "unit".into());
+    config.is_test = true;
+    start(&mut rig, config);
+    assert_eq!(wait_exit(&mut rig, &run, 0), Some(0));
+    show_run(&mut rig);
+    click(&mut rig, "run-automatic");
+    let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    rig.cx.update(|window, cx| overlay.update(cx, |o, cx| o.choose("Enable", window, cx)));
+    let events = rig.ws.read_with(&rig.cx, |w, _| w.backend().events.clone());
+    let save = |rig: &mut Rig| {
+        rig.cx.update(|_, cx| {
+            events.update(cx, |_, cx| {
+                cx.emit(BackendEvent::Saved { doc: ide_core::DocId::next(), result: Ok(()) });
+            })
+        });
+        rig.cx.run_until_parked();
+    };
+    for _ in 0..3 {
+        save(&mut rig);
+        rig.cx.executor().advance_clock(Duration::from_millis(200));
+    }
+    assert_eq!(run.read_with(&rig.cx, |r, _| r.launches()), 1);
+    rig.cx.executor().advance_clock(Duration::from_secs(1));
+    rig.until("the debounced run", |cx| run.read_with(cx, |r, _| r.launches() == 2 && r.exit_code(0) == Some(Some(0))));
+    assert_eq!(std::fs::read_to_string(rig.project().join("runs")).unwrap(), "unit/one test\nunit/one test\n");
+    save(&mut rig);
+    click(&mut rig, "run-automatic");
+    rig.cx.executor().advance_clock(Duration::from_secs(2));
+    rig.cx.run_until_parked();
+    run.read_with(&rig.cx, |r, _| assert_eq!((r.launches(), r.tab_count()), (2, 1)));
+}
+
+fn enable_automatic(rig: &mut Rig) {
+    show_run(rig);
+    click(rig, "run-automatic");
+    let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    rig.cx.update(|window, cx| overlay.update(cx, |o, cx| o.choose("Enable", window, cx)));
+}
+
+#[gpui_kit::test]
+fn stopping_an_automatic_rerun_drops_the_run_a_save_queued_meanwhile(cx: &mut TestAppContext) {
+    use ide_gpui::backend::BackendEvent;
+    use std::time::Duration;
+
+    let mut rig = rig(cx);
+    rig.trust();
+    let run = run(&rig);
+    let mut config = sh("slow", "echo run >> runs; if [ -f slow ]; then exec sleep 300; fi");
+    config.cwd = Some(rig.project().into());
+    config.is_test = true;
+    start(&mut rig, config);
+    assert_eq!(wait_exit(&mut rig, &run, 0), Some(0));
+    enable_automatic(&mut rig);
+    std::fs::write(rig.project().join("slow"), "").unwrap();
+    let events = rig.ws.read_with(&rig.cx, |w, _| w.backend().events.clone());
+    let save = |rig: &mut Rig| {
+        rig.cx.update(|_, cx| {
+            events.update(cx, |_, cx| cx.emit(BackendEvent::Saved { doc: ide_core::DocId::next(), result: Ok(()) }))
+        });
+        rig.cx.executor().advance_clock(Duration::from_secs(2));
+        rig.cx.run_until_parked();
+    };
+    save(&mut rig);
+    rig.until("the automatic run", |cx| run.read_with(cx, |r, _| r.launches() == 2 && r.run_id(0).is_some()));
+    save(&mut rig);
+    rig.cx.update(|_, cx| run.update(cx, |r, cx| r.stop(0, cx)));
+    rig.until("the stop", |cx| run.read_with(cx, |r, _| r.launches() > 2 || r.exit_code(0).is_some()));
+    rig.cx.executor().advance_clock(Duration::from_secs(2));
+    rig.cx.run_until_parked();
+    run.read_with(&rig.cx, |r, _| assert_eq!((r.launches(), r.exit_code(0).is_some()), (2, true)));
+}
+
+#[gpui_kit::test]
+fn a_rerun_that_saves_the_open_editors_starts_no_automatic_run(cx: &mut TestAppContext) {
+    use std::time::Duration;
+
+    let mut rig = common::rig_with(cx, &[("a.txt", b"hello\n")]);
+    rig.trust();
+    let file = rig.project().join("a.txt");
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(file, None, window, cx)));
+    let ws = rig.ws.clone();
+    rig.until("the tab", |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some()));
+    let run = run(&rig);
+    let mut config = sh("cat", "cat a.txt >> runs");
+    config.cwd = Some(rig.project().into());
+    config.is_test = true;
+    start(&mut rig, config.clone());
+    assert_eq!(wait_exit(&mut rig, &run, 0), Some(0));
+    enable_automatic(&mut rig);
+    let state = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx).unwrap().read(cx).state.clone());
+    rig.cx.update(|window, cx| state.update(cx, |s, cx| s.insert("X".to_owned(), window, cx)));
+    rig.cx.run_until_parked();
+    start(&mut rig, config);
+    rig.until("the rerun", |cx| run.read_with(cx, |r, _| r.launches() == 2 && r.exit_code(0).is_some()));
+    rig.cx.executor().advance_clock(Duration::from_secs(2));
+    rig.cx.run_until_parked();
+    assert_eq!(run.read_with(&rig.cx, |r, _| r.launches()), 2);
+    assert_eq!(std::fs::read_to_string(rig.project().join("runs")).unwrap(), "hello\nXhello\n");
+}
+
+#[gpui_kit::test]
+fn import_preview_lists_the_settings_each_row_leaves_out(cx: &mut TestAppContext) {
+    let xml = br#"<component name="ProjectRunConfigurationManager">
+        <configuration name="Feed" type="PythonConfigurationType" factoryName="Python">
+            <option name="SCRIPT_NAME" value="$PROJECT_DIR$/feed.py"/>
+            <option name="REDIRECT_INPUT" value="true"/>
+        </configuration>
+        <configuration name="Serve" type="PythonConfigurationType" factoryName="Python">
+            <option name="SCRIPT_NAME" value="$PROJECT_DIR$/serve.py"/>
+        </configuration>
+    </component>"#;
+    let mut rig = common::rig_with(cx, &[(".run/All.run.xml", xml)]);
+    rig.trust();
+    let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    rig.cx.run_until_parked();
+    rig.cx.update(|window, cx| window.dispatch_action(Box::new(ide_gpui::menus::ImportIdeaRuns), cx));
+    rig.until("the import preview", |cx| {
+        overlay.read_with(cx, |o, _| o.title() == Some("Import JetBrains Run Configurations"))
+    });
+    let body = overlay.read_with(&rig.cx, |o, _| o.body().unwrap().to_owned());
+    let row = |name: &str| body.lines().find(|l| l.contains(name)).unwrap_or_default().to_owned();
+    assert!(row("Feed").ends_with(" · ignored: REDIRECT_INPUT"), "{body}");
+    assert!(!row("Serve").contains("ignored"), "{body}");
+}
+
+#[gpui_kit::test]
+fn a_launch_of_another_configuration_that_saves_still_reruns_the_automatic_tests(cx: &mut TestAppContext) {
+    use std::time::Duration;
+
+    let mut rig = common::rig_with(cx, &[("a.txt", b"hello\n")]);
+    rig.trust();
+    let file = rig.project().join("a.txt");
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(file, None, window, cx)));
+    let ws = rig.ws.clone();
+    rig.until("the tab", |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some()));
+    let run = run(&rig);
+    let mut tests = sh("cat", "cat a.txt >> runs");
+    tests.cwd = Some(rig.project().into());
+    tests.is_test = true;
+    start(&mut rig, tests);
+    assert_eq!(wait_exit(&mut rig, &run, 0), Some(0));
+    enable_automatic(&mut rig);
+    let state = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx).unwrap().read(cx).state.clone());
+    rig.cx.update(|window, cx| state.update(cx, |s, cx| s.insert("X".to_owned(), window, cx)));
+    rig.cx.run_until_parked();
+    start(&mut rig, sh("app", "true"));
+    rig.until("the app", |cx| run.read_with(cx, |r, _| r.launches() == 2));
+    rig.cx.executor().advance_clock(Duration::from_secs(2));
+    rig.until("the automatic rerun", |cx| run.read_with(cx, |r, _| r.launches() == 3));
+    let runs = rig.project().join("runs");
+    rig.until("its output", |_| std::fs::read_to_string(&runs).is_ok_and(|t| t == "hello\nXhello\n"));
+}
+
+#[gpui_kit::test]
+fn import_preview_can_cancel_and_select_a_sibling_without_launching_it(cx: &mut TestAppContext) {
+    let xml = br#"<component name="ProjectRunConfigurationManager">
+        <configuration name="Serve" type="PythonConfigurationType" factoryName="Python">
+            <option name="SCRIPT_NAME" value="$PROJECT_DIR$/serve.py"/>
+            <option name="WORKING_DIRECTORY" value="$PROJECT_DIR$"/>
+        </configuration>
+    </component>"#;
+    let mut rig = common::rig_with(cx, &[("one/.run/Serve.run.xml", xml), ("two/.run/Serve.run.xml", xml)]);
+    rig.trust();
+    let run = run(&rig);
+    let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    for choice in ["Cancel", "Import"] {
+        rig.cx.run_until_parked();
+        rig.cx.update(|window, cx| window.dispatch_action(Box::new(ide_gpui::menus::ImportIdeaRuns), cx));
+        rig.until("the import preview", |cx| {
+            overlay.read_with(cx, |o, _| o.title() == Some("Import JetBrains Run Configurations"))
+        });
+        run.read_with(&rig.cx, |r, _| {
+            assert_eq!(r.launches(), 0);
+            assert!(!r.configs().iter().any(|c| c.name.starts_with("Serve")));
+        });
+        let input = overlay.read_with(&rig.cx, |o, _| o.input().cloned().unwrap());
+        rig.cx.update(|window, cx| {
+            input.update(cx, |field, cx| field.set_value("2", window, cx));
+            overlay.update(cx, |o, cx| o.choose(choice, window, cx));
+        });
+    }
+    rig.until("only the selected sibling", |cx| {
+        run.read_with(cx, |r, _| r.configs().iter().any(|c| !c.detected && c.name.starts_with("Serve")))
+    });
+    run.read_with(&rig.cx, |r, _| {
+        let imported: Vec<_> = r.configs().iter().filter(|c| c.name.starts_with("Serve")).collect();
+        assert_eq!(imported.len(), 1);
+        assert!(imported[0].cwd.as_deref().unwrap().ends_with("two"));
+        assert_eq!(r.launches(), 0);
+    });
 }

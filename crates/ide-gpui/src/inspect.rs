@@ -297,7 +297,8 @@ fn next_target<'a>(
         left.iter().any(|k| k.0 == kind_of(d) && k.1 == d.message)
             && !no_fix.contains(&(kind_of(d), d.message.clone(), d.range.start))
     };
-    let exact: Vec<&Diagnostic> = current.iter().filter(named).filter(|d| left.iter().any(|k| k.2 == d.range)).collect();
+    let exact: Vec<&Diagnostic> =
+        current.iter().filter(named).filter(|d| left.iter().any(|k| k.2 == d.range)).collect();
     let pool: Vec<&Diagnostic> = if !exact.is_empty() {
         exact
     } else {
@@ -432,7 +433,15 @@ pub fn choose_scope(ws: &mut Workspace, window: &mut Window, cx: &mut Context<Wo
             let run = ItemRun::new(move |window, cx| {
                 weak.update(cx, |ws, cx| start(ws, chosen.clone(), None, window, cx)).ok();
             });
-            Item { label: scope.label(Some(&root)), detail, path: root.clone(), pos: None, find: None, run: Some(run), pinned: false }
+            Item {
+                label: scope.label(Some(&root)),
+                detail,
+                path: root.clone(),
+                pos: None,
+                find: None,
+                run: Some(run),
+                pinned: false,
+            }
         })
         .collect();
     ws.quick().update(cx, |q, cx| q.pick("Inspect Code: Specify Scope".to_owned(), items, window, cx));
@@ -470,7 +479,15 @@ pub fn choose_by_name(ws: &mut Workspace, window: &mut Window, cx: &mut Context<
             let run = ItemRun::new(move |window, cx| {
                 weak.update(cx, |ws, cx| start(ws, Scope::Project, Some(chosen.clone()), window, cx)).ok();
             });
-            Item { label: kind, detail: String::new(), path: root.clone(), pos: None, find: None, run: Some(run), pinned: false }
+            Item {
+                label: kind,
+                detail: String::new(),
+                path: root.clone(),
+                pos: None,
+                find: None,
+                run: Some(run),
+                pinned: false,
+            }
         })
         .collect();
     ws.quick().update(cx, |q, cx| q.pick("Run Inspection by Name".to_owned(), items, window, cx));
@@ -493,7 +510,31 @@ pub fn cleanup_current(ws: &mut Workspace, window: &mut Window, cx: &mut Context
     });
 }
 
+/// A single interpretation of the scope picker for all explicit analyses.
+pub(crate) async fn search_scope(host: &Host, w: &str, scope: Scope) -> IdeResult<SearchScope> {
+    Ok(match scope {
+        Scope::Project => SearchScope::Project,
+        Scope::Module(dir) => SearchScope::Directory { path: dir.into() },
+        Scope::File(file) => SearchScope::Files { paths: vec![file.into()] },
+        Scope::Uncommitted => {
+            let changed = ops::vcs::vcs_status(host, w).await?;
+            let deleted = Some(ide_vcs::ChangeKind::Deleted);
+            let paths: Vec<_> = changed
+                .into_iter()
+                .filter(|f| f.unstaged != deleted && (f.unstaged.is_some() || f.staged != deleted))
+                .map(|f| f.path)
+                .collect();
+            if paths.is_empty() {
+                return Err(IdeError::invalid("There are no uncommitted files"));
+            }
+            SearchScope::Files { paths }
+        }
+    })
+}
+
 pub struct InspectPanel {
+    workspace: WeakEntity<Workspace>,
+    pub analysis: Option<Entity<crate::structural::Panel>>,
     backend: Backend,
     editors: Entity<EditorArea>,
     intel: Entity<Intel>,
@@ -518,8 +559,16 @@ pub struct InspectPanel {
 }
 
 impl InspectPanel {
-    pub fn new(backend: Backend, editors: Entity<EditorArea>, intel: Entity<Intel>, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        workspace: WeakEntity<Workspace>,
+        backend: Backend,
+        editors: Entity<EditorArea>,
+        intel: Entity<Intel>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         Self {
+            workspace,
+            analysis: None,
             backend,
             editors,
             intel,
@@ -598,6 +647,7 @@ impl InspectPanel {
 
     /// Inspect Code over `scope`; `only` keeps one inspection (Run Inspection by Name).
     pub fn run(&mut self, scope: Scope, only: Option<String>, cx: &mut Context<Self>) {
+        self.analysis = None;
         if let Some(id) = self.request.take() {
             self.backend.host.cancel_request(id);
         }
@@ -623,24 +673,7 @@ impl InspectPanel {
         self.request = Some(id);
         let (tx, mut rx) = futures::channel::mpsc::unbounded();
         let call = self.backend.call_trusted(cx, move |host, w| async move {
-            let search = match scope {
-                Scope::Project => SearchScope::Project,
-                Scope::Module(dir) => SearchScope::Directory { path: dir.into() },
-                Scope::File(file) => SearchScope::Files { paths: vec![file.into()] },
-                Scope::Uncommitted => {
-                    let changed = ops::vcs::vcs_status(&host, &w).await?;
-                    let deleted = Some(ide_vcs::ChangeKind::Deleted);
-                    let paths: Vec<_> = changed
-                        .into_iter()
-                        .filter(|f| f.unstaged != deleted && (f.unstaged.is_some() || f.staged != deleted))
-                        .map(|f| f.path)
-                        .collect();
-                    if paths.is_empty() {
-                        return Err(IdeError::invalid("There are no uncommitted files"));
-                    }
-                    SearchScope::Files { paths }
-                }
-            };
+            let search = search_scope(&host, &w, scope).await?;
             let sink = Channel::new(move |event| {
                 tx.unbounded_send(event).ok();
             });
@@ -809,6 +842,56 @@ impl InspectPanel {
         }
     }
 
+    /// Structural fixes go through the same selectable replacement preview as a manual search.
+    pub fn apply_or_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.running || self.fixing.is_some() {
+            return;
+        }
+        let Some(node) = &self.selected else { return };
+        let selected = problems_under(&self.groups(), node);
+        let mut diagnostics = selected.iter().flat_map(|(_, ds)| ds);
+        let Some(d) = diagnostics.clone().find(|d| d.server.as_deref() == Some("structural")) else {
+            return self.fix_selected(cx);
+        };
+        if !diagnostics.all(|other| other.server == d.server && other.code == d.code) {
+            self.note = Some("Select one structural inspection to preview its replacements.".into());
+            return cx.notify();
+        }
+        let settings = self.backend.effective();
+        let id = format!("structural:{}", d.message);
+        let Some(spec) = settings
+            .inspections
+            .active()
+            .get(&id)
+            .filter(|o| o.enabled != Some(false))
+            .and_then(|o| o.structural.as_ref())
+            .filter(|s| s.replacement.is_some())
+        else {
+            self.note = Some("No replacement configured for this inspection".into());
+            return cx.notify();
+        };
+        let query = ops::analysis::inspection_query(spec);
+        let targets = selected
+            .into_iter()
+            .flat_map(|(path, items)| items.into_iter().map(move |item| (path.clone(), item.range)))
+            .collect();
+        let panel = cx.new(|cx| {
+            crate::structural::Panel::new(
+                self.workspace.clone(),
+                self.backend.clone(),
+                crate::structural::Mode::Replace,
+                vec![Scope::Project],
+                None,
+                query.language.clone(),
+                window,
+                cx,
+            )
+        });
+        panel.update(cx, |p, cx| p.fix(query, targets, window, cx));
+        self.analysis = Some(panel);
+        cx.notify();
+    }
+
     /// Apply Fix: the quick fix of every problem under the selected row.
     pub fn fix_selected(&mut self, cx: &mut Context<Self>) {
         let Some(node) = self.selected.clone() else { return };
@@ -969,11 +1052,19 @@ fn tool_button(id: &'static str, icon: &'static str, tip: &'static str, p: &them
 
 impl Render for InspectPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(panel) = &self.analysis {
+            return div().id("analysis-panel").size_full().track_focus(&self.focus).child(panel.clone());
+        }
         let p = *theme::palette(cx);
         let groups = self.groups();
         let all = rows(&groups, &self.collapsed);
         let problems: usize = groups.iter().map(|s| s.count).sum();
         let fix_label = match &self.selected {
+            Some(Node::Kind(_, id) | Node::File(_, id, _) | Node::Problem(_, id, ..))
+                if id.starts_with("Structural(") =>
+            {
+                "Preview Fixes"
+            }
             Some(Node::Problem(..)) => "Apply Fix",
             _ => "Fix All",
         };
@@ -1020,7 +1111,7 @@ impl Render for InspectPanel {
                     .when(can_fix, |d| d.cursor_pointer().hover(|d| d.bg(p.hover)))
                     .when(!can_fix, |d| d.text_color(p.fg_muted))
                     .child(fix_label)
-                    .on_click(cx.listener(|this, _, _, cx| this.fix_selected(cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.apply_or_preview(window, cx))),
             );
         let status = if let Some(e) = &self.error {
             e.clone()
@@ -1097,7 +1188,8 @@ mod tests {
 
     #[test]
     fn a_single_fix_keeps_to_the_selected_range() {
-        let (first, second) = (diag(2, Severity::Warning, "UNUSED_VARIABLE", "x"), diag(9, Severity::Warning, "UNUSED_VARIABLE", "x"));
+        let (first, second) =
+            (diag(2, Severity::Warning, "UNUSED_VARIABLE", "x"), diag(9, Severity::Warning, "UNUSED_VARIABLE", "x"));
         let left = vec![(kind_of(&first), first.message.clone(), first.range)];
         let current = [first.clone(), second];
         assert_eq!(next_target(&current, &left, &[], true), Some(&first));
@@ -1105,7 +1197,8 @@ mod tests {
         let moved = [diag(5, Severity::Warning, "UNUSED_VARIABLE", "x")];
         assert_eq!(next_target(&moved, &left, &[], true), moved.first());
         assert!(next_target(&moved, &left, &[], false).is_some());
-        let two = [diag(5, Severity::Warning, "UNUSED_VARIABLE", "x"), diag(7, Severity::Warning, "UNUSED_VARIABLE", "x")];
+        let two =
+            [diag(5, Severity::Warning, "UNUSED_VARIABLE", "x"), diag(7, Severity::Warning, "UNUSED_VARIABLE", "x")];
         assert_eq!(next_target(&two, &left, &[], true), None);
     }
 

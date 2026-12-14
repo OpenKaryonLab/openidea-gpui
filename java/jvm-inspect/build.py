@@ -1,6 +1,6 @@
 """Reproducible bundle build: python3 build.py /path/to/jdtls [--test] [--out JAR] (JDT LS 1.63.0, Java 25; target Java 21).
 
---test compiles tests/SelfTest.java with the sources and runs it; it does not write the jar.
+--test compiles the Java tests with the sources and runs it; it does not write the jar.
 --out writes the jar there instead of openidea-jvm-inspect.jar next to this file."""
 import os
 import pathlib
@@ -34,7 +34,7 @@ with tempfile.TemporaryDirectory() as tmp:
         (tmp / 'jdimodel.jar').write_bytes(debug.read('jdimodel.jar'))
     classpath = [str(p) for p in sorted(plugins.glob('*.jar'))] + [str(tmp / 'jdimodel.jar')]
     out = tmp / 'classes'
-    sources = sorted((root / 'src').rglob('*.java')) + ([root / 'tests' / 'SelfTest.java'] if test else [])
+    sources = sorted((root / 'src').rglob('*.java')) + (sorted((root / 'tests').glob('*.java')) if test else [])
     run(['java', '-cp', str(plugins / '*'),
          'org.eclipse.jdt.internal.compiler.batch.Main', '-21', '-proc:none',
          '-classpath', os.pathsep.join(classpath),
@@ -45,6 +45,7 @@ with tempfile.TemporaryDirectory() as tmp:
     (out / RECORDER).write_bytes((recorder / 'OiRecorder.class').read_bytes())
     if test:
         run(['java', '-cp', os.pathsep.join([str(out), *classpath]), 'ai.openidea.jvminspect.SelfTest'])
+        run(['java', '--add-modules', 'jdk.jdi', '-cp', str(out), 'ai.openidea.jvminspect.ThreadControlTest'])
         sys.exit(0)
     with zipfile.ZipFile(jar_path, 'w', zipfile.ZIP_DEFLATED) as jar:
         files = {'META-INF/MANIFEST.MF': root / 'MANIFEST.MF', 'plugin.xml': root / 'plugin.xml', RECORDER: out / RECORDER}

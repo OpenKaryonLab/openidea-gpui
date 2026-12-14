@@ -1333,3 +1333,113 @@ fn flutter_flavors_entry_points_arguments_and_envs() {
     assert_eq!(reason(&r, "Gone"), &SkipReason::MissingFile { file: "pubspec.yaml".into() });
     assert_eq!(reason(&r, "No entry"), &SkipReason::NothingToRun);
 }
+
+#[test]
+fn reads_the_idea_projects_inside_the_opened_folder() {
+    // A folder of repositories without a build file of its own, each opened in IDEA by itself.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dunce::canonicalize(dir.path()).unwrap();
+    write(&root, "aaa/pom.xml", "<project><artifactId>aaa</artifactId></project>");
+    write(
+        &root,
+        "aaa/.run/dev1.run.xml",
+        &run_file(
+            "aaa-dev1",
+            r#"<configuration name="NAME" type="SpringBootApplicationConfigurationType" factoryName="Spring Boot">
+    <module name="aaa" />
+    <option name="SPRING_BOOT_MAIN_CLASS" value="com.example.AaaApplication" />
+    <option name="ACTIVE_PROFILES" value="dev1" />
+    <option name="VM_PARAMETERS" value="-Dlogging.config=$PROJECT_DIR$/conf/logback.xml" />
+    <method v="2" />
+  </configuration>"#,
+        ),
+    );
+    write(&root, "group/bbb/pom.xml", "<project><artifactId>bbb-app</artifactId></project>");
+    write(
+        &root,
+        "group/bbb/.idea/workspace.xml",
+        &workspace(
+            r#"    <configuration name="bbb" type="Application" factoryName="Application">
+      <option name="MAIN_CLASS_NAME" value="com.example.Bbb" />
+      <module name="bbb-app" />
+      <option name="WORKING_DIRECTORY" value="$PROJECT_DIR$/run" />
+    </configuration>"#,
+        ),
+    );
+    // Dependencies and hidden folders are not searched.
+    write(&root, "node_modules/pkg/.run/Pkg.run.xml", &run_file("Pkg", DOCKERFILE));
+    write(&root, ".cache/x/.run/Cached.run.xml", &run_file("Cached", DOCKERFILE));
+
+    assert_eq!(available(&root), vec![RunImportSource::Jetbrains]);
+    let r = import_from(&root, &[]);
+    assert_eq!(r.imported.len(), 2, "{r:#?}");
+
+    let aaa = get(&r, "aaa-dev1");
+    assert_eq!(aaa.kind, "spring-boot");
+    assert_eq!(aaa.extras.module.as_deref(), Some("aaa"));
+    // `$PROJECT_DIR$` and the default working directory are the repository's own folder.
+    assert_eq!(cwd(aaa), Some(PathBuf::from("aaa")));
+    let logging = root.join("aaa/conf/logback.xml");
+    assert!(aaa.args.contains(&format!("-Dlogging.config={}", logging.display())), "{:?}", aaa.args);
+
+    let bbb = get(&r, "bbb");
+    assert_eq!(bbb.extras.module.as_deref(), Some("group/bbb"));
+    assert_eq!(cwd(bbb), Some(PathBuf::from("group/bbb/run")));
+}
+
+#[test]
+fn identical_names_in_sibling_projects_keep_their_working_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dunce::canonicalize(dir.path()).unwrap();
+    let config = run_file(
+        "Serve",
+        r#"<configuration name="NAME" type="PythonConfigurationType" factoryName="Python">
+        <option name="SCRIPT_NAME" value="$PROJECT_DIR$/serve.py" />
+        <option name="WORKING_DIRECTORY" value="$PROJECT_DIR$" />
+    </configuration>"#,
+    );
+    for child in ["first", "second", "target/build", "a/b/c", "generated", "cmake-build-debug", "Pods"] {
+        write(&root, &format!("{child}/.run/Serve.run.xml"), &config);
+    }
+    let source = RunImportSource::Jetbrains;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(root.join("first/.run"), root.join(".run")).unwrap();
+        std::fs::create_dir_all(root.join("alias/.run")).unwrap();
+        symlink(root.join("first/.run/Serve.run.xml"), root.join("alias/.run/A.run.xml")).unwrap();
+    }
+    let runs = import(&root, source, &[], &env()).unwrap();
+    let configs: Vec<_> = runs.imported.into_iter().map(|r| r.config).collect();
+    assert_eq!(configs.len(), 2);
+    assert_ne!(configs[0].id, configs[1].id);
+    assert_eq!(cwd(&configs[0]), Some("first".into()));
+    assert_eq!(cwd(&configs[1]), Some("second".into()));
+    assert!(import(&root, source, &configs, &env()).unwrap().imported.is_empty());
+}
+
+#[test]
+fn a_compound_in_each_project_runs_its_own_member_even_when_declared_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dunce::canonicalize(dir.path()).unwrap();
+    for child in ["first", "second"] {
+        write(
+            &root,
+            &format!("{child}/.run/All.run.xml"),
+            r#"<component name="ProjectRunConfigurationManager">
+          <configuration name="All" type="CompoundRunConfigurationType">
+            <toRun name="Serve" type="PythonConfigurationType"/>
+          </configuration>
+          <configuration name="Serve" type="PythonConfigurationType" factoryName="Python">
+            <option name="SCRIPT_NAME" value="$PROJECT_DIR$/serve.py"/>
+            <option name="WORKING_DIRECTORY" value="$PROJECT_DIR$"/>
+          </configuration>
+        </component>"#,
+        );
+    }
+    let runs = import_from(&root, &[]);
+    assert_eq!(runs.imported.len(), 4, "{runs:?}");
+    for [compound, child] in runs.imported.as_chunks::<2>().0 {
+        assert_eq!(compound.config.extras.compound.as_slice(), std::slice::from_ref(&child.config.id));
+    }
+}

@@ -192,6 +192,11 @@ impl ProjectIndex {
         }
     }
 
+    /// Reads or changes the pause state of the current scan, if it still owns this task.
+    pub fn scan_pause(&self, task: ide_core::TaskId, pause: Option<bool>) -> Option<bool> {
+        self.shared.scan_pause(task, pause)
+    }
+
     /// The extensions of the indexed files, most common first: the project's file
     /// types, for suggestions such as Find in Files' file masks. Dotfiles
     /// (`.gitignore`) have no extension.

@@ -62,17 +62,51 @@ fn env_strings(rc: &RunConfig) -> Vec<String> {
 /// The cargo build flags of a `cargo nextest run` line and its positional test filters; nextest's own flags drop out.
 fn nextest_cargo_flags(args: &[String]) -> (Vec<String>, Vec<String>) {
     const VALUE: [&str; 12] = [
-        "-p", "--package", "--exclude", "--bin", "--test", "--example", "--bench", "--features", "-F", "--target",
-        "--manifest-path", "--target-dir",
+        "-p",
+        "--package",
+        "--exclude",
+        "--bin",
+        "--test",
+        "--example",
+        "--bench",
+        "--features",
+        "-F",
+        "--target",
+        "--manifest-path",
+        "--target-dir",
     ];
     const FLAG: [&str; 17] = [
-        "--workspace", "--all", "--lib", "--bins", "--tests", "--examples", "--benches", "--all-targets",
-        "--all-features", "--no-default-features", "--release", "-r", "--locked", "--offline", "--frozen",
-        "--ignore-rust-version", "--future-incompat-report",
+        "--workspace",
+        "--all",
+        "--lib",
+        "--bins",
+        "--tests",
+        "--examples",
+        "--benches",
+        "--all-targets",
+        "--all-features",
+        "--no-default-features",
+        "--release",
+        "-r",
+        "--locked",
+        "--offline",
+        "--frozen",
+        "--ignore-rust-version",
+        "--future-incompat-report",
     ];
     const NEXTEST_FLAG: [&str; 12] = [
-        "--no-fail-fast", "--fail-fast", "--no-capture", "--nocapture", "-v", "--verbose", "--hide-progress-bar",
-        "--no-output-indent", "--ignore-default-filter", "--cargo-quiet", "--cargo-verbose", "--no-run",
+        "--no-fail-fast",
+        "--fail-fast",
+        "--no-capture",
+        "--nocapture",
+        "-v",
+        "--verbose",
+        "--hide-progress-bar",
+        "--no-output-indent",
+        "--ignore-default-filter",
+        "--cargo-quiet",
+        "--cargo-verbose",
+        "--no-run",
     ];
     let (mut cargo, mut filters) = (Vec::new(), Vec::new());
     let mut it = args.iter();
@@ -156,8 +190,7 @@ fn cargo_launch(rc: &RunConfig, cwd: &str, adapter: &str) -> LaunchConfig {
         } else {
             json!({ "kind": "bin" })
         };
-        let args: Vec<&str> =
-            toolchain.into_iter().chain(["build"]).chain(rest.iter().map(String::as_str)).collect();
+        let args: Vec<&str> = toolchain.into_iter().chain(["build"]).chain(rest.iter().map(String::as_str)).collect();
         json!({ "args": args, "filter": filter })
     };
     let mut extra = json!({ "cargo": cargo });
@@ -584,17 +617,44 @@ fn delve_launch(rc: &RunConfig, cwd: &str) -> LaunchConfig {
 
 /// rdbg starts the command itself (`rdbg -c -- <command> <args>`, through the bundle in a Bundler project): the
 /// host puts the program and its arguments on rdbg's command line (web: the generic launch of `launchConfigFor`).
-fn rdbg_launch(rc: &RunConfig, cwd: &str) -> LaunchConfig {
-    let (command, args, env) =
-        rake_test_in_process(rc).unwrap_or_else(|| (rc.command.clone(), rc.args.clone(), Vec::new()));
-    let mut out = LaunchConfig { program: Some(resolve_command(&command, cwd)), args, ..base(rc, "rdbg", cwd) };
-    out.env.extend(env);
-    out
+fn rdbg_launch(rc: &RunConfig, cwd: &str) -> Result<LaunchConfig, String> {
+    let (command, args) = rake_test_in_process(rc)?.unwrap_or_else(|| (rc.command.clone(), rc.args.clone()));
+    Ok(LaunchConfig { program: Some(resolve_command(&command, cwd)), args, ..base(rc, "rdbg", cwd) })
 }
 
-/// Loads the test files `OPENIDEA_TEST_FILES` names (one a line: a file, else a glob) as Rake's test loader does;
-/// the names stay data, never Ruby source.
-const RUBY_TEST_LOADER: &str = "ENV.fetch(\"OPENIDEA_TEST_FILES\").split(\"\\n\").flat_map { |g| File.file?(g) ? [g] : Dir[g] }.uniq.each { |f| require File.expand_path(f) }";
+/// Fixed code only. Rake receives the task name and variables as separate arguments.
+const RUBY_TEST_LOADER: &str = include_str!("rake_debug.rb");
+
+/// The path of [`RUBY_TEST_LOADER`], written once per content: a `-e` script would lose its line breaks to the
+/// `.bat` shims of Windows (`bundle.bat`).
+fn ruby_test_loader() -> Result<String, String> {
+    let dir = dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("openidea").join("ruby");
+    write_ruby_test_loader(&dir).map(|file| file.to_string_lossy().into_owned())
+}
+
+/// Writes [`RUBY_TEST_LOADER`] under `dir` unless it is there; launches that write it at once each use a temporary
+/// file of their own.
+fn write_ruby_test_loader(dir: &Path) -> Result<std::path::PathBuf, String> {
+    use std::hash::{Hash, Hasher};
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    RUBY_TEST_LOADER.hash(&mut h);
+    let file = dir.join(format!("rake_debug-{:016x}.rb", h.finish()));
+    let written = || std::fs::read_to_string(&file).is_ok_and(|t| t == RUBY_TEST_LOADER);
+    if !written() {
+        let write = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = file.with_extension(format!("{}-{write}.tmp", std::process::id()));
+        std::fs::create_dir_all(dir)
+            .and_then(|()| std::fs::write(&tmp, RUBY_TEST_LOADER))
+            .and_then(|()| std::fs::rename(&tmp, &file))
+            .or_else(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                if written() { Ok(()) } else { Err(e) }
+            })
+            .map_err(|e| format!("Could not write the Rake test loader {}: {e}", file.display()))?;
+    }
+    Ok(file)
+}
 
 /// `rake` (or `bundle exec rake`) with its task and the rest of its arguments.
 fn rake_task(rc: &RunConfig) -> Option<(bool, &String, &[String])> {
@@ -619,54 +679,38 @@ fn sibling(launcher: &str, program: &str) -> String {
     }
 }
 
-/// The program, arguments and environment a test task runs in one process with.
-type InProcess = (String, Vec<String>, Vec<(String, String)>);
-
-/// `rake test` and `rake spec` run the tests in a child Ruby that rdbg does not follow: under the debugger the same
-/// tests load in one process, as Rake's test loader does (`ruby -Itest -Ilib <file> <TESTOPTS>`), or as RSpec's
-/// Rake task runs them (`rspec <SPEC> <SPEC_OPTS>`). `TESTOPTS` and `SPEC_OPTS` are read with the quoting of the
-/// shell Rake runs them through.
-fn rake_test_in_process(rc: &RunConfig) -> Option<InProcess> {
-    let (bundled, task, vars) = rake_task(rc)?;
-    let (files_var, opts_var, tool) = match task.as_str() {
-        "test" => ("TEST=", "TESTOPTS=", "ruby"),
-        "spec" => ("SPEC=", "SPEC_OPTS=", "rspec"),
-        _ => return None,
-    };
-    let mut files = None;
-    let mut options = Vec::new();
-    for var in vars {
-        if let Some(value) = var.strip_prefix(files_var) {
-            files = Some(value.to_owned());
-        } else {
-            options.extend(crate::testtree::rake_words(var.strip_prefix(opts_var)?));
+/// Rake's TestTask runs the tests in a child Ruby that rdbg does not follow. Keep the task in
+/// charge of file selection and setup, then load the tests in the debugger's Ruby. For RSpec,
+/// run the examples directly as its Rake task does.
+fn rake_test_in_process(rc: &RunConfig) -> Result<Option<(String, Vec<String>)>, String> {
+    let Some((bundled, task, vars)) = rake_task(rc) else { return Ok(None) };
+    let (tool, mut args) = match task.as_str() {
+        "test" => {
+            let mut args = vec![ruby_test_loader()?, "test".to_owned()];
+            args.extend_from_slice(vars);
+            ("ruby", args)
         }
-    }
-    let mut env = Vec::new();
-    let mut args: Vec<String> = Vec::new();
-    if tool == "rspec" {
-        args.extend(options);
-        args.extend(files);
-    } else {
-        args.extend(["-Itest", "-Ilib"].map(str::to_owned));
-        match files.clone().filter(|f| !f.contains(['*', '?', '{', '[', ','])) {
-            Some(file) => args.push(file),
-            None => {
-                let globs = files.unwrap_or_else(|| "test/**/*_test.rb\ntest/**/test_*.rb".into());
-                env.push(("OPENIDEA_TEST_FILES".to_owned(), globs));
-                args.extend(["-e".to_owned(), RUBY_TEST_LOADER.to_owned()]);
-                if !options.is_empty() {
-                    args.push("--".into());
+        "spec" => {
+            let mut files = None;
+            let mut options = Vec::new();
+            for var in vars {
+                if let Some(value) = var.strip_prefix("SPEC=") {
+                    files = Some(value.to_owned());
+                } else {
+                    let Some(opts) = var.strip_prefix("SPEC_OPTS=") else { return Ok(None) };
+                    options.extend(crate::testtree::rake_words(opts));
                 }
             }
+            options.extend(files);
+            ("rspec", options)
         }
-        args.extend(options);
-    }
+        _ => return Ok(None),
+    };
     if bundled {
         args.splice(0..0, ["exec".to_owned(), tool.to_owned()]);
-        Some((rc.command.clone(), args, env))
+        Ok(Some((rc.command.clone(), args)))
     } else {
-        Some((sibling(&rc.command, tool), args, env))
+        Ok(Some((sibling(&rc.command, tool), args)))
     }
 }
 
@@ -768,8 +812,7 @@ fn go_remote_or_core(rc: &RunConfig, root: &str) -> Option<Result<LaunchConfig, 
             let program = join(&cwd, get("binary"));
             let core = join(&cwd, get("coreFile"));
             out.program = Some(program.clone());
-            out.extra_json =
-                Some(json!({ "mode": "core", "program": program, "coreFilePath": core }).to_string());
+            out.extra_json = Some(json!({ "mode": "core", "program": program, "coreFilePath": core }).to_string());
         }
         _ => return None,
     }
@@ -889,10 +932,21 @@ pub fn launch_config(rc: &RunConfig, root: &str) -> Result<LaunchConfig, String>
         "codelldb" | "lldb-dap" if crate::swifttest::is_test_run(rc) => crate::swift::test_launch(rc, &cwd, adapter)?,
         "codelldb" | "lldb-dap" | "gdb" if rc.kind == "cargo" => cargo_launch(rc, &cwd, adapter),
         "codelldb" | "lldb-dap" | "gdb" => native_launch(rc, &cwd, adapter),
+        "dart" if rc.kind == "flutter" => {
+            let mut out = base(rc, adapter, &cwd);
+            let (attach, entry, extra) = crate::flutter::launch_args(rc);
+            if attach {
+                out.request = "attach".into();
+            } else {
+                out.program = Some(join(&cwd, &entry));
+            }
+            out.extra_json = Some(extra.to_string());
+            out
+        }
         "debugpy" => debugpy_launch(rc, &cwd),
         "js-debug" => js_debug_launch(rc, &cwd),
         "delve" => delve_launch(rc, &cwd),
-        "rdbg" => rdbg_launch(rc, &cwd),
+        "rdbg" => rdbg_launch(rc, &cwd)?,
         other => return Err(format!("Debugging with {other} is not supported yet in this editor.")),
     })
 }
@@ -986,17 +1040,46 @@ mod tests {
             Some("rdbg"),
         );
         let l = launch(&one);
+        let loader = ruby_test_loader().unwrap();
         assert_eq!(l.program.as_deref(), Some("bundle"));
-        assert_eq!(l.args, ["exec", "ruby", "-Itest", "-Ilib", "test/a_test.rb", "--name=A#test_x", "-v"]);
+        assert_eq!(l.args[..3], ["exec", "ruby", loader.as_str()]);
+        assert_eq!(l.args[3..], ["test", "TEST=test/a_test.rb", "TESTOPTS=--name=A#test_x -v"]);
         let all = launch(&rc("rake", "rake", &["test"], Some("rdbg")));
         assert_eq!(all.program.as_deref(), Some("ruby"));
-        assert_eq!(all.args, ["-Itest", "-Ilib", "-e", RUBY_TEST_LOADER]);
-        assert_eq!(
-            all.env.get("OPENIDEA_TEST_FILES").map(String::as_str),
-            Some("test/**/*_test.rb\ntest/**/test_*.rb")
-        );
+        assert_eq!(all.args, [loader.as_str(), "test"]);
         let other = launch(&rc("rake", "bundle", &["exec", "rake", "report"], Some("rdbg")));
         assert_eq!(other.args, ["exec", "rake", "report"]);
+    }
+
+    /// A Windows `.bat` shim (`bundle.bat`) cuts an argument at its first line break: the loader goes as a file.
+    #[test]
+    fn rdbg_rake_tests_pass_the_loader_as_a_file_without_line_breaks() {
+        let l = launch(&rc("rake", "bundle", &["exec", "rake", "test", "TEST=test/a_test.rb"], Some("rdbg")));
+        assert!(l.args.iter().all(|a| !a.contains(['\n', '\r'])), "{:?}", l.args);
+        assert_eq!(std::fs::read_to_string(&l.args[2]).unwrap(), RUBY_TEST_LOADER);
+    }
+
+    /// Launches on a machine without the loader (a new cache folder) write it at once.
+    #[test]
+    fn the_rake_test_loader_is_written_by_launches_at_once_into_a_new_cache_folder() {
+        let cache = tempfile::tempdir().unwrap();
+        let dir = cache.path().join("openidea").join("ruby");
+        let start = std::sync::Barrier::new(16);
+        let written: Vec<_> = std::thread::scope(|scope| {
+            let writers: Vec<_> = (0..16)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        write_ruby_test_loader(&dir)
+                    })
+                })
+                .collect();
+            writers.into_iter().map(|w| w.join().unwrap()).collect()
+        });
+        for file in written {
+            assert_eq!(std::fs::read_to_string(file.unwrap()).unwrap(), RUBY_TEST_LOADER);
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary file left");
     }
 
     /// The names a Rake run passes through its shell reach the debugged Ruby as the run's Ruby gets them: quoted
@@ -1005,11 +1088,10 @@ mod tests {
     fn rdbg_rake_tests_keep_quoted_options_file_names_and_the_launchers_ruby() {
         let quoted = rc("rake", "rake", &["test", "TESTOPTS=--name='Cart spec#test_total' -v"], Some("rdbg"));
         let l = launch(&quoted);
-        assert_eq!(l.args[l.args.len() - 3..], ["--", "--name=Cart spec#test_total", "-v"]);
+        assert_eq!(l.args[l.args.len() - 2..], ["test", "TESTOPTS=--name='Cart spec#test_total' -v"]);
         let odd = rc("rake", "rake", &["test", "TEST=test/#{season}_test.rb"], Some("rdbg"));
         let l = launch(&odd);
-        assert_eq!(l.args, ["-Itest", "-Ilib", "-e", RUBY_TEST_LOADER]);
-        assert_eq!(l.env.get("OPENIDEA_TEST_FILES").map(String::as_str), Some("test/#{season}_test.rb"));
+        assert_eq!(l.args, [ruby_test_loader().unwrap().as_str(), "test", "TEST=test/#{season}_test.rb"]);
         let pinned = rc("rake", "/opt/rubies/3.3/bin/rake", &["test", "TEST=test/a_test.rb"], Some("rdbg"));
         assert_eq!(launch(&pinned).program.as_deref(), Some("/opt/rubies/3.3/bin/ruby"));
         let bundle = rc("rake", "/opt/rubies/3.3/bin/bundle", &["exec", "rake", "test"], Some("rdbg"));
@@ -1119,10 +1201,10 @@ mod tests {
         let l = launch(&rc("cargo", "cargo", &["run", "--example", "demo"], Some("codelldb")));
         assert_eq!(extra(&l)["cargo"]["filter"], json!({ "name": "demo", "kind": "example" }));
         let l = launch(&rc("cargo", "cargo", &["nextest", "run", "--", "tests::a", "--exact"], Some("codelldb")));
-        assert_eq!((extra(&l)["cargo"].clone(), l.args), (json!({ "args": ["test", "--no-run"] }), vec![
-            "tests::a".to_owned(),
-            "--exact".to_owned()
-        ]));
+        assert_eq!(
+            (extra(&l)["cargo"].clone(), l.args),
+            (json!({ "args": ["test", "--no-run"] }), vec!["tests::a".to_owned(), "--exact".to_owned()])
+        );
         let l = launch(&rc("cargo", "cargo", &["+nightly", "run", "--features", "x"], Some("codelldb")));
         assert_eq!(extra(&l)["cargo"]["args"], json!(["+nightly", "build", "--features", "x"]));
     }
@@ -1138,8 +1220,16 @@ mod tests {
 
     #[test]
     fn nextest_boolean_flags_keep_the_filter_and_cargo_profile_maps_to_profile() {
-        let l = launch(&rc("cargo", "cargo", &["nextest", "run", "-v", "--ignore-rust-version", "my_test"], Some("codelldb")));
-        assert_eq!((extra(&l)["cargo"].clone(), l.args), (json!({ "args": ["test", "--no-run", "--ignore-rust-version"] }), vec!["my_test".to_owned()]));
+        let l = launch(&rc(
+            "cargo",
+            "cargo",
+            &["nextest", "run", "-v", "--ignore-rust-version", "my_test"],
+            Some("codelldb"),
+        ));
+        assert_eq!(
+            (extra(&l)["cargo"].clone(), l.args),
+            (json!({ "args": ["test", "--no-run", "--ignore-rust-version"] }), vec!["my_test".to_owned()])
+        );
         let args = ["nextest", "run", "--cargo-profile", "fast", "--target-dir", "out", "--cargo-profile=x"];
         let l = launch(&rc("cargo", "cargo", &args, Some("codelldb")));
         assert_eq!(
@@ -1415,8 +1505,10 @@ mod tests {
         assert_eq!((&extra(&l)["mode"], &extra(&l)["__goToolArgs"]), (&json!("debug"), &json!(["-tags=extra"])));
 
         let mut test = rc("go", "go", &["test", "-run", "^TestA$", "./calc"], Some("delve"));
-        test.extras.params =
-            [("goKind", "test"), ("scope", "directory"), ("target", "./calc")].into_iter().map(|(k, v)| (k.into(), v.into())).collect();
+        test.extras.params = [("goKind", "test"), ("scope", "directory"), ("target", "./calc")]
+            .into_iter()
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect();
         let t = launch(&test);
         assert_eq!((t.program.as_deref(), &extra(&t)["mode"]), (Some("/p/calc"), &json!("test")));
         // A test file is debugged in its package, the tests of the other files skipped (`ide-sdk` `apply_to_debug`).

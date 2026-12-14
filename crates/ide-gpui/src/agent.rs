@@ -5,12 +5,14 @@
 pub mod agents;
 mod approvals;
 mod ask;
+pub mod attempts;
 pub mod automations;
 pub mod changes;
 mod compose;
 pub mod composer;
 mod external;
 pub mod mcp;
+pub mod mcp_catalog;
 pub mod memory;
 pub mod organize;
 pub mod plugins;
@@ -196,6 +198,8 @@ fn image_element(image: &AgentImage) -> Option<Img> {
     Some(img(Arc::new(Image::from_bytes(format, bytes))).h_full().object_fit(ObjectFit::Contain))
 }
 
+const HANDOFF_ICON: &str = "chevron-right";
+
 /// A toolbar button showing `icon`, with tooltip `tip`.
 fn icon_button(id: &'static str, icon: &'static str, tip: &'static str, cx: &App) -> Stateful<Div> {
     let p = theme::palette(cx);
@@ -295,6 +299,9 @@ pub struct AgentPanel {
     marking: Option<String>,
     pub completion: Option<compose::Completion>,
     completion_seq: u64,
+    /// Lets a UI test hold a file search response while it edits the composer.
+    #[cfg(feature = "test-support")]
+    pub file_completion_gate: Option<(futures::channel::oneshot::Sender<()>, futures::channel::oneshot::Receiver<()>)>,
     /// The `/` commands of an agent (and task), read on the first `/`.
     commands: Option<(compose::CommandsKey, Vec<ide_agent::AgentCommand>)>,
     /// The model catalog of the agent new tasks start with, and the agent it was asked for.
@@ -352,6 +359,7 @@ pub struct AgentPanel {
     pub rules: Option<approvals::Rules>,
     /// Import Sessions, while open in place of the task list.
     pub import: Option<external::ImportState>,
+    pub review: Option<attempts::Review>,
     /// The one task an editor tab's panel shows.
     pinned: Option<String>,
     /// The task being resumed, the open recovery window menu, and the backend incarnation last reconciled.
@@ -482,6 +490,8 @@ impl AgentPanel {
             marking: None,
             completion: None,
             completion_seq: 0,
+            #[cfg(feature = "test-support")]
+            file_completion_gate: None,
             commands: None,
             catalog: None,
             catalog_for: None,
@@ -519,6 +529,7 @@ impl AgentPanel {
             mcp: None,
             rules: None,
             import: None,
+            review: None,
             pinned: None,
             resuming: None,
             recovery_menu: None,
@@ -554,7 +565,7 @@ impl AgentPanel {
     /// Follows the agent tasks of the window's project, and reads which agents can run.
     pub fn attach(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.pinned.is_none() {
-            self.reset_project_state();
+            self.reset_project_state(window, cx);
         }
         let subscriber = match &self.pinned {
             Some(task) => format!("{}#{task}", self.backend.window),
@@ -625,7 +636,15 @@ impl AgentPanel {
     }
 
     /// Forgets what belongs to the previous project when the window opens another folder.
-    fn reset_project_state(&mut self) {
+    fn reset_project_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.composers.clear();
+        self.files.clear();
+        self.images.clear();
+        self.sent.clear();
+        self.recall = None;
+        self.composer.update(cx, |c, cx| c.set_value("", window, cx));
+        self.import = None;
+        self.review = None;
         self.tasks.clear();
         self.selected = None;
         self.cursor = None;
@@ -829,6 +848,7 @@ impl AgentPanel {
         }
         self.picker = None;
         if self.selected != task {
+            self.review = None;
             self.switch_composer(&task, cx);
             self.find = None;
             self.context = None;
@@ -919,10 +939,10 @@ impl AgentPanel {
             Some((path, line, column)) => {
                 let cwd = self.cwd().unwrap_or_default();
                 let Some(path) = within(&cwd, &path) else { return };
-                if let (Ok(real), Ok(root)) = (path.canonicalize(), cwd.canonicalize()) {
-                    if !real.starts_with(root) {
-                        return;
-                    }
+                if let (Ok(real), Ok(root)) = (path.canonicalize(), cwd.canonicalize())
+                    && !real.starts_with(root)
+                {
+                    return;
                 }
                 cx.emit(AgentPanelEvent::OpenFile { path, line, column });
             }
@@ -1090,7 +1110,6 @@ impl AgentPanel {
             cx.notify();
             return;
         }
-        let (files, images) = (self.files.clone(), self.images.clone());
         let prompt = AgentPrompt {
             text,
             files: self.files.iter().map(|p| IpcPath(p.clone())).collect(),
@@ -1110,14 +1129,26 @@ impl AgentPanel {
                     cx.notify();
                     return;
                 };
-                let kept = prompt.text.clone();
-                let request = self.new_task_request(prompt, provider, false);
+                let project = match self.backend.host.project(&self.backend.window) {
+                    Ok(project) => Arc::downgrade(&project),
+                    Err(e) => {
+                        self.error = Some(e.message);
+                        cx.notify();
+                        return;
+                    }
+                };
+                let expected = project.clone();
+                let draft = ComposerDraft { text: raw, files: self.files.clone(), images: self.images.clone() };
+                let request = self.new_task_request(prompt, provider.clone(), false);
                 let create = self
                     .backend
                     .call_trusted(cx, move |host, w| async move { ops::agent::agent_create(&host, &w, request).await });
                 self.after_or(
                     create,
-                    |this, task: AgentTask, _, cx| {
+                    move |this, task: AgentTask, _, cx| {
+                        if !this.same_project(&expected) {
+                            return;
+                        }
                         this.new_task_created();
                         let id = task.id.clone();
                         if this.task(&id).is_none() {
@@ -1126,11 +1157,21 @@ impl AgentPanel {
                         this.select(Some(id.clone()), cx);
                     },
                     move |this, window, cx| {
-                        if this.composer.read(cx).value().is_empty() {
-                            this.composer.update(cx, |c, cx| c.set_value(kept, window, cx));
+                        if !this.same_project(&project) {
+                            return;
                         }
-                        this.files = files;
-                        this.images = images;
+                        // Keep a failed submission with the new-task draft. Never merge its
+                        // attachments into another task or a new message typed in the meantime.
+                        if this.selected.is_some() {
+                            this.composers.entry(None).or_insert(draft);
+                        } else if this.composer.read(cx).value().is_empty()
+                            && this.files.is_empty()
+                            && this.images.is_empty()
+                        {
+                            this.composer.update(cx, |c, cx| c.set_value(draft.text, window, cx));
+                            this.files = draft.files;
+                            this.images = draft.images;
+                        }
                     },
                     window,
                     cx,
@@ -1232,16 +1273,34 @@ impl AgentPanel {
         cx.notify();
     }
 
-    fn pick_attachments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn same_project(&self, expected: &std::sync::Weak<ide_host::Project>) -> bool {
+        self.backend.host.project(&self.backend.window).is_ok_and(|p| expected.ptr_eq(&Arc::downgrade(&p)))
+    }
+
+    fn pick_attachments(&mut self, folder: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Ok(project) = self.backend.host.project(&self.backend.window) else { return };
+        let expected = Arc::downgrade(&project);
+        let task = self.selected.clone();
+        let provider = self.provider.clone();
+        // Where a chooser picks files or folders but not both (Linux portals, Windows), Folder… asks for folders.
         let chosen = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: true,
+            files: !folder,
+            directories: folder || cx.can_select_mixed_files_and_dirs(),
             multiple: true,
             prompt: Some("Attach".into()),
         });
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = chosen.await {
-                this.update(cx, |this, cx| this.attach_paths(paths, cx)).ok();
+                this.update(cx, |this, cx| {
+                    if this.selected == task
+                        && (task.is_some() || this.provider == provider)
+                        && this.same_project(&expected)
+                        && expected.upgrade().is_some_and(|p| p.is_trusted())
+                    {
+                        this.attach_paths(paths, cx);
+                    }
+                })
+                .ok();
             }
         })
         .detach();
@@ -1383,6 +1442,9 @@ impl AgentPanel {
                     )
                     .when(provider.installed, |d| {
                         d.on_click(cx.listener(move |this, _, _, cx| {
+                            if this.import.is_some() {
+                                this.load_history(Some(id.clone()), cx);
+                            }
                             this.provider = Some(id.clone());
                             this.load_catalog(cx);
                             this.picker = None;
@@ -1619,9 +1681,8 @@ impl AgentPanel {
                 .into_any_element(),
             AgentEntry::Agent { text } | AgentEntry::Message { text, .. } => {
                 let cwd = self.cwd().unwrap_or_default();
-                let markdown = timeline::linkify(text, &mut |rel| {
-                    within(&cwd, rel).is_some_and(|path| self.is_file(path))
-                });
+                let markdown =
+                    timeline::linkify(text, &mut |rel| within(&cwd, rel).is_some_and(|path| self.is_file(path)));
                 let links = self.links.clone();
                 base.text_color(p.fg)
                     .child(
@@ -1876,8 +1937,9 @@ impl AgentPanel {
                 command.map(|c| div().font_family(theme::CODE_FONT).text_size(metrics::fs_small()).child(c.to_owned())),
             );
         let card = match chosen {
-            Some(answer) => card
-                .child(div().text_size(metrics::fs_small()).text_color(p.fg_muted).child(format!("Answered: {answer}"))),
+            Some(answer) => card.child(
+                div().text_size(metrics::fs_small()).text_color(p.fg_muted).child(format!("Answered: {answer}")),
+            ),
             None => card.child(div().flex().flex_row().flex_wrap().gap_1().children(options.iter().map(|o| {
                 let selector = format!("agent-permission-{}", o.id);
                 let (task, option) = (task.to_owned(), o.id.clone());
@@ -1953,11 +2015,7 @@ fn within(cwd: &Path, path: &str) -> Option<PathBuf> {
     if path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
         return None;
     }
-    if path.is_absolute() {
-        path.starts_with(cwd).then(|| path.to_owned())
-    } else {
-        Some(cwd.join(path))
-    }
+    if path.is_absolute() { path.starts_with(cwd).then(|| path.to_owned()) } else { Some(cwd.join(path)) }
 }
 
 impl Render for AgentPanel {
@@ -1989,6 +2047,12 @@ impl Render for AgentPanel {
                             )
                         })
                         .child(div().flex_1().min_w_0().truncate().text_color(p.fg_strong).child(task.title.clone()))
+                        .when(self.pinned.is_none() && self.entries.contains_key(&task.id), |d| {
+                            d.child(
+                                icon_button("agent-handoff", HANDOFF_ICON, "Hand off to another agent", cx)
+                                    .on_click(cx.listener(|this, _, window, cx| this.review_attempt(window, cx))),
+                            )
+                        })
                         .child(
                             Button::new("agent-changes-toggle")
                                 .debug_selector(|| "agent-changes-toggle".into())
@@ -2042,6 +2106,15 @@ impl Render for AgentPanel {
                                 .ghost()
                                 .label(format!("{provider_name} \u{25be}"))
                                 .on_click(cx.listener(|this, _, _, cx| this.toggle_picker(Picker::Providers, cx))),
+                        )
+                        .when(
+                            self.settings.is_none() && self.automations_page.is_none() && self.import.is_none(),
+                            |d| {
+                                d.child(
+                                    icon_button("agent-compare", "branch", "Compare two worktree attempts", cx)
+                                        .on_click(cx.listener(|this, _, window, cx| this.review_attempt(window, cx))),
+                                )
+                            },
                         )
                         .child(
                             icon_button("agent-automations", "clock", "Automations", cx)
@@ -2226,8 +2299,23 @@ impl Render for AgentPanel {
                                     .ghost()
                                     .label("Attach\u{2026}")
                                     .tooltip("Reference files or attach images")
-                                    .on_click(cx.listener(|this, _, window, cx| this.pick_attachments(window, cx))),
+                                    .on_click(
+                                        cx.listener(|this, _, window, cx| this.pick_attachments(false, window, cx)),
+                                    ),
                             )
+                            .when(!cx.can_select_mixed_files_and_dirs(), |d| {
+                                d.child(
+                                    Button::new("agent-attach-folder")
+                                        .debug_selector(|| "agent-attach-folder".into())
+                                        .small()
+                                        .ghost()
+                                        .label("Folder…")
+                                        .tooltip("Reference folders")
+                                        .on_click(
+                                            cx.listener(|this, _, window, cx| this.pick_attachments(true, window, cx)),
+                                        ),
+                                )
+                            })
                             .child(
                                 Button::new("agent-skills")
                                     .debug_selector(|| "agent-skills".into())
@@ -2290,7 +2378,7 @@ impl Render for AgentPanel {
             .bg(p.island)
             .text_size(metrics::fs_ui())
             .text_color(p.fg)
-            .child(header)
+            .when(self.review.is_none(), |d| d.child(header).children(self.comparison_view(cx)))
             .children(self.error.clone().map(|e| {
                 div()
                     .debug_selector(|| "agent-error".into())
@@ -2300,16 +2388,21 @@ impl Render for AgentPanel {
                     .text_color(p.fg_strong)
                     .child(e)
             }))
-            .child(body)
-            .children(self.pinned_permission(cx))
-            .children(picker)
-            .child(composer)
+            .map(|d| match self.review_view(cx) {
+                Some(review) => d.child(review),
+                None => d.child(body).children(self.pinned_permission(cx)).children(picker).child(composer),
+            })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handoff_uses_a_bundled_icon() {
+        assert!(crate::icons::known(HANDOFF_ICON));
+    }
 
     #[test]
     fn only_the_last_shown_conversations_stay_in_memory() {

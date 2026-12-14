@@ -106,6 +106,7 @@ pub(crate) struct Session {
     /// The device of the app `flutter debug_adapter` announced, once it did: the Dart adapter
     /// sends the same `dart.*` events.
     pub flutter_app: std::sync::OnceLock<Option<String>>,
+    pub jvm_controls: crate::jvm_controls::Controls,
     pub jvm_inspector: parking_lot::Mutex<Option<Arc<dyn ide_jvm_inspect::JvmInspector>>>,
     /// kotlin-debug-adapter's steps, evaluations and values through the link.
     pub(crate) kotlin: crate::kotlin_frames::KotlinState,
@@ -362,6 +363,7 @@ impl Session {
             js_overrides: tokio::sync::Mutex::new(None),
             js_profile: parking_lot::Mutex::new(None),
             flutter_app: std::sync::OnceLock::new(),
+            jvm_controls: Default::default(),
             jvm_inspector: parking_lot::Mutex::new(None),
             kotlin: Default::default(),
             inspect_lock: tokio::sync::Mutex::default(),
@@ -908,6 +910,12 @@ async fn on_event(mgr: &Arc<DebugManager>, s: &Arc<Session>, event: &str, mut bo
                 return;
             }
             let reason = body.get("reason").and_then(Value::as_str).unwrap_or("");
+            if reason == "breakpoint"
+                && let Some(thread) = int("threadId")
+                && crate::jvm_controls::skip_instance(mgr, s, thread, all).await
+            {
+                return;
+            }
             if crate::kotlin_frames::step_goes_on(s, int("threadId"), reason).await {
                 return;
             }
@@ -962,10 +970,14 @@ async fn on_event(mgr: &Arc<DebugManager>, s: &Arc<Session>, event: &str, mut bo
                 s.debuggee_pid.store(pid, Ordering::Release);
             }
         }
-        "thread" => s.emit(DebugEvent::Thread {
-            thread_id: int("threadId").unwrap_or(0),
-            started: body.get("reason").and_then(Value::as_str) != Some("exited"),
-        }),
+        "thread" => {
+            let thread_id = int("threadId").unwrap_or(0);
+            let started = body.get("reason").and_then(Value::as_str) != Some("exited");
+            if !started {
+                s.jvm_controls.exited(thread_id);
+            }
+            s.emit(DebugEvent::Thread { thread_id, started });
+        }
         "breakpoint" => {
             let Some(bp) = body.get("breakpoint") else { return };
             let Some(id) = bp.get("id").and_then(Value::as_i64) else { return };

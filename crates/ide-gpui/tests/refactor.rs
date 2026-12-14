@@ -64,10 +64,10 @@ fn refactor_two(rig: &mut Rig) {
 fn typing_after_a_refactoring_makes_undo_an_ordinary_one(cx: &mut TestAppContext) {
     let mut rig = rig_with(cx, &files(&[("a.txt", "hello\nhello\n"), ("b.txt", "hello\n")]));
     refactor_two(&mut rig);
-    rig.cx.simulate_keystrokes("x backspace cmd-z");
+    rig.cx.simulate_keystrokes(if cfg!(target_os = "macos") { "x backspace cmd-z" } else { "x backspace ctrl-z" });
     rig.cx.run_until_parked();
     assert_eq!(texts(&rig), ["world\nworld\n", "xworld\n"]);
-    rig.cx.simulate_keystrokes("cmd-z");
+    rig.cx.simulate_keystrokes(common::UNDO);
     rig.cx.run_until_parked();
     assert_eq!(texts(&rig), ["world\nworld\n", "world\n"]);
 }
@@ -96,12 +96,12 @@ fn undo_after_a_refactoring_reverts_every_file_in_one_step(cx: &mut TestAppConte
     let list = views(&rig);
     rig.until("the host to announce it", |cx| list.iter().all(|v| v.read_with(cx, |v, _| v.refactoring())));
 
-    rig.cx.simulate_keystrokes("cmd-z");
+    rig.cx.simulate_keystrokes(common::UNDO);
     wait_for(&mut rig, "the undo", ["hello\nhello\n", "hello\n"]);
     assert_eq!(std::fs::read_to_string(p.join("c.txt")).unwrap(), "hello\n");
 
     rig.until("the host to finish", |cx| list.iter().all(|v| v.read_with(cx, |v, _| !v.refactoring())));
-    rig.cx.simulate_keystrokes("cmd-shift-z");
+    rig.cx.simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-shift-z" } else { "ctrl-y" });
     wait_for(&mut rig, "the redo", ["world\nworld\n", "world\n"]);
     assert_eq!(std::fs::read_to_string(p.join("c.txt")).unwrap(), "world\n");
     assert_eq!(texts(&rig).len(), 2);
@@ -119,7 +119,7 @@ fn a_refused_host_undo_gives_cmd_z_back_to_the_editor(cx: &mut TestAppContext) {
     rig.cx.run_until_parked();
     let a = views(&rig)[0].clone();
     assert!(a.read_with(&rig.cx, |v, _| v.refactoring()));
-    rig.cx.simulate_keystrokes("cmd-z");
+    rig.cx.simulate_keystrokes(common::UNDO);
     rig.until("the refusal", |cx| a.read_with(cx, |v, _| !v.refactoring()));
     assert_eq!(texts(&rig), ["world\nworld\n", "xworld\n"]);
 }

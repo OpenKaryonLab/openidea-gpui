@@ -428,7 +428,7 @@ pub async fn generate(
         if outcome.is_err() {
             ops::agent::agent_cancel(&host, &window, id.clone(), None).ok();
         }
-        ops::agent::agent_delete(&host, &window, id, false).await.ok();
+        ops::agent::agent_delete(&host, &window, id, None).await.ok();
         outcome
     }
     .await;

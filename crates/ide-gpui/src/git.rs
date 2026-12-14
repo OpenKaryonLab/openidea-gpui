@@ -490,7 +490,11 @@ impl Git {
         self.exec("Staging\u{2026}", task, cx, |_, (), _| {});
     }
 
-    pub fn unstage(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+    pub fn unstage(&mut self, mut paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        // Unstaging only the new name of a staged rename would leave the old name staged as deleted.
+        let renamed = self.changes.iter().filter(|c| c.staged.is_some() && paths.contains(&c.path.0));
+        let old: Vec<PathBuf> = renamed.filter_map(renamed_from).filter(|old| !paths.contains(old)).collect();
+        paths.extend(old);
         let task =
             self.backend.call_trusted(cx, move |host, w| async move { vcs::vcs_unstage(&host, &w, paths).await });
         self.exec("Unstaging\u{2026}", task, cx, |_, (), _| {});
@@ -562,11 +566,22 @@ impl Git {
         self.after_saving(move |this, cx| this.do_commit(request, cx), cx);
     }
 
+    /// A staging-area commit has no inclusion list. Its checks must inspect the index too, including
+    /// for a file whose working copy has changed since it was staged.
+    fn commit_paths_for_checks(&self, request: &CommitRequest) -> Option<Vec<PathBuf>> {
+        request
+            .include
+            .clone()
+            .or_else(|| (!self.merging()).then(|| self.staged().into_iter().map(|c| c.path.0.clone()).collect()))
+    }
+
     /// Commits like [`Self::commit_with`]; when Settings › Version Control › Git warns about large
     /// files and ticked files are over the limit, asks first.
     pub fn commit_checked(&mut self, request: CommitRequest, window: &mut Window, cx: &mut Context<Self>) {
         let settings = self.backend.effective();
-        let include = request.include.clone().filter(|i| settings.vcs.commit.check_todo && !i.is_empty());
+        let staged = request.include.is_none();
+        let include =
+            self.commit_paths_for_checks(&request).filter(|i| settings.vcs.commit.check_todo && !i.is_empty());
         let Some(include) = include else { return self.commit_large_checked(request, window, cx) };
         if self.commit_block_for(&request.message, request.amend, include.len()).is_some() {
             return;
@@ -576,7 +591,13 @@ impl Git {
         let task = self.backend.call_trusted(cx, move |host, w| async move {
             let mut found = Vec::new();
             for path in include {
-                let Ok(after) = std::fs::read_to_string(&path) else { continue };
+                let after = if staged {
+                    let Ok(Some(text)) = vcs::vcs_staged_text(&host, &w, path.clone()).await else { continue };
+                    text.text
+                } else {
+                    let Ok(text) = std::fs::read_to_string(&path) else { continue };
+                    text
+                };
                 let before = vcs::vcs_file_at(&host, &w, path.clone(), Some(base.into())).await.ok().flatten();
                 let items = crate::todo::new_items(before.as_deref(), &after, &patterns);
                 found.extend(items.into_iter().map(|(line, text)| (path.clone(), line, text)));
@@ -639,7 +660,10 @@ impl Git {
 
     fn commit_large_checked(&mut self, request: CommitRequest, window: &mut Window, cx: &mut Context<Self>) {
         let settings = self.backend.effective().vcs.git;
-        let include = request.include.clone().filter(|_| settings.warn_large_files && settings.large_file_mb > 0);
+        let staged = request.include.is_none();
+        let include = self
+            .commit_paths_for_checks(&request)
+            .filter(|i| !i.is_empty() && settings.warn_large_files && settings.large_file_mb > 0);
         let Some(include) = include else { return self.commit_with(request, cx) };
         if self.commit_block_for(&request.message, request.amend, include.len()).is_some() {
             return;
@@ -647,7 +671,7 @@ impl Git {
         let limit_mb = settings.large_file_mb;
         let roots = self.root_paths();
         let task = self.backend.call_trusted(cx, move |host, w| async move {
-            large_files(&host, &w, &roots, include, u64::from(limit_mb) * 1024 * 1024).await
+            large_files(&host, &w, &roots, include, staged, u64::from(limit_mb) * 1024 * 1024).await
         });
         cx.spawn_in(window, async move |this, cx| {
             let large = task.await.unwrap_or_default();
@@ -802,11 +826,21 @@ impl Git {
         cx.notify();
     }
 
+    /// Keep unsaved buffers in memory for a context switch. Other Git operations retain
+    /// their normal save-before-run behavior. Checkout errors leave the view untouched.
+    fn before_checkout(&mut self, run: impl FnOnce(&mut Self, &mut Context<Self>) + 'static, cx: &mut Context<Self>) {
+        if self.backend.effective().vcs.restore_branch_context {
+            run(self, cx);
+        } else {
+            self.after_saving(run, cx);
+        }
+    }
+
     pub fn checkout(&mut self, branch: String, cx: &mut Context<Self>) {
         if self.busy.is_some() {
             return;
         }
-        self.after_saving(move |this, cx| this.do_checkout(branch, cx), cx);
+        self.before_checkout(move |this, cx| this.do_checkout(branch, cx), cx);
     }
 
     fn do_checkout(&mut self, branch: String, cx: &mut Context<Self>) {
@@ -831,7 +865,7 @@ impl Git {
         if self.busy.is_some() || name.is_empty() {
             return;
         }
-        self.after_saving(move |this, cx| this.do_create_branch(name, cx), cx);
+        self.before_checkout(move |this, cx| this.do_create_branch(name, cx), cx);
     }
 
     fn do_create_branch(&mut self, name: String, cx: &mut Context<Self>) {
@@ -1463,10 +1497,10 @@ impl Git {
             return;
         }
         self.filter = filter;
-        if let (Some(path), Some(root)) = (self.filter.path.as_mut(), &self.key) {
-            if Path::new(path.as_str()).is_relative() {
-                *path = root.join(&*path).to_string_lossy().into_owned();
-            }
+        if let (Some(path), Some(root)) = (self.filter.path.as_mut(), &self.key)
+            && Path::new(path.as_str()).is_relative()
+        {
+            *path = root.join(&*path).to_string_lossy().into_owned();
         }
         self.load_log(true, cx);
         cx.notify();
@@ -1648,12 +1682,13 @@ async fn commit_each(
     Ok(committed)
 }
 
-/// The ticked files over `limit` bytes, as each repository would commit them.
+/// The files over `limit` bytes, as each repository would commit them.
 async fn large_files(
     host: &ide_host::Host,
     w: &str,
     roots: &[PathBuf],
     include: Vec<PathBuf>,
+    staged: bool,
     limit: u64,
 ) -> IdeResult<Vec<ide_vcs::LargeCommitFile>> {
     let status = ops::vcs::vcs_status(host, w).await?;
@@ -1663,7 +1698,9 @@ async fn large_files(
         let own: Vec<FileStatus> =
             status.iter().filter(|c| submodules::owner_of(roots, &c.path.0) == Some(&root)).cloned().collect();
         let mut options = CommitOptions::default();
-        plan_ticked(&own, &files, &mut options);
+        if !staged {
+            plan_ticked(&own, &files, &mut options);
+        }
         found.extend(vcs::vcs_commit_large_files(host, w, root, files, options, limit, RequestId::next()).await?);
     }
     Ok(found)

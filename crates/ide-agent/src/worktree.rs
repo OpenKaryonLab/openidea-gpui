@@ -349,6 +349,29 @@ fn worktree_checkout_root(worktrees_dir: &Path, path: &Path) -> (PathBuf, PathBu
     (path.to_path_buf(), worktrees_dir.to_path_buf())
 }
 
+/// Files a forced removal would discard, including changes made outside the task or its subproject.
+pub(crate) fn removal_preview(worktrees_dir: &Path, cwd: &Path) -> IdeResult<Vec<String>> {
+    let cwd = verify_confined_worktree_cwd(worktrees_dir, cwd)?;
+    let (root, _) = worktree_checkout_root(worktrees_dir, &cwd);
+    let repo = repo_at(&root)?;
+    if dunce::canonicalize(repo.root())? != root {
+        return Err(IdeError::invalid("the task folder is no longer a worktree"));
+    }
+    repo.set_cli_status(true);
+    let mut entries = repo.status()?;
+    entries.extend(repo.ignored_files()?);
+    entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    Ok(entries.into_iter().map(|f| f.rel_path).collect())
+}
+
+/// The commits on the worktree's branch since `base`, newest first, as `short id  summary`.
+pub(crate) fn commits_since(worktrees_dir: &Path, cwd: &Path, base: &str) -> IdeResult<Vec<String>> {
+    let cwd = verify_confined_worktree_cwd(worktrees_dir, cwd)?;
+    let (root, _) = worktree_checkout_root(worktrees_dir, &cwd);
+    let query = LogQuery { range: Some(format!("{base}..HEAD")), limit: 100, ..Default::default() };
+    Ok(repo_at(&root)?.log(&query)?.into_iter().map(|c| format!("{}  {}", c.short_id, c.summary)).collect())
+}
+
 /// `git worktree remove --force -- <path>`. When git no longer recognizes the
 /// worktree (a pruned registration, a moved repository, a deleted `.git` file)
 /// it fails with "is not a working tree". A folder under `worktrees_dir` is still
@@ -431,18 +454,29 @@ pub(crate) fn remove_owned_automation_worktree(
             return Ok(false);
         }
         // `status()` checks BOTH HEAD↔index (staged) and index↔worktree (unstaged + untracked).
-        if !wt_repo.status()?.is_empty() {
+        // Even a non-forced Git removal discards ignored entries (e.g. .env and local drafts).
+        if !wt_repo.status()?.is_empty() || !wt_repo.ignored_files()?.is_empty() {
             return Ok(false);
         }
         if !wt_repo.diff_with_worktree(base)?.is_empty() {
             return Ok(false);
         }
-        main_repo.remove_worktree(&canon_wt_root, false)?;
-        return Ok(true);
+        return finish_owned_removal(main_repo.remove_worktree(&canon_wt_root, false), &canon_git_dir, &canon_wt_root);
     }
 
-    main_repo.remove_worktree(&canon_wt_root, true)?;
-    Ok(true)
+    finish_owned_removal(main_repo.remove_worktree(&canon_wt_root, true), &canon_git_dir, &canon_wt_root)
+}
+
+/// Git unregisters a worktree even when it cannot delete all of its folder (a process holds a file
+/// open on Windows). The folder was verified as this task's above, so its deletion is retried
+/// instead of leaving an unregistered checkout that no later removal can verify.
+fn finish_owned_removal(removed: IdeResult<()>, git_dir: &Path, root: &Path) -> IdeResult<bool> {
+    match removed {
+        Err(e) if git_dir.exists() => Err(e),
+        _ => retrying(REMOVE_ATTEMPTS, REMOVE_PAUSE, || std::fs::remove_dir_all(root))
+            .map(|()| true)
+            .map_err(|e| IdeError::internal(format!("{}: {e}", root.display()))),
+    }
 }
 
 /// On Windows a folder can't be deleted while a process still has a file in it open
@@ -2228,6 +2262,9 @@ mod tests {
         std::fs::write(created.cwd.join("index.ts"), "export const x = 2;\n").unwrap();
         git(&created.path, &["add", "packages/subapp/index.ts"]);
         std::fs::write(created.cwd.join("index.ts"), "export const x = 1;\n").unwrap();
+        std::fs::write(created.path.join("new.txt"), "outside the subproject").unwrap();
+        assert_eq!(removal_preview(&wt_dir, &created.cwd).unwrap(), ["new.txt", "packages/subapp/index.ts"]);
+        std::fs::remove_file(created.path.join("new.txt")).unwrap();
         let removed_staged =
             remove_owned_automation_worktree(&sub, &wt_dir, &created.cwd, "task-1", Some(&created.base_commit), true)
                 .unwrap();
@@ -2250,6 +2287,36 @@ mod tests {
                 .is_err()
         );
         assert!(manual_wt.exists(), "worktree without OpenIDEA ownership marker must never be deleted");
+    }
+
+    /// A held file stops Git deleting the folder after it already dropped the registration (and the
+    /// ownership marker with it); the verified folder is still deleted once the holder lets go.
+    #[cfg(unix)]
+    #[test]
+    fn owned_worktree_removal_retries_a_folder_git_could_not_delete_at_once() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("root.txt"), "root\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-q", "-m", "init"]);
+        let wt_dir = tmp.path().join("wt");
+        let created = create_for_task(&repo, &wt_dir, "task-1", "Held", None).unwrap();
+        let held = created.path.join("held");
+        std::fs::create_dir_all(&held).unwrap();
+        std::fs::write(held.join("open.log"), "busy").unwrap();
+        std::fs::set_permissions(&held, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // Root ignores the mode, so there nothing holds the folder and it is gone already.
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            let _ = std::fs::set_permissions(&held, std::fs::Permissions::from_mode(0o755));
+        });
+        let removed = remove_owned_automation_worktree(&repo, &wt_dir, &created.cwd, "task-1", None, false);
+        release.join().unwrap();
+        assert!(removed.unwrap());
+        assert!(!created.path.exists());
     }
 
     #[cfg(unix)]

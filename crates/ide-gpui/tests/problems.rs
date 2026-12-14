@@ -90,7 +90,7 @@ fn the_counts_with_thousands_of_problems_are_read_not_recomputed(cx: &mut TestAp
         .map(|i| Diagnostic {
             range: Range::new(Pos::new(i, 0), Pos::new(i, 2)),
             severity: if i % 2 == 0 { Severity::Warning } else { Severity::Error },
-            message: format!("problem number {i} with a message of some length").into(),
+            message: format!("problem number {i} with a message of some length"),
             source: None,
             code: None,
             unnecessary: false,
@@ -262,15 +262,19 @@ fn closing_an_edited_and_undone_file_leaves_no_diagnostics_of_the_closed_text(cx
     rig.cx.update(|window, cx| state.update(cx, |s, cx| s.insert("Unresolved ".to_owned(), window, cx)));
     let intel = rig.ws.read_with(&rig.cx, |w, _| w.intel().clone());
     let shown = |rig: &Rig| intel.read_with(&rig.cx, |i, _| i.diagnostics_for(&file).len());
-    rig.until("the diagnostic of the edited text", |cx| intel.read_with(cx, |i, _| !i.diagnostics_for(&file).is_empty()));
-    rig.cx.simulate_keystrokes("cmd-z");
+    rig.until("the diagnostic of the edited text", |cx| {
+        intel.read_with(cx, |i, _| !i.diagnostics_for(&file).is_empty())
+    });
+    rig.cx.simulate_keystrokes(common::UNDO);
     rig.until("the undo", |cx| view.read_with(cx, |v, cx| v.text(cx)) == "fn main() {}\n");
     let end = std::time::Instant::now() + std::time::Duration::from_millis(500);
     rig.until("the time to pass", |_| std::time::Instant::now() >= end);
     assert_eq!(shown(&rig), 1, "the server does not report the undo, as rust-analyzer does not");
     rig.cx.simulate_keystrokes("cmd-w");
     rig.until("the tab closed", |cx| ws.read_with(cx, |w, cx| w.editors().read(cx).tabs().is_empty()));
-    rig.until("no diagnostics of the closed text", |cx| intel.read_with(cx, |i, _| i.diagnostics_for(&file).is_empty()));
+    rig.until("no diagnostics of the closed text", |cx| {
+        intel.read_with(cx, |i, _| i.diagnostics_for(&file).is_empty())
+    });
 }
 
 #[gpui_kit::test]
@@ -304,12 +308,30 @@ fn a_problem_row_of_an_older_text_does_not_list_fixes_at_its_old_place(cx: &mut 
 
 /// Edits `a.fk` (row 0 holds the problem, row 1 is another line) with `edit`, then asks for the fixes of the row at row 0.
 /// The server stays silent about the edit unless it types `Unresolved`.
-fn fixes_after(cx: &mut TestAppContext, edit: impl FnOnce(&mut ide_gpui::editor::DocView, &mut gpui_kit::Window, &mut gpui_kit::Context<ide_gpui::editor::DocView>), row: u32) -> bool {
+fn fixes_after(
+    cx: &mut TestAppContext,
+    edit: impl FnOnce(
+        &mut ide_gpui::editor::DocView,
+        &mut gpui_kit::Window,
+        &mut gpui_kit::Context<ide_gpui::editor::DocView>,
+    ),
+    row: u32,
+) -> bool {
     fixes_after_reported(cx, edit, row, 0)
 }
 
-fn fixes_after_reported(cx: &mut TestAppContext, edit: impl FnOnce(&mut ide_gpui::editor::DocView, &mut gpui_kit::Window, &mut gpui_kit::Context<ide_gpui::editor::DocView>), row: u32, reported: u32) -> bool {
-    let (mut rig, _) = common::rig_fake(cx, &[("a.fk", b"let value = 1;\nlet other = 2;\n"), ("b.fk", b"let b = 1;\n")]);
+fn fixes_after_reported(
+    cx: &mut TestAppContext,
+    edit: impl FnOnce(
+        &mut ide_gpui::editor::DocView,
+        &mut gpui_kit::Window,
+        &mut gpui_kit::Context<ide_gpui::editor::DocView>,
+    ),
+    row: u32,
+    reported: u32,
+) -> bool {
+    let (mut rig, _) =
+        common::rig_fake(cx, &[("a.fk", b"let value = 1;\nlet other = 2;\n"), ("b.fk", b"let b = 1;\n")]);
     rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
     let (file, other) = (rig.project().join("a.fk"), rig.project().join("b.fk"));
     send(&mut rig, &file, Severity::Warning, reported);
@@ -345,7 +367,11 @@ fn fixes_after_reported(cx: &mut TestAppContext, edit: impl FnOnce(&mut ide_gpui
     opened
 }
 
-fn type_at(row: usize, text: &'static str) -> impl FnOnce(&mut ide_gpui::editor::DocView, &mut gpui_kit::Window, &mut gpui_kit::Context<ide_gpui::editor::DocView>) {
+fn type_at(
+    row: usize,
+    text: &'static str,
+) -> impl FnOnce(&mut ide_gpui::editor::DocView, &mut gpui_kit::Window, &mut gpui_kit::Context<ide_gpui::editor::DocView>)
+{
     move |v, window, cx| {
         v.state.update(cx, |s, cx| {
             s.set_cursor_position(Position::new(row as u32, 0), window, cx);
@@ -370,7 +396,9 @@ fn show_quick_fixes_lists_fixes_of_another_file_while_this_one_is_edited(cx: &mu
 }
 
 #[gpui_kit::test]
-fn show_quick_fixes_still_lists_fixes_after_typing_within_a_line_above_with_the_same_line_count(cx: &mut TestAppContext) {
+fn show_quick_fixes_still_lists_fixes_after_typing_within_a_line_above_with_the_same_line_count(
+    cx: &mut TestAppContext,
+) {
     assert!(fixes_after_reported(cx, type_at(0, "x"), 1, 1));
 }
 
@@ -436,4 +464,44 @@ fn a_problem_between_two_edits_stays_current(cx: &mut TestAppContext) {
     rig.cx.run_until_parked();
     assert!(old(&rig, 2) && old(&rig, 20), "the edited lines are out of date");
     assert!(!old(&rig, 10), "the line between the edits did not change");
+}
+
+#[gpui_kit::test]
+fn only_the_producer_that_reported_again_clears_its_stale_rows(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("a.txt", b"one\ntwo\n")]);
+    let file = rig.project().join("a.txt");
+    let ws = rig.ws.clone();
+    rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_file(file.clone(), None, window, cx)));
+    rig.until("the tab", |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some()));
+    let (view, panel, intel) =
+        ws.read_with(&rig.cx, |w, cx| (w.active_editor(cx).unwrap(), w.problems(), w.intel().clone()));
+    let report = |rig: &mut Rig, source: &str, messages: &[&str]| {
+        let items = messages
+            .iter()
+            .map(|message| Diagnostic {
+                range: Range::new(Pos::new(1, 0), Pos::new(1, 2)),
+                severity: Severity::Warning,
+                message: message.to_string(),
+                source: None,
+                code: None,
+                unnecessary: false,
+                deprecated: false,
+                server: None,
+            })
+            .collect();
+        rig.cx.update(|_, cx| intel.update(cx, |i, cx| i.publish(file.clone(), source, items, cx)));
+        rig.cx.run_until_parked();
+    };
+    let stale = |rig: &Rig| panel.read_with(&rig.cx, |p, cx| p.stale_messages(&file, cx));
+    report(&mut rig, "build", &["compiler", "shared"]);
+    report(&mut rig, "linter", &["lint", "shared"]);
+    rig.cx.update(|window, cx| view.update(cx, |v, cx| type_at(0, "\n")(v, window, cx)));
+    rig.cx.run_until_parked();
+    assert_eq!(stale(&rig).len(), 3);
+    report(&mut rig, "linter", &["lint", "shared"]);
+    assert_eq!(stale(&rig), ["compiler"]);
+    report(&mut rig, "linter", &[]);
+    assert_eq!(stale(&rig).len(), 2);
+    report(&mut rig, "build", &["compiler"]);
+    assert!(stale(&rig).is_empty());
 }

@@ -133,7 +133,7 @@ fn undo_walks_back_through_a_mirrored_snippet(cx: &mut TestAppContext) {
     assert_eq!(text(&rig, &state).0, "qr+qr=b ");
     let mut seen = Vec::new();
     for _ in 0..6 {
-        rig.cx.simulate_keystrokes("cmd-z");
+        rig.cx.simulate_keystrokes(common::UNDO);
         rig.cx.run_until_parked();
         seen.push(text(&rig, &state).0);
     }
@@ -190,7 +190,11 @@ fn the_import_of_the_accepted_item_is_added_not_of_its_namesake(cx: &mut TestApp
     assert!(rig.asked("completionItem/resolved") >= 2, "the resolve answers did not come");
     rig.cx.run_until_parked();
     rig.cx.simulate_keystrokes("enter");
-    rig.cx.run_until_parked();
+    // The server logs a reply before the editor receives it. Enter may take the late-import path.
+    rig.until("the accepted item's import", |cx| {
+        cx.executor().advance_clock(Duration::from_millis(30));
+        state.read_with(cx, |s, _| s.text().to_string().starts_with("use "))
+    });
     assert_eq!(text(&rig, &state).0, "use mod_two::Button;\nButton");
     rig.cx.executor().advance_clock(Duration::from_secs(1));
 }
@@ -206,7 +210,7 @@ fn tab_accepts_the_selected_item_as_one_undo_step(cx: &mut TestAppContext) {
     rig.cx.run_until_parked();
     assert_eq!(text(&rig, &state), ("имя2".into(), 7..7), "no indent, the second item");
     assert!(!state.read_with(&rig.cx, |s, _| s.completion_menu_state().open));
-    rig.cx.simulate_keystrokes("cmd-z");
+    rig.cx.simulate_keystrokes(common::UNDO);
     rig.cx.run_until_parked();
     assert_eq!(text(&rig, &state).0, "m", "one step takes the item back");
     rig.cx.executor().advance_clock(Duration::from_secs(1));
@@ -284,7 +288,7 @@ fn the_import_of_an_item_accepted_before_its_resolve_comes_while_typing_goes_on(
     let (mut rig, log) = rig_fake(cx, &[("a.fk", b"")]);
     std::fs::write(log.with_extension("log.slow_resolve"), "").unwrap();
     let state = open(&mut rig);
-    accept(&mut rig, &state, "b", 1);
+    accept(&mut rig, &state, "b", 2);
     rig.cx.simulate_keystrokes("enter");
     // Typed on before the host has the accepted text.
     rig.cx.update(|window, cx| window.dispatch_keystroke(gpui_kit::Keystroke::parse("x").unwrap(), cx));
@@ -297,7 +301,7 @@ fn the_import_of_an_accepted_item_is_dropped_when_the_accept_is_undone(cx: &mut 
     let (mut rig, log) = rig_fake(cx, &[("a.fk", b"")]);
     std::fs::write(log.with_extension("log.slow_resolve"), "").unwrap();
     let state = open(&mut rig);
-    accept(&mut rig, &state, "b", 1);
+    accept(&mut rig, &state, "b", 2);
     rig.cx.simulate_keystrokes("enter");
     let asked = || std::fs::read_to_string(&log).unwrap_or_default().matches("completionItem/resolve ").count();
     rig.until("the resolve of the accepted item", |cx| {

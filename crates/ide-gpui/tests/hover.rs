@@ -146,14 +146,16 @@ fn a_right_click_closes_the_hover_popup(cx: &mut TestAppContext) {
         contents: lsp_types::HoverContents::Scalar(lsp_types::MarkedString::String("documentation".into())),
         range: None,
     };
-    rig.cx.update(|window, cx| {
+    rig.cx.update(|_, cx| {
         state.update(cx, |s, cx| {
             s.set_selected_range(14..14, cx);
             s.present_hover(4..9, hover, cx)
         })
     });
     assert!(state.read_with(&rig.cx, |s, _| s.hover_popover().is_some()));
-    let at = state.read_with(&rig.cx, |s, _| s.range_to_bounds(&(13..13)).unwrap().center() + gpui_kit::point(gpui_kit::px(150.), gpui_kit::px(0.)));
+    let at = state.read_with(&rig.cx, |s, _| {
+        s.range_to_bounds(&(13..13)).unwrap().center() + gpui_kit::point(gpui_kit::px(150.), gpui_kit::px(0.))
+    });
     rig.cx.simulate_mouse_down(at, gpui_kit::MouseButton::Right, Modifiers::none());
     rig.cx.simulate_mouse_up(at, gpui_kit::MouseButton::Right, Modifiers::none());
     rig.cx.run_until_parked();

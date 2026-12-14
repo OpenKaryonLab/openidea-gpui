@@ -1,5 +1,6 @@
 //! Creating a project: requirements, the generator's zip / commands / files in a staging
-//! directory next to the target, then one rename. A failed or cancelled run leaves nothing.
+//! directory next to the target, then one rename. After publication only unmodified staged
+//! files can be rolled back. Files written by external tools or users stay in place.
 
 use crate::catalog::def;
 use crate::model::{CreateRequest, Cwd, Def, Field, RequireDef, Requirement, ScaffoldEvent, StepDef, Values};
@@ -12,6 +13,8 @@ use ide_tools::{Http, InstallEvent, parse_version, run_quiet, run_streamed};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+mod rollback;
 
 pub type Emit<'a> = &'a dyn Fn(ScaffoldEvent);
 
@@ -69,7 +72,7 @@ pub fn options(id: &str, values: &Values, cancel: &CancellationToken) -> IdeResu
 }
 
 /// `a` ≥ `b`, comparing the numeric parts of dotted versions.
-pub(crate) fn version_at_least(a: &str, b: &str) -> bool {
+pub fn version_at_least(a: &str, b: &str) -> bool {
     let parts = |s: &str| -> Vec<u64> {
         s.split(['.', '-', '+'])
             .map_while(|p| p.chars().take_while(char::is_ascii_digit).collect::<String>().parse().ok())
@@ -152,15 +155,6 @@ pub fn free_name(location: &Path, base: &str) -> String {
         .chain((1..10_000).map(|i| format!("{base}{i}")))
         .find(|n| !location.join(n).exists())
         .unwrap_or_else(|| base.to_owned())
-}
-
-/// The staging directory; removed on drop unless the project was moved out of it.
-struct Staging(PathBuf);
-
-impl Drop for Staging {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
 }
 
 fn line_sink<'a>(emit: Emit<'a>) -> impl Fn(InstallEvent) + 'a {
@@ -302,17 +296,42 @@ fn hoist_single_dir(dir: &Path) -> IdeResult<()> {
     Ok(())
 }
 
+/// A previous generator step may have left links in staging. Do not follow
+/// them when writing a template or IDE settings, even if generation fails.
+fn staged_file(project: &Path, rel: &Path) -> IdeResult<PathBuf> {
+    use std::path::Component;
+    let mut path = project.to_path_buf();
+    for component in rel.components() {
+        let name = match component {
+            Component::CurDir => continue,
+            Component::Normal(name) => name,
+            _ => return Err(IdeError::invalid(format!("generator file outside the project: {}", rel.display()))),
+        };
+        path.push(name);
+        match path.symlink_metadata() {
+            Ok(meta) => {
+                if !meta.is_dir() && !meta.is_file() {
+                    return Err(IdeError::invalid(format!("not a regular generator path: {}", path.display())));
+                }
+                #[cfg(unix)]
+                if meta.is_file() && std::os::unix::fs::MetadataExt::nlink(&meta) > 1 {
+                    return Err(IdeError::invalid(format!("linked generator file: {}", path.display())));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    Ok(path)
+}
+
 fn write_files(def: &Def, values: &Values, project: &Path) -> IdeResult<()> {
     for file in def.files.iter().filter(|f| f.applies(values)) {
         let rel = render(&file.path, values);
-        let rel = Path::new(&rel);
-        if rel.is_absolute() || rel.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
-            return Err(IdeError::internal(format!("generator file outside the project: {}", rel.display())));
-        }
-        let path = project.join(rel);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+        let path = staged_file(project, Path::new(&rel))?;
         std::fs::write(&path, render(&file.content, values))?;
         if file.executable {
             ide_tools::archive::make_executable(&path)?;
@@ -351,10 +370,9 @@ fn write_settings(def: &Def, values: &Values, project: &Path) -> IdeResult<()> {
     if table.is_empty() {
         return Ok(());
     }
-    let dir = project.join(".openidea");
-    std::fs::create_dir_all(&dir)?;
+    let path = staged_file(project, Path::new(".openidea/settings.toml"))?;
     let text = toml::to_string(&table).map_err(|e| IdeError::internal(e.to_string()))?;
-    std::fs::write(dir.join("settings.toml"), text)?;
+    std::fs::write(path, text)?;
     Ok(())
 }
 
@@ -438,12 +456,10 @@ pub(crate) fn create_with(
         return Err(IdeError::unavailable(format!("`{}`{need} is required to create this project", r.program)));
     }
 
-    let staging = Staging(location.join(format!(".{folder}.openidea-new-{}", std::process::id())));
-    let _ = std::fs::remove_dir_all(&staging.0);
-    std::fs::create_dir_all(&staging.0)?;
-    let project = staging.0.join(&folder);
+    let staging = tempfile::Builder::new().prefix(".openidea-new-").tempdir_in(&location)?;
+    let project = staging.path().join(&folder);
 
-    download_service(def, &values, &staging.0, &project, cancel, emit)?;
+    download_service(def, &values, staging.path(), &project, cancel, emit)?;
     let creates_dir = def.steps.iter().any(|s| s.cwd == Cwd::Parent && s.applies(&values));
     if !creates_dir {
         std::fs::create_dir_all(&project)?;
@@ -457,7 +473,7 @@ pub(crate) fn create_with(
         }
         run_step(step, &values, &project, &search, cancel, emit)?;
     }
-    if !project.is_dir() {
+    if !project.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
         return Err(IdeError::internal(format!("the generator did not create {}", project.display())));
     }
     if def.files.iter().any(|f| f.applies(&values)) {
@@ -465,6 +481,12 @@ pub(crate) fn create_with(
     }
     write_files(def, &values, &project)?;
     write_settings(def, &values, &project)?;
+    // Some CLIs unconditionally create a repository. Discard it only while still in staging.
+    let git_dir = project.join(".git");
+    if !(req.git && def.git) && git_dir.is_dir() {
+        std::fs::remove_dir_all(git_dir)?;
+    }
+    let staged = rollback::Staged::record(&project, cancel)?;
     if cancel.is_cancelled() {
         return Err(IdeError::cancelled());
     }
@@ -474,15 +496,22 @@ pub(crate) fn create_with(
     if was_empty_folder {
         std::fs::remove_dir(&target)?;
     }
-    std::fs::rename(&project, &target)?;
-    let finished = finish(def, req, &values, &target, &search, cancel, emit);
-    if finished.is_err() {
-        let _ = std::fs::remove_dir_all(&target);
+    if let Err(error) = std::fs::rename(&project, &target) {
         if was_empty_folder {
             let _ = std::fs::create_dir(&target);
         }
+        return Err(error.into());
     }
-    finished.map(|()| target)
+    if let Err(mut error) = finish(def, req, &values, &target, &search, cancel, emit) {
+        if let Some(kept) = staged.rollback(&target, was_empty_folder) {
+            // The dialog hides progress once creation has stopped. Keep the recovery path visible there.
+            let text = format!("Kept new or changed files in {}", kept.display());
+            error.message.push_str(&format!("\n{text}"));
+            emit(ScaffoldEvent::Line { text });
+        }
+        return Err(error);
+    }
+    Ok(target)
 }
 
 /// The `after` steps and the Git repository, in the project's final folder.
@@ -501,11 +530,7 @@ fn finish(
         }
         run_step(step, values, project, search, cancel, emit)?;
     }
-    let git_dir = project.join(".git");
-    if !(req.git && def.git) && git_dir.is_dir() {
-        // Some CLIs always create a repository.
-        std::fs::remove_dir_all(&git_dir)?;
-    } else if req.git && def.git && !git_dir.exists() {
+    if req.git && def.git && !project.join(".git").exists() {
         emit(ScaffoldEvent::Step { text: "Creating Git repository".into() });
         if let Err(e) = ide_vcs::init(project) {
             emit(ScaffoldEvent::Line { text: e.message.clone() });

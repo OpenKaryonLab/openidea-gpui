@@ -73,7 +73,10 @@ impl Git {
             Ok(result.map_err(|e| (e, created)))
         });
         cx.spawn(async move |this, cx| {
-            let result = task.await.map_err(|e| (e, None)).and_then(|r| r);
+            let result = match task.await {
+                Ok(result) => result,
+                Err(e) => Err((e, None)),
+            };
             this.update(cx, |this, cx| this.refresh(cx)).ok();
             result
         })

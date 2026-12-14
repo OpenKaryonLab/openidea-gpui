@@ -123,6 +123,70 @@ fn a_language_indent_is_what_reformat_code_asks_for(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn extra_python_paths_belong_to_the_interpreter_even_when_editing_a_project(cx: &mut TestAppContext) {
+    let mut rig = common::rig_with(cx, &[("a.txt", b"a\n")]);
+    let python = rig.project().join("interpreter");
+    std::fs::write(&python, "").unwrap();
+    let library = rig.dir.path().join("library");
+    std::fs::create_dir(&library).unwrap();
+    let key = python.to_string_lossy().into_owned();
+    apply_in(
+        &mut rig,
+        PageScope::Chosen,
+        &[
+            ("languages.python.interpreter", json!(key)),
+            ("languages.python.interpreterPaths", json!({(key): [library]})),
+            ("languages.python.hiddenInterpreters", json!(["other"])),
+        ],
+    );
+    let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    let settings = ide_host::ops::project::settings_get(&backend.host, &backend.window);
+    assert_eq!(ide_sdk::apply::interpreter_user_paths(&python, &settings), [library]);
+    assert_eq!(settings.languages.python.hidden_interpreters, ["other"]);
+    let local = std::fs::read_to_string(rig.project().join(".openidea/settings.toml")).unwrap();
+    assert!(local.contains("interpreter = "), "{local}");
+    assert!(!local.contains("interpreterPaths") && !local.contains("hiddenInterpreters"), "{local}");
+}
+
+#[gpui_kit::test]
+#[ignore = "needs python3 and basedpyright-langserver"]
+fn applying_an_interpreter_path_resolves_an_import_in_the_open_editor(cx: &mut TestAppContext) {
+    let mut rig = common::rig_with(
+        cx,
+        &[
+            ("pyproject.toml", b"[project]\nname = \"demo\"\nversion = \"0\"\n"),
+            ("main.py", b"import fancylib\n\nvalue: int = fancylib.greet()\n"),
+        ],
+    );
+    rig.trust();
+    let output =
+        std::process::Command::new("python3").args(["-c", "import sys; print(sys.executable)"]).output().unwrap();
+    assert!(output.status.success());
+    let python = String::from_utf8(output.stdout).unwrap().trim().to_owned();
+    let library = rig.dir.path().join("library");
+    std::fs::create_dir(&library).unwrap();
+    std::fs::write(library.join("fancylib.py"), "def greet() -> str:\n    return 'hello'\n").unwrap();
+    apply_in(&mut rig, PageScope::Chosen, &[("languages.python.interpreter", json!(python))]);
+    open(&mut rig, "main.py");
+    let file = rig.project().join("main.py");
+    let ws = rig.ws.clone();
+    rig.until("the missing import", |cx| {
+        ws.read_with(cx, |w, cx| {
+            w.intel().read(cx).diagnostics_for(&file).iter().any(|d| d.message.contains("fancylib"))
+        })
+    });
+    apply_in(&mut rig, PageScope::Chosen, &[("languages.python.interpreterPaths", json!({(python): [library]}))]);
+    // A fresh type error proves the new server analysed the library, even if diagnostics momentarily clear.
+    rig.until("basedpyright infers the return type from the added folder", |cx| {
+        ws.read_with(cx, |w, cx| {
+            let issues = w.intel().read(cx).diagnostics_for(&file);
+            issues.iter().any(|d| d.message.contains("str") && d.message.contains("int"))
+                && !issues.iter().any(|d| d.message.contains("fancylib"))
+        })
+    });
+}
+
+#[gpui_kit::test]
 fn an_unset_override_is_removed_not_stored_as_zero(cx: &mut TestAppContext) {
     let mut rig = common::rig_with(cx, &[("a.txt", b"a\n")]);
     apply(&mut rig, &[("editor.codeStyle.languages.kotlin.indent", json!(2))]);
@@ -209,8 +273,14 @@ fn a_project_map_edit_does_not_copy_the_user_entries_into_the_project_file(cx: &
     apply(&mut rig, &[("terminal.env", json!({"TOKEN": "secret", "SHARED": "1"}))]);
     let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
     let own = json!({"SHARED": "1"}).to_string();
-    ide_host::ops::project::settings_set(&backend.host, &backend.window, ide_workspace::SettingsScope::Project, "terminal.env".into(), own)
-        .unwrap();
+    ide_host::ops::project::settings_set(
+        &backend.host,
+        &backend.window,
+        ide_workspace::SettingsScope::Project,
+        "terminal.env".into(),
+        own,
+    )
+    .unwrap();
     let draft = draft(&mut rig);
     let shown = rig.cx.update(|_, cx| draft.read(cx).get("terminal.env", PageScope::Chosen));
     assert_eq!(shown, json!({"TOKEN": "secret", "SHARED": "1"}));
@@ -297,18 +367,16 @@ fn a_todo_pattern_of_the_settings_shows_its_matches_in_the_todo_window(cx: &mut 
     let mut rig = common::rig_with(cx, &[("a.rs", b"// TODO: one\n// NOTE: two\n")]);
     let (backend, editors) = rig.ws.read_with(&rig.cx, |w, _| (w.backend().clone(), w.editors().clone()));
     let panel = rig.cx.update(|window, cx| cx.new(|cx| ide_gpui::todo::TodoPanel::new(backend, editors, window, cx)));
-    let scan = |rig: &mut common::Rig| {
+    let scan_keywords = |rig: &mut common::Rig| {
         rig.cx.update(|_, cx| panel.update(cx, |p, cx| p.refresh(cx)));
         let p = panel.clone();
         rig.until("the scan", move |cx| p.read_with(cx, |p, _| !p.running()));
-        panel.read_with(&rig.cx, |p, cx| p.shown(cx))
-    };
-    let keywords = |shown: Vec<(String, Vec<(u32, String, String)>)>| {
+        let shown = panel.read_with(&rig.cx, |p, cx| p.shown(cx));
         shown.into_iter().flat_map(|(_, items)| items.into_iter().map(|i| i.1)).collect::<Vec<_>>()
     };
-    assert_eq!(keywords(scan(&mut rig)), vec!["TODO"]);
+    assert_eq!(scan_keywords(&mut rig), vec!["TODO"]);
     apply(&mut rig, &[("todo.patterns", json!([{ "pattern": "\\bNOTE\\b", "icon": "info" }]))]);
-    assert_eq!(keywords(scan(&mut rig)), vec!["NOTE"]);
+    assert_eq!(scan_keywords(&mut rig), vec!["NOTE"]);
 }
 
 #[gpui_kit::test]
@@ -365,4 +433,125 @@ fn switching_tabs_saves_the_edited_file_only_with_save_on_tab_switch(cx: &mut Te
     rig.cx.run_until_parked();
     assert!(c.read_with(&rig.cx, |v, _| v.is_dirty()), "c.txt keeps its edit unsaved");
     assert_eq!(std::fs::read_to_string(rig.project().join("c.txt")).unwrap(), "c\n");
+}
+
+#[gpui_kit::test]
+fn shell_integration_is_opt_in_for_new_terminal_tabs(cx: &mut TestAppContext) {
+    let mut rig = common::rig_with(cx, &[]);
+    let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    let root = rig.project();
+    let tab = || ide_gpui::term::tab_options(&backend.effective().terminal, &root, None, None, 80, 24);
+    let config = rig.dir.path().join("config");
+    let persisted = || ide_workspace::SettingsStore::load(&config, Some(&root)).effective().terminal.shell_integration;
+    let first = tab();
+    assert!(!first.shell_integration && !persisted());
+    apply(&mut rig, &[("terminal.shellIntegration", json!(true))]);
+    assert!(tab().shell_integration && persisted());
+    assert!(!first.shell_integration);
+    apply(&mut rig, &[("terminal.shellIntegration", json!(false))]);
+    assert!(!tab().shell_integration && !persisted());
+}
+
+#[gpui_kit::test]
+fn choosing_xcode_restarts_sourcekit_and_sets_the_project_developer_dir(cx: &mut TestAppContext) {
+    // The same protocol as the real server, without requiring a particular Xcode installation.
+    let (mut rig, log) = common::rig_fake_with(cx, &[("main.fk", b"let x = 0\n")], |root| {
+        let language = root.parent().unwrap().join("config/languages/fake.toml");
+        let config = std::fs::read_to_string(&language).unwrap().replace("fake-ls", "sourcekit-lsp");
+        std::fs::write(language, config).unwrap();
+    });
+    let pages = rig.cx.update(|_, cx| ide_gpui::settings::pages(cx));
+    let swift = pages.iter().find(|page| page.id == "languages.swift").unwrap();
+    let key = "languages.swift.xcode";
+    assert!(swift.keys().iter().any(|k| k == key));
+    open(&mut rig, "main.fk");
+    let opens = || {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.starts_with("textDocument/didOpen "))
+            .count()
+    };
+    rig.until("sourcekit-lsp opened the document", |_| opens() == 1);
+    let app = "/Applications/Xcode-Beta.app";
+    apply_in(&mut rig, PageScope::Chosen, &[(key, json!(app))]);
+    rig.until("sourcekit-lsp reopened the document", |_| opens() >= 2);
+    let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    let project = backend.host.project(&backend.window).unwrap();
+    assert_eq!(project.settings.effective().languages.swift.xcode, app);
+    let developer_dir = || {
+        ide_core::project_env::for_dir(&project.root)
+            .iter()
+            .find(|(k, _)| k == "DEVELOPER_DIR")
+            .and_then(|(_, v)| v.clone())
+    };
+    assert_eq!(developer_dir(), Some(Path::new(app).join("Contents/Developer").into_os_string()));
+    apply_in(&mut rig, PageScope::Chosen, &[(key, json!(""))]);
+    rig.until("the default Xcode", |_| opens() >= 3 && developer_dir().is_none());
+}
+
+fn debugger_launches(cx: &mut TestAppContext) -> Vec<Json> {
+    let mut launches = Vec::new();
+    let mut rig = common::rig(cx);
+    for enabled in [false, true] {
+        apply_in(
+            &mut rig,
+            PageScope::Global,
+            &[
+                ("debugger.stepping.skipClassesEnabled", json!(enabled)),
+                ("debugger.stepping.skipClasses", json!(["Worker"])),
+            ],
+        );
+        let settings = rig.ws.read_with(&rig.cx, |w, _| w.backend().effective());
+        let mut launch = ide_dap::LaunchConfig {
+            name: "Example".into(),
+            adapter: "java-debug".into(),
+            request: "launch".into(),
+            program: None,
+            args: Vec::new(),
+            cwd: None,
+            env: Default::default(),
+            extra_json: None,
+        };
+        ide_gpui::python::apply_debugger_settings(&mut launch, &settings.debugger);
+        let args: Json = serde_json::from_str(launch.extra_json.as_deref().unwrap()).unwrap();
+        assert_eq!(args["stepFilters"]["skipClasses"], if enabled { json!(["Worker"]) } else { json!([]) });
+        launches.push(args);
+    }
+    launches
+}
+
+#[gpui_kit::test]
+fn debugger_filters_applied_on_the_settings_page_reach_the_next_java_launch(cx: &mut TestAppContext) {
+    assert_eq!(debugger_launches(cx).len(), 2);
+}
+
+#[gpui_kit::test]
+#[ignore = "requires python3, a JDK, OPENIDEA_TEST_JDTLS and OPENIDEA_TEST_JAVA_DEBUG"]
+fn java_step_into_skips_only_the_class_filtered_on_the_settings_page(cx: &mut TestAppContext) {
+    let launches = debugger_launches(cx);
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/java_step_filters.py");
+    let result = std::process::Command::new("python3")
+        .arg("-I")
+        .arg(fixture)
+        .arg(std::env::var_os("OPENIDEA_TEST_JDTLS").expect("JDT LS home"))
+        .arg(std::env::var_os("OPENIDEA_TEST_JAVA_DEBUG").expect("java-debug bundle"))
+        .arg(serde_json::to_string(&launches).unwrap())
+        .status()
+        .unwrap();
+    assert!(result.success());
+}
+
+#[gpui_kit::test]
+fn adding_jdk_homes_in_a_project_updates_the_global_sdk_registry(cx: &mut TestAppContext) {
+    let mut rig = common::rig(cx);
+    let home = rig.dir.path().join("local jdk");
+    std::fs::create_dir(&home).unwrap();
+    let value = json!([home]);
+    apply_in(&mut rig, PageScope::Chosen, &[("languages.java.addedJdks", value)]);
+    let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    let global = ide_host::ops::project::settings_get_global(&backend.host);
+    assert_eq!(global.languages.java.added_jdks, [home.to_string_lossy().into_owned()]);
+    let local = std::fs::read_to_string(rig.project().join(".openidea/settings.toml")).unwrap_or_default();
+    assert!(!local.contains("addedJdks"));
 }

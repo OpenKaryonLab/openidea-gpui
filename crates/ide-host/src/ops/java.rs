@@ -931,7 +931,8 @@ fn append_unique_class_paths(class_paths: &mut Vec<String>, entries: impl IntoIt
 /// jdtls lists a Gradle module as its `build/eclipse/*` folder (absolute, or `/<name>/build/eclipse/*`), which holds
 /// Java classes only; the module runs from the output Gradle's build wrote.
 fn gradle_outputs_for_eclipse(entries: Vec<String>, root: &Path, model: &BuildModel) -> Vec<String> {
-    let modules: Vec<PathBuf> = model.gradle.iter().flat_map(|g| g.projects.iter().map(|p| root.join(&p.dir))).collect();
+    let modules: Vec<PathBuf> =
+        model.gradle.iter().flat_map(|g| g.projects.iter().map(|p| root.join(&p.dir))).collect();
     entries
         .into_iter()
         .flat_map(|entry| {

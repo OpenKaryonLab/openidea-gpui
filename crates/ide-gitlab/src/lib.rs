@@ -20,7 +20,7 @@ mod trace;
 
 pub use account::{Account, AccountList, AuthMethod, Credential, pick_account};
 pub use api::*;
-pub use client::{Client, Connection, normalize_server, repository_url_on};
+pub use client::{Client, Connection, ca_roots, normalize_server, repository_url_on};
 pub use links::{RefKind, Reference, find_references, reference_project, reference_url};
 pub use model::*;
 pub use remote::{GitLabRemote, parse_remote, project_web_url};

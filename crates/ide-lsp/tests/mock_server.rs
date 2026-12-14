@@ -2833,7 +2833,10 @@ async fn closing_drops_the_problems_of_a_text_the_server_never_answered_only() {
     let diag = json!({ "range": {"start":{"line":0,"character":4},"end":{"line":0,"character":10}}, "severity": 2, "message": "unused" });
     let publish = |version: Option<u32>| {
         s.peer()
-            .notify("textDocument/publishDiagnostics", json!({ "uri": uri_of(&path), "version": version, "diagnostics": [diag] }))
+            .notify(
+                "textDocument/publishDiagnostics",
+                json!({ "uri": uri_of(&path), "version": version, "diagnostics": [diag] }),
+            )
             .unwrap()
     };
     let last = |h: &Harness| {

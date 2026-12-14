@@ -390,6 +390,25 @@ fn attached_member_trust_is_required_after_restart_and_revocation() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restricted_project_cannot_probe_a_new_project_interpreter() {
+    use ide_host::ops::scaffold::scaffold_requirements;
+    let tmp = tempfile::tempdir().unwrap();
+    let host = host(&tmp.path().join("app"), false);
+    let root = tmp.path().join("untrusted");
+    std::fs::create_dir(&root).unwrap();
+    assert!(!host.open_project("main", &root).unwrap().is_trusted());
+    let values = ide_scaffold::Values::from([
+        ("environment".into(), "venv".into()),
+        ("interpreter".into(), root.join("python").to_string_lossy().into_owned()),
+    ]);
+    assert!(scaffold_requirements(&host, "main", "python".into(), values).await.is_err());
+    let values = ide_scaffold::Values::from([("environment".into(), "venv".into())]);
+    let found = scaffold_requirements(&host, "welcome", "python".into(), values).await.unwrap();
+    assert!(found.iter().any(|req| req.program == "python3"));
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_project_created_with_new_project_is_trusted() {
     let tmp = tempfile::tempdir().unwrap();
     let host = host(&tmp.path().join("app"), false);

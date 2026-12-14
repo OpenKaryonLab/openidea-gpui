@@ -212,11 +212,11 @@ pub fn find_source(root: &Path, class: &str, file: Option<&str>) -> Option<PathB
     let declares = |text: &str| {
         text.contains(&format!("@file:JvmName(\"{outer}\")"))
             || ["class", "object", "interface"].iter().any(|k| {
-            text.match_indices(&format!("{k} {outer}")).any(|(i, m)| {
-                let after = text[i + m.len()..].chars().next();
-                !after.is_some_and(|c| c.is_alphanumeric() || c == '_')
+                text.match_indices(&format!("{k} {outer}")).any(|(i, m)| {
+                    let after = text[i + m.len()..].chars().next();
+                    !after.is_some_and(|c| c.is_alphanumeric() || c == '_')
+                })
             })
-        })
     };
     kotlin.sort();
     if let Some(file) = facade.and_then(|f| kotlin.iter().find(|p| p.file_name().is_some_and(|n| *n == *f)).cloned()) {
@@ -317,6 +317,19 @@ fn expandable(v: &JvmValue) -> bool {
 }
 
 impl Memory {
+    pub(super) fn live_objects(&self, id: DebugSessionId) -> Vec<(JvmObjectRef, String)> {
+        let Some(instances) = self.instances.as_ref().filter(|_| self.session == Some(id)) else { return Vec::new() };
+        instances
+            .rows
+            .iter()
+            .filter(|r| r.depth == 0)
+            .filter_map(|r| {
+                let id = r.value.object_id()?;
+                Some((JvmObjectRef { generation: instances.generation, id }, value_text(&r.value)))
+            })
+            .collect()
+    }
+
     fn reset(&mut self, session: Option<DebugSessionId>) {
         *self = Self { visible: self.visible, session, ..Self::default() };
     }
@@ -428,7 +441,12 @@ impl Debugger {
     /// A stop while the Memory tab shows: the counts and the open instances are read again.
     pub(super) fn heap_on_stop(&mut self, id: DebugSessionId, cx: &mut Context<Self>) {
         self.sync_heap();
-        if self.heap.session != Some(id) || !self.heap.visible || !self.has_heap() {
+        if self.heap.session != Some(id) || !self.has_heap() {
+            return;
+        }
+        if !self.heap.visible {
+            // A breakpoint's object picker must never offer the previous stop's handles.
+            self.heap.instances = None;
             return;
         }
         self.load_classes(cx);
@@ -607,12 +625,8 @@ impl Debugger {
         let Some(inst) = self.heap.instances.as_mut() else { return };
         // Rows opened meanwhile may have moved the object's row: look for it from where it was.
         let waiting = |r: &Inst| r.open && r.loading && r.value.object_id() == Some(object);
-        let Some(row) = inst
-            .rows
-            .get(row)
-            .filter(|r| waiting(r))
-            .map(|_| row)
-            .or_else(|| inst.rows.iter().position(waiting))
+        let Some(row) =
+            inst.rows.get(row).filter(|r| waiting(r)).map(|_| row).or_else(|| inst.rows.iter().position(waiting))
         else {
             return;
         };
@@ -901,13 +915,8 @@ impl DebugPanel {
             .flex_col()
             .on_key_down(cx.listener(move |this, e: &KeyDownEvent, _, cx| {
                 let names: Vec<&str> = keys_rows.iter().map(|r| r.name.as_str()).collect();
-                let at = this
-                    .debugger
-                    .read(cx)
-                    .heap()
-                    .selected
-                    .as_deref()
-                    .and_then(|s| names.iter().position(|n| *n == s));
+                let at =
+                    this.debugger.read(cx).heap().selected.as_deref().and_then(|s| names.iter().position(|n| *n == s));
                 let next = match e.keystroke.key.as_str() {
                     "down" => at.map_or(0, |i| (i + 1).min(names.len().saturating_sub(1))),
                     "up" => at.map_or(0, |i| i.saturating_sub(1)),

@@ -1460,6 +1460,8 @@ pub fn init(cx: &mut App) {
         return;
     }
     crate::icons::register_fonts(cx);
+    let locale = crate::backend::Backend::appearance(cx).map(|a| a.locale).unwrap_or_default();
+    crate::locale::set(&locale);
     let setting = saved(cx);
     let (id, red_green) =
         (setting.theme_id(cx.window_appearance() == gpui_kit::WindowAppearance::Dark), setting.red_green);
@@ -1598,9 +1600,15 @@ mod tests {
         COMPACT.set(true);
         assert_eq!((metrics::header(), metrics::row(), metrics::tab()), (px(32.), px(22.), px(24.)));
         assert_eq!((metrics::titlebar(), metrics::statusbar()), (px(32.), px(24.)));
-        assert_eq!((metrics::island_radius(), metrics::TAB_RADIUS, metrics::control_radius()), (px(8.), px(6.), px(3.)));
+        assert_eq!(
+            (metrics::island_radius(), metrics::TAB_RADIUS, metrics::control_radius()),
+            (px(8.), px(6.), px(3.))
+        );
         assert_eq!(metrics::toolbar_button_radius(), px(4.));
-        assert_eq!((metrics::toolbar_widget(), metrics::control(), metrics::stripe_button()), (px(26.), px(24.), px(24.)));
+        assert_eq!(
+            (metrics::toolbar_widget(), metrics::control(), metrics::stripe_button()),
+            (px(26.), px(24.), px(24.))
+        );
         assert_eq!(metrics::titlebar_button(), px(26.));
         COMPACT.set(false);
         assert!(!Setting::default().compact_mode);

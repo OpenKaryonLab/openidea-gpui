@@ -283,8 +283,7 @@ fn share_continues_with_the_created_repository_after_a_failed_push(cx: &mut Test
         git_cli(dir, &["commit", "-q", "-m", "first"]);
         let hook = dir.join(".git/hooks/pre-push");
         std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        common::make_executable(&hook);
     });
     let gh = alice_gh(&rig);
     rig.trust();
@@ -411,4 +410,227 @@ fn closing_share_while_the_files_load_removes_the_repository_it_made(cx: &mut Te
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     assert!(!git.exists(), "the repository made for the list is removed");
+}
+
+#[gpui_kit::test]
+fn issues_filter_pull_requests_and_manage_only_the_selected_remote(cx: &mut TestAppContext) {
+    fn click(rig: &mut Rig, selector: &'static str) {
+        rig.cx.update(|window, _| window.refresh());
+        rig.cx.run_until_parked();
+        let at = rig.cx.debug_bounds(selector).unwrap_or_else(|| panic!("missing {selector}")).center();
+        rig.cx.simulate_click(at, gpui_kit::Modifiers::none());
+        rig.cx.run_until_parked();
+    }
+
+    let mut rig = github_project(cx);
+    git_cli(&rig.project(), &["remote", "add", "upstream", "https://github.com/test/readonly.git"]);
+    let mut state = two_accounts();
+    state["access"]["alice"] = serde_json::json!(["me/app", "test/readonly"]);
+    state["read_only"] = serde_json::json!(["test/readonly"]);
+    let mut items = vec![serde_json::json!({"pull_request":{}}); 100];
+    items.push(serde_json::json!({"number":7, "title":"Found on second page", "body":"A description", "state":"open"}));
+    state["issues"] = serde_json::json!({"me/app":items});
+    state["comments"] = serde_json::json!({"7":[{"body":"A comment", "user":{"login":"alice"}}]});
+    let gh = fake_gh(rig.dir.path(), state);
+    let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    let page = rig.cx.update(|window, cx| ide_gpui::github::issues::open(backend, window, cx));
+    let wait = |rig: &mut Rig| {
+        rig.until("GitHub issues", |cx| page.read_with(cx, |p, _| !p.busy()));
+        assert_eq!(page.read_with(&rig.cx, |p, _| p.error().map(str::to_owned)), None);
+        rig.cx.run_until_parked();
+    };
+    wait(&mut rig);
+    assert_eq!(page.read_with(&rig.cx, |p, _| p.numbers()), [7]);
+    click(&mut rig, "issue-row-7");
+    wait(&mut rig);
+    assert!(page.read_with(&rig.cx, |p, _| p.comments()[0]["body"] == "A comment"));
+    click(&mut rig, "issues-new");
+    click(&mut rig, "issue-title");
+    rig.cx.simulate_input("Trial");
+    click(&mut rig, "issue-send");
+    wait(&mut rig);
+    assert_eq!(gh.read()["issues"]["me/app"][0]["title"], "Trial");
+    click(&mut rig, "issue-comment");
+    click(&mut rig, "issue-body");
+    rig.cx.simulate_input("Reply");
+    click(&mut rig, "issue-send");
+    wait(&mut rig);
+    assert_eq!(gh.read()["comments"]["102"][0]["body"], "Reply");
+    for state in ["closed", "open"] {
+        click(&mut rig, "issue-state");
+        wait(&mut rig);
+        assert_eq!(gh.read()["issues"]["me/app"][0]["state"], state);
+    }
+    click(&mut rig, "issue-remote-1");
+    wait(&mut rig);
+    assert!(page.read_with(&rig.cx, |p, _| !p.writable() && p.comments().is_empty() && p.numbers().is_empty()));
+}
+
+fn issues_page(
+    rig: &mut Rig,
+    state: serde_json::Value,
+) -> (gpui_kit::Entity<ide_gpui::github::issues::Issues>, common::gh::FakeGh) {
+    let gh = fake_gh(rig.dir.path(), state);
+    let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    let page = rig.cx.update(|window, cx| ide_gpui::github::issues::open(backend, window, cx));
+    wait_for_issues(rig, &page);
+    (page, gh)
+}
+
+fn wait_for_issues(rig: &mut Rig, page: &gpui_kit::Entity<ide_gpui::github::issues::Issues>) {
+    rig.until("GitHub issues", |cx| page.read_with(cx, |p, _| !p.busy()));
+    assert_eq!(page.read_with(&rig.cx, |p, _| p.error().map(str::to_owned)), None);
+    rig.cx.run_until_parked();
+}
+
+fn click_issues(rig: &mut Rig, selector: &'static str) {
+    rig.cx.update(|window, _| window.refresh());
+    rig.cx.run_until_parked();
+    let at = rig.cx.debug_bounds(selector).unwrap_or_else(|| panic!("missing {selector}")).center();
+    rig.cx.simulate_click(at, gpui_kit::Modifiers::none());
+    rig.cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn enter_keeps_the_issues_dialog_open_and_closing_it_asks_before_dropping_a_draft(cx: &mut TestAppContext) {
+    let mut rig = github_project(cx);
+    let mut state = two_accounts();
+    state["issues"] = serde_json::json!({"me/app": [{"number":1, "title":"One", "body":"", "state":"open"}]});
+    let (_page, gh) = issues_page(&mut rig, state);
+    let open = |rig: &mut Rig| rig.cx.update(|window, cx| window.has_active_dialog(cx));
+    click_issues(&mut rig, "issues-new");
+    click_issues(&mut rig, "issue-title");
+    rig.cx.simulate_input("Draft");
+    rig.cx.simulate_keystrokes("enter");
+    rig.cx.run_until_parked();
+    assert!(open(&mut rig), "Enter in the title field keeps the dialog");
+    assert_eq!(gh.read()["issues"]["me/app"].as_array().unwrap().len(), 1, "nothing was sent");
+    rig.cx.simulate_keystrokes("escape");
+    rig.cx.run_until_parked();
+    assert!(open(&mut rig) && rig.cx.debug_bounds("dialog-1").is_some(), "closing with a draft asks first");
+    rig.cx.simulate_keystrokes("escape");
+    rig.cx.run_until_parked();
+    assert!(open(&mut rig), "Keep Editing leaves the issues open");
+    rig.cx.simulate_keystrokes("escape");
+    rig.cx.run_until_parked();
+    rig.cx.simulate_keystrokes("enter");
+    rig.cx.run_until_parked();
+    assert!(!open(&mut rig), "Discard closes the issues");
+}
+
+#[gpui_kit::test]
+fn issues_load_one_page_of_the_chosen_state_at_a_time(cx: &mut TestAppContext) {
+    let mut rig = github_project(cx);
+    let mut state = two_accounts();
+    let mut items: Vec<_> = (1..=150)
+        .rev()
+        .map(|n| serde_json::json!({"number":n, "title":format!("Issue {n}"), "body":"", "state":"open"}))
+        .collect();
+    items.push(serde_json::json!({"number":200, "title":"Old", "body":"", "state":"closed"}));
+    state["issues"] = serde_json::json!({"me/app": items});
+    let (page, gh) = issues_page(&mut rig, state);
+    let lists = |gh: &common::gh::FakeGh| {
+        let calls = gh.read()["calls"].as_array().unwrap().clone();
+        calls
+            .iter()
+            .map(|c| c["args"].as_array().unwrap().iter().filter_map(|a| a.as_str()).collect::<Vec<_>>().join(" "))
+            .filter(|a| a.contains("/issues?"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(page.read_with(&rig.cx, |p, _| p.numbers().len()), 100);
+    assert!(page.read_with(&rig.cx, |p, _| p.has_more()));
+    let first = lists(&gh);
+    assert!(first.len() == 1 && first[0].contains("state=open"), "{first:?}");
+    click_issues(&mut rig, "issues-more");
+    wait_for_issues(&mut rig, &page);
+    assert_eq!(page.read_with(&rig.cx, |p, _| p.numbers().len()), 150);
+    assert!(!page.read_with(&rig.cx, |p, _| p.has_more()));
+    click_issues(&mut rig, "issues-state-closed");
+    wait_for_issues(&mut rig, &page);
+    assert_eq!(page.read_with(&rig.cx, |p, _| p.numbers()), [200]);
+    assert!(lists(&gh).last().unwrap().contains("state=closed"));
+}
+
+#[gpui_kit::test]
+fn a_public_repository_takes_new_issues_without_triage_access_but_keeps_their_state(cx: &mut TestAppContext) {
+    let mut rig = github_project(cx);
+    let mut state = two_accounts();
+    state["read_only"] = serde_json::json!(["me/app"]);
+    state["public"] = serde_json::json!(["me/app"]);
+    state["issues"] = serde_json::json!({"me/app": [{"number":1, "title":"One", "body":"", "state":"open"}]});
+    let (page, gh) = issues_page(&mut rig, state);
+    assert!(page.read_with(&rig.cx, |p, _| p.writable() && !p.can_triage()));
+    click_issues(&mut rig, "issues-new");
+    click_issues(&mut rig, "issue-title");
+    rig.cx.simulate_input("Public");
+    click_issues(&mut rig, "issue-send");
+    wait_for_issues(&mut rig, &page);
+    assert_eq!(gh.read()["issues"]["me/app"][0]["title"], "Public");
+    click_issues(&mut rig, "issue-state");
+    wait_for_issues(&mut rig, &page);
+    assert_eq!(gh.read()["issues"]["me/app"][0]["state"], "open", "closing needs triage access");
+}
+
+#[gpui_kit::test]
+fn the_issue_search_asks_github_for_issues_that_are_not_loaded(cx: &mut TestAppContext) {
+    let mut rig = github_project(cx);
+    let mut state = two_accounts();
+    let items: Vec<_> = (1..=150)
+        .rev()
+        .map(|n| {
+            let title = if n == 30 { "Needle in the haystack".to_owned() } else { format!("Issue {n}") };
+            serde_json::json!({"number":n, "title":title, "body":"", "state":"open"})
+        })
+        .collect();
+    state["issues"] = serde_json::json!({"me/app": items});
+    let (page, gh) = issues_page(&mut rig, state);
+    assert_eq!(page.read_with(&rig.cx, |p, _| p.numbers().len()), 100);
+    click_issues(&mut rig, "issues-search");
+    rig.cx.simulate_input("#12");
+    rig.cx.run_until_parked();
+    assert!(rig.cx.debug_bounds("issues-search-hint").is_some(), "the field says Enter searches GitHub");
+    rig.cx.simulate_keystrokes("enter");
+    wait_for_issues(&mut rig, &page);
+    assert_eq!(page.read_with(&rig.cx, |p, _| p.numbers()), [12]);
+    rig.cx.simulate_input("34");
+    rig.cx.simulate_keystrokes("enter");
+    wait_for_issues(&mut rig, &page);
+    assert!(page.read_with(&rig.cx, |p, _| p.numbers().is_empty()), "no issue #1234");
+    for _ in 0..5 {
+        rig.cx.simulate_keystrokes("backspace");
+    }
+    wait_for_issues(&mut rig, &page);
+    rig.cx.simulate_input("needle");
+    rig.cx.simulate_keystrokes("enter");
+    wait_for_issues(&mut rig, &page);
+    assert_eq!(page.read_with(&rig.cx, |p, _| p.numbers()), [30]);
+    assert!(gh.read()["searches"][0].as_str().unwrap().contains("repo:me/app is:issue state:open needle"));
+    for _ in 0..6 {
+        rig.cx.simulate_keystrokes("backspace");
+    }
+    wait_for_issues(&mut rig, &page);
+    assert_eq!(page.read_with(&rig.cx, |p, _| p.numbers().len()), 100, "an empty field lists the issues again");
+}
+
+#[gpui_kit::test]
+fn load_more_after_closing_a_loaded_issue_skips_no_issue(cx: &mut TestAppContext) {
+    let mut rig = github_project(cx);
+    let mut state = two_accounts();
+    let items: Vec<_> = (1..=150)
+        .rev()
+        .map(|n| serde_json::json!({"number":n, "title":format!("Issue {n}"), "body":"", "state":"open"}))
+        .collect();
+    state["issues"] = serde_json::json!({"me/app": items});
+    let (page, _gh) = issues_page(&mut rig, state);
+    click_issues(&mut rig, "issue-row-150");
+    wait_for_issues(&mut rig, &page);
+    click_issues(&mut rig, "issue-state");
+    wait_for_issues(&mut rig, &page);
+    while page.read_with(&rig.cx, |p, _| p.has_more()) {
+        click_issues(&mut rig, "issues-more");
+        wait_for_issues(&mut rig, &page);
+    }
+    let mut numbers = page.read_with(&rig.cx, |p, _| p.numbers());
+    numbers.sort_unstable();
+    assert_eq!(numbers, (1..=150).collect::<Vec<_>>());
 }

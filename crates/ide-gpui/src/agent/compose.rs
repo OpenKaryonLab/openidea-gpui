@@ -105,6 +105,16 @@ impl AgentPanel {
         let call = self
             .backend
             .call(cx, move |host, w| async move { ops::nav::find_files(&host, &w, query, FILE_LIMIT).await });
+        #[cfg(feature = "test-support")]
+        let call = match self.file_completion_gate.take() {
+            Some((ready, release)) => cx.spawn(async move |_, _| {
+                let result = call.await;
+                ready.send(()).ok();
+                release.await.ok();
+                result
+            }),
+            None => call,
+        };
         self.after(
             call,
             move |this, found: Vec<ide_index::FileMatch>, cx| {
@@ -307,7 +317,11 @@ impl AgentPanel {
         NewAgentTask {
             prompt,
             provider,
-            config: self.new_config.iter().map(|(id, value)| AgentConfigChoice { id: id.clone(), value: value.clone() }).collect(),
+            config: self
+                .new_config
+                .iter()
+                .map(|(id, value)| AgentConfigChoice { id: id.clone(), value: value.clone() })
+                .collect(),
             isolation: self.isolation,
             base: (self.isolation == Isolation::Worktree).then(|| self.base.clone()).flatten(),
             skill_overrides: self.new_skills.clone(),

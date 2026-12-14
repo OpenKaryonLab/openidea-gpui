@@ -13,6 +13,14 @@ pub(super) fn pages(cx: &App) -> Vec<PageSpec> {
     let font = crate::backend::Backend::appearance(cx).map(|a| a.ui_font_family).unwrap_or_default();
     let fonts = super::font_families(cx, &[crate::theme::UI_FONT, &font]);
     vec![
+        PageSpec::new("appearance.language", groups::APPEARANCE, "Language and Region")
+            .order(1)
+            .keywords(&["locale", "language", "region", "English", "Русский", "Язык"])
+            .section(Section::plain(vec![Opt::select(
+                "appearance.locale",
+                "Interface language",
+                &[("en", "English"), ("ru", "Русский")],
+            )])),
         PageSpec::new("appearance", groups::APPEARANCE, "Appearance")
             .order(0)
             .keywords(&["look and feel", "ui", "theme"])
@@ -57,7 +65,7 @@ pub(super) fn pages(cx: &App) -> Vec<PageSpec> {
                         div()
                             .child(
                                 Button::new("settings-toolbar-reset")
-                                    .label("Restore Default Toolbar")
+                                    .label(crate::locale::text("Restore Default Toolbar"))
                                     .small()
                                     .ghost()
                                     .disabled(!custom)

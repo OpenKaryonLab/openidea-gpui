@@ -2,6 +2,7 @@
 //! `src/features/run/links.ts`. Columns are char indexes of the scanned line; lines and columns of a target are 1-based as printed.
 
 use regex::Regex;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -248,11 +249,23 @@ pub fn find_links(text: &str) -> Vec<Link> {
     links
 }
 
-/// `path` joined onto `base`, `.` and `..` resolved; an absolute path (or `file://`) stays.
-pub fn join_path(base: &str, path: &str) -> String {
-    let p = path.replace('\\', "/");
-    let p = p.strip_prefix("file://").unwrap_or(&p);
-    let full = if p.starts_with('/') { p.to_owned() } else { format!("{}/{p}", base.trim_end_matches('/')) };
+/// `path` joined onto `base`, `.` and `..` resolved; an absolute path (or `file://`) stays. `\` in `path` is a
+/// separator too, as tools on Windows print it; there a drive (`C:`) or a share (`\\host\share`) starts a path.
+pub fn join_path(base: &Path, path: &str) -> PathBuf {
+    PathBuf::from(join(&base.to_string_lossy(), path, cfg!(windows)))
+}
+
+fn join(base: &str, path: &str, windows: bool) -> String {
+    let path = path.replace('\\', "/");
+    let path = path.strip_prefix("file://").unwrap_or(&path);
+    let base = if windows { base.replace('\\', "/") } else { base.to_owned() };
+    let (base_prefix, _, base_rest) = root(&base, windows);
+    let (prefix, rooted, rest) = root(path, windows);
+    let (prefix, full) = match (rooted, prefix) {
+        (false, _) => (base_prefix, format!("{base_rest}/{rest}")),
+        (true, "") => (base_prefix, rest.to_owned()),
+        (true, prefix) => (prefix, rest.to_owned()),
+    };
     let mut out: Vec<&str> = Vec::new();
     for seg in full.split('/') {
         match seg {
@@ -263,7 +276,41 @@ pub fn join_path(base: &str, path: &str) -> String {
             s => out.push(s),
         }
     }
-    format!("/{}", out.join("/"))
+    let sep = if windows { "\\" } else { "/" };
+    format!("{}{sep}{}", prefix.replace('/', sep), out.join(sep))
+}
+
+/// The prefix of the `/`-separated `path` (on Windows its drive `C:` or share `//host/share`), whether it is rooted,
+/// and the rest after the root.
+fn root(path: &str, windows: bool) -> (&str, bool, &str) {
+    if windows {
+        // `/C:/x`, the path of a `file:///C:/x` URI
+        let path = path.strip_prefix('/').filter(|p| is_drive(p)).unwrap_or(path);
+        if let Some(unc) = path.strip_prefix("//") {
+            let end = unc.match_indices('/').nth(1).map_or(unc.len(), |(i, _)| i);
+            return (&path[..2 + end], true, &unc[end..]);
+        }
+        if is_drive(path) {
+            return (&path[..2], true, &path[2..]);
+        }
+    }
+    match path.strip_prefix('/') {
+        Some(rest) => ("", true, rest),
+        None => ("", false, path),
+    }
+}
+
+fn is_drive(path: &str) -> bool {
+    let b = path.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+/// Of `paths`, the files named as `target` ends, the one whose folders `target` names too, else the first. Folders
+/// are compared with `/`, whichever separator the paths and the tool use.
+pub fn best_match(paths: Vec<PathBuf>, target: &str) -> Option<PathBuf> {
+    let suffix = target.replace('\\', "/");
+    let named = paths.iter().position(|p| p.to_string_lossy().replace('\\', "/").ends_with(&suffix));
+    paths.into_iter().nth(named.unwrap_or(0))
 }
 
 #[cfg(test)]
@@ -313,7 +360,40 @@ mod tests {
 
     #[test]
     fn paths_are_joined_and_normalised() {
-        assert_eq!(join_path("/p/q/", "../r/./a.rs"), "/p/r/a.rs");
-        assert_eq!(join_path("/p", "file:///x/y.rs"), "/x/y.rs");
+        assert_eq!(join("/p/q/", "../r/./a.rs", false), "/p/r/a.rs");
+        assert_eq!(join("/p", "file:///x/y.rs", false), "/x/y.rs");
+        assert_eq!(join("/p", "src\\a.rs", false), "/p/src/a.rs");
+        assert_eq!(join_path(Path::new("/p/q"), "../a.rs"), Path::new("/p/a.rs"));
+    }
+
+    #[test]
+    fn windows_paths_keep_their_drive_or_share() {
+        assert_eq!(join(r"C:\proj", "src", true), r"C:\proj\src");
+        assert_eq!(join(r"C:\proj\", "", true), r"C:\proj");
+        assert_eq!(join(r"C:\proj\q", r"..\r\.\a.rs", true), r"C:\proj\r\a.rs");
+        assert_eq!(join(r"C:\proj", "src/main.rs", true), r"C:\proj\src\main.rs");
+        assert_eq!(join(r"C:\proj", r"D:\other\a.rs", true), r"D:\other\a.rs");
+        assert_eq!(join(r"C:\proj", "file:///D:/x/y.rs", true), r"D:\x\y.rs");
+        assert_eq!(join(r"C:\proj", r"\x.rs", true), r"C:\x.rs");
+        assert_eq!(join(r"C:\", "..", true), r"C:\");
+        assert_eq!(join(r"\\host\share\p", r"..\..\a.rs", true), r"\\host\share\a.rs");
+    }
+
+    #[test]
+    fn a_file_found_by_name_is_the_one_in_the_folders_the_output_names() {
+        let found = vec![PathBuf::from(r"C:\p\a\main.rs"), PathBuf::from(r"C:\p\b\main.rs")];
+        assert_eq!(best_match(found.clone(), "b/main.rs"), Some(found[1].clone()));
+        assert_eq!(best_match(found.clone(), r"b\main.rs"), Some(found[1].clone()));
+        assert_eq!(best_match(found.clone(), "c/main.rs"), Some(found[0].clone()));
+        let found = vec![PathBuf::from("/p/a/main.rs"), PathBuf::from("/p/b/main.rs")];
+        assert_eq!(best_match(found.clone(), "b/main.rs"), Some(found[1].clone()));
+        assert_eq!(best_match(Vec::new(), "b/main.rs"), None);
+    }
+
+    /// The real platform: on Windows a run directory or a tree folder keeps its drive.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_path_is_joined_onto_its_drive() {
+        assert_eq!(join_path(Path::new(r"C:\proj"), "src/a.rs"), Path::new(r"C:\proj\src\a.rs"));
     }
 }

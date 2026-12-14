@@ -786,7 +786,8 @@ impl GradlePanel {
         let Some(model) = self.models.get(b) else { return };
         let Some(project) = model.projects.get(p) else { return };
         let root = self.root.clone().unwrap_or_default();
-        let config = task_config(&root, model, project, &tasks, self.options(), has_test_task(std::slice::from_ref(model)));
+        let config =
+            task_config(&root, model, project, &tasks, self.options(), has_test_task(std::slice::from_ref(model)));
         let Some(ws) = self.workspace.upgrade() else { return };
         let run = ws.read(cx).run_bar().read(cx).run().clone();
         run.update(cx, |r, cx| r.start(config, cx));

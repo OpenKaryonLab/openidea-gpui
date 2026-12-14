@@ -38,10 +38,7 @@ func main() {
 
 fn gopls_dir() -> Option<PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();
-    let found = std::env::split_paths(&path)
-        .chain(dirs::home_dir().map(|h| h.join("go/bin")))
-        .find(|d| d.join("gopls").is_file());
-    found
+    std::env::split_paths(&path).chain(dirs::home_dir().map(|h| h.join("go/bin"))).find(|d| d.join("gopls").is_file())
 }
 
 fn call<T: Send + 'static>(
@@ -57,7 +54,7 @@ fn call<T: Send + 'static>(
     let answer = std::rc::Rc::new(std::cell::RefCell::new(None));
     let sink = answer.clone();
     rig.cx.update(|_, cx| {
-        let task = backend.call_trusted(cx, move |host, w| f(host, w));
+        let task = backend.call_trusted(cx, f);
         cx.spawn(async move |_| *sink.borrow_mut() = Some(task.await)).detach();
     });
     rig.until("the host", |_| answer.borrow().is_some());

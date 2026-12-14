@@ -4,6 +4,8 @@
 //! when the UI falls behind, so a flood (`yes`) costs time, not memory. The view drains the pipe
 //! in budgeted batches, one repaint per batch; the grid keeps at most [`SCROLLBACK`] lines.
 
+mod images;
+
 use crate::backend::{Backend, BackendEvent};
 use crate::ctxpop;
 use crate::findbar::{Closed, FindBar};
@@ -146,7 +148,20 @@ pub type LinkOpened = Rc<dyn Fn(Link, &mut App)>;
 /// Columns of a grid that does not wrap: longer lines are scrolled sideways.
 const UNWRAPPED_COLS: u16 = 512;
 
+struct InlinePicture {
+    row: i32,
+    col: usize,
+    rows: usize,
+    cols: usize,
+    image: Rc<RefCell<Option<Arc<RenderImage>>>>,
+    _decode: Task<()>,
+}
+
 pub struct TermView {
+    graphics: images::Decoder,
+    pictures: Vec<InlinePicture>,
+    /// Painted pictures that left the grid, until their textures leave the GPU atlas.
+    evicted: Vec<Arc<RenderImage>>,
     term: Term<Proxy>,
     parser: Processor,
     events: Rc<RefCell<Vec<Event>>>,
@@ -259,12 +274,20 @@ impl Focusable for TermView {
 impl TermView {
     pub fn new(send: Send_, resized: Resized, line_mode: bool, cx: &mut Context<Self>) -> Self {
         bind_keys(cx);
+        cx.on_release(|this, cx| {
+            this.evict(|_| false);
+            this.release_pictures(None, cx);
+        })
+        .detach();
         let proxy = Proxy::default();
         let config = Config { scrolling_history: SCROLLBACK, ..Config::default() };
         Self {
             events: proxy.0.clone(),
             term: Term::new(config, &Dims { cols: 80, rows: 24 }, proxy),
             parser: Processor::new(),
+            graphics: images::Decoder::default(),
+            pictures: Vec::new(),
+            evicted: Vec::new(),
             send,
             resized,
             line_mode,
@@ -363,8 +386,127 @@ impl TermView {
         }));
     }
 
+    fn advance_text(&mut self, bytes: &[u8]) {
+        if self.pictures.is_empty() {
+            self.parser.advance(&mut self.term, bytes);
+            return;
+        }
+        let before = self.history();
+        let last = i32::from(self.size().1) - 1;
+        let cell = |grid: &Grid<Cell>, row: i32| std::ptr::from_ref(&grid[GridPoint::new(Line(row), Column(0))]);
+        let bottom = cell(self.grid(), last);
+        self.parser.advance(&mut self.term, bytes);
+        let history = self.history();
+        let mut shift = history.saturating_sub(before);
+        if history == self.prefs.scrollback || self.term.mode().contains(TermMode::ALT_SCREEN) {
+            // A full ring scrolls without increasing history, including on soft wraps.
+            // Alacritty rotates the rows. Compare addresses only, never dereference a
+            // pointer after feeding the parser. Release images if that row disappeared.
+            let lines = bytes.iter().filter(|b| **b == b'\n').count();
+            let capacity = history + self.size().1 as usize;
+            if lines >= capacity {
+                self.evict(|_| false);
+                return;
+            }
+            let Some(moved) =
+                (shift..capacity).take(bytes.len() + 1).find(|&n| cell(self.grid(), last - n as i32) == bottom)
+            else {
+                self.evict(|_| false);
+                return;
+            };
+            shift = moved;
+        }
+        self.evict(|picture| {
+            picture.row -= shift as i32;
+            picture.row + picture.rows as i32 > -(history as i32)
+        });
+    }
+
+    fn evict(&mut self, mut keep: impl FnMut(&mut InlinePicture) -> bool) {
+        let evicted = &mut self.evicted;
+        self.pictures.retain_mut(|picture| {
+            let kept = keep(picture);
+            if !kept && let Some(image) = picture.image.borrow().clone() {
+                evicted.push(image);
+            }
+            kept
+        });
+    }
+
+    /// `window` is the one being updated, which `App::drop_image` cannot reach on its own.
+    fn release_pictures(&mut self, mut window: Option<&mut Window>, cx: &mut App) {
+        for image in self.evicted.drain(..) {
+            cx.drop_image(image, window.as_deref_mut());
+        }
+    }
+
+    fn place_picture(&mut self, picture: images::Picture, cx: &mut Context<Self>) {
+        let point = self.grid().cursor.point;
+        let (width, height) = self.size();
+        let cols = picture
+            .cols
+            .unwrap_or_else(|| picture.width.div_ceil(f32::from(self.cell.w).ceil().max(1.) as usize))
+            .clamp(1, (width as usize).saturating_sub(point.column.0).max(1));
+        let rows = picture
+            .rows
+            .unwrap_or_else(|| picture.height.div_ceil(f32::from(self.cell.h).ceil().max(1.) as usize))
+            .clamp(1, height as usize);
+        let advance = picture.advance;
+        // Drop the task together with its anchor. No detached queue of pending decodes.
+        if self.pictures.len() >= 8 {
+            let mut first = true;
+            self.evict(|_| !std::mem::take(&mut first));
+        }
+        let image = Rc::new(RefCell::new(None));
+        let slot = image.clone();
+        let task = cx.background_spawn(async move {
+            let mut rgba = picture.decode()?;
+            for pixel in rgba.as_chunks_mut::<4>().0 {
+                pixel.swap(0, 2); // GPUI stores BGRA.
+            }
+            Some(Arc::new(RenderImage::new(vec![::image::Frame::new(rgba)])))
+        });
+        let decode = cx.spawn(async move |this, cx| {
+            let result = task.await;
+            *slot.borrow_mut() = result;
+            this.update(cx, |_, cx| cx.notify()).ok();
+        });
+        self.pictures.push(InlinePicture {
+            row: point.line.0,
+            col: point.column.0,
+            rows,
+            cols,
+            image,
+            _decode: decode,
+        });
+        if advance {
+            self.advance_text(&b"\r\n".repeat(rows));
+        }
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn picture_images(&self) -> Vec<Arc<RenderImage>> {
+        self.pictures.iter().filter_map(|p| p.image.borrow().clone()).collect()
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn picture_positions(&self) -> Vec<(i32, usize)> {
+        self.pictures.iter().filter(|p| p.image.borrow().is_some()).map(|p| (p.row, p.col)).collect()
+    }
+
     pub fn process(&mut self, text: &str, cx: &mut Context<Self>) {
-        self.parser.advance(&mut self.term, text.as_bytes());
+        if !self.graphics.active() && !text.as_bytes().contains(&27) {
+            self.advance_text(text.as_bytes());
+        } else {
+            for part in self.graphics.feed(text.as_bytes()) {
+                match part {
+                    images::Part::Text(bytes) => self.advance_text(&bytes),
+                    images::Part::Clear => self.evict(|_| false),
+                    images::Part::Reply(reply) => (self.send)(reply, cx),
+                    images::Part::Picture(picture) => self.place_picture(picture, cx),
+                }
+            }
+        }
         if self.follow {
             self.term.scroll_display(Scroll::Bottom);
         }
@@ -391,6 +533,10 @@ impl TermView {
                 }
                 _ => {}
             }
+        }
+        // A hidden view does not paint, so it does not release its pictures either.
+        if self.evicted.len() > 8 {
+            self.release_pictures(None, cx);
         }
         cx.emit(());
         cx.notify();
@@ -434,9 +580,20 @@ impl TermView {
 
     pub fn resize(&mut self, cols: u16, rows: u16, cx: &mut App) {
         if self.size() != (cols, rows) {
+            if cols != self.size().0 {
+                // Reflow can split the anchor's logical line at an arbitrary cell.
+                self.evict(|_| false);
+            }
+            let cursor = self.grid().cursor.point.line.0;
             let before = self.history();
             self.term.resize(Dims { cols: cols as usize, rows: rows as usize });
             self.reclaim_blank_rows(before, cols as usize, rows as usize);
+            let shift = self.grid().cursor.point.line.0 - cursor;
+            let history = self.history() as i32;
+            self.evict(|picture| {
+                picture.row += shift;
+                picture.row < rows as i32 && picture.row + picture.rows as i32 > -history
+            });
             (self.resized)(cols, rows, cx);
         }
     }
@@ -596,7 +753,8 @@ impl TermView {
         };
         let (line, col) = hits[index];
         let mut selection = Selection::new(SelectionType::Simple, GridPoint::new(Line(line), Column(col)), Side::Left);
-        selection.update(GridPoint::new(Line(line), Column(col + query.to_lowercase().chars().count() - 1)), Side::Right);
+        selection
+            .update(GridPoint::new(Line(line), Column(col + query.to_lowercase().chars().count() - 1)), Side::Right);
         self.term.selection = Some(selection);
         let visible = self.term.screen_lines() as i32;
         let offset = self.display_offset() as i32;
@@ -797,6 +955,7 @@ impl TermView {
 
 impl Render for TermView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.release_pictures(Some(window), cx);
         let theme = cx.theme();
         let view = cx.entity();
         let (font, size) = self.prefs.font(theme);
@@ -806,6 +965,7 @@ impl Render for TermView {
         let focused = self.focus.is_focused(window);
         div()
             .id("terminal")
+            .relative()
             .key_context("Terminal")
             .track_focus(&self.focus)
             .size_full()
@@ -843,6 +1003,22 @@ impl Render for TermView {
                 )
                 .size_full(),
             )
+            .children(self.pictures.iter().filter_map(|p| {
+                let row = p.row + self.display_offset() as i32;
+                if row + p.rows as i32 <= 0 || row >= self.size().1 as i32 {
+                    return None;
+                }
+                let image = p.image.borrow().clone()?;
+                Some(
+                    img(image)
+                        .absolute()
+                        .left(cell.w * (p.col as f32 - self.hscroll as f32))
+                        .top(cell.h * row as f32)
+                        .w(cell.w * p.cols as f32)
+                        .h(cell.h * p.rows as f32)
+                        .object_fit(ObjectFit::Contain),
+                )
+            }))
     }
 }
 
@@ -1280,11 +1456,11 @@ impl Layout {
                 true
             }
             Layout::Split { horizontal: h, children } => {
-                if *h == horizontal {
-                    if let Some(i) = children.iter().position(|c| *c == Layout::Group(anchor)) {
-                        children.insert(if before { i } else { i + 1 }, Layout::Group(new));
-                        return true;
-                    }
+                if *h == horizontal
+                    && let Some(i) = children.iter().position(|c| *c == Layout::Group(anchor))
+                {
+                    children.insert(if before { i } else { i + 1 }, Layout::Group(new));
+                    return true;
                 }
                 children.iter_mut().any(|c| c.split(anchor, new, horizontal, before))
             }
@@ -1305,11 +1481,10 @@ impl Layout {
                     .collect();
             }
         }
-        if let Layout::Split { children, .. } = self {
-            if children.len() == 1 {
-                let only = children.pop().unwrap();
-                *self = only;
-            }
+        if let Layout::Split { children, .. } = self
+            && children.len() == 1
+        {
+            *self = children.pop().unwrap();
         }
     }
 }
@@ -1376,8 +1551,7 @@ pub fn tab_options(
         env: settings.env.clone(),
         cols,
         rows,
-        // Turning it on for every tab changes the default behaviour: left for a maintainer's decision.
-        shell_integration: false,
+        shell_integration: settings.shell_integration,
     }
 }
 
@@ -2017,9 +2191,11 @@ impl TermPanel {
         });
         let view =
             self.selected.get(&g).and_then(|s| self.tabs.iter().find(|t| t.serial == *s)).map(|t| t.view.clone());
-        let find = self.find.as_ref().map(|(bar, _)| bar.clone()).filter(|bar| {
-            view.as_ref().is_some_and(|v| bar.read(cx).view_id() == v.entity_id())
-        });
+        let find = self
+            .find
+            .as_ref()
+            .map(|(bar, _)| bar.clone())
+            .filter(|bar| view.as_ref().is_some_and(|v| bar.read(cx).view_id() == v.entity_id()));
         let own_single = cx.try_global::<DragFrom>().is_some_and(|f| self.tab_group(f.0) == Some(g))
             && self.group_tabs(g).len() == 1;
         let dragging = cx.has_active_drag() && !own_single;
@@ -2127,7 +2303,8 @@ impl TermPanel {
 
 impl Render for TermPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.window.set(Some(window.window_handle()));
+        // Links always target the project editor, including while the PTY is detached.
+        self.window.set(Workspace::window_of(&self.workspace, cx).or(Some(window.window_handle())));
         self.sync_project(window, cx);
         let rename = self.rename.as_ref().map(|(_, state, _, at)| {
             deferred(anchored().position(*at).snap_to_window_with_margin(px(8.)).child(
@@ -2293,6 +2470,7 @@ mod tests {
     fn a_new_tab_takes_the_configured_shell_directory_and_environment_unless_the_tab_names_its_own() {
         let settings = TerminalSettings {
             shell_path: "/bin/bash".into(),
+            shell_integration: true,
             start_directory: "sub".into(),
             env: [("A".to_owned(), "1".to_owned())].into(),
             ..Default::default()
@@ -2300,6 +2478,7 @@ mod tests {
         let root = Path::new("/p");
         let options = tab_options(&settings, root, None, None, 80, 24);
         assert_eq!(options.shell.as_deref(), Some("/bin/bash"));
+        assert!(options.shell_integration);
         assert_eq!(options.cwd.0, PathBuf::from("/p/sub"));
         assert_eq!(options.env.get("A").map(String::as_str), Some("1"));
 
@@ -2308,5 +2487,6 @@ mod tests {
         assert_eq!(options.cwd.0, PathBuf::from("/elsewhere"));
         let plain = tab_options(&TerminalSettings::default(), root, None, None, 80, 24);
         assert_eq!((plain.shell, plain.cwd.0), (None, PathBuf::from("/p")));
+        assert!(!plain.shell_integration);
     }
 }

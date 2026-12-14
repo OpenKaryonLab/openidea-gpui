@@ -256,6 +256,7 @@ pub struct StatusBar {
 }
 
 impl StatusBar {
+    #[allow(clippy::too_many_arguments, reason = "Keep the existing constructor for workspace-owned views")]
     pub fn new(
         workspace: WeakEntity<Workspace>,
         editors: Entity<EditorArea>,
@@ -556,7 +557,7 @@ impl StatusBar {
             ide_host::ops::doc::commands::doc_set_bom(&host, &w, doc, has_bom).await
         });
         let overlay = self.overlay.clone();
-        cx.spawn(async move |this, cx| match task.await {
+        cx.spawn(async move |_, cx| match task.await {
             Ok(enc) => {
                 view.update(cx, |v, cx| {
                     v.has_bom = enc.has_bom;
@@ -693,6 +694,13 @@ impl StatusBar {
         self.editors.read(cx).active().cloned()
     }
 
+    fn index_pause(&self, task: &Task, pause: Option<bool>) -> Option<bool> {
+        if task.done || task.title != "Indexing" {
+            return None;
+        }
+        ide_host::ops::nav::index_pause(&self.backend.host, &self.backend.window, task.id, pause).ok().flatten()
+    }
+
     fn label(&self, item: Item, cx: &App) -> Option<String> {
         let view = self.view(cx);
         let v = view.as_ref().map(|v| v.read(cx));
@@ -701,7 +709,9 @@ impl StatusBar {
                 let running: Vec<_> = self.tasks.iter().filter(|t| t.shown && !t.done).collect();
                 let current = running.last().copied().or(self.tasks.iter().rfind(|t| t.shown))?;
                 let more = running.len().saturating_sub(1);
-                Some(if more > 0 { format!("{} +{more}", current.title) } else { current.title.clone() })
+                let title =
+                    if self.index_pause(current, None) == Some(true) { "Indexing paused" } else { &current.title };
+                Some(if more > 0 { format!("{title} +{more}") } else { title.to_string() })
             }
             Item::Caret => v.map(|v| {
                 let c = v.cursor(cx);
@@ -1320,6 +1330,20 @@ impl StatusBar {
                                     .children(t.fraction.map(|f| {
                                         div().text_color(p.fg_muted).child(format!("{}%", (f * 100.).round()))
                                     }))
+                                    .children(self.index_pause(t, None).map(|paused| {
+                                        div()
+                                            .id("index-pause")
+                                            .debug_selector(|| "index-pause".to_owned())
+                                            .cursor_pointer()
+                                            .text_color(p.accent)
+                                            .child(if paused { "Resume" } else { "Pause" })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(task) = this.tasks.iter().find(|task| task.id == id) {
+                                                    this.index_pause(task, Some(!paused));
+                                                    cx.notify();
+                                                }
+                                            }))
+                                    }))
                                     .when(t.cancellable && !t.done, |d| {
                                         d.child(
                                             div()
@@ -1429,7 +1453,6 @@ impl StatusBar {
                     )))
                     .into_any_element()
             }
-            Item::Caret | Item::ReadOnly | Item::Branch => return None,
         })
     }
 }
@@ -1542,7 +1565,7 @@ impl Render for StatusBar {
             let element = if item == Item::Branch {
                 self.branch.clone().into_any_element()
             } else {
-                div().relative().flex_none().child(button).children(popup.map(|p| deferred(p))).into_any_element()
+                div().relative().flex_none().child(button).children(popup.map(deferred)).into_any_element()
             };
             if hidden.contains(&item) {
                 overflow.push(element);
@@ -1800,6 +1823,18 @@ impl StatusBar {
     }
 }
 
+/// What a background project is doing: kept open by something, unloading soon, or idle.
+pub fn background_state(project: &ide_host::mcp::McpBackgroundProject) -> String {
+    if project.kept_open_by.is_some() {
+        return "In use".to_owned();
+    }
+    match project.unloads_in_seconds {
+        Some(s) if s < 60 => format!("Unloads in {s}s"),
+        Some(s) => format!("Unloads in {}m", s.div_ceil(60)),
+        None => format!("Idle {}", crate::nav::ago(u64::from(project.idle_seconds))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1858,17 +1893,5 @@ mod tests {
         assert!(overflowing(&items, 400., 4., 30.).is_empty());
         let out = overflowing(&items, 250., 4., 30.);
         assert!(out.contains(&Item::Tasks) && !out.contains(&Item::Branch) && !out.contains(&Item::Indent), "{out:?}");
-    }
-}
-
-/// What a background project is doing: kept open by something, unloading soon, or idle.
-pub fn background_state(project: &ide_host::mcp::McpBackgroundProject) -> String {
-    if project.kept_open_by.is_some() {
-        return "In use".to_owned();
-    }
-    match project.unloads_in_seconds {
-        Some(s) if s < 60 => format!("Unloads in {s}s"),
-        Some(s) => format!("Unloads in {}m", s.div_ceil(60)),
-        None => format!("Idle {}", crate::nav::ago(u64::from(project.idle_seconds))),
     }
 }

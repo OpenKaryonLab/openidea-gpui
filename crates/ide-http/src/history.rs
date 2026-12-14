@@ -33,6 +33,10 @@ pub struct HistoryEntry {
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct HttpExchange {
+    /// Handler output is session-only. Some(empty) also protects exchanges using globals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[specta(optional)]
+    pub handler: Option<Vec<String>>,
     pub entry: HistoryEntry,
     pub request: PreparedRequest,
     pub response: Option<HttpResponse>,
@@ -158,6 +162,10 @@ impl History {
     /// Saves `exchange`, dropping the oldest entries beyond [`MAX_ENTRIES`].
     /// Records `exchange` with its credentials [redacted](redacted): the history is a plain file.
     pub fn add(&self, exchange: &HttpExchange) -> IdeResult<()> {
+        // Handlers and globals can put secrets anywhere, including arbitrary response text.
+        if exchange.handler.is_some() {
+            return Ok(());
+        }
         let _g = self.lock.lock();
         std::fs::create_dir_all(&self.dir)?;
         let exchange = &redacted(exchange);
@@ -225,6 +233,7 @@ mod tests {
 
     fn exchange(id: &str) -> HttpExchange {
         HttpExchange {
+            handler: None,
             entry: HistoryEntry {
                 id: id.into(),
                 time_ms: 1.0,

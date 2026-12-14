@@ -28,7 +28,32 @@ pub fn distinct(files: Vec<(PathBuf, Vec<Diagnostic>)>) -> Vec<(PathBuf, Vec<Dia
 /// Whether the problem at `line` of `path` was reported for an older text of its open tab: an edit since touched
 /// its line or changed the line count above it. The next analysis brings it up to date.
 pub fn out_of_date(editors: &EditorArea, path: &Path, line: u32, cx: &App) -> bool {
-    editors.tabs().iter().any(|t| t.read(cx).path == path && !t.read(cx).diagnostic_current(line))
+    editors.tabs().iter().any(|t| t.read(cx).path == path && !t.read(cx).diagnostic_current(line, None))
+}
+
+/// A merged row is current if any of its producers has confirmed it since the edit.
+fn stale_rows(
+    editors: &EditorArea,
+    intel: &Intel,
+    path: &Path,
+    cx: &App,
+) -> HashSet<(ide_core::Range, Severity, String)> {
+    let mut stale = HashSet::new();
+    let Some(view) = editors.tabs().iter().map(|t| t.read(cx)).find(|v| v.path == path) else { return stale };
+    if !view.has_stale_reports() {
+        return stale;
+    }
+    let mut current = HashSet::new();
+    for (source, d) in intel.reports(path) {
+        let key = (d.range, d.severity, d.message);
+        if view.diagnostic_current(d.range.start.line, Some(source)) {
+            current.insert(key);
+        } else {
+            stale.insert(key);
+        }
+    }
+    stale.retain(|key| !current.contains(key));
+    stale
 }
 
 /// Errors and warnings over every file, each problem once.
@@ -171,7 +196,7 @@ impl ProblemsPanel {
     pub fn new(backend: Backend, intel: Entity<Intel>, editors: Entity<EditorArea>, cx: &mut Context<Self>) -> Self {
         let subscriptions = vec![
             cx.subscribe(&intel, |this, _, event: &IntelEvent, cx| {
-                if let IntelEvent::Diagnostics(path) = event {
+                if let IntelEvent::Diagnostics(path, _) = event {
                     this.refind_selected(path, cx);
                     cx.notify();
                 }
@@ -262,6 +287,14 @@ impl ProblemsPanel {
         cx.notify();
     }
 
+    #[cfg(feature = "test-support")]
+    pub fn stale_messages(&self, path: &Path, cx: &App) -> Vec<String> {
+        stale_rows(self.editors.read(cx), self.intel.read(cx), path, cx)
+            .into_iter()
+            .map(|(_, _, message)| message)
+            .collect()
+    }
+
     pub fn collapsed_count(&self) -> usize {
         self.collapsed.len()
     }
@@ -293,7 +326,10 @@ impl ProblemsPanel {
         let found = self.selected_diag.as_ref().and_then(|(message, code)| {
             let same = |d: &&Diagnostic| d.message == *message && d.code == *code;
             let all = self.intel.read(cx).diagnostics_for(path);
-            all.iter().filter(same).map(|d| d.range.start).min_by_key(|s| (s.line.abs_diff(pos.line), s.col.abs_diff(pos.col)))
+            all.iter()
+                .filter(same)
+                .map(|d| d.range.start)
+                .min_by_key(|s| (s.line.abs_diff(pos.line), s.col.abs_diff(pos.col)))
         });
         self.selected = found.map(|p| (target, p));
         if found.is_none() {
@@ -563,6 +599,7 @@ impl Render for ProblemsPanel {
             if folded {
                 continue;
             }
+            let stale = stale_rows(self.editors.read(cx), self.intel.read(cx), &path, cx);
             for (i, (d, notes)) in items.into_iter().enumerate().take(MAX_ROWS - drawn) {
                 drawn += 1;
                 let colour = match d.severity {
@@ -570,7 +607,7 @@ impl Render for ProblemsPanel {
                     Severity::Warning => warning,
                     _ => muted,
                 };
-                let old = out_of_date(self.editors.read(cx), &path, d.range.start.line, cx);
+                let old = !stale.is_empty() && stale.contains(&(d.range, d.severity, d.message.clone()));
                 let open = |pos: Pos, target: PathBuf| {
                     cx.listener(move |this, _: &ClickEvent, window, cx| {
                         window.focus(&this.focus, cx);

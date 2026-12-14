@@ -387,9 +387,17 @@ fn failed_build(outcome: &Outcome) -> (String, bool) {
 fn relevant_change(root: &Path, path: &Path, settings: &ide_core::settings::Settings) -> bool {
     let input = path.extension().is_some_and(|e| e == "kt")
         || path.file_name().is_some_and(|n| {
-            ["pom.xml", "mvnw", "mvnw.cmd", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"]
-                .iter()
-                .any(|f| n == *f)
+            [
+                "pom.xml",
+                "mvnw",
+                "mvnw.cmd",
+                "build.gradle",
+                "build.gradle.kts",
+                "settings.gradle",
+                "settings.gradle.kts",
+            ]
+            .iter()
+            .any(|f| n == *f)
         })
         || path.components().any(|c| c.as_os_str() == ".mvn");
     let Ok(relative) = path.strip_prefix(root) else {
@@ -465,7 +473,7 @@ fn dependency_closure<'a>(
             continue;
         };
         for part in script.split("project(").skip(1) {
-            let path = part.trim_start().trim_start_matches(|c| c == '"' || c == '\'');
+            let path = part.trim_start().trim_start_matches(['"', '\'']);
             let path = path.split(['"', '\'']).next().unwrap_or_default();
             if let Some(dep) = all.iter().find(|p| p.path == path)
                 && !seen.iter().any(|p| p.path == dep.path)

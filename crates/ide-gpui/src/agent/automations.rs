@@ -23,7 +23,7 @@ use ide_agent::{
 };
 use ide_core::{IdeResult, IpcPath};
 use ide_host::ops;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 /// The Automations page.
 pub struct AutomationsPage {
@@ -782,7 +782,9 @@ impl AgentPanel {
         let existing = editing.as_deref().and_then(|id| self.automation(id)).cloned();
         let kept = existing.as_ref();
         let (base, auto_clean_worktree) = match kept.map(|a| &a.workspace) {
-            Some(AutomationWorkspace::Project { base, auto_clean_worktree, .. }) => (base.clone(), *auto_clean_worktree),
+            Some(AutomationWorkspace::Project { base, auto_clean_worktree, .. }) => {
+                (base.clone(), *auto_clean_worktree)
+            }
             _ => (None, true),
         };
         let input = SaveAutomationInput {
@@ -813,12 +815,8 @@ impl AgentPanel {
                 let root = host.project(&w)?.root.clone();
                 let isolation =
                     if workspace_kind == WorkspaceKind::Worktree { Isolation::Worktree } else { Isolation::Local };
-                input.workspace = AutomationWorkspace::Project {
-                    root: IpcPath(root),
-                    isolation,
-                    base,
-                    auto_clean_worktree,
-                };
+                input.workspace =
+                    AutomationWorkspace::Project { root: IpcPath(root), isolation, base, auto_clean_worktree };
             }
             ops::agent::agent_automation_save(&host, &w, input).await
         });

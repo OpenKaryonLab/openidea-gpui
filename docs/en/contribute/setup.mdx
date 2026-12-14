@@ -41,7 +41,7 @@ Other everyday commands:
 
 | Command                                                  | What it does                                            |
 | -------------------------------------------------------- | ------------------------------------------------------- |
-| `cargo build --release -p ide-gpui`                      | Release build of the app.                               |
+| `cargo build --release -p ide-gpui -p ide-host --bin openidea-gpui --bin openidea-server` | Builds the app and its companion server for packaging. |
 | `packaging/macos/bundle.sh [--dmg]`                      | Wraps the release build into `dist/OpenIDEA GPUI.app`.  |
 | `cargo build -p ide-host --bin openidea-server`          | The remote development server.                          |
 | `cargo nextest run --workspace` / `cargo test --workspace` | Tests. GPUI tests open windows: use `xvfb-run` on Linux without a display. |

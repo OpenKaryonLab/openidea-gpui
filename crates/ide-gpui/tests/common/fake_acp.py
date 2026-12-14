@@ -121,12 +121,27 @@ def answer(message):
             "agentCapabilities": {
                 "loadSession": True,
                 "promptCapabilities": {"image": True, "embeddedContext": True},
-                "sessionCapabilities": {"fork": {}},
+                "sessionCapabilities": {"fork": {}, "list": {}},
                 "_meta": {"openidea": {"rollback": True, "steer": True, "backgroundTasks": True, "contextUsage": True}},
             },
             "agentInfo": {"name": NAME, "version": "1.2.3"},
             "authMethods": [],
         }
+    elif method == "session/list":
+        params = message["params"]
+        if LOG and os.path.exists(LOG + ".offline"):
+            send({"jsonrpc": "2.0", "id": message["id"], "error": {"code": -32603, "message": "unavailable"}})
+            return
+        if LOG and os.path.exists(LOG + ".delayed"):
+            time.sleep(0.3)
+        second = params.get("cursor") == "older"
+        rows = [{"sessionId": "saved-%03d" % i, "title": "History %03d" % i,
+                 "cwd": params["cwd"], "updatedAt": "2026-01-01T00:00:00Z"}
+                for i in reversed(range(75, 125) if second else range(75))]
+        result = {"sessions": rows}
+        if not second:
+            rows.append({"sessionId": "outside", "title": "Private", "cwd": os.path.dirname(params["cwd"])})
+            result["nextCursor"] = "older"
     elif method == "session/new":
         result = {"sessionId": "scripted-1", "configOptions": config_options()}
         send({"jsonrpc": "2.0", "id": message["id"], "result": result})
@@ -160,6 +175,9 @@ def answer(message):
     elif method == "session/fork":
         result = {"sessionId": "scripted-fork", "configOptions": config_options()}
     elif method in ("session/load", "session/resume"):
+        if LOG and os.path.exists(LOG + ".reject-load"):
+            send({"jsonrpc": "2.0", "id": message["id"], "error": {"code": -32603, "message": "rejected"}})
+            return
         if method == "session/load":
             replay(message["params"]["sessionId"])
         result = {"configOptions": config_options()}
@@ -248,9 +266,18 @@ def edit(session, cwd, rest):
     say(session, f"Edited {path}.")
 
 
-def slow(session, rest):
+def slow(session, rest, pause_at=4):
     count = int(rest) if rest.strip().isdigit() else 40
+    gate = LOG and os.path.splitext(LOG)[0] + ".hold"
     for n in range(1, count + 1):
+        # The tab test observes three streamed ticks before closing it. Keep servicing the
+        # running turn while the UI answers a question or sends a queued prompt.
+        while n == pause_at and gate and os.path.isfile(gate):
+            message = reader.poll(0.05)
+            if message is not None:
+                answer(message)
+            if session in cancelled:
+                return "cancelled"
         message = reader.poll(0.1)
         while message is not None:
             answer(message)
@@ -336,7 +363,7 @@ def ask_async(session, rest):
         "multiSelect": False,
         "options": [{"label": "Red", "description": "Warm"}, {"label": "Blue", "description": "Cool"}],
     }]})
-    return slow(session, rest)
+    return slow(session, rest, pause_at=1)
 
 
 def replay(session):
@@ -377,6 +404,9 @@ def prompt(message):
         say(session, MARKDOWN[40:])
     elif word == "edit":
         edit(session, cwd, rest)
+    elif word == "compete":
+        edit(session, cwd, "shared.txt " + NAME)
+        stop = slow(session, "5", pause_at=1)
     elif word == "plan":
         update(session, {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "Thinking it over.\nSecond line."}})
         update(session, {"sessionUpdate": "plan", "entries": [
@@ -387,6 +417,8 @@ def prompt(message):
         say(session, "Planned.")
     elif word == "slow":
         stop = slow(session, rest)
+    elif word == "stream":
+        stop = slow(session, rest, pause_at=11)
     elif word == "ask":
         ask(session)
     elif word == "async":

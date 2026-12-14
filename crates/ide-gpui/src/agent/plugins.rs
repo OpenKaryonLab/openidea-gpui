@@ -1538,7 +1538,9 @@ impl AgentPanel {
             })
             .collect();
         out.push(label("Files").into_any_element());
-        out.push(div().text_size(metrics::fs_small()).text_color(p.fg_muted).child(files.join("\n")).into_any_element());
+        out.push(
+            div().text_size(metrics::fs_small()).text_color(p.fg_muted).child(files.join("\n")).into_any_element(),
+        );
         out
     }
 }

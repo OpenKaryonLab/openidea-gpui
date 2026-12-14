@@ -758,6 +758,7 @@ impl ActionsPanel {
         cx.stop_propagation();
     }
 
+    #[allow(clippy::too_many_arguments, reason = "Toolbar buttons take display attributes and GPUI bindings together")]
     fn tool(
         &self,
         id: &'static str,

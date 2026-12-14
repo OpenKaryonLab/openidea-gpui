@@ -1116,7 +1116,7 @@ static CARGO: Type = Type {
 /// starts it, then runs while the app does. Arguments: Gradle, its task, the APK folder, the package, the launch
 /// (`default`, `activity` or `none`), the activity, adb, and `true` to debug: the app then waits for a debugger, its
 /// JDWP port is forwarded to a free local one, announced as a JVM agent announces its port, and removed at the end.
-/// It leaves its state where [`ANDROID_STOP_SCRIPT`] finds it.
+/// A ninth argument names the APK selector. It leaves its state where [`ANDROID_STOP_SCRIPT`] finds it.
 pub const ANDROID_SCRIPT: &str = r#"gradle=$1 task=$2 apks=$3 package=$4 launch=$5 activity=$6 adb=$7 debug=$8
 # What a Stop finds (see ANDROID_STOP_SCRIPT): this run's process group, whether it started the app, its forward.
 state=${TMPDIR:-/tmp}/openidea-android-$(id -u)-${ANDROID_SERIAL:-any}-$package
@@ -1134,25 +1134,39 @@ esac; fi
 # One argument for the device's shell, which joins and re-reads what adb shell passes it.
 quote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
 if [ -f "$gradle" ] && [ ! -x "$gradle" ]; then sh "$gradle" "$task"; else "$gradle" "$task"; fi || exit
-newest() { ls -t "$@" 2>/dev/null | head -n 1; }
-all=$(newest "$apks"/*.apk)
-if [ -z "$all" ]; then echo "No APK in $apks" >&2; exit 1; fi
-apk=$all
-# Several APKs: per-ABI splits of one variant; install the one the device runs, else a universal one.
-if [ "$(ls "$apks"/*.apk | wc -l)" -gt 1 ]; then
-  apk=
-  for abi in $("$adb" shell getprop ro.product.cpu.abilist 2>/dev/null | tr -d '\r' | tr ',' ' '); do
-    apk=$(newest "$apks"/*-"$abi"-*.apk "$apks"/*-"$abi".apk)
-    [ -n "$apk" ] && break
-  done
-  [ -n "$apk" ] || apk=$(newest "$apks"/*-universal-*.apk "$apks"/*-universal.apk)
-  if [ -z "$apk" ]; then
-    apk=$(ls -t "$apks"/*.apk | grep -v -E -e '-(armeabi|armeabi-v7a|arm64-v8a|x86|x86_64)[-.][^/]*$' | head -n 1)
+if [ -f "$apks/output-metadata.json" ] || [ -f "$apks/base-master.apk" ]; then
+  abis=$("$adb" shell getprop ro.product.cpu.abilist | tr -d '\r')
+  density=$("$adb" shell wm density 2>/dev/null | tr -d '\r')
+  locale=$("$adb" shell getprop persist.sys.locale 2>/dev/null | tr -d '\r')
+  names=$("$9" --openidea-android-apks "$apks" "$abis" "$density" "$locale") || exit
+  set --
+  while IFS= read -r name; do set -- "$@" "$apks/$name"; done <<APKS
+$names
+APKS
+  if [ "$#" -gt 1 ]; then install=install-multiple; else install=install; fi
+  echo "Installing $*"
+  "$adb" "$install" -r -t "$@" || exit
+else
+  newest() { ls -t "$@" 2>/dev/null | head -n 1; }
+  all=$(newest "$apks"/*.apk)
+  if [ -z "$all" ]; then echo "No APK in $apks" >&2; exit 1; fi
+  apk=$all
+  # Several APKs: per-ABI splits of one variant; install the one the device runs, else a universal one.
+  if [ "$(ls "$apks"/*.apk | wc -l)" -gt 1 ]; then
+    apk=
+    for abi in $("$adb" shell getprop ro.product.cpu.abilist 2>/dev/null | tr -d '\r' | tr ',' ' '); do
+      apk=$(newest "$apks"/*-"$abi"-*.apk "$apks"/*-"$abi".apk)
+      [ -n "$apk" ] && break
+    done
+    [ -n "$apk" ] || apk=$(newest "$apks"/*-universal-*.apk "$apks"/*-universal.apk)
+    if [ -z "$apk" ]; then
+      apk=$(ls -t "$apks"/*.apk | grep -v -E -e '-(armeabi|armeabi-v7a|arm64-v8a|x86|x86_64)[-.][^/]*$' | head -n 1)
+    fi
+    if [ -z "$apk" ]; then echo "No APK in $apks for the device's ABIs" >&2; exit 1; fi
   fi
-  if [ -z "$apk" ]; then echo "No APK in $apks for the device's ABIs" >&2; exit 1; fi
+  echo "Installing $apk"
+  "$adb" install -r -t "$apk" || exit
 fi
-echo "Installing $apk"
-"$adb" install -r -t "$apk" || exit
 case $launch in
   none) exit 0 ;;
   activity) component=$package/$activity ;;
@@ -1180,22 +1194,39 @@ case $component in */*)
 esac
 case $process in "$package"|"$package":*) ;; *) process=$package ;; esac
 if [ "$debug" = true ]; then
+  # pidof can return several PIDs, including ones that have not yet registered with JDWP.
+  debug_pid() {
+    pids=$("$adb" shell pidof "$(quote "$process")" 2>/dev/null) || return 1
+    advertised=$("$adb" jdwp 2>/dev/null) || return 1
+    printf '%s\n' "$advertised" | tr -d '\r' | awk -v pids="$(printf '%s' "$pids" | tr -d '\r')" '
+      BEGIN { n = split(pids, ids, " ") }
+      /^[0-9]+$/ { for (i = 1; i <= n; i++) if ($0 == ids[i]) { print $0; exit } }
+    '
+  }
   tries=0
-  while [ -z "$port" ] && [ $tries -lt 20 ]; do
+  while [ -z "$port" ] && [ "$tries" -lt 20 ]; do
     tries=$((tries + 1))
-    pid=$("$adb" shell pidof "$(quote "$process")" 2>/dev/null | tr -d '\r' | cut -d ' ' -f 1)
+    pid=$(debug_pid)
     if [ -z "$pid" ]; then sleep 1; continue; fi
-    forwarded=$("$adb" forward tcp:0 "jdwp:$pid" 2>&1 | tr -d '\r')
-    case $forwarded in ''|*[!0-9]*) echo "Cannot forward the debug port of $process: $forwarded" >&2; exit 1 ;; esac
-    # The process can end between finding it and forwarding to it: then look again.
-    if [ "$("$adb" shell pidof "$(quote "$process")" 2>/dev/null | tr -d '\r' | cut -d ' ' -f 1)" = "$pid" ]; then
-      port=$forwarded
-      echo "$port" > "$state.port"
-    else
-      "$adb" forward --remove "tcp:$forwarded" >/dev/null 2>&1
+    forwarded=$("$adb" forward tcp:0 "jdwp:$pid" 2>&1)
+    status=$?
+    forwarded=$(printf '%s' "$forwarded" | tr -d '\r')
+    case $forwarded in ''|*[!0-9]*|0) status=1 ;; esac
+    if [ "$status" -ne 0 ]; then
+      [ "$(debug_pid)" = "$pid" ] || continue
+      echo "Cannot forward the debug port of $process: $forwarded" >&2
+      exit 1
+    fi
+    port=$forwarded
+    echo "$port" > "$state.port"
+    # The process can exit or lose its JDWP registration before the forward completes.
+    if [ "$(debug_pid)" != "$pid" ]; then
+      "$adb" forward --remove "tcp:$port" >/dev/null 2>&1
+      port=
+      rm -f "$state.port"
     fi
   done
-  if [ -z "$port" ]; then echo "$process did not start" >&2; exit 1; fi
+  if [ -z "$port" ]; then echo "No debuggable process for $process" >&2; exit 1; fi
   echo "Listening for transport dt_socket at address: $port"
 fi
 sleep 1
@@ -1253,6 +1284,38 @@ pub fn android_errors(q: &Params) -> Vec<(&'static str, &'static str)> {
     errors
 }
 
+/// Why `config` cannot start on this platform; `debug` for the steps of a Debug, `has_sh` whether the run finds `sh`.
+/// An Android App run's build, install, launch and debug forward are a POSIX shell script: on Windows Git's `sh`
+/// builds, installs and starts the app, but the script takes the IDE for gone at once, so a debug session would lose
+/// its forward.
+pub fn unavailable(
+    config: &RunConfig,
+    debug: bool,
+    windows: bool,
+    has_sh: impl FnOnce() -> bool,
+) -> Option<&'static str> {
+    if config.kind != "android" || !windows {
+        return None;
+    }
+    // A Debug without before launch steps starts the run with the debug field set.
+    if debug || p(&config.extras.params, "debug") == "true" {
+        return Some(
+            "Android Debug is not available on Windows yet. To debug an app already running on the device, use \
+             Attach Debugger to Android Process.",
+        );
+    }
+    (!has_sh()).then_some(
+        "Android Run on Windows needs sh. Install Git for Windows and add its bin folder (usually \
+         C:\\Program Files\\Git\\bin) to PATH.",
+    )
+}
+
+/// Whether `sh` is on the `PATH` a run of `config` gets, in its directory or else in `root`.
+pub fn finds_sh(config: &RunConfig, root: &std::path::Path) -> bool {
+    let dir = config.cwd.as_deref().map_or_else(|| root.to_path_buf(), |d| root.join(d));
+    ide_core::process::find_executable("sh", &ide_run::wrap::search_path_in(config, &dir)).is_some()
+}
+
 /// The Stop of an Android run as one command line for the platform shell; none for an invalid application ID.
 fn android_stop(package: &str) -> Option<String> {
     if !valid_application_id(package) {
@@ -1295,6 +1358,23 @@ pub fn adb() -> String {
     ide_android::adb_executable().map_or_else(|| "adb".to_owned(), |p| p.display().to_string())
 }
 
+static FLUTTER: Type = Type {
+    id: "flutter",
+    label: "Flutter",
+    owns_cwd: false,
+    defaults: &[("entry", "lib/main.dart"), ("mode", "debug")],
+    fields: &[
+        req("entry", "Dart entrypoint"),
+        f("device", "Device ID"),
+        sel("mode", "Build mode", &[("debug", "Debug"), ("profile", "Profile"), ("release", "Release")]),
+        f("flavor", "Flavor"),
+        f("arguments", "Additional run arguments"),
+        f("attachArguments", "Additional attach arguments"),
+    ],
+    line: |q| line("flutter", crate::flutter::arguments(q)),
+    from: crate::flutter::form,
+};
+
 static ANDROID: Type = Type {
     id: "android",
     label: "Android App",
@@ -1335,6 +1415,7 @@ static ANDROID: Type = Type {
             p(q, "activity").trim(),
             &adb(),
             p(q, "debug"),
+            crate::android::apk::executable(),
         ];
         Line {
             command: "sh".into(),
@@ -1515,7 +1596,38 @@ static MAKE: Type = Type {
     },
 };
 
-pub static TYPES: [&Type; 24] = [
+#[cfg(any(target_os = "macos", test))]
+static XCODE: Type = Type {
+    id: "xcode",
+    label: "Xcode App",
+    owns_cwd: false,
+    defaults: &[],
+    fields: &[
+        req("container", "Project or workspace"),
+        req("scheme", "Scheme"),
+        f("configuration", "Build configuration"),
+        f("simulator", "Destination (UDID or macos)"),
+        f("arguments", "Launch arguments"),
+    ],
+    line: |params| line("xcodebuild", ide_run::xcode::build_args(params, None).unwrap_or_default()),
+    from: |c| {
+        let mut result = Params::new();
+        for pair in c.args.as_chunks::<2>().0 {
+            let key = match pair[0].as_str() {
+                "-workspace" | "-project" => "container",
+                "-scheme" => "scheme",
+                "-configuration" => "configuration",
+                _ => return None,
+            };
+            result.insert(key.to_owned(), pair[1].clone());
+        }
+        Some(result)
+    },
+};
+
+pub static TYPES: [&Type; 25 + cfg!(target_os = "macos") as usize] = [
+    #[cfg(target_os = "macos")]
+    &XCODE,
     &SHELL,
     &PROGRAM,
     &CARGO,
@@ -1533,6 +1645,7 @@ pub static TYPES: [&Type; 24] = [
     &RAKE,
     &RSPEC,
     &ANDROID,
+    &FLUTTER,
     &CC,
     &CMAKE_APPLICATION,
     &MESON_APPLICATION,
@@ -1571,7 +1684,7 @@ impl Type {
             return Some(own.clone());
         }
         let derived = (self.from)(config)?;
-        if self.id == "go" {
+        if self.id == "go" || (self.id == "flutter" && config.command == "flutter") {
             return Some(derived);
         }
         let line = (self.line)(&derived);
@@ -1623,6 +1736,9 @@ impl Type {
                 }
             }
         }
+        if self.id == "flutter" {
+            config.debug_adapter = Some("dart".into());
+        }
         if self.id == "android" {
             let q = &config.extras.params;
             config.extras.stop_command = android_stop(p(q, "package").trim());
@@ -1630,7 +1746,7 @@ impl Type {
         if self.id == "remote-debug" {
             config.debug_adapter = Some(p(&config.extras.params, "debugger").to_owned()).filter(|d| !d.is_empty());
         }
-        if self.id == "core-dump" {
+        if matches!(self.id, "core-dump" | "xcode") {
             config.debug_adapter = Some("lldb-dap".into());
         }
         if self.id == "node-attach" {
@@ -1676,6 +1792,25 @@ mod tests {
             allow_parallel: false,
             extras: Default::default(),
         }
+    }
+
+    #[test]
+    fn xcode_app_forms_preserve_launch_arguments_for_the_host() {
+        let mut p = XCODE.new_params();
+        p.insert("container".into(), "App.xcworkspace".into());
+        p.insert("scheme".into(), "App".into());
+        p.insert("configuration".into(), "Debug".into());
+        p.insert("arguments".into(), "--name 'A B'".into());
+        p.insert("simulator".into(), "U1".into());
+        let c = XCODE.apply(config("xcode", "", &[]), p.clone());
+        assert_eq!(c.command, "xcodebuild");
+        assert_eq!(c.args, ["-workspace", "App.xcworkspace", "-scheme", "App", "-configuration", "Debug"]);
+        assert_eq!(c.debug_adapter.as_deref(), Some("lldb-dap"));
+        assert_eq!(XCODE.form_params(&c), Some(p));
+        assert_eq!(
+            ide_run::xcode::build_args(&c.extras.params, Some("id=U1")).unwrap()[6..],
+            ["-destination", "id=U1"]
+        );
     }
 
     #[test]
@@ -1785,7 +1920,17 @@ mod tests {
             ["test", "-run", "TestX", "./...", "-args", "-v"]
         );
         assert_eq!(
-            line(&GO, &[("goKind", "run"), ("scope", "file"), ("target", "main.go"), ("buildTags", "debug, extra"), ("programArgs", "-port 1")]).1,
+            line(
+                &GO,
+                &[
+                    ("goKind", "run"),
+                    ("scope", "file"),
+                    ("target", "main.go"),
+                    ("buildTags", "debug, extra"),
+                    ("programArgs", "-port 1")
+                ]
+            )
+            .1,
             ["run", "-tags=debug,extra", "main.go", "-port", "1"]
         );
         assert_eq!(line(&GO, &[("goKind", "build"), ("target", "./cmd"), ("buildTags", "  ")]).1, ["build", "./cmd"]);
@@ -1955,6 +2100,44 @@ mod tests {
         assert_eq!(apk_dir("freeArmDebug"), "freeArm/debug");
     }
 
+    fn android_app() -> RunConfig {
+        let mut params = Params::new();
+        params.insert("module".into(), ":app".into());
+        params.insert("package".into(), "com.example.app".into());
+        type_for("android").unwrap().apply(config("android", "", &[]), params)
+    }
+
+    #[test]
+    fn android_debug_is_refused_on_windows_with_the_way_to_attach() {
+        let run = android_app();
+        let launched = crate::jvmagent::launch(&run, None, None).expect("an Android debug launch");
+        for (config, debug) in [(&run, true), (&launched, false)] {
+            let why = unavailable(config, debug, true, || true).expect("refused on Windows");
+            assert!(why.contains("Debug") && why.contains("Attach Debugger to Android Process"), "{why}");
+            assert_eq!(unavailable(config, debug, false, || false), None);
+        }
+        assert_eq!(unavailable(&config("shell", "sh", &[]), true, true, || false), None);
+    }
+
+    #[test]
+    fn android_run_on_windows_is_refused_only_without_sh() {
+        let run = android_app();
+        assert_eq!(unavailable(&run, false, true, || true), None);
+        let why = unavailable(&run, false, true, || false).expect("refused without sh");
+        assert!(why.contains("needs sh") && why.contains("Git for Windows") && why.contains("PATH"), "{why}");
+        assert_eq!(unavailable(&run, false, false, || false), None);
+    }
+
+    #[test]
+    fn sh_is_looked_up_on_the_path_the_run_gets() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config("android", "sh", &[]);
+        config.env.insert("PATH".into(), dir.path().display().to_string());
+        assert!(!finds_sh(&config, dir.path()));
+        std::fs::write(dir.path().join(if cfg!(windows) { "sh.exe" } else { "sh" }), "").unwrap();
+        assert!(finds_sh(&config, dir.path()));
+    }
+
     #[test]
     fn an_android_run_shows_its_console_without_a_test_tree() {
         let mut params = Params::new();
@@ -2000,7 +2183,10 @@ case "$*" in
   "shell am start "*)
     if [ -f "$d/started" ]; then cat "$d/started"; else echo "Starting: Intent { cmp=$last }"; fi
     exit "$(cat "$d/start.exit" 2>/dev/null || echo 0)" ;;
-  "shell pidof "*) [ -f "$d/running" ] && [ "$last" = "$(cat "$d/process")" ] && echo 4242 || exit 1 ;;
+  "shell pidof "*) [ -f "$d/running" ] && [ "$last" = "$(cat "$d/process")" ] && { cat "$d/pids" 2>/dev/null || echo 4242; } || exit 1 ;;
+  jdwp)
+    if [ -f "$d/first-jdwp" ]; then cat "$d/first-jdwp"; rm "$d/first-jdwp"
+    else cat "$d/jdwp" 2>/dev/null || echo 4242; fi ;;
   "forward tcp:0 "*) echo 45123 ;;
 esac
 "#;
@@ -2143,6 +2329,31 @@ esac
             device.calls().contains(&"install -r -t apks/app-arm64-v8a-debug.apk".to_owned()),
             "{:#?}",
             device.calls()
+        );
+    }
+
+    #[test]
+    fn debug_retries_a_disappearing_jdwp_process_and_never_forwards_a_non_debuggable_pid() {
+        let device = Device::new();
+        device.apk("app-debug.apk", 0);
+        device.write("running", "");
+        device.write("pids", "42 4242 8989\r\n");
+        device.write("first-jdwp", "4242\r\n");
+        device.write("jdwp", "8989\r\n");
+        let mut child = device.run("default", "", "true").stdout(Stdio::piped()).spawn().unwrap();
+        let mut out = BufReader::new(child.stdout.take().unwrap()).lines();
+        assert!(out.by_ref().map_while(Result::ok).any(|l| l == "Listening for transport dt_socket at address: 45123"));
+        std::fs::remove_file(device.path("running")).unwrap();
+        assert!(child.wait().unwrap().success());
+        let forwards: Vec<_> = device.calls().into_iter().filter(|c| c.starts_with("forward ")).collect();
+        assert_eq!(
+            forwards,
+            [
+                "forward tcp:0 jdwp:4242",
+                "forward --remove tcp:45123",
+                "forward tcp:0 jdwp:8989",
+                "forward --remove tcp:45123"
+            ]
         );
     }
 

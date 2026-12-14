@@ -363,3 +363,31 @@ async fn table_grants_list_table_privileges() -> IdeResult<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn related_rows_compare_the_bare_column_and_decode_binary_keys() -> IdeResult<()> {
+    let tmp = tempfile::tempdir()?;
+    let Some(db) = manager(&tmp, "").await else { return Ok(()) };
+    let c = CancellationToken::new();
+    for stmt in [
+        "DROP DATABASE IF EXISTS oi_rel",
+        "CREATE DATABASE oi_rel",
+        "CREATE TABLE oi_rel.t (id INT PRIMARY KEY, raw VARBINARY(4), UNIQUE KEY raw (raw))",
+        "INSERT INTO oi_rel.t VALUES (1, 0xCAFE), (2, 0x00FF), (3, 0x41)",
+    ] {
+        db.execute("m", stmt, 10, &c).await?;
+    }
+    let find = |column: &str, value: &str| {
+        let key = [ide_db::CellValue { column: column.into(), value: Some(value.into()) }];
+        let db = &db;
+        async move { db.related_page("m", "oi_rel", "t", &key, 10).await }
+    };
+    let page = find("id", "2").await?;
+    assert_eq!(page.result.rows.len(), 1);
+    let plan = db.execute("m", &format!("EXPLAIN {}", page.result.statement.replace('?', "'2'")), 5, &c).await?;
+    assert!(format!("{:?}", plan.rows).contains("PRIMARY"), "{:?}", plan.rows);
+    assert_eq!(find("raw", "0xCAFE").await?.result.rows.len(), 1);
+    assert_eq!(find("raw", "0x00FF").await?.result.rows.len(), 1);
+    db.execute("m", "DROP DATABASE oi_rel", 1, &c).await?;
+    Ok(())
+}

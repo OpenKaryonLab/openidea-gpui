@@ -9,13 +9,18 @@ mod code_style;
 mod editor;
 pub mod files;
 mod go;
+mod import;
 mod java;
+mod profiles;
 mod python;
 mod ruby;
 mod rust;
+mod swift;
 pub mod templates;
+mod toolchain_download;
 mod tools;
 mod typescript;
+mod updates;
 mod vcs;
 
 use super::{Draft, Registry};
@@ -57,11 +62,14 @@ pub(super) fn ensure_builtins(cx: &mut App) {
     builtins.extend(cmake::pages());
     builtins.extend(java::pages());
     builtins.extend(rust::pages());
+    builtins.push(swift::page());
     builtins.extend(go::pages());
     builtins.extend(typescript::pages());
     builtins.extend(python::pages());
     builtins.extend(ruby::pages());
     builtins.extend(tools::pages(cx));
+    builtins.push(import::page());
+    builtins.push(updates::page());
     let registry = cx.default_global::<Registry>();
     for page in builtins {
         if !registry.pages.iter().any(|p| p.id == page.id) {
@@ -89,8 +97,16 @@ struct Detected {
 
 impl Global for Detected {}
 
+/// Supply an empty JDK scan for this test application, independent of the host's installations.
+#[cfg(feature = "test-support")]
+pub fn no_detected_jdks_for_test(cx: &mut App) {
+    let cache = cx.default_global::<Detected>();
+    cache.entries.retain(|(kind, _, _)| *kind != SdkKind::Jdk);
+    cache.entries.push((SdkKind::Jdk, 0, Some(Vec::new())));
+}
+
 /// The detected SDKs of `kind`: `None` while the first detection runs (and starts it).
-pub(super) fn detected(kind: SdkKind, root: Option<std::path::PathBuf>, cx: &mut App) -> Option<Vec<Sdk>> {
+pub(crate) fn detected(kind: SdkKind, root: Option<std::path::PathBuf>, cx: &mut App) -> Option<Vec<Sdk>> {
     let cache = cx.default_global::<Detected>();
     if let Some((_, _, list)) = cache.entries.iter().find(|(k, _, _)| *k == kind) {
         return list.clone();
@@ -99,7 +115,16 @@ pub(super) fn detected(kind: SdkKind, root: Option<std::path::PathBuf>, cx: &mut
     let run = cache.next;
     cache.entries.push((kind, run, None));
     cx.spawn(async move |cx| {
-        let sdks = cx.background_executor().spawn(async move { ide_sdk::detect(kind, root.as_deref()) }).await;
+        let sdks = cx
+            .background_executor()
+            .spawn(async move {
+                let mut sdks = ide_sdk::detect(kind, root.as_deref());
+                if kind == SdkKind::Jdk {
+                    sdks.retain(|sdk| java::has_compiler(&sdk.path));
+                }
+                sdks
+            })
+            .await;
         cx.update(|cx| {
             // A detection started before the SDKs were forgotten does not fill the new slot.
             let cache = cx.default_global::<Detected>();
@@ -123,6 +148,14 @@ pub(super) fn sdk_picker(
 ) -> crate::settings::Opt {
     crate::settings::Opt::custom(label, &["sdk", "toolchain", "detected"], move |draft, scope, _, cx| {
         let backend = draft.read(cx).backend().clone();
+        // Python discovery probes project-local virtual environments. Match the host's sdk_detect
+        // trust check here too, before starting the background scan or reading its cached result.
+        if kind == SdkKind::Python && backend.host.require_trust_if_project(&backend.window).is_err() {
+            return div()
+                .text_color(cx.theme().muted_foreground)
+                .child("Trust this project to detect Python interpreters.")
+                .into_any_element();
+        }
         let root = backend.host.project(&backend.window).ok().map(|p| p.root.clone());
         let sdks = detected(kind, root, cx);
         let current = draft.read(cx).get(key, scope);
@@ -182,6 +215,7 @@ pub(super) fn jdk_download() -> crate::settings::Opt {
             menu
         };
         Button::new("sdk-download-jdk")
+            .debug_selector(|| "sdk-download-jdk".into())
             .label("Download JDK\u{2026}")
             .small()
             .outline()
@@ -215,11 +249,12 @@ fn sdks_pending(kind: SdkKind, cx: &App) -> bool {
     cx.try_global::<Detected>().is_some_and(|d| d.entries.iter().any(|(k, _, list)| *k == kind && list.is_none()))
 }
 
-fn sdk_label(sdk: &Sdk) -> String {
+pub(crate) fn sdk_label(sdk: &Sdk) -> String {
     let version = sdk.version.as_deref().filter(|v| !sdk.name.contains(*v));
     let name = match version {
         Some(v) => format!("{} {v}", sdk.name),
         None => sdk.name.clone(),
     };
-    format!("{name} — {}", sdk.path.to_string_lossy())
+    let source = if sdk.source == "JAVA_HOME" { " (JAVA_HOME)" } else { "" };
+    format!("{name}{source} — {}", sdk.path.to_string_lossy())
 }

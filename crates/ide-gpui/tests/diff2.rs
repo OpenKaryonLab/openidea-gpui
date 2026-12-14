@@ -515,12 +515,17 @@ fn the_stage_arrow_takes_the_hunk_of_the_saved_text(cx: &mut TestAppContext) {
     assert_eq!(git_cli(&dir, &["diff", "--cached"]), "", "unsaved text never goes to the index");
     rig.cx.dispatch_action(ide_gpui::workspace::Save);
     rig.until("the file on disk", |_| std::fs::read_to_string(&a).is_ok_and(|t| t.starts_with("ADDED\n")));
-    wait(&mut rig, &git, "the saved change", |g| g.unstaged().len() == 1);
+    // The file was already unstaged before Save. Wait for a fresh status and the diff reload it triggers.
+    let revision = git.read_with(&rig.cx, |g, _| g.revision);
+    refresh(&mut rig, &git);
+    wait(&mut rig, &git, "the saved change", |g| g.revision > revision && g.unstaged().len() == 1);
     let doc = tab.read_with(&rig.cx, |t, _| t.doc().cloned().unwrap());
     rig.until("a clean buffer and the hunks of the saved text", |cx| {
         cx.executor().advance_clock(std::time::Duration::from_millis(200));
         !doc.read_with(cx, |d, _| d.is_dirty())
-            && tab.read_with(cx, |t, _| !t.is_loading() && t.sides().is_some_and(|s| s.1.starts_with("ADDED\n")))
+            && tab.read_with(cx, |t, _| {
+                !t.is_loading() && t.hunks().len() == 2 && t.sides().is_some_and(|s| s.1.starts_with("ADDED\n"))
+            })
     });
     click(&mut rig, "diff-stage-0");
     wait(&mut rig, &git, "one staged change", |g| g.staged().len() == 1);
@@ -563,10 +568,6 @@ fn close_tab(rig: &mut Rig, a: &Path) {
     let view = file_tab(rig, a).expect("the tab");
     rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.editors().update(cx, |e, cx| e.close(&view, window, cx))));
     rig.cx.run_until_parked();
-}
-
-fn tabs_shown(rig: &Rig) -> usize {
-    rig.ws.read_with(&rig.cx, |w, cx| w.editors().read(cx).tab_marks(cx).len())
 }
 
 #[gpui_kit::test]

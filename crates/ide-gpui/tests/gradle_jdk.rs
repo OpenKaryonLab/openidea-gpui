@@ -10,8 +10,8 @@ use ide_core::event::NotifyLevel;
 use ide_gpui::backend::Backend;
 use ide_gpui::targets::{Kind, Target};
 use ide_host::ops;
+#[cfg(unix)]
 use ide_run::OutputChunk;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -19,9 +19,9 @@ fn fake_jdk(dir: &Path, major: u32) {
     let home = dir.join(format!("jdk-{major}"));
     std::fs::create_dir_all(home.join("bin")).unwrap();
     std::fs::write(home.join("release"), format!("JAVA_VERSION=\"{major}.0.1\"\n")).unwrap();
-    let java = home.join("bin/java");
+    let java = home.join(format!("bin/java{}", std::env::consts::EXE_SUFFIX));
     std::fs::write(&java, format!("#!/bin/sh\necho 'openjdk version \"{major}.0.1\"' >&2\n")).unwrap();
-    std::fs::set_permissions(&java, std::fs::Permissions::from_mode(0o755)).unwrap();
+    common::make_executable(&java);
 }
 
 fn gradle_project(project: &Path) {
@@ -37,7 +37,7 @@ fn gradle_project(project: &Path) {
     .unwrap();
     let script = project.join("gradlew");
     std::fs::write(&script, "#!/bin/sh\necho \"JAVA_HOME=$JAVA_HOME\"\n").unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    common::make_executable(&script);
 }
 
 fn balloons(rig: &Rig) -> Vec<(String, Vec<&'static str>)> {
@@ -75,6 +75,7 @@ fn the_app_jdk_folder_is_scanned_and_a_mismatch_offers_the_jdk_gradle_runs_on(cx
     assert_eq!(balloons(&rig).len(), 1, "an offer waits for the user");
 }
 
+#[cfg(unix)] // runs the sh `gradlew`
 #[gpui_kit::test]
 fn a_gutter_gradle_test_runs_on_the_jdk_gradle_supports(cx: &mut TestAppContext) {
     let mut rig = rig_fake_with(cx, &[("src/MoneyTest.kt", b"")], gradle_project).0;
@@ -181,6 +182,7 @@ fn the_start_balloon_of_a_failed_gradle_sync_offers_the_toolchain_jdk(cx: &mut T
     assert!(shown[0].0.contains("This build needs JDK 17"), "{shown:?}");
 }
 
+#[cfg(unix)] // runs the sh `gradlew`
 #[gpui_kit::test]
 fn a_gutter_run_in_a_module_uses_the_wrapper_of_the_build(cx: &mut TestAppContext) {
     let mut rig = rig_fake_with(cx, &[("feature/billing/src/test/kotlin/MoneyTest.kt", b"")], gradle_project).0;

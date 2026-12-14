@@ -74,7 +74,7 @@ fn the_ide_zoom_zooms_the_window_and_hand_edited_values_are_clamped(cx: &mut Tes
     rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.zoom_ide(1, window, cx)));
     rig.cx.simulate_mouse_move(point(px(110.), px(66.)), None, Default::default());
     assert_eq!(rig.cx.update(|window, _| window.mouse_position()), point(px(100.), px(60.)));
-    rig.cx.simulate_event(gpui_kit::ScrollWheelEvent {
+    rig.cx.simulate_event(gpui_kit::ScrollEvent {
         position: point(px(220.), px(132.)),
         delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-11.))),
         ..Default::default()

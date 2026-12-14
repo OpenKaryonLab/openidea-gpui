@@ -10,12 +10,56 @@ use std::path::{Path, PathBuf};
 /// relative path (`""` for the project folder), and the target folder name: `Sources/<target>/…` or
 /// `Tests/<target>/…`, SwiftPM's layout.
 pub fn package_of(rel: &str) -> Option<(String, String, bool)> {
-    let parts: Vec<&str> = rel.split('/').collect();
+    let parts: Vec<_> = rel.split(['/', '\\']).filter(|s| !s.is_empty() && *s != ".").collect();
     let at = parts.iter().rposition(|p| *p == "Sources" || *p == "Tests")?;
     if parts.len() < at + 3 {
         return None;
     }
     Some((parts[..at].join("/"), parts[at + 1].to_owned(), parts[at] == "Tests"))
+}
+
+/// LLDB's function breakpoint spelling for the declaration on a zero-based line. Qualify methods
+/// with their enclosing types, including extensions, to avoid stopping in a different type.
+pub fn method_at(path: &Path, text: &str, row: u32) -> Option<String> {
+    static SYNTAX: std::sync::LazyLock<ide_language::Syntax> = std::sync::LazyLock::new(ide_language::Syntax::new);
+    if path.extension()? != "swift" || text.len() > crate::targets::MAX_SCAN {
+        return None;
+    }
+    let line = text.lines().nth(row as usize)?;
+    if !line.contains("func") {
+        return None;
+    }
+    SYNTAX
+        .with_parsed(&ide_core::LanguageId::new("swift"), text, &|| false, |p| {
+            line.match_indices("func").find_map(|(col, _)| {
+                let point = tree_sitter::Point::new(row as usize, col);
+                let end = tree_sitter::Point::new(row as usize, col + "func".len());
+                let token = p.tree.root_node().descendant_for_point_range(point, end)?;
+                let function = token.parent()?;
+                if token.kind() != "func" || function.kind() != "function_declaration" {
+                    return None;
+                }
+                let name = function.child_by_field_name("name")?;
+                if name.kind() != "simple_identifier" || name.is_missing() {
+                    return None;
+                }
+                let mut names = vec![text.get(name.byte_range())?.trim_matches('`')];
+                for node in std::iter::successors(function.parent(), |n| n.parent()) {
+                    match node.kind() {
+                        "function_body" | "lambda_literal" => return None,
+                        "class_declaration" => {
+                            let ty = text.get(node.child_by_field_name("name")?.byte_range())?;
+                            names.push(ty.split('<').next()?.trim_matches('`'));
+                        }
+                        _ => {}
+                    }
+                }
+                names.reverse();
+                Some(names.join("."))
+            })
+        })
+        .ok()
+        .flatten()
 }
 
 /// Blanks string literals and drops a line comment, so braces and attributes inside them do not count.
@@ -91,7 +135,7 @@ pub fn targets(text: &str, rel: &str) -> Vec<Target> {
     let mut out = Vec::new();
     let Some((_, target, in_tests)) = package_of(rel) else { return out };
     if !in_tests {
-        let file = rel.rsplit('/').next().unwrap_or(rel);
+        let file = rel.rsplit(['/', '\\']).next().unwrap_or(rel);
         if file == "main.swift" {
             let row = text.lines().position(|l| {
                 let t = l.trim();
@@ -169,12 +213,12 @@ pub fn targets(text: &str, rel: &str) -> Vec<Target> {
                 '{' => depth += 1,
                 '}' => {
                     depth -= 1;
-                    if let Some(t) = types.pop_if(|t| depth == t.depth) {
-                        if t.tests > 0 || t.suite {
-                            let mut path: Vec<String> = types.iter().map(|o| o.name.clone()).collect();
-                            path.push(t.name);
-                            out.push(Target { row: t.row, kind: Kind::Suite, name: path.join("."), path });
-                        }
+                    if let Some(t) = types.pop_if(|t| depth == t.depth)
+                        && (t.tests > 0 || t.suite)
+                    {
+                        let mut path: Vec<String> = types.iter().map(|o| o.name.clone()).collect();
+                        path.push(t.name);
+                        out.push(Target { row: t.row, kind: Kind::Suite, name: path.join("."), path });
                     }
                 }
                 _ => {}
@@ -190,6 +234,24 @@ pub fn targets(text: &str, rel: &str) -> Vec<Target> {
 pub fn filter(module: &str, path: &[String]) -> String {
     let parts: Vec<String> = path.iter().map(|p| regex::escape(p.trim_end_matches("()"))).collect();
     format!(r"(?:^|[^\w.]){}\.{}(?:[^\w]|$)", regex::escape(module), parts.join("/"))
+}
+
+/// Gutter targets omit the labels Swift Testing includes in test IDs. Keep them in the tree and in
+/// rerun filters, and compare the function's base name only when painting a gutter icon.
+pub fn result_of_target(result: &[String], module: &str, target: &Target) -> bool {
+    let path = match result.split_first() {
+        Some((m, path)) if m == module => path,
+        // Corelibs XCTest can omit the module when its class is ambiguous.
+        Some(_) if result.len() == 2 && !result[1].contains('(') => result,
+        _ => return false,
+    };
+    if target.kind == Kind::Suite {
+        return path.len() > target.path.len() && path.starts_with(&target.path);
+    }
+    let (Some((function, suite)), Some((name, owner))) = (path.split_last(), target.path.split_last()) else {
+        return false;
+    };
+    suite == owner && function.split_once('(').map_or(function.as_str(), |(f, _)| f) == name
 }
 
 /// The executable products of a manifest whose targets include `target`; a target no product names
@@ -212,7 +274,8 @@ fn product_of(manifest: &str, target: &str) -> String {
 /// The configuration that runs `target` of the Swift file `file` (`rel` inside the project).
 pub fn config(target: &Target, file: &Path, rel: &str) -> Option<RunConfig> {
     let (package, module, _) = package_of(rel)?;
-    let depth = rel.split('/').count() - package.split('/').filter(|p| !p.is_empty()).count();
+    let depth = rel.split(['/', '\\']).filter(|s| !s.is_empty() && *s != ".").count()
+        - package.split('/').filter(|p| !p.is_empty()).count();
     let dir: PathBuf = file.ancestors().nth(depth)?.to_path_buf();
     if !dir.join("Package.swift").is_file() {
         return None;
@@ -424,13 +487,19 @@ fn test_launch_on(rc: &RunConfig, cwd: &str, adapter: &str, macos: bool) -> Resu
     } else if let Some(selection) = rc.extras.params.get(XCTEST) {
         args.push(selection.clone());
     }
-    let env: Vec<String> = rc.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    let mut vars = rc.env.clone();
+    if macos && swift_testing {
+        helper_env(&mut vars, xcrun_platform().as_deref());
+    }
+    let env: Vec<String> = vars.iter().map(|(k, v)| format!("{k}={v}")).collect();
     let mut extra = serde_json::json!({});
     if adapter == "lldb-dap" {
         extra["env"] = serde_json::json!(env);
     }
     let program = if macos {
-        extra["swiftpm"] = serde_json::json!({ "product": bundle, "buildArgs": build, "argument": BUNDLE_ARG });
+        // As `swift test`: xctest loads the bundle, the Swift Testing helper dlopens the binary inside it.
+        let product = if swift_testing { format!("{bundle}/Contents/MacOS/{name}PackageTests") } else { bundle };
+        extra["swiftpm"] = serde_json::json!({ "product": product, "buildArgs": build, "argument": BUNDLE_ARG });
         if swift_testing {
             args.splice(0..0, ["--test-bundle-path".to_owned(), BUNDLE_ARG.to_owned()]);
             // /usr/bin/swift is a shim; the helper sits beside the selected toolchain.
@@ -457,9 +526,37 @@ fn test_launch_on(rc: &RunConfig, cwd: &str, adapter: &str, macos: bool) -> Resu
         program: Some(program),
         args,
         cwd: Some(PathBuf::from(cwd).into()),
-        env: rc.env.clone(),
+        env: vars,
         extra_json: Some(extra.to_string()),
     })
+}
+
+/// What `swift test` adds for the Swift Testing helper on macOS: the macOS platform's developer frameworks and
+/// libraries (Testing, XCTest and, since Xcode 16, XCTestCore among the private frameworks), which the test binary
+/// the helper dlopens links against.
+fn helper_env(vars: &mut std::collections::BTreeMap<String, String>, platform: Option<&Path>) {
+    let Some(platform) = platform else { return };
+    let paths =
+        |dirs: &[&str]| dirs.iter().map(|d| platform.join(d).to_string_lossy().into_owned()).collect::<Vec<_>>();
+    for (key, dirs) in [
+        ("DYLD_FRAMEWORK_PATH", paths(&["Developer/Library/Frameworks", "Developer/Library/PrivateFrameworks"])),
+        ("DYLD_LIBRARY_PATH", paths(&["Developer/usr/lib"])),
+    ] {
+        let dir = dirs.join(":");
+        let value = match vars.get(key).filter(|v| !v.is_empty()) {
+            Some(own) => format!("{own}:{dir}"),
+            None => dir,
+        };
+        vars.insert(key.to_owned(), value);
+    }
+}
+
+/// `xcrun --sdk macosx --show-sdk-platform-path`: the macOS platform of the selected Xcode.
+fn xcrun_platform() -> Option<PathBuf> {
+    let out =
+        std::process::Command::new("xcrun").args(["--sdk", "macosx", "--show-sdk-platform-path"]).output().ok()?;
+    let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (out.status.success() && !path.is_empty()).then(|| PathBuf::from(path))
 }
 
 fn which(tool: &str) -> Option<PathBuf> {
@@ -476,6 +573,31 @@ fn xcrun_find(tool: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn swift_method_breakpoints_use_qualified_names_only_on_func_lines() {
+        let src = r#"// func comment() {}
+struct Holder {
+    class Worker {
+        static func `default`(_ value: String) -> String {
+            func local() {}
+            return "func string()"
+        }
+    }
+}
+extension Holder.Worker {
+    func start() {}
+}
+func launch() {}"#;
+        let path = Path::new("App.swift");
+        assert_eq!(method_at(path, src, 3).as_deref(), Some("Holder.Worker.default"));
+        assert_eq!(method_at(path, src, 10).as_deref(), Some("Holder.Worker.start"));
+        assert_eq!(method_at(path, src, 12).as_deref(), Some("launch"));
+        for row in [0, 1, 4, 5, 9, 13] {
+            assert_eq!(method_at(path, src, row), None);
+        }
+        assert_eq!(method_at(Path::new("App.go"), src, 3), None);
+    }
 
     #[test]
     fn package_actions_run_in_the_manifests_folder() {
@@ -577,6 +699,37 @@ mod tests {
         assert!(xc.is_match("TallyTests.TallyXCTests/testTotalAddsPrices"));
         assert!(re("TallyTests", &["TallySuite"]).is_match("TallyTests.TallySuite/singlePrice()"));
         assert!(re("TallyTests", &["freeFunctionTest"]).is_match("TallyTests.freeFunctionTest()"));
+    }
+
+    #[test]
+    fn swift_gutter_states_match_function_labels_in_the_selected_module() {
+        let found = targets(SWIFT_TESTS, "Tests/TallyTests/TallySwiftTests.swift");
+        let result = ["TallyTests", "TallySuite", "addsPrices(amount:)"].map(String::from);
+        assert!(result_of_target(&result, "TallyTests", &found[0]));
+        assert!(result_of_target(&result, "TallyTests", &found[1]));
+        assert!(!result_of_target(&result, "TallyTests", &found[2]));
+        assert!(!result_of_target(&result, "OtherTests", &found[1]));
+        let free = ["TallyTests", "freeFunctionTest()"].map(String::from);
+        assert!(result_of_target(&free, "TallyTests", &found[4]));
+        let xc = targets(XC_TESTS, "Tests/TallyTests/TallyXCTests.swift");
+        let result = ["TallyXCTests", "testTotalAddsPrices"].map(String::from);
+        assert!(result_of_target(&result, "TallyTests", &xc[2]));
+    }
+
+    #[test]
+    fn swift_targets_and_working_directory_accept_native_windows_separators() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pkg = tmp.path().join("tools/pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(pkg.join("Package.swift"), "").unwrap();
+        let rel = r"tools\pkg\Tests\TallyTests\A.swift";
+        let found = targets(SWIFT_TESTS, rel);
+        let c = config(&found[1], &pkg.join("Tests/TallyTests/A.swift"), rel).unwrap();
+        assert_eq!(c.cwd.unwrap().0, pkg);
+        assert!(c.id.contains("tools/pkg:TallyTests."));
+        let rel = r"tools\pkg\Sources\App\main.swift";
+        let main = targets("print(1)", rel);
+        assert_eq!(config(&main[0], &pkg.join("Sources/App/main.swift"), rel).unwrap().cwd.unwrap().0, pkg);
     }
 
     #[test]
@@ -691,15 +844,38 @@ mod tests {
         let l = test_launch_on(&st, &cwd, "lldb-dap", true).unwrap();
         assert_eq!(l.args[..2], ["--test-bundle-path", BUNDLE_ARG]);
         let extra: serde_json::Value = serde_json::from_str(l.extra_json.as_deref().unwrap()).unwrap();
-        assert_eq!(extra["swiftpm"], swiftpm);
-        // The host puts the bundle where the build options put it.
+        // The helper dlopens what follows --test-bundle-path: the bundle's binary, not the bundle.
+        let binary = "TallyPackageTests.xctest/Contents/MacOS/TallyPackageTests";
+        let mut helper = swiftpm.clone();
+        helper["product"] = binary.into();
+        assert_eq!(extra["swiftpm"], helper);
+        // The host puts the binary where the build options put it.
         let mut arguments = serde_json::json!({ "args": l.args });
-        ide_dap::swiftpm::apply(
-            &mut arguments,
-            &swiftpm,
-            Path::new("/tmp/swift-build/release/TallyPackageTests.xctest"),
+        let built = Path::new("/tmp/swift-build/release").join(binary);
+        ide_dap::swiftpm::apply(&mut arguments, &helper, &built);
+        assert_eq!(
+            arguments["args"][1],
+            "/tmp/swift-build/release/TallyPackageTests.xctest/Contents/MacOS/TallyPackageTests"
         );
-        assert_eq!(arguments["args"][1], "/tmp/swift-build/release/TallyPackageTests.xctest");
+    }
+
+    #[test]
+    fn the_swift_testing_helper_gets_the_platform_frameworks_after_the_configurations_own_paths() {
+        let platform = Path::new("/X.app/Contents/Developer/Platforms/MacOSX.platform");
+        let mut vars = std::collections::BTreeMap::from([("DYLD_LIBRARY_PATH".to_owned(), "/mine".to_owned())]);
+        helper_env(&mut vars, Some(platform));
+        assert_eq!(
+            vars["DYLD_FRAMEWORK_PATH"],
+            "/X.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/Frameworks:\
+             /X.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/PrivateFrameworks"
+        );
+        assert_eq!(
+            vars["DYLD_LIBRARY_PATH"],
+            "/mine:/X.app/Contents/Developer/Platforms/MacOSX.platform/Developer/usr/lib"
+        );
+        let mut none = std::collections::BTreeMap::new();
+        helper_env(&mut none, None);
+        assert!(none.is_empty());
     }
 
     #[cfg(target_os = "macos")]
@@ -710,7 +886,8 @@ mod tests {
         }
         let pkg = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/swiftpm-app").canonicalize().unwrap();
         let rel = "Tests/TallyTests/TallySwiftTests.swift";
-        let t = targets(SWIFT_TESTS, rel).into_iter().find(|t| t.path.last().is_some_and(|l| l == "addsPrices")).unwrap();
+        let t =
+            targets(SWIFT_TESTS, rel).into_iter().find(|t| t.path.last().is_some_and(|l| l == "addsPrices")).unwrap();
         let rc = config(&t, &pkg.join(rel), rel).unwrap();
         let l = test_launch(&rc, &pkg.to_string_lossy(), "lldb-dap").unwrap();
         let program = PathBuf::from(l.program.unwrap());

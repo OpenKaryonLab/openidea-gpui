@@ -32,9 +32,19 @@ pub fn github_credential_env(gh: &Path, login: &str) -> Vec<(String, String)> {
     let gh = sh_quote(&gh.to_string_lossy());
     let helper = format!(
         "!f() {{ test \"$1\" = get || exit 0; unset GH_TOKEN GITHUB_TOKEN; \
-         t=$({gh} auth token --hostname github.com --user {login}) && test -n \"$t\" || exit 0; \
+         t=$({gh} auth token --hostname github.com --user {login}) && test -n \"$t\" || {{ echo quit=1; exit 0; }}; \
          printf 'username=%s\\npassword=%s\\n' {login} \"$t\"; }}; f"
     );
+    github_helper_env(helper)
+}
+
+/// A pinned login is unavailable. Prevent Git from silently using another
+/// account via a global credential helper or askpass.
+pub fn github_unavailable_env() -> Vec<(String, String)> {
+    github_helper_env("!f() { test \"$1\" = get || exit 0; echo quit=1; }; f".into())
+}
+
+fn github_helper_env(helper: String) -> Vec<(String, String)> {
     let first = std::env::var("GIT_CONFIG_COUNT").ok().and_then(|n| n.parse::<u32>().ok()).unwrap_or(0);
     let key = format!("credential.{URL}.helper");
     let mut env = vec![("GIT_CONFIG_COUNT".to_owned(), (first + 2).to_string())];
@@ -117,6 +127,22 @@ mod tests {
         let without = fill(dir.path(), &config, &[], "github.com");
         assert!(without.contains("password=gho_alice\n"), "{without}");
         assert!(env.iter().all(|(_, v)| !v.contains("gho_")), "the token is not in the environment: {env:?}");
+    }
+
+    #[test]
+    fn an_unavailable_login_refuses_fallback_only_on_github() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gh, config) = setup(dir.path());
+        for env in [github_credential_env(&gh, "missing"), github_unavailable_env()] {
+            // Even if a UI helper could supply a different account, stop here.
+            let mut env = env;
+            let askpass = dir.path().join("askpass");
+            std::fs::write(&askpass, "#!/bin/sh\necho other\n").unwrap();
+            std::fs::set_permissions(&askpass, std::fs::Permissions::from_mode(0o755)).unwrap();
+            env.push(("GIT_ASKPASS".into(), askpass.to_string_lossy().into_owned()));
+            assert!(fill(dir.path(), &config, &env, "github.com").is_empty());
+            assert!(fill(dir.path(), &config, &env, "gitlab.example.com").contains("password=gho_alice"));
+        }
     }
 
     #[test]

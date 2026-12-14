@@ -175,14 +175,19 @@ pub async fn running_debuggees(launch: &LaunchConfig) -> IdeResult<Vec<RunningDe
 
 async fn cargo_metadata(cwd: &Path, manifest: Option<&str>) -> IdeResult<Value> {
     let cargo = find_binary("cargo", cwd).ok_or_else(|| IdeError::unavailable("`cargo` not found on PATH"))?;
-    let out = tokio::process::Command::new(cargo)
+    run_metadata(&cargo, cwd, manifest).await
+}
+
+async fn run_metadata(cargo: &Path, cwd: &Path, manifest: Option<&str>) -> IdeResult<Value> {
+    let mut command = tokio::process::Command::new(cargo);
+    command
         .args(["metadata", "--no-deps", "--format-version", "1", "--offline"])
         .args(manifest.map(|m| ["--manifest-path", m]).into_iter().flatten())
         .current_dir(cwd)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .await
-        .map_err(|e| IdeError::unavailable(format!("failed to run cargo metadata: {e}")))?;
+        .stdin(std::process::Stdio::null());
+    ide_core::process::prepare(command.as_std_mut());
+    let out =
+        command.output().await.map_err(|e| IdeError::unavailable(format!("failed to run cargo metadata: {e}")))?;
     if !out.status.success() {
         return Err(IdeError::invalid(format!(
             "cargo metadata failed: {}",
@@ -253,6 +258,19 @@ mod tests {
 
     fn args(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    /// `cargo metadata` is readied like every child (on Windows: no console window): it gets the environment overlay.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cargo_metadata_runs_prepared() {
+        use std::os::unix::fs::PermissionsExt;
+        ide_core::process::set_env_overlay(vec![("OPENIDEA_TEST_PREPARED".into(), Some("yes".into()))]);
+        let dir = tempfile::tempdir().unwrap();
+        let cargo = dir.path().join("cargo");
+        std::fs::write(&cargo, "#!/bin/sh\necho \"{\\\"prepared\\\": \\\"$OPENIDEA_TEST_PREPARED\\\"}\"\n").unwrap();
+        std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(run_metadata(&cargo, dir.path(), None).await.unwrap(), json!({"prepared": "yes"}));
     }
 
     #[test]

@@ -93,21 +93,22 @@ pub(crate) fn create_dir(path: &Path) -> IdeResult<()> {
     Ok(())
 }
 
-#[cfg(unix)]
-fn same_file(a: &Path, b: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    match (fs::symlink_metadata(a), fs::symlink_metadata(b)) {
-        (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
-        _ => false,
-    }
-}
-
-#[cfg(not(unix))]
-fn same_file(a: &Path, b: &Path) -> bool {
-    match (fs::canonicalize(a), fs::canonicalize(b)) {
-        (Ok(x), Ok(y)) => x == y,
-        _ => false,
-    }
+/// Whether `to` is the directory entry of `from` itself: both in one folder (also when one path reaches it through a
+/// link or junction), under the same name, or under another case of it when the folder has no entry of exactly the
+/// new name (a file system that ignores case finds `from` under it). A link and its target, or two hard links, are
+/// two entries.
+fn is_same_entry(from: &Path, to: &Path) -> bool {
+    let (Some(dir), Some(to_dir), Some(old), Some(new)) =
+        (from.parent(), to.parent(), from.file_name(), to.file_name())
+    else {
+        return false;
+    };
+    let one_folder =
+        dir == to_dir || fs::canonicalize(dir).is_ok_and(|d| fs::canonicalize(to_dir).is_ok_and(|t| d == t));
+    one_folder
+        && (old == new
+            || old.to_string_lossy().to_lowercase() == new.to_string_lossy().to_lowercase()
+                && fs::read_dir(dir).is_ok_and(|mut entries| entries.all(|e| e.is_ok_and(|e| e.file_name() != new))))
 }
 
 pub(crate) fn validate_rename(from: &Path, to: &Path) -> IdeResult<()> {
@@ -118,8 +119,9 @@ pub(crate) fn validate_rename(from: &Path, to: &Path) -> IdeResult<()> {
         return Ok(());
     }
     validate_destination(to)?;
-    // A case-only rename on a case-insensitive file system sees `to` as existing.
-    if exists(to) && !same_file(from, to) {
+    // `to` also exists when it names `from` itself: a case-only rename on a case-insensitive file system, a path
+    // through an alias of the folder.
+    if exists(to) && !is_same_entry(from, to) {
         return Err(already_exists(to));
     }
     Ok(())
@@ -156,20 +158,36 @@ pub(crate) fn delete(path: &Path, use_trash: bool) -> IdeResult<()> {
         return Err(not_found(path));
     }
     if use_trash {
-        #[allow(unused_mut)]
-        let mut ctx = trash::TrashContext::default();
-        #[cfg(target_os = "macos")]
-        {
-            use trash::macos::{DeleteMethod, TrashContextExtMacos};
-            // No Finder scripting: no permission prompt, no sound.
-            ctx.set_delete_method(DeleteMethod::NsFileManager);
-        }
-        match ctx.delete(path) {
+        match to_trash(path) {
             Ok(()) => return Ok(()),
             Err(e) => tracing::warn!("cannot move {} to trash ({e}); deleting permanently", path.display()),
         }
     }
     remove_permanently(path)
+}
+
+fn to_trash(path: &Path) -> Result<(), trash::Error> {
+    #[allow(unused_mut)]
+    let mut ctx = trash::TrashContext::default();
+    #[cfg(target_os = "macos")]
+    {
+        use trash::macos::{DeleteMethod, TrashContextExtMacos};
+        // No Finder scripting: no permission prompt, no sound.
+        ctx.set_delete_method(DeleteMethod::NsFileManager);
+    }
+    ctx.delete(path)
+}
+
+/// Moves `path` to the trash, or fails and leaves it where it is.
+pub(crate) fn move_to_trash(path: &Path) -> IdeResult<()> {
+    trash_with(path, to_trash)
+}
+
+fn trash_with<E: std::fmt::Display>(path: &Path, to_trash: impl FnOnce(&Path) -> Result<(), E>) -> IdeResult<()> {
+    if !exists(path) {
+        return Err(not_found(path));
+    }
+    to_trash(path).map_err(|e| IdeError::unavailable(format!("Cannot move {} to the Trash: {e}", path.display())))
 }
 
 pub(crate) fn copy(from: &Path, to: &Path) -> IdeResult<()> {
@@ -222,5 +240,28 @@ fn copy_symlink(from: &Path, to: &Path) -> IdeResult<()> {
     } else {
         fs::copy(from, to)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_the_trash_refuses_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("DerivedData");
+        fs::create_dir_all(data.join("App-abc/Build")).unwrap();
+        let refused = trash_with(&data, |_| Err("no trash on this volume"));
+        assert!(refused.is_err_and(|e| e.message.contains("Trash")));
+        assert!(data.join("App-abc/Build").is_dir(), "the folder was deleted after all");
+        let mut trashed = None;
+        trash_with(&data, |p| {
+            trashed = Some(p.to_path_buf());
+            Ok::<(), String>(())
+        })
+        .unwrap();
+        assert_eq!(trashed.as_deref(), Some(data.as_path()));
+        assert!(trash_with(&dir.path().join("missing"), |_| Ok::<(), String>(())).is_err());
     }
 }

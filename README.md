@@ -57,7 +57,7 @@ What is not in the native app yet is tracked as GitHub issues grouped in milesto
 | [Python](https://github.com/Pecnikas/openidea-gpui/milestone/10) | [#169](https://github.com/Pecnikas/openidea-gpui/issues/169) | merged #205. Open: [#159](https://github.com/Pecnikas/openidea-gpui/issues/159), [#160](https://github.com/Pecnikas/openidea-gpui/issues/160), [#161](https://github.com/Pecnikas/openidea-gpui/issues/161), [#163](https://github.com/Pecnikas/openidea-gpui/issues/163) (coverage, profiling, Settings pages, Go to Test). Review follow-ups: [#345](https://github.com/Pecnikas/openidea-gpui/issues/345) |
 | [Settings](https://github.com/Pecnikas/openidea-gpui/milestone/6) | [#126](https://github.com/Pecnikas/openidea-gpui/issues/126) | merged #207. Open: [#70](https://github.com/Pecnikas/openidea-gpui/issues/70), [#72](https://github.com/Pecnikas/openidea-gpui/issues/72), [#73](https://github.com/Pecnikas/openidea-gpui/issues/73), [#74](https://github.com/Pecnikas/openidea-gpui/issues/74), [#75](https://github.com/Pecnikas/openidea-gpui/issues/75), [#76](https://github.com/Pecnikas/openidea-gpui/issues/76) (the remaining pages). Review follow-ups: [#326](https://github.com/Pecnikas/openidea-gpui/issues/326), [#331](https://github.com/Pecnikas/openidea-gpui/issues/331), [#332](https://github.com/Pecnikas/openidea-gpui/issues/332), [#333](https://github.com/Pecnikas/openidea-gpui/issues/333), [#334](https://github.com/Pecnikas/openidea-gpui/issues/334), [#335](https://github.com/Pecnikas/openidea-gpui/issues/335), [#336](https://github.com/Pecnikas/openidea-gpui/issues/336), [#337](https://github.com/Pecnikas/openidea-gpui/issues/337) |
 | [Integrations](https://github.com/Pecnikas/openidea-gpui/milestone/7) | [#127](https://github.com/Pecnikas/openidea-gpui/issues/127) | merged #202. Open: [#83](https://github.com/Pecnikas/openidea-gpui/issues/83) (remote development). Review follow-ups: [#329](https://github.com/Pecnikas/openidea-gpui/issues/329), [#368](https://github.com/Pecnikas/openidea-gpui/issues/368), [#369](https://github.com/Pecnikas/openidea-gpui/issues/369) |
-| [Parity follow-ups](https://github.com/Pecnikas/openidea-gpui/milestone/9) | [#129](https://github.com/Pecnikas/openidea-gpui/issues/129) | merged #206. Open: the manual checks ([#99](https://github.com/Pecnikas/openidea-gpui/issues/99), [#100](https://github.com/Pecnikas/openidea-gpui/issues/100), [#101](https://github.com/Pecnikas/openidea-gpui/issues/101), [#102](https://github.com/Pecnikas/openidea-gpui/issues/102), [#103](https://github.com/Pecnikas/openidea-gpui/issues/103), [#104](https://github.com/Pecnikas/openidea-gpui/issues/104), [#105](https://github.com/Pecnikas/openidea-gpui/issues/105), [#106](https://github.com/Pecnikas/openidea-gpui/issues/106), [#107](https://github.com/Pecnikas/openidea-gpui/issues/107)), [#112](https://github.com/Pecnikas/openidea-gpui/issues/112) notarized build (bundle.sh supports Developer ID, the workflow lacks the secrets), [#113](https://github.com/Pecnikas/openidea-gpui/issues/113) Windows build (a Linux x86_64 build and CI and release workflows on GitHub Actions came in #314 and #317). Review follow-ups: [#328](https://github.com/Pecnikas/openidea-gpui/issues/328), [#322](https://github.com/Pecnikas/openidea-gpui/issues/322) (CI and releases) |
+| [Parity follow-ups](https://github.com/Pecnikas/openidea-gpui/milestone/9) | [#129](https://github.com/Pecnikas/openidea-gpui/issues/129) | merged #206. Open: the manual checks ([#99](https://github.com/Pecnikas/openidea-gpui/issues/99), [#100](https://github.com/Pecnikas/openidea-gpui/issues/100), [#101](https://github.com/Pecnikas/openidea-gpui/issues/101), [#102](https://github.com/Pecnikas/openidea-gpui/issues/102), [#103](https://github.com/Pecnikas/openidea-gpui/issues/103), [#104](https://github.com/Pecnikas/openidea-gpui/issues/104), [#105](https://github.com/Pecnikas/openidea-gpui/issues/105), [#106](https://github.com/Pecnikas/openidea-gpui/issues/106), [#107](https://github.com/Pecnikas/openidea-gpui/issues/107)), [#112](https://github.com/Pecnikas/openidea-gpui/issues/112) notarized build (bundle.sh supports Developer ID, the workflow needs Apple credentials), [#113](https://github.com/Pecnikas/openidea-gpui/issues/113) Windows build (a Linux x86_64 build and CI and release workflows on GitHub Actions came in #314 and #317). Review follow-ups: [#328](https://github.com/Pecnikas/openidea-gpui/issues/328), [#322](https://github.com/Pecnikas/openidea-gpui/issues/322) (CI and releases) |
 | [YAML](https://github.com/Pecnikas/openidea-gpui/milestone/13) | [#201](https://github.com/Pecnikas/openidea-gpui/issues/201) | merged #210. Open: [#197](https://github.com/Pecnikas/openidea-gpui/issues/197) (Docker Compose service references and gutter run icons). Review follow-ups: [#344](https://github.com/Pecnikas/openidea-gpui/issues/344), [#350](https://github.com/Pecnikas/openidea-gpui/issues/350) |
 | [TypeScript](https://github.com/Pecnikas/openidea-gpui/milestone/11) | [#168](https://github.com/Pecnikas/openidea-gpui/issues/168) | merged #208. Open: [#135](https://github.com/Pecnikas/openidea-gpui/issues/135), [#136](https://github.com/Pecnikas/openidea-gpui/issues/136), [#139](https://github.com/Pecnikas/openidea-gpui/issues/139), [#144](https://github.com/Pecnikas/openidea-gpui/issues/144), [#146](https://github.com/Pecnikas/openidea-gpui/issues/146), [#148](https://github.com/Pecnikas/openidea-gpui/issues/148), [#150](https://github.com/Pecnikas/openidea-gpui/issues/150), [#152](https://github.com/Pecnikas/openidea-gpui/issues/152), [#154](https://github.com/Pecnikas/openidea-gpui/issues/154), [#155](https://github.com/Pecnikas/openidea-gpui/issues/155), [#157](https://github.com/Pecnikas/openidea-gpui/issues/157) (for example Run and Debug a .ts file, Vitest and Jest, source-map debugging, coverage). Review follow-ups: [#343](https://github.com/Pecnikas/openidea-gpui/issues/343), [#348](https://github.com/Pecnikas/openidea-gpui/issues/348), [#349](https://github.com/Pecnikas/openidea-gpui/issues/349) |
 | [JavaScript](https://github.com/Pecnikas/openidea-gpui/milestone/12) | [#185](https://github.com/Pecnikas/openidea-gpui/issues/185) | not started. Open: [#170](https://github.com/Pecnikas/openidea-gpui/issues/170), [#171](https://github.com/Pecnikas/openidea-gpui/issues/171), [#172](https://github.com/Pecnikas/openidea-gpui/issues/172), [#173](https://github.com/Pecnikas/openidea-gpui/issues/173), [#174](https://github.com/Pecnikas/openidea-gpui/issues/174), [#175](https://github.com/Pecnikas/openidea-gpui/issues/175), [#176](https://github.com/Pecnikas/openidea-gpui/issues/176), [#177](https://github.com/Pecnikas/openidea-gpui/issues/177), [#178](https://github.com/Pecnikas/openidea-gpui/issues/178), [#179](https://github.com/Pecnikas/openidea-gpui/issues/179), [#180](https://github.com/Pecnikas/openidea-gpui/issues/180), [#181](https://github.com/Pecnikas/openidea-gpui/issues/181), [#182](https://github.com/Pecnikas/openidea-gpui/issues/182), [#183](https://github.com/Pecnikas/openidea-gpui/issues/183), [#184](https://github.com/Pecnikas/openidea-gpui/issues/184) (code intelligence, run, test, debug, ESLint and Prettier, npm, coverage, profiling, templates) |
@@ -97,16 +97,18 @@ sha256sum -c OpenIDEA-GPUI-*-linux-x86_64.tar.gz.sha256
 tar xzf OpenIDEA-GPUI-*-linux-x86_64.tar.gz
 ```
 
-Run `openidea-gpui` from the unpacked folder, or run its `install.sh`, which copies the binary to `~/.local/bin` and adds the menu entry and the icon under `~/.local/share` (`sudo PREFIX=/usr/local ./install.sh` installs system-wide). The binary needs glibc 2.35 or later (Ubuntu 22.04, Debian 12, Fedora 36 or newer), X11 or Wayland, and a Vulkan driver.
+Run `openidea-gpui` from the unpacked folder, or run its `install.sh`, which copies `openidea-gpui` and `openidea-server` to `~/.local/bin` and adds the menu entry and the icon under `~/.local/share` (`sudo PREFIX=/usr/local ./install.sh` installs system-wide). The app needs glibc 2.35 or later (Ubuntu 22.04, Debian 12, Fedora 36 or newer), X11 or Wayland, and a Vulkan driver.
 
 ## Building
 
 You need the Rust toolchain pinned in `mise.toml` (currently 1.100.0 with rustfmt and clippy; `mise install rust` sets it up). A clean build takes a long time: gpui, gpui-component and the OpenIDEA crates are compiled from source. Later builds are incremental.
 
-On macOS you also need the Xcode command line tools (`xcode-select --install`); full Xcode is not needed, because GPUI's shaders are compiled at run time.
+The Linux and macOS packages include `openidea-server` beside the desktop executable for remote hosts with the same operating system and CPU architecture. Build both binaries from the same checkout before packaging.
+
+On macOS you also need the Xcode command line tools (`xcode-select --install`). GPUI's shaders are compiled at run time.
 
 ```sh
-cargo build --release -p ide-gpui
+cargo build --release -p ide-gpui -p ide-host --bin openidea-gpui --bin openidea-server
 packaging/macos/bundle.sh          # dist/OpenIDEA GPUI.app
 packaging/macos/bundle.sh --dmg    # also writes a .dmg and its .sha256
 ```
@@ -125,13 +127,45 @@ On Linux you need a C toolchain, `pkg-config` and the development files of the l
 
 ```sh
 sudo apt-get install build-essential pkg-config libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev
-cargo build --release -p ide-gpui
+cargo build --release -p ide-gpui -p ide-host --bin openidea-gpui --bin openidea-server
 packaging/linux/package.sh         # dist/OpenIDEA-GPUI-<version>-linux-<arch>.tar.gz and its .sha256
+```
+
+The experimental Windows x86_64 build uses the MSVC toolchain and PowerShell 7. The manual **Windows package and smoke test** workflow unpacks the ZIP, runs a Rust project with Ctrl+R, opens and cancels the folder dialog, and checks a command in the integrated terminal. It saves screenshots as a workflow artifact. To build the ZIP locally, run
+
+```powershell
+cargo build --release --locked -p ide-gpui
+./packaging/windows/package.ps1
 ```
 
 Tests: `cargo test -p ide-host -p ide-lsp -p ide-gpui`. The GPUI tests open windows, so on a Linux machine without a display run them under `xvfb-run`. On Linux some GPUI tests still fail, mostly because they press macOS shortcuts; they are listed with the reason in `.github/linux-test-skips.txt`, which CI skips. The tests that need real language servers are `#[ignore]`d; the Real-server e2e workflow runs them.
 
 CI (`.github/workflows/ci.yml`) builds and tests every push and pull request to `main` on Linux and builds on macOS arm64. The Real-server e2e workflow (`.github/workflows/e2e.yml`) runs nightly and by hand: rust-analyzer, gopls, jdtls, kotlin-lsp and Gradle against the projects in `fixtures/`.
+
+## Editor and project shortcuts
+
+- With Vim off, choose **Edit → Macros → Start Recording Macro**. Type text in the editor and
+  use navigation or deletion keys. Choose **Stop Recording Macro** and **Play Last Macro**.
+  Use **Name Last Macro** to keep it across restarts. Search for the name in **Find Action**
+  to play or delete it, or in **Settings → Keymap** to assign a shortcut.
+- **Code → Reformat Changed Text** compares the live document with the tracked version at HEAD.
+  The formatter must support range formatting. One Undo restores all the original changes.
+- Enable **File Nesting** in the Project tree options. **File Nesting Rules** accepts comma-separated
+  parent and child suffixes such as `.js=.js.map, .css=.css.map`. The chevron folds generated files.
+  Selecting, moving or deleting a parent still acts only on the selected file.
+- Open **Background Tasks** in the status bar to pause or resume an active indexing pass.
+  Already indexed files stay searchable.
+
+## Comparing files
+
+Run `openidea-gpui diff LEFT RIGHT` for a read-only two-file comparison. Use
+`openidea-gpui diff LEFT ORIGINAL RIGHT` to see both versions against the original in the middle.
+`--diff` also works. Choose **File → Compare Files** or select two or three files in the
+Project tree and choose **Compare Files**. The tree uses the displayed row order. Use the up and down arrows on the comparison toolbar
+to visit differences on either side.
+
+Right-click in an editor and choose **Compare with Clipboard** to compare copied text with the
+selection or, when nothing is selected, the complete in-memory document.
 
 ## Releases
 
@@ -145,11 +179,11 @@ git tag v0.1.2
 git push origin v0.1.2
 ```
 
-3. The workflow checks that the tag matches the crate version, builds the macOS arm64 DMG (app bundle with its icon, ad-hoc signed, by `packaging/macos/bundle.sh`) and the Linux x86_64 tarball (`packaging/linux/package.sh`), writes a `.sha256` for each, and publishes the GitHub Release with the version's `CHANGELOG.md` section as notes (or the tag message when there is none). A tag with a suffix, such as `v0.1.2-rc.1`, makes a prerelease.
+3. The workflow checks that the tag matches the crate version, builds the macOS arm64 DMG (app bundle with its icon, by `packaging/macos/bundle.sh`) and the Linux x86_64 tarball (`packaging/linux/package.sh`), writes a `.sha256` for each, and publishes the GitHub Release with the version's `CHANGELOG.md` section as notes (or the tag message when there is none). A tag with a suffix, such as `v0.1.2-rc.1`, makes a prerelease.
 
 Run by hand (Actions > Release > Run workflow), it builds the chosen branch or tag: with an empty release tag it is a dry run and the files are kept as workflow artifacts only; with a release tag it uploads the files into that release, and makes it as a draft when it does not exist yet. Running it again for a published release replaces its files and keeps its notes.
 
-`packaging/macos/bundle.sh` supports Developer ID signing and notarization (see above), but the release workflow does not pass the secrets yet; it lists the ones it needs next to the bundle step.
+To enable Developer ID signing, add the repository secrets `APPLE_CERT_P12` (base64 of the Developer ID Application certificate and private key exported as a .p12), `APPLE_CERT_PASSWORD`, `APPLE_ID`, `APPLE_TEAM_ID` and `APPLE_APP_PASSWORD` (an app-specific password). Restrict release tag creation to trusted maintainers and set the Actions variable `MACOS_SIGN_RELEASE` to `true`. A signed release must run from the matching tag. The workflow imports the certificate into a temporary keychain and verifies both stapled tickets before uploading. Missing credentials or a rejected submission fail the release. Dry runs and builds with signing disabled use ad hoc signing.
 
 ## Data locations
 
@@ -162,19 +196,19 @@ On macOS configuration and data share that folder by default. On any platform, m
 - `OPENIDEA_GPUI_CONFIG_DIR` for configuration
 - `OPENIDEA_GPUI_DATA_DIR` for data (UI state, recovery files, caches)
 
-A second launch of the same binary hands its arguments to the running process and exits: a folder opens as a window (or brings its window forward), a file opens in the window whose project contains it. Set `OPENIDEA_GPUI_NEW_INSTANCE=1` to start a separate process instead.
+On Linux and macOS a second launch of the same binary hands its arguments to the running process and exits. A folder opens as a window (or brings its window forward), and a file opens in the window whose project contains it. Set `OPENIDEA_GPUI_NEW_INSTANCE=1` to start a separate process.
 
 Things that live outside these folders are shared with any other tool, as usual: your projects, the per-project `.openidea/` folder, and toolchain folders such as `~/.cargo` and `~/go` that language support reads.
 
 ## Known limits
 
-- Tested on macOS (Apple Silicon) only. The Linux x86_64 build is compiled and its tests run in CI, but it has not been tried on a Linux desktop. There is no Windows or Intel Mac build.
+- Releases target macOS on Apple Silicon and Linux x86_64. The experimental Windows workflow still needs validation on a Windows desktop.
 - Releases so far are ad-hoc signed and not notarized; `packaging/macos/bundle.sh` can sign with a Developer ID and notarize (see Build from source).
-- On Linux the shortcuts are still the macOS ones: the app's own shortcuts use the Super key where macOS uses Cmd, text editing uses Ctrl, and menus show macOS symbols.
+- On Linux and Windows, use Ctrl+S to save, Ctrl+F to find, Ctrl+Shift+F to search the project, and Ctrl+Alt+Shift+O to open a folder. Some shortcuts still use Super or the Windows key and some menus show macOS symbols.
 - The six manual-only rows and two partial rows listed under Status.
 - Without CodeLLDB, Rust is debugged with lldb-dap, which evaluates C: Rust conditions and watches are refused with a message, and CodeLLDB is offered for installation.
 - Run while the same configuration runs opens a second tab instead of replacing it.
-- A second launch of the binary starts a second process; only New Window, Open in New Window and several folder arguments share one process.
+- On Windows a second launch starts a second process. New Window, Open in New Window and several folder arguments share one process.
 - A recovered file that no longer exists on disk is not restored into a tab.
 - Rebuilding over a debuggee that still runs can hang lldb-dap when the program was started by Run or from a terminal.
 - Not in this version: remote development ([#83](https://github.com/Pecnikas/openidea-gpui/issues/83)). See Roadmap.

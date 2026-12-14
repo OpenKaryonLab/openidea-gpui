@@ -127,7 +127,7 @@ impl QuickDoc {
         let view = view.clone();
         let task = cx.spawn(async move |_, cx| {
             cx.background_executor().timer(FOLLOW_DELAY).await;
-            let _ = cx.update(|cx| {
+            cx.update(|cx| {
                 let Some(view) = view.upgrade() else { return };
                 let (provider, state) = view.update(cx, |v, _| {
                     v.key_hover = true;

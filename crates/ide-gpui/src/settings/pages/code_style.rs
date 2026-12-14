@@ -143,6 +143,13 @@ fn inspection_rows(draft: &Draft, profile: &BTreeMap<String, InspectionOverride>
     for server in servers {
         rows.push((format!("lsp:{server}"), server.clone(), "Language servers".into()));
     }
+    for (id, item) in profile {
+        if item.structural.is_some()
+            && let Some(name) = id.strip_prefix("structural:")
+        {
+            rows.push((id.clone(), name.to_owned(), "Structural search".into()));
+        }
+    }
     rows
 }
 

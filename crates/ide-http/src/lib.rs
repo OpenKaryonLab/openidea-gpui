@@ -9,6 +9,7 @@ pub mod client;
 pub mod curl;
 pub mod env;
 pub mod exec;
+pub mod handler;
 pub mod history;
 #[cfg(target_os = "macos")]
 mod pac;
@@ -64,6 +65,7 @@ pub async fn send(
         Err(e) => (None, Some(e.message)),
     };
     Ok(HttpExchange {
+        handler: None,
         entry: HistoryEntry {
             id: uuid::Uuid::new_v4().simple().to_string(),
             time_ms,

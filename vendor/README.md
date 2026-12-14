@@ -38,6 +38,7 @@ marked with `OpenIDEA:` in the code and listed here, one line per purpose (file,
 | `gpui-component/src/input/popovers/{completion,code_action}_menu.rs` | `handle_action` no longer calls `cx.propagate()` for a handled Enter | accepting an item with Enter also typed a newline (the key event kept propagating to the input handler) |
 | `src/input/editor/line_decorations.rs`, `base/{kind,element,state}.rs`, `editor/mod.rs` | `LineDecoration::with_slot`, `LineDecorationProvider::gutter_icon_slots` (the icon column is as many icons wide), `EditorState::gutter_icon_slot_at` | run and inheritance icons and the breakpoint on one row, each clickable (B6, B7) |
 | `src/input/base/state.rs` | `skip_history_step(redo)` moves the top undo (redo) step to the other stack without replaying it | a refactoring undone or redone by the host is one step in every open file (B45) |
+| `src/input/base/state.rs` | `replay_history_step(undo)` is undo / redo without the field focused | the CSV Data view takes undo and redo while the text field is not drawn |
 | `src/input/editor/lsp/completions.rs`, `src/input/base/state.rs` | `is_context_menu_open` and `indent_of_next_line_at` are public | shift+Enter (Start New Line) hands the key back to the completion list when it is open and indents like Enter (B23) |
 | `src/input/base/element.rs` | fold column 16 px (was 18), chevrons only on gutter hover or when folded, not on the current line | web fold gutter (B4) |
 | `src/input/base/state.rs`, `src/input/editor/lsp/overlay.rs` | `InputEvent::CompletionAccepted(data)` after an item is inserted | kotlin-lsp items carry no text: the host runs their command (B30) |
@@ -60,6 +61,7 @@ marked with `OpenIDEA:` in the code and listed here, one line per purpose (file,
 | `src/window.rs` | `Window::set_ui_zoom` / `ui_zoom`: `scale_factor` = platform scale x zoom, `viewport_size`, `bounds().size`, `visual_viewport_bounds` and the tracked mouse position are divided by the zoom; `resize`, `show_window_menu`, `set_traffic_light_position` and the IME rectangle are multiplied by it; `window_bounds` (saved frame) stays in OS points | whole-window IDE zoom (View > Zoom IDE), every px size scales |
 | `src/interactive.rs` | `PlatformInput::unzoom`, called in the platform `on_input` callback (OS events only; events GPUI synthesizes are not divided): mouse, scroll (pixel deltas), pinch, touch, long press, drag and file drop positions are divided by the zoom | pointer input in the zoomed space |
 | `src/platform.rs` | `PlatformInputHandler`: `bounds_for_range` / `selection_bounds_for_range` are multiplied, `character_index_for_point` divided by the zoom | IME candidate window and text services use OS points |
+| `src/platform/test/platform.rs`, `src/app/test_context.rs` | `TestAppContext::set_can_select_mixed_files_and_dirs`: the test platform can answer `can_select_mixed_files_and_dirs` with false | tests cover the separate Folder… chooser of Linux and Windows |
 
 ## gpui-component 0.12.0 (zoom)
 

@@ -104,7 +104,7 @@ fn replace_all_is_one_undo_step_and_exclude_skips_a_match(cx: &mut TestAppContex
     press(&mut rig, "alt-a");
     assert_eq!(text(&rig), "foo bar bar\n");
     press(&mut rig, "escape");
-    press(&mut rig, "cmd-z");
+    press(&mut rig, common::UNDO);
     assert_eq!(text(&rig), "foo foo foo\n");
 }
 
@@ -150,7 +150,7 @@ fn typing_and_undo_in_the_find_bar_leave_the_document_alone(cx: &mut TestAppCont
     rig.cx.simulate_input("(");
     rig.cx.run_until_parked();
     assert_eq!(text(&rig), "foo bar\n");
-    press(&mut rig, "cmd-z");
+    press(&mut rig, common::UNDO);
     assert_eq!(text(&rig), "foo bar\n");
 }
 
@@ -198,7 +198,8 @@ fn in_selection_limits_the_matches_and_a_multiline_query_matches(cx: &mut TestAp
         "ab\nab\n",
         &ide_gpui::find::Options { search: "b\na".into(), ..Default::default() },
     );
-    assert_eq!((found, bad), (vec![1..4], false));
+    assert_eq!(found.as_slice(), std::slice::from_ref(&(1..4)));
+    assert!(!bad);
 }
 
 fn scoped(rig: &mut Rig, selection: std::ops::Range<usize>) {
@@ -310,7 +311,7 @@ fn a_pasted_multiline_query_matches_and_typing_scrolls_to_the_first_result(cx: &
     open(&mut rig, "a.txt");
     press(&mut rig, "cmd-f");
     rig.cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("b\na".into()));
-    press(&mut rig, "cmd-v");
+    press(&mut rig, if cfg!(target_os = "macos") { "cmd-v" } else { "ctrl-v" });
     rig.cx.update(|window, _| window.refresh());
     rig.cx.run_until_parked();
     assert_eq!(matches(&rig), vec![1..4]);

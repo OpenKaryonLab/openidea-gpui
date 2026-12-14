@@ -452,6 +452,18 @@ impl Documents {
         let moves = edit.moves();
         let mut edit = normalize_edit(edit)?;
         let captured = !edit.preconditions.is_empty();
+        // A parent directory may have become a link since preview. Its new target can
+        // have exactly the same bytes, so fingerprints alone do not identify the file.
+        // Text-only edits have no resource operations that could legitimately move it.
+        if captured && edit.files.iter().all(|file| matches!(file, FileEdit::Edit { .. })) {
+            for file in &edit.files {
+                if let FileEdit::Edit { path, .. } = file
+                    && !edit.preconditions.iter().any(|before| path.starts_with(&*before.path))
+                {
+                    return Err(stale(path));
+                }
+            }
+        }
         crate::file_ops::expand_workspace_edit(&mut edit)?;
         self.prepare_workspace_edit(&mut edit)?;
         self.validate_preconditions(&edit.preconditions)?;

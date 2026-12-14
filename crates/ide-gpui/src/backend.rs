@@ -90,6 +90,10 @@ pub enum BackendEvent {
         doc: DocId,
         result: IdeResult<()>,
     },
+    /// An automatic save wrote nothing: the file changed on disk after the buffer was edited.
+    SaveRefused {
+        doc: DocId,
+    },
     Reloaded {
         doc: DocId,
         result: IdeResult<()>,
@@ -157,9 +161,9 @@ impl Core {
         self.runtime.spawn(async move {
             core.host.automations.stop();
             let labels = core.labels.lock().map(|l| l.clone()).unwrap_or_default();
-            labels.iter().for_each(|label| {
-                core.host.close_project_detached_with(label, ide_agent::AgentShutdownReason::Quit)
-            });
+            labels
+                .iter()
+                .for_each(|label| core.host.close_project_detached_with(label, ide_agent::AgentShutdownReason::Quit));
             let stop = async {
                 core.host.wait_closes().await;
                 core.host.shutdown().await;
@@ -167,6 +171,8 @@ impl Core {
             if tokio::time::timeout(limit, stop).await.is_err() {
                 tracing::warn!("the host did not stop within {limit:?}");
             }
+            crate::android::attach::close_all();
+            #[cfg(unix)]
             crate::daemons::stop_owned();
             done.send(()).ok();
         });
@@ -295,8 +301,11 @@ async fn watch_settings(core: Arc<Core>, label: Arc<str>, tx: UnboundedSender<Ta
         for key in ["mcpServer", "agents", "terminal", "languages.typescript.watchProblems"] {
             ide_host::ops::project::apply_setting(&core.host, &label, key);
         }
-        tx.unbounded_send((label.clone(), BackendEvent::Ide(IdeEvent::SettingsChanged { key: "settings.toml".into() })))
-            .ok();
+        tx.unbounded_send((
+            label.clone(),
+            BackendEvent::Ide(IdeEvent::SettingsChanged { key: "settings.toml".into() }),
+        ))
+        .ok();
     }
 }
 
@@ -419,6 +428,7 @@ impl Backend {
             }
         })
         .detach();
+        crate::recorder::init(dirs.data.join("macros.json"), cx);
         cx.set_global(Shared {
             recent: Arc::new(RecentProjects::load(&dirs.config)),
             store: Store::new(dirs.data.join("recovery")),
@@ -518,7 +528,9 @@ impl Backend {
         }
         self.host.close_project_detached(&self.window);
         // The window's servers are gone, so the daemons they started idle: stop ours unless another window still builds.
+        #[cfg(unix)]
         let (host, core) = (self.host.clone(), self.core.clone());
+        #[cfg(unix)]
         self.core.runtime.spawn(async move {
             host.wait_closes().await;
             let others = core.labels.lock().map(|l| l.clone()).unwrap_or_default();
@@ -590,9 +602,14 @@ pub fn is_gradle(root: &Path) -> bool {
         .any(|f| root.join(f).is_file())
 }
 
+/// [`Backend::effective`] for a host call: the settings of `window`'s project, without the proxy password.
+pub fn effective_settings(host: &Host, window: &str) -> ide_core::settings::Settings {
+    host.project(window).map(|p| p.settings.effective()).unwrap_or_else(|_| host.global_settings.effective())
+}
+
 #[cfg(test)]
 mod adopt_old_dir_tests {
-    use super::{adopt_old_dir, IDENTITY, IDENTITY_0_1_0};
+    use super::{IDENTITY, IDENTITY_0_1_0, adopt_old_dir};
 
     #[test]
     fn moves_old_when_new_is_missing() {
@@ -665,9 +682,4 @@ mod adopt_old_dir_tests {
         assert_eq!(std::fs::read_to_string(old.join("a")).unwrap(), "x");
         assert!(!new.exists());
     }
-}
-
-/// [`Backend::effective`] for a host call: the settings of `window`'s project, without the proxy password.
-pub fn effective_settings(host: &Host, window: &str) -> ide_core::settings::Settings {
-    host.project(window).map(|p| p.settings.effective()).unwrap_or_else(|_| host.global_settings.effective())
 }

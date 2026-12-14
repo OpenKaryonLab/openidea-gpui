@@ -264,7 +264,8 @@ pub fn completion_at(text: &str, offset: u32) -> Option<CompletionSpot> {
         (!name.is_empty()).then(|| name.chars().rev().collect())
     };
     let own_source = |kv: &str| {
-        kv.split_once('=').is_some_and(|(k, _)| matches!(k.trim(), "registry" | "registry-index" | "git" | "path" | "workspace"))
+        kv.split_once('=')
+            .is_some_and(|(k, _)| matches!(k.trim(), "registry" | "registry-index" | "git" | "path" | "workspace"))
     };
     let version_spot = |start: usize, package: String| {
         let skip = text[start..byte].len() - text[start..byte].trim_start_matches([' ', '^', '~', '<', '>', '=']).len();

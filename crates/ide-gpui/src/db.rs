@@ -17,6 +17,9 @@ use ide_host::ops::{self, db::StatementOutcome};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+mod network;
+mod relations;
+
 actions!(database, [ViewDatabase, ExecuteQuery, AddSqliteSource]);
 
 /// Rows fetched per query or table page.
@@ -669,6 +672,8 @@ impl Render for Console {
 
 pub struct TableView {
     backend: Backend,
+    nav: relations::Navigation,
+    refresh: u64,
     pub source: DataSource,
     pub schema: String,
     pub table: String,
@@ -680,12 +685,23 @@ pub struct TableView {
 
 impl TableView {
     pub fn new(backend: Backend, source: DataSource, schema: String, table: String, cx: &mut Context<Self>) -> Self {
-        let grid = cx.new(|cx| Grid::new(true, cx));
+        let grid = cx.new(|cx| Grid::new(!source.read_only, cx));
         cx.subscribe(&grid, |this, _, event: &GridEvent, cx| match event {
             GridEvent::Commit(row, col, value) => this.update_cell(*row, *col, value.clone(), cx),
         })
         .detach();
-        let mut this = Self { backend, source, schema, table, page: None, error: None, loading: false, grid };
+        let mut this = Self {
+            nav: Default::default(),
+            refresh: 0,
+            backend,
+            source,
+            schema,
+            table,
+            page: None,
+            error: None,
+            loading: false,
+            grid,
+        };
         this.reload(cx);
         this
     }
@@ -695,14 +711,26 @@ impl TableView {
     }
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
-        let (id, schema, table) = (self.source.id.clone(), self.schema.clone(), self.table.clone());
+        let id = self.source.id.clone();
+        let relations::Destination { name: (schema, table), key } = self.target();
         self.loading = true;
+        self.refresh += 1;
+        let refresh = self.refresh;
+        self.metadata(false, cx);
+        self.error = None;
         let task = self.backend.call_trusted(cx, move |host, w| async move {
+            if !key.is_empty() {
+                let db = host.project(&w)?.db.clone();
+                return db.related_page(&id, &schema, &table, &key, PAGE).await;
+            }
             ops::db::db_table_page(&host, &w, RequestId::next(), id, schema, table, None, Vec::new(), 0, PAGE).await
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
+                if this.refresh != refresh {
+                    return;
+                }
                 this.loading = false;
                 match result {
                     Ok(page) => {
@@ -733,6 +761,9 @@ impl TableView {
     }
 
     fn update_cell(&mut self, row: usize, col: usize, value: Option<String>, cx: &mut Context<Self>) {
+        if self.nav.current.is_some() || self.source.read_only || self.loading {
+            return;
+        }
         let Some(page) = &self.page else { return };
         let column = page.result.columns[col].name.clone();
         let edit = DbRowEdit::Update { key: self.key(row), values: vec![CellValue { column, value: value.clone() }] };
@@ -786,10 +817,17 @@ impl Render for TableView {
                     .ghost()
                     .label("Reload")
                     .disabled(self.loading)
-                    .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.metadata(true, cx);
+                        this.reload(cx)
+                    })),
             )
             .when_some(count, |d, c| d.child(div().text_color(p.fg_muted).child(c)))
-            .child(div().text_color(p.fg_muted).child("Double-click a cell to edit it; Enter saves"))
+            .child(div().text_color(p.fg_muted).child(if self.nav.current.is_some() || self.source.read_only {
+                "Read only"
+            } else {
+                "Double-click a cell to edit it; Enter saves"
+            }))
             .child(div().flex_1())
             .child(
                 Button::new("db-table-export")
@@ -811,10 +849,18 @@ impl Render for TableView {
             .bg(p.island)
             .text_color(p.fg)
             .child(toolbar)
+            .child(self.links(cx))
+            .when(self.nav.current.is_some() && self.page.as_ref().is_some_and(|p| p.result.rows.is_empty()), |d| {
+                d.child(div().p_2().child("No matching rows"))
+            })
             .when_some(self.error.clone(), |d, e| {
                 d.child(div().debug_selector(|| "db-table-error".into()).px_3().py_1().text_color(p.danger).child(e))
             })
-            .child(div().flex_1().min_h_0().child(self.grid.clone()))
+            .child(div().flex_1().min_h_0().child(if self.nav.diagram {
+                self.diagram(cx)
+            } else {
+                self.grid.clone().into_any_element()
+            }))
     }
 }
 
@@ -847,6 +893,8 @@ struct Row {
 }
 
 pub struct DatabasePanel {
+    form: Option<network::Form>,
+    form_id: u64,
     backend: Backend,
     pub sources: Vec<DataSource>,
     expanded: HashSet<Node>,
@@ -865,6 +913,8 @@ impl DatabasePanel {
     pub fn new(backend: Backend, cx: &mut Context<Self>) -> Self {
         Self {
             backend,
+            form: None,
+            form_id: 0,
             sources: Vec::new(),
             expanded: HashSet::new(),
             schemas: HashMap::new(),
@@ -1173,6 +1223,12 @@ impl Render for DatabasePanel {
             self.load(cx);
         }
         let p = *theme::palette(cx);
+        if let Some(form) = &self.form {
+            return self.network_form(form, cx);
+        }
+        let editable = self.selected_source().and_then(|id| self.source(&id)).is_some_and(|s| {
+            matches!(s.driver, DbDriver::Postgres | DbDriver::Mysql) && !s.url_only && s.plugin_owner.is_none()
+        });
         let tool = |id: &'static str, icon: &'static str, label: &'static str, cx: &mut Context<Self>| {
             div()
                 .id(id)
@@ -1198,6 +1254,22 @@ impl Render for DatabasePanel {
                 tool("db-add-sqlite", "plus", "Add SQLite Data Source\u{2026}", cx)
                     .on_click(cx.listener(|this, _, window, cx| this.ask_sqlite(window, cx))),
             )
+            .child(
+                Button::new("db-network")
+                    .small()
+                    .ghost()
+                    .label("+ Network")
+                    .on_click(cx.listener(|this, _, window, cx| this.show_network(false, window, cx))),
+            )
+            .when(editable, |d| {
+                d.child(
+                    Button::new("db-edit-source")
+                        .small()
+                        .ghost()
+                        .label("Edit")
+                        .on_click(cx.listener(|this, _, window, cx| this.show_network(true, window, cx))),
+                )
+            })
             .when(source_selected, |d| {
                 d.child(
                     tool("db-remove", "minus", "Remove Data Source", cx)
@@ -1286,8 +1358,14 @@ impl Render for DatabasePanel {
                 d.child(div().debug_selector(|| "db-error".into()).px_3().py_1().text_color(p.danger).child(e))
             })
             .child(div().id("db-tree").flex_1().min_h_0().overflow_y_scroll().children(list).when(empty, |d| {
-                d.child(div().p_3().text_color(p.fg_muted).child("No data sources. Use + to add a SQLite file."))
+                d.child(
+                    div()
+                        .p_3()
+                        .text_color(p.fg_muted)
+                        .child("Add a SQLite file with + or use Network for PostgreSQL and MySQL."),
+                )
             }))
+            .into_any_element()
     }
 }
 

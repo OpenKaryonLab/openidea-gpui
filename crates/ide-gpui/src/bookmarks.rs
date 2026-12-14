@@ -129,7 +129,14 @@ pub fn toggle(mut list: Vec<Bookmark>, path: &Path, line: u32, text: &str) -> Ve
             list
         }
         None => {
-            list.push(Bookmark { path: path.to_owned(), line, text: clip(text), mnemonic: None, description: None, list: String::new() });
+            list.push(Bookmark {
+                path: path.to_owned(),
+                line,
+                text: clip(text),
+                mnemonic: None,
+                description: None,
+                list: String::new(),
+            });
             sorted(list)
         }
     }
@@ -267,9 +274,7 @@ impl Bookmarks {
     pub fn list_of(&self, mark: Mark) -> &str {
         match mark {
             Mark::Line(i) => self.items.get(i).map_or(&self.default_list, |b| &b.list),
-            Mark::Path(i) => {
-                self.paths.get(i).and_then(|b| self.path_lists.get(&b.path)).unwrap_or(&self.default_list)
-            }
+            Mark::Path(i) => self.paths.get(i).and_then(|b| self.path_lists.get(&b.path)).unwrap_or(&self.default_list),
         }
     }
 
@@ -467,7 +472,12 @@ impl BookmarksPanel {
             this.selected = None;
             cx.notify();
         });
-        Self { editors, store, overlay, focus: cx.focus_handle(), selected: None,
+        Self {
+            editors,
+            store,
+            overlay,
+            focus: cx.focus_handle(),
+            selected: None,
             menu: None,
             list_menu: None,
             selected_list: None,

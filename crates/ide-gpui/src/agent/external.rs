@@ -15,7 +15,7 @@ use ide_host::ops;
 use std::collections::BTreeSet;
 use std::path::Path;
 
-/// At most this many matching sessions are listed, newest first.
+/// Number of additional matching sessions revealed per page.
 pub const LISTED_MAX: usize = 50;
 
 /// The import page, while open in place of the task list.
@@ -23,6 +23,11 @@ pub struct ImportState {
     /// `None` while the scan runs; `Err` when it failed.
     pub sessions: Option<Result<Vec<ExternalSession>, String>>,
     pub filter: Entity<InputState>,
+    pub limit: usize,
+    pub source: Option<String>,
+    project: std::sync::Weak<ide_host::Project>,
+    request: std::sync::Arc<()>,
+    pub failure: Option<String>,
     /// Chosen sessions by key, and the row the keyboard is on.
     pub chosen: BTreeSet<String>,
     pub lead: Option<String>,
@@ -30,6 +35,21 @@ pub struct ImportState {
     pub progress: Option<(usize, usize, bool)>,
     pub focus: FocusHandle,
     _filter: Subscription,
+}
+
+/// Resolve the window once on the worker. If the user switched projects while this request
+/// waited, do not send session identifiers to the new project's agent.
+fn history_agents(
+    host: &ide_host::Host,
+    window: &str,
+    expected: &std::sync::Weak<ide_host::Project>,
+) -> ide_core::IdeResult<std::sync::Arc<ide_agent::AgentManager>> {
+    let project = host.project(window)?;
+    if !expected.ptr_eq(&std::sync::Arc::downgrade(&project)) {
+        return Err(ide_core::IdeError::invalid("Project changed. Reopen Import Sessions."));
+    }
+    project.require_trust()?;
+    Ok(project.agents.clone())
 }
 
 /// `provider:session`, the key a session is chosen by.
@@ -52,6 +72,7 @@ pub fn matching<'a>(
     sessions: &'a [ExternalSession],
     query: &str,
     root: Option<&Path>,
+    limit: usize,
 ) -> (Vec<&'a ExternalSession>, usize) {
     let q = query.trim().to_lowercase();
     let all: Vec<&ExternalSession> = sessions
@@ -64,7 +85,7 @@ pub fn matching<'a>(
         })
         .collect();
     let count = all.len();
-    (all.into_iter().take(LISTED_MAX).collect(), count)
+    (all.into_iter().take(limit).collect(), count)
 }
 
 /// The labels of Import and Fork for `n` chosen sessions.
@@ -84,11 +105,25 @@ impl AgentPanel {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter sessions"));
         let sub = cx.subscribe_in(&filter, window, |this, _, e: &InputEvent, window, cx| match e {
             InputEvent::PressEnter { .. } => this.run_import(None, window, cx),
-            InputEvent::Change => cx.notify(),
+            InputEvent::Change => {
+                if let Some(import) = this.import.as_mut() {
+                    import.limit = LISTED_MAX;
+                    import.chosen.clear();
+                    import.lead = None;
+                    import.failure = None;
+                }
+                cx.notify();
+            }
             _ => {}
         });
         filter.update(cx, |f, cx| f.focus(window, cx));
+        let Ok(project) = self.backend.host.project(&self.backend.window) else { return };
         self.import = Some(ImportState {
+            limit: LISTED_MAX,
+            source: None,
+            project: std::sync::Arc::downgrade(&project),
+            request: Default::default(),
+            failure: None,
             sessions: None,
             filter,
             chosen: BTreeSet::new(),
@@ -97,16 +132,48 @@ impl AgentPanel {
             focus: cx.focus_handle(),
             _filter: sub,
         });
-        let call = self
-            .backend
-            .call_trusted(cx, |host, w| async move { ops::agent::agent_external_sessions(&host, &w).await });
+        self.load_history(None, cx);
+    }
+
+    fn current_import(&self, request: &std::sync::Arc<()>) -> bool {
+        self.import.as_ref().is_some_and(|i| {
+            std::sync::Arc::ptr_eq(&i.request, request)
+                && self
+                    .backend
+                    .host
+                    .project(&self.backend.window)
+                    .is_ok_and(|p| i.project.ptr_eq(&std::sync::Arc::downgrade(&p)) && p.require_trust().is_ok())
+        })
+    }
+
+    pub fn load_history(&mut self, source: Option<String>, cx: &mut Context<Self>) {
+        let Some(import) = self.import.as_mut().filter(|i| i.progress.is_none()) else { return };
+        import.request = Default::default();
+        let request = import.request.clone();
+        import.source = source.clone();
+        import.sessions = None;
+        import.limit = LISTED_MAX;
+        import.failure = None;
+        import.chosen.clear();
+        import.lead = None;
+        let expected = import.project.clone();
+        let call = self.backend.call_trusted(cx, move |host, w| async move {
+            let agents = history_agents(&host, &w, &expected)?;
+            if let Some(provider) = source {
+                agents.listed_sessions(&provider).await
+            } else {
+                ops::blocking(move || Ok(agents.external_sessions())).await
+            }
+        });
         cx.spawn(async move |this, cx| {
             let result = call.await.map_err(|e| e.message);
             this.update(cx, |this, cx| {
-                if let Some(import) = this.import.as_mut() {
+                if this.current_import(&request)
+                    && let Some(import) = this.import.as_mut()
+                {
                     import.sessions = Some(result);
+                    cx.notify();
                 }
-                cx.notify();
             })
             .ok();
         })
@@ -115,16 +182,19 @@ impl AgentPanel {
     }
 
     fn project_root(&self) -> Option<std::path::PathBuf> {
-        self.tasks.iter().find_map(|t| t.project_root.as_ref().map(|r| r.0.clone())).or_else(|| self.cwd())
+        self.import.as_ref()?.project.upgrade().map(|p| p.root.clone())
     }
 
     /// The listed sessions (the batch's own while it runs).
     pub fn import_rows(&self, cx: &App) -> Vec<ExternalSession> {
         let Some(import) = &self.import else { return Vec::new() };
+        if !self.current_import(&import.request) {
+            return Vec::new();
+        }
         let Some(Ok(sessions)) = &import.sessions else { return Vec::new() };
         let query = import.filter.read(cx).value().to_string();
         let root = self.project_root();
-        matching(sessions, &query, root.as_deref()).0.into_iter().cloned().collect()
+        matching(sessions, &query, root.as_deref(), import.limit).0.into_iter().cloned().collect()
     }
 
     /// The sessions an Import or Fork would take: the chosen ones listed, else the lead row.
@@ -213,6 +283,13 @@ impl AgentPanel {
         if in_use && !fork {
             return;
         }
+        let listed = import.source.is_some();
+        if listed && fork {
+            return;
+        }
+        let request = import.request.clone();
+        let expected = import.project.clone();
+        import.failure = None;
         let total = chosen.len();
         import.chosen = chosen.iter().map(key).collect();
         import.progress = Some((0, total, fork));
@@ -223,22 +300,40 @@ impl AgentPanel {
                 let (provider, session) = (s.provider.clone(), s.session_id.clone());
                 let cwd = s.cwd.clone().or_else(|| root.as_ref().map(|r| r.display().to_string())).unwrap_or_default();
                 let call = this.update(cx, |this, cx| {
-                    this.backend.call_trusted(cx, move |host, w| async move {
-                        if fork {
-                            ops::agent::agent_fork_session(&host, &w, provider, session, cwd).await
+                    if !this.current_import(&request) {
+                        return None;
+                    }
+                    let expected = expected.clone();
+                    Some(this.backend.call_trusted(cx, move |host, w| async move {
+                        let agents = history_agents(&host, &w, &expected)?;
+                        if listed {
+                            agents.import_listed_session(&provider, &session).await
+                        } else if fork {
+                            ops::blocking(move || agents.fork_session(&provider, &session, Path::new(&cwd))).await
                         } else {
-                            ops::agent::agent_import_session(&host, &w, provider, session).await
+                            agents.import_local_session(provider, session).await
                         }
-                    })
+                    }))
                 });
-                let Ok(call) = call else { return };
-                match call.await {
+                let Ok(Some(call)) = call else { return };
+                let result = call.await;
+                let success = result.is_ok();
+                match result {
                     Ok(task) => opened = Some(task.id),
                     Err(e) => failures.push(format!("{}: {}", s.title, e.message)),
                 }
                 let gone = this
                     .update(cx, |this, cx| {
+                        if !this.current_import(&request) {
+                            return true;
+                        }
                         let Some(import) = this.import.as_mut() else { return true };
+                        if success {
+                            import.chosen.remove(&key(&s));
+                            if let Some(Ok(rows)) = import.sessions.as_mut() {
+                                rows.retain(|row| key(row) != key(&s));
+                            }
+                        }
                         import.progress = Some((done + 1, total, fork));
                         cx.notify();
                         false
@@ -249,18 +344,26 @@ impl AgentPanel {
                 }
             }
             this.update(cx, |this, cx| {
-                this.import = None;
+                if !this.current_import(&request) {
+                    return;
+                }
                 if !failures.is_empty() {
                     let head = if failures.len() == 1 {
                         "A session could not be imported"
                     } else {
                         "Some sessions could not be imported"
                     };
-                    this.error = Some(format!("{head}: {}", failures.join("; ")));
-                } else if total == 1
-                    && let Some(id) = opened
-                {
-                    this.select(Some(id), cx);
+                    if let Some(import) = this.import.as_mut() {
+                        import.progress = None;
+                        import.failure = Some(format!("{head}: {}", failures.join("; ")));
+                    }
+                } else {
+                    this.import = None;
+                    if total == 1
+                        && let Some(id) = opened
+                    {
+                        this.select(Some(id), cx);
+                    }
                 }
                 cx.notify();
             })
@@ -273,6 +376,9 @@ impl AgentPanel {
     /// The import page, while open.
     pub(super) fn import_view(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let import = self.import.as_ref()?;
+        if !self.current_import(&import.request) {
+            return None;
+        }
         let p = *theme::palette(cx);
         let root = self.project_root();
         let query = import.filter.read(cx).value().to_string();
@@ -280,7 +386,7 @@ impl AgentPanel {
         let shown = matches!(import.sessions, Some(Ok(_)));
         let (rows, matched) = match &import.sessions {
             Some(Ok(sessions)) => {
-                let (rows, count) = matching(sessions, &query, root.as_deref());
+                let (rows, count) = matching(sessions, &query, root.as_deref(), import.limit);
                 (rows.into_iter().cloned().collect::<Vec<_>>(), count)
             }
             _ => (Vec::new(), 0),
@@ -339,7 +445,8 @@ impl AgentPanel {
                         .when(!place.is_empty(), |d| {
                             d.child(
                                 div()
-                                    .max_w(px(140.))
+                                    .min_w_0()
+                                    .max_w(relative(0.22))
                                     .truncate()
                                     .text_size(metrics::fs_small())
                                     .text_color(p.fg_muted)
@@ -382,7 +489,7 @@ impl AgentPanel {
             None if shown && in_use => {
                 Some("Another app has this session open. Fork copies it so both can continue.".to_owned())
             }
-            None if shown && matched > LISTED_MAX => Some("Only the 50 most recent sessions are shown.".to_owned()),
+            None if rows.len() < matched => Some(format!("{} of {matched}", rows.len())),
             None => None,
         };
         let focus = import.focus.clone();
@@ -416,11 +523,40 @@ impl AgentPanel {
                         .gap_1()
                         .px_2()
                         .py_1()
-                        .child(div().flex_1().child(Input::new(&import.filter).cleanable(true)))
+                        .child(div().flex_1().child(Input::new(&import.filter).cleanable(true).disabled(busy)))
                         .child(
                             icon_button("agent-import-close", "close", "Close", cx)
                                 .on_click(cx.listener(|this, _, window, cx| this.toggle_import(window, cx))),
                         ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .px_2()
+                        .gap_1()
+                        .child(
+                            Button::new("agent-history-local")
+                                .small()
+                                .debug_selector(|| "agent-history-local".into())
+                                .label("Local history")
+                                .when(import.source.is_none(), |b| b.primary())
+                                .disabled(busy)
+                                .on_click(cx.listener(|this, _, _, cx| this.load_history(None, cx))),
+                        )
+                        .children(self.providers.iter().filter(|p| p.installed).map(|provider| {
+                            let id = provider.id.clone();
+                            let selector = format!("agent-history-{id}");
+                            Button::new(SharedString::from(selector.clone()))
+                                .small()
+                                .debug_selector(move || selector)
+                                .label(provider.name.clone())
+                                .when(import.source.as_ref() == Some(&id), |b| b.primary())
+                                .tooltip("Ask this agent for its saved sessions")
+                                .disabled(busy)
+                                .on_click(cx.listener(move |this, _, _, cx| this.load_history(Some(id.clone()), cx)))
+                        })),
                 )
                 .child(
                     div()
@@ -438,6 +574,23 @@ impl AgentPanel {
                         )
                         .children(body),
                 )
+                .when(rows.len() < matched, |d| {
+                    d.child(
+                        Button::new("agent-import-more")
+                            .debug_selector(|| "agent-import-more".into())
+                            .small()
+                            .ghost()
+                            .label(format!("Show {} more", LISTED_MAX.min(matched - rows.len())))
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(import) = &mut this.import {
+                                    import.limit += LISTED_MAX;
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                })
+                .when_some(import.failure.clone(), |d, e| d.child(div().px_2().text_color(p.danger).child(e)))
                 .child(
                     div()
                         .flex()
@@ -475,7 +628,7 @@ impl AgentPanel {
                                 .when(!in_use, |b| b.ghost())
                                 .label(fork_label)
                                 .tooltip("Copy the session into a new task; the original stays as it is")
-                                .disabled(!can_run)
+                                .disabled(!can_run || import.source.is_some())
                                 .on_click(cx.listener(|this, _, window, cx| this.run_import(Some(true), window, cx))),
                         )
                         .child(
@@ -523,7 +676,8 @@ mod tests {
             session("bbb", "Write docs", Some("/p/docs")),
             session("ccc", "Other", None),
         ];
-        let titles = |q: &str| matching(&all, q, Some(root)).0.iter().map(|s| s.title.clone()).collect::<Vec<_>>();
+        let titles =
+            |q: &str| matching(&all, q, Some(root), LISTED_MAX).0.iter().map(|s| s.title.clone()).collect::<Vec<_>>();
         assert_eq!(titles(""), ["Fix the parser", "Write docs", "Other"]);
         assert_eq!(titles("PARSER"), ["Fix the parser"]);
         assert_eq!(titles("docs"), ["Write docs"]);
@@ -533,7 +687,7 @@ mod tests {
         assert_eq!(run_labels(1), ("Import".to_owned(), "Fork".to_owned()));
         assert_eq!(run_labels(3).0, "Import 3");
         let many: Vec<ExternalSession> = (0..60).map(|i| session(&i.to_string(), "t", None)).collect();
-        assert_eq!(matching(&many, "", None).0.len(), LISTED_MAX);
-        assert_eq!(matching(&many, "", None).1, 60);
+        assert_eq!(matching(&many, "", None, LISTED_MAX).0.len(), LISTED_MAX);
+        assert_eq!(matching(&many, "", None, LISTED_MAX).1, 60);
     }
 }

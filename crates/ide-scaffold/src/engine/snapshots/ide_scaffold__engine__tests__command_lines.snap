@@ -63,7 +63,7 @@ phoenix:
 php:
   - composer dump-autoload --no-interaction
 python:
-  - uv init --app --name my-app --vcs none --no-workspace
+  - uv init --app --name my-app --vcs none --no-workspace --no-package
   - uv sync
 rails:
   - rails new my-app --database=sqlite3 --skip-git

@@ -918,3 +918,112 @@ async fn completion_reads_every_column_of_a_wide_default_schema() -> IdeResult<(
     db.execute("p", &format!("DROP SCHEMA {schema} CASCADE"), 1, &c).await?;
     result
 }
+
+#[tokio::test]
+async fn tested_network_source_reopens_without_writing_the_password_to_project_files() -> IdeResult<()> {
+    let Some((host, port, user, password)) = server() else { return Ok(()) };
+    ide_ssh::secrets::testing::use_memory_store();
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let open = || {
+        let ssh = std::sync::Arc::new(ide_ssh::SshManager::new(root.join("ssh-passwords.json")));
+        DbManager::new(root.into(), root.join("passwords.json"), root.join("history.json"), ssh)
+    };
+    let pg = DataSource {
+        id: "network-1".into(),
+        name: "Test server".into(),
+        driver: DbDriver::Postgres,
+        host,
+        port: Some(port),
+        user,
+        save_password: true,
+        ..Default::default()
+    };
+    let local = DataSource {
+        id: "sqlite".into(),
+        name: "Existing".into(),
+        driver: DbDriver::Sqlite,
+        file: Some("existing.db".into()),
+        ..Default::default()
+    };
+    let db = open();
+    db.save_sources(vec![local.clone()]).await?;
+    db.test(&pg, Some(password.clone()), None).await?;
+    assert_eq!(db.sources()?.as_slice(), std::slice::from_ref(&local));
+    db.save_sources(vec![local.clone(), pg.clone()]).await?;
+    db.set_password(&pg.id, Some(password.clone()), true).await?;
+    assert!(db.password_stored_for_session(&pg));
+    let mut bad = pg.clone();
+    bad.database = format!("missing_{}", uuid::Uuid::new_v4().simple());
+    assert!(db.test(&bad, Some(password.clone()), None).await.is_err());
+    drop(db);
+    let reopened = open();
+    assert_eq!(reopened.sources()?, [local, pg.clone()]);
+    let key = [ide_db::CellValue { column: "datname".into(), value: Some("postgres".into()) }];
+    let page = reopened.related_page(&pg.id, "pg_catalog", "pg_database", &key, 10).await?;
+    assert_eq!(page.result.rows.len(), 1);
+    if password.len() >= 10 {
+        assert!(ide_ssh::secrets::testing::files_containing(root, &password).is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn related_rows_cast_the_bound_key_to_the_column_type() -> IdeResult<()> {
+    let tmp = tempfile::tempdir()?;
+    let Some(db) = manager(&tmp).await else { return Ok(()) };
+    let c = CancellationToken::new();
+    for stmt in [
+        "DROP SCHEMA IF EXISTS oi_rel CASCADE",
+        "CREATE SCHEMA oi_rel",
+        "CREATE TYPE oi_rel.mood AS ENUM ('calm', 'busy')",
+        "CREATE TABLE oi_rel.t (id INT PRIMARY KEY, code VARCHAR(5), raw BYTEA UNIQUE, m oi_rel.mood, tags INT[])",
+        "INSERT INTO oi_rel.t SELECT n, 'c' || n, decode(lpad(to_hex(n), 4, '0') || 'ff', 'hex'), 'busy', ARRAY[n] \
+         FROM generate_series(1, 2000) n",
+        "ANALYZE oi_rel.t",
+    ] {
+        db.execute("p", stmt, 10, &c).await?;
+    }
+    let find = |column: &str, value: &str| {
+        let key = [ide_db::CellValue { column: column.into(), value: Some(value.into()) }];
+        let db = &db;
+        async move { db.related_page("p", "oi_rel", "t", &key, 10).await }
+    };
+    let page = find("id", "1234").await?;
+    assert_eq!(page.result.rows.len(), 1);
+    assert!(page.result.statement.contains(r#""id" = CAST($1 AS integer)"#), "{}", page.result.statement);
+    let plan = db.execute("p", &format!("EXPLAIN {}", page.result.statement.replace("$1", "'1234'")), 20, &c).await?;
+    assert!(format!("{:?}", plan.rows).contains("Index"), "{:?}", plan.rows);
+    assert_eq!(find("raw", "0x04D2FF").await?.result.rows.len(), 1);
+    assert_eq!(find("code", "c1234").await?.result.rows.len(), 1);
+    assert_eq!(find("code", "c12345").await?.result.rows.len(), 0, "a longer key is not truncated to the column");
+    assert_eq!(find("m", "busy").await?.result.rows.len(), 10);
+    assert_eq!(find("tags", "{7}").await?.result.rows.len(), 1);
+    db.execute("p", "DROP SCHEMA oi_rel CASCADE", 1, &c).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn related_rows_match_char_bit_and_bytea_keys_as_the_grid_shows_them() -> IdeResult<()> {
+    let tmp = tempfile::tempdir()?;
+    let Some(db) = manager(&tmp).await else { return Ok(()) };
+    let c = CancellationToken::new();
+    for stmt in [
+        "DROP SCHEMA IF EXISTS oi_rel_len CASCADE",
+        "CREATE SCHEMA oi_rel_len",
+        "CREATE TABLE oi_rel_len.k (country CHAR(2), flags BIT(4), raw BYTEA)",
+        r"INSERT INTO oi_rel_len.k VALUES ('US', B'1010', '\x04d2ff'), ('UK', B'0110', '\x00')",
+    ] {
+        db.execute("p", stmt, 10, &c).await?;
+    }
+    let shown = db.table_page("p", "oi_rel_len", "k", None, &[], 0, 10, &c).await?;
+    let row = shown.result.rows.iter().find(|r| r[0].as_deref() == Some("US")).expect("the US row");
+    assert_eq!(row[2].as_deref(), Some(r"\x04d2ff"));
+    for (i, column) in ["country", "flags", "raw"].into_iter().enumerate() {
+        let key = [ide_db::CellValue { column: column.into(), value: row[i].clone() }];
+        let page = db.related_page("p", "oi_rel_len", "k", &key, 10).await?;
+        assert_eq!(page.result.rows.len(), 1, "{column} = {:?}: {}", row[i], page.result.statement);
+    }
+    db.execute("p", "DROP SCHEMA oi_rel_len CASCADE", 1, &c).await?;
+    Ok(())
+}

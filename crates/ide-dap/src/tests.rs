@@ -175,6 +175,7 @@ struct Script {
     steps_stop: bool,
     /// Refuse `evaluate` (kotlin-debug-adapter evaluates little).
     refuse_evaluate: bool,
+    evaluate_reply: Option<Value>,
     /// Send `invalidated { areas: ["variables"] }` right after the first `stopped` event.
     invalidated_after_stop: bool,
     /// On `threads`: stop again on thread 2 first, then answer with thread 1 of the earlier stop.
@@ -252,6 +253,7 @@ impl Default for Script {
             refuse_next: false,
             steps_stop: false,
             refuse_evaluate: false,
+            evaluate_reply: None,
             invalidated_after_stop: false,
             stop_during_threads: false,
             frame_name: None,
@@ -316,6 +318,8 @@ async fn fake_adapter<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(stream
     let mut thread_requests = 0;
     let mut unity = false;
     let mut breakpoints_left = script.breakpoints_after_continue;
+    // A source this adapter refuses breakpoints in, named by the launch (one session of several).
+    let mut refused_source: Option<String> = None;
     macro_rules! send {
         ($v:expr) => {{
             let mut v: Value = $v;
@@ -374,6 +378,7 @@ async fn fake_adapter<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(stream
                 }
             }
             "launch" | "attach" => {
+                refused_source = msg["arguments"]["refuseBreakpointsIn"].as_str().map(str::to_owned);
                 if unity {
                     ok!(msg, Value::Null);
                     continue;
@@ -418,6 +423,12 @@ async fn fake_adapter<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(stream
                     continue;
                 }
                 for msg in std::mem::take(&mut held) {
+                    let path = msg["arguments"]["source"]["path"].as_str().unwrap_or_default();
+                    if refused_source.as_deref().is_some_and(|refused| path.ends_with(refused)) {
+                        send!(json!({"type": "response", "request_seq": msg["seq"], "command": "setBreakpoints",
+                            "success": false, "message": "refused"}));
+                        continue;
+                    }
                     let bps: Vec<Value> = msg["arguments"]["breakpoints"]
                         .as_array()
                         .unwrap()
@@ -475,6 +486,10 @@ async fn fake_adapter<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(stream
                 ok!(msg, Value::Null);
                 let reason = script.step_reason.unwrap_or("step");
                 send!(json!({"type": "event", "event": "stopped", "body": {"reason": reason, "threadId": 1}}));
+            }
+            "setVariable" if msg["arguments"]["value"] == "bad value" => {
+                send!(json!({"type": "response", "request_seq": msg["seq"], "command": "setVariable",
+                    "success": false, "message": "Expected an integer"}));
             }
             "setVariable" => {
                 ok!(msg, json!({"value": format!("{}!", msg["arguments"]["value"].as_str().unwrap()), "type": "int"}))
@@ -607,6 +622,7 @@ async fn fake_adapter<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(stream
             "evaluate" if script.refuse_evaluate => send!(
                 json!({"type": "response", "request_seq": msg["seq"], "command": "evaluate", "success": false, "message": "unsupported expression"})
             ),
+            "evaluate" if script.evaluate_reply.is_some() => ok!(msg, script.evaluate_reply),
             "evaluate" => ok!(msg, json!({"result": "42", "type": "int", "variablesReference": 0})),
             "readMemory" => {
                 let args = &msg["arguments"];
@@ -1166,6 +1182,27 @@ async fn unity_attach_waits_for_mono_and_disconnects_without_terminating_editor(
 }
 
 #[tokio::test]
+async fn a_refused_file_keeps_neither_the_other_files_nor_the_other_session_from_their_breakpoints() {
+    let h = harness(Script::default());
+    let refusing = LaunchConfig { extra_json: Some(r#"{"refuseBreakpointsIn": "a.py"}"#.into()), ..config() };
+    let a = h.start(refusing).await.unwrap();
+    let b = h.start(config()).await.unwrap();
+    let files = BTreeMap::from([(PathBuf::from("/p/a.py"), vec![bp(1)]), (PathBuf::from("/p/b.py"), vec![bp(2)])]);
+    let err = h.manager.replace_breakpoints("main", files).await.unwrap_err();
+    assert!(err.message.contains("refused"), "{}", err.message);
+    let sent = |file: &str| {
+        let log = h.log.lock();
+        let requests = log.iter().filter(|m| m["type"] == "request" && m["command"] == "setBreakpoints");
+        requests.filter(|m| m["arguments"]["source"]["path"].as_str().is_some_and(|p| p.ends_with(file))).count()
+    };
+    assert_eq!((sent("a.py"), sent("b.py")), (2, 2));
+    assert!(h.manager.breakpoint_states(Path::new("/p/a.py")).iter().all(|s| s.verified), "the other session's answer");
+    assert!(h.manager.breakpoint_states(Path::new("/p/b.py")).iter().all(|s| s.verified));
+    h.manager.stop(a).await.unwrap();
+    h.manager.stop(b).await.unwrap();
+}
+
+#[tokio::test]
 async fn concurrent_sessions_are_independent() {
     let h = harness(Script::default());
     let a = h.start(config()).await.unwrap();
@@ -1613,6 +1650,55 @@ fn a_child_session_is_named_by_the_adapter_unless_it_is_a_blank_page() {
     assert_eq!(child_name(&json!({}), "Shop in Chrome"), "Shop in Chrome");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn swiftpm_lldb_keeps_aslr_enabled_unless_requested() {
+    let mut c = LaunchConfig { adapter: "lldb-dap".into(), ..config() };
+    let mut extra = json!({"swiftpm": {"product": "Hello"}});
+    c.extra_json = Some(extra.to_string());
+    let args = launch_arguments(&c).unwrap();
+    assert_eq!(args["disableASLR"], false);
+    let setting = "settings set target.disable-aslr false";
+    assert_eq!(args["initCommands"], json!([setting]));
+
+    extra["initCommands"] = json!(["version"]);
+    c.extra_json = Some(extra.to_string());
+    assert_eq!(launch_arguments(&c).unwrap()["initCommands"], json!([setting, "version"]));
+    extra["disableASLR"] = true.into();
+    c.extra_json = Some(extra.to_string());
+    let args = launch_arguments(&c).unwrap();
+    assert_eq!(args["disableASLR"], true);
+    assert_eq!(args["initCommands"], json!(["version"]));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn native_lldb_launch_keeps_aslr_without_changing_attach_or_other_adapters() {
+    let mut c = LaunchConfig { adapter: "lldb-dap".into(), extra_json: None, ..config() };
+    let setting = "settings set target.disable-aslr false";
+    let args = launch_arguments(&c).unwrap();
+    assert_eq!(args["disableASLR"], false);
+    assert_eq!(args["initCommands"], json!([setting]));
+
+    c.extra_json = Some(json!({"disableASLR": false, "initCommands": ["version"]}).to_string());
+    let args = launch_arguments(&c).unwrap();
+    assert_eq!(args["initCommands"], json!([setting, "version"]));
+
+    c.extra_json = Some(json!({"disableASLR": true}).to_string());
+    let args = launch_arguments(&c).unwrap();
+    assert_eq!(args["disableASLR"], true);
+    assert!(args.get("initCommands").is_none());
+
+    c.extra_json = None;
+    for (adapter, request) in [("lldb-dap", "attach"), ("codelldb", "launch"), ("gdb", "launch")] {
+        c.adapter = adapter.into();
+        c.request = request.into();
+        let args = launch_arguments(&c).unwrap();
+        assert!(args.get("disableASLR").is_none());
+        assert!(args.get("initCommands").is_none());
+    }
+}
+
 #[test]
 fn launch_arguments_merge_and_defaults() {
     let mut c = config();
@@ -1695,6 +1781,11 @@ async fn exception_filters_and_set_variable() {
     assert_eq!((v.value.as_str(), v.type_name.as_deref()), ("5!", Some("int")));
     let req = h.request("setVariable");
     assert_eq!(req["arguments"], json!({"variablesReference": 100, "name": "x", "value": "5"}));
+    let err = h.manager.set_variable(id, 100, "x".into(), None, Some(10), "bad value".into()).await.unwrap_err();
+    assert!(err.message.contains("Expected an integer"), "{}", err.message);
+    let constant = variable_from(&json!({"name":"LIMIT","presentationHint":{"attributes":["static","readOnly"]}}));
+    assert!(constant.read_only);
+    assert!(!variable_from(&json!({"name":"x"})).read_only);
     // No setExpression support: a variable without a container cannot be changed.
     assert!(h.manager.set_variable(id, 0, "y".into(), Some("y".into()), None, "1".into()).await.is_err());
     h.manager.stop(id).await.unwrap();
@@ -3840,6 +3931,33 @@ async fn a_kotlin_step_goes_on_through_hidden_code_and_stops_once() {
     }
     assert_eq!(requests(&h, "next").len(), 2);
     h.manager.stop(id).await.unwrap();
+}
+
+#[tokio::test]
+async fn only_fwcds_untyped_unknown_uses_the_frame_without_reissuing_evaluate() {
+    let project = tempfile::tempdir().unwrap();
+    let unknown = json!({"result": "unknown", "variablesReference": 0});
+    for (fwcd, reply, expression, expected, reads) in [
+        (true, unknown.clone(), "prices.sum()", "12", 1),
+        (true, unknown.clone(), "basket.total", "unknown", 1),
+        (false, unknown.clone(), "prices.sum()", "unknown", 0),
+        (true, json!({"type":"String","result":"unknown","variablesReference":0}), "prices.sum()", "unknown", 0),
+        (true, json!({"result":"unknown","variablesReference":5}), "prices.sum()", "unknown", 0),
+    ] {
+        let h = harness(Script { evaluate_reply: Some(reply), ..Script::default() });
+        let config =
+            if fwcd { kotlin_attach(project.path(), "127.0.0.1", 5005) } else { kotlin_lsp_attach(project.path()) };
+        let id = h.start(config).await.unwrap();
+        let jvm = Arc::new(KotlinStandIn::default());
+        h.manager.session(id).unwrap().kotlin.install(jvm.clone());
+        h.wait_event(|e| matches!(e, DebugEvent::Stopped { .. })).await;
+        let frames = h.manager.stack_trace(id, 1).await.unwrap();
+        let value = h.manager.evaluate(id, Some(frames[1].id), expression.into()).await.unwrap();
+        assert_eq!(value.value, expected);
+        assert_eq!(jvm.asked.lock().len(), reads);
+        assert_eq!(requests(&h, "evaluate").len(), 1);
+        h.manager.stop(id).await.unwrap();
+    }
 }
 
 #[tokio::test]

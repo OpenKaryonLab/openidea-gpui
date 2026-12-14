@@ -20,7 +20,8 @@ use ide_workspace::Documents;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use specta::Type;
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -61,7 +62,7 @@ pub struct InspectedFile {
 #[derive(Clone, Default, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct InspectSummary {
-    /// Files inspected by a language server.
+    /// Files inspected by a language server or reporting structural findings.
     pub files: u32,
     pub problems: u32,
     /// Files in scope no language server serves.
@@ -102,7 +103,95 @@ impl InspectHost for DocumentsHost {
     }
 }
 
-// ---- Locate Duplicates ----
+/// Run only source analysis, with the same exclusions, unsaved buffers and request lifetime as search.
+pub async fn java_analysis(
+    host: &Host,
+    window: &str,
+    request: RequestId,
+    scope: SearchScope,
+    exclude_tests: bool,
+    kind: ide_analysis::java::Analysis,
+) -> IdeResult<ide_analysis::java::Report> {
+    let project = host.project(window)?;
+    let cancel = host.begin_project_read_request(window, request);
+    let syntax = host.syntax();
+    let result = blocking(move || {
+        let mut files = files_in_scope(&project, &scope, &cancel)?;
+        if exclude_tests {
+            let roots = project.roots();
+            files.retain(|file| !roots.is_test(&file.rel_path));
+        }
+        ide_analysis::java::analyse(&syntax, &files, &|p| load(&project, &project.languages, p), kind, &cancel)
+    })
+    .await;
+    host.end_request(request);
+    result
+}
+
+pub fn inspection_query(rule: &ide_core::inspection_settings::StructuralInspection) -> StructuralQuery {
+    StructuralQuery {
+        pattern: rule.pattern.clone(),
+        language: LanguageId::new(&rule.language),
+        replacement: rule.replacement.clone(),
+        max_matches: 0,
+        condition: rule.expression_type.as_ref().map(|ty| ide_analysis::structural::TypeCondition {
+            capture: rule.capture.clone().unwrap_or_default(),
+            expression_type: ty.clone(),
+        }),
+    }
+}
+
+/// The file a structural edit changes: inside the project and not a link. Another spelling of
+/// the same file, such as different letter case on a case-insensitive disk, is that file.
+fn edit_target(root: &Path, file: &Path, rel_path: &str) -> IdeResult<PathBuf> {
+    let path = dunce::canonicalize(file)?;
+    if !path.starts_with(root) || std::fs::symlink_metadata(file)?.file_type().is_symlink() {
+        return Err(ide_core::IdeError::invalid(format!(
+            "{rel_path} no longer resolves to a file inside the project. Run the search again."
+        )));
+    }
+    Ok(path)
+}
+
+/// Prepare the same grouped workspace edit used by refactorings. Check the normalized text
+/// after capturing disk/buffer fingerprints, to cover changes during the search too.
+pub async fn structural_preview(
+    host: &Host,
+    window: &str,
+    files: Vec<StructuralFile>,
+) -> IdeResult<ide_core::WorkspaceEdit> {
+    let project = host.project(window)?;
+    blocking(move || {
+        let mut edit = ide_core::WorkspaceEdit::default();
+        let root = dunce::canonicalize(&project.root)?;
+        let mut targets = std::collections::BTreeSet::new();
+        for file in &files {
+            let path = edit_target(&root, &file.path, &file.rel_path)?;
+            if !targets.insert(path.clone()) {
+                continue;
+            }
+            let edits = file
+                .matches
+                .iter()
+                .filter_map(|m| Some(ide_core::TextEdit { range: m.range, new_text: m.replacement.clone()? }))
+                .collect();
+            edit.files.push(ide_core::FileEdit::Edit { path: path.into(), edits, version: None });
+        }
+        project.documents.prepare_workspace_edit(&mut edit)?;
+        for f in files {
+            if !load(&project, &project.languages, &f.path)
+                .is_some_and(|(_, src)| blake3::hash(src.as_bytes()).to_hex().as_str() == f.source_hash)
+            {
+                return Err(ide_core::IdeError::invalid(format!(
+                    "{} changed during search. Run the search again.",
+                    f.rel_path
+                )));
+            }
+        }
+        Ok(edit)
+    })
+    .await
+}
 
 // ---- Structural Search ----
 
@@ -132,38 +221,94 @@ pub async fn inspect_code(
 ) -> IdeResult<()> {
     let started = Instant::now();
     let project = host.project(window)?;
-    let cancel = host.begin_request(request);
+    let cancel = host.begin_project_read_request(window, request);
+    let syntax = host.syntax();
     let listed = {
         let (project, cancel) = (project.clone(), cancel.clone());
         blocking(move || {
             let files = files_in_scope(&project, &scope, &cancel)?;
             let total = files.len() as u32;
+            let findings = Mutex::new(BTreeMap::<PathBuf, (String, Vec<Diagnostic>)>::new());
+            for (id, rule) in project.settings.effective().inspections.active() {
+                let Some(name) = id.strip_prefix("structural:") else { continue };
+                let Some(spec) = &rule.structural else { continue };
+                if rule.enabled == Some(false) || cancel.is_cancelled() {
+                    continue;
+                }
+                use ide_core::{Severity, settings::InspectionLevel};
+                let severity = match rule.severity.unwrap_or(InspectionLevel::Warning) {
+                    InspectionLevel::Error => Severity::Error,
+                    InspectionLevel::Warning | InspectionLevel::ServerProblem => Severity::Warning,
+                    InspectionLevel::None => Severity::Hint,
+                    _ => Severity::Info,
+                };
+                let mut query = inspection_query(spec);
+                query.replacement = None;
+                let loader = |p: &Path| load(&project, &project.languages, p);
+                let result = ide_analysis::search_structurally(&syntax, &files, &loader, &query, &cancel, &|file| {
+                    let mut findings = findings.lock();
+                    let (_, items) =
+                        findings.entry(file.path.into_path_buf()).or_insert_with(|| (file.rel_path, vec![]));
+                    for hit in file.matches {
+                        items.push(Diagnostic {
+                            range: hit.range,
+                            severity,
+                            message: name.into(),
+                            source: Some("Structural".into()),
+                            code: Some(name.into()),
+                            server: Some("structural".into()),
+                            unnecessary: false,
+                            deprecated: false,
+                        });
+                    }
+                });
+                if let Err(err) = result {
+                    // A manually edited or imported profile may contain a broken rule.
+                    // Do not lose the other inspections or send it to a language server.
+                    tracing::warn!("Skipping invalid structural inspection {name}: {}", err.message);
+                }
+            }
+            let findings = findings.into_inner();
             let rel: std::collections::HashMap<_, _> =
                 files.into_iter().filter(|f| project.lsp.serves_path(&f.path)).map(|f| (f.path, f.rel_path)).collect();
-            Ok((total, rel))
+            Ok((total, rel, findings))
         })
         .await
     };
-    let (total_in_scope, rel) = match listed {
+    let (total_in_scope, rel, mut findings) = match listed {
         Ok(files) => files,
         Err(e) => {
             host.end_request(request);
             return Err(e);
         }
     };
-    let mut summary = InspectSummary { skipped: total_in_scope - rel.len() as u32, ..Default::default() };
-    let _ = on_event.send(InspectEvent::Started { total: rel.len() as u32 });
+    let mut summary = InspectSummary::default();
+    let only_structural: Vec<_> = findings.keys().filter(|p| !rel.contains_key(*p)).cloned().collect();
+    let total = (rel.len() + only_structural.len()) as u32;
+    summary.skipped = total_in_scope - total;
+    let _ = on_event.send(InspectEvent::Started { total });
+    // Files without an LSP can still have syntax inspections.
+    for path in only_structural {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let Some((rel_path, diagnostics)) = findings.remove(&path) else { continue };
+        summary.problems += diagnostics.len() as u32;
+        summary.files += 1;
+        let file = InspectedFile { path: path.into(), rel_path, diagnostics };
+        let _ = on_event.send(InspectEvent::File { file, done: summary.files });
+    }
 
     let mut paths: Vec<_> = rel.keys().cloned().collect();
     paths.sort();
     let tally = Mutex::new(summary.clone());
-    let done = std::sync::atomic::AtomicU32::new(0);
+    let done = std::sync::atomic::AtomicU32::new(summary.files);
     let docs = Arc::new(DocumentsHost(project.documents.clone()));
     project
         .lsp
         .inspect_files(docs, paths, InspectOptions::default(), cancel.clone(), &|path, outcome| {
             let done = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            let diagnostics = {
+            let mut diagnostics = {
                 let mut t = tally.lock();
                 match outcome {
                     FileInspection::Inspected(items) => {
@@ -172,7 +317,11 @@ pub async fn inspect_code(
                         items
                     }
                     FileInspection::NoServer => {
-                        t.skipped += 1;
+                        if findings.contains_key(&path) {
+                            t.files += 1
+                        } else {
+                            t.skipped += 1
+                        }
                         Vec::new()
                     }
                     FileInspection::Failed(message) => {
@@ -182,6 +331,10 @@ pub async fn inspect_code(
                     }
                 }
             };
+            if let Some((_, items)) = findings.get(&path) {
+                tally.lock().problems += items.len() as u32;
+                diagnostics.extend(items.iter().cloned());
+            }
             let rel_path = rel.get(&path).cloned().unwrap_or_default();
             let file = InspectedFile { path: IpcPath(path), rel_path, diagnostics };
             let _ = on_event.send(InspectEvent::File { file, done });
@@ -205,7 +358,7 @@ pub async fn analysis_locate_duplicates(
     options: DuplicateOptions,
 ) -> IdeResult<DuplicatesReport> {
     let project = host.project(window)?;
-    let cancel = host.begin_request(request);
+    let cancel = host.begin_project_read_request(window, request);
     let languages = project.languages.clone();
     let syntax = host.syntax();
     let result = blocking(move || {
@@ -253,7 +406,7 @@ pub async fn structural_search(
     on_event: Channel<StructuralEvent>,
 ) -> IdeResult<()> {
     let project = host.project(window)?;
-    let cancel = host.begin_request(request);
+    let cancel = host.begin_project_read_request(window, request);
     let languages = project.languages.clone();
     let syntax = host.syntax();
     let events = on_event.clone();
@@ -278,3 +431,36 @@ ide_command::domain!(
     structural_search,
     structural_validate,
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn structural_edits_accept_another_spelling_of_a_project_file_but_not_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap().join("project");
+        let outside = root.with_file_name("outside");
+        for folder in [root.join("src"), outside.clone()] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let file = root.join("src/A.java");
+        std::fs::write(&file, "class A {}").unwrap();
+        std::fs::write(outside.join("B.java"), "class B {}").unwrap();
+        let target = |path: &Path| edit_target(&root, path, "file");
+        assert_eq!(target(&file).unwrap(), file);
+        assert_eq!(target(&root.join("src/../src/A.java")).unwrap(), file);
+        #[cfg(any(target_os = "macos", windows))]
+        assert_eq!(target(&root.join("SRC/a.JAVA")).unwrap(), file);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(root.join("src"), root.join("alias")).unwrap();
+            symlink(&file, root.join("link.java")).unwrap();
+            symlink(&outside, root.join("out")).unwrap();
+            assert_eq!(target(&root.join("alias/A.java")).unwrap(), file);
+            assert!(target(&root.join("link.java")).is_err());
+            assert!(target(&root.join("out/B.java")).is_err());
+        }
+    }
+}

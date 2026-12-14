@@ -848,7 +848,10 @@ fn go_run_kind_passes_env_tags_and_working_directory_and_goos_builds_for_another
     assert_eq!(wait_exit(&h, id, Duration::from_secs(120)), Some(0), "{}", text(&out, stderr));
     let output = text(&out, stdout);
     assert!(output.contains("X=1 tag=on"), "{output}");
-    assert!(output.contains(&format!("cwd={}", dunce::canonicalize(module.join("data")).unwrap().display())), "{output}");
+    assert!(
+        output.contains(&format!("cwd={}", dunce::canonicalize(module.join("data")).unwrap().display())),
+        "{output}"
+    );
     assert!(output.contains(r#"args=["--flag"]"#), "{output}");
 
     let mut build = cfg("go-cross", &go.to_string_lossy(), &["build", "."]);

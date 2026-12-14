@@ -166,7 +166,8 @@ impl LspManager {
             return;
         }
         let scan = self.kotlin_usages_of(&java, line, &old, crate::KOTLIN_REFACTOR_WAIT, cancel).await;
-        let fatal = |message: &str| RefactoringProblem { severity: ProblemSeverity::Fatal, message: message.to_owned() };
+        let fatal =
+            |message: &str| RefactoringProblem { severity: ProblemSeverity::Fatal, message: message.to_owned() };
         if !parameters_kept && (!scan.locations.is_empty() || scan.incomplete.is_some()) {
             edit.files.clear();
             problems.push(fatal(&format!(
@@ -197,9 +198,11 @@ impl LspManager {
 
 fn same_parameters(before: &[crate::types::SignatureParameter], after: &[crate::types::SignatureParameter]) -> bool {
     before.len() == after.len()
-        && before.iter().zip(after).enumerate().all(|(i, (a, b))| {
-            a.type_name == b.type_name && a.name == b.name && b.original_index == i as i32
-        })
+        && before
+            .iter()
+            .zip(after)
+            .enumerate()
+            .all(|(i, (a, b))| a.type_name == b.type_name && a.name == b.name && b.original_index == i as i32)
 }
 
 #[cfg(test)]

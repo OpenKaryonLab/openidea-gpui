@@ -3,6 +3,9 @@
 //! Panels reach it through its public API (`open_file`, `active_editor`, `show_tool`, `notify`)
 //! and the entity handles they are given; none of them needs the others.
 
+mod contexts;
+mod detached;
+
 use crate::backend::{Backend, BackendEvent};
 use crate::breakpoints::Breakpoints;
 use crate::debug::{DebugPanel, Debugger};
@@ -137,11 +140,12 @@ pub enum ToolId {
     Actions,
     PullRequests,
     Logcat,
+    FlutterProperties,
 }
 
 impl ToolId {
     /// In stripe order: the upper group, then the bottom tools as the web orders them.
-    pub const ALL: [ToolId; 30] = [
+    pub const ALL: [ToolId; 31] = [
         ToolId::Project,
         ToolId::Commit,
         ToolId::Structure,
@@ -161,6 +165,7 @@ impl ToolId {
         ToolId::MergeRequests,
         ToolId::Pipelines,
         ToolId::Logcat,
+        ToolId::FlutterProperties,
         ToolId::Hierarchy,
         ToolId::Gradle,
         ToolId::Coverage,
@@ -206,6 +211,7 @@ impl ToolId {
             ToolId::Agent => "Agent",
             ToolId::Cargo => "Cargo",
             ToolId::Logcat => "Logcat",
+            ToolId::FlutterProperties => "Flutter Property Editor",
         }
     }
 
@@ -228,6 +234,7 @@ impl ToolId {
                 | ToolId::RemoteHost
                 | ToolId::Agent
                 | ToolId::Cargo
+                | ToolId::FlutterProperties
                 | ToolId::Plots
         )
     }
@@ -265,6 +272,7 @@ impl ToolId {
             ToolId::Agent => "toolwindow-agents",
             ToolId::Cargo => "file-cargo",
             ToolId::Logcat => "toolwindow-logcat",
+            ToolId::FlutterProperties => "file-dart",
         }
     }
 
@@ -303,6 +311,7 @@ impl ToolId {
             | ToolId::Gradle
             | ToolId::Inspection
             | ToolId::Coverage
+            | ToolId::FlutterProperties
             | ToolId::Logcat => None,
         }
     }
@@ -344,6 +353,7 @@ pub struct Workspace {
     build: Entity<crate::build::BuildPanel>,
     gradle: Entity<crate::gradle::GradlePanel>,
     term: Entity<TermPanel>,
+    detached_terminal: Option<AnyWindowHandle>,
     overlay: Entity<Overlay>,
     run_bar: Entity<RunBar>,
     /// Widths and heights the user dragged; kept for the session even while a tool window is hidden.
@@ -405,6 +415,7 @@ pub struct Workspace {
     window_place: Option<[f32; 4]>,
     /// The project whose editor session is kept up to date; none while it loads.
     session_root: Option<PathBuf>,
+    contexts: contexts::Tracker,
     python_project: Option<Entity<crate::newpyproject::NewPythonProjectDialog>>,
     session_task: Option<Task<()>>,
     /// Settings › Trusted Locations, while open.
@@ -576,8 +587,10 @@ impl Workspace {
             ),
             (
                 ToolId::Inspection,
-                cx.new(|cx| crate::inspect::InspectPanel::new(backend.clone(), editors.clone(), intel.clone(), cx))
-                    .into(),
+                cx.new(|cx| {
+                    crate::inspect::InspectPanel::new(weak.clone(), backend.clone(), editors.clone(), intel.clone(), cx)
+                })
+                .into(),
             ),
             (
                 ToolId::Coverage,
@@ -623,6 +636,10 @@ impl Workspace {
                     crate::github::pulls::PullRequestsPanel::new(git.clone(), backend.clone(), weak.clone(), window, cx)
                 })
                 .into(),
+            ),
+            (
+                ToolId::FlutterProperties,
+                cx.new(|cx| crate::flutter::properties::Properties::new(editors.clone(), cx)).into(),
             ),
             (ToolId::Logcat, cx.new(|cx| crate::logcat::LogcatPanel::new(window, cx)).into()),
             (ToolId::Search, search_panel.clone().into()),
@@ -683,7 +700,7 @@ impl Workspace {
                     window.focus(&focus, cx);
                 }
                 TreeEvent::Peek(path) => {
-                    this.open_file(path.clone(), None, window, cx);
+                    this.editors.update(cx, |area, cx| area.peek(path.clone(), window, cx));
                     let focus = this.tree.read(cx).focus_handle(cx);
                     window.focus(&focus, cx);
                 }
@@ -715,6 +732,7 @@ impl Workspace {
                         })
                     })
                 }
+                TreeEvent::CompareFiles(paths) => this.compare_files(paths.clone(), window, cx),
                 TreeEvent::CompareDirectories(left, right) => {
                     let (left, right) = (left.clone(), right.clone());
                     let ws = cx.weak_entity();
@@ -724,10 +742,8 @@ impl Workspace {
                 }
                 TreeEvent::Terminal(dir) => {
                     this.show_tool(ToolId::Terminal, cx);
-                    let (dir, term) = (dir.clone(), this.term.clone());
-                    window.defer(cx, move |window, cx| {
-                        term.update(cx, |t, cx| t.new_tab_in(None, Some(dir), window, cx))
-                    });
+                    let dir = dir.clone();
+                    this.in_terminal_window(window, cx, move |t, window, cx| t.new_tab_in(None, Some(dir), window, cx));
                 }
                 TreeEvent::Run(config) => {
                     let config = this.listed(config, cx);
@@ -740,6 +756,13 @@ impl Workspace {
                     cx.defer(move |cx| debugger.update(cx, |d, cx| d.start_with(Some(config), cx)));
                 }
                 TreeEvent::SwiftPackage(operation, path) => this.swift_package(*operation, Some(path.clone()), cx),
+                TreeEvent::XcodeContainer { path, delete_derived_data } => {
+                    use crate::run::xcode::Operation;
+                    let action = if *delete_derived_data { Operation::Delete } else { Operation::Clean };
+                    let run = this.run_bar.read(cx).run().clone();
+                    let path = path.clone();
+                    cx.defer(move |cx| run.update(cx, |r, cx| r.xcode_action_on(action, Some(&path), cx)));
+                }
             }),
             cx.subscribe(&cargo, |this, _, event: &crate::cargo::CargoEvent, cx| match event {
                 crate::cargo::CargoEvent::Run(config) => {
@@ -793,6 +816,7 @@ impl Workspace {
             }),
             cx.subscribe_in(&welcome, window, |this, _, event: &WelcomeEvent, window, cx| match event {
                 WelcomeEvent::Browse => this.browse(window, cx),
+                WelcomeEvent::Remote => crate::remote::open(cx),
                 WelcomeEvent::TrustedLocations => this.manage_trusted_locations(window, cx),
                 WelcomeEvent::NewProject => this.new_project(window, cx),
                 WelcomeEvent::NewPythonProject => this.new_python_project(window, cx),
@@ -805,8 +829,17 @@ impl Workspace {
                 if let BackendEvent::Ide(IdeEvent::FsChanged { created, modified, removed, .. }) = event {
                     // The web closes the unmodified tabs of removed files; a path that is back (an atomic save) keeps its tab.
                     let back: Vec<PathBuf> = created.iter().chain(modified).map(|p| p.to_path_buf()).collect();
-                    let open: Vec<PathBuf> =
-                        this.editors.read(cx).tabs().iter().map(|t| t.read(cx).path.clone()).collect();
+                    // Java conversion removes the source before its callback can report warnings and open
+                    // the Kotlin file. Only suppress the watcher close, not an explicit close or project switch.
+                    let open: Vec<PathBuf> = this
+                        .editors
+                        .read(cx)
+                        .tabs()
+                        .iter()
+                        .map(|tab| tab.read(cx))
+                        .filter(|view| !view.converting_to_kotlin)
+                        .map(|view| view.path.clone())
+                        .collect();
                     let manifests: Vec<PathBuf> =
                         back.iter().filter(|p| crate::npminstall::watched(p)).cloned().collect();
                     if !manifests.is_empty() {
@@ -829,7 +862,11 @@ impl Workspace {
                     view.update(cx, |v, cx| crate::decor::adopt_runs(v, &run, cx));
                 }
                 let path = editors.read(cx).active().map(|v| v.read(cx).path.clone());
-                if path.is_some() && path != this.recent_marked {
+                // Restoring a layout changes focus several times while files open. This also
+                // covers the final notification, when the last open has already finished.
+                if this.contexts.switching_layout {
+                    this.contexts.switching_layout = editors.read(cx).restoring();
+                } else if path.is_some() && path != this.recent_marked {
                     this.save_on_switch(this.recent_marked.clone(), cx);
                 }
                 this.mark_recent(path.clone(), cx);
@@ -872,6 +909,9 @@ impl Workspace {
                 }
                 cx.notify()
             }),
+            cx.observe_in(&git, window, |this, git, window, cx| {
+                this.branch_changed(git, window, cx);
+            }),
             cx.observe(&git, {
                 let mut stamp = (u64::MAX, 0);
                 move |this, git, cx| {
@@ -891,10 +931,10 @@ impl Workspace {
                 IntelEvent::Show(tool) => this.show_tool(*tool, cx),
                 IntelEvent::QuickFixes(path, pos) => {
                     this.open_file(path.clone(), Some(*pos), window, cx);
-                    let line = pos.line;
+                    let pos = *pos;
                     this.when_synced(path.clone(), window, cx, move |view, window, cx| {
                         view.update(cx, |v, cx| {
-                            if v.diagnostic_current(line) {
+                            if v.fixes_current(pos, cx) {
                                 v.show_quick_fixes(window, cx)
                             } else {
                                 v.say(
@@ -920,12 +960,15 @@ impl Workspace {
                 IntelEvent::PickItems(title, items) => {
                     this.quick.update(cx, |q, cx| q.pick(title.clone(), items.clone(), window, cx));
                 }
-                IntelEvent::Diagnostics(_) => cx.notify(),
+                IntelEvent::Diagnostics(..) => cx.notify(),
                 _ => {}
             }),
-            cx.subscribe(&editors, |this, _, event: &AreaEvent, cx| {
-                if matches!(event, AreaEvent::Changed) {
-                    this.schedule_session_save(cx);
+            cx.subscribe_in(&editors, window, |this, _, event: &AreaEvent, window, cx| {
+                if matches!(event, AreaEvent::Changed)
+                    && this.contexts.awaiting_layout
+                    && !this.editors.read(cx).restoring()
+                {
+                    this.branch_changed(this.git(cx), window, cx);
                 }
                 match event {
                     AreaEvent::Http { path, text, index } => {
@@ -952,6 +995,15 @@ impl Workspace {
                         let debugger = this.debugger.clone();
                         let config = this.listed(config, cx);
                         cx.defer(move |cx| debugger.update(cx, |d, cx| d.start_with(Some(config), cx)));
+                    }
+                    AreaEvent::DartSaved(path) => {
+                        if this.backend.effective().debugger.flutter_hot_reload_on_save
+                            && !this.intel().read(cx).has_errors(path)
+                        {
+                            let run = this.run_bar().read(cx).run().clone();
+                            run.update(cx, |r, cx| r.flutter_restart(false, true, cx));
+                            this.debugger().update(cx, |d, cx| d.flutter_restart(false, true, cx));
+                        }
                     }
                     AreaEvent::SwiftPackage(operation, path) => this.swift_package(*operation, Some(path.clone()), cx),
                     AreaEvent::Diff(path) => this.open_diff(path.clone(), cx),
@@ -993,6 +1045,7 @@ impl Workspace {
             build,
             gradle,
             term,
+            detached_terminal: None,
             side_split: cx.new(|_| ResizableState::default()),
             low_split: cx.new(|_| ResizableState::default()),
             bottom_split: cx.new(|_| ResizableState::default()),
@@ -1056,6 +1109,7 @@ impl Workspace {
             window_place: None,
             bottom: None,
             session_root: None,
+            contexts: contexts::Tracker::default(),
             new_project: None,
             session_task: None,
             _subscriptions: subscriptions,
@@ -1072,6 +1126,7 @@ impl Workspace {
         crate::vim::install(cx);
         // Every window hears every keystroke: the assistant shows only those typed in its own window.
         let own = window.window_handle();
+        this.watch_terminal(own, cx);
         this._subscriptions.push(cx.observe_keystrokes(move |this, event, window, cx| {
             let Some(action) = event.action.as_ref().filter(|_| window.window_handle() == own) else { return };
             let keystroke = crate::ctxmenu::keystroke_label(&event.keystroke);
@@ -1094,10 +1149,12 @@ impl Workspace {
         let windows = cx.default_global::<Windows>();
         windows.list.retain(|(_, w)| w.upgrade().is_some());
         windows.list.push(me);
-        cx.on_release(|this, cx| {
+        cx.on_release(move |this, cx| {
+            crate::recorder::release(own, cx);
             if this.presentation_zoom.is_some() {
                 crate::modes::leave_presentation();
             }
+            this.close_detached_terminal(cx);
             this.backend.close_window(cx)
         })
         .detach();
@@ -1195,12 +1252,12 @@ impl Workspace {
         &self.overlay
     }
 
-    /// Whether Run can start, whether a configuration is selected, and whether it is running.
+    /// Whether Run can start, whether a configuration is selected, and whether Stop has a run to end.
     pub fn run_state(&self, cx: &App) -> (bool, bool, bool) {
         let run = self.run_bar.read(cx).run().read(cx);
         let trusted = self.project.as_ref().is_some_and(|p| p.trusted);
         let selected = run.selected_config().map(|c| c.id.clone());
-        (trusted && selected.is_some(), selected.is_some(), selected.is_some_and(|id| run.is_running(&id)))
+        (trusted && selected.is_some(), selected.is_some(), run.stop_target().is_some())
     }
 
     /// The CMake build of the selected run configuration (a target's), which Build Project runs (web: `run.cmakeBuild`).
@@ -1453,7 +1510,8 @@ impl Workspace {
             }
             R::FlushBreakpoints => {
                 let backend = self.backend.clone();
-                self.breakpoints.update(cx, |b, cx| b.when_flushed(move |result, cx| answer(&backend, id, result, cx), cx));
+                self.breakpoints
+                    .update(cx, |b, cx| b.when_flushed(move |result, cx| answer(&backend, id, result, cx), cx));
             }
             R::AgentRun { name, command, cwd, env, target } => {
                 let (name, command, cwd, env, target) =
@@ -2276,6 +2334,10 @@ impl Workspace {
         self.panel(ToolId::Structure).downcast().expect("the structure panel")
     }
 
+    pub fn flutter_properties(&self) -> Entity<crate::flutter::properties::Properties> {
+        self.panel(ToolId::FlutterProperties).downcast().expect("the Flutter Property Editor")
+    }
+
     pub fn git_bar(&self) -> &Entity<GitBar> {
         &self.git_bar
     }
@@ -2660,6 +2722,29 @@ impl Workspace {
         cx: &mut Context<Self>,
         run: impl Fn(&Entity<DocView>, &mut Window, &mut App) + 'static,
     ) {
+        self.when_synced_or(path, window, cx, run, |_| {});
+    }
+
+    pub(crate) fn when_synced_or(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        run: impl Fn(&Entity<DocView>, &mut Window, &mut App) + 'static,
+        timeout: impl FnOnce(&mut App) + 'static,
+    ) {
+        self.with_synced_view(path, true, window, cx, run, timeout);
+    }
+
+    fn with_synced_view(
+        &mut self,
+        path: PathBuf,
+        take_focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        run: impl Fn(&Entity<DocView>, &mut Window, &mut App) + 'static,
+        timeout: impl FnOnce(&mut App) + 'static,
+    ) {
         cx.spawn_in(window, async move |this, cx| {
             for _ in 0..100 {
                 let done = this.update_in(cx, |this, window, cx| {
@@ -2678,16 +2763,19 @@ impl Workspace {
                     if view.read(cx).sync_state(len) != Some(true) {
                         return false;
                     }
-                    let focus = state.read(cx).focus_handle(cx);
-                    window.focus(&focus, cx);
+                    if take_focus {
+                        let focus = state.read(cx).focus_handle(cx);
+                        window.focus(&focus, cx);
+                    }
                     run(&view, window, cx);
                     true
                 });
                 if done.unwrap_or(true) {
-                    break;
+                    return;
                 }
                 cx.background_executor().timer(Duration::from_millis(50)).await;
             }
+            this.update(cx, |_, cx| timeout(cx)).ok();
         })
         .detach();
     }
@@ -2712,7 +2800,7 @@ impl Workspace {
         }
         let dirty = self.editors.read(cx).to_save(cx).into_iter().find(|v| v.read(cx).path == left);
         if let Some(view) = dirty {
-            view.update(cx, |v, cx| v.save(cx));
+            view.update(cx, |v, cx| v.autosave(cx));
         }
     }
 
@@ -2795,9 +2883,8 @@ impl Workspace {
             }
             E::SignIn { agent, name } => {
                 self.open_tool(ToolId::Terminal, window, cx);
-                let (agent, name, term) = (agent.clone(), name.clone(), self.term.clone());
-                // Deferred: the Terminal reads the workspace, which this update holds.
-                window.defer(cx, move |window, cx| term.update(cx, |t, cx| t.sign_in_tab(agent, &name, window, cx)));
+                let (agent, name) = (agent.clone(), name.clone());
+                self.in_terminal_window(window, cx, move |t, window, cx| t.sign_in_tab(agent, &name, window, cx));
             }
         }
     }
@@ -2991,6 +3078,9 @@ impl Workspace {
     }
 
     pub fn show_tool(&mut self, tool: ToolId, cx: &mut Context<Self>) {
+        if self.focus_detached_terminal(tool, cx) {
+            return;
+        }
         *self.slot(tool) = Some(tool);
         self.pinned.insert(tool);
         self.schedule_session_save(cx);
@@ -3066,15 +3156,16 @@ impl Workspace {
     /// The check items of the toolbar menu (ids `base..`) and "Reset to Default" (id `base + 100`).
     fn toolbar_rows(base: usize, cx: &App) -> Vec<crate::ctxpop::Row> {
         use crate::ctxpop::Row;
+        use crate::locale::text;
         let layout = toolbar::layout(cx.global::<theme::Setting>().main_toolbar.as_ref());
         let mut rows: Vec<Row> = toolbar::WIDGETS
             .iter()
             .enumerate()
-            .map(|(i, (id, label, _))| Row::item(base + i, *label).active(toolbar::shown(&layout, id)))
+            .map(|(i, (id, label, _))| Row::item(base + i, text(label).to_string()).active(toolbar::shown(&layout, id)))
             .collect();
         rows.push(Row::Sep);
-        rows.push(Row::item(base + 101, "Customize Toolbar\u{2026}"));
-        rows.push(Row::item(base + 100, "Reset to Default"));
+        rows.push(Row::item(base + 101, text("Customize Toolbar\u{2026}").to_string()));
+        rows.push(Row::item(base + 100, text("Reset to Default").to_string()));
         rows
     }
 
@@ -3216,6 +3307,9 @@ impl Workspace {
 
     /// A tool key: shows the window and gives it the focus; a window without a focus target takes it from the one before.
     pub fn open_tool(&mut self, tool: ToolId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.focus_detached_terminal(tool, cx) {
+            return;
+        }
         self.show_tool(tool, cx);
         let focus = match tool {
             ToolId::Project => self.tree.read(cx).focus_handle(cx),
@@ -3270,6 +3364,9 @@ impl Workspace {
     }
 
     pub fn toggle_tool(&mut self, tool: ToolId, cx: &mut Context<Self>) {
+        if self.focus_detached_terminal(tool, cx) {
+            return;
+        }
         let slot = self.slot(tool);
         *slot = if *slot == Some(tool) { None } else { Some(tool) };
         if *slot == Some(tool) {
@@ -3303,13 +3400,16 @@ impl Workspace {
         };
         self.show_tool(ToolId::Run, cx);
         let (run, tree) = (self.run_bar.read(cx).run().clone(), self.tree.clone());
+        let package = config.cwd.clone();
         cx.defer(move |cx| {
             run.update(cx, |r, cx| {
                 r.start_then(
                     config,
                     move |r, _, cx| {
                         r.reload(cx);
-                        tree.update(cx, |t, cx| t.reload_libraries(cx));
+                        if let Some(package) = package {
+                            tree.update(cx, |t, cx| t.swift_resolved(package.0, cx));
+                        }
                     },
                     cx,
                 )
@@ -3335,6 +3435,9 @@ impl Workspace {
                 cx.refresh_windows();
                 crate::settings::keymap::sync(cx);
                 if let Some(all) = Backend::settings(cx) {
+                    if crate::locale::set(&all.appearance.locale) {
+                        cx.set_menus(crate::menus::menus());
+                    }
                     let setting = theme::Setting::from_settings(&all);
                     if setting != *cx.global::<theme::Setting>() {
                         let compact = setting.compact_mode != theme::compact();
@@ -3404,7 +3507,7 @@ impl Workspace {
     /// A language server's `window/showDocument` (sourcekit-lsp's Expand Macro): the file opens with the
     /// selection selected, read-only when it is outside the project; a web address opens in the browser.
     /// Without `take_focus` the focus stays where it is.
-    fn show_document(
+    pub(crate) fn show_document(
         &mut self,
         uri: &str,
         path: Option<PathBuf>,
@@ -3415,21 +3518,28 @@ impl Workspace {
     ) {
         let Some(path) = path else { return cx.open_url(uri) };
         let outside = self.project.as_ref().is_none_or(|p| !path.starts_with(&p.root));
-        let before = window.focused(cx);
-        self.open_file(path.clone(), None, window, cx);
-        self.when_synced(path, window, cx, move |view, window, cx| {
-            view.update(cx, |v, cx| {
-                if let Some(range) = selection {
-                    v.select_range(range, cx);
-                }
-                if outside {
-                    v.set_read_only(true, cx);
-                }
-            });
-            if let Some(focus) = before.as_ref().filter(|_| !take_focus) {
-                window.focus(focus, cx);
-            }
-        });
+        if take_focus {
+            self.open_file(path.clone(), None, window, cx);
+        } else {
+            self.editors.update(cx, |area, cx| area.open_background(path.clone(), window, cx));
+        }
+        self.with_synced_view(
+            path,
+            take_focus,
+            window,
+            cx,
+            move |view, _, cx| {
+                view.update(cx, |v, cx| {
+                    if let Some(range) = selection {
+                        v.select_range(range, cx);
+                    }
+                    if outside {
+                        v.set_read_only(true, cx);
+                    }
+                });
+            },
+            |_| {},
+        );
     }
 
     /// Runs `then` once no tab holds unsaved work, asking what to do with it first.
@@ -3447,7 +3557,11 @@ impl Workspace {
             (self.editors.clone(), self.editors.clone(), std::rc::Rc::new(std::cell::RefCell::new(Some(then))));
         let (skip, run) = (then.clone(), then);
         let prompt = Prompt {
-            title: format!("{dirty} file{} with unsaved changes", if dirty == 1 { "" } else { "s" }),
+            title: crate::locale::message(
+                if dirty == 1 { "{count} file with unsaved changes" } else { "{count} files with unsaved changes" },
+                "count",
+                &dirty.to_string(),
+            ),
             body: "Save them before continuing?".into(),
             input: None,
             choices: vec![
@@ -3481,8 +3595,8 @@ impl Workspace {
     /// chain and nothing is lost; a second quit while a prompt is up does nothing.
     pub fn quit(cx: &mut App) {
         let windows = Workspace::live(cx);
-        let asking =
-            windows.iter().any(|(_, ws)| ws.read_with(cx, |w, cx| w.overlay.read(cx).is_open()).unwrap_or(false));
+        let asking = crate::remote::asking(cx)
+            || windows.iter().any(|(_, ws)| ws.read_with(cx, |w, cx| w.overlay.read(cx).is_open()).unwrap_or(false));
         let state = cx.default_global::<Windows>();
         if state.closing || (state.quitting && asking) {
             return;
@@ -3504,6 +3618,11 @@ impl Workspace {
                 .ok();
             return;
         }
+        // Remote windows keep their drafts outside the editor areas.
+        crate::remote::confirm_quit(Workspace::finish_quit, cx);
+    }
+
+    fn finish_quit(cx: &mut App) {
         match cx.default_global::<Windows>().quit.clone() {
             Some(quit) => quit(cx),
             None => Workspace::shutdown_and_quit(cx),
@@ -3863,6 +3982,8 @@ impl Workspace {
     pub fn load_project(&mut self, root: PathBuf, file: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         self.save_session(cx);
         self.session_root = None;
+        self.contexts = contexts::Tracker::default();
+        self.close_detached_terminal(cx);
         self.claim = Some(canonical(&root));
         self.loading = true;
         let task = self.backend.call(cx, {
@@ -4470,6 +4591,14 @@ impl Workspace {
         if self.http_subscribed.as_ref() != Some(&view.entity_id()) {
             self.http_subscribed = Some(view.entity_id());
             cx.subscribe(&view, |this, view, event: &crate::httpclient::ResponseEvent, cx| match event {
+                crate::httpclient::ResponseEvent::ClearGlobals => {
+                    this.backend
+                        .call_trusted(cx, |host, w| async move {
+                            host.project(&w)?.http_session.clear();
+                            Ok(())
+                        })
+                        .detach();
+                }
                 crate::httpclient::ResponseEvent::Rerun => {
                     if let Some(source) = view.read(cx).source.clone() {
                         this.http_pending = Some(source);
@@ -4974,6 +5103,9 @@ impl Focusable for Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.gfx.drawn(window, cx);
+        let services_visible =
+            self.tool_shown(ToolId::Services) && self.maximized.is_none_or(|tool| tool == ToolId::Services);
+        self.services_panel().update(cx, |panel, cx| panel.usage_visible(services_visible, cx));
         if let Some(path) = self.notebook_pending.take() {
             let me = cx.entity();
             window.defer(cx, move |window, cx| me.update(cx, |this, cx| this.open_notebook(path, window, cx)));
@@ -5019,6 +5151,24 @@ impl Render for Workspace {
                     this.editors.update(cx, |a, cx| a.close_active(window, cx))
                 }),
             )
+            .on_action(cx.listener(|this, _: &crate::structural::SearchStructurally, window, cx| {
+                crate::structural::show(this, crate::structural::Mode::Search, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &crate::structural::ReplaceStructurally, window, cx| {
+                crate::structural::show(this, crate::structural::Mode::Replace, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &crate::structural::LocateDuplicates, window, cx| {
+                crate::structural::show(this, crate::structural::Mode::Duplicates, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &crate::structural::PackageCycles, window, cx| {
+                crate::structural::show(this, crate::structural::Mode::Cycles, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &crate::structural::DataFlowTo, window, cx| {
+                crate::structural::show(this, crate::structural::Mode::Sources, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &crate::structural::DataFlowFrom, window, cx| {
+                crate::structural::show(this, crate::structural::Mode::Consumers, window, cx)
+            }))
             .on_action(cx.listener(|this, _: &crate::inspect::InspectCode, window, cx| {
                 crate::inspect::choose_scope(this, window, cx)
             }))
@@ -5182,6 +5332,7 @@ impl Render for Workspace {
                                 })),
                             ))
                             .child(div().flex_1().min_h_0().child(page)),
+                        None if self.editors.read(cx).diff_tab().is_some() => d.child(self.editors.clone()),
                         None => d.child(self.welcome.clone()),
                     }
                 }))
@@ -5381,6 +5532,7 @@ impl Render for Workspace {
             .into_any_element()
         });
         let gear_menu = self.gear.map(|at| {
+            use crate::locale::text;
             let current = cx.global::<theme::Setting>().clone();
             let shown = current.theme_id(window.appearance() == WindowAppearance::Dark);
             let mut themes: Vec<_> = theme::BUILTIN_THEMES
@@ -5390,28 +5542,29 @@ impl Render for Workspace {
                 .collect();
             themes.push(crate::ctxpop::Row::Sep);
             themes.push(
-                crate::ctxpop::Row::item(theme::BUILTIN_THEMES.len(), "Red-Green Vision").active(current.red_green),
+                crate::ctxpop::Row::item(theme::BUILTIN_THEMES.len(), text("Red-Green Vision").to_string())
+                    .active(current.red_green),
             );
             let (pick, close) = (me.clone(), me.clone());
             crate::ctxpop::menu(
                 "gear-menu",
                 at,
                 &[
-                    crate::ctxpop::Row::Sub { label: "Theme".into(), rows: themes },
+                    crate::ctxpop::Row::Sub { label: text("Theme").to_string(), rows: themes },
                     crate::ctxpop::Row::Sub {
-                        label: "Customize Main Toolbar".into(),
+                        label: text("Customize Main Toolbar").to_string(),
                         rows: Self::toolbar_rows(10, cx),
                     },
                     crate::ctxpop::Row::Sub {
-                        label: "Background Image".into(),
+                        label: text("Background Image").to_string(),
                         rows: vec![
-                            crate::ctxpop::Row::item(8, "Set Background Image\u{2026}"),
-                            crate::ctxpop::Row::item(9, "Remove Background Image")
+                            crate::ctxpop::Row::item(8, text("Set Background Image\u{2026}").to_string()),
+                            crate::ctxpop::Row::item(9, text("Remove Background Image").to_string())
                                 .when(!current.background.path.is_empty()),
                         ],
                     },
                     crate::ctxpop::Row::Sep,
-                    crate::ctxpop::Row::item(GEAR_TRUST, "Trusted Locations\u{2026}"),
+                    crate::ctxpop::Row::item(GEAR_TRUST, text("Trusted Locations\u{2026}").to_string()),
                 ],
                 move |id| {
                     let ws = pick.clone();
@@ -5470,20 +5623,25 @@ impl Render for Workspace {
         let options_menu = self.options_menu.map(|(tool, at)| {
             let (pick, close) = (me.clone(), me.clone());
             let maxed = self.maximized == Some(tool);
+            let mut rows = vec![crate::ctxpop::Row::item(0, if maxed { "Restore Size" } else { "Maximize" })];
+            if tool == ToolId::Terminal {
+                rows.push(crate::ctxpop::Row::item(2, "Detach Terminal"));
+            }
+            rows.extend([crate::ctxpop::Row::Sep, crate::ctxpop::Row::item(1, "Hide")]);
             crate::ctxpop::menu(
                 "tool-options-menu",
                 at - point(px(120.), px(0.)),
-                &[
-                    crate::ctxpop::Row::item(0, if maxed { "Restore Size" } else { "Maximize" }),
-                    crate::ctxpop::Row::Sep,
-                    crate::ctxpop::Row::item(1, "Hide"),
-                ],
+                &rows,
                 move |id| {
                     let ws = pick.clone();
-                    Box::new(move |_, _, cx| {
+                    Box::new(move |_, window, cx| {
                         ws.update(cx, |w, cx| {
                             w.options_menu = None;
-                            if id == 0 { w.toggle_maximized(tool, cx) } else { w.toggle_tool(tool, cx) }
+                            match id {
+                                0 => w.toggle_maximized(tool, cx),
+                                2 => w.detach_terminal(window, cx),
+                                _ => w.toggle_tool(tool, cx),
+                            }
                         })
                     })
                 },
@@ -5737,19 +5895,6 @@ fn granted_consent(preview: &ide_host::plugins::InstallPreview) -> ide_host::plu
     ide_host::plugins::Consent { optional, signer_change: false, package }
 }
 
-#[cfg(test)]
-mod bottom_tests {
-    use super::*;
-    use core::prelude::v1::test;
-
-    #[test]
-    fn the_bottom_panel_leaves_room_for_the_title_status_bar_and_editor() {
-        assert_eq!(bottom_max(px(1200.)), px(900.));
-        assert_eq!(bottom_max(px(500.)), px(500.) - metrics::titlebar() - px(188.));
-        assert_eq!(bottom_max(px(100.)), px(80.));
-    }
-}
-
 /// Answers MCP request `id`: done, or why not.
 fn answer(backend: &Backend, id: u32, result: Result<(), String>, cx: &App) {
     let (allow, error) = match result {
@@ -5764,4 +5909,17 @@ const STILL_RESTRICTED: &str = "An attached project is not trusted yet, so this 
 /// Whether the host lets the project of window `w` run code: its root and every attached project trusted.
 fn window_trusted(host: &ide_host::Host, w: &str) -> bool {
     host.project(w).is_ok_and(|p| p.is_trusted())
+}
+
+#[cfg(test)]
+mod bottom_tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    #[test]
+    fn the_bottom_panel_leaves_room_for_the_title_status_bar_and_editor() {
+        assert_eq!(bottom_max(px(1200.)), px(900.));
+        assert_eq!(bottom_max(px(500.)), px(500.) - metrics::titlebar() - px(188.));
+        assert_eq!(bottom_max(px(100.)), px(80.));
+    }
 }

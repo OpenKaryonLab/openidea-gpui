@@ -147,7 +147,7 @@ fn rig_of(cx: &mut TestAppContext, name: &str) -> Rig {
     let modules =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures").join(name).join("node_modules");
     if modules.is_dir() {
-        std::os::unix::fs::symlink(modules, rig.project().join("node_modules")).unwrap();
+        common::dir_link(&modules, &rig.project().join("node_modules"));
     }
     rig.trust();
     rig
@@ -348,6 +348,30 @@ fn rerun_failed(rig: &mut Rig, run: &Entity<Run>, tab: usize) -> ide_run::RunCon
 }
 
 #[gpui_kit::test]
+fn update_snapshots_rewrites_only_the_failed_jest_snapshot_once(cx: &mut TestAppContext) {
+    if !installed("js-app", "jest") {
+        return eprintln!("skipped: no npm, or no Jest in fixtures/js-app (npm install there)");
+    }
+    let mut rig = rig_of(cx, "js-app");
+    let file = rig.project().join("test/inline.test.js");
+    let source = r#"test("a (snap)", () => expect("changed").toMatchInlineSnapshot(`"before"`));"#;
+    std::fs::write(&file, source).unwrap();
+    let run = run(&rig);
+    let tab = run_failing_tests(&mut rig, &run);
+    let panel = tree(&rig, &run, tab);
+    rig.until("both failures", |cx| panel.read_with(cx, |p, _| p.counts().failed == 2));
+    rig.ws.update_in(&mut rig.cx, |w, _, cx| w.show_tool(ide_gpui::workspace::ToolId::Run, cx));
+    rig.cx.run_until_parked();
+    click(&mut rig, "tests-update-snapshots", 1);
+    rig.until("the snapshot update", |cx| run.read_with(cx, |r, _| r.exit_code(tab) == Some(Some(0))));
+    assert!(std::fs::read_to_string(&file).unwrap().contains("`\"changed\"`"));
+    let config = run.read_with(&rig.cx, |r, _| r.tab_config(tab).unwrap().clone());
+    assert!(!config.args.iter().any(|a| a == "-u"), "a normal rerun must not update snapshots");
+    let counts = tree(&rig, &run, tab).read_with(&rig.cx, |p, _| p.counts());
+    assert_eq!((counts.passed, counts.failed), (1, 0));
+}
+
+#[gpui_kit::test]
 fn jest_results_fill_the_tree_and_rerun_failed_runs_only_the_failed_test(cx: &mut TestAppContext) {
     if !installed("js-app", "jest") {
         return eprintln!("skipped: no npm, or no Jest in fixtures/js-app (npm install there)");
@@ -361,7 +385,7 @@ fn jest_results_fill_the_tree_and_rerun_failed_runs_only_the_failed_test(cx: &mu
     let counts = panel.read_with(&rig.cx, |p, _| p.counts());
     assert_eq!((counts.passed, counts.failed, counts.skipped), (3, 1, 0), "{counts:?}");
     let failed = path(&["test/ledger.test.js", "Ledger", "formatting", "fails on request"]);
-    assert_eq!(panel.read_with(&rig.cx, |p, _| p.failed()), [failed.clone()]);
+    assert_eq!(panel.read_with(&rig.cx, |p, _| p.failed()), std::slice::from_ref(&failed));
     let passed = path(&["test/ledger.test.js", "Ledger", "sums the entries"]);
     for test in [&failed, &passed] {
         assert!(panel.read_with(&rig.cx, |p, _| p.duration_of(test)).is_some(), "the duration of {test:?}");
@@ -400,7 +424,7 @@ fn vitest_results_of_a_workspace_member_fill_the_tree_and_rerun_failed_runs_in_t
     let counts = panel.read_with(&rig.cx, |p, _| p.counts());
     assert_eq!((counts.passed, counts.failed, counts.skipped), (3, 1, 0), "{counts:?}");
     let failed = path(&["test/stock.test.js", "Stock", "shipping", "fails on request"]);
-    assert_eq!(panel.read_with(&rig.cx, |p, _| p.failed()), [failed.clone()]);
+    assert_eq!(panel.read_with(&rig.cx, |p, _| p.failed()), std::slice::from_ref(&failed));
     assert!(panel.read_with(&rig.cx, |p, _| p.duration_of(&failed)).is_some(), "the failed test's duration");
     rig.ws.update_in(&mut rig.cx, |w, _, cx| w.show_tool(ide_gpui::workspace::ToolId::Run, cx));
     rig.cx.run_until_parked();
@@ -471,7 +495,7 @@ fn a_failing_vitest_test_in_a_ts_file_is_red_in_the_tree_and_the_gutter(cx: &mut
     let p = panel.clone();
     rig.until("Vitest's report", |cx| p.read_with(cx, |p, _| p.counts().failed == 1));
     let failed = path(&["tests/cart.test.ts", "Cart", "intentionally fails (set OPENIDEA_FAIL=1)"]);
-    assert_eq!(panel.read_with(&rig.cx, |p, _| p.failed()), [failed.clone()]);
+    assert_eq!(panel.read_with(&rig.cx, |p, _| p.failed()), std::slice::from_ref(&failed));
     let status = |path: &[&str]| panel.read_with(&rig.cx, |p, _| p.state_of(&self::path(path)));
     use ide_gpui::testtree::Status::{Failed, Passed};
     assert_eq!(status(&failed.iter().map(String::as_str).collect::<Vec<_>>()), Some(Failed));

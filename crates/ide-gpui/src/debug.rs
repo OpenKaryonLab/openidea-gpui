@@ -38,7 +38,12 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 mod coroutines;
+mod edit;
+mod jvm;
 mod memory;
+mod snapshot;
+mod streams;
+mod xcode;
 pub use memory::{Dump, DumpThread, Memory, StackLine, find_source, parse_dump, size, stack_line};
 
 const RESTRICTED: &str = "Debugging is off in restricted mode. Trust the project to debug.";
@@ -67,8 +72,10 @@ const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(15);
 actions!(
     debug,
     [
+        OpenHeapSnapshot,
         ToggleBreakpoint,
         ToggleFieldWatchpoint,
+        ToggleMethodBreakpoint,
         StartDebug,
         AttachToProcess,
         StepOver,
@@ -121,6 +128,8 @@ pub struct Node {
     /// The adapter's name of a variable listed under another one (a map entry's `key` and `value`): requests about
     /// it name this.
     pub variable: Option<String>,
+    pub evaluate_name: Option<String>,
+    pub read_only: bool,
 }
 
 impl Node {
@@ -133,6 +142,8 @@ impl Node {
             children: None,
             open: false,
             memory: v.memory_reference,
+            evaluate_name: v.evaluate_name,
+            read_only: v.read_only,
             variable: None,
         }
     }
@@ -147,6 +158,8 @@ impl Node {
             open: false,
             memory: None,
             variable: None,
+            evaluate_name: None,
+            read_only: true,
         }
     }
 
@@ -234,6 +247,8 @@ pub fn flatten(nodes: &[Node]) -> Vec<(Vec<usize>, usize, &Node)> {
 }
 
 struct Session {
+    flutter_ready: bool,
+    flutter_service: Option<String>,
     id: DebugSessionId,
     name: String,
     adapter: String,
@@ -251,6 +266,7 @@ struct Session {
     exit: Option<i32>,
     /// The run configuration this session was started from, as it was when it started: Rerun starts that again.
     config: Option<ide_run::RunConfig>,
+    stop_run: Option<crate::run::StopAndroidRun>,
     /// The Java module whose jdtls built the program: HotSwap compiles it again.
     module: Option<String>,
     /// Answers that arrive for a stop or frame the user has moved on from are dropped.
@@ -261,6 +277,7 @@ struct Session {
     /// The stop `threads` were listed at; also read by a wait-reason lookup under way, which ends when it moves on.
     threads_stop: u64,
     current_stop: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    edit_pending: bool,
 }
 
 impl Session {
@@ -281,12 +298,16 @@ impl Session {
             console: Vec::new(),
             exit: None,
             config: None,
+            stop_run: None,
+            flutter_ready: false,
+            flutter_service: None,
             module: None,
             epoch: 0,
             stops: 0,
             waits: (0, BTreeMap::new()),
             threads_stop: 0,
             current_stop: Default::default(),
+            edit_pending: false,
         }
     }
 
@@ -314,6 +335,7 @@ impl Session {
         self.running = true;
         self.frames.clear();
         self.scopes.clear();
+        self.edit_pending = false;
         self.watches.clear();
         self.epoch += 1;
     }
@@ -386,6 +408,8 @@ pub struct Debugger {
     eval: Option<Node>,
     menu: Option<(Point<Pixels>, DbgMenu)>,
     heap: Memory,
+    snapshots: snapshot::Snapshots,
+    streams: streams::Streams,
     coroutines: coroutines::Coroutines,
     dump: Option<Dump>,
     /// What tests say the active session can do, in place of asking the host.
@@ -412,6 +436,14 @@ pub enum DbgMenu {
     /// A row of Variables, by its path in the tree.
     Variable(Vec<usize>),
     Targets(Vec<StepInTarget>),
+    Workers(DebugSessionId, Vec<(i64, String, bool)>),
+    Receivers {
+        session: DebugSessionId,
+        path: PathBuf,
+        line: u32,
+        objects: Vec<(ide_dap::JvmObjectRef, String)>,
+        selected: Vec<u64>,
+    },
 }
 
 const FORCE_OVER: usize = 1;
@@ -430,6 +462,13 @@ const WATCH_READ: usize = 13;
 const STEP_OVER_INSTRUCTION: usize = 14;
 const STEP_INTO_INSTRUCTION: usize = 15;
 const SHOW_MEMORY: usize = 16;
+const SET_VALUE: usize = 17;
+const PICK_THREAD: usize = 18;
+const SHOW_INSTANCES: usize = 19;
+const CLEAR_FILTER: usize = 20;
+const OPEN_HEAP: usize = 21;
+const CAPTURE_HEAP: usize = 22;
+const TRACE_CHAIN: usize = 23;
 const TARGET: usize = 100;
 
 /// How many of the first scopes hold the frame's own variables, opened at a stop and shown at the line ends: the
@@ -462,17 +501,51 @@ pub fn menu_rows(menu: &DbgMenu, paused: bool, has_path: bool, caps: &DebugCapab
             on(RESET_FRAME, "Reset Frame").when(paused && caps.restart_frame),
             Row::Sep,
             Row::item(THREAD_DUMP, "Dump Threads").when(caps.jvm_memory),
+            Row::item(OPEN_HEAP, "Open Heap Snapshot…"),
+            Row::item(CAPTURE_HEAP, "Capture Heap Snapshot").when(caps.jvm_memory),
         ],
         DbgMenu::Frame(_) => vec![
             Row::item(JUMP_SOURCE, "Jump to Source").when(has_path),
             on(RESET_FRAME, "Reset Frame").when(paused && caps.restart_frame),
         ],
-        DbgMenu::Variable(_) => vec![
-            on(WATCH_WRITE, "Break When Value Changes").when(paused && caps.data_breakpoints),
-            on(WATCH_READ, "Break When Value Is Read").when(paused && caps.data_breakpoints),
-            Row::Sep,
-            on(SHOW_MEMORY, "Show in Memory View").when(paused && caps.read_memory),
-        ],
+        DbgMenu::Variable(path) => {
+            let mut rows = vec![];
+            if paused && caps.set_value && path.len() > 1 {
+                rows.push(on(SET_VALUE, "Set Value…"));
+                rows.push(Row::Sep);
+            }
+            rows.extend([
+                on(WATCH_WRITE, "Break When Value Changes").when(paused && caps.data_breakpoints),
+                on(WATCH_READ, "Break When Value Is Read").when(paused && caps.data_breakpoints),
+                Row::Sep,
+                on(SHOW_MEMORY, "Show in Memory View").when(paused && caps.read_memory),
+            ]);
+            rows
+        }
+        DbgMenu::Workers(_, threads) => threads
+            .iter()
+            .enumerate()
+            .map(|(i, (id, name, frozen))| {
+                let action = if *frozen { "Thaw" } else { "Freeze" };
+                Row::item(TARGET + i, format!("{action} {name} · {id}"))
+            })
+            .collect(),
+        DbgMenu::Receivers { objects, selected, .. } => {
+            let mut rows = vec![Row::item(SHOW_INSTANCES, "Show Live Instances…")];
+            if !selected.is_empty() {
+                let ids = selected.iter().map(|id| format!("@{id:x}")).collect::<Vec<_>>().join(", ");
+                rows.push(Row::item(CLEAR_FILTER, format!("Clear Instance Filter ({ids})")));
+            }
+            if !objects.is_empty() {
+                rows.push(Row::Sep);
+                rows.extend(objects.iter().enumerate().map(|(i, (object, label))| {
+                    Row::item(TARGET + i, label.clone())
+                        .hint(&format!("@{:x}", object.id))
+                        .active(selected.contains(&object.id))
+                }));
+            }
+            rows
+        }
         DbgMenu::Targets(list) => {
             list.iter().enumerate().map(|(i, t)| Row::item(TARGET + i, t.label.clone())).collect()
         }
@@ -517,6 +590,8 @@ impl Debugger {
             eval: None,
             menu: None,
             heap: Memory::default(),
+            snapshots: Default::default(),
+            streams: Default::default(),
             coroutines: Default::default(),
             dump: None,
             test_caps: None,
@@ -544,6 +619,13 @@ impl Debugger {
         }
         let root_changed = key.as_ref().map(|k| &k.0) != self.key.as_ref().map(|k| &k.0);
         self.key = key.clone();
+        // The host closes project snapshots. Forget their rows and any trace text as
+        // well, so neither can be displayed in another project or in restricted mode.
+        if root_changed || key.as_ref().is_none_or(|(_, trusted)| !trusted) {
+            self.snapshots = Default::default();
+            self.streams = Default::default();
+            self.menu = None;
+        }
         if root_changed {
             self.saved = self.key.as_ref().map(|k| dbgdata::load(&self.store, &k.0)).unwrap_or_default();
         }
@@ -768,6 +850,14 @@ impl Debugger {
                 self.fetch_stack(id, *thread_id, cx);
                 self.heap_on_stop(id, cx);
             }
+            E::Thread { thread_id, started: false } => {
+                self.session_mut(id).threads.retain(|t| t.id != *thread_id);
+            }
+            E::FlutterAppStarted => self.session_mut(id).flutter_ready = true,
+            E::FlutterVmService { uri, .. } => self.session_mut(id).flutter_service = Some(uri.clone()),
+            E::FlutterNavigate { path, line, column } => {
+                self.intel.update(cx, |i, cx| i.open(path.to_path_buf(), Some(Pos::new(*line, *column)), cx));
+            }
             E::Continued { .. } => self.session_mut(id).clear_stop(),
             E::Output { category, output } => {
                 let kind = match category.as_str() {
@@ -798,6 +888,9 @@ impl Debugger {
     fn end(&mut self, id: DebugSessionId, cx: &mut Context<Self>) {
         let Some(i) = self.sessions.iter().position(|s| s.id == id) else { return };
         let s = self.sessions.remove(i);
+        if let Some(stop) = s.stop_run {
+            stop(cx);
+        }
         self.ended.push(id);
         if self.ended.len() > 64 {
             self.ended.remove(0);
@@ -883,6 +976,7 @@ impl Debugger {
         }
         s.frame = index;
         s.scopes.clear();
+        s.edit_pending = false;
         s.watches.clear();
         s.epoch += 1;
         let epoch = s.epoch;
@@ -940,6 +1034,12 @@ impl Debugger {
     pub fn select_thread(&mut self, thread: i64, cx: &mut Context<Self>) {
         let Some(id) = self.active else { return };
         let s = self.session_mut(id);
+        if s.thread != Some(thread) {
+            s.frames.clear();
+            s.scopes.clear();
+            s.watches.clear();
+        }
+        s.edit_pending = false;
         s.thread = Some(thread);
         s.epoch += 1;
         self.fetch_stack(id, thread, cx);
@@ -1372,8 +1472,31 @@ impl Debugger {
         .detach();
     }
 
+    pub fn flutter_service(&self) -> Option<String> {
+        self.current()?.flutter_service.clone()
+    }
+
+    pub fn flutter_restart(&mut self, full: bool, save: bool, cx: &mut Context<Self>) {
+        let Some(id) = self.current().filter(|s| s.flutter_ready).map(|s| s.id) else {
+            if !save {
+                self.fail("No Flutter debug session is ready for hot reload.".into(), cx);
+            }
+            return;
+        };
+        let task = self.backend.call_trusted(cx, move |host, _| async move {
+            if full {
+                ops::debug::debug_hot_restart(&host, id).await
+            } else {
+                use ide_dap::HotReloadReason;
+                let reason = if save { HotReloadReason::Save } else { HotReloadReason::Manual };
+                ops::debug::debug_hot_reload(&host, id, reason).await
+            }
+        });
+        self.report(task, cx);
+    }
+
     fn stopped(&self) -> Option<(DebugSessionId, i64)> {
-        let s = self.current().filter(|s| !s.running)?;
+        let s = self.current().filter(|s| !s.running && !self.streams.running(s.id))?;
         Some((s.id, s.thread?))
     }
 
@@ -1518,6 +1641,9 @@ impl Debugger {
     pub fn open_menu(&mut self, at: Point<Pixels>, menu: DbgMenu, cx: &mut Context<Self>) {
         if let DbgMenu::Frame(i) = menu {
             self.select_frame(i, cx);
+        }
+        if matches!(&menu, DbgMenu::More | DbgMenu::Frame(_)) {
+            self.find_streams(cx);
         }
         self.menu = Some((at, menu));
         cx.notify();
@@ -1762,7 +1888,10 @@ impl Debugger {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
-                if this.active != Some(id) || this.memory.address.as_ref() != Some(&address) || this.memory.offset != offset {
+                if this.active != Some(id)
+                    || this.memory.address.as_ref() != Some(&address)
+                    || this.memory.offset != offset
+                {
                     return;
                 }
                 match result {
@@ -1877,7 +2006,15 @@ impl Debugger {
     /// Runs a row of the More, frame or targets menu. Evaluate needs a window and is run by the panel.
     pub fn menu_pick(&mut self, id: usize, cx: &mut Context<Self>) {
         let menu = self.menu.take();
+        if let Some((_, receivers @ DbgMenu::Receivers { .. })) = menu {
+            return self.receiver_pick(receivers, id, cx);
+        }
         match id {
+            PICK_THREAD => {
+                if let Some((at, _)) = menu {
+                    self.thread_picker(at, cx);
+                }
+            }
             FORCE_OVER => {
                 if let Some((s, thread)) = self.stopped() {
                     let task = self.backend.call_trusted(cx, move |host, _| async move {
@@ -1893,7 +2030,15 @@ impl Debugger {
             EXEC_POINT => self.show_execution_point(cx),
             RESET_FRAME => self.reset_frame(cx),
             THREAD_DUMP => self.thread_dump(cx),
+            OPEN_HEAP => self.open_heap_snapshot(cx),
+            CAPTURE_HEAP => self.load_snapshot(None, cx),
+            TRACE_CHAIN => self.choose_stream(cx),
             RAW_VIEW => self.toggle_rust_raw_view(cx),
+            SET_VALUE => {
+                if let Some((_, DbgMenu::Variable(path))) = menu {
+                    self.edit_variable(path, cx);
+                }
+            }
             WATCH_WRITE | WATCH_READ => {
                 if let Some((_, DbgMenu::Variable(path))) = menu {
                     self.add_watchpoint(path, if id == WATCH_READ { "read" } else { "write" }, cx);
@@ -1908,7 +2053,11 @@ impl Debugger {
                 }
             }
             n if n >= TARGET => {
-                if let (Some((_, DbgMenu::Targets(list))), Some((id, thread))) = (menu, self.stopped())
+                if let Some((_, DbgMenu::Workers(session, threads))) = &menu
+                    && let Some((thread, _, frozen)) = threads.get(n - TARGET)
+                {
+                    self.freeze_thread(*session, *thread, !frozen, cx);
+                } else if let (Some((_, DbgMenu::Targets(list))), Some((id, thread))) = (menu, self.stopped())
                     && let Some(t) = list.get(n - TARGET)
                 {
                     self.step_in_target(id, thread, t.id, cx);
@@ -2044,6 +2193,24 @@ impl Debugger {
         }
     }
 
+    /// Set or remove a function breakpoint on the Swift declaration at the caret.
+    pub fn toggle_method_breakpoint(&mut self, cx: &mut Context<Self>) {
+        let workspace = self.workspace.as_ref();
+        let Some(view) = workspace.and_then(|w| w.read_with(cx, |w, cx| w.active_editor(cx)).ok().flatten()) else {
+            return;
+        };
+        let method = view.read_with(cx, |v, cx| crate::swift::method_at(&v.path, &v.text(cx), v.cursor(cx).line));
+        if let Some(name) = method {
+            self.breakpoints.update(cx, |b, cx| {
+                if let Some(i) = b.functions().iter().position(|f| f.name == name) {
+                    b.remove_function(i, cx);
+                } else {
+                    b.add_function(&name, cx);
+                }
+            });
+        }
+    }
+
     /// A watchpoint on the Java or Kotlin field the caret's line declares: it stops where the field is assigned.
     pub fn toggle_field_watchpoint(&mut self, cx: &mut Context<Self>) {
         let workspace = self.workspace.as_ref();
@@ -2151,7 +2318,13 @@ impl Debugger {
     }
 
     /// `check`: a native program that is still running is found first, since the build would rewrite its binary.
-    fn start_checked(&mut self, config: Option<ide_run::RunConfig>, check: bool, steps_done: bool, cx: &mut Context<Self>) {
+    fn start_checked(
+        &mut self,
+        config: Option<ide_run::RunConfig>,
+        check: bool,
+        steps_done: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.starting || (self.steps_running && !steps_done) {
             return;
         }
@@ -2173,9 +2346,12 @@ impl Debugger {
             return self.fail("No run configuration selected.".into(), cx);
         };
         let config = crate::targets::with_project_cargo_options(config, &self.backend.host, &self.backend.window);
-        let config = crate::swift::for_debug(config);
+        let mut config = crate::swift::for_debug(config);
+        // Rerun prepares it again: a Flutter session reruns on the device chosen then, not the one it ran on.
+        let rerun = config.clone();
+        crate::flutter::prepare(&mut config, run.read(cx).flutter_device());
         if !steps_done && !config.extras.before_launch.is_empty() {
-            if config.debug_adapter.is_none() && !crate::jvmagent::debuggable(&config) {
+            if config.kind != "xcode" && config.debug_adapter.is_none() && !crate::jvmagent::debuggable(&config) {
                 return self.fail(
                     format!(
                         "\"{}\" has no debugger. Debugging is not supported yet for this kind of configuration.",
@@ -2206,7 +2382,10 @@ impl Debugger {
             let done = Box::new(move |_: &mut crate::run::Run, ok: bool, _: &mut Context<crate::run::Run>| {
                 ended.send(ok).ok();
             });
-            return run.update(cx, |r, cx| r.debug_after_steps(config, done, cx));
+            return run.update(cx, |r, cx| r.debug_after_steps(rerun, done, cx));
+        }
+        if config.kind == "xcode" {
+            return self.start_xcode(config, root, run, cx);
         }
         if config.debug_adapter.is_none() && crate::jvmagent::debuggable(&config) {
             return self.start_agent(config, root, run, cx);
@@ -2224,7 +2403,7 @@ impl Debugger {
             .filter(|s| s.config.as_ref().is_some_and(|c| c.id == config.id))
             .map(|s| s.id)
             .collect();
-        let launched = config.clone();
+        let launched = rerun;
         let task = self.backend.call_trusted(cx, move |host, w| async move {
             stop_and_wait(&host, &w, &stale).await?;
             let mut config = crate::python::with_project_interpreter(&host, &w, config).await;
@@ -2498,14 +2677,16 @@ impl Debugger {
                 }
             };
             let (tx, mut ports) = futures::channel::mpsc::unbounded();
-            if this.update(cx, |_, cx| run.update(cx, |r, cx| r.start_watched(launch, tx, pinned, cx))).is_err() {
+            let Ok(mut stop) = this.update(cx, |_, cx| run.update(cx, |r, cx| r.start_watched(launch, tx, pinned, cx)))
+            else {
                 return;
-            }
+            };
             let mut seen = Vec::new();
             while let Some(port) = ports.next().await {
                 if !seen.contains(&port) {
                     seen.push(port);
-                    this.update(cx, |this, cx| this.attach_jvm(config.clone(), root.clone(), port, cx)).ok();
+                    this.update(cx, |this, cx| this.attach_jvm(config.clone(), root.clone(), port, stop.take(), cx))
+                        .ok();
                 }
             }
             if seen.is_empty() {
@@ -2517,10 +2698,35 @@ impl Debugger {
         cx.notify();
     }
 
-    fn attach_jvm(&mut self, config: ide_run::RunConfig, root: PathBuf, port: u16, cx: &mut Context<Self>) {
+    pub(crate) fn attach_android(
+        &mut self,
+        config: ide_run::RunConfig,
+        root: PathBuf,
+        port: u16,
+        stop: crate::run::StopAndroidRun,
+        cx: &mut Context<Self>,
+    ) {
+        if self.starting {
+            return stop(cx);
+        }
+        self.starting = true;
+        self.message = None;
+        self.missing = None;
+        self.attach_jvm(config, root, port, Some(stop), cx);
+    }
+
+    fn attach_jvm(
+        &mut self,
+        config: ide_run::RunConfig,
+        root: PathBuf,
+        port: u16,
+        stop_android_run: Option<crate::run::StopAndroidRun>,
+        cx: &mut Context<Self>,
+    ) {
         let files = self.breakpoints.read(cx).for_host();
         let kotlin_breakpoint = crate::javadebug::has_kotlin_breakpoint(&files);
-        let launched = config.clone();
+        // Attaching to an already running app does not give Rerun permission to reinstall it.
+        let launched = (config.id != "android:attach").then(|| config.clone());
         let task = self.backend.call_trusted(cx, move |host, w| async move {
             let (launch, module) =
                 match crate::javadebug::attach_launch(&host, &w, &root, &config, port, kotlin_breakpoint).await {
@@ -2543,7 +2749,18 @@ impl Debugger {
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
-            this.update(cx, |this, cx| this.started(result, Some(launched), cx)).ok();
+            this.update(cx, |this, cx| {
+                if let Some(stop) = stop_android_run {
+                    match &result {
+                        Ok(Started::Session(id, ..)) if !this.ended.contains(id) => {
+                            this.session_mut(*id).stop_run = Some(stop);
+                        }
+                        _ => stop(cx),
+                    }
+                }
+                this.started(result, launched, cx);
+            })
+            .ok();
         })
         .detach();
     }
@@ -2723,6 +2940,8 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
     }
     on!(editor, ToggleBreakpoint, |d, cx| d.toggle_at_cursor(cx));
     on!(editor, ToggleFieldWatchpoint, |d, cx| d.toggle_field_watchpoint(cx));
+    let swift = ws.active_editor(cx).is_some_and(|v| v.read(cx).language.as_str() == "swift");
+    on!(swift, ToggleMethodBreakpoint, |d, cx| d.toggle_method_breakpoint(cx));
     if ws.project().is_some() {
         let debugger = debugger.clone();
         root = root.on_action(cx.listener(move |_, _: &AttachToProcess, window, cx| {
@@ -3058,6 +3277,8 @@ pub enum DebugTab {
     Breakpoints,
     Memory,
     Heap,
+    Snapshot,
+    Streams,
     Dump,
     Disassembly,
 }
@@ -3079,6 +3300,7 @@ pub struct DebugPanel {
     console_len: usize,
     focus: FocusHandle,
     memory_filter: Entity<InputState>,
+    snapshot_filter: Entity<InputState>,
     memory_scroll: UniformListScrollHandle,
     memory_focus: FocusHandle,
     dump_scroll: ScrollHandle,
@@ -3103,7 +3325,13 @@ impl DebugPanel {
             cx.new(|cx| InputState::new(window, cx).placeholder("Address or expression, such as 0x7ffd5a10 or bytes"));
         let goroutine_query = cx.new(|cx| InputState::new(window, cx).placeholder("Filter goroutines"));
         let memory_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter classes"));
+        let snapshot_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter snapshot classes"));
         let subscriptions = vec![
+            cx.subscribe(&snapshot_filter, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
             cx.subscribe(&memory_filter, |_, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
@@ -3160,6 +3388,7 @@ impl DebugPanel {
             console_scroll: ScrollHandle::new(),
             console_len: 0,
             memory_filter,
+            snapshot_filter,
             memory_scroll: UniformListScrollHandle::new(),
             memory_focus: cx.focus_handle(),
             dump_scroll: ScrollHandle::new(),
@@ -3248,7 +3477,8 @@ impl DebugPanel {
                 })
                 .on_click(move |_, _, cx| debugger.update(cx, |d, cx| d.select_thread(id, cx)))
         });
-        let count = if shown == total { format!("{total} goroutines") } else { format!("{shown} of {total} goroutines") };
+        let count =
+            if shown == total { format!("{total} goroutines") } else { format!("{shown} of {total} goroutines") };
         self.pane("Goroutines", cx)
             .child(
                 div()
@@ -3265,13 +3495,7 @@ impl DebugPanel {
                     )
                     .child(div().debug_selector(|| "dbg-goroutines-user".into()).child(user_box)),
             )
-            .child(
-                div()
-                    .px_2()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child(count),
-            )
+            .child(div().px_2().text_sm().text_color(theme.muted_foreground).child(count))
             .child(div().id("dbg-goroutines").flex_1().overflow_y_scroll().children(list))
     }
 
@@ -3530,7 +3754,13 @@ impl Render for DebugPanel {
             let d = self.debugger.read(cx);
             (live && d.has_heap(), d.dump().is_some())
         };
-        if (self.tab == DebugTab::Heap && !has_heap) || (self.tab == DebugTab::Dump && !has_dump) {
+        let has_snapshot = self.debugger.read(cx).snapshots.visible();
+        let has_streams = self.debugger.read(cx).streams.visible;
+        if (self.tab == DebugTab::Heap && !has_heap)
+            || (self.tab == DebugTab::Dump && !has_dump)
+            || (self.tab == DebugTab::Snapshot && !has_snapshot)
+            || (self.tab == DebugTab::Streams && !has_streams)
+        {
             self.tab = DebugTab::Threads;
         }
         let heap_on = self.tab == DebugTab::Heap;
@@ -3584,12 +3814,26 @@ impl Render for DebugPanel {
             (self.tab == DebugTab::Breakpoints).then(|| tab("dbg-tab-bps", "Breakpoints", DebugTab::Breakpoints)),
             has_heap.then(|| tab("dbg-tab-heap", "Heap", DebugTab::Heap)),
             has_dump.then(|| tab("dbg-tab-dump", "Thread Dump", DebugTab::Dump)),
+            has_snapshot.then(|| tab("dbg-tab-snapshot", "Heap Snapshots", DebugTab::Snapshot)),
+            has_streams.then(|| tab("dbg-tab-stream", "Stream Trace", DebugTab::Streams)),
         ];
         let menu = self.debugger.read(cx).menu.clone().map(|(at, which)| {
             let d = self.debugger.read(cx);
             let has_path =
                 matches!(which, DbgMenu::Frame(i) if d.frame_list().get(i).is_some_and(|f| f.path.is_some()));
-            let mut rows = menu_rows(&which, stopped, has_path, &d.caps());
+            let mut caps = d.caps();
+            if let DbgMenu::Variable(path) = &which {
+                caps.set_value &= d.variable_edit(path).is_some();
+            }
+            let mut rows = menu_rows(&which, stopped, has_path, &caps);
+            if matches!(which, DbgMenu::More | DbgMenu::Frame(_)) && caps.stream_trace {
+                rows.push(Row::item(TRACE_CHAIN, "Trace Current Stream Chain…").when(d.can_trace()));
+            }
+            if matches!(which, DbgMenu::More)
+                && d.active.is_some_and(|id| d.backend.host.debugger.supports_jvm_controls(id))
+            {
+                rows.push(Row::item(PICK_THREAD, "Freeze or Thaw Thread…"));
+            }
             if matches!(which, DbgMenu::More)
                 && let Some(raw) = d.rust_raw_view(cx)
             {
@@ -3628,6 +3872,21 @@ impl Render for DebugPanel {
             .child(
                 self.tool("dbg-rerun", "rerun", "Rerun (\u{2318}R)", can_rerun, false, None, cx, |d, cx| d.rerun(cx)),
             )
+            .when(self.debugger.read(cx).current().is_some_and(|s| s.flutter_ready), |d| {
+                d.child(self.tool("dbg-flutter-reload", "refresh", "Hot Reload", true, false, None, cx, |d, cx| {
+                    d.flutter_restart(false, false, cx)
+                }))
+                .child(self.tool(
+                    "dbg-flutter-restart",
+                    "rerun",
+                    "Hot Restart",
+                    true,
+                    false,
+                    None,
+                    cx,
+                    |d, cx| d.flutter_restart(true, false, cx),
+                ))
+            })
             .child(
                 self.tool("dbg-stop", "stop", "Stop (\u{2318}F2)", live, false, Some(p.danger), cx, |d, cx| d.stop(cx)),
             )
@@ -3779,7 +4038,11 @@ impl Render for DebugPanel {
                 .children(m.error.map(|e| div().text_color(theme.danger).child(e)))
         });
 
-        let thread_name = threads.iter().find(|t| Some(t.0) == selected_thread).map(|t| t.1.clone());
+        let frozen =
+            active.map(|id| self.debugger.read(cx).backend.host.debugger.jvm_frozen_threads(id)).unwrap_or_default();
+        let thread_label =
+            |id: i64, name: &str| if frozen.contains(&id) { format!("{name} · Frozen") } else { name.to_owned() };
+        let thread_name = threads.iter().find(|t| Some(t.0) == selected_thread).map(|t| thread_label(t.0, &t.1));
         let thread_icon = |state: ThreadState| match state {
             ThreadState::Running => "thread-running",
             ThreadState::Suspended => "thread-suspended",
@@ -3799,7 +4062,7 @@ impl Render for DebugPanel {
                     .when(Some(id) == selected_thread, |d| d.bg(theme.list_active))
                     .hover(|s| s.bg(theme.list_hover))
                     .child(icons::icon(thread_icon(*state), px(16.), cx))
-                    .child(div().truncate().child(name.clone()))
+                    .child(div().truncate().child(thread_label(id, name)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.threads_open = false;
                         debugger.update(cx, |d, cx| d.select_thread(id, cx));
@@ -3841,7 +4104,7 @@ impl Render for DebugPanel {
                 let debugger = self.debugger.clone();
                 let f = &frames[i];
                 let place = f.path.as_deref().map(|p| format!(", {}", short(p))).unwrap_or_default();
-                let line = f.path.is_some().then(|| format!(":{}", f.line + 1)).unwrap_or_default();
+                let line = if f.path.is_some() { format!(":{}", f.line + 1) } else { String::new() };
                 div()
                     .id(("dbg-frame", i))
                     .px_2()
@@ -4095,6 +4358,22 @@ impl Render for DebugPanel {
                     let (goto_path, remove_path, toggle_path) = (path.clone(), path.clone(), path.clone());
                     let (breakpoints, toggle_bps, line) = (self.breakpoints.clone(), self.breakpoints.clone(), bp.line);
                     let (edit_bps, edit_path) = (self.breakpoints.clone(), path.clone());
+                    let instance_filter = bp.log_message.is_none().then(|| {
+                        let debugger = self.debugger.clone();
+                        let count = active
+                            .map(|id| {
+                                debugger.read(cx).backend.host.debugger.jvm_instance_filter(id, &path, line).len()
+                            })
+                            .unwrap_or(0);
+                        let label = if count == 0 { "Instances…".to_owned() } else { format!("Instances ({count})") };
+                        let target = path.clone();
+                        Button::new(("dbg-bp-instances", i)).ghost().small().label(label).on_click(
+                            move |event, _, cx| {
+                                debugger
+                                    .update(cx, |d, cx| d.receiver_picker(event.position(), target.clone(), line, cx));
+                            },
+                        )
+                    });
                     let note = match &bp.state {
                         Some(Verified { ok: false, message }) if live => {
                             Some(message.clone().unwrap_or_else(|| "not verified".into()))
@@ -4133,6 +4412,7 @@ impl Render for DebugPanel {
                                 }),
                         )
                         .children(note.map(|n| div().text_color(theme.warning).truncate().child(n)))
+                        .children(instance_filter)
                         .child(div().debug_selector(move || format!("dbg-bp-edit-{i}")).child(
                             Button::new(("dbg-bp-edit", i)).ghost().small().label("Edit").on_click(
                                 move |_, window, cx| {
@@ -4159,6 +4439,8 @@ impl Render for DebugPanel {
             }
             DebugTab::Heap => self.heap_body(stopped, cx),
             DebugTab::Dump => self.dump_body(cx),
+            DebugTab::Snapshot => self.snapshot_body(cx),
+            DebugTab::Streams => self.stream_body(cx),
         };
         div()
             .key_context("DebugPanel")

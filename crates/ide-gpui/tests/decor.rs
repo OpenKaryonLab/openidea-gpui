@@ -165,7 +165,7 @@ fn the_error_stripe_marks_problems_and_the_widget_walks_them(cx: &mut TestAppCon
     let view = open(&mut rig, "a.txt");
     let file = rig.project().join("a.txt");
     fake_diagnostic(&mut rig, &file, Pos::new(1, 4), Pos::new(1, 7), Severity::Error);
-    view.read_with(&rig.cx, |v, cx| assert_eq!(v.decor.stripe_ranges(cx), [8..11]));
+    view.read_with(&rig.cx, |v, cx| assert_eq!(v.decor.stripe_ranges(cx), std::slice::from_ref(&(8..11))));
     rig.cx.update(|window, cx| view.update(cx, |v, cx| decor::goto_problem(v, true, window, cx)));
     assert_eq!(view.read_with(&rig.cx, |v, cx| v.cursor(cx)), Position::new(1, 4));
 }
@@ -225,6 +225,10 @@ fn the_outline_feeds_breadcrumbs_sticky_lines_and_the_status_path(cx: &mut TestA
     let view = open(&mut rig, "src/main.rs");
     wait(&mut rig, "the outline", |cx| view.read_with(cx, |v, _| !v.decor.outline.is_empty()));
     let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+    // The editor can finish its background parse after the independent outline request.
+    wait(&mut rig, "syntax colours in the editor", |cx| {
+        state.read_with(cx, |s, _| s.syntax_styles(&(0..RUST.len())).iter().any(|(_, style)| style.color.is_some()))
+    });
     state.update_in(&mut rig.cx, |s, window, cx| s.set_cursor_position(Position::new(5, 4), window, cx));
     let root = rig.project();
     let labels = view.read_with(&rig.cx, |v, cx| {
@@ -396,7 +400,7 @@ fn the_old_text_of_a_hunk_scrolls_sideways(cx: &mut TestAppContext) {
     redraw(&mut rig);
     let before = rig.cx.debug_bounds("hunk-old-text").expect("old text").origin.x;
     let at = rig.cx.debug_bounds("hunk-old").expect("old text box").center();
-    rig.cx.simulate_event(gpui_kit::ScrollWheelEvent {
+    rig.cx.simulate_event(gpui_kit::ScrollEvent {
         position: at,
         delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(gpui_kit::px(-120.), gpui_kit::px(0.))),
         ..Default::default()
@@ -483,6 +487,8 @@ fn long_lines_wrap_clear_of_the_inspection_widget(cx: &mut TestAppContext) {
     let mut rig = rig_with(cx, &[("long.rs", long.as_bytes())]);
     let view = open(&mut rig, "long.rs");
     let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+    // Rust source files are outside the default soft-wrap patterns.
+    state.update_in(&mut rig.cx, |s, window, cx| s.set_soft_wrap(true, window, cx));
     let end = long.trim_end().len();
     let widest = |rig: &mut Rig| {
         rig.cx.run_until_parked();

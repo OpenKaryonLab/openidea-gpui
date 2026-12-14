@@ -45,6 +45,27 @@ fn cmd_comma_opens_settings_and_the_search_goes_to_the_page(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
+fn choose_jdk_opens_the_sdk_page_even_when_the_gradle_search_hides_it(cx: &mut TestAppContext) {
+    let mut rig = common::rig_with(cx, &[("a.txt", b"a\n")]);
+    rig.cx.update(|_, cx| settings::pages::no_detected_jdks_for_test(cx));
+    let view = open_with_keys(&mut rig);
+    view.update_in(&mut rig.cx, |v, window, cx| v.search("gradle jvm", window, cx));
+    rig.cx.run_until_parked();
+    rig.cx.update(|window, _| window.refresh());
+    rig.cx.run_until_parked();
+    assert_eq!(view.read_with(&rig.cx, |v, cx| v.selected(cx)).as_deref(), Some("build.gradle"));
+    assert!(rig.cx.debug_bounds("sdk-download-jdk").is_none());
+    let choose = rig.cx.debug_bounds("gradle-choose-jdk").expect("Choose JDK is visible without a JDK");
+    rig.cx.simulate_click(choose.center(), Default::default());
+    rig.cx.run_until_parked();
+    rig.cx.update(|window, _| window.refresh());
+    rig.cx.run_until_parked();
+    assert_eq!(view.read_with(&rig.cx, |v, cx| v.selected(cx)).as_deref(), Some("build.sdks"));
+    assert!(rig.cx.debug_bounds("sdk-download-jdk").is_some(), "the SDKs page is rendered");
+    assert!(rig.cx.debug_bounds("gradle-choose-jdk").is_none());
+}
+
+#[gpui_kit::test]
 fn apply_writes_settings_toml_and_the_ui_font_follows(cx: &mut TestAppContext) {
     let mut rig = common::rig_with(cx, &[("a.txt", b"a\n")]);
     let view = open_with_keys(&mut rig);
@@ -222,4 +243,26 @@ fn the_ruby_page_sets_the_interpreter_the_status_bar_shows(cx: &mut TestAppConte
     rig.until("the status bar item follows", move |cx| {
         rubies.read_with(cx, |r, _| !r.busy() && r.status().is_some_and(|s| s.label() == "Ruby 3.9"))
     });
+}
+
+#[gpui_kit::test]
+fn language_and_region_changes_display_and_only_the_global_profile(cx: &mut TestAppContext) {
+    let mut rig = common::rig_with(cx, &[("a.txt", b"a\n")]);
+    let view = open_with_keys(&mut rig);
+    let draft = draft(&rig, &view);
+    assert!(rig.cx.update(|_, cx| view.update(cx, |v, cx| v.select("appearance.language", cx))));
+    let project_file = rig.project().join(".openidea/settings.toml");
+    let project_before = std::fs::read(&project_file).ok();
+    for (locale, label) in [("ru", "Настройки"), ("en", "Settings")] {
+        rig.cx.update(|window, cx| {
+            draft.update(cx, |d, cx| d.set("appearance.locale", json!(locale), PageScope::Global, cx));
+            Draft::apply(&draft, window, cx).detach();
+        });
+        rig.until("the UI language", |_| ide_gpui::locale::text("Settings").as_ref() == label);
+        assert_eq!(std::fs::read(&project_file).ok(), project_before);
+        if locale == "ru" {
+            let saved = std::fs::read_to_string(rig.dir.path().join("config/settings.toml")).unwrap();
+            assert!(saved.contains("locale = \"ru\""));
+        }
+    }
 }

@@ -109,8 +109,7 @@ fn a_failing_hook_is_shown_in_full(cx: &mut TestAppContext) {
     let hook = dir.join(".git/hooks/pre-commit");
     std::fs::write(&hook, "#!/bin/sh\necho 'hook says no: line one'\necho 'hook says no: line two' >&2\nexit 1\n")
         .unwrap();
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    common::make_executable(&hook);
     std::fs::write(dir.join("b.txt"), "b\n").unwrap();
     refresh(&mut rig, &git);
     wait(&mut rig, &git, "untracked", |g| g.untracked().len() == 1);
@@ -334,7 +333,13 @@ fn the_log_has_a_graph_loads_pages_on_scroll_and_filters(cx: &mut TestAppContext
     });
     wait(&mut rig, &git, "the first page and its graph", |g| g.log.len() == 50 && g.graph.len() == 50);
     let panel = rig.ws.read_with(&rig.cx, |w, _| w.log_panel());
-    rig.cx.update(|_, cx| panel.update(cx, |p, _| p.scroll_to_row(49)));
+    // The scroll handle defers scrolling until the next frame. Request it explicitly
+    // so that loading the next page does not rely on another Git update.
+    rig.cx.update(|window, cx| {
+        panel.update(cx, |p, _| p.scroll_to_row(49));
+        window.refresh();
+    });
+    rig.cx.run_until_parked();
     wait(&mut rig, &git, "the next page from the scroll", |g| g.log.len() > 50 && g.graph.len() == g.log.len());
     git.read_with(&rig.cx, |g, _| {
         assert_eq!(g.log.len(), 64);
@@ -827,7 +832,7 @@ fn show_log(rig: &mut Rig, git: &Entity<Git>, select: bool) {
 #[gpui_kit::test]
 fn with_a_commit_selected_the_table_keeps_its_share_and_the_details_do_not_cover_the_filters(cx: &mut TestAppContext) {
     let mut rig = rig(cx);
-    let (git, dir) = repo(&mut rig);
+    let (git, _dir) = repo(&mut rig);
     show_log(&mut rig, &git, true);
     let list = rig.cx.debug_bounds("git-log-column").expect("the table");
     let details = rig.cx.debug_bounds("git-details-pane").expect("the details");
@@ -1799,7 +1804,7 @@ fn the_github_checks_column_runs_no_gh_in_an_untrusted_project(cx: &mut TestAppC
     ] {
         git_cli(&dir, args);
     }
-    let git = model(&mut rig);
+    let git = model(&rig);
     wait(&mut rig, &git, "the repository state", |g| g.repo == RepoState::Repo);
     let panel = open_log(&mut rig, &git);
     wait(&mut rig, &git, "the log", |g| g.log.len() == 1);
@@ -1948,4 +1953,80 @@ fn a_project_protected_branch_stops_a_rewrite_of_its_commits(cx: &mut TestAppCon
     assert_eq!(labels, ["OK"], "{labels:?}");
     assert_eq!(git_cli(&dir, &["rev-parse", "HEAD"]), before);
     drop(remote);
+}
+
+#[gpui_kit::test]
+fn branch_context_restores_after_success_and_undo_leaves_head_alone(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir) = repo(&mut rig);
+    set_setting(&rig, ide_workspace::settings::SettingsScope::Project, "vcs.restoreBranchContext", "true");
+    let base = git.read_with(&rig.cx, |g, _| g.branch_name().unwrap().to_owned());
+    let ws = rig.ws.clone();
+    let show = |r: &mut Rig, name: &str| {
+        r.cx.update(|window, cx| {
+            ws.update(cx, |w, cx| {
+                w.close_all_tabs(window, cx);
+                w.open_file(dir.join(name), None, window, cx);
+            })
+        });
+        r.until(name, |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some_and(|v| v.read(cx).name() == name)));
+    };
+    let active = |r: &Rig| ws.read_with(&r.cx, |w, cx| w.active_editor(cx).map(|v| v.read(cx).name()));
+    show(&mut rig, "a.txt");
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.create_branch("review".into(), cx)));
+    wait(&mut rig, &git, "review", |g| g.branch_name() == Some("review"));
+    std::fs::write(dir.join("b.txt"), "review\n").unwrap();
+    show(&mut rig, "b.txt");
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.checkout("no-such-branch".into(), cx)));
+    wait(&mut rig, &git, "checkout failure", |g| !g.output.is_empty());
+    assert_eq!(active(&rig).as_deref(), Some("b.txt"));
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.checkout(base.clone(), cx)));
+    wait(&mut rig, &git, "original branch", |g| g.branch_name() == Some(base.as_str()));
+    rig.until("the original tabs", |cx| {
+        ws.read_with(cx, |w, cx| w.active_editor(cx).is_some_and(|v| v.read(cx).name() == "a.txt"))
+    });
+    rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.undo_context(window, cx)));
+    rig.until("undo view", |cx| {
+        ws.read_with(cx, |w, cx| w.active_editor(cx).is_some_and(|v| v.read(cx).name() == "b.txt"))
+    });
+    assert_eq!(git_cli(&dir, &["branch", "--show-current"]).trim(), base);
+}
+
+#[gpui_kit::test]
+fn an_automatic_save_after_a_context_checkout_keeps_the_checked_out_file(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir) = repo(&mut rig);
+    set_setting(&rig, ide_workspace::settings::SettingsScope::Project, "vcs.restoreBranchContext", "true");
+    let base = git.read_with(&rig.cx, |g, _| g.branch_name().unwrap().to_owned());
+    git_cli(&dir, &["checkout", "-q", "-b", "other"]);
+    std::fs::write(dir.join("a.txt"), "other\n").unwrap();
+    git_cli(&dir, &["commit", "-qam", "other"]);
+    git_cli(&dir, &["checkout", "-q", &base]);
+    refresh(&mut rig, &git);
+    wait(&mut rig, &git, "the base branch", |g| g.branch_name() == Some(base.as_str()));
+    let ws = rig.ws.clone();
+    rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_file(dir.join("a.txt"), None, window, cx)));
+    rig.until("a.txt", |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some()));
+    let view = ws.read_with(&rig.cx, |w, cx| w.active_editor(cx).unwrap());
+    let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+    rig.cx.update(|window, cx| state.update(cx, |s, cx| s.insert("unsaved ", window, cx)));
+    rig.until("the edit", |cx| view.read_with(cx, |v, _| v.is_dirty()));
+
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.checkout("other".into(), cx)));
+    wait(&mut rig, &git, "the other branch", |g| g.branch_name() == Some("other"));
+    // An operation's automatic save (and so leaving the window or the tab) must not write
+    // the base branch's unsaved text over the file the checkout wrote.
+    let ran = std::rc::Rc::new(std::cell::Cell::new(false));
+    rig.cx.update(|_, cx| {
+        let ran = ran.clone();
+        ws.read(cx).editors().clone().update(cx, |e, cx| e.save_all_then(move |_, _| ran.set(true), cx));
+    });
+    let overlay = ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    let refused = |cx: &mut gpui_kit::VisualTestContext| {
+        overlay.read_with(cx, |o, _| o.log().iter().any(|e| e.text.contains("a.txt changed on disk")))
+    };
+    rig.until("the save to finish", |cx| ran.get() || refused(cx));
+    assert!(!ran.get(), "the operation ran after overwriting the file");
+    assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "other\n");
+    rig.until("the conflict bar", |cx| view.read_with(cx, |v, _| v.is_dirty() && v.conflict.is_some()));
 }

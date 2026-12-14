@@ -186,14 +186,16 @@ static XC_CLASS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bclass\s+(\w+)
 pub fn xctest_modules(package: &Path) -> HashMap<String, String> {
     let mut out = HashMap::new();
     let Ok(targets) = std::fs::read_dir(package.join("Tests")) else { return out };
-    for target in targets.flatten().filter(|t| t.path().is_dir()) {
+    for target in targets.flatten().filter(|t| t.file_type().is_ok_and(|kind| kind.is_dir())) {
         let module = target.file_name().to_string_lossy().into_owned();
         let mut dirs = vec![target.path()];
         let mut files = 0;
         while let Some(dir) = dirs.pop() {
             for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
                 let path = entry.path();
-                if path.is_dir() {
+                if path.is_symlink() {
+                    continue;
+                } else if path.is_dir() {
                     dirs.push(path);
                 } else if path.extension().is_some_and(|e| e == "swift") && files < 2000 {
                     files += 1;
@@ -230,9 +232,9 @@ impl TestParser {
     fn summary(&self) -> Event {
         let st = self.st.unwrap_or_default();
         Event::Summary {
-            passed: self.xc.0 + st.0,
-            failed: self.xc.1 + st.1,
-            skipped: self.xc.2 + st.2,
+            passed: self.xc.0.saturating_add(st.0),
+            failed: self.xc.1.saturating_add(st.1),
+            skipped: self.xc.2.saturating_add(st.2),
             ms: Some((self.xc.3 + st.3) * 1000.),
         }
     }
@@ -241,7 +243,7 @@ impl TestParser {
         let p = &r["payload"];
         let kind = p["kind"].as_str().unwrap_or_default();
         if r["kind"] == "test" {
-            let Some(id) = p["id"].as_str() else { return Vec::new() };
+            let Some(id) = p["id"].as_str().filter(|id| valid_id(id)) else { return Vec::new() };
             if kind == "suite" {
                 self.suites.insert(id.to_owned());
             }
@@ -338,7 +340,8 @@ impl TestParser {
             // The last `Executed` line is the run's (`All tests`); the ones before it are its suites'.
             let n = |i: usize| m.get(i).and_then(|v| v.as_str().parse::<u32>().ok()).unwrap_or(0);
             let (total, skipped, failed) = (n(1), n(2), n(3));
-            self.xc = (total.saturating_sub(skipped + failed), failed, skipped, m[4].parse().unwrap_or(0.));
+            self.xc =
+                (total.saturating_sub(skipped.saturating_add(failed)), failed, skipped, m[4].parse().unwrap_or(0.));
             return vec![self.summary()];
         }
         Vec::new()
@@ -361,8 +364,8 @@ pub fn is_test_run(config: &RunConfig) -> bool {
     (name == "swift" && config.args.first().is_some_and(|a| a == "test")) || name == "swift-test"
 }
 
-/// `swift test` with Swift Testing's event stream on stdout (`/dev/stdout`: not on Windows, where only XCTest
-/// results reach the tree). Swift 6.0's SwiftPM knows only the `--experimental-` spelling, which later
+/// `swift test` with Swift Testing's event stream on stdout. Windows attaches a file at process
+/// startup instead. Swift 6.0's SwiftPM knows only the `--experimental-` spelling, which later
 /// toolchains still accept next to `--event-stream-output-path`.
 pub fn with_event_stream(config: RunConfig) -> RunConfig {
     if cfg!(windows) || !is_test_run(&config) {
@@ -373,7 +376,7 @@ pub fn with_event_stream(config: RunConfig) -> RunConfig {
 
 /// Swift Testing's event stream needs a 6.0 toolchain; `swift --version` is asked once, and a toolchain that
 /// does not answer gets no stream.
-fn stream_supported() -> bool {
+pub(crate) fn stream_supported() -> bool {
     static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *SUPPORTED.get_or_init(|| {
         let path = ide_core::tool_path::search_path();
@@ -389,17 +392,85 @@ fn swift_major(text: &str) -> Option<u32> {
     rest.split('.').next()?.parse().ok()
 }
 
-fn with_event_stream_for(mut config: RunConfig, supported: bool) -> RunConfig {
-    let chosen =
-        config.args.iter().any(|a| a == "--event-stream-output-path" || a == "--experimental-event-stream-output");
-    let list = config.args.iter().any(|a| a == "list" || a == "--list-tests");
-    if cfg!(windows) || !supported || chosen || list || !is_test_run(&config) {
-        return config;
-    }
+fn needs_event_stream(config: &RunConfig) -> bool {
+    is_test_run(config)
+        && !config.args.iter().take_while(|a| *a != "--").any(|a| {
+            matches!(
+                a.split('=').next().unwrap_or_default(),
+                "--event-stream-output-path" | "--experimental-event-stream-output" | "list" | "--list-tests"
+            )
+        })
+}
+
+fn add_event_stream(config: &mut RunConfig, path: &str) {
     let at = config.args.iter().position(|a| a == "--").unwrap_or(config.args.len());
-    let added = ["--experimental-event-stream-output", "/dev/stdout", "--experimental-event-stream-version", "0"];
-    config.args.splice(at..at, added.iter().map(|a| (*a).to_owned()));
+    let added = ["--experimental-event-stream-output", path, "--experimental-event-stream-version", "0"];
+    config.args.splice(at..at, added.map(str::to_owned));
+}
+
+fn with_event_stream_for(mut config: RunConfig, supported: bool) -> RunConfig {
+    if !cfg!(windows) && supported && needs_event_stream(&config) {
+        add_event_stream(&mut config, "/dev/stdout");
+    }
     config
+}
+
+/// Windows has no /dev/stdout. Own a fresh stream for the lifetime of one local run, including
+/// startup failures. The launch copy gets the filename so the saved configuration and reruns do not.
+#[cfg(any(windows, test))]
+pub(crate) struct EventFile {
+    dir: tempfile::TempDir,
+    offset: u64,
+    pending: Vec<u8>,
+    dropping: bool,
+}
+
+#[cfg(any(windows, test))]
+impl EventFile {
+    pub(crate) fn prepare(config: &mut RunConfig, supported: impl FnOnce() -> bool) -> std::io::Result<Option<Self>> {
+        if config.extras.target.is_some() || !needs_event_stream(config) || !supported() {
+            return Ok(None);
+        }
+        let dir = tempfile::Builder::new().prefix("openidea-swift-").tempdir()?;
+        add_event_stream(config, &dir.path().join("events.jsonl").to_string_lossy());
+        Ok(Some(Self { dir, offset: 0, pending: Vec::new(), dropping: false }))
+    }
+
+    /// Read only bytes written since the previous output callback. A writer may split a record at
+    /// any byte. Bound partial records and skip an oversized one up to its delimiter.
+    pub(crate) fn drain(&mut self, mut feed: impl FnMut(&str)) -> std::io::Result<()> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = std::fs::File::open(self.dir.path().join("events.jsonl"))?;
+        let len = file.metadata()?.len();
+        file.seek(SeekFrom::Start(self.offset))?;
+        let mut reader = file.take(len.saturating_sub(self.offset));
+        let mut buf = [0; 8192];
+        loop {
+            let len = reader.read(&mut buf)?;
+            if len == 0 {
+                return Ok(());
+            }
+            self.offset += len as u64;
+            for part in buf[..len].split_inclusive(|&b| b == b'\n') {
+                if !self.dropping {
+                    if self.pending.len() + part.len() > MAX_RECORD {
+                        self.dropping = true;
+                    } else {
+                        self.pending.extend_from_slice(part);
+                    }
+                }
+                if part.ends_with(b"\n") {
+                    if !self.dropping
+                        && let Ok(line) = std::str::from_utf8(&self.pending)
+                    {
+                        feed(line.trim_end_matches(['\r', '\n']));
+                    }
+                    self.pending.clear();
+                    self.dropping = false;
+                }
+            }
+        }
+    }
 }
 
 /// The event stream options [`with_event_stream`] added, which a rerun adds again.
@@ -624,7 +695,10 @@ mod tests {
 
     #[test]
     fn the_event_stream_needs_a_swift_6_toolchain() {
-        assert_eq!(swift_major("swift-driver version: 1.115 Apple Swift version 6.0.3 (swiftlang-6.0.3.1.10)"), Some(6));
+        assert_eq!(
+            swift_major("swift-driver version: 1.115 Apple Swift version 6.0.3 (swiftlang-6.0.3.1.10)"),
+            Some(6)
+        );
         assert_eq!(swift_major("Swift version 5.10 (swift-5.10-RELEASE)"), Some(5));
         assert_eq!(swift_major("command not found"), None);
         let c = config("swift", &["test"]);
@@ -690,6 +764,16 @@ mod tests {
     }
 
     #[test]
+    fn malformed_swift_metadata_and_xctest_totals_are_bounded() {
+        let mut parser = TestParser::default();
+        let deep = "T/".repeat(MAX_ID_PARTS);
+        parser.record(&serde_json::json!({"kind":"test","payload":{"kind":"suite","id":deep}}));
+        assert!(parser.suites.is_empty());
+        let events = parser.xctest("Executed 1 test, with 4294967295 tests skipped and 1 failure in 0.1 seconds");
+        assert!(matches!(events.first(), Some(Event::Summary { passed: 0, .. })));
+    }
+
+    #[test]
     fn a_test_id_with_too_many_parts_is_ignored() {
         let deep = format!("M.S/{}f()/A.swift:1:1", "T/".repeat(100_000));
         let line = format!(r#"{{"kind":"event","payload":{{"kind":"testStarted","testID":"{deep}"}},"version":0}}"#);
@@ -716,10 +800,63 @@ mod tests {
         for (module, class) in [("ATests", "Same"), ("BTests", "Same"), ("BTests", "Own")] {
             let dir = tmp.path().join("Tests").join(module);
             std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join(format!("{class}.swift")), format!("final class {class}: XCTestCase {{}}")).unwrap();
+            std::fs::write(dir.join(format!("{class}.swift")), format!("final class {class}: XCTestCase {{}}"))
+                .unwrap();
         }
         let m = xctest_modules(tmp.path());
         assert_eq!((m["Same"].as_str(), m["Own"].as_str()), ("", "BTests"));
+    }
+
+    #[test]
+    fn swift_event_files_are_private_to_a_launch_and_drain_complete_records_once() {
+        use std::io::Write;
+        let original = config("swift.exe", &["test", "--", "arg"]);
+        let mut launch = original.clone();
+        let mut stream = EventFile::prepare(&mut launch, || true).unwrap().unwrap();
+        let path = PathBuf::from(&launch.args[2]);
+        assert_eq!(launch.args[5..], ["--", "arg"]);
+        assert!(!path.exists());
+        assert!(EventFile::prepare(&mut launch, || true).unwrap().is_none());
+        let (feed, _) = crate::testtree::Shared::new(&original);
+        let push = |line: &str| feed.lock().unwrap().push_record(line);
+        let mut file = std::fs::File::create(&path).unwrap();
+        let started = r#"{"kind":"event","payload":{"kind":"testStarted","testID":"M.S/check()"},"version":0}"#;
+        file.write_all(&started.as_bytes()[..30]).unwrap();
+        stream.drain(push).unwrap();
+        let check = ["M", "S", "check()"].map(String::from);
+        let state = || feed.lock().unwrap().results.state_of(&check);
+        assert_eq!(state(), None);
+        writeln!(file, "{}", &started[30..]).unwrap();
+        file.write_all(&vec![b'x'; MAX_RECORD + 1]).unwrap();
+        stream.drain(push).unwrap();
+        assert!(stream.dropping);
+        writeln!(file, "\n{}", started.replace("testStarted", "testEnded")).unwrap();
+        stream.drain(push).unwrap();
+        assert_eq!(state(), Some(Status::Passed));
+        stream.drain(|_| panic!("record replayed twice")).unwrap();
+        drop(file);
+        drop(stream);
+        assert!(!path.exists());
+
+        let mut rerun = original.clone();
+        let another = EventFile::prepare(&mut rerun, || true).unwrap().unwrap();
+        assert_ne!(rerun.args[2], launch.args[2]);
+        let parent = another.dir.path().to_path_buf();
+        drop(another);
+        assert!(!parent.exists(), "cleanup on spawn failure");
+    }
+
+    #[test]
+    fn swift_event_files_respect_old_toolchains_remote_runs_and_explicit_choices() {
+        let mut c = config("swift", &["test"]);
+        assert!(EventFile::prepare(&mut c, || false).unwrap().is_none());
+        c.extras.target = Some("remote".into());
+        assert!(EventFile::prepare(&mut c, || true).unwrap().is_none());
+        for arg in ["list", "--event-stream-output-path=mine", "--experimental-event-stream-output=mine"] {
+            let mut c = config("swift", &["test", arg]);
+            assert!(EventFile::prepare(&mut c, || true).unwrap().is_none());
+            assert_eq!(with_event_stream_for(c.clone(), true).args, c.args);
+        }
     }
 
     #[test]
@@ -744,7 +881,8 @@ mod tests {
 
     #[test]
     fn rerun_failed_filters_each_test_in_either_form() {
-        let args: Vec<String> = with_event_stream_for(config("swift", &["test", "--filter", "Tally", "-c", "debug"]), true).args;
+        let args: Vec<String> =
+            with_event_stream_for(config("swift", &["test", "--filter", "Tally", "-c", "debug"]), true).args;
         let failed = [
             path(&["TallyTests", "TallySuite", "deliberatelyFails()"]),
             path(&["TallyTests", "TallyXCTests", "testDeliberatelyFails"]),

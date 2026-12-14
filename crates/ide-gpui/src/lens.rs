@@ -418,7 +418,7 @@ pub fn later(view: &mut DocView, delay: Duration, cx: &mut Context<DocView>) {
                 if usages.is_none() && author.is_none() {
                     continue;
                 }
-                let anchor = declaration_start(&line, (t.at.line as usize).min(last)) as u32;
+                let anchor = declaration_start(line, (t.at.line as usize).min(last)) as u32;
                 rows.push(Row { anchor, at: t.at, name: t.name.clone(), usages, author, server: Vec::new() });
             }
             let lenses = v.lens.server.as_ref().map(|(_, l)| l.clone()).unwrap_or_default();

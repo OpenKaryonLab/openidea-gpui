@@ -728,7 +728,10 @@ const JAVASCRIPT: Checks = Checks {
         at("src/money.js", "function formatMoney", "formatMoney"),
     ),
     // From a call: tsserver doesn't follow a declaration into `const { name } = require(...)` bindings.
-    references: (at("src/main.js", "Balance: ${formatMoney(balance)}", "formatMoney"), &["src/main.js", "src/money.js"]),
+    references: (
+        at("src/main.js", "Balance: ${formatMoney(balance)}", "formatMoney"),
+        &["src/main.js", "src/money.js"],
+    ),
     hover: (at("src/main.js", "record('coffee', cents(450))", "cents"), "cents(value: number): number"),
     completion: (typed("src/main.js", "const balance = ledger.balance();", "ledger."), "record"),
     quick_fix: QuickFix {
@@ -736,7 +739,10 @@ const JAVASCRIPT: Checks = Checks {
         diagnostic: "Cannot find name 'addMoney'",
         fix: Some(("Update import from \"./money\"", "const { cents, formatMoney, addMoney } = require('./money');")),
     },
-    intention: Some((at("src/main.js", "const balance = ledger.balance();", "ledger.balance()"), "Extract to constant")),
+    intention: Some((
+        at("src/main.js", "const balance = ledger.balance();", "ledger.balance()"),
+        "Extract to constant",
+    )),
     format: (
         typed("src/main.js", "const balance = ledger.balance();", "const  shown={balance,count:ledger.count}"),
         "const shown = { balance, count: ledger.count };",

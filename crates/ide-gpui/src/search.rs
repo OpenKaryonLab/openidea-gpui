@@ -283,7 +283,7 @@ impl SearchPanel {
             title: None,
             origin: None,
             excluded: HashSet::new(),
-            access: access,
+            access,
             tabs: Vec::new(),
             live: 0,
             popup: false,
@@ -709,11 +709,11 @@ impl SearchPanel {
                     .collect();
                 self.matches += hits.iter().map(|h| h.ranges.len().max(1) as u32).sum::<u32>();
                 self.push_group(Group { path: file.path.to_path_buf(), rel: file.rel_path, hits });
-                if !matches!(self.rows.get(self.selected), Some(Row::Hit(..))) {
-                    if let Some(first) = self.rows.iter().position(|r| matches!(r, Row::Hit(..))) {
-                        self.selected = first;
-                        self.load_preview(cx);
-                    }
+                if !matches!(self.rows.get(self.selected), Some(Row::Hit(..)))
+                    && let Some(first) = self.rows.iter().position(|r| matches!(r, Row::Hit(..)))
+                {
+                    self.selected = first;
+                    self.load_preview(cx);
                 }
             }
             SearchEvent::Done { summary } => {

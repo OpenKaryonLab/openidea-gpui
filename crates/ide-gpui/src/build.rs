@@ -114,6 +114,8 @@ fn counts(errors: usize, warnings: usize) -> String {
     [word(errors, "error"), word(warnings, "warning")].into_iter().flatten().collect::<Vec<_>>().join(", ")
 }
 
+type BuildCallback = Box<dyn FnOnce(bool, &mut Context<BuildPanel>)>;
+
 pub struct BuildPanel {
     workspace: WeakEntity<Workspace>,
     backend: Backend,
@@ -135,7 +137,7 @@ pub struct BuildPanel {
     last_cmake: Option<String>,
     /// The files of the last build's messages: the next build clears their problems first.
     files: Vec<PathBuf>,
-    then: Option<Box<dyn FnOnce(bool, &mut Context<BuildPanel>)>>,
+    then: Option<BuildCallback>,
     window: Option<AnyWindowHandle>,
     _events: Option<Task<()>>,
 }
@@ -228,23 +230,11 @@ impl BuildPanel {
 
     /// Starts a build and tells `then` whether it succeeded (false when one is running already). `cmake` names the
     /// CMake build configuration to run (a target's), else the whole project builds.
-    pub fn start_then(
-        &mut self,
-        kind: BuildKind,
-        cmake: Option<String>,
-        then: Box<dyn FnOnce(bool, &mut Context<Self>)>,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn start_then(&mut self, kind: BuildKind, cmake: Option<String>, then: BuildCallback, cx: &mut Context<Self>) {
         self.begin(kind, cmake, Some(then), cx);
     }
 
-    fn begin(
-        &mut self,
-        kind: BuildKind,
-        cmake: Option<String>,
-        then: Option<Box<dyn FnOnce(bool, &mut Context<Self>)>>,
-        cx: &mut Context<Self>,
-    ) {
+    fn begin(&mut self, kind: BuildKind, cmake: Option<String>, then: Option<BuildCallback>, cx: &mut Context<Self>) {
         if self.running {
             if let Some(then) = then {
                 then(false, cx);

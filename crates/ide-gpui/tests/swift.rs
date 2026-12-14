@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 fn has_swift() -> bool {
     let found = ide_core::process::find_executable("swift", &ide_core::tool_path::search_path()).is_some();
     if !found {
-        println!("SKIPPED: swift is not installed on this machine");
+        common::skipped("swift is not installed on this machine");
     }
     found
 }
@@ -100,7 +100,10 @@ fn gutter_test_runs_fill_the_tree_and_rerun_failed_runs_only_the_failure(cx: &mu
     // XCTest: the class from its gutter icon, with the failing test switched on.
     let xctests = "Tests/TallyTests/TallyXCTests.swift";
     let mut config = gutter_config(&root, xctests, "TallyXCTests");
-    assert_eq!(config.args, ["test", "--filter", r"\.TallyXCTests\b"]);
+    assert_eq!(config.args[..2], ["test", "--filter"]);
+    let filter = regex::Regex::new(&config.args[2]).unwrap();
+    assert!(filter.is_match("TallyTests.TallyXCTests/testTotalAddsPrices"));
+    assert!(!filter.is_match("OtherTests.TallyXCTests/testTotalAddsPrices"));
     config.env.insert("OPENIDEA_FAIL".into(), "1".into());
     rig.cx.update(|_, cx| run.update(cx, |r, cx| r.start(config.clone(), cx)));
     assert_eq!(wait_exit(&mut rig, &run, 0), Some(1));
@@ -135,7 +138,7 @@ fn gutter_test_runs_fill_the_tree_and_rerun_failed_runs_only_the_failure(cx: &mu
 fn has_lldb_dap() -> bool {
     let found = ide_dap::adapter::resolve_binary("lldb-dap", Path::new("/")).is_some();
     if !found {
-        println!("SKIPPED: lldb-dap is not installed on this machine");
+        common::skipped("lldb-dap is not installed on this machine");
     }
     found
 }
@@ -157,8 +160,16 @@ fn debug_to(rig: &mut Rig, config: ide_run::RunConfig, file: &Path, line: u32) {
     }
     let message = dbg.read_with(&rig.cx, |d, _| d.message().map(str::to_owned));
     assert_eq!(message, None);
+    // The stop's stack trace is requested once the stop arrives and comes back later.
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while d.read_with(&rig.cx, |d, _| d.location().is_none()) && std::time::Instant::now() < end {
+        rig.cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     let location = dbg.read_with(&rig.cx, |d, _| d.location());
-    assert_eq!(location, Some((file.to_path_buf(), line)));
+    let frames = dbg.read_with(&rig.cx, |d, _| d.frames());
+    let console = dbg.read_with(&rig.cx, |d, _| d.console_text());
+    assert_eq!(location, Some((file.to_path_buf(), line)), "{frames:?}\n{console}");
     rig.cx.update(|_, cx| dbg.update(cx, |d, cx| d.stop(cx)));
     let d = dbg.clone();
     rig.until("the session to end", |cx| d.read_with(cx, |d, _| !d.is_live()));
@@ -296,7 +307,7 @@ fn the_swift_throw_breakpoint_stops_where_an_error_is_thrown(cx: &mut TestAppCon
 fn has_swiftlint() -> bool {
     let found = ide_core::process::find_executable("swiftlint", &ide_core::tool_path::search_path()).is_some();
     if !found {
-        println!("SKIPPED: swiftlint is not installed on this machine");
+        common::skipped("swiftlint is not installed on this machine");
     }
     found
 }
@@ -322,6 +333,56 @@ fn open_main(rig: &mut Rig) -> PathBuf {
     let ws = rig.ws.clone();
     rig.until("the tab", |cx| ws.read_with(cx, |w, cx| w.editors().read(cx).tabs().len() == 1));
     file
+}
+
+#[gpui_kit::test]
+fn swift_method_breakpoints_toggle_at_the_caret(cx: &mut TestAppContext) {
+    let mut rig = common::rig_with(cx, &[("Sources/App/main.swift", b"struct App { static func start() {} }")]);
+    open_main(&mut rig);
+    let dbg = debugger(&rig);
+    let bps = rig.ws.read_with(&rig.cx, |w, _| w.breakpoints().clone());
+    rig.cx.update(|_, cx| dbg.update(cx, |d, cx| d.toggle_method_breakpoint(cx)));
+    assert_eq!(bps.read_with(&rig.cx, |b, _| b.functions()[0].name.clone()), "App.start");
+    rig.cx.update(|_, cx| dbg.update(cx, |d, cx| d.toggle_method_breakpoint(cx)));
+    assert!(bps.read_with(&rig.cx, |b, _| b.functions().is_empty()));
+}
+
+#[gpui_kit::test]
+fn new_swift_package_opens_with_its_run_configuration_selected(cx: &mut TestAppContext) {
+    let mut rig = common::rig_with(cx, &[]);
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.new_project(window, cx)));
+    let dialog = rig.ws.read_with(&rig.cx, |w, _| w.new_project_dialog().cloned()).unwrap();
+    let location = rig.dir.path().join("made");
+    std::fs::create_dir_all(&location).unwrap();
+    rig.cx.update(|window, cx| {
+        dialog.update(cx, |d, cx| {
+            d.select_id("swift", window, cx);
+            assert_eq!(d.generator().name, "Swift Package");
+            d.set_name("Hello", window, cx);
+            d.set_location(&location.display().to_string(), window, cx);
+        })
+    });
+    rig.until("Swift requirements", |cx| dialog.read_with(cx, |d, _| d.requirements.is_some()));
+    if !has_swift() {
+        dialog.read_with(&rig.cx, |d, _| {
+            assert!(d.missing().iter().any(|r| r.program == "swift" && r.hint.contains("swift.org/install")));
+        });
+        return;
+    }
+    rig.cx.update(|_, cx| dialog.update(cx, |d, cx| d.create(cx)));
+    let ws = rig.ws.clone();
+    rig.until("new Swift package", |cx| {
+        ws.read_with(cx, |w, _| {
+            w.new_project_dialog().is_none() && w.project().is_some_and(|p| p.root.ends_with("made/Hello"))
+        })
+    });
+    let run = run(&rig);
+    rig.until("Swift run configuration", |cx| {
+        run.read_with(cx, |r, _| {
+            r.selected_config().is_some_and(|c| c.command == "swift" && c.args == ["run", "--skip-build", "Hello"])
+        })
+    });
+    assert!(location.join("Hello/Package.swift").is_file());
 }
 
 #[gpui_kit::test]
@@ -370,4 +431,163 @@ fn a_restricted_project_runs_no_swiftlint(cx: &mut TestAppContext) {
     }
     let intel = rig.ws.read_with(&rig.cx, |w, _| w.intel().clone());
     assert!(swiftlint_findings(&intel, &rig.cx, &file).is_empty());
+}
+
+#[gpui_kit::test]
+fn xcode_project_chooser_carries_the_platform_to_both_templates(cx: &mut TestAppContext) {
+    let mut rig = common::rig_with(cx, &[]);
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.new_project(window, cx)));
+    let dialog = rig.ws.read_with(&rig.cx, |w, _| w.new_project_dialog().cloned()).unwrap();
+    rig.cx.update(|window, cx| {
+        dialog.update(cx, |d, cx| d.select_id("apple-app", window, cx));
+    });
+    let click = |rig: &mut Rig, id: &'static str| {
+        rig.cx.update(|window, _| window.refresh());
+        rig.cx.run_until_parked();
+        let at = rig.cx.debug_bounds(id).unwrap_or_else(|| panic!("missing {id}")).center();
+        rig.cx.simulate_click(at, Modifiers::default());
+        rig.cx.run_until_parked();
+    };
+    click(&mut rig, "np-platform-ios");
+    click(&mut rig, "np-template-apple-framework");
+    click(&mut rig, "np-xcode-next");
+    assert!(rig.cx.debug_bounds("np-xcode-bundle").is_some());
+    dialog.read_with(&rig.cx, |d, cx| {
+        assert_eq!(d.generator().id, "apple-framework");
+        assert_eq!(d.collect(cx)["platform"], "ios");
+        assert_eq!(d.collect(cx)["testing"], "swift-testing");
+    });
+    click(&mut rig, "np-xcode-back");
+    click(&mut rig, "np-template-apple-app");
+    click(&mut rig, "np-xcode-next");
+    dialog.read_with(&rig.cx, |d, cx| {
+        assert_eq!(d.generator().id, "apple-app");
+        assert_eq!(d.collect(cx)["platform"], "ios");
+        assert_eq!(d.collect(cx)["interface"], "SwiftUI");
+    });
+    rig.until("Xcode requirements", |cx| dialog.read_with(cx, |d, _| d.requirements.is_some()));
+    if !cfg!(target_os = "macos") {
+        assert!(dialog.read_with(&rig.cx, |d, _| {
+            d.missing().iter().any(|r| r.program == "xcodebuild" && r.hint.contains("Xcode 16"))
+        }));
+    }
+}
+
+/// Captured xccov data and a representative xcresult share the same bundle, including when a
+/// test fails. Run in a child so the mock tools on PATH cannot interfere with other tests.
+#[cfg(target_os = "linux")]
+#[gpui_kit::test]
+fn xcode_coverage_shares_the_bundle_with_the_test_tree(cx: &mut TestAppContext) {
+    use ide_gpui::coverage::{self, LineState};
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
+    const CHILD: &str = "OPENIDEA_XCCOV_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let tools = tempfile::tempdir().unwrap();
+        let script = |name: &str, body: &str| {
+            let file = tools.path().join(name);
+            fs::write(&file, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        script(
+            "xcodebuild",
+            r#"
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -enableCodeCoverage) coverage=$2; shift ;;
+        -resultBundlePath) bundle=$2; shift ;;
+    esac
+    shift
+done
+[ "$coverage" = YES ]
+[ "$(basename "$bundle")" = coverage.xcresult ]
+mkdir "$bundle"
+pwd > "$bundle/root"
+exit 65
+"#,
+        );
+        script(
+            "xcrun",
+            r#"
+case "$1" in
+    xcresulttool)
+        [ "$2 $3 $4 $5 $6" = "get test-results tests --compact --path" ]
+        [ "$(cat "$7/root")" = "$PWD" ]
+        cat tests.json ;;
+    xccov)
+        [ "$2 $4" = "view --json" ]
+        [ "$(cat "$5/root")" = "$PWD" ]
+        case "$3" in
+            --report) cat report.json ;;
+            --archive) cat archive.json ;;
+            *) exit 1 ;;
+        esac ;;
+    *) exit 1 ;;
+esac
+"#,
+        );
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let paths = std::iter::once(tools.path().to_owned()).chain(std::env::split_paths(&path));
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["xcode_coverage_shares_the_bundle_with_the_test_tree", "--nocapture"])
+            .env(CHILD, "1")
+            .env("PATH", std::env::join_paths(paths).unwrap())
+            .status()
+            .unwrap();
+        assert!(result.success(), "{result}");
+        return;
+    }
+
+    let mut rig = common::rig_with(cx, &[("CovDemo/Calculator.swift", "// code\n".repeat(32).as_bytes())]);
+    rig.trust();
+    let root = rig.project().canonicalize().unwrap();
+    for (name, data) in [
+        ("report.json", include_str!("../../ide-coverage/tests/fixtures/xccov-report.json")),
+        ("archive.json", include_str!("../../ide-coverage/tests/fixtures/xccov-archive.json")),
+        ("tests.json", include_str!("fixtures/xcresult-tests.json")),
+    ] {
+        fs::write(root.join(name), data.replace("/Users/me/CovDemo", &root.to_string_lossy())).unwrap();
+    }
+    let file = root.join("CovDemo/Calculator.swift");
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(file.clone(), None, window, cx)));
+    let ws = rig.ws.clone();
+    rig.until("Calculator.swift", |cx| {
+        ws.read_with(cx, |w, cx| w.active_editor(cx).is_some_and(|v| v.read(cx).path == file))
+    });
+    let view = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+    let config = ide_run::RunConfig {
+        id: "xcode:test:Cart".into(),
+        name: "Cart".into(),
+        kind: "xcode-test".into(),
+        command: "xcodebuild".into(),
+        args: ["test", "-scheme", "Cart", "-destination", "id=PHONE"].map(str::to_owned).into(),
+        cwd: Some(root.into()),
+        env: Default::default(),
+        detected: true,
+        is_test: true,
+        debug_adapter: None,
+        allow_parallel: false,
+        extras: Default::default(),
+    };
+    assert!(coverage::supports(&config));
+    rig.cx.update(|_, cx| rig.ws.update(cx, |w, cx| coverage::run(w, config, cx)));
+    let runs = run(&rig);
+    assert_eq!(wait_exit(&mut rig, &runs, 0), Some(65));
+    let tree = panel(&mut rig, &runs, 0);
+    wait_counts(&mut rig, &tree, 1, 1);
+    let coverage = rig.ws.read_with(&rig.cx, |w, _| w.coverage());
+    rig.until("xccov suite", |cx| coverage.read_with(cx, |p, _| p.active().is_some()));
+    coverage.read_with(&rig.cx, |p, _| {
+        assert_eq!(p.active().unwrap().data.runner, "xccov");
+        let (_, report) = p.file_coverage(&file).unwrap();
+        assert_eq!((report.lines_covered, report.lines_total), (14, 17));
+    });
+    rig.until("coverage gutter", |cx| {
+        view.read_with(cx, |v, cx| {
+            let marks = v.decor.coverage_stripes(cx);
+            [LineState::Covered, LineState::Partial, LineState::Uncovered]
+                .into_iter()
+                .all(|state| marks.iter().any(|(_, s)| *s == state))
+        })
+    });
 }

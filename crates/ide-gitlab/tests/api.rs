@@ -299,7 +299,7 @@ async fn oauth_codes_are_exchanged_and_refreshed_with_pkce() {
         200,
         r#"{"access_token":"at","token_type":"Bearer","expires_in":7200,"refresh_token":"rt","created_at":1000}"#,
     );
-    let c = oauth::exchange(&s.url, false, "app", "code1", "verifier1", &oauth::redirect_uri(47291)).await.unwrap();
+    let c = oauth::exchange(&s.url, None, "app", "code1", "verifier1", &oauth::redirect_uri(47291)).await.unwrap();
     assert_eq!(
         c,
         Credential::OAuth { access_token: "at".into(), refresh_token: Some("rt".into()), expires_at: Some(8200) }
@@ -308,7 +308,7 @@ async fn oauth_codes_are_exchanged_and_refreshed_with_pkce() {
     for part in ["grant_type=authorization_code", "code=code1", "code_verifier=verifier1", "client_id=app"] {
         assert!(form.contains(part), "{form}");
     }
-    oauth::refresh(&s.url, false, "app", "rt").await.unwrap();
+    oauth::refresh(&s.url, None, "app", "rt").await.unwrap();
     assert!(s.requests_to("POST", "/oauth/token")[1].body.contains("grant_type=refresh_token"));
 }
 

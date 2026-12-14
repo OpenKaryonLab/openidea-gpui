@@ -599,7 +599,9 @@ impl AgentPanel {
                             .text_color(p.fg_secondary)
                             .child(items.len().to_string()),
                     )
-                    .child(div().min_w_0().truncate().text_size(metrics::fs_small()).text_color(p.fg_muted).child(paths))
+                    .child(
+                        div().min_w_0().truncate().text_size(metrics::fs_small()).text_color(p.fg_muted).child(paths),
+                    )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(page) = this.memory_page_mut()
                             && !page.collapsed.remove(&key)
@@ -865,7 +867,9 @@ impl AgentPanel {
                     .child(modes),
             )
             .when(!entry.description.is_empty(), |d| {
-                d.child(div().text_size(metrics::fs_small()).text_color(p.fg_secondary).child(entry.description.clone()))
+                d.child(
+                    div().text_size(metrics::fs_small()).text_color(p.fg_secondary).child(entry.description.clone()),
+                )
             })
             .children(details)
             .into_any_element()

@@ -692,9 +692,14 @@ mod tests {
     fn verifier_script(root: &Path) -> (PathBuf, String) {
         let marker = root.join("executed-marker");
         let script = root.join(".git/verifier.sh");
+        // Drain the commit before failing, or Git can receive SIGPIPE while writing it.
+        // SSH's `-Y find-principals` only inspects the signature file and has no input.
         std::fs::write(
             &script,
-            format!("#!/bin/sh\necho x > '{}'\nexit 1\n", marker.to_str().unwrap().replace('\\', "/")),
+            format!(
+                "#!/bin/sh\necho x > '{}'\nif [ \"$2\" != find-principals ]; then cat >/dev/null; fi\nexit 1\n",
+                marker.to_str().unwrap().replace('\\', "/")
+            ),
         )
         .unwrap();
         #[cfg(unix)]

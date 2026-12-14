@@ -399,3 +399,46 @@ async fn kotlin_link_is_quiet_once_the_program_ended() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(backend_events(&h).is_empty(), "{:?}", backend_events(&h));
 }
+
+#[tokio::test]
+async fn a_receiver_filter_resumes_only_the_other_object_at_the_same_breakpoint() {
+    // Each worker runs its own receiver's method. FakeInspector returns its id as the receiver.
+    // stepOut replays two breakpoint hits, followed by a step event marking the end of the batch.
+    let h = harness(Script {
+        source_path: Some("/p/Worker.java".into()),
+        step_out_stops: &[41, 42, 3],
+        continue_reply: Some(json!({"allThreadsContinued": true})),
+        ..Script::default()
+    });
+    let path = PathBuf::from("/p/Worker.java");
+    let condition = Breakpoint { condition: Some("enabled".into()), ..bp(4) };
+    h.manager.set_breakpoints("main", path.clone(), vec![condition.clone()]).await.unwrap();
+    let fake = Arc::new(FakeInspector::default());
+    *fake.instances.lock() = vec![object(41), object(42)];
+    let id = stopped_with(&h, java_config("launch"), &fake).await;
+    let JvmInstancesResult::Ready { generation, .. } =
+        h.manager.jvm_memory_instances(id, "A".into(), 10).await.unwrap()
+    else {
+        panic!("no live receivers")
+    };
+    for (thread, filter, expected) in
+        [(1, Some(JvmObjectRef { generation, id: 42 }), vec![42]), (3, None, vec![41, 42])]
+    {
+        h.manager.toggle_jvm_instance_filter(id, path.clone(), 4, filter).unwrap();
+        h.manager.resume(id, thread).await.unwrap();
+        h.events.lock().clear();
+        h.manager.session(id).unwrap().conn.request("stepOut", json!({"threadId":3})).await.unwrap();
+        h.wait_event(|e| matches!(e, DebugEvent::Stopped { reason, .. } if reason == "step")).await;
+        let stopped = debug_events(&h)
+            .into_iter()
+            .filter_map(|event| match event {
+                DebugEvent::Stopped { reason, thread_id, .. } if reason == "breakpoint" => Some(thread_id),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(stopped, expected);
+    }
+    assert_eq!(h.manager.stored_breakpoints("main", &path), [condition]);
+    assert_eq!(h.commands().iter().filter(|c| *c == "continue").count(), 3);
+    h.manager.stop(id).await.unwrap();
+}

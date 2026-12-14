@@ -735,7 +735,12 @@ fn m4_commits_svn_refuses() {
     wc.update(&[], None, &cancel).unwrap();
     assert!(std::fs::metadata(p("locked.txt")).unwrap().permissions().readonly());
     let mut perms = std::fs::metadata(p("locked.txt")).unwrap().permissions();
-    #[allow(clippy::permissions_set_readonly_false)]
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        perms.set_mode(perms.mode() | 0o200);
+    }
+    #[cfg(not(unix))]
     perms.set_readonly(false);
     std::fs::set_permissions(p("locked.txt"), perms).unwrap();
     std::fs::write(p("locked.txt"), "mine\n").unwrap();

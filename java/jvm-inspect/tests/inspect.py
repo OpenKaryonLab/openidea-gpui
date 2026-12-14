@@ -25,13 +25,13 @@ from jdtls_harness import (Lsp, check, debug_session, finish, free_port, kill, r
                            stop_jdtls, wait_ready)
 
 COMMANDS = ['openidea.jvm.vms', 'openidea.jvm.classes', 'openidea.jvm.instances',
-            'openidea.jvm.fields', 'openidea.jvm.referrers']
+            'openidea.jvm.fields', 'openidea.jvm.referrers', 'openidea.jvm.thread']
 BREAKPOINT_LINE = 6
 HEAP = '''public class Heap {
     static final class Live { final int v; Live(int v) { this.v = v; } }
     static Object[] keep;
     static volatile int tick;
-    static void pause() {
+    void pause() {
         tick++;
     }
     public static void main(String[] a) throws Exception {
@@ -39,7 +39,8 @@ HEAP = '''public class Heap {
         keep = new Object[n];
         for (int i = 0; i < n; i++) keep[i] = new Live(i);
         System.out.println("READY " + n);
-        while (true) { pause(); Thread.sleep(100); }
+        Heap worker = new Heap();
+        while (true) { worker.pause(); Thread.sleep(100); }
     }
 }
 '''
@@ -178,7 +179,17 @@ def check_selection_and_objects():
     check('a port no session uses is vmNotFound', error.get('error') == 'vmNotFound', error)
     error = lsp.inspect('instances', by_port(p1), 'NoSuchClass', 1)
     check('a class that is not loaded is classNotLoaded', error.get('error') == 'classNotLoaded', error)
-    a2.request('continue', {'threadId': a2_thread})
+    worker = ok(lsp.inspect('instances', by_port(p2), 'Heap', 1))[0]
+    receiver = ok(lsp.inspect('thread', by_port(p2), a2_thread, 'receiver'))
+    check('DAP stopped thread identifies the same receiver as the live heap', receiver == worker['id'], receiver)
+    frozen = ok(lsp.inspect('thread', by_port(p2), a2_thread, 'freeze'))
+    check('freeze addresses the selected DAP thread', frozen == a2_thread, frozen)
+    ok(lsp.inspect('thread', by_port(p2), a2_thread, 'continueFrozen'))
+    time.sleep(0.25)
+    receiver = ok(lsp.inspect('thread', by_port(p2), a2_thread, 'receiver'))
+    check('continuing leaves the frozen worker at the same receiver', receiver == worker['id'], receiver)
+    thawed = ok(lsp.inspect('thread', by_port(p2), a2_thread, 'thaw'))
+    check('thaw releases the selected worker', thawed == a2_thread, thawed)
     for _ in range(50):
         error = lsp.inspect('instances', by_port(p2), 'Heap$Live', 1)
         if error.get('error') == 'notSuspended':

@@ -136,7 +136,6 @@ fn matches(
 pub fn rows(roots: &[GradleDependency], open: &HashSet<Vec<usize>>, query: &str, conflicts_only: bool) -> Vec<Row> {
     let conflicted = conflicts(roots);
     let query = query.trim().to_lowercase();
-    let narrowing = conflicts_only || !query.is_empty();
     let mut out = Vec::new();
     fn walk(
         out: &mut Vec<Row>,
@@ -145,9 +144,9 @@ pub fn rows(roots: &[GradleDependency], open: &HashSet<Vec<usize>>, query: &str,
         open: &HashSet<Vec<usize>>,
         query: &str,
         conflicts_only: bool,
-        narrowing: bool,
         conflicted: &BTreeMap<String, BTreeSet<String>>,
     ) {
+        let narrowing = conflicts_only || !query.is_empty();
         for (i, d) in list.iter().enumerate() {
             if narrowing && !matches(d, query, conflicts_only, conflicted) {
                 continue;
@@ -161,12 +160,12 @@ pub fn rows(roots: &[GradleDependency], open: &HashSet<Vec<usize>>, query: &str,
                 expandable: !d.children.is_empty(),
             });
             if narrowing || open.contains(path) {
-                walk(out, &d.children, path, open, query, conflicts_only, narrowing, conflicted);
+                walk(out, &d.children, path, open, query, conflicts_only, conflicted);
             }
             path.pop();
         }
     }
-    walk(&mut out, roots, &mut Vec::new(), open, &query, conflicts_only, narrowing, &conflicted);
+    walk(&mut out, roots, &mut Vec::new(), open, &query, conflicts_only, &conflicted);
     out
 }
 
@@ -222,7 +221,8 @@ pub fn catalog_alias(toml: &str, group: &str, name: &str) -> Option<(String, u32
         }
         let Some((alias, value)) = t.split_once('=') else { continue };
         let value = value.trim();
-        let hit = value.contains(&format!("\"{module}\"")) || value.contains(&format!("\"{module}:"))
+        let hit = value.contains(&format!("\"{module}\""))
+            || value.contains(&format!("\"{module}:"))
             || (value.contains(&format!("group = \"{group}\"")) && value.contains(&format!("name = \"{name}\"")));
         if hit {
             return Some((alias.trim().trim_matches('"').to_owned(), n as u32));

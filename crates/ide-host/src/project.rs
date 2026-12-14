@@ -83,6 +83,7 @@ pub struct Project {
     pub db: Arc<ide_db::DbManager>,
     /// HTTP Client responses (IDEA's `.idea/httpRequests`), in the app data dir.
     pub http_history: Arc<ide_http::History>,
+    pub http_session: ide_http::handler::Session,
     /// Coding agent tasks (Agents tool window).
     pub agents: Arc<ide_agent::AgentManager>,
     /// Native notebooks and owned kernels, scoped to this project incarnation.
@@ -910,6 +911,7 @@ impl Host {
             completion_session: Mutex::default(),
             db,
             http_history,
+            http_session: Default::default(),
             agents,
             notebooks,
             kotlin_bridge: Some(kotlin_bridge),
@@ -1300,6 +1302,7 @@ impl Host {
             completion_session: Mutex::default(),
             db,
             http_history,
+            http_session: Default::default(),
             agents,
             notebooks,
             kotlin_bridge: None,

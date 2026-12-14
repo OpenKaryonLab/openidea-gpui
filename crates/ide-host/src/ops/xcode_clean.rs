@@ -40,8 +40,30 @@ pub async fn xcode_delete_derived_data(
     params: BTreeMap<String, String>,
 ) -> IdeResult<Vec<String>> {
     let found = dirs(host, window, cwd, params).await?;
+    trash(host, window, found).await
+}
+
+/// The native confirmation names the exact folders to trash. If the build settings or the
+/// open project changed while the prompt was visible, require a fresh confirmation.
+pub async fn delete_confirmed(
+    host: &Host,
+    window: &str,
+    cwd: Option<String>,
+    params: BTreeMap<String, String>,
+    confirmed: Vec<String>,
+) -> IdeResult<Vec<String>> {
+    host.require_trust(window)?;
+    let found = dirs(host, window, cwd, params).await?;
+    if !found.iter().map(|d| d.to_string_lossy()).eq(confirmed.iter().map(String::as_str)) {
+        return Err(ide_core::IdeError::invalid("The DerivedData folders changed. Try Delete DerivedData again."));
+    }
+    trash(host, window, found).await
+}
+
+async fn trash(host: &Host, window: &str, found: Vec<PathBuf>) -> IdeResult<Vec<String>> {
     let deleted = found.clone();
-    super::blocking(move || found.iter().try_for_each(|d| ide_vfs::delete(d))).await?;
+    // The prompt said Move to Trash: a folder the trash refuses stays where it is.
+    super::blocking(move || found.iter().try_for_each(|d| ide_vfs::move_to_trash(d))).await?;
     let project = host.project(window)?;
     for server in project.lsp.servers().into_iter().filter(|s| s.name == "sourcekit-lsp") {
         project.lsp.restart(server.id).await?;

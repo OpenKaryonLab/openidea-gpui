@@ -1,8 +1,9 @@
 //! "Import a report collected in CI from disk": the format is sniffed from the
-//! content (lcov, Go cover profile, JaCoCo or Cobertura XML, SimpleCov resultset) and paths recorded on another
-//! machine are mapped into the project by their longest existing suffix.
+//! content (lcov, Go cover profile, JaCoCo or Cobertura XML, SimpleCov resultset or
+//! llvm-cov JSON) and paths recorded on another machine are mapped into the project
+//! by their longest existing suffix.
 
-use crate::{Accumulator, CoverageSuite, cobertura, goprofile, jacoco, lcov, simplecov};
+use crate::{Accumulator, CoverageSuite, cobertura, goprofile, jacoco, lcov, llvmcov, simplecov, xccov};
 use ide_core::{IdeError, IdeResult};
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
@@ -14,6 +15,7 @@ pub(crate) enum Format {
     Jacoco,
     Cobertura,
     SimpleCov,
+    LlvmCov,
 }
 
 pub(crate) fn detect(text: &str) -> Option<Format> {
@@ -27,6 +29,17 @@ pub(crate) fn detect(text: &str) -> Option<Format> {
         };
     }
     if head.starts_with('{') {
+        // The export type can follow a large data array. Skip its contents while sniffing.
+        #[derive(serde::Deserialize)]
+        struct Export {
+            #[serde(rename = "type")]
+            kind: String,
+            #[serde(rename = "data")]
+            _data: serde::de::IgnoredAny,
+        }
+        if serde_json::from_str::<Export>(head).is_ok_and(|e| e.kind == "llvm.coverage.json.export") {
+            return Some(Format::LlvmCov);
+        }
         return head.contains("\"coverage\"").then_some(Format::SimpleCov);
     }
     let first = head.lines().next().unwrap_or_default();
@@ -42,6 +55,15 @@ pub fn import(path: &Path, root: &Path) -> IdeResult<CoverageSuite> {
     let mut suite = match detect(&text) {
         Some(Format::Lcov) => lcov::parse(&text, root).finish("lcov"),
         Some(Format::SimpleCov) => simplecov::parse(&text, root)?.finish("SimpleCov"),
+        Some(Format::LlvmCov) => {
+            // Map before accumulating so local and CI spellings of a source share their hits.
+            let real_root = root.canonicalize()?;
+            let dirs = std::cell::RefCell::new(HashMap::new());
+            let keep = |file: &Path| llvm_source(file, root, &real_root, &mut dirs.borrow_mut());
+            return llvmcov::parse(text.trim_start_matches('\u{feff}'), keep)
+                .map(|acc| acc.finish("llvm-cov"))
+                .map_err(|e| IdeError::invalid(format!("{}: {e}", path.display())));
+        }
         Some(Format::GoProfile) => {
             let (module, module_dir) = go_module_for(root, &text);
             goprofile::parse(&text, &module, &module_dir).finish("go test -cover")
@@ -71,7 +93,7 @@ pub fn import(path: &Path, root: &Path) -> IdeResult<CoverageSuite> {
         }
         None => {
             return Err(IdeError::invalid(format!(
-                "{} is not an lcov tracefile, Go cover profile, JaCoCo or Cobertura XML report or SimpleCov resultset",
+                "{} is not an lcov tracefile, Go cover profile, JaCoCo or Cobertura XML report, SimpleCov resultset or llvm-cov JSON export",
                 path.display()
             )));
         }
@@ -122,6 +144,26 @@ pub(crate) fn relocate(path: &Path, root: &Path) -> Option<PathBuf> {
     })
 }
 
+/// A CI checkout can still exist locally. Keep only real files in this checkout,
+/// including when a suffix found by relocation goes through a symlink.
+fn llvm_source(file: &Path, root: &Path, real_root: &Path, dirs: &mut HashMap<PathBuf, bool>) -> Option<PathBuf> {
+    let local = |path: &Path| {
+        let real = path.canonicalize().ok()?;
+        let relative = real.strip_prefix(real_root).ok()?;
+        real.is_file().then(|| root.join(relative))
+    };
+    let path = root.join(file);
+    let here = path.parent().is_none_or(|d| dir_exists(d, dirs));
+    let path = here.then(|| local(&path)).flatten().or_else(|| {
+        // Stripping ".." during relocation could attribute an external file to a namesake.
+        if file.components().any(|c| c == Component::ParentDir) {
+            return None;
+        }
+        local(&relocate(file, root)?)
+    })?;
+    xccov::in_project(&path, root, real_root)
+}
+
 /// The Go module the profile's import paths belong to: the project's `go.mod`, else one
 /// a level or two down whose module path prefixes the profile's files.
 fn go_module_for(root: &Path, profile: &str) -> (String, PathBuf) {
@@ -170,6 +212,10 @@ mod tests {
         );
         assert_eq!(detect("<?xml version=\"1.0\"?><html/>"), None);
         assert_eq!(detect("{\"RSpec\": {\"coverage\": {}}}"), Some(Format::SimpleCov));
+        assert_eq!(detect(r#"{"type":{"coverage":{},"type":"llvm.coverage.json.export"}}"#), Some(Format::SimpleCov));
+        assert_eq!(detect(r#"{"data":[],"meta":{"type":"llvm.coverage.json.export"}}"#), None);
+        assert_eq!(detect(r#"{"type":"llvm.coverage.json.export.extra","data":[]}"#), None);
+        assert_eq!(detect(r#"{"type":"llvm.coverage.json.export"}"#), None);
         assert_eq!(detect("{\"name\": \"package.json\"}"), None);
         assert_eq!(detect("hello"), None);
     }
@@ -203,6 +249,89 @@ mod tests {
         assert_eq!(suite.runner, "SimpleCov");
         assert_eq!(suite.files[0].path.as_ref() as &Path, root.join("lib/a.rb"));
         assert_eq!((suite.files[0].lines_total, suite.files[0].lines_covered), (2, 1));
+    }
+
+    #[test]
+    fn imports_ci_llvm_cov_with_foreign_and_relative_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("app");
+        std::fs::create_dir_all(root.join("Sources/App")).unwrap();
+        std::fs::write(root.join("Sources/App/a.swift"), "").unwrap();
+        std::fs::write(root.join("a.swift"), "").unwrap();
+        std::fs::write(root.join("b.swift"), "").unwrap();
+        let report = tmp.path().join("report.json");
+        let export = include_str!("../tests/fixtures/llvm-ci.json");
+        std::fs::write(&report, format!("\u{feff}{export}")).unwrap();
+        let suite = import(&report, &root).unwrap();
+        assert_eq!(suite.runner, "llvm-cov");
+        assert!(suite.has_branches);
+        assert_eq!(suite.files.len(), 2);
+        let a = suite.files.iter().find(|f| f.path.as_ref() as &Path == root.join("Sources/App/a.swift")).unwrap();
+        assert_eq!(a.lines.iter().map(|l| (l.line, l.hits)).collect::<Vec<_>>(), [(1, 2), (2, 2), (3, 2)]);
+        assert_eq!((a.branches_total, a.branches_covered), (2, 1));
+        let b = suite.files.iter().find(|f| f.path.as_ref() as &Path == root.join("b.swift")).unwrap();
+        assert_eq!((b.lines_total, b.lines_covered), (1, 0));
+    }
+
+    #[test]
+    fn llvm_cov_merges_an_existing_other_checkout_into_the_current_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("local");
+        let other = tmp.path().join("ci");
+        let source = Path::new("Sources/A.swift");
+        for checkout in [&root, &other] {
+            std::fs::create_dir_all(checkout.join("Sources")).unwrap();
+            std::fs::write(checkout.join(source), "").unwrap();
+        }
+        std::fs::write(root.join("A.swift"), "").unwrap();
+        std::fs::write(root.join("outside.swift"), "").unwrap();
+        std::fs::write(other.join("outside.swift"), "").unwrap();
+        let report = tmp.path().join("coverage.json");
+        let files = [other.join(source), root.join(source), source.to_path_buf(), "../ci/outside.swift".into()]
+            .map(|path| serde_json::json!({"filename": path, "segments": [[1, 1, 1, true, true, false]]}));
+        let export = serde_json::json!({"type": "llvm.coverage.json.export", "data": [{"files": files}]});
+        std::fs::write(&report, export.to_string()).unwrap();
+        let suite = import(&report, &root).unwrap();
+        assert_eq!(suite.files.len(), 1);
+        assert_eq!(suite.files[0].path.as_ref() as &Path, root.join(source));
+        assert_eq!(suite.files[0].lines[0].hits, 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn llvm_cov_checks_symlinks_for_local_and_relocated_paths() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let checkout = tmp.path().join("checkout");
+        let root = tmp.path().join("linked");
+        std::fs::create_dir_all(&checkout).unwrap();
+        symlink(&checkout, &root).unwrap();
+        std::fs::write(root.join("inside.swift"), "").unwrap();
+        std::fs::write(tmp.path().join("outside.swift"), "").unwrap();
+        symlink("inside.swift", root.join("alias.swift")).unwrap();
+        symlink("../outside.swift", root.join("leak.swift")).unwrap();
+        let real = root.canonicalize().unwrap();
+        let map = |path: &str| llvm_source(Path::new(path), &root, &real, &mut HashMap::new());
+        assert_eq!(map("alias.swift"), Some(root.join("inside.swift")));
+        assert_eq!(map("/build/ci/alias.swift"), Some(root.join("inside.swift")));
+        assert_eq!(map("leak.swift"), None);
+        assert_eq!(map("/build/ci/leak.swift"), None);
+        assert_eq!(map("../outside.swift"), None);
+    }
+
+    /// A CI path (`/home/runner/…`, autofs on macOS) is looked up once per missing directory, not once per file.
+    #[test]
+    fn llvm_cov_ci_paths_go_through_the_missing_directory_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("app");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "").unwrap();
+        let real = root.canonicalize().unwrap();
+        let runner = tmp.path().join("runner");
+        let mut dirs = HashMap::new();
+        let file = runner.join("work/app/app/src/lib.rs");
+        assert_eq!(llvm_source(&file, &root, &real, &mut dirs), Some(root.join("src/lib.rs")));
+        assert_eq!((dirs.get(&runner), dirs.get(&runner.join("work/app/app/src"))), (Some(&false), Some(&false)));
     }
 
     #[test]

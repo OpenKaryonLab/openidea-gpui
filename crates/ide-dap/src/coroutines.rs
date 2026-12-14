@@ -55,14 +55,33 @@ pub(crate) async fn async_stack(session: &Session, thread: i64, name: &str) -> O
     }
 }
 
-/// `frames` with `stack` after the frame that resumes the coroutine (`BaseContinuationImpl.resumeWith`
-/// and its `invokeSuspend` above it), as IDEA shows an async stack trace; at the end when that frame
-/// is not in the list.
-pub(crate) fn stitch(frames: &mut Vec<StackFrame>, stack: &AsyncStack, root: &Path) {
+/// Insert suspended callers immediately before the continuation runtime. fwcd 0.4.4
+/// reports bare method names, a synthetic Kotlin invokeSuspend at line -1 and a
+/// sourceless resumeWith at line 0. Neither method name alone identifies a coroutine.
+pub(crate) fn resume_index(adapter: &str, raw: &[serde_json::Value], frames: &[StackFrame]) -> Option<usize> {
+    if let Some(at) = frames.iter().position(|f| f.name.contains("BaseContinuationImpl.resumeWith")) {
+        return Some(at);
+    }
+    if adapter == crate::kotlin::ADAPTER {
+        for (i, pair) in raw.windows(2).enumerate() {
+            if pair[0]["name"] == "invokeSuspend"
+                && pair[0]["line"] == -1
+                && pair[0].pointer("/source/name").and_then(|v| v.as_str()).is_some_and(|s| s.ends_with(".kt"))
+                && pair[1]["name"] == "resumeWith"
+                && pair[1]["line"] == 0
+                && pair[1]["source"].is_null()
+            {
+                return Some(i + 1);
+            }
+        }
+    }
+    frames.iter().any(|f| f.name.contains("BaseContinuationImpl")).then_some(frames.len())
+}
+
+pub(crate) fn stitch(frames: &mut Vec<StackFrame>, stack: &AsyncStack, root: &Path, at: usize) {
     if stack.frames.is_empty() {
         return;
     }
-    let at = frames.iter().position(|f| f.name.contains("BaseContinuationImpl.resumeWith")).unwrap_or(frames.len());
     let mut id = ASYNC_FRAME_IDS;
     let mut next = || {
         id -= 1;
@@ -166,7 +185,8 @@ mod tests {
                 line: Some(50),
             }],
         };
-        stitch(&mut frames, &stack, dir.path());
+        let at = resume_index(crate::kotlin::ADAPTER, &[], &frames).unwrap();
+        stitch(&mut frames, &stack, dir.path(), at);
         let names: Vec<&str> = frames.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(names[2], "Async stack trace of \"pricing\"");
         assert_eq!(names[3], "OrdersKt$main$1$4.invokeSuspend");
@@ -178,9 +198,35 @@ mod tests {
     }
 
     #[test]
+    fn fwcd_recognizes_the_synthetic_kotlin_frame_pair_only() {
+        use serde_json::json;
+        let mut raw = [
+            json!({"name": "calculate", "line": 19}),
+            json!({"name": "invokeSuspend", "source": {"name": "Orders.kt"}, "line": -1}),
+            json!({"name": "resumeWith", "line": 0}),
+        ];
+        let position = |adapter: &str, raw: &[serde_json::Value]| {
+            let frames = raw.iter().map(crate::frame_from).collect::<Vec<_>>();
+            resume_index(adapter, raw, &frames)
+        };
+        let fwcd = crate::kotlin::ADAPTER;
+        assert_eq!(position(fwcd, &raw), Some(2));
+        assert_eq!(position("java-debug", &raw), None);
+        assert_eq!(position(fwcd, &raw[2..]), None);
+        raw[2]["source"] = json!({"name": "User.java"});
+        assert_eq!(position(fwcd, &raw), None);
+        raw[2]["source"] = json!(null);
+        raw[1]["source"]["name"] = json!("User.java");
+        assert_eq!(position(fwcd, &raw), None);
+        raw[1]["source"]["name"] = json!("Orders.kt");
+        raw[1]["line"] = json!(1);
+        assert_eq!(position(fwcd, &raw), None);
+    }
+
+    #[test]
     fn no_callers_no_separator() {
         let mut frames = vec![frame(1, "Main.main", None)];
-        stitch(&mut frames, &AsyncStack { coroutine: "\"x\"".into(), frames: vec![] }, Path::new("/nonexistent"));
+        stitch(&mut frames, &AsyncStack { coroutine: "\"x\"".into(), frames: vec![] }, Path::new("/nonexistent"), 1);
         assert_eq!(frames.len(), 1);
     }
 

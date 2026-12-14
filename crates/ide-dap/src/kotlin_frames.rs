@@ -154,6 +154,7 @@ pub(crate) async fn evaluate(s: &Session, frame_id: Option<i64>, expression: &st
         variables_reference: 0,
         evaluate_name: Some(expression.to_owned()),
         lazy: false,
+        read_only: true,
         memory_reference: None,
     }))
 }

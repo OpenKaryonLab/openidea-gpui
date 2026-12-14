@@ -62,12 +62,26 @@ fn java_maven_and_gradle_trees() {
     let main = std::fs::read_to_string(dir.join("src/main/java/com/example/myapp/Main.java")).unwrap();
     assert!(main.starts_with("package com.example.myapp;"));
     let settings = std::fs::read_to_string(dir.join(".openidea/settings.toml")).unwrap();
-    assert_eq!(settings.trim(), "[java]\njdk = \"/opt/jdk-21\"");
+    let settings: ide_core::settings::Settings = toml::from_str(&settings).unwrap();
+    assert_eq!(settings.languages.java.jdk, "/opt/jdk-21");
     // The staging directory is gone.
     assert_eq!(std::fs::read_dir(dir.parent().unwrap()).unwrap().count(), 1);
 
     let (_tmp, dir) = create_template("java", "demo", &[("build", "gradle"), ("sample", "false")]);
     assert_eq!(tree(&dir), [".gitignore", "build.gradle.kts", "settings.gradle.kts"]);
+}
+
+#[test]
+fn every_jvm_generator_records_the_chosen_jdk_in_project_settings() {
+    for name in ["java", "kotlin", "scala", "ktor", "spring-boot", "quarkus", "micronaut"] {
+        let dir = tempfile::tempdir().unwrap();
+        let def = source_def(name);
+        let values = Values::from([("jdk".into(), "/opt/jdk 21".into())]);
+        write_settings(&def, &values, dir.path()).unwrap();
+        let text = std::fs::read_to_string(dir.path().join(".openidea/settings.toml")).unwrap();
+        let settings: ide_core::settings::Settings = toml::from_str(&text).unwrap();
+        assert_eq!(settings.languages.java.jdk, "/opt/jdk 21", "{name}");
+    }
 }
 
 #[test]
@@ -154,6 +168,10 @@ fn conditional_arguments() {
     assert!(!argv(&def.steps[0], &values).contains(&"--python".to_owned()));
     values.insert("python".into(), "3.13".into());
     assert!(argv(&def.steps[0], &values).ends_with(&["--python".to_owned(), "3.13".to_owned()]));
+    for kind in ["--app", "--package", "--lib"] {
+        values.insert("kind".into(), kind.into());
+        assert_eq!(argv(&def.steps[0], &values).contains(&"--no-package".to_owned()), kind == "--app");
+    }
 }
 
 #[test]
@@ -259,7 +277,8 @@ fn tool_dirs_come_before_path_for_requirements_and_steps() {
     use std::os::unix::fs::PermissionsExt;
     let bin = tempfile::tempdir().unwrap();
     let tool = bin.path().join("openidea-fake-tool");
-    std::fs::write(&tool, "#!/bin/sh\n[ \"$1\" = --version ] || echo 9.8.7 > from-tool-dirs.txt\necho 9.8.7\n").unwrap();
+    std::fs::write(&tool, "#!/bin/sh\n[ \"$1\" = --version ] || echo 9.8.7 > from-tool-dirs.txt\necho 9.8.7\n")
+        .unwrap();
     std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
     let def = failing_def(
         r#"
@@ -318,6 +337,86 @@ program = "definitely-not-a-program-openidea"
     let err = create_with(&def, &request("t", tmp.path(), "p", &[]), &CancellationToken::new(), &|_| {}).unwrap_err();
     assert!(err.message.contains("not installed"), "{}", err.message);
     assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn rollback_only_removes_unchanged_files_from_staging() {
+    for cancel_during_step in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("p");
+        let cancel = CancellationToken::new();
+        let def = failing_def(
+            r#"
+[[files]]
+path = "src/test.py"
+content = "original"
+[[files]]
+path = "sub/generated"
+content = "cleanup"
+[[after]]
+label = "Finishing"
+program = "definitely-not-a-program-openidea"
+optional = true
+[[after]]
+label = "Fail"
+program = "definitely-not-a-program-openidea"
+"#,
+        );
+        let result = create_with(&def, &request("t", tmp.path(), "p", &[]), &cancel, &|e| {
+            if matches!(e, ScaffoldEvent::Step { text } if text == "Finishing") {
+                std::fs::write(target.join("notes.txt"), "new").unwrap();
+                std::fs::write(target.join("src/test.py"), "modified").unwrap();
+                std::fs::write(target.join("sub/notes.txt"), "nested").unwrap();
+                if cancel_during_step {
+                    cancel.cancel();
+                }
+            }
+        });
+        let error = result.unwrap_err();
+        assert_eq!(error.kind == ErrorKind::Cancelled, cancel_during_step);
+        assert!(error.message.contains(&target.display().to_string()), "{}", error.message);
+        assert_eq!(tree(&target), ["notes.txt", "src/test.py", "sub/notes.txt"]);
+        assert_eq!(std::fs::read_to_string(target.join("src/test.py")).unwrap(), "modified");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn rollback_does_not_follow_a_replaced_directory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let external = tmp.path().join("other");
+    std::fs::create_dir(&external).unwrap();
+    std::fs::write(external.join("a.txt"), "a").unwrap();
+    let subdir = tmp.path().join("p/sub");
+    let def = failing_def(
+        r#"
+[[files]]
+path = "sub/a.txt"
+content = "a"
+[[after]]
+label = "Fail"
+program = "definitely-not-a-program-openidea"
+"#,
+    );
+    let result = create_with(&def, &request("t", tmp.path(), "p", &[]), &CancellationToken::new(), &|e| {
+        if matches!(e, ScaffoldEvent::Step { text } if text == "Fail") {
+            std::fs::rename(&subdir, tmp.path().join("moved")).unwrap();
+            std::os::unix::fs::symlink(&external, &subdir).unwrap();
+        }
+    });
+    assert!(result.is_err());
+    assert!(subdir.is_symlink());
+    assert_eq!(std::fs::read_to_string(external.join("a.txt")).unwrap(), "a");
+}
+
+#[test]
+fn another_run_cannot_clear_an_existing_staging_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old = tmp.path().join(format!(".p.openidea-new-{}", std::process::id()));
+    std::fs::create_dir(&old).unwrap();
+    std::fs::write(old.join("pending"), "work").unwrap();
+    create_with(&failing_def(""), &request("t", tmp.path(), "p", &[]), &CancellationToken::new(), &|_| {}).unwrap();
+    assert_eq!(std::fs::read_to_string(old.join("pending")).unwrap(), "work");
 }
 
 #[cfg(unix)]
@@ -681,4 +780,28 @@ fn xcode_builds_and_tests_apple_projects() {
             }
         }
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn staged_templates_and_settings_do_not_write_through_links() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("staging");
+    let external = dir.path().join("outside");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::create_dir(&external).unwrap();
+    let existing = external.join("settings.toml");
+    std::fs::write(&existing, "important").unwrap();
+    let def = failing_def("[settings]\nname = 'generated'");
+    let values = Values::default();
+    symlink(&external, project.join(".openidea")).unwrap();
+    assert!(write_settings(&def, &values, &project).is_err());
+    let generated = project.join("a.txt");
+    symlink(&existing, &generated).unwrap();
+    assert!(write_files(&def, &values, &project).is_err());
+    std::fs::remove_file(&generated).unwrap();
+    std::fs::hard_link(&existing, &generated).unwrap();
+    assert!(write_files(&def, &values, &project).is_err());
+    assert_eq!(std::fs::read_to_string(existing).unwrap(), "important");
 }

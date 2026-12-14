@@ -4,19 +4,26 @@
 //! Output goes into a [`TermView`]: pty runs are raw terminal data, plain runs are lines written
 //! into the same view, stderr in red. Starting needs a trusted project.
 
+mod automation;
+mod flutter;
+mod imports;
+pub(crate) mod xcode;
+mod xcode_debug;
+pub(crate) mod xcresult;
+
 use crate::backend::{Backend, BackendEvent};
 use crate::cmake;
 use crate::debug::Debugger;
 use crate::envdialog::EnvEditor;
 use crate::findbar::{Closed, FindBar};
 use crate::icons;
+use crate::jsrecords::RecordFilter as JsRecordFilter;
 use crate::links::{self, Link};
 use crate::prompt::{Choice, Prompt};
 use crate::runtypes::{self, Control, Params};
 use crate::sanitizers::{self, SanitizerEvent, SanitizerPanel};
 use crate::serial::Serial;
-use crate::term::{Feed, TermView, pipe};
-use crate::jsrecords::RecordFilter as JsRecordFilter;
+use crate::term::{Feed, Sink, TermView, pipe};
 use crate::testtree::{self, TestEvt, TestPanel};
 use crate::theme::{self, metrics};
 use crate::workspace::{ToolId, Workspace};
@@ -43,7 +50,7 @@ use std::rc::Rc;
 /// The files the detected configurations come from (`CONFIG_FILES` of the web's `features/run/index.ts`).
 static CONFIG_FILES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
     regex::Regex::new(
-        r"(?:^|/)(?:\.openidea/run(?:\.local)?\.toml|package\.json|deno\.jsonc?|Cargo\.toml|build\.gradle(?:\.kts)?|pom\.xml|go\.(?:mod|work)|pyproject\.toml|setup\.cfg|pytest\.ini|manage\.py|(?:GNU)?[Mm]akefile|justfile|CMakeLists\.txt|CMakeCache\.txt|index-[^/]+\.json|meson\.build|intro-targets\.json)$",
+        r"(?:^|/)(?:\.openidea/run(?:\.local)?\.toml|Package\.swift|project\.pbxproj|[^/]+\.xcscheme|pubspec\.yaml|lib/main\.dart|package\.json|deno\.jsonc?|Cargo\.toml|build\.gradle(?:\.kts)?|pom\.xml|go\.(?:mod|work)|pyproject\.toml|setup\.cfg|pytest\.ini|manage\.py|(?:GNU)?[Mm]akefile|justfile|CMakeLists\.txt|CMakeCache\.txt|index-[^/]+\.json|meson\.build|intro-targets\.json)$",
     )
     .unwrap()
 });
@@ -51,6 +58,8 @@ const RELOAD_AFTER: std::time::Duration = std::time::Duration::from_millis(300);
 /// How long after a configure its own file changes (`.cmake` scripts, `CMakeLists.txt`) are ignored.
 const CONFIGURE_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
 const CMAKE_RELOAD_AFTER: std::time::Duration = std::time::Duration::from_millis(800);
+/// How long a Flutter app gets to stop on its device before Stop signals `flutter run`.
+const FLUTTER_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Whether a change of `path` can change the detected configurations.
 pub fn is_config_file(path: &Path) -> bool {
@@ -59,7 +68,18 @@ pub fn is_config_file(path: &Path) -> bool {
 
 const RESTRICTED: &str = "Running is off in restricted mode. Trust the project to run configurations.";
 
+/// Rerun Failed derives fresh filters from the original command each time. The plain Rerun button
+/// repeats the filtered command(s), including a separate rustdoc invocation when necessary.
+struct CargoRerun {
+    original: RunConfig,
+    doctests: Option<RunConfig>,
+}
+
 struct RunTab {
+    automatic: Option<Rc<automation::Schedule>>,
+    xcode_session: Option<ide_core::DebugSessionId>,
+    xcresult: Option<xcresult::Bundle>,
+    flutter: Option<std::sync::Arc<std::sync::Mutex<crate::flutter::Machine>>>,
     view: Entity<TermView>,
     id: Rc<Cell<Option<RunId>>>,
     config: RunConfig,
@@ -70,6 +90,9 @@ struct RunTab {
     stops: u8,
     started: std::time::SystemTime,
     tests: Option<(testtree::Feed, Entity<TestPanel>, Subscription)>,
+    cargo_rerun: Option<Rc<CargoRerun>>,
+    doctest_output: Option<Sink>,
+    first_failure: Option<i32>,
     sanitizers: (sanitizers::Feed, Entity<SanitizerPanel>, Subscription),
     /// The Sanitizers view is shown instead of the console.
     show_sanitizers: bool,
@@ -88,15 +111,28 @@ pub struct Exit {
 /// Called once the process started, or with why it did not (an MCP client waits for that answer).
 pub type Started = Box<dyn FnOnce(&mut Run, Result<(), String>, &mut Context<Run>)>;
 
+pub type StopAndroidRun = Box<dyn FnOnce(&mut App)>;
+
+enum OutputWatch {
+    Jvm(futures::channel::mpsc::UnboundedSender<u16>, crate::jvmagent::PortWatch),
+    Xcode(xcode_debug::Watch),
+}
+
 /// What a start carries along: the configurations already launching (a cycle is refused) and who waits for the exit.
 #[derive(Default)]
 struct Job {
+    automatic: Option<Rc<automation::Schedule>>,
     chain: Vec<String>,
+    /// Add the snapshot write flag only to this process, never to the tab's normal rerun.
+    update_snapshots: bool,
+    cargo_rerun: Option<Rc<CargoRerun>>,
     done: Option<Done>,
     /// A before launch step: it runs whatever else runs.
     step: bool,
-    /// Where the debug ports the output announces go, and the watch that finds them.
-    ports: Option<(futures::channel::mpsc::UnboundedSender<u16>, crate::jvmagent::PortWatch)>,
+    /// The JVM debug ports or simulator pid announced on the console.
+    watch: Option<OutputWatch>,
+    /// Android Debug owns exactly this launch, even if another run later reuses its tab.
+    android_serial: Option<Rc<Cell<Option<usize>>>>,
     /// The steps end in a debug session of the configuration, not a run.
     debug: bool,
     started: Option<Started>,
@@ -144,6 +180,8 @@ fn single_device(found: Result<Vec<ide_android::AndroidDevice>, String>) -> Resu
 }
 
 pub struct Run {
+    flutter: flutter::Devices,
+    ios: xcode::Destinations,
     workspace: WeakEntity<Workspace>,
     backend: Backend,
     configs: Vec<RunConfig>,
@@ -159,6 +197,9 @@ pub struct Run {
     after: Vec<(usize, Done)>,
     /// Who waits for the start of a launch, by its serial.
     reporting: Vec<(usize, Started)>,
+    /// Documents a launch saves first, with the automatic reruns of the launched configuration: that save reruns
+    /// the other automatic tabs, not the one the launch runs anyway.
+    launch_saves: std::collections::HashMap<ide_core::DocId, Vec<Rc<automation::Schedule>>>,
     key: Option<(PathBuf, bool)>,
     templates: Vec<RunConfig>,
     soft_wrap: bool,
@@ -208,16 +249,35 @@ fn toolchain_setting(key: &str) -> bool {
 impl Run {
     pub fn new(workspace: WeakEntity<Workspace>, backend: Backend, cx: &mut Context<Self>) -> Self {
         let events = cx.subscribe(&backend.events.clone(), |this, _, event: &BackendEvent, cx| match event {
+            BackendEvent::Ide(IdeEvent::FlutterDevices { list }) if matches!(this.key, Some((_, true))) => {
+                this.flutter.update(list.clone());
+                cx.notify();
+            }
+            BackendEvent::Saved { doc, result } => {
+                let launched = this.launch_saves.remove(doc).unwrap_or_default();
+                if result.is_ok() {
+                    this.schedule_tests(&launched, cx);
+                }
+            }
             BackendEvent::Ide(IdeEvent::RunExited { run, code }) => this.exited(*run, *code, cx),
             // Changed CMake profiles or toolchains configure again; the listed configurations carry the selected
             // toolchains (interpreter, JDK, Maven home).
             BackendEvent::Ide(IdeEvent::SettingsChanged { key }) => {
+                if key.starts_with("languages.swift") && this.has_xcode() {
+                    this.load_ios(cx);
+                }
                 if !this.cmake_settings_changed(cx) && toolchain_setting(key) {
                     this.reload(cx);
                 }
             }
             BackendEvent::Ide(IdeEvent::FsChanged { created, modified, removed, .. }) => {
                 let changed = || created.iter().chain(modified).chain(removed);
+                if this.has_xcode() {
+                    this.xcode_files(created, removed, cx);
+                    if changed().any(|p| p.file_name().is_some_and(|n| n == "Podfile" || n == "Podfile.lock")) {
+                        this.check_pods(cx);
+                    }
+                }
                 if changed().any(|p| is_config_file(p)) {
                     this.schedule_reload(cx);
                 }
@@ -244,6 +304,8 @@ impl Run {
             workspace,
             backend,
             configs: Vec::new(),
+            flutter: Default::default(),
+            ios: Default::default(),
             selected: None,
             message: None,
             tabs: Vec::new(),
@@ -253,6 +315,7 @@ impl Run {
             restarting: Vec::new(),
             after: Vec::new(),
             reporting: Vec::new(),
+            launch_saves: Default::default(),
             key: None,
             templates: Vec::new(),
             soft_wrap: false,
@@ -449,13 +512,35 @@ impl Run {
     /// The last result of the gutter target `path`; `python` is its Python file (project-relative), whose name
     /// the results must have too.
     pub fn test_state_in(&self, path: &[String], python: Option<&str>, cx: &App) -> Option<testtree::Status> {
+        self.result_state(cx, |_, panel| match python {
+            Some(file) => panel.state_where(|p| crate::python::result_of_target(p, file, path)),
+            None => panel.state_of(path),
+        })
+    }
+
+    pub fn swift_test_state(
+        &self,
+        module: &str,
+        target: &crate::targets::Target,
+        cx: &App,
+    ) -> Option<testtree::Status> {
+        self.result_state(cx, |config, panel| {
+            if !crate::swifttest::is_test_run(config) {
+                return None;
+            }
+            panel.state_where(|p| crate::swift::result_of_target(p, module, target))
+        })
+    }
+
+    fn result_state(
+        &self,
+        cx: &App,
+        lookup: impl Fn(&RunConfig, &TestPanel) -> Option<testtree::Status>,
+    ) -> Option<testtree::Status> {
         let mut state = None;
-        for panel in self.tabs.iter().filter_map(|t| t.tests.as_ref()).map(|t| t.1.read(cx)) {
-            let found = match python {
-                Some(file) => panel.state_where(|p| crate::python::result_of_target(p, file, path)),
-                None => panel.state_of(path),
-            };
-            match found {
+        for tab in &self.tabs {
+            let Some((_, panel, _)) = &tab.tests else { continue };
+            match lookup(&tab.config, panel.read(cx)) {
                 Some(testtree::Status::Failed) => return Some(testtree::Status::Failed),
                 Some(s) => state = Some(s),
                 None => {}
@@ -574,6 +659,8 @@ impl Run {
         }
         let project_changed = self.key.as_ref().map(|k| &k.0) != key.as_ref().map(|k| &k.0);
         self.key = key;
+        self.reset_devices();
+        self.reset_ios(cx);
         if project_changed {
             self.clangd_db = cmake::Database::default();
             self.configs.clear();
@@ -618,6 +705,7 @@ impl Run {
                 match result {
                     Ok(mut configs) => {
                         let (android, hidden) = android;
+                        configs.retain(xcode::visible);
                         add_detected(&mut configs, android, &hidden);
                         let keep = this.selected.clone().filter(|id| configs.iter().any(|c| &c.id == id));
                         this.selected = keep.or_else(|| configs.first().map(|c| c.id.clone()));
@@ -627,6 +715,9 @@ impl Run {
                         }
                         this.clangd_db = database;
                         this.configs = configs;
+                        if this.flutter.list.status == ide_core::event::FlutterDaemonStatus::Stopped {
+                            this.load_devices(false, cx);
+                        }
                         if std::mem::take(&mut this.reconfigure) {
                             this.configure_all_cmake_projects(cx);
                         } else {
@@ -1000,36 +1091,52 @@ impl Run {
     }
 
     /// Starts `runs` one after the other, each in a tab of its own (`n` numbers the first), until one is stopped.
-    fn start_in_turn(&mut self, mut runs: std::collections::VecDeque<RunConfig>, n: usize, cx: &mut Context<Self>) {
+    fn start_in_turn(
+        &mut self,
+        mut runs: std::collections::VecDeque<RunConfig>,
+        n: usize,
+        update_snapshots: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(mut config) = runs.pop_front() else { return };
         if n > 1 {
             config.id = format!("{}#{n}", config.id);
             config.name = format!("{} ({n})", config.name);
         }
-        if runs.is_empty() {
-            return self.start(config, cx);
-        }
-        self.start_then(
-            config,
-            move |run, exit, cx| {
-                if exit.is_some_and(|e| !e.stopped) {
-                    run.start_in_turn(runs, n + 1, cx);
+        let mut job = Job { update_snapshots, ..Job::default() };
+        if !runs.is_empty() {
+            job.done = Some(Box::new(move |run, _, cx| {
+                if run.last_exit.take().is_some_and(|e| !e.stopped) {
+                    run.start_in_turn(runs, n + 1, update_snapshots, cx);
                 }
-            },
-            cx,
-        );
+            }));
+        }
+        self.start_job(config, job, cx);
     }
 
     /// Starts `config` and sends each debug port its output announces (a JVM that waits for a debugger) to `ports`.
+    /// On Android the returned action stops that launch and removes its JDWP forward when debugging ends.
     pub fn start_watched(
         &mut self,
         config: RunConfig,
         ports: futures::channel::mpsc::UnboundedSender<u16>,
         pinned: Option<u16>,
         cx: &mut Context<Self>,
-    ) {
-        let ports = Some((ports, crate::jvmagent::PortWatch::new(pinned)));
-        self.start_job(config, Job { ports, ..Job::default() }, cx);
+    ) -> Option<StopAndroidRun> {
+        let watch = Some(OutputWatch::Jvm(ports, crate::jvmagent::PortWatch::new(pinned)));
+        let android_serial = (config.kind == "android").then(|| Rc::new(Cell::new(None)));
+        self.start_job(config, Job { watch, android_serial: android_serial.clone(), ..Job::default() }, cx);
+        let serial = android_serial?;
+        let run = cx.weak_entity();
+        Some(Box::new(move |cx| {
+            let Some(serial) = serial.get() else { return };
+            run.update(cx, |run, cx| {
+                if let Some(tab) = run.tabs.iter().position(|t| t.serial == serial && t.exit.is_none() && !t.stopping) {
+                    run.stop(tab, cx);
+                }
+            })
+            .ok();
+        }))
     }
 
     /// An Android run goes to the device its configuration names (the Device field, else `ANDROID_SERIAL` in its
@@ -1047,7 +1154,7 @@ impl Run {
         let named = config.extras.params.get("device").map(|d| d.trim().to_owned()).filter(|d| !d.is_empty());
         let serial = named.or_else(|| config.env.get("ANDROID_SERIAL").cloned()).or_else(|| {
             let logcat = self.workspace.upgrade().map(|w| w.read(cx).logcat())?;
-            logcat.read(cx).serial().filter(|s| crate::logcat::simulator_udid(s).is_none()).map(str::to_owned)
+            logcat.read(cx).android_serial().map(str::to_owned)
         });
         if let Some(serial) = serial {
             config.env.insert("ANDROID_SERIAL".into(), serial);
@@ -1079,7 +1186,7 @@ impl Run {
             cx.notify();
             return job.fail(self, RESTRICTED.into(), cx);
         }
-        if let Err(why) = self.supported(&config, 0) {
+        if let Err(why) = self.supported(&config, job.debug, 0) {
             self.tell(why.clone(), cx);
             return job.fail(self, why, cx);
         }
@@ -1089,12 +1196,17 @@ impl Run {
         let Some(editors) = editors.filter(|e| !job.quiet && !e.read(cx).to_save(cx).is_empty()) else {
             return self.steps(config, 0, job, cx);
         };
+        let launched = self.tabs.iter().filter(|t| t.config.id == config.id).filter_map(|t| t.automatic.clone());
+        let launched: Vec<_> = launched.chain(job.automatic.clone()).collect();
+        for view in editors.read(cx).to_save(cx) {
+            self.launch_saves.entry(view.read(cx).doc).or_default().extend(launched.iter().cloned());
+        }
         let run = cx.entity();
         editors
             .update(cx, |e, cx| e.save_all_then(move |_, cx| run.update(cx, |r, cx| r.steps(config, 0, job, cx)), cx));
     }
 
-    fn supported(&self, config: &RunConfig, depth: usize) -> Result<(), String> {
+    fn supported(&self, config: &RunConfig, debug: bool, depth: usize) -> Result<(), String> {
         let name = &config.name;
         if depth > 8 {
             return Err(format!("The compound '{name}' includes itself."));
@@ -1105,12 +1217,17 @@ impl Run {
                 step.kind
             ));
         }
+        let root = self.key.as_ref().map(|k| PathBuf::from(&k.0)).unwrap_or_default();
+        let has_sh = || runtypes::finds_sh(config, &root);
+        if let Some(why) = runtypes::unavailable(config, debug, cfg!(windows), has_sh) {
+            return Err(why.to_owned());
+        }
         if config.kind == "compound" {
             for id in &config.extras.compound {
                 let member = self.configs.iter().find(|c| &c.id == id);
                 member
                     .ok_or_else(|| format!("A configuration of '{name}' no longer exists."))
-                    .and_then(|m| self.supported(m, depth + 1))?;
+                    .and_then(|m| self.supported(m, debug, depth + 1))?;
             }
         }
         Ok(())
@@ -1119,6 +1236,24 @@ impl Run {
     /// The before launch steps in order (as the web's `runBeforeLaunch`): a step that runs a process gets its own
     /// tab, the next one starts when it exits with 0, the first failure stops the launch.
     fn steps(&mut self, config: RunConfig, at: usize, job: Job, cx: &mut Context<Self>) {
+        if let Some(state) = &job.automatic
+            && self.scheduled_tab(state).is_none_or(|i| self.tabs[i].exit.is_none())
+        {
+            return job.finish(self, false, cx);
+        }
+        if config.kind == "cmake"
+            && config.args.first().is_some_and(|a| a == "--install")
+            && let Some(profile) = config.extras.params.get("cmakeProfile")
+            && self.cmake_profile() != Some(profile.as_str())
+        {
+            return self.step_failed(
+                &config.name,
+                "CMake Install",
+                &format!("Select the saved CMake profile '{profile}' before installing."),
+                job,
+                cx,
+            );
+        }
         let Some(task) = config.extras.before_launch.get(at).cloned() else {
             return self.proceed(config, job, cx);
         };
@@ -1158,6 +1293,7 @@ impl Run {
             Err(why) => self.step_failed(&config.name, &label, &why, job, cx),
             Ok(sub) => {
                 let (name, failed) = (config.name.clone(), sub.name.clone());
+                let quiet = job.quiet;
                 let chain = job.chain.clone();
                 let done: Done = Box::new(move |this, ok, cx| {
                     if ok {
@@ -1166,7 +1302,7 @@ impl Run {
                         this.step_failed(&name, &label, &format!("'{failed}' failed"), job, cx);
                     }
                 });
-                self.start_job(sub, Job { chain, done: Some(done), step: true, ..Job::default() }, cx);
+                self.start_job(sub, Job { quiet, chain, done: Some(done), step: true, ..Job::default() }, cx);
             }
         }
     }
@@ -1210,7 +1346,7 @@ impl Run {
         self.start_job(config, Job { debug: true, done: Some(done), ..Job::default() }, cx);
     }
 
-    fn proceed(&mut self, mut config: RunConfig, job: Job, cx: &mut Context<Self>) {
+    fn proceed(&mut self, config: RunConfig, job: Job, cx: &mut Context<Self>) {
         if job.debug {
             // The steps have run: the session starts without running them again.
             if let Ok(debugger) = self.workspace.read_with(cx, |w, _| w.debugger().clone()) {
@@ -1343,17 +1479,33 @@ impl Run {
     }
 
     fn launch_on(&mut self, config: RunConfig, mut job: Job, cx: &mut Context<Self>) {
+        if let Some(state) = &job.automatic
+            && self.scheduled_tab(state).is_none_or(|i| self.tabs[i].exit.is_none())
+        {
+            return job.finish(self, false, cx);
+        }
         let root = self.workspace.read_with(cx, |w, _| w.project().map(|p| p.root.clone())).ok().flatten();
         let config = testtree::with_js_report(config, root.as_deref());
         let config = sanitizers::with_defaults(testtree::with_reporting(config));
-        let pty = config.extras.emulate_terminal;
-        let watch_sanitizers = sanitizers::watches(&config);
+        let mut launch = config.clone();
+        let xcresult = match xcresult::Bundle::prepare(&mut launch) {
+            Ok(bundle) => bundle,
+            Err(e) => {
+                let message = format!("Cannot prepare the Xcode test results folder. {e}");
+                self.tell(message.clone(), cx);
+                return job.fail(self, message, cx);
+            }
+        };
+        let pty = config.kind != "flutter" && config.extras.emulate_terminal;
         let id = Rc::new(Cell::new(None::<RunId>));
         let (sink, feed) = pipe();
         let cwd = config.cwd.clone().map(|p| p.0);
         let view = self.output_view(id.clone(), feed, pty, cwd, cx);
         self.serial += 1;
         let serial = self.serial;
+        if let Some(owner) = job.android_serial {
+            owner.set(Some(serial));
+        }
         if let Some(done) = job.done {
             self.after.push((serial, done));
         }
@@ -1365,27 +1517,35 @@ impl Run {
             let cwd = testtree::run_dir(config.cwd.as_deref(), root.as_deref());
             let (feed, wake) = testtree::Shared::in_dir(&config, cwd.as_deref());
             let panel = cx.new(|cx| TestPanel::new(feed.clone(), wake, cx));
-            let rerun_of = config.clone();
+            let rerun_of = job.cargo_rerun.as_ref().map_or(&config, |r| &r.original).clone();
             let sub = cx.subscribe(&panel, move |this, panel, event: &TestEvt, cx| match event {
                 TestEvt::Selected => cx.notify(),
                 TestEvt::Jump(target) => {
                     let link = Link::File { start: 0, end: 0, target: target.clone() };
                     open_link(link, &this.workspace, this.window.get(), &this.backend, cwd.clone(), cx);
                 }
+                TestEvt::UpdateSnapshots => match panel.read(cx).snapshot_runs(&rerun_of) {
+                    Ok(runs) => this.start_in_turn(runs, 1, true, cx),
+                    Err(why) => this.tell(why, cx),
+                },
                 TestEvt::RerunFailed => {
                     let (failed, kotest) = (panel.read(cx).failed(), panel.read(cx).kotest());
                     let runs = testtree::rerun_failed_runs(&rerun_of, &failed, &kotest);
                     if !runs.is_empty() {
                         let nextest = crate::targets::nextest(&this.backend.host, &this.backend.window);
-                        let runs =
-                            runs.into_iter().map(|c| crate::targets::with_rust_test_runner(c, nextest)).collect();
-                        this.start_in_turn(runs, 1, cx);
+                        let mut runs = runs.into_iter().map(|c| crate::targets::with_rust_test_runner(c, nextest));
+                        if testtree::framework_of(&rerun_of) == Some(testtree::Framework::Cargo) {
+                            let first = runs.next().unwrap();
+                            let rerun = CargoRerun { original: rerun_of.clone(), doctests: runs.next() };
+                            this.start_job(first, Job { cargo_rerun: Some(Rc::new(rerun)), ..Job::default() }, cx);
+                        } else {
+                            this.start_in_turn(runs.collect(), 1, false, cx);
+                        }
                     }
                 }
             });
             (feed, panel, sub)
         });
-        let feed = tests.as_ref().map(|t| t.0.clone());
         let run_dir = config.cwd.clone().map(|p| match (&root, p.0.is_absolute()) {
             (Some(root), false) => root.join(&p.0),
             _ => p.0,
@@ -1399,39 +1559,83 @@ impl Run {
                 open_link(link, &this.workspace, this.window.get(), &this.backend, run_dir.clone(), cx);
             }
         });
-        let san = (san_feed.clone(), wake);
-        let tab = RunTab {
-            view: view.clone(),
-            id: id.clone(),
-            config: config.clone(),
+        let san = sanitizers::watches(&config).then(|| (san_feed.clone(), wake));
+        let doctest_output = job.cargo_rerun.as_ref().and_then(|r| r.doctests.as_ref()).map(|_| sink.clone());
+        let mut tab = RunTab {
+            automatic: None,
+            xcode_session: None,
+            xcresult,
+            flutter: (config.kind == "flutter").then(Default::default),
+            view,
+            id,
+            config,
             serial,
             exit: None,
             stopping: false,
             stops: 0,
             started: std::time::SystemTime::now(),
             tests,
+            cargo_rerun: job.cargo_rerun,
+            doctest_output,
+            first_failure: None,
             sanitizers: (san_feed, san_panel, san_sub),
             show_sanitizers: false,
         };
         // A finished run of the same configuration is replaced; a running one is left alone.
-        let reuse = self.tabs.iter().position(|t| t.config.id == config.id && t.exit.is_some());
+        let mut config = launch;
+        let reuse = match &job.automatic {
+            Some(state) => self.scheduled_tab(state),
+            None => self.tabs.iter().position(|t| t.config.id == config.id && t.exit.is_some()),
+        };
         let keep_active = job.quiet && !self.tabs.is_empty();
-        match reuse {
+        let index = match reuse {
             Some(i) => {
-                self.tabs[i] = tab;
-                if !keep_active {
-                    self.active = i;
+                if self.tabs[i].config.args == tab.config.args {
+                    tab.automatic = self.tabs[i].automatic.take();
                 }
+                self.tabs[i] = tab;
+                i
             }
             None => {
                 self.tabs.push(tab);
-                if !keep_active {
-                    self.active = self.tabs.len() - 1;
-                }
+                self.tabs.len() - 1
             }
+        };
+        if !keep_active {
+            self.active = index;
         }
+        crate::flutter::prepare(&mut config, self.flutter_device());
+        self.ios.apply(&mut config);
+        if job.update_snapshots {
+            config.args.push("-u".into());
+        }
+        if matches!(job.watch, Some(OutputWatch::Xcode(_))) {
+            config.extras.params.insert(ide_run::xcode::WAIT_FOR_DEBUGGER_PARAM.into(), "true".into());
+        }
+        self.start_process(index, config, sink, san, job.watch, cx);
+    }
+
+    fn start_process(
+        &self,
+        index: usize,
+        config: RunConfig,
+        sink: Sink,
+        san: Option<(sanitizers::Feed, sanitizers::Wake)>,
+        watch: Option<OutputWatch>,
+        cx: &mut Context<Self>,
+    ) {
+        let tab = &self.tabs[index];
+        let (serial, id, view) = (tab.serial, tab.id.clone(), tab.view.clone());
+        let feed = tab.tests.as_ref().map(|t| t.0.clone());
+        let pty = config.extras.emulate_terminal;
         let output = sink.clone();
-        let ports = job.ports.take().map(std::sync::Mutex::new);
+        let flutter = tab.flutter.clone();
+        let mut watch = watch;
+        let xcode_start = match &mut watch {
+            Some(OutputWatch::Xcode(w)) => w.started.take(),
+            _ => None,
+        };
+        let watch = watch.map(std::sync::Mutex::new);
         let py_records = crate::python::reports_records(&config)
             .then(|| std::sync::Mutex::new(crate::python::RecordFilter::default()));
         // The records of the Ruby test reporter go to the test tree only.
@@ -1443,28 +1647,78 @@ impl Run {
         // The records of the IDE's JS test reporter are the test tree's, not the console's.
         let js_records = testtree::records_runner(&config)
             .map(|_| JsRecordFilter::default())
-            .or_else(|| testtree::js_report(&config).map(|tool| JsRecordFilter::with_mark(tool.report_mark())))
+            .or_else(|| testtree::js_report(&config).map(JsRecordFilter::with_mark))
             .map(std::sync::Mutex::new);
         let started = self.backend.call_trusted(cx, move |host, w| async move {
+            #[cfg(windows)]
+            let (config, stream) = {
+                let mut config = config;
+                let file = crate::swifttest::EventFile::prepare(&mut config, || {
+                    feed.is_some() && crate::swifttest::stream_supported()
+                })?;
+                (config, file.map(|f| std::sync::Mutex::new(Some(f))))
+            };
             let channel = Channel::new(move |mut chunk: OutputChunk| {
+                // The host sends its final system line after both streams drain and before RunExited.
+                #[cfg(windows)]
+                if let (Some(stream), Some(feed)) = (&stream, &feed) {
+                    let done = matches!(&chunk, OutputChunk::System { text } if text.starts_with('\n'));
+                    let mut current = stream.lock().unwrap();
+                    if let Some(file) = current.as_mut() {
+                        let result = file.drain(|line| feed.lock().unwrap().push_record(line));
+                        if done {
+                            if let Err(err) = result
+                                && err.kind() != std::io::ErrorKind::NotFound
+                            {
+                                tracing::warn!("reading the Swift test stream: {err}");
+                            }
+                            current.take();
+                        }
+                    }
+                }
                 if let (Some(feed), OutputChunk::Stdout { text } | OutputChunk::Stderr { text }) = (&feed, &chunk) {
                     let stderr = matches!(chunk, OutputChunk::Stderr { .. });
                     feed.lock().unwrap().push_from(stderr, text);
+                }
+                if let Some(machine) = &flutter {
+                    match &mut chunk {
+                        OutputChunk::Stdout { text } => {
+                            *text = machine.lock().unwrap().push(text);
+                            if text.is_empty() {
+                                return;
+                            }
+                        }
+                        OutputChunk::System { .. } => {
+                            let rest = machine.lock().unwrap().finish();
+                            if !rest.is_empty() {
+                                output.send(render_chunk(OutputChunk::Stdout { text: rest }, pty));
+                            }
+                        }
+                        _ => {}
+                    }
                 }
                 // The sanitizers write to stderr; a terminal merges the streams.
                 let report_text = match &chunk {
                     OutputChunk::Stderr { text } => Some(text),
                     OutputChunk::Stdout { text } if pty => Some(text),
                     _ => None,
-                }
-                .filter(|_| watch_sanitizers);
-                if report_text.is_some_and(|text| san.0.lock().unwrap().push(text)) {
-                    san.1.wake();
+                };
+                if let (Some((reports, wake)), Some(text)) = (&san, report_text)
+                    && reports.lock().unwrap().push(text)
+                {
+                    wake.wake();
                 }
                 if let (Some(records), OutputChunk::Stdout { text }) = (&records, &mut chunk) {
                     *text = records.lock().unwrap().filter(text);
                     if text.is_empty() {
                         return;
+                    }
+                }
+                // The host sends the final system message after draining both streams.
+                if let (Some(records), OutputChunk::System { .. }) = (&records, &chunk) {
+                    let rest = records.lock().unwrap().flush();
+                    if !rest.is_empty() {
+                        output.send(render_chunk(OutputChunk::Stdout { text: rest }, pty));
                     }
                 }
                 if let (Some(records), OutputChunk::Stdout { text }) = (&js_records, &mut chunk) {
@@ -1473,9 +1727,15 @@ impl Run {
                         return;
                     }
                 }
-                if let (Some(ports), OutputChunk::Stdout { text } | OutputChunk::Stderr { text }) = (&ports, &chunk) {
-                    let (tx, watch) = &mut *ports.lock().unwrap();
-                    watch.push(text).into_iter().for_each(|p| tx.unbounded_send(p).unwrap_or_default());
+                if let Some(watch) = &watch {
+                    match &mut *watch.lock().unwrap() {
+                        OutputWatch::Jvm(tx, ports) => {
+                            if let OutputChunk::Stdout { text } | OutputChunk::Stderr { text } = &chunk {
+                                ports.push(text).into_iter().for_each(|p| tx.unbounded_send(p).unwrap_or_default());
+                            }
+                        }
+                        OutputWatch::Xcode(w) => w.push(&chunk),
+                    }
                 }
                 let chunk = match (&py_records, &swift, chunk) {
                     (Some(f), _, OutputChunk::Stdout { text }) => {
@@ -1503,6 +1763,9 @@ impl Run {
             this.update(cx, |this, cx| match result {
                 Ok(info) => {
                     id.set(Some(info.id));
+                    if let Some(tx) = xcode_start {
+                        tx.send(info.id).ok();
+                    }
                     if let Some(at) = this.reporting.iter().position(|(s, _)| *s == serial) {
                         let (_, started) = this.reporting.remove(at);
                         started(this, Ok(()), cx);
@@ -1536,6 +1799,7 @@ impl Run {
                     sink.try_send(format!("\x1b[31m{}\x1b[0m\r\n", e.message));
                     if let Some(tab) = this.tabs.iter_mut().find(|t| t.serial == serial) {
                         tab.exit = Some(None);
+                        tab.xcresult.take();
                         if let Some((feed, ..)) = &tab.tests {
                             feed.lock().unwrap().finish(None);
                         }
@@ -1602,11 +1866,30 @@ impl Run {
     }
 
     fn exited(&mut self, run: RunId, code: Option<i32>, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.iter_mut().find(|t| t.id.get() == Some(run)) else {
+        let Some(index) = self.tabs.iter().position(|t| t.id.get() == Some(run)) else {
             self.early.push((run, code));
             return;
         };
-        tab.exit = Some(code);
+        let tab = &mut self.tabs[index];
+        // Rustdoc cannot share --exact with libtest. Keep the tab live across the two processes,
+        // including its input/resize callbacks, and never start the second after a stop.
+        if let Some(sink) = tab.doctest_output.take()
+            && !tab.stopping
+            && let Some(exit) = code
+            && let Some(docs) = tab.cargo_rerun.as_ref().and_then(|r| r.doctests.clone())
+        {
+            if let Some((feed, ..)) = &tab.tests {
+                feed.lock().unwrap().continue_cargo(exit);
+            }
+            tab.first_failure = (exit != 0).then_some(exit);
+            tab.id.set(None);
+            self.serial += 1;
+            tab.serial = self.serial;
+            let docs = crate::targets::with_project_cargo_options(docs, &self.backend.host, &self.backend.window);
+            return self.start_process(index, docs, sink, None, None, cx);
+        }
+        let combined = if code == Some(0) { tab.first_failure.or(code) } else { code };
+        tab.exit = Some(combined);
         if !cmake::configure_configs(std::slice::from_ref(&tab.config)).is_empty() {
             self.configure_ended = Some(std::time::Instant::now());
         }
@@ -1627,7 +1910,22 @@ impl Run {
             }
         }
         if let Some((feed, ..)) = &tab.tests {
-            feed.lock().unwrap().finish(code);
+            if let Some(bundle) = tab.xcresult.take() {
+                let feed = feed.clone();
+                let task = self.backend.call_trusted(cx, move |host, w| async move { bundle.read(&host, &w).await });
+                cx.spawn(async move |this, cx| {
+                    match task.await {
+                        Ok(events) => feed.lock().unwrap().results.apply(events),
+                        Err(e) => {
+                            this.update(cx, |r, cx| r.tell(e.message, cx)).ok();
+                        }
+                    }
+                    feed.lock().unwrap().finish(code);
+                })
+                .detach();
+            } else {
+                feed.lock().unwrap().finish(code);
+            }
             let cwd = tab.config.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
             let modules = testtree::gradle_test_modules(&tab.config, &cwd);
             let since_ms =
@@ -1649,6 +1947,7 @@ impl Run {
                 .detach();
             }
         }
+        let automatic = tab.automatic.clone();
         let (id, serial, stopped) = (tab.config.id.clone(), tab.serial, tab.stopping);
         // A configure (or a CMake build that configured) changes the targets.
         if tab.config.kind == "cmake" {
@@ -1661,35 +1960,79 @@ impl Run {
         for at in (0..self.after.len()).rev() {
             if self.after[at].0 == serial {
                 let (_, done) = self.after.remove(at);
-                self.last_exit = Some(Exit { code, stopped });
-                done(self, code == Some(0), cx);
+                self.last_exit = Some(Exit { code: combined, stopped });
+                done(self, combined == Some(0), cx);
                 self.last_exit = None;
             }
+        }
+        // A stop also drops the rerun a save queued while the test ran.
+        match automatic {
+            Some(state) if stopped => state.cancel(),
+            Some(state) => self.auto_run(&state, cx),
+            None => {}
         }
         cx.emit(());
         cx.notify();
     }
 
-    /// A process still starting is stopped once the host gives its id.
+    /// A process still starting is stopped once the host gives its id. A first Stop of `flutter run --machine` asks
+    /// it to stop the app on the device, and signals it only if it is still running [`FLUTTER_STOP_GRACE`] later.
     pub fn stop(&mut self, tab: usize, cx: &mut Context<Self>) {
         let Some(t) = self.tabs.get_mut(tab).filter(|t| t.exit.is_none()) else { return };
+        let first = !t.stopping;
         t.stopping = true;
         match t.id.get() {
-            Some(id) => self.send_stop(id, cx),
+            Some(id) => match t.flutter.as_ref().filter(|_| first).and_then(|m| m.lock().unwrap().stop()) {
+                Some(request) => self.stop_flutter(id, request, cx),
+                None => self.send_stop(id, cx),
+            },
             None => t.stops = t.stops.saturating_add(1),
         }
         cx.notify();
     }
 
+    fn stop_flutter(&mut self, id: RunId, request: String, cx: &mut Context<Self>) {
+        self.backend.call_trusted(cx, move |host, _| async move { ops::run::run_stdin(&host, id, request) }).detach();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(FLUTTER_STOP_GRACE).await;
+            this.update(cx, |this, cx| {
+                if this.tabs.iter().find(|t| t.id.get() == Some(id)).is_none_or(|t| t.exit.is_none()) {
+                    this.send_stop(id, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn send_stop(&self, id: RunId, cx: &mut Context<Self>) {
-        self.backend.call(cx, move |host, w| async move { ops::run::run_stop(&host, &w, id) }).detach();
+        let session = self.tabs.iter().find(|t| t.id.get() == Some(id)).and_then(|t| t.xcode_session);
+        self.backend
+            .call(cx, move |host, w| async move {
+                // A suspended simulator app cannot handle the run's interrupt until LLDB disconnects.
+                if let Some(session) = session {
+                    ops::debug::debug_stop(&host, session).await.ok();
+                }
+                ops::run::run_stop(&host, &w, id)
+            })
+            .detach();
     }
 
     pub fn stop_selected(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.selected.clone() else { return };
-        if let Some(i) = self.tabs.iter().rposition(|t| t.config.id == id && t.exit.is_none()) {
+        if let Some(i) = self.stop_target() {
             self.stop(i, cx);
         }
+    }
+
+    /// The tab Stop ends: the selected configuration's, else the active one while it runs (CMake Install starts a
+    /// configuration other than the selected one).
+    pub fn stop_target(&self) -> Option<usize> {
+        let running = |t: &RunTab| t.exit.is_none();
+        let selected = self.selected.as_ref();
+        self.tabs
+            .iter()
+            .rposition(|t| Some(&t.config.id) == selected && running(t))
+            .or_else(|| self.tabs.get(self.active).filter(|t| running(t)).map(|_| self.active))
     }
 
     pub fn close_tab(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -1849,7 +2192,7 @@ pub(crate) fn open_link(
     let root = workspace.read_with(cx, |w, _| w.project().map(|p| p.root.clone())).ok().flatten();
     let base = cwd.map(|c| if c.is_absolute() { c } else { root.clone().unwrap_or_default().join(c) }).or(root);
     let pos = target.line.map(|l| Pos::new(l.saturating_sub(1), target.col.unwrap_or(1).saturating_sub(1)));
-    let direct = PathBuf::from(links::join_path(&base.unwrap_or_default().to_string_lossy(), &target.path));
+    let direct = links::join_path(&base.unwrap_or_default(), &target.path);
     if !target.by_name && direct.exists() {
         return show(workspace.clone(), window, direct, pos, cx);
     }
@@ -1858,9 +2201,7 @@ pub(crate) fn open_link(
     let workspace = workspace.clone();
     cx.spawn(async move |cx| {
         let Ok(paths) = found.await else { return };
-        let suffix = target.path.replace('\\', "/");
-        let best = paths.iter().map(|p| p.0.clone()).find(|p| p.to_string_lossy().ends_with(&suffix));
-        if let Some(path) = best.or_else(|| paths.into_iter().next().map(|p| p.0)) {
+        if let Some(path) = links::best_match(paths.into_iter().map(|p| p.0).collect(), &target.path) {
             cx.update(|cx| show(workspace, window, path, pos, cx));
         }
     })
@@ -1868,6 +2209,7 @@ pub(crate) fn open_link(
 }
 
 impl Run {
+    #[allow(clippy::too_many_arguments, reason = "Toolbar buttons take display attributes and GPUI bindings together")]
     fn tool(
         &self,
         id: &'static str,
@@ -2058,7 +2400,7 @@ impl Render for Run {
         let running = active.is_some_and(|t| t.exit.is_none());
         let has = active.is_some();
         let at_end = active.is_some_and(|t| t.view.read(cx).following());
-        let rerun = active.map(|t| t.config.clone());
+        let rerun = active.map(|t| (t.config.clone(), t.cargo_rerun.clone()));
         let empty = self.message.clone().unwrap_or_else(|| "Pick a configuration and press Run.".into());
         let toolbar = div()
             .flex_none()
@@ -2077,16 +2419,34 @@ impl Render for Run {
                 has && !running,
                 |d| {
                     d.on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(config) = rerun.clone() {
-                            this.start(config, cx)
+                        if let Some((config, cargo_rerun)) = rerun.clone() {
+                            this.start_job(config, Job { cargo_rerun, ..Job::default() }, cx)
                         }
                     }))
                 },
             ))
+            .when(self.can_auto_run(), |d| {
+                let on = active.is_some_and(|t| t.automatic.is_some());
+                let label = if on { "Stop Automatic Reruns" } else { "Rerun Automatically…" };
+                d.child(
+                    self.tool("run-automatic", "refresh", label, on, true, None, cx)
+                        .on_click(cx.listener(|this, _, window, cx| this.auto_prompt(window, cx))),
+                )
+            })
             .child(
                 self.tool("run-debug", "debug", "Debug", false, has, None, cx)
                     .when(has, |d| d.on_click(cx.listener(|this, _, _, cx| this.debug_active(cx)))),
             )
+            .when(running && active.is_some_and(|t| t.flutter.is_some()), |d| {
+                d.child(
+                    self.tool("run-flutter-reload", "refresh", "Hot Reload", false, true, None, cx)
+                        .on_click(cx.listener(|this, _, _, cx| this.flutter_restart(false, false, cx))),
+                )
+                .child(
+                    self.tool("run-flutter-restart", "rerun", "Hot Restart", false, true, None, cx)
+                        .on_click(cx.listener(|this, _, _, cx| this.flutter_restart(true, false, cx))),
+                )
+            })
             .child(
                 self.tool("run-stop", "stop", "Stop", false, running, running.then_some(p.danger), cx)
                     .when(running, |d| d.on_click(cx.listener(|this, _, _, cx| this.stop(this.active, cx)))),
@@ -2215,6 +2575,7 @@ impl Render for Run {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Menu {
     Chooser,
+    Devices,
     More,
     /// CLion's CMake profile switcher.
     Profiles,
@@ -2236,6 +2597,7 @@ pub fn config_icon(kind: &str, is_test: bool) -> &'static str {
         "cargo" => "file-cargo",
         "gradle" => "file-gradle",
         "android" => "file-kotlin",
+        "flutter" => "file-dart",
         "maven" => "file-maven",
         "dotnet" | "dotnet-test" => "file-csharp",
         "go" => "file-go",
@@ -2299,6 +2661,8 @@ impl RunBar {
         self.menu = if self.menu == Some(menu) { None } else { Some(menu) };
         if self.menu == Some(Menu::Profiles) {
             self.load_profiles(cx);
+        } else if self.menu == Some(Menu::Devices) {
+            self.run.update(cx, |r, cx| r.load_devices(false, cx));
         }
         cx.notify();
     }
@@ -2473,13 +2837,12 @@ impl ConfigDialog {
             (r.templates.clone(), r.configs().to_vec(), r.backend.clone())
         };
         let root = workspace.read_with(cx, |w, _| w.project().map(|p| p.root.clone())).ok().flatten();
-        let form = cx.new(|cx| {
+        cx.new(|cx| {
             let mut form = ConfigForm::new(base, templates, all, backend, false, window, cx);
             form.root = root;
             form.detect_package_manager();
             form
-        });
-        form
+        })
     }
 
     fn show(&mut self, base: Option<RunConfig>, window: &mut Window, cx: &mut Context<Self>) {
@@ -2639,6 +3002,8 @@ impl Render for RunBar {
         let configs: Vec<(String, String)> = run.configs().iter().map(|c| (c.id.clone(), c.name.clone())).collect();
         let name = selected.as_ref().map(|c| c.name.clone());
         let profile = run.cmake_profile().map(str::to_owned);
+        let flutter = (run.flutter_config().is_some() && matches!(run.key, Some((_, true))))
+            .then(|| (run.flutter.label(), run.flutter.list.clone()));
         let enabled = |on: bool, d: Stateful<Div>| if on { d } else { d.opacity(0.4).cursor_default() };
         // CLion's CMake profile switcher, in projects whose configurations come from a profile.
         let profiles = profile.clone().map(|active| {
@@ -2661,6 +3026,26 @@ impl Render for RunBar {
                 .child(icons::icon_tinted("chevron-down", px(14.), Some(p.fg_muted), cx))
                 .tooltip(theme::tooltip("CMake Profile"))
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_menu(Menu::Profiles, cx)))
+        });
+        let device = flutter.as_ref().map(|(active, _)| {
+            div()
+                .id("flutter-devices")
+                .debug_selector(|| "flutter-devices".into())
+                .h(metrics::toolbar_widget())
+                .max_w(px(180.))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .px(px(8.))
+                .rounded(metrics::toolbar_button_radius())
+                .cursor_pointer()
+                .when(self.menu == Some(Menu::Devices), |d| d.bg(p.toolbar_hover))
+                .hover(|d| d.bg(p.toolbar_hover))
+                .child(icons::icon("file-dart", px(16.), cx))
+                .child(div().truncate().child(active.clone()))
+                .child(icons::icon_tinted("chevron-down", px(14.), Some(p.fg_muted), cx))
+                .tooltip(theme::tooltip("Flutter Device"))
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_menu(Menu::Devices, cx)))
         });
         let chooser = div()
             .id("run-chooser")
@@ -2783,6 +3168,10 @@ impl Render for RunBar {
                 enabled(on, crate::titlebar::popup_row(id, None, text.into(), None, cx))
             };
             let frame = match menu {
+                Menu::Devices => match &flutter {
+                    Some((_, list)) => self.device_popup(frame, list, cx),
+                    None => frame,
+                },
                 Menu::Chooser => frame
                     .children(configs.iter().enumerate().map(|(i, (id, label))| {
                         let id = id.clone();
@@ -2867,7 +3256,7 @@ impl Render for RunBar {
                         |d, config| {
                             let text = format!("Run '{}' with Coverage", config.name);
                             d.child(
-                                crate::titlebar::popup_row("run-coverage", Some("run-coverage"), text.into(), None, cx)
+                                crate::titlebar::popup_row("run-coverage", Some("run-coverage"), text, None, cx)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.menu = None;
                                         let config = config.clone();
@@ -2881,8 +3270,8 @@ impl Render for RunBar {
                         |d, config| {
                             let text = format!("Profile '{}'", config.name);
                             d.child(
-                                crate::titlebar::popup_row("run-profile", Some("profile"), text.into(), None, cx)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                crate::titlebar::popup_row("run-profile", Some("profile"), text, None, cx).on_click(
+                                    cx.listener(move |this, _, _, cx| {
                                         this.menu = None;
                                         let config = config.clone();
                                         this.workspace
@@ -2890,7 +3279,8 @@ impl Render for RunBar {
                                                 crate::profiler::run(w, config, ide_profiler::ProfileMode::Cpu, cx)
                                             })
                                             .ok();
-                                    })),
+                                    }),
+                                ),
                             )
                         },
                     )
@@ -2922,10 +3312,11 @@ impl Render for RunBar {
             deferred(frame)
         });
         // Each menu opens under its own button.
-        let (mut profile_popup, mut chooser_popup) = (None, None);
+        let (mut profile_popup, mut chooser_popup, mut device_popup) = (None, None, None);
         match self.menu {
             Some(Menu::Profiles) => profile_popup = popup.take(),
             Some(Menu::Chooser) => chooser_popup = popup.take(),
+            Some(Menu::Devices) => device_popup = popup.take(),
             _ => {}
         }
         div()
@@ -2934,7 +3325,9 @@ impl Render for RunBar {
             .flex_row()
             .items_center()
             .gap(px(2.))
+            .children(self.destination(cx))
             .children(profiles.map(|d| div().relative().child(d).children(profile_popup)))
+            .children(device.map(|d| div().relative().child(d).children(device_popup)))
             .child(div().relative().child(chooser).children(chooser_popup))
             .children(resume_button)
             .child(run_button)
@@ -2953,12 +3346,16 @@ fn reports_label(tab: Option<&RunTab>, cx: &App) -> &'static str {
     if memcheck { "Memcheck" } else { "Sanitizers" }
 }
 
-const KINDS: [&str; 19] = [
+const KINDS: [&str; 21 + cfg!(target_os = "macos") as usize] = [
+    #[cfg(target_os = "macos")]
+    "xcode",
+    "flutter",
     "shell",
     "program",
     "cargo",
     "npm",
     "node",
+    "node-attach",
     "python",
     "pytest",
     "go",
@@ -2976,7 +3373,8 @@ const KINDS: [&str; 19] = [
 ];
 
 /// Debug adapters with a launch template (web: `ADAPTERS` of `ConfigForm.tsx`).
-const ADAPTERS: [(&str, &str); 12] = [
+const ADAPTERS: [(&str, &str); 13] = [
+    ("dart", "Dart / Flutter"),
     ("netcoredbg", "netcoredbg (.NET)"),
     ("java-debug", "java-debug (Java)"),
     ("kotlin-debug-adapter", "kotlin-lsp or kotlin-debug-adapter (Kotlin)"),
@@ -3864,9 +4262,10 @@ impl Render for ConfigForm {
         let env_files_row = browse_row(".env files", &self.env_files, Browse::EnvFiles, cx);
         let stdin_row = browse_row("Redirect input", &self.stdin_file, Browse::Stdin, cx);
         let kinds = KINDS.iter().filter(|&&k| !self.template || k != "compound").map(|&k| {
-            chip(format!("cfg-kind-{k}"), k, self.kind == k).when(self.base.is_none() || self.template, |d| {
-                d.on_click(cx.listener(move |this, _, window, cx| this.set_kind(k, window, cx)))
-            })
+            chip(format!("cfg-kind-{k}"), if k == "xcode" { "Xcode App" } else { k }, self.kind == k)
+                .when(self.base.is_none() || self.template, |d| {
+                    d.on_click(cx.listener(move |this, _, window, cx| this.set_kind(k, window, cx)))
+                })
         });
         let steps = self.before_launch.iter().enumerate().map(|(i, t)| {
             div()
@@ -3995,14 +4394,14 @@ impl Render for ConfigForm {
                         }),
                     )),
             )
-            .child(div().flex().flex_row().flex_wrap().gap_x_3().children(FLAGS.iter().filter_map(
-                |&(flag, id, label)| {
-                    (!compound && (flag != Flag::Watch || self.is_test)).then(|| {
+            .child(div().flex().flex_row().flex_wrap().gap_x_3().children(
+                FLAGS.iter().filter(|&&(flag, _, _)| !compound && (flag != Flag::Watch || self.is_test)).map(
+                    |&(flag, id, label)| {
                         check(id, label, self.flag(flag))
                             .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| this.toggle(flag, cx)))
-                    })
-                },
-            )))
+                    },
+                ),
+            ))
             .child(div().text_color(muted).child("Before launch"))
             .children(steps)
             .children(error("beforeLaunch"))
@@ -4065,6 +4464,14 @@ mod tests {
         assert!(single_device(Ok(vec![])).is_err());
         assert!(single_device(Ok(vec![device("a", "device"), device("b", "device")])).is_err());
         assert_eq!(single_device(Err("no adb".into())), Err("no adb".to_owned()));
+    }
+
+    #[test]
+    fn attach_to_node_is_available_in_new_configurations() {
+        let attach = crate::runtypes::type_for("node-attach").unwrap();
+        assert!(KINDS.contains(&attach.id));
+        assert_eq!(attach.new_params()["port"], "9229");
+        assert!(attach.fields.iter().any(|field| field.key == "reconnect"));
     }
 
     #[test]

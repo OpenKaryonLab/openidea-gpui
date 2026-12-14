@@ -89,6 +89,8 @@ pub(super) fn pages() -> Vec<PageSpec> {
                     .hint("Branch name globs, separated by ; — force push to them is prohibited."),
                 Opt::toggle("vcs.git.inlineBlame", "Show inline blame for the current line"),
                 Opt::toggle("vcs.git.stagingArea", "Enable staging area"),
+                Opt::toggle("vcs.restoreBranchContext", "Restore editor context on branch switch")
+                    .hint("Save tabs and carets per branch. Undo changes only the editor layout."),
             ])),
     ]
 }

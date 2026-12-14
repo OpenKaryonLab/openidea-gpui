@@ -808,9 +808,13 @@ mod tests {
         assert!(render(component.body, "Badge", "Badge.jsx", "").starts_with("export default function Badge() {"));
         let test = |runner, esm| render(javascript_body("Test", runner, esm).unwrap(), "cart", "cart.test.js", "");
         assert_eq!(test(None, false), "describe(\"cart\", () => {\n  test(\"works\", () => {\n    \n  });\n});\n");
-        assert!(test(Some(JsTestRunner::Vitest), false).starts_with("import { describe, expect, it } from \"vitest\";"));
+        assert!(
+            test(Some(JsTestRunner::Vitest), false).starts_with("import { describe, expect, it } from \"vitest\";")
+        );
         assert!(test(Some(JsTestRunner::NodeTest), true).starts_with("import { describe, it } from \"node:test\";"));
-        assert!(test(Some(JsTestRunner::NodeTest), false).starts_with("const { describe, it } = require(\"node:test\");"));
+        assert!(
+            test(Some(JsTestRunner::NodeTest), false).starts_with("const { describe, it } = require(\"node:test\");")
+        );
         assert!(test(Some(JsTestRunner::Mocha), false).contains("  it(\"works\""));
         let class = |esm| render(javascript_body("Class", None, esm).unwrap(), "Cart", "Cart.js", "");
         assert_eq!(class(true), "export class Cart {\n  \n}\n");

@@ -98,7 +98,7 @@ smoke! {
     rails: "rails", [], ["bin/rails", "about"];
     dart: "dart", [], ["dart", "analyze"];
     flutter: "flutter", [], ["flutter", "analyze"];
-    swift: "swift", [], ["swift", "build"];
+    swift_library: "swift", [("type", "library")], ["swift", "build"];
     apple_app_ios: "apple-app", [("platform", "ios")], ["xcodebuild", "-scheme", "smoke-app", "-destination", "generic/platform=iOS Simulator", "build"];
     apple_app_macos: "apple-app", [("platform", "macos")], ["xcodebuild", "-scheme", "smoke-app", "-destination", "platform=macOS", "build"];
     apple_framework: "apple-framework", [("platform", "ios")], ["xcodebuild", "-scheme", "smoke-app", "-destination", "generic/platform=iOS Simulator", "build"];
@@ -112,6 +112,25 @@ fn output(dir: &Path, argv: &[&str]) -> String {
     let out = Command::new(argv[0]).args(&argv[1..]).current_dir(dir).output().unwrap();
     assert!(out.status.success(), "`{}` failed: {}", argv.join(" "), String::from_utf8_lossy(&out.stderr));
     String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// New Project › Swift Package defaults to a runnable executable.
+#[test]
+#[ignore = "requires a Swift toolchain"]
+fn swift() {
+    let tmp = tempfile::tempdir().unwrap();
+    let req = CreateRequest {
+        generator: "swift".into(),
+        location: tmp.path().to_path_buf().into(),
+        name: "smoke-app".into(),
+        git: true,
+        values: Default::default(),
+        tool_dirs: Vec::new(),
+    };
+    let dir = create(&req, &CancellationToken::new(), &|_| {}).unwrap();
+    assert!(dir.join(".git").is_dir());
+    assert!(dir.join("Package.swift").is_file());
+    assert_eq!(output(&dir, &["swift", "run"]).trim(), "Hello, world!");
 }
 
 /// New Project › Python with each environment: the sample prints its greeting, the environment's

@@ -357,7 +357,29 @@ impl Repo {
         let (remote, branch) = (arg(remote, "remote name")?, arg(branch, "branch")?);
         let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
         let args = ["push", "--progress", "--set-upstream", "--", remote.as_str(), refspec.as_str()];
-        let env: Vec<(&str, &std::ffi::OsStr)> = env.iter().map(|(k, v)| (k.as_str(), std::ffi::OsStr::new(v))).collect();
+        let env: Vec<(&str, &std::ffi::OsStr)> =
+            env.iter().map(|(k, v)| (k.as_str(), std::ffi::OsStr::new(v))).collect();
+        cli::run_streaming_env(self.root(), &args, &env, cancel, on_output)
+    }
+
+    /// `git lfs push <remote> <branch>` with extra environment for git, running no hook: uploads the
+    /// branch's LFS objects ahead of a push that skips Git LFS's pre-push hook.
+    pub fn push_lfs_objects_with_env(
+        &self,
+        remote: &str,
+        branch: &str,
+        env: &[(String, String)],
+        cancel: &CancellationToken,
+        on_output: &dyn Fn(String),
+    ) -> IdeResult<()> {
+        let _scope = self.execution_scope();
+        if !crate::execution_allowed() {
+            return Err(IdeError::unavailable("Git LFS requires a trusted project"));
+        }
+        let (remote, branch) = (arg(remote, "remote name")?, arg(branch, "branch")?);
+        let args = ["-c", "core.hooksPath=", "lfs", "push", "--", remote.as_str(), branch.as_str()];
+        let env: Vec<(&str, &std::ffi::OsStr)> =
+            env.iter().map(|(k, v)| (k.as_str(), std::ffi::OsStr::new(v))).collect();
         cli::run_streaming_env(self.root(), &args, &env, cancel, on_output)
     }
 

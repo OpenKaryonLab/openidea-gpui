@@ -106,6 +106,47 @@ fn confirm_open(rig: &mut common::Rig) -> bool {
 }
 
 #[gpui_kit::test]
+fn a_breakpoint_refused_by_the_debugger_reaches_the_mcp_client_as_an_error(cx: &mut TestAppContext) {
+    let _server = SERVER.lock().unwrap_or_else(|e| e.into_inner());
+    let mut rig = rig_with(cx, &[("Main.java", b"class Main {\n    int value;\n}\n")]);
+    rig.trust();
+    let (url, token) = serve(&mut rig);
+    let (server, _attached) = common::dap::java_adapter(true);
+    let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    let launch = ide_dap::LaunchConfig {
+        name: "Refusing adapter".into(),
+        adapter: "java-debug".into(),
+        request: "attach".into(),
+        program: None,
+        args: Vec::new(),
+        cwd: Some(rig.project().into()),
+        env: Default::default(),
+        extra_json: Some(serde_json::json!({"debugServer": server, "hostName": "127.0.0.1", "port": 5005}).to_string()),
+    };
+    let task = rig.cx.update(|_, cx| {
+        backend
+            .call_trusted(cx, move |host, w| async move { ide_host::ops::debug::debug_start(&host, &w, launch).await })
+    });
+    let (tx, rx) = mpsc::channel();
+    rig.cx.update(|_, cx| cx.spawn(async move |_| drop(tx.send(task.await))).detach());
+    let mut session = None;
+    rig.until("the DAP adapter", |_| {
+        session = rx.try_recv().ok();
+        session.is_some()
+    });
+    let session = session.unwrap().unwrap();
+    let answer =
+        call(&url, &token, 1, "xdebug_set_breakpoint", serde_json::json!({ "filePath": "Main.java", "line": 2 }));
+    let response = wait(&mut rig, &answer).expect("an answer");
+    rig.cx.update(|_, cx| {
+        backend.call(cx, move |host, _| async move { ide_host::ops::debug::debug_stop(&host, session).await }).detach()
+    });
+    stop(&mut rig);
+    assert!(response.contains("test adapter refused breakpoints"), "{response}");
+    assert!(response.contains(r#""isError":true"#), "{response}");
+}
+
+#[gpui_kit::test]
 fn a_tool_call_asks_first_deny_fails_it_allow_runs_it_and_off_disconnects(cx: &mut TestAppContext) {
     let _server = SERVER.lock().unwrap_or_else(|e| e.into_inner());
     let mut rig = rig_with(cx, &[("api.http", b"GET http://127.0.0.1:9/nothing\n")]);
@@ -207,5 +248,33 @@ fn run_configurations_breakpoints_and_open_editors_go_through_the_window(cx: &mu
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(listed.contains("main.sh"), "{listed}");
+
+    // When a task takes the foreground, the editor remains open but its selection is private.
+    let view = ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+    let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+    rig.cx.update(|_, cx| state.update(cx, |s, cx| s.set_selections(&[(0..8, false)], cx)));
+    let current = |rig: &mut common::Rig, start, expected: Option<&str>| {
+        let mut file = serde_json::Value::Null;
+        for id in start..start + 200 {
+            rig.cx.executor().advance_clock(Duration::from_millis(400));
+            rig.cx.run_until_parked();
+            let got = wait(rig, &call(&url, &token, id, "get_current_file", serde_json::json!({}))).expect("an answer");
+            let result: serde_json::Value = serde_json::from_str(&got).unwrap();
+            let text = result["result"]["content"][0]["text"].as_str().unwrap_or_else(|| panic!("{got}"));
+            file = serde_json::from_str(text).unwrap();
+            if file["selectedText"].as_str() == expected {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        file
+    };
+    let visible = current(&mut rig, 200, Some("echo one"));
+    assert_eq!(visible["filePath"], "main.sh");
+    assert_eq!(visible["selectedText"], "echo one");
+    rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_agent_tab("test-task".into(), window, cx)));
+    let key = ide_gpui::agent::tab::tab_key("test-task");
+    assert!(ws.read_with(&rig.cx, |w, cx| w.editors().read(cx).extra(&key).is_some()));
+    assert_eq!(current(&mut rig, 400, None), serde_json::json!({}));
     stop(&mut rig);
 }

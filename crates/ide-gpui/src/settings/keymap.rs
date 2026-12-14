@@ -4,7 +4,7 @@
 //! `Meta+Shift+O`), the same table the web version reads, and applied to the live key bindings.
 
 use super::{Draft, Opt, PageScope, PageSpec, Section};
-use crate::keymap::{KeymapAction, keymap_actions};
+use crate::keymap::keymap_actions;
 use crate::theme::{self, metrics};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -20,6 +20,42 @@ use std::rc::Rc;
 pub const KEY: &str = "keymapOverrides";
 
 type Overrides = BTreeMap<String, Vec<String>>;
+
+const MACRO_PREFIX: &str = "macros.play.";
+
+/// The built-in catalogue has static names. User macros have persistent numeric IDs and editable labels.
+struct KeymapAction {
+    id: String,
+    label: String,
+    group: &'static str,
+    action: Box<dyn Action>,
+}
+
+fn translated_label(entry: &KeymapAction) -> SharedString {
+    if entry.id.starts_with(MACRO_PREFIX)
+        && let Some(name) = entry.label.strip_prefix("Play Macro · ")
+    {
+        return format!("{} · {name}", crate::locale::text("Play Macro")).into();
+    }
+    crate::locale::text(&entry.label)
+}
+
+fn macro_entry(id: u64, title: &str) -> KeymapAction {
+    KeymapAction {
+        id: format!("{MACRO_PREFIX}{id}"),
+        label: format!("Play Macro · {title}"),
+        group: "Macros",
+        action: Box::new(crate::recorder::NamedMacro { id, delete: false }),
+    }
+}
+
+fn entries(macros: &[(u64, String)]) -> Vec<KeymapAction> {
+    keymap_actions()
+        .into_iter()
+        .map(|a| KeymapAction { id: a.id.into(), label: a.label.into(), group: a.group, action: a.action })
+        .chain(macros.iter().map(|(id, title)| macro_entry(*id, title)))
+        .collect()
+}
 
 /// The default bindings of `keymap::bind`, and the overrides now in force.
 #[derive(Default)]
@@ -112,6 +148,13 @@ fn parse(value: &Json) -> Overrides {
 /// (`Unbind`, which only disables bindings added before it) and the new keys, or the defaults, bound
 /// in the contexts the defaults use.
 pub fn apply(overrides: &Overrides, cx: &mut App) {
+    let macros = crate::recorder::names(cx);
+    let mut active_overrides = overrides.clone();
+    // A deleted macro must immediately stop consuming its key. Its ID is never reused.
+    active_overrides.retain(|name, _| {
+        name.strip_prefix(MACRO_PREFIX).is_none_or(|key| macros.iter().any(|(id, _)| id.to_string() == key))
+    });
+    let overrides = &active_overrides;
     let state = cx.default_global::<State>();
     if &state.applied == overrides {
         return;
@@ -120,8 +163,12 @@ pub fn apply(overrides: &Overrides, cx: &mut App) {
     let defaults = state.defaults.clone();
     let os = cx.platform_info().os;
     let mut bindings = Vec::new();
-    for entry in keymap_actions() {
-        if previous.get(entry.id) == overrides.get(entry.id) {
+    let removed = previous.keys().filter_map(|key| {
+        let id = key.strip_prefix(MACRO_PREFIX)?.parse::<u64>().ok()?;
+        (!macros.iter().any(|(n, _)| *n == id)).then(|| macro_entry(id, ""))
+    });
+    for entry in entries(&macros).into_iter().chain(removed) {
+        if previous.get(&entry.id) == overrides.get(&entry.id) {
             continue;
         }
         let name = entry.action.name();
@@ -134,7 +181,8 @@ pub fn apply(overrides: &Overrides, cx: &mut App) {
             }
         }
         if contexts.is_empty() {
-            contexts.push(KeyBindingContextPredicate::parse("Workspace").ok().map(Rc::new));
+            let context = if entry.id.starts_with(MACRO_PREFIX) { crate::keymap::EDITOR } else { "Workspace" };
+            contexts.push(KeyBindingContextPredicate::parse(context).ok().map(Rc::new));
         }
         let active: Vec<KeyBinding> =
             cx.key_bindings().borrow().bindings_for_action(entry.action.as_ref()).cloned().collect();
@@ -146,7 +194,7 @@ pub fn apply(overrides: &Overrides, cx: &mut App) {
                 bindings.push(unbind);
             }
         }
-        match overrides.get(entry.id) {
+        match overrides.get(&entry.id) {
             Some(keys) => {
                 for key in keys.iter().filter_map(|k| web_to_gpui(k)) {
                     for context in &contexts {
@@ -185,7 +233,7 @@ fn default_keys(entry: &KeymapAction, cx: &App) -> Vec<String> {
 
 /// The shortcuts of `entry` under `overrides`.
 fn keys_of(entry: &KeymapAction, overrides: &Overrides, cx: &App) -> Vec<String> {
-    overrides.get(entry.id).cloned().unwrap_or_else(|| default_keys(entry, cx))
+    overrides.get(&entry.id).cloned().unwrap_or_else(|| default_keys(entry, cx))
 }
 
 /// `cmd-shift-o` → `Meta+Shift+O`.
@@ -308,9 +356,9 @@ pub(super) fn page() -> PageSpec {
 
 /// A shortcut that is already assigned elsewhere, waiting for the user's choice.
 struct Conflict {
-    action: &'static str,
+    action: String,
     key: String,
-    others: Vec<&'static str>,
+    others: Vec<String>,
 }
 
 pub struct KeymapView {
@@ -318,7 +366,7 @@ pub struct KeymapView {
     filter: Entity<InputState>,
     actions: Vec<KeymapAction>,
     /// The action whose new shortcut is being recorded.
-    recording: Option<&'static str>,
+    recording: Option<String>,
     conflict: Option<Conflict>,
     recorder: FocusHandle,
     _subs: Vec<Subscription>,
@@ -351,7 +399,7 @@ impl KeymapView {
         Self {
             draft,
             filter,
-            actions: keymap_actions(),
+            actions: entries(&crate::recorder::names(cx)),
             recording: None,
             conflict: None,
             recorder: cx.focus_handle(),
@@ -402,8 +450,8 @@ impl KeymapView {
     }
 
     /// Starts recording a shortcut for `id`.
-    pub fn record(&mut self, id: &'static str, window: &mut Window, cx: &mut Context<Self>) {
-        self.recording = Some(id);
+    pub fn record(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.recording = Some(id.to_owned());
         self.conflict = None;
         window.focus(&self.recorder, cx);
         cx.notify();
@@ -417,27 +465,27 @@ impl KeymapView {
             return;
         }
         let key = keystroke_to_web(keystroke);
-        self.assign(id, key, window, cx);
+        self.assign(&id, key, window, cx);
     }
 
     /// Adds `key` to `id`, or asks first when other actions use it.
-    pub fn assign(&mut self, id: &'static str, key: String, _: &mut Window, cx: &mut Context<Self>) {
+    pub fn assign(&mut self, id: &str, key: String, _: &mut Window, cx: &mut Context<Self>) {
         let overrides = self.overrides(cx);
-        let others: Vec<&'static str> = self
+        let others: Vec<String> = self
             .actions
             .iter()
             .filter(|a| a.id != id && keys_of(a, &overrides, cx).iter().any(|k| same_keys(k, &key)))
-            .map(|a| a.id)
+            .map(|a| a.id.clone())
             .collect();
         if others.is_empty() {
             self.add_key(id, &key, &[], cx);
         } else {
-            self.conflict = Some(Conflict { action: id, key, others });
+            self.conflict = Some(Conflict { action: id.to_owned(), key, others });
             cx.notify();
         }
     }
 
-    fn add_key(&mut self, id: &str, key: &str, remove_from: &[&'static str], cx: &mut Context<Self>) {
+    fn add_key(&mut self, id: &str, key: &str, remove_from: &[String], cx: &mut Context<Self>) {
         let mut overrides = self.overrides(cx);
         for other in remove_from {
             if let Some(entry) = self.entry(other) {
@@ -461,8 +509,8 @@ impl KeymapView {
     pub fn resolve(&mut self, remove: Option<bool>, cx: &mut Context<Self>) {
         let Some(c) = self.conflict.take() else { return };
         match remove {
-            Some(true) => self.add_key(c.action, &c.key, &c.others, cx),
-            Some(false) => self.add_key(c.action, &c.key, &[], cx),
+            Some(true) => self.add_key(&c.action, &c.key, &c.others, cx),
+            Some(false) => self.add_key(&c.action, &c.key, &[], cx),
             None => cx.notify(),
         }
     }
@@ -494,6 +542,8 @@ impl KeymapView {
         }
         let q = query.to_lowercase();
         entry.label.to_lowercase().contains(&q)
+            || translated_label(entry).to_lowercase().contains(&q)
+            || crate::locale::text(entry.group).to_lowercase().contains(&q)
             || entry.id.to_lowercase().contains(&q)
             || entry.group.to_lowercase().contains(&q)
             || keys
@@ -504,9 +554,13 @@ impl KeymapView {
     fn row(&self, entry: &KeymapAction, keys: Vec<String>, modified: bool, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let p = theme::palette(cx);
-        let id = entry.id;
-        let recording = self.recording == Some(id);
+        let id = &entry.id;
+        let row_id = format!("keymap-row-{id}");
+        let add = id.clone();
+        let reset = id.clone();
+        let recording = self.recording.as_ref() == Some(id);
         let chips = keys.into_iter().enumerate().map(|(i, key)| {
+            let id = id.clone();
             let label = display(&key);
             div()
                 .flex()
@@ -523,12 +577,12 @@ impl KeymapView {
                         .xsmall()
                         .ghost()
                         .tooltip(format!("Remove {label}"))
-                        .on_click(cx.listener(move |this, _, _, cx| this.remove_key(id, &key, cx))),
+                        .on_click(cx.listener(move |this, _, _, cx| this.remove_key(&id, &key, cx))),
                 )
         });
         div()
             .id(SharedString::from(format!("keymap-row-{id}")))
-            .debug_selector(move || format!("keymap-row-{id}"))
+            .debug_selector(move || row_id.clone())
             .flex()
             .items_center()
             .gap_2()
@@ -539,8 +593,13 @@ impl KeymapView {
                     .flex_none()
                     .truncate()
                     .when(modified, |d| d.text_color(p.accent))
-                    .child(entry.label)
-                    .child(div().text_size(metrics::fs_tiny()).text_color(theme.muted_foreground).child(entry.group)),
+                    .child(translated_label(entry))
+                    .child(
+                        div()
+                            .text_size(metrics::fs_tiny())
+                            .text_color(theme.muted_foreground)
+                            .child(crate::locale::text(entry.group)),
+                    ),
             )
             .child(div().flex().flex_1().flex_wrap().gap_1().children(chips).when(recording, |d| {
                 d.child(
@@ -556,18 +615,18 @@ impl KeymapView {
             }))
             .child(
                 Button::new(SharedString::from(format!("keymap-add-{id}")))
-                    .label("Add Shortcut")
+                    .label(crate::locale::text("Add Shortcut"))
                     .xsmall()
                     .ghost()
-                    .on_click(cx.listener(move |this, _, window, cx| this.record(id, window, cx))),
+                    .on_click(cx.listener(move |this, _, window, cx| this.record(&add, window, cx))),
             )
             .child(
                 Button::new(SharedString::from(format!("keymap-reset-{id}")))
-                    .label("Reset")
+                    .label(crate::locale::text("Reset"))
                     .xsmall()
                     .ghost()
                     .disabled(!modified)
-                    .on_click(cx.listener(move |this, _, _, cx| this.reset(id, cx))),
+                    .on_click(cx.listener(move |this, _, _, cx| this.reset(&reset, cx))),
             )
             .into_any_element()
     }
@@ -575,8 +634,8 @@ impl KeymapView {
     fn conflict_prompt(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let c = self.conflict.as_ref()?;
         let theme = cx.theme();
-        let names: Vec<&str> = c.others.iter().filter_map(|o| self.entry(o)).map(|e| e.label).collect();
-        let me = self.entry(c.action).map(|e| e.label).unwrap_or_default();
+        let names: Vec<&str> = c.others.iter().filter_map(|o| self.entry(o)).map(|e| e.label.as_str()).collect();
+        let me = self.entry(&c.action).map(|e| e.label.as_str()).unwrap_or_default();
         Some(
             div()
                 .debug_selector(|| "keymap-conflict".into())
@@ -598,20 +657,20 @@ impl KeymapView {
                         .gap_2()
                         .child(
                             Button::new("keymap-conflict-remove")
-                                .label("Remove")
+                                .label(crate::locale::text("Remove"))
                                 .small()
                                 .primary()
                                 .on_click(cx.listener(|this, _, _, cx| this.resolve(Some(true), cx))),
                         )
                         .child(
                             Button::new("keymap-conflict-leave")
-                                .label("Leave")
+                                .label(crate::locale::text("Leave"))
                                 .small()
                                 .on_click(cx.listener(|this, _, _, cx| this.resolve(Some(false), cx))),
                         )
                         .child(
                             Button::new("keymap-conflict-cancel")
-                                .label("Cancel")
+                                .label(crate::locale::text("Cancel"))
                                 .small()
                                 .ghost()
                                 .on_click(cx.listener(|this, _, _, cx| this.resolve(None, cx))),
@@ -632,7 +691,7 @@ impl Render for KeymapView {
             .enumerate()
             .filter_map(|(i, a)| {
                 let keys = keys_of(a, &overrides, cx);
-                Self::matches(a, &keys, &query).then(|| (i, keys, overrides.contains_key(a.id)))
+                Self::matches(a, &keys, &query).then(|| (i, keys, overrides.contains_key(&a.id)))
             })
             .collect();
         let count = rows.len();
@@ -640,8 +699,8 @@ impl Render for KeymapView {
             .into_iter()
             .map(|(i, keys, modified)| {
                 let entry = KeymapAction {
-                    id: self.actions[i].id,
-                    label: self.actions[i].label,
+                    id: self.actions[i].id.clone(),
+                    label: self.actions[i].label.clone(),
                     group: self.actions[i].group,
                     action: self.actions[i].action.boxed_clone(),
                 };

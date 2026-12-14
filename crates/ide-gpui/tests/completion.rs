@@ -85,7 +85,7 @@ fn the_list_shows_whole_rows_without_a_strip_below(cx: &mut TestAppContext) {
         rig.cx.debug_bounds("completion-menu").expect("the menu").size.height
     };
     state.update(&mut rig.cx, |s, cx| s.present_completion_items(0, "", items(12), cx));
-    let full = height(&mut rig);
+    height(&mut rig);
     state.update(&mut rig.cx, |s, cx| s.present_completion_items(0, "", items(3), cx));
     let three = height(&mut rig);
     state.update(&mut rig.cx, |s, cx| s.present_completion_items(0, "", items(12), cx));
@@ -125,7 +125,7 @@ fn an_item_its_server_inserts_runs_its_command_and_the_edit_arrives(cx: &mut Tes
     let s = state.clone();
     rig.until("the server's edit", move |cx| {
         cx.executor().advance_clock(Duration::from_millis(30));
-        s.read_with(cx, |s, _| s.text().to_string() == "kot()")
+        s.read_with(cx, |s, _| s.text() == "kot()")
     });
     assert_eq!(rig.asked("workspace/executeCommand"), 1);
     assert_eq!(
@@ -147,7 +147,11 @@ fn typing_rig(cx: &mut TestAppContext) -> (common::Rig, gpui_kit::Entity<gpui_ki
     (rig, state)
 }
 
-fn menu_for(rig: &mut common::Rig, state: &gpui_kit::Entity<gpui_kit::component::input::EditorState>, query: &'static str) {
+fn menu_for(
+    rig: &mut common::Rig,
+    state: &gpui_kit::Entity<gpui_kit::component::input::EditorState>,
+    query: &'static str,
+) {
     let s = state.clone();
     rig.until(query, move |cx| {
         cx.executor().advance_clock(Duration::from_millis(30));

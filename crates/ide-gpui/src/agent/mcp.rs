@@ -41,6 +41,9 @@ pub struct McpPage {
     pub servers: Option<Result<Vec<McpServer>, String>>,
     /// Whether the built-in IDE server runs (Settings › Tools › MCP Server).
     pub ide_enabled: bool,
+    pub show_tools: bool,
+    pub browser: Option<super::mcp_catalog::Browser>,
+    saving_tool: bool,
     /// Test results by server id; `None` while a test runs.
     pub probes: HashMap<String, Option<McpProbeResult>>,
     pub form: Option<McpForm>,
@@ -194,7 +197,8 @@ pub fn definition_text(server: &McpServer) -> String {
     let pairs = |label: &str, items: &[McpKeyValue]| {
         items.iter().map(|kv| format!("\n{label} {}={}", kv.name, kv.value)).collect::<String>()
     };
-    let mut text = format!("\u{201c}{}\u{201d} comes from this project's files and has not been approved.\n", server.name);
+    let mut text =
+        format!("\u{201c}{}\u{201d} comes from this project's files and has not been approved.\n", server.name);
     match server.transport {
         McpTransport::Stdio => {
             text += &format!("\nCommand: {}", server.command.as_deref().unwrap_or_default());
@@ -403,6 +407,9 @@ impl AgentPanel {
                 self.mcp = Some(McpPage {
                     servers: None,
                     ide_enabled: false,
+                    show_tools: false,
+                    browser: None,
+                    saving_tool: false,
                     probes: HashMap::new(),
                     form: None,
                     discover: None,
@@ -471,7 +478,7 @@ impl AgentPanel {
     }
 
     /// Runs a change that answers with the new list; `notice` says what it did, from the lists before and after.
-    fn mcp_change(
+    pub(super) fn mcp_change(
         &mut self,
         call: Task<IdeResult<Vec<McpServer>>>,
         notice: impl FnOnce(&[McpServer], &[McpServer]) -> Option<String> + 'static,
@@ -989,6 +996,9 @@ impl AgentPanel {
 
     fn mcp_view(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let page = self.mcp.as_ref()?;
+        if let Some(browser) = &page.browser {
+            return Some(self.mcp_registry_view(browser, cx));
+        }
         if page.form.is_some() {
             return self.mcp_form_view(window, cx);
         }
@@ -1025,6 +1035,14 @@ impl AgentPanel {
                     .label("Import from Project")
                     .tooltip("Copy the servers of the project's .mcp.json and .vscode/mcp.json; they stay off until turned on")
                     .on_click(cx.listener(|this, _, _, cx| this.mcp_import_project(cx))),
+            )
+            .child(
+                Button::new("agent-mcp-browse")
+                    .debug_selector(|| "agent-mcp-browse".into())
+                    .small()
+                    .ghost()
+                    .label("Browse Registry…")
+                    .on_click(cx.listener(|this, _, window, cx| this.browse_mcp(window, cx))),
             )
             .child(
                 Button::new("agent-mcp-discover")
@@ -1128,9 +1146,71 @@ impl AgentPanel {
                 .child(toolbar)
                 .children(notice)
                 .child(ide)
+                .child(
+                    Button::new("agent-ide-tools")
+                        .debug_selector(|| "agent-ide-tools".into())
+                        .small()
+                        .ghost()
+                        .label(if page.show_tools { "Hide built-in tools" } else { "Choose built-in tools…" })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(page) = this.mcp.as_mut() {
+                                page.show_tools = !page.show_tools;
+                                cx.notify();
+                            }
+                        })),
+                )
+                .when(page.show_tools, |d| d.child(self.builtin_tools(page.saving_tool, cx)))
                 .children(servers)
                 .into_any_element(),
         )
+    }
+
+    fn builtin_tools(&self, saving: bool, cx: &mut Context<Self>) -> AnyElement {
+        let p = *theme::palette(cx);
+        let host = &self.backend.host;
+        let disabled = host.global_settings.effective().mcp_server.disabled_tools;
+        let mut list = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child("Applies to all clients. Project trust and confirmation rules still apply.");
+        for (area, group) in ide_host::mcp::tool_groups(host) {
+            list = list.child(div().pt_2().text_color(p.fg_strong).child(area));
+            for tool in group {
+                let name = tool.name;
+                let selector = format!("agent-ide-tool-{name}");
+                let on = !disabled.contains(&name);
+                let label = format!("{} {name}", if on { "✓" } else { "○" });
+                list = list.child(
+                    Button::new(SharedString::from(selector.clone()))
+                        .debug_selector(move || selector)
+                        .small()
+                        .ghost()
+                        .label(label)
+                        .tooltip(tool.description)
+                        .disabled(saving)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let Some(page) = this.mcp.as_mut().filter(|p| !p.saving_tool) else { return };
+                            page.saving_tool = true;
+                            let call = crate::mcp::set_tool_enabled(&this.backend, name.clone(), !on, cx);
+                            cx.spawn(async move |this, cx| {
+                                let result = call.await;
+                                this.update(cx, |this, cx| {
+                                    if let Some(page) = this.mcp.as_mut() {
+                                        page.saving_tool = false;
+                                        page.notice = result.err().map(|e| (e.message, true));
+                                    }
+                                    cx.notify();
+                                })
+                                .ok();
+                            })
+                            .detach();
+                            cx.notify();
+                        })),
+                );
+            }
+        }
+        list.into_any_element()
     }
 
     fn mcp_server_card(
@@ -1178,11 +1258,7 @@ impl AgentPanel {
                     .label(if on { "Disable" } else { "Enable" })
                     .when(srv.unapproved, |b| b.tooltip("Approve this Project server and turn it on"))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        if unapproved {
-                            this.mcp_approve(&id, window, cx)
-                        } else {
-                            this.mcp_set_enabled(&id, !on, cx)
-                        }
+                        if unapproved { this.mcp_approve(&id, window, cx) } else { this.mcp_set_enabled(&id, !on, cx) }
                     }))
                     .into_any_element(),
             );

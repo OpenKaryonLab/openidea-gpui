@@ -25,7 +25,11 @@ fn ids(list: &[&str]) -> Vec<String> {
 /// The saved layout, or the default one; a widget saved nowhere (not even as hidden) goes to its default side's end.
 pub fn layout(saved: Option<&MainToolbarSettings>) -> MainToolbarSettings {
     let Some(saved) = saved else {
-        return MainToolbarSettings { left: ids(&[PROJECT, VCS]), right: ids(&[BUILD, RUN, SEARCH]), ..Default::default() };
+        return MainToolbarSettings {
+            left: ids(&[PROJECT, VCS]),
+            right: ids(&[BUILD, RUN, SEARCH]),
+            ..Default::default()
+        };
     };
     let mut out = saved.clone();
     for (id, _, left) in WIDGETS {

@@ -119,7 +119,8 @@ async fn an_agent_task_worktree_runs_the_project_git() {
     let created = runs(&marker);
     assert!(created > 0, "creating the task's worktree ran another git than the project's");
 
-    ops::agent::agent_delete(&host, "a", task.id, true).await.unwrap();
+    let listed = ops::agent::agent_worktree_removal_preview(&host, "a", task.id.clone()).await.unwrap();
+    ops::agent::agent_delete(&host, "a", task.id, Some(listed)).await.unwrap();
     assert!(runs(&marker) > created, "removing the task's worktree ran another git than the project's");
     host.shutdown().await;
 }

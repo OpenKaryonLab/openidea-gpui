@@ -14,6 +14,8 @@ use ide_host::ops::{self, Channel};
 use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
+mod usage;
+
 actions!(services, [ViewServices]);
 
 /// Log lines kept per container; older ones scroll away.
@@ -58,6 +60,7 @@ struct Row {
 }
 
 pub struct ServicesPanel {
+    usage: usage::Usage,
     backend: Backend,
     pub snapshot: Option<DockerSnapshot>,
     pub error: Option<String>,
@@ -79,6 +82,7 @@ pub struct ServicesPanel {
 impl ServicesPanel {
     pub fn new(backend: Backend, cx: &mut Context<Self>) -> Self {
         Self {
+            usage: Default::default(),
             backend,
             snapshot: None,
             error: None,
@@ -167,6 +171,7 @@ impl ServicesPanel {
                     }
                     Err(e) => this.error = Some(e.message),
                 }
+                this.restart_usage(cx);
                 cx.notify();
             })
             .ok();
@@ -238,6 +243,7 @@ impl ServicesPanel {
             self.follow(id.clone(), cx);
         }
         self.selected = Some(node);
+        self.restart_usage(cx);
         cx.notify();
     }
 
@@ -519,7 +525,16 @@ impl Render for ServicesPanel {
                     })
                     .child(div().id("svc-tree").flex_1().min_h_0().overflow_y_scroll().children(tree)),
             )
-            .child(div().flex_1().min_w_0().h_full().child(details))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .when(selected_running.is_some(), |d| d.child(self.charts(cx)))
+                    .child(div().flex_1().min_h_0().child(details)),
+            )
     }
 }
 
@@ -546,6 +561,19 @@ mod tests {
             networks: Vec::new(),
             labels: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn compose_metrics_include_running_members_once_and_reflect_removals() {
+        let web = container("web", Some("shop"), Some("web"), "running");
+        let api = container("api", Some("shop"), Some("api"), "running");
+        let idle = container("idle", Some("shop"), Some("db"), "exited");
+        let project = Node::Project("shop".into());
+        let mut all = vec![web.clone(), web, idle, api];
+        assert_eq!(usage::members(&project, &all), ["id-api", "id-web"]);
+        assert_eq!(usage::members(&Node::Container("id-api".into()), &all), ["id-api"]);
+        all.pop();
+        assert_eq!(usage::members(&project, &all), ["id-web"]);
     }
 
     #[test]

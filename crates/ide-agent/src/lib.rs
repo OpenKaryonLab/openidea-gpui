@@ -9,6 +9,7 @@
 
 mod acp;
 mod async_questions;
+mod attempts;
 pub mod automation;
 mod catalogs;
 mod cli_update;
@@ -18,6 +19,7 @@ mod elicitation;
 mod external;
 pub mod hermes;
 mod images;
+mod listed;
 pub mod mcp;
 pub mod memory;
 mod model;
@@ -852,6 +854,7 @@ struct TaskState {
     pending_native_fork: Option<ForkStart>,
     /// A turn is running or about to (prompts arriving now are queued).
     busy: bool,
+    removing_worktree: bool,
     /// Prompt handed to a spawned `run()` before `show_prompt` has appended it to `entries`,
     /// so a shutdown landing in between still preserves it.
     pending_prompt: Option<AgentPrompt>,
@@ -1497,8 +1500,15 @@ impl AgentManager {
     }
 
     /// Session ids the tasks already hold (native drivers reuse the CLI's own id).
-    fn imported_session_ids(&self) -> HashSet<String> {
-        self.tasks.read().values().filter_map(|t| t.state.lock().session_id.clone()).collect()
+    fn imported_session_ids(&self) -> HashSet<(String, String)> {
+        self.tasks
+            .read()
+            .values()
+            .filter_map(|t| {
+                let state = t.state.lock();
+                Some((state.task.provider.clone(), state.session_id.clone()?))
+            })
+            .collect()
     }
 
     /// Sessions of this project on this machine that no task holds yet, newest first. Reads
@@ -1520,32 +1530,52 @@ impl AgentManager {
         {
             out.extend(external::copilot_sessions(&dir, home.as_deref(), &root));
         }
-        let known = self.imported_session_ids();
-        out.retain(|s| !known.contains(&s.session_id));
-        out.sort_by(|a, b| b.updated_ms.total_cmp(&a.updated_ms));
+        self.order_sessions(&mut out);
         out
     }
 
-    /// Imports an external session as a task, loading it in the background to show its history (#312).
-    pub fn import_session(&self, provider: &str, session_id: &str) -> IdeResult<AgentTask> {
+    fn local_recording(&self, provider: &str, session_id: &str) -> IdeResult<ExternalSession> {
         if !matches!(provider, "claude" | "codex" | "copilot") {
             return Err(IdeError::invalid(format!("cannot import {provider} sessions")));
-        }
-        let spec = self.shared.spec(provider).ok_or_else(|| IdeError::invalid(format!("unknown agent {provider}")))?;
-        if self.imported_session_ids().contains(session_id) {
-            return Err(IdeError::invalid("that session is already a task"));
         }
         let found = self
             .external_sessions()
             .into_iter()
             .find(|s| s.provider == provider && s.session_id == session_id)
             .ok_or_else(|| IdeError::not_found(format!("unknown {provider} session {session_id}")))?;
+        if found.in_use {
+            return Err(IdeError::invalid("This session is open in another application. Fork it instead."));
+        }
+        Ok(found)
+    }
+
+    /// Imports an external session as a task, loading it in the background to show its history (#312).
+    pub fn import_session(&self, provider: &str, session_id: &str) -> IdeResult<AgentTask> {
+        let found = self.local_recording(provider, session_id)?;
+        let (task, handle, epoch) = self.register_import(found, false)?;
+        handle.emit_task();
+        handle.persist();
+        // Loading the session replays its history into the task, so it shows before a first message.
+        self.shared.runtime.spawn(async move {
+            match handle.ensure_session(epoch).await {
+                Ok(_) => handle.release_when_idle(),
+                Err(e) => tracing::info!("agent task {}: loading the imported session failed: {e}", handle.id),
+            }
+        });
+        Ok(task)
+    }
+
+    fn register_import(&self, found: ExternalSession, provisional: bool) -> IdeResult<(AgentTask, Arc<Task>, u64)> {
+        let provider = &found.provider;
+        let session_id = &found.session_id;
+        let spec = self.shared.spec(provider).ok_or_else(|| IdeError::invalid(format!("unknown agent {provider}")))?;
         let root = self.shared.paths.project_root.clone();
         let cwd = found.cwd.map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| root.clone());
         let config = self.shared.known_config(&spec.id);
         let now = now_ms();
         let id = uuid::Uuid::new_v4().simple().to_string();
         let task = AgentTask {
+            comparison: None,
             project_root: Some(IpcPath(root)),
             id,
             title: found.title,
@@ -1592,26 +1622,23 @@ impl AgentManager {
             subagents: Vec::new(),
             pending_rollback: 0,
             title_renamed: true,
-            ephemeral: false,
+            ephemeral: provisional,
             pending_native_fork: None,
         };
         let handle = Task::restore(file, self.shared.clone());
         let epoch = {
             let mut tasks = self.tasks.write();
+            if tasks.values().any(|t| {
+                let s = t.state.lock();
+                s.task.provider == *provider && s.session_id.as_ref() == Some(session_id)
+            }) {
+                return Err(IdeError::invalid("that session is already a task"));
+            }
             let epoch = self.shared.shutdown_epoch();
             tasks.insert(task.id.clone(), handle.clone());
             epoch
         };
-        handle.emit_task();
-        handle.persist();
-        // Loading the session replays its history into the task, so it shows before a first message.
-        self.shared.runtime.spawn(async move {
-            match handle.ensure_session(epoch).await {
-                Ok(_) => handle.release_when_idle(),
-                Err(e) => tracing::info!("agent task {}: loading the imported session failed: {e}", handle.id),
-            }
-        });
-        Ok(task)
+        Ok((task, handle, epoch))
     }
 
     /// Forks a recorded external session into a new task: its first turn continues the
@@ -1625,7 +1652,7 @@ impl AgentManager {
             return Err(IdeError::invalid("the recorded session has no canonical id"));
         }
         let spec = self.shared.spec(provider).ok_or_else(|| IdeError::invalid(format!("unknown agent {provider}")))?;
-        if self.imported_session_ids().contains(session_id) {
+        if self.imported_session_ids().contains(&(provider.to_owned(), session_id.to_owned())) {
             return Err(IdeError::invalid("that session is already a task"));
         }
         let found = self
@@ -1649,6 +1676,7 @@ impl AgentManager {
         // The host names the fork's session id for claude; codex and Copilot assign their own.
         let target = (provider == "claude").then(|| uuid::Uuid::new_v4().to_string());
         let task = AgentTask {
+            comparison: None,
             project_root: Some(IpcPath(root)),
             id,
             title: found.title,
@@ -1720,7 +1748,7 @@ impl AgentManager {
     /// Creates the task (and its worktree) and sends `req.prompt` as its first message, unless
     /// `req.idle`.
     pub async fn create(&self, req: NewAgentTask) -> IdeResult<AgentTask> {
-        self.create_with_meta(req, None, None).await
+        self.create_with_meta(req, None, None, None).await
     }
 
     /// Creates an automated task with an explicit display title and [`automation::AgentTaskAutomation`] provenance.
@@ -1730,7 +1758,7 @@ impl AgentManager {
         title: String,
         automation: automation::AgentTaskAutomation,
     ) -> IdeResult<AgentTask> {
-        self.create_with_meta(req, Some(title), Some(automation)).await
+        self.create_with_meta(req, Some(title), Some(automation), None).await
     }
 
     async fn create_with_meta(
@@ -1738,6 +1766,7 @@ impl AgentManager {
         req: NewAgentTask,
         explicit_title: Option<String>,
         automation_meta: Option<automation::AgentTaskAutomation>,
+        comparison: Option<String>,
     ) -> IdeResult<AgentTask> {
         let spec = self
             .shared
@@ -1841,6 +1870,7 @@ impl AgentManager {
             }
         };
         let task = AgentTask {
+            comparison,
             project_root,
             id,
             title,
@@ -1958,6 +1988,9 @@ impl AgentManager {
         };
         let start = {
             let mut s = task.state.lock();
+            if s.removing_worktree {
+                return Err(IdeError::invalid("the worktree is being removed"));
+            }
             if s.task.status == AgentStatus::Archived {
                 return Err(IdeError::invalid("the task is archived"));
             }
@@ -2237,8 +2270,11 @@ impl AgentManager {
     /// its first message.
     pub async fn fork(&self, id: &str, turns: Option<u32>) -> IdeResult<AgentTask> {
         let source = self.task(id)?;
-        if source.state.lock().busy {
-            return Err(IdeError::invalid("wait until the agent is done"));
+        {
+            let state = source.state.lock();
+            if state.busy || state.removing_worktree {
+                return Err(IdeError::invalid("wait until the agent is done"));
+            }
         }
         let epoch = self.shared.shutdown_epoch();
         // A Codex fork must be opened by its own task: the creating app-server owns its writer.
@@ -2306,6 +2342,7 @@ impl AgentManager {
             }
             let now = now_ms();
             let task = AgentTask {
+                comparison: None,
                 id: uuid::Uuid::new_v4().simple().to_string(),
                 status: AgentStatus::Ready,
                 error: None,
@@ -3096,18 +3133,38 @@ impl AgentManager {
     /// is `true`, and keeps the checkout untouched on any ownership or Git error.
     pub async fn clean_task_worktree(&self, id: &str, require_clean: bool) -> IdeResult<bool> {
         let task = self.task(id)?;
-        let (isolation, busy, cwd, root, base_commit) = {
-            let s = task.state.lock();
+        self.remove_idle_worktree(&task, require_clean, false).await
+    }
+
+    async fn remove_idle_worktree(&self, task: &Arc<Task>, require_clean: bool, deleting: bool) -> IdeResult<bool> {
+        // A prompt must not start between checking the idle state and Git's final clean check.
+        struct Removing<'a>(&'a Task);
+        impl Drop for Removing<'_> {
+            fn drop(&mut self) {
+                self.0.state.lock().removing_worktree = false;
+            }
+        }
+        let id = task.id.as_str();
+        let (cwd, root, base_commit, require_clean) = {
+            let mut s = task.state.lock();
+            if s.task.isolation != Isolation::Worktree
+                || s.removing_worktree
+                || s.busy
+                || !s.background_tasks.is_empty()
+                || matches!(s.task.status, AgentStatus::Starting | AgentStatus::Running | AgentStatus::NeedsInput)
+            {
+                return Ok(false);
+            }
+            s.removing_worktree = true;
             (
-                s.task.isolation,
-                s.busy
-                    || matches!(s.task.status, AgentStatus::Starting | AgentStatus::Running | AgentStatus::NeedsInput),
                 s.task.cwd.0.clone(),
                 s.task.project_root.clone().map(|p| p.0).unwrap_or_else(|| self.shared.paths.project_root.clone()),
                 s.task.base_commit.clone(),
+                require_clean || s.task.comparison.is_some(),
             )
         };
-        if isolation != Isolation::Worktree || busy || !cwd.exists() {
+        let _removing = Removing(task);
+        if !cwd.exists() {
             return Ok(false);
         }
         let shared = self.tasks.read().values().any(|t| t.id != id && t.state.lock().task.cwd.0 == cwd);
@@ -3133,8 +3190,8 @@ impl AgentManager {
             )
         })
         .await?;
-        if !removed {
-            return Ok(false);
+        if !removed || deleting {
+            return Ok(removed);
         }
         {
             let mut s = task.state.lock();
@@ -3146,20 +3203,96 @@ impl AgentManager {
         Ok(true)
     }
 
-    /// Forgets the task; with `remove_worktree` also deletes its worktree (the branch stays).
-    pub async fn delete(&self, id: &str, remove_worktree: bool) -> IdeResult<()> {
+    /// The entire worktree's staged, unstaged and untracked files, regardless of who changed them.
+    pub async fn worktree_removal_preview(&self, id: &str) -> IdeResult<Vec<String>> {
         let task = self.task(id)?;
-        let live = task.kill();
+        let cwd = {
+            let state = task.state.lock();
+            if state.task.isolation != Isolation::Worktree {
+                return Err(IdeError::invalid("this task has no worktree"));
+            }
+            state.task.cwd.0.clone()
+        };
+        let worktrees = self.shared.paths.worktrees_dir.clone();
+        read_changes(&self.shared, move || worktree::removal_preview(&worktrees, &cwd)).await
+    }
+
+    /// Commits the task's worktree branch has gained since its base; removing the worktree keeps them.
+    pub async fn worktree_commits(&self, id: &str) -> IdeResult<Vec<String>> {
+        let task = self.task(id)?;
+        let (cwd, base) = {
+            let state = task.state.lock();
+            if state.task.isolation != Isolation::Worktree {
+                return Err(IdeError::invalid("this task has no worktree"));
+            }
+            (state.task.cwd.0.clone(), state.task.base_commit.clone())
+        };
+        let Some(base) = base else { return Ok(Vec::new()) };
+        let worktrees = self.shared.paths.worktrees_dir.clone();
+        read_changes(&self.shared, move || worktree::commits_since(&worktrees, &cwd, &base)).await
+    }
+
+    /// Forgets the task; with `remove_worktree`, the files [`Self::worktree_removal_preview`] listed,
+    /// also deletes its worktree (the branch stays), unless the worktree's files changed since then.
+    pub async fn delete(&self, id: &str, remove_worktree: Option<Vec<String>>) -> IdeResult<()> {
+        let task = self.task(id)?;
+        let comparison = task.state.lock().task.comparison.is_some();
+        // The preview may be stale by confirmation. Revalidate ownership, HEAD, index and files
+        // before forgetting the task. A clean comparison never uses force or recursive fallback removal.
+        let mut clean = comparison && remove_worktree.as_ref().is_some_and(Vec::is_empty);
+        if clean {
+            // An attempt whose agent committed is clean but no longer at its base: its folder goes
+            // the checked way below, and the branch keeps the commits.
+            let (cwd, base) = {
+                let s = task.state.lock();
+                (s.task.cwd.0.clone(), s.task.base_commit.clone())
+            };
+            let head = read_changes(&self.shared, move || worktree::head_of(&cwd)).await.ok().map(|(_, commit)| commit);
+            clean = head.is_none() || head == base;
+        }
+        if clean && !self.remove_idle_worktree(&task, true, true).await? {
+            return Err(IdeError::invalid(
+                "Cannot remove this comparison worktree. Stop the agent and check for changes or keep the folder.",
+            ));
+        }
         let (isolation, cwd, root) = {
-            let s = task.state.lock();
+            let mut s = task.state.lock();
+            if remove_worktree.is_some() && !clean {
+                // Discarding an attempt's listed edits needs it idle; no prompt may start meanwhile.
+                let idle = !s.busy
+                    && s.background_tasks.is_empty()
+                    && !matches!(s.task.status, AgentStatus::Starting | AgentStatus::Running | AgentStatus::NeedsInput);
+                if s.removing_worktree || comparison && !idle {
+                    return Err(IdeError::invalid("Stop the agent before removing this worktree."));
+                }
+                s.removing_worktree = true;
+            }
             (
                 s.task.isolation,
                 s.task.cwd.0.clone(),
                 s.task.project_root.clone().map(|p| p.0).unwrap_or_else(|| self.shared.paths.project_root.clone()),
             )
         };
+        let mut live = task.kill();
         // A copy of the task (a fork) may work in the same worktree.
         let shared = self.tasks.read().values().any(|t| t.id != id && t.state.lock().task.cwd.0 == cwd);
+        let forced = remove_worktree.filter(|_| !clean && !shared && isolation == Isolation::Worktree && cwd.exists());
+        if let Some(previewed) = &forced {
+            // On Windows the agent's processes lock the folder (their working directory,
+            // open files) until they have exited; until then they may also still write.
+            if let Some(peer) = live.take() {
+                let _ = tokio::time::timeout(EXIT_WAIT, peer.exited()).await;
+            }
+            let (worktrees, at) = (self.shared.paths.worktrees_dir.clone(), cwd.clone());
+            let now = read_changes(&self.shared, move || worktree::removal_preview(&worktrees, &at)).await;
+            if !matches!(&now, Ok(files) if files == previewed) {
+                task.state.lock().removing_worktree = false;
+                now?;
+                return Err(IdeError::invalid(
+                    "The worktree's files changed after they were listed. Delete the task again to review them.",
+                ));
+            }
+        }
         self.tasks.write().remove(id);
         task.file.lock().deleted = true;
         let _ = std::fs::remove_file(self.shared.paths.store_dir.join(format!("{id}.json")));
@@ -3174,12 +3307,7 @@ impl AgentManager {
         }
         // The list drops the task now; removing a large worktree's folder can take a while.
         self.shared.emit(AgentEvent::Removed { id: id.to_owned() });
-        if remove_worktree && !shared && isolation == Isolation::Worktree && cwd.exists() {
-            // On Windows the agent's processes lock the folder (their working directory,
-            // open files) until they have exited.
-            if let Some(peer) = live {
-                let _ = tokio::time::timeout(EXIT_WAIT, peer.exited()).await;
-            }
+        if forced.is_some() {
             let worktrees = self.shared.paths.worktrees_dir.clone();
             vcs(&self.shared, move || worktree::remove(&root, &worktrees, &cwd)).await?;
         }
@@ -3793,6 +3921,7 @@ impl Task {
                 ephemeral: file.ephemeral,
                 pending_native_fork: file.pending_native_fork,
                 busy: false,
+                removing_worktree: false,
                 pending_prompt: None,
                 active_scheduled_turn: None,
                 background_tasks: Vec::new(),
@@ -4586,6 +4715,8 @@ impl Task {
                 (changed, next, archived)
             };
             self.mark_dirty(changed);
+            // The turn's end goes out ahead of the status that announces it, not one flush later.
+            self.flush();
             if archived {
                 self.persist_for_epoch(epoch);
                 return;
@@ -5458,6 +5589,12 @@ impl Task {
         }
         let sign_in_message = spec.sign_in_message(&init.auth_methods);
         let can_load = init.load_session();
+        if !can_load && saved.is_some() && self.adopts_replay() {
+            return Err(SessionOpenError {
+                message: "The agent no longer supports resuming the selected session.".into(),
+                allow_acp_fallback: false,
+            });
+        }
         let (capabilities, embedded) = capabilities_of(&init);
         let (mcp_overrides, project_root) = {
             let s = self.state.lock();

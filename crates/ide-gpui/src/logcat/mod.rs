@@ -570,6 +570,11 @@ impl LogcatPanel {
         self.serial.as_deref()
     }
 
+    /// The watched device when it is an Android one, not a simulator: what adb can be pointed at.
+    pub fn android_serial(&self) -> Option<&str> {
+        self.serial().filter(|s| simulator_udid(s).is_none())
+    }
+
     pub fn status(&self) -> &Status {
         &self.status
     }

@@ -190,14 +190,18 @@ async fn open(
     // The snapshot maps its dump for as long as it is open; a file that something else truncates or
     // rewrites meanwhile would crash the app, so it works on a private copy (a clone on APFS / btrfs).
     let copy = {
-        let (path, dir) = (path.clone(), dir.clone());
-        host.blocking(move || private_copy(&path, &dir)).await
+        let (path, dir, cancel) = (path.clone(), dir.clone(), cancel.clone());
+        host.blocking(move || private_copy(&path, &dir, &cancel)).await
     };
     let dump = match copy {
-        Ok(Ok(dump)) => dump,
-        Ok(Err((needed, available))) => {
+        Ok(Copied::Done(dump)) => dump,
+        Ok(Copied::NoSpace { needed, available }) => {
             remove_dir(host, dir).await;
             return Ok(HeapOpenResult::NotEnoughDiskSpace { needed, available });
+        }
+        Ok(Copied::Cancelled) => {
+            remove_dir(host, dir).await;
+            return Ok(HeapOpenResult::Cancelled);
         }
         Err(e) => {
             remove_dir(host, dir).await;
@@ -456,18 +460,46 @@ async fn remove_dir(host: &Host, dir: PathBuf) {
         .await;
 }
 
-/// Copies an opened dump into its snapshot directory; `Err((needed, available))` when the disk
-/// can't hold the copy.
-fn private_copy(source: &Path, dir: &Path) -> IdeResult<Result<PathBuf, (u64, u64)>> {
+/// What became of the private copy of an opened dump.
+enum Copied {
+    Done(PathBuf),
+    NoSpace { needed: u64, available: u64 },
+    Cancelled,
+}
+
+/// Bytes copied between two looks at Cancel.
+const COPY_CHUNK: u64 = 64 << 20;
+
+/// Copies an opened dump into its snapshot directory, unless the disk can't hold the copy or Cancel stops it.
+fn private_copy(source: &Path, dir: &Path, cancel: &CancellationToken) -> IdeResult<Copied> {
     let needed = std::fs::metadata(source)?.len();
     if let Some(available) = ide_heap::free_bytes(dir)
         && available < needed
     {
-        return Ok(Err((needed, available)));
+        return Ok(Copied::NoSpace { needed, available });
     }
     let target = dir.join("opened.hprof");
-    std::fs::copy(source, &target)?;
-    Ok(Ok(target))
+    // macOS clones the file at once on APFS. Elsewhere a Cancel stops the copy between chunks; on Linux each chunk
+    // is a `copy_file_range`, which btrfs clones.
+    #[cfg(target_os = "macos")]
+    {
+        let _ = cancel;
+        std::fs::copy(source, &target)?;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        use std::io::Read as _;
+        let (from, mut to) = (std::fs::File::open(source)?, std::fs::File::create(&target)?);
+        loop {
+            if cancel.is_cancelled() {
+                return Ok(Copied::Cancelled);
+            }
+            if std::io::copy(&mut (&from).take(COPY_CHUNK), &mut to)? == 0 {
+                break;
+            }
+        }
+    }
+    Ok(Copied::Done(target))
 }
 
 /// Written beside `target` and renamed over it: `target` may be the dump of an open snapshot,

@@ -170,6 +170,8 @@ pub mod gutter {
     pub const BOOKMARK: usize = 1;
     pub const RENAME_BOOKMARK: usize = 2;
     pub const FIELD_WATCHPOINT: usize = 3;
+    pub const METHOD_BREAKPOINT: usize = 4;
+    pub const COVERING_TESTS: usize = 5;
 }
 
 /// `field`: the line declares a Java or Kotlin field, which can be watched.
@@ -186,8 +188,11 @@ pub fn gutter_rows(annotating: bool, bookmarked: bool, field: bool) -> Vec<Row> 
     rows
 }
 
-/// How a keystroke is written in a menu: modifiers as macOS draws them, then the key.
+/// Match the keymap settings on Linux and Windows and the native menu symbols on macOS.
 pub fn keystroke_label(key: &Keystroke) -> String {
+    if !cfg!(target_os = "macos") {
+        return crate::settings::keymap::display(&crate::settings::keymap::keystroke_to_web(key));
+    }
     let m = key.modifiers;
     let mut out = String::new();
     for (on, symbol) in [(m.control, "\u{2303}"), (m.alt, "\u{2325}"), (m.shift, "\u{21E7}"), (m.platform, "\u{2318}")]
@@ -253,13 +258,27 @@ pub fn menu_view(view: &DocView, window: &Window, cx: &mut Context<DocView>) -> 
             let marked = view.bookmarks.read(cx).lines_in(&view.path).contains(&(row as u32));
             let field = matches!(view.language.as_str(), "java" | "kotlin")
                 && crate::jvmfield::field_at(&view.path, &view.text(cx), row as u32).is_some();
-            (at, gutter_rows(view.blame.read(cx).annotate, marked, field), "gutter-menu")
+            let mut rows = gutter_rows(view.blame.read(cx).annotate, marked, field);
+            if view.language.as_str() == "swift"
+                && crate::swift::method_at(&view.path, &view.text(cx), row as u32).is_some()
+            {
+                rows.extend([Row::Sep, Row::item(gutter::METHOD_BREAKPOINT, "Toggle Method Breakpoint")]);
+            }
+            if crate::coverage::covered_stripe(view, row, cx).is_some() {
+                rows.extend([Row::Sep, Row::item(gutter::COVERING_TESTS, "Show Covering Tests")]);
+            }
+            (at, rows, "gutter-menu")
         }
         Menu::Text(at) => {
             let selection = !view.state.read(cx).selected_range().is_empty();
             let focus = view.state.read(cx).focus_handle(cx);
             let python = view.language == "python";
             let mut list = entries(selection, view.read_only, python);
+            list.push(Entry::Item(
+                "Compare with Clipboard".into(),
+                Box::new(crate::actions::CompareWithClipboard),
+                !crate::compare::clipboard_has_text(cx),
+            ));
             if view.language == "rust" {
                 list = with_rust_items(list);
             }
@@ -283,7 +302,8 @@ pub fn menu_view(view: &DocView, window: &Window, cx: &mut Context<DocView>) -> 
         }
         Menu::History(at) => {
             let clips = cx.try_global::<crate::actions::ClipHistory>().map(|h| h.0.clone()).unwrap_or_default();
-            let list = clips.iter().enumerate().map(|(i, c)| Row::item(i, crate::actions::clip_label(&c.text))).collect();
+            let list =
+                clips.iter().enumerate().map(|(i, c)| Row::item(i, crate::actions::clip_label(&c.text))).collect();
             (at, list, "history-menu")
         }
     };
@@ -314,14 +334,22 @@ pub fn menu_view(view: &DocView, window: &Window, cx: &mut Context<DocView>) -> 
                         if gutter_row.is_some() && id == gutter::ANNOTATE {
                             v.blame.update(cx, |b, cx| b.toggle_annotate(cx));
                         }
-                        let at_row =
-                            [gutter::BOOKMARK, gutter::RENAME_BOOKMARK, gutter::FIELD_WATCHPOINT].contains(&id);
+                        let at_row = matches!(
+                            id,
+                            gutter::BOOKMARK
+                                | gutter::RENAME_BOOKMARK
+                                | gutter::FIELD_WATCHPOINT
+                                | gutter::METHOD_BREAKPOINT
+                                | gutter::COVERING_TESTS
+                        );
                         if let (Some(row), true) = (gutter_row, at_row) {
                             let state = v.state.clone();
                             state.update(cx, |s, cx| s.set_cursor_position(Position::new(row as u32, 0), window, cx));
                             let action: Box<dyn Action> = match id {
                                 gutter::BOOKMARK => Box::new(crate::bookmarks::ToggleBookmark),
                                 gutter::FIELD_WATCHPOINT => Box::new(crate::debug::ToggleFieldWatchpoint),
+                                gutter::COVERING_TESTS => Box::new(crate::coverage::ShowCoveringTests),
+                                gutter::METHOD_BREAKPOINT => Box::new(crate::debug::ToggleMethodBreakpoint),
                                 _ => Box::new(crate::bookmarks::RenameBookmarkAtCaret),
                             };
                             let handle = state.read(cx).focus_handle(cx);
@@ -367,6 +395,20 @@ mod tests {
     use super::keystroke_label;
     use gpui_kit::Keystroke;
 
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn shortcuts_follow_the_bound_modifiers() {
+        fn label(s: &'static str) -> String {
+            keystroke_label(&Keystroke::parse(s).unwrap())
+        }
+        assert_eq!(label("ctrl-shift-o"), "Ctrl+Shift+O");
+        assert_eq!(label("alt-home"), "Alt+Home");
+        assert_eq!(label("ctrl-e"), "Ctrl+E");
+        assert_eq!(label("cmd-e"), "Super+E");
+        assert_eq!(label("f12"), "F12");
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     fn shortcuts_are_drawn_as_macos_does() {
         fn label(s: &'static str) -> String {

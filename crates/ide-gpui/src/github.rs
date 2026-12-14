@@ -3,6 +3,7 @@
 //! (`vcs.github.account`), which the pull requests and the commit checks then run as.
 
 pub mod actions;
+pub mod issues;
 pub mod pulls;
 
 use crate::backend::Backend;

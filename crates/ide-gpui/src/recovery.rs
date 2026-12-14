@@ -7,6 +7,7 @@
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::io::Write as _;
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -204,9 +205,13 @@ fn run(dir: PathBuf, rx: Receiver<Cmd>) {
 fn write_atomic(dir: &Path, file: &Path, entry: &Entry) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let temp = file.with_extension("tmp");
-    let mut out = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&temp)?;
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut out = options.write(true).create(true).truncate(true).open(&temp)?;
     out.write_all(&serde_json::to_vec(entry).map_err(std::io::Error::other)?)?;
     out.sync_all()?;
+    drop(out);
     std::fs::rename(&temp, file)
 }
 

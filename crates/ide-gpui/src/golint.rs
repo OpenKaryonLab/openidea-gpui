@@ -137,15 +137,16 @@ pub fn parse(
     Ok(out)
 }
 
+type IssuesByFile = BTreeMap<PathBuf, Vec<Diagnostic>>;
+type LintReport = (IssuesByFile, Vec<(PathBuf, String)>);
+
 /// Runs golangci-lint on the Go modules of `root` and reads their issues, with the failures of single modules
 /// (module folder and message; an error only when every module failed). Blocking.
-pub fn run(root: &Path) -> ide_core::IdeResult<(BTreeMap<PathBuf, Vec<Diagnostic>>, Vec<(PathBuf, String)>)> {
+pub fn run(root: &Path) -> ide_core::IdeResult<LintReport> {
     merge(run_dirs(root).into_iter().map(|dir| (run_in(&dir), dir)).collect())
 }
 
-fn merge(
-    results: Vec<(ide_core::IdeResult<BTreeMap<PathBuf, Vec<Diagnostic>>>, PathBuf)>,
-) -> ide_core::IdeResult<(BTreeMap<PathBuf, Vec<Diagnostic>>, Vec<(PathBuf, String)>)> {
+fn merge(results: Vec<(ide_core::IdeResult<IssuesByFile>, PathBuf)>) -> ide_core::IdeResult<LintReport> {
     let (mut all, mut failed, mut first) = (BTreeMap::new(), Vec::new(), None);
     let total = results.len();
     for (result, dir) in results {
@@ -190,9 +191,8 @@ impl Drop for Folder {
 }
 
 fn run_in(dir: &Path) -> ide_core::IdeResult<BTreeMap<PathBuf, Vec<Diagnostic>>> {
-    let folder = Folder(
-        private_dir().map_err(|e| ide_core::IdeError::unavailable(format!("Cannot run golangci-lint: {e}")))?,
-    );
+    let folder =
+        Folder(private_dir().map_err(|e| ide_core::IdeError::unavailable(format!("Cannot run golangci-lint: {e}")))?);
     let report = folder.0.join("report.json");
     let out = ide_core::process::prepare(std::process::Command::new("golangci-lint").current_dir(dir))
         .args(args(&report))
@@ -384,8 +384,8 @@ mod tests {
         let issues = |f: &str| BTreeMap::from([(PathBuf::from(f), Vec::new())]);
         let fail = || Err(ide_core::IdeError::invalid("golangci-lint failed: boom"));
         let at = |r, d: &str| (r, PathBuf::from(d));
-        let (all, failed) = merge(vec![at(Ok(issues("/a/a.go")), "/a"), at(fail(), "/f"), at(Ok(issues("/b/b.go")), "/b")])
-            .unwrap();
+        let (all, failed) =
+            merge(vec![at(Ok(issues("/a/a.go")), "/a"), at(fail(), "/f"), at(Ok(issues("/b/b.go")), "/b")]).unwrap();
         assert_eq!((all.len(), failed.len()), (2, 1));
         assert_eq!(failed[0].0, Path::new("/f"));
         assert!(failed[0].1.contains("/f") && failed[0].1.contains("boom"));

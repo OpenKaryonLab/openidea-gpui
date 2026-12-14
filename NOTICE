@@ -26,3 +26,10 @@ front end built on GPUI (crates/ide-gpui), vendored copies of gpui and gpui-comp
 others); the git history records each change. Modifications Copyright 2026 Pecnikas, licensed under the Apache License 2.0.
 
 gpui: Copyright Zed Industries, Inc.; gpui-component: Copyright Longbridge; both Apache License 2.0.
+
+This distribution also adapts changes from https://github.com/l0ng-ai/openidea
+(Apache License 2.0, Copyright 2026 OpenIDEA contributors). Source revisions
+are 65686e246 (document selectors), 4e17de49d (nested project imports),
+efd6d96ed (CMake install) and 65e243f5f (plugin semantic queries). Changes here
+include GPUI controls, import collision handling, document lifecycle tests,
+and the OpenIDEA GPUI Plugin API 1.20 capability contract.

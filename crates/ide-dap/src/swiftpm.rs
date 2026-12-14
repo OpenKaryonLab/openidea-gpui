@@ -50,9 +50,13 @@ pub async fn program(cwd: &Path, swiftpm: &Value, cancel: &ide_core::Cancellatio
     if dir.is_empty() {
         return Err(IdeError::invalid("swift build --show-bin-path printed no path"));
     }
-    let exe =
-        if cfg!(windows) && swiftpm.get("argument").is_none() { format!("{product}.exe") } else { product.to_owned() };
-    Ok(cwd.join(dir).join(exe))
+    Ok(cwd.join(dir).join(product_filename(product, cfg!(windows) && swiftpm.get("argument").is_none())))
+}
+
+/// SwiftPM's BuildParameters.binaryRelativePath uses .xctest for test products on
+/// every non-Darwin target, including Windows. Only ordinary executables get the platform suffix.
+fn product_filename(product: &str, windows: bool) -> String {
+    if windows && !product.ends_with(".xctest") { format!("{product}.exe") } else { product.to_owned() }
 }
 
 /// Puts the built product into the launch arguments: as the program, or in place of `swiftpm.argument` in `args`.
@@ -82,6 +86,13 @@ mod tests {
             bin_path_args(&json!({"product": "greet", "buildArgs": ["-c", "release"]})),
             ["build", "-c", "release", "--show-bin-path"]
         );
+    }
+
+    #[test]
+    fn windows_swiftpm_products_use_exe_but_test_binaries_keep_their_xctest_suffix() {
+        assert_eq!(product_filename("greet", true), "greet.exe");
+        assert_eq!(product_filename("SpotPackageTests.xctest", true), "SpotPackageTests.xctest");
+        assert_eq!(product_filename("greet", false), "greet");
     }
 
     #[test]

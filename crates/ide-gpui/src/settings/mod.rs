@@ -154,7 +154,12 @@ impl Draft {
 
     fn scope_of(&self, key: &str, page: PageScope) -> SettingsScope {
         let page = match key {
-            "spelling.ideWords" => PageScope::Global,
+            // The host's JDK registry is global. Only the default JDK selection is per project.
+            "languages.java.addedJdks" => PageScope::Global,
+            // The project chooses an interpreter. Its path list belongs to that interpreter across projects.
+            "spelling.ideWords" | "languages.python.interpreterPaths" | "languages.python.hiddenInterpreters" => {
+                PageScope::Global
+            }
             "spelling.projectWords" | "inspections.profile" => PageScope::Project,
             _ => page,
         };
@@ -343,6 +348,7 @@ impl Draft {
                     for (i, (name, text)) in files.iter().enumerate() {
                         match file_results.get(i).cloned().unwrap_or_else(lost) {
                             Ok(()) => {
+                                written.push(name.clone());
                                 if d.files.get(name) == Some(text) {
                                     d.files.remove(name);
                                 }

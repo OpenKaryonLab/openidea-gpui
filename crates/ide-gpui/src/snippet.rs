@@ -22,15 +22,15 @@ pub fn parse(src: &str) -> Snippet {
     for (n, range) in found {
         by_number.entry(n).or_default().push(range);
     }
-    let end = text.len();
-    let last = by_number.remove(&0).unwrap_or_else(|| vec![end..end]);
+    let final_stop = text.len()..text.len();
+    let last = by_number.remove(&0).unwrap_or_else(|| vec![final_stop.clone()]);
     let mut stops: Vec<Vec<Range<usize>>> = by_number.into_values().collect();
     for ranges in &mut stops {
         if let Some(i) = ranges.iter().position(|r| !r.is_empty()) {
             ranges.swap(0, i);
         }
     }
-    if !stops.is_empty() || last != [end..end] {
+    if !stops.is_empty() || last != [final_stop] {
         stops.push(last);
     }
     Snippet { text, stops }

@@ -16,12 +16,12 @@ use ide_core::{
     WorkspaceEdit,
 };
 use ide_language::JavaToKotlin;
-use serde::{Deserialize, Serialize};
-use specta::Type;
 use ide_syntax::{
     ExpressionAt, FileIdentifiers, IdentifierOccurrence, Locals, NodeAt, Snapshot, StructuralRanges, StructureResult,
     StructureService, StructureSupport, SyntaxErrors,
 };
+use serde::{Deserialize, Serialize};
+use specta::Type;
 use std::path::PathBuf;
 use std::sync::Arc;
 

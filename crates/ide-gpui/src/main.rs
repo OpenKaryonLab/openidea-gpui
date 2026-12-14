@@ -1,27 +1,64 @@
+// A release build on Windows is a GUI program: no console window opens with it.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+#[cfg(unix)]
 use futures::StreamExt as _;
-use ide_gpui::backend::{Backend, Core, Dirs, IDENTITY};
+#[cfg(unix)]
+use ide_gpui::backend::Core;
+use ide_gpui::backend::{Backend, Dirs, IDENTITY};
+#[cfg(unix)]
 use ide_gpui::instance::{self, Claim};
 use ide_gpui::workspace::Workspace;
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::sync::{Arc, OnceLock};
 
 fn main() {
+    #[cfg(windows)]
+    let attached = console::attach();
     // Started by `ssh` or `git` as their askpass program: hand the prompt to the running app and print its answer.
     if let Some(code) = ide_ssh::askpass::run_helper() {
         std::process::exit(code);
     }
     let raw: Vec<String> = std::env::args_os().map(|a| a.to_string_lossy().into_owned()).collect();
+    if let [_, flag, dir, abis, density, locale] = raw.as_slice()
+        && flag == "--openidea-android-apks"
+    {
+        match ide_gpui::android::apk::select(std::path::Path::new(dir), abis, density, locale) {
+            Ok(names) => println!("{}", names.join("\n")),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        ide_gpui::android::apk::register(exe);
+    }
     if let Some(project) = ide_mcp::stdio_request(&raw) {
         let data = Dirs::from_env().data;
         std::process::exit(ide_mcp::stdio::run(&ide_mcp::discovery_path(&data), project));
     }
     tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).init();
     // A Finder launch has no shell PATH. Both calls change the environment, so they run before any thread starts.
+    #[cfg(unix)]
     ide_gpui::signals::restore_defaults();
+    #[cfg(unix)]
     ide_gpui::daemons::mark_process();
     let dirs = Dirs::from_env();
-    let args: Vec<PathBuf> =
-        std::env::args_os().skip(1).map(PathBuf::from).map(|p| std::path::absolute(&p).unwrap_or(p)).collect();
+    let args = ide_gpui::commands::arguments(std::env::args_os().skip(1).map(PathBuf::from));
+    if args.first().is_some_and(|p| p == std::path::Path::new("--diff")) {
+        if !matches!(args.len(), 3 | 4) {
+            eprintln!("Usage: openidea-gpui diff LEFT [ORIGINAL] RIGHT");
+            std::process::exit(2);
+        }
+        if let Some(path) = args[1..].iter().find(|p| !p.is_file()) {
+            eprintln!("Cannot compare {}: not a regular file", path.display());
+            std::process::exit(2);
+        }
+    }
+    #[cfg(unix)]
     let primary = match instance::claim(&dirs.data, &args) {
         Claim::Forwarded => return,
         Claim::Primary(primary) => Some(primary),
@@ -34,7 +71,9 @@ fn main() {
         refresh();
     }
     // Only now may another thread start: the PATH changes above assume there is none.
+    #[cfg(unix)]
     let core = Arc::new(OnceLock::<Arc<Core>>::new());
+    #[cfg(unix)]
     let instance = primary.map(|primary| {
         let (tx, rx) = futures::channel::mpsc::unbounded();
         let core = core.clone();
@@ -42,6 +81,8 @@ fn main() {
         primary.serve(move |args| core.get().is_none_or(|c| !c.quitting()) && tx.unbounded_send(args).is_ok());
         rx
     });
+    #[cfg(windows)]
+    attached.detach();
     gpui_kit::application().with_assets(ide_gpui::icons::Assets).run(move |cx| {
         gpui_kit::init(cx);
         if let Err(e) = Backend::init(cx, dirs) {
@@ -49,16 +90,21 @@ fn main() {
             cx.quit();
             return;
         }
+        #[cfg(unix)]
         core.set(Backend::core(cx)).ok();
         ide_gpui::theme::init(cx);
         ide_gpui::look::show_splash(cx);
         ide_gpui::keymap::bind(cx);
-        let core = Backend::core(cx);
-        let ended = ide_gpui::signals::on_terminate(move || {
-            ide_gpui::logcat::stop_streams(std::time::Duration::from_secs(1));
-            futures::executor::block_on(core.shutdown(ide_gpui::backend::SHUTDOWN_LIMIT));
-            std::process::exit(143);
-        });
+        #[cfg(unix)]
+        let ended = {
+            let core = Backend::core(cx);
+            ide_gpui::signals::on_terminate(move || {
+                ide_gpui::logcat::stop_streams(std::time::Duration::from_secs(1));
+                futures::executor::block_on(core.shutdown(ide_gpui::backend::SHUTDOWN_LIMIT));
+                std::process::exit(143);
+            })
+        };
+        #[cfg(unix)]
         if let Err(e) = ended {
             tracing::warn!("cannot handle SIGTERM: {e}");
         }
@@ -74,6 +120,7 @@ fn main() {
         if ide_gpui::whatsnew::check_after_update(&Backend::core(cx).host()) {
             Workspace::show_whats_new_in_first(cx);
         }
+        #[cfg(unix)]
         if let Some(mut rx) = instance {
             cx.spawn(async move |cx: &mut gpui_kit::AsyncApp| {
                 while let Some(args) = rx.next().await {
@@ -87,4 +134,52 @@ fn main() {
         }
         cx.activate(true);
     });
+}
+
+/// A GUI program started from a console has none: it writes its command-line output (a usage error, a helper's
+/// answer) to that console once attached to it, and lets it go before the window opens, so that a Ctrl+C typed there
+/// later does not end the IDE. Output redirected to a file or a pipe needs neither.
+#[cfg(windows)]
+mod console {
+    use std::ffi::c_void;
+
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    const STD_HANDLES: [u32; 3] = [-10i32 as u32, -11i32 as u32, -12i32 as u32];
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn AttachConsole(process: u32) -> i32;
+        fn FreeConsole() -> i32;
+        fn GetStdHandle(which: u32) -> *mut c_void;
+        fn SetStdHandle(which: u32, handle: *mut c_void) -> i32;
+    }
+
+    /// The standard handles that had none before the console came.
+    pub struct Attached(Vec<u32>);
+
+    pub fn attach() -> Attached {
+        // SAFETY: plain Win32 calls on the process's own standard handles.
+        unsafe {
+            let unset: Vec<u32> = STD_HANDLES.into_iter().filter(|&h| GetStdHandle(h).is_null()).collect();
+            if !unset.contains(&STD_HANDLES[1]) || AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
+                return Attached(Vec::new());
+            }
+            Attached(unset)
+        }
+    }
+
+    impl Attached {
+        pub fn detach(self) {
+            if self.0.is_empty() {
+                return;
+            }
+            // SAFETY: as in `attach`; the handles the console filled in are cleared again.
+            unsafe {
+                FreeConsole();
+                for h in self.0 {
+                    SetStdHandle(h, std::ptr::null_mut());
+                }
+            }
+        }
+    }
 }

@@ -811,6 +811,7 @@ macro_rules! backend_id {
 
 mod cursor;
 mod pg_read_only;
+mod related;
 pub(crate) use cursor::{Cursors, Key as CursorKey};
 pub(crate) use pg_read_only::validate as validate_pg_read_only;
 

@@ -150,37 +150,12 @@ fn char_range(text: &Rope, range: ide_core::Range) -> lsp_types::Range {
 
 /// `file:` URI of an absolute path; the editor's definition API wants one.
 pub fn uri_of(path: &Path) -> Option<lsp_types::Uri> {
-    let mut uri = String::from("file://");
-    for b in path.to_str()?.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => uri.push(b as char),
-            b => uri.push_str(&format!("%{b:02X}")),
-        }
-    }
-    uri.parse().ok()
+    ide_lsp::path_to_uri_string(path).parse().ok()
 }
 
+/// The path of a `file:` URI, with its drive or share on Windows; another URI stands for itself (a virtual document).
 pub fn path_of(uri: &lsp_types::Uri) -> PathBuf {
-    let raw = uri.path().as_str().as_bytes();
-    let mut bytes = Vec::with_capacity(raw.len());
-    let mut i = 0;
-    while i < raw.len() {
-        let hex = raw
-            .get(i + 1..i + 3)
-            .and_then(|h| std::str::from_utf8(h).ok())
-            .and_then(|h| u8::from_str_radix(h, 16).ok());
-        match (raw[i], hex) {
-            (b'%', Some(b)) => {
-                bytes.push(b);
-                i += 3;
-            }
-            (b, _) => {
-                bytes.push(b);
-                i += 1;
-            }
-        }
-    }
-    PathBuf::from(String::from_utf8_lossy(&bytes).into_owned())
+    ide_lsp::uri_target(uri.as_str()).0
 }
 
 /// Where `range` ends up after the text `start..old_end` was replaced by `start..new_end`.
@@ -520,9 +495,9 @@ impl Provider {
     /// Shows `items` as the diagnostics `source` reports for `path`, as if the host had raised them.
     pub fn publish(&self, path: PathBuf, source: &str, items: Vec<ide_core::Diagnostic>, cx: &mut App) {
         let source = source.to_owned();
-        self.backend.events.update(cx, |_, cx| {
-            cx.emit(BackendEvent::Ide(IdeEvent::Diagnostics { path: path.into(), source, items }))
-        });
+        self.backend
+            .events
+            .update(cx, |_, cx| cx.emit(BackendEvent::Ide(IdeEvent::Diagnostics { path: path.into(), source, items })));
     }
 
     pub fn ask<T, F>(
@@ -610,11 +585,12 @@ fn word_start(text: &Rope, offset: usize) -> usize {
     offset - len
 }
 
-/// Items the server lists twice (same label, details, kind and edit) show once, as the web's `withoutDuplicates`.
+/// Namesakes can carry different imports in their resolve data, even with identical labels and insertions.
 fn without_duplicates(items: &mut Vec<CompletionItem>) {
     let mut seen = std::collections::HashSet::new();
     items.retain(|i| {
-        let key = (i.server, &i.label, &i.label_detail, &i.label_description, &i.detail, i.kind, &i.insert_text);
+        let key =
+            (i.server, &i.label, &i.label_detail, &i.label_description, &i.detail, i.kind, &i.insert_text, &i.data);
         seen.insert(format!("{key:?}{:?}", i.additional_edits))
     });
 }
@@ -860,11 +836,7 @@ fn insertion(item: &CompletionItem, text: &Rope, offset: usize, parens: bool) ->
 /// A row the server sent without a kind still gets an icon: a function when its detail has a signature, else a variable.
 fn fallback_kind(item: &CompletionItem) -> lsp_types::CompletionItemKind {
     let call = item.label_detail.as_deref().into_iter().chain(item.detail.as_deref()).any(|d| d.contains('('));
-    if call {
-        lsp_types::CompletionItemKind::FUNCTION
-    } else {
-        lsp_types::CompletionItemKind::VARIABLE
-    }
+    if call { lsp_types::CompletionItemKind::FUNCTION } else { lsp_types::CompletionItemKind::VARIABLE }
 }
 
 fn lsp_item(
@@ -1081,8 +1053,10 @@ impl CompletionProvider for Provider {
             })
         });
         let parens = self.parens();
-        let docs_on =
-            ide_host::ops::project::settings_get(&self.backend.host, &self.backend.window).editor.completion.show_documentation;
+        let docs_on = ide_host::ops::project::settings_get(&self.backend.host, &self.backend.window)
+            .editor
+            .completion
+            .show_documentation;
         let extras_cell = self.extras.clone();
         let listed_cell = self.listed.clone();
         let (view, config) = (self.view.clone(), self.backend.dirs.config.clone());
@@ -1145,7 +1119,11 @@ impl CompletionProvider for Provider {
                 .map(|(n, i)| {
                     let item = lsp_item(i, &text, offset, n, parens);
                     // Docs the server sent inline have nothing to resolve; they wait for the setting.
-                    if docs_on && i.data.is_none() { item } else { lsp_types::CompletionItem { documentation: None, ..item } }
+                    if docs_on && i.data.is_none() {
+                        item
+                    } else {
+                        lsp_types::CompletionItem { documentation: None, ..item }
+                    }
                 })
                 .collect();
             *extras_cell.0.borrow_mut() = extras;
@@ -1173,7 +1151,8 @@ impl CompletionProvider for Provider {
             ide_host::ops::lsp::lsp_resolve_completion(&host, &w, doc, asked).await
         });
         let (extras, parens) = (self.extras.clone(), self.parens());
-        let completion = ide_host::ops::project::settings_get(&self.backend.host, &self.backend.window).editor.completion;
+        let completion =
+            ide_host::ops::project::settings_get(&self.backend.host, &self.backend.window).editor.completion;
         cx.spawn(async move |cx| {
             let mut resolved = ask.await?;
             if resolved.documentation.is_none() {
@@ -1381,20 +1360,16 @@ impl Provider {
 
     /// Go to Declaration by Rails conventions (`rails.rs`), which ruby-lsp does not know: a callback's method
     /// symbol, a route's controller action. The target and the byte range of the name it was asked on.
-    fn rails_definition(&self, text: &Rope, offset: usize, cx: &App) -> Option<(Location, Range<usize>)> {
-        let path = self.view.upgrade()?.read(cx).path.clone();
-        if path.extension().is_none_or(|e| e != "rb") {
-            return None;
-        }
+    fn rails_definition(path: &Path, text: &Rope, offset: usize) -> Option<(Location, Range<usize>)> {
         let source = text.to_string();
-        let routes = crate::rails::is_routes(&path).is_some();
+        let routes = crate::rails::is_routes(path).is_some();
         let reference = crate::rails::reference_at(&source, offset, routes)?;
         let origin = match &reference {
             crate::rails::Reference::Method { from, to, .. } | crate::rails::Reference::Action { from, to, .. } => {
                 *from..*to
             }
         };
-        let (target, line, _) = crate::rails::declaration(&path, &source, &reference)?;
+        let (target, line, _) = crate::rails::declaration(path, &source, &reference)?;
         let col = std::fs::read_to_string(&target)
             .ok()
             .and_then(|t| t.lines().nth(line as usize).map(|l| (l.len() - l.trim_start().len()) as u32))
@@ -1417,21 +1392,57 @@ impl DefinitionProvider for Provider {
         {
             return Task::ready(Ok(vec![link]));
         }
-        if let Some((location, origin)) = self.rails_definition(text, offset, cx)
-            && let Some(target_uri) = uri_of(&location.path)
+        if let Some(view) = self.view.upgrade()
+            && view.read(cx).path.extension().is_some_and(|e| e == "rb")
         {
-            let to_lsp = |p: Pos| lsp_types::Position::new(p.line, p.col);
-            let range = lsp_types::Range::new(to_lsp(location.range.start), to_lsp(location.range.end));
-            let origin =
-                lsp_types::Range::new(text.offset_to_position(origin.start), text.offset_to_position(origin.end));
-            *self.definitions.borrow_mut() = vec![location];
-            return Task::ready(Ok(vec![lsp_types::LocationLink {
-                origin_selection_range: Some(origin),
-                target_uri,
-                target_range: range,
-                target_selection_range: range,
-            }]));
+            let guard = self.definition.begin(&self.backend.host);
+            let (path, version) = (view.read(cx).path.clone(), view.read(cx).sync_version());
+            let (view, text) = (self.view.clone(), text.clone());
+            let lookup = cx.background_executor().spawn(async move {
+                let found = Self::rails_definition(&path, &text, offset);
+                (path, text, found)
+            });
+            return cx.spawn(async move |cx| {
+                let (path, text, found) = lookup.await;
+                let current = view.read_with(cx, |v, _| {
+                    (v.path == path && v.sync_version() == version).then(|| v.provider()).flatten()
+                });
+                let Ok(Some(provider)) = current else { return Ok(Vec::new()) };
+                if guard.slot.get() != Some(guard.id) {
+                    return Ok(Vec::new());
+                }
+                guard.finish();
+                if let Some((location, origin)) = found
+                    && let Some(target_uri) = uri_of(&location.path)
+                {
+                    let to_lsp = |p: Pos| lsp_types::Position::new(p.line, p.col);
+                    let range = lsp_types::Range::new(to_lsp(location.range.start), to_lsp(location.range.end));
+                    let origin = lsp_types::Range::new(
+                        text.offset_to_position(origin.start),
+                        text.offset_to_position(origin.end),
+                    );
+                    *provider.definitions.borrow_mut() = vec![location];
+                    return Ok(vec![lsp_types::LocationLink {
+                        origin_selection_range: Some(origin),
+                        target_uri,
+                        target_range: range,
+                        target_selection_range: range,
+                    }]);
+                }
+                cx.update(|cx| provider.server_definitions(&text, offset, cx)).await
+            });
         }
+        self.server_definitions(text, offset, cx)
+    }
+}
+
+impl Provider {
+    fn server_definitions(
+        &self,
+        text: &Rope,
+        offset: usize,
+        cx: &mut App,
+    ) -> Task<Result<Vec<lsp_types::LocationLink>>> {
         let (text, pos) = (text.clone(), pos_at(text, offset));
         let python = self.python;
         if let Some(link) = self.go_mod_folder(&text, offset, cx) {
@@ -1495,7 +1506,8 @@ pub enum IntelEvent {
     Pick(String, Vec<(String, PathBuf, Pos)>),
     /// A choice whose rows are made already.
     PickItems(String, Vec<crate::quick::Item>),
-    Diagnostics(PathBuf),
+    /// The producer that just published, or None when only the inspection profile changed.
+    Diagnostics(PathBuf, Option<String>),
     /// Where a symbol is used: shown in the Search window.
     /// Title, places, the caret they were asked from, and the access of each place when the server classified them.
     References(
@@ -1582,7 +1594,7 @@ impl Intel {
         for path in paths {
             let tally = tally_of(&self.diagnostics_for(&path));
             self.tally.insert(path.clone(), tally);
-            cx.emit(IntelEvent::Diagnostics(path));
+            cx.emit(IntelEvent::Diagnostics(path, None));
         }
         cx.notify();
     }
@@ -1638,7 +1650,7 @@ impl Intel {
             let tally = tally_of(&self.diagnostics_for(&path));
             self.tally.insert(path.clone(), tally);
         }
-        cx.emit(IntelEvent::Diagnostics(path));
+        cx.emit(IntelEvent::Diagnostics(path, Some(source.to_owned())));
         cx.notify();
     }
 
@@ -1651,14 +1663,19 @@ impl Intel {
 
     pub fn diagnostics_for(&self, path: &Path) -> Vec<ide_core::Diagnostic> {
         let mut seen = std::collections::HashSet::new();
-        let shown: Vec<ide_core::Diagnostic> = self
-            .diagnostics
+        self.reports(path).map(|(_, d)| d).filter(|d| seen.insert((d.range, d.severity, d.message.clone()))).collect()
+    }
+
+    pub(crate) fn producers(&self, path: &Path) -> impl Iterator<Item = &str> {
+        self.diagnostics.get(path).into_iter().flat_map(|by| by.keys().map(String::as_str))
+    }
+
+    pub(crate) fn reports(&self, path: &Path) -> impl Iterator<Item = (&str, ide_core::Diagnostic)> {
+        self.diagnostics
             .get(path)
             .into_iter()
-            .flat_map(|by| by.iter())
-            .flat_map(|(source, items)| self.shown(source, items))
-            .collect();
-        shown.into_iter().filter(|d| seen.insert((d.range, d.severity, d.message.clone()))).collect()
+            .flatten()
+            .flat_map(|(source, items)| self.shown(source, items).into_iter().map(move |d| (source.as_str(), d)))
     }
 
     /// `items` reported under `source` as the inspection profile shows them.
@@ -1940,11 +1957,20 @@ mod tests {
         call.label_detail = Some("(that: Date)".into());
         let mut plain = bare("x");
         plain.detail = Some("ClosedRange<Date>".into());
-        assert_eq!(super::lsp_item(&call, &Rope::from("a."), 2, 0, true).kind, Some(lsp_types::CompletionItemKind::FUNCTION));
-        assert_eq!(super::lsp_item(&plain, &Rope::from("a."), 2, 0, true).kind, Some(lsp_types::CompletionItemKind::VARIABLE));
+        assert_eq!(
+            super::lsp_item(&call, &Rope::from("a."), 2, 0, true).kind,
+            Some(lsp_types::CompletionItemKind::FUNCTION)
+        );
+        assert_eq!(
+            super::lsp_item(&plain, &Rope::from("a."), 2, 0, true).kind,
+            Some(lsp_types::CompletionItemKind::VARIABLE)
+        );
         let mut kinded = bare("k");
         kinded.kind = Some(ide_lsp::types::CompletionKind::Class);
-        assert_eq!(super::lsp_item(&kinded, &Rope::from("a."), 2, 0, true).kind, Some(lsp_types::CompletionItemKind::CLASS));
+        assert_eq!(
+            super::lsp_item(&kinded, &Rope::from("a."), 2, 0, true).kind,
+            Some(lsp_types::CompletionItemKind::CLASS)
+        );
     }
 
     #[test]
@@ -1956,6 +1982,19 @@ mod tests {
         let mut items = vec![one.clone(), one.clone(), other];
         super::without_duplicates(&mut items);
         assert_eq!(items.len(), 2);
+    }
+
+    #[test]
+    fn namesakes_with_distinct_resolve_data_keep_their_order() {
+        let mut first = bare("Button");
+        first.data = Some(serde_json::json!({"module": "mod_one"}));
+        let mut second = first.clone();
+        second.data = Some(serde_json::json!({"module": "mod_two"}));
+        let mut items = vec![first.clone(), first.clone(), second.clone()];
+        super::without_duplicates(&mut items);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].data, first.data);
+        assert_eq!(items[1].data, second.data);
     }
 
     #[test]
@@ -1995,6 +2034,19 @@ mod tests {
         let uri = uri_of(&path).unwrap();
         assert_eq!(uri.as_str(), "file:///tmp/my%20dir/%D0%BF%D1%80%231.rs");
         assert_eq!(path_of(&uri), path);
+    }
+
+    /// A drive or a share survives the round trip: Go to Definition with one target opens it.
+    #[cfg(windows)]
+    #[test]
+    fn windows_paths_round_trip() {
+        for (path, uri) in
+            [(r"C:\p\a b.rs", "file:///C:/p/a%20b.rs"), (r"\\server\share\p\a.rs", "file://server/share/p/a.rs")]
+        {
+            let got = uri_of(Path::new(path)).unwrap();
+            assert_eq!(got.as_str(), uri);
+            assert_eq!(path_of(&got), Path::new(path));
+        }
     }
 
     #[test]

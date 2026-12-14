@@ -293,9 +293,11 @@ fn the_empty_editor_hints_find_their_shortcuts_with_nothing_focused(cx: &mut Tes
     let label = |rig: &mut Rig, action: &dyn gpui_kit::Action| {
         rig.cx.update(|window, _| ide_gpui::ctxmenu::shortcut(window, action, None))
     };
-    assert_eq!(label(&mut rig, &ide_gpui::quick::RecentFiles).as_deref(), Some("\u{2318}E"));
-    assert_eq!(label(&mut rig, &ide_gpui::quick::NavigationBar).as_deref(), Some("\u{2318}\u{2191}"));
-    assert_eq!(label(&mut rig, &ide_gpui::quick::OpenFile).as_deref(), Some("\u{21E7}\u{2318}O"));
+    let (recent, nav, open_file) =
+        if cfg!(target_os = "macos") { ("⌘E", "⌘↑", "⇧⌘O") } else { ("Ctrl+E", "Alt+Home", "Ctrl+Shift+O") };
+    assert_eq!(label(&mut rig, &ide_gpui::quick::RecentFiles).as_deref(), Some(recent));
+    assert_eq!(label(&mut rig, &ide_gpui::quick::NavigationBar).as_deref(), Some(nav));
+    assert_eq!(label(&mut rig, &ide_gpui::quick::OpenFile).as_deref(), Some(open_file));
 }
 
 fn area<R>(
@@ -435,7 +437,12 @@ fn a_file_deleted_on_disk_closes_its_unmodified_tab(cx: &mut TestAppContext) {
     let gone = rig.project.join(&all[0]);
     std::fs::remove_file(&gone).unwrap();
     let events = rig.ws.read_with(&rig.cx, |w, _| w.backend().events.clone());
-    let event = ide_core::IdeEvent::FsChanged { created: vec![], modified: vec![], removed: vec![gone.into()], ignore_rules: vec![] };
+    let event = ide_core::IdeEvent::FsChanged {
+        created: vec![],
+        modified: vec![],
+        removed: vec![gone.into()],
+        ignore_rules: vec![],
+    };
     rig.cx.update(|_, cx| events.update(cx, |_, cx| cx.emit(ide_gpui::backend::BackendEvent::Ide(event))));
     rig.until("the tab of the deleted file closed", |r| r.tabs() == 1);
     assert_eq!(rig.active_name().as_deref(), Some(all[1].as_str()));
@@ -444,7 +451,12 @@ fn a_file_deleted_on_disk_closes_its_unmodified_tab(cx: &mut TestAppContext) {
 fn fs_removed(rig: &mut Rig, created: &[&PathBuf], removed: &[&PathBuf]) {
     let events = rig.ws.read_with(&rig.cx, |w, _| w.backend().events.clone());
     let list = |v: &[&PathBuf]| v.iter().map(|p| (*p).clone().into()).collect::<Vec<_>>();
-    let event = ide_core::IdeEvent::FsChanged { created: list(created), modified: vec![], removed: list(removed), ignore_rules: vec![] };
+    let event = ide_core::IdeEvent::FsChanged {
+        created: list(created),
+        modified: vec![],
+        removed: list(removed),
+        ignore_rules: vec![],
+    };
     rig.cx.update(|_, cx| events.update(cx, |_, cx| cx.emit(ide_gpui::backend::BackendEvent::Ide(event))));
     rig.cx.run_until_parked();
 }
@@ -501,7 +513,10 @@ fn the_empty_editor_keeps_its_first_hints_in_a_short_window(cx: &mut TestAppCont
     let height = rig.cx.update(|window, _| window.bounds().size.height);
     let area = rig.bounds("empty-editor");
     assert!(first.bottom() <= height, "the first hint {first:?} fits in {height:?}");
-    assert!(first.top() >= area.top() && first.bottom() <= area.bottom(), "the first hint {first:?} is inside {area:?}");
+    assert!(
+        first.top() >= area.top() && first.bottom() <= area.bottom(),
+        "the first hint {first:?} is inside {area:?}"
+    );
 }
 
 #[gpui_kit::test]
@@ -525,4 +540,54 @@ fn a_tab_dragged_slowly_with_the_mouse_onto_another_lands_before_it(cx: &mut Tes
     rig.cx.run_until_parked();
     assert_eq!(names_of(&rig)[0], [all[2].clone(), all[0].clone(), all[1].clone()]);
     assert_eq!(rig.tabs(), 3);
+}
+
+#[gpui_kit::test]
+fn named_context_restores_split_caret_and_keeps_unsaved_tab(cx: &mut TestAppContext) {
+    let files = names(3);
+    let mut rig = rig(cx, &files);
+    rig.open(&files[0]);
+    rig.open(&files[1]);
+    let before = area(&mut rig, |a, _, cx| {
+        a.split(ide_gpui::groups::Dir::Row, true, cx);
+        let view = a.active().unwrap().clone();
+        view.update(cx, |v, cx| v.set_view_state(ide_gpui::session::View { anchor: 1, head: 3, top_line: 0 }, cx));
+        a.snapshot(cx).unwrap()
+    });
+    assert_eq!(rig.groups(), 2);
+    let active = rig.active_name().unwrap();
+    rig.cx.update(|window, cx| {
+        rig.ws.update(cx, |w, cx| w.save_context(window, cx));
+        let overlay = rig.ws.read(cx).overlay().clone();
+        let input = overlay.read(cx).input().unwrap().clone();
+        input.update(cx, |i, cx| i.set_value("review", window, cx));
+        overlay.update(cx, |o, cx| o.choose("Save", window, cx));
+    });
+    rig.cx.run_until_parked();
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.close_all_tabs(window, cx)));
+    rig.open(&files[2]);
+    let dirty = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx).unwrap());
+    let state = dirty.read_with(&rig.cx, |v, _| v.state.clone());
+    rig.cx.update(|window, cx| state.update(cx, |s, cx| s.insert("unsaved", window, cx)));
+    rig.until("the edit", |r| dirty.read_with(&r.cx, |v, _| v.is_dirty()));
+    rig.cx.update(|window, cx| {
+        rig.ws.update(cx, |w, cx| w.pick_context(false, window, cx));
+        let quick = rig.ws.read(cx).quick().clone();
+        assert_eq!(quick.read(cx).items()[0].label, "review");
+        quick.update(cx, |q, cx| q.choose(0, window, cx));
+    });
+    rig.until("the layout", |r| r.tabs() == 3 && r.groups() == 2 && r.active_name().as_ref() == Some(&active));
+    let after = area(&mut rig, |a, _, cx| a.snapshot(cx).unwrap());
+    for (path, view) in &before.files {
+        assert_eq!(after.files[path].head, view.head);
+        assert_eq!(after.files[path].anchor, view.anchor);
+    }
+    assert!(dirty.read_with(&rig.cx, |v, _| v.is_dirty()));
+    assert!(!std::fs::read_to_string(rig.project.join(&files[2])).unwrap().contains("unsaved"));
+
+    // The next manual tab switch must still respect the user's Save on tab switch preference.
+    rig.open(&files[2]);
+    rig.open(&files[0]);
+    rig.until("the manual tab switch to save", |r| !dirty.read_with(&r.cx, |v, _| v.is_dirty()));
+    assert!(std::fs::read_to_string(rig.project.join(&files[2])).unwrap().contains("unsaved"));
 }

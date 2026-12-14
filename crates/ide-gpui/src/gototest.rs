@@ -48,7 +48,9 @@ pub fn is_test_name(name: &str) -> bool {
     match e {
         "go" => stem.ends_with("_test"),
         "py" => stem.starts_with("test_") || stem.ends_with("_test") || stem == "conftest",
-        "rb" => stem.ends_with("_spec") || stem.ends_with("_test") || (stem.starts_with("test_") && stem != "test_helper"),
+        "rb" => {
+            stem.ends_with("_spec") || stem.ends_with("_test") || (stem.starts_with("test_") && stem != "test_helper")
+        }
         _ if JVM.contains(&e) => {
             upper_after_test(stem)
                 || ((stem.ends_with("Test") || stem.ends_with("Tests")) && stem != "Test" && stem != "Tests")
@@ -130,7 +132,7 @@ pub fn new_test_name(name: &str) -> String {
     test_names_for(name).remove(0)
 }
 
-fn rel<'a>(root: &Path, path: &'a Path) -> Option<String> {
+fn rel(root: &Path, path: &Path) -> Option<String> {
     path.strip_prefix(root).ok().map(|p| p.to_string_lossy().replace('\\', "/"))
 }
 
@@ -333,10 +335,10 @@ pub fn choices(
     }
     let tests: Vec<PathBuf> = found.into_iter().filter(|p| is_test_side(root, p, roots)).collect();
     let mut out: Vec<Choice> = Vec::new();
-    if name.ends_with(".rs") {
-        if let Some(line) = rust_test_module_line(text) {
-            out.push(Choice::Open(path.to_path_buf(), Some(line)));
-        }
+    if name.ends_with(".rs")
+        && let Some(line) = rust_test_module_line(text)
+    {
+        out.push(Choice::Open(path.to_path_buf(), Some(line)));
     }
     out.extend(rank(root, roots, path, tests).into_iter().map(|p| Choice::Open(p, None)));
     let create = if name.ends_with(".rs") {
@@ -368,7 +370,7 @@ pub fn choices(
         if ext_of(&name) == "kt" && multiplatform_test(&dir) {
             text = text.replace("import org.junit.jupiter.api.Test", "import kotlin.test.Test");
         }
-        (!file.exists()).then(|| Choice::Create(file, text))
+        (!file.exists()).then_some(Choice::Create(file, text))
     };
     out.extend(create);
     (false, out)

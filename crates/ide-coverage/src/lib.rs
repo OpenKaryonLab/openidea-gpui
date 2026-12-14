@@ -26,6 +26,7 @@ mod jacoco;
 mod lcov;
 mod llvmcov;
 mod plan;
+mod pytest;
 mod simplecov;
 mod xccov;
 
@@ -33,6 +34,7 @@ pub use coveragepy::is_data_file;
 pub use goprofile::{PackageCoverage, packages as go_packages};
 pub use import::{import, import_data};
 pub use plan::prepare;
+pub use pytest::{CoveringTest, TestLines};
 
 use ide_core::{IdeError, IdeResult, IpcPath};
 use ide_run::RunConfig;
@@ -83,6 +85,9 @@ pub struct CoverageSuite {
     pub has_branches: bool,
     /// Sorted by path.
     pub files: Vec<FileCoverage>,
+    /// Only recorded test contexts, scoped to this report.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tests: Vec<CoveringTest>,
 }
 
 /// Where the report of a prepared run will be, and how to read it.
@@ -198,7 +203,7 @@ impl Accumulator {
                 }
             })
             .collect();
-        CoverageSuite { runner: runner.to_owned(), has_branches: self.has_branches, files }
+        CoverageSuite { runner: runner.to_owned(), has_branches: self.has_branches, files, tests: Vec::new() }
     }
 }
 
@@ -250,7 +255,11 @@ pub fn collect(spec: &CoverageReportSpec) -> IdeResult<CoverageSuite> {
                 return Err(IdeError::not_found(format!("exporting the coverage data failed: {text}")));
             }
             let text = read_report(lcov)?;
-            Ok(lcov::parse(&text, cwd).finish(runner))
+            let mut suite = lcov::parse(&text, cwd).finish(runner);
+            if runner == "coverage.py" {
+                pytest::collect(&mut suite, argv, cwd, env);
+            }
+            Ok(suite)
         }
         CoverageReportSpec::LlvmCov { runner, path, root, exclude, previous } => {
             if previous.is_some() && modified(path) == *previous {
@@ -263,7 +272,8 @@ pub fn collect(spec: &CoverageReportSpec) -> IdeResult<CoverageSuite> {
             let real_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
             let real_exclude: Vec<PathBuf> = exclude.iter().filter_map(|e| e.canonicalize().ok()).collect();
             let keep = |file: &Path| {
-                xccov::in_project(file, root, &real_root).filter(|p| !is_excluded(p, root, &real_root, exclude, &real_exclude))
+                xccov::in_project(file, root, &real_root)
+                    .filter(|p| !is_excluded(p, root, &real_root, exclude, &real_exclude))
             };
             Ok(llvmcov::parse(&text, keep)
                 .map_err(|e| IdeError::invalid(format!("unexpected llvm-cov export: {e}")))?
@@ -273,8 +283,8 @@ pub fn collect(spec: &CoverageReportSpec) -> IdeResult<CoverageSuite> {
             if !bundle.exists() {
                 return Err(IdeError::not_found(format!("the run produced no result bundle ({})", bundle.display())));
             }
-            let report = xccov_json(&["--report", "--json"], bundle)?;
-            let archive = xccov_json(&["--archive", "--json"], bundle)?;
+            let report = xccov_json(&["--report", "--json"], bundle, root)?;
+            let archive = xccov_json(&["--archive", "--json"], bundle, root)?;
             Ok(xccov::parse(&report, &archive, root)
                 .map_err(|e| IdeError::invalid(format!("unexpected xccov output: {e}")))?
                 .finish("xccov"))
@@ -295,10 +305,13 @@ fn is_excluded(p: &Path, root: &Path, real_root: &Path, exclude: &[IpcPath], rea
 }
 
 /// `xcrun xccov view <args> <bundle>`'s output.
-fn xccov_json(args: &[&str], bundle: &Path) -> IdeResult<String> {
-    let out = ide_core::process::prepare(Command::new("xcrun").args(["xccov", "view"]).args(args).arg(bundle))
-        .output()
-        .map_err(|e| IdeError::unavailable(format!("cannot run xcrun xccov: {e}")))?;
+fn xccov_json(args: &[&str], bundle: &Path, root: &Path) -> IdeResult<String> {
+    // Use the project's selected Xcode, just as xcodebuild and xcresulttool do.
+    let out = ide_core::process::prepare(
+        Command::new("xcrun").current_dir(root).args(["xccov", "view"]).args(args).arg(bundle),
+    )
+    .output()
+    .map_err(|e| IdeError::unavailable(format!("cannot run xcrun xccov: {e}")))?;
     if !out.status.success() {
         let text = ide_core::output_encoding::decode_tool_output(&out.stderr).trim().to_owned();
         return Err(IdeError::not_found(format!("the result bundle has no coverage data: {text}")));

@@ -12,6 +12,34 @@ fn bound(cx: &mut TestAppContext, key: &'static str, contexts: &[&'static str]) 
     })
 }
 
+#[cfg(not(target_os = "macos"))]
+#[gpui_kit::test]
+fn ctrl_shortcuts_keep_terminal_control_keys_and_bookmarks(cx: &mut TestAppContext) {
+    for (key, action) in [
+        ("ctrl-s", "SaveAll"),
+        ("ctrl-w", "CloseTab"),
+        ("ctrl-shift-o", "OpenFile"),
+        ("ctrl-e", "RecentFiles"),
+        ("alt-home", "NavigationBar"),
+        ("ctrl-alt-shift-o", "OpenFolder"),
+        ("ctrl-shift-a", "SearchActions"),
+        ("ctrl-shift-f", "FindInFiles"),
+    ] {
+        assert!(bound(cx, key, &["Workspace"]).is_some_and(|n| n.ends_with(action)), "{key}");
+    }
+    for (key, action) in [
+        ("ctrl-f", "FindInFile"),
+        ("ctrl-/", "CommentLine"),
+        ("alt-shift-insert", "ToggleColumnMode"),
+        ("ctrl-shift-8", "ToggleMnemonic8"),
+    ] {
+        assert!(bound(cx, key, &["Workspace", "Input mode=editor"]).is_some_and(|n| n.ends_with(action)), "{key}");
+    }
+    for key in ["ctrl-s", "ctrl-w", "ctrl-f", "ctrl-e"] {
+        assert_eq!(bound(cx, key, &["Workspace", "Terminal"]), None, "{key} in a terminal");
+    }
+}
+
 #[gpui_kit::test]
 fn rerun_debug_is_bound_in_the_debug_panel_only(cx: &mut TestAppContext) {
     assert!(bound(cx, "cmd-r", &["Workspace", "DebugPanel"]).is_some_and(|n| n.ends_with("RerunDebug")));
@@ -23,6 +51,15 @@ fn rerun_debug_is_bound_in_the_debug_panel_only(cx: &mut TestAppContext) {
 fn a_terminal_keeps_the_keys_of_the_hierarchy_and_the_bookmarks(cx: &mut TestAppContext) {
     for key in ["ctrl-h", "ctrl-alt-h", "f3", "alt-f3", "ctrl-0", "ctrl-5", "ctrl-shift-9"] {
         assert!(bound(cx, key, &["Workspace"]).is_some(), "{key} in the workspace");
+        assert_eq!(bound(cx, key, &["Workspace", "Terminal"]), None, "{key} in a terminal");
+    }
+}
+
+/// Ctrl+Left and Ctrl+Right switch editor tabs, but in a shell they move by word.
+#[gpui_kit::test]
+fn a_terminal_keeps_ctrl_left_and_right_for_its_word_motion(cx: &mut TestAppContext) {
+    for key in ["ctrl-left", "ctrl-right"] {
+        assert!(bound(cx, key, &["Workspace"]).is_some_and(|n| n.ends_with("Tab")), "{key} in the workspace");
         assert_eq!(bound(cx, key, &["Workspace", "Terminal"]), None, "{key} in a terminal");
     }
 }
@@ -67,4 +104,25 @@ fn execute_selection_in_irb_console_is_bound_in_ruby_editors_only(cx: &mut TestA
     let ruby = ["Workspace", "RubyEditor", "Input mode=editor"];
     assert_eq!(bound(cx, "alt-shift-e", &plain), None);
     assert!(bound(cx, "alt-shift-e", &ruby).is_some_and(|n| n.ends_with("ExecuteSelectionInIrbConsole")));
+}
+
+#[cfg(not(target_os = "macos"))]
+#[gpui_kit::test]
+fn ctrl_f2_stops_the_run_and_the_debugger_and_is_the_key_menus_show(cx: &mut TestAppContext) {
+    use gpui_kit::Action;
+    let ctrl_f2 = Keystroke::parse("ctrl-f2").unwrap();
+    let (stops, shown) = cx.update(|cx| {
+        ide_gpui::keymap::bind(cx);
+        let keymap = cx.key_bindings();
+        let keymap = keymap.borrow();
+        let (found, _) =
+            keymap.bindings_for_input(std::slice::from_ref(&ctrl_f2), &[KeyContext::parse("Workspace").unwrap()]);
+        let stops: Vec<String> =
+            found.iter().map(|b| b.action().name().rsplit("::").next().unwrap().to_owned()).collect();
+        let first =
+            |action: &dyn Action| keymap.bindings_for_action(action).next().map(|b| b.keystrokes()[0].inner().clone());
+        (stops, [first(&ide_gpui::menus::StopSelected), first(&ide_gpui::debug::StopDebug)])
+    });
+    assert!(stops.contains(&"StopSelected".to_owned()) && stops.contains(&"StopDebug".to_owned()), "{stops:?}");
+    assert_eq!(shown, [Some(ctrl_f2.clone()), Some(ctrl_f2)]);
 }

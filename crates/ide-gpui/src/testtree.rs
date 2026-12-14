@@ -8,6 +8,7 @@
 use crate::icons;
 use crate::jsrecords;
 use crate::links::FileTarget;
+use crate::targets::JsTestRunner;
 use crate::theme::{self, metrics};
 use futures::StreamExt as _;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
@@ -34,6 +35,7 @@ pub enum Status {
 #[derive(Clone, Debug)]
 pub enum Event {
     Result { path: Vec<String>, status: Status, ms: Option<f64> },
+    SnapshotFailure { path: Vec<String> },
     Location { path: Vec<String>, target: FileTarget },
     Output { path: Vec<String>, line: String },
     Summary { passed: u32, failed: u32, skipped: u32, ms: Option<f64> },
@@ -53,6 +55,7 @@ pub struct Node {
 #[derive(Default)]
 pub struct Results {
     nodes: Vec<Node>,
+    snapshot_failures: std::collections::BTreeMap<String, Vec<Vec<String>>>,
     roots: Vec<usize>,
     index: HashMap<Vec<String>, usize>,
     summary: Option<(u32, u32, u32, Option<f64>)>,
@@ -113,6 +116,15 @@ impl Results {
                 Event::Location { path, target } => {
                     let n = self.node(&path);
                     self.nodes[n].location.get_or_insert(target);
+                }
+                Event::SnapshotFailure { path } => {
+                    if let [file, _, ..] = path.as_slice()
+                        && !file.is_empty()
+                        && !file.starts_with('-')
+                        && Path::new(file).components().all(|c| matches!(c, std::path::Component::Normal(_)))
+                    {
+                        self.snapshot_failures.entry(file.clone()).or_default().push(path);
+                    }
                 }
                 Event::Output { path, line } => {
                     let n = self.node(&path);
@@ -224,6 +236,41 @@ impl Results {
             .collect()
     }
 
+    /// Each file gets its own name filter so tests with the same titles in other files keep their snapshots. Vitest
+    /// selects files by part of their path (case aside), so a file whose path is part of another's of the run (`a.test.ts`
+    /// of `data.test.ts`) is refused: that file's snapshots would change too.
+    fn snapshot_runs(&self, config: &RunConfig) -> Result<std::collections::VecDeque<RunConfig>, String> {
+        let Some(report) = js_report(config).filter(|_| self.finished && !self.snapshot_failures.is_empty()) else {
+            return Ok(Default::default());
+        };
+        if report != jsrecords::JEST_REPORT {
+            let files: Vec<String> = self.roots.iter().filter_map(|&r| self.nodes[r].path.first()).cloned().collect();
+            for failed in self.snapshot_failures.keys() {
+                let part = failed.to_lowercase();
+                let others: Vec<&str> = files
+                    .iter()
+                    .filter(|f| *f != failed && f.to_lowercase().contains(&part))
+                    .map(String::as_str)
+                    .collect();
+                if !others.is_empty() {
+                    return Err(format!(
+                        "Snapshots were not updated: Vitest selects test files by part of their path, so updating {failed} \
+                         would also update {}.",
+                        others.join(", ")
+                    ));
+                }
+            }
+        }
+        Ok(self
+            .snapshot_failures
+            .values()
+            .filter_map(|paths| {
+                let failed: Vec<&Vec<String>> = paths.iter().filter(|p| !p.is_empty()).collect();
+                Some(RunConfig { args: js_file_args(config, &failed)?, ..config.clone() })
+            })
+            .collect())
+    }
+
     /// Visible rows in tree order: (node, depth). Groups hide when none of their tests pass the filters.
     pub fn rows(&self, show_passed: bool, show_ignored: bool, collapsed: &HashSet<usize>) -> Vec<(usize, usize)> {
         fn keep(r: &Results, i: usize, sp: bool, si: bool) -> bool {
@@ -310,8 +357,7 @@ static NEXTEST: LazyLock<Regex> = LazyLock::new(|| {
 });
 /// nextest's last line: `Summary [   0.032s] 9 tests run: 8 passed, 1 failed, 1 skipped`.
 static NEXTEST_SUMMARY: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\s*Summary \[\s*([\d.]+)s\]\s+\d+ tests? run: (\d+) passed(?:.*?(\d+) failed)?")
-        .unwrap()
+    Regex::new(r"^\s*Summary \[\s*([\d.]+)s\]\s+\d+ tests? run: (\d+) passed(?:.*?(\d+) failed)?").unwrap()
 });
 pub(crate) static ANSI: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[[0-9;]*[A-Za-z]").unwrap());
 
@@ -448,6 +494,7 @@ pub enum Framework {
     Records,
     Ruby,
     Swift,
+    Xcode,
     Cpp(crate::cpptests::CppFramework),
 }
 
@@ -467,6 +514,9 @@ pub fn framework_of(config: &RunConfig) -> Option<Framework> {
         .chain(config.args.iter().map(String::as_str))
         .collect::<Vec<_>>()
         .join(" ");
+    if config.kind == "xcode-test" {
+        return Some(Framework::Xcode);
+    }
     if crate::swifttest::is_test_run(config) {
         return Some(Framework::Swift);
     }
@@ -597,41 +647,16 @@ pub fn recognised(config: &RunConfig) -> bool {
     }
 }
 
-/// Jest or Vitest, whose results come from its own JSON report.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum JsTool {
-    Jest,
-    Vitest,
-}
-
-impl JsTool {
-    fn named(name: &str) -> Option<Self> {
-        match name {
-            "jest" => Some(Self::Jest),
-            "vitest" => Some(Self::Vitest),
-            _ => None,
-        }
-    }
-
-    /// What starts its JSON report line on stdout, which the console hides.
-    pub fn report_mark(self) -> &'static str {
-        match self {
-            Self::Jest => jsrecords::JEST_REPORT,
-            Self::Vitest => jsrecords::VITEST_REPORT,
-        }
-    }
-}
-
-/// The runner of a Jest or Vitest run that prints its JSON report ([`with_js_report`]).
-pub fn js_report(config: &RunConfig) -> Option<JsTool> {
+/// What starts the runner's JSON report line on stdout, which the console hides ([`with_js_report`]).
+pub fn js_report(config: &RunConfig) -> Option<&'static str> {
     if framework_of(config) != Some(Framework::Js) {
         return None;
     }
     let args = || config.args.iter().map(String::as_str);
     if args().any(|a| a == "--json") {
-        Some(JsTool::Jest)
+        Some(jsrecords::JEST_REPORT)
     } else if args().any(|a| a == "--reporter=json") {
-        Some(JsTool::Vitest)
+        Some(jsrecords::VITEST_REPORT)
     } else {
         None
     }
@@ -639,35 +664,32 @@ pub fn js_report(config: &RunConfig) -> Option<JsTool> {
 
 /// The Jest or Vitest a JS run starts: the gutter's runner, `npx jest …`, or a `package.json` script that is the
 /// runner alone (`jest`, `OPENIDEA_FAIL=1 vitest run`), read from the package in the run's folder.
-fn js_tool(config: &RunConfig, root: Option<&std::path::Path>) -> Option<JsTool> {
-    if let Some(tool) = config.extras.test_runner.as_deref().and_then(JsTool::named) {
-        return Some(tool);
+fn js_runner(config: &RunConfig, root: Option<&Path>) -> Option<JsTestRunner> {
+    if let Some(name) = config.extras.test_runner.as_deref() {
+        return JsTestRunner::named(name);
     }
     let program = std::path::Path::new(&config.command).file_stem()?.to_string_lossy().into_owned();
     let mut args = config.args.iter().map(String::as_str);
     let script = match program.as_str() {
-        "npx" | "bunx" => return JsTool::named(args.next()?),
+        "npx" | "bunx" => return JsTestRunner::named(args.next()?),
         "pnpm" | "yarn" if config.args.first().is_some_and(|a| a == "exec") => {
-            return JsTool::named(config.args.get(1)?);
+            return JsTestRunner::named(config.args.get(1)?);
         }
         "npm" | "pnpm" | "yarn" | "bun" => match args.next()? {
             "run" | "run-script" => args.next()?,
             "test" | "t" if program != "bun" => "test",
             _ => return None,
         },
-        other => return JsTool::named(other),
+        other => return JsTestRunner::named(other),
     };
     let dir = run_dir(config.cwd.as_deref(), root)?;
     let json: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("package.json")).ok()?).ok()?;
-    let line = json["scripts"][script].as_str()?;
-    // Arguments after `--` reach the last command of a script: only a script that is the runner alone takes them.
-    if line.contains(['&', '|', ';', '<', '>', '`', '(']) {
+    let script = json["scripts"][script].as_str()?;
+    // Only a single invocation can receive the reporter options safely.
+    if script.contains(['&', '|', ';', '<', '>', '`', '(', '\n', '\r']) {
         return None;
     }
-    let runner = line
-        .split_whitespace()
-        .find(|t| !t.contains('=') && !matches!(*t, "cross-env" | "npx" | "pnpm" | "yarn" | "bunx" | "exec"))?;
-    JsTool::named(runner.rsplit('/').next()?)
+    crate::targets::script_runner(script)
 }
 
 /// A Jest or Vitest run prints its own JSON report on stdout for the test tree, the console keeping its usual output:
@@ -677,10 +699,10 @@ pub fn with_js_report(mut config: RunConfig, root: Option<&std::path::Path>) -> 
     if framework_of(&config) != Some(Framework::Js) || js_report(&config).is_some() {
         return config;
     }
-    let extra: &[&str] = match js_tool(&config, root) {
-        Some(JsTool::Jest) => &["--json", "--testLocationInResults"],
-        Some(JsTool::Vitest) => &["--reporter=default", "--reporter=json"],
-        None => return config,
+    let extra: &[&str] = match js_runner(&config, root) {
+        Some(JsTestRunner::Jest) => &["--json", "--testLocationInResults"],
+        Some(JsTestRunner::Vitest) => &["--reporter=default", "--reporter=json"],
+        _ => return config,
     };
     config.args = append_script_args(&config.command, &config.args, extra.iter().map(|a| (*a).to_owned()).collect());
     config
@@ -735,6 +757,7 @@ pub fn parser_in(config: &RunConfig, dir: Option<PathBuf>) -> Box<dyn LineParser
         Some(Framework::NodeTest | Framework::Mocha | Framework::Jasmine) => Box::<jsrecords::RecordsParser>::default(),
         Some(Framework::Records) => Box::<crate::python::RecordsParser>::default(),
         Some(Framework::Ruby) => Box::<RubyParser>::default(),
+        Some(Framework::Xcode) => Box::new(crate::run::xcresult::Console),
         Some(Framework::Swift) => Box::new(crate::swifttest::TestParser::new(dir)),
         Some(Framework::Cpp(f)) => crate::cpptests::parser(f),
         _ => Box::<CargoParser>::default(),
@@ -1481,11 +1504,30 @@ fn seconds_ms(d: Option<f64>) -> Option<f64> {
 const MAX_RECORD: usize = 1 << 20;
 const MAX_PATH_DEPTH: usize = 64;
 
-fn from_record(json: &str) -> Vec<Event> {
-    if json.len() > MAX_RECORD {
-        return Vec::new();
-    }
-    let Ok(r) = serde_json::from_str::<Record>(json) else { return Vec::new() };
+/// Only a supported record at the end of a line consumes the marker and its newline.
+/// Programs can also print the marker literally.
+fn ruby_record(line: &str) -> Option<(usize, Record)> {
+    line.match_indices(RECORD_MARK).find_map(|(at, _)| {
+        let json = &line[at + RECORD_MARK.len()..];
+        if json.len() > MAX_RECORD {
+            return None;
+        }
+        let r: Record = serde_json::from_str(json).ok()?;
+        let path = match &r.p {
+            Some(p) => !p.is_empty() && p.len() <= MAX_PATH_DEPTH,
+            None => r.c.is_some() && r.n.is_some(),
+        };
+        let valid = match r.t.as_str() {
+            "summary" => r.runs.is_some() || r.passed.is_some(),
+            "group" | "start" => path,
+            "result" => path && r.s.is_some(),
+            _ => false,
+        };
+        valid.then_some((at, r))
+    })
+}
+
+fn from_record(r: Record) -> Vec<Event> {
     if r.t == "summary" {
         let failed = r.failures.unwrap_or(0).saturating_add(r.errors.unwrap_or(0));
         let skipped = r.skips.unwrap_or(0);
@@ -1530,55 +1572,43 @@ fn from_record(json: &str) -> Vec<Event> {
 /// (Minitest's progress dot) is all the console shows of it. Output arrives in chunks, which may split a record.
 #[derive(Default)]
 pub struct RecordFilter {
-    /// Inside a record: drop everything up to its newline.
-    skipping: bool,
-    /// The end of the last chunk, which may be the start of a marker.
+    /// A possible marker or record split across chunks.
     held: String,
 }
 
 impl RecordFilter {
     pub fn filter(&mut self, text: &str) -> String {
-        let mut rest = std::mem::take(&mut self.held);
-        rest.push_str(text);
         let mut out = String::new();
-        let mut s = rest.as_str();
-        loop {
-            if self.skipping {
-                match s.find('\n') {
-                    Some(at) => {
-                        self.skipping = false;
-                        s = &s[at + 1..];
-                    }
-                    None => return out,
-                }
+        for part in text.split_inclusive('\n') {
+            self.held.push_str(part);
+            if part.ends_with('\n') {
+                let end = ruby_record(&self.held).map_or(self.held.len(), |(at, _)| at);
+                out.push_str(&self.held[..end]);
+                self.held.clear();
+                continue;
             }
-            match s.find(RECORD_MARK) {
-                Some(at) => {
-                    out.push_str(&s[..at]);
-                    self.skipping = true;
-                    s = &s[at + RECORD_MARK.len()..];
-                }
-                None => {
-                    // Keep back a tail that could be the start of a marker the next chunk completes.
-                    let keep = (1..RECORD_MARK.len())
-                        .rev()
-                        .find(|&n| {
-                            s.len() >= n
-                                && s.is_char_boundary(s.len() - n)
-                                && RECORD_MARK.starts_with(&s[s.len() - n..])
-                        })
-                        .unwrap_or(0);
-                    out.push_str(&s[..s.len() - keep]);
-                    self.held = s[s.len() - keep..].to_owned();
-                    return out;
-                }
+            if self.held.len() > MAX_LINE {
+                out.push_str(&self.held);
+                self.held.clear();
+                continue;
             }
+            let at = self.held.find(RECORD_MARK).unwrap_or_else(|| {
+                let keep = (1..RECORD_MARK.len()).rev().find(|&n| self.held.ends_with(&RECORD_MARK[..n]));
+                self.held.len() - keep.unwrap_or(0)
+            });
+            out.push_str(&self.held[..at]);
+            self.held.drain(..at);
         }
+        out
     }
 
-    /// What is held back when the output ends.
+    /// A final marker prefix without a record is ordinary console output.
     pub fn flush(&mut self) -> String {
-        if self.skipping { String::new() } else { std::mem::take(&mut self.held) }
+        let mut rest = std::mem::take(&mut self.held);
+        if let Some((at, _)) = ruby_record(&rest) {
+            rest.truncate(at);
+        }
+        rest
     }
 }
 
@@ -1601,9 +1631,13 @@ pub struct RubyParser {
 
 impl LineParser for RubyParser {
     fn feed(&mut self, line: &str) -> Vec<Event> {
-        if let Some(at) = line.find(RECORD_MARK) {
+        self.feed_from(false, line)
+    }
+
+    fn feed_from(&mut self, stderr: bool, line: &str) -> Vec<Event> {
+        if !stderr && let Some((_, record)) = ruby_record(line) {
             self.records = true;
-            return from_record(&line[at + RECORD_MARK.len()..]);
+            return from_record(record);
         }
         let mut events = Vec::new();
         if self.records {
@@ -1800,6 +1834,7 @@ fn rerun_failed_once(
         Framework::Jasmine => jasmine_args(config, &failed)?,
         Framework::Records => crate::python::rerun_args(&config.args, &failed)?,
         Framework::Ruby => ruby_args(config, &failed)?,
+        Framework::Xcode => crate::run::xcresult::rerun_args(&config.args, &failed)?,
         Framework::Swift => crate::swifttest::rerun_args(&config.args, &failed)?,
         Framework::Cpp(f) => crate::cpptests::rerun_args(f, &config.args, &failed)?,
     };
@@ -2008,14 +2043,10 @@ fn jvm_args(
 }
 
 fn js_args(config: &RunConfig, failed: &[&Vec<String>]) -> Option<Vec<String>> {
-    let files = unique(failed.iter().map(|p| p[0].clone()));
-    let names = unique(failed.iter().filter(|p| p.len() > 1).map(|p| p[1..].join(" ")));
-    if files.is_empty() {
-        return None;
-    }
+    let (mut extra, names) = files_and_names(failed)?;
     let dashes = config.args.iter().position(|a| a == "--");
     let flags = ["-t", "--testNamePattern"];
-    let mut args = match dashes {
+    let args = match dashes {
         None => drop_flag(&config.args, &flags),
         Some(i) => config.args[..i]
             .iter()
@@ -2024,21 +2055,105 @@ fn js_args(config: &RunConfig, failed: &[&Vec<String>]) -> Option<Vec<String>> {
             .chain(drop_flag(&config.args[i + 1..], &flags))
             .collect(),
     };
-    let base =
-        std::path::Path::new(&config.command).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let script = matches!(base.as_str(), "npm" | "pnpm")
-        || (matches!(base.as_str(), "yarn" | "bun") && args.first().is_some_and(|a| a == "run"));
-    if script && dashes.is_none() {
-        args.push("--".into());
-    }
-    args.extend(files);
+    extra.retain(|file| !args.contains(file));
     if !names.is_empty() {
-        args.extend([
-            "-t".to_owned(),
-            format!("^(?:{})$", names.iter().map(|n| escape_regex(n)).collect::<Vec<_>>().join("|")),
-        ]);
+        extra.extend(["-t".to_owned(), format!("^(?:{})$", any_of(&names))]);
     }
-    Some(args)
+    Some(append_script_args(&config.command, &args, extra))
+}
+
+/// Jest 30's options that take a value (`jest --help`), aliases included.
+const JEST_VALUE_FLAGS: &str = "-c --config -w --maxWorkers -t --testNamePattern --env --testEnvironment --cacheDirectory \
+    --changedSince --collectCoverageFrom --coverageDirectory --coverageProvider --coverageThreshold --filter \
+    --globalSetup --globalTeardown --globals --haste --maxConcurrency --moduleNameMapper --notifyMode \
+    --openHandlesTimeout --outputFile --preset --prettierPath --resolver --rootDir --runner --seed --shard \
+    --testEnvironmentOptions --testFailureExitCode --testResultsProcessor --testRunner --testSequencer --testTimeout \
+    --transform --workerGracefulExitTimeout";
+
+/// Jest's array options, which take every argument up to the next option.
+const JEST_ARRAY_FLAGS: &str = "--coveragePathIgnorePatterns --coverageReporters --ignoreProjects --moduleDirectories \
+    --moduleFileExtensions --modulePathIgnorePatterns --modulePaths --projects --reporters --roots --selectProjects \
+    --setupFiles --setupFilesAfterEnv --snapshotSerializers --testMatch --testPathIgnorePatterns --testPathPatterns \
+    --testRegex --transformIgnorePatterns --unmockedModulePathPatterns --watchPathIgnorePatterns";
+
+/// Vitest 5's options that take a value (`vitest --help`), optional ones (`--changed [since]`) and nested ones included.
+const VITEST_VALUE_FLAGS: &str = "-c -p -r -t -u --api --attachmentsDir --bail --browser --changed --config \
+    --configLoader --diff --dir --environment --exclude --execArgv --experimental --fsModuleCachePath --hookTimeout \
+    --inspect --inspectBrk --listTags --maxConcurrency --maxWorkers --mergeReports --mode --outputFile --pool --project \
+    --repeats --reporter --retry --root --sequence --shard --silent --slowTestThreshold --tagsFilter --teardownTimeout \
+    --testNamePattern --testTimeout --update --vmMemoryLimit --browser.connectTimeout --browser.detailsPanelPosition \
+    --browser.locators --browser.name --browser.trace --browser.traceView.mode --coverage.changed \
+    --coverage.customProviderModule --coverage.exclude --coverage.htmlDir --coverage.ignoreClassMethods \
+    --coverage.include --coverage.processingConcurrency --coverage.provider --coverage.reporter \
+    --coverage.reportsDirectory --coverage.thresholds.autoUpdate --coverage.thresholds.branches \
+    --coverage.thresholds.functions --coverage.thresholds.lines --coverage.thresholds.perFile \
+    --coverage.thresholds.statements --coverage.watermarks.branches --coverage.watermarks.functions \
+    --coverage.watermarks.lines --coverage.watermarks.statements --diff.aAnnotation --diff.aIndicator \
+    --diff.bAnnotation --diff.bIndicator --diff.commonIndicator --diff.contextLines \
+    --diff.emptyFirstOrLastLinePlaceholder --diff.maxDepth --diff.truncateAnnotation --diff.truncateThreshold \
+    --expect.poll.interval --expect.poll.timeout --experimental.importDurations.limit \
+    --experimental.importDurations.print --experimental.importDurations.thresholds.danger \
+    --experimental.importDurations.thresholds.warn --experimental.vcsProvider --retry.condition --retry.count \
+    --retry.delay --sequence.hooks --sequence.seed --sequence.setupFiles --typecheck.checker --typecheck.spawnTimeout \
+    --typecheck.tsconfig";
+
+/// Whether `arg` is one of `flags`, spelled in camelCase or kebab-case as both runners take.
+fn js_flag_in(flags: &str, arg: &str) -> bool {
+    let name = arg.trim_start_matches('-');
+    let mut camel = arg[..arg.len() - name.len()].to_owned();
+    let mut upper = false;
+    for c in name.chars() {
+        match c {
+            '-' => upper = true,
+            c if upper => {
+                camel.extend(c.to_uppercase());
+                upper = false;
+            }
+            c => camel.push(c),
+        }
+    }
+    flags.split_ascii_whitespace().any(|f| f == camel)
+}
+
+/// [`js_args`] for the failed tests of one file alone, as `-u` needs: the run's own file filters would add their
+/// files (the filters are alternatives), so they go, and Jest takes the file as an exact path. Vitest has no exact
+/// form: it matches the path, folders included, as part of the file's path.
+fn js_file_args(config: &RunConfig, failed: &[&Vec<String>]) -> Option<Vec<String>> {
+    let (files, names) = files_and_names(failed)?;
+    let jest = js_report(config)? == jsrecords::JEST_REPORT;
+    let args = &config.args;
+    let first = |n: usize| args.get(n).map(String::as_str);
+    let mut start = match args.iter().position(|a| a == "--") {
+        Some(i) => i + 1,
+        None => match std::path::Path::new(&config.command).file_stem().and_then(|s| s.to_str()) {
+            Some("npx" | "bunx") => 1,
+            Some("pnpm" | "yarn") if first(0) == Some("exec") => 2,
+            Some("npm" | "pnpm" | "yarn" | "bun") if matches!(first(0), Some("run" | "run-script")) => 2,
+            Some("npm" | "pnpm" | "yarn" | "bun") => 1,
+            _ => 0,
+        },
+    };
+    if !jest && matches!(first(start), Some("run" | "watch" | "dev" | "related" | "bench")) {
+        start += 1;
+    }
+    let start = start.min(args.len());
+    let (values, arrays) = if jest { (JEST_VALUE_FLAGS, JEST_ARRAY_FLAGS) } else { (VITEST_VALUE_FLAGS, "") };
+    let (mut value, mut array) = (false, false);
+    let options = drop_flag(&args[start..], &["-t", "--testNamePattern", "--testPathPattern", "--testPathPatterns"])
+        .into_iter()
+        .filter(|a| {
+            if a.starts_with('-') {
+                (value, array) = (js_flag_in(values, a), js_flag_in(arrays, a));
+                return true;
+            }
+            std::mem::take(&mut value) || array
+        });
+    let kept: Vec<String> = args[..start].iter().cloned().chain(options).collect();
+    let mut extra: Vec<String> = jest.then(|| "--runTestsByPath".to_owned()).into_iter().chain(files).collect();
+    if !names.is_empty() {
+        extra.extend(["-t".to_owned(), format!("^(?:{})$", any_of(&names))]);
+    }
+    Some(append_script_args(&config.command, &kept, extra))
 }
 
 /// The files of `failed` (records start with the file) and the full names of its tests (describe chain and name).
@@ -2055,7 +2170,8 @@ fn any_of(names: &[String]) -> String {
 /// `args` with `extra` appended, after `--` when `command` runs a `package.json` script (`npm run test -- …`).
 fn append_script_args(command: &str, args: &[String], extra: Vec<String>) -> Vec<String> {
     let base = std::path::Path::new(command).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let script = matches!(base.as_str(), "npm" | "pnpm")
+    let script = base == "npm"
+        || (base == "pnpm" && args.first().is_none_or(|a| a != "exec"))
         || (matches!(base.as_str(), "yarn" | "bun") && args.first().is_some_and(|a| a == "run"));
     let mut out = args.to_vec();
     if script && !args.iter().any(|a| a == "--") {
@@ -2254,6 +2370,13 @@ impl Shared {
         self.push_from(false, text)
     }
 
+    /// A complete event-file record, separate from either output stream's unfinished line.
+    #[cfg(any(windows, test))]
+    pub(crate) fn push_record(&mut self, line: &str) {
+        self.results.apply(self.parser.feed(line));
+        self.wake.unbounded_send(()).ok();
+    }
+
     pub fn push_from(&mut self, stderr: bool, text: &str) {
         let s = usize::from(stderr);
         let text = ANSI.replace_all(text, "");
@@ -2278,6 +2401,17 @@ impl Shared {
         }
         self.results.apply(events);
         self.wake.unbounded_send(()).ok();
+    }
+
+    /// Flush libtest's last line and keep its results for the following rustdoc process.
+    pub(crate) fn continue_cargo(&mut self, exit: i32) {
+        self.finish(Some(exit));
+        self.results.finished = false;
+        let (passed, failed, skipped, ms) = self.results.summary.unwrap_or_default();
+        self.parser = Box::new(CargoParser {
+            totals: (passed, failed, skipped, ms.unwrap_or_default()),
+            ..CargoParser::default()
+        });
     }
 
     pub fn finish(&mut self, code: Option<i32>) {
@@ -2355,11 +2489,12 @@ impl Shared {
     }
 }
 
-actions!(testtree, [ExpandAll, CollapseAll]);
+actions!(testtree, [ExpandAll, CollapseAll, UpdateSnapshots]);
 
 pub enum TestEvt {
     Jump(FileTarget),
     RerunFailed,
+    UpdateSnapshots,
     Selected,
 }
 
@@ -2412,6 +2547,10 @@ impl TestPanel {
 
     pub fn failed(&self) -> Vec<Vec<String>> {
         self.feed.lock().unwrap().results.failed_paths()
+    }
+
+    pub(crate) fn snapshot_runs(&self, config: &RunConfig) -> Result<std::collections::VecDeque<RunConfig>, String> {
+        self.feed.lock().unwrap().results.snapshot_runs(config)
     }
 
     /// The classes the run's reports show to be Kotest specs.
@@ -2512,10 +2651,10 @@ impl TestPanel {
 impl Render for TestPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = *theme::palette(cx);
-        let (counts, total, rows, failed_any) = {
+        let (counts, total, rows, failed_any, snapshots, running) = {
             let r = &self.feed.lock().unwrap().results;
             let rows = r.rows(self.show_passed, self.show_ignored, &self.collapsed);
-            (r.counts(), r.total_ms(), rows, !r.failed_paths().is_empty())
+            (r.counts(), r.total_ms(), rows, !r.failed_paths().is_empty(), !r.snapshot_failures.is_empty(), !r.finished)
         };
         let outcome = if counts.failed > 0 {
             Some(Status::Failed)
@@ -2526,7 +2665,6 @@ impl Render for TestPanel {
         } else {
             None
         };
-        let running = !self.feed.lock().unwrap().results.finished;
         let count =
             |n: u32, text: &str, color: Hsla| (n > 0).then(|| div().text_color(color).child(format!("{n} {text}")));
         let status_bar = div()
@@ -2578,6 +2716,12 @@ impl Render for TestPanel {
                         d.on_click(cx.listener(|_, _, _, cx| cx.emit(TestEvt::RerunFailed)))
                     }),
             )
+            .when(snapshots && !running, |d| {
+                d.child(
+                    button("tests-update-snapshots", "refresh", "Update Snapshots", false, true, cx)
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(TestEvt::UpdateSnapshots))),
+                )
+            })
             .child(button("tests-show-passed", "show-passed", "Show Passed", self.show_passed, true, cx).on_click(
                 cx.listener(|this, _, _, cx| {
                     this.show_passed = !this.show_passed;
@@ -2675,10 +2819,8 @@ impl Render for TestPanel {
                                         this.jump(i, cx);
                                         return;
                                     }
-                                    if group && e.position().x < px(20. + 14.) {
-                                        if !this.collapsed.remove(&i) {
-                                            this.collapsed.insert(i);
-                                        }
+                                    if group && e.position().x < px(20. + 14.) && !this.collapsed.remove(&i) {
+                                        this.collapsed.insert(i);
                                     }
                                     this.selected = Some(i);
                                     cx.emit(TestEvt::Selected);
@@ -2708,6 +2850,7 @@ impl Render for TestPanel {
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &ExpandAll, _, cx| this.set_collapsed(false, cx)))
             .on_action(cx.listener(|this, _: &CollapseAll, _, cx| this.set_collapsed(true, cx)))
+            .on_action(cx.listener(|_, _: &UpdateSnapshots, _, cx| cx.emit(TestEvt::UpdateSnapshots)))
             .child(status_bar)
             .child(toolbar)
             .child(div().flex_1().min_h_0().children(empty.is_none().then_some(list)).children(empty))
@@ -2785,10 +2928,7 @@ mod tests {
             r.get(failing).unwrap().location.as_ref().map(|t| (t.path.as_str(), t.line)),
             Some(("src/lib.rs", Some(162)))
         );
-        assert!(r.index.contains_key(&vec![
-            "inventory::integration".to_owned(),
-            "unknown_sku_is_an_error".into()
-        ]));
+        assert!(r.index.contains_key(&vec!["inventory::integration".to_owned(), "unknown_sku_is_an_error".into()]));
         let config = RunConfig {
             id: "n".into(),
             name: "n".into(),
@@ -3132,7 +3272,7 @@ mod tests {
         gutter.extras.test_runner = Some("vitest".into());
         let gutter = with_js_report(gutter, None);
         assert_eq!(gutter.args[5..], ["--reporter=default", "--reporter=json"]);
-        assert_eq!(js_report(&gutter), Some(JsTool::Vitest));
+        assert_eq!(js_report(&gutter), Some(jsrecords::VITEST_REPORT));
         assert_eq!(with_js_report(gutter.clone(), None).args, gutter.args, "added once");
         let jest = with_js_report(cfg("node", "npx", &["jest", "a.test.js"]), None);
         assert_eq!(jest.args, ["jest", "a.test.js", "--json", "--testLocationInResults"]);
@@ -3147,7 +3287,151 @@ mod tests {
         let expected = ["run", "test", "--", "--json", "--testLocationInResults", "test/a.test.js", "-t"];
         assert_eq!(rerun.args[..7], expected);
         assert_eq!(rerun.args[7], r"^(?:Ledger fails \(1\))$");
-        assert_eq!(js_report(&rerun), Some(JsTool::Jest));
+        assert_eq!(js_report(&rerun), Some(jsrecords::JEST_REPORT));
+    }
+
+    #[test]
+    fn the_gutter_and_json_report_agree_about_the_package_runner() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("order.test.ts");
+        let run = cfg("npm", "npm", &["run", "test"]);
+        for (script, runner, mark) in [
+            ("env NODE_ENV=test ./node_modules/.bin/jest.cmd --ci", JsTestRunner::Jest, Some(jsrecords::JEST_REPORT)),
+            ("cross-env CI=1 pnpm exec vitest run", JsTestRunner::Vitest, Some(jsrecords::VITEST_REPORT)),
+            ("tsc && jest", JsTestRunner::Jest, None),
+            ("jest\nnpm run clean", JsTestRunner::Jest, None),
+            ("vitest run > out", JsTestRunner::Vitest, None),
+            ("vitest run | tee test.log", JsTestRunner::Vitest, None),
+            ("node --test", JsTestRunner::NodeTest, None),
+            ("mocha", JsTestRunner::Mocha, None),
+        ] {
+            let json = serde_json::json!({"scripts": {"test": script}});
+            std::fs::write(dir.path().join("package.json"), json.to_string()).unwrap();
+            assert_eq!(crate::targets::js_runner(&file), Some(runner), "{script}");
+            let reported = with_js_report(run.clone(), Some(dir.path()));
+            assert_eq!(js_report(&reported), mark, "{script}");
+        }
+    }
+
+    #[test]
+    fn update_snapshots_targets_only_failed_snapshot_assertions_in_each_file() {
+        let config = with_js_report(cfg("node", "npx", &["jest"]), None);
+        let report = serde_json::json!({"testResults": [
+            {"name": "a.test.js", "assertionResults": [
+                {"title":"a (snap)", "status":"failed", "failureMessages":["Error: expect(received).toMatchSnapshot()\n\nSnapshot name: `a (snap) 1`"]},
+                {"title":"other", "status":"failed", "failureMessages":["Error: expected 1 to be 2"]},
+                {"title":"passed", "status":"passed", "failureMessages":[]}
+            ]},
+            {"name": "b.test.js", "assertionResults": [
+                {"title":"second", "status":"failed", "failureMessages":["Error: Snapshot `second 1` mismatched"]}
+            ]}
+        ]});
+        let line = format!("{}1,{}", jsrecords::JEST_REPORT, &report.to_string()[1..]);
+        let mut r = parse(&config, &line);
+        assert!(r.snapshot_runs(&config).unwrap().is_empty(), "cannot update a running test");
+        r.finish(Some(1));
+        let runs = r.snapshot_runs(&config).unwrap();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].args[3..], ["--runTestsByPath", "a.test.js", "-t", r"^(?:a \(snap\))$"]);
+        assert_eq!(runs[1].args[3..], ["--runTestsByPath", "b.test.js", "-t", "^(?:second)$"]);
+        assert!(r.snapshot_runs(&cfg("node", "node", &["--test"])).unwrap().is_empty());
+    }
+
+    #[test]
+    fn update_snapshots_runs_the_failed_file_alone_without_the_runs_own_file_filters() {
+        let report = |name: &str| {
+            let tests =
+                serde_json::json!([{"title":"a", "status":"failed", "failureMessages":["Snapshot name: `a 1`"]}]);
+            serde_json::json!({"testResults": [{"name": "src/a.test.js", "assertionResults": tests}]})
+                .to_string()
+                .replacen('{', &format!("{name}1,"), 1)
+        };
+        let snapshot_args = |config: RunConfig, mark: &str| {
+            let mut r = parse(&config, &report(mark));
+            r.finish(Some(1));
+            r.snapshot_runs(&config).unwrap().pop_front().unwrap().args
+        };
+        let jest = with_js_report(cfg("node", "npx", &["jest", "--config", "jest.config.js", "src", "-t", "x"]), None);
+        assert_eq!(
+            snapshot_args(jest, jsrecords::JEST_REPORT),
+            ["jest", "--config", "jest.config.js", "--json", "--testLocationInResults", "--runTestsByPath"]
+                .into_iter()
+                .chain(["src/a.test.js", "-t", "^(?:a)$"])
+                .collect::<Vec<_>>()
+        );
+        let mut script = cfg("npm", "npm", &["test", "--", "src", "lib"]);
+        script.extras.test_runner = Some("jest".into());
+        let script = with_js_report(script, None);
+        assert_eq!(
+            snapshot_args(script, jsrecords::JEST_REPORT),
+            ["test", "--", "--json", "--testLocationInResults", "--runTestsByPath", "src/a.test.js", "-t", "^(?:a)$"]
+        );
+        let vitest = with_js_report(cfg("node", "npx", &["vitest", "run", "src", "--reporter", "dot"]), None);
+        assert_eq!(
+            snapshot_args(vitest, jsrecords::VITEST_REPORT),
+            ["vitest", "run", "--reporter", "dot", "--reporter=default", "--reporter=json", "src/a.test.js", "-t"]
+                .into_iter()
+                .chain(["^(?:a)$"])
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// The values of the run's options stay (Jest 30 and Vitest 5 option lists, kebab-case spellings, Jest's arrays
+    /// that take every value up to the next option); only its file filters go.
+    #[test]
+    fn update_snapshots_keeps_the_values_of_every_option_that_takes_one() {
+        let failed = vec!["src/a.test.js".to_owned(), "a".to_owned()];
+        let args = |args: &[&str]| js_file_args(&with_js_report(cfg("node", "npx", args), None), &[&failed]).unwrap();
+        let kept = |args: &[&str], report: &[&str]| -> Vec<String> {
+            let filters = args.iter().filter(|a| !matches!(**a, "src" | "lib"));
+            filters.chain(report).map(|a| (*a).to_owned()).collect()
+        };
+        let jest: Vec<&str> = "jest --cacheDirectory /tmp/c --changed-since main --coverageReporters text lcov \
+                               --testMatch **/*.test.js --ci src --coverageProvider v8 lib"
+            .split_ascii_whitespace()
+            .collect();
+        let report = ["--json", "--testLocationInResults", "--runTestsByPath", "src/a.test.js", "-t", "^(?:a)$"];
+        assert_eq!(args(&jest), kept(&jest, &report));
+        let vitest =
+            ["vitest", "run", "--coverage.reporter", "text", "--project", "web", "--changed", "main", "--run", "src"];
+        let report = ["--reporter=default", "--reporter=json", "src/a.test.js", "-t", "^(?:a)$"];
+        assert_eq!(args(&vitest), kept(&vitest, &report));
+    }
+
+    #[test]
+    fn vitest_snapshots_are_not_updated_for_a_file_whose_path_is_part_of_another_files() {
+        let runs = |runner: &str, files: &[&str]| {
+            let failed =
+                serde_json::json!({"title":"a", "status":"failed", "failureMessages":["Snapshot `a 1` mismatched"]});
+            let passed = serde_json::json!({"title":"b", "status":"passed", "failureMessages":[]});
+            let results: Vec<_> = files
+                .iter()
+                .map(|f| {
+                    let test = if *f == "a.test.ts" { &failed } else { &passed };
+                    serde_json::json!({"name": f, "assertionResults": [test]})
+                })
+                .collect();
+            let config = with_js_report(cfg("node", "npx", &[runner, "run"]), None);
+            let report = serde_json::json!({"testResults": results}).to_string();
+            let mut r = parse(&config, &format!("{}1,{}", js_report(&config).unwrap(), &report[1..]));
+            r.finish(Some(1));
+            r.snapshot_runs(&config).map(|runs| runs.len())
+        };
+        let refused = runs("vitest", &["a.test.ts", "Data.test.ts"]).unwrap_err();
+        assert!(refused.contains("a.test.ts would also update Data.test.ts"), "{refused}");
+        assert_eq!(runs("vitest", &["a.test.ts", "b.test.ts"]), Ok(1));
+        assert_eq!(runs("jest", &["a.test.ts", "data.test.ts"]), Ok(1), "Jest takes exact paths");
+    }
+
+    #[test]
+    fn pnpm_exec_forwards_the_report_and_rerun_flags_directly() {
+        let c = with_js_report(cfg("node", "pnpm", &["exec", "vitest", "run", "order.test.ts"]), None);
+        assert_eq!(c.args, ["exec", "vitest", "run", "order.test.ts", "--reporter=default", "--reporter=json"]);
+        let again = rerun_failed(&c, &[vec!["order.test.ts".into(), "creates".into()]]).unwrap();
+        assert_eq!(
+            again.args,
+            ["exec", "vitest", "run", "order.test.ts", "--reporter=default", "--reporter=json", "-t", "^(?:creates)$"]
+        );
     }
 
     fn parse(config: &RunConfig, text: &str) -> Results {
@@ -3488,9 +3772,8 @@ mod tests {
         assert_eq!(framework_of(&cfg("node", "npx", &["jasmine", "spec/a.js"])), Some(Framework::Jasmine));
         assert!(with_reporting(script.clone()).env["NODE_OPTIONS"].contains("--test-reporter=spec"));
 
-        let record = |path: &[&str], status: &str| {
-            format!("{}{{\"path\":{:?},\"status\":\"{status}\"}}", jsrecords::MARK, path)
-        };
+        let record =
+            |path: &[&str], status: &str| format!("{}{{\"path\":{:?},\"status\":\"{status}\"}}", jsrecords::MARK, path);
         let lines = [
             "\u{25b6} inventory".to_owned(),
             record(&["test/a.js", "inventory", "counts"], "passed"),
@@ -3517,7 +3800,14 @@ mod tests {
         jasmine.extras.test_runner = Some("jasmine".into());
         assert_eq!(
             rerun_args(&jasmine, &r),
-            ["run", "test", "--", "test/a.js", "test/b.js", r#"--filter=^(?:inventory shipping refuses "more" \(x\)|loads)(?: |$)"#]
+            [
+                "run",
+                "test",
+                "--",
+                "test/a.js",
+                "test/b.js",
+                r#"--filter=^(?:inventory shipping refuses "more" \(x\)|loads)(?: |$)"#
+            ]
         );
     }
 
@@ -3646,6 +3936,22 @@ RuntimeError: boom
         assert_eq!(f.filter("price @@ 3"), "price @@ 3");
         assert_eq!(f.filter("total @@OPEN"), "total ");
         assert_eq!(f.flush(), "@@OPEN");
+        let plain = "report @@OPENIDEA@@not a record\n@@OPENIDEA@@{\"t\":\"other\"}\n";
+        assert_eq!(f.filter(plain), plain);
+        assert_eq!(f.filter("support@"), "support");
+        assert_eq!(f.flush(), "@");
+    }
+
+    #[test]
+    fn ruby_reporter_uses_stdout_even_when_stderr_interrupts_a_record() {
+        let (feed, _rx) = Shared::new(&cfg("rspec", "rspec", &["spec"]));
+        let mut shared = feed.lock().unwrap();
+        shared.push("@@OPENIDEA@@{\"t\":\"result\",\"p\":[\"Book\",\"title\"],");
+        shared.push_from(true, "warning\n@@OPENIDEA@@{\"t\":\"summary\",\"runs\":4}\n");
+        shared.push("\"s\":\"failed\",\"m\":\"wrong title\"}\n");
+        shared.finish(Some(1));
+        assert_eq!(own(&shared.results, &["Book", "title"]), Some(Status::Failed));
+        assert!(shared.results.summary.is_none());
     }
 
     #[test]
@@ -3665,12 +3971,13 @@ RuntimeError: boom
     fn malformed_records_neither_overflow_nor_nest_without_end() {
         let big =
             format!("{{\"t\":\"summary\",\"runs\":1,\"failures\":{},\"errors\":1,\"skips\":{}}}", u32::MAX, u32::MAX);
-        match from_record(&big).as_slice() {
+        let (_, record) = ruby_record(&format!("{RECORD_MARK}{big}")).unwrap();
+        match from_record(record).as_slice() {
             [Event::Summary { passed, failed, .. }] => assert_eq!((*passed, *failed), (0, u32::MAX)),
             other => panic!("{}", other.len()),
         }
         let deep = format!("{{\"t\":\"start\",\"p\":{:?}}}", vec!["g"; 10_000]);
-        assert!(from_record(&deep).is_empty());
+        assert!(ruby_record(&format!("{RECORD_MARK}{deep}")).is_none());
     }
 
     #[test]

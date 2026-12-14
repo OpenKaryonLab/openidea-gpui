@@ -713,7 +713,8 @@ pub fn gradle_toolchain_versions(dir: &Path) -> Vec<u32> {
             let (path, name) = (entry.path(), entry.file_name().to_string_lossy().into_owned());
             let Ok(kind) = entry.file_type() else { continue };
             if kind.is_dir() {
-                let skip = name.starts_with('.') || matches!(name.as_str(), "build" | "bin" | "node_modules" | "target");
+                let skip =
+                    name.starts_with('.') || matches!(name.as_str(), "build" | "bin" | "node_modules" | "target");
                 if !skip && depth < 6 {
                     pending.push((path, depth + 1));
                 }
@@ -1787,7 +1788,7 @@ pub fn jvm_inspect_bundle(data_dir: &Path) -> Option<PathBuf> {
     install_bundle(
         data_dir,
         "jvm-inspect",
-        "1.2.0",
+        "1.3.0",
         include_bytes!("../../../java/jvm-inspect/openidea-jvm-inspect.jar"),
     )
 }
@@ -1883,7 +1884,7 @@ mod usages_bundle_tests {
             std::fs::write(dir.path().join(name), b"old").unwrap();
         }
         let jar = super::jvm_inspect_bundle(dir.path()).unwrap();
-        assert_eq!(jar, dir.path().join("jvm-inspect-1.2.0.jar"));
+        assert_eq!(jar, dir.path().join("jvm-inspect-1.3.0.jar"));
         assert_eq!(std::fs::read(&jar).unwrap(), include_bytes!("../../../java/jvm-inspect/openidea-jvm-inspect.jar"));
         assert!(!dir.path().join("jvm-inspect-0.9.0.jar").exists());
         assert_eq!(std::fs::read(dir.path().join("java-usages-1.7.0.jar")).unwrap(), b"old");
@@ -1905,8 +1906,11 @@ mod usages_bundle_tests {
         std::fs::create_dir_all(&plugins).unwrap();
         std::fs::create_dir_all(tmp.path().join("app/build")).unwrap();
         std::fs::write(plugins.join("kotlin-conventions.gradle.kts"), "kotlin { jvmToolchain(17) }").unwrap();
-        std::fs::write(plugins.join("java-conventions.gradle.kts"), "toolchain { languageVersion.set(JavaLanguageVersion.of(11)) }")
-            .unwrap();
+        std::fs::write(
+            plugins.join("java-conventions.gradle.kts"),
+            "toolchain { languageVersion.set(JavaLanguageVersion.of(11)) }",
+        )
+        .unwrap();
         std::fs::write(tmp.path().join("app/build/x.gradle.kts"), "jvmToolchain(8)").unwrap();
         assert_eq!(crate::java::gradle_toolchain_versions(tmp.path()), [11, 17]);
     }

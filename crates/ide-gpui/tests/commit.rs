@@ -1030,7 +1030,7 @@ fn the_commit_settings_keep_a_chosen_sign_off_warn_about_the_message_and_ask_bef
     rig.cx.update(|_, cx| git.update(cx, |g, cx| g.refresh(cx)));
     rig.cx.run_until_parked();
     let n = dir.join("n.txt").canonicalize().unwrap();
-    rig.cx.update(|_, cx| panel.update(cx, |p, cx| p.set_checked(&[n.clone()], true, cx)));
+    rig.cx.update(|_, cx| panel.update(cx, |p, cx| p.set_checked(std::slice::from_ref(&n), true, cx)));
     rig.cx.update(|window, cx| panel.update(cx, |p, cx| p.commit(window, cx)));
     let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
     let o = overlay.clone();
@@ -1132,4 +1132,100 @@ fn check_todo_asks_first_and_the_message_stays_unless_cleared(cx: &mut TestAppCo
     assert!(!overlay.read_with(&rig.cx, |o, _| o.is_open()));
     assert_eq!(git_cli(&dir, &["log", "-1", "--format=%s"]).trim(), "Add n");
     assert_eq!(message(&rig), "");
+}
+
+#[gpui_kit::test]
+fn staging_area_separates_partial_changes_and_checks_and_commits_only_the_index(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir, panel) = changed(&mut rig);
+    let b = dir.join("b.txt");
+    std::fs::write(&b, "b\n// TODO: staged\n").unwrap();
+    git_cli(&dir, &["add", "b.txt"]);
+    std::fs::write(&b, "b\nworking copy only\n").unwrap();
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.refresh(cx)));
+    wait(&mut rig, &git, "partial staging", |g| {
+        g.changes.iter().any(|f| f.rel_path == "b.txt" && f.staged.is_some() && f.unstaged.is_some())
+    });
+    apply_settings(
+        &mut rig,
+        &[("vcs.git.stagingArea", serde_json::json!(true)), ("vcs.commit.checkTodo", serde_json::json!(true))],
+    );
+    let config = rig.dir.path().join("config");
+    let persisted = || ide_workspace::SettingsStore::load(&config, Some(&dir)).effective().vcs.git.staging_area;
+    assert!(persisted());
+    let _ = bounds(&mut rig, "commit-group-Staged");
+    let _ = bounds(&mut rig, "commit-group-Unstaged");
+    assert!(rig.cx.debug_bounds("commit-new-list").is_none());
+    assert!(rig.cx.debug_bounds("commit-file-b.txt-check").is_none());
+    let rows = panel.read_with(&rig.cx, |p, _| p.visible());
+    let both: Vec<_> = rows.iter().filter(|(key, _, _)| key.ends_with("b.txt")).collect();
+    assert_eq!(both.len(), 2, "{rows:?}");
+    assert_ne!(both[0].0, both[1].0);
+    assert!(both[0].2 && !both[1].2);
+
+    for (selector, count) in [("commit-file-n.txt-unstaged-action", 2), ("commit-file-n.txt-staged-action", 1)] {
+        let at = bounds(&mut rig, selector).center();
+        rig.cx.simulate_click(at, Modifiers::default());
+        wait(&mut rig, &git, selector, |g| g.staged().len() == count);
+    }
+
+    rig.cx.update(|window, cx| {
+        panel.update(cx, |p, cx| {
+            p.message().update(cx, |m, cx| m.set_value("Index only", window, cx));
+            p.commit(window, cx);
+        })
+    });
+    let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    rig.until("the staged TODO check", |cx| overlay.read_with(cx, |o, _| o.is_open()));
+    assert!(overlay.read_with(&rig.cx, |o, _| o.body().is_some_and(|b| b.contains("b.txt:2: // TODO: staged"))));
+    rig.cx.update(|window, cx| overlay.update(cx, |o, cx| o.choose("Commit Anyway", window, cx)));
+    wait(&mut rig, &git, "a commit from the index", |g| g.history.len() == 1);
+    assert_eq!(git_cli(&dir, &["show", "HEAD:b.txt"]), "b\n// TODO: staged\n");
+    assert_eq!(git_cli(&dir, &["show", "HEAD:a.txt"]), "a\n");
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "b\nworking copy only\n");
+
+    apply_settings(&mut rig, &[("vcs.git.stagingArea", serde_json::json!(false))]);
+    assert!(!persisted());
+    let _ = bounds(&mut rig, "commit-file-a.txt-check");
+    assert!(rig.cx.debug_bounds("commit-group-Staged").is_none());
+}
+
+#[gpui_kit::test]
+fn unstaging_a_staged_rename_also_unstages_its_old_name(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir) = repo(&mut rig);
+    let _panel = panel(&mut rig);
+    apply_settings(&mut rig, &[("vcs.git.stagingArea", serde_json::json!(true))]);
+    git_cli(&dir, &["mv", "a.txt", "moved.txt"]);
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.refresh(cx)));
+    wait(&mut rig, &git, "a staged rename", |g| {
+        g.staged().iter().any(|c| c.rel_path == "moved.txt" && c.renamed_from.as_deref() == Some("a.txt"))
+    });
+    let at = bounds(&mut rig, "commit-file-moved.txt-staged-action").center();
+    rig.cx.simulate_click(at, Modifiers::default());
+    wait(&mut rig, &git, "the rename unstaged", |g| !g.staged().iter().any(|c| c.rel_path == "moved.txt"));
+    // A commit now must not delete a.txt without adding moved.txt.
+    assert_eq!(git_cli(&dir, &["diff", "--cached", "--name-status"]), "");
+    assert!(git.read_with(&rig.cx, |g, _| g.staged().is_empty()));
+    assert!(git_cli(&dir, &["status", "--porcelain"]).contains("?? moved.txt"));
+}
+
+#[gpui_kit::test]
+fn unstage_during_another_git_operation_says_why_nothing_happened(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir) = repo(&mut rig);
+    let _panel = panel(&mut rig);
+    apply_settings(&mut rig, &[("vcs.git.stagingArea", serde_json::json!(true))]);
+    std::fs::write(dir.join("a.txt"), "changed\n").unwrap();
+    git_cli(&dir, &["add", "a.txt"]);
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.refresh(cx)));
+    wait(&mut rig, &git, "a staged file", |g| g.staged().iter().any(|c| c.rel_path == "a.txt"));
+    rig.cx.update(|_, cx| git.update(cx, |g, _| g.busy = Some("Fetching\u{2026}".into())));
+    let at = bounds(&mut rig, "commit-file-a.txt-staged-action").center();
+    rig.cx.simulate_click(at, Modifiers::default());
+    let said = rig
+        .ws
+        .read_with(&rig.cx, |w, cx| w.overlay().read(cx).log().iter().map(|e| e.text.clone()).collect::<Vec<_>>());
+    assert!(said.iter().any(|t| t.contains("Fetching") && t.contains("Try again")), "{said:?}");
+    assert_eq!(git_cli(&dir, &["diff", "--cached", "--name-only"]).trim(), "a.txt");
 }

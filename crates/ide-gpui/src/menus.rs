@@ -29,16 +29,56 @@ actions!(
         ViewStructure,
         ViewBookmarks,
         ViewTerminal,
+        DetachTerminal,
+        DockTerminal,
+        ImportJetBrainsSettings,
+        SaveContext,
+        RestoreContext,
+        DeleteContext,
+        UndoContext,
         ViewRun,
         ViewDebug,
         RunSelected,
+        FlutterChooseDevice,
+        FlutterRestartDaemon,
+        FlutterAttach,
+        AndroidAttach,
+        FlutterHotReload,
+        FlutterHotRestart,
+        FlutterDebugHotReload,
+        FlutterDebugHotRestart,
+        FlutterApk,
+        FlutterBundle,
+        FlutterWeb,
+        FlutterIos,
+        FlutterXcode,
+        FlutterStudio,
+        FlutterGet,
+        FlutterUpgrade,
+        FlutterOutdated,
+        FlutterDoctor,
+        FlutterDevTools,
+        FlutterProperties,
+        FlutterInspector,
+        FlutterExtensions,
+        FlutterDeepLinks,
+        FlutterWidgetPreview,
         RunContext,
         DebugContext,
         StopSelected,
         BuildProject,
+        XcodeClean,
+        XcodeDelete,
+        XcodeRegenerate,
+        XcodeCheck,
+        PodInstall,
+        PodUpdate,
         SwiftResolvePackages,
         SwiftUpdatePackages,
         RebuildProject,
+        InstallCMake,
+        ImportIdeaRuns,
+        AutoRerunTests,
         ReloadCMakeProject,
         ResetCMakeCache,
         GenerateCompilationDatabase,
@@ -60,7 +100,10 @@ actions!(
         GitBranches,
         GitManageRemotes,
         GitHubAccounts,
+        GitHubIssues,
         GetFromVcs,
+        RemoteDevelopment,
+        ReopenInContainer,
         GitShareGitHub,
         GitCreatePatch,
         GitApplyPatch,
@@ -95,6 +138,7 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
             FindInFile,
             ReplaceInFile,
             FormatDocument,
+            ReformatChangedText,
             RenameSymbol,
             FindReferences,
             GoToDefinition,
@@ -179,6 +223,14 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
     on!(true, ViewLogcat, |this, window, cx| this.open_tool(ToolId::Logcat, window, cx));
     on!(true, ViewBookmarks, |this, window, cx| this.open_tool(ToolId::Bookmarks, window, cx));
     let editing = ws.active_editor(cx).is_some();
+    on!(editing, crate::recorder::StartRecordingMacro, |this, window, cx| this.start_macro(window, cx));
+    on!(true, crate::recorder::StopRecordingMacro, |this, _, cx| this.stop_macro(cx));
+    on!(editing, crate::recorder::PlayLastMacro, |this, window, cx| this.play_macro(None, window, cx));
+    on!(true, crate::recorder::NameLastMacro, |this, window, cx| this.name_macro(window, cx));
+    root = root
+        .on_action(cx.listener(|this, a: &crate::recorder::NamedMacro, window, cx| this.named_macro(a, window, cx)));
+    on!(true, CompareFiles, |this, window, cx| this.choose_comparison(window, cx));
+    on!(editing, CompareWithClipboard, |this, window, cx| this.compare_clipboard(window, cx));
     on!(editing, crate::bookmarks::ToggleBookmark, |this, _, cx| {
         this.bookmarks_panel().update(cx, |b, cx| b.toggle_at_caret(None, cx))
     });
@@ -212,9 +264,94 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
         ToggleMnemonic9 GotoMnemonic9 '9'
     );
     on!(true, ViewStructure, |this, window, cx| this.open_tool(ToolId::Structure, window, cx));
+    on!(ws.project().is_some(), SaveContext, |this, window, cx| this.save_context(window, cx));
+    on!(ws.project().is_some(), RestoreContext, |this, window, cx| this.pick_context(false, window, cx));
+    on!(ws.project().is_some(), DeleteContext, |this, window, cx| this.pick_context(true, window, cx));
+    on!(ws.can_undo_context(), UndoContext, |this, window, cx| this.undo_context(window, cx));
+    on!(ws.project().is_some() && ws.detached_terminal().is_none(), DetachTerminal, |this, window, cx| {
+        this.detach_terminal(window, cx)
+    });
+    on!(ws.detached_terminal().is_some(), DockTerminal, |this, window, cx| this.dock_terminal(window, cx));
     on!(true, ViewTerminal, |this, window, cx| this.open_tool(ToolId::Terminal, window, cx));
     on!(true, ViewRun, |this, window, cx| this.open_tool(ToolId::Run, window, cx));
     on!(true, ViewDebug, |this, window, cx| this.open_tool(ToolId::Debug, window, cx));
+    let flutter = project == Some(true) && ws.run_bar().read(cx).run().read(cx).flutter_config().is_some();
+    on!(flutter, FlutterChooseDevice, |this, _, cx| {
+        let bar = this.run_bar().clone();
+        cx.defer(move |cx| bar.update(cx, |b, cx| b.toggle_menu(crate::run::Menu::Devices, cx)));
+    });
+    on!(flutter, FlutterRestartDaemon, |this, _, cx| {
+        let r = this.run_bar().read(cx).run().clone();
+        r.update(cx, |r, cx| r.load_devices(true, cx));
+    });
+    let android =
+        project == Some(true) && ws.run_bar().read(cx).run().read(cx).configs().iter().any(|c| c.kind == "android");
+    on!(android, AndroidAttach, |this, window, cx| crate::android::attach::choose(this, window, cx));
+    on!(flutter, FlutterAttach, |this, _, cx| {
+        crate::flutter::attach(this, cx);
+    });
+    on!(flutter, FlutterHotReload, |this, _, cx| {
+        let target = this.run_bar().read(cx).run().clone();
+        target.update(cx, |d, cx| d.flutter_restart(false, false, cx));
+    });
+    on!(flutter, FlutterHotRestart, |this, _, cx| {
+        let target = this.run_bar().read(cx).run().clone();
+        target.update(cx, |d, cx| d.flutter_restart(true, false, cx));
+    });
+    on!(flutter, FlutterDebugHotReload, |this, _, cx| {
+        let target = this.debugger();
+        target.update(cx, |d, cx| d.flutter_restart(false, false, cx));
+    });
+    on!(flutter, FlutterDebugHotRestart, |this, _, cx| {
+        let target = this.debugger();
+        target.update(cx, |d, cx| d.flutter_restart(true, false, cx));
+    });
+    on!(flutter, FlutterApk, |this, _, cx| {
+        crate::flutter::Command::Apk.run(this, cx);
+    });
+    on!(flutter, FlutterBundle, |this, _, cx| {
+        crate::flutter::Command::Bundle.run(this, cx);
+    });
+    on!(flutter, FlutterWeb, |this, _, cx| {
+        crate::flutter::Command::Web.run(this, cx);
+    });
+    on!(flutter && cfg!(target_os = "macos"), FlutterIos, |this, _, cx| {
+        crate::flutter::Command::Ios.run(this, cx);
+    });
+    on!(flutter && cfg!(target_os = "macos"), FlutterXcode, |this, _, cx| {
+        crate::flutter::Command::Xcode.run(this, cx);
+    });
+    on!(flutter && cfg!(any(target_os = "macos", target_os = "linux")), FlutterStudio, |this, _, cx| {
+        crate::flutter::Command::Studio.run(this, cx);
+    });
+    on!(flutter, FlutterGet, |this, _, cx| {
+        crate::flutter::Command::Get.run(this, cx);
+    });
+    on!(flutter, FlutterUpgrade, |this, _, cx| {
+        crate::flutter::Command::Upgrade.run(this, cx);
+    });
+    on!(flutter, FlutterOutdated, |this, _, cx| {
+        crate::flutter::Command::Outdated.run(this, cx);
+    });
+    on!(flutter, FlutterDoctor, |this, _, cx| {
+        crate::flutter::Command::Doctor.run(this, cx);
+    });
+    on!(flutter, FlutterProperties, |this, window, cx| this.open_tool(ToolId::FlutterProperties, window, cx));
+    on!(flutter, FlutterDevTools, |this, _, cx| {
+        crate::flutter::open_devtools(this, "", cx);
+    });
+    on!(flutter, FlutterInspector, |this, _, cx| {
+        crate::flutter::open_devtools(this, "inspector", cx);
+    });
+    on!(flutter, FlutterExtensions, |this, _, cx| {
+        crate::flutter::open_devtools(this, "extensions", cx);
+    });
+    on!(flutter, FlutterDeepLinks, |this, _, cx| {
+        crate::flutter::open_devtools(this, "deepLinks", cx);
+    });
+    on!(flutter, FlutterWidgetPreview, |this, _, cx| {
+        crate::flutter::open_devtools(this, "widget-preview", cx);
+    });
     on!(run, RunSelected, |this, window, cx| {
         let bar = this.run_bar().clone();
         window.defer(cx, move |_, cx| bar.update(cx, |b, cx| b.start(cx)))
@@ -243,10 +380,18 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
     on!(project.is_some(), crate::profiler::OpenProfilerSnapshot, |this, window, cx| {
         crate::profiler::pick_snapshot(this, window, cx)
     });
+    on!(project.is_some(), crate::debug::OpenHeapSnapshot, |this, _, cx| {
+        this.debugger().update(cx, |d, cx| d.open_heap_snapshot(cx))
+    });
     on!(project.is_some(), crate::coverage::ImportCoverageReport, |this, window, cx| {
         this.show_tool(ToolId::Coverage, cx);
         this.coverage().update(cx, |c, cx| c.pick_import(window, cx))
     });
+    let covered = ws.active_editor(cx).is_some_and(|editor| {
+        let view = editor.read(cx);
+        crate::coverage::covered_stripe(view, view.cursor(cx).line as usize, cx).is_some()
+    });
+    on!(covered, crate::coverage::ShowCoveringTests, |this, _, cx| crate::coverage::show_covering_tests(this, cx));
     let shown = ws.coverage().read(cx);
     on!(shown.active().is_some() && shown.visible(), crate::coverage::HideCoverage, |this, _, cx| {
         this.coverage().update(cx, |c, cx| c.set_visible(false, cx))
@@ -255,6 +400,23 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
         this.show_tool(ToolId::Coverage, cx);
         this.coverage().update(cx, |c, cx| c.set_visible(true, cx))
     });
+    let xcode = project == Some(true) && ws.run_bar().read(cx).run().read(cx).has_xcode();
+    macro_rules! xcode_action {
+        ($action:ty, $op:ident) => {
+            on!(xcode, $action, |this, window, cx| {
+                let run = this.run_bar().read(cx).run().clone();
+                window.defer(cx, move |_, cx| {
+                    run.update(cx, |r, cx| r.xcode_action(crate::run::xcode::Operation::$op, cx));
+                });
+            });
+        };
+    }
+    xcode_action!(XcodeClean, Clean);
+    xcode_action!(XcodeDelete, Delete);
+    xcode_action!(XcodeRegenerate, Regenerate);
+    xcode_action!(XcodeCheck, Check);
+    xcode_action!(PodInstall, Install);
+    xcode_action!(PodUpdate, Update);
     on!(project == Some(true), SwiftResolvePackages, |this, _, cx| {
         this.swift_package(crate::swift::PackageOperation::Resolve, None, cx)
     });
@@ -262,6 +424,20 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
         this.swift_package(crate::swift::PackageOperation::Update, None, cx)
     });
     let cmake = project == Some(true) && ws.run_bar().read(cx).run().read(cx).has_cmake();
+    on!(cmake, InstallCMake, |this, window, cx| {
+        this.show_tool(ToolId::Run, cx);
+        let run = this.run_bar().read(cx).run().clone();
+        window.defer(cx, move |window, cx| run.update(cx, |r, cx| r.cmake_install(window, cx)));
+    });
+    on!(project == Some(true), ImportIdeaRuns, |this, window, cx| {
+        let run = this.run_bar().read(cx).run().clone();
+        window.defer(cx, move |window, cx| run.update(cx, |r, cx| r.import_idea(window, cx)));
+    });
+    let auto = project == Some(true) && ws.run_bar().read(cx).run().read(cx).can_auto_run();
+    on!(auto, AutoRerunTests, |this, window, cx| {
+        let run = this.run_bar().read(cx).run().clone();
+        window.defer(cx, move |window, cx| run.update(cx, |r, cx| r.auto_prompt(window, cx)));
+    });
     on!(cmake, ReloadCMakeProject, |this, _, cx| {
         this.show_tool(ToolId::Run, cx);
         this.run_bar().read(cx).run().clone().update(cx, |r, cx| r.reload_cmake(false, cx));
@@ -311,6 +487,12 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
             crate::git::open_remotes(git, window, cx);
         });
     });
+    on!(true, RemoteDevelopment, |_this, _, cx| crate::remote::open(cx));
+    on!(project == Some(true), ReopenInContainer, |this, _, cx| {
+        if let Some(project) = this.project() {
+            crate::remote::reopen_container(project.root.clone(), cx);
+        }
+    });
     on!(true, GetFromVcs, |this, window, cx| {
         this.get_from_vcs(window, cx);
     });
@@ -339,6 +521,12 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
             }),
             None => this.notify(crate::prompt::Level::Warning, "The clipboard has no patch", cx),
         }
+    });
+    on!(in_repo, GitHubIssues, |this, window, cx| {
+        let backend = this.backend().clone();
+        window.defer(cx, move |window, cx| {
+            crate::github::issues::open(backend, window, cx);
+        });
     });
     on!(true, GitHubAccounts, |this, window, cx| {
         let backend = this.backend().clone();
@@ -424,6 +612,9 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
     on!(true, crate::rainbow::ToggleRainbowIndentGuides, |this, window, cx| this.toggle_editor_look(1, window, cx));
     on!(true, crate::rainbow::ToggleMethodSeparators, |this, window, cx| this.toggle_editor_look(2, window, cx));
     on!(true, ToggleCompactMode, |this, window, cx| this.toggle_compact_mode(window, cx));
+    on!(true, ImportJetBrainsSettings, |this, window, cx| {
+        crate::settings::open(this.backend().clone(), Some("tools.importJetBrains"), window, cx)
+    });
     on!(true, crate::settings::OpenSettings, |this, window, cx| {
         crate::settings::open(this.backend().clone(), None, window, cx)
     });
@@ -464,6 +655,8 @@ fn tools() -> Vec<MenuItem> {
         MenuItem::action("Bookmarks", ViewBookmarks),
         MenuItem::action("Find in Files", FindInFiles),
         MenuItem::action("Terminal", ViewTerminal),
+        MenuItem::action("Detach Terminal", DetachTerminal),
+        MenuItem::action("Dock Terminal", DockTerminal),
         MenuItem::action("IRB Console", crate::irb::RunIrbConsole),
         MenuItem::action("Run", ViewRun),
         MenuItem::action("Debug", ViewDebug),
@@ -500,11 +693,12 @@ fn tools() -> Vec<MenuItem> {
 /// Items of the Debug menu; the debugger fills it.
 pub fn debug_items() -> Vec<MenuItem> {
     use crate::debug::{
-        AttachToProcess, PauseDebug, ReloadChangedClasses, Resume, RunToCursor, StartDebug, StepInto, StepOut, StepOver,
-        StopDebug, ToggleBreakpoint, ToggleFieldWatchpoint, ViewBreakpoints,
+        AttachToProcess, PauseDebug, ReloadChangedClasses, Resume, RunToCursor, StartDebug, StepInto, StepOut,
+        StepOver, StopDebug, ToggleBreakpoint, ToggleFieldWatchpoint, ToggleMethodBreakpoint, ViewBreakpoints,
     };
     vec![
         MenuItem::action("Debug", StartDebug),
+        MenuItem::action("Attach Debugger to Android Process…", AndroidAttach),
         MenuItem::action("Attach to Process\u{2026}", AttachToProcess),
         MenuItem::action("Resume", Resume),
         MenuItem::action("Pause", PauseDebug),
@@ -517,6 +711,7 @@ pub fn debug_items() -> Vec<MenuItem> {
         MenuItem::separator(),
         MenuItem::action("Toggle Breakpoint", ToggleBreakpoint),
         MenuItem::action("Toggle Field Watchpoint", ToggleFieldWatchpoint),
+        MenuItem::action("Toggle Method Breakpoint", ToggleMethodBreakpoint),
         MenuItem::action("View Breakpoints\u{2026}", ViewBreakpoints),
     ]
 }
@@ -526,6 +721,35 @@ pub fn menus() -> Vec<Menu> {
     let mut run = vec![
         MenuItem::action("Run Anything\u{2026}", crate::runany::RunAnything),
         MenuItem::action("Run", RunSelected),
+        MenuItem::Submenu(Menu {
+            name: "Flutter".into(),
+            items: vec![
+                MenuItem::action("Choose Flutter Device", FlutterChooseDevice),
+                MenuItem::action("Restart Flutter Daemon", FlutterRestartDaemon),
+                MenuItem::action("Flutter Attach", FlutterAttach),
+                MenuItem::action("Hot Reload", FlutterHotReload),
+                MenuItem::action("Hot Restart", FlutterHotRestart),
+                MenuItem::action("Debug: Hot Reload", FlutterDebugHotReload),
+                MenuItem::action("Debug: Hot Restart", FlutterDebugHotRestart),
+                MenuItem::action("Build APK", FlutterApk),
+                MenuItem::action("Build App Bundle", FlutterBundle),
+                MenuItem::action("Build Web", FlutterWeb),
+                MenuItem::action("Build iOS", FlutterIos),
+                MenuItem::action("Open Module in Xcode", FlutterXcode),
+                MenuItem::action("Open Android Module in Android Studio", FlutterStudio),
+                MenuItem::action("Pub Get", FlutterGet),
+                MenuItem::action("Pub Upgrade", FlutterUpgrade),
+                MenuItem::action("Pub Outdated", FlutterOutdated),
+                MenuItem::action("Flutter Doctor", FlutterDoctor),
+                MenuItem::action("Open Flutter DevTools in Browser", FlutterDevTools),
+                MenuItem::action("Flutter Inspector", FlutterInspector),
+                MenuItem::action("Flutter Property Editor", FlutterProperties),
+                MenuItem::action("DevTools Extensions", FlutterExtensions),
+                MenuItem::action("Deep Links", FlutterDeepLinks),
+                MenuItem::action("Widget Preview", FlutterWidgetPreview),
+            ],
+            disabled: false,
+        }),
         MenuItem::action("Run Context Configuration", RunContext),
         MenuItem::action("Debug Context Configuration", DebugContext),
         MenuItem::action("Run with Coverage", crate::coverage::RunWithCoverage),
@@ -534,6 +758,19 @@ pub fn menus() -> Vec<Menu> {
         MenuItem::action("Stop", StopSelected),
         MenuItem::action("Build Project", BuildProject),
         MenuItem::action("Rebuild Project", RebuildProject),
+        #[cfg(target_os = "macos")]
+        MenuItem::Submenu(Menu {
+            name: "Xcode".into(),
+            items: vec![
+                MenuItem::action("Clean Build Folder", XcodeClean),
+                MenuItem::action("Delete DerivedData", XcodeDelete),
+                MenuItem::action("Regenerate Xcode Project", XcodeRegenerate),
+                MenuItem::action("Check Xcode Build Server", XcodeCheck),
+                MenuItem::action("Pod Install", PodInstall),
+                MenuItem::action("Pod Update", PodUpdate),
+            ],
+            disabled: false,
+        }),
         MenuItem::Submenu(Menu {
             name: "Swift Packages".into(),
             items: vec![
@@ -546,6 +783,7 @@ pub fn menus() -> Vec<Menu> {
             name: "CMake".into(),
             items: vec![
                 MenuItem::action("Reload CMake Project", ReloadCMakeProject),
+                MenuItem::action("CMake Install…", InstallCMake),
                 MenuItem::action("Reset Cache and Reload Project", ResetCMakeCache),
             ],
             disabled: false,
@@ -554,12 +792,16 @@ pub fn menus() -> Vec<Menu> {
         MenuItem::action("Open Core Dump\u{2026}", OpenCoreDump),
         MenuItem::separator(),
         MenuItem::action("New Configuration\u{2026}", NewConfiguration),
+        MenuItem::action("Rerun Automatically…", AutoRerunTests),
+        MenuItem::action("Import JetBrains Run Configurations…", ImportIdeaRuns),
         MenuItem::action("Edit Configuration\u{2026}", EditConfiguration),
         MenuItem::action("Delete Configuration\u{2026}", DeleteConfiguration),
         MenuItem::separator(),
         MenuItem::action("Import Coverage Report\u{2026}", crate::coverage::ImportCoverageReport),
         MenuItem::action("Show Coverage", crate::coverage::ShowCoverage),
+        MenuItem::action("Show Covering Tests", crate::coverage::ShowCoveringTests),
         MenuItem::action("Hide Coverage", crate::coverage::HideCoverage),
+        MenuItem::action("Open Heap Snapshot…", crate::debug::OpenHeapSnapshot),
         MenuItem::action("Open Profiler Snapshot\u{2026}", crate::profiler::OpenProfilerSnapshot),
         MenuItem::action("Rust Test Runner\u{2026}", RustTestRunner),
     ];
@@ -589,16 +831,30 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action("New Window", NewWindow),
                 MenuItem::action("New Scratch File\u{2026}", crate::scratch::NewScratchFile),
                 MenuItem::action("Open Folder\u{2026}", OpenFolder),
+                MenuItem::action("Compare Files…", CompareFiles),
+                MenuItem::action("Remote Development\u{2026}", RemoteDevelopment),
+                MenuItem::action("Reopen in Container", ReopenInContainer),
                 MenuItem::action("Open in New Window\u{2026}", OpenInNewWindow),
                 MenuItem::action("Get from Version Control\u{2026}", GetFromVcs),
                 MenuItem::separator(),
                 MenuItem::action("Settings\u{2026}", crate::settings::OpenSettings),
                 MenuItem::separator(),
+                MenuItem::action("Import JetBrains Settings…", ImportJetBrainsSettings),
                 MenuItem::action("Trusted Locations\u{2026}", crate::trust::ManageTrustedLocations),
                 MenuItem::action("Edit File Templates\u{2026}", crate::newproject::EditFileTemplates),
                 MenuItem::separator(),
                 MenuItem::action("Save", Save),
                 MenuItem::action("Save All", SaveAll),
+                MenuItem::Submenu(Menu {
+                    name: "Working Contexts".into(),
+                    disabled: false,
+                    items: vec![
+                        MenuItem::action("Save Context…", SaveContext),
+                        MenuItem::action("Restore Context…", RestoreContext),
+                        MenuItem::action("Delete Context…", DeleteContext),
+                        MenuItem::action("Undo Context Switch", UndoContext),
+                    ],
+                }),
                 MenuItem::action("Close Tab", CloseTab),
                 MenuItem::action("Reopen Closed Tab", ReopenClosedTab),
             ],
@@ -608,6 +864,16 @@ pub fn menus() -> Vec<Menu> {
             vec![
                 MenuItem::action("Undo", Undo),
                 MenuItem::action("Redo", Redo),
+                MenuItem::Submenu(Menu {
+                    name: "Macros".into(),
+                    disabled: false,
+                    items: vec![
+                        MenuItem::action("Start Recording Macro", crate::recorder::StartRecordingMacro),
+                        MenuItem::action("Stop Recording Macro", crate::recorder::StopRecordingMacro),
+                        MenuItem::action("Play Last Macro", crate::recorder::PlayLastMacro),
+                        MenuItem::action("Name Last Macro…", crate::recorder::NameLastMacro),
+                    ],
+                }),
                 MenuItem::separator(),
                 MenuItem::action("Cut", Cut),
                 MenuItem::action("Copy", Copy),
@@ -624,6 +890,8 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action("Replace\u{2026}", ReplaceInFile),
                 MenuItem::action("Find in Files\u{2026}", FindInFiles),
                 MenuItem::action("Replace in Files\u{2026}", crate::find_popup::ReplaceInFiles),
+                MenuItem::action("Search Structurally\u{2026}", crate::structural::SearchStructurally),
+                MenuItem::action("Replace Structurally\u{2026}", crate::structural::ReplaceStructurally),
             ],
         ),
         menu("View", tools()),
@@ -657,6 +925,7 @@ pub fn menus() -> Vec<Menu> {
             vec![
                 MenuItem::action("Rename\u{2026}", RenameSymbol),
                 MenuItem::action("Reformat Code", FormatDocument),
+                MenuItem::action("Reformat Changed Text", ReformatChangedText),
                 MenuItem::action("Reformat with Prettier", crate::actions::ReformatWithPrettier),
                 MenuItem::action("Optimize Imports", OptimizeImports),
                 MenuItem::action("Code Cleanup", crate::inspect::CodeCleanup),
@@ -692,6 +961,10 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action("Select All Occurrences", SelectAllOccurrences),
                 MenuItem::separator(),
                 MenuItem::action("Inspect Code\u{2026}", crate::inspect::InspectCode),
+                MenuItem::action("Locate Duplicates\u{2026}", crate::structural::LocateDuplicates),
+                MenuItem::action("Analyze Java Package Cycles\u{2026}", crate::structural::PackageCycles),
+                MenuItem::action("Data Flow to Here\u{2026}", crate::structural::DataFlowTo),
+                MenuItem::action("Data Flow from Here\u{2026}", crate::structural::DataFlowFrom),
                 MenuItem::action("Inspect Current File", crate::inspect::InspectCurrentFile),
                 MenuItem::action("Run Inspection by Name\u{2026}", crate::inspect::RunInspectionByName),
                 MenuItem::action("Rust External Linter\u{2026}", RustExternalLinter),
@@ -705,7 +978,8 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action("Commit and Push", GitCommitAndPush),
                 MenuItem::action("Show History", GitShowHistory),
                 MenuItem::action("Show History for Selection", GitShowHistoryForSelection),
-                MenuItem::action("Show Inline Blame", crate::viewopts::ToggleInlineBlame).checked(crate::viewopts::checks()[2]),
+                MenuItem::action("Show Inline Blame", crate::viewopts::ToggleInlineBlame)
+                    .checked(crate::viewopts::checks()[2]),
                 MenuItem::action("Show Local History", LocalHistoryShow),
                 MenuItem::action("Recent Changes", RecentChanges),
                 MenuItem::action("Local History: Put Label\u{2026}", LocalHistoryPutLabel),
@@ -724,6 +998,7 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action("GitHub Accounts\u{2026}", GitHubAccounts),
                 MenuItem::action("Share Project on GitHub\u{2026}", GitShareGitHub),
                 MenuItem::action("Pull Requests", ViewPullRequests),
+                MenuItem::action("GitHub Issues", GitHubIssues),
                 MenuItem::action("GitHub Actions", ViewGitHubActions),
                 MenuItem::action("Initialize Repository", GitInit),
                 MenuItem::separator(),
@@ -767,5 +1042,6 @@ pub fn menus() -> Vec<Menu> {
     if !window.is_empty() {
         menus.push(menu("Window", window));
     }
+    crate::locale::menus(&mut menus);
     menus
 }

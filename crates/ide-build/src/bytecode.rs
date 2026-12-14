@@ -237,10 +237,9 @@ pub fn disassemble(jdk_home: Option<&Path>, classes: &[PathBuf]) -> IdeResult<St
     }
     let exe = if cfg!(windows) { "javap.exe" } else { "javap" };
     let javap = jdk_home.map(|h| h.join("bin").join(exe)).filter(|p| p.is_file()).unwrap_or_else(|| PathBuf::from(exe));
-    let output = Command::new(&javap)
-        .args(["-c", "-p", "-l", "-constants"])
-        .args(classes)
-        .env_remove("JAVA_TOOL_OPTIONS")
+    let mut command = Command::new(&javap);
+    command.args(["-c", "-p", "-l", "-constants"]).args(classes).env_remove("JAVA_TOOL_OPTIONS");
+    let output = ide_core::process::prepare(&mut command)
         .output()
         .map_err(|e| IdeError::unavailable(format!("Cannot run {}: {e}", javap.display())))?;
     if !output.status.success() {
@@ -253,6 +252,21 @@ pub fn disassemble(jdk_home: Option<&Path>, classes: &[PathBuf]) -> IdeResult<St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `javap` is readied like every child (on Windows: no console window): it gets the environment overlay.
+    #[cfg(unix)]
+    #[test]
+    fn javap_runs_prepared() {
+        use std::os::unix::fs::PermissionsExt as _;
+        ide_core::process::set_env_overlay(vec![("OPENIDEA_TEST_PREPARED".into(), Some("yes".into()))]);
+        let jdk = tempfile::tempdir().unwrap();
+        let javap = jdk.path().join("bin/javap");
+        std::fs::create_dir_all(javap.parent().unwrap()).unwrap();
+        std::fs::write(&javap, "#!/bin/sh\necho \"prepared=$OPENIDEA_TEST_PREPARED\"\n").unwrap();
+        std::fs::set_permissions(&javap, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = disassemble(Some(jdk.path()), &[PathBuf::from("A.class")]).unwrap();
+        assert_eq!(out.trim(), "prepared=yes");
+    }
 
     #[test]
     fn the_package_comes_after_comments_and_annotations() {

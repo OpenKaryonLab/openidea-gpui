@@ -188,6 +188,17 @@ impl ReportParser {
     }
 }
 
+/// Jest names the mismatched snapshot on its own line. Vitest puts it in the assertion error.
+fn snapshot_failure(messages: &[String]) -> bool {
+    messages.iter().flat_map(|m| m.lines()).any(|line| {
+        let line = ANSI.replace_all(line, "");
+        let line = line.trim();
+        line.starts_with("Snapshot name: `")
+            || (line.contains("Snapshot `") && line.ends_with("` mismatched"))
+            || line.contains("New snapshot was not written")
+    })
+}
+
 impl LineParser for ReportParser {
     fn set_cwd(&mut self, cwd: &str) {
         self.cwd = cwd.to_owned();
@@ -227,6 +238,9 @@ impl LineParser for ReportParser {
                     continue;
                 }
                 events.push(Event::Result { path: path.clone(), status, ms: t.duration });
+                if status == Status::Failed && snapshot_failure(&t.failures) {
+                    events.push(Event::SnapshotFailure { path: path.clone() });
+                }
                 let failed_at = failure_at(&t.failures, &f.name).filter(|_| status == Status::Failed);
                 let at = failed_at.or_else(|| t.location.as_ref().map(|l| (l.line, l.column.unwrap_or(1))));
                 if let Some((line, col)) = at {
@@ -324,6 +338,7 @@ mod tests {
                     format!("at {} {}:{:?}:{:?}", path.join(" > "), target.path, target.line, target.col)
                 }
                 Event::Output { path, line } => format!("out {}: {line}", path.join(" > ")),
+                Event::SnapshotFailure { path } => format!("snapshot {}", path.join(" > ")),
                 Event::Summary { .. } => "summary".into(),
             })
             .collect()

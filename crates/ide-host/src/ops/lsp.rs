@@ -2083,6 +2083,16 @@ pub async fn lsp_format(
 }
 
 #[command(trust = trusted)]
+pub async fn lsp_format_changed(
+    host: &Host,
+    window: &str,
+    doc: DocId,
+    options: FormatOptions,
+) -> IdeResult<Vec<TextEdit>> {
+    crate::formatter::format_changed(host, window, doc, options).await
+}
+
+#[command(trust = trusted)]
 pub async fn lsp_format_text(
     host: &Host,
     window: &str,
@@ -3599,6 +3609,7 @@ ide_command::domain!(
     lsp_extract_superclass,
     lsp_extract_superclass_info,
     lsp_format,
+    lsp_format_changed,
     lsp_format_text,
     ruff_fix,
     ruff_fix_text,

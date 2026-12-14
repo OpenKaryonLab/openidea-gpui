@@ -335,7 +335,8 @@ fn find_usages_lists_the_uses_in_other_files(cx: &mut TestAppContext) {
     caret_on(&mut rig, &view, "formatMoney(total)", 0);
     let panel = rig.ws.read_with(&rig.cx, |w, _| w.search_panel().clone());
     rig.cx.simulate_keystrokes("alt-f7");
-    let files = |rig: &Rig| panel.read_with(&rig.cx, |p, _| p.groups().iter().map(|g| g.rel.clone()).collect::<Vec<_>>());
+    let files =
+        |rig: &Rig| panel.read_with(&rig.cx, |p, _| p.groups().iter().map(|g| g.rel.clone()).collect::<Vec<_>>());
     wait_ticking(&mut rig, "the usages", 60, |rig| files(rig).iter().any(|f| f.ends_with("tests/cart.test.ts")));
     assert!(files(&rig).iter().any(|f| f.ends_with("src/index.ts")), "{:?}", files(&rig));
 }

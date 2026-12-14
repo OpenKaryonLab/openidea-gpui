@@ -109,6 +109,23 @@ OpenIDEA 会从请求文件所在目录开始，逐级向上查找到项目根�
 
 工具栏有 **停止请求**、**重新加载历史记录** 和 **清除历史记录**。每个项目最多保留最近 100 条记录。
 
+### 响应处理脚本
+
+请求后以 `> {%` 开头的行会对响应运行到 `%}` 为止的 JavaScript；`> handler.js` 运行请求文件旁边（项目内）的脚本文件。处理脚本需要受信任的项目和 Node.js。
+
+```http
+GET https://example.com/login
+
+> {%
+client.global.set("token", response.body.token);
+client.test("logged in", () => client.assert(response.status === 200));
+%}
+```
+
+- `response` 有 `status`、`body`（JSON 会被解析）以及 `headers.valueOf(name)` / `headers.valuesOf(name)`。
+- `client.global` 的值会填入后续请求的 `{{name}}` 变量。它们只在本次会话中有效，不会写入磁盘；响应视图中的 **Clear globals** 会清空它们。
+- `client.log`、`client.test` 和 `client.assert` 的输出显示在响应上方。处理脚本最多运行 500 ms。运行过处理脚本或用到其变量的请求不会加入历史记录。
+
 ## 连接行为
 
 - 支持 HTTP/1.1 和 HTTP/2，自动解码 gzip、deflate 和 brotli。
@@ -154,7 +171,7 @@ Flask 和 FastAPI 的路由也会建立索引，来源是导入了这两个框�
 
 ## 暂不支持
 
-- JavaScript 响应处理脚本（`> {% ... %}`、`> handler.js`）和请求前脚本。处理脚本行能被识别，但会跳过。
+- 请求前脚本。
 - 用 `>>` / `>>!` 保存响应，以及 `<>` 引用之前的响应（会跳过）。
 - 在 `.http` 文件中发送 WebSocket、gRPC 和 GraphQL 请求。GraphQL 在 `.graphql` 文件中有单独的支持。
 - 按请求配置 SSL、客户端证书、关闭重定向和 Cookie 存储。

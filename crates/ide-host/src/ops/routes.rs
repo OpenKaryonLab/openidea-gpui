@@ -171,7 +171,8 @@ pub(crate) fn endpoints_in(path: &Path, text: &str) -> Vec<Endpoint> {
     let verb = Regex::new(r"RequestMethod\.([A-Z]+)").expect("a pattern");
     let class = Regex::new(r"\b(?:class|interface|object)\s+([A-Za-z_][A-Za-z0-9_]*)").expect("a pattern");
     let function = Regex::new(r"(?:\bfun\s+|\bdef\s+|\s)([A-Za-z_][A-Za-z0-9_]*)\s*\(").expect("a pattern");
-    let decorator = Regex::new(r#"^@\w+\.(get|post|put|delete|patch|route)\(\s*["']([^"']*)["'](.*)"#).expect("a pattern");
+    let decorator =
+        Regex::new(r#"^@\w+\.(get|post|put|delete|patch|route)\(\s*["']([^"']*)["'](.*)"#).expect("a pattern");
     let methods = Regex::new(r#"["']([A-Za-z]+)["']"#).expect("a pattern");
     let python = path.extension().is_some_and(|e| e == "py");
     let (mut prefix, mut controller) = (String::new(), String::new());
@@ -228,20 +229,20 @@ pub(crate) fn endpoints_in(path: &Path, text: &str) -> Vec<Endpoint> {
             pending.clear();
             continue;
         }
-        if !pending.is_empty() {
-            if let Some(c) = function.captures(trimmed) {
-                for (method, url, at) in pending.drain(..) {
-                    out.push(Endpoint {
-                        method,
-                        framework: "spring".into(),
-                        url: join_url(&prefix, &url),
-                        controller: controller.clone(),
-                        method_name: c[1].to_owned(),
-                        path: path.to_path_buf().into(),
-                        line: at,
-                        col: 0,
-                    });
-                }
+        if !pending.is_empty()
+            && let Some(c) = function.captures(trimmed)
+        {
+            for (method, url, at) in pending.drain(..) {
+                out.push(Endpoint {
+                    method,
+                    framework: "spring".into(),
+                    url: join_url(&prefix, &url),
+                    controller: controller.clone(),
+                    method_name: c[1].to_owned(),
+                    path: path.to_path_buf().into(),
+                    line: at,
+                    col: 0,
+                });
             }
         }
     }
@@ -265,7 +266,8 @@ fn endpoint_cache() -> &'static EndpointCache {
 
 /// The project's route sources changed on disk: its endpoint list is read again on the next search.
 pub(crate) fn sources_changed<'a>(root: &Path, changed: impl IntoIterator<Item = &'a PathBuf>) {
-    let routes = |p: &PathBuf| p.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e, "java" | "kt" | "kts" | "py"));
+    let routes =
+        |p: &PathBuf| p.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e, "java" | "kt" | "kts" | "py"));
     if changed.into_iter().any(routes) {
         EPOCH.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut cache) = endpoint_cache().lock() {

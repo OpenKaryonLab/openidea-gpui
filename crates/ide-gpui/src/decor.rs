@@ -369,6 +369,11 @@ pub fn backend_event(view: &mut DocView, event: &crate::backend::BackendEvent, c
             crate::lens::recount(view, cx);
             crate::cppcode::server_changed(view, cx);
         }
+        BackendEvent::Ide(IdeEvent::LspRefresh { kind: ide_core::event::LspRefreshKind::FlutterOutline, .. })
+            if view.path.extension().is_some_and(|e| e == "dart") =>
+        {
+            outline_later(view, Duration::ZERO, cx);
+        }
         BackendEvent::Ide(IdeEvent::LspRefresh { kind: ide_core::event::LspRefreshKind::CodeLens, .. }) => {
             crate::lens::recount(view, cx)
         }
@@ -475,12 +480,19 @@ fn set_states(view: &DocView, run: &crate::run::Run, cx: &App) {
     let marks = &view.decor.marks;
     let python = python_file(view);
     let python = python.as_deref();
+    let swift = view.path.extension().filter(|e| *e == "swift").and_then(|_| crate::swift::package_of(&rel_of(view)));
     let states = marks
         .run
         .borrow()
         .iter()
         .filter_map(|m| match &m.kind {
-            MarkKind::Run(t) if !t.path.is_empty() => Some((m.row, run.test_state_in(&t.path, python, cx)?)),
+            MarkKind::Run(t) if !t.path.is_empty() => {
+                let state = match &swift {
+                    Some((_, module, true)) => run.swift_test_state(module, t, cx),
+                    _ => run.test_state_in(&t.path, python, cx),
+                };
+                Some((m.row, state?))
+            }
             MarkKind::Run(t) if t.kind == targets::Kind::Script => {
                 let config = targets::config(t, &view.path, &view.rel_path().to_string_lossy())?;
                 Some((m.row, run.config_state(&config.id)?))
@@ -513,8 +525,14 @@ fn outline_later(view: &mut DocView, delay: Duration, cx: &mut Context<DocView>)
         cx,
         delay,
         false,
-        |_, _| (),
-        |host, w, doc, ()| async move { ide_host::ops::doc::commands::doc_outline(&host, &w, doc).await },
+        |v, _| v.path.extension().is_some_and(|e| e == "dart"),
+        |host, w, doc, dart| async move {
+            use ide_host::ops::doc::commands;
+            if dart && let Some(items) = commands::doc_flutter_outline(&host, &w, doc).await? {
+                return Ok(items);
+            }
+            commands::doc_outline(&host, &w, doc).await
+        },
         |v, items, cx| {
             let Some(items) = items else { return };
             v.decor.outline = Outline::new(&items);

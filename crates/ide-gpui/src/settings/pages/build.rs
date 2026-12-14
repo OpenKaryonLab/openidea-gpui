@@ -2,7 +2,10 @@
 //! Console, Debugger (Data Views, Stepping) and Run/Debug. The debugger options are read when a
 //! session starts, the console ones when a console opens.
 
-use super::sdk_picker;
+use super::{
+    sdk_picker,
+    toolchain_download::{Manager, option},
+};
 use crate::settings::{Opt, PageSpec, Section, groups};
 use ide_sdk::SdkKind;
 
@@ -10,12 +13,22 @@ pub(super) fn pages() -> Vec<PageSpec> {
     vec![
         PageSpec::new("build.sdks", groups::BUILD, "SDKs")
             .order(0)
-            .keywords(&["jdk", "toolchain", "go sdk", "rust toolchain", "add jdk", "download jdk", "platform settings"])
+            .keywords(&[
+                "jdk",
+                "toolchain",
+                "go sdk",
+                "rust toolchain",
+                "add jdk",
+                "download jdk",
+                "download go",
+                "download rust",
+                "platform settings",
+            ])
             .section(Section::new(
                 "JDKs",
                 vec![
                     Opt::list("languages.java.addedJdks", "JDKs added from disk")
-                        .hint("Comma-separated JDK homes listed with the detected ones in every JDK picker."),
+                        .hint("Comma-separated JDK homes for all projects. Apply, then select the JDK in the picker."),
                     sdk_picker("Detected JDKs", SdkKind::Jdk, "languages.java.jdk", "Auto (per module)"),
                     super::jdk_download(),
                 ],
@@ -24,7 +37,9 @@ pub(super) fn pages() -> Vec<PageSpec> {
                 "Toolchains",
                 vec![
                     sdk_picker("Go SDK", SdkKind::Go, "languages.go.goroot", "Default (go on PATH)"),
+                    option(Manager::Go),
                     sdk_picker("Rust toolchain", SdkKind::Rust, "languages.rust.toolchain", "Default (rustup / PATH)"),
+                    option(Manager::Rustup),
                 ],
             )),
         PageSpec::new("build.console", groups::BUILD, "Console")

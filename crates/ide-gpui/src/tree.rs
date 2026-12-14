@@ -51,6 +51,8 @@ pub enum Sort {
     Modified,
 }
 
+mod nesting;
+
 pub mod cmd {
     pub const NEW_FILE: usize = 0;
     pub const NEW_DIR: usize = 1;
@@ -102,6 +104,11 @@ pub mod cmd {
     pub const COMPARE_WITH: usize = 52;
     pub const SWIFT_RESOLVE: usize = 53;
     pub const SWIFT_UPDATE: usize = 54;
+    pub const XCODE_CLEAN: usize = 55;
+    pub const XCODE_DELETE_DATA: usize = 56;
+    pub const FILE_NESTING: usize = 57;
+    pub const NESTING_RULES: usize = 58;
+    pub const COMPARE_FILES: usize = 59;
     pub const LOCAL_HISTORY: usize = 38;
     pub const PUT_LABEL: usize = 39;
     pub const NEW_PACKAGE: usize = 100;
@@ -126,6 +133,8 @@ struct Options {
     show_root_paths: bool,
     file_details: bool,
     compact: bool,
+    nesting: bool,
+    nesting_rules: nesting::Rules,
 }
 
 impl Default for Options {
@@ -142,6 +151,8 @@ impl Default for Options {
             show_root_paths: true,
             file_details: false,
             compact: true,
+            nesting: false,
+            nesting_rules: vec![(".js".into(), ".js.map".into()), (".css".into(), ".css.map".into())],
         }
     }
 }
@@ -234,6 +245,7 @@ pub enum TreeEvent {
     Git(GitCommand, Vec<PathBuf>),
     /// Compare Directories: the left folder and the right one.
     CompareDirectories(PathBuf, PathBuf),
+    CompareFiles(Vec<PathBuf>),
     Terminal(PathBuf),
     Run(Box<ide_run::RunConfig>),
     Debug(Box<ide_run::RunConfig>),
@@ -241,6 +253,10 @@ pub enum TreeEvent {
     GoModule(crate::golang::ModOp, PathBuf),
     /// Resolve or Update Swift Packages on this `Package.swift`.
     SwiftPackage(crate::swift::PackageOperation, PathBuf),
+    XcodeContainer {
+        path: PathBuf,
+        delete_derived_data: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -327,7 +343,9 @@ fn generated_kind(rel: &str, roots: &[SourceFolder]) -> Option<icons::FolderKind
         }
         let path = parts[i + 1..].join("/");
         let under = |d: &str| path == d || path.starts_with(&format!("{d}/"));
-        if under("generated-test-sources") || (under("generated") && path.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == "test")) {
+        if under("generated-test-sources")
+            || (under("generated") && path.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == "test"))
+        {
             return Some(icons::FolderKind::GeneratedTest);
         }
         if under("generated-sources") || under("generated") {
@@ -360,7 +378,11 @@ pub fn folder_kind(rel: &str, roots: &[SourceFolder], excluded: bool) -> icons::
     if let Some(kind) = generated_kind(rel, roots) {
         return kind;
     }
-    if !rel.is_empty() && build_tool(rel, roots).is_some() { icons::FolderKind::Module } else { icons::FolderKind::Plain }
+    if !rel.is_empty() && build_tool(rel, roots).is_some() {
+        icons::FolderKind::Module
+    } else {
+        icons::FolderKind::Plain
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -529,6 +551,10 @@ pub struct Tree {
     show_root_paths: bool,
     file_details: bool,
     compact: bool,
+    nesting: bool,
+    nested_parents: HashSet<PathBuf>,
+    folded_files: HashSet<PathBuf>,
+    nesting_rules: nesting::Rules,
     sort: Sort,
     folders_first: bool,
     show_hidden: bool,
@@ -549,6 +575,8 @@ pub struct Tree {
     libs: Option<Vec<(PathBuf, bool)>>,
     /// Library rows not named after their folder: a Swift dependency and its version.
     lib_names: HashMap<PathBuf, String>,
+    swift_packages: Vec<PathBuf>,
+    libs_request: usize,
     caches: crate::modules::Caches,
     focus: FocusHandle,
     overlay: Entity<Overlay>,
@@ -588,9 +616,11 @@ impl Tree {
             }
             if let BackendEvent::Ide(IdeEvent::FsChanged { created, modified, removed, .. }) = event {
                 // `go work use` and `go mod tidy`: the module folders and libraries are read again.
-                let go = created.iter().chain(modified).chain(removed).any(|p| {
-                    p.file_name().is_some_and(|n| n == "go.work" || n == "go.mod" || n == "go.sum")
-                });
+                let go = created
+                    .iter()
+                    .chain(modified)
+                    .chain(removed)
+                    .any(|p| p.file_name().is_some_and(|n| n == "go.work" || n == "go.mod" || n == "go.sum"));
                 if go {
                     this.load_extras(cx);
                     if this.libs.is_some() {
@@ -633,6 +663,10 @@ impl Tree {
             show_root_paths: o.show_root_paths,
             file_details: o.file_details,
             compact: o.compact,
+            nesting: o.nesting,
+            nesting_rules: o.nesting_rules,
+            nested_parents: HashSet::new(),
+            folded_files: HashSet::new(),
             sort: o.sort,
             folders_first: o.folders_first,
             show_hidden: o.show_hidden,
@@ -650,6 +684,8 @@ impl Tree {
             extras: Vec::new(),
             libs: None,
             lib_names: HashMap::new(),
+            swift_packages: Vec::new(),
+            libs_request: 0,
             caches: crate::modules::Caches::from_env(),
             focus: cx.focus_handle(),
             overlay,
@@ -665,6 +701,7 @@ impl Tree {
 
     pub fn set_root(&mut self, root: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         self.children.clear();
+        self.folded_files.clear();
         self.expanded.clear();
         self.selected = None;
         self.multi.clear();
@@ -673,6 +710,9 @@ impl Tree {
         self.roots.clear();
         self.extras.clear();
         self.libs = None;
+        self.lib_names.clear();
+        self.swift_packages.clear();
+        self.libs_request += 1;
         if let Some(root) = root {
             self.expanded.insert(root.clone());
             self.load(root, window, cx);
@@ -762,7 +802,7 @@ impl Tree {
             } else {
                 all.push(path.clone());
             }
-            self.selected = Some(path.clone()).filter(|_| all.contains(&path)).or_else(|| all.last().cloned());
+            self.selected = all.contains(&path).then(|| path.clone()).or_else(|| all.last().cloned());
             self.multi = all.into_iter().collect();
             self.anchor = Some(path);
         } else {
@@ -774,6 +814,10 @@ impl Tree {
 
     pub fn is_loaded(&self, dir: &Path) -> bool {
         self.children.contains_key(dir)
+    }
+
+    pub fn visible_depth(&self, path: &Path) -> Option<usize> {
+        self.rows.iter().find(|r| r.path == path).map(|r| r.depth)
     }
 
     pub fn visible(&self) -> Vec<String> {
@@ -854,9 +898,10 @@ impl Tree {
             let attached = ops::project::project_workspace_members(&host, &w)
                 .map(|members| members.into_iter().map(|m| m.root.into_path_buf()).collect())
                 .unwrap_or_default();
-            let modules = tokio::task::spawn_blocking(move || crate::modules::module_dirs(&root, build.as_ref(), attached))
-                .await
-                .unwrap_or_default();
+            let modules =
+                tokio::task::spawn_blocking(move || crate::modules::module_dirs(&root, build.as_ref(), attached))
+                    .await
+                    .unwrap_or_default();
             let scratches = ops::fs::fs_scratches_dir(&host).ok().map(|d| d.into_path_buf());
             Ok((modules, scratches))
         });
@@ -866,11 +911,17 @@ impl Tree {
                     if this.root.as_ref() != Some(&started) {
                         return;
                     }
-                    let name = |p: &Path| p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned());
+                    let name = |p: &Path| {
+                        p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned())
+                    };
                     this.extras = modules
                         .into_iter()
                         .map(|path| Extra { label: name(&path), path, module: true })
-                        .chain(scratches.map(|path| Extra { path, label: "Scratches and Consoles".into(), module: false }))
+                        .chain(scratches.map(|path| Extra {
+                            path,
+                            label: "Scratches and Consoles".into(),
+                            module: false,
+                        }))
                         .collect();
                     this.rebuild();
                     cx.notify();
@@ -999,6 +1050,36 @@ impl Tree {
         if !libraries_done {
             self.push_libraries(&mut rows);
         }
+        self.nested_parents.clear();
+        if self.nesting {
+            // Hide folded rows only after walking the actual directory. Reveal can reopen
+            // every visual parent even when the directory finished loading asynchronously.
+            self.nested_parents.extend(rows.windows(2).filter_map(|pair| {
+                let parent = &pair[0];
+                (!parent.dir && !parent.new && parent.depth < pair[1].depth).then(|| parent.path.clone())
+            }));
+            if let Some(index) = self.reveal.as_ref().and_then(|path| rows.iter().position(|r| &r.path == path)) {
+                let mut depth = rows[index].depth;
+                for parent in rows[..index].iter().rev() {
+                    if parent.depth < depth {
+                        self.folded_files.remove(&parent.path);
+                        depth = parent.depth;
+                    }
+                    if depth <= 1 {
+                        break;
+                    }
+                }
+            }
+            let mut folded_at = None;
+            rows.retain(|row| {
+                if folded_at.is_some_and(|depth| row.depth > depth) {
+                    return false;
+                }
+                folded_at = (self.nested_parents.contains(&row.path) && self.folded_files.contains(&row.path))
+                    .then_some(row.depth);
+                true
+            });
+        }
         self.rows = rows;
         if let Some(path) = self.reveal.clone()
             && let Some(i) = self.index_of(&path)
@@ -1035,7 +1116,15 @@ impl Tree {
                 Sort::Modified => b.mtime_ms.total_cmp(&a.mtime_ms),
             })
         });
-        for entry in entries {
+        let order = if self.nesting {
+            let names = entries.iter().map(|e| (!is_dir(e)).then_some(e.name.as_str())).collect::<Vec<_>>();
+            nesting::order(&names, &self.nesting_rules)
+        } else {
+            (0..entries.len()).map(|i| (i, 0)).collect()
+        };
+        for (index, indent) in order {
+            let entry = entries[index];
+            let depth = depth + indent;
             let is_dir = is_dir(entry);
             let mut end = entry;
             let mut names = vec![entry.name.clone()];
@@ -1049,11 +1138,7 @@ impl Tree {
                 names.push(next.name.clone());
             }
             let path = end.path.to_path_buf();
-            let name = if names.len() > 1 {
-                chain_label(&names, &self.relative(dir))
-            } else {
-                entry.name.clone()
-            };
+            let name = if names.len() > 1 { chain_label(&names, &self.relative(dir)) } else { entry.name.clone() };
             rows.push(Row {
                 path: path.clone(),
                 name,
@@ -1078,9 +1163,15 @@ impl Tree {
         matches!(self.menu, Some(Pop::Options(_)))
     }
 
-    /// Reads the library roots again once they were shown, after a build tool resolved dependencies.
-    pub fn reload_libraries(&mut self, cx: &mut Context<Self>) {
-        if self.libs.is_some() {
+    /// Include the package the user just resolved, even if External Libraries has yet to be expanded.
+    pub fn swift_resolved(&mut self, package: PathBuf, cx: &mut Context<Self>) {
+        if self.root.as_ref().is_none_or(|r| !package.starts_with(r)) {
+            return;
+        }
+        if !self.swift_packages.contains(&package) {
+            self.swift_packages.push(package);
+        }
+        if self.libs.is_some() || self.expanded.contains(libraries_node()) {
             self.load_libs(cx);
         }
     }
@@ -1088,15 +1179,14 @@ impl Tree {
     /// The library roots of the project, read off the UI thread.
     fn load_libs(&mut self, cx: &mut Context<Self>) {
         let Some(root) = self.root.clone() else { return };
-        let started = root.clone();
+        self.libs_request += 1;
+        let request = self.libs_request;
+        let packages = self.swift_packages.clone();
         let caches = self.caches.clone();
         let task = self.backend.call(cx, move |host, w| async move {
             let build = ops::build::build_model(&host, &w).await.ok();
             Ok(tokio::task::spawn_blocking(move || {
-                let libs = crate::modules::library_roots(&root, build.as_ref(), &caches);
-                let mut names: HashMap<PathBuf, String> =
-                    crate::modules::swift_dependencies(&root).into_iter().map(|d| (d.dir, d.label)).collect();
-                names.extend(crate::modules::node_dependencies(&root, caches.path.as_deref()));
+                let (libs, names) = crate::modules::libraries(&root, build.as_ref(), &caches, &packages);
                 let libs = libs
                     .into_iter()
                     .map(|l| {
@@ -1112,7 +1202,7 @@ impl Tree {
         cx.spawn(async move |this, cx| {
             let (libs, names) = task.await.unwrap_or_default();
             this.update(cx, |this, cx| {
-                if this.root.as_ref() != Some(&started) {
+                if this.libs_request != request {
                     return;
                 }
                 this.libs = Some(libs);
@@ -1148,6 +1238,15 @@ impl Tree {
                 self.load(path, window, cx);
             }
         }
+        self.rebuild();
+        cx.notify();
+    }
+
+    fn toggle_nested(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if !self.folded_files.remove(&path) {
+            self.folded_files.insert(path.clone());
+        }
+        self.select(path, cx);
         self.rebuild();
         cx.notify();
     }
@@ -1213,6 +1312,18 @@ impl Tree {
         if self.rows.is_empty() {
             return;
         }
+        if !extend && !self.query.is_empty() && delta.unsigned_abs() == 1 {
+            let query = self.query.to_lowercase();
+            let len = self.rows.len() as isize;
+            let from = self.current().map_or(if delta > 0 { -1 } else { 0 }, |i| i as isize);
+            let next = (1..=len)
+                .map(|step| (from + delta * step).rem_euclid(len) as usize)
+                .find(|&i| !self.rows[i].new && self.rows[i].name.to_lowercase().contains(&query));
+            if let Some(i) = next {
+                self.go(i, false, cx);
+            }
+            return;
+        }
         let next = self.current().map_or(0, |i| (i as isize + delta).clamp(0, self.rows.len() as isize - 1) as usize);
         self.go(next, extend, cx);
     }
@@ -1222,9 +1333,11 @@ impl Tree {
         let Some(i) = self.current() else { return };
         let (path, dir, depth) = (self.rows[i].path.clone(), self.rows[i].dir, self.rows[i].depth);
         let open = self.expanded.contains(&path);
-        if right && dir && !open {
+        if self.nested_parents.contains(&path) && right == self.folded_files.contains(&path) {
+            self.toggle_nested(path, cx);
+        } else if right && dir && !open {
             self.toggle(path, window, cx);
-        } else if right && dir && self.rows.get(i + 1).is_some_and(|r| r.depth > depth) {
+        } else if right && self.rows.get(i + 1).is_some_and(|r| r.depth > depth) {
             self.go(i + 1, false, cx);
         } else if !right && dir && open {
             self.toggle(path, window, cx);
@@ -1239,6 +1352,7 @@ impl Tree {
 
     pub fn collapse_all(&mut self, cx: &mut Context<Self>) {
         self.expanded.clear();
+        self.folded_files.extend(self.nested_parents.iter().cloned());
         self.expanded.extend(self.root.clone());
         self.rebuild();
         if self.selected.as_ref().is_some_and(|s| self.index_of(s).is_none()) {
@@ -1258,6 +1372,7 @@ impl Tree {
                     self.load(path.clone(), window, cx);
                 }
             }
+            self.folded_files.retain(|file| !file.starts_with(&path));
             self.expanded.extend(all);
         }
         self.rebuild();
@@ -1268,10 +1383,9 @@ impl Tree {
     pub fn select_opened(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.root.clone().filter(|r| path.starts_with(r)) else { return };
         for dir in path.ancestors().skip(1).take_while(|d| d.starts_with(&root)) {
-            if self.expanded.insert(dir.to_path_buf()) || !self.children.contains_key(dir) {
-                if !self.children.contains_key(dir) {
-                    self.load(dir.to_path_buf(), window, cx);
-                }
+            self.expanded.insert(dir.to_path_buf());
+            if !self.children.contains_key(dir) {
+                self.load(dir.to_path_buf(), window, cx);
             }
         }
         self.reveal = Some(path.to_path_buf());
@@ -1291,10 +1405,11 @@ impl Tree {
 
     /// With "Always Select Opened File" on, the tree follows the editor.
     pub fn follow(&mut self, path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.autoscroll && path != self.followed {
-            if let Some(path) = path.clone() {
-                self.select_opened(&path, window, cx);
-            }
+        if self.autoscroll
+            && path != self.followed
+            && let Some(path) = path.as_deref()
+        {
+            self.select_opened(path, window, cx);
         }
         self.followed = path;
     }
@@ -1409,11 +1524,9 @@ impl Tree {
                     }
                 }
             }
-            InputEvent::Blur => {
-                if this.inline.take().is_some() {
-                    this.rebuild();
-                    cx.notify();
-                }
+            InputEvent::Blur if this.inline.take().is_some() => {
+                this.rebuild();
+                cx.notify();
             }
             _ => {}
         });
@@ -1444,10 +1557,10 @@ impl Tree {
             },
             None => name,
         };
-        if package.is_none() {
-            if let Err(message) = valid_name(&name) {
-                return self.overlay.update(cx, |o, cx| o.notify(Level::Error, message, cx));
-            }
+        if package.is_none()
+            && let Err(message) = valid_name(&name)
+        {
+            return self.overlay.update(cx, |o, cx| o.notify(Level::Error, message, cx));
         }
         let path = dir.join(&name);
         let task = self.backend.call(cx, {
@@ -1668,12 +1781,8 @@ impl Tree {
         let task = self.backend.call(cx, {
             let (from, to) = (from.clone(), to.clone());
             move |host, w| async move {
-                if to.exists() {
-                    return Err(ide_core::IdeError::new(
-                        ide_core::error::ErrorKind::AlreadyExists,
-                        format!("{} already exists", to.display()),
-                    ));
-                }
+                // A change of case only, on a disk that ignores case, names the file itself.
+                ide_vfs::validate_rename(&from, &to)?;
                 let list = vec![ide_core::FileMove { from: from.into(), to: to.into() }];
                 let request = ide_core::RequestId::next();
                 ops::refactor::refactor_file_move_edits(&host, &w, request, list).await
@@ -1723,12 +1832,7 @@ impl Tree {
         let task = self.backend.call(cx, {
             let list = vec![ide_core::FileMove { from: from.clone().into(), to: to.clone().into() }];
             move |host, w| async move {
-                if list[0].to.symlink_metadata().is_ok() {
-                    return Err(ide_core::IdeError::new(
-                        ide_core::error::ErrorKind::AlreadyExists,
-                        format!("{} already exists", list[0].to.display()),
-                    ));
-                }
+                ide_vfs::validate_rename(&list[0].from, &list[0].to)?;
                 let edited: Vec<PathBuf> = edit
                     .files
                     .iter()
@@ -1934,6 +2038,7 @@ impl Tree {
             }
             .when(inside),
             MenuRow::item(COMPARE_DIRS, "Compare Directories").when(dirs == 2 && sel.len() == 2),
+            MenuRow::item(COMPARE_FILES, "Compare Files").when(dirs == 0 && matches!(sel.len(), 2 | 3)),
             MenuRow::item(COMPARE_WITH, "Compare With\u{2026}").when(dirs == 1 && single),
             MenuRow::Sub {
                 label: "Local History".into(),
@@ -1966,6 +2071,20 @@ impl Tree {
                     MenuRow::Sep,
                 ],
             );
+        }
+        if single
+            && dirs == 1
+            && self.root.as_ref().is_some_and(|root| sel[0].starts_with(root))
+            && crate::run::xcode::container_actions(&sel[0])
+            && self.backend.host.require_trust(&self.backend.window).is_ok()
+        {
+            rows.push(MenuRow::Sub {
+                label: "Xcode".into(),
+                rows: vec![
+                    MenuRow::item(XCODE_CLEAN, "Clean Build Folder"),
+                    MenuRow::item(XCODE_DELETE_DATA, "Delete DerivedData…"),
+                ],
+            });
         }
         if file && sel.first().is_some_and(|p| p.file_name().is_some_and(|n| n == "Package.swift")) {
             let at =
@@ -2012,6 +2131,8 @@ impl Tree {
             MenuRow::item(SHOW_ROOT_PATHS, "Show Root Paths").hint(mark(self.show_root_paths)),
             MenuRow::item(FILE_DETAILS, "File Details").hint(mark(self.file_details)),
             MenuRow::item(COMPACT, "Compact Middle Packages").hint(mark(self.compact)),
+            MenuRow::item(FILE_NESTING, "File Nesting").hint(mark(self.nesting)),
+            MenuRow::item(NESTING_RULES, "File Nesting Rules…"),
             MenuRow::Sep,
             MenuRow::item(SORT_NAME, "Sort by Name").hint(mark(self.sort == Sort::Name)),
             MenuRow::item(SORT_TYPE, "Sort by Type").hint(mark(self.sort == Sort::Type)),
@@ -2045,7 +2166,7 @@ impl Tree {
                 if script.is_some()
                     && let Some(dir) = crate::targets::script_dir(path, &rel)
                 {
-                    crate::targets::warm_node_version(dir);
+                    crate::targets::warm_project_node_version(dir, &self.backend);
                 }
                 match pick {
                     Some(t) if crate::targets::is_native(path) => {
@@ -2157,6 +2278,7 @@ impl Tree {
                     cx.emit(TreeEvent::CompareDirectories(left.clone(), right.clone()));
                 }
             }
+            COMPARE_FILES => cx.emit(TreeEvent::CompareFiles(paths)),
             COMPARE_WITH => {
                 let Some(left) = paths.into_iter().next() else { return };
                 let chosen = cx.prompt_for_paths(PathPromptOptions {
@@ -2244,10 +2366,21 @@ impl Tree {
                 }
             }
             GO_GENERATE_FILE | GO_GENERATE_PACKAGE => {
-                let scope =
-                    if command == GO_GENERATE_FILE { crate::golang::Scope::File } else { crate::golang::Scope::Package };
+                let scope = if command == GO_GENERATE_FILE {
+                    crate::golang::Scope::File
+                } else {
+                    crate::golang::Scope::Package
+                };
                 if let Some(config) = paths.first().and_then(|p| crate::golang::generate(p, scope, &[])) {
                     cx.emit(TreeEvent::Run(Box::new(config)));
+                }
+            }
+            XCODE_CLEAN | XCODE_DELETE_DATA => {
+                if let Some(path) = paths.first() {
+                    cx.emit(TreeEvent::XcodeContainer {
+                        path: path.clone(),
+                        delete_derived_data: command == XCODE_DELETE_DATA,
+                    });
                 }
             }
             SWIFT_RESOLVE | SWIFT_UPDATE => {
@@ -2278,6 +2411,40 @@ impl Tree {
             SHOW_ROOT_PATHS => self.show_root_paths = !self.show_root_paths,
             FILE_DETAILS => self.file_details = !self.file_details,
             COMPACT => self.compact = !self.compact,
+            FILE_NESTING => {
+                self.nesting = !self.nesting;
+                self.folded_files.clear();
+            }
+            NESTING_RULES => {
+                let input = self.nesting_rules.iter().map(|(p, c)| format!("{p}={c}")).collect::<Vec<_>>().join(", ");
+                let tree = cx.weak_entity();
+                let prompt = Prompt {
+                    title: "File Nesting Rules".into(),
+                    body: "Enter parent=child suffixes separated by commas, for example .js=.js.map, .ts=.js".into(),
+                    input: Some(input),
+                    choices: vec![
+                        Choice::new("Save", move |typed, _, cx| {
+                            tree.update(cx, |t, cx| {
+                                let Some(rules) = nesting::parse(typed.as_deref().unwrap_or_default()) else {
+                                    return t
+                                        .overlay
+                                        .update(cx, |o, cx| o.notify(Level::Error, "Invalid file nesting rules", cx));
+                                };
+                                t.nesting_rules = rules;
+                                t.folded_files.clear();
+                                t.nesting = true;
+                                t.save_options();
+                                t.rebuild();
+                                cx.notify();
+                            })
+                            .ok();
+                        })
+                        .primary(),
+                        Choice::cancel(),
+                    ],
+                };
+                self.overlay.update(cx, |o, cx| o.ask(prompt, window, cx));
+            }
             _ => {}
         }
         if command == COMPACT {
@@ -2286,24 +2453,33 @@ impl Tree {
                 self.prefetch(&dir, window, cx);
             }
         }
-        if (AUTOSCROLL..=SORT_MODIFIED).contains(&command) || (SHOW_HIDDEN..=FILE_DETAILS).contains(&command) || matches!(command, COMPACT | PREVIEW_TAB) {
-            let options = Options {
-                always_select: self.autoscroll,
-                autoscroll_to_source: self.autoscroll_to_source,
-                sort: self.sort,
-                folders_first: self.folders_first,
-                show_hidden: self.show_hidden,
-                show_excluded: self.show_excluded,
-                single_click_open: self.single_click_open,
-                preview_tab: self.preview_tab,
-                show_root_paths: self.show_root_paths,
-                file_details: self.file_details,
-                compact: self.compact,
-            };
-            crate::session::ui_store(&self.backend.dirs.data, "tree", &options);
+        if (AUTOSCROLL..=SORT_MODIFIED).contains(&command)
+            || (SHOW_HIDDEN..=FILE_DETAILS).contains(&command)
+            || matches!(command, COMPACT | PREVIEW_TAB | FILE_NESTING)
+        {
+            self.save_options();
         }
         self.rebuild();
         cx.notify();
+    }
+
+    fn save_options(&self) {
+        let options = Options {
+            always_select: self.autoscroll,
+            autoscroll_to_source: self.autoscroll_to_source,
+            sort: self.sort,
+            folders_first: self.folders_first,
+            show_hidden: self.show_hidden,
+            show_excluded: self.show_excluded,
+            single_click_open: self.single_click_open,
+            preview_tab: self.preview_tab,
+            show_root_paths: self.show_root_paths,
+            file_details: self.file_details,
+            compact: self.compact,
+            nesting: self.nesting,
+            nesting_rules: self.nesting_rules.clone(),
+        };
+        crate::session::ui_store(&self.backend.dirs.data, "tree", &options);
     }
 
     /// Copies or moves what Copy or Cut took into the selected folder; a name that is taken is never overwritten.
@@ -2348,7 +2524,7 @@ impl Tree {
                     let typed = typed.unwrap_or_default();
                     let typed = typed.trim();
                     let dir = if typed.is_empty() { root.clone() } else { root.join(typed) };
-                    let dir = PathBuf::from(crate::links::join_path(&dir.to_string_lossy(), ""));
+                    let dir = crate::links::join_path(&dir, "");
                     this.update(cx, |t, cx| {
                         if let Some(p) = paths.iter().find(|p| dir.starts_with(p)) {
                             let message = format!("Cannot place '{}' inside itself", p.display());
@@ -2405,7 +2581,13 @@ impl Tree {
     }
 
     /// Files dropped from outside the window (Finder) are copied into the folder.
-    fn drop_external(&mut self, dir: Option<PathBuf>, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+    fn drop_external(
+        &mut self,
+        dir: Option<PathBuf>,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(dir) = dir {
             self.transfer(paths, dir, false, window, cx);
         }
@@ -2539,7 +2721,9 @@ impl Render for Tree {
                 .drag_over::<ExternalPaths>(|d, _, _, cx| d.bg(theme::palette(cx).hover))
                 .on_drop(cx.listener({
                     let root = root.clone();
-                    move |this, drag: &TreeDrag, window, cx| this.drop_on(Some(root.clone()), drag.paths.clone(), window, cx)
+                    move |this, drag: &TreeDrag, window, cx| {
+                        this.drop_on(Some(root.clone()), drag.paths.clone(), window, cx)
+                    }
                 }))
                 .on_drop(cx.listener({
                     let root = root.clone();
@@ -2548,6 +2732,7 @@ impl Render for Tree {
                     }
                 }))
                 .on_click(cx.listener(move |this, _, window, cx| {
+                    window.focus(&this.focus, cx);
                     this.select(root.clone(), cx);
                     this.toggle(root.clone(), window, cx);
                 }))
@@ -2636,13 +2821,37 @@ impl Render for Tree {
                             .when(selected, |d| d.bg(p.selected).rounded(metrics::control_radius()))
                             .when(!selected, |d| d.hover(|d| d.bg(p.hover).rounded(metrics::control_radius())))
                             .text_color(if row.dimmed { p.fg_subtle } else { colour.unwrap_or(p.fg) })
-                            .child(div().size(metrics::ICON).flex_none().when(row.dir, |d| {
-                                d.child(icons::icon(
-                                    if open { "chevron-down" } else { "chevron-right" },
-                                    metrics::ICON,
-                                    cx,
-                                ))
-                            }))
+                            .child(
+                                div()
+                                    .size(metrics::ICON)
+                                    .flex_none()
+                                    .when(row.dir, |d| {
+                                        d.child(icons::icon(
+                                            if open { "chevron-down" } else { "chevron-right" },
+                                            metrics::ICON,
+                                            cx,
+                                        ))
+                                    })
+                                    .when(this.nested_parents.contains(&row.path), |d| {
+                                        let path = row.path.clone();
+                                        let icon = if this.folded_files.contains(&path) {
+                                            "chevron-right"
+                                        } else {
+                                            "chevron-down"
+                                        };
+                                        d.child(
+                                            div()
+                                                .id(("nesting-toggle", i))
+                                                .size(metrics::ICON)
+                                                .child(icons::icon(icon, metrics::ICON, cx))
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    window.focus(&this.focus, cx);
+                                                    this.toggle_nested(path.clone(), cx);
+                                                })),
+                                        )
+                                    }),
+                            )
                             .child(if row.dir {
                                 icons::folder_icon(row.kind, metrics::ICON, cx)
                             } else {
@@ -2696,6 +2905,7 @@ impl Render for Tree {
                                 }),
                             )
                             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                                window.focus(&this.focus, cx);
                                 let mods = event.modifiers();
                                 if mods.shift || (mods.platform || mods.control) {
                                     this.click_select(i, mods);

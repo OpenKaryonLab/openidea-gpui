@@ -181,7 +181,6 @@ fn a_task_that_ends_within_the_delay_is_never_shown(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn the_encoding_popup_searches_and_toggles_the_bom(cx: &mut TestAppContext) {
     let (mut rig, view) = open(cx);
-    let bar = rig.ws.read_with(&rig.cx, |w, _| w.status_bar().clone());
     click(&mut rig, "status-encoding");
     assert!(rig.cx.debug_bounds("enc-utf-16le").is_some());
     rig.cx.simulate_input("koi8");
@@ -280,8 +279,7 @@ fn an_offer_that_was_taken_loses_its_button_in_the_log(cx: &mut TestAppContext) 
     let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
     let ran = std::rc::Rc::new(std::cell::Cell::new(0));
     let r = ran.clone();
-    let run: std::rc::Rc<dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)> =
-        std::rc::Rc::new(move |_, _| r.set(r.get() + 1));
+    let run = std::rc::Rc::new(move |_: &mut gpui_kit::Window, _: &mut gpui_kit::App| r.set(r.get() + 1));
     rig.cx.update(|_, cx| {
         overlay.update(cx, |o, cx| {
             o.offer(ide_gpui::prompt::Level::Info, "gopls is not installed", vec![("Install", run)], cx)

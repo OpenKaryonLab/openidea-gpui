@@ -463,13 +463,9 @@ mod tests {
     fn jdtls_bin_copies_stay_out_but_a_users_bin_stays_in() {
         let dir = tempfile::tempdir().unwrap();
         let root = dunce::canonicalize(dir.path()).unwrap();
-        for f in [
-            "core/.project",
-            "core/.classpath",
-            "core/bin/main/Money.kt",
-            "core/src/main/Money.kt",
-            "tools/bin/run.sh",
-        ] {
+        for f in
+            ["core/.project", "core/.classpath", "core/bin/main/Money.kt", "core/src/main/Money.kt", "tools/bin/run.sh"]
+        {
             touch(&root, f);
         }
         let filter = PathFilter::new(&root, &vec![].into(), &[]);
@@ -498,7 +494,9 @@ mod tests {
             "logs/app.log",
             "node_modules/x/.env",
             "src/.DS_Store",
-            "src/.git",
+            // A .git sentinel creates a repository boundary for the ignore matcher.
+            // Keep metadata exclusion independent from src's inherited ignore rules.
+            "metadata/.git",
         ] {
             touch(&root, f);
         }
@@ -644,10 +642,14 @@ tmp/
         std::fs::write(base.join("projects/nested/.gitignore"), "out/\n").unwrap();
         let root = base.join("projects/nested");
         let filter = PathFilter::new(&root, &vec![].into(), &[]);
-        let mut found: Vec<String> =
-            filter.walk(&root, &AtomicBool::new(false)).iter().filter_map(|f| filter.rel(&f.path)).collect();
+        let mut found: Vec<(String, bool)> = filter
+            .walk(&root, &AtomicBool::new(false))
+            .iter()
+            .filter_map(|f| Some((filter.rel(&f.path)?, f.ignored)))
+            .collect();
         found.sort();
-        assert_eq!(found, [".gitignore", "out/x.rs", "src/a.rs"]);
+        let expected = [(".gitignore", false), ("out/x.rs", true), ("src/a.rs", false)];
+        assert_eq!(found, expected.map(|(p, i)| (p.to_owned(), i)));
     }
 
     #[test]

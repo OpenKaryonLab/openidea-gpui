@@ -150,6 +150,33 @@ pub(crate) fn git_binary() -> IdeResult<PathBuf> {
         .ok_or_else(|| IdeError::unavailable("git executable not found; install git and make sure it is on PATH"))
 }
 
+/// Resolve the installed transport using the same Git as the operation. In
+/// particular, git-remote-https is often a symlink to git-remote-http.
+#[cfg(target_os = "linux")]
+pub fn git_http_transport(https: bool) -> IdeResult<PathBuf> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let mut cmd = Command::new(git_binary()?);
+    cmd.arg("--exec-path").stdin(Stdio::null());
+    ide_core::process::prepare(&mut cmd);
+    let out = cmd.output()?;
+    let dir = Path::new(std::ffi::OsStr::from_bytes(out.stdout.trim_ascii()));
+    if !out.status.success() || !dir.is_absolute() {
+        return Err(IdeError::unavailable("Could not locate Git's HTTP transport"));
+    }
+    let program = if https { "git-remote-https" } else { "git-remote-http" };
+    dir.join(program).canonicalize().map_err(|_| IdeError::unavailable("Git's HTTP transport is unavailable"))
+}
+
+/// Git LFS as Git's filters find it on `PATH`, if installed: it asks for the credentials of LFS objects itself.
+#[cfg(target_os = "linux")]
+pub fn git_lfs_program() -> Option<PathBuf> {
+    let mut cmd = Command::new("git-lfs");
+    ide_core::process::prepare(&mut cmd);
+    let path = cmd.get_envs().find(|(key, _)| *key == "PATH").and_then(|(_, value)| value.map(Into::into));
+    let path = path.or_else(|| std::env::var_os("PATH"))?;
+    std::env::split_paths(&path).map(|dir| dir.join("git-lfs")).find(|p| p.is_file())?.canonicalize().ok()
+}
+
 /// `git --version` of `executable` (or the default / detected one), e.g. `git version 2.44.0`.
 pub fn git_version(executable: Option<&Path>) -> IdeResult<String> {
     let exe = match executable.filter(|p| !p.as_os_str().is_empty()) {
@@ -383,7 +410,12 @@ fn retryable_index_conflict(args: &[&str], out: &Output) -> bool {
     // a lock error there can follow partial work. Interactive modes are excluded too.
     let args = args.strip_prefix(&["--literal-pathspecs"]).unwrap_or(args);
     let Some((sub, options)) = args.split_first() else { return false };
-    if !matches!(*sub, "switch" | "add" | "rm" | "reset")
+    let flags = || options.iter().take_while(|arg| **arg != "--");
+    // `restore --staged` alone changes only the index, like reset; restoring files does not.
+    let unstage = *sub == "restore"
+        && flags().any(|arg| matches!(*arg, "--staged" | "-S"))
+        && !flags().any(|arg| matches!(*arg, "--worktree" | "-W"));
+    if !(matches!(*sub, "switch" | "add" | "rm" | "reset") || unstage)
         || options
             .iter()
             .take_while(|arg| **arg != "--")
@@ -976,6 +1008,15 @@ fn run_streaming_command(
     for (k, v) in env {
         cmd.env(k, v);
     }
+    if env.iter().any(|(key, _)| *key == ide_core::process::ASKPASS_SCOPE_ENV) {
+        // Git's environment takes precedence over even command-scoped sslVerify
+        // and sslCAInfo. A forge account always requires verified TLS.
+        cmd.env_remove("GIT_SSL_NO_VERIFY").env_remove("GIT_SSL_CAINFO").env_remove("GIT_SSL_CAPATH");
+        // Scoped Linux requests use the authenticated local transport. Neither
+        // Git nor its hooks need the unrelated interactive askpass server key.
+        #[cfg(target_os = "linux")]
+        cmd.env_remove("OPENIDEA_ASKPASS_TOKEN");
+    }
     if silent {
         suppress_credential_prompts(&mut cmd);
     }
@@ -1270,6 +1311,37 @@ mod index_lock_tests {
         result.unwrap();
         assert!(start.elapsed() >= Duration::from_millis(300));
         assert_eq!(run(dir.path(), &["branch", "--show-current"], None).unwrap().stdout_str().trim(), "other");
+    }
+
+    #[test]
+    fn unstaging_retries_until_index_lock_is_released() {
+        let dir = repo();
+        std::fs::write(dir.path().join("new"), "new\n").unwrap();
+        run(dir.path(), &["add", "new"], None).unwrap();
+        let lock = dir.path().join(".git/index.lock");
+        std::fs::write(&lock, "held").unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            std::fs::remove_file(lock).unwrap();
+        });
+        let result = run(dir.path(), &["--literal-pathspecs", "restore", "--staged", "--", "new"], None);
+        release.join().unwrap();
+        result.unwrap();
+        let staged = run(dir.path(), &["diff", "--cached", "--name-only"], None).unwrap();
+        assert_eq!(staged.stdout_str().trim(), "");
+        // Restoring files may have changed some of them before it failed, so it is not repeated.
+        let out = Output {
+            stdout: Vec::new(),
+            stderr: b"fatal: Unable to create '/repo/.git/index.lock': File exists.".to_vec(),
+            code: Some(128),
+        };
+        for args in [
+            &["restore", "--staged", "--worktree", "--", "a"][..],
+            &["restore", "-W", "-S"],
+            &["restore", "--", "--staged"],
+        ] {
+            assert!(!retryable_index_conflict(args, &out), "{args:?}");
+        }
     }
 
     #[test]

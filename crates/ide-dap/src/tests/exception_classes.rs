@@ -82,7 +82,9 @@ async fn armed_after_the_exception_filters_and_before_configuration_done() {
         class_exclusion_filters: vec!["*Test".into()],
         ..class_bp("b", "com.acme.Boom")
     };
-    h.manager.set_exception_class_breakpoints(&h.owner.key, vec![class_bp("a", "java.lang.IllegalStateException"), filtered]).await;
+    h.manager
+        .set_exception_class_breakpoints(&h.owner.key, vec![class_bp("a", "java.lang.IllegalStateException"), filtered])
+        .await;
     start(&h, attach(), &armer).await;
 
     assert_eq!(armer.before(), [["initialize", "attach", "setExceptionBreakpoints"]]);
@@ -162,7 +164,9 @@ async fn each_window_arms_only_its_own_sessions() {
     let backend: Arc<dyn ExceptionClassBreakpoints> = b.clone();
     h.manager.start_with_exception_classes(attach(), other, |_| None, Some(backend)).await.unwrap();
 
-    h.manager.set_exception_class_breakpoints(&h.owner.key, vec![class_bp("a", "java.lang.NullPointerException")]).await;
+    h.manager
+        .set_exception_class_breakpoints(&h.owner.key, vec![class_bp("a", "java.lang.NullPointerException")])
+        .await;
     // The other window syncs its empty list: the first window's session stays armed.
     h.manager.set_exception_class_breakpoints("window-b", vec![]).await;
     assert_eq!(a.lists(), [["java.lang.NullPointerException"]]);

@@ -113,7 +113,7 @@ impl ToolPrompts {
                 );
                 let this_entity = cx.weak_entity();
                 let (display, key) = (tool.display_name.clone(), name.clone());
-                let install: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(move |_, cx| {
+                let install: Handler = Rc::new(move |_, cx| {
                     let (key, display) = (key.clone(), display.clone());
                     this_entity.update(cx, |this, cx| this.install(key, display, cx)).ok();
                 });
@@ -181,7 +181,7 @@ impl ToolPrompts {
                     return this.overlay.update(cx, |o, cx| o.notify(level, text, cx));
                 };
                 let this_entity = cx.weak_entity();
-                let install: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(move |_, cx| {
+                let install: Handler = Rc::new(move |_, cx| {
                     let display = display.clone();
                     this_entity.update(cx, |this, cx| this.install(name.to_owned(), display, cx)).ok();
                 });
@@ -194,7 +194,7 @@ impl ToolPrompts {
 
     fn offer_download(&mut self, level: Level, text: String, version: u32, cx: &mut Context<Self>) {
         let this_entity = cx.weak_entity();
-        let download: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(move |_, cx| {
+        let download: Handler = Rc::new(move |_, cx| {
             this_entity.update(cx, |this, cx| this.download_jdk(version, false, cx)).ok();
         });
         self.overlay.update(cx, |o, cx| o.offer(level, text, vec![("Download JDK", download)], cx));
@@ -224,7 +224,7 @@ impl ToolPrompts {
     fn offer_jdk(&mut self, name: &str, version: u32, language_server: bool, message: &str, cx: &mut Context<Self>) {
         let text = format!("{name} needs JDK {version} to run. {message}");
         let this_entity = cx.weak_entity();
-        let download: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(move |_, cx| {
+        let download: Handler = Rc::new(move |_, cx| {
             this_entity.update(cx, |this, cx| this.download_jdk(version, language_server, cx)).ok();
         });
         self.overlay.update(cx, |o, cx| o.offer(Level::Warning, text, vec![("Download JDK", download)], cx));
@@ -281,8 +281,7 @@ impl ToolPrompts {
             Ok(info)
         });
         self.finish(
-            id,
-            title,
+            (id, title),
             name,
             task,
             |info| match info.version {
@@ -316,8 +315,7 @@ impl ToolPrompts {
         });
         let what = format!("JDK {version}");
         self.finish(
-            id,
-            title,
+            (id, title),
             key,
             task,
             |sdk| format!("{} downloaded. Gradle and the Java language server use it from now on.", sdk.name),
@@ -328,8 +326,7 @@ impl ToolPrompts {
 
     fn finish<T: Send + 'static>(
         &self,
-        id: TaskId,
-        title: String,
+        (id, title): (TaskId, String),
         key: String,
         task: Task<ide_core::IdeResult<T>>,
         done: impl FnOnce(T) -> String + 'static,

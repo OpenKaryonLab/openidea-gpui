@@ -402,7 +402,11 @@ mod tests {
 
     #[test]
     fn manifests_and_utf16_positions() {
-        assert!(is_manifest(Path::new("/p/requirements-dev.txt")) && is_manifest(Path::new("pyproject.toml")) && is_manifest(Path::new("/p/Pipfile")));
+        assert!(
+            is_manifest(Path::new("/p/requirements-dev.txt"))
+                && is_manifest(Path::new("pyproject.toml"))
+                && is_manifest(Path::new("/p/Pipfile"))
+        );
         assert!(!is_manifest(Path::new("/p/setup.py")) && !is_manifest(Path::new("/p/notes.txt")));
         let text = "# é😀\nrequests>=2\n";
         assert_eq!(pos_of(text, 0), Pos { line: 0, col: 0 });

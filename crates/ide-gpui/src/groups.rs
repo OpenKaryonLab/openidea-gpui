@@ -75,7 +75,7 @@ impl Node {
     /// Turns the split that holds group `id` the other way round.
     pub fn flip(&mut self, id: usize) -> bool {
         let Node::Split(dir, kids) = self else { return false };
-        if kids.iter().any(|k| *k == Node::Leaf(id)) {
+        if kids.contains(&Node::Leaf(id)) {
             *dir = dir.flipped();
             return true;
         }

@@ -5853,11 +5853,13 @@ name = "ide-analysis"
 version = "0.1.56"
 dependencies = [
  "ast-grep-core",
+ "blake3",
  "ide-core",
  "ide-language",
  "rayon",
  "serde",
  "specta",
+ "tree-sitter",
 ]
 
 [[package]]
@@ -6087,10 +6089,13 @@ version = "0.2.0"
 dependencies = [
  "alacritty_terminal",
  "base64 0.22.1",
+ "blake3",
  "dirs 6.0.0",
+ "dunce",
  "futures",
  "gpui-kit",
  "ide-agent",
+ "ide-analysis",
  "ide-android",
  "ide-build",
  "ide-core",
@@ -6105,6 +6110,7 @@ dependencies = [
  "ide-host",
  "ide-http",
  "ide-index",
+ "ide-jsonrpc",
  "ide-jvm-inspect",
  "ide-language",
  "ide-lsp",
@@ -6124,6 +6130,7 @@ dependencies = [
  "ide-vcs",
  "ide-vfs",
  "ide-workspace",
+ "image",
  "imagesize",
  "jiff 0.2.38",
  "libc",
@@ -6163,6 +6170,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6570,6 +6578,7 @@ dependencies = [
 name = "ide-scaffold"
 version = "0.1.56"
 dependencies = [
+ "blake3",
  "ide-core",
  "ide-tools",
  "ide-vcs",

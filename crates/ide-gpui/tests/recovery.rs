@@ -133,8 +133,11 @@ fn typed_text_survives_the_end_of_the_process(first: &mut TestAppContext, second
     let entry = a.entries().pop().unwrap();
     assert_eq!(entry.text, "Xhello\n");
     assert_eq!(entry.path, a.project.join("a.txt"));
-    let mode = std::fs::metadata(&a.files()[0]).unwrap().permissions();
-    assert_eq!(std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777, 0o600);
+    #[cfg(unix)]
+    {
+        let mode = std::fs::metadata(&a.files()[0]).unwrap().permissions();
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777, 0o600);
+    }
     a.crash();
 
     let mut b = rig(second, dir.path(), &[("a.txt", "hello\n")]);
@@ -162,7 +165,7 @@ fn saving_deletes_the_file(cx: &mut TestAppContext) {
 fn undo_to_the_disk_text_deletes_the_file(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let mut rig = typed(cx, dir.path());
-    rig.cx.simulate_keystrokes("cmd-z");
+    rig.cx.simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-z" } else { "ctrl-z" });
     rig.until("the text undone", |r| r.text() == "hello\n");
     rig.until("the recovery file to go", |r| r.files().is_empty());
 }

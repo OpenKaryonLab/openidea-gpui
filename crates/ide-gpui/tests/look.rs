@@ -164,12 +164,14 @@ fn the_stripe_starts_with_six_tools_and_the_rest_waits_under_more_tool_windows(c
     let more = rig.cx.debug_bounds("stripe-more").expect("the More Tool Windows button");
     rig.cx.simulate_click(more.center(), gpui_kit::Modifiers::default());
     rig.cx.run_until_parked();
-    assert!(rig.cx.debug_bounds("stripe-more-menu-3").is_some(), "Bookmarks waits there until used");
-    assert!(rig.cx.debug_bounds("stripe-more-menu-16").is_some(), "so do Merge Requests");
-    assert!(rig.cx.debug_bounds("stripe-more-menu-17").is_some(), "and Pipelines");
-    assert!(rig.cx.debug_bounds("stripe-more-menu-18").is_some(), "and Hierarchy");
-    assert!(rig.cx.debug_bounds("stripe-more-menu-25").is_some(), "and Cargo, outside a Cargo project");
-    let run = rig.cx.debug_bounds("stripe-more-menu-6").expect("Run in the menu");
+    let selector = |tool| {
+        let index = ToolId::ALL.iter().position(|&id| id == tool).unwrap();
+        Box::leak(format!("stripe-more-menu-{index}").into_boxed_str()) as &'static str
+    };
+    for tool in [ToolId::Bookmarks, ToolId::MergeRequests, ToolId::Pipelines, ToolId::Hierarchy, ToolId::Cargo] {
+        assert!(rig.cx.debug_bounds(selector(tool)).is_some(), "{} waits in More Tool Windows", tool.label());
+    }
+    let run = rig.cx.debug_bounds(selector(ToolId::Run)).expect("Run in the menu");
     rig.cx.simulate_click(run.center(), gpui_kit::Modifiers::default());
     rig.cx.run_until_parked();
     assert!(rig.cx.debug_bounds("stripe-Run").is_some(), "opening a tool adds its button");

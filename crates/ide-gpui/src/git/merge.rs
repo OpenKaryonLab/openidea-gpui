@@ -59,8 +59,7 @@ pub fn parse(text: &str) -> Vec<Block> {
             continue;
         }
         let (mut base, mut sep, mut end) = (None, None, None);
-        for j in i + 1..lines.len() {
-            let t = lines[j].1;
+        for (j, &(_, t)) in lines.iter().enumerate().skip(i + 1) {
             if marker(t, "<<<<<<<") {
                 break;
             }
@@ -391,15 +390,13 @@ impl ConflictsDialog {
                     .child(title),
             )
             .child(
-                div()
-                    .id(id)
-                    .flex_1()
-                    .min_h_0()
-                    .child(Editor::new(state)
+                div().id(id).flex_1().min_h_0().child(
+                    Editor::new(state)
                         .h(relative(1.))
                         .bordered(false)
                         .text_size(crate::viewopts::code_size())
-                        .line_height(crate::viewopts::code_line_height())),
+                        .line_height(crate::viewopts::code_line_height()),
+                ),
             )
     }
 }

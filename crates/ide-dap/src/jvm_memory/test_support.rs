@@ -19,6 +19,7 @@ pub(crate) struct FakeInspector {
     /// The `limit` of each `instances` / `referrers` call.
     pub limits: Mutex<Vec<u32>>,
     pub calls: AtomicUsize,
+    pub controls: Mutex<Vec<(i64, ide_jvm_inspect::ThreadCommand)>>,
     /// Returned by every call when set.
     pub error: Mutex<Option<InspectError>>,
     pub counts: Mutex<Vec<ClassCount>>,
@@ -54,6 +55,20 @@ impl FakeInspector {
 }
 
 impl JvmInspector for FakeInspector {
+    fn supports_thread_control(&self) -> bool {
+        true
+    }
+
+    fn thread_control<'a>(
+        &'a self,
+        target: &'a VmTarget,
+        thread: i64,
+        command: ide_jvm_inspect::ThreadCommand,
+    ) -> InspectFuture<'a, u64> {
+        self.controls.lock().push((thread, command));
+        Box::pin(self.answer(target, None, thread as u64))
+    }
+
     fn class_counts<'a>(&'a self, target: &'a VmTarget) -> InspectFuture<'a, Vec<ClassCount>> {
         Box::pin(self.answer(target, None, self.counts.lock().clone()))
     }
