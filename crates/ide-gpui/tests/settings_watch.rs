@@ -73,6 +73,59 @@ fn a_broken_global_file_is_kept_when_the_project_file_changes_later(cx: &mut Tes
     assert!(rig.cx.update(|_, cx| ide_gpui::viewopts::shown(&state, cx))[1]);
 }
 
+/// The settings poll re-reads the files when they change. Right after Restore Defaults they still hold the layout
+/// stored before; the window keeps showing the default one until its own write lands.
+#[gpui_kit::test]
+fn the_settings_poll_keeps_a_layout_whose_write_has_not_ended(cx: &mut TestAppContext) {
+    use ide_gpui::{theme, toolbar};
+    let mut rig = common::rig(cx);
+    let right = |rig: &mut common::Rig| {
+        rig.cx.update(|_, cx| toolbar::layout(cx.global::<theme::Setting>().main_toolbar.as_ref()).right)
+    };
+    let stored = |rig: &mut common::Rig| {
+        rig.ws.read_with(&rig.cx, |w, _| {
+            ide_host::ops::project::settings_get_global(&w.backend().host).appearance.main_toolbar
+        })
+    };
+    let mut moved = toolbar::layout(None);
+    moved.right.rotate_left(1);
+    let layout = moved.clone();
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.set_main_toolbar(Some(layout), window, cx)));
+    let ws = rig.ws.clone();
+    rig.until("the stored layout", |cx| {
+        ws.read_with(cx, |w, _| ide_host::ops::project::settings_get_global(&w.backend().host).appearance.main_toolbar)
+            .is_some()
+    });
+
+    // Restore Defaults, its write slower than the poll (a slow disk).
+    let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    rig.cx.update(|window, cx| {
+        let mut setting = cx.global::<theme::Setting>().clone();
+        setting.main_toolbar = None;
+        theme::set_setting(setting, window.appearance() == gpui_kit::WindowAppearance::Dark, cx);
+        theme::store(&backend, cx, |host, w| async move {
+            tokio::time::sleep(Duration::from_millis(2500)).await;
+            let global = ide_workspace::SettingsScope::Global;
+            ide_host::ops::project::settings_set(&host, &w, global, "appearance.mainToolbar".into(), "null".into())
+                .map(drop)
+        });
+    });
+    let default = toolbar::layout(None).right;
+    let end = std::time::Instant::now() + Duration::from_secs(30);
+    while stored(&mut rig).is_some() {
+        assert!(std::time::Instant::now() < end, "the default layout was not stored");
+        rig.cx.run_until_parked();
+        assert_eq!(right(&mut rig), default, "the poll put back the layout stored before");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_ne!(moved.right, default);
+    for _ in 0..30 {
+        rig.cx.run_until_parked();
+        assert_eq!(right(&mut rig), default);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 #[test]
 fn schema_mappings_and_server_settings_reconfigure_the_servers_other_keys_do_not() {
     use ide_core::settings::{ComposeFileOverride, JsonSchemaMapping, LanguageServerSettings, Settings};

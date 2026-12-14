@@ -3094,15 +3094,13 @@ impl Workspace {
         setting.sync_with_os = false;
         theme::set_setting(setting, window.appearance() == WindowAppearance::Dark, cx);
         let id = serde_json::Value::from(id).to_string();
-        self.backend
-            .call(cx, move |host, w| async move {
-                use ide_host::ops::project::settings_set;
-                use ide_workspace::SettingsScope::Global;
-                // The theme last: once it is stored, so is the rest.
-                settings_set(&host, &w, Global, "appearance.syncWithOs".into(), "false".into())?;
-                settings_set(&host, &w, Global, "appearance.theme".into(), id).map(drop)
-            })
-            .detach();
+        theme::store(&self.backend, cx, move |host, w| async move {
+            use ide_host::ops::project::settings_set;
+            use ide_workspace::SettingsScope::Global;
+            // The theme last: once it is stored, so is the rest.
+            settings_set(&host, &w, Global, "appearance.syncWithOs".into(), "false".into())?;
+            settings_set(&host, &w, Global, "appearance.theme".into(), id).map(drop)
+        });
         self.gear = None;
         cx.notify();
     }
@@ -3113,13 +3111,11 @@ impl Workspace {
         setting.red_green = !setting.red_green;
         let on = setting.red_green.to_string();
         theme::set_setting(setting, window.appearance() == WindowAppearance::Dark, cx);
-        self.backend
-            .call(cx, move |host, w| async move {
-                use ide_host::ops::project::settings_set;
-                use ide_workspace::SettingsScope::Global;
-                settings_set(&host, &w, Global, "appearance.redGreenVision".into(), on).map(drop)
-            })
-            .detach();
+        theme::store(&self.backend, cx, move |host, w| async move {
+            use ide_host::ops::project::settings_set;
+            use ide_workspace::SettingsScope::Global;
+            settings_set(&host, &w, Global, "appearance.redGreenVision".into(), on).map(drop)
+        });
         self.gear = None;
         cx.refresh_windows();
     }
@@ -3141,13 +3137,11 @@ impl Workspace {
         setting.main_toolbar = layout;
         let json = serde_json::to_string(&setting.main_toolbar).unwrap_or_else(|_| "null".into());
         theme::set_setting(setting, window.appearance() == WindowAppearance::Dark, cx);
-        self.backend
-            .call(cx, move |host, w| async move {
-                use ide_host::ops::project::settings_set;
-                use ide_workspace::SettingsScope::Global;
-                settings_set(&host, &w, Global, "appearance.mainToolbar".into(), json).map(drop)
-            })
-            .detach();
+        theme::store(&self.backend, cx, move |host, w| async move {
+            use ide_host::ops::project::settings_set;
+            use ide_workspace::SettingsScope::Global;
+            settings_set(&host, &w, Global, "appearance.mainToolbar".into(), json).map(drop)
+        });
         self.gear = None;
         self.toolbar_menu = None;
         cx.refresh_windows();
@@ -3295,13 +3289,11 @@ impl Workspace {
             let state = view.read(cx).state.clone();
             state.update(cx, |s, _| crate::hints::Hints::set_density(s));
         }
-        self.backend
-            .call(cx, move |host, w| async move {
-                use ide_host::ops::project::settings_set;
-                use ide_workspace::SettingsScope::Global;
-                settings_set(&host, &w, Global, "appearance.compactMode".into(), on).map(drop)
-            })
-            .detach();
+        theme::store(&self.backend, cx, move |host, w| async move {
+            use ide_host::ops::project::settings_set;
+            use ide_workspace::SettingsScope::Global;
+            settings_set(&host, &w, Global, "appearance.compactMode".into(), on).map(drop)
+        });
         cx.refresh_windows();
     }
 
@@ -3439,7 +3431,9 @@ impl Workspace {
                         cx.set_menus(crate::menus::menus());
                     }
                     let setting = theme::Setting::from_settings(&all);
-                    if setting != *cx.global::<theme::Setting>() {
+                    // Not while the windows show values still being stored: the files have the ones before
+                    // (Restore Defaults right after a change), the next re-read the new ones.
+                    if !theme::storing() && setting != *cx.global::<theme::Setting>() {
                         let compact = setting.compact_mode != theme::compact();
                         theme::set_setting(setting, cx.window_appearance() == WindowAppearance::Dark, cx);
                         theme::apply_zoom(window);

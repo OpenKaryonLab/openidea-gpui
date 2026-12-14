@@ -43,6 +43,7 @@ thread_local! {
     static COMPACT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static ZOOM: std::cell::Cell<u32> = const { std::cell::Cell::new(100) };
     static GENERATION: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static STORING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Counts the palettes installed; views that cache colours compare it to know the theme changed.
@@ -1483,6 +1484,31 @@ fn set_ui_font(setting: &Setting) {
     UI_FONT_IN_USE.set((gpui_kit::SharedString::from(family.clone()), *size));
     let (family, size) = &setting.code_font;
     CODE_FONT_IN_USE.set((gpui_kit::SharedString::from(family.clone()), *size));
+}
+
+/// Stores appearance values the windows show already (`set_setting` applied them). Until `write` has ended
+/// the settings files hold the previous values: [`storing`] tells a re-read of them not to put those back.
+pub fn store<Fut>(
+    backend: &crate::backend::Backend,
+    cx: &mut App,
+    write: impl FnOnce(std::sync::Arc<ide_host::Host>, std::sync::Arc<str>) -> Fut + Send + 'static,
+) where
+    Fut: std::future::Future<Output = ide_core::IdeResult<()>> + Send + 'static,
+{
+    STORING.set(STORING.get() + 1);
+    let written = backend.call(cx, write);
+    cx.spawn(async move |_| {
+        if let Err(e) = written.await {
+            tracing::warn!("could not store the appearance settings: {}", e.message);
+        }
+        STORING.set(STORING.get() - 1);
+    })
+    .detach();
+}
+
+/// Whether a [`store`] has not ended yet: the settings files are older than what the windows show.
+pub fn storing() -> bool {
+    STORING.get() > 0
 }
 
 /// Switches to another setting at run time; every window repaints.
