@@ -1311,7 +1311,8 @@ fn claude_transcript(
 fn sessions_from_other_apps_are_imported_and_forked(cx: &mut TestAppContext) {
     let mut a = agent_rig(cx, &[("README.md", b"# demo\n")], false);
     let config = a.rig.dir.path().join("claude-config");
-    let root = std::fs::canonicalize(a.rig.project()).unwrap();
+    // As the host spells the project: `std` gives a `\\?\` path on Windows, which names another transcript folder.
+    let root = dunce::canonicalize(a.rig.project()).unwrap();
     let (older, newer) = ("0b7f6a52-3c1e-4d8a-9f21-6c5e2a1d4b01", "6d2e9c41-8a7b-4f3e-b2d1-9e8f7a6b5c02");
     claude_transcript(&config, &root, older, "Fix the parser", "Fix the parser please", "The parser is fixed.");
     claude_transcript(&config, &root, newer, "Write the docs", "Write the docs", "The docs are written.");
