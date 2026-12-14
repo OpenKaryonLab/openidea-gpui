@@ -385,6 +385,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn command_line_of_a_process_and_a_sleep_is_no_application_jvm() {
+        let _serial = crate::test_serial::hold();
         let mut sleep = Command::new("sleep").arg("30").spawn().expect("spawn sleep");
         let pid = sleep.id();
         let (command, application) = (command_line(pid), is_application_jvm(pid));
