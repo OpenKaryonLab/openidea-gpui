@@ -64,8 +64,9 @@ fn lock() -> MutexGuard<'static, ()> {
 fn kill(pid: &str) {
     #[cfg(unix)]
     std::process::Command::new("kill").arg(pid).status().unwrap();
+    // `kill_tree_of` ends only what the process started, and the fake emulator starts nothing.
     #[cfg(windows)]
-    ide_core::process::kill_tree_of(pid.parse().unwrap());
+    std::process::Command::new("taskkill").args(["/F", "/T", "/PID", pid]).status().unwrap();
 }
 
 fn alive(pid: u32) -> bool {
