@@ -82,10 +82,8 @@ fn allow_file_protocol() {
     unsafe {
         std::env::set_var("GIT_CONFIG_GLOBAL", "/dev/null");
         std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
-        std::env::set_var("GIT_CONFIG_COUNT", "1");
-        std::env::set_var("GIT_CONFIG_KEY_0", "protocol.file.allow");
-        std::env::set_var("GIT_CONFIG_VALUE_0", "always");
     }
+    common::add_git_config("protocol.file.allow", "always");
 }
 
 /// Opens the project prepared by `prepare` once its `roots` repositories are known.

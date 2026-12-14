@@ -155,14 +155,23 @@ pub fn rig_opened(
 /// `core.autocrlf` on in its system configuration, so the LF the tests commit would come back as CRLF.
 pub fn keep_git_line_endings() {
     #[cfg(windows)]
-    {
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        // SAFETY: Windows serializes access to the environment; every test of the binary sets the same values.
-        ONCE.call_once(|| unsafe {
-            std::env::set_var("GIT_CONFIG_COUNT", "1");
-            std::env::set_var("GIT_CONFIG_KEY_0", "core.autocrlf");
-            std::env::set_var("GIT_CONFIG_VALUE_0", "false");
-        });
+    add_git_config("core.autocrlf", "false");
+}
+
+/// Adds `key = value` to the configuration of every git this process starts (`GIT_CONFIG_COUNT` and its pairs),
+/// after the entries already there, so a test's own entries (`protocol.file.allow`) stay. A key already there is kept.
+pub fn add_git_config(key: &str, value: &str) {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let count: usize = std::env::var("GIT_CONFIG_COUNT").ok().and_then(|c| c.parse().ok()).unwrap_or(0);
+    if (0..count).any(|i| std::env::var(format!("GIT_CONFIG_KEY_{i}")).is_ok_and(|k| k.eq_ignore_ascii_case(key))) {
+        return;
+    }
+    // SAFETY: entries are only added, under the lock, and the count last: a git started meanwhile reads complete pairs.
+    unsafe {
+        std::env::set_var(format!("GIT_CONFIG_KEY_{count}"), key);
+        std::env::set_var(format!("GIT_CONFIG_VALUE_{count}"), value);
+        std::env::set_var("GIT_CONFIG_COUNT", (count + 1).to_string());
     }
 }
 

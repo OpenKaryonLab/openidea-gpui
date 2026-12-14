@@ -6670,7 +6670,7 @@ mod cmd_ids {
     fn are_unique() {
         let src = include_str!("editor.rs");
         let body = &src[src.find("mod cmd {").unwrap()..];
-        let body = &body[..body.find("\n}\n").unwrap()];
+        let body = &body[..body.find("\n}").unwrap()];
         let mut seen = std::collections::HashMap::new();
         for line in body.lines().filter_map(|l| l.trim().strip_prefix("pub const ")) {
             let (name, value) = line.split_once(": usize = ").unwrap();

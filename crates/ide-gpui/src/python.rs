@@ -1594,7 +1594,7 @@ mod tests {
         let args = rerun_args(&["-m".to_owned(), "unittest".to_owned()], &[&failed.to_vec()]).unwrap();
         let out = std::process::Command::new("python3").args(&args).current_dir(dir.path()).output().unwrap();
         let out = String::from_utf8_lossy(&out.stdout);
-        assert!(out.contains("ran test_api\n") && !out.contains("test_other_test_api"), "{args:?}: {out}");
+        assert!(out.lines().any(|l| l == "ran test_api") && !out.contains("test_other_test_api"), "{args:?}: {out}");
     }
 
     fn debugpy(module: Option<&str>, args: &[&str]) -> LaunchConfig {
