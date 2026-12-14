@@ -424,13 +424,19 @@ fn test_launch_on(rc: &RunConfig, cwd: &str, adapter: &str, macos: bool) -> Resu
     } else if let Some(selection) = rc.extras.params.get(XCTEST) {
         args.push(selection.clone());
     }
-    let env: Vec<String> = rc.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    let mut vars = rc.env.clone();
+    if macos && swift_testing {
+        helper_env(&mut vars, xcrun_platform().as_deref());
+    }
+    let env: Vec<String> = vars.iter().map(|(k, v)| format!("{k}={v}")).collect();
     let mut extra = serde_json::json!({});
     if adapter == "lldb-dap" {
         extra["env"] = serde_json::json!(env);
     }
     let program = if macos {
-        extra["swiftpm"] = serde_json::json!({ "product": bundle, "buildArgs": build, "argument": BUNDLE_ARG });
+        // As `swift test`: xctest loads the bundle, the Swift Testing helper dlopens the binary inside it.
+        let product = if swift_testing { format!("{bundle}/Contents/MacOS/{name}PackageTests") } else { bundle };
+        extra["swiftpm"] = serde_json::json!({ "product": product, "buildArgs": build, "argument": BUNDLE_ARG });
         if swift_testing {
             args.splice(0..0, ["--test-bundle-path".to_owned(), BUNDLE_ARG.to_owned()]);
             // /usr/bin/swift is a shim; the helper sits beside the selected toolchain.
@@ -457,9 +463,37 @@ fn test_launch_on(rc: &RunConfig, cwd: &str, adapter: &str, macos: bool) -> Resu
         program: Some(program),
         args,
         cwd: Some(PathBuf::from(cwd).into()),
-        env: rc.env.clone(),
+        env: vars,
         extra_json: Some(extra.to_string()),
     })
+}
+
+/// What `swift test` adds for the Swift Testing helper on macOS: the macOS platform's developer frameworks and
+/// libraries (Testing, XCTest and, since Xcode 16, XCTestCore among the private frameworks), which the test binary
+/// the helper dlopens links against.
+fn helper_env(vars: &mut std::collections::BTreeMap<String, String>, platform: Option<&Path>) {
+    let Some(platform) = platform else { return };
+    let paths =
+        |dirs: &[&str]| dirs.iter().map(|d| platform.join(d).to_string_lossy().into_owned()).collect::<Vec<_>>();
+    for (key, dirs) in [
+        ("DYLD_FRAMEWORK_PATH", paths(&["Developer/Library/Frameworks", "Developer/Library/PrivateFrameworks"])),
+        ("DYLD_LIBRARY_PATH", paths(&["Developer/usr/lib"])),
+    ] {
+        let dir = dirs.join(":");
+        let value = match vars.get(key).filter(|v| !v.is_empty()) {
+            Some(own) => format!("{own}:{dir}"),
+            None => dir,
+        };
+        vars.insert(key.to_owned(), value);
+    }
+}
+
+/// `xcrun --sdk macosx --show-sdk-platform-path`: the macOS platform of the selected Xcode.
+fn xcrun_platform() -> Option<PathBuf> {
+    let out =
+        std::process::Command::new("xcrun").args(["--sdk", "macosx", "--show-sdk-platform-path"]).output().ok()?;
+    let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (out.status.success() && !path.is_empty()).then(|| PathBuf::from(path))
 }
 
 fn which(tool: &str) -> Option<PathBuf> {
@@ -691,15 +725,38 @@ mod tests {
         let l = test_launch_on(&st, &cwd, "lldb-dap", true).unwrap();
         assert_eq!(l.args[..2], ["--test-bundle-path", BUNDLE_ARG]);
         let extra: serde_json::Value = serde_json::from_str(l.extra_json.as_deref().unwrap()).unwrap();
-        assert_eq!(extra["swiftpm"], swiftpm);
-        // The host puts the bundle where the build options put it.
+        // The helper dlopens what follows --test-bundle-path: the bundle's binary, not the bundle.
+        let binary = "TallyPackageTests.xctest/Contents/MacOS/TallyPackageTests";
+        let mut helper = swiftpm.clone();
+        helper["product"] = binary.into();
+        assert_eq!(extra["swiftpm"], helper);
+        // The host puts the binary where the build options put it.
         let mut arguments = serde_json::json!({ "args": l.args });
-        ide_dap::swiftpm::apply(
-            &mut arguments,
-            &swiftpm,
-            Path::new("/tmp/swift-build/release/TallyPackageTests.xctest"),
+        let built = Path::new("/tmp/swift-build/release").join(binary);
+        ide_dap::swiftpm::apply(&mut arguments, &helper, &built);
+        assert_eq!(
+            arguments["args"][1],
+            "/tmp/swift-build/release/TallyPackageTests.xctest/Contents/MacOS/TallyPackageTests"
         );
-        assert_eq!(arguments["args"][1], "/tmp/swift-build/release/TallyPackageTests.xctest");
+    }
+
+    #[test]
+    fn the_swift_testing_helper_gets_the_platform_frameworks_after_the_configurations_own_paths() {
+        let platform = Path::new("/X.app/Contents/Developer/Platforms/MacOSX.platform");
+        let mut vars = std::collections::BTreeMap::from([("DYLD_LIBRARY_PATH".to_owned(), "/mine".to_owned())]);
+        helper_env(&mut vars, Some(platform));
+        assert_eq!(
+            vars["DYLD_FRAMEWORK_PATH"],
+            "/X.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/Frameworks:\
+             /X.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/PrivateFrameworks"
+        );
+        assert_eq!(
+            vars["DYLD_LIBRARY_PATH"],
+            "/mine:/X.app/Contents/Developer/Platforms/MacOSX.platform/Developer/usr/lib"
+        );
+        let mut none = std::collections::BTreeMap::new();
+        helper_env(&mut none, None);
+        assert!(none.is_empty());
     }
 
     #[cfg(target_os = "macos")]
