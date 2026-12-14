@@ -129,12 +129,8 @@ fn builtin(adapter: &str) -> Option<DebuggerConfig> {
             "lldb-dap",
             &[],
             "stdio",
-            if cfg!(windows) {
-                "Install LLVM's lldb-dap (winget install LLVM.LLVM). It also needs the Python DLL its LLVM release was \
-                 built with (python3XX.dll) on PATH"
-            } else {
-                "Install LLVM's lldb-dap (brew install llvm), or on macOS use the one found by xcrun -f lldb-dap"
-            },
+            "Install LLVM's lldb-dap (brew install llvm, or winget install LLVM.LLVM with the Python DLL its release \
+             needs on PATH), or on macOS use the one found by xcrun -f lldb-dap",
         ),
         // GDB's own DAP interpreter, stdio transport. The DAP support it needs shipped in GDB 14
         // (`prepare_gdb` refuses older ones with the required version in the message).
@@ -1057,13 +1053,9 @@ mod tests {
     }
 
     #[test]
-    fn the_lldb_dap_hint_names_an_installer_of_the_platform() {
+    fn the_lldb_dap_hint_names_the_windows_installer_too() {
         let hint = builtin("lldb-dap").unwrap().install_hint.unwrap();
-        if cfg!(windows) {
-            assert!(hint.contains("winget install LLVM.LLVM") && !hint.contains("brew"), "{hint}");
-        } else {
-            assert!(hint.contains("brew install llvm"), "{hint}");
-        }
+        assert!(hint.contains("brew install llvm") && hint.contains("winget install LLVM.LLVM"), "{hint}");
     }
 
     #[test]
