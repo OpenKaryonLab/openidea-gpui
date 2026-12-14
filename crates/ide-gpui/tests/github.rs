@@ -204,7 +204,7 @@ fn share_refuses_a_taken_name_then_creates_a_private_repository_and_pushes(cx: &
         serde_json::json!([{"full_name": "acme/app", "private": true, "description": "An app"}])
     );
     let dir = rig.project();
-    let bare = rig.dir.path().join("gh-remotes/acme/app.git");
+    let bare = rig.dir.path().join("gh-remotes").join("acme").join("app.git");
     let branch = git_cli(&dir, &["branch", "--show-current"]).trim().to_owned();
     assert_eq!(git_cli(&bare, &["log", "--format=%s", &branch]).trim(), "Initial commit");
     assert!(git_cli(&bare, &["ls-tree", "--name-only", &branch]).lines().any(|l| l == "main.txt"));
