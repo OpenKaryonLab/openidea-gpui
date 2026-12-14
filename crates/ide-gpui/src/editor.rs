@@ -153,6 +153,9 @@ fn reveal_caret(state: &mut EditorState, cx: &mut Context<EditorState>) {
 /// The language servers that run tsserver for TypeScript and JavaScript files.
 pub const TYPESCRIPT_SERVERS: [&str; 2] = ["vtsls", "typescript-language-server"];
 
+/// The notice of a read-only file (its permissions, an external library, outside the project).
+const READ_ONLY: &str = "The file is read-only.";
+
 pub struct DocView {
     delimited: delimited::State,
     pub blame: Entity<crate::blame::Blame>,
@@ -494,7 +497,7 @@ impl DocView {
                 Some(if info.text.is_empty() {
                     "This file appears to be binary and is shown read-only."
                 } else {
-                    "The file is read-only."
+                    READ_ONLY
                 })
             } else if info.large {
                 Some("The file is large: code insight is disabled.")
@@ -1859,6 +1862,12 @@ impl DocView {
 
     pub fn set_read_only(&mut self, read_only: bool, cx: &mut Context<Self>) {
         self.read_only = read_only;
+        // The notice a read-only file opens with follows the change.
+        if read_only && self.note.is_none() {
+            self.note = Some(READ_ONLY);
+        } else if !read_only && self.note == Some(READ_ONLY) {
+            self.note = None;
+        }
         self.state.update(cx, |state, cx| state.set_readonly(read_only, cx));
         cx.notify();
     }

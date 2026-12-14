@@ -14,6 +14,7 @@ use ide_core::ignored::{DEFAULT_IGNORED_NAMES, IgnoredNames};
 use ide_host::ops;
 use ide_vcs::{ChangeKind, FileStatus};
 use ide_vfs::{EntryKind, FileEntry};
+use ide_workspace::LibraryRoots;
 use ide_workspace::roots::SourceFolder;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -570,9 +571,11 @@ pub struct Tree {
     dirs: HashMap<PathBuf, ChangeKind>,
     roots: Vec<SourceFolder>,
     extras: Vec<Extra>,
-    /// The library roots of the External Libraries node, read when it is first expanded.
+    /// The library roots of the External Libraries node, read when the project opens.
     /// The library roots with whether each is a folder (a jar is not).
     libs: Option<Vec<(PathBuf, bool)>>,
+    /// The same libraries with links resolved, which nothing is written to (`LibraryRoots`).
+    library_roots: LibraryRoots,
     /// Library rows not named after their folder: a Swift dependency and its version.
     lib_names: HashMap<PathBuf, String>,
     swift_packages: Vec<PathBuf>,
@@ -621,11 +624,19 @@ impl Tree {
                     .chain(modified)
                     .chain(removed)
                     .any(|p| p.file_name().is_some_and(|n| n == "go.work" || n == "go.mod" || n == "go.sum"));
+                // An install changes the lockfile: the libraries, and which files are read-only, are read again.
+                let installed = created.iter().chain(modified).chain(removed).any(|p| {
+                    p.file_name().is_some_and(|n| {
+                        ["package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "Cargo.lock"]
+                            .iter()
+                            .any(|m| n == *m)
+                    })
+                });
                 if go {
                     this.load_extras(cx);
-                    if this.libs.is_some() {
-                        this.load_libs(cx);
-                    }
+                }
+                if (go || installed) && this.libs.is_some() {
+                    this.load_libs(cx);
                 }
                 let changed: HashSet<PathBuf> = created
                     .iter()
@@ -683,6 +694,7 @@ impl Tree {
             roots: Vec::new(),
             extras: Vec::new(),
             libs: None,
+            library_roots: LibraryRoots::default(),
             lib_names: HashMap::new(),
             swift_packages: Vec::new(),
             libs_request: 0,
@@ -710,6 +722,7 @@ impl Tree {
         self.roots.clear();
         self.extras.clear();
         self.libs = None;
+        self.library_roots = LibraryRoots::default();
         self.lib_names.clear();
         self.swift_packages.clear();
         self.libs_request += 1;
@@ -718,6 +731,8 @@ impl Tree {
             self.load(root, window, cx);
             self.load_roots(cx);
             self.load_extras(cx);
+            // Their files open read-only however they are reached, so they are known before the node opens.
+            self.load_libs(cx);
         }
         self.rebuild();
         cx.notify();
@@ -730,9 +745,11 @@ impl Tree {
         Some((name, tilde(root)))
     }
 
-    /// Reads the library roots from `caches` instead of the environment.
+    /// Reads the library roots from `caches` instead of the environment, when External Libraries opens.
     pub fn set_caches(&mut self, caches: crate::modules::Caches) {
         self.caches = caches;
+        self.libs = None;
+        self.libs_request += 1;
     }
 
     /// The extra top-level rows: module roots outside the project (with their path) and the scratches.
@@ -1176,7 +1193,8 @@ impl Tree {
         }
     }
 
-    /// The library roots of the project, read off the UI thread.
+    /// The library roots of the project, read off the UI thread. The project's documents learn them
+    /// too: a tab of a library file opened before they were known turns read-only.
     fn load_libs(&mut self, cx: &mut Context<Self>) {
         let Some(root) = self.root.clone() else { return };
         self.libs_request += 1;
@@ -1185,8 +1203,13 @@ impl Tree {
         let caches = self.caches.clone();
         let task = self.backend.call(cx, move |host, w| async move {
             let build = ops::build::build_model(&host, &w).await.ok();
+            let project = host.project(&w).ok();
             Ok(tokio::task::spawn_blocking(move || {
                 let (libs, names) = crate::modules::libraries(&root, build.as_ref(), &caches, &packages);
+                let own: Vec<PathBuf> =
+                    std::iter::once(root.clone()).chain(project.iter().flat_map(|p| p.content_roots())).collect();
+                let roots = LibraryRoots::new(&own, libs.iter().cloned());
+                let locked = project.map(|p| p.documents.set_libraries(roots.clone())).unwrap_or_default();
                 let libs = libs
                     .into_iter()
                     .map(|l| {
@@ -1194,18 +1217,24 @@ impl Tree {
                         (l, dir)
                     })
                     .collect::<Vec<_>>();
-                (libs, names)
+                (libs, names, roots, locked)
             })
             .await
             .unwrap_or_default())
         });
         cx.spawn(async move |this, cx| {
-            let (libs, names) = task.await.unwrap_or_default();
+            let (libs, names, roots, locked) = task.await.unwrap_or_default();
             this.update(cx, |this, cx| {
+                for view in this.editors.read(cx).views() {
+                    if locked.contains(&view.read(cx).doc) {
+                        view.update(cx, |v, cx| v.set_read_only(true, cx));
+                    }
+                }
                 if this.libs_request != request {
                     return;
                 }
                 this.libs = Some(libs);
+                this.library_roots = roots;
                 this.lib_names = names;
                 this.rebuild();
                 cx.notify();
@@ -1698,12 +1727,13 @@ impl Tree {
         self.root.as_deref() == Some(path)
             || self.extras.iter().any(|e| e.path == path)
             || path == libraries_node()
-            || self.libs.iter().flatten().any(|(l, _)| path.starts_with(l))
+            || self.libs.iter().flatten().any(|(l, _)| path == l)
+            || self.library_roots.contains(path)
     }
 
     /// The External Libraries node and the library folders are not written to.
     fn deny_write(&self, dir: &Path, cx: &mut Context<Self>) -> bool {
-        let denied = dir == libraries_node() || self.libs.iter().flatten().any(|(l, _)| dir.starts_with(l));
+        let denied = dir == libraries_node() || self.library_roots.contains(dir);
         if denied {
             self.overlay.update(cx, |o, cx| o.notify(Level::Error, "External libraries are read-only", cx));
         }
