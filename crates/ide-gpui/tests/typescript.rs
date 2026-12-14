@@ -76,7 +76,7 @@ fn comment_line_in_a_tsx_file(cx: &mut TestAppContext) {
 fn run_index_ts_of_the_fixture() {
     use ide_gpui::targets::TsRuntime;
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/ts-app");
-    let file = fixture.join("src/index.ts").canonicalize().unwrap();
+    let file = dunce::canonicalize(fixture.join("src/index.ts")).unwrap();
     let dir = ide_gpui::targets::script_dir(&file, "src/index.ts").unwrap().to_path_buf();
     ide_gpui::targets::warm_node_version(&dir);
     let start = std::time::Instant::now();
@@ -89,9 +89,11 @@ fn run_index_ts_of_the_fixture() {
     };
     let Some(version) = version else { return eprintln!("no Node.js: skipped") };
     let runtime = ide_gpui::targets::node_type_stripping(&version);
+    // The script relative to the working directory, with the platform's separator.
+    let script = std::path::Path::new("src").join("index.ts").display().to_string();
     let expected = match runtime {
-        Some(TsRuntime::Node) => vec!["src/index.ts"],
-        Some(TsRuntime::NodeFlag) => vec!["--experimental-strip-types", "src/index.ts"],
+        Some(TsRuntime::Node) => vec![script.as_str()],
+        Some(TsRuntime::NodeFlag) => vec!["--experimental-strip-types", script.as_str()],
         _ => return eprintln!("Node.js {version} cannot strip types: skipped"),
     };
     let target = ide_gpui::targets::script("src/index.ts").unwrap();

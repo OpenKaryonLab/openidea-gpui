@@ -30,7 +30,7 @@ fn write_project(rig: &Rig) -> PathBuf {
     std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"dbgtest\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
         .unwrap();
     std::fs::write(dir.join("src/main.rs"), PROGRAM).unwrap();
-    dir.canonicalize().unwrap().join("src/main.rs")
+    dunce::canonicalize(&dir).unwrap().join("src/main.rs")
 }
 
 fn open(rig: &mut Rig, file: &Path) {
@@ -1044,7 +1044,7 @@ fn a_gutter_test_session_that_ended_is_rerun_from_the_kept_configuration(cx: &mu
     }
     let mut rig = rig(cx);
     rig.trust();
-    let dir = rig.project().canonicalize().unwrap();
+    let dir = dunce::canonicalize(rig.project()).unwrap();
     std::fs::write(dir.join("go.mod"), "module sumtest\n\ngo 1.21\n").unwrap();
     std::fs::write(dir.join("sum.go"), "package sumtest\n\nfunc Sum(a, b int) int {\n\treturn a + b\n}\n").unwrap();
     let test = dir.join("sum_test.go");
@@ -1486,7 +1486,7 @@ fn a_function_breakpoint_and_a_watchpoint_from_variables_stop_where_they_should_
     assert!(!dbg.read_with(&rig.cx, |d, _| d.is_live()), "no stop after the watchpoint was removed: {stop:?}");
 
     // The function breakpoint is kept for the project.
-    let root = rig.project().canonicalize().unwrap();
+    let root = dunce::canonicalize(rig.project()).unwrap();
     rig.cx.update(|_, cx| bps.update(cx, |b, cx| b.set_project(None, true, cx)));
     assert!(bps.read_with(&rig.cx, |b, _| b.functions().is_empty()));
     rig.cx.update(|_, cx| bps.update(cx, |b, cx| b.set_project(Some(root), true, cx)));
@@ -1512,7 +1512,7 @@ fn the_gutter_of_a_java_field_toggles_a_field_watchpoint_the_host_keeps(cx: &mut
     rig.trust();
     let dir = rig.project().join("src/com/acme");
     std::fs::create_dir_all(&dir).unwrap();
-    let file = dir.canonicalize().unwrap().join("Req.java");
+    let file = dunce::canonicalize(&dir).unwrap().join("Req.java");
     std::fs::write(&file, REQ).unwrap();
     open(&mut rig, &file);
     let bps = breakpoints(&mut rig);
@@ -1748,7 +1748,7 @@ fn attach_to_process_lists_filters_and_stops_a_running_rust_program_and_drops_on
     rig.trust();
     let file = write_project(&rig);
     std::fs::write(&file, SERVE).unwrap();
-    let dir = rig.project().canonicalize().unwrap();
+    let dir = dunce::canonicalize(rig.project()).unwrap();
     let built = std::process::Command::new("cargo").args(["build", "--quiet"]).current_dir(&dir).status().unwrap();
     assert!(built.success());
     let child = Killed(std::process::Command::new(dir.join("target/debug/dbgtest")).spawn().unwrap());
@@ -1794,7 +1794,7 @@ fn attach_to_process_tags_a_go_program_and_stops_it_with_delve(cx: &mut TestAppC
     };
     let mut rig = rig(cx);
     rig.trust();
-    let dir = rig.project().canonicalize().unwrap();
+    let dir = dunce::canonicalize(rig.project()).unwrap();
     std::fs::write(dir.join("go.mod"), "module goserve\n\ngo 1.21\n").unwrap();
     let file = dir.join("main.go");
     std::fs::write(&file, GO_SERVE).unwrap();
@@ -1860,7 +1860,7 @@ fn goroutines_are_listed_filtered_and_switch_the_frames(cx: &mut TestAppContext)
     }
     let mut rig = rig(cx);
     rig.trust();
-    let dir = rig.project().canonicalize().unwrap();
+    let dir = dunce::canonicalize(rig.project()).unwrap();
     std::fs::write(dir.join("go.mod"), "module workers\n\ngo 1.21\n").unwrap();
     let main = dir.join("main.go");
     std::fs::write(&main, WORKERS).unwrap();
@@ -1976,7 +1976,7 @@ fn a_go_remote_configuration_attaches_to_a_delve_server_and_stops_at_a_breakpoin
     }
     let mut rig = rig(cx);
     rig.trust();
-    let dir = rig.project().canonicalize().unwrap();
+    let dir = dunce::canonicalize(rig.project()).unwrap();
     std::fs::write(dir.join("go.mod"), "module ticker\n\ngo 1.21\n").unwrap();
     let main = dir.join("main.go");
     std::fs::write(&main, LOOP).unwrap();
@@ -2061,7 +2061,7 @@ fn a_go_core_dump_configuration_opens_the_dump_at_the_crash(cx: &mut TestAppCont
     }
     let mut rig = rig(cx);
     rig.trust();
-    let dir = rig.project().canonicalize().unwrap();
+    let dir = dunce::canonicalize(rig.project()).unwrap();
     std::fs::write(dir.join("go.mod"), "module crash\n\ngo 1.21\n").unwrap();
     let main = dir.join("main.go");
     std::fs::write(&main, CRASH).unwrap();
@@ -2178,7 +2178,7 @@ fn the_coroutines_tab_lists_a_kotlin_stops_coroutines_and_opens_where_one_is_sus
     std::fs::create_dir_all(&source).unwrap();
     let orders = include_str!("../../../fixtures/kotlin-coroutines/src/main/kotlin/com/example/orders/Orders.kt");
     std::fs::write(source.join("Orders.kt"), orders).unwrap();
-    let file = dir.canonicalize().unwrap().join("src/main/kotlin/com/example/orders/Orders.kt");
+    let file = dunce::canonicalize(&dir).unwrap().join("src/main/kotlin/com/example/orders/Orders.kt");
     let line = |text: &str| orders.lines().position(|l| l.contains(text)).unwrap() as u32;
 
     let mut pricing = coroutine(

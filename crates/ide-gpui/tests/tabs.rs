@@ -73,7 +73,7 @@ fn rig(cx: &mut TestAppContext, names: &[String]) -> Rig {
     for name in names {
         std::fs::write(project.join(name), format!("{name}\n")).unwrap();
     }
-    let project = project.canonicalize().unwrap();
+    let project = dunce::canonicalize(&project).unwrap();
     let (start, base) = (project.clone(), dir.path().to_path_buf());
     ide_gpui::trust::record_restricted(&Dirs::under(&base).data, &project);
     let (handle, ws) = cx.update(|cx| {

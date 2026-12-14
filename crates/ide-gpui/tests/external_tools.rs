@@ -11,10 +11,19 @@ fn an_external_tool_runs_with_the_macros_of_the_active_file(cx: &mut TestAppCont
     let mut rig = rig_with(cx, &[("src/notes.txt", b"one\ntwo\n")]);
     rig.trust();
     let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    // Prints its arguments and working directory. Windows' sh (MSYS) would print the directory as `/c/…`.
+    let (program, arguments) = if cfg!(windows) {
+        (
+            "python3",
+            "-c \"import os, sys; print('|'.join(sys.argv[1:] + [os.getcwd()]))\" $FileName$ $FileRelativePath$ $LineNumber$",
+        )
+    } else {
+        ("sh", "-c 'echo \"$1|$2|$3|$(pwd)\"' tool $FileName$ $FileRelativePath$ $LineNumber$")
+    };
     let tools = serde_json::json!([{
         "name": "Show",
-        "program": "sh",
-        "arguments": "-c 'echo \"$1|$2|$3|$(pwd)\"' tool $FileName$ $FileRelativePath$ $LineNumber$",
+        "program": program,
+        "arguments": arguments,
         "workingDirectory": "$FileDir$",
     }]);
     ide_host::ops::project::settings_set(
@@ -25,7 +34,7 @@ fn an_external_tool_runs_with_the_macros_of_the_active_file(cx: &mut TestAppCont
         tools.to_string(),
     )
     .unwrap();
-    let file = rig.project().canonicalize().unwrap().join("src/notes.txt");
+    let file = dunce::canonicalize(rig.project()).unwrap().join("src").join("notes.txt");
     rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(file.clone(), None, window, cx)));
     let ws = rig.ws.clone();
     rig.until("the tab", |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some()));
@@ -33,7 +42,8 @@ fn an_external_tool_runs_with_the_macros_of_the_active_file(cx: &mut TestAppCont
     let tool = backend.effective().external_tools[0].clone();
     rig.cx.update(|_, cx| rig.ws.update(cx, |w, cx| w.run_external_tool(&tool, cx)));
     let run = rig.ws.read_with(&rig.cx, |w, cx| w.run_bar().read(cx).run().clone());
-    let expected = format!("notes.txt|src/notes.txt|1|{}", file.parent().unwrap().display());
+    let relative = std::path::Path::new("src").join("notes.txt");
+    let expected = format!("notes.txt|{}|1|{}", relative.display(), file.parent().unwrap().display());
     rig.until("the tool's output", |cx| {
         run.read_with(cx, |r, cx| r.view(0).is_some_and(|v| v.read(cx).text().contains(&expected)))
     });
