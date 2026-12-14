@@ -53,6 +53,20 @@ pub struct AdapterSpec {
     pub resolve_lazy_variables: bool,
 }
 
+/// A Windows adapter's exit code, for the error of one that ended during startup. One that could not start at
+/// all prints nothing: the loader's NTSTATUS is all there is to say why.
+pub(crate) fn windows_exit_note(code: i32) -> String {
+    // NTSTATUS values are negative as an exit code.
+    let status = code as u32;
+    let why = match status {
+        0xC000_0135 => ": a DLL it needs was not found",
+        0xC000_007B => ": a DLL it loads is built for another architecture",
+        0xC000_0139 => ": a DLL it loads lacks a function it needs",
+        _ => "",
+    };
+    if code < 0 { format!("exit code {status:#010X}{why}") } else { format!("exit code {code}") }
+}
+
 /// Built-in adapters used when no language definition names `adapter`.
 fn builtin(adapter: &str) -> Option<DebuggerConfig> {
     let cfg = |command: &str, args: &[&str], transport: &str, hint: &str| DebuggerConfig {
@@ -115,7 +129,12 @@ fn builtin(adapter: &str) -> Option<DebuggerConfig> {
             "lldb-dap",
             &[],
             "stdio",
-            "Install LLVM's lldb-dap (brew install llvm), or on macOS use the one found by xcrun -f lldb-dap",
+            if cfg!(windows) {
+                "Install LLVM's lldb-dap (winget install LLVM.LLVM). It also needs the Python DLL its LLVM release was \
+                 built with (python3XX.dll) on PATH"
+            } else {
+                "Install LLVM's lldb-dap (brew install llvm), or on macOS use the one found by xcrun -f lldb-dap"
+            },
         ),
         // GDB's own DAP interpreter, stdio transport. The DAP support it needs shipped in GDB 14
         // (`prepare_gdb` refuses older ones with the required version in the message).
@@ -1035,6 +1054,25 @@ mod tests {
         assert_eq!(k, "PYTHONPATH");
         assert!(v.starts_with(&*lib.to_string_lossy()), "{v}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_lldb_dap_hint_names_an_installer_of_the_platform() {
+        let hint = builtin("lldb-dap").unwrap().install_hint.unwrap();
+        if cfg!(windows) {
+            assert!(hint.contains("winget install LLVM.LLVM") && !hint.contains("brew"), "{hint}");
+        } else {
+            assert!(hint.contains("brew install llvm"), "{hint}");
+        }
+    }
+
+    #[test]
+    fn a_windows_exit_code_says_why_the_adapter_could_not_start() {
+        let note = |status: u32| windows_exit_note(status as i32);
+        assert_eq!(note(0xC000_0135), "exit code 0xC0000135: a DLL it needs was not found");
+        assert_eq!(note(0xC000_007B), "exit code 0xC000007B: a DLL it loads is built for another architecture");
+        assert_eq!(note(0xC000_0005), "exit code 0xC0000005");
+        assert_eq!(windows_exit_note(3), "exit code 3");
     }
 
     #[test]

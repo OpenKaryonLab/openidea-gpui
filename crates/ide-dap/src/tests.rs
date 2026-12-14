@@ -194,6 +194,8 @@ struct Script {
     pending_startup: Option<bool>,
     startup_error: Option<&'static str>,
     close_during_startup: bool,
+    /// The adapter is a process that exits with this code at once.
+    exit_code: Option<i32>,
     /// GDB 15 semantics: `initialized` right after `initialize`, the program starts at
     /// `launch`, and a `configurationDone` sent while it runs is refused with `notStopped`.
     gdb15_starts_at_launch: bool,
@@ -264,6 +266,7 @@ impl Default for Script {
             pending_startup: None,
             startup_error: None,
             close_during_startup: false,
+            exit_code: None,
             gdb15_starts_at_launch: false,
             launch_after_configuration: false,
             empty_thread_responses: 0,
@@ -286,6 +289,16 @@ impl AdapterLauncher for FakeLauncher {
         let log = self.log.clone();
         let script = self.script.clone();
         let launch_after_configuration = script.launch_after_configuration;
+        let child = script.exit_code.map(|code| {
+            let mut command =
+                if cfg!(windows) { tokio::process::Command::new("cmd") } else { tokio::process::Command::new("sh") };
+            if cfg!(windows) {
+                command.args(["/D", "/C", &format!("exit {code}")]);
+            } else {
+                command.args(["-c", &format!("exit {code}")]);
+            }
+            command.spawn().unwrap()
+        });
         tokio::spawn(fake_adapter(server, log, script));
         let (r, w) = tokio::io::split(client);
         Box::pin(async move {
@@ -293,7 +306,7 @@ impl AdapterLauncher for FakeLauncher {
                 launch_after_configuration,
                 reader: Box::new(r),
                 writer: Box::new(w),
-                child: None,
+                child,
                 port: None,
                 stderr: Arc::default(),
                 program_output: None,
@@ -1011,6 +1024,27 @@ async fn startup_still_reports_adapter_failure_and_connection_closure() {
         let error = h.start(LaunchConfig { request: request.into(), ..config() }).await.unwrap_err();
         assert!(error.message.contains("debug adapter `debugpy` exited during startup"), "{error}");
         assert!(h.manager.sessions(None).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn an_adapter_that_could_not_load_on_windows_says_why() {
+    // STATUS_DLL_NOT_FOUND, as Windows' loader ends a program whose DLL is missing.
+    let code = 0xC000_0135_u32 as i32;
+    let h = harness(Script {
+        close_during_startup: true,
+        exit_code: Some(if cfg!(windows) { code } else { 1 }),
+        ..Script::default()
+    });
+    let error = h.start(config()).await.unwrap_err();
+    let first = error.message.lines().next().unwrap_or_default();
+    if cfg!(windows) {
+        assert_eq!(
+            first,
+            "debug adapter `debugpy` exited during startup (exit code 0xC0000135: a DLL it needs was not found)"
+        );
+    } else {
+        assert_eq!(first, "debug adapter `debugpy` exited during startup");
     }
 }
 
