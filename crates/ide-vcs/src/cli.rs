@@ -415,7 +415,10 @@ fn retryable_index_conflict(args: &[&str], out: &Output) -> bool {
     let unstage = *sub == "restore"
         && flags().any(|arg| matches!(*arg, "--staged" | "-S"))
         && !flags().any(|arg| matches!(*arg, "--worktree" | "-W"));
-    if !(matches!(*sub, "switch" | "add" | "rm" | "reset") || unstage)
+    // `apply --cached` (staging or unstaging a hunk) takes the lock before it reads the index
+    // and never touches the worktree.
+    let apply_to_index = *sub == "apply" && flags().any(|arg| *arg == "--cached");
+    if !(matches!(*sub, "switch" | "add" | "rm" | "reset") || unstage || apply_to_index)
         || options
             .iter()
             .take_while(|arg| **arg != "--")
@@ -1340,6 +1343,33 @@ mod index_lock_tests {
             &["restore", "-W", "-S"],
             &["restore", "--", "--staged"],
         ] {
+            assert!(!retryable_index_conflict(args, &out), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn staging_a_hunk_retries_until_index_lock_is_released() {
+        let dir = repo();
+        std::fs::write(dir.path().join("file"), "main\nmore\n").unwrap();
+        let patch = "diff --git a/file b/file\n--- a/file\n+++ b/file\n@@ -1,0 +2 @@\n+more\n";
+        let lock = dir.path().join(".git/index.lock");
+        std::fs::write(&lock, "held").unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            std::fs::remove_file(lock).unwrap();
+        });
+        let args = ["apply", "--cached", "--unidiff-zero", "--whitespace=nowarn", "--recount", "-"];
+        let result = run(dir.path(), &args, Some(patch.as_bytes()));
+        release.join().unwrap();
+        result.unwrap();
+        assert_eq!(run(dir.path(), &["show", ":file"], None).unwrap().stdout_str(), "main\nmore\n");
+        let out = Output {
+            stdout: Vec::new(),
+            stderr: b"fatal: Unable to create '/repo/.git/index.lock': File exists.".to_vec(),
+            code: Some(128),
+        };
+        // Applying to the worktree may have changed files before the index lock failed.
+        for args in [&["apply", "--index", "-"][..], &["apply", "-"], &["apply", "--", "--cached"]] {
             assert!(!retryable_index_conflict(args, &out), "{args:?}");
         }
     }
