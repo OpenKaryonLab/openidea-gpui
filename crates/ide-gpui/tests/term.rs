@@ -17,7 +17,7 @@ fn panel(rig: &mut Rig) -> Entity<TermPanel> {
     let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
     let (panel, ()) = rig.cx.update(|window, cx| {
         let panel = cx.new(|cx| TermPanel::new(weak, backend, cx));
-        panel.update(cx, |p, cx| p.new_tab(Some("/bin/sh".into()), window, cx));
+        panel.update(cx, |p, cx| p.new_tab(common::test_shell(), window, cx));
         (panel, ())
     });
     let p = panel.clone();
@@ -46,11 +46,15 @@ fn shell_output_becomes_cells(cx: &mut TestAppContext) {
     let panel = panel(&mut rig);
     let view = view(&rig, &panel);
     // A shell may paint its first prompt after echoing our input. Start the output on a fresh row.
-    type_line(
-        &mut rig,
-        &view,
-        r"printf '\n\033[31mred\033[0m \344\270\226\347\225\214 \360\237\230\200 \033[1;4;38;2;1;2;3mX\033[0m\n'",
-    );
+    let line = if cfg!(windows) {
+        concat!(
+            r#"$e = [char]27; "`n${e}[31mred${e}[0m $([char]0x4E16)$([char]0x754C) "#,
+            r#"$([char]::ConvertFromUtf32(0x1F600)) ${e}[1;4;38;2;1;2;3mX${e}[0m""#
+        )
+    } else {
+        r"printf '\n\033[31mred\033[0m \344\270\226\347\225\214 \360\237\230\200 \033[1;4;38;2;1;2;3mX\033[0m\n'"
+    };
+    type_line(&mut rig, &view, line);
     wait_text(&mut rig, &view, "red 世界");
     view.read_with(&rig.cx, |v, _| {
         use alacritty_terminal::index::{Column, Line, Point};
@@ -85,7 +89,12 @@ fn resizing_the_view_resizes_the_pty(cx: &mut TestAppContext) {
     let panel = panel(&mut rig);
     let view = view(&rig, &panel);
     rig.cx.update(|_, cx| view.update(cx, |v, cx| v.resize(101, 31, cx)));
-    type_line(&mut rig, &view, "stty size");
+    let size = if cfg!(windows) {
+        r#""$($Host.UI.RawUI.WindowSize.Height) $($Host.UI.RawUI.WindowSize.Width)""#
+    } else {
+        "stty size"
+    };
+    type_line(&mut rig, &view, size);
     wait_text(&mut rig, &view, "31 101");
 }
 
@@ -102,8 +111,11 @@ fn exit_is_shown(cx: &mut TestAppContext) {
 }
 
 fn alive(pid: &str) -> bool {
-    std::process::Command::new("kill").args(["-0", pid]).stderr(std::process::Stdio::null()).status().unwrap().success()
+    ide_core::process::process_alive(pid.trim().parse().unwrap())
 }
+
+/// Prints the shell's own process id on a line of its own, as `PID=<id>`.
+const PRINT_PID: &str = if cfg!(windows) { "\"`nPID=$PID\"" } else { r#"printf '\nPID=%s\n' "$$""# };
 
 #[gpui_kit::test]
 fn closing_the_tab_kills_the_shell(cx: &mut TestAppContext) {
@@ -111,7 +123,7 @@ fn closing_the_tab_kills_the_shell(cx: &mut TestAppContext) {
     rig.trust();
     let panel = panel(&mut rig);
     let view = view(&rig, &panel);
-    type_line(&mut rig, &view, r#"printf '\nPID=%s\n' "$$""#);
+    type_line(&mut rig, &view, PRINT_PID);
     let v = view.clone();
     let mut pid = String::new();
     rig.until("the pid", |cx| {
@@ -130,7 +142,13 @@ fn a_flood_stays_bounded(cx: &mut TestAppContext) {
     rig.trust();
     let panel = panel(&mut rig);
     let view = view(&rig, &panel);
-    type_line(&mut rig, &view, "yes 0123456789 | head -c 40000000; echo FLOOD-$((1+1))");
+    // In PowerShell 2 MB, still many times the scrollback: ConPTY passes output on far slower than a Unix PTY.
+    let flood = if cfg!(windows) {
+        r#"[Console]::Out.Write("0123456789`n" * 200000); "FLOOD-$(1+1)""#
+    } else {
+        "yes 0123456789 | head -c 40000000; echo FLOOD-$((1+1))"
+    };
+    type_line(&mut rig, &view, flood);
     // TermView yields to a frame timer between full batches. Waiting for the PTY
     // alone never advances that timer in the deterministic test executor.
     rig.until("FLOOD-2", |cx| {
@@ -357,7 +375,7 @@ fn shutting_the_backend_down_kills_the_shells(cx: &mut TestAppContext) {
     rig.trust();
     let panel = panel(&mut rig);
     let view = view(&rig, &panel);
-    type_line(&mut rig, &view, r#"printf '\nPID=%s\n' "$$""#);
+    type_line(&mut rig, &view, PRINT_PID);
     let v = view.clone();
     let mut pid = String::new();
     rig.until("the pid", |cx| {
@@ -390,7 +408,7 @@ fn tabs_rename_reorder_and_offer_shells(cx: &mut TestAppContext) {
     let mut rig = rig(cx);
     rig.trust();
     let panel = panel(&mut rig);
-    rig.cx.update(|window, cx| panel.update(cx, |p, cx| p.new_tab(Some("/bin/sh".into()), window, cx)));
+    rig.cx.update(|window, cx| panel.update(cx, |p, cx| p.new_tab(common::test_shell(), window, cx)));
     let p = panel.clone();
     rig.until("the second shell", |cx| p.read_with(cx, |p, _| p.terminal_id(1).is_some()));
     let title = |rig: &Rig, i| panel.read_with(&rig.cx, |p, _| p.tab_title(i).map(str::to_owned));
@@ -500,7 +518,7 @@ fn split_right_makes_a_second_group_and_a_dragged_tab_keeps_its_shell(cx: &mut T
 fn a_moved_tab_keeps_its_pty_and_an_emptied_group_goes_away(cx: &mut TestAppContext) {
     let mut rig = rig(cx);
     let panel = panel(&mut rig);
-    rig.cx.update(|window, cx| panel.update(cx, |p, cx| p.new_tab(Some("/bin/sh".into()), window, cx)));
+    rig.cx.update(|window, cx| panel.update(cx, |p, cx| p.new_tab(common::test_shell(), window, cx)));
     let p = panel.clone();
     rig.until("the second shell", |cx| p.read_with(cx, |p, _| p.terminal_id(1).is_some()));
     let (first, second) = panel.read_with(&rig.cx, |p, _| (p.terminal_id(0), p.terminal_id(1)));

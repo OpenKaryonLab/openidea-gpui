@@ -163,7 +163,7 @@ fn sh(script: &str) -> RunConfig {
 }
 
 fn alive(pid: &str) -> bool {
-    std::process::Command::new("kill").args(["-0", pid]).stderr(std::process::Stdio::null()).status().unwrap().success()
+    ide_core::process::process_alive(pid.trim().parse().unwrap())
 }
 
 #[gpui_kit::test]
@@ -312,7 +312,9 @@ fn closing_a_window_stops_its_project_and_keeps_the_other(cx: &mut TestAppContex
         let win = if b { &mut t.b } else { &mut t.a };
         win.cx.update(|window, cx| {
             let panel = cx.new(|cx| TermPanel::new(weak, backend, cx));
-            panel.update(cx, |p, cx| p.new_tab(Some("/bin/sh".into()), window, cx));
+            // A POSIX sh; on Windows the PowerShell the host starts by default.
+            let shell = (!cfg!(windows)).then(|| "/bin/sh".to_owned());
+            panel.update(cx, |p, cx| p.new_tab(shell, window, cx));
             panel
         })
     };
@@ -326,8 +328,9 @@ fn closing_a_window_stops_its_project_and_keeps_the_other(cx: &mut TestAppContex
         let view = panel.read_with(&win.cx, |p, _| p.active_view().unwrap().clone());
         // If stdin arrives before the login prompt, the prompt and the first output share a line.
         // Delimit both ends of the PID, including when a terminal event only contains part of it.
+        let line = if cfg!(windows) { "\"`nPID=$PID.\"\r" } else { "printf '\\nPID=%s.\\n' \"$$\"\r" };
         win.cx.update(|_, cx| {
-            view.update(cx, |v, cx| v.write("printf '\\nPID=%s.\\n' \"$$\"\r".into(), cx));
+            view.update(cx, |v, cx| v.write(line.into(), cx));
         });
         for _ in 0..4000 {
             win.cx.run_until_parked();

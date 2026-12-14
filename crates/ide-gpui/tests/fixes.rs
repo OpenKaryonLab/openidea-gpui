@@ -529,14 +529,15 @@ fn terminal_input_arrives_in_order(cx: &mut TestAppContext) {
     let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
     let panel = rig.cx.update(|window, cx| {
         let panel = cx.new(|cx| TermPanel::new(weak, backend, cx));
-        panel.update(cx, |p, cx| p.new_tab(Some("/bin/sh".into()), window, cx));
+        panel.update(cx, |p, cx| p.new_tab(common::test_shell(), window, cx));
         panel
     });
     let p = panel.clone();
     rig.until("the shell", |cx| p.read_with(cx, |p, _| p.terminal_id(0).is_some()));
     let view = panel.read_with(&rig.cx, |p, _| p.active_view().unwrap().clone());
     let line: String = (0..400).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
-    rig.cx.update(|_, cx| view.update(cx, |v, cx| v.write("read a; echo GOT=$a\r".into(), cx)));
+    let read = if cfg!(windows) { "$a = Read-Host; \"GOT=$a\"\r" } else { "read a; echo GOT=$a\r" };
+    rig.cx.update(|_, cx| view.update(cx, |v, cx| v.write(read.into(), cx)));
     rig.cx.update(|_, cx| {
         for c in line.chars() {
             view.update(cx, |v, cx| v.write(c.to_string(), cx));

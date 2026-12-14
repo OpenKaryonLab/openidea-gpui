@@ -182,6 +182,11 @@ pub fn temp_dir() -> PathBuf {
     if cfg!(windows) { dunce::canonicalize(&temp).unwrap_or(temp) } else { temp }
 }
 
+/// The shell a test types into: a POSIX `sh`, on Windows the PowerShell the host starts by default.
+pub fn test_shell() -> Option<String> {
+    (!cfg!(windows)).then(|| "/bin/sh".to_owned())
+}
+
 /// `text` as a TOML string, quoted and escaped: Windows paths hold backslashes.
 pub fn toml_str(text: impl Into<String>) -> String {
     toml::Value::String(text.into()).to_string()
