@@ -6,6 +6,9 @@
 //! A toolchain's formatters can call LLDB API newer than the lldb-dap at hand (Rust 1.97 needs LLDB 19's
 //! `SBValue.GetSyntheticValue`): they are loaded only when every `Get…` method they call exists in that LLDB, and
 //! otherwise values stay raw instead of printing Python errors.
+//!
+//! The commands run through the command interpreter, not `SBDebugger.HandleCommand`: that writes the result to the
+//! debugger's output, and LLVM's lldb-dap on Windows ends there (0xC0000409) before it answers `launch`.
 
 use crate::adapter::find_binary;
 use std::path::{Path, PathBuf};
@@ -53,9 +56,19 @@ fn commands(etc: &Path) -> Option<Vec<String>> {
         lldb.push(format!("command source -s 1 \"{}\"", source.display()));
     }
     let calls = api_calls(&format!("{lookup_text}\n{providers}"));
-    let run: Vec<String> = lldb.iter().map(|c| format!("lldb.debugger.HandleCommand({})", py_string(c))).collect();
+    // A failed command prints its error; each statement's value is `None`, so `script` echoes nothing else.
+    let run: Vec<String> = lldb
+        .iter()
+        .map(|c| {
+            format!(
+                "None if ci.HandleCommand({}, r) != lldb.eReturnStatusFailed else print(r.GetError(), end='')",
+                py_string(c)
+            )
+        })
+        .collect();
     let line = format!(
-        "script if all(any(hasattr(getattr(lldb, c), n) for c in dir(lldb) if c.startswith('SB')) for n in [{}]): {}",
+        "script if all(any(hasattr(getattr(lldb, c), n) for c in dir(lldb) if c.startswith('SB')) for n in [{}]): \
+         ci = lldb.debugger.GetCommandInterpreter(); r = lldb.SBCommandReturnObject(); {}",
         calls.iter().map(|n| format!("'{n}'")).collect::<Vec<_>>().join(", "),
         run.join("; ")
     );
@@ -129,6 +142,14 @@ mod tests {
         assert_eq!(api_calls(text), ["GetSyntheticValue", "GetValueAsAddress"]);
     }
 
+    /// The statement that runs `command` in the generated line.
+    fn runs(command: &str) -> String {
+        format!(
+            "None if ci.HandleCommand({}, r) != lldb.eReturnStatusFailed else print(r.GetError(), end='')",
+            py_string(command)
+        )
+    }
+
     #[test]
     fn one_guarded_line_imports_the_lookup_and_sources_the_old_commands() {
         let etc = std::env::temp_dir().join(format!("rust-formatters-{}", std::process::id()));
@@ -138,18 +159,30 @@ mod tests {
         let line = commands(&etc).unwrap().remove(0);
         assert!(line.starts_with("script if all("), "{line}");
         assert!(line.contains("for n in ['GetSyntheticValue']"), "{line}");
-        let import = format!(
-            "lldb.debugger.HandleCommand('command script import \"{}\"')",
-            etc.join("lldb_lookup.py").display()
-        );
+        let import = runs(&format!("command script import \"{}\"", etc.join("lldb_lookup.py").display()));
         assert!(line.ends_with(&import), "{line}");
         std::fs::write(etc.join("lldb_commands"), "type synthetic add -l lldb_lookup.synthetic_lookup -x \".*\"\n")
             .unwrap();
         let line = commands(&etc).unwrap().remove(0);
-        assert!(line.contains(&format!(
-            "; lldb.debugger.HandleCommand('command source -s 1 \"{}\"')",
-            etc.join("lldb_commands").display()
-        )));
+        let source = runs(&format!("command source -s 1 \"{}\"", etc.join("lldb_commands").display()));
+        assert!(line.contains(&format!("{import}; {source}")), "{line}");
         std::fs::remove_dir_all(&etc).ok();
+    }
+
+    /// LLVM's lldb-dap on Windows ends while it runs `initCommands` when a script calls `SBDebugger.HandleCommand`.
+    #[test]
+    fn the_line_runs_its_commands_through_the_interpreter() {
+        let etc = std::env::temp_dir().join(format!("rust-formatters-interpreter-{}", std::process::id()));
+        std::fs::create_dir_all(&etc).unwrap();
+        std::fs::write(etc.join("lldb_lookup.py"), "def f(v):\n    return v.GetSyntheticValue()\n").unwrap();
+        let line = commands(&etc).unwrap().remove(0);
+        std::fs::remove_dir_all(&etc).ok();
+        assert!(!line.contains("lldb.debugger.HandleCommand("), "{line}");
+        assert!(
+            line.contains(
+                "): ci = lldb.debugger.GetCommandInterpreter(); r = lldb.SBCommandReturnObject(); None if ci."
+            ),
+            "{line}"
+        );
     }
 }
