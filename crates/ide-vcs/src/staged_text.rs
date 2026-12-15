@@ -84,7 +84,7 @@ fn staged_entry_at(index: &gix::index::State, rel: &str) -> Option<StagedEntry> 
     Some(StagedEntry { mode, id: entry.id })
 }
 
-pub(crate) fn stale() -> IdeError {
+fn stale() -> IdeError {
     IdeError::new(ErrorKind::OutOfSync, "The staged version changed on disk")
 }
 
@@ -124,6 +124,27 @@ pub(crate) fn replace_staged_blob(
         fs::copy(&path_to_index, scratch.path())?;
     }
     write::write_index_blob(r, rel, bytes, &scratch.env())?;
+    publish_index(lock, &path_to_index, &scratch)
+}
+
+/// Stages `patch` with `git apply --cached` under `index.lock`, waiting a moment while another process holds it,
+/// unless the index entries of `paths` changed meanwhile: a zero-context patch would apply again on top of the
+/// same change staged by the process that held the lock.
+pub(crate) fn apply_to_index(r: &Repo, paths: &[String], patch: &[u8]) -> IdeResult<()> {
+    let repo = r.gix()?;
+    let path_to_index = repo.index_path();
+    let entries = || paths.iter().map(|rel| index_entry(&repo, rel)).collect::<IdeResult<Vec<_>>>();
+    let made_for = entries()?;
+    let lock = lock_index(&path_to_index)?;
+    if entries()? != made_for {
+        return Err(stale());
+    }
+    let scratch = TempIndex::new(r);
+    if path_to_index.is_file() {
+        fs::copy(&path_to_index, scratch.path())?;
+    }
+    let args = ["apply", "--cached", "--unidiff-zero", "--whitespace=nowarn", "--recount", "-"];
+    crate::cli::run_env(r.root(), &args, Some(patch), &scratch.env())?;
     publish_index(lock, &path_to_index, &scratch)
 }
 
