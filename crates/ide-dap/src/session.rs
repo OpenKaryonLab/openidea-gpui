@@ -44,8 +44,8 @@ pub(crate) struct Session {
     pub port: Option<u16>,
     pub caps: Mutex<Value>,
     pub adapter_process: Mutex<Option<Child>>,
-    /// On Windows, the adapter [`Self::kill_processes`] ended. One that had ended by itself keeps its exit
-    /// code, which is all that says why it could not start.
+    /// On Windows, the adapter that had ended by itself when [`Self::kill_processes`] ran. Its exit code is
+    /// all that says why it could not start.
     pub ended_adapter: Mutex<Option<Child>>,
     /// Processes started for `runInTerminal`.
     pub debuggees: Mutex<Vec<Child>>,
@@ -604,6 +604,10 @@ impl Session {
     /// Kills the adapter and every debuggee we started.
     pub fn kill_processes(&self) {
         self.ended.cancel();
+        // Asked before the job below ends the adapter: one still running would report that kill's exit
+        // code (1) as its own.
+        #[cfg(windows)]
+        let adapter_ended = self.adapter_process.lock().as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(Some(_))));
         // The inspector holds a clone of the link, so both go.
         self.jvm_inspector.lock().take();
         self.kotlin.clear();
@@ -634,7 +638,7 @@ impl Session {
             }
             let _ = c.start_kill();
             #[cfg(windows)]
-            {
+            if adapter_ended {
                 *self.ended_adapter.lock() = Some(c);
             }
         }

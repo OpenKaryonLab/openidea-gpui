@@ -1052,6 +1052,29 @@ async fn an_adapter_that_could_not_load_on_windows_says_why() {
     }
 }
 
+/// The startup error gives the exit code of an adapter that ended by itself. One still running when the
+/// connection closed is ended by the cleanup, and that kill's code (1 on Windows) is not the adapter's.
+#[tokio::test]
+async fn only_an_adapter_that_ended_by_itself_gives_its_exit_code() {
+    let h = harness(Script::default());
+    let id = h.start(config()).await.unwrap();
+    let session = h.manager.session(id).unwrap();
+    let spawn = |windows: &[&str], unix: &[&str]| {
+        let (program, args) = if cfg!(windows) { windows } else { unix }.split_first().unwrap();
+        tokio::process::Command::new(program).args(args).stdout(std::process::Stdio::null()).spawn().unwrap()
+    };
+    *session.adapter_process.lock() = Some(spawn(&["ping", "-n", "30", "127.0.0.1"], &["sleep", "30"]));
+    session.kill_processes();
+    assert_eq!(exit_note(&session).await, None);
+
+    let mut ended = spawn(&["cmd", "/D", "/C", "exit 3"], &["sh", "-c", "exit 3"]);
+    ended.wait().await.unwrap();
+    *session.adapter_process.lock() = Some(ended);
+    session.kill_processes();
+    assert_eq!(exit_note(&session).await, cfg!(windows).then(|| "exit code 3".to_owned()));
+    h.manager.stop(id).await.unwrap();
+}
+
 #[tokio::test]
 async fn full_protocol_flow() {
     let h = harness(Script::default());
