@@ -84,8 +84,19 @@ fn staged_entry_at(index: &gix::index::State, rel: &str) -> Option<StagedEntry> 
     Some(StagedEntry { mode, id: entry.id })
 }
 
-fn stale() -> IdeError {
+pub(crate) fn stale() -> IdeError {
     IdeError::new(ErrorKind::OutOfSync, "The staged version changed on disk")
+}
+
+/// The mode and blob of `rel`'s stage-0 entry in the index file as it is now.
+pub(crate) fn index_entry(repo: &gix::Repository, rel: &str) -> IdeResult<Option<(Mode, gix::ObjectId)>> {
+    if !repo.index_path().is_file() {
+        return Ok(None);
+    }
+    let index = repo.open_index().map_err(gx)?;
+    Ok(index
+        .entry_by_path_and_stage(BStr::new(rel.as_bytes()), Stage::Unconflicted)
+        .map(|entry| (entry.mode, entry.id)))
 }
 
 fn updated_text(bytes: &[u8], text: &str, encoding: TextEncoding) -> IdeResult<Option<Vec<u8>>> {
