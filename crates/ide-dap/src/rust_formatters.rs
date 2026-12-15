@@ -142,6 +142,15 @@ mod tests {
         assert_eq!(api_calls(text), ["GetSyntheticValue", "GetValueAsAddress"]);
     }
 
+    /// A Windows path reaches Python with its backslashes, and a quote in it does not end the string.
+    #[test]
+    fn a_python_string_escapes_backslashes_and_quotes() {
+        assert_eq!(
+            py_string(r#"command script import "C:\it's\lldb_lookup.py""#),
+            r#"'command script import "C:\\it\'s\\lldb_lookup.py"'"#
+        );
+    }
+
     /// The statement that runs `command` in the generated line.
     fn runs(command: &str) -> String {
         format!(
