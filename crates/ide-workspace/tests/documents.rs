@@ -2528,3 +2528,63 @@ fn save_as_keeps_the_line_breaks_of_a_file_with_mixed_endings() {
 fn normalized(text: &str) -> String {
     text.replace("\r\n", "\n")
 }
+
+/// A project with `node_modules/lib` installed and the workspace package `packages/a` linked into `node_modules`.
+#[cfg(unix)]
+fn with_libraries(f: &Fixture) -> ide_workspace::LibraryRoots {
+    for dir in ["node_modules/lib", "node_modules/@mono", "packages/a"] {
+        fs::create_dir_all(f.root.join(dir)).unwrap();
+    }
+    fs::write(f.root.join("node_modules/lib/index.d.ts"), "export {};\n").unwrap();
+    fs::write(f.root.join("packages/a/index.ts"), "export const a = 1;\n").unwrap();
+    std::os::unix::fs::symlink("../../packages/a", f.root.join("node_modules/@mono/a")).unwrap();
+    ide_workspace::LibraryRoots::new(
+        std::slice::from_ref(&f.root),
+        [f.root.join("node_modules/lib"), f.root.join("node_modules/@mono/a")],
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn a_library_file_opens_read_only_and_a_linked_workspace_package_does_not() {
+    let f = fixture();
+    let libraries = with_libraries(&f);
+    assert!(f.docs.set_libraries(libraries).is_empty());
+
+    let lib = f.docs.open(&f.root.join("node_modules/lib/index.d.ts")).unwrap();
+    assert!(lib.read_only);
+    let refused = f.docs.edit(lib.id, lib.version, change(0, 0, "x")).unwrap_err();
+    assert_eq!(refused.kind, ErrorKind::PermissionDenied, "{refused:?}");
+
+    for path in ["node_modules/@mono/a/index.ts", "packages/a/index.ts"] {
+        let info = f.docs.open(&f.root.join(path)).unwrap();
+        assert!(!info.read_only, "{path}");
+        f.docs.edit(info.id, info.version, change(0, 0, "// ")).unwrap();
+        f.docs.save(info.id).unwrap();
+    }
+    assert_eq!(fs::read_to_string(f.root.join("packages/a/index.ts")).unwrap(), "// // export const a = 1;\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn open_documents_of_a_library_turn_read_only_unless_they_have_unsaved_changes() {
+    let f = fixture();
+    let libraries = with_libraries(&f);
+    fs::write(f.root.join("node_modules/lib/edited.d.ts"), "export {};\n").unwrap();
+    let clean = f.docs.open(&f.root.join("node_modules/lib/index.d.ts")).unwrap();
+    let edited = f.docs.open(&f.root.join("node_modules/lib/edited.d.ts")).unwrap();
+    let own = f.docs.open(&f.root.join("packages/a/index.ts")).unwrap();
+    assert!(!clean.read_only);
+    let version = f.docs.edit(edited.id, edited.version, change(0, 0, "x")).unwrap();
+
+    assert_eq!(f.docs.set_libraries(libraries.clone()), [clean.id]);
+    assert!(f.docs.edit(clean.id, clean.version, change(0, 0, "x")).is_err());
+    f.docs.edit(edited.id, version, change(0, 0, "y")).unwrap();
+    f.docs.edit(own.id, own.version, change(0, 0, "z")).unwrap();
+
+    // Made writable on purpose (the status bar's lock), it stays so when the libraries are read again.
+    let path = f.root.join("node_modules/lib/index.d.ts");
+    assert!(!f.docs.set_writable(&path, true).unwrap());
+    assert!(f.docs.set_libraries(libraries).is_empty());
+    f.docs.edit(clean.id, clean.version, change(0, 0, "x")).unwrap();
+}

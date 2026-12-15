@@ -153,6 +153,48 @@ fn typed_text_survives_the_end_of_the_process(first: &mut TestAppContext, second
     b.until("the recovery file to go", |r| r.files().is_empty());
 }
 
+/// A file that is one of the project's external libraries by the next start (installed meanwhile, or unlocked and
+/// typed into before): the recovered text is the only copy of those edits, so Restore opens it writable with them.
+#[gpui_kit::test]
+fn recovered_text_of_a_library_file_is_restored_into_a_writable_tab(
+    first: &mut TestAppContext,
+    second: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("project/node_modules/lib")).unwrap();
+    let files = [
+        ("package.json", "{}\n"),
+        ("node_modules/lib/index.d.ts", "export {};\n"),
+        ("node_modules/lib/other.d.ts", "export {};\n"),
+    ];
+    let mut a = rig(first, dir.path(), &files);
+    a.open("node_modules/lib/index.d.ts");
+    a.type_text("X");
+    a.until("the recovery file", |r| !r.files().is_empty());
+    a.crash();
+
+    std::fs::write(dir.path().join("project/package.json"), "{\"dependencies\":{\"lib\":\"1.0.0\"}}\n").unwrap();
+    let mut b = rig(second, dir.path(), &files);
+    let view = |r: &Rig, name: &str| {
+        let path = r.project.join(name);
+        r.ws.read_with(&r.cx, |w, cx| w.editors().read(cx).views().into_iter().find(|v| v.read(cx).path == path))
+    };
+    b.until("the question", |r| r.prompt().is_some());
+    // Another file of the package opens read-only once the libraries are known.
+    b.open("node_modules/lib/other.d.ts");
+    b.until("the libraries", |r| {
+        view(r, "node_modules/lib/other.d.ts").is_some_and(|v| v.read_with(&r.cx, |v, _| v.read_only))
+    });
+    b.answer("Restore");
+    b.until("the recovered text", |r| {
+        view(r, "node_modules/lib/index.d.ts")
+            .is_some_and(|v| v.read_with(&r.cx, |v, cx| v.text(cx) == "Xexport {};\n"))
+    });
+    let restored = view(&b, "node_modules/lib/index.d.ts").unwrap();
+    assert!(restored.read_with(&b.cx, |v, _| !v.read_only && v.is_dirty()));
+    assert_eq!(b.files().len(), 1, "the recovered text is kept until it is saved");
+}
+
 #[gpui_kit::test]
 fn saving_deletes_the_file(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();

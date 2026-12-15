@@ -1,5 +1,6 @@
 use crate::editorconfig::{EditorConfig, EditorConfigProps};
 use crate::file_defaults::{EncodingSource, FileDefaults};
+use crate::libraries::LibraryRoots;
 use ide_core::error::ErrorKind;
 use ide_core::{ChangeSet, DocId, IdeError, IdeEvent, IdeResult, LanguageId, SharedSink, TextEdit};
 use ide_text::{AppliedChange, ByteEdit, Document, LineEnding};
@@ -109,6 +110,8 @@ pub struct Documents {
     detect_ui_mode: Box<DetectUiMode>,
     editorconfig: EditorConfig,
     defaults: RwLock<FileDefaults>,
+    /// The project's external libraries: their files open read-only.
+    libraries: RwLock<LibraryRoots>,
 }
 
 /// Hook so other subsystems (LSP sync, local history) observe document life-cycle
@@ -163,6 +166,8 @@ struct DocState {
     has_bom: bool,
     native_to_ascii: bool,
     read_only: bool,
+    /// The file is in one of the project's external libraries (and so opened read-only).
+    library: bool,
     /// Analysis observers register when the document opens, so this stays fixed until close.
     large: bool,
     too_large: bool,
@@ -350,6 +355,7 @@ impl Documents {
             detect_ui_mode: Box::new(|_, _| None),
             editorconfig: EditorConfig::new(),
             defaults: RwLock::default(),
+            libraries: RwLock::default(),
         }
     }
 
@@ -605,6 +611,7 @@ impl Documents {
         let in_archive = ide_vfs::is_archive_path(path);
         let meta = if in_archive { None } else { std::fs::metadata(path).ok() };
         let writable = !in_archive && meta.as_ref().map(|m| !m.permissions().readonly()).unwrap_or(true);
+        let library = !in_archive && self.libraries.read().contains(path);
         let empty_file = meta.as_ref().is_some_and(|m| m.len() == 0);
         let observed = !(loaded.binary || loaded.too_large || in_archive);
         let mut doc = Document::new(&loaded.text);
@@ -644,7 +651,8 @@ impl Documents {
             encoding,
             has_bom,
             native_to_ascii: !loaded.binary && defaults.native_to_ascii_for(path),
-            read_only: !observed || !writable,
+            read_only: !observed || !writable || library,
+            library,
             large: loaded.large,
             too_large: loaded.too_large,
             editorconfig,
@@ -736,6 +744,7 @@ impl Documents {
             has_bom,
             native_to_ascii: defaults.native_to_ascii_for(path),
             read_only: false,
+            library: false,
             large: false,
             too_large: false,
             editorconfig,
@@ -808,6 +817,7 @@ impl Documents {
             has_bom,
             native_to_ascii: false,
             read_only: true,
+            library: false,
             large: text.len() as u64 > max_code_insight_bytes,
             too_large: false,
             editorconfig: None,
@@ -872,6 +882,7 @@ impl Documents {
             has_bom: defaults.encoding == "utf-8" && defaults.utf8_bom,
             native_to_ascii: false,
             read_only: false,
+            library: false,
             large: false,
             too_large: false,
             editorconfig: None,
@@ -1456,6 +1467,30 @@ impl Documents {
             }),
             None => Ok(!writable),
         }
+    }
+
+    /// Sets the project's external libraries: their files open read-only from now on, and so do the
+    /// open documents of them without unsaved changes. Returns those documents. A document the user
+    /// made writable (`set_writable`) stays so.
+    pub fn set_libraries(&self, libraries: LibraryRoots) -> Vec<DocId> {
+        let _operation = self.operations.lock();
+        *self.libraries.write() = libraries.clone();
+        let slots: Vec<(DocId, Slot)> = self.registry.lock().docs.iter().map(|(id, e)| (*id, e.slot.clone())).collect();
+        let mut locked = Vec::new();
+        for (id, slot) in slots {
+            let mut st = slot.lock();
+            if st.closed || st.uri.is_some() || st.library || st.dirty || ide_vfs::is_archive_path(&st.path) {
+                continue;
+            }
+            if libraries.contains(&st.path) {
+                st.library = true;
+                if !st.read_only {
+                    st.read_only = true;
+                    locked.push(id);
+                }
+            }
+        }
+        locked
     }
 
     /// Whether the document has unsaved changes.

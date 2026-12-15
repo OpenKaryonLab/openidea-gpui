@@ -216,6 +216,8 @@ pub fn go_module_dirs(mod_cache: &Path, go_sum: &str) -> Vec<PathBuf> {
 pub struct SwiftDependency {
     pub dir: PathBuf,
     pub label: String,
+    /// The user's own package, never read-only: a local path dependency or one being edited.
+    pub local: bool,
 }
 
 /// `1.8.2`, else the branch, else the short revision of a pin's or checkout's state.
@@ -253,7 +255,8 @@ pub fn swift_workspace_dependencies(package: &Path, state: &str) -> Vec<SwiftDep
             let subpath = d.get("subpath").and_then(serde_json::Value::as_str).unwrap_or(name);
             let state = d.get("state")?;
             let path = state.get("path").and_then(serde_json::Value::as_str).map(PathBuf::from);
-            let (dir, version) = match state.get("name")?.as_str()? {
+            let kind = state.get("name")?.as_str()?;
+            let (dir, version) = match kind {
                 "sourceControlCheckout" => {
                     (package.join(".build/checkouts").join(subpath), state.get("checkoutState").and_then(swift_version))
                 }
@@ -268,7 +271,8 @@ pub fn swift_workspace_dependencies(package: &Path, state: &str) -> Vec<SwiftDep
                 }
                 _ => return None,
             };
-            Some(SwiftDependency { dir, label: swift_label(name, version) })
+            let local = matches!(kind, "fileSystem" | "edited");
+            Some(SwiftDependency { dir, label: swift_label(name, version), local })
         })
         .collect()
 }
@@ -284,7 +288,8 @@ pub fn swift_resolved_dependencies(package: &Path, resolved: &str) -> Vec<SwiftD
             let location = text("location").or_else(|| text("repositoryURL"))?;
             let name = text("package").unwrap_or_else(|| swift_repository_name(location));
             let dir = package.join(".build/checkouts").join(swift_repository_name(location));
-            Some(SwiftDependency { dir, label: swift_label(name, p.get("state").and_then(swift_version)) })
+            let label = swift_label(name, p.get("state").and_then(swift_version));
+            Some(SwiftDependency { dir, label, local: false })
         })
         .collect()
 }
@@ -388,12 +393,14 @@ pub fn library_roots(root: &Path, build: Option<&ide_build::BuildModel>, caches:
     libraries(root, build, caches, &[]).0
 }
 
+/// The library roots with their names, and the folders among them the user develops (Swift local packages):
+/// listed with the libraries, but not read-only.
 pub fn libraries(
     root: &Path,
     build: Option<&ide_build::BuildModel>,
     caches: &Caches,
     resolved: &[PathBuf],
-) -> (Vec<PathBuf>, std::collections::HashMap<PathBuf, String>) {
+) -> (Vec<PathBuf>, std::collections::HashMap<PathBuf, String>, Vec<PathBuf>) {
     let mut libs = Vec::new();
     if let (Ok(lock), Some(home)) = (std::fs::read_to_string(root.join("Cargo.lock")), &caches.cargo_home) {
         libs.extend(registry_sources(home, &cargo_lock_packages(&lock)));
@@ -414,13 +421,15 @@ pub fn libraries(
             &caches.gradle_home.clone().unwrap_or_default(),
         ));
     }
-    let swift = swift_dependencies_in(root, resolved).into_iter().map(|d| (d.dir, d.label));
+    let swift = swift_dependencies_in(root, resolved);
+    let local = swift.iter().filter(|d| d.local).map(|d| d.dir.clone()).collect();
+    let swift = swift.into_iter().map(|d| (d.dir, d.label));
     let mut names = std::collections::HashMap::new();
     for (dir, label) in swift.chain(node_dependencies(root, caches.path.as_deref())) {
         names.insert(dir.clone(), label);
         libs.push(dir);
     }
-    (libs, names)
+    (libs, names, local)
 }
 
 /// A JavaScript project's libraries (`ide-sdk` `node_libraries`): Node.js Core (`@types/node`, installed in the
@@ -499,10 +508,11 @@ mod tests {
         assert_eq!(
             deps,
             [
-                SwiftDependency { dir: "/w/Lib".into(), label: "Lib".into() },
+                SwiftDependency { dir: "/w/Lib".into(), label: "Lib".into(), local: true },
                 SwiftDependency {
                     dir: "/w/App/.build/checkouts/swift-argument-parser".into(),
-                    label: "swift-argument-parser 1.8.2".into()
+                    label: "swift-argument-parser 1.8.2".into(),
+                    local: false,
                 },
             ]
         );
@@ -543,6 +553,34 @@ mod tests {
                 (root.join("App/.build/checkouts/swift-argument-parser"), "swift-argument-parser 1.8.2".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn swift_local_packages_are_listed_with_the_libraries_but_stay_writable() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let root = base.join("ws");
+        for d in ["ws/.build/checkouts/Kit", "Shared", "Edited"] {
+            std::fs::create_dir_all(base.join(d)).unwrap();
+        }
+        std::fs::write(root.join("Package.swift"), "").unwrap();
+        let state = format!(
+            r#"{{"object":{{"dependencies":[
+            {{"packageRef":{{"identity":"shared","name":"Shared"}},"state":{{"name":"fileSystem","path":"{}"}},"subpath":"shared"}},
+            {{"packageRef":{{"identity":"edited","name":"Edited"}},"state":{{"name":"edited","path":"{}"}},"subpath":"edited"}},
+            {{"packageRef":{{"identity":"kit","name":"Kit"}},"state":{{"name":"sourceControlCheckout","checkoutState":{{"version":"1.0.0"}}}},"subpath":"Kit"}}]}},"version":7}}"#,
+            base.join("Shared").display(),
+            base.join("Edited").display(),
+        );
+        std::fs::write(root.join(".build/workspace-state.json"), state).unwrap();
+        let (libs, _, local) = libraries(&root, None, &Caches::default(), &[]);
+        assert!(libs.contains(&base.join("Shared")) && libs.contains(&base.join("Edited")), "{libs:?}");
+        assert_eq!(local, [base.join("Edited"), base.join("Shared")]);
+        let own: Vec<PathBuf> = std::iter::once(root.clone()).chain(local).collect();
+        let roots = ide_workspace::LibraryRoots::new(&own, libs);
+        assert!(!roots.contains(&base.join("Shared/Sources/Shared/a.swift")), "a local path dependency");
+        assert!(!roots.contains(&base.join("Edited/Sources/Edited/a.swift")), "a package being edited");
+        assert!(roots.contains(&root.join(".build/checkouts/Kit/Sources/Kit/a.swift")), "a checkout is a library");
     }
 
     #[test]
