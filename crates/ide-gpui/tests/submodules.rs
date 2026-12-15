@@ -7,19 +7,11 @@ use common::{Rig, rig_prepared};
 use gpui_kit::{Entity, TestAppContext};
 use ide_gpui::git::{CommitRequest, Git, RepoState};
 use std::path::Path;
-use std::process::Command;
 
+/// `common::git_cli`, which waits while the IDE's status holds `index.lock`, with local submodule URLs allowed.
 fn git_cli(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .args(["-c", "protocol.file.allow=always"])
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-    String::from_utf8_lossy(&out.stdout).into_owned()
+    let args: Vec<&str> = ["-c", "protocol.file.allow=always"].into_iter().chain(args.iter().copied()).collect();
+    common::git_cli(dir, &args)
 }
 
 fn identity(dir: &Path) {
