@@ -136,11 +136,22 @@ fn optimize_imports_drops_an_unused_one_and_completion_imports_what_it_inserts(c
         s.set_cursor_position(Position::new(5, 4), window, cx);
     });
     rig.cx.simulate_keystrokes("H a s h S e");
+    // rust-analyzer answers before it has indexed the standard library (later on a slower machine), without
+    // HashSet, and nothing asks again: ask as a user would, with Ctrl+Space.
+    let mut asked = Instant::now();
     rig.until("the HashSet item", |cx| {
-        state.read_with(cx, |s, _| {
+        let found = state.read_with(cx, |s, _| {
             let m = s.completion_menu_state();
             m.open && m.items.first().is_some_and(|i| i.label.starts_with("HashSet"))
-        })
+        });
+        if !found && asked.elapsed() > Duration::from_secs(5) {
+            state.update_in(cx, |s, window, cx| {
+                s.dismiss_lsp_overlays(cx);
+                s.show_completions(window, cx)
+            });
+            asked = Instant::now();
+        }
+        found
     });
     // Enter at once, before the item's resolve (which brings the import) has answered.
     rig.cx.simulate_keystrokes("enter");

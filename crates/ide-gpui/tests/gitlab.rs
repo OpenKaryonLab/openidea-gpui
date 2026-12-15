@@ -647,6 +647,10 @@ fn pipelines_show_their_jobs_and_coloured_logs_and_ask_before_a_retry_or_cancel(
     let p = format!("/api/v4/projects/{FIXTURE_PROJECT_ID}");
     let job = 18712775489u64;
     let m = mock(|s| {
+        // The pipeline whose jobs are recorded is listed, so a reload of the list (the remotes or the branch
+        // read again) keeps it selected; the recorded list has others only, and their jobs answer 404.
+        let list = format!("[{}]", ide_gitlab::mock::fixture::PIPELINE);
+        s.on("GET", &format!("{p}/pipelines"), 200, &list);
         s.on("POST", &format!("{p}/jobs/{job}/retry"), 201, r#"{"id":1,"name":"unit tests","status":"pending"}"#);
         s.on(
             "POST",

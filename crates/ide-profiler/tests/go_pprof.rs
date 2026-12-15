@@ -9,7 +9,10 @@ use std::process::Command;
 
 const TEST: &str = r#"package calc
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func fib(n int) int {
 	if n < 2 {
@@ -26,9 +29,13 @@ func grow() {
 	}
 }
 
+// Half a second of work: the profiler samples 100 times a second of CPU time, and one fib(32) can take
+// less than one interval.
 func TestFib(t *testing.T) {
-	if fib(32) == 0 {
-		t.Fatal("zero")
+	for start := time.Now(); time.Since(start) < 500*time.Millisecond; {
+		if fib(25) == 0 {
+			t.Fatal("zero")
+		}
 	}
 }
 
@@ -86,7 +93,7 @@ fn a_cpu_profile_of_a_go_test_maps_functions_to_their_source() {
     assert!(fib.self_weight > 0.0 && p.total >= fib.self_weight);
     let frame = &p.frames[fib.frame as usize];
     assert_eq!(frame.file.as_deref(), Some(root.join("calc_test.go").as_path()));
-    assert!(frame.line.is_some_and(|l| (4..=9).contains(&l)), "{:?}", frame.line);
+    assert!(frame.line.is_some_and(|l| (7..=12).contains(&l)), "{:?}", frame.line);
     assert!(!root.join("calc.test").exists(), "the test binary stays out of the package folder");
 }
 
