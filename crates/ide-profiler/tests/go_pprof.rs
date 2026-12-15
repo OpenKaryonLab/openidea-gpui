@@ -92,7 +92,9 @@ fn a_cpu_profile_of_a_go_test_maps_functions_to_their_source() {
     let fib = p.methods.iter().find(|m| p.frames[m.frame as usize].name == "example.com/calc.fib").expect("fib");
     assert!(fib.self_weight > 0.0 && p.total >= fib.self_weight);
     let frame = &p.frames[fib.frame as usize];
-    assert_eq!(frame.file.as_deref(), Some(root.join("calc_test.go").as_path()));
+    // Go names the file with `/` on Windows too; resolved, it is the test file.
+    let file = frame.file.as_deref().map(|f| f.canonicalize().unwrap());
+    assert_eq!(file, Some(root.join("calc_test.go")));
     assert!(frame.line.is_some_and(|l| (7..=12).contains(&l)), "{:?}", frame.line);
     assert!(!root.join("calc.test").exists(), "the test binary stays out of the package folder");
 }
