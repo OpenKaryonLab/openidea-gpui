@@ -204,12 +204,10 @@ impl Workspace {
         setting.zoom = next_ide_zoom(setting.zoom, direction);
         let zoom = setting.zoom.to_string();
         crate::theme::set_setting(setting, window.appearance() == gpui_kit::WindowAppearance::Dark, cx);
-        self.backend()
-            .call(cx, move |host, w| async move {
-                use ide_workspace::SettingsScope::Global;
-                ide_host::ops::project::settings_set(&host, &w, Global, "appearance.zoom".into(), zoom).map(drop)
-            })
-            .detach();
+        crate::theme::store(self.backend(), cx, move |host, w| async move {
+            use ide_workspace::SettingsScope::Global;
+            ide_host::ops::project::settings_set(&host, &w, Global, "appearance.zoom".into(), zoom).map(drop)
+        });
         crate::theme::apply_zoom(window);
         cx.refresh_windows();
     }
