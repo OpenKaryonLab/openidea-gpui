@@ -2041,8 +2041,28 @@ impl DocView {
         let current = self.text(cx);
         // A missing file opens as empty text: recovered empty text is still a file to write, not the same text.
         let missing = !self.path.exists();
-        if self.read_only || (current == text && !missing) {
+        if current == text && !missing {
             return self.recovery.delete(&self.path);
+        }
+        if self.read_only {
+            // It was typed into, so it was writable then (unlocked, or a library file opened before the libraries
+            // were known): the recovered text is the only copy of those edits. Unlocked as Make Writable does; if
+            // that fails the entry stays for the next start.
+            let path = self.path.clone();
+            let task = self
+                .backend
+                .call(cx, move |host, w| async move { ops::fs::fs_set_writable(&host, &w, path, true).await });
+            cx.spawn_in(window, async move |this, cx| {
+                if let Ok(false) = task.await {
+                    this.update_in(cx, |v, window, cx| {
+                        v.set_read_only(false, cx);
+                        v.restore(text, base, window, cx);
+                    })
+                    .ok();
+                }
+            })
+            .detach();
+            return;
         }
         if missing {
             (self.gone, self.conflict) = (true, Some(true));
