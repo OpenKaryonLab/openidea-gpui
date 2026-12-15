@@ -307,6 +307,18 @@ fn a_file_created_after_a_reply_named_it_becomes_a_link(cx: &mut TestAppContext)
     assert!(markdown.contains("[README.md:1](openidea-file:README.md:1)"), "{markdown}");
 }
 
+/// A reply that names a file outside the task folder gets no link to it, in the conversation nor in its Markdown.
+#[gpui_kit::test]
+fn a_file_outside_the_task_folder_is_no_link(cx: &mut TestAppContext) {
+    let mut a = agent_rig(cx, &[("src/main.rs", b"fn main() {}\n")], false);
+    std::fs::write(a.rig.project().parent().unwrap().join("outside.txt"), "x\n").unwrap();
+    a.turn("echo see ../outside.txt:1 and src/main.rs:1");
+    let reply = index_of(&a, |e| matches!(e, AgentEntry::Agent { .. }));
+    let markdown = a.update(|p, _, _| p.reply_markdown(reply)).unwrap();
+    assert!(markdown.contains("[src/main.rs:1](openidea-file:src/main.rs:1)"), "{markdown}");
+    assert!(!markdown.contains("openidea-file:../outside.txt"), "{markdown}");
+}
+
 fn listed(a: &mut AgentRig, task: &str) -> bool {
     rig::shown(a.cx(), &format!("agent-task-{task}"))
 }
