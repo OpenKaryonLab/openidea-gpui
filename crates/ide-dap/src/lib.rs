@@ -502,6 +502,26 @@ fn flutter_navigation(body: &Value) -> Option<ide_core::event::DebugEvent> {
     })
 }
 
+/// How the adapter process ended, once it has: on Windows one that could not load prints nothing, and its exit
+/// code is all that says why. A process still running is kept for the shutdown that follows.
+async fn exit_note(session: &Session) -> Option<String> {
+    let running = session.adapter_process.lock().take();
+    // The closed connection may have ended the session's processes first: the adapter is then kept, ended.
+    let (mut child, ended) = match running {
+        Some(child) => (child, false),
+        None => (session.ended_adapter.lock().take()?, true),
+    };
+    match tokio::time::timeout(Duration::from_millis(500), child.wait()).await {
+        Ok(Ok(status)) => status.code().map(adapter::windows_exit_note),
+        _ => {
+            if !ended {
+                *session.adapter_process.lock() = Some(child);
+            }
+            None
+        }
+    }
+}
+
 fn no_session(s: DebugSessionId) -> IdeError {
     IdeError::not_found(format!("no debug session {}", s.0))
 }
@@ -1452,6 +1472,11 @@ impl DebugManager {
             ConfigOutcome::Done(Err(e)) => {
                 let e = if session.conn.is_closed() {
                     let mut msg = format!("debug adapter `{}` exited during startup", session.adapter);
+                    if cfg!(windows)
+                        && let Some(note) = exit_note(&session).await
+                    {
+                        msg.push_str(&format!(" ({note})"));
+                    }
                     let tail = stderr.lock().join("\n");
                     if !tail.is_empty() {
                         msg.push_str(":\n");

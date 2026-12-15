@@ -1595,6 +1595,17 @@ mod tests {
     }
 
     #[test]
+    fn lldb_dap_hints_that_name_an_installer_name_the_windows_one() {
+        for (name, src) in BUILTIN {
+            let Some(d) = parse(src).unwrap().debugger.filter(|d| d.command == "lldb-dap") else { continue };
+            let hint = d.install_hint.unwrap_or_default();
+            if hint.contains("brew install") {
+                assert!(hint.contains("winget install LLVM.LLVM"), "{name}: {hint}");
+            }
+        }
+    }
+
+    #[test]
     fn user_overrides_replace_builtins() {
         let dir = std::env::temp_dir().join(format!("openidea-lang-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
