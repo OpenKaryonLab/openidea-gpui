@@ -155,6 +155,7 @@ fn a_commit_opens_as_one_diff_with_its_file_list_and_next_and_previous_file(cx: 
 fn comparing_with_a_branch_lists_the_changed_files_and_opens_their_diff(cx: &mut TestAppContext) {
     let mut rig = rig(cx);
     let (git, dir) = repo(&mut rig);
+    let base = git.read_with(&rig.cx, |g, _| g.branch_name().unwrap().to_owned());
     git_cli(&dir, &["checkout", "-q", "-b", "topic"]);
     std::fs::write(dir.join("a.txt"), lines(41)).unwrap();
     std::fs::write(dir.join("t.txt"), "t\n").unwrap();
@@ -163,7 +164,11 @@ fn comparing_with_a_branch_lists_the_changed_files_and_opens_their_diff(cx: &mut
     git_cli(&dir, &["checkout", "-q", "-"]);
     show_log(&mut rig, &git, false);
     refresh(&mut rig, &git);
-    wait(&mut rig, &git, "branches", |g| g.branches.iter().any(|b| b.name == "topic"));
+    // A refresh that started while the commands above ran can land after them with topic still current, and
+    // Compare with Current compares with the branch shown: wait for the one checked out again.
+    wait(&mut rig, &git, "branches", |g| {
+        g.branches.iter().any(|b| b.name == "topic") && g.branch_name() == Some(base.as_str())
+    });
     rig.cx.update(|window, cx| git.update(cx, |g, cx| g.compare_with("topic".into(), window, cx)));
     wait(&mut rig, &git, "the comparison", |g| g.compare.is_some() && g.log.len() == 1);
     rig.cx.run_until_parked();
