@@ -418,8 +418,17 @@ pub(crate) fn stage_patch(r: &Repo, patch: &str, encoding: &dyn Fn(&Path) -> Ide
         return crate::patch::stage_converted_patch(r, &patch, encoding);
     }
     let bytes = crate::patch::encode_text_patch(r, &patch, encoding)?;
-    run(r.root(), &["apply", "--cached", "--unidiff-zero", "--whitespace=nowarn", "--recount", "-"], Some(&bytes))
-        .map(|_| ())
+    let repo = r.gix()?;
+    let paths: Vec<String> = crate::patch::parse_patch(&patch)
+        .into_iter()
+        .flat_map(|file| [Some(file.path), file.old_path])
+        .flatten()
+        .collect();
+    let entries = || paths.iter().map(|rel| crate::staged_text::index_entry(&repo, rel)).collect::<IdeResult<Vec<_>>>();
+    let made_for = entries()?;
+    let args = ["apply", "--cached", "--unidiff-zero", "--whitespace=nowarn", "--recount", "-"];
+    let unchanged = || if entries()? == made_for { Ok(()) } else { Err(crate::staged_text::stale()) };
+    cli::run_unless_changed(r.root(), &args, Some(&bytes), &unchanged).map(|_| ())
 }
 
 /// Paths with unresolved conflicts (index stages 1–3).
@@ -2596,7 +2605,12 @@ pub(crate) fn stage_hunks(
         return Ok(());
     }
     let rel = r.rel_path(path)?;
-    let base = r.file_bytes_at(path, Some(":0"))?.unwrap_or_default();
+    let repo = r.gix()?;
+    let staged = crate::staged_text::index_entry(&repo, &rel)?;
+    let base = match staged {
+        Some((mode, id)) if !mode.is_submodule() => crate::repo::blob_data(&repo, id)?,
+        _ => Vec::new(),
+    };
     if is_binary(&base, encoding) {
         return Err(IdeError::invalid("binary files cannot be staged partially"));
     }
@@ -2607,7 +2621,7 @@ pub(crate) fn stage_hunks(
     }
     let text = crate::diff::selected_text(&old, current, selected);
     let bytes = encode(&text, encoding, has_bom(&base, encoding))?;
-    write_index_blob(r, &rel, &bytes, &[]).map(|_| ())
+    crate::staged_text::replace_staged_blob(r, &rel, staged, &bytes)
 }
 
 // Git headers contain UTF-8 paths; only source lines use the file's encoding.
