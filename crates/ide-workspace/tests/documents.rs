@@ -2493,6 +2493,23 @@ fn rewriting_a_file_with_mixed_line_breaks_unchanged_is_no_disk_conflict() {
     assert_eq!(fs::read_to_string(&path).unwrap(), format!("#{EXCEL_CSV}"));
 }
 
+#[test]
+fn loading_changes_from_disk_takes_the_files_line_ending() {
+    let f = fixture();
+    let path = f.root.join("converted.txt");
+    fs::write(&path, "a\nb\n").unwrap();
+    let id = f.docs.open(&path).unwrap().id;
+    f.docs.edit(id, 0, change(0, 0, "#")).unwrap();
+    // Another program converts the file to CRLF while the buffer has unsaved changes.
+    rewrite_later(&path, b"a\r\nb\r\n");
+    f.docs.on_disk_changed(std::slice::from_ref(&path));
+    f.docs.discard_and_reload(id).unwrap();
+    let now = f.docs.snapshot(id).unwrap();
+    f.docs.edit(id, now.version, change(4, 4, "c\n")).unwrap();
+    f.docs.save(id).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "a\r\nb\r\nc\r\n");
+}
+
 fn normalized(text: &str) -> String {
     text.replace("\r\n", "\n")
 }

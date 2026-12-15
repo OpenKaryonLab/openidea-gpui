@@ -1623,7 +1623,8 @@ impl Documents {
     }
 
     /// Load Changes from Disk: drops the buffer's unsaved changes and reads its file again in
-    /// the buffer's encoding, after the file changed on disk (`IdeEvent::DocDiskConflict`).
+    /// the buffer's encoding, with the file's line endings, after the file changed on disk
+    /// (`IdeEvent::DocDiskConflict`).
     pub fn discard_and_reload(&self, doc: DocId) -> IdeResult<()> {
         self.with_doc(doc, |st| {
             if st.uri.is_some() || st.binary {
@@ -1634,7 +1635,7 @@ impl Documents {
             st.has_bom = loaded.has_bom;
             st.encoding_unsaved = false;
             self.replace_locked(doc, st, &loaded.text)?;
-            st.reread(&loaded.text, false);
+            st.reread(&loaded.text, true);
             st.synced(loaded.mtime_ms, loaded.source_bytes);
             self.set_dirty(doc, st, false);
             self.announce_encoding(doc, st, before);
