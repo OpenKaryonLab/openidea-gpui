@@ -1205,9 +1205,11 @@ impl Tree {
             let build = ops::build::build_model(&host, &w).await.ok();
             let project = host.project(&w).ok();
             Ok(tokio::task::spawn_blocking(move || {
-                let (libs, names) = crate::modules::libraries(&root, build.as_ref(), &caches, &packages);
-                let own: Vec<PathBuf> =
-                    std::iter::once(root.clone()).chain(project.iter().flat_map(|p| p.content_roots())).collect();
+                let (libs, names, local) = crate::modules::libraries(&root, build.as_ref(), &caches, &packages);
+                let own: Vec<PathBuf> = std::iter::once(root.clone())
+                    .chain(project.iter().flat_map(|p| p.content_roots()))
+                    .chain(local)
+                    .collect();
                 let roots = LibraryRoots::new(&own, libs.iter().cloned());
                 let locked = project.map(|p| p.documents.set_libraries(roots.clone())).unwrap_or_default();
                 let libs = libs
