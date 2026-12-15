@@ -1468,14 +1468,60 @@ fn cc_line(q: &Params, windows: bool) -> String {
     ]
     .concat();
     if windows {
-        let quote = |w: &str| {
-            let plain = !w.is_empty() && !w.contains(|c: char| c.is_whitespace() || "\"&|<>^()".contains(c));
-            if plain { w.to_owned() } else { format!("\"{}\"", w.replace('"', "\\\"")) }
-        };
-        let words = words.iter().map(|w| quote(w)).collect::<Vec<_>>().join(" ");
-        return format!("(if not exist {0} mkdir {0}) && {words}", quote(&dir));
+        let (compiler, args) = words.split_first().expect("the compiler");
+        let words: Vec<String> = std::iter::once(cmd_path(compiler)).chain(args.iter().map(|w| cmd_arg(w))).collect();
+        return format!("(if not exist {0} mkdir {0}) && {1}", cmd_path(&dir), words.join(" "));
     }
     format!("mkdir -p {} && {}", join_args(&[dir]), join_args(&words))
+}
+
+/// The compile step a C/C++ Single File configuration runs for its saved `target`. On Windows a step saved before
+/// the step was a cmd line is the `sh` one, whose `mkdir -p` cmd cannot run: the current line runs in its place.
+pub fn cc_step(q: &Params, target: &str) -> String {
+    cc_step_for(q, target, cfg!(windows))
+}
+
+fn cc_step_for(q: &Params, target: &str, windows: bool) -> String {
+    if windows && target == cc_line(q, false) { cc_line(q, true) } else { target.to_owned() }
+}
+
+/// A path as cmd reads a command name or a builtin's argument: quoted when it has a blank or a character of cmd's own.
+/// A Windows path has no quote in it.
+fn cmd_path(w: &str) -> String {
+    let plain = !w.is_empty() && !w.contains(|c: char| c.is_whitespace() || "\"&|<>^()%!,;=".contains(c));
+    if plain { w.to_owned() } else { format!("\"{w}\"") }
+}
+
+/// An argument of a program cmd starts: quoted as the program's C runtime reads it back (the backslashes before a
+/// quote and at the end of the word doubled), then with cmd's own characters escaped, so that cmd hands it on as it
+/// is and no `&`, `|` or `>` in it starts another command.
+fn cmd_arg(w: &str) -> String {
+    let quoted = if !w.is_empty() && !w.contains(|c: char| c.is_whitespace() || c == '"') {
+        w.to_owned()
+    } else {
+        let mut out = String::from('"');
+        let mut slashes = 0;
+        for c in w.chars() {
+            if c == '\\' {
+                slashes += 1;
+                continue;
+            }
+            out.extend(std::iter::repeat_n('\\', if c == '"' { 2 * slashes + 1 } else { slashes }));
+            out.push(c);
+            slashes = 0;
+        }
+        out.extend(std::iter::repeat_n('\\', 2 * slashes));
+        out.push('"');
+        out
+    };
+    let mut out = String::with_capacity(quoted.len());
+    for c in quoted.chars() {
+        if "()%!^\"<>&|".contains(c) {
+            out.push('^');
+        }
+        out.push(c);
+    }
+    out
 }
 
 static CC: Type = Type {
@@ -1923,7 +1969,83 @@ mod tests {
             .collect();
         let line = cc_line(&q, true);
         assert!(line.starts_with("(if not exist ") && !line.contains("mkdir -p"), "{line}");
-        assert!(line.contains(") && gcc -g -O1 -o ") && line.ends_with(&format!(" \"{file}\"")), "{line}");
+        assert!(line.contains(") && gcc -g -O1 -o ") && line.ends_with(&format!(" ^\"{file}^\"")), "{line}");
+        // A configuration saved with the sh line runs the cmd one, on Windows only; another command stays as it is.
+        assert_eq!(cc_step_for(&q, &cc_line(&q, false), true), line);
+        assert_eq!(cc_step_for(&q, &cc_line(&q, false), false), cc_line(&q, false));
+        assert_eq!(cc_step_for(&q, "make hello", true), "make hello");
+    }
+
+    /// What cmd and then the program's C runtime make of the arguments of a line: the words cmd_arg quoted come
+    /// back as they were, and nothing in them ends the command.
+    #[test]
+    fn cmd_arguments_reach_the_program_as_they_were() {
+        fn after_cmd(line: &str) -> String {
+            let mut out = String::new();
+            let mut chars = line.chars();
+            while let Some(c) = chars.next() {
+                match c {
+                    '^' => out.extend(chars.next()),
+                    '&' | '|' | '<' | '>' | '"' => panic!("cmd reads {c:?} as its own in {line}"),
+                    c => out.push(c),
+                }
+            }
+            out
+        }
+        fn crt_words(line: &str) -> Vec<String> {
+            let (mut words, mut word, mut quoted, mut started, mut slashes) =
+                (Vec::new(), String::new(), false, false, 0);
+            for c in line.chars() {
+                match c {
+                    '\\' => {
+                        slashes += 1;
+                        started = true;
+                        continue;
+                    }
+                    '"' => {
+                        word.extend(std::iter::repeat_n('\\', slashes / 2));
+                        if slashes % 2 == 1 {
+                            word.push('"');
+                        } else {
+                            quoted = !quoted;
+                        }
+                        started = true;
+                    }
+                    c if c.is_whitespace() && !quoted => {
+                        word.extend(std::iter::repeat_n('\\', slashes));
+                        if started {
+                            words.push(std::mem::take(&mut word));
+                        }
+                        started = false;
+                    }
+                    c => {
+                        word.extend(std::iter::repeat_n('\\', slashes));
+                        word.push(c);
+                        started = true;
+                    }
+                }
+                slashes = 0;
+            }
+            word.extend(std::iter::repeat_n('\\', slashes));
+            if started {
+                words.push(word);
+            }
+            words
+        }
+        let words = [
+            r"-IC:\my inc\",
+            r"-IC:\inc\",
+            r#"-DNAME="a&b""#,
+            r#"-DQ=\"x\" & echo hacked"#,
+            "a|b>c<d",
+            "50%",
+            "(x)^",
+            "",
+            "plain",
+        ];
+        let line = words.iter().map(|w| cmd_arg(w)).collect::<Vec<_>>().join(" ");
+        assert_eq!(crt_words(&after_cmd(&line)), words, "{line}");
+        assert_eq!(cmd_arg(r"-IC:\my inc\"), r#"^"-IC:\my inc\\^""#);
     }
 
     #[test]
