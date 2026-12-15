@@ -533,6 +533,51 @@ fn the_stage_arrow_takes_the_hunk_of_the_saved_text(cx: &mut TestAppContext) {
     assert!(cached.contains("+ADDED") && !cached.contains("TWO"), "{cached}");
 }
 
+/// A Git refresh can read the diff of the shown file again while the stage button is pressed (the save's own
+/// refresh did so in `the_stage_arrow_takes_the_hunk_of_the_saved_text`): the button stays drawn, so the release
+/// is still its click, and the click stages the hunk on screen.
+#[gpui_kit::test]
+fn a_stage_click_survives_a_reload_of_the_same_file_between_press_and_release(cx: &mut TestAppContext) {
+    use gpui_kit::MouseButton;
+    let mut rig = rig(cx);
+    let (git, dir, _a, tab) = editing(&mut rig);
+    let at = rig.cx.debug_bounds("diff-stage-0").expect("the stage button").center();
+    rig.cx.simulate_mouse_move(at, None, Modifiers::none());
+    rig.cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+    // The window draws the tab while the diff is read again.
+    rig.cx.update(|_, cx| tab.update(cx, |t, cx| t.load(cx)));
+    assert!(tab.read_with(&rig.cx, |t, _| t.is_loading()), "the reload runs");
+    rig.cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+    wait(&mut rig, &git, "one staged change", |g| g.staged().len() == 1);
+    let cached = git_cli(&dir, &["diff", "--cached"]);
+    assert!(cached.contains("+TWO"), "{cached}");
+}
+
+#[gpui_kit::test]
+fn a_stage_click_on_a_diff_that_changed_since_it_was_drawn_stages_nothing(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir, a, tab) = editing(&mut rig);
+    let drawn = tab.read_with(&rig.cx, |t, _| t.diff_version());
+    // A new first hunk: what the button of hunk 0 was drawn for is hunk 1 now.
+    type_at(&mut rig, &tab, 0, "TOP\n");
+    rig.cx.dispatch_action(ide_gpui::workspace::Save);
+    rig.until("the file on disk", |_| std::fs::read_to_string(&a).is_ok_and(|t| t.starts_with("TOP\n")));
+    let doc = tab.read_with(&rig.cx, |t, _| t.doc().cloned().unwrap());
+    rig.until("a clean buffer and the hunks of the saved text", |cx| {
+        cx.executor().advance_clock(std::time::Duration::from_millis(200));
+        !doc.read_with(cx, |d, _| d.is_dirty())
+            && tab.read_with(cx, |t, _| !t.is_loading() && t.hunks().len() == 2 && t.diff_version() != drawn)
+    });
+    rig.cx.update(|_, cx| tab.update(cx, |t, cx| t.stage_change(0, drawn, cx)));
+    rig.cx.run_until_parked();
+    assert_eq!(git_cli(&dir, &["diff", "--cached"]), "", "a button of an earlier diff stages nothing");
+    let shown = tab.read_with(&rig.cx, |t, _| t.diff_version());
+    rig.cx.update(|_, cx| tab.update(cx, |t, cx| t.stage_change(0, shown, cx)));
+    wait(&mut rig, &git, "one staged change", |g| g.staged().len() == 1);
+    let cached = git_cli(&dir, &["diff", "--cached"]);
+    assert!(cached.contains("+TOP") && !cached.contains("TWO"), "{cached}");
+}
+
 #[gpui_kit::test]
 fn a_diff_of_a_commit_has_no_editable_side(cx: &mut TestAppContext) {
     let mut rig = rig(cx);
