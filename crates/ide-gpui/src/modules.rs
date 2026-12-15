@@ -597,8 +597,9 @@ mod tests {
         }
         let lib = |p: &Path| p.join(".build/checkouts/Kit");
         assert_eq!(library_roots(root, None, &Caches::default()), [lib(&ios)]);
-        let (roots, names) = libraries(root, None, &Caches::default(), &[ios.clone(), deep.clone()]);
+        let (roots, names, local) = libraries(root, None, &Caches::default(), &[ios.clone(), deep.clone()]);
         assert_eq!(roots, [lib(&ios), lib(&deep)]);
+        assert!(local.is_empty());
         assert_eq!(names[&lib(&deep)], "Kit 1.0.0");
     }
 
