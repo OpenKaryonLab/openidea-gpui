@@ -1542,6 +1542,48 @@ mod index_lock_tests {
         assert_eq!(run(dir.path(), &["show", ":file"], None).unwrap().stdout_str(), "main\nmore\n");
         assert_eq!(result.unwrap_err().kind, ide_core::error::ErrorKind::OutOfSync);
     }
+
+    #[test]
+    fn staging_hunks_and_staged_text_wait_for_the_index_lock() {
+        let dir = repo();
+        let path = dir.path().join("file");
+        std::fs::write(&path, "main\nmore\n").unwrap();
+        let repo = trusted(dir.path());
+        let holder = hold_index_lock(dir.path(), Duration::from_millis(300), None);
+        let start = Instant::now();
+        let result = repo.stage_hunks(&path, "main\nmore\n", &[0], encoding_rs::UTF_8);
+        holder.join().unwrap();
+        result.unwrap();
+        assert!(start.elapsed() >= Duration::from_millis(300));
+        assert_eq!(run(dir.path(), &["show", ":file"], None).unwrap().stdout_str(), "main\nmore\n");
+
+        let staged = repo.staged_text(&path, 1024, |_| encoding_rs::UTF_8.into()).unwrap().unwrap();
+        let holder = hold_index_lock(dir.path(), Duration::from_millis(300), None);
+        let result = repo.save_staged_text(&path, &staged.version, "main\n", |_| encoding_rs::UTF_8.into());
+        holder.join().unwrap();
+        result.unwrap();
+        assert_eq!(run(dir.path(), &["show", ":file"], None).unwrap().stdout_str(), "main\n");
+    }
+
+    #[test]
+    fn staging_hunks_refuses_an_index_entry_changed_while_waiting_for_the_lock() {
+        let dir = repo();
+        let path = dir.path().join("file");
+        std::fs::write(&path, "main\nmore\n").unwrap();
+        let repo = trusted(dir.path());
+        let holder = hold_index_lock(dir.path(), Duration::from_millis(300), Some("other\n"));
+        let result = repo.stage_hunks(&path, "main\nmore\n", &[0], encoding_rs::UTF_8);
+        holder.join().unwrap();
+        assert_eq!(run(dir.path(), &["show", ":file"], None).unwrap().stdout_str(), "other\n");
+        assert_eq!(result.unwrap_err().kind, ide_core::error::ErrorKind::OutOfSync);
+
+        let staged = repo.staged_text(&path, 1024, |_| encoding_rs::UTF_8.into()).unwrap().unwrap();
+        let holder = hold_index_lock(dir.path(), Duration::from_millis(300), Some("main\nmore\n"));
+        let result = repo.save_staged_text(&path, &staged.version, "edited\n", |_| encoding_rs::UTF_8.into());
+        holder.join().unwrap();
+        assert_eq!(run(dir.path(), &["show", ":file"], None).unwrap().stdout_str(), "main\nmore\n");
+        assert_eq!(result.unwrap_err().kind, ide_core::error::ErrorKind::OutOfSync);
+    }
 }
 
 #[cfg(all(test, unix))]

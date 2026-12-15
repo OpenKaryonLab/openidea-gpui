@@ -99,6 +99,34 @@ pub(crate) fn index_entry(repo: &gix::Repository, rel: &str) -> IdeResult<Option
         .map(|entry| (entry.mode, entry.id)))
 }
 
+/// Takes `.git/index.lock`, waiting a moment while another process (the IDE's own status writing
+/// refreshed stat data back, `git diff`) holds it.
+fn lock_index(path: &Path) -> IdeResult<gix::lock::File> {
+    let wait = gix::lock::acquire::Fail::AfterDurationWithBackoff(crate::cli::INDEX_LOCK_WAIT);
+    gix::lock::File::acquire_to_update_resource(path, wait, None, 0).map_err(gx)
+}
+
+/// Stages `bytes` as `rel` if its index entry is still `staged`, the one they were made from.
+pub(crate) fn replace_staged_blob(
+    r: &Repo,
+    rel: &str,
+    staged: Option<(Mode, gix::ObjectId)>,
+    bytes: &[u8],
+) -> IdeResult<()> {
+    let repo = r.gix()?;
+    let path_to_index = repo.index_path();
+    let lock = lock_index(&path_to_index)?;
+    if index_entry(&repo, rel)? != staged {
+        return Err(stale());
+    }
+    let scratch = TempIndex::new(r);
+    if path_to_index.is_file() {
+        fs::copy(&path_to_index, scratch.path())?;
+    }
+    write::write_index_blob(r, rel, bytes, &scratch.env())?;
+    publish_index(lock, &path_to_index, &scratch)
+}
+
 fn updated_text(bytes: &[u8], text: &str, encoding: TextEncoding) -> IdeResult<Option<Vec<u8>>> {
     if is_binary(bytes, encoding) {
         return Err(IdeError::invalid("Binary files cannot be edited in the index"));
@@ -112,11 +140,13 @@ fn updated_text(bytes: &[u8], text: &str, encoding: TextEncoding) -> IdeResult<O
 }
 
 fn publish_index(mut lock: gix::lock::File, path: &Path, scratch: &TempIndex) -> IdeResult<()> {
-    let permissions = fs::metadata(path)?.permissions();
+    let permissions = fs::metadata(path).ok().map(|metadata| metadata.permissions());
     let mut result = File::open(scratch.path())?;
     lock.with_mut(|out| {
         std::io::copy(&mut result, out)?;
-        out.set_permissions(permissions)?;
+        if let Some(permissions) = permissions {
+            out.set_permissions(permissions)?;
+        }
         out.sync_all()
     })?;
     lock.commit().map_err(gx)?;
@@ -188,9 +218,7 @@ impl Repo {
         let _scope = self.execution_scope();
         let repo = self.gix()?;
         let path_to_index = repo.index_path();
-        let lock =
-            gix::lock::File::acquire_to_update_resource(&path_to_index, gix::lock::acquire::Fail::Immediately, None, 0)
-                .map_err(gx)?;
+        let lock = lock_index(&path_to_index)?;
         let rel = self.rel_path(path)?;
         let Some(entry) = staged_entry(&repo, &rel)? else {
             return Err(stale());

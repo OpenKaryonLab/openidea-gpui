@@ -2605,7 +2605,12 @@ pub(crate) fn stage_hunks(
         return Ok(());
     }
     let rel = r.rel_path(path)?;
-    let base = r.file_bytes_at(path, Some(":0"))?.unwrap_or_default();
+    let repo = r.gix()?;
+    let staged = crate::staged_text::index_entry(&repo, &rel)?;
+    let base = match staged {
+        Some((mode, id)) if !mode.is_submodule() => crate::repo::blob_data(&repo, id)?,
+        _ => Vec::new(),
+    };
     if is_binary(&base, encoding) {
         return Err(IdeError::invalid("binary files cannot be staged partially"));
     }
@@ -2616,7 +2621,7 @@ pub(crate) fn stage_hunks(
     }
     let text = crate::diff::selected_text(&old, current, selected);
     let bytes = encode(&text, encoding, has_bom(&base, encoding))?;
-    write_index_blob(r, &rel, &bytes, &[]).map(|_| ())
+    crate::staged_text::replace_staged_blob(r, &rel, staged, &bytes)
 }
 
 // Git headers contain UTF-8 paths; only source lines use the file's encoding.
