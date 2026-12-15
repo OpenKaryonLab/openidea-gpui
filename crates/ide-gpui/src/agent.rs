@@ -933,6 +933,12 @@ impl AgentPanel {
         *self.files_seen.entry(path).or_insert_with_key(|p| p.is_file())
     }
 
+    /// `text` with its references to files inside the task folder made links, as the conversation draws it.
+    fn linked(&mut self, text: &str) -> String {
+        let cwd = self.cwd().unwrap_or_default();
+        timeline::linkify(text, &mut |rel| within(&cwd, rel).is_some_and(|path| self.is_file(path)))
+    }
+
     /// Follows a link of a reply: a file of the project opens in the editor, a web link in the browser.
     pub fn open_link(&mut self, url: &str, cx: &mut Context<Self>) {
         match timeline::parse_file_link(url) {
@@ -979,8 +985,7 @@ impl AgentPanel {
     pub fn reply_markdown(&mut self, index: usize) -> Option<String> {
         let entry = self.selected.as_ref().and_then(|id| self.entries.get(id)?.get(index).cloned())?;
         let (AgentEntry::Agent { text } | AgentEntry::Message { text, .. }) = entry else { return None };
-        let cwd = self.cwd().unwrap_or_default();
-        Some(timeline::linkify(&text, &mut |rel| self.is_file(cwd.join(rel))))
+        Some(self.linked(&text))
     }
 
     /// Brings the list of rows in line with the shown conversation: a new task starts at its end, new entries are
@@ -1680,9 +1685,7 @@ impl AgentPanel {
                 )
                 .into_any_element(),
             AgentEntry::Agent { text } | AgentEntry::Message { text, .. } => {
-                let cwd = self.cwd().unwrap_or_default();
-                let markdown =
-                    timeline::linkify(text, &mut |rel| within(&cwd, rel).is_some_and(|path| self.is_file(path)));
+                let markdown = self.linked(text);
                 let links = self.links.clone();
                 base.text_color(p.fg)
                     .child(
