@@ -1,5 +1,6 @@
 //! Settings › SDKs › JDKs added from disk: the next Gradle sync of a project that asks for that Java
-//! version runs on the added JDK.
+//! version runs on the added JDK. The fake JDK is a `#!` script: Unix only.
+#![cfg(unix)]
 
 mod common;
 
@@ -7,7 +8,6 @@ use ide_host::{Host, HostConfig, ops};
 use ide_workspace::SettingsScope;
 use std::path::Path;
 
-#[cfg(unix)]
 fn fake_jdk(home: &Path, major: u32) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(home.join("bin")).unwrap();
@@ -17,7 +17,6 @@ fn fake_jdk(home: &Path, major: u32) {
     std::fs::set_permissions(&java, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_jdk_added_in_settings_is_the_one_the_next_gradle_sync_runs_on() {
     let temp = tempfile::tempdir().unwrap();

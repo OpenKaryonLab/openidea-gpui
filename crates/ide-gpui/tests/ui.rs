@@ -63,7 +63,10 @@ fn rig(cx: &mut TestAppContext, files: &[(&str, &str)]) -> Rig {
 
 fn rig_with(cx: &mut TestAppContext, files: &[(&str, &str)], prepare: impl FnOnce(&Dirs)) -> Rig {
     cx.executor().allow_parking();
-    let dir = tempfile::tempdir().unwrap();
+    // On Windows the long form of %TEMP% (it can hold 8.3 names such as RUNNER~1), as the host spells a project.
+    let temp = std::env::temp_dir();
+    let temp = if cfg!(windows) { dunce::canonicalize(&temp).unwrap_or(temp) } else { temp };
+    let dir = tempfile::tempdir_in(temp).unwrap();
     let project = dir.path().join("project");
     std::fs::create_dir_all(&project).unwrap();
     for (name, text) in files {
@@ -145,7 +148,7 @@ fn the_tree_lists_the_project_lazily(cx: &mut TestAppContext) {
         ide_gpui::session::ui_store(&dirs.data, "tree", &serde_json::json!({"compact": false}));
     });
     rig.until("the root listing", |ws, cx| ws.read_with(cx, |w, cx| w.tree().read(cx).visible() == ["sub", "a.txt"]));
-    let sub = rig.project().join("sub").canonicalize().unwrap();
+    let sub = ide_core::real_path::resolve_real(&rig.project().join("sub"));
     assert!(!rig.ws.read_with(&rig.cx, |w, cx| w.tree().read(cx).is_loaded(&sub)));
     rig.cx.update(|window, cx| rig.ws.read(cx).tree().clone().update(cx, |t, cx| t.open_folder(&sub, window, cx)));
     rig.until("the expanded listing", |ws, cx| {

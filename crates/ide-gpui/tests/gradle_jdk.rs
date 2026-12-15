@@ -52,8 +52,9 @@ fn the_app_jdk_folder_is_scanned_and_a_mismatch_offers_the_jdk_gradle_runs_on(cx
     let mut rig = rig_fake_with(cx, &[], gradle_project).0;
     let data = rig.cx.update(|_, cx| Backend::data_dir(cx));
     fake_jdk(&ide_tools::jdk::jdks_dir(&data), 11);
-    let found =
-        ide_sdk::java::rescan_jdks().iter().any(|j| j.major == 11 && j.home.starts_with(data.canonicalize().unwrap()));
+    let found = ide_sdk::java::rescan_jdks()
+        .iter()
+        .any(|j| j.major == 11 && j.home.starts_with(dunce::canonicalize(&data).unwrap()));
     assert!(found, "the folder Download JDK writes to is not a JDK root");
 
     let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
@@ -150,7 +151,7 @@ fn a_toolchain_the_build_asks_for_is_offered_and_gradle_sees_the_app_jdks(cx: &m
     let target = Target { row: 0, kind: Kind::Test, name: "t".into(), path: vec!["MoneyTest".into(), "t".into()] };
     let mut config = ide_gpui::targets::config(&target, &project.join("src/MoneyTest.kt"), "src/MoneyTest.kt").unwrap();
     ide_sdk::apply::apply_to_run_configs_in(std::slice::from_mut(&mut config), &project, None, &Default::default());
-    let jdk = data.canonicalize().unwrap().join("tools/jdks/jdk-8");
+    let jdk = dunce::canonicalize(&data).unwrap().join("tools").join("jdks").join("jdk-8");
     assert!(config.args.iter().any(|a| a.starts_with("-Porg.gradle.java.installations.fromEnv=")), "{:?}", config.args);
     assert_eq!(config.env.get("OPENIDEA_JDK_8").map(String::as_str), jdk.to_str(), "{:?}", config.env);
 }

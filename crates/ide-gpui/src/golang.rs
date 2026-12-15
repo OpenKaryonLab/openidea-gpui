@@ -451,8 +451,9 @@ mod tests {
     fn the_module_cache_follows_the_project_go_settings() {
         let dir = tempfile::tempdir().unwrap();
         let mut settings = ide_core::settings::Settings::default();
-        settings.languages.go.modules.env.insert("GOMODCACHE".into(), "/cache/team".into());
-        assert_eq!(project_module_cache(dir.path(), &settings), Some(PathBuf::from("/cache/team")));
+        let team = if cfg!(windows) { r"C:\cache\team" } else { "/cache/team" };
+        settings.languages.go.modules.env.insert("GOMODCACHE".into(), team.into());
+        assert_eq!(project_module_cache(dir.path(), &settings), Some(PathBuf::from(team)));
         settings.languages.go.modules.env.insert("GOMODCACHE".into(), "cache".into());
         assert_eq!(project_module_cache(dir.path(), &settings), Some(dir.path().join("cache")));
         let written = "GOPROXY=direct\nGOPATH=/gp\n";

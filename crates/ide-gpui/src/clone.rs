@@ -732,18 +732,19 @@ mod tests {
 
     #[test]
     fn form_problems() {
-        assert_eq!(clone_problem(" ", "/tmp/x", None), Some("Enter a repository URL"));
-        assert_eq!(clone_problem("a b", "/tmp/x", None), Some("The URL must not contain spaces"));
-        assert_eq!(clone_problem("--upload-pack=x", "/tmp/x", None), Some("Invalid repository URL"));
+        let dir = if cfg!(windows) { r"C:\tmp\x" } else { "/tmp/x" };
+        assert_eq!(clone_problem(" ", dir, None), Some("Enter a repository URL"));
+        assert_eq!(clone_problem("a b", dir, None), Some("The URL must not contain spaces"));
+        assert_eq!(clone_problem("--upload-pack=x", dir, None), Some("Invalid repository URL"));
         assert_eq!(clone_problem("u", "rel", None), Some("The directory must be an absolute path"));
-        assert_eq!(clone_problem("u", "/tmp/x", Some("0")), Some("Enter a positive number of commits"));
-        assert_eq!(clone_problem("u", "/tmp/x", Some("3")), None);
+        assert_eq!(clone_problem("u", dir, Some("0")), Some("Enter a positive number of commits"));
+        assert_eq!(clone_problem("u", dir, Some("3")), None);
         let secret = Some("Remove the password or token from the URL; Git asks for it when needed");
-        assert_eq!(clone_problem("https://me:s3cret@example.com/o/r.git", "/tmp/x", None), secret);
-        assert_eq!(clone_problem("https://ghp_abc@github.com/o/r", "/tmp/x", None), secret);
-        assert_eq!(clone_problem("https://me@bitbucket.org/o/r.git", "/tmp/x", None), None);
-        assert_eq!(clone_problem("git@github.com:o/r.git", "/tmp/x", None), None);
-        assert_eq!(clone_problem("https://example.com/o/r?a=b@c", "/tmp/x", None), None);
+        assert_eq!(clone_problem("https://me:s3cret@example.com/o/r.git", dir, None), secret);
+        assert_eq!(clone_problem("https://ghp_abc@github.com/o/r", dir, None), secret);
+        assert_eq!(clone_problem("https://me@bitbucket.org/o/r.git", dir, None), None);
+        assert_eq!(clone_problem("git@github.com:o/r.git", dir, None), None);
+        assert_eq!(clone_problem("https://example.com/o/r?a=b@c", dir, None), None);
         assert!(fuzzy("pecnikas/openidea", "opid"));
         assert!(!fuzzy("me/app", "pa x"));
     }

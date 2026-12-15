@@ -853,10 +853,7 @@ func launch() {}"#;
         let mut arguments = serde_json::json!({ "args": l.args });
         let built = Path::new("/tmp/swift-build/release").join(binary);
         ide_dap::swiftpm::apply(&mut arguments, &helper, &built);
-        assert_eq!(
-            arguments["args"][1],
-            "/tmp/swift-build/release/TallyPackageTests.xctest/Contents/MacOS/TallyPackageTests"
-        );
+        assert_eq!(arguments["args"][1], built.to_str().unwrap());
     }
 
     #[test]
@@ -864,15 +861,13 @@ func launch() {}"#;
         let platform = Path::new("/X.app/Contents/Developer/Platforms/MacOSX.platform");
         let mut vars = std::collections::BTreeMap::from([("DYLD_LIBRARY_PATH".to_owned(), "/mine".to_owned())]);
         helper_env(&mut vars, Some(platform));
+        // Joined to the platform folder, which on Windows joins with `\`.
+        let at = |dir: &str| platform.join(dir).display().to_string();
         assert_eq!(
             vars["DYLD_FRAMEWORK_PATH"],
-            "/X.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/Frameworks:\
-             /X.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/PrivateFrameworks"
+            format!("{}:{}", at("Developer/Library/Frameworks"), at("Developer/Library/PrivateFrameworks"))
         );
-        assert_eq!(
-            vars["DYLD_LIBRARY_PATH"],
-            "/mine:/X.app/Contents/Developer/Platforms/MacOSX.platform/Developer/usr/lib"
-        );
+        assert_eq!(vars["DYLD_LIBRARY_PATH"], format!("/mine:{}", at("Developer/usr/lib")));
         let mut none = std::collections::BTreeMap::new();
         helper_env(&mut none, None);
         assert!(none.is_empty());

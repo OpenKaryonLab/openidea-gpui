@@ -236,13 +236,12 @@ fn the_selected_problem_follows_its_diagnostic_and_goes_when_it_is_gone(cx: &mut
 
 fn stale_server(project: &Path) {
     let languages = project.parent().unwrap().join("config/languages");
-    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/common/fake_ls.py");
-    let log = project.parent().unwrap().join("fake_ls.log");
+    let script = common::toml_str(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/common/fake_ls.py"));
+    let log = common::toml_str(project.parent().unwrap().join("fake_ls.log").display().to_string());
     std::fs::write(
         languages.join("stale.toml"),
         format!(
-            "id = \"stale\"\nname = \"Stale\"\nextensions = [\"stl\"]\n\n[[language-servers]]\nname = \"stale-ls\"\ncommand = \"python3\"\nargs = [\"{script}\"]\nenv = {{ FAKE_LS_LOG = \"{}\", FAKE_LS_STALE = \"1\" }}\n",
-            log.display()
+            "id = \"stale\"\nname = \"Stale\"\nextensions = [\"stl\"]\n\n[[language-servers]]\nname = \"stale-ls\"\ncommand = \"python3\"\nargs = [{script}]\nenv = {{ FAKE_LS_LOG = {log}, FAKE_LS_STALE = \"1\" }}\n"
         ),
     )
     .unwrap();

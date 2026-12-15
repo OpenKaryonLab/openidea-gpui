@@ -725,7 +725,7 @@ fn the_form_browses_for_a_folder_and_files_and_writes_them_project_relative(cx: 
         assert!(rig.cx.debug_bounds(button).is_some(), "{button}");
     }
     let form = bar.read_with(&rig.cx, |b, _| b.form().unwrap().clone());
-    let root = rig.project().canonicalize().unwrap();
+    let root = dunce::canonicalize(rig.project()).unwrap();
     rig.cx.update(|window, cx| {
         form.update(cx, |f, cx| {
             f.picked(ide_gpui::run::Browse::Cwd, &root.join("sub"), window, cx);
@@ -957,10 +957,10 @@ fn a_jvm_configuration_keeps_its_jre_when_saved(cx: &mut TestAppContext) {
     let mut rig = rig(cx);
     rig.trust();
     let args = ["-cp", "${classpath}", "a.B"];
-    saved(
-        &mut rig,
-        java("application", &args, &[("mainClass", "a.B"), ("classpath", "${classpath}"), ("jre", "/jdk17")]),
-    );
+    let mut app = java("application", &args, &[("mainClass", "a.B"), ("classpath", "${classpath}"), ("jre", "/jdk17")]);
+    // What the form writes for a JRE home: `bin/java.exe` on Windows.
+    app.command = format!("/jdk17/bin/java{}", std::env::consts::EXE_SUFFIX);
+    saved(&mut rig, app);
     let before = run_toml(&rig);
     let form = open_form(&mut rig, false);
     rename_and_save(&mut rig, &form, "Jvm 2");
@@ -1114,7 +1114,9 @@ fn before_launch_steps_run_in_order_in_their_own_tabs_and_a_failing_one_stops_th
     wait_notice(&mut rig, "'bad' was not started. Before launch: Run 'exit 3': 'exit 3' failed");
     assert_eq!(tabs(&rig), 1, "the step has a tab, the configuration was not started");
     let mut good = sh("good", "cat first.marker >/dev/null && touch ran.marker");
-    good.extras.before_launch = vec![step("command", "touch first.marker"), step("run", "test:second")];
+    // A command step runs in cmd on Windows, which has no `touch`.
+    let touch = if cfg!(windows) { "type nul > first.marker" } else { "touch first.marker" };
+    good.extras.before_launch = vec![step("command", touch), step("run", "test:second")];
     saved(&mut rig, sh("second", "test -f first.marker && touch second.marker"));
     saved(&mut rig, good.clone());
     start(&mut rig, good);

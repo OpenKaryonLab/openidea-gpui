@@ -99,27 +99,26 @@ pub fn rig_opened(
 ) -> Rig {
     #[cfg(unix)]
     ide_gpui::signals::restore_defaults();
+    keep_git_line_endings();
     cx.executor().allow_parking();
     // Not under a `.tmpXYZ` folder: yaml-language-server's file globs skip dot segments.
-    let dir = tempfile::Builder::new().prefix("gpui-test-").tempdir().unwrap();
+    let dir = tempfile::Builder::new().prefix("gpui-test-").tempdir_in(temp_dir()).unwrap();
     if fake {
         let languages = dir.path().join("config/languages");
         std::fs::create_dir_all(&languages).unwrap();
-        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/common/fake_ls.py");
-        let log = dir.path().join("fake_ls.log");
+        let script = toml_str(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/common/fake_ls.py"));
+        let log = toml_str(dir.path().join("fake_ls.log").display().to_string());
         std::fs::write(
             languages.join("fake.toml"),
             format!(
-                "id = \"fake\"\nname = \"Fake\"\nextensions = [\"fk\"]\n\n[[language-servers]]\nname = \"fake-ls\"\ncommand = \"python3\"\nargs = [\"{script}\"]\nenv = {{ FAKE_LS_LOG = \"{}\" }}\n",
-                log.display()
+                "id = \"fake\"\nname = \"Fake\"\nextensions = [\"fk\"]\n\n[[language-servers]]\nname = \"fake-ls\"\ncommand = \"python3\"\nargs = [{script}]\nenv = {{ FAKE_LS_LOG = {log} }}\n"
             ),
         )
         .unwrap();
         std::fs::write(
             languages.join("fakets.toml"),
             format!(
-                "id = \"fakets\"\nname = \"Fake TS\"\nextensions = [\"fkt\"]\n\n[[language-servers]]\nname = \"fake-ts\"\ncommand = \"python3\"\nargs = [\"{script}\"]\ntsserver-project = true\nenv = {{ FAKE_LS_LOG = \"{}\", FAKE_LS_TSSERVER = \"1\" }}\n",
-                log.display()
+                "id = \"fakets\"\nname = \"Fake TS\"\nextensions = [\"fkt\"]\n\n[[language-servers]]\nname = \"fake-ts\"\ncommand = \"python3\"\nargs = [{script}]\ntsserver-project = true\nenv = {{ FAKE_LS_LOG = {log}, FAKE_LS_TSSERVER = \"1\" }}\n"
             ),
         )
         .unwrap();
@@ -186,6 +185,47 @@ pub fn git_cli(dir: &Path, args: &[&str]) -> String {
     }
 }
 
+/// Git, the backend's included, checks files out with the line endings they were committed with. Git for Windows turns
+/// `core.autocrlf` on in its system configuration, so the LF the tests commit would come back as CRLF.
+pub fn keep_git_line_endings() {
+    #[cfg(windows)]
+    add_git_config("core.autocrlf", "false");
+}
+
+/// Adds `key = value` to the configuration of every git this process starts (`GIT_CONFIG_COUNT` and its pairs),
+/// after the entries already there, so a test's own entries (`protocol.file.allow`) stay. A key already there is kept.
+pub fn add_git_config(key: &str, value: &str) {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let count: usize = std::env::var("GIT_CONFIG_COUNT").ok().and_then(|c| c.parse().ok()).unwrap_or(0);
+    if (0..count).any(|i| std::env::var(format!("GIT_CONFIG_KEY_{i}")).is_ok_and(|k| k.eq_ignore_ascii_case(key))) {
+        return;
+    }
+    // SAFETY: entries are only added, under the lock, and the count last: a git started meanwhile reads complete pairs.
+    unsafe {
+        std::env::set_var(format!("GIT_CONFIG_KEY_{count}"), key);
+        std::env::set_var(format!("GIT_CONFIG_VALUE_{count}"), value);
+        std::env::set_var("GIT_CONFIG_COUNT", (count + 1).to_string());
+    }
+}
+
+/// The folder for the tests' projects. On Windows the long form of `%TEMP%`, which can hold 8.3 short names
+/// (`RUNNER~1`): the IDE spells a project with long names, so paths the tests build from it match the IDE's.
+pub fn temp_dir() -> PathBuf {
+    let temp = std::env::temp_dir();
+    if cfg!(windows) { dunce::canonicalize(&temp).unwrap_or(temp) } else { temp }
+}
+
+/// The shell a test types into: a POSIX `sh`, on Windows the PowerShell the host starts by default.
+pub fn test_shell() -> Option<String> {
+    (!cfg!(windows)).then(|| "/bin/sh".to_owned())
+}
+
+/// `text` as a TOML string, quoted and escaped: Windows paths hold backslashes.
+pub fn toml_str(text: impl Into<String>) -> String {
+    toml::Value::String(text.into()).to_string()
+}
+
 /// Links the directory `link` to `target`: a symlink, on Windows a junction (which needs no privilege).
 pub fn dir_link(target: &Path, link: &Path) {
     #[cfg(unix)]
@@ -213,6 +253,51 @@ pub fn copy_link(from: &Path, to: &Path) {
     } else {
         std::fs::copy(from, to).unwrap();
     }
+}
+
+/// A program that runs the Python `script` with its arguments: on Unix the script itself (its `#!` line runs it); on
+/// Windows, which runs no script as a program, `dir/<name>.exe`, a launcher that runs `python3` with `dir/<name>.py`,
+/// a copy of the script.
+pub fn python_program(script: &Path, dir: &Path, name: &str) -> PathBuf {
+    if cfg!(unix) {
+        return script.to_path_buf();
+    }
+    std::fs::copy(script, dir.join(format!("{name}.py"))).unwrap();
+    let exe = dir.join(format!("{name}.exe"));
+    std::fs::copy(launcher(), &exe).unwrap();
+    exe
+}
+
+/// `common/launcher.rs` built by `rustc` into Cargo's temporary folder, once per version of its source: test binaries
+/// that run at the same time share it.
+fn launcher() -> &'static Path {
+    static EXE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    EXE.get_or_init(|| {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/common/launcher.rs");
+        let hash = std::fs::read(&source)
+            .unwrap()
+            .iter()
+            .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3));
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+        let exe = dir.join(format!("launcher-{hash:016x}{}", std::env::consts::EXE_SUFFIX));
+        if !exe.is_file() {
+            let build = tempfile::Builder::new().prefix("launcher-").tempdir_in(dir).unwrap();
+            let built = build.path().join(format!("launcher{}", std::env::consts::EXE_SUFFIX));
+            let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+            let out = std::process::Command::new(rustc)
+                .args(["--edition", "2024", "-o"])
+                .arg(&built)
+                .arg(&source)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "building the launcher: {}", String::from_utf8_lossy(&out.stderr));
+            // Another test binary may have put it there first.
+            if std::fs::rename(&built, &exe).is_err() {
+                assert!(exe.is_file(), "the launcher was not moved to {}", exe.display());
+            }
+        }
+        exe
+    })
 }
 
 /// Marks a script executable; Windows has no such bit.

@@ -8,6 +8,8 @@ static LOCK: Mutex<()> = Mutex::new(());
 
 pub struct FakeGh {
     pub state: PathBuf,
+    /// The program `OPENIDEA_GH` names (see `common::python_program`).
+    pub program: PathBuf,
     _guard: MutexGuard<'static, ()>,
 }
 
@@ -17,15 +19,16 @@ pub fn fake_gh(dir: &Path, mut state: serde_json::Value) -> FakeGh {
     let file = dir.join("gh-state.json");
     state["root"] = serde_json::Value::String(dir.join("gh-remotes").to_string_lossy().into_owned());
     std::fs::write(&file, state.to_string()).unwrap();
-    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/common/fake_gh.py");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/common/fake_gh.py");
+    let program = super::python_program(&script, dir, "gh");
     // SAFETY: the lock keeps the tests of this binary that use gh from running at the same time.
     unsafe {
-        std::env::set_var("OPENIDEA_GH", script);
+        std::env::set_var("OPENIDEA_GH", &program);
         std::env::set_var("FAKE_GH_STATE", &file);
         std::env::remove_var("GH_TOKEN");
         std::env::remove_var("GITHUB_TOKEN");
     }
-    FakeGh { state: file, _guard: guard }
+    FakeGh { state: file, program, _guard: guard }
 }
 
 impl FakeGh {

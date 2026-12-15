@@ -265,6 +265,9 @@ fn a_changed_disk_shows_the_conflict_bar(first: &mut TestAppContext, second: &mu
     assert_eq!(std::fs::read(b.project.join("a.txt")).unwrap(), b"changed\n");
 }
 
+/// A gone file's text as a save writes it: as a new file, with the system line separator.
+const WRITTEN_BACK: &[u8] = if cfg!(windows) { b"Xhello\r\n" } else { b"Xhello\n" };
+
 fn gone(first: &mut TestAppContext, second: &mut TestAppContext, dir: &Path) -> Rig {
     let mut a = typed(first, dir);
     a.crash();
@@ -299,7 +302,7 @@ fn a_gone_file_is_restored_into_a_tab_that_says_it_no_longer_exists(
     assert!(!b.project.join("a.txt").exists(), "nor does an automatic save");
     assert_eq!(b.files().len(), 1, "the text stays recoverable");
     b.cx.dispatch_action(Save);
-    b.until("the file", |r| std::fs::read(r.project.join("a.txt")).is_ok_and(|t| t == b"Xhello\n"));
+    b.until("the file", |r| std::fs::read(r.project.join("a.txt")).is_ok_and(|t| t == WRITTEN_BACK));
     b.until("the bar to go", |r| gone_view(r).read_with(&r.cx, |v, _| !v.gone));
     b.until("the recovery file to go", |r| r.files().is_empty());
 }
@@ -333,7 +336,7 @@ fn save_as_on_a_gone_file_writes_the_text_and_moves_the_tab(first: &mut TestAppC
     b.until("the new tab", |r| {
         r.ws.read_with(&r.cx, |w, cx| w.active_editor(cx)).is_some_and(|v| v.read_with(&r.cx, |v, _| v.path == target))
     });
-    assert_eq!(std::fs::read(&target).unwrap(), b"Xhello\n");
+    assert_eq!(std::fs::read(&target).unwrap(), WRITTEN_BACK);
     assert_eq!(b.tabs(), 1);
     assert!(!b.dirty());
     assert!(!b.project.join("a.txt").exists());

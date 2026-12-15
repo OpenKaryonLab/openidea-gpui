@@ -82,10 +82,8 @@ fn allow_file_protocol() {
     unsafe {
         std::env::set_var("GIT_CONFIG_GLOBAL", "/dev/null");
         std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
-        std::env::set_var("GIT_CONFIG_COUNT", "1");
-        std::env::set_var("GIT_CONFIG_KEY_0", "protocol.file.allow");
-        std::env::set_var("GIT_CONFIG_VALUE_0", "always");
     }
+    common::add_git_config("protocol.file.allow", "always");
 }
 
 /// Opens the project prepared by `prepare` once its `roots` repositories are known.
@@ -292,7 +290,7 @@ fn commit_and_push_pushes_the_submodule_that_was_committed(cx: &mut TestAppConte
     settle(&mut rig, &git, "the change", |g| g.changes.iter().any(|c| c.rel_path.ends_with("x.txt")));
     let request = CommitRequest {
         message: "lib change".into(),
-        include: Some(vec![lib.canonicalize().unwrap().join("x.txt")]),
+        include: Some(vec![dunce::canonicalize(&lib).unwrap().join("x.txt")]),
         push: true,
         ..Default::default()
     };
@@ -372,7 +370,7 @@ fn commit_and_push_in_the_primary_repository_reports_a_plain_push(cx: &mut TestA
     settle(&mut rig, &git, "the change", |g| g.changes.iter().any(|c| c.rel_path == "a.txt"));
     let request = CommitRequest {
         message: "parent change".into(),
-        include: Some(vec![dir.canonicalize().unwrap().join("a.txt")]),
+        include: Some(vec![dunce::canonicalize(&dir).unwrap().join("a.txt")]),
         push: true,
         ..Default::default()
     };

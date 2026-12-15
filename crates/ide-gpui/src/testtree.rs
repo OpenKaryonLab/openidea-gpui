@@ -3984,15 +3984,10 @@ RuntimeError: boom
     fn rerun_failed_minitest_tests_by_name() {
         let r = parse(&cfg("rake", "rake", &["test"]), MINITEST_RECORDS);
         let rake = cfg("rake", "bundle", &["exec", "rake", "test", "TESTOPTS=-v --name=Old#test_y"]);
-        assert_eq!(
-            rerun_args(&rake, &r),
-            [
-                "exec",
-                "rake",
-                "test",
-                "TESTOPTS=-v '--name=/^(Outer::MixedTest#test_fail|Outer::MixedTest#test_error)$/'"
-            ]
-        );
+        let name = "--name=/^(Outer::MixedTest#test_fail|Outer::MixedTest#test_error)$/";
+        // Rake's shell is cmd on Windows.
+        let opts = if cfg!(windows) { format!("TESTOPTS=-v \"{name}\"") } else { format!("TESTOPTS=-v '{name}'") };
+        assert_eq!(rerun_args(&rake, &r), ["exec", "rake", "test", opts.as_str()]);
         let runner = cfg("ruby", "ruby", &["-Ilib", "-Itest", "-e", "RUNNER", "test", "-v"]);
         assert_eq!(
             rerun_args(&runner, &r).last().unwrap(),

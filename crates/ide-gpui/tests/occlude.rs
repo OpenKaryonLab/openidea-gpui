@@ -37,6 +37,8 @@ impl Render for Stage {
 
 /// Hovers `hover` (when given), clicks `row` and returns how often the surface under the layer saw a button event.
 fn click_on_layer(cx: &mut TestAppContext, layer: Layer, hover: Option<&'static str>, row: &'static str) -> u32 {
+    // The host's plugin thread reports to the window from its own thread, as in every other rig.
+    cx.executor().allow_parking();
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().to_path_buf();
     let under = Rc::new(Cell::new(0));

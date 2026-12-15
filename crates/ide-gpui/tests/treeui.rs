@@ -96,7 +96,8 @@ fn rig_with(cx: &mut TestAppContext, layout: impl FnOnce(&std::path::Path)) -> R
     }
     std::fs::write(project.join("sub/job.py"), "if __name__ == \"__main__\":\n    pass\n").unwrap();
     layout(&project);
-    let project = project.canonicalize().unwrap();
+    // As the host spells it: `std` gives `\\?\` paths on Windows.
+    let project = dunce::canonicalize(&project).unwrap();
     let (start, base) = (project.clone(), dir.path().to_path_buf());
     ide_gpui::trust::record_restricted(&Dirs::under(&base).data, &project);
     let (handle, ws) = cx.update(|cx| {
@@ -699,7 +700,8 @@ fn a_workspace_member_outside_the_project_and_the_scratches_are_extra_roots(cx: 
     });
     let extras = rig.tree().read_with(&rig.cx, |t, _| t.extra_roots());
     assert_eq!(extras[0].0, "shared");
-    assert!(extras[0].1.as_deref().is_some_and(|p| p.ends_with("/shared")), "the path hint: {:?}", extras[0]);
+    let tail = format!("{}shared", std::path::MAIN_SEPARATOR);
+    assert!(extras[0].1.as_deref().is_some_and(|p| p.ends_with(&tail)), "the path hint: {:?}", extras[0]);
     assert_eq!(extras[1], ("External Libraries".to_owned(), None));
     assert_eq!(extras[2], ("Scratches and Consoles".to_owned(), None));
     rig.click(Box::leak(format!("tree-row-{}", rig.visible().len()).into_boxed_str()));

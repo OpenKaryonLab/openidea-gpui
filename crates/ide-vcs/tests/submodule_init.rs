@@ -17,12 +17,15 @@ fn init(root: &Path) {
 
 #[test]
 fn initializes_missing_submodules_and_syncs_their_urls() {
-    // Git refuses local submodule clones by default; the IDE's git inherits this.
+    // Git refuses local submodule clones by default; the IDE's git inherits this. Checkouts keep the committed line
+    // endings, whatever `core.autocrlf` is (Git for Windows turns it on).
     // SAFETY: this test binary has a single test, so no other thread reads the environment.
     unsafe {
-        std::env::set_var("GIT_CONFIG_COUNT", "1");
+        std::env::set_var("GIT_CONFIG_COUNT", "2");
         std::env::set_var("GIT_CONFIG_KEY_0", "protocol.file.allow");
         std::env::set_var("GIT_CONFIG_VALUE_0", "always");
+        std::env::set_var("GIT_CONFIG_KEY_1", "core.autocrlf");
+        std::env::set_var("GIT_CONFIG_VALUE_1", "false");
     }
     let temp = tempfile::tempdir().unwrap();
     let root = dunce::canonicalize(temp.path()).unwrap();

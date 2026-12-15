@@ -235,20 +235,23 @@ pub async fn stop_debuggees(pids: Vec<u32>, grace: Duration) -> IdeResult<()> {
     .map_err(|e| IdeError::internal(e.to_string()))?
 }
 
-/// Alive and not a zombie that waits for its parent (a Run process exits before Run reaps it).
+/// Alive and not a zombie.
 fn running(pid: u32) -> bool {
-    if !ide_core::process::process_alive(pid) {
-        return false;
-    }
+    ide_core::process::process_alive(pid) && !zombie(pid)
+}
+
+/// A process that exited and waits for its parent (a Run process exits before Run reaps it). Windows has none.
+fn zombie(pid: u32) -> bool {
     #[cfg(target_os = "linux")]
     if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-        return stat.rsplit_once(") ").is_none_or(|(_, rest)| !rest.starts_with('Z'));
+        return stat.rsplit_once(") ").is_some_and(|(_, rest)| rest.starts_with('Z'));
     }
     #[cfg(all(unix, not(target_os = "linux")))]
     if let Ok(out) = std::process::Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]).output() {
-        return !String::from_utf8_lossy(&out.stdout).trim_start().starts_with('Z');
+        return String::from_utf8_lossy(&out.stdout).trim_start().starts_with('Z');
     }
-    true
+    let _ = pid;
+    false
 }
 
 #[cfg(test)]

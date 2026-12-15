@@ -81,8 +81,8 @@ fn rig(cx: &mut TestAppContext, files: &[(&str, &str)]) -> Rig {
         std::fs::create_dir_all(project.join(name).parent().unwrap()).unwrap();
         std::fs::write(project.join(name), text).unwrap();
     }
-    // The host reports canonical paths (/private/var on macOS).
-    let start_dir = project.canonicalize().unwrap();
+    // The host reports canonical paths (/private/var on macOS), on Windows without the `\\?\` prefix.
+    let start_dir = dunce::canonicalize(&project).unwrap();
     let (base, start) = (dir.path().to_path_buf(), project.clone());
     ide_gpui::trust::record_restricted(&Dirs::under(&base).data, &project);
     let (handle, ws) = cx.update(|cx| {
