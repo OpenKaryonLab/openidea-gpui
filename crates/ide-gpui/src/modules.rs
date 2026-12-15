@@ -560,13 +560,14 @@ mod tests {
             std::fs::create_dir_all(base.join(d)).unwrap();
         }
         std::fs::write(root.join("Package.swift"), "").unwrap();
+        let json_path = |p: PathBuf| serde_json::Value::from(p.display().to_string());
         let state = format!(
             r#"{{"object":{{"dependencies":[
-            {{"packageRef":{{"identity":"shared","name":"Shared"}},"state":{{"name":"fileSystem","path":"{}"}},"subpath":"shared"}},
-            {{"packageRef":{{"identity":"edited","name":"Edited"}},"state":{{"name":"edited","path":"{}"}},"subpath":"edited"}},
+            {{"packageRef":{{"identity":"shared","name":"Shared"}},"state":{{"name":"fileSystem","path":{}}},"subpath":"shared"}},
+            {{"packageRef":{{"identity":"edited","name":"Edited"}},"state":{{"name":"edited","path":{}}},"subpath":"edited"}},
             {{"packageRef":{{"identity":"kit","name":"Kit"}},"state":{{"name":"sourceControlCheckout","checkoutState":{{"version":"1.0.0"}}}},"subpath":"Kit"}}]}},"version":7}}"#,
-            base.join("Shared").display(),
-            base.join("Edited").display(),
+            json_path(base.join("Shared")),
+            json_path(base.join("Edited")),
         );
         std::fs::write(root.join(".build/workspace-state.json"), state).unwrap();
         let (libs, _, local) = libraries(&root, None, &Caches::default(), &[]);
