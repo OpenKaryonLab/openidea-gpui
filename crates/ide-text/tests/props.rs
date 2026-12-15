@@ -1,7 +1,7 @@
 //! Property tests against a naive `Vec<u16>` model of the document.
 
 use ide_core::{ChangeSet, Pos, Range, TextChange, TextEdit};
-use ide_text::{AppliedChange, ByteEdit, BytePoint, Document};
+use ide_text::{AppliedChange, ByteEdit, BytePoint, Document, LineEnding, normalize_line_endings};
 use proptest::prelude::*;
 
 const ALPHABET: &[char] = &['a', 'b', ' ', '\n', 'é', '中', '😀', '\t'];
@@ -224,6 +224,15 @@ fn joined(lines: &[(String, &str)]) -> String {
     lines.iter().map(|(line, end)| format!("{line}{end}")).collect()
 }
 
+/// The saved text reads back as the document's text: as many lines, the same content.
+fn reads_back(doc: &Document) -> Result<(), TestCaseError> {
+    let saved = doc.text_for_save();
+    let back = normalize_line_endings(&saved).into_owned();
+    prop_assert_eq!(back.matches('\n').count() + 1, doc.line_count() as usize, "{:?}", saved);
+    prop_assert_eq!(back, doc.text(), "{:?}", saved);
+    Ok(())
+}
+
 proptest! {
     #[test]
     fn any_line_breaks_round_trip(text in prop::collection::vec(prop::sample::select(&['a', '\n', '\r', 'é'][..]), 0..40)) {
@@ -231,7 +240,8 @@ proptest! {
         prop_assert_eq!(Document::new(&text).text_for_save(), text);
     }
 
-    /// An edit inside one line changes no line break, whatever the mix.
+    /// An edit inside one line changes no line break, whatever the mix, except that an emptied line after a CR
+    /// does not end with a bare LF.
     #[test]
     fn an_edit_inside_a_line_keeps_every_break(
         mut lines in lines_strategy(),
@@ -251,7 +261,25 @@ proptest! {
         doc.apply(0, &ChangeSet { changes: vec![TextChange { from, to, insert: insert.clone() }] }).unwrap();
         let edited: String = line_chars[..a].iter().chain(insert.chars().collect::<Vec<_>>().iter()).chain(&line_chars[b..]).collect();
         lines[k].0 = edited;
+        if lines[k].0.is_empty() && lines[k].1 == "\n" && k > 0 && lines[k - 1].1 == "\r" {
+            lines[k].1 = if doc.line_ending() == LineEnding::Lf { "\r" } else { doc.line_ending().as_str() };
+        }
         prop_assert_eq!(doc.text_for_save(), joined(&lines));
+        reads_back(&doc)?;
+    }
+
+    /// Any edits of a text with any line breaks, new and removed lines included.
+    #[test]
+    fn a_saved_text_reads_back_as_the_document(
+        text in prop::collection::vec(prop::sample::select(&['a', '\n', '\r', 'é'][..]), 0..40),
+        edits in prop::collection::vec(picks_strategy(), 1..4),
+    ) {
+        let text: String = text.into_iter().collect();
+        let mut doc = Document::new(&text);
+        for picks in &edits {
+            doc.apply(doc.version(), &build_change_set(&doc.text(), picks)).unwrap();
+            reads_back(&doc)?;
+        }
     }
 }
 

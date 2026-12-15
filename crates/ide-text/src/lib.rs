@@ -443,9 +443,14 @@ impl Document {
         self.text_with_breaks(&kept.carried_to(&self.rope, Instant::now() + DIFF_BUDGET))
     }
 
-    /// The text with `line_ending` after each line, except the lines of `others` (ascending).
+    /// The text with `line_ending` after each line, except the lines of `others` (ascending). An empty line
+    /// after a CR never ends with a bare LF, which would read back as one CRLF break with that CR: it ends
+    /// with `line_ending`, or with a CR like the line before when that is LF.
     fn text_with_breaks(&self, others: &[(u32, LineEnding)]) -> String {
-        let sep = self.line_ending.as_str();
+        let after_cr = match self.line_ending {
+            LineEnding::Lf => LineEnding::Cr,
+            le => le,
+        };
         let mut others = others.iter().peekable();
         let mut line = 0u32;
         let mut out = String::with_capacity(self.rope.len_bytes() + self.rope.len_lines());
@@ -453,10 +458,11 @@ impl Document {
             let mut rest = chunk;
             while let Some(i) = rest.find('\n') {
                 out.push_str(&rest[..i]);
-                match others.next_if(|&&(at, _)| at == line) {
-                    Some((_, ending)) => out.push_str(ending.as_str()),
-                    None => out.push_str(sep),
+                let mut ending = others.next_if(|&&(at, _)| at == line).map_or(self.line_ending, |&(_, e)| e);
+                if ending == LineEnding::Lf && out.ends_with('\r') {
+                    ending = after_cr;
                 }
+                out.push_str(ending.as_str());
                 line += 1;
                 rest = &rest[i + 1..];
             }
@@ -852,6 +858,15 @@ mod tests {
         );
         // A lone CR is kept as well.
         assert_eq!(saved_after("a\rb\nc\nd\n", &[("c", "C")]), "a\rb\nC\nd\n");
+    }
+
+    #[test]
+    fn an_empty_line_after_a_kept_cr_stays_a_line_of_its_own() {
+        // A bare LF after the CR would read back as one CRLF break, and the empty line would be gone.
+        assert_eq!(saved_after("a\rb\n", &[("b", "\nb")]), "a\r\rb\n");
+        assert_eq!(saved_after("a\rb\nc\n", &[("b", "")]), "a\r\rc\n");
+        assert_eq!(saved_after("a\rb\nc\r\nd\r\n", &[("b", "")]), "a\r\r\nc\r\nd\r\n");
+        assert_eq!(saved_after("a\rb\rc\nd\r", &[("c", "")]), "a\rb\r\rd\r");
     }
 
     #[test]
