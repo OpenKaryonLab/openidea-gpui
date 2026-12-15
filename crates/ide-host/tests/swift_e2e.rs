@@ -157,8 +157,9 @@ async fn expand_macro_shows_the_expansion() {
 
     // The first answers come before the package is loaded and the macro plugin is known. sourcekit-lsp offers
     // Expand Macro where sourcekitd can inline the macro, which Xcode 16.4's cannot for `#expect`: there, once a
-    // hover on `total` shows the package loaded, a minute of answers without the action skips the test. Every
-    // other toolchain has to offer it.
+    // hover on `total` shows the package loaded, a minute of answers without the action skips the test, and so
+    // does the end of the wait (the hover, inside `#expect` too, may never answer there). Every other toolchain
+    // has to offer it.
     let version = swift_version();
     let known_without = lacks_expand_macro_on_expect(&version);
     let total_at = ide_core::Pos::new(line, col + "expect(".len() as u32);
@@ -185,10 +186,12 @@ async fn expand_macro_shows_the_expansion() {
         {
             loaded = Some(std::time::Instant::now());
         }
-        if known_without && answered && loaded.is_some_and(|at| at.elapsed() > std::time::Duration::from_secs(60)) {
+        let waited = answered && loaded.is_some_and(|at| at.elapsed() > std::time::Duration::from_secs(60));
+        if known_without && (waited || std::time::Instant::now() >= end) {
             eprintln!(
-                "skipped: {version:?}: sourcekit-lsp offers no Expand Macro on #expect, actions: {offered:?}, \
-                 last code-action error: {last_error:?}"
+                "skipped: {version:?}: sourcekit-lsp offers no Expand Macro on #expect, package loaded: {}, \
+                 actions: {offered:?}, last code-action error: {last_error:?}",
+                loaded.is_some()
             );
             host.shutdown().await;
             return;
