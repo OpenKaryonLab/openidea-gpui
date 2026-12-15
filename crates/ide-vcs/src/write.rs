@@ -418,17 +418,12 @@ pub(crate) fn stage_patch(r: &Repo, patch: &str, encoding: &dyn Fn(&Path) -> Ide
         return crate::patch::stage_converted_patch(r, &patch, encoding);
     }
     let bytes = crate::patch::encode_text_patch(r, &patch, encoding)?;
-    let repo = r.gix()?;
     let paths: Vec<String> = crate::patch::parse_patch(&patch)
         .into_iter()
         .flat_map(|file| [Some(file.path), file.old_path])
         .flatten()
         .collect();
-    let entries = || paths.iter().map(|rel| crate::staged_text::index_entry(&repo, rel)).collect::<IdeResult<Vec<_>>>();
-    let made_for = entries()?;
-    let args = ["apply", "--cached", "--unidiff-zero", "--whitespace=nowarn", "--recount", "-"];
-    let unchanged = || if entries()? == made_for { Ok(()) } else { Err(crate::staged_text::stale()) };
-    cli::run_unless_changed(r.root(), &args, Some(&bytes), &unchanged).map(|_| ())
+    crate::staged_text::apply_to_index(r, &paths, &bytes)
 }
 
 /// Paths with unresolved conflicts (index stages 1–3).

@@ -377,36 +377,8 @@ pub(crate) fn run_raw_env(
     stdin: Option<&[u8]>,
     env: &[(&str, &std::ffi::OsStr)],
 ) -> IdeResult<Output> {
-    run_raw_env_retrying(root, args, stdin, env, None)
-}
-
-/// [`run`] for `git apply --cached`, which an index lock conflict runs again only once `unchanged`
-/// has confirmed that the patch's files keep the index entries it was made for: a zero-context patch
-/// applies again on top of the same change staged meanwhile by the process that held the lock.
-pub(crate) fn run_unless_changed(
-    root: &Path,
-    args: &[&str],
-    stdin: Option<&[u8]>,
-    unchanged: &dyn Fn() -> IdeResult<()>,
-) -> IdeResult<Output> {
-    let out = run_raw_env_retrying(root, args, stdin, &[], Some(unchanged))?;
-    if out.code == Some(0) { Ok(out) } else { Err(failure(args, &out.stderr, &out.stdout, out.code)) }
-}
-
-/// How long a write to the index waits for another process to release `index.lock`.
-pub(crate) const INDEX_LOCK_WAIT: Duration = Duration::from_secs(2);
-
-fn run_raw_env_retrying(
-    root: &Path,
-    args: &[&str],
-    stdin: Option<&[u8]>,
-    env: &[(&str, &std::ffi::OsStr)],
-    unchanged: Option<&dyn Fn() -> IdeResult<()>>,
-) -> IdeResult<Output> {
-    let retryable =
-        |out: &Output| retryable_index_conflict(args, out) && (unchanged.is_some() || subcommand(args) != "apply");
     let first = run_raw_env_once(root, args, stdin, env)?;
-    if !retryable(&first) {
+    if !retryable_index_conflict(args, &first) {
         return Ok(first);
     }
     let deadline = Instant::now() + INDEX_LOCK_WAIT;
@@ -419,15 +391,15 @@ fn run_raw_env_retrying(
         if Instant::now() >= deadline {
             return Ok(first);
         }
-        if let Some(unchanged) = unchanged {
-            unchanged()?;
-        }
         let out = run_raw_env_once(root, args, stdin, env)?;
-        if !retryable(&out) {
+        if !retryable_index_conflict(args, &out) {
             return Ok(out);
         }
     }
 }
+
+/// How long a write to the index waits for another process to release `index.lock`.
+pub(crate) const INDEX_LOCK_WAIT: Duration = Duration::from_secs(2);
 
 /// git reporting that it could not replace `.git/index`: on Windows the file cannot be
 /// renamed over while another process still has it open, which is no `index.lock` conflict.
@@ -446,10 +418,7 @@ fn retryable_index_conflict(args: &[&str], out: &Output) -> bool {
     let unstage = *sub == "restore"
         && flags().any(|arg| matches!(*arg, "--staged" | "-S"))
         && !flags().any(|arg| matches!(*arg, "--worktree" | "-W"));
-    // `apply --cached` (staging or unstaging a hunk) takes the lock before it reads the index
-    // and never touches the worktree; it runs again only through `run_unless_changed`.
-    let apply_to_index = *sub == "apply" && flags().any(|arg| *arg == "--cached");
-    if !(matches!(*sub, "switch" | "add" | "rm" | "reset") || unstage || apply_to_index)
+    if !(matches!(*sub, "switch" | "add" | "rm" | "reset") || unstage)
         || options
             .iter()
             .take_while(|arg| **arg != "--")
@@ -1379,7 +1348,7 @@ mod index_lock_tests {
     }
 
     #[test]
-    fn staging_a_hunk_retries_until_index_lock_is_released() {
+    fn staging_a_hunk_waits_until_index_lock_is_released() {
         let dir = repo();
         std::fs::write(dir.path().join("file"), "main\nmore\n").unwrap();
         let patch = "diff --git a/file b/file\n--- a/file\n+++ b/file\n@@ -1,0 +2 @@\n+more\n";
@@ -1388,7 +1357,8 @@ mod index_lock_tests {
         holder.join().unwrap();
         result.unwrap();
         assert_eq!(run(dir.path(), &["show", ":file"], None).unwrap().stdout_str(), "main\nmore\n");
-        // Without a check of the index entries it was made for, a patch is not applied again.
+        // `git apply --cached` itself does not run again after a lock conflict: the patch has no context to
+        // tell that the same change was staged meanwhile.
         let args = ["apply", "--cached", "--unidiff-zero", "--whitespace=nowarn", "--recount", "-"];
         let holder = hold_index_lock(dir.path(), Duration::from_millis(300), None);
         let result = run(dir.path(), &args, Some(patch.as_bytes()));
@@ -1530,11 +1500,31 @@ mod index_lock_tests {
         })
     }
 
+    /// A `git` that takes `delay` seconds to start `apply`, as on a busy machine.
+    #[cfg(unix)]
+    fn slow_apply_git(dir: &Path, delay: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let git = dir.join("slow-git");
+        std::fs::write(
+            &git,
+            format!("#!/bin/sh\ncase \" $* \" in *\" apply \"*) sleep {delay};; esac\nexec git \"$@\"\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        git
+    }
+
     #[test]
     fn a_patch_staged_meanwhile_by_the_lock_holder_is_not_applied_again() {
         let dir = repo();
         std::fs::write(dir.path().join("file"), "main\nmore\n").unwrap();
         let repo = trusted(dir.path());
+        // A slow start of git leaves time to release the lock, with the same change staged, between a check of the
+        // index and `git apply`.
+        #[cfg(unix)]
+        let bin = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        repo.set_git_executable(Some(&slow_apply_git(bin.path(), "0.15")));
         let holder = hold_index_lock(dir.path(), Duration::from_millis(300), Some("main\nmore\n"));
         let patch = "diff --git a/file b/file\n--- a/file\n+++ b/file\n@@ -1,0 +2 @@\n+more\n";
         let result = repo.stage_patch(patch, &|_| Ok(encoding_rs::UTF_8));
