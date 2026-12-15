@@ -305,7 +305,7 @@ fn gix_status(r: &Repo, ignored: &IgnoredNames) -> IdeResult<Entries> {
                 copy.set_path(scratch.path());
                 outcome.worktree_index = copy.into();
                 let written = outcome.write_changes().map(|written| {
-                    written.map_err(gx).and_then(|()| crate::staged_text::publish_index(lock, &index_path, &scratch))
+                    written.map_err(gx).and_then(|()| publish_refreshed_index(lock, &index_path, &scratch))
                 });
                 match written {
                     Some(Ok(())) => writes.record(&index_path),
@@ -331,6 +331,19 @@ fn current_index(repo: &gix::Repository, path: &Path) -> IdeResult<Option<gix::w
         // An index without a checksum (`index.skipHash`) can't be compared: read it again.
         _ => Ok(Some(repo.open_index().map_err(gx)?.into())),
     }
+}
+
+/// Puts the refreshed copy in `scratch` in place of the index under `lock`. Not synced to disk, as git writes
+/// the index by default (`core.fsync`): `index.lock` is held meanwhile, and a git command started then fails.
+fn publish_refreshed_index(mut lock: gix::lock::File, path: &Path, scratch: &crate::cli::TempIndex) -> IdeResult<()> {
+    let permissions = std::fs::metadata(path)?.permissions();
+    let mut copy = std::fs::File::open(scratch.path())?;
+    lock.with_mut(|out| {
+        std::io::copy(&mut copy, out)?;
+        out.set_permissions(permissions)
+    })?;
+    lock.commit().map_err(gx)?;
+    Ok(())
 }
 
 /// The hash git writes at the end of the index over everything before it.
