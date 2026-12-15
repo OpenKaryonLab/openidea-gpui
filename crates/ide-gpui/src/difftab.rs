@@ -344,6 +344,10 @@ pub struct DiffTab {
     /// Sides a load read that no diff has landed for yet: an edit's rebuild builds on them, not on the old ones.
     pending: Option<(String, String)>,
     built: u64,
+    /// The file and the part of it the shown sides, marks and hunks were diffed for.
+    shown_for: Option<(PathBuf, Staging)>,
+    /// Counts the diffs that differ from the one shown before: a stage button names the one it was drawn with.
+    version: u64,
     /// The pictures of a changed image, shown in place of a text diff.
     images: Option<Entity<ImageDiff>>,
     /// The comment threads of a pull request under review.
@@ -485,6 +489,8 @@ impl DiffTab {
             hunks: Vec::new(),
             pending: None,
             built: 0,
+            shown_for: None,
+            version: 0,
             images: None,
             review: None,
             _subscriptions: subscriptions,
@@ -588,29 +594,44 @@ impl DiffTab {
         }
     }
 
-    pub fn stage_change(&mut self, k: usize, cx: &mut Context<Self>) {
+    /// Whether the hunks on screen are of the file and the part of it shown now. A reload of the same file keeps
+    /// them, and their buttons, until its diff lands; after a switch to another file or part they wait for its diff.
+    fn hunks_current(&self) -> bool {
+        self.shown_for.as_ref().is_some_and(|(path, staging)| *path == self.path && *staging == self.staging)
+    }
+
+    /// Counts the diffs shown so far that differ from the one before.
+    pub fn diff_version(&self) -> u64 {
+        self.version
+    }
+
+    /// Stages or unstages change `k` of the diff a button was drawn with (`version`). A click during a reload takes
+    /// the hunk on screen, and `Git::change_index` checks that the index still holds the side it was diffed against.
+    /// When the diff changed after the button was drawn, the hunk under it may be another one: nothing is staged.
+    pub fn stage_change(&mut self, k: usize, version: u64, cx: &mut Context<Self>) {
         let (Some(unstage), Some(sides)) = (self.index_change(cx), self.sides.clone()) else { return };
-        if self.loading {
+        if !self.hunks_current() {
             return;
         }
+        let mut changed = version != self.version;
         if let Some(p) = &self.panes {
             let doc = p.right.read(cx);
-            if doc.is_dirty() || doc.text(cx) != sides.1 {
-                let overlay = self.workspace.update(cx, |w, _| w.overlay().clone()).ok();
-                if let Some(overlay) = overlay {
-                    overlay.update(cx, |o, cx| {
-                        o.notify(
-                            crate::prompt::Level::Info,
-                            "Save the file to stage a change: only saved text goes to the index.",
-                            cx,
-                        )
-                    });
-                }
-                return;
+            if doc.is_dirty() {
+                return self.notice("Save the file to stage a change: only saved text goes to the index.", cx);
             }
+            changed |= doc.text(cx) != sides.1;
+        }
+        if changed {
+            return self.notice("The diff changed before the click: the index was left as it is.", cx);
         }
         let path = self.path.clone();
         self.git.update(cx, |g, cx| g.change_index(path, sides, k, unstage, cx));
+    }
+
+    fn notice(&self, text: &'static str, cx: &mut Context<Self>) {
+        if let Ok(overlay) = self.workspace.update(cx, |w, _| w.overlay().clone()) {
+            overlay.update(cx, |o, cx| o.notify(crate::prompt::Level::Info, text, cx));
+        }
     }
 
     pub fn title(&self) -> &str {
@@ -966,6 +987,7 @@ impl DiffTab {
         self.built += 1;
         let (built, rel, old_rel, ignore) =
             (self.built, self.rel.clone(), self.old_rel.clone(), self.ignore_whitespace);
+        let shown_for = (self.path.clone(), self.staging);
         self.loading = true;
         let work = cx.background_spawn(async move {
             let text = if edit_only { String::new() } else { patch(&rel, old_rel.as_deref(), &old, &new, ignore) };
@@ -983,6 +1005,11 @@ impl DiffTab {
                 match files {
                     Ok(files) => {
                         this.changed = if edit_only { !marks.is_empty() } else { !files.is_empty() };
+                        let same = this.sides.as_ref() == Some(&sides)
+                            && this.hunks == hunks
+                            && this.shown_for.as_ref() == Some(&shown_for);
+                        this.version += u64::from(!same);
+                        this.shown_for = Some(shown_for);
                         this.marks = marks;
                         this.hunks = hunks;
                         this.sides = Some(sides);
@@ -1201,7 +1228,9 @@ impl Render for DiffTab {
             _ => self.heading(),
         };
         let partly_staged = self.partly_staged(cx);
-        let markers: Vec<DiffGutterMarker> = match self.index_change(cx) {
+        let stage = self.index_change(cx).filter(|_| self.hunks_current());
+        let version = self.version;
+        let markers: Vec<DiffGutterMarker> = match stage {
             Some(_) => self
                 .marks
                 .iter()
@@ -1217,7 +1246,7 @@ impl Render for DiffTab {
                 .collect(),
             None => Vec::new(),
         };
-        let unstage = self.index_change(cx) == Some(true);
+        let unstage = stage == Some(true);
         let annotations = self.review_annotations(window, cx);
         let on_add = self.on_add_comment(cx);
         let me = cx.entity().downgrade();
@@ -1435,7 +1464,7 @@ impl Render for DiffTab {
                                                     .debug_selector(move || format!("diff-stage-{k}"))
                                                     .on_click(
                                                         move |_, _, cx| {
-                                                            me.update(cx, |t, cx| t.stage_change(k, cx)).ok();
+                                                            me.update(cx, |t, cx| t.stage_change(k, version, cx)).ok();
                                                         },
                                                     )
                                                 }),
