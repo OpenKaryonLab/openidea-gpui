@@ -2510,6 +2510,21 @@ fn loading_changes_from_disk_takes_the_files_line_ending() {
     assert_eq!(fs::read_to_string(&path).unwrap(), "a\r\nb\r\nc\r\n");
 }
 
+#[test]
+fn save_as_keeps_the_line_breaks_of_a_file_with_mixed_endings() {
+    let f = fixture();
+    let path = f.root.join("excel.csv");
+    fs::write(&path, EXCEL_CSV).unwrap();
+    let info = f.docs.open(&path).unwrap();
+    let copy = f.root.join("copy.csv");
+    f.docs.save_copy(info.id, &copy, &info.text).unwrap();
+    assert_eq!(fs::read_to_string(&copy).unwrap(), EXCEL_CSV);
+    // The editor's text may be ahead of the document's.
+    let edited = f.root.join("edited.csv");
+    f.docs.save_copy(info.id, &edited, &info.text.replace("2,plain", "3,plain")).unwrap();
+    assert_eq!(fs::read_to_string(&edited).unwrap(), EXCEL_CSV.replace("2,plain", "3,plain"));
+}
+
 fn normalized(text: &str) -> String {
     text.replace("\r\n", "\n")
 }

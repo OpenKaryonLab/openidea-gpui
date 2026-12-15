@@ -1267,8 +1267,9 @@ impl Documents {
             if let Some(parent) = target.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            let mut copy = Document::new(text);
-            copy.set_line_ending(st.doc.line_ending());
+            // From the document: the copy keeps the line breaks a save writes for the lines `text` shares with it.
+            let mut copy = st.doc.clone();
+            copy.replace_all(text);
             Self::write_text(st, &target, &copy.text_for_save()).map(drop)
         })
     }
