@@ -77,6 +77,7 @@ fn split_posn(posn: &str) -> Option<(&str, u32, u32)> {
 /// `path:line:col: message` of a compile error, split from the left at the first `:number:`.
 fn split_error(text: &str) -> Option<(&str, u32, u32, &str)> {
     text.match_indices(':').find_map(|(at, _)| {
+        text[..at].ends_with(".go").then_some(())?;
         let (line, rest) = text[at + 1..].split_once(':')?;
         let line = line.parse().ok()?;
         let (col, message) = match rest.split_once(": ") {
@@ -219,6 +220,12 @@ pub fn parse(stdout: &str, stderr: &str, dir: &Path, read: &dyn Fn(&Path) -> Opt
                 last = Last::None;
                 continue;
             }
+            // The go command's own message (`go: download …: dial tcp 127.0.0.1:1: …`), never a position.
+            if raw.starts_with("go: ") {
+                out.other.push(raw.to_owned());
+                last = Last::Other;
+                continue;
+            }
             let Some((file, row, col, message)) = split_error(raw.strip_prefix("vet: ").unwrap_or(raw)) else {
                 out.other.push(raw.to_owned());
                 last = Last::Other;
@@ -300,8 +307,10 @@ pub fn vet(
     };
     let mut env = BTreeMap::new();
     ide_sdk::go::configure_environment(root, settings, &mut env);
-    if let Some(work) = work {
-        env.entry("GOWORK".into()).or_insert_with(|| work.to_string_lossy().into_owned());
+    let has_work = env.get("GOWORK").is_some_and(|v| !v.is_empty())
+        || ide_core::process::host_var_os_in(dir, "GOWORK").is_some_and(|v| !v.is_empty());
+    if let Some(work) = work.filter(|_| !has_work) {
+        env.insert("GOWORK".into(), work.to_string_lossy().into_owned());
     }
     let build = ide_sdk::go::build_settings(&settings.languages.go.build_tags);
     for (key, value) in build["env"].as_object().into_iter().flatten() {
@@ -433,6 +442,14 @@ mod tests {
         assert_eq!(split_error(r"C:\a b\x.go:3:4: bad: thing"), Some((r"C:\a b\x.go", 3, 4, "bad: thing")));
         assert_eq!(split_error("x.go:3: no column"), Some(("x.go", 3, 0, "no column")));
         assert_eq!(split_error("plain text"), None);
+        assert_eq!(split_error("go.mod:3: unknown directive: bogus"), None);
+        let refused = "go: download go1.99.0 for darwin/arm64: Get \"https://x/go1.99.0\": dial tcp 127.0.0.1:1: connect: connection refused";
+        let lookup = "go: download go1.99.0: lookup proxy.golang.org on 8.8.8.8:53: no such host";
+        assert_eq!(split_error(refused), None);
+        assert_eq!(split_error(lookup), None);
+        let got = parse("", &format!("{refused}\n{lookup}\n"), Path::new("/m"), &|_| None);
+        assert!(got.findings.is_empty());
+        assert_eq!(got.other, [refused, lookup]);
     }
 
     #[test]

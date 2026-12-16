@@ -162,6 +162,7 @@ pub struct Panel {
     request: Option<RequestId>,
     task: Option<Task<()>>,
     saving: bool,
+    awaiting_save: bool,
     applying: bool,
     pub error: Option<String>,
     results: Results,
@@ -264,6 +265,7 @@ impl Panel {
             request: None,
             task: None,
             saving: false,
+            awaiting_save: false,
             applying: false,
             results: Results::default(),
             disabled: HashSet::new(),
@@ -329,7 +331,7 @@ impl Panel {
         &self.results.hits
     }
     pub fn running(&self) -> bool {
-        self.loading_languages || self.request.is_some() || self.applying || self.saving
+        self.loading_languages || self.request.is_some() || self.applying || self.saving || self.awaiting_save
     }
     pub fn summary(&self) -> &str {
         &self.results.summary
@@ -378,6 +380,9 @@ impl Panel {
         if self.mode == Mode::GoVet {
             if let Some(id) = self.request {
                 self.backend.host.cancel_request(id);
+            }
+            if std::mem::take(&mut self.awaiting_save) {
+                cx.notify();
             }
             return;
         }
@@ -432,9 +437,18 @@ impl Panel {
         if self.mode == Mode::GoVet && !self.applying && !self.saving && self.request.is_none() {
             let editors = self.workspace.read_with(cx, |w, _| w.editors().clone()).ok();
             if let Some(editors) = editors.filter(|e| !e.read(cx).to_save(cx).is_empty()) {
-                let me = cx.entity();
-                return editors
-                    .update(cx, |e, cx| e.save_all_then(move |_, cx| me.update(cx, |p, cx| p.start(cx)), cx));
+                let me = cx.weak_entity();
+                self.awaiting_save = true;
+                cx.notify();
+                let then = move |_: &mut Window, cx: &mut App| {
+                    me.update(cx, |p, cx| {
+                        if std::mem::take(&mut p.awaiting_save) {
+                            p.start(cx)
+                        }
+                    })
+                    .ok();
+                };
+                return editors.update(cx, |e, cx| e.save_all_then(then, cx));
             }
         }
         self.start(cx)
