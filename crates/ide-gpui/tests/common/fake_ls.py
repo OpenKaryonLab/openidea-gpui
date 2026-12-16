@@ -275,8 +275,12 @@ def handle(req):
         if log:
             log.write("completionItem/resolved\n")
     elif method == "textDocument/hover":
-        m = re.match(r"fn (\w+)", lines_of(params["textDocument"]["uri"])[params["position"]["line"]])
-        value = "```rust\nfn " + m.group(1) + "()\n```\n\ndocs of " + m.group(1) if m else "hover text"
+        line = lines_of(params["textDocument"]["uri"])[params["position"]["line"]]
+        m = re.match(r"fn (\w+)", line)
+        if line.startswith("data class "):
+            value = "```kotlin\n" + line.rstrip() + "\n```\n\n```kotlin\n" + line.rstrip() + "\n```"
+        else:
+            value = "```rust\nfn " + m.group(1) + "()\n```\n\ndocs of " + m.group(1) if m else "hover text"
         reply(req, {"contents": {"kind": "markdown", "value": value}})
     elif method in ("textDocument/definition", "textDocument/references"):
         uri = params["textDocument"]["uri"]
