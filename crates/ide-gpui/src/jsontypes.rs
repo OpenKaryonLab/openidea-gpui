@@ -171,7 +171,7 @@ enum Value {
     Int,
     Uint(String),
     Big(String),
-    Float,
+    Float(bool),
     Str,
     Arr(Vec<Value>),
     Obj(Vec<(String, Value, bool)>),
@@ -388,7 +388,7 @@ impl Parser<'_> {
         }
         let text = &self.text[start..self.i];
         Ok(if float || text == "-0" {
-            Value::Float
+            Value::Float(false)
         } else if text.parse::<i64>().is_ok() {
             Value::Int
         } else if text.parse::<u64>().is_ok() {
@@ -396,7 +396,7 @@ impl Parser<'_> {
         } else if text.parse::<i128>().is_ok() {
             Value::Big(text.to_owned())
         } else {
-            Value::Float
+            Value::Float(true)
         })
     }
 }
@@ -417,7 +417,7 @@ enum Shape {
     Int,
     Uint(String),
     Big(String),
-    Float,
+    Float(bool),
     Str,
     Mixed,
     List(Option<Box<Slot>>),
@@ -445,7 +445,7 @@ fn slot(value: &Value) -> Slot {
         Value::Int => Shape::Int,
         Value::Uint(t) => Shape::Uint(t.clone()),
         Value::Big(t) => Shape::Big(t.clone()),
-        Value::Float => Shape::Float,
+        Value::Float(huge) => Shape::Float(*huge),
         Value::Str => Shape::Str,
         Value::Arr(items) => {
             let merged = items.iter().map(slot).reduce(merge_slot);
@@ -478,13 +478,13 @@ fn merge(a: Shape, b: Shape) -> Shape {
         (Bool, Bool) => Bool,
         (Str, Str) => Str,
         (Int, Int) => Int,
-        (Float, Float) => Float,
+        (Float(a), Float(b)) => Float(a || b),
         (Uint(a), Uint(_)) => Uint(a),
         (Big(a), Big(_)) => Big(a),
         (Big(t), Int) | (Int, Big(t)) | (Big(t), Uint(_)) | (Uint(_), Big(t)) | (Int, Uint(t)) | (Uint(t), Int) => {
             Big(t)
         }
-        (Float, Int | Uint(_) | Big(_)) | (Int | Uint(_) | Big(_), Float) => Float,
+        (Float(huge), Int | Uint(_) | Big(_)) | (Int | Uint(_) | Big(_), Float(huge)) => Float(huge),
         (List(a), List(b)) => List(match (a, b) {
             (None, x) | (x, None) => x,
             (Some(a), Some(b)) => Some(Box::new(merge_slot(*a, *b))),
@@ -581,7 +581,12 @@ impl Builder {
                 self.flag(path, Why::BigInteger);
                 Ty::Big(t.clone())
             }
-            Shape::Float => Ty::Float,
+            Shape::Float(huge) => {
+                if *huge {
+                    self.flag(path, Why::BigInteger);
+                }
+                Ty::Float
+            }
             Shape::Str => Ty::Str,
             Shape::List(None) => {
                 self.flag(path, Why::EmptyList);
@@ -1265,6 +1270,10 @@ mod tests {
         assert_eq!(ty(4), Ty::List(Box::new(Node { ty: Ty::Float, nullable: false })));
         let tree = parse(&format!(r#"[{{"x": 18446744073709551616}}, {{"x": {long}}}]"#)).unwrap();
         assert_eq!(tree.objects[0].fields[0].node.ty, Ty::Float);
+        assert_eq!(tree.flags, [Flag { path: "x".into(), why: Why::BigInteger }]);
+        let tree = parse(&format!(r#"{{"a": {long}, "b": [{long}, 1.5], "c": [1, {long}], "d": -0}}"#)).unwrap();
+        let flagged: Vec<_> = tree.flags.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(flagged, ["a", "b[]", "c[]"], "not for -0");
     }
 
     #[test]
