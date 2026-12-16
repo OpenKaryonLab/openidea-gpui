@@ -277,8 +277,6 @@ pub struct DocView {
     save_auto: bool,
     saving: bool,
     typed: Option<TypedFormat>,
-    /// The last edit accepted a completion: a typed commit character is not a format trigger.
-    completed: bool,
     /// Saves started on this document (owner views only).
     saves: u32,
     reload_wanted: bool,
@@ -577,7 +575,6 @@ impl DocView {
             save_auto: false,
             saving: false,
             typed: None,
-            completed: false,
             saves: 0,
             reload_wanted: false,
             held: Vec::new(),
@@ -1977,6 +1974,7 @@ impl DocView {
 
     /// Writes the text, as saving this document would, to `path`.
     pub fn write_as(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.save_started(cx);
         let (text, doc) = (self.text(cx), self.doc);
         let task = self.backend.call(cx, {
             let (path, text) = (path.clone(), text.clone());
@@ -2151,7 +2149,6 @@ impl DocView {
         let by_char = self.state.update(cx, |s, _| s.take_committed_by_char());
         let accepted =
             self.state.update(cx, |s, _| s.take_accepted_data()).and_then(|d| d.as_u64()).map(|n| n as usize);
-        self.completed = by_char || accepted.is_some();
         let mut late = None;
         let mut typed = None;
         for (edit, after) in event.edits() {
@@ -2239,10 +2236,13 @@ impl DocView {
         if let Some((span, indent)) = dedent
             && self.state.read(cx).selected_range().is_empty()
         {
-            let units = |t: &str, b: usize| t[..b].encode_utf16().count();
-            let text = self.state.read(cx).text().to_string();
-            let range = units(&text, span.start)..units(&text, span.end);
-            self.state.update(cx, |s, cx| s.replace_text_in_range(Some(range), &indent, window, cx));
+            let caret = self.state.read(cx).selected_range().start;
+            let caret = (caret + indent.len()).saturating_sub(span.len());
+            self.state.update(cx, |s, cx| {
+                let out =
+                    crate::actions::Out { edits: vec![(span, indent)], sels: vec![crate::actions::Sel::caret(caret)] };
+                crate::actions::apply(s, out, window, cx);
+            });
         }
         if let Some((start, deleted, inserted)) = typed {
             self.follow_tags(start, &deleted, &inserted, window, cx);
@@ -2318,11 +2318,9 @@ impl DocView {
     /// `languages.typescript.formatOnType`: `;` or `}` typed in TypeScript asks the language service to format the
     /// statement or block, and the answer is applied only to the very text and caret it was asked for.
     fn format_typed(&mut self, ch: char, window: &mut Window, cx: &mut Context<Self>) {
-        let completed = std::mem::take(&mut self.completed);
         self.drop_stale_typed(cx);
         let (saves, saving) = self.save_state(cx);
-        if completed
-            || self.read_only
+        if self.read_only
             || self.snippet.is_some()
             || self.rename_active()
             || saving
