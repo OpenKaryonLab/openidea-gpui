@@ -1607,7 +1607,12 @@ pub fn configure_server(cfg: &mut LanguageServerConfig, root: &Path, server_root
         let init = cfg.initialization_options.as_ref().and_then(|v| serde_json::to_value(v).ok());
         let user_init = s.language_servers.get(&cfg.name).and_then(|ls| ls.initialization_options.as_ref());
         // `staticcheck` stays unset: gopls then runs its own curated set of staticcheck's analyzers.
-        let defaults = [("buildFlags", json!([])), ("env", json!({})), ("gofumpt", json!(false))];
+        let defaults = [
+            ("buildFlags", json!([])),
+            ("env", json!({})),
+            ("gofumpt", json!(false)),
+            ("directoryFilters", json!(crate::go::directory_filters(server_root))),
+        ];
         for (key, default) in defaults {
             if settings.get(key).is_none() {
                 let explicit = user_init.and_then(|v| v.get(key)).or_else(|| init.as_ref()?.get(key));

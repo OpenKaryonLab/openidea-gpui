@@ -7,7 +7,7 @@ OpenIDEA uses gopls for Go code intelligence, runs and tests modules with the `g
 
 ## Language server
 
-gopls serves `.go`, `go.mod` and `go.work` files. A workspace starts at the nearest `go.work`, else the nearest `go.mod`. Semantic highlighting from gopls is turned on.
+gopls serves `.go`, `go.mod` and `go.work` files. A workspace starts at the nearest `go.work`, else the nearest `go.mod`. Semantic highlighting from gopls is turned on. Named templates in `.gotmpl` and `.tmpl` files are found in files that are not open; the `templates` folders of Helm charts are left to Helm, and `templateExtensions` in the gopls options changes or turns this off.
 
 If gopls is missing, OpenIDEA shows a **gopls is not installed** notification with an **Install** button. You can also install it in **Settings › Languages & Frameworks › Language Servers**, or select your own `gopls` there. The IDE installs it with `go install golang.org/x/tools/gopls@latest` into its own tools folder, so Go must be on `PATH`. A `gopls` already on `PATH` is used as is.
 
