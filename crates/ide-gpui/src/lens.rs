@@ -14,7 +14,7 @@ use gpui_kit::component::input::{EditorState, RopeExt as _, Spacer, SpacerProvid
 use gpui_kit::*;
 use ide_core::{Pos, RequestId, SymbolKind};
 use ide_vcs::BlameLine;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::PathBuf;
@@ -80,6 +80,8 @@ pub struct Lens {
     /// The server's lenses of the whole text, and the revision they belong to.
     server: Option<(u64, Vec<ServerLens>)>,
     seen: Option<(Range<usize>, u64)>,
+    /// The text revision and outline revision the latest pass was asked with.
+    asked: Cell<Option<(u64, u64)>>,
     task: Option<Task<()>>,
 }
 
@@ -275,6 +277,13 @@ pub fn recount(view: &mut DocView, cx: &mut Context<DocView>) {
     later(view, AFTER, cx);
 }
 
+/// The outline arrived: a pass asked before it had no declarations to count.
+pub fn outlined(view: &mut DocView, cx: &mut Context<DocView>) {
+    if view.lens.asked.get().is_some_and(|(rev, outline)| rev == view.decor.rev && outline != view.decor.outline_rev) {
+        later(view, Duration::ZERO, cx);
+    }
+}
+
 /// Settings changed: code vision on or off, or one of its parts, shows at once.
 pub fn reconfigured(view: &mut DocView, cx: &mut Context<DocView>) {
     view.lens.blame = None;
@@ -314,6 +323,7 @@ pub fn later(view: &mut DocView, delay: Duration, cx: &mut Context<DocView>) {
         false,
         move |v, cx| {
             let rev = v.decor.rev;
+            v.lens.asked.set(Some((rev, v.decor.outline_rev)));
             let rows = visible(v.state.read(cx));
             let mut targets = targets(v, rows);
             if v.lens.counts_rev == rev {

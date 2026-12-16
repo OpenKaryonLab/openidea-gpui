@@ -229,6 +229,17 @@ fn turning_usages_off_takes_the_counts_shown_away(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn an_outline_that_arrives_after_the_first_pass_gets_its_counts(cx: &mut TestAppContext) {
+    let (mut rig, log) = rig_fake(cx, &[("a.fk", b"fn alpha() {}\n")]);
+    std::fs::write(format!("{}.slow_outline", log.display()), "").unwrap();
+    let view = open(&mut rig);
+    let v = view.clone();
+    wait(&mut rig, "the counts of a late outline", 100, |cx| rows(cx, &v).len() == 1);
+    assert_eq!(rows(&rig.cx, &view)[0].1, Some(1));
+    rig.cx.executor().advance_clock(Duration::from_secs(1));
+}
+
+#[gpui_kit::test]
 fn a_count_the_server_could_not_give_is_asked_again(cx: &mut TestAppContext) {
     let (mut rig, log) = rig_fake(cx, &[("a.fk", b"fn alpha() {}\n")]);
     std::fs::write(format!("{}.refs_fail", log.display()), "").unwrap();

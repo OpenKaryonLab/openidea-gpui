@@ -173,6 +173,8 @@ def handle(req):
                 prev = n
         reply(req, {"data": data})
     elif method == "textDocument/documentSymbol":
+        if log and os.path.exists(log.name + ".slow_outline"):
+            time.sleep(1.5)
         all_lines = lines_of(params["textDocument"]["uri"])
         fns = []
         for n, line in enumerate(all_lines):
