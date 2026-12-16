@@ -124,6 +124,20 @@ pub fn with_rust_items(mut v: Vec<Entry>) -> Vec<Entry> {
     v
 }
 
+/// A Kotlin file's menu also has the argument fills, after Generate.
+pub fn with_kotlin_items(mut v: Vec<Entry>, read_only: bool) -> Vec<Entry> {
+    let at = v.iter().position(|e| e.label() == Some("Generate\u{2026}")).map_or(v.len(), |i| i + 1);
+    let fill = |label: &'static str, action: Box<dyn Action>| Entry::Item(label.into(), action, read_only);
+    v.splice(
+        at..at,
+        [
+            fill("Fill Missing Arguments", Box::new(crate::kotlinfill::FillMissingArguments)),
+            fill("Fill All Arguments", Box::new(crate::kotlinfill::FillAllArguments)),
+        ],
+    );
+    v
+}
+
 /// Run '<name>' and Debug '<name>' for what Run Context Configuration runs here, before Split Right.
 pub fn with_run_items(mut v: Vec<Entry>, name: &str) -> Vec<Entry> {
     let at = v.iter().position(|e| e.label() == Some("Split Right")).unwrap_or(v.len());
@@ -281,6 +295,9 @@ pub fn menu_view(view: &DocView, window: &Window, cx: &mut Context<DocView>) -> 
             ));
             if view.language == "rust" {
                 list = with_rust_items(list);
+            }
+            if view.language == "kotlin" {
+                list = with_kotlin_items(list, view.read_only);
             }
             if let Some(target) = view.context_target(cx) {
                 list = with_run_items(list, &crate::targets::label(&target));

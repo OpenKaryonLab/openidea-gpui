@@ -2609,7 +2609,13 @@ impl DocView {
         }
     }
 
-    fn apply_row(&mut self, row: &crate::templates::Row, caret: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn apply_row(
+        &mut self,
+        row: &crate::templates::Row,
+        caret: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         use crate::templates as t;
         let Some(provider) = self.provider.clone() else { return };
         let text = self.state.read(cx).text().clone();
@@ -3487,6 +3493,16 @@ impl Render for DocView {
             }))
             .when(self.language == "java" && !self.read_only, |d| {
                 d.on_action(cx.listener(|this, _: &ConvertJavaToKotlin, w, cx| this.convert_to_kotlin(w, cx)))
+            })
+            .when(self.language == "kotlin" && !self.read_only, |d| {
+                d.on_action(cx.listener(|this, _: &crate::kotlinfill::FillMissingArguments, w, cx| {
+                    this.fill_arguments(false, w, cx)
+                }))
+                .on_action(
+                    cx.listener(|this, _: &crate::kotlinfill::FillAllArguments, w, cx| {
+                        this.fill_arguments(true, w, cx)
+                    }),
+                )
             })
             .on_action(cx.listener(|this, _: &ParameterInfo, _, cx| {
                 if let Some(provider) = this.provider.clone() {

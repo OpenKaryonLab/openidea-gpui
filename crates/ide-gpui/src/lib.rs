@@ -90,6 +90,7 @@ pub mod jvmagent;
 pub mod jvmfield;
 pub mod keymap;
 pub mod kmp;
+pub mod kotlinfill;
 pub mod ktlint;
 pub mod lane;
 pub mod launch;

@@ -625,6 +625,16 @@ pub struct KotlinIntroduceInfo {
     pub property_error: Option<String>,
 }
 
+/// One way to fill the missing arguments of a Kotlin call: the signature it fills for, the range of the call's text to
+/// replace (UTF-16) and the snippet to put there.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct KotlinFill {
+    pub label: String,
+    pub range: Range,
+    pub snippet: String,
+}
+
 /// A refactoring checked by the server (Change Signature, Move, Extract Interface): problems to show, the edit when
 /// none is fatal, and the token that confirms going on despite warnings.
 #[derive(Clone, Debug, Serialize, Deserialize, Type)]

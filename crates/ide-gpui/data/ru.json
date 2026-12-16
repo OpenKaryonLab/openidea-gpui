@@ -75,6 +75,8 @@
   "Console": "Консоль",
   "Continue": "Продолжить",
   "Convert Java File to Kotlin File": "Преобразовать файл Java в Kotlin",
+  "Fill Missing Arguments": "Заполнить недостающие аргументы",
+  "Fill All Arguments": "Заполнить все аргументы",
   "Copy": "Копировать",
   "Copy Reference": "Копировать ссылку",
   "Copy to clipboard on selection": "Копировать при выделении",

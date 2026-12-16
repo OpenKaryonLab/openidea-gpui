@@ -9846,3 +9846,70 @@ async fn a_server_is_sent_the_documents_it_registers_a_selector_for() {
     assert!(!fw.docs.lock().contains_key(&uri_of(&unrelated)));
     h.mgr.shutdown_all().await;
 }
+
+fn kotlin_location(path: &Path, text: &str, needle: &str) -> Value {
+    let at = text.find(needle).unwrap();
+    let line = text[..at].matches('\n').count();
+    let col = at - text[..at].rfind('\n').map_or(0, |i| i + 1);
+    json!({ "uri": uri_of(path), "range": {"start":{"line":line,"character":col},"end":{"line":line,"character":col + 5}} })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fill_arguments_offers_the_overloads_the_call_fits_from_every_file() {
+    let h = harness_for("kotlin", "kt", &[("mock", incremental_caps())], &[]);
+    let shop = "package shop\n\nfun order(id: Int, note: String) {}\n";
+    let more = "package shop\n\nfun order(id: Int, qty: Int, note: String = \"\") {}\nfun order(a: Boolean) {}\n";
+    let other = "package other\n\nfun order(id: Int, x: Int) {}\n";
+    let shop_path = h.root.join("Shop.kt");
+    std::fs::write(&shop_path, shop).unwrap();
+    std::fs::write(h.root.join("More.kt"), more).unwrap();
+    std::fs::write(h.root.join("Other.kt"), other).unwrap();
+    let main = "package shop\n\nfun f() = order(1)\n";
+    let (doc, _) = h.open("Main.kt", main);
+    h.wait_status("mock", ServerStatus::Ready).await;
+    let s = h.launcher.state("mock");
+    s.respond("textDocument/definition", kotlin_location(&shop_path, shop, "order"));
+    let fills = h.mgr.kotlin_fill_arguments(doc, Pos::new(2, 16), false).await.unwrap();
+    let labels: Vec<_> = fills.iter().map(|f| f.label.as_str()).collect();
+    assert_eq!(labels, ["order(id: Int, note: String)", "order(id: Int, qty: Int, note: String)"]);
+    assert_eq!(fills[0].snippet, ", note = ${1:TODO()}");
+    assert_eq!(fills[0].range, rng(2, 17, 2, 17));
+    assert_eq!(fills[1].snippet, ", qty = ${1:TODO()}");
+    let all = h.mgr.kotlin_fill_arguments(doc, Pos::new(2, 16), true).await.unwrap();
+    assert_eq!(all[1].snippet, ", qty = ${1:TODO()}, note = ${2:TODO()}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fill_arguments_refuses_what_it_cannot_resolve_or_pass_by_name() {
+    let h = harness_for("kotlin", "kt", &[("mock", incremental_caps())], &[]);
+    let shop = "fun order(id: Int, note: String) {}\nclass Box(val v: Int)\ntypealias Crate = Box\n";
+    let shop_path = h.root.join("Shop.kt");
+    std::fs::write(&shop_path, shop).unwrap();
+    let main = "fun f() { order(1, \"a\"); order(\"x\"); Crate(); order(1) }\n";
+    let (doc, _) = h.open("Main.kt", main);
+    h.wait_status("mock", ServerStatus::Ready).await;
+    let s = h.launcher.state("mock");
+    let at = |needle: &str, skip: usize| Pos::new(0, (main.find(needle).unwrap() + skip) as u32);
+    let fail = |r: ide_core::IdeResult<Vec<KotlinFill>>| r.unwrap_err().message;
+
+    s.respond("textDocument/definition", json!([]));
+    let message = fail(h.mgr.kotlin_fill_arguments(doc, at("order(1)", 6), false).await);
+    assert_eq!(message, "The Kotlin language server did not resolve 'order'.");
+
+    let java = h.root.join("Order.java");
+    s.respond("textDocument/definition", kotlin_location(&java, "class Order {}", "Order"));
+    let message = fail(h.mgr.kotlin_fill_arguments(doc, at("order(1)", 6), false).await);
+    assert_eq!(message, "Java parameters cannot be passed by name.");
+
+    s.respond("textDocument/definition", kotlin_location(&shop_path, shop, "order"));
+    let message = fail(h.mgr.kotlin_fill_arguments(doc, at("order(1, \"a\")", 6), false).await);
+    assert!(message.starts_with("Nothing to fill"), "{message}");
+    let message = fail(h.mgr.kotlin_fill_arguments(doc, at("order(\"x\")", 6), false).await);
+    assert!(message.contains("does not fit"), "{message}");
+
+    s.respond("textDocument/definition", kotlin_location(&shop_path, shop, "Crate"));
+    let message = fail(h.mgr.kotlin_fill_arguments(doc, at("Crate()", 5), false).await);
+    assert_eq!(message, "The Kotlin language server did not resolve 'Crate'.");
+    let message = fail(h.mgr.kotlin_fill_arguments(doc, Pos::new(0, 0), false).await);
+    assert!(message.contains("caret"), "{message}");
+}

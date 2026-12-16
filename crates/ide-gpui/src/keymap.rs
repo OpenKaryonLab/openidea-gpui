@@ -551,6 +551,8 @@ pub fn keymap_actions() -> Vec<KeymapAction> {
         a::<OptimizeImports>("Code", "code.optimizeImports", "Optimize Imports"),
         a::<GenerateCode>("Code", "code.generate", "Generate\u{2026}"),
         a::<ConvertJavaToKotlin>("Code", "code.convertJavaToKotlin", "Convert Java File to Kotlin File"),
+        a::<crate::kotlinfill::FillMissingArguments>("Code", "code.fillMissingArguments", "Fill Missing Arguments"),
+        a::<crate::kotlinfill::FillAllArguments>("Code", "code.fillAllArguments", "Fill All Arguments"),
         a::<crate::templates::InsertLiveTemplate>("Code", "code.insertLiveTemplate", "Insert Live Template\u{2026}"),
         a::<crate::templates::SurroundWith>("Code", "code.surroundWith", "Surround With\u{2026}"),
         a::<crate::templates::SurroundWithLiveTemplate>(
