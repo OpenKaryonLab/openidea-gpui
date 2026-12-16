@@ -8,7 +8,7 @@
 mod common;
 
 use common::{Rig, rig_with};
-use gpui_kit::{Modifiers, TestAppContext};
+use gpui_kit::TestAppContext;
 use ide_core::{Pos, Range, Severity};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -113,9 +113,9 @@ fn add_to_baseline(rig: &mut Rig, file: &Path, at: Pos) {
     rig.cx.run_until_parked();
 }
 
-fn click(rig: &mut Rig, selector: &'static str) {
-    let at = rig.cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector}")).center();
-    rig.cx.simulate_click(at, Modifiers::default());
+/// Keys of the open preview: Enter adds, Escape cancels (its buttons have no debug selectors).
+fn press(rig: &mut Rig, keys: &str) {
+    rig.cx.simulate_keystrokes(keys);
     rig.cx.run_until_parked();
 }
 
@@ -160,14 +160,14 @@ fn detekt_findings_reach_problems_and_the_baseline_hides_one(cx: &mut TestAppCon
     assert_eq!(found(&rig, &b)[0].range.start, Pos::new(1, 0));
     let args = std::fs::read_to_string(&log).unwrap();
     assert!(args.contains(&format!("--input {}", root(&rig).display())), "{args}");
-    assert!(args.contains(&format!("--baseline {}", baseline.display())), "{args}");
+    assert!(!args.contains("--baseline"), "a project run without a pinned baseline filters each finding itself: {args}");
     assert!(args.contains("--report sarif:") && args.contains("--report txt:"), "{args}");
 
     // Cancel: nothing is written.
     open(&mut rig, &a);
     add_to_baseline(&mut rig, &a, Pos::new(2, 12));
     rig.until("the preview", |cx| cx.debug_bounds("edit-preview").is_some());
-    click(&mut rig, "edit-preview-cancel");
+    press(&mut rig, "escape");
     assert_eq!(std::fs::read_to_string(&baseline).unwrap(), BASELINE);
     assert_eq!(found(&rig, &a).len(), 1);
 
@@ -184,13 +184,16 @@ fn detekt_findings_reach_problems_and_the_baseline_hides_one(cx: &mut TestAppCon
     add_to_baseline(&mut rig, &a, Pos::new(2, 12));
     rig.until("the preview", |cx| cx.debug_bounds("edit-preview").is_some());
     assert_eq!(std::fs::read_to_string(&baseline).unwrap(), BASELINE, "the preview writes nothing");
-    click(&mut rig, "edit-preview-apply");
+    press(&mut rig, "enter");
     let (ws, fa) = (rig.ws.clone(), a.clone());
     rig.until("the finding to go", |cx| ws.read_with(cx, |w, cx| w.intel().read(cx).diagnostics_for(&fa).is_empty()));
     let expected = BASELINE
         .replace("  </CurrentIssues>", "    <ID>MagicNumber:A.kt$foo(a: List&lt;String&gt;)</ID>\n  </CurrentIssues>");
     assert_eq!(std::fs::read_to_string(&baseline).unwrap(), expected);
     assert_eq!(found(&rig, &b).len(), 1, "the other finding stays");
+    let args = std::fs::read_to_string(&log).unwrap();
+    assert!(args.contains(&format!("--input {} ", a.display())), "the rerun checks the file alone: {args}");
+    assert!(args.contains(&format!("--baseline {}", baseline.display())), "{args}");
 }
 
 /// Runs the project and waits for the findings of A and B.
@@ -230,11 +233,11 @@ fn detekt_2_and_a_changed_baseline_write_nothing(cx: &mut TestAppContext) {
     rig.until("the preview", |cx| cx.debug_bounds("edit-preview").is_some());
     let changed = format!("{BASELINE}<!-- edited elsewhere -->\n");
     std::fs::write(&baseline, &changed).unwrap();
-    click(&mut rig, "edit-preview-apply");
+    press(&mut rig, "enter");
     rig.until("the error in the dialog", |cx| cx.debug_bounds("edit-preview-error").is_some());
     assert_eq!(std::fs::read_to_string(&baseline).unwrap(), changed);
     assert_eq!(found(&rig, &a).len(), 1);
-    click(&mut rig, "edit-preview-cancel");
+    press(&mut rig, "escape");
 }
 
 #[gpui_kit::test]
@@ -304,7 +307,9 @@ fn check_on_save_runs_for_the_saved_file_in_a_trusted_project_only(cx: &mut Test
     rig.trust();
     edit_and_save(&mut rig, &b);
     let (ws, f) = (rig.ws.clone(), b.clone());
-    rig.until("the finding of the saved file", |cx| ws.read_with(cx, |w, cx| w.intel().read(cx).diagnostics_for(&f).len() == 1));
+    rig.until("the finding of the saved file", |cx| {
+        ws.read_with(cx, |w, cx| w.intel().read(cx).diagnostics_for(&f).len() == 1)
+    });
     assert!(runs(&bin, &b) >= 1, "the file alone is the input");
     assert_eq!(runs(&bin, &root(&rig)), 0);
 }

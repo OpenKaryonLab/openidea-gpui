@@ -646,6 +646,7 @@ fn start(
     backend: &Backend,
     intel: &Entity<Intel>,
     scope: Scope,
+    before: HashMap<PathBuf, u64>,
     now: Now,
     cx: &mut App,
 ) -> Task<Result<Option<(usize, usize)>, String>> {
@@ -659,7 +660,6 @@ fn start(
         Scope::Project => (root.clone(), root.clone()),
         Scope::File(path) => (path.clone(), path.clone()),
     };
-    let before = now(cx);
     let (number, cancel) = begin(&key);
     let run_scope = scope.clone();
     let task = backend.call_trusted(cx, move |host, _| async move {
@@ -734,7 +734,9 @@ impl DocView {
         let now: Now = Rc::new(move |cx| {
             view.read_with(cx, |v, cx| HashMap::from([(v.path.clone(), hash(&v.text(cx)))])).unwrap_or_default()
         });
-        let task = start(&self.backend, &self.intel, Scope::File(self.path.clone()), now, cx);
+        // The view is being updated now: its text is read here, not through `now`.
+        let before = HashMap::from([(self.path.clone(), hash(&self.text(cx)))]);
+        let task = start(&self.backend, &self.intel, Scope::File(self.path.clone()), before, now, cx);
         cx.spawn(async move |this, cx| {
             if let Err(message) = task.await {
                 this.update(cx, |this, cx| this.say(Level::Error, message, cx)).ok();
@@ -765,8 +767,15 @@ impl Workspace {
     /// Run Detekt: checks the project and lists the findings in Problems (Project Errors).
     pub fn run_detekt(&mut self, cx: &mut Context<Self>) {
         let editors = self.editors().clone();
-        let task =
-            start(self.backend(), self.intel(), Scope::Project, Rc::new(move |cx| open_hashes(&editors, cx)), cx);
+        let before = open_hashes(&editors, cx);
+        let task = start(
+            self.backend(),
+            self.intel(),
+            Scope::Project,
+            before,
+            Rc::new(move |cx| open_hashes(&editors, cx)),
+            cx,
+        );
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| match result {
@@ -866,8 +875,9 @@ impl Workspace {
             cx.spawn(async move |cx| {
                 written.await.map_err(|e| e.message)?;
                 let rerun = cx.update(|cx| {
+                    let before = open_hashes(&editors, cx);
                     let now: Now = Rc::new(move |cx| open_hashes(&editors, cx));
-                    start(&backend, &intel, Scope::File(path), now, cx)
+                    start(&backend, &intel, Scope::File(path), before, now, cx)
                 });
                 rerun.await.map(drop).map_err(|e| format!("The baseline was updated, but the check failed: {e}"))
             })
