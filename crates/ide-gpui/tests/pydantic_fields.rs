@@ -6,7 +6,7 @@
 mod common;
 
 use common::{Rig, rig_prepared};
-use gpui_kit::{Entity, TestAppContext};
+use gpui_kit::{Entity, TestAppContext, VisualTestContext};
 use ide_gpui::editor::DocView;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -41,11 +41,21 @@ class User(Base):
         return v
 ";
 
+fn until(rig: &mut Rig, what: &str, mut done: impl FnMut(&mut VisualTestContext) -> bool) {
+    let end = Instant::now() + Duration::from_secs(60);
+    while !done(&mut rig.cx) {
+        assert!(Instant::now() < end, "timed out waiting for {what}");
+        rig.cx.executor().advance_clock(Duration::from_millis(100));
+        rig.cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 fn open_focused(rig: &mut Rig, file: &Path) -> Entity<DocView> {
     let f = file.to_path_buf();
     rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(f.clone(), None, window, cx)));
     let (ws, want) = (rig.ws.clone(), file.to_path_buf());
-    rig.until("the file", move |cx| {
+    until(rig, "the file", move |cx| {
         ws.read_with(cx, |w, cx| w.active_editor(cx).is_some_and(|v| v.read(cx).path == want))
     });
     let view = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
@@ -69,7 +79,7 @@ fn caret_in(rig: &mut Rig, view: &Entity<DocView>, text: &str, into: usize) {
 /// The 1-based line of the caret once the active editor shows `file`.
 fn caret_line_in(rig: &mut Rig, file: &Path) -> u32 {
     let (ws, want) = (rig.ws.clone(), file.to_path_buf());
-    rig.until("the file", move |cx| {
+    until(rig, "the file", move |cx| {
         ws.read_with(cx, |w, cx| w.editors().read(cx).active().is_some_and(|v| v.read(cx).path == want))
     });
     rig.ws.read_with(&rig.cx, |w, cx| {
@@ -85,7 +95,7 @@ fn declaration(rig: &mut Rig, view: &Entity<DocView>, text: &str, into: usize, f
     let (ws, want) = (rig.ws.clone(), file.to_path_buf());
     let from = view.read_with(&rig.cx, |v, _| v.path.clone());
     let mut asked = Instant::now() - Duration::from_secs(60);
-    rig.until("the declaration", move |cx| {
+    until(rig, "the declaration", move |cx| {
         if asked.elapsed() > Duration::from_secs(3) {
             cx.dispatch_action(gpui_kit::component::input::GoToDefinition);
             asked = Instant::now();
@@ -107,14 +117,14 @@ fn replace(rig: &mut Rig, view: &Entity<DocView>, from: &str, to: &str) {
     let at = state.read_with(&rig.cx, |s, _| s.text().to_string().find(from).unwrap());
     state.update_in(&mut rig.cx, |s, window, cx| {
         s.set_selected_range(at..at + from.len(), cx);
-        s.insert(to, window, cx);
+        s.replace(to, window, cx);
     });
 }
 
 /// Waits until `file` has a pydantic warning with `message` (`None`: none at all).
 fn warned(rig: &mut Rig, file: &Path, message: Option<&str>) {
     let (ws, file, message) = (rig.ws.clone(), file.to_path_buf(), message.map(str::to_owned));
-    rig.until("the warnings", move |cx| {
+    until(rig, "the warnings", move |cx| {
         ws.read_with(cx, |w, cx| {
             let found = w.intel().read(cx).diagnostics_for(&file);
             let mut ours = found.iter().filter(|d| d.source.as_deref() == Some("pydantic"));
@@ -157,7 +167,7 @@ fn a_validator_name_completes_leads_to_its_field_and_a_misspelled_one_is_flagged
 
     // One warning on the misspelled name, while `name` and the inherited `id` are fine.
     let (ws, file) = (rig.ws.clone(), user.clone());
-    rig.until("the warning", move |cx| {
+    until(&mut rig, "the warning", move |cx| {
         ws.read_with(cx, |w, cx| {
             w.intel().read(cx).diagnostics_for(&file).iter().any(|d| d.source.as_deref() == Some("pydantic"))
         })
@@ -178,7 +188,7 @@ fn a_validator_name_completes_leads_to_its_field_and_a_misspelled_one_is_flagged
     warned(&mut rig, &user, Some("Field 'id' is not declared in 'User'"));
     replace(&mut rig, &base_view, "ident: int", "id: int");
     let (ws, file) = (rig.ws.clone(), user.clone());
-    rig.until("only the misspelling", move |cx| {
+    until(&mut rig, "only the misspelling", move |cx| {
         ws.read_with(cx, |w, cx| {
             let found = w.intel().read(cx).diagnostics_for(&file);
             found.iter().filter(|d| d.source.as_deref() == Some("pydantic")).count() == 1
@@ -199,7 +209,7 @@ fn a_validator_name_completes_leads_to_its_field_and_a_misspelled_one_is_flagged
     rig.cx.run_until_parked();
     let s = state.clone();
     let mut asked = Instant::now() - Duration::from_secs(60);
-    rig.until("the fields in the completion", move |cx| {
+    until(&mut rig, "the fields in the completion", move |cx| {
         if asked.elapsed() > Duration::from_secs(3) {
             s.update_in(cx, |s, window, cx| {
                 s.dismiss_lsp_overlays(cx);
@@ -218,32 +228,34 @@ fn a_validator_name_completes_leads_to_its_field_and_a_misspelled_one_is_flagged
     assert!(at("name") < at("id"), "the model's own fields come first: {labels:?}");
     state.update_in(&mut rig.cx, |s, window, cx| {
         s.set_selected_range(end..end + added.len(), cx);
-        s.insert("", window, cx);
+        s.replace("", window, cx);
     });
+    assert_eq!(state.read_with(&rig.cx, |s, _| s.text().to_string()), USER);
 
     // A second view of the file: closing it leaves the warning, the first view still shows the file.
     rig.cx.update(|_, cx| {
         rig.ws.update(cx, |w, cx| w.editors().update(cx, |a, cx| a.split(ide_gpui::groups::Dir::Row, false, cx)))
     });
     let ws = rig.ws.clone();
-    rig.until("the second view", move |cx| ws.read_with(cx, |w, cx| w.editors().read(cx).shown().len() == 2));
+    until(&mut rig, "the second view", move |cx| ws.read_with(cx, |w, cx| w.editors().read(cx).shown().len() == 2));
     rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.editors().update(cx, |a, cx| a.close_active(window, cx))));
     let ws = rig.ws.clone();
-    rig.until("the view closed", move |cx| ws.read_with(cx, |w, cx| w.editors().read(cx).shown().len() == 1));
+    until(&mut rig, "the view closed", move |cx| ws.read_with(cx, |w, cx| w.editors().read(cx).shown().len() == 1));
+    rig.cx.executor().advance_clock(Duration::from_secs(1));
     rig.cx.run_until_parked();
     assert_eq!(warnings(&mut rig, &user).len(), 1, "the other view keeps the warning");
 
     // Fixing the name clears it; a new misspelling is flagged again, and the inspection can be turned off.
     replace(&mut rig, &view, "emial", "name");
     let (ws, file) = (rig.ws.clone(), user.clone());
-    rig.until("the warning goes", move |cx| {
+    until(&mut rig, "the warning goes", move |cx| {
         ws.read_with(cx, |w, cx| {
             !w.intel().read(cx).diagnostics_for(&file).iter().any(|d| d.source.as_deref() == Some("pydantic"))
         })
     });
     replace(&mut rig, &view, "\"name\", \"name\"", "\"name\", \"ghost\"");
     let (ws, file) = (rig.ws.clone(), user.clone());
-    rig.until("the warning is back", move |cx| {
+    until(&mut rig, "the warning is back", move |cx| {
         ws.read_with(cx, |w, cx| {
             w.intel().read(cx).diagnostics_for(&file).iter().any(|d| d.source.as_deref() == Some("pydantic"))
         })
@@ -260,7 +272,7 @@ fn a_validator_name_completes_leads_to_its_field_and_a_misspelled_one_is_flagged
             .detach()
     });
     let (ws, file) = (rig.ws.clone(), user.clone());
-    rig.until("the inspection is off", move |cx| {
+    until(&mut rig, "the inspection is off", move |cx| {
         ws.read_with(cx, |w, cx| {
             !w.intel().read(cx).diagnostics_for(&file).iter().any(|d| d.source.as_deref() == Some("pydantic"))
         })

@@ -91,14 +91,15 @@ pub fn track(path: PathBuf, intel: Entity<Intel>, cx: &mut Context<DocView>) {
     .detach();
 }
 
-/// Another document changed or was saved, or the project became trusted: the models this file reads may differ.
+/// A Python document changed or was saved (this file's own text reaching the host included, which repeats a check
+/// that gave up waiting for it), or the project became trusted: the models this file reads may differ.
 pub fn on_event(view: &mut DocView, event: &BackendEvent, cx: &mut Context<DocView>) {
     let python = |doc: &ide_core::DocId| {
         let project = view.backend.host.project(&view.backend.window).ok();
         project.and_then(|p| p.documents.identity(*doc).ok()).is_some_and(|(path, _)| applies(&path))
     };
     let stale = match event {
-        BackendEvent::Edited { doc, .. } | BackendEvent::Saved { doc, .. } => *doc != view.doc && python(doc),
+        BackendEvent::Edited { doc, .. } | BackendEvent::Saved { doc, .. } => python(doc),
         BackendEvent::Ide(IdeEvent::ProjectTrustChanged { trusted: true, .. }) => true,
         _ => false,
     };
