@@ -119,6 +119,7 @@ pub mod cmd {
     pub const PUT_LABEL: usize = 39;
     pub const NEW_PACKAGE: usize = 100;
     pub const NEW_PY_PACKAGE: usize = 101;
+    pub const NEW_CRATE: usize = 102;
     /// `NEW_TEMPLATE + template * KINDS + kind`: an entry of `newfile::TEMPLATES`.
     pub const NEW_TEMPLATE: usize = 1000;
     pub const KINDS: usize = 16;
@@ -262,6 +263,11 @@ pub enum TreeEvent {
     XcodeContainer {
         path: PathBuf,
         delete_derived_data: bool,
+    },
+    /// New › Cargo Crate: in the workspace at `workspace`, from the clicked `folder`.
+    NewCrate {
+        workspace: PathBuf,
+        folder: PathBuf,
     },
 }
 
@@ -554,6 +560,8 @@ pub struct Tree {
     query: String,
     inline: Option<Inline>,
     menu: Option<Pop>,
+    /// The Cargo workspace of the folder the open menu acts on.
+    crate_workspace: Option<PathBuf>,
     /// What the file under the open context menu can run: its `main` or its tests.
     runnable: Option<crate::targets::Target>,
     /// The CMake target that runs `runnable` of a C / C++ file.
@@ -681,6 +689,7 @@ impl Tree {
             query: String::new(),
             inline: None,
             menu: None,
+            crate_workspace: None,
             runnable: None,
             native: None,
             runs: None,
@@ -1518,6 +1527,9 @@ impl Tree {
     /// Where a new item goes: the selected folder, the selected file's folder, or the project root.
     fn target_dir(&self) -> Option<PathBuf> {
         let selected = self.selected.as_ref()?;
+        if self.root.as_ref() == Some(selected) {
+            return self.root.clone();
+        }
         let row = self.rows.iter().find(|r| &r.path == selected);
         match row {
             Some(r) if r.dir => Some(r.path.clone()),
@@ -1540,7 +1552,37 @@ impl Tree {
             }
             _ => Vec::new(),
         };
-        new_rows(kind, &templates, &crate::python::test_runner(&self.backend))
+        let mut rows = new_rows(kind, &templates, &crate::python::test_runner(&self.backend));
+        if self.crate_workspace.is_some() {
+            rows.insert(2, MenuRow::item(cmd::NEW_CRATE, "Cargo Crate\u{2026}"));
+        }
+        rows
+    }
+
+    fn cargo_workspace_here(&self) -> Option<PathBuf> {
+        ide_sdk::cargo_crate::workspace_root(self.root.as_deref()?, &self.target_dir().or_else(|| self.root.clone())?)
+    }
+
+    /// New Cargo Crate: asks the window for the dialog, unless the workspace manifest has unsaved changes.
+    pub fn new_crate(&mut self, cx: &mut Context<Self>) {
+        let (Some(workspace), Some(folder)) =
+            (self.cargo_workspace_here(), self.target_dir().or_else(|| self.root.clone()))
+        else {
+            return self.overlay.update(cx, |o, cx| o.notify(Level::Info, "Not inside a Cargo workspace", cx));
+        };
+        if !self.deny_write(&folder, cx) && !self.blocked_by_unsaved(&workspace.join("Cargo.toml"), cx) {
+            cx.emit(TreeEvent::NewCrate { workspace, folder });
+        }
+    }
+
+    /// A crate was just made at `folder`: lists it, selected.
+    pub fn show_new(&mut self, folder: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let stale: Vec<PathBuf> =
+            folder.ancestors().skip(1).filter(|d| self.children.contains_key(*d)).map(Path::to_path_buf).collect();
+        for dir in stale {
+            self.load(dir, window, cx);
+        }
+        self.open_folder(folder, window, cx);
     }
 
     pub fn new_item(&mut self, folder: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -2335,6 +2377,7 @@ impl Tree {
     }
 
     fn open_menu(&mut self, menu: Pop, cx: &mut Context<Self>) {
+        self.crate_workspace = self.cargo_workspace_here();
         self.runnable = match (&menu, self.selection().as_slice(), &self.root) {
             (Pop::Item(_), [path], Some(root)) if self.rows.iter().any(|r| &r.path == path && !r.dir) => {
                 let rel = path.strip_prefix(root).unwrap_or(path).to_string_lossy().into_owned();
@@ -2419,6 +2462,7 @@ impl Tree {
             }
             NEW_PACKAGE => self.new_package(PackageKind::Jvm, window, cx),
             NEW_PY_PACKAGE => self.new_package(PackageKind::Python, window, cx),
+            NEW_CRATE => self.new_crate(cx),
             CUT | COPY => {
                 let cut = command == CUT;
                 let paths: Vec<PathBuf> =

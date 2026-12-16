@@ -76,6 +76,10 @@ A `.rs` file with no `Cargo.toml` that has a `[package]` in any folder above it 
 
 Select a workspace member in the **Cargo** tool window and click **Show Publish Order** (also in **Tools**) to preview what publishing it takes. The dialog lists the local crates it needs, dependencies first and the member last, each once; dev-only dependencies are left out. Each step shows why it is there and what blocks it: `publish = false`, a path dependency without a version, a dependency cycle, or a crate that is expected on crates.io but publishes only to other registries are blockers; an unreachable path dependency outside the workspace or an alternate registry that cannot be matched offline is marked unknown. Whether a version is already on the registry is never checked. Enter opens a step's `Cargo.toml`. It is a preview only: nothing is published and no manifest changes.
 
+## New Cargo Crate
+
+In a project tree folder inside a Cargo workspace, **New › Cargo Crate** (also in **File** and Find Action) makes a library or binary member with the project's `cargo new`, offline. The dialog shows the crate folder and how the workspace `Cargo.toml` changes: a folder covered by a `members` glob such as `crates/*` leaves the manifest as it is, otherwise one entry is added and comments and formatting stay. Names that `cargo new` refuses, folders that already exist, paths under `workspace.exclude`, `target` or a nested workspace, and folders outside the workspace are refused in the dialog before anything is written. If the workspace `Cargo.toml` has unsaved changes, save it first. A single package without `[workspace]` does not offer the action. If cargo fails, the message lists what exists now; nothing is deleted.
+
 ## Debugging
 
 Rust debugging uses CodeLLDB. If it is missing when you start a debug session, OpenIDEA offers to install it; it downloads the CodeLLDB release from GitHub into its tools folder. The cargo run and test configurations and the gutter icons can be debugged: CodeLLDB builds the target with cargo and starts the resulting binary.

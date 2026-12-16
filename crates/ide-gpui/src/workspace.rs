@@ -430,6 +430,7 @@ pub struct Workspace {
     session_root: Option<PathBuf>,
     contexts: contexts::Tracker,
     python_project: Option<Entity<crate::newpyproject::NewPythonProjectDialog>>,
+    new_crate: Option<Entity<crate::newcrate::NewCrateDialog>>,
     session_task: Option<Task<()>>,
     /// Settings › Trusted Locations, while open.
     trust_dialog: Option<Entity<crate::trust::TrustedLocations>>,
@@ -775,6 +776,9 @@ impl Workspace {
                 TreeEvent::Debug(config) => {
                     let config = this.listed(config, cx);
                     this.when_node_known(config, ToolId::Debug, cx, Self::debug_config)
+                }
+                TreeEvent::NewCrate { workspace, folder } => {
+                    this.new_cargo_crate(workspace.clone(), folder.clone(), window, cx)
                 }
                 TreeEvent::SwiftPackage(operation, path) => this.swift_package(*operation, Some(path.clone()), cx),
                 TreeEvent::XcodeContainer { path, delete_derived_data } => {
@@ -1138,6 +1142,7 @@ impl Workspace {
             mcp_confirm: None,
             mcp_queue: Vec::new(),
             python_project: None,
+            new_crate: None,
             mcp_reported: None,
             mcp_report: None,
             mcp_watch: None,
@@ -4051,6 +4056,108 @@ impl Workspace {
         });
     }
 
+    /// The New Cargo Crate dialog while it is open.
+    pub fn new_crate_dialog(&self) -> Option<&Entity<crate::newcrate::NewCrateDialog>> {
+        self.new_crate.as_ref()
+    }
+
+    /// New Cargo Crate in the workspace at `workspace`; the crate it makes is shown in the tree and opened, and the
+    /// Cargo window reloads. Run configurations follow the new manifest through the file watch.
+    pub fn new_cargo_crate(
+        &mut self,
+        workspace: PathBuf,
+        folder: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::newcrate::{NewCrateDialog, NewCrateEvent};
+        use gpui_kit::component::Disableable as _;
+        use gpui_kit::component::dialog::DialogFooter;
+        if self.new_crate.is_some() {
+            return;
+        }
+        let backend = self.backend.clone();
+        let dialog = cx.new(|cx| NewCrateDialog::new(backend, workspace, folder, window, cx));
+        cx.observe(&dialog, |_, _, cx| cx.notify()).detach();
+        cx.subscribe_in(&dialog, window, |this, origin, event: &NewCrateEvent, window, cx| {
+            let NewCrateEvent::Create(request) = event;
+            let (request, origin) = (request.clone(), origin.clone());
+            let call = this
+                .backend
+                .call(cx, move |host, w| async move { ops::build::cargo_crate_create(&host, &w, request).await });
+            cx.spawn_in(window, async move |this, cx| {
+                let result = call.await;
+                this.update_in(cx, |this, window, cx| this.crate_made(result, &origin, window, cx)).ok();
+            })
+            .detach();
+        })
+        .detach();
+        self.new_crate = Some(dialog.clone());
+        let this = cx.entity().downgrade();
+        let name = dialog.read(cx).name.clone();
+        window.open_dialog(cx, move |d, _, cx| {
+            let (create, close, cancel) = (dialog.clone(), this.clone(), this.clone());
+            let (busy, ready) = (dialog.read(cx).busy(), dialog.read(cx).can_create());
+            // Enter in a field creates the crate; it must not confirm and close the dialog.
+            d.title(crate::locale::text("New Cargo Crate"))
+                .on_ok(|_, _, _| false)
+                .child(dialog.clone())
+                .on_close(move |_, _, cx| {
+                    close.update(cx, |w, _| w.new_crate = None).ok();
+                })
+                .footer(
+                    DialogFooter::new()
+                        .child(div().debug_selector(|| "newcrate-cancel".into()).child(
+                            Button::new("newcrate-cancel").label(crate::locale::text("Cancel")).on_click(
+                                move |_, window, cx| {
+                                    cancel.update(cx, |w, _| w.new_crate = None).ok();
+                                    window.close_dialog(cx);
+                                },
+                            ),
+                        ))
+                        .child(
+                            Button::new("newcrate-create")
+                                .primary()
+                                .disabled(!ready)
+                                .label(crate::locale::text(if busy { "Creating\u{2026}" } else { "Create" }))
+                                .on_click(move |_, _, cx| create.update(cx, |d, cx| d.create(cx))),
+                        ),
+                )
+        });
+        // After open_dialog has noted where the focus was, so that it returns there when the dialog closes.
+        window.defer(cx, move |window, cx| name.update(cx, |n, cx| n.focus(window, cx)));
+    }
+
+    /// The answer to Create: shows the crate and opens it, or puts the message in the dialog that asked if it is still
+    /// open (a closed dialog does not lose the result).
+    fn crate_made(
+        &mut self,
+        result: ide_core::IdeResult<ide_sdk::cargo_crate::CrateCreated>,
+        origin: &Entity<crate::newcrate::NewCrateDialog>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let asked_from_open = self.new_crate.as_ref().is_some_and(|d| d.entity_id() == origin.entity_id());
+        match result {
+            Ok(made) => {
+                if asked_from_open {
+                    self.new_crate = None;
+                    window.close_dialog(cx);
+                }
+                self.tree.update(cx, |t, cx| t.show_new(&made.folder, window, cx));
+                self.open_file(made.entry, None, window, cx);
+                if let Ok(cargo) = self.panel(ToolId::Cargo).downcast::<crate::cargo::CargoPanel>() {
+                    cargo.update(cx, |c, cx| c.reload_if_shown(cx));
+                }
+                if let Some(warning) = made.warning {
+                    self.notify(Level::Warning, warning, cx);
+                }
+            }
+            Err(e) if asked_from_open => origin.update(cx, |d, cx| d.failed(e.message, cx)),
+            Err(e) => self.notify(Level::Error, e.message, cx),
+        }
+    }
+
     /// File › Get from Version Control…: clones a repository and opens it here.
     pub fn get_from_vcs(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<crate::clone::CloneDialog> {
         let dialog = crate::clone::open_clone(self.backend.clone(), crate::forge::all(), window, cx);
@@ -5451,6 +5558,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ReplaceInFiles, window, cx| this.find_in_files(true, window, cx)))
             .on_action(cx.listener(|this, _: &OpenFolder, window, cx| this.browse(window, cx)))
             .on_action(cx.listener(|this, _: &OpenInNewWindow, window, cx| this.browse_new_window(window, cx)))
+            .on_action(cx.listener(|this, _: &crate::newcrate::NewCargoCrate, _, cx| {
+                this.tree.update(cx, |t, cx| t.new_crate(cx))
+            }))
             .on_action(cx.listener(|this, _: &crate::newpyproject::NewPythonProject, window, cx| {
                 this.new_python_project(window, cx)
             }))

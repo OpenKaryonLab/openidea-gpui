@@ -76,6 +76,10 @@ OpenIDEA 读取 `Cargo.toml`（以及 `[workspace]` 的成员），自动识别�
 
 在 **Cargo** 工具窗口选中一个工作区成员，点击 **Show Publish Order**（也在 **Tools** 菜单中），预览发布它需要做什么。对话框按依赖在前、该成员在最后的顺序列出所需的本地 crate，每个只列一次，仅用于开发的依赖不计入。每一步说明它为何出现以及有何阻碍：`publish = false`、没有版本号的路径依赖、依赖环，或期望来自 crates.io 却只发布到其他注册表的 crate 是阻碍项；工作区之外的路径依赖，或无法离线匹配的备用注册表则标为未知。某个版本是否已在注册表上不会被检查。按 Enter 打开该步骤的 `Cargo.toml`。这只是预览：不会发布任何内容，也不会修改清单。
 
+## 新建 Cargo crate
+
+在项目树中位于 Cargo 工作区内的文件夹上选择 **New › Cargo Crate**（也可在 **File** 菜单和 Find Action 中使用），即可用项目所选工具链的 `cargo new`（离线）创建库或可执行成员 crate。对话框会显示 crate 文件夹以及工作区 `Cargo.toml` 的变化：若文件夹已被 `members` 中的通配符（如 `crates/*`）覆盖，清单保持不变；否则只添加一个条目，并保留注释和格式。`cargo new` 不接受的名称、已存在的文件夹、`workspace.exclude`、`target` 或嵌套工作区内的路径，以及工作区之外的文件夹，都会在写入任何内容之前在对话框中被拒绝。如果工作区 `Cargo.toml` 有未保存的修改，请先保存。没有 `[workspace]` 的单个包不会提供该操作。cargo 失败时，消息会列出当前存在的内容，不会删除任何文件。
+
 ## 调试
 
 Rust 调试使用 CodeLLDB。开始调试时如果缺少 CodeLLDB，OpenIDEA 会提示安装，从 GitHub 下载 CodeLLDB 发行版到工具文件夹。cargo 运行 / 测试配置和左侧栏图标都可以调试：CodeLLDB 先用 cargo 构建目标，再启动生成的二进制文件。
