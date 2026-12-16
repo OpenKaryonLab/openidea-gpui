@@ -9948,7 +9948,14 @@ async fn lsp_console_keeps_no_contents_and_a_restart_asks_for_tracing_again() {
     // A plugin names its own method and sends its own params.
     let params = json!({ "token": "hunter2", "text": "SECRET_SNIPPET", "path": path });
     h.mgr
-        .server_request(&h.root, "mock", "custom/hunter2/SECRET_SNIPPET", Some(params), &CancellationToken::new(), Duration::from_secs(10))
+        .server_request(
+            &h.root,
+            "mock",
+            "custom/hunter2/SECRET_SNIPPET",
+            Some(params),
+            &CancellationToken::new(),
+            Duration::from_secs(10),
+        )
         .await
         .unwrap();
     assert!(hover_rows(&h, "mock").iter().any(|r| r.method == "plugin request"));
@@ -9956,7 +9963,7 @@ async fn lsp_console_keeps_no_contents_and_a_restart_asks_for_tracing_again() {
     eventually(|| h.mgr.trace(id).unwrap().log_traces == 1).await;
 
     let text = serde_json::to_string(&h.mgr.trace(id).unwrap()).unwrap();
-    for secret in ["hunter2", "SECRET_SNIPPET", "a.mk", "custom/", &h.root.to_string_lossy().into_owned()] {
+    for secret in ["hunter2", "SECRET_SNIPPET", "a.mk", "custom/", &h.root.to_string_lossy()] {
         assert!(!text.contains(secret), "{secret} leaked into {text}");
     }
 

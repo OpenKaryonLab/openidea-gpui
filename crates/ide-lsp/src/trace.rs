@@ -234,7 +234,6 @@ impl Drop for Guard<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::future::Future as _;
 
     fn on() -> Trace {
         let t = Trace::default();
@@ -297,9 +296,11 @@ mod tests {
     #[test]
     fn a_hung_shutdown_is_a_timeout() {
         let t = on();
-        let fut = std::pin::pin!(t.run_or_timeout("shutdown", std::future::pending::<Result<(), RpcError>>()));
-        let mut fut = fut;
-        assert!(fut.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())).is_pending());
+        let mut fut = Box::pin(t.run_or_timeout("shutdown", std::future::pending::<Result<(), RpcError>>()));
+        assert!(
+            std::future::Future::poll(fut.as_mut(), &mut std::task::Context::from_waker(std::task::Waker::noop()))
+                .is_pending()
+        );
         drop(fut);
         let s = t.snapshot();
         assert_eq!((s.counts.failed, s.rows[0].detail.as_deref()), (1, Some("timeout")));
