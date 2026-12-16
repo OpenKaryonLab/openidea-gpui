@@ -3328,7 +3328,7 @@ fn go_constraints_change_only_protocol_settings() {
     assert_eq!(
         defaults.settings,
         Some(json!({"analyses":{"unusedparams":true}, "buildFlags":[], "env":{}, "gofumpt":false,
-            "directoryFilters":["-**/node_modules"]}))
+            "directoryFilters":["-**/node_modules"], "hints":{"assignVariableTypes":false,"compositeLiteralFields":false,"compositeLiteralTypes":false,"constantValues":true,"functionTypeParameters":false,"ignoredError":false,"parameterNames":false,"rangeVariableTypes":false}}))
     );
     defaults.settings = original.settings.clone();
     assert_eq!(defaults, original);
@@ -3340,7 +3340,7 @@ fn go_constraints_change_only_protocol_settings() {
         configured.settings.take(),
         Some(json!({
             "analyses":{"unusedparams":true}, "buildFlags":["-tags=integration"], "env":{"GOOS":"linux"},
-            "gofumpt":false, "directoryFilters":["-**/node_modules"]
+            "gofumpt":false, "directoryFilters":["-**/node_modules"], "hints":{"assignVariableTypes":false,"compositeLiteralFields":false,"compositeLiteralTypes":false,"constantValues":true,"functionTypeParameters":false,"ignoredError":false,"parameterNames":false,"rangeVariableTypes":false}
         }))
     );
     configured.settings = original.settings.clone();
@@ -3363,7 +3363,7 @@ fn go_empty_constraints_preserve_explicit_server_defaults() {
     assert_eq!(
         cfg.settings,
         Some(json!({
-            "buildFlags":["-tags=legacy"], "env":{"GOPROXY":"direct"}, "gofumpt":true, "directoryFilters":["-vendor"]
+            "buildFlags":["-tags=legacy"], "env":{"GOPROXY":"direct"}, "gofumpt":true, "directoryFilters":["-vendor"], "hints":{"assignVariableTypes":false,"compositeLiteralFields":false,"compositeLiteralTypes":false,"constantValues":true,"functionTypeParameters":false,"ignoredError":false,"parameterNames":false,"rangeVariableTypes":false}
         }))
     );
 }
