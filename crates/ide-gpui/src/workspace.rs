@@ -35,7 +35,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use ide_core::{IdeEvent, Pos};
 use ide_host::ops;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
@@ -374,6 +374,8 @@ pub struct Workspace {
     http_pending: Option<crate::httpclient::Source>,
     /// A notebook the editor area was asked to open; it opens in the next frame, which has a window.
     notebook_pending: Option<PathBuf>,
+    /// Ids of the script configurations whose start waits for their Node.js version.
+    scripts_waiting: HashSet<String>,
     http_choose_pending: bool,
     /// The pick list of New Scratch File, Run Anything and New from Template.
     chooser: Entity<crate::chooser::Chooser>,
@@ -747,13 +749,12 @@ impl Workspace {
                 }
                 TreeEvent::Run(config) => {
                     let config = this.listed(config, cx);
-                    this.run_config(config, cx)
+                    this.when_node_known(config, ToolId::Run, cx, |this, config, cx| this.run_config(config, cx))
                 }
                 TreeEvent::GoModule(op, path) => this.go_module(*op, path.clone(), window, cx),
                 TreeEvent::Debug(config) => {
-                    let debugger = this.debugger.clone();
                     let config = this.listed(config, cx);
-                    cx.defer(move |cx| debugger.update(cx, |d, cx| d.start_with(Some(config), cx)));
+                    this.when_node_known(config, ToolId::Debug, cx, Self::debug_config)
                 }
                 TreeEvent::SwiftPackage(operation, path) => this.swift_package(*operation, Some(path.clone()), cx),
                 TreeEvent::XcodeContainer { path, delete_derived_data } => {
@@ -978,10 +979,8 @@ impl Workspace {
                     }
                     AreaEvent::Notebook(path) => this.notebook_pending = Some(path.clone()),
                     AreaEvent::Run(config) => {
-                        let run = this.run_bar.read(cx).run().clone();
-                        this.show_tool(ToolId::Run, cx);
                         let config = this.listed(config, cx);
-                        cx.defer(move |cx| run.update(cx, |r, cx| r.start(config, cx)));
+                        this.when_node_known(config, ToolId::Run, cx, |this, config, cx| this.run_config(config, cx))
                     }
                     AreaEvent::Coverage(config) => {
                         let config = (**config).clone();
@@ -992,9 +991,8 @@ impl Workspace {
                         crate::profiler::run(this, config, ide_profiler::ProfileMode::Cpu, cx);
                     }
                     AreaEvent::Debug(config) => {
-                        let debugger = this.debugger.clone();
                         let config = this.listed(config, cx);
-                        cx.defer(move |cx| debugger.update(cx, |d, cx| d.start_with(Some(config), cx)));
+                        this.when_node_known(config, ToolId::Debug, cx, Self::debug_config)
                     }
                     AreaEvent::DartSaved(path) => {
                         if this.backend.effective().debugger.flutter_hot_reload_on_save
@@ -1059,6 +1057,7 @@ impl Workspace {
             http_subscribed: None,
             http_pending: None,
             notebook_pending: None,
+            scripts_waiting: HashSet::new(),
             http_choose_pending: false,
             search_panel: search_panel.clone(),
             double_shift: Default::default(),
@@ -2478,6 +2477,45 @@ impl Workspace {
         let run = self.run_bar.read(cx).run().clone();
         self.show_tool(ToolId::Run, cx);
         cx.defer(move |cx| run.update(cx, |r, cx| r.start(config, cx)));
+    }
+
+    fn debug_config(&mut self, config: ide_run::RunConfig, cx: &mut Context<Self>) {
+        let debugger = self.debugger.clone();
+        cx.defer(move |cx| debugger.update(cx, |d, cx| d.start_with(Some(config), cx)));
+    }
+
+    /// Continues with `config`, a TypeScript script that was built before the Node.js of its folder answered (the
+    /// project was only just trusted) rebuilt once it has: `npx tsx` would ask to install a package nobody sees.
+    /// `tool` shows meanwhile; a second start of the same configuration is ignored until the first one goes on.
+    fn when_node_known(
+        &mut self,
+        config: ide_run::RunConfig,
+        tool: ToolId,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, ide_run::RunConfig, &mut Context<Self>) + 'static,
+    ) {
+        let interpreter = crate::targets::trusted_node_interpreter(&self.backend);
+        let Some(interpreter) = interpreter.filter(|_| crate::targets::awaits_node_version(&config)) else {
+            return then(self, config, cx);
+        };
+        if !self.scripts_waiting.insert(config.id.clone()) {
+            return;
+        }
+        self.show_tool(tool, cx);
+        let root = self.project.as_ref().map(|p| p.root.clone());
+        let id = config.id.clone();
+        cx.spawn(async move |this, cx| {
+            let config =
+                cx.background_spawn(async move { crate::targets::with_node_version(config, interpreter) }).await;
+            this.update(cx, |this, cx| {
+                this.scripts_waiting.remove(&id);
+                if this.project.as_ref().map(|p| &p.root) == root.as_ref() {
+                    then(this, config, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Go Generate File / Package on the active editor's file.
