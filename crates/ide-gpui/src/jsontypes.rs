@@ -816,7 +816,7 @@ fn ends_at_semicolon(head: &str) -> bool {
 /// after the line where the first top-level item closing on or after that line closes (or the end of the text).
 fn item_end(text: &str, line_start: usize) -> (bool, usize) {
     let eol = |i: usize| text[i..].find('\n').map_or(text.len(), |n| i + n + 1);
-    let (mut top, mut decided, mut last_end, mut end) = (false, false, 0, None);
+    let (mut top, mut decided, mut last_end, mut end, mut started) = (false, false, 0, None, false);
     let depth = scan(text, |ev| match ev {
         Ev::Skip { start, end } => {
             if !decided && start < line_start && end > line_start {
@@ -826,8 +826,9 @@ fn item_end(text: &str, line_start: usize) -> (bool, usize) {
         }
         Ev::Code { i, byte, depth } => {
             if !decided && i >= line_start {
-                (decided, top) = (true, depth == 0);
+                (decided, top) = (true, depth == 0 && !started);
             }
+            started |= i < line_start && !byte.is_ascii_whitespace();
             let closes =
                 byte == b';' && depth == 0 || byte == b'}' && depth == 1 && !ends_at_semicolon(&text[last_end..i]);
             if closes && i >= line_start {
@@ -835,13 +836,13 @@ fn item_end(text: &str, line_start: usize) -> (bool, usize) {
                 return true;
             }
             if closes {
-                last_end = i + 1;
+                (last_end, started) = (i + 1, false);
             }
             false
         }
     });
     if !decided {
-        top = depth == 0 && line_start >= text.len();
+        top = depth == 0 && !started && line_start >= text.len();
     }
     (top, end.unwrap_or(text.len()))
 }
@@ -1057,6 +1058,53 @@ mod tests {
         assert_eq!(out, "const S: &str = \"a\n\nb\";\n\nstruct T {}\n\nfn z() {}\n");
         let text = "mod m {\n\n}\nfn z() {}\n";
         assert_eq!(placed_at(text, 8, "struct T {}\n"), "mod m {\n\n}\n\nstruct T {}\n\nfn z() {}\n");
+    }
+
+    #[test]
+    fn the_block_goes_between_items_wherever_the_caret_is() {
+        let raw = "const J: &str = r#\"\n{\"a\": [1,\n2]}\n\"#;\nfn z() {}\n";
+        let cases = [
+            raw,
+            "fn f() {\n    let j = r#\"\n{\"a\": 1}\n\n\"#;\n    g(j);\n}\nfn z() {}\n",
+            "const J: &str = \"{\n  \\\"a\\\": 1\n}\";\nfn z() {}\n",
+            "fn f() {\n    let v = a\n        .b()\n        .c();\n    d(v);\n}\nfn z() {}\n",
+            "const N: usize = [1, 2]\n    .len();\nfn z() {}\n",
+            "const N: usize = [1, 2]\n\n    .len();\nfn z() {}\n",
+            "fn f() {\n    one();\n\n    two();\n}\nfn z() {}\n",
+            "/* a\n\n b */\nfn z() {}\n/* c\n d */\n",
+            "#[derive(Debug)]\nstruct A {\n    x: u8,\n}\nfn z() {}\n",
+            "#[derive(Debug)]\n#[allow(x)]\nstruct A;\nfn z() {}",
+            "#[derive(Debug)]\n\nstruct A;\nfn z() {}\n",
+            "fn a() {}\n",
+            "fn a() {}",
+            "",
+            "\n\nfn a() {}\n\n",
+        ];
+        fn attrs(f: &syn::File) -> usize {
+            f.items
+                .iter()
+                .map(|i| match i {
+                    syn::Item::Struct(s) if s.ident != "Gen" => s.attrs.len(),
+                    syn::Item::Fn(f) => f.attrs.len(),
+                    _ => 0,
+                })
+                .sum()
+        }
+        let mut bad = Vec::new();
+        for text in cases {
+            let first = syn::parse_file(text).unwrap();
+            for caret in (0..=text.len()).filter(|c| text.is_char_boundary(*c)) {
+                let out = placed_at(text, caret, "struct Gen {}\n");
+                let ok = syn::parse_file(&out).is_ok_and(|file| {
+                    let gen_count = file.items.iter().filter(|i| matches!(i, syn::Item::Struct(s) if s.ident == "Gen"));
+                    gen_count.count() == 1 && file.items.len() == first.items.len() + 1 && attrs(&file) == attrs(&first)
+                });
+                if !ok {
+                    bad.push(format!("caret {caret} of {text:?}: {out:?}"));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 
     #[test]
