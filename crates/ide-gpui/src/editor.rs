@@ -838,7 +838,13 @@ impl DocView {
                 this.update_in(cx, |this, window, cx| done(this, value, window, cx)).ok();
             }
             Err(e) => {
-                this.update(cx, |this, cx| this.say(Level::Error, e.to_string(), cx)).ok();
+                this.update(cx, |this, cx| {
+                    if let Some(card) = this.sig.as_mut() {
+                        card.busy = false;
+                    }
+                    this.say(Level::Error, e.to_string(), cx)
+                })
+                .ok();
             }
         })
         .detach();

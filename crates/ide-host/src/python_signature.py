@@ -508,7 +508,7 @@ def passes_class(func):
     return isinstance(value, ast.Attribute) and value.attr == "__class__"
 
 
-def read_sites(project, req, names, ctor):
+def read_sites(project, req, names, ctor, fam):
     """The references a type-aware server reported, read before anything is renamed. Only those
     naming the function (or its class, or an import alias of either) count. Calls are kept by their
     position among the file's calls, which renames don't move."""
@@ -522,24 +522,18 @@ def read_sites(project, req, names, ctor):
             tree = ast.parse(src.text)
         except SyntaxError:
             continue
-        aliases = {}
-        for node in ast.walk(tree):
-            if isinstance(node, (ast.Import, ast.ImportFrom)):
-                for a in node.names:
-                    if a.asname and a.name.split(".")[-1] in names:
-                        aliases[a.asname] = a.name.split(".")[-1]
+        aliases = alias_map(tree)
         every = calls_of(tree)
         by_end = {src.span(c.func)[1]: i for i, c in enumerate(every)}
         uses = value_uses(src, tree)
-        _, inherit, family = ctor_family(tree, ctor)
-        parents = parent_map(tree) if family else {}
+        parents = parent_map(tree) if fam.all else {}
         for site in found:
             begin = src.pos(site["line"], site["col"])
             end = begin + site["len"]
             word = src.text[begin:end]
             target = aliases.get(word, word)
             holder = enclosing(every[by_end[end]], parents, ast.ClassDef) if word == "cls" and end in by_end else None
-            if target in inherit or (holder is not None and holder.name in family):
+            if ctor and (target in fam.ctor or (holder is not None and holder.name in fam.all)):
                 target = ctor  # constructs through the class's `__init__`
             if target not in names:
                 continue
@@ -561,10 +555,16 @@ def callee_name(func):
     return getattr(func, "attr", getattr(func, "id", None))
 
 
-def import_aliases(tree, wanted):
+def base_name(base):
+    """The class a base expression names: `Repo[User]` is `Repo`."""
+    return callee_name(base.value if isinstance(base, ast.Subscript) else base)
+
+
+def alias_map(tree):
+    """`from m import Base as B` -> {"B": "Base"}."""
     return {
-        a.asname for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom))
-        for a in n.names if a.asname and a.name.split(".")[-1] in wanted
+        a.asname: a.name.split(".")[-1] for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom))
+        for a in n.names if a.asname
     }
 
 
@@ -572,43 +572,76 @@ def has_init(cls):
     return any(isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == "__init__" for n in cls.body)
 
 
-def derived(tree, roots, keep):
-    """Names of the classes of this file deriving from `roots` through classes `keep` accepts."""
-    names, grown = set(roots), True
-    while grown:
-        grown = False
+def class_table(trees):
+    """(name, base names, has its own `__init__`) of every class of the parsed files, import aliases resolved."""
+    table = []
+    for tree in trees:
+        aliases = alias_map(tree)
         for c in ast.walk(tree):
-            if isinstance(c, ast.ClassDef) and c.name not in names and keep(c) and any(callee_name(b) in names for b in c.bases):
-                names.add(c.name)
-                grown = True
-    return names - set(roots)
+            if isinstance(c, ast.ClassDef):
+                bases = [base_name(b) for b in c.bases]
+                table.append((c.name, [aliases.get(b, b) for b in bases], has_init(c)))
+    return table
 
 
-def ctor_family(tree, ctor):
-    """(names of the class, subclasses that inherit its `__init__`, all its subclasses)."""
-    roots = ({ctor} | import_aliases(tree, {ctor})) if ctor else set()
-    return roots, derived(tree, roots, lambda c: not has_init(c)), derived(tree, roots, lambda c: True) | roots
+def project_trees(project):
+    trees = []
+    for resource in project.get_python_files():
+        try:
+            trees.append(ast.parse(resource.read()))
+        except (SyntaxError, ValueError, RopeError):
+            pass
+    return trees
 
 
-def candidate_calls(tree, name, ctor):
+class Family:
+    """The class being changed and everything that derives from it, anywhere in the project, by name.
+    `ctor`: those whose constructor is the class's own `__init__`. `related`: also the bases, which
+    may stand for it."""
+
+    def __init__(self, table, root, ancestors=()):
+        self.root = root
+        self.all = self.grow(table, root, False)
+        self.ctor = self.grow(table, root, True)
+        self.related = self.all | set(ancestors)
+
+    @staticmethod
+    def grow(table, root, inherit_only):
+        names, grown = ({root} if root else set()), True
+        while grown:
+            grown = False
+            for name, bases, init in table:
+                if name not in names and not (inherit_only and init) and any(b in names for b in bases):
+                    names.add(name)
+                    grown = True
+        return names
+
+
+def candidate_calls(tree, names, init, fam):
     """Calls that may be calls of the function: named like it or like an import alias of it. For a
-    constructor change (`name` is `__init__`): `Class(...)`, the subclasses without their own
-    `__init__`, `cls(...)` inside the class and its subclasses, and `X.__init__(...)`."""
-    out, parents = [], parent_map(tree)
-    roots, inherit, family = ctor_family(tree, ctor)
-    names = {name} | import_aliases(tree, {name})
+    constructor change: the class and the subclasses that inherit its `__init__`, `cls(...)`,
+    `self.__class__(...)` and `type(self)(...)` inside the family, `Base.__init__(...)`, and
+    `super().__init__(...)` in the subclasses."""
+    out, parents, aliases = [], parent_map(tree), alias_map(tree)
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
-        callee = callee_name(node.func)
-        if name == "__init__":
-            holder = enclosing(node, parents, ast.ClassDef) if callee == "cls" and isinstance(node.func, ast.Name) else None
-            hit = (
-                callee in roots or callee in inherit or (callee == "__init__" and isinstance(node.func, ast.Attribute))
-                or (holder is not None and holder.name in family)
-            )
+        func = node.func
+        callee = callee_name(func)
+        real = aliases.get(callee, callee)
+        if init:
+            holder = enclosing(node, parents, ast.ClassDef)
+            inside = holder is not None and holder.name in fam.all
+            hit = isinstance(func, (ast.Name, ast.Attribute)) and real in fam.ctor
+            hit = hit or (isinstance(func, ast.Name) and func.id == "cls" and inside)
+            hit = hit or (isinstance(func, ast.Attribute) and func.attr == "__class__" and inside)
+            hit = hit or (isinstance(func, ast.Call) and callee_name(func.func) == "type" and inside)
+            if isinstance(func, ast.Attribute) and func.attr == "__init__":
+                owner = func.value
+                hit = hit or (is_super_call(owner) and inside and holder.name != fam.root)
+                hit = hit or aliases.get(callee_name(owner), callee_name(owner)) in fam.ctor
         else:
-            hit = callee in names
+            hit = real in names
         if hit:
             out.append(node)
     return sorted(out, key=lambda n: (n.func.end_lineno, n.func.end_col_offset))
@@ -666,7 +699,7 @@ ABSTRACT = {"Protocol", "ABC", "ABCMeta"}
 
 def is_abstract_def(cls):
     """A class that may stand for any subclass: a Protocol or an ABC."""
-    names = [callee_name(b) for b in cls.bases] + [callee_name(k.value) for k in cls.keywords if k.arg == "metaclass"]
+    names = [base_name(b) for b in cls.bases] + [callee_name(k.value) for k in cls.keywords if k.arg == "metaclass"]
     return any(n in ABSTRACT for n in names)
 
 
@@ -708,9 +741,22 @@ def lineage(cls, seen=None):
     return seen
 
 
+def unrelated(cls, related):
+    """Proof that a receiver of rope class `cls` is not the family: every class it derives from is
+    resolved, and none is related to the family or a Protocol/ABC. Builtin bases prove it."""
+    for c in lineage(cls):
+        try:
+            node = c.get_ast()
+        except AttributeError:
+            continue
+        if node.name in related or is_abstract_def(node) or len(c.get_superclasses()) != len(node.bases):
+            return False
+    return True
+
+
 def other_function(project, module, src, parents, node, changing, related):
-    """Whether rope can tie the call to a function or class that is not being changed. Whatever
-    could still reach the function (its class, a base, a subclass, a Protocol) is no proof."""
+    """Whether rope can tie the call to a function or class that is not being changed, through a
+    receiver that cannot be the family."""
     kinds = tuple(getattr(pyobjects, n) for n in ("PyFunction", "PyClass", "AbstractFunction", "AbstractClass") if hasattr(pyobjects, n))
     func = node.func
     try:
@@ -720,21 +766,22 @@ def other_function(project, module, src, parents, node, changing, related):
             init = class_attribute(obj, "__init__")
             return key_of(init if init is not None else obj) not in changing
         if isinstance(obj, kinds):
-            return key_of(obj) not in changing
+            owner = getattr(obj, "parent", None)
+            return key_of(obj) not in changing and not (isinstance(owner, pyobjects.PyClass) and not unrelated(owner, related))
         if not isinstance(func, ast.Attribute):
             return False
         receiver, found = func.value, None
         if is_super_call(receiver):
             cls = enclosing(node, parents, ast.ClassDef)
             for base in cls.bases if cls else []:
-                owner = as_class(project, module, src, base)
+                owner = as_class(project, module, src, base.value if isinstance(base, ast.Subscript) else base)
                 found = owner and class_attribute(owner, func.attr)
                 if found is not None:
                     break
         elif isinstance(receiver, ast.Name):
             annotation = receiver_annotation(receiver.id, node, parents)
             owner = as_class(project, module, src, annotation) if isinstance(annotation, (ast.Name, ast.Attribute)) else None
-            if owner is None or key_of(owner) in related or any(is_abstract_def(c.get_ast()) for c in lineage(owner)):
+            if owner is None or not unrelated(owner, related):
                 return False
             found = class_attribute(owner, func.attr)
         return isinstance(found, kinds) and key_of(found) not in changing
@@ -742,21 +789,21 @@ def other_function(project, module, src, parents, node, changing, related):
         return False
 
 
-def unresolved_calls(project, resource, src, tree, found, name, ctor, changing, related):
-    """(line of the callee's name, source line) of the calls nobody resolved and rope can't tie to
-    another function."""
-    out, module, parents = [], None, None
-    for node in candidate_calls(tree, name, ctor):
+def unresolved_calls(project, resource, src, tree, found, names, init, changing, fam):
+    """(in the family, line of the callee's name, source line) of the calls nobody resolved and rope
+    can't tie to another function."""
+    out, module, parents = [], None, parent_map(tree)
+    for node in candidate_calls(tree, names, init, fam):
         if src.span(node.func)[1] in found:
             continue
         try:
             module = module or project.get_pymodule(resource)
         except Exception:
             module = None
-        parents = parents or parent_map(tree)
-        if module is None or not other_function(project, module, src, parents, node, changing, related):
+        if module is None or not other_function(project, module, src, parents, node, changing, fam.related):
+            holder = enclosing(node, parents, ast.ClassDef)
             line = node.func.end_lineno
-            out.append((line, src.lines[line - 1].strip()))
+            out.append((holder is not None and holder.name in fam.all, line, src.lines[line - 1].strip()))
     return out
 
 
@@ -916,7 +963,7 @@ def change(req):
         kinds = validate(rows, d, kind)
         if new_name != old_name:
             check_collision(res, d, new_name)
-        hierarchy = bool(spec.get("hierarchy")) and in_class
+        hierarchy = bool(spec.get("hierarchy")) and in_class and old_name != "__init__"  # constructors are not virtual
         kept = {r["originalIndex"] for r in rows}
         used = {n.id for stmt in d.node.body for n in ast.walk(stmt) if isinstance(n, ast.Name)}
         for row in d.rows:
@@ -942,28 +989,35 @@ def change(req):
 
         ctor = cs.others[0] if cs.others else None
         names = {old_name, ctor} - {None}
-        site_calls, site_values = read_sites(project, req, names, ctor)
-        # the function and, for a method, the overrides that take the same parameters
-        targets = [(path, def_line)]
-        if hierarchy and cs.is_method():
-            finder = occurrences.create_finder(project, cs.name, cs.pyname, instance=cs.primary, in_hierarchy=True)
+        cls = cs.pyname.get_object().parent if in_class else None
+        ancestors = {c.get_ast().name for c in lineage(cls) if hasattr(c, "get_ast")} if cls is not None else ()
+        fam = Family(class_table(project_trees(project)), cls.get_ast().name if cls is not None else None, ancestors)
+        site_calls, site_values = read_sites(project, req, names, ctor, fam)
+        targets = [(path, def_line)]  # the function and the overrides of the family that take the same parameters
+        renames = [(path, def_line)]  # all its overrides follow a new name
+        if hierarchy:
             for resource in project.get_python_files():
-                if old_name not in resource.read():
+                text = resource.read()
+                if old_name not in text:
                     continue
                 try:
-                    file_defs, _ = defs_by_name_offset(Src(resource.read()))
+                    tree, (file_defs, _) = ast.parse(text), defs_by_name_offset(Src(text))
                 except SyntaxError:
                     continue
-                for occ in finder.find_occurrences(resource):
-                    entry = file_defs.get(occ.get_word_range()[0]) if occ.is_defined() else None
-                    key = entry and (resource.real_path, entry[1].lineno)
-                    if entry and key not in targets and shape(entry[0]) == shape(d):
-                        targets.append(key)
-        # shortcut: overrides are known only when a rename made rope look for them
+                for c in ast.walk(tree):
+                    if not (isinstance(c, ast.ClassDef) and c.name in fam.all and c.name != fam.root):
+                        continue
+                    for stmt in c.body:
+                        entry = next((v[0] for v in file_defs.values() if v[0].node.lineno == stmt.lineno), None)
+                        if entry is None or entry.node.name != old_name:
+                            continue
+                        key = (resource.real_path, stmt.lineno)
+                        renames.append(key)
+                        if shape(entry) == shape(d):
+                            targets.append(key)
+                        else:
+                            warnings.append(f"{rel(req, key[0])}:{key[1]}: the override has a different parameter list and was not updated.")
         changing = set(targets) | class_keys(project, targets)
-        related = set()
-        if in_class:  # the class and its bases: a receiver typed as one of them may be the target
-            related = {key_of(c) for c in lineage(cs.pyname.get_object().parent)}
         project.close()
 
         def find_def(project, file, line):
@@ -971,7 +1025,7 @@ def change(req):
             defs, _ = defs_by_name_offset(Src(r.read()))
             return r, next(v for v in defs.values() if v[0].node.lineno == line)[0]
 
-        steps = [(path, def_line, None)] if new_name != old_name else []
+        steps = [(file, line, None) for file, line in renames] if new_name != old_name else []
         steps += [(file, line, one) for file, line in targets for one in renamed]
         for file, line, step in steps:
             project = open_project(req["root"])
@@ -979,7 +1033,7 @@ def change(req):
                 r, target = find_def(project, file, line)
                 if step is None:
                     rename = Rename(project, r, target.name_offset)
-                    apply_changes(rename.get_changes(new_name, in_hierarchy=hierarchy, docs=True))
+                    apply_changes(rename.get_changes(new_name, in_hierarchy=False, docs=True))
                 else:
                     i, name = step
                     row = target.rows[i]
@@ -1003,14 +1057,17 @@ def change(req):
             def add(p, start, end, text):
                 edits.setdefault(p, []).append((start, end, text))
 
-            finder = occurrences.create_finder(
-                project, cs.name, cs.pyname, instance=cs.primary, in_hierarchy=hierarchy and cs.is_method()
-            )
-            finders = [(finder, False)]
+            finders = []
+            for file, line in targets:
+                other, found_def = find_def(project, file, line)
+                own_cs = cs if (file, line) == (path, def_line) else ChangeSignature(project, other, found_def.name_offset)
+                finders.append((occurrences.create_finder(project, own_cs.name, own_cs.pyname, instance=own_cs.primary), False))
             if cs.others:
                 finders.append((occurrences.create_finder(project, cs.others[0], cs.others[1], only_calls=True), True))
             implicit_default = 0 if kind in ("function", "static") else 1
-            same_shape = shape(target)
+            own_found = False
+            es, ee, et = definition_edit(target, rows)
+            own_needed = et != target.src.text[es:ee]
             # appending parameters leaves a call through a stored reference valid; anything else may not
             reshaped = [(r["originalIndex"], k) for r, k in zip(rows, kinds)][: len(target.rows)] != [
                 (r.index, r.kind) for r in target.rows
@@ -1026,7 +1083,7 @@ def change(req):
                 used_as_value(file, line)
             for resource in project.get_python_files():
                 text = resource.read()
-                words = (cs.name, ctor or cs.name, old_name)
+                words = (cs.name, ctor or cs.name, old_name, new_name, *fam.all)
                 if not any(w in text for w in words) and resource.real_path not in site_calls:
                     continue
                 s = Src(text)
@@ -1051,9 +1108,7 @@ def change(req):
                                 continue
                             od = entry[0]
                             own = resource.real_path == path and od.node.lineno == target.node.lineno
-                            if not own and shape(od) != same_shape:
-                                warnings.append(f"{rel(req, resource.real_path)}:{od.node.lineno}: the override has a different parameter list and was not updated.")
-                                continue
+                            own_found = own_found or own
                             es, ee, et = definition_edit(od, rows if own else override_rows(rows, target, od))
                             if et != s.text[es:ee]:
                                 definitions.append((es, ee, et))
@@ -1082,10 +1137,12 @@ def change(req):
                     if new_name != old_name and callee == old_name and not is_ctor:
                         add(resource.real_path, end - len(old_name), end, new_name)
 
-                for line, text_ in unresolved_calls(project, resource, s, tree, found_calls, old_name, ctor, changing, related):
+                for inside, line, text_ in unresolved_calls(
+                    project, resource, s, tree, found_calls, {old_name, new_name}, old_name == "__init__", changing, fam
+                ):
                     message = f"{rel(req, resource.real_path)}:{line}: {text_}"
-                    if message not in unresolved:
-                        unresolved.append(message)
+                    if all(message != m for _, m in unresolved):
+                        unresolved.append((inside, message))
 
                 def render(lo, hi):
                     return splice(s.text, lo, hi, edits.get(resource.real_path, []))
@@ -1126,6 +1183,8 @@ def change(req):
                     if any(es <= a and b <= ee for a, b, _ in edits.get(resource.real_path, [])):
                         raise Refused("A default value calls the function itself; edit it by hand")
                     add(resource.real_path, es, ee, et)
+            if own_needed and not own_found:
+                raise Refused(f"Cannot find the definition of '{old_name}' to update (rope before 1.16 does not recognise `async def`)")
             files = {}
             for p, found in edits.items():
                 text = to_resource(project, p).read()
@@ -1146,7 +1205,7 @@ def change(req):
                 except SyntaxError as e:
                     raise Refused(f"The new signature would make {rel(req, p)} invalid: {e.msg} (line {e.lineno})")
                 before[p] = old
-            return {"files": files, "before": before, "warnings": warnings, "unresolved": unresolved[:UNRESOLVED_CAP], "unresolved_total": len(unresolved)}
+            return {"files": files, "before": before, "warnings": warnings, "unresolved": [m for _, m in sorted(unresolved, key=lambda u: not u[0])][:UNRESOLVED_CAP], "unresolved_total": len(unresolved)}
         finally:
             project.close()
     finally:

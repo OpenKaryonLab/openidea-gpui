@@ -559,6 +559,39 @@ fn enter_on_a_focused_preview_button_does_not_apply_the_edit(cx: &mut TestAppCon
     assert!(!own, "tab moved the focus to a button");
     rig.cx.simulate_keystrokes("enter");
     rig.cx.run_until_parked();
+    let (busy, preview) = view.read_with(&rig.cx, |v, _| {
+        let card = v.sig.as_ref().unwrap();
+        (card.busy, card.preview.is_some())
+    });
+    assert!(!busy && preview, "enter on a button did not start the apply");
     assert_eq!(std::fs::read_to_string(&b).unwrap(), "let value = 2;\n");
-    assert_eq!(view.read_with(&rig.cx, |v, cx| v.text(cx)), "let value = 1;\n");
+}
+
+#[gpui_kit::test]
+fn a_failed_apply_gives_the_card_back_to_the_user(cx: &mut TestAppContext) {
+    let (mut rig, _) = rig_fake(cx, &[("a.fk", b"let value = 1;\n"), ("b.fk", b"let value = 2;\n")]);
+    rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
+    let (a, b) = (rig.project().join("a.fk"), rig.project().join("b.fk"));
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(a.clone(), None, window, cx)));
+    let ws = rig.ws.clone();
+    rig.until("the tab", |cx| ws.read_with(cx, |w, cx| w.editors().read(cx).tabs().len() == 1));
+    rig.cx.run_until_parked();
+    let view = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+
+    show_preview(&mut rig, &view, rename_edit(&[(a.as_path(), "total"), (b.as_path(), "total")]), &[]);
+    let (backend, root) = (rig.ws.read_with(&rig.cx, |w, _| w.backend().clone()), rig.project());
+    let revoked = rig.cx.update(|_, cx| {
+        backend.call(cx, move |host, _| async move {
+            ide_host::ops::project::project_trust_set(&host, root, false, false).await
+        })
+    });
+    rig.cx.update(|_, cx| cx.spawn(async move |_| drop(revoked.await)).detach());
+    let (host, window) = rig.ws.read_with(&rig.cx, |w, _| (w.backend().host.clone(), w.backend().window.clone()));
+    rig.until("trust revoked", move |_| host.project(&window).is_ok_and(|p| !p.is_trusted()));
+    click(&mut rig, "py-apply");
+    let v = view.clone();
+    rig.until("the card to be free", move |cx| v.read_with(cx, |v, _| v.sig.as_ref().is_some_and(|c| !c.busy)));
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "let value = 2;\n");
+    rig.cx.simulate_keystrokes("escape");
+    assert!(view.read_with(&rig.cx, |v, _| v.sig.is_none()), "escape closes the card");
 }

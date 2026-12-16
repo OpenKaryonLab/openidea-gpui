@@ -470,7 +470,7 @@ fn constructors_are_changed_from_the_class_or_the_init_and_subclasses_through_su
     let files = [
         (
             "m.py",
-            "class Base:\n    def __init__(self, a, b=1):\n        self.a = a\n\n\nclass Child(Base):\n    def __init__(self, a, b=1):\n        super().__init__(a, b)\n\n\nBase(1, b=2)\nBase(3)\n",
+            "class Base:\n    def __init__(self, a, b=1):\n        self.a = a\n\n\nclass Child(Base):\n    def __init__(self, a, b=1):\n        super().__init__(a, b)\n\n\nBase(1, b=2)\nBase(3)\nChild(7, 8)\n",
         ),
         ("__init__.py", "from m import Base\n"),
         ("u.py", "from . import Base\n\nBase(5, 6)\n"),
@@ -478,7 +478,7 @@ fn constructors_are_changed_from_the_class_or_the_init_and_subclasses_through_su
     let expect: &[(&str, &str)] = &[
         (
             "m.py",
-            "class Base:\n    def __init__(self, b=1, a=0):\n        self.a = a\n\n\nclass Child(Base):\n    def __init__(self, b=1, a=0):\n        super().__init__(b, a)\n\n\nBase(b=2, a=1)\nBase(a=3)\n",
+            "class Base:\n    def __init__(self, b=1, a=0):\n        self.a = a\n\n\nclass Child(Base):\n    def __init__(self, a, b=1):\n        super().__init__(b, a)\n\n\nBase(b=2, a=1)\nBase(a=3)\nChild(7, 8)\n",
         ),
         ("u.py", "from . import Base\n\nBase(6, 5)\n"),
     ];
@@ -908,13 +908,19 @@ class C(B):
         B(1)
         print(B)
 """
+def family(*trees, root=None):
+    return ns["Family"](ns["class_table"](trees), root)
+def found(tree, name, root=None, *more):
+    fam = family(tree, *more, root=root)
+    return [n for n in ns["candidate_calls"](tree, {name}, name == "__init__", fam)]
+def lines(tree, name, root=None, *more):
+    return [n.func.end_lineno for n in found(tree, name, root, *more)]
+
 tree = ast.parse(src)
-def lines(name, ctor=None):
-    return [n.func.end_lineno for n in ns["candidate_calls"](tree, name, ctor)]
-assert lines("run") == [9, 10, 11, 13], lines("run")
-assert lines("__init__", "B") == [7, 12, 14], lines("__init__", "B")
+assert lines(tree, "run") == [9, 10, 11, 13], lines(tree, "run")
+assert lines(tree, "__init__", "B") == [7, 12, 14], lines(tree, "__init__", "B")
 parents = ns["parent_map"](tree)
-calls = {n.func.end_lineno: n for n in ns["candidate_calls"](tree, "run", None)}
+calls = {n.func.end_lineno: n for n in found(tree, "run")}
 assert ns["is_super_call"](calls[9].func.value) and not ns["is_super_call"](calls[10].func.value)
 assert ns["enclosing"](calls[9], parents, ast.ClassDef).name == "C"
 assert ast.unparse(ns["receiver_annotation"]("o", calls[10], parents)) == "B"
@@ -941,16 +947,61 @@ def f(o: Base, p: Base, q: Base, w: Base):
     def inner(w): w.run(5)
 """
 tree2 = ast.parse(src2)
-def lines2(name, ctor=None):
-    return [n.func.end_lineno for n in ns["candidate_calls"](tree2, name, ctor)]
-assert lines2("__init__", "Base") == [6, 9, 11, 11, 11], lines2("__init__", "Base")
-assert lines2("Job") == [11], "an import alias"
-assert lines2("run") == [12, 14, 16, 17, 18, 19], lines2("run")
+assert lines(tree2, "__init__", "Base") == [6, 9, 11, 11, 11], lines(tree2, "__init__", "Base")
+assert lines(tree2, "Job") == [11], "an import alias"
+assert lines(tree2, "run") == [12, 14, 16, 17, 18, 19], lines(tree2, "run")
 parents2 = ns["parent_map"](tree2)
-by_line = {n.func.end_lineno: n for n in ns["candidate_calls"](tree2, "run", None)}
+by_line = {n.func.end_lineno: n for n in found(tree2, "run")}
 assert ast.unparse(ns["receiver_annotation"]("o", by_line[14], parents2)) == "Base"
 for line, name in [(16, "p"), (17, "q"), (18, "w"), (19, "w")]:
     assert ns["receiver_annotation"](name, by_line[line], parents2) is None, (line, name)
+
+# one family over two files: subscripted bases, import aliases, constructors that are not virtual
+lib = ast.parse("""
+class Repo(Generic[T]):
+    def __init__(self, x): pass
+class UserRepo(Repo[User]): pass
+class Own(Repo[int]):
+    def __init__(self, x): super().__init__(x)
+class E1(Exception):
+    def __init__(self, x): super().__init__(x)
+class Plain(object):
+    def __init__(self, x): self.x = type(self)(x)
+Plain(1); E1(2); UserRepo(3); Own(4); Repo(5)
+""")
+use = ast.parse("""
+from lib import UserRepo as UR
+class Deep(UR):
+    def clone(self): return self.__class__(1)
+    def __init__(self): super().__init__(0)
+class Stranger:
+    def __init__(self): super().__init__(0)
+UR(6); Deep(7)
+""")
+fam = family(lib, use, root="Repo")
+assert fam.all == {"Repo", "UserRepo", "Own", "Deep"} and fam.ctor == {"Repo", "UserRepo"}, (fam.all, fam.ctor)
+assert lines(lib, "__init__", "Repo", use) == [6, 11, 11], lines(lib, "__init__", "Repo", use)
+assert lines(use, "__init__", "Repo", lib) == [4, 5, 8], lines(use, "__init__", "Repo", lib)
+
+# receivers: only a fully resolved class that cannot be the family proves another function
+class Fake:
+    def __init__(self, source=None, bases=()):
+        self.node = ast.parse(source).body[0] if source else None
+        self.bases = list(bases)
+    def get_ast(self):
+        return self.node
+    def get_superclasses(self):
+        return self.bases
+class Builtin:
+    def get_superclasses(self):
+        return []
+obj = Fake("class Plain(object): pass", [Builtin()])
+assert ns["unrelated"](obj, {"Repo"})
+assert ns["unrelated"](Fake("class E(Exception): pass", [Builtin()]), {"Repo"})
+assert not ns["unrelated"](Fake("class Plain(Repo): pass", [Fake("class Repo: pass")]), {"Repo"}), "a subclass"
+assert not ns["unrelated"](Fake("class Runner(Protocol): pass", [Builtin()]), {"Repo"}), "a Protocol"
+assert not ns["unrelated"](Fake("class Meta(metaclass=ABCMeta): pass"), {"Repo"}), "an ABC"
+assert not ns["unrelated"](Fake("class P(Plain[int]): pass", []), {"Repo"}), "a base rope cannot follow"
 "#;
 
 #[test]
@@ -970,5 +1021,102 @@ fn calls_through_a_subclass_a_receiver_of_the_hierarchy_or_a_protocol_stay_liste
     let done = Project::new(&files).change_all(&c).unwrap();
     for line in ["use.py:10: o.run(1, 2)", "use.py:11: p.run(3, 4)", "use.py:12: q.run(5, 6)"] {
         assert!(done.unresolved.iter().any(|u| u == line), "{line}: {:?}", done.unresolved);
+    }
+}
+
+#[test]
+#[ignore = "needs rope"]
+fn constructors_are_not_virtual_and_unrelated_classes_with_the_same_shape_stay() {
+    let files = [(
+        "m.py",
+        "class Base:\n    def __init__(self, a, b=1):\n        pass\n\n\nclass Own(Base):\n    def __init__(self, a, b=1):\n        super().__init__(a, b)\n\n\nclass A(object):\n    def __init__(self, a, b=1):\n        pass\n\n\nclass E1(Exception):\n    def __init__(self, a, b=1):\n        pass\n\n\nBase(1, 2)\nOwn(1, 2)\nA(1, 2)\nE1(1, 2)\n",
+    )];
+    let mut c = change(
+        "m.py",
+        "def __init__(self, a, b=1):",
+        "__init__",
+        "__init__",
+        vec![("self", "", 0), ("b", "1", 2), ("a", "", 1)],
+    );
+    c.sites = vec![("m.py", "super().__init__(a, b)", "__init__(")];
+    let (changed, _) = Project::new(&files).change(&c).unwrap();
+    let text = &changed["m.py"];
+    assert!(text.contains("Base(2, 1)") || text.contains("Base(b=2, a=1)"), "{text}");
+    for stays in [
+        "class Own(Base):\n    def __init__(self, a, b=1):",
+        "class A(object):\n    def __init__(self, a, b=1):",
+        "class E1(Exception):\n    def __init__(self, a, b=1):",
+        "Own(1, 2)",
+        "A(1, 2)",
+        "E1(1, 2)",
+    ] {
+        assert!(text.contains(stays), "{stays}\n{text}");
+    }
+}
+
+#[test]
+#[ignore = "needs rope"]
+fn a_subclass_with_a_subscripted_base_called_through_an_alias_in_another_file_is_listed() {
+    let files = [
+        ("a.py", "class Base:\n    def __init__(self, a, b):\n        pass\n\n\nclass Sub(Base[int]):\n    pass\n"),
+        ("b.py", "from a import Sub as S\n\nS(1, 2)\n"),
+        ("c.py", "class Other:\n    def __init__(self, a, b):\n        pass\n\n\nOther(1, 2)\n"),
+    ];
+    let c = change(
+        "a.py",
+        "def __init__(self, a, b)",
+        "__init__",
+        "__init__",
+        vec![("self", "", 0), ("b", "", 2), ("a", "", 1)],
+    );
+    let done = Project::new(&files).change_all(&c).unwrap();
+    assert!(done.unresolved.iter().any(|u| u == "b.py:3: S(1, 2)"), "{:?}", done.unresolved);
+    assert!(
+        !done.files.contains_key("c.py") && done.unresolved.iter().all(|u| !u.starts_with("c.py")),
+        "{:?}",
+        done.unresolved
+    );
+}
+
+#[test]
+#[ignore = "needs rope"]
+fn a_receiver_typed_as_a_protocol_is_listed_and_one_typed_as_an_unrelated_class_is_not() {
+    let files = [
+        ("lib.py", "class Job:\n    def run(self, a, b):\n        return a\n"),
+        (
+            "use.py",
+            "from typing import Protocol\nfrom lib import Job\n\n\nclass Runner(Protocol):\n    def run(self, a, b): ...\n\n\nclass Plain(dict):\n    def run(self, a, b):\n        return b\n\n\ndef go(make, other):\n    o: Runner = make()\n    o.run(3, 4)\n    p: Plain = other()\n    p.run(5, 6)\n",
+        ),
+    ];
+    let c = change("lib.py", "def run(self, a", "run", "run", vec![("self", "", 0), ("b", "", 2), ("a", "", 1)]);
+    let done = Project::new(&files).change_all(&c).unwrap();
+    assert!(done.unresolved.iter().any(|u| u == "use.py:16: o.run(3, 4)"), "{:?}", done.unresolved);
+    assert!(done.unresolved.iter().all(|u| !u.contains("p.run")), "{:?}", done.unresolved);
+}
+
+#[test]
+#[ignore = "needs rope"]
+fn a_rename_with_a_parameter_change_still_finds_the_calls_through_an_import_alias() {
+    let files = [
+        ("lib.py", "def f(a, b):\n    return a\n"),
+        ("use.py", "from lib import f as g\n\ng(1, 2)\n"),
+        ("other.py", "def g(x):\n    return x\n\n\ng(5)\n"),
+    ];
+    let c = change("lib.py", "def f(a, b)", "f(", "h", vec![("b", "", 1), ("a", "", 0)]);
+    let done = Project::new(&files).change_all(&c).unwrap();
+    let handled = done.files.get("use.py").is_some_and(|t| t.contains("g(2, 1)"))
+        || done.unresolved.iter().any(|u| u == "use.py:3: g(1, 2)");
+    assert!(handled, "{:?} {:?}", done.files, done.unresolved);
+    assert!(!done.files.contains_key("other.py") && done.unresolved.iter().all(|u| !u.starts_with("other.py")));
+}
+
+#[test]
+#[ignore = "needs rope"]
+fn an_async_definition_is_rewritten_or_the_change_is_refused() {
+    let files = [("m.py", "async def f(a, b):\n    return a\n\n\nasync def go():\n    await f(1, 2)\n")];
+    let c = change("m.py", "async def f(", "f(", "f", vec![("b", "", 1), ("a", "", 0)]);
+    match Project::new(&files).change(&c) {
+        Ok((changed, _)) => assert!(changed["m.py"].starts_with("async def f(b, a)"), "{changed:?}"),
+        Err(e) => assert!(e.contains("1.16"), "{e}"),
     }
 }

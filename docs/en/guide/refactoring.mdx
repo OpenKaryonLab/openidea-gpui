@@ -114,6 +114,6 @@ A refactoring is one undo step, even when it changed several files. After a mult
 ## Limits
 
 - Refactorings other than Rename, Safe Delete and the syntax-based fallbacks need a running language server that offers them. Check the **Language Services** widget in the status bar if one is missing.
-- Outside Java, Kotlin and Python, Change Signature appears only when the server offers a signature rewrite as a code action. In Python, a subclass constructor call (`Child()` with no `__init__` of its own) and calls through names the type checker cannot follow may not be updated; they are listed when they cannot be resolved.
+- Outside Java, Kotlin and Python, Change Signature appears only when the server offers a signature rewrite as a code action. In Python, constructors are not virtual: changing a class's `__init__` updates the calls of the class, of its subclasses without an `__init__` of their own and their `super().__init__(...)` calls, but not a subclass's own `__init__` or unrelated classes. Calls through names the type checker cannot follow may not be updated; they are listed when they cannot be resolved.
 - Kotlin's Change Signature does not change overriding functions, and Java callers of a Kotlin function are not updated.
 - There is no structural search-and-replace refactoring in this menu; see **Edit › Find › Replace Structurally…** in [Inspections](/en/guide/inspections).
