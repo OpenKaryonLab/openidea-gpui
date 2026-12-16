@@ -3327,7 +3327,8 @@ fn go_constraints_change_only_protocol_settings() {
     configure_server(&mut defaults, tmp.path(), tmp.path(), &settings);
     assert_eq!(
         defaults.settings,
-        Some(json!({"analyses":{"unusedparams":true}, "buildFlags":[], "env":{}, "gofumpt":false}))
+        Some(json!({"analyses":{"unusedparams":true}, "buildFlags":[], "env":{}, "gofumpt":false,
+            "directoryFilters":["-**/node_modules"]}))
     );
     defaults.settings = original.settings.clone();
     assert_eq!(defaults, original);
@@ -3339,7 +3340,7 @@ fn go_constraints_change_only_protocol_settings() {
         configured.settings.take(),
         Some(json!({
             "analyses":{"unusedparams":true}, "buildFlags":["-tags=integration"], "env":{"GOOS":"linux"},
-            "gofumpt":false
+            "gofumpt":false, "directoryFilters":["-**/node_modules"]
         }))
     );
     configured.settings = original.settings.clone();
@@ -3355,11 +3356,16 @@ fn go_empty_constraints_preserve_explicit_server_defaults() {
     let tmp = tempfile::tempdir().unwrap();
     let mut cfg = server("gopls");
     cfg.initialization_options = Some(
-        toml::Value::try_from(json!({"buildFlags":["-tags=legacy"], "env":{"GOPROXY":"direct"}, "gofumpt":true}))
+        toml::Value::try_from(json!({"buildFlags":["-tags=legacy"], "env":{"GOPROXY":"direct"}, "gofumpt":true, "directoryFilters":["-vendor"]}))
             .unwrap(),
     );
     configure_server(&mut cfg, tmp.path(), tmp.path(), &Settings::default());
-    assert_eq!(cfg.settings, Some(json!({"buildFlags":["-tags=legacy"], "env":{"GOPROXY":"direct"}, "gofumpt":true})));
+    assert_eq!(
+        cfg.settings,
+        Some(json!({
+            "buildFlags":["-tags=legacy"], "env":{"GOPROXY":"direct"}, "gofumpt":true, "directoryFilters":["-vendor"]
+        }))
+    );
 }
 
 #[test]
@@ -3543,9 +3549,14 @@ fn gopls_leaves_out_the_templates_of_helm_charts() {
     write("deploy/api/Chart.yaml");
     write("deploy/jobs/Chart.yml");
     write("node_modules/dep/Chart.yaml");
+    write(".git/Chart.yaml");
+    // Hidden folders count; a glob character would make gopls reject the whole list.
+    write(".helm/Chart.yaml");
+    #[cfg(unix)]
+    write("odd*dir/Chart.yaml");
     assert_eq!(
         filters(&Settings::default()),
-        json!(["-**/node_modules", "-deploy/api/templates", "-deploy/jobs/templates"])
+        json!(["-**/node_modules", "-.helm/templates", "-deploy/api/templates", "-deploy/jobs/templates"])
     );
     write("Chart.yaml");
     assert!(filters(&Settings::default()).as_array().unwrap().contains(&json!("-templates")));
