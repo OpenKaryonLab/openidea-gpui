@@ -232,6 +232,8 @@ pub struct CargoPanel {
     load: Load,
     /// The workspace last loaded, while a reload runs: the selection is restored against it.
     previous: Option<CargoWorkspace>,
+    /// Show Publish Order was asked for before the project was read: it opens when the load ends.
+    publish_when_loaded: bool,
     /// The project's chosen `package/feature`s and profile (Rust settings), as last read or set here.
     features: Vec<String>,
     profile: String,
@@ -264,6 +266,7 @@ impl CargoPanel {
             focus: cx.focus_handle(),
             load: Load::Idle,
             previous: None,
+            publish_when_loaded: false,
             features: Vec::new(),
             profile: "dev".into(),
             collapsed: HashSet::new(),
@@ -284,6 +287,7 @@ impl CargoPanel {
         self.project += 1;
         self.load = Load::Idle;
         self.previous = None;
+        self.publish_when_loaded = false;
         self.lock.clear();
         self.selected = None;
         cx.notify();
@@ -328,6 +332,9 @@ impl CargoPanel {
                     }
                     Err(e) => Load::Failed(e.message),
                 };
+                if std::mem::take(&mut this.publish_when_loaded) && matches!(this.load, Load::Loaded(_)) {
+                    this.show_publish_order(cx);
+                }
                 cx.notify();
             })
             .ok();
@@ -475,11 +482,21 @@ impl CargoPanel {
         }
     }
 
-    /// Show Publish Order for the package of the selected row.
-    pub fn show_publish_order(&mut self, cx: &mut Context<Self>) {
-        let (Some(w), Some(p)) = (self.workspace(), self.selected_package()) else { return };
+    pub fn publish_pending(&self) -> bool {
+        self.publish_when_loaded
+    }
+
+    /// Show Publish Order for the package of the selected row, or the only package; false when there is none to take.
+    pub fn show_publish_order(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(w) = self.workspace() else {
+            self.publish_when_loaded = true;
+            return false;
+        };
+        let only = (w.packages.len() == 1).then_some(0);
+        let Some(p) = self.selected_package().or(only) else { return false };
         let plan = ide_sdk::cargo::publish_plan(w, p);
         cx.emit(CargoEvent::PublishOrder(w.packages[p].name.clone(), Box::new(plan)));
+        true
     }
 
     fn run_selected(&mut self, debug: bool, cx: &mut Context<Self>) {
@@ -764,10 +781,11 @@ impl Render for CargoPanel {
                 button("cargo-debug", "debug", "Debug Target", debuggable)
                     .on_click(cx.listener(|this, _, _, cx| this.run_selected(true, cx))),
             )
-            .child(
-                button("cargo-publish-order", "build-dependencies", "Show Publish Order", packaged)
-                    .on_click(cx.listener(|this, _, _, cx| this.show_publish_order(cx))),
-            )
+            .child(button("cargo-publish-order", "build-dependencies", "Show Publish Order", packaged).on_click(
+                cx.listener(|this, _, _, cx| {
+                    this.show_publish_order(cx);
+                }),
+            ))
             .child(div().flex_1())
             .child(
                 div()

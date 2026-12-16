@@ -422,6 +422,7 @@ pub struct Workspace {
     trust_dialog: Option<Entity<crate::trust::TrustedLocations>>,
     /// Show Publish Order of a Cargo package, while open.
     publish_order: Option<Entity<crate::publishorder::PublishOrder>>,
+    publish_restore: Option<FocusHandle>,
     /// Deployment Configuration, Sync with Deployed or a password question.
     deploy_dialog: Option<AnyView>,
     /// Credential prompts of `ssh`, `git` and `svn`, shown while this window is the active one.
@@ -1092,6 +1093,7 @@ impl Workspace {
             gear: None,
             trust_dialog: None,
             publish_order: None,
+            publish_restore: None,
             deploy_dialog: None,
             askpass,
             deploy_restore: None,
@@ -4036,6 +4038,8 @@ impl Workspace {
                         if let Ok(cargo) = this.panel(ToolId::Cargo).downcast::<crate::cargo::CargoPanel>() {
                             cargo.update(cx, |c, cx| c.project_changed(cx));
                         }
+                        this.publish_order = None;
+                        this.publish_restore = None;
                         this.session_root = Some(root);
                         for file in file.into_iter().chain(std::mem::take(&mut this.pending)) {
                             this.open_file(file, None, window, cx);
@@ -4250,13 +4254,16 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.publish_restore.is_none() {
+            self.publish_restore = window.focused(cx);
+        }
         let dialog = cx.new(|cx| crate::publishorder::PublishOrder::new(package, plan, window, cx));
         cx.subscribe_in(&dialog, window, |this, _, event: &crate::publishorder::PublishEvent, window, cx| {
             this.publish_order = None;
+            let restore = this.publish_restore.take();
             match event {
                 crate::publishorder::PublishEvent::Close => {
-                    if let Ok(cargo) = this.panel(ToolId::Cargo).downcast::<crate::cargo::CargoPanel>() {
-                        let focus = cargo.read(cx).focus_handle(cx);
+                    if let Some(focus) = restore {
                         window.focus(&focus, cx);
                     }
                 }
@@ -5335,9 +5342,15 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this, _: &crate::scratch::NewScratchFile, window, cx| this.new_scratch_file(window, cx)),
             )
-            .on_action(cx.listener(|this, _: &crate::cargo::ShowPublishOrder, _, cx| {
-                if let Ok(cargo) = this.panel(ToolId::Cargo).downcast::<crate::cargo::CargoPanel>() {
-                    cargo.update(cx, |c, cx| c.show_publish_order(cx));
+            .on_action(cx.listener(|this, _: &crate::cargo::ShowPublishOrder, window, cx| {
+                let Ok(cargo) = this.panel(ToolId::Cargo).downcast::<crate::cargo::CargoPanel>() else { return };
+                if !cargo.update(cx, |c, cx| c.show_publish_order(cx)) {
+                    this.show_tool(ToolId::Cargo, cx);
+                    let focus = cargo.read(cx).focus_handle(cx);
+                    window.focus(&focus, cx);
+                    if !cargo.read(cx).publish_pending() {
+                        this.notify(Level::Info, "Select a workspace member in the Cargo window", cx);
+                    }
                 }
             }))
             .on_action(cx.listener(|this, _: &crate::trust::ManageTrustedLocations, window, cx| {

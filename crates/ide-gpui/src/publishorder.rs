@@ -25,14 +25,16 @@ pub struct PublishOrder {
     plan: PublishPlan,
     selected: usize,
     focus: FocusHandle,
+    /// The list of steps: Up, Down and Enter act while it has the focus.
+    list_focus: FocusHandle,
     scroll: ScrollHandle,
 }
 
 impl PublishOrder {
     pub fn new(package: String, plan: PublishPlan, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let focus = cx.focus_handle();
-        window.focus(&focus, cx);
-        Self { package, plan, selected: 0, focus, scroll: ScrollHandle::new() }
+        let (focus, list_focus) = (cx.focus_handle(), cx.focus_handle());
+        window.focus(&list_focus, cx);
+        Self { package, plan, selected: 0, focus, list_focus, scroll: ScrollHandle::new() }
     }
 
     fn open(&mut self, at: usize, cx: &mut Context<Self>) {
@@ -42,10 +44,10 @@ impl PublishOrder {
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        let by: isize = match (event.keystroke.key.as_str(), event.keystroke.modifiers.shift) {
-            ("down", _) | ("tab", false) => 1,
-            ("up", _) | ("tab", true) => -1,
-            ("enter", _) => {
+        let by: isize = match event.keystroke.key.as_str() {
+            "down" => 1,
+            "up" => -1,
+            "enter" => {
                 cx.stop_propagation();
                 return self.open(self.selected, cx);
             }
@@ -101,7 +103,7 @@ impl Render for PublishOrder {
             .iter()
             .enumerate()
             .map(|(i, step)| {
-                let reason = if step.needed_by.is_empty() {
+                let reason = if i + 1 == self.plan.steps.len() {
                     text("Selected crate").to_string()
                 } else {
                     format!("{} {}", text("Needed by"), step.needed_by.join(", "))
@@ -183,6 +185,8 @@ impl Render for PublishOrder {
             .child(
                 div()
                     .id("publish-list")
+                    .track_focus(&self.list_focus)
+                    .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| this.on_key(e, cx)))
                     .flex()
                     .flex_col()
                     .min_h_0()
@@ -218,6 +222,5 @@ impl Render for PublishOrder {
             },
             cx,
         )
-        .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| this.on_key(e, cx)))
     }
 }

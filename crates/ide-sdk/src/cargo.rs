@@ -33,7 +33,9 @@ pub struct CargoPackage {
     /// What `default` enables.
     pub default_features: Vec<String>,
     /// `publish`: `None` for any registry, an empty list for `publish = false`, else the registries allowed.
+    #[serde(default)]
     pub publish: Option<Vec<String>>,
+    #[serde(default)]
     pub dependencies: Vec<CargoDependency>,
 }
 
@@ -50,6 +52,9 @@ pub struct CargoDependency {
     pub path: Option<PathBuf>,
     /// The index URL of a dependency from an alternate registry; `None` for crates.io or a path.
     pub registry: Option<String>,
+    /// `git+…` for a git dependency, `registry+…` for a registry one, `None` for a path.
+    #[serde(default)]
+    pub source: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, Type)]
@@ -101,6 +106,8 @@ struct MetaDependency {
     path: Option<PathBuf>,
     #[serde(default)]
     registry: Option<String>,
+    #[serde(default)]
+    source: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -110,6 +117,15 @@ struct MetaTarget {
     src_path: PathBuf,
     #[serde(default, rename = "required-features")]
     required_features: Vec<String>,
+}
+
+/// The index of crates.io, git or sparse: `registry = "crates-io"` gives its URL.
+fn is_crates_io(index: &str) -> bool {
+    let url = index.trim_start_matches("registry+").trim_end_matches('/');
+    matches!(
+        url,
+        "https://github.com/rust-lang/crates.io-index" | "sparse+https://index.crates.io" | "https://index.crates.io"
+    )
 }
 
 const LIBRARY_KINDS: [&str; 5] = ["lib", "rlib", "dylib", "cdylib", "staticlib"];
@@ -153,7 +169,8 @@ pub fn parse(json: &str) -> IdeResult<CargoWorkspace> {
                         req: d.req,
                         kind: d.kind,
                         path: d.path,
-                        registry: d.registry,
+                        registry: d.registry.filter(|r| !is_crates_io(r)),
+                        source: d.source,
                     })
                     .collect(),
             }
@@ -199,11 +216,11 @@ struct Walk<'a> {
     w: &'a CargoWorkspace,
     /// 0 unseen, 1 on the stack, 2 done.
     state: Vec<u8>,
-    stack: Vec<usize>,
     order: Vec<usize>,
     needed_by: Vec<Vec<usize>>,
     findings: Vec<Vec<Finding>>,
-    cycles: Vec<Vec<usize>>,
+    /// The local crates each crate uses.
+    uses: Vec<Vec<usize>>,
 }
 
 impl Walk<'_> {
@@ -217,9 +234,30 @@ impl Walk<'_> {
     fn visit(&mut self, i: usize) {
         let w = self.w;
         self.state[i] = 1;
-        self.stack.push(i);
+        let crates_io_only = matches!(&w.packages[i].publish, Some(l) if l.len() == 1 && l[0] == "crates-io");
         let mut edges = Vec::new();
         for d in w.packages[i].dependencies.iter().filter(|d| d.kind.as_deref() != Some("dev")) {
+            if let (Some(url), true) = (&d.registry, crates_io_only) {
+                let text = format!("publishes only to crates.io but '{}' comes from another registry ({url})", d.name);
+                self.add(i, FindingLevel::Blocker, text);
+            }
+            let git = d.source.as_deref().is_some_and(|s| s.starts_with("git+"));
+            if (d.path.is_some() || git) && d.req == "*" {
+                match &d.registry {
+                    None => {
+                        let text =
+                            format!("'{}' has no version requirement (or \"*\"), which crates.io rejects", d.name);
+                        self.add(i, FindingLevel::Blocker, text);
+                    }
+                    Some(url) => {
+                        let text = format!(
+                            "'{}' has no version requirement (or \"*\"); cannot tell offline whether {url} accepts it",
+                            d.name
+                        );
+                        self.add(i, FindingLevel::Unknown, text);
+                    }
+                }
+            }
             let Some(path) = &d.path else { continue };
             match w.packages.iter().position(|p| p.manifest.parent() == Some(path.as_path())) {
                 Some(j) => edges.push((j, d)),
@@ -234,10 +272,6 @@ impl Walk<'_> {
         edges.sort_by(|a, b| (&w.packages[a.0].name, a.0).cmp(&(&w.packages[b.0].name, b.0)));
         for (j, d) in edges {
             let to = &w.packages[j];
-            if d.req == "*" {
-                let text = format!("'{}' is a path dependency without a version requirement", to.name);
-                self.add(i, FindingLevel::Blocker, text);
-            }
             match (&d.registry, &to.publish) {
                 (None, Some(list)) if !list.is_empty() && !list.iter().any(|r| r == "crates-io") => {
                     let text =
@@ -256,19 +290,26 @@ impl Walk<'_> {
             }
             if !self.needed_by[j].contains(&i) {
                 self.needed_by[j].push(i);
+                self.uses[i].push(j);
             }
-            match self.state[j] {
-                0 => self.visit(j),
-                1 => {
-                    let at = self.stack.iter().position(|&k| k == j).unwrap_or(0);
-                    self.cycles.push(self.stack[at..].to_vec());
-                }
-                _ => {}
+            if self.state[j] == 0 {
+                self.visit(j);
             }
         }
-        self.stack.pop();
         self.state[i] = 2;
         self.order.push(i);
+    }
+
+    /// The crates `from` reaches through `uses`, itself only when it is in a cycle.
+    fn reach(&self, from: usize) -> Vec<bool> {
+        let mut seen = vec![false; self.uses.len()];
+        let mut todo = self.uses[from].clone();
+        while let Some(k) = todo.pop() {
+            if !std::mem::replace(&mut seen[k], true) {
+                todo.extend(&self.uses[k]);
+            }
+        }
+        seen
     }
 }
 
@@ -279,19 +320,19 @@ pub fn publish_plan(w: &CargoWorkspace, root: usize) -> PublishPlan {
     let mut walk = Walk {
         w,
         state: vec![0; n],
-        stack: Vec::new(),
         order: Vec::new(),
         needed_by: vec![Vec::new(); n],
         findings: vec![Vec::new(); n],
-        cycles: Vec::new(),
+        uses: vec![Vec::new(); n],
     };
     walk.visit(root);
-    for cycle in std::mem::take(&mut walk.cycles) {
-        let mut names: Vec<&str> = cycle.iter().map(|&k| w.packages[k].name.as_str()).collect();
-        names.push(names[0]);
-        let text = format!("Dependency cycle: {}", names.join(" -> "));
-        for k in cycle {
-            walk.add(k, FindingLevel::Blocker, text.clone());
+    let reach: Vec<Vec<bool>> = (0..n).map(|k| walk.reach(k)).collect();
+    for k in walk.order.clone() {
+        if reach[k][k] {
+            let mut group: Vec<&str> =
+                (0..n).filter(|&m| reach[k][m] && reach[m][k]).map(|m| w.packages[m].name.as_str()).collect();
+            group.sort();
+            walk.add(k, FindingLevel::Blocker, format!("Dependency cycle: {}", group.join(", ")));
         }
     }
     let mut position = vec![0; n];
@@ -485,7 +526,7 @@ mod tests {
             member("c", None, vec![dep("b")]),
         ]);
         assert_eq!(names(&plan), ["c", "b", "a"]);
-        let cycle = ["Dependency cycle: b -> c -> b"];
+        let cycle = ["Dependency cycle: b, c"];
         assert_eq!(texts(&plan.steps[0], FindingLevel::Blocker), cycle);
         assert_eq!(texts(&plan.steps[1], FindingLevel::Blocker), cycle);
         assert!(plan.steps[2].findings.is_empty());
@@ -508,7 +549,7 @@ mod tests {
         let plan = plan_of(vec![member("a", None, vec![bare]), member("b", None, vec![])]);
         assert_eq!(
             texts(&plan.steps[1], FindingLevel::Blocker),
-            ["'b' is a path dependency without a version requirement"]
+            ["'b' has no version requirement (or \"*\"), which crates.io rejects"]
         );
     }
 
@@ -556,5 +597,79 @@ mod tests {
         let [b, x] = &w.packages[0].dependencies[..] else { panic!("two dependencies") };
         assert_eq!((b.req.as_str(), b.kind.as_deref(), b.path.as_deref()), ("*", None, Some(Path::new("/w/b"))));
         assert_eq!((x.kind.as_deref(), x.registry.as_deref()), (Some("dev"), Some("sparse+https://r.example/index/")));
+    }
+
+    #[test]
+    fn every_crate_that_can_reach_itself_is_flagged() {
+        let plan = plan_of(vec![
+            member("a", None, vec![dep("b"), dep("c")]),
+            member("b", None, vec![dep("a")]),
+            member("c", None, vec![dep("b")]),
+        ]);
+        assert_eq!(plan.steps.len(), 3);
+        for step in &plan.steps {
+            assert_eq!(texts(step, FindingLevel::Blocker), ["Dependency cycle: a, b, c"], "{}", step.name);
+        }
+        let own = plan_of(vec![member("a", None, vec![dep("a")])]);
+        assert_eq!(texts(&own.steps[0], FindingLevel::Blocker), ["Dependency cycle: a"]);
+    }
+
+    #[test]
+    fn a_missing_version_blocks_for_a_path_outside_the_workspace_and_for_git() {
+        let outside = CargoDependency { req: "*".into(), path: Some("/elsewhere/x".into()), ..dep("x") };
+        let git = CargoDependency {
+            name: "g".into(),
+            req: "*".into(),
+            source: Some("git+https://example.com/g.git".into()),
+            ..Default::default()
+        };
+        let with_version = CargoDependency { req: "^1".into(), ..git.clone() };
+        let dev = CargoDependency { kind: Some("dev".into()), ..git.clone() };
+        let plan = plan_of(vec![member("a", None, vec![outside, git, with_version, dev])]);
+        let blockers = texts(&plan.steps[0], FindingLevel::Blocker);
+        assert_eq!(blockers.len(), 2, "{blockers:?}");
+        assert!(blockers[0].starts_with("'x' has no version") && blockers[1].starts_with("'g' has no version"));
+        assert_eq!(texts(&plan.steps[0], FindingLevel::Unknown).len(), 1, "the outside note stays");
+    }
+
+    #[test]
+    fn a_wildcard_for_another_registry_is_unknown_not_a_blocker() {
+        let url = "sparse+https://r.example/index/";
+        let bare = CargoDependency { req: "*".into(), registry: Some(url.into()), ..dep("b") };
+        let plan = plan_of(vec![member("a", None, vec![bare]), member("b", None, vec![])]);
+        assert!(texts(&plan.steps[1], FindingLevel::Blocker).is_empty());
+        assert!(texts(&plan.steps[1], FindingLevel::Unknown)[0].contains("no version requirement"));
+    }
+
+    #[test]
+    fn a_crates_io_only_crate_cannot_depend_on_another_registry() {
+        let url = "sparse+https://r.example/index/";
+        let from_reg =
+            CargoDependency { name: "x".into(), req: "^1".into(), registry: Some(url.into()), ..Default::default() };
+        let dev = CargoDependency { kind: Some("dev".into()), ..from_reg.clone() };
+        let only = |list: &[&str], deps| plan_of(vec![member("a", Some(list), deps)]);
+        let plan = only(&["crates-io"], vec![from_reg.clone(), dev.clone()]);
+        assert_eq!(
+            texts(&plan.steps[0], FindingLevel::Blocker),
+            [format!("publishes only to crates.io but 'x' comes from another registry ({url})")]
+        );
+        assert!(texts(&only(&["crates-io"], vec![dev]).steps[0], FindingLevel::Blocker).is_empty());
+        assert!(texts(&only(&["crates-io", "r"], vec![from_reg]).steps[0], FindingLevel::Blocker).is_empty());
+    }
+
+    #[test]
+    fn an_explicit_crates_io_registry_is_no_alternate_registry() {
+        let json = r#"{"packages":[
+          {"name":"a","version":"0.1.0","manifest_path":"/w/a/Cargo.toml","targets":[],"features":{},
+           "dependencies":[
+             {"name":"s","req":"^1","registry":"https://github.com/rust-lang/crates.io-index","source":"registry+https://github.com/rust-lang/crates.io-index"},
+             {"name":"t","req":"^1","registry":"sparse+https://index.crates.io/"},
+             {"name":"g","req":"*","registry":null,"source":"git+https://example.com/g.git"},
+             {"name":"o","req":"^1","registry":"sparse+https://r.example/index/"}]}],
+          "workspace_members":[],"workspace_root":"/w","target_directory":"/w/target","version":1}"#;
+        let deps = &parse(json).unwrap().packages[0].dependencies;
+        let registries: Vec<_> = deps.iter().map(|d| d.registry.as_deref()).collect();
+        assert_eq!(registries, [None, None, None, Some("sparse+https://r.example/index/")]);
+        assert_eq!(deps[2].source.as_deref(), Some("git+https://example.com/g.git"));
     }
 }
