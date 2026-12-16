@@ -1462,45 +1462,71 @@ pub fn cc_build_line(q: &Params) -> String {
     cc_line(q, cfg!(windows))
 }
 
+/// A word of a compile line: its text, and whether it is quoted strictly (a path, which may hold any character) or
+/// as the C/C++ configurations always did (the compiler and the flags, where `~` and `*` are the shell's to expand).
+type Word = (String, bool);
+
 /// `sh` runs the line, or `cmd` on Windows, whose `mkdir` has no `-p` and fails on a folder that exists.
 fn cc_line(q: &Params, windows: bool) -> String {
+    compile_line(&cc_words(q), windows, false)
+}
+
+fn cc_words(q: &Params) -> Vec<Word> {
     let file = p(q, "file").trim();
     let compiler = match p(q, "compiler").trim() {
         "" if file.ends_with(".c") => "cc",
         "" => "c++",
         compiler => compiler,
     };
-    let words = [
-        vec![compiler.to_owned(), "-g".to_owned()],
-        words(q, "flags"),
-        vec!["-o".to_owned(), cc_output(file), file.to_owned()],
+    let lax = |w: String| (w, false);
+    let strict = |w: String| (w, true);
+    [
+        vec![lax(compiler.to_owned()), lax("-g".to_owned())],
+        words(q, "flags").into_iter().map(lax).collect(),
+        vec![lax("-o".to_owned()), strict(cc_output(file)), strict(file.to_owned())],
     ]
-    .concat();
-    compile_line(&words, windows)
+    .concat()
 }
 
-/// `words` as the line that creates the run cache folder and then runs them, for `sh` or for `cmd`.
-fn compile_line(words: &[String], windows: bool) -> String {
+/// `words` as the line that creates the run cache folder and then runs them, for `sh` or for `cmd`. `legacy` quotes
+/// every word as the first versions did, to recognise a step saved then.
+fn compile_line(words: &[Word], windows: bool, legacy: bool) -> String {
     let dir = ide_sdk::locate::compile_dir().to_string_lossy().into_owned();
     if windows {
         let (compiler, args) = words.split_first().expect("the compiler");
-        let words: Vec<String> = std::iter::once(cmd_path(compiler)).chain(args.iter().map(|w| cmd_arg(w))).collect();
+        let words: Vec<String> = std::iter::once(cmd_path(&compiler.0))
+            .chain(args.iter().map(|(w, strict)| cmd_word(w, *strict && !legacy)))
+            .collect();
         return format!("(if not exist {0} mkdir {0}) && {1}", cmd_path(&dir), words.join(" "));
     }
-    let line: Vec<String> = words.iter().map(|w| sh_word(w)).collect();
-    format!("mkdir -p {} && {}", sh_word(&dir), line.join(" "))
+    let line: Vec<String> = words.iter().map(|(w, strict)| sh_arg(w, *strict && !legacy)).collect();
+    format!("mkdir -p {} && {}", sh_arg(&dir, !legacy), line.join(" "))
 }
 
-/// A word of an `sh` line: as it is when nothing in it is special to the shell, else in single quotes.
-fn sh_word(word: &str) -> String {
-    let plain = !word.is_empty() && word.chars().all(|c| c.is_ascii_alphanumeric() || "_-./:=+,@%".contains(c));
-    if plain { word.to_owned() } else { sh_quote(word) }
+/// A word of an `sh` line: `strict` quotes whatever the shell reads as its own (a leading `~/` stays); else it is
+/// quoted only where a blank or a quote needs it.
+fn sh_arg(word: &str, strict: bool) -> String {
+    if !strict {
+        return join_args(&[word.to_owned()]);
+    }
+    let (home, rest) = word.strip_prefix("~/").map_or(("", word), |rest| ("~/", rest));
+    let plain = !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphanumeric() || "_-./:=+,@%".contains(c));
+    if plain { word.to_owned() } else { format!("{home}{}", sh_quote(rest)) }
 }
 
-/// Whether `target` is a compile step `compile_line` made, however its words were quoted then.
-fn is_compile_step(target: &str) -> bool {
-    let dir = ide_sdk::locate::compile_dir().to_string_lossy().into_owned();
-    (target.starts_with("mkdir -p ") || target.starts_with("(if not exist ")) && target.contains(&dir)
+/// The compile steps a configuration of type `id` with `q` had under any earlier quoting, for either shell.
+fn step_lines(id: &str, q: &Params) -> Vec<String> {
+    let words = match id {
+        "cc" => cc_words(q),
+        "kotlin-file" => kotlin_words(q).unwrap_or_default(),
+        _ => return Vec::new(),
+    };
+    if words.is_empty() {
+        return Vec::new();
+    }
+    [(false, false), (true, false), (false, true), (true, true)]
+        .map(|(windows, legacy)| compile_line(&words, windows, legacy))
+        .to_vec()
 }
 
 /// The jar a Kotlin File configuration compiles the `.kt` file `file` into, in the run cache.
@@ -1512,14 +1538,15 @@ fn kotlin_compiler(q: &Params) -> &str {
     Some(p(q, "compiler").trim()).filter(|c| !c.is_empty()).unwrap_or("kotlinc")
 }
 
+fn kotlin_words(q: &Params) -> Option<Vec<Word>> {
+    let file = p(q, "file").trim();
+    let words = [kotlin_compiler(q), file, "-include-runtime", "-d", &kotlin_jar(file)];
+    (!file.ends_with(".kts")).then(|| words.map(|w| (w.to_owned(), true)).to_vec())
+}
+
 /// The compile step of a Kotlin File configuration: none for a `.kts` script, which `kotlinc -script` runs.
 fn kotlin_line(q: &Params, windows: bool) -> Option<String> {
-    let file = p(q, "file").trim();
-    if file.ends_with(".kts") {
-        return None;
-    }
-    let words = [kotlin_compiler(q), file, "-include-runtime", "-d", &kotlin_jar(file)].map(str::to_owned);
-    Some(compile_line(&words, windows))
+    kotlin_words(q).map(|words| compile_line(&words, windows, false))
 }
 
 /// The before launch step of a configuration of type `id` with `q`, as `windows` runs it.
@@ -1569,7 +1596,8 @@ pub fn cc_step(q: &Params, target: &str) -> String {
 }
 
 fn cc_step_for(q: &Params, target: &str, windows: bool) -> String {
-    if windows && target.starts_with("mkdir -p ") && is_compile_step(target) {
+    let saved_for_sh = |legacy| compile_line(&cc_words(q), false, legacy);
+    if windows && (target == saved_for_sh(false) || target == saved_for_sh(true)) {
         cc_line(q, true)
     } else {
         target.to_owned()
@@ -1587,8 +1615,13 @@ fn cmd_path(w: &str) -> String {
 /// quote and at the end of the word doubled), then with cmd's own characters escaped, so that cmd hands it on as it
 /// is and no `&`, `|` or `>` in it starts another command.
 fn cmd_arg(w: &str) -> String {
-    // A batch file (`kotlinc.bat`) reads its arguments again: a word with a character of cmd's own stays quoted.
-    let special = |c: char| c.is_whitespace() || "\"&|<>^()%!,;".contains(c);
+    cmd_word(w, true)
+}
+
+/// [`cmd_arg`]; `strict` also quotes a word with a character of cmd's own and no blank: a batch file (`kotlinc.bat`)
+/// reads its arguments again.
+fn cmd_word(w: &str, strict: bool) -> String {
+    let special = |c: char| c.is_whitespace() || (if strict { "\"&|<>^()%!,;" } else { "\"" }).contains(c);
     let quoted = if !w.is_empty() && !w.contains(special) {
         w.to_owned()
     } else {
@@ -1877,8 +1910,9 @@ impl Type {
         if matches!(self.id, "cc" | "kotlin-file") {
             // The compile step follows the file, compiler and flags; one saved with older quoting, or as the `sh`
             // line on Windows, goes too.
+            let old = step_lines(self.id, &config.extras.params);
             let steps = &mut config.extras.before_launch;
-            steps.retain(|t| !(t.kind == "command" && is_compile_step(&t.target)));
+            steps.retain(|t| !(t.kind == "command" && old.contains(&t.target)));
             if let Some(target) = build_step(self.id, &params, cfg!(windows)) {
                 steps.insert(0, ide_run::BeforeLaunchTask { kind: "command".into(), target, project_dir: None });
             }
@@ -2163,26 +2197,42 @@ mod tests {
             let win = kotlin_line(&q, true).unwrap();
             assert!(win.contains("^\"") && !win.contains(&format!(" {file} ")), "{win}");
         }
-        assert_eq!(sh_word("-O2"), "-O2");
+        assert_eq!(sh_arg("-O2", true), "-O2");
+        assert_eq!(sh_arg("~/bin/kotlinc", true), "~/bin/kotlinc");
         assert!(cmd_arg("R&D").starts_with("^\""));
     }
 
     #[test]
-    fn an_older_compile_step_is_replaced_whatever_its_quoting() {
-        let q: Params =
-            [("file", "/p q/hello.c"), ("compiler", "gcc")].iter().map(|(k, v)| ((*k).into(), (*v).into())).collect();
-        let mut cc = CC.apply(config("cc", "", &[]), q.clone());
-        let old = format!(
-            "mkdir -p {0} && gcc -g -o {1} \"/p q/hello.c\"",
-            ide_sdk::locate::compile_dir().display(),
-            cc_output("/p q/hello.c")
-        );
-        cc.extras.before_launch[0].target = old.clone();
-        assert!(is_compile_step(&old));
-        assert_eq!(cc_step_for(&q, &old, true), cc_line(&q, true));
-        let cc = CC.apply(cc, q);
-        assert_eq!(cc.extras.before_launch.len(), 1);
-        assert_ne!(cc.extras.before_launch[0].target, old);
+    fn c_compiler_and_flags_keep_their_shell_expansion() {
+        let q: Params = [("file", "/p/R&D/a.c"), ("compiler", "~/bin/gcc"), ("flags", "-I ~/include src/*.c")]
+            .iter()
+            .map(|(k, v)| ((*k).into(), (*v).into()))
+            .collect();
+        let line = cc_line(&q, false);
+        assert!(line.contains(" && ~/bin/gcc -g -I ~/include src/*.c -o "), "{line}");
+        assert!(line.ends_with(" '/p/R&D/a.c'"), "{line}");
+    }
+
+    #[test]
+    fn an_older_compile_step_is_replaced_and_a_users_own_step_stays() {
+        for file in ["/p q/hello.c", r"C:\my src\hello.c"] {
+            let q: Params =
+                [("file", file), ("compiler", "gcc")].iter().map(|(k, v)| ((*k).into(), (*v).into())).collect();
+            let old = compile_line(&cc_words(&q), false, true);
+            assert!(old.starts_with("mkdir -p "));
+            assert_eq!(cc_step_for(&q, &old, true), cc_line(&q, true), "{old}");
+            let mut cc = CC.apply(config("cc", "", &[]), q.clone());
+            let own =
+                ide_run::BeforeLaunchTask { kind: "command".into(), target: format!("echo {old}"), project_dir: None };
+            cc.extras.before_launch = vec![
+                own.clone(),
+                ide_run::BeforeLaunchTask { kind: "command".into(), target: old.clone(), project_dir: None },
+            ];
+            let cc = CC.apply(cc, q);
+            assert_eq!(cc.extras.before_launch.len(), 2, "{:?}", cc.extras.before_launch);
+            assert_eq!(cc.extras.before_launch[1].target, own.target);
+            assert_ne!(cc.extras.before_launch[0].target, old);
+        }
     }
 
     #[test]

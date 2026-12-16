@@ -44,14 +44,24 @@ fn config(rig: &Rig, rel: &str) -> ide_run::RunConfig {
     ide_gpui::targets::config(&found[0], &file, rel).unwrap()
 }
 
-fn run_to_end(rig: &mut Rig, config: ide_run::RunConfig) -> String {
+/// Starts `config` and waits until `runs` new runs (the compile step is one, in a tab of its own) have ended: the
+/// console texts of them all.
+fn run_to_end(rig: &mut Rig, config: ide_run::RunConfig, runs: usize) -> String {
     let run = run_of(rig);
+    let ids = |r: &ide_gpui::run::Run| (0..r.tab_count()).filter_map(|t| r.run_id(t)).collect::<Vec<_>>();
+    let before = run.read_with(&rig.cx, |r, _| ids(r));
     rig.cx.update(|_, cx| run.update(cx, |r, cx| r.start(config.clone(), cx)));
+    let ended = |r: &ide_gpui::run::Run| {
+        (0..r.tab_count())
+            .filter(|&t| r.run_id(t).is_some_and(|id| !before.contains(&id)) && r.exit_code(t).is_some())
+            .collect::<Vec<_>>()
+    };
     let r = run.clone();
-    rig.until("the run to end", |cx| {
-        r.read_with(cx, |r, _| r.tab_count() > 0 && r.exit_code(r.tab_count() - 1).is_some())
-    });
-    run.read_with(&rig.cx, |r, cx| r.view(r.tab_count() - 1).map(|v| v.read(cx).text()).unwrap_or_default())
+    rig.until("the runs to end", |cx| r.read_with(cx, |r, _| ended(r).len() >= runs));
+    run.read_with(&rig.cx, |r, cx| {
+        let texts: Vec<String> = ended(r).into_iter().filter_map(|t| r.view(t)).map(|v| v.read(cx).text()).collect();
+        texts.join("\n")
+    })
 }
 
 fn files_of(dir: &std::path::Path) -> Vec<String> {
@@ -99,7 +109,7 @@ fn standalone_kotlin_files_run_with_kotlinc_and_an_untrusted_project_starts_noth
     assert_eq!(run.read_with(&rig.cx, |r, _| r.tab_count()), 0, "nothing starts in Restricted Mode");
     rig.trust();
 
-    let out = run_to_end(&mut rig, kt.clone());
+    let out = run_to_end(&mut rig, kt.clone(), 2);
     assert!(out.contains("hello from java Hello_WorldKt"), "{out}");
     let jdk = rig.project().canonicalize().unwrap().join("jdk");
     assert!(
@@ -107,7 +117,7 @@ fn standalone_kotlin_files_run_with_kotlinc_and_an_untrusted_project_starts_noth
         "the compile step has the project JDK: {out}"
     );
 
-    let out = run_to_end(&mut rig, kts);
+    let out = run_to_end(&mut rig, kts, 1);
     let cwd = rig.project().canonicalize().unwrap().join("my dir");
     assert!(out.contains("kotlinc arg=one two") && out.contains("kotlinc arg=three"), "{out}");
     assert!(out.contains(&format!("kotlinc cwd={}", cwd.display())), "{out}");
@@ -117,6 +127,6 @@ fn standalone_kotlin_files_run_with_kotlinc_and_an_untrusted_project_starts_noth
     // A compiler that fails stops the run, though an older jar is there: java is not started.
     tool(&bin, "kotlinc", FAILING_KOTLINC);
     std::fs::write(&kt.args[1], "").unwrap();
-    let out = run_to_end(&mut rig, kt);
+    let out = run_to_end(&mut rig, kt, 1);
     assert!(out.contains("boom") && !out.contains("hello from java"), "{out}");
 }

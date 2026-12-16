@@ -262,6 +262,15 @@ fn settings_only(
     })
 }
 
+/// `config` with the toolchain its project's settings choose (a workspace member's own), as a local start gets it.
+pub fn with_project_settings(host: &Host, window: &str, mut config: RunConfig) -> IdeResult<RunConfig> {
+    let project = host.project(window)?;
+    let (root, settings, fallback) = settings_for(host, &project, &mut config)?;
+    let slot = std::slice::from_mut(&mut config);
+    ide_sdk::apply::apply_to_run_configs_in(slot, &root, fallback.as_deref(), &settings);
+    Ok(config)
+}
+
 /// Temporary configurations as they are kept between sessions: without what settings derived.
 #[command(trust = trusted)]
 pub async fn run_without_derived(host: &Arc<Host>, window: &str, configs: Vec<RunConfig>) -> IdeResult<Vec<RunConfig>> {

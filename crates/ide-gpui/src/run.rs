@@ -1186,8 +1186,8 @@ impl Run {
             cx.notify();
             return job.fail(self, RESTRICTED.into(), cx);
         }
-        let config = crate::targets::with_project_jdk(config, &self.backend.host, &self.backend.window);
-        if let Err(why) = self.supported(&config, job.debug, 0) {
+        let checked = crate::targets::with_project_jdk(config.clone(), &self.backend.host, &self.backend.window);
+        if let Err(why) = self.supported(&checked, job.debug, 0) {
             self.tell(why.clone(), cx);
             return job.fail(self, why, cx);
         }
@@ -1282,8 +1282,14 @@ impl Run {
                 let line = if config.kind == "cc" { runtypes::cc_step(&config.extras.params, &target) } else { target };
                 let mut step = step_config(&config, &line, &line, Vec::new(), config.cwd.clone());
                 if config.kind == "kotlin-file" {
-                    // kotlinc needs the configuration's PATH and the JAVA_HOME of the project JDK.
-                    step.env = config.env.clone();
+                    // kotlinc needs the configuration's PATH and the JAVA_HOME of the project JDK, here.
+                    let local =
+                        crate::targets::with_project_jdk(config.clone(), &self.backend.host, &self.backend.window);
+                    step.env = if local.extras.target.as_deref().is_none_or(str::is_empty) {
+                        local.env
+                    } else {
+                        config.env.clone()
+                    };
                 }
                 Ok(step)
             }
