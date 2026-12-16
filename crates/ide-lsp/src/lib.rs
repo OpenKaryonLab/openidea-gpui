@@ -44,6 +44,7 @@ mod source_actions;
 mod switch_source_header;
 mod tcp;
 mod text;
+pub mod trace;
 mod ts_file_moves;
 mod ts_parameter_hints;
 mod tsserver_bridge;
@@ -1176,7 +1177,7 @@ impl LspManager {
                 Self::kill_peer(&server, &peer).await;
                 return;
             }
-            result = tokio::time::timeout(INITIALIZE_TIMEOUT, peer.request::<_, Value>("initialize", init, Some(cancel.clone()))) => result.unwrap_or(Err(RpcError::Timeout)),
+            result = server.trace.timed("initialize", INITIALIZE_TIMEOUT, peer.request::<_, Value>("initialize", init, Some(cancel.clone()))) => result.unwrap_or(Err(RpcError::Timeout)),
         };
         let caps = match result {
             Ok(result) => {
@@ -1226,6 +1227,7 @@ impl LspManager {
             caps: Arc::new(RwLock::new(caps)),
             watchers: Default::default(),
             documents: Default::default(),
+            trace: server.trace.clone(),
         };
         if !server.set_initializing(run.clone()) {
             Self::kill_peer(&server, &peer).await;
@@ -1233,6 +1235,9 @@ impl LspManager {
         }
         if let Err(e) = peer.notify("initialized", json!({})) {
             tracing::warn!("{}: {e}", server.name);
+        }
+        if run.trace.enabled() {
+            server.send_set_trace(&run);
         }
         // Sent even without settings: servers that don't ask with `workspace/configuration`
         // only learn settings this way, and Pyright, given workspace folders, waits for it
@@ -2029,7 +2034,7 @@ impl LspManager {
             virtual_doc::normalize_uris(&mut value);
             serde_json::from_value(value).map_err(|e| RpcError::Protocol(format!("{method}: {e}")))
         };
-        let result = match tokio::time::timeout(timeout, fut).await {
+        let result = match t.run.trace.timed(method, timeout, fut).await {
             Ok(r) => r.map_err(|e| rpc_err(&t.server.name, method, e)),
             Err(_) => Err(rpc_err(&t.server.name, method, RpcError::Timeout)),
         };
@@ -5155,6 +5160,29 @@ impl LspManager {
             .collect()
     }
 
+    fn server_by_id(&self, server: ide_core::ServerId) -> IdeResult<Arc<Server>> {
+        self.servers
+            .lock()
+            .iter()
+            .find(|s| s.id == server)
+            .cloned()
+            .ok_or_else(|| IdeError::not_found(format!("unknown language server {server}")))
+    }
+
+    pub fn trace(&self, server: ide_core::ServerId) -> IdeResult<trace::LspTrace> {
+        Ok(self.server_by_id(server)?.trace.snapshot())
+    }
+
+    pub fn set_trace(&self, server: ide_core::ServerId, enabled: bool) -> IdeResult<()> {
+        self.server_by_id(server)?.set_trace(enabled);
+        Ok(())
+    }
+
+    pub fn clear_trace(&self, server: ide_core::ServerId) -> IdeResult<()> {
+        self.server_by_id(server)?.trace.clear();
+        Ok(())
+    }
+
     /// Servers associated with this open document, including ones still starting or stopped.
     pub fn document_servers(&self, doc: DocId) -> Vec<ide_core::ServerId> {
         self.docs.lock().get(&doc).map(|d| d.servers.iter().map(|a| a.server.id).collect()).unwrap_or_default()
@@ -5230,7 +5258,7 @@ impl LspManager {
         }
         let graceful = async {
             self.close_external_project(server, &run).await;
-            peer.request::<_, Value>("shutdown", (), None).await.ok();
+            server.trace.run("shutdown", peer.request::<_, Value>("shutdown", (), None)).await.ok();
             peer.notify("exit", ()).ok();
             peer.closed().await;
         };

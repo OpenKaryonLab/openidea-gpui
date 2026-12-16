@@ -140,12 +140,13 @@ pub enum ToolId {
     Actions,
     PullRequests,
     Logcat,
+    LspConsole,
     FlutterProperties,
 }
 
 impl ToolId {
     /// In stripe order: the upper group, then the bottom tools as the web orders them.
-    pub const ALL: [ToolId; 31] = [
+    pub const ALL: [ToolId; 32] = [
         ToolId::Project,
         ToolId::Commit,
         ToolId::Structure,
@@ -165,6 +166,7 @@ impl ToolId {
         ToolId::MergeRequests,
         ToolId::Pipelines,
         ToolId::Logcat,
+        ToolId::LspConsole,
         ToolId::FlutterProperties,
         ToolId::Hierarchy,
         ToolId::Gradle,
@@ -211,6 +213,7 @@ impl ToolId {
             ToolId::Agent => "Agent",
             ToolId::Cargo => "Cargo",
             ToolId::Logcat => "Logcat",
+            ToolId::LspConsole => "LSP Console",
             ToolId::FlutterProperties => "Flutter Property Editor",
         }
     }
@@ -272,6 +275,7 @@ impl ToolId {
             ToolId::Agent => "toolwindow-agents",
             ToolId::Cargo => "file-cargo",
             ToolId::Logcat => "toolwindow-logcat",
+            ToolId::LspConsole => "toolwindow-logcat",
             ToolId::FlutterProperties => "file-dart",
         }
     }
@@ -312,7 +316,8 @@ impl ToolId {
             | ToolId::Inspection
             | ToolId::Coverage
             | ToolId::FlutterProperties
-            | ToolId::Logcat => None,
+            | ToolId::Logcat
+            | ToolId::LspConsole => None,
         }
     }
 }
@@ -642,6 +647,7 @@ impl Workspace {
                 cx.new(|cx| crate::flutter::properties::Properties::new(editors.clone(), cx)).into(),
             ),
             (ToolId::Logcat, cx.new(|cx| crate::logcat::LogcatPanel::new(window, cx)).into()),
+            (ToolId::LspConsole, cx.new(|cx| crate::lspconsole::LspConsolePanel::new(backend.clone(), cx)).into()),
             (ToolId::Search, search_panel.clone().into()),
             (ToolId::Database, database.clone().into()),
             (ToolId::RemoteHost, remote_host.clone().into()),
@@ -3319,6 +3325,7 @@ impl Workspace {
             ToolId::Inspection => self.inspection().read(cx).focus_handle().clone(),
             ToolId::Coverage => self.coverage().read(cx).focus_handle().clone(),
             ToolId::Logcat => self.logcat().read(cx).focus_handle().clone(),
+            ToolId::LspConsole => self.lsp_console().read(cx).focus_handle().clone(),
             _ => self.focus.clone(),
         };
         window.focus(&focus, cx);
@@ -5077,6 +5084,10 @@ impl Workspace {
 
     pub fn logcat(&self) -> Entity<crate::logcat::LogcatPanel> {
         self.panel(ToolId::Logcat).downcast().expect("the logcat panel")
+    }
+
+    pub fn lsp_console(&self) -> Entity<crate::lspconsole::LspConsolePanel> {
+        self.panel(ToolId::LspConsole).downcast().expect("the LSP console panel")
     }
 
     pub fn problems(&self) -> Entity<ProblemsPanel> {

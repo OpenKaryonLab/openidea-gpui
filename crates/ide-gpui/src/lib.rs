@@ -99,6 +99,7 @@ pub mod locale;
 pub mod logcat;
 pub mod look;
 pub mod lsp;
+pub mod lspconsole;
 pub mod macroexp;
 pub mod manifest;
 pub mod mcp;

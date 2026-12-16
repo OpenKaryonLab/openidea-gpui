@@ -31,6 +31,7 @@ pub struct Running {
     pub watchers: Arc<RwLock<crate::file_watch::FileWatchers>>,
     /// The registrations by document selector of a `dynamic-documents` server.
     pub documents: Arc<RwLock<crate::doc_selectors::DocumentSelectors>>,
+    pub trace: Arc<crate::trace::Trace>,
 }
 
 impl Running {
@@ -155,6 +156,7 @@ pub struct Server {
     pub root: PathBuf,
     /// Configuration from the language definition.
     pub config: LanguageServerConfig,
+    pub trace: Arc<crate::trace::Trace>,
     /// `config` with the settings hook applied, as the current instance was launched.
     effective: Mutex<Option<LanguageServerConfig>>,
     pub resolved_binary: RwLock<Option<PathBuf>>,
@@ -224,6 +226,7 @@ impl Server {
             name: config.name.clone(),
             root,
             config,
+            trace: Default::default(),
             effective: Mutex::new(None),
             resolved_binary: RwLock::new(None),
             languages: Mutex::new(vec![language]),
@@ -393,6 +396,21 @@ impl Server {
         match &self.state.lock().conn {
             Conn::Ready(r) => Some(r.clone()),
             _ => None,
+        }
+    }
+
+    /// Tells a running instance how much to trace (`messages` while the console records it).
+    pub(crate) fn send_set_trace(&self, run: &Running) {
+        let value = if self.trace.enabled() { "messages" } else { "off" };
+        if let Err(e) = run.peer.notify("$/setTrace", serde_json::json!({ "value": value })) {
+            tracing::debug!("{}: setTrace: {e}", self.name);
+        }
+    }
+
+    pub fn set_trace(&self, enabled: bool) {
+        self.trace.set_enabled(enabled);
+        if let Some(run) = self.running() {
+            self.send_set_trace(&run);
         }
     }
 

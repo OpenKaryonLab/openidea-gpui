@@ -9846,3 +9846,118 @@ async fn a_server_is_sent_the_documents_it_registers_a_selector_for() {
     assert!(!fw.docs.lock().contains_key(&uri_of(&unrelated)));
     h.mgr.shutdown_all().await;
 }
+
+fn hover_rows(h: &Harness, name: &str) -> Vec<ide_lsp::trace::TraceRow> {
+    h.mgr.trace(server_id(h, name)).unwrap().rows
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lsp_console_traces_only_the_chosen_server_and_tells_outcomes_apart() {
+    use ide_lsp::trace::Outcome;
+    let h = harness(&[("mock", incremental_caps()), ("other", incremental_caps())]);
+    let (doc, _) = h.open("a.mk", "x");
+    h.wait_status("mock", ServerStatus::Ready).await;
+    h.wait_status("other", ServerStatus::Ready).await;
+    let (mock, other) = (h.launcher.state("mock"), h.launcher.state("other"));
+    let id = server_id(&h, "mock");
+
+    h.mgr.hover(doc, Pos::new(0, 0), Default::default()).await.unwrap();
+    assert!(hover_rows(&h, "mock").is_empty(), "nothing is recorded while tracing is off");
+    assert!(mock.notified("$/setTrace").is_empty());
+
+    h.mgr.set_trace(id, true).unwrap();
+    eventually(|| mock.notified("$/setTrace") == vec![json!({ "value": "messages" })]).await;
+    h.mgr.hover(doc, Pos::new(0, 0), Default::default()).await.unwrap();
+    let rows = hover_rows(&h, "mock");
+    assert_eq!(rows.len(), 1);
+    assert_eq!((rows[0].method.as_str(), rows[0].outcome), ("textDocument/hover", Outcome::Ok));
+    assert!(hover_rows(&h, "other").is_empty());
+    assert!(other.notified("$/setTrace").is_empty());
+
+    // A failure counts as failed, with its code.
+    mock.errors.lock().insert("textDocument/hover".into(), (-32603, "boom".into()));
+    let _ = h.mgr.hover(doc, Pos::new(0, 0), Default::default()).await;
+    mock.errors.lock().clear();
+    let trace = h.mgr.trace(id).unwrap();
+    assert_eq!(trace.rows[1].outcome, Outcome::Failed);
+    assert_eq!(trace.rows[1].detail.as_deref(), Some("-32603"));
+    assert_eq!((trace.counts.ok, trace.counts.cancelled, trace.counts.failed), (1, 0, 1));
+
+    // A held request shows as running; cancelling it is not a failure.
+    let gate = Arc::new(Gate::default());
+    *mock.responder.lock() = Some({
+        let gate = gate.clone();
+        Arc::new(move |_: &MockState, method: &str, _: &Value| {
+            if method == "textDocument/hover" {
+                gate.hold();
+            }
+            None
+        })
+    });
+    let cancel = CancellationToken::new();
+    let call = {
+        let (mgr, cancel) = (h.mgr.clone(), cancel.clone());
+        tokio::spawn(async move { mgr.hover(doc, Pos::new(0, 0), cancel).await })
+    };
+    eventually(|| gate.entered()).await;
+    let running = hover_rows(&h, "mock").pop().unwrap();
+    assert_eq!((running.outcome, running.duration_ms), (Outcome::Running, None));
+    cancel.cancel();
+    let _ = call.await;
+    gate.open();
+    eventually(|| h.mgr.trace(id).unwrap().counts.cancelled == 1).await;
+    let counts = h.mgr.trace(id).unwrap().counts;
+    assert_eq!((counts.ok, counts.cancelled, counts.failed), (1, 1, 1));
+
+    // ContentModified is a withdrawn answer, not a failure.
+    *mock.responder.lock() = None;
+    mock.errors.lock().insert("textDocument/hover".into(), (-32801, "x".into()));
+    let _ = h.mgr.hover(doc, Pos::new(0, 0), Default::default()).await;
+    mock.errors.lock().clear();
+    assert_eq!(h.mgr.trace(id).unwrap().counts.failed, 1);
+
+    // Off: $/setTrace off, finished rows stay, nothing more is collected.
+    let before = h.mgr.trace(id).unwrap();
+    h.mgr.set_trace(id, false).unwrap();
+    eventually(|| mock.notified("$/setTrace").last() == Some(&json!({ "value": "off" }))).await;
+    h.mgr.hover(doc, Pos::new(0, 0), Default::default()).await.unwrap();
+    let after = h.mgr.trace(id).unwrap();
+    assert!(!after.enabled);
+    assert_eq!(after.rows.len(), before.rows.len());
+
+    h.mgr.clear_trace(id).unwrap();
+    let cleared = h.mgr.trace(id).unwrap();
+    assert!(cleared.rows.is_empty());
+    assert_eq!(cleared.counts.ok + cleared.counts.cancelled + cleared.counts.failed, 0);
+    h.mgr.shutdown_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lsp_console_keeps_no_contents_and_a_restart_asks_for_tracing_again() {
+    let h = harness(&[("mock", incremental_caps())]);
+    let (doc, path) = h.open("a.mk", "let SECRET_SNIPPET = 1;");
+    h.wait_status("mock", ServerStatus::Ready).await;
+    let s = h.launcher.state("mock");
+    let id = server_id(&h, "mock");
+    h.mgr.set_trace(id, true).unwrap();
+    s.errors.lock().insert("textDocument/hover".into(), (-32603, "token=hunter2 in SECRET_SNIPPET".into()));
+    let _ = h.mgr.hover(doc, Pos::new(0, 0), Default::default()).await;
+    s.errors.lock().clear();
+    s.respond("textDocument/hover", json!({ "contents": "hunter2 SECRET_SNIPPET" }));
+    h.mgr.hover(doc, Pos::new(0, 0), Default::default()).await.unwrap();
+    s.peer().notify("$/logTrace", json!({ "message": "hunter2", "verbose": "SECRET_SNIPPET" })).unwrap();
+    eventually(|| h.mgr.trace(id).unwrap().log_traces == 1).await;
+
+    let text = serde_json::to_string(&h.mgr.trace(id).unwrap()).unwrap();
+    for secret in ["hunter2", "SECRET_SNIPPET", "a.mk", &h.root.to_string_lossy().into_owned()] {
+        assert!(!text.contains(secret), "{secret} leaked into {text}");
+    }
+    assert!(path.exists());
+
+    h.mgr.restart(id).await.unwrap();
+    eventually(|| s.notified("$/setTrace").len() == 2).await;
+    let order: Vec<String> = s.notifications.lock().iter().map(|(m, _)| m.clone()).collect();
+    let last_initialized = order.iter().rposition(|m| m == "initialized").unwrap();
+    assert!(order.iter().rposition(|m| m == "$/setTrace").unwrap() > last_initialized);
+    h.mgr.shutdown_all().await;
+}

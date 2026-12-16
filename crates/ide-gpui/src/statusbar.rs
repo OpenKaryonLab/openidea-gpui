@@ -1156,6 +1156,12 @@ impl StatusBar {
                                 this.intel.update(cx, |i, cx| i.show(ToolId::Problems, cx));
                             })),
                     )
+                    .child(row("servers-console".into(), "LSP Console".into(), false, cx).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.close(cx);
+                            this.intel.update(cx, |i, cx| i.show(ToolId::LspConsole, cx));
+                        },
+                    )))
                     .children(servers.into_iter().enumerate().map(|(i, text)| {
                         div()
                             .id(("server", i))

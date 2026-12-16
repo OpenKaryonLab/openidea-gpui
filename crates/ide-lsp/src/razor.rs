@@ -489,7 +489,8 @@ impl LspManager {
                 let uri = uri.to_owned();
                 let mut close: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
                     let params = json!({ "uri": uri });
-                    if let Err(e) = run.peer.request::<_, Value>("razor/documentClosed", params, None).await {
+                    let sent = run.peer.request::<_, Value>("razor/documentClosed", params, None);
+                    if let Err(e) = run.trace.run("razor/documentClosed", sent).await {
                         tracing::debug!("{ROSLYN}: razor/documentClosed: {e}");
                     }
                 });
