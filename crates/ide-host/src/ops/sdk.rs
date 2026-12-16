@@ -513,13 +513,11 @@ mod tests {
     use std::path::Path;
 
     fn fake_venv(root: &Path, name: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let venv = root.join(name);
         std::fs::create_dir_all(venv.join("bin")).unwrap();
         std::fs::write(venv.join("pyvenv.cfg"), "home = /usr/bin\nversion = 3.12.1\n").unwrap();
         let python = venv.join("bin/python");
-        std::fs::write(&python, "#!/bin/sh\necho 3.12.1\n").unwrap();
-        std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::write_executable_script(&python, "#!/bin/sh\necho 3.12.1\n");
         python
     }
 

@@ -120,8 +120,10 @@ fn an_interpreter_outside_detection_is_named_like_a_detected_one() {
 #[cfg(unix)]
 fn working_python(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
-    std::fs::write(path, "#!/bin/sh\n[ \"$1\" = '-I' ] && [ \"$2\" = '-c' ] || exit 1\necho 3.12.1\n").unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::write_executable_script(
+        &path,
+        "#!/bin/sh\n[ \"$1\" = '-I' ] && [ \"$2\" = '-c' ] || exit 1\necho 3.12.1\n",
+    );
 }
 
 #[test]
@@ -173,8 +175,10 @@ fn picked_interpreters_must_run_python_code_even_with_valid_venv_metadata() {
     let tmp = tempfile::tempdir().unwrap();
     let python = fake_venv(tmp.path(), "broken");
     // A broken runtime can still answer --version.
-    std::fs::write(&python, "#!/bin/sh\n[ \"$1\" = '--version' ] && echo 'Python 3.12.1' && exit 0\nexit 1\n").unwrap();
-    std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::write_executable_script(
+        &python,
+        "#!/bin/sh\n[ \"$1\" = '--version' ] && echo 'Python 3.12.1' && exit 0\nexit 1\n",
+    );
     assert!(crate::python_interpreter_sdk(&python, None).is_none());
     std::fs::write(&python, "#!/bin/sh\necho not-python\n").unwrap();
     assert!(crate::python_interpreter_sdk(&python, None).is_none());
@@ -1644,8 +1648,7 @@ fn uv_inherits_the_base_packages_and_no_venv_base_is_inherited_from() {
     // A fake uv that records its arguments and fails, so nothing else runs.
     let uv = tmp.path().join("uv");
     let log = tmp.path().join("args");
-    std::fs::write(&uv, format!("#!/bin/sh\necho \"$@\" > '{}'\nexit 1\n", log.display())).unwrap();
-    std::fs::set_permissions(&uv, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::write_executable_script(&uv, format!("#!/bin/sh\necho \"$@\" > '{}'\nexit 1\n", log.display()));
     let which = |tool: &str| (tool == "uv").then(|| uv.clone());
     let base = tmp.path().join("python3");
     let create = |tool, base: &Path, inherit| {
@@ -1880,8 +1883,7 @@ fn conda_environments_change_condas_packages_with_conda_and_the_rest_with_pip() 
     let tmp = tempfile::tempdir().unwrap();
     let script = |path: &Path, body: String| {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, body).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::write_executable_script(&path, body);
     };
     // An installation with an environment where conda installed `six`.
     let root = tmp.path().join("miniforge3");
@@ -1922,9 +1924,8 @@ fn a_named_conda_environment_is_found_where_conda_put_it() {
     let conda = tmp.path().join("conda");
     // `create -n <name>` makes <root>/envs/<name> with a copy of the base python; `env list` names every env.
     let python = tmp.path().join("python");
-    std::fs::write(&python, "#!/bin/sh\necho 'Python 3.12.1'\n").unwrap();
-    std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
-    std::fs::write(
+    ide_core::script::write_executable_script(&python, "#!/bin/sh\necho 'Python 3.12.1'\n");
+    ide_core::script::write_executable_script(
         &conda,
         format!(
             "#!/bin/sh\nroot='{root}'\nif [ \"$1\" = env ]; then echo '# conda environments:'; echo \"base  $root\"; \
@@ -1933,9 +1934,7 @@ fn a_named_conda_environment_is_found_where_conda_put_it() {
             root = root.display(),
             python = python.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&conda, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     std::fs::create_dir_all(&root).unwrap();
     let base = python.clone();
     let which = |tool: &str| (tool == "conda").then(|| conda.clone());
@@ -1967,12 +1966,11 @@ fn pipenv_creates_the_projects_environment_and_never_replaces_one() {
     let home = tmp.join("workon/custom-shop");
     std::fs::create_dir_all(&project).unwrap();
     let python = tmp.join("python");
-    std::fs::write(&python, "#!/bin/sh\necho 'Python 3.12.1'\n").unwrap();
-    std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::write_executable_script(&python, "#!/bin/sh\necho 'Python 3.12.1'\n");
     // `--venv` fails until the environment exists; `--python` creates it outside the project,
     // records the project in `.project` and writes a Pipfile.
     let pipenv = tmp.join("pipenv");
-    std::fs::write(
+    ide_core::script::write_executable_script(
         &pipenv,
         format!(
             "#!/bin/sh\nhome='{home}'\nif [ \"$1\" = --venv ]; then [ -f \"$home/pyvenv.cfg\" ] || exit 1; echo \"$home\"; exit 0; fi\n\
@@ -1982,9 +1980,7 @@ fn pipenv_creates_the_projects_environment_and_never_replaces_one() {
             home = home.display(),
             python = python.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&pipenv, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let which = |tool: &str| (tool == "pipenv").then(|| pipenv.clone());
     let create = |install: bool| {
         crate::python::create_venv_with(
@@ -2053,8 +2049,7 @@ fn listing_hatch_environments_gives_up_after_the_timeout() {
     std::fs::write(tmp.path().join("hatch.toml"), "").unwrap();
     // Stuck installing an environment plugin, say.
     let hatch = tmp.path().join("hatch");
-    std::fs::write(&hatch, "#!/bin/sh\nsleep 30\n").unwrap();
-    std::fs::set_permissions(&hatch, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::write_executable_script(&hatch, "#!/bin/sh\nsleep 30\n");
     let which = |tool: &str| (tool == "hatch").then(|| hatch.clone());
     let started = std::time::Instant::now();
     let err =
@@ -2074,12 +2069,11 @@ fn hatch_creates_the_selected_environment_on_the_base_interpreter() {
     let storage = tmp.path().join("data/env/virtual/shop/abcdefgh");
     std::fs::create_dir_all(&storage).unwrap();
     let python = tmp.path().join("python");
-    std::fs::write(&python, "#!/bin/sh\necho 'Python 3.12.1'\n").unwrap();
-    std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::write_executable_script(&python, "#!/bin/sh\necho 'Python 3.12.1'\n");
     // `env create <name>` builds the environment with $HATCH_PYTHON in Hatch's data directory (the
     // default one is named after the project); `--env <name> run` installs what it lacks and runs in it.
     let hatch = tmp.path().join("hatch");
-    std::fs::write(
+    ide_core::script::write_executable_script(
         &hatch,
         format!(
             "#!/bin/sh\nwhile [ \"${{1#--}}\" != \"$1\" ]; do [ \"$1\" = --env ] && {{ name=$2; shift; }}; shift; done\n\
@@ -2095,9 +2089,7 @@ fn hatch_creates_the_selected_environment_on_the_base_interpreter() {
             storage = storage.display(),
             outside = tmp.path().join("custom docs").display(),
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&hatch, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let which = |tool: &str| (tool == "hatch").then(|| hatch.clone());
     let create = |env: &str| {
         crate::python::create_venv_with(

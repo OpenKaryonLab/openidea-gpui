@@ -1093,8 +1093,7 @@ B/IH5NMS4kiErbD5AiEA4Wk0F+vxMVJd7sengAP1g8tF/qxaLfK1xNwN8AVElc8=
         let auth = gl.git_auth(&a, Some("https://gl.example/gitlab/team/app.git")).unwrap();
         // Answers each prompt with the prompt itself.
         let askpass = dir.path().join("askpass");
-        std::fs::write(&askpass, "#!/bin/sh\nprintf '%s\\n' \"$1\"\n").unwrap();
-        std::fs::set_permissions(&askpass, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::write_executable_script(&askpass, "#!/bin/sh\nprintf '%s\\n' \"$1\"\n");
         let fill = |url: &str| {
             let mut git = std::process::Command::new("git")
                 .args(["credential", "fill"])
@@ -1414,8 +1413,7 @@ echo "$result" > .git/hook-config
                 b64.encode("glpat-share-secret"),
                 b64.encode("oauth2:glpat-share-secret")
             );
-            std::fs::write(&hook, script).unwrap();
-            std::fs::set_permissions(hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+            ide_core::script::write_executable_script(&hook, script);
         }
         let shared = share(&host, "main", request("app", "origin"), CancellationToken::new(), |_| {}).await.unwrap();
         #[cfg(unix)]
@@ -1643,7 +1641,7 @@ echo "$result" > .git/hook-config
         let python = std::process::Command::new("python3").args(["-c", "import sys; print(sys.executable)"]).output();
         let python = PathBuf::from(String::from_utf8(python.unwrap().stdout).unwrap().trim());
         let helper = base.join("askpass");
-        std::fs::write(
+        ide_core::script::write_executable_script(
             &helper,
             format!(
                 r#"#!{python}
@@ -1669,9 +1667,7 @@ print(answer)
                 scope = ide_core::process::ASKPASS_SCOPE_ENV,
                 token = ide_ssh::askpass::TOKEN_ENV,
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let askpass = ide_ssh::askpass::AskpassServer::start(
             python,
             std::sync::Arc::new(|prompt| panic!("asked the user: {}", prompt.prompt)),

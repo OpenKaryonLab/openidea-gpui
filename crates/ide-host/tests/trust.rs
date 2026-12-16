@@ -158,10 +158,7 @@ fn an_inherited_folder_is_trusted_for_this_process_only() {
 
 #[cfg(unix)]
 fn script(root: &Path, name: &str, marker: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    let path = root.join(name);
-    std::fs::write(&path, format!("#!/bin/sh\nprintf executed > '{marker}'\n")).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::write_executable_script(&root.join(name), format!("#!/bin/sh\nprintf executed > '{marker}'\n"));
 }
 
 #[cfg(unix)]
@@ -307,7 +304,6 @@ fn add_location_trusts_every_project_under_it() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restricted_git_views_ignore_project_executables_and_mutations_cannot_run_hooks() {
-    use std::os::unix::fs::PermissionsExt;
     let tmp = tempfile::tempdir().unwrap();
     let root = dunce::canonicalize(tmp.path()).unwrap().join("project");
     std::fs::create_dir_all(root.join(".openidea")).unwrap();
@@ -324,8 +320,10 @@ async fn restricted_git_views_ignore_project_executables_and_mutations_cannot_ru
     std::fs::write(&file, "safe\n").unwrap();
     script(&root, ".git/hooks/pre-commit", "git-hook.marker");
     let executable = root.join(".openidea/git-witness");
-    std::fs::write(&executable, "#!/bin/sh\nprintf executed > git-executable.marker\nexec git \"$@\"\n").unwrap();
-    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::write_executable_script(
+        &executable,
+        "#!/bin/sh\nprintf executed > git-executable.marker\nexec git \"$@\"\n",
+    );
     std::fs::write(
         root.join(".openidea/settings.toml"),
         format!("[vcs.git]\nexecutable = {:?}\n", executable.to_str().unwrap()),

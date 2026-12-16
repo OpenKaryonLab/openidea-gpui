@@ -916,7 +916,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn absent_build_is_empty_but_http_failures_are_not() {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let curl = tmp.path().join("curl");
         let http = Http {
@@ -930,8 +929,10 @@ mod tests {
         };
         for (code, exit, expected) in [(404, 22, Some("[]")), (200, 0, Some("payload")), (403, 22, None), (0, 7, None)]
         {
-            std::fs::write(&curl, format!("#!/bin/sh\nprintf 'payload\\n{code:03}'\nexit {exit}\n")).unwrap();
-            std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+            ide_core::script::write_executable_script(
+                &curl,
+                format!("#!/bin/sh\nprintf 'payload\\n{code:03}'\nexit {exit}\n"),
+            );
             let result = http.get_text_or_empty_on_404("https://example.test/build", &CancellationToken::new());
             match expected {
                 Some(body) => assert_eq!(result.unwrap(), body),
@@ -1056,7 +1057,6 @@ mod github_auth_tests {
     mod unix {
         use super::*;
         use std::fs;
-        use std::os::unix::fs::PermissionsExt;
         use std::path::PathBuf;
 
         fn quote(path: &Path) -> String {
@@ -1100,8 +1100,7 @@ mod github_auth_tests {
             }
             fn script(&self, name: &str, body: &str) {
                 let path = self.path(name);
-                fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-                fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+                ide_core::script::write_executable_script(&path, format!("#!/bin/sh\n{body}\n"));
             }
             fn curl(&self, body: &str) {
                 self.script(

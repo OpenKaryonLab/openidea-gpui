@@ -303,10 +303,8 @@ async fn svn_changelists_through_the_backend_changelist_commands() {
 /// An executable script `name` in `dir` (unix).
 #[cfg(unix)]
 fn script(dir: &Path, name: &str, text: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let path = dir.join(name);
-    std::fs::write(&path, text).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::write_executable_script(&path, text);
     path
 }
 

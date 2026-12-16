@@ -591,12 +591,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let swift = dir.path().join("bin/swift");
         std::fs::create_dir_all(swift.parent().unwrap()).unwrap();
-        std::fs::write(
+        ide_core::script::write_executable_script(
             &swift,
             "#!/bin/sh\ncase \"$*\" in *--show-codecov-path*) echo \"$REPORT\";; *) exit 1;; esac\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&swift, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         // The previous run's export, or any file a wrapper names.
         let named = dir.path().join("keep.json");
         std::fs::write(&named, "{}").unwrap();
