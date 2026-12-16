@@ -38,12 +38,16 @@ pub struct Spec {
     pub rows: Vec<Row>,
 }
 
+pub type Toggled = Box<dyn Fn(&mut Vec<Row>, usize)>;
+pub type Apply = Box<dyn Fn(Vec<usize>, &mut Window, &mut App) -> Task<Result<(), String>>>;
+pub type Extra = Box<dyn Fn(&mut Window, &mut App)>;
+
 pub struct Handlers {
     /// After a checkbox changed: the caller may adjust the rows (conflicts).
-    pub toggled: Option<Box<dyn Fn(&mut Vec<Row>, usize)>>,
+    pub toggled: Option<Toggled>,
     /// The confirming button, with the indexes of the checked rows. Ok closes the dialog, Err shows the message in it.
-    pub apply: Box<dyn Fn(Vec<usize>, &mut Window, &mut App) -> Task<Result<(), String>>>,
-    pub extra: Option<Box<dyn Fn(&mut Window, &mut App)>>,
+    pub apply: Apply,
+    pub extra: Option<Extra>,
 }
 
 /// Opens the modal over the workspace window; Esc or Cancel closes it and gives focus back to what had it.
@@ -69,7 +73,15 @@ struct EditPreview {
 
 impl EditPreview {
     fn new(spec: Spec, handlers: Handlers, cx: &mut Context<Self>) -> Self {
-        Self { spec, handlers, selected: 0, busy: false, error: None, focus: cx.focus_handle(), scroll: ScrollHandle::new() }
+        Self {
+            spec,
+            handlers,
+            selected: 0,
+            busy: false,
+            error: None,
+            focus: cx.focus_handle(),
+            scroll: ScrollHandle::new(),
+        }
     }
 
     fn select(&mut self, i: usize, cx: &mut Context<Self>) {
@@ -195,15 +207,13 @@ impl Render for EditPreview {
                     .cursor_pointer()
                     .when(!row.fixed, |r| {
                         r.child(
-                            div()
-                                .debug_selector(move || format!("edit-preview-check-{i}"))
-                                .child(
-                                    Checkbox::new(("edit-preview-box", i))
-                                        .checked(row.checked)
-                                        .disabled(off)
-                                        .tab_stop(false)
-                                        .on_click(cx.listener(move |this, _, _, cx| this.toggle(i, cx))),
-                                ),
+                            div().debug_selector(move || format!("edit-preview-check-{i}")).child(
+                                Checkbox::new(("edit-preview-box", i))
+                                    .checked(row.checked)
+                                    .disabled(off)
+                                    .tab_stop(false)
+                                    .on_click(cx.listener(move |this, _, _, cx| this.toggle(i, cx))),
+                            ),
                         )
                     })
                     .child(

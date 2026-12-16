@@ -57,8 +57,6 @@ pub struct Found {
     pub path: PathBuf,
     pub diag: Diagnostic,
     pub signature: Option<String>,
-    /// The baseline that applies to the finding's file.
-    pub baseline: Option<PathBuf>,
 }
 
 /// One line of the txt report, as written: `<Rule> - <message> at <path>:<line>:<col>`, then the signature.
@@ -113,12 +111,11 @@ fn severity(level: &str) -> Severity {
     }
 }
 
-/// The findings of a SARIF report; relative locations are relative to `base`. One finding per file, range and rule.
+/// The findings of a SARIF report, duplicates included (see [`dedupe`]); relative locations are relative to `base`.
 pub fn parse_sarif(json: &str, base: &Path) -> Result<Vec<Found>, String> {
     let doc: serde_json::Value =
         serde_json::from_str(json).map_err(|e| format!("detekt wrote a report that cannot be read: {e}"))?;
     let runs = doc["runs"].as_array().ok_or("detekt wrote a report that cannot be read: no runs")?;
-    let mut seen = HashSet::new();
     let mut out = Vec::new();
     for result in runs.iter().flat_map(|r| r["results"].as_array().into_iter().flatten()) {
         let rule = result["ruleId"].as_str().and_then(|id| id.rsplit('.').next()).unwrap_or_default().to_owned();
@@ -135,16 +132,6 @@ pub fn parse_sarif(json: &str, base: &Path) -> Result<Vec<Found>, String> {
             let end = Pos::new(number("endLine").unwrap_or(line), number("endColumn").unwrap_or(col));
             let range = Range::new(start, if end < start { start } else { end });
             let path = resolve(uri, base);
-            if !seen.insert((
-                path.clone(),
-                range.start.line,
-                range.start.col,
-                range.end.line,
-                range.end.col,
-                rule.clone(),
-            )) {
-                continue;
-            }
             let diag = Diagnostic {
                 range,
                 severity: level,
@@ -155,7 +142,7 @@ pub fn parse_sarif(json: &str, base: &Path) -> Result<Vec<Found>, String> {
                 deprecated: false,
                 server: Some(SOURCE.to_owned()),
             };
-            out.push(Found { path, diag, signature: None, baseline: None });
+            out.push(Found { path, diag, signature: None });
         }
     }
     Ok(out)
@@ -169,6 +156,12 @@ pub fn parse_txt(text: &str) -> Vec<Signed> {
             Some(Signed { head: head.to_owned(), signature: signature.to_owned() })
         })
         .collect()
+}
+
+/// One finding per file, range and rule. After [`attach`]: a dropped duplicate has used its txt line.
+fn dedupe(found: Vec<Found>) -> Vec<Found> {
+    let mut seen = HashSet::new();
+    found.into_iter().filter(|f| seen.insert((f.path.clone(), f.diag.range, f.diag.code.clone()))).collect()
 }
 
 /// Gives each finding the signature of the line for its rule and place, in report order: one line serves one finding.
@@ -261,9 +254,7 @@ fn scan(text: &str) -> Result<(Baseline, Option<Section>), String> {
             (0, "SmellBaseline") => root = true,
             (0, other) => return Err(unsupported(format!("the root element is <{other}>, not <SmellBaseline>"))),
             (1, "ManuallySuppressedIssues") => {}
-            (1, "CurrentIssues") => {
-                current = Some(Section { start: before, end: after, ..Section::default() })
-            }
+            (1, "CurrentIssues") => current = Some(Section { start: before, end: after, ..Section::default() }),
             (1, other) => return Err(unsupported(format!("<{other}> is not a section of detekt 1.x baselines"))),
             (2, "ID") => {
                 id_at = after;
@@ -407,13 +398,20 @@ fn exec(bin: &Path, args: &[OsString], cwd: &Path, cancel: &CancellationToken) -
     let mut child =
         ide_core::process::prepare(&mut command).spawn().map_err(|e| IdeError::unavailable(format!("detekt: {e}")))?;
     let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
-        std::thread::spawn(move || {
-            let mut bytes = Vec::new();
+        let buffer = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let shared = buffer.clone();
+        let reader = std::thread::spawn(move || {
+            let mut chunk = [0u8; 8192];
             if let Some(mut pipe) = pipe {
-                pipe.read_to_end(&mut bytes).ok();
+                while let Ok(n) = pipe.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    shared.lock().unwrap().extend_from_slice(&chunk[..n]);
+                }
             }
-            bytes
-        })
+        });
+        (reader, buffer)
     };
     let stdout = drain(child.stdout.take().map(|p| Box::new(p) as _));
     let stderr = drain(child.stderr.take().map(|p| Box::new(p) as _));
@@ -432,20 +430,18 @@ fn exec(bin: &Path, args: &[OsString], cwd: &Path, cancel: &CancellationToken) -
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    Ok(std::process::Output {
-        status,
-        stdout: collect(stdout),
-        stderr: collect(stderr),
-    })
+    Ok(std::process::Output { status, stdout: collect(stdout), stderr: collect(stderr) })
 }
 
-/// What a reader thread read, unless something the tool started still holds its pipe after it ended.
-fn collect(reader: std::thread::JoinHandle<Vec<u8>>) -> Vec<u8> {
+type Reader = (std::thread::JoinHandle<()>, std::sync::Arc<Mutex<Vec<u8>>>);
+
+/// What a reader thread read, also when something the tool started still holds its pipe after it ended.
+fn collect((reader, buffer): Reader) -> Vec<u8> {
     let end = std::time::Instant::now() + Duration::from_secs(2);
     while !reader.is_finished() && std::time::Instant::now() < end {
         std::thread::sleep(Duration::from_millis(10));
     }
-    if reader.is_finished() { reader.join().unwrap_or_default() } else { Vec::new() }
+    std::mem::take(&mut *buffer.lock().unwrap())
 }
 
 fn failure(out: &std::process::Output) -> String {
@@ -469,7 +465,9 @@ pub fn run(setup: &Setup, root: &Path, input: &Path, cancel: &CancellationToken)
     if let Some(config) = &setup.config {
         args.extend(["--config".into(), config.into(), "--build-upon-default-config".into()]);
     }
-    if let Some(baseline) = &setup.baseline {
+    // A project run without a pinned baseline gives detekt none: each finding is filtered by its own below.
+    let passed = if setup.pinned || !input.is_dir() { setup.baseline.clone() } else { None };
+    if let Some(baseline) = &passed {
         args.extend(["--baseline".into(), baseline.into()]);
     }
     let report = |kind: &str, file: &Path| OsString::from(format!("{kind}:{}", file.display()));
@@ -484,14 +482,18 @@ pub fn run(setup: &Setup, root: &Path, input: &Path, cancel: &CancellationToken)
         .map_err(|e| IdeError::invalid(format!("detekt wrote a report that cannot be read: {e}")))?;
     let mut found = parse_sarif(&json, root).map_err(IdeError::invalid)?;
     attach(&mut found, &parse_txt(&std::fs::read_to_string(&txt).unwrap_or_default()), root);
-    // detekt got one baseline; a finding of a file under another module's baseline is hidden here.
+    let mut found = dedupe(found);
+    // The baseline of a finding is the pinned one, else the nearest above its file; detekt applied only `passed`.
     let mut cache: HashMap<PathBuf, Baseline> = HashMap::new();
     let mut shown = Vec::new();
-    for mut f in found {
-        f.baseline =
-            if setup.pinned { setup.baseline.clone() } else { discover(&BASELINES, f.path.parent().unwrap_or(root), root) };
-        if let (Some(file), Some(signature), Some(rule)) = (&f.baseline, &f.signature, &f.diag.code)
-            && Some(file) != setup.baseline.as_ref()
+    for f in found.drain(..) {
+        let own = if setup.pinned {
+            setup.baseline.clone()
+        } else {
+            discover(&BASELINES, f.path.parent().unwrap_or(root), root)
+        };
+        if let (Some(file), Some(signature), Some(rule)) = (&own, &f.signature, &f.diag.code)
+            && Some(file) != passed.as_ref()
         {
             if !cache.contains_key(file) {
                 let read = std::fs::read_to_string(file)
@@ -549,7 +551,6 @@ struct Known {
     range: Range,
     signature: String,
     hash: u64,
-    baseline: Option<PathBuf>,
 }
 
 /// By project root and file: the windows of other projects have their own.
@@ -571,19 +572,22 @@ struct Outcome {
     found: Vec<Found>,
     /// The hash of each file's text on disk, as detekt read it.
     hashes: HashMap<PathBuf, u64>,
+    /// Files that were written while the run was going.
+    changed: HashSet<PathBuf>,
 }
 
-/// Publishes `out` as the results of `scope`, but not for a file whose open text is not the one detekt read.
-/// The number of findings shown.
+/// Publishes `out` as the results of `scope`, but not for a file whose open text, when the run started or now, is
+/// not the one detekt read, or that was written meanwhile. The number of findings shown and of files left out.
 fn publish(
     intel: &Entity<Intel>,
     scope: &Scope,
     number: u64,
     out: Outcome,
-    now: &HashMap<PathBuf, u64>,
+    texts: [&HashMap<PathBuf, u64>; 2],
     cx: &mut App,
-) -> usize {
-    let stale = |p: &PathBuf| matches!((now.get(p), out.hashes.get(p)), (Some(n), Some(h)) if n != h);
+) -> (usize, usize) {
+    let differs = |p: &PathBuf, open: &HashMap<PathBuf, u64>| matches!((open.get(p), out.hashes.get(p)), (Some(n), Some(h)) if n != h);
+    let stale = |p: &PathBuf| out.changed.contains(p) || texts.iter().any(|open| differs(p, open));
     let mut by_file: BTreeMap<PathBuf, Vec<Found>> = BTreeMap::new();
     for f in out.found.iter().filter(|f| matches!(scope, Scope::Project) || Scope::File(f.path.clone()) == *scope) {
         by_file.entry(f.path.clone()).or_default().push(f.clone());
@@ -595,6 +599,7 @@ fn publish(
         Scope::File(path) => [path.clone()].into(),
         Scope::Project => published.iter().cloned().chain(by_file.keys().cloned()).collect(),
     };
+    let skipped = by_file.keys().filter(|p| stale(p)).count();
     let mut shown = 0;
     for path in affected.into_iter().filter(|p| !stale(p)) {
         let key = (out.root.clone(), path.clone());
@@ -608,13 +613,7 @@ fn publish(
         let known: Vec<Known> = found
             .iter()
             .filter_map(|f| {
-                Some(Known {
-                    rule: f.diag.code.clone()?,
-                    range: f.diag.range,
-                    signature: f.signature.clone()?,
-                    hash,
-                    baseline: f.baseline.clone(),
-                })
+                Some(Known { rule: f.diag.code.clone()?, range: f.diag.range, signature: f.signature.clone()?, hash })
             })
             .collect();
         if known.is_empty() {
@@ -630,7 +629,7 @@ fn publish(
         let items = found.into_iter().map(|f| f.diag).collect();
         intel.update(cx, |intel, cx| intel.publish(path, SOURCE, items, cx));
     }
-    shown
+    (shown, skipped)
 }
 
 /// The texts of the open Kotlin files, by hash.
@@ -641,7 +640,7 @@ fn open_hashes(editors: &Entity<crate::editor::EditorArea>, cx: &App) -> HashMap
 
 type Now = Rc<dyn Fn(&App) -> HashMap<PathBuf, u64>>;
 
-/// Runs detekt on `scope`: the number of findings now shown, `None` when a newer run or a cancel took over.
+/// Runs detekt on `scope`: the findings now shown and the files left out (changed), `None` when a newer run or a cancel took over.
 /// A project run is a background task of the status bar that can be cancelled there.
 fn start(
     backend: &Backend,
@@ -649,7 +648,7 @@ fn start(
     scope: Scope,
     now: Now,
     cx: &mut App,
-) -> Task<Result<Option<usize>, String>> {
+) -> Task<Result<Option<(usize, usize)>, String>> {
     let project = match backend.host.project(&backend.window) {
         Ok(project) => project,
         Err(e) => return Task::ready(Err(e.message)),
@@ -660,6 +659,7 @@ fn start(
         Scope::Project => (root.clone(), root.clone()),
         Scope::File(path) => (path.clone(), path.clone()),
     };
+    let before = now(cx);
     let (number, cancel) = begin(&key);
     let run_scope = scope.clone();
     let task = backend.call_trusted(cx, move |host, _| async move {
@@ -683,6 +683,7 @@ fn start(
             if let Scope::File(path) = &run_scope {
                 hashes.insert(path.clone(), disk_hash(path));
             }
+            let started = std::time::SystemTime::now();
             let from = if input.is_dir() { input.clone() } else { input.parent().unwrap_or(&root).to_path_buf() };
             let found = setup(&settings, &root, &from)
                 .map_err(IdeError::invalid)
@@ -694,7 +695,12 @@ fn start(
             for f in &found {
                 hashes.entry(f.path.clone()).or_insert_with(|| disk_hash(&f.path));
             }
-            Ok(Outcome { root, found, hashes })
+            let changed = found
+                .iter()
+                .filter(|f| std::fs::metadata(&f.path).and_then(|m| m.modified()).is_ok_and(|m| m > started))
+                .map(|f| f.path.clone())
+                .collect();
+            Ok(Outcome { root, found, hashes, changed })
         })
         .await
     });
@@ -709,7 +715,7 @@ fn start(
             Err(e) if e.kind == ide_core::error::ErrorKind::Cancelled => return Ok(None),
             Err(e) => return Err(e.message),
         };
-        Ok(Some(cx.update(|cx| publish(&intel, &scope, number, out, &now(cx), cx))))
+        Ok(Some(cx.update(|cx| publish(&intel, &scope, number, out, [&before, &now(cx)], cx))))
     })
 }
 
@@ -740,15 +746,18 @@ impl DocView {
 
 /// The detekt finding a row or the caret means. `row` is the message and code of the row clicked in Problems:
 /// several rules report at one position. Without it, the finding around `pos` that is the smallest.
-pub fn pick(all: Vec<Diagnostic>, pos: Pos, row: Option<(&str, Option<&str>)>) -> Option<Diagnostic> {
+pub fn pick(all: Vec<Diagnostic>, pos: Pos, row: Option<(&str, Option<&str>, Option<Range>)>) -> Option<Diagnostic> {
     let mut mine = all.into_iter().filter(|d| d.source.as_deref() == Some(SOURCE));
     match row {
-        Some((message, code)) => {
-            mine.find(|d| d.range.start == pos && d.message == message && d.code.as_deref() == code)
-        }
-        None => mine
-            .filter(|d| d.range.start <= pos && pos <= d.range.end.max(d.range.start))
-            .min_by_key(|d| (d.range.end.line.saturating_sub(d.range.start.line), d.range.end.col.saturating_sub(d.range.start.col))),
+        Some((message, code, range)) => mine.find(|d| {
+            d.range.start == pos
+                && d.message == message
+                && d.code.as_deref() == code
+                && range.is_none_or(|r| r == d.range)
+        }),
+        None => mine.filter(|d| d.range.start <= pos && pos <= d.range.end.max(d.range.start)).min_by_key(|d| {
+            (d.range.end.line.saturating_sub(d.range.start.line), d.range.end.col.saturating_sub(d.range.start.col))
+        }),
     }
 }
 
@@ -762,10 +771,19 @@ impl Workspace {
             let result = task.await;
             this.update(cx, |this, cx| match result {
                 Err(message) => this.notify(Level::Error, message, cx),
-                Ok(Some(0)) => this.notify(Level::Info, "detekt found no issues", cx),
-                Ok(Some(_)) => {
-                    this.problems().update(cx, |p, cx| p.set_tab(crate::problems::Tab::Project, cx));
-                    this.show_tool(ToolId::Problems, cx);
+                Ok(Some((shown, skipped))) => {
+                    if shown > 0 {
+                        this.problems().update(cx, |p, cx| p.set_tab(crate::problems::Tab::Project, cx));
+                        this.show_tool(ToolId::Problems, cx);
+                    } else if skipped == 0 {
+                        this.notify(Level::Info, "detekt found no issues", cx);
+                    }
+                    if skipped > 0 {
+                        let text = format!(
+                            "detekt's findings of {skipped} file(s) are not shown: they have unsaved changes or changed during the run. Save them and run Detekt again."
+                        );
+                        this.notify(Level::Warning, text, cx);
+                    }
                 }
                 Ok(None) => {}
             })
@@ -779,7 +797,7 @@ impl Workspace {
     pub fn add_to_detekt_baseline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let problems = self.problems();
         let (path, pos, row) = match problems.read(cx).focused_row(window, cx) {
-            Some((path, pos, message, code)) => (path, pos, Some((message, code))),
+            Some((path, pos, message, code, range)) => (path, pos, Some((message, code, range))),
             None => {
                 let Some(view) = self.active_editor(cx) else { return };
                 let (path, at) = (view.read(cx).path.clone(), view.read(cx).cursor(cx));
@@ -787,7 +805,7 @@ impl Workspace {
             }
         };
         let all = self.intel().read(cx).diagnostics_for(&path);
-        let Some(found) = pick(all, pos, row.as_ref().map(|(m, c)| (m.as_str(), c.as_deref()))) else {
+        let Some(found) = pick(all, pos, row.as_ref().map(|(m, c, r)| (m.as_str(), c.as_deref(), *r))) else {
             return self.notify(Level::Info, "There is no detekt finding here", cx);
         };
         let (Some(rule), range) = (found.code, found.range) else { return };
@@ -892,7 +910,7 @@ fn prepare(
     if version != 1 {
         return Err(format!("Add to Baseline needs detekt 1.x, this is detekt {version}."));
     }
-    let baseline = known.baseline.ok_or(
+    let baseline = setup.baseline.ok_or(
         "This project has no detekt baseline. Create detekt-baseline.xml first (detekt --create-baseline), or set it in the settings."
             .to_owned(),
     )?;
@@ -913,8 +931,9 @@ fn lists(text: &str, id: &str) -> bool {
 /// Writes the insertion as a workspace edit unless the baseline or the checked file changed since the preview.
 async fn write(host: &ide_host::Host, window: &str, p: Prepared) -> IdeResult<()> {
     let (file, source) = (p.baseline.clone(), p.path.clone());
-    let (now, source_hash) =
-        host.blocking(move || Ok((std::fs::read_to_string(&file).map_err(IdeError::from)?, disk_hash(&source)))).await?;
+    let (now, source_hash) = host
+        .blocking(move || Ok((std::fs::read_to_string(&file).map_err(IdeError::from)?, disk_hash(&source))))
+        .await?;
     if now != p.text {
         return Err(IdeError::invalid("The baseline changed since the preview. Nothing was written."));
     }
@@ -956,7 +975,7 @@ mod tests {
           {"ruleId":"detekt.complexity.LongMethod","level":"error","message":{"text":"long"},"locations":[{"physicalLocation":
             {"artifactLocation":{"uri":"file:///abs/B.kt"},"region":{"startLine":10,"startColumn":1}}}]}
         ]}]}"#;
-        let found = parse_sarif(json, &base()).unwrap();
+        let found = dedupe(parse_sarif(json, &base()).unwrap());
         assert_eq!(found.len(), 2, "the duplicate is dropped");
         assert_eq!(found[0].path, base().join("src/My App.kt"));
         assert_eq!(found[0].diag.range, Range::new(Pos::new(2, 4), Pos::new(2, 7)));
@@ -1009,6 +1028,37 @@ mod tests {
     }
 
     #[test]
+    fn a_dropped_duplicate_keeps_its_signature_line() {
+        let root = base();
+        let head = |col: u32| format!("Magic - [x] m at {}:3:{col}", root.join("A.kt").display());
+        let text =
+            format!("{h} - Signature=A.kt$one\n{h} - Signature=A.kt$two\n{h} - Signature=A.kt$three\n", h = head(5));
+        let json = format!(
+            r#"{{"runs":[{{"results":[{},{},{}]}}]}}"#,
+            sarif_at("A.kt", "Magic", 3, 5, 6),
+            sarif_at("A.kt", "Magic", 3, 5, 6),
+            sarif_at("A.kt", "Magic", 3, 5, 9),
+        );
+        let mut found = parse_sarif(&json, &root).unwrap();
+        attach(&mut found, &parse_txt(&text), &root);
+        let found = dedupe(found);
+        let got: Vec<_> = found.iter().map(|f| f.signature.as_deref()).collect();
+        assert_eq!(got, [Some("A.kt$one"), Some("A.kt$three")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_is_kept_when_a_descendant_holds_the_pipe() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("detekt");
+        std::fs::write(&bin, "#!/bin/sh\necho 'Invalid config: bad.yml' >&2\nsleep 5 &\nexit 3\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = exec(&bin, &[], dir.path(), &CancellationToken::new()).unwrap();
+        assert_eq!(failure(&out), "detekt: Invalid config: bad.yml");
+    }
+
+    #[test]
     fn a_raw_name_wins_over_the_decoded_one() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a%20b.kt"), "").unwrap();
@@ -1037,9 +1087,9 @@ mod tests {
             diag("ReturnCount", "returns", SOURCE, (1, 0), (1, 3)),
             diag("Magic", "magic", SOURCE, (1, 1), (1, 2)),
         ];
-        let row = pick(all.clone(), Pos::new(1, 0), Some(("returns", Some("ReturnCount")))).unwrap();
+        let row = pick(all.clone(), Pos::new(1, 0), Some(("returns", Some("ReturnCount"), None))).unwrap();
         assert_eq!(row.code.as_deref(), Some("ReturnCount"));
-        assert!(pick(all.clone(), Pos::new(1, 0), Some(("k", Some("ktlint")))).is_none(), "not a detekt row");
+        assert!(pick(all.clone(), Pos::new(1, 0), Some(("k", Some("ktlint"), None))).is_none(), "not a detekt row");
         let caret = pick(all.clone(), Pos::new(1, 1), None).unwrap();
         assert_eq!(caret.code.as_deref(), Some("Magic"), "the smallest finding around the caret");
         assert!(pick(all, Pos::new(5, 0), None).is_none());
@@ -1055,7 +1105,8 @@ mod tests {
 
     #[test]
     fn a_byte_order_mark_does_not_shift_the_insertion() {
-        let text = "\u{feff}<SmellBaseline>\n  <ManuallySuppressedIssues/>\n  <CurrentIssues/>\n</SmellBaseline>\n".to_owned();
+        let text =
+            "\u{feff}<SmellBaseline>\n  <ManuallySuppressedIssues/>\n  <CurrentIssues/>\n</SmellBaseline>\n".to_owned();
         let out = apply(&text, &add_to_baseline(&text, "R:\u{e9}").unwrap());
         assert_eq!(
             out,
@@ -1079,7 +1130,9 @@ mod tests {
         let out = std::process::Output {
             status: exit_status(3),
             stdout: Vec::new(),
-            stderr: b"WARNING: A terminally deprecated method\nPicked up JAVA_TOOL_OPTIONS: -x\nInvalid config: bad.yml\n".to_vec(),
+            stderr:
+                b"WARNING: A terminally deprecated method\nPicked up JAVA_TOOL_OPTIONS: -x\nInvalid config: bad.yml\n"
+                    .to_vec(),
         };
         assert_eq!(failure(&out), "detekt: Invalid config: bad.yml");
     }
@@ -1131,7 +1184,6 @@ mod tests {
         let found = run(&setup, root, root, &CancellationToken::new()).unwrap();
         assert_eq!(found.len(), 1, "A.kt is in the module's baseline");
         assert!(found[0].path.ends_with("B.kt"));
-        assert_eq!(found[0].baseline, Some(root.join("app/detekt-baseline.xml")));
         std::fs::write(root.join("app/detekt-baseline.xml"), "<Blacklist/>").unwrap();
         assert!(run(&setup, root, root, &CancellationToken::new()).unwrap_err().message.contains("cannot be used"));
     }

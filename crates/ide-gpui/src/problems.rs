@@ -184,6 +184,8 @@ pub struct ProblemsPanel {
     selected: Option<(PathBuf, Pos)>,
     /// Message and code of the selected problem, to find it again when the diagnostics change.
     selected_diag: Option<(String, Option<String>)>,
+    /// The row that was clicked, with its range: problems can share a position, a message and a code.
+    clicked: Option<Diagnostic>,
     menu: Option<Point<Pixels>>,
     row_menu: Option<(PathBuf, Pos, Point<Pixels>)>,
     focus: FocusHandle,
@@ -212,6 +214,7 @@ impl ProblemsPanel {
             collapsed: HashSet::new(),
             selected: None,
             selected_diag: None,
+            clicked: None,
             menu: None,
             row_menu: None,
             focus: cx.focus_handle(),
@@ -303,10 +306,17 @@ impl ProblemsPanel {
         self.selected.clone()
     }
 
-    /// The row the panel's own selection means, while the panel has the focus: path, start, message and code.
-    pub fn focused_row(&self, window: &Window, cx: &App) -> Option<(PathBuf, Pos, String, Option<String>)> {
+    /// The row the panel's own selection means, while the panel has the focus: path, start, message, code and,
+    /// when the row was clicked, its range.
+    #[allow(clippy::type_complexity)]
+    pub fn focused_row(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> Option<(PathBuf, Pos, String, Option<String>, Option<ide_core::Range>)> {
         let ((path, pos), (message, code)) = self.selected.clone().zip(self.selected_diag.clone())?;
-        self.focus.contains_focused(window, cx).then_some((path, pos, message, code))
+        let range = self.clicked.as_ref().filter(|d| d.range.start == pos && d.message == message && d.code == code);
+        self.focus.contains_focused(window, cx).then_some((path, pos, message, code, range.map(|d| d.range)))
     }
 
     pub fn preview_lines(&self) -> Vec<String> {
@@ -352,6 +362,7 @@ impl ProblemsPanel {
     }
 
     pub fn select(&mut self, path: PathBuf, pos: Pos, cx: &mut Context<Self>) {
+        self.clicked = None;
         self.selected = Some((path.clone(), pos));
         self.remember(cx);
         if self.options.autoscroll {
@@ -552,7 +563,8 @@ impl Render for ProblemsPanel {
         let row_menu = self.row_menu.clone().map(|(path, pos, at)| {
             let (pick, close) = (cx.entity(), cx.entity());
             let mut items = vec![ctxpop::Row::item(0, "Show Quick Fixes").hint("\u{2325}\u{21a9}")];
-            let row = self.selected_diag.as_ref().map(|(m, c)| (m.as_str(), c.as_deref()));
+            let range = self.clicked.as_ref().map(|d| d.range);
+            let row = self.selected_diag.as_ref().map(|(m, c)| (m.as_str(), c.as_deref(), range));
             if crate::detekt::pick(self.intel.read(cx).diagnostics_for(&path), pos, row).is_some() {
                 items.push(ctxpop::Row::item(1, "Add to Detekt Baseline\u{2026}"));
             }
@@ -665,16 +677,25 @@ impl Render for ProblemsPanel {
                             d.range.start.line + 1,
                             d.range.start.col + 1
                         )))
-                        .on_click(open(d.range.start, path.clone()))
+                        .on_click({
+                            let (target, shown) = (path.clone(), d.clone());
+                            cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                window.focus(&this.focus, cx);
+                                this.select(target.clone(), shown.range.start, cx);
+                                this.selected_diag = Some((shown.message.clone(), shown.code.clone()));
+                                this.clicked = Some(shown.clone());
+                            })
+                        })
                         .on_mouse_down(MouseButton::Right, {
                             let (target, pos) = (path.clone(), d.range.start);
-                            let row = (d.message.clone(), d.code.clone());
+                            let row = d.clone();
                             cx.listener(move |this, e: &MouseDownEvent, window, cx| {
                                 window.focus(&this.focus, cx);
                                 this.selected = Some((target.clone(), pos));
                                 this.remember(cx);
                                 // Several problems can start at one position: the menu is for this row.
-                                this.selected_diag = Some(row.clone());
+                                this.selected_diag = Some((row.message.clone(), row.code.clone()));
+                                this.clicked = Some(row.clone());
                                 this.row_menu = Some((target.clone(), pos, e.position));
                                 cx.notify();
                             })
