@@ -68,16 +68,17 @@ fn text(rig: &mut Rig, view: &gpui_kit::Entity<ide_gpui::editor::DocView>) -> St
 #[gpui_kit::test]
 fn rearrange_code_reorders_scripts_and_python_and_one_undo_restores_the_text(cx: &mut TestAppContext) {
     let mut rig = rig_with_samples(cx, None);
+    rig.trust();
     for (name, original, expected) in SAMPLES {
         let view = open(&mut rig, name, original);
         let state = view.read_with(&rig.cx, |v, _| v.state.clone());
         state.update_in(&mut rig.cx, |s, window, cx| s.focus(window, cx));
         rig.cx.dispatch_action(ide_gpui::actions::RearrangeCode);
         let v = view.clone();
-        rig.until("the rearranged text", |cx| v.read_with(cx, |v, cx| v.text(cx)) == expected);
+        rig.until(&format!("the rearranged text of {name}"), |cx| v.read_with(cx, |v, cx| v.text(cx)) == expected);
         rig.cx.simulate_keystrokes(UNDO);
         let v = view.clone();
-        rig.until("the undo", |cx| v.read_with(cx, |v, cx| v.text(cx)) == original);
+        rig.until(&format!("the undo of {name}"), |cx| v.read_with(cx, |v, cx| v.text(cx)) == original);
         assert_eq!(text(&mut rig, &view), original, "{name}");
     }
 }
@@ -114,6 +115,7 @@ fn wait_for_disk(rig: &mut Rig, name: &str, wanted: &str) -> String {
 #[gpui_kit::test]
 fn the_caret_follows_the_method_it_is_in_when_it_moves(cx: &mut TestAppContext) {
     let mut rig = rig_with_samples(cx, None);
+    rig.trust();
     for (name, original, expected) in SAMPLES {
         let view = open(&mut rig, name, original);
         let state = view.read_with(&rig.cx, |v, _| v.state.clone());
@@ -122,7 +124,7 @@ fn the_caret_follows_the_method_it_is_in_when_it_moves(cx: &mut TestAppContext) 
         set_caret(&mut rig, &view, word);
         rig.cx.dispatch_action(ide_gpui::actions::RearrangeCode);
         let v = view.clone();
-        rig.until("the rearranged text", |cx| v.read_with(cx, |v, cx| v.text(cx)) == expected);
+        rig.until(&format!("the rearranged text of {name}"), |cx| v.read_with(cx, |v, cx| v.text(cx)) == expected);
         assert_eq!(
             caret(&rig, &view),
             {
