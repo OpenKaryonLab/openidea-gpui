@@ -15,6 +15,7 @@ import time
 docs = {}
 asked = {}
 published = set()
+held_ontype = {}
 log = open(os.environ["FAKE_LS_LOG"], "a", buffering=1) if os.environ.get("FAKE_LS_LOG") else None
 
 
@@ -120,7 +121,7 @@ def handle(req):
             "inlayHintProvider": True,
             "codeLensProvider": {"resolveProvider": True},
             "completionProvider": {"resolveProvider": True, "triggerCharacters": ["."]},
-            "semanticTokensProvider": {"legend": {"tokenTypes": ["keyword"], "tokenModifiers": []}, "full": True},
+            "semanticTokensProvider": {"legend": {"tokenTypes": os.environ.get("FAKE_LS_LEGEND", "keyword").split(","), "tokenModifiers": []}, "full": True},
             "hoverProvider": True,
             "signatureHelpProvider": {"triggerCharacters": ["(", ","]},
             "definitionProvider": True,
@@ -132,6 +133,8 @@ def handle(req):
             "codeActionProvider": True,
             "documentFormattingProvider": True,
             "documentRangeFormattingProvider": True,
+            **({"documentOnTypeFormattingProvider": {"firstTriggerCharacter": ";", "moreTriggerCharacter": [] if os.environ.get("FAKE_LS_ONTYPE") == "semicolon" else ["}"]}}
+               if os.environ.get("FAKE_LS_ONTYPE") else {}),
             "renameProvider": {"prepareProvider": True},
             "workspace": {"fileOperations": {"willRename": {"filters": [
                 {"scheme": "file", "pattern": {"glob": "**/rename-retry.fk", "matches": "file"}}
@@ -200,6 +203,23 @@ def handle(req):
         line = lines_of(uri)[row]
         reply(req, [] if line.startswith("LET") else [
             {"range": {"start": {"line": row, "character": 0}, "end": {"line": row, "character": 3}}, "newText": "LET"}])
+    elif method == "textDocument/onTypeFormatting":
+        # The typed character gets a "!" behind it. With a `.slow_ontype` file next to the log the answer is held
+        # until the client cancels the request, then sent late.
+        if log:
+            log.write("ontype-id %s\n" % json.dumps(req["id"]))
+        p = params["position"]
+        edits = [{"range": {"start": {"line": p["line"], "character": p["character"] - 1},
+                            "end": {"line": p["line"], "character": p["character"]}},
+                  "newText": params["ch"] + "!"}]
+        if log and os.path.exists(log.name + ".slow_ontype"):
+            held_ontype[req["id"]] = (req, edits)
+        else:
+            reply(req, edits)
+    elif method == "$/cancelRequest":
+        held = held_ontype.pop(params["id"], None)
+        if held:
+            reply(held[0], held[1])
     elif method == "textDocument/codeAction":
         uri = params["textDocument"]["uri"]
         bad = [d for d in params.get("context", {}).get("diagnostics", []) if d.get("code") == "E0425"]

@@ -300,6 +300,8 @@ pub struct Provider {
     pub help: Slot,
     definition: Slot,
     pub action: Slot,
+    /// Formatting as the user types `;` or `}`: its own slot, so a newer keystroke is the only thing that replaces it.
+    pub typing: Slot,
     definitions: Rc<RefCell<Vec<Location>>>,
     listed: Rc<RefCell<Listed>>,
     shown: Cell<bool>,
@@ -430,6 +432,7 @@ impl Provider {
             help: Slot::default(),
             definition: Slot::default(),
             action: Slot::default(),
+            typing: Slot::default(),
             definitions: Rc::default(),
             listed: Rc::default(),
             shown: Cell::new(false),

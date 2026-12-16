@@ -4052,6 +4052,33 @@ impl LspManager {
         Ok(self.conv(t.enc()).text_edits(&snap.path, edits.unwrap_or_default()))
     }
 
+    /// What the server formats when `ch` is typed at `pos` (the character is already in the text); `None` when
+    /// the server does not list `ch` as a trigger, in which case nothing is sent.
+    pub async fn format_on_type(
+        &self,
+        doc: DocId,
+        pos: Pos,
+        ch: char,
+        options: FormatOptions,
+        cancel: CancellationToken,
+    ) -> IdeResult<Option<Vec<TextEdit>>> {
+        let (snap, targets) =
+            self.doc_targets(doc, "formatting while typing", |c| c.has("documentOnTypeFormattingProvider")).await?;
+        let t = &targets[0];
+        if !t.caps().on_type_triggers().iter().any(|trigger| trigger.chars().eq([ch])) {
+            return Ok(None);
+        }
+        let params = json!({
+            "textDocument": snap.ident(),
+            "position": snap.position(t, pos),
+            "ch": ch.to_string(),
+            "options": { "tabSize": options.tab_size, "insertSpaces": options.insert_spaces },
+        });
+        let edits: Option<Vec<lsp::TextEdit>> =
+            self.call(t, "textDocument/onTypeFormatting", params, Some(&cancel), DEFAULT_TIMEOUT).await?;
+        Ok(Some(self.conv(t.enc()).text_edits(&snap.path, edits.unwrap_or_default())))
+    }
+
     pub async fn inlay_hints(&self, doc: DocId, range: Range) -> IdeResult<Vec<InlayHint>> {
         let (snap, targets) = self.doc_targets(doc, "inlay hints", |c| c.has("inlayHintProvider")).await?;
         let angular = angular::serves_inlay_hints(snap.language.as_str(), snap.text.as_str());
@@ -4120,6 +4147,8 @@ impl LspManager {
             data: convert::decode_semantic_tokens(&data, enc, text.as_deref()),
             token_types: legend.0,
             token_modifiers: legend.1,
+            server: Some(t.server.display_name().unwrap_or_else(|| t.server.name.clone())),
+            plugin_tokens: Vec::new(),
         }))
     }
 

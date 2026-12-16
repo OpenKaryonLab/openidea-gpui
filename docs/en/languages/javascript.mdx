@@ -32,6 +32,10 @@ Inlay hints show parameter names at literal arguments, inferred variable types a
 
 The language server checks open files only. To keep the type errors of the whole project in the Problems tool window, turn on **TypeScript Project Errors (tsc --watch)** in the Problems tool window's ⋮ menu (off by default, saved in the project settings). The IDE then runs the project's own `node_modules/.bin/tsc --noEmit --watch` for each `tsconfig.json` that no other one references (`tsc -b --watch` for a solution with project references) and replaces the errors after every compilation. It never writes into the project: outputs and `.tsbuildinfo` files go to a temporary folder. Configurations in folders that are ignored (`.gitignore`), excluded, hidden, or named `fixtures`, `examples` or `testdata` are skipped. Files open in an editor show the language server's errors instead, and an error that Build also reported is listed once. Nothing runs without a local `typescript` or in Restricted Mode.
 
+### Format as you type
+
+Off by default. With **Settings › Languages & Frameworks › TypeScript › Format statements and blocks as you type** on, typing `;` formats the statement and typing `}` formats the block, as the TypeScript service (`vtsls`) does it. This works in TypeScript and TSX files, and only when the service lists the character. The answer is applied only if the text and the caret are still where they were when you typed: typing on, moving the caret, saving or closing the file drops it. The formatting is its own undo step, so one undo brings back what you typed. Prettier, Biome and the other external formatters never run on a keystroke.
+
 ### TypeScript version
 
 **Settings › Languages & Frameworks › TypeScript** picks the TypeScript that `vtsls` and `typescript-language-server` load:
@@ -48,9 +52,9 @@ The native TypeScript 7 server and the tsserver-based servers use the same **Jav
 
 ### Installing the servers
 
-When you open a file whose server is missing, a notification names it (for example "vtsls (TypeScript) is not installed") with **Install** and **Language Servers…** buttons. **Install** runs npm (or pnpm) and puts the package in the IDE's own tools folder, so nothing is installed globally and no `sudo` is needed. This needs `npm` or `pnpm` on `PATH`.
+When you open a file whose server is missing, a notification names it (for example "vtsls (TypeScript) is not installed") with an **Install** button. **Install** runs npm (or pnpm) and puts the package in the IDE's own tools folder, so nothing is installed globally and no `sudo` is needed. This needs `npm` or `pnpm` on `PATH`.
 
-All servers, debuggers and formatters are listed in **Settings › Languages & Frameworks › Language Servers**, where you can install, reinstall, point a server at your own executable, or change its arguments, environment and initialization options. A server already on your `PATH` is used as well.
+To point a server at your own executable, or change its arguments, environment and initialization options, set them under `[languageServers.<name>]` in `settings.toml`. A server already on your `PATH` is used as well.
 
 | Tool                                                                                   | Installed with                                                                |
 | -------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |

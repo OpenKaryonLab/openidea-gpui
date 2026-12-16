@@ -25,13 +25,13 @@ Moving or renaming a module or package in the Project view with **Search for ref
 
 **Refactor › Convert to Python Package** turns a selected `foo.py` into `foo/__init__.py`, and **Convert to Python Module** turns a package that holds only `__init__.py` (and `__pycache__`) back into `foo.py`. The dotted name `foo` stays the same, so importers are not touched; only the relative imports of the moved file gain or lose a dot. A dialog lists them first. In `__init__.py`, `from . import x` and `from .x import y` name the package itself and cannot be rewritten: they are listed and the button reads **Convert Anyway**. A conversion is refused when `foo/`, `foo.py` or a stub `foo.pyi` is in the way, or the package holds other files. Undo (`⌘Z` in the Project view) restores the original tree.
 
-To pick the type checker yourself, open **Settings › Languages & Frameworks › Language Servers**, select any of the four servers and change **Language server for Python**. **Automatic** uses the first installed one in the order above; you can also choose one server or **None**.
+To pick the type checker yourself, turn the others off with `enabled = false` under `[languageServers.<name>]` in `settings.toml`.
 
 ## Setup
 
 ### Installing the servers
 
-When you open a Python file and the server is missing, OpenIDEA shows a notification such as **basedpyright is not installed** with an **Install** button. You can also install, reinstall or point to your own executable in **Settings › Languages & Frameworks › Language Servers**.
+When you open a Python file and the server is missing, OpenIDEA shows a notification such as **basedpyright is not installed** with an **Install** button. To use your own executable, set `command` under `[languageServers.<name>]` in `settings.toml`.
 
 - basedpyright, ty, Pyrefly and Ruff go into a private virtualenv inside the IDE's tools folder. The IDE uses uv when it is on `PATH`, else `python3 -m venv`. Python 3 or uv must be installed.
 - Pyright is installed with npm, so it needs Node.js.
@@ -194,7 +194,7 @@ A top-level `app.py`, `wsgi.py` or `main.py`, or `app/main.py`, also under `src/
 
 The HTML and text files in a `templates` folder of a Django project (one with a `manage.py` above it) open as **Django Template** files: the template tags, variables, filters and comments are highlighted on top of the HTML, and block tags (`{% block %}`, `{% if %}`, `{% for %}`, `{% with %}` and the others of Django and its contrib libraries) fold, indent their content and highlight their end tag. Typing `{%`, `{{` or `{#` closes the pair, finishing a block tag adds its end tag, and `{% end` completes the end tags of the open blocks. **Comment with Line Comment** puts each line in its own `{# … #}`, and **Comment with Block Comment** over several lines uses `{% comment %}`. The HTML language server and Emmet work in the markup between the tags.
 
-With **Django Template LSP** (`djlsp`, installed from **Settings › Languages & Frameworks › Language Servers**), the template tags, filters, template names (`{% extends %}`, `{% include %}`), static files and URL names of the project complete, show their documentation on hover, and **Go to Declaration** opens the template or the tag's Python source. It reads them by running Django with the project interpreter, so Django has to be installed there.
+With **Django Template LSP** (`djlsp`, installed with the **Install** button of its notification), the template tags, filters, template names (`{% extends %}`, `{% include %}`), static files and URL names of the project complete, show their documentation on hover, and **Go to Declaration** opens the template or the tag's Python source. It reads them by running Django with the project interpreter, so Django has to be installed there.
 
 An HTML file elsewhere with Django tags shows a banner that switches it to Django Template or keeps it as HTML; either choice is the file's **Override File Type**.
 

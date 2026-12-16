@@ -36,6 +36,13 @@ pub(super) fn pages() -> Vec<PageSpec> {
                     Opt::toggle("languages.typescript.watchProblems", "Show project errors in Problems (tsc --watch)")
                         .hint("Errors of the files that are not open, from the project's own tsc."),
                 ],
+            ))
+            .section(Section::new(
+                "Typing",
+                vec![
+                    Opt::toggle("languages.typescript.formatOnType", "Format statements and blocks as you type")
+                        .hint("Formats the statement when you type ; and the block when you type }, with the TypeScript service."),
+                ],
             )),
     ]
 }

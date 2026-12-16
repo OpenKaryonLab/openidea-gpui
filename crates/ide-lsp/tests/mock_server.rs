@@ -9711,6 +9711,50 @@ async fn razor_documents_opened_for_a_search_are_released_by_whoever_holds_them_
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn formatting_on_type_asks_only_for_the_characters_the_server_lists() {
+    let mut caps = incremental_caps();
+    caps["documentOnTypeFormattingProvider"] = json!({ "firstTriggerCharacter": ";", "moreTriggerCharacter": ["}"] });
+    let h = harness(&[("mock", caps)]);
+    let (doc, path) = h.open("a.mk", "🙂 a = 1;\n");
+    h.wait_status("mock", ServerStatus::Ready).await;
+    let s = h.launcher.state("mock");
+    s.respond(
+        "textDocument/onTypeFormatting",
+        json!([{ "range": { "start": { "line": 0, "character": 8 }, "end": { "line": 0, "character": 9 } }, "newText": "; " }]),
+    );
+    let options = || FormatOptions { tab_size: 4, insert_spaces: false, on_save: false, tool: None };
+    let edits =
+        h.mgr.format_on_type(doc, Pos::new(0, 9), ';', options(), CancellationToken::new()).await.unwrap().unwrap();
+    assert_eq!(edits, vec![ide_core::TextEdit { range: rng(0, 8, 0, 9), new_text: "; ".into() }]);
+    let asked = s.requested("textDocument/onTypeFormatting");
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0]["ch"], ";");
+    assert_eq!(asked[0]["position"], json!({ "line": 0, "character": 9 }));
+    assert_eq!(asked[0]["options"], json!({ "tabSize": 4, "insertSpaces": false }));
+    assert_eq!(asked[0]["textDocument"]["uri"], uri_of(&path));
+
+    assert!(
+        h.mgr.format_on_type(doc, Pos::new(0, 9), '}', options(), CancellationToken::new()).await.unwrap().is_some()
+    );
+    assert!(
+        h.mgr.format_on_type(doc, Pos::new(0, 9), ')', options(), CancellationToken::new()).await.unwrap().is_none()
+    );
+    assert_eq!(s.requested("textDocument/onTypeFormatting").len(), 2, "an unlisted character sends nothing");
+    h.mgr.shutdown_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn formatting_on_type_needs_the_capability() {
+    let h = harness(&[("mock", incremental_caps())]);
+    let (doc, _) = h.open("a.mk", "a;\n");
+    h.wait_status("mock", ServerStatus::Ready).await;
+    let options = FormatOptions { tab_size: 4, insert_spaces: true, on_save: false, tool: None };
+    assert!(h.mgr.format_on_type(doc, Pos::new(0, 2), ';', options, CancellationToken::new()).await.is_err());
+    assert!(h.launcher.state("mock").requested("textDocument/onTypeFormatting").is_empty());
+    h.mgr.shutdown_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn razor_snapshot_formatting_follows_the_selectors_for_the_snapshot_sent() {
     let mut caps = incremental_caps();
     caps.as_object_mut().unwrap().remove("documentFormattingProvider");

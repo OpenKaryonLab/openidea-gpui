@@ -245,6 +245,7 @@ pub struct DocView {
     /// Where a Kotlin call that takes arguments was accepted: the caret goes inside the `()` the server inserts there.
     pub(crate) call_inside: Option<usize>,
     pub(crate) quick: crate::quickdoc::QuickDoc,
+    pub(crate) token_panel: bool,
     /// Expand Macro Recursively's popup.
     pub macros: crate::macroexp::MacroPopup,
     pub(crate) rename: Option<crate::rename::Session>,
@@ -287,6 +288,9 @@ pub struct DocView {
     /// The host refused an idle save (the file changed on disk): no more until an explicit save or a reload.
     idle_refused: bool,
     saving: bool,
+    typed: Option<TypedFormat>,
+    /// Saves started on this document (owner views only).
+    saves: u32,
     reload_wanted: bool,
     /// Backend events that arrived while an input method was composing, in order.
     held: Vec<BackendEvent>,
@@ -361,6 +365,7 @@ impl DocView {
             state.update(cx, |state, cx| state.set_readonly(true, cx));
         }
         let python = language == "python";
+        let hints = Hints::new();
         let provider = (!plain).then(|| {
             Provider::new(cx.weak_entity(), info.id, python, backend.clone(), intel.clone(), debugger.clone())
         });
@@ -368,7 +373,7 @@ impl DocView {
             let weak = cx.weak_entity();
             state.update(cx, |state, _| {
                 provider.install(state);
-                Hints::install(provider, state);
+                Hints::install(provider, hints.answer(), state);
                 if crate::depupdates::applies(&info.path) {
                     crate::depupdates::Fix::install(weak, state);
                 }
@@ -393,7 +398,6 @@ impl DocView {
             // Ahead of the servers' actions, as PyCharm lists Create function before a suppression comment.
             state.update(cx, |state, _| state.lsp_mut().code_action_providers.insert(0, Rc::new(intentions)));
         }
-        let hints = Hints::new();
         if let Some(provider) = provider.as_ref().filter(|_| crate::manifest::is_manifest(&info.path)) {
             provider.cargo_manifest.set(!info.read_only);
         }
@@ -448,7 +452,16 @@ impl DocView {
             cx.subscribe_in(&state, window, |this, _, event: &InputEditsEvent, window, cx| {
                 this.on_edits(event, window, cx)
             }),
-            cx.subscribe_in(&state, window, |this, _, event: &InputEvent, _, cx| {
+            cx.subscribe_in(&state, window, |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::Typed(text) = event
+                    && let Some(ch) = match text.as_str() {
+                        ";" => Some(';'),
+                        "}" => Some('}'),
+                        _ => None,
+                    }
+                {
+                    this.format_typed(ch, window, cx);
+                }
                 if let (InputEvent::CompletionAccepted(data), Some(p)) = (event, &this.provider) {
                     let calls = p.accepted(data.as_ref().and_then(|d| d.as_u64()).map(|n| n as usize), cx);
                     this.call_inside = calls.then(|| this.state.read(cx).cursor());
@@ -457,7 +470,10 @@ impl DocView {
             cx.subscribe_in(&events, window, |this, _, event: &BackendEvent, window, cx| {
                 this.on_backend(event, window, cx)
             }),
-            cx.observe(&state, |_, _, cx| cx.notify()),
+            cx.observe(&state, |this, _, cx| {
+                this.drop_stale_typed(cx);
+                cx.notify()
+            }),
             cx.observe_global::<gpui_kit::component::Theme>(|this, cx| Self::fold_chip(&this.state, cx)),
         ];
         if let Some(r) = &requirements {
@@ -544,6 +560,7 @@ impl DocView {
             away: 0,
             call_inside: None,
             quick: Default::default(),
+            token_panel: false,
             macros: Default::default(),
             rename: None,
             rename_old: None,
@@ -574,6 +591,8 @@ impl DocView {
             idle_skip: false,
             idle_refused: false,
             saving: false,
+            typed: None,
+            saves: 0,
             reload_wanted: false,
             held: Vec::new(),
             watching: None,
@@ -607,6 +626,7 @@ impl DocView {
     ) -> Self {
         let mut this = Self::new(info, overlay, services, window, cx);
         this.owner = Some(owner.downgrade());
+        cx.observe(owner, |this, _, cx| this.drop_stale_typed(cx)).detach();
         this.focus_pending = false;
         this
     }
@@ -1961,6 +1981,7 @@ impl DocView {
         if let Some(owner) = self.owner.as_ref().and_then(|o| o.upgrade()) {
             return owner.update(cx, |v, cx| v.save(cx));
         }
+        self.save_started(cx);
         (self.idle_task, self.idle_refused) = (None, false);
         self.save_wanted = true;
         self.save_auto = false;
@@ -1975,6 +1996,7 @@ impl DocView {
         if let Some(owner) = self.owner.as_ref().and_then(|o| o.upgrade()) {
             return owner.update(cx, |v, cx| v.autosave(cx));
         }
+        self.save_started(cx);
         self.save_auto = !self.save_wanted || self.save_auto;
         self.save_wanted = true;
         self.save_idle = false;
@@ -2032,6 +2054,7 @@ impl DocView {
         if self.save_wanted || self.saving {
             return self.schedule_idle_save(cx);
         }
+        self.save_started(cx);
         self.save_auto = true;
         self.save_idle = true;
         self.save_wanted = true;
@@ -2053,6 +2076,7 @@ impl DocView {
 
     /// Writes the text, as saving this document would, to `path`.
     pub fn write_as(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.save_started(cx);
         let (text, doc) = (self.text(cx), self.doc);
         let task = self.backend.call(cx, {
             let (path, text) = (path.clone(), text.clone());
@@ -2318,10 +2342,13 @@ impl DocView {
         if let Some((span, indent)) = dedent
             && self.state.read(cx).selected_range().is_empty()
         {
-            let units = |t: &str, b: usize| t[..b].encode_utf16().count();
-            let text = self.state.read(cx).text().to_string();
-            let range = units(&text, span.start)..units(&text, span.end);
-            self.state.update(cx, |s, cx| s.replace_text_in_range(Some(range), &indent, window, cx));
+            let caret = self.state.read(cx).selected_range().start;
+            let caret = (caret + indent.len()).saturating_sub(span.len());
+            self.state.update(cx, |s, cx| {
+                let out =
+                    crate::actions::Out { edits: vec![(span, indent)], sels: vec![crate::actions::Sel::caret(caret)] };
+                crate::actions::apply(s, out, window, cx);
+            });
         }
         if let Some((start, deleted, inserted)) = typed {
             self.follow_tags(start, &deleted, &inserted, window, cx);
@@ -2367,6 +2394,92 @@ impl DocView {
         self.pump(cx);
         self.release_held(window, cx);
         cx.notify();
+    }
+
+    fn save_started(&mut self, cx: &mut Context<Self>) {
+        self.saves += 1;
+        self.typed = None;
+        cx.notify();
+    }
+
+    /// Saves started on the document and whether one is under way, as the view that owns saving has them.
+    fn save_state(&self, cx: &App) -> (u32, bool) {
+        match self.owner.as_ref().and_then(|o| o.upgrade()) {
+            Some(owner) => owner.read(cx).save_state(cx),
+            None => (self.saves, self.saving || self.save_wanted),
+        }
+    }
+
+    /// Drops (and so cancels) the pending request once the text, the caret or the saves are not what it was asked for.
+    fn drop_stale_typed(&mut self, cx: &mut Context<Self>) {
+        let Some(asked) = &self.typed else { return };
+        let state = self.state.read(cx);
+        let (text, caret) = (state.text(), state.selected_range());
+        if caret != asked.caret
+            || text.len() != asked.text.len()
+            || *text != asked.text
+            || self.save_state(cx).0 != asked.saves
+        {
+            self.typed = None;
+        }
+    }
+
+    /// `languages.typescript.formatOnType`: `;` or `}` typed in TypeScript asks the language service to format the
+    /// statement or block, and the answer is applied only to the very text and caret it was asked for.
+    fn format_typed(&mut self, ch: char, window: &mut Window, cx: &mut Context<Self>) {
+        self.drop_stale_typed(cx);
+        let (saves, saving) = self.save_state(cx);
+        if self.read_only
+            || self.snippet.is_some()
+            || self.rename_active()
+            || saving
+            || !matches!(self.language.as_str(), "typescript" | "typescriptreact")
+        {
+            return;
+        }
+        let Some(provider) = self.provider.clone() else { return };
+        let read = |s: &ide_core::settings::Settings| s.languages.typescript.format_on_type;
+        let on = match self.backend.host.project(&self.backend.window) {
+            Ok(project) => project.settings.read_effective(read),
+            Err(_) => self.backend.host.global_settings.read_effective(read),
+        };
+        let (text, caret, pos) = {
+            let s = self.state.read(cx);
+            let sels = crate::actions::selections(s);
+            if !on || sels.len() != 1 || sels[0].anchor != sels[0].head {
+                return;
+            }
+            (s.text().clone(), s.selected_range(), lsp::pos_at(s.text(), sels[0].head))
+        };
+        let format = self.format_indent;
+        let call = move |host: std::sync::Arc<ide_host::Host>, w: std::sync::Arc<str>, id, doc| async move {
+            let options = ide_lsp::types::FormatOptions {
+                tab_size: if format.insert_spaces { format.width() } else { format.tab_size } as u32,
+                insert_spaces: format.insert_spaces,
+                on_save: false,
+                tool: None,
+            };
+            ops::lsp::lsp_format_on_type(&host, &w, id, doc, pos, ch.to_string(), options).await
+        };
+        let answer = provider.ask(&provider.typing, text.len(), cx, call);
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let answer = answer.await;
+            this.update_in(cx, |this, window, cx| match answer {
+                Ok(Some(edits)) => this.apply_typed(edits, window, cx),
+                _ => this.typed = None,
+            })
+            .ok();
+        });
+        self.typed = Some(TypedFormat { text, caret, saves, _task: task });
+    }
+
+    fn apply_typed(&mut self, edits: Vec<ide_core::TextEdit>, window: &mut Window, cx: &mut Context<Self>) {
+        self.drop_stale_typed(cx);
+        let Some(_asked) = self.typed.take() else { return };
+        if edits.is_empty() || self.read_only || self.save_state(cx).1 || self.snippet.is_some() {
+            return;
+        }
+        self.state.update(cx, |state, cx| apply_text_edits(state, &edits, &[], window, cx));
     }
 
     /// JSX: `>` closes the tag, `</` completes the closing tag, and the other tag of a pair takes a tag's new name
@@ -3450,6 +3563,7 @@ impl Render for DocView {
         }
         let quick_doc = self.quick.view(&self.state.clone(), cx);
         let macro_popup = crate::macroexp::view(self, cx);
+        let token_panel = crate::tokeninfo::view(self, cx);
         if std::mem::take(&mut self.focus_pending) {
             let grid = self.grid_focus().filter(|_| !show_text);
             let handle = grid.unwrap_or_else(|| self.state.read(cx).focus_handle(cx));
@@ -3681,16 +3795,25 @@ impl Render for DocView {
                     cx.stop_propagation();
                 }
             }))
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" {
                     if !this.list_open {
                         this.snippet = None;
                     }
-                    if this.decor.run_menu.take().is_some() {
+                    let menu = this.decor.run_menu.take().is_some();
+                    if menu {
                         cx.stop_propagation();
                         cx.notify();
                     }
-                    if this.hints.close_signature() | this.quick.close_unpinned() | this.macros.close() {
+                    let closed = this.hints.close_signature() | this.quick.close_unpinned() | this.macros.close();
+                    let editing = this.state.read(cx).focus_handle(cx).is_focused(window);
+                    if closed
+                        || (editing
+                            && !menu
+                            && !this.list_open
+                            && this.rename.is_none()
+                            && this.close_token_inspector())
+                    {
                         cx.notify();
                     }
                 }
@@ -3740,6 +3863,7 @@ impl Render for DocView {
                                 .children(signature)
                                 .children(quick_doc)
                                 .children(macro_popup)
+                                .children(token_panel)
                                 .children(self.hierarchy_view(cx))
                                 .children(self.java_card_view(cx))
                                 .children(self.chooser_view(cx))
@@ -3846,6 +3970,13 @@ pub(crate) fn organize_imports_action(found: Vec<ide_lsp::types::CodeAction>) ->
                 .as_deref()
                 .is_some_and(|k| k == "source.organizeImports" || k.starts_with("source.organizeImports."))
     })
+}
+
+struct TypedFormat {
+    text: gpui_kit::component::input::Rope,
+    caret: std::ops::Range<usize>,
+    saves: u32,
+    _task: Task<()>,
 }
 
 /// The edits `step` makes to `doc` as the host has it.
