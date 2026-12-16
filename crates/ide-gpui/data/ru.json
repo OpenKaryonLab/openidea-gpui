@@ -37,6 +37,7 @@
   "Categories": "Категории",
   "Check Connection and Save": "Проверить и сохранить",
   "Check Now": "Проверить сейчас",
+  "Check Project with go vet": "Проверить проект с помощью go vet",
   "Check Xcode Build Server": "Проверить сервер сборки Xcode",
   "Check for Updates": "Проверить обновления",
   "Checking for updates": "Проверка обновлений",
