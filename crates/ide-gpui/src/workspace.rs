@@ -132,6 +132,7 @@ pub enum ToolId {
     JupyterVariables,
     Agent,
     Cargo,
+    NpmScripts,
     PythonPackages,
     PythonConsole,
     Plots,
@@ -145,7 +146,7 @@ pub enum ToolId {
 
 impl ToolId {
     /// In stripe order: the upper group, then the bottom tools as the web orders them.
-    pub const ALL: [ToolId; 31] = [
+    pub const ALL: [ToolId; 32] = [
         ToolId::Project,
         ToolId::Commit,
         ToolId::Structure,
@@ -174,6 +175,7 @@ impl ToolId {
         ToolId::JupyterVariables,
         ToolId::Agent,
         ToolId::Cargo,
+        ToolId::NpmScripts,
         ToolId::Plots,
         ToolId::Actions,
         ToolId::PullRequests,
@@ -210,6 +212,7 @@ impl ToolId {
             ToolId::JupyterVariables => "Jupyter Variables",
             ToolId::Agent => "Agent",
             ToolId::Cargo => "Cargo",
+            ToolId::NpmScripts => "npm Scripts",
             ToolId::Logcat => "Logcat",
             ToolId::FlutterProperties => "Flutter Property Editor",
         }
@@ -234,6 +237,7 @@ impl ToolId {
                 | ToolId::RemoteHost
                 | ToolId::Agent
                 | ToolId::Cargo
+                | ToolId::NpmScripts
                 | ToolId::FlutterProperties
                 | ToolId::Plots
         )
@@ -271,6 +275,7 @@ impl ToolId {
             ToolId::JupyterVariables => "toolwindow-jupyter",
             ToolId::Agent => "toolwindow-agents",
             ToolId::Cargo => "file-cargo",
+            ToolId::NpmScripts => "file-npm",
             ToolId::Logcat => "toolwindow-logcat",
             ToolId::FlutterProperties => "file-dart",
         }
@@ -304,6 +309,7 @@ impl ToolId {
             | ToolId::Actions
             | ToolId::PullRequests
             | ToolId::Cargo
+            | ToolId::NpmScripts
             | ToolId::Database
             | ToolId::RemoteHost
             | ToolId::JupyterVariables
@@ -552,10 +558,12 @@ impl Workspace {
         let database = cx.new(|cx| crate::db::DatabasePanel::new(backend.clone(), cx));
         let remote_host = cx.new(|cx| crate::deploy::RemoteHostPanel::new(backend.clone(), cx));
         let cargo = cx.new(|cx| crate::cargo::CargoPanel::new(backend.clone(), window, cx));
+        let npm_scripts = cx.new(|cx| crate::npmscripts::NpmPanel::new(run.clone(), weak.clone(), cx));
         let agent = cx.new(|cx| crate::agent::AgentPanel::new(backend.clone(), overlay.clone(), window, cx));
         let askpass = cx.new(|cx| crate::askpass::Askpass::new(backend.clone(), window, cx));
         let panels: Vec<(ToolId, AnyView)> = vec![
             (ToolId::Cargo, cargo.clone().into()),
+            (ToolId::NpmScripts, npm_scripts.clone().into()),
             (ToolId::Project, tree.clone().into()),
             (ToolId::Structure, cx.new(|cx| crate::structure::StructurePanel::new(editors.clone(), window, cx)).into()),
             (
@@ -780,6 +788,23 @@ impl Workspace {
                 crate::cargo::CargoEvent::Open(path) => {
                     let path = path.clone();
                     this.intel.update(cx, |i, cx| i.open(path, None, cx));
+                }
+            }),
+            cx.subscribe(&npm_scripts, |this, _, event: &crate::npmscripts::NpmEvent, cx| match event {
+                crate::npmscripts::NpmEvent::Run(config) => {
+                    let run = this.run_bar.read(cx).run().clone();
+                    this.show_tool(ToolId::Run, cx);
+                    let config = (**config).clone();
+                    cx.defer(move |cx| run.update(cx, |r, cx| r.start(config, cx)));
+                }
+                crate::npmscripts::NpmEvent::Debug(config) => {
+                    let debugger = this.debugger.clone();
+                    let config = (**config).clone();
+                    cx.defer(move |cx| debugger.update(cx, |d, cx| d.start_with(Some(config), cx)));
+                }
+                crate::npmscripts::NpmEvent::Open(path, at) => {
+                    let (path, at) = (path.clone(), *at);
+                    this.intel.update(cx, |i, cx| i.open(path, at, cx));
                 }
             }),
             cx.subscribe(&gitlab_share, |this, _, event: &crate::gitlab::share::Shared, cx| {
@@ -3358,6 +3383,13 @@ impl Workspace {
             ToolId::Inspection => self.inspection().read(cx).focus_handle().clone(),
             ToolId::Coverage => self.coverage().read(cx).focus_handle().clone(),
             ToolId::Logcat => self.logcat().read(cx).focus_handle().clone(),
+            ToolId::NpmScripts => {
+                let panel = self.npm_scripts();
+                // The panel reads the workspace, which is being updated here.
+                let later = panel.clone();
+                cx.defer(move |cx| later.update(cx, |p, cx| p.select_first(cx)));
+                panel.read(cx).focus_handle(cx)
+            }
             _ => self.focus.clone(),
         };
         window.focus(&focus, cx);
@@ -5104,6 +5136,10 @@ impl Workspace {
 
     pub fn inspection(&self) -> Entity<crate::inspect::InspectPanel> {
         self.panel(ToolId::Inspection).downcast().expect("the inspection panel")
+    }
+
+    pub fn npm_scripts(&self) -> Entity<crate::npmscripts::NpmPanel> {
+        self.panel(ToolId::NpmScripts).downcast().expect("the npm Scripts panel")
     }
 
     pub fn python_packages(&self) -> Entity<crate::pypackages::PackagesPanel> {

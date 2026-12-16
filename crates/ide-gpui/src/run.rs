@@ -66,6 +66,32 @@ pub fn is_config_file(path: &Path) -> bool {
     CONFIG_FILES.is_match(&path.to_string_lossy().replace('\\', "/"))
 }
 
+/// The workspace file or a lock file of a package manager: a package may appear or change its manager.
+fn is_node_workspace_file(path: &Path) -> bool {
+    crate::npminstall::watched(path) || path.file_name().is_some_and(|n| n == "pnpm-workspace.yaml")
+}
+
+/// Whether one of the folders has a `package.json` of its own or in a folder directly below it.
+fn holds_package(dirs: &[PathBuf]) -> bool {
+    dirs.iter().any(|dir| {
+        dir.join("package.json").is_file()
+            || std::fs::read_dir(dir).is_ok_and(|mut e| {
+                e.by_ref()
+                    .take(200)
+                    .flatten()
+                    .any(|e| e.file_name() != "node_modules" && e.path().join("package.json").is_file())
+            })
+    })
+}
+
+/// Whether a removed path is, or holds, the folder of a package that has configurations.
+fn removes_package(root: &Path, configs: &[RunConfig], removed: &[ide_core::IpcPath]) -> bool {
+    configs.iter().filter_map(|c| c.extras.module.as_deref().filter(|m| !m.is_empty())).any(|module| {
+        let folder = root.join(module);
+        removed.iter().any(|gone| folder.starts_with(&gone.0))
+    })
+}
+
 const RESTRICTED: &str = "Running is off in restricted mode. Trust the project to run configurations.";
 
 /// Rerun Failed derives fresh filters from the original command each time. The plain Rerun button
@@ -191,6 +217,8 @@ pub struct Run {
     configs: Vec<RunConfig>,
     selected: Option<String>,
     message: Option<String>,
+    /// A detection has finished for the current project.
+    loaded: bool,
     tabs: Vec<RunTab>,
     active: usize,
     serial: usize,
@@ -282,8 +310,27 @@ impl Run {
                         this.check_pods(cx);
                     }
                 }
-                if changed().any(|p| is_config_file(p)) {
+                let root = this.key.as_ref().map(|k| k.0.as_path());
+                if changed().any(|p| is_config_file(p) || is_node_workspace_file(p))
+                    || root.is_some_and(|root| removes_package(root, &this.configs, removed))
+                {
                     this.schedule_reload(cx);
+                } else {
+                    // A folder moved in (macOS reports only the directory) may hold packages; looked up off the UI thread.
+                    let made: Vec<PathBuf> = created
+                        .iter()
+                        .map(|p| p.0.clone())
+                        .filter(|p| p.extension().is_none() && !p.components().any(|c| c.as_os_str() == "node_modules"))
+                        .collect();
+                    if !made.is_empty() {
+                        cx.spawn(async move |this, cx| {
+                            let found = cx.background_executor().spawn(async move { holds_package(&made) }).await;
+                            if found {
+                                this.update(cx, |this, cx| this.schedule_reload(cx)).ok();
+                            }
+                        })
+                        .detach();
+                    }
                 }
                 let dirs = this.cmake_build_dirs();
                 if !dirs.is_empty() && !this.configuring() && changed().any(|p| cmake::is_project_file(p, &dirs)) {
@@ -312,6 +359,7 @@ impl Run {
             ios: Default::default(),
             selected: None,
             message: None,
+            loaded: false,
             tabs: Vec::new(),
             active: 0,
             serial: 0,
@@ -485,6 +533,10 @@ impl Run {
 
     pub fn message(&self) -> Option<&str> {
         self.message.as_deref()
+    }
+
+    pub fn loaded(&self) -> bool {
+        self.loaded
     }
 
     pub fn tab_count(&self) -> usize {
@@ -687,6 +739,7 @@ impl Run {
             self.configs.clear();
             self.templates.clear();
             self.selected = None;
+            self.loaded = false;
             while !self.tabs.is_empty() {
                 self.close_tab(0, cx);
             }
@@ -699,6 +752,7 @@ impl Run {
             self.configs.clear();
             self.selected = None;
             self.message = self.key.is_some().then(|| RESTRICTED.to_owned());
+            self.loaded = true;
             cx.emit(());
             cx.notify();
             return;
@@ -748,6 +802,7 @@ impl Run {
                     Err(e) => this.message = Some(e.message),
                 }
                 this.load_templates(cx);
+                this.loaded = true;
                 cx.emit(());
                 cx.notify();
             })

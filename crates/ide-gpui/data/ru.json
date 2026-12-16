@@ -506,6 +506,7 @@
   "node_modules differs from the lock file. A clean install replaces it with what the lock file lists.": "node_modules отличается от lock-файла. Чистая установка заменит его тем, что перечислено в lock-файле.",
   "node_modules is behind the lock file": "node_modules отстаёт от lock-файла",
   "package.json asks for versions the lock file does not provide. Install updates the lock file.": "package.json требует версии, которых нет в lock-файле. Установка обновит lock-файл.",
+  "npm Scripts": "Скрипты npm",
   "{count} file with unsaved changes": "Файлов с изменениями — {count}",
   "{count} files with unsaved changes": "Файлов с изменениями — {count}"
 }

@@ -208,6 +208,9 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
     on!(true, crate::pypackages::ShowPythonPackages, |this, window, cx| {
         this.open_tool(ToolId::PythonPackages, window, cx)
     });
+    on!(project.is_some(), crate::npmscripts::ShowNpmScripts, |this, window, cx| {
+        this.open_tool(ToolId::NpmScripts, window, cx)
+    });
     on!(project.is_some(), crate::pyconsole::ShowPythonConsole, |this, window, cx| {
         this.open_tool(ToolId::PythonConsole, window, cx)
     });
@@ -649,6 +652,7 @@ fn tools() -> Vec<MenuItem> {
         MenuItem::action("Remote Host", crate::deploy::BrowseRemoteHost),
         MenuItem::action("Jupyter Variables", crate::notebook::ShowJupyterVariables),
         MenuItem::action("Agent", crate::agent::ShowAgent),
+        MenuItem::action("npm Scripts", crate::npmscripts::ShowNpmScripts),
         MenuItem::action("Python Packages", crate::pypackages::ShowPythonPackages),
         MenuItem::action("Python Console", crate::pyconsole::ShowPythonConsole),
         MenuItem::action("Plots", crate::plots::ShowPlots),
