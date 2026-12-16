@@ -2103,6 +2103,41 @@ pub async fn lsp_format_text(
     crate::formatter::format_text(host, window, path, text, options).await
 }
 
+/// What the language server formats when `ch` was typed at `pos`, straight from the server: no external
+/// formatter runs. `None` when the server does not take `ch` as a trigger; `OutOfSync` when the text moved on.
+#[command(trust = trusted)]
+pub async fn lsp_format_on_type(
+    host: &Host,
+    window: &str,
+    request: RequestId,
+    doc: DocId,
+    pos: Pos,
+    ch: String,
+    options: FormatOptions,
+) -> IdeResult<Option<Vec<TextEdit>>> {
+    let project = host.project(window)?;
+    let mut chars = ch.chars();
+    let (Some(ch), None) = (chars.next(), chars.next()) else {
+        return Err(ide_core::IdeError::new(ErrorKind::InvalidInput, "one trigger character is expected"));
+    };
+    let cancel = host.begin_request(request);
+    let version = project.documents.version(doc);
+    let result = match version {
+        Ok(version) => {
+            let asked = project.lsp.format_on_type(doc, pos, ch, options, cancel);
+            let edits = asked.await;
+            match project.documents.version(doc) {
+                Ok(now) if now == version => edits,
+                Ok(_) => Err(ide_core::IdeError::new(ErrorKind::OutOfSync, "the document changed while formatting")),
+                Err(e) => Err(e),
+            }
+        }
+        Err(e) => Err(e),
+    };
+    host.end_request(request);
+    result
+}
+
 /// Apply Ruff's safe lint fixes (`ruff check --fix-only`) to the current unsaved Python document.
 #[command(trust = trusted)]
 pub async fn ruff_fix(host: &Host, window: &str, doc: DocId) -> IdeResult<Vec<TextEdit>> {
@@ -3627,6 +3662,7 @@ ide_command::domain!(
     lsp_format,
     lsp_format_changed,
     lsp_format_text,
+    lsp_format_on_type,
     ruff_fix,
     ruff_fix_text,
     lsp_snapshot_completion,

@@ -2339,6 +2339,8 @@ pub struct TypeScriptSettings {
     /// Problems › TypeScript project errors: the project's own `tsc --watch` per root
     /// `tsconfig.json` reports the errors of files that are not open.
     pub watch_problems: bool,
+    /// Typing `;` or `}` in TypeScript formats the statement or block (`textDocument/onTypeFormatting`).
+    pub format_on_type: bool,
 }
 
 impl Default for TypeScriptSettings {
@@ -2348,6 +2350,7 @@ impl Default for TypeScriptSettings {
             tsserver_max_memory: 0,
             tsserver_log: TsServerLog::Off,
             watch_problems: false,
+            format_on_type: false,
         }
     }
 }
