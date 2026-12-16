@@ -1562,7 +1562,7 @@ impl DocView {
             let jvm = crate::decor::target_config(self, target.row, &target, cx).filter(|_| native.jvm);
             let mut choices = if debug { Vec::new() } else { native.native };
             choices.extend(jvm.filter(|c| !debug || crate::targets::can_debug(&target, c)));
-            let trusted = self.backend.host.project(&self.backend.window).is_ok_and(|p| p.trusted);
+            let trusted = self.backend.host.project(&self.backend.window).is_ok_and(|p| p.is_trusted());
             match choices.len() {
                 0 if debug => self.say(Level::Info, "Debugging Kotlin/Native is not supported".into(), cx),
                 0 if !trusted => self.say(Level::Info, "Trust the project to find its native executables".into(), cx),

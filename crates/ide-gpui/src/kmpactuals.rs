@@ -255,7 +255,7 @@ fn show(ws: Entity<Workspace>, ctx: Ctx, result: Result<Plan, IdeError>, window:
                 let result = task.await.map_err(|e: IdeError| e.message);
                 if result.is_ok() {
                     let said = format!("Generated actuals in {count} source sets \u{00b7} Undo restores all files");
-                    ws.update(cx, |ws, cx| ws.notify(Level::Info, said, cx)).ok();
+                    ws.update(cx, |ws, cx| ws.notify(Level::Info, said, cx));
                 }
                 result
             })
