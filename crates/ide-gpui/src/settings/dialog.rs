@@ -596,7 +596,7 @@ mod tests {
     fn the_registered_pages_hold_english_and_follow_the_language(cx: &mut gpui_kit::TestAppContext) {
         let _restore = English;
         crate::locale::set("ru");
-        let specs = cx.update(|cx| crate::settings::pages(cx));
+        let specs = cx.update(crate::settings::pages);
         let baked: Vec<String> = sources(&specs)
             .into_iter()
             .filter(|t| t.chars().any(|c| ('\u{400}'..='\u{4ff}').contains(&c)) && t != "Русский")
