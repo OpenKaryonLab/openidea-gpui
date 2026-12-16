@@ -254,8 +254,11 @@ fn debug_context_of_a_native_only_main_says_it_is_not_supported(cx: &mut TestApp
 #[gpui_kit::test]
 fn the_project_tree_offers_the_native_executable_of_a_native_main_and_no_debug(cx: &mut TestAppContext) {
     let mut rig = rig_fake_with(cx, &[], layout).0;
-    cache_sync(&mut rig, vec![native_target(host())], true);
-    let tree = rig.ws.read_with(&rig.cx, |w, _| w.tree().clone());
+    // The tree offers a native-only main one executable: with two it offers none.
+    let mut target = native_target(host());
+    target["binaries"] = json!([binary(host(), "RELEASE")]);
+    cache_sync(&mut rig, vec![target], true);
+    let tree =rig.ws.read_with(&rig.cx, |w, _| w.tree().clone());
     let files = [rig.project().join(NATIVE), dunce::canonicalize(rig.project()).unwrap().join(NATIVE)];
     rig.cx.update(|window, cx| {
         for file in &files {
