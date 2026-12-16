@@ -145,42 +145,64 @@ pub fn run_npm_with_public_fallback(
 }
 
 /// Like [`run_streamed`] but returns `(success, output, status text)` instead of failing on a non-zero exit.
-pub fn run_collect(mut cmd: Command, cancel: &CancellationToken, emit: Emit) -> IdeResult<(bool, String, String)> {
+pub fn run_collect(cmd: Command, cancel: &CancellationToken, emit: Emit) -> IdeResult<(bool, String, String)> {
+    let done = run_streams(cmd, cancel, emit)?;
+    Ok((done.ok, done.merged, done.status))
+}
+
+/// What a finished process wrote, its two streams apart.
+pub struct Streams {
+    pub ok: bool,
+    pub stdout: String,
+    pub stderr: String,
+    merged: String,
+    status: String,
+}
+
+/// Runs `cmd` to the end, or kills its process tree when `cancel` fires; stdout and stderr stay apart.
+pub fn run_split(cmd: Command, cancel: &CancellationToken) -> IdeResult<Streams> {
+    run_streams(cmd, cancel, &|_| {})
+}
+
+fn run_streams(mut cmd: Command, cancel: &CancellationToken, emit: Emit) -> IdeResult<Streams> {
     emit(InstallEvent::Line { text: format!("$ {}", describe(&cmd)) });
     own_group(ide_core::process::prepare(&mut cmd)).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| IdeError::unavailable(format!("cannot run {}: {e}", describe(&cmd))))?;
-    let (tx, rx) = mpsc::channel::<String>();
+    let (tx, rx) = mpsc::channel::<(bool, String)>();
     let pipes: [Option<Box<dyn Read + Send>>; 2] = [
         child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>),
         child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>),
     ];
-    for pipe in pipes.into_iter().flatten() {
+    for (is_err, pipe) in pipes.into_iter().enumerate().filter_map(|(i, p)| p.map(|p| (i == 1, p))) {
         let tx = tx.clone();
         std::thread::spawn(move || {
             for line in BufReader::new(pipe).split(b'\n') {
                 let Ok(line) = line else { break };
                 let line = decode_tool_output(&line).trim_end_matches('\r').to_owned();
-                if tx.send(line).is_err() {
+                if tx.send((is_err, line)).is_err() {
                     break;
                 }
             }
         });
     }
     drop(tx);
-    let mut output = String::new();
+    let (mut merged, mut stdout, mut stderr) = (String::new(), String::new(), String::new());
     let status = loop {
         if cancel.is_cancelled() {
             kill_tree(&mut child);
             return Err(IdeError::cancelled());
         }
         match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(line) => {
+            Ok((is_err, line)) => {
                 let line = strip_ansi(&line);
                 if !line.trim().is_empty() {
                     emit(InstallEvent::Line { text: line.clone() });
                 }
-                output.push_str(&line);
-                output.push('\n');
+                merged.push_str(&line);
+                merged.push('\n');
+                let own = if is_err { &mut stderr } else { &mut stdout };
+                own.push_str(&line);
+                own.push('\n');
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => match child.try_wait()? {
@@ -189,7 +211,7 @@ pub fn run_collect(mut cmd: Command, cancel: &CancellationToken, emit: Emit) -> 
             },
         }
     };
-    Ok((status.success(), output, status.to_string()))
+    Ok(Streams { ok: status.success(), stdout, stderr, merged, status: status.to_string() })
 }
 
 /// Runs `cmd` to completion within `timeout`; returns (success, stdout + stderr).

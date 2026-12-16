@@ -67,6 +67,10 @@ OpenIDEA 读取 `Cargo.toml`（以及 `[workspace]` 的成员），自动识别�
 
 **使用覆盖率运行** 对 `cargo test`、`cargo run` 和 `cargo nextest` 配置使用 `cargo llvm-cov`。缺少时 IDE 会给出 `cargo install cargo-llvm-cov` 命令（还需要 rustup 组件 `llvm-tools-preview`）。见[覆盖率](/zh/guide/coverage)。
 
+## 发布顺序
+
+在 **Cargo** 工具窗口选中一个工作区成员，点击 **Show Publish Order**（也在 **Tools** 菜单中），预览发布它需要做什么。对话框按依赖在前、该成员在最后的顺序列出所需的本地 crate，每个只列一次，仅用于开发的依赖不计入。每一步说明它为何出现以及有何阻碍：`publish = false`、没有版本号的路径依赖、依赖环，或期望来自 crates.io 却只发布到其他注册表的 crate 是阻碍项；工作区之外的路径依赖，或无法离线匹配的备用注册表则标为未知。某个版本是否已在注册表上不会被检查。按 Enter 打开该步骤的 `Cargo.toml`。这只是预览：不会发布任何内容，也不会修改清单。
+
 ## 调试
 
 Rust 调试使用 CodeLLDB。开始调试时如果缺少 CodeLLDB，OpenIDEA 会提示安装，从 GitHub 下载 CodeLLDB 发行版到工具文件夹。cargo 运行 / 测试配置和左侧栏图标都可以调试：CodeLLDB 先用 cargo 构建目标，再启动生成的二进制文件。

@@ -49,6 +49,11 @@ fn every_area_has_a_menu() {
     }
     assert!(items("Navigate").iter().any(|n| n.starts_with("Go to Definition")));
     assert!(items("Code").iter().any(|n| n.starts_with("Rename")));
+    for name in ["Extract Interface", "Extract Superclass"] {
+        assert!(items("Code").iter().any(|n| n.starts_with(name)), "{name}");
+    }
+    let ids: Vec<_> = ide_gpui::keymap::keymap_actions().iter().map(|a| a.id).collect();
+    assert!(ids.contains(&"refactor.extractInterface") && ids.contains(&"refactor.extractSuperclass"), "{ids:?}");
 }
 
 #[gpui_kit::test]
