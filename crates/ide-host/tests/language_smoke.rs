@@ -1144,6 +1144,77 @@ async fn go() {
     smoke("go", GO).await;
 }
 
+const GO_TEMPLATES: Checks = Checks {
+    files: &[
+        ("web/page.gotmpl", "{{template \"row\" .}}\n"),
+        ("web/rows.gotmpl", "{{define \"row\"}}<li>{{.}}</li>{{end}}\n"),
+        ("web/card.tmpl", "{{template \"badge\" .}}\n"),
+        ("web/badges.tmpl", "{{define \"badge\"}}<b>{{.}}</b>{{end}}\n"),
+        ("web/broken.gotmpl", "{{define \"broken\"}}{{if}}\n"),
+    ],
+    ..GO
+};
+
+impl Smoke {
+    async fn template_definition(&self, from: &str, name: &str) -> BTreeSet<String> {
+        let (doc, pos) = self.locate(at(from, "{{template", name)).await;
+        let found = ops::lsp::lsp_goto(&self.host, WINDOW, doc, pos, GotoKind::Definition).await;
+        let found = found.map(|l| l.into_iter().map(|l| l.path).collect::<Vec<_>>());
+        self.files(found.unwrap_or_default())
+    }
+
+    async fn defined_in(&self, from: &str, name: &str, to: &str) {
+        self.retry("template definition", self.warm_up, || async {
+            let found = self.template_definition(from, name).await;
+            if found.contains(to) { Ok(()) } else { Err(found) }
+        })
+        .await;
+    }
+}
+
+async fn go_templates(first: &str, user: Option<serde_json::Value>) -> Smoke {
+    let smoke = Smoke::start("go", &GO_TEMPLATES).await;
+    if let Some(value) = user {
+        let scope = ide_workspace::settings::SettingsScope::Global;
+        let key = "languageServers.gopls".to_owned();
+        ops::project::settings_set(&smoke.host, WINDOW, scope, key, value.to_string()).unwrap();
+    }
+    smoke.doc(first).await;
+    smoke
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "language smoke: needs gopls"]
+async fn go_templates_find_named_templates_in_unopened_files() {
+    for first in ["web/page.gotmpl", "cmd/server/main.go", "go.mod"] {
+        let smoke = go_templates(first, None).await;
+        smoke.defined_in("web/page.gotmpl", "row", "web/rows.gotmpl").await;
+        smoke.defined_in("web/card.tmpl", "badge", "web/badges.tmpl").await;
+        smoke.references(at("web/rows.gotmpl", "define", "row"), &["web/page.gotmpl"]).await;
+        smoke.doc("web/broken.gotmpl").await;
+        smoke.diagnostic("web/broken.gotmpl", "").await;
+        smoke.defined_in("web/page.gotmpl", "row", "web/rows.gotmpl").await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "language smoke: needs gopls"]
+async fn go_templates_follow_the_users_extensions() {
+    let custom = serde_json::json!({"initializationOptions": {"templateExtensions": ["gotmpl"]}});
+    let smoke = go_templates("web/page.gotmpl", Some(custom)).await;
+    smoke.defined_in("web/page.gotmpl", "row", "web/rows.gotmpl").await;
+    assert!(smoke.template_definition("web/card.tmpl", "badge").await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "language smoke: needs gopls"]
+async fn go_templates_stay_unfound_when_the_user_turns_them_off() {
+    let off = serde_json::json!({"initializationOptions": {"templateExtensions": []}});
+    let smoke = go_templates("web/page.gotmpl", Some(off)).await;
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert!(smoke.template_definition("web/page.gotmpl", "row").await.is_empty());
+}
+
 const SWIFT: Checks = Checks {
     fixture: "swiftpm-app",
     files: &[],

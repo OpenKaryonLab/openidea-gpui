@@ -3429,6 +3429,39 @@ fn go_gofumpt_setting_reaches_gopls_and_turns_off_in_place() {
 }
 
 #[test]
+fn gopls_template_extensions_are_the_same_for_every_go_language_and_user_values_win() {
+    use crate::apply::server_protocol_overrides;
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    let langs = ide_language::LanguageRegistry::load(None).unwrap().all();
+    let user = |value: serde_json::Value| {
+        let mut s = Settings::default();
+        s.language_servers.insert("gopls".into(), serde_json::from_value(value).unwrap());
+        s
+    };
+    let extensions = |cfg: &LanguageServerConfig| {
+        let init = cfg.initialization_options.as_ref().map(|v| serde_json::to_value(v).unwrap());
+        (init.map(|v| v["templateExtensions"].clone()), cfg.settings.as_ref().map(|v| v["templateExtensions"].clone()))
+    };
+    for id in ["go", "gotmpl", "go.mod", "go.work"] {
+        let gopls = langs.iter().find(|l| l.id.as_str() == id).unwrap().language_servers[0].clone();
+        let run = |s: &Settings| {
+            let mut cfg = gopls.clone();
+            configure_server(&mut cfg, tmp.path(), tmp.path(), s);
+            server_protocol_overrides(&mut cfg, s);
+            extensions(&cfg)
+        };
+        assert_eq!(run(&Settings::default()).0, Some(json!(["gotmpl", "tmpl"])), "{id}");
+        let custom = run(&user(json!({"initializationOptions": {"templateExtensions": ["tpl2"]}})));
+        assert_eq!(custom.0, Some(json!(["tpl2"])), "{id}");
+        let off = run(&user(json!({"initializationOptions": {"templateExtensions": []}})));
+        assert_eq!(off.0, Some(json!([])), "{id}");
+        let off = run(&user(json!({"settings": {"templateExtensions": []}})));
+        assert_eq!(off.1, Some(json!([])), "{id}");
+    }
+}
+
+#[test]
 fn go_modules_configure_gopls_in_place_and_commands_with_explicit_run_overrides() {
     use serde_json::json;
     let tmp = tempfile::tempdir().unwrap();
