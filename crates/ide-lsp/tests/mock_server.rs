@@ -2624,9 +2624,9 @@ async fn a_publication_for_an_older_version_is_not_the_answer_for_the_current_te
     let h = harness(&[("mock", incremental_caps())]);
     let diag = json!({ "range": {"start":{"line":0,"character":0},"end":{"line":0,"character":1}}, "message": "late" });
     let mut closed = Vec::new();
-    for (name, published) in [("a.mk", 1), ("b.mk", 2)] {
-        let (doc, path) = h.open(name, "one");
-        h.wait_status("mock", ServerStatus::Ready).await;
+    let docs = [("a.mk", 1), ("b.mk", 2)].map(|(name, published)| (h.open(name, "one"), published));
+    h.wait_status("mock", ServerStatus::Ready).await;
+    for ((doc, path), published) in docs {
         h.mgr.did_change(doc, 2, &[change(rng(0, 0, 0, 0), " ")], &|| unreachable!());
         h.launcher
             .state("mock")
