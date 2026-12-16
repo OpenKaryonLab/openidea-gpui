@@ -225,6 +225,13 @@ impl LspManager {
                 }
                 edits.push((range, u.new.clone()));
             }
+            if unmigrated.contains(&path) && imports.iter().any(|i| i.rsplit('.').next() == Some(name)) {
+                return Err(IdeError::invalid(format!(
+                    "{} keeps usages of {name} that are not migrated, but the replacement imports another {name}: \
+                     migrate every usage of that file, or none",
+                    path.display()
+                )));
+            }
             if overlaps(&edits) {
                 return Err(IdeError::invalid(format!(
                     "Two usages in {} overlap: migrate the inner one after the outer",

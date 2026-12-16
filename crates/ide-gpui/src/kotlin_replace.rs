@@ -11,13 +11,19 @@ use gpui_kit::*;
 use ide_core::IpcPath;
 use ide_host::ops;
 use ide_lsp::{ReplaceScan, ReplaceUsage};
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
 
 actions!(refactor, [ReplaceDeprecatedUsages]);
 
 const SHOWN: usize = 80;
+
+thread_local! {
+    /// The review row the next "Open Next Review" opens, by declaration: the preview closes when it opens a place.
+    static NEXT: RefCell<HashMap<String, usize>> = RefCell::new(HashMap::new());
+}
 
 fn one_line(text: &str) -> String {
     let line = text.lines().next().unwrap_or_default().trim();
@@ -105,7 +111,7 @@ pub fn preview(ws: &mut Workspace, scan: ReplaceScan, window: &mut Window, cx: &
     };
     let (me, backend) = (cx.weak_entity(), ws.backend().clone());
     let scan = Rc::new(scan);
-    let next = Rc::new(Cell::new(0usize));
+    let key = format!("{}\u{0}{}", scan.name, scan.expression);
     let handlers = Handlers {
         toggled: None,
         apply: Box::new({
@@ -122,8 +128,12 @@ pub fn preview(ws: &mut Workspace, scan: ReplaceScan, window: &mut Window, cx: &
         extra: Some(Box::new({
             let (me, scan) = (me, scan);
             move |window, cx| {
-                let at = next.get() % review.len().max(1);
-                next.set(at + 1);
+                let at = NEXT.with_borrow_mut(|m| {
+                    let n = m.entry(key.clone()).or_default();
+                    let at = *n % review.len().max(1);
+                    *n = at + 1;
+                    at
+                });
                 let Some(u) = review.get(at).map(|i| &scan.usages[*i]) else { return };
                 let (path, pos) = (u.path.0.clone(), u.range.start);
                 // The editor would take the keys from the dialog, so the preview closes first.

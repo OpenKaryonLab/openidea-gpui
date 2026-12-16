@@ -9920,6 +9920,15 @@ async fn replace_deprecated_usages_come_from_the_references_of_the_declaration()
         "package app\n\nimport lib.fresh\n\nfun two(x: Int) = fresh(b = 3, a = x) + 1\n"
     );
 
+    let kept = h.mgr.kotlin_replace_edit(&scan.name, &scan.imports, &checked, std::slice::from_ref(&two_path)).unwrap();
+    assert_eq!(
+        replaced(two, &kept, "Two.kt"),
+        "package app\n\nimport lib.fresh\nimport lib.old\n\nfun two(x: Int) = fresh(b = 3, a = x) + 1\n"
+    );
+    let moved = ["new.pkg.old".to_owned()];
+    let refused = h.mgr.kotlin_replace_edit(&scan.name, &moved, &checked, std::slice::from_ref(&two_path)).unwrap_err();
+    assert!(refused.message.contains("migrate every usage"), "{}", refused.message);
+
     std::fs::write(&two_path, "package app\n").unwrap();
     let stale = h.mgr.kotlin_replace_edit(&scan.name, &scan.imports, &checked, &[]).unwrap_err();
     assert_eq!(stale.kind, ide_core::error::ErrorKind::OutOfSync);
