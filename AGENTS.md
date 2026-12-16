@@ -106,7 +106,8 @@ Shared agent skills live in `.agents/skills/` (`.claude/skills/` links to them):
 ## Before opening a PR
 
 CI builds on Linux and macOS. Linux runs the workspace tests, with the GPUI exclusions in
-`.github/linux-test-skips.txt` run on macOS. Formatting and Clippy are local contributor checks.
+`.github/linux-test-skips.txt` run on macOS. A nightly workflow (`platform-tests.yml`) runs the whole test suite
+on Windows and macOS. Formatting and Clippy are local contributor checks.
 
 Before submitting, run the checks for the parts you touched.
 
