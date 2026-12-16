@@ -350,6 +350,7 @@ impl Render for BytecodeView {
         div().size_full().flex().flex_col().child(toolbar).child(
             div().flex_1().min_h_0().child(
                 Editor::new(&self.state)
+                    .readonly(true)
                     .h(relative(1.))
                     .bordered(false)
                     .text_size(crate::viewopts::code_size())
