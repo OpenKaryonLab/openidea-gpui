@@ -3346,7 +3346,9 @@ impl Workspace {
             ToolId::Logcat => self.logcat().read(cx).focus_handle().clone(),
             ToolId::NpmScripts => {
                 let panel = self.npm_scripts();
-                panel.update(cx, |p, cx| p.select_first(cx));
+                // The panel reads the workspace, which is being updated here.
+                let later = panel.clone();
+                cx.defer(move |cx| later.update(cx, |p, cx| p.select_first(cx)));
                 panel.read(cx).focus_handle(cx)
             }
             _ => self.focus.clone(),

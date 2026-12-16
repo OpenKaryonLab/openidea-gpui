@@ -4,7 +4,7 @@
 mod common;
 
 use common::{Rig, rig_opened, rig_with};
-use gpui_kit::{Entity, Modifiers, TestAppContext};
+use gpui_kit::{Entity, Modifiers, TestAppContext, VisualTestContext};
 use ide_gpui::run::Run;
 use ide_gpui::workspace::ToolId;
 
@@ -32,6 +32,17 @@ fn files() -> Vec<(&'static str, &'static [u8])> {
 
 fn show(rig: &mut Rig) {
     rig.cx.update(|_, cx| rig.ws.update(cx, |w, cx| w.show_tool(ToolId::NpmScripts, cx)));
+}
+
+/// `until` for what a timer of the project's watcher brings: the test clock does not run by itself.
+fn until_ticking(rig: &mut Rig, what: &str, mut done: impl FnMut(&mut VisualTestContext) -> bool) {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while !done(&mut rig.cx) {
+        assert!(std::time::Instant::now() < end, "timed out waiting for {what}");
+        rig.cx.executor().advance_clock(std::time::Duration::from_millis(100));
+        rig.cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
 }
 
 fn click(rig: &mut Rig, selector: &'static str) {
@@ -143,14 +154,14 @@ fn edits_and_removals_refresh_while_folds_and_the_selection_stay(cx: &mut TestAp
     click(&mut rig, WEB_SCRIPT);
 
     std::fs::write(rig.project().join("apps/web/package.json"), WEB_LINTED).unwrap();
-    rig.until("the new script", |cx| cx.debug_bounds("npm-script-npm:web:lint").is_some());
+    until_ticking(&mut rig, "the new script", |cx| cx.debug_bounds("npm-script-npm:web:lint").is_some());
     assert!(rig.cx.debug_bounds(LIB_PACKAGE).is_some() && rig.cx.debug_bounds(LIB_SCRIPT).is_none(), "still folded");
     // The selection is the web script still: F4 opens its package.json at the script.
     rig.cx.simulate_keystrokes("f4");
     assert_eq!(open_at(&mut rig, "apps/web/package.json"), 4);
 
     std::fs::remove_dir_all(rig.project().join("packages/lib")).unwrap();
-    rig.until("the removed package", |cx| cx.debug_bounds(LIB_PACKAGE).is_none());
+    until_ticking(&mut rig, "the removed package", |cx| cx.debug_bounds(LIB_PACKAGE).is_none());
     assert!(rig.cx.debug_bounds(WEB_SCRIPT).is_some());
     assert_eq!(run(&rig).read_with(&rig.cx, |r, _| r.launches()), 0);
 }

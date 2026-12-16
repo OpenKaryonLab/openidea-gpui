@@ -436,7 +436,13 @@ impl Render for NpmPanel {
                 None if run.loaded() => EMPTY.to_owned(),
                 None => LOADING.to_owned(),
             };
-            div().id("npm-empty").p(px(12.)).text_color(p.fg_muted).child(text).into_any_element()
+            div()
+                .id("npm-empty")
+                .debug_selector(|| "npm-empty".to_owned())
+                .p(px(12.))
+                .text_color(p.fg_muted)
+                .child(text)
+                .into_any_element()
         } else {
             let rows: Vec<AnyElement> = lines.into_iter().enumerate().map(|(i, l)| self.row(i, l, cx)).collect();
             div()
