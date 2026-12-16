@@ -60,7 +60,15 @@ fn start(rig: &mut Rig) -> Entity<JsonStructsDialog> {
     dialog
 }
 
-fn click(rig: &mut Rig, selector: &str) {
+fn start_with(rig: &mut Rig) -> Entity<JsonStructsDialog> {
+    rig.cx.update(|window, cx| window.dispatch_action(JsonToGoStruct.boxed_clone(), cx));
+    let ws = rig.ws.clone();
+    rig.until("the dialog", |cx| ws.read_with(cx, |w, _| w.deploy_dialog::<JsonStructsDialog>().is_some()));
+    dialog(rig).unwrap()
+}
+
+fn click(rig: &mut Rig, selector: impl Into<String>) {
+    let selector: &'static str = Box::leak(selector.into().into_boxed_str());
     let at = rig.cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector}")).center();
     rig.cx.simulate_click(at, Modifiers::none());
     rig.cx.run_until_parked();
@@ -138,19 +146,24 @@ fn without_selected_json_the_field_is_empty_and_the_clipboard_is_not_read(cx: &m
 
 #[gpui_kit::test]
 fn cancel_and_escape_write_nothing_and_json_that_does_not_read_shows_its_position(cx: &mut TestAppContext) {
-    let bad = "{\n  \"a\": 1,\n  \"b\": tru\n}";
-    let original = source(bad);
-    let mut rig = open(cx, &original, Some(bad), "");
-    let dialog = start(&mut rig);
+    let original = source(JSON);
+    let mut rig = open(cx, &original, None, "");
+    rig.cx.update(|window, cx| window.dispatch_action(JsonToGoStruct.boxed_clone(), cx));
+    let ws = rig.ws.clone();
+    rig.until("the dialog", |cx| ws.read_with(cx, |w, _| w.deploy_dialog::<JsonStructsDialog>().is_some()));
+    let dialog = dialog(&rig).unwrap();
+    rig.cx.simulate_input("1 2");
+    rig.until("the error", |cx| dialog.read_with(cx, |d, _| d.error().is_some()));
     let error = dialog.read_with(&rig.cx, |d, _| d.error().cloned()).unwrap();
-    assert_eq!((error.line, error.column), (3, 8));
+    assert_eq!((error.line, error.column), (1, 3));
     assert!(rig.cx.debug_bounds("json-structs-error").is_some());
     click(&mut rig, "json-structs-insert");
     assert!(self::dialog(&rig).is_some() && text(&rig) == original);
     click(&mut rig, "json-structs-cancel");
     assert!(self::dialog(&rig).is_none());
     assert_eq!(text(&rig), original);
-    start(&mut rig);
+    let again = start_with(&mut rig);
+    drop(again);
     rig.cx.simulate_keystrokes("escape");
     rig.cx.run_until_parked();
     assert!(self::dialog(&rig).is_none());

@@ -113,21 +113,26 @@ pub trait Lang {
     }
     /// The types a field whose innermost type is `ty` can be given when the sample does not settle it; the field
     /// has to be given one before Insert. Empty: nothing to settle.
-    fn choices(&self, _ty: &Ty) -> &'static [&'static str] {
+    fn choices(&self, _tree: &Tree, _ty: &Ty) -> &'static [&'static str] {
         &[]
     }
     /// Whether the field would be an optional value of its own kind (a pointer) that the user may make plain.
-    fn pointer(&self, _field: &Field, _choice: Option<&str>) -> bool {
+    fn pointer(&self, _tree: &Tree, _field: &Field, _choice: Option<&str>) -> bool {
         false
     }
     /// [`Lang::render`] with what the user settled on top of the names.
     fn render_with(&self, tree: &Tree, names: &[String], option: bool, _picks: &Picks) -> String {
         self.render(tree, names, option)
     }
-    /// The byte range of `text` to replace, and with what, to add `block` for a caret at `caret`.
-    fn edit(&self, text: &str, caret: usize, block: &str) -> (std::ops::Range<usize>, String) {
+    /// What to insert into `text` to add `block` for a caret at `caret`: byte ranges of `text` (ascending, not
+    /// overlapping) and their replacements. The text between them stays as it is.
+    fn edit(&self, text: &str, caret: usize, block: &str) -> Vec<(std::ops::Range<usize>, String)> {
         let (at, add) = insertion(text, caret, block);
-        (at..at, add)
+        vec![(at..at, add)]
+    }
+    /// Remarks about the tree that are not a type (names that collide), one line each.
+    fn notes(&self, _tree: &Tree, _names: &[String]) -> Vec<String> {
+        Vec::new()
     }
 }
 

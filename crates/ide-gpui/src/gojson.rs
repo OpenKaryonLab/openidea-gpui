@@ -40,7 +40,56 @@ const KEYWORDS: &[&str] = &[
 ];
 
 /// The names the generated code uses; a type of the same name would shadow them in the file.
-const RESERVED: &[&str] = &["any", "bool", "float64", "int64", "json", "string", "uint64"];
+const RESERVED: &[&str] = &["json"];
+
+/// Go's predeclared identifiers, and `init`, which a package cannot declare as a type.
+const PREDECLARED: &[&str] = &[
+    "any",
+    "append",
+    "bool",
+    "byte",
+    "cap",
+    "clear",
+    "close",
+    "comparable",
+    "complex",
+    "complex128",
+    "complex64",
+    "copy",
+    "delete",
+    "error",
+    "false",
+    "float32",
+    "float64",
+    "imag",
+    "init",
+    "int",
+    "int16",
+    "int32",
+    "int64",
+    "int8",
+    "iota",
+    "len",
+    "make",
+    "max",
+    "min",
+    "new",
+    "nil",
+    "panic",
+    "print",
+    "println",
+    "real",
+    "recover",
+    "rune",
+    "string",
+    "true",
+    "uint",
+    "uint16",
+    "uint32",
+    "uint64",
+    "uint8",
+    "uintptr",
+];
 
 /// Go's usual initialisms (golint's list).
 const INITIALISMS: &[&str] = &[
@@ -53,6 +102,7 @@ const OPEN: &[&str] = &["any", "json.RawMessage", "string", "bool", "int64", "fl
 const OPEN_MIXED: &[&str] = &["any", "json.RawMessage"];
 const OPEN_UINT: &[&str] = &["uint64", "json.Number", "float64"];
 const OPEN_BIG: &[&str] = &["json.Number", "float64", "json.RawMessage"];
+const OPEN_EMPTY: &[&str] = &["map[string]any", "json.RawMessage", "any", "struct{}"];
 
 /// What `encoding/json` accepts of a tag name besides letters and digits.
 const TAG_PUNCT: &str = "!#$%&()*+-./:;<=>?@[]^_{|}~ ";
@@ -68,7 +118,8 @@ static LETTER: LazyLock<Regex> = LazyLock::new(|| re(r"^\p{L}$"));
 static DIGIT: LazyLock<Regex> = LazyLock::new(|| re(r"^\p{Nd}$"));
 static UPPER: LazyLock<Regex> = LazyLock::new(|| re(r"^\p{Lu}"));
 static TYPE_NAME: LazyLock<Regex> = LazyLock::new(|| re(r"^[\p{L}_][\p{L}\p{Nd}_]*$"));
-static JSON_IMPORT: LazyLock<Regex> = LazyLock::new(|| re(r#"^\s*(?:import\s+)?(?:json\s+)?"encoding/json""#));
+static JSON_IMPORT: LazyLock<Regex> =
+    LazyLock::new(|| re(r#"(?:^|[\s(;])(?:([\p{L}_][\p{L}\p{Nd}_]*|\.)\s+)?"encoding/json""#));
 static IMPORT_PATH: LazyLock<Regex> = LazyLock::new(|| re(r#""([^"]*)""#));
 static IMPORT_NAME: LazyLock<Regex> =
     LazyLock::new(|| re(r#"^\s*(?:import\s+)?(?:([\p{L}_][\p{L}\p{Nd}_]*|\.)\s+)?"([^"]+)""#));
@@ -120,7 +171,14 @@ fn capitalise(word: &str) -> String {
         return upper;
     }
     let mut chars = word.chars();
-    chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
+    let Some(first) = chars.next() else { return String::new() };
+    let mut upper = first.to_uppercase();
+    // `ß` gives `SS` and `ΐ` a letter with marks: not one letter, so the original stays.
+    let head = match (upper.next(), upper.next()) {
+        (Some(u), None) => u,
+        _ => first,
+    };
+    std::iter::once(head).chain(chars).collect()
 }
 
 /// The field name of each key, in order; where two keys give the same one the later gets the next number.
@@ -195,30 +253,121 @@ fn text_of(rows: &[Row], name: &str) -> String {
     s
 }
 
-pub struct Go;
+/// The Go half of the dialog. `json` is the name the generated code uses for `encoding/json`: the file's own for
+/// it, or a free one.
+pub struct Go {
+    json: String,
+}
 
-/// Whether a field of this type holds an absent value by itself (an interface or a raw message); a type still to
-/// be picked counts, so that the preview shows no pointer to a question mark.
-fn holds_absent(ty: &Ty, pick: Option<&str>) -> bool {
+impl Go {
+    /// For a file with the text `existing`.
+    pub fn new(existing: &str) -> Self {
+        Go { json: json_import(existing).0 }
+    }
+
+    fn qualify(&self, pick: &str) -> String {
+        match pick.strip_prefix("json.") {
+            Some(rest) => format!("{}.{rest}", self.json),
+            None => pick.to_owned(),
+        }
+    }
+}
+
+/// The name `encoding/json` has in the file and whether the file imports it; else the name it should be imported
+/// as, which is `json` unless the file uses that name for something else.
+fn json_import(text: &str) -> (String, bool) {
+    let lines = lines(text);
+    let header = Header::of(text, &lines);
+    for &(k, end) in &header.imports {
+        for c in JSON_IMPORT.captures_iter(&text[lines[k].start..end]) {
+            match c.get(1).map(|m| m.as_str()) {
+                None => return ("json".to_owned(), true),
+                Some("_" | ".") => {}
+                Some(alias) => return (alias.to_owned(), true),
+            }
+        }
+    }
+    let taken = declared(text);
+    let name = ["json", "stdjson"]
+        .into_iter()
+        .map(str::to_owned)
+        .chain((2..).map(|n| format!("stdjson{n}")))
+        .find(|n| !taken.contains(n));
+    (name.unwrap_or_default(), false)
+}
+
+/// Whether a field of this type holds an absent value by itself (an interface, a map or a raw message); a type still
+/// to be picked counts, so that the preview shows no pointer to a question mark.
+fn holds_absent(tree: &Tree, ty: &Ty, pick: Option<&str>) -> bool {
     match ty {
         Ty::Uint(_) | Ty::Big(_) | Ty::Unknown(_) => pick.is_none_or(|p| matches!(p, "any" | "json.RawMessage")),
+        Ty::Object(i) if tree.objects[*i].fields.is_empty() => pick.is_none_or(|p| p != "struct{}"),
         _ => false,
     }
 }
 
-fn go_ty(ty: &Ty, names: &[String], pick: Option<&str>) -> String {
+fn go_ty(go: &Go, tree: &Tree, ty: &Ty, names: &[String], pick: Option<&str>) -> String {
     match ty {
         Ty::Bool => "bool".into(),
         Ty::Int => "int64".into(),
         Ty::Float => "float64".into(),
         Ty::Str => "string".into(),
-        Ty::Object(i) => names[*i].clone(),
-        Ty::Uint(_) | Ty::Big(_) | Ty::Unknown(_) => pick.unwrap_or("?").to_owned(),
+        Ty::Object(i) => match pick {
+            Some(p) if tree.objects[*i].fields.is_empty() && p != "struct{}" => go.qualify(p),
+            None if tree.objects[*i].fields.is_empty() => "?".into(),
+            _ => names[*i].clone(),
+        },
+        Ty::Uint(_) | Ty::Big(_) | Ty::Unknown(_) => pick.map_or("?".to_owned(), |p| go.qualify(p)),
         Ty::List(item) => {
-            let inner = go_ty(&item.ty, names, pick);
-            if item.nullable && !holds_absent(&item.ty, pick) { format!("[]*{inner}") } else { format!("[]{inner}") }
+            let inner = go_ty(go, tree, &item.ty, names, pick);
+            if item.nullable && !holds_absent(tree, &item.ty, pick) {
+                format!("[]*{inner}")
+            } else {
+                format!("[]{inner}")
+            }
         }
     }
+}
+
+/// The names the file declares at the top level (types, functions, variables, constants) and imports.
+fn declared(existing: &str) -> HashSet<String> {
+    let lines = lines(existing);
+    let mut names = HashSet::new();
+    let mut group: Option<&str> = None;
+    for l in &lines {
+        let text = &existing[l.start..l.end];
+        if l.inside || !l.code {
+            continue;
+        }
+        if l.depth == 0 {
+            group = None;
+            let word = text.trim_start();
+            if let Some(c) = DECL.captures(text) {
+                names.insert(c[1].to_owned());
+            } else if let Some(c) = VARS.captures(text) {
+                names.extend(c[1].split(',').map(|n| n.trim().to_owned()));
+            } else if keyword(word, "import") {
+                imported(text, &mut names);
+            }
+            if l.close == 1 {
+                group = ["import", "type", "var", "const"]
+                    .into_iter()
+                    .find(|k| keyword(word, k) && word[k.len()..].trim() == "(");
+            }
+        } else if l.depth == 1 {
+            match group {
+                Some("import") => imported(text, &mut names),
+                Some("type") => names.extend(MEMBER.captures(text).map(|c| c[1].to_owned())),
+                Some(_) => {
+                    if let Some(c) = MEMBER.captures(text) {
+                        names.extend(c[1].split(',').map(|n| n.trim().to_owned()));
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+    names
 }
 
 impl Lang for Go {
@@ -239,57 +388,25 @@ impl Lang for Go {
     }
 
     fn defined(&self, existing: &str) -> HashSet<String> {
-        let lines = lines(existing);
-        let mut names = HashSet::new();
-        let mut group: Option<&str> = None;
-        for l in &lines {
-            let text = &existing[l.start..l.end];
-            if l.inside || !l.code {
-                continue;
-            }
-            if l.depth == 0 {
-                group = None;
-                let word = text.trim_start();
-                if let Some(c) = DECL.captures(text) {
-                    names.insert(c[1].to_owned());
-                } else if let Some(c) = VARS.captures(text) {
-                    names.extend(c[1].split(',').map(|n| n.trim().to_owned()));
-                } else if keyword(word, "import") {
-                    imported(text, &mut names);
-                }
-                if l.close == 1 {
-                    group = ["import", "type", "var", "const"]
-                        .into_iter()
-                        .find(|k| keyword(word, k) && word[k.len()..].trim() == "(");
-                }
-            } else if l.depth == 1 {
-                match group {
-                    Some("import") => imported(text, &mut names),
-                    Some("type") => names.extend(MEMBER.captures(text).map(|c| c[1].to_owned())),
-                    Some(_) => {
-                        if let Some(c) = MEMBER.captures(text) {
-                            names.extend(c[1].split(',').map(|n| n.trim().to_owned()));
-                        }
-                    }
-                    None => {}
-                }
-            }
-        }
-        names
+        declared(existing)
     }
 
     fn name_error(&self, name: &str, defined: &HashSet<String>) -> Option<&'static str> {
         if !TYPE_NAME.is_match(name) || name == "_" || KEYWORDS.contains(&name) {
             return Some("Not a valid Go type name");
         }
-        if RESERVED.contains(&name) {
+        if PREDECLARED.contains(&name) {
+            return Some("Clashes with a predeclared Go name");
+        }
+        if RESERVED.contains(&name) || name == self.json {
             return Some("Clashes with a type the generated code uses");
         }
         defined.contains(name).then_some("Already defined in this file")
     }
 
-    fn choices(&self, ty: &Ty) -> &'static [&'static str] {
+    fn choices(&self, tree: &Tree, ty: &Ty) -> &'static [&'static str] {
         match ty {
+            Ty::Object(i) if tree.objects[*i].fields.is_empty() => OPEN_EMPTY,
             Ty::Unknown(Why::Mixed) => OPEN_MIXED,
             Ty::Unknown(_) => OPEN,
             Ty::Uint(_) => OPEN_UINT,
@@ -298,8 +415,27 @@ impl Lang for Go {
         }
     }
 
-    fn pointer(&self, f: &Field, choice: Option<&str>) -> bool {
-        (f.optional || f.node.nullable) && !holds_absent(&f.node.ty, choice)
+    fn pointer(&self, tree: &Tree, f: &Field, choice: Option<&str>) -> bool {
+        (f.optional || f.node.nullable) && !holds_absent(tree, &f.node.ty, choice)
+    }
+
+    fn notes(&self, tree: &Tree, names: &[String]) -> Vec<String> {
+        let mut out = Vec::new();
+        for i in order(tree) {
+            let fields = &tree.objects[i].fields;
+            let idents = field_names(fields.iter().map(|f| f.key.as_str()));
+            for (n, f) in fields.iter().enumerate() {
+                let base = field_name(&f.key);
+                if idents[n] != base {
+                    let first = fields.iter().position(|g| field_name(&g.key) == base).unwrap_or(n);
+                    out.push(format!(
+                        "{}: {} and {} give the same name ({base}, {})",
+                        names[i], fields[first].key, f.key, idents[n]
+                    ));
+                }
+            }
+        }
+        out
     }
 
     fn render(&self, tree: &Tree, names: &[String], _option: bool) -> String {
@@ -310,8 +446,20 @@ impl Lang for Go {
         if tree.objects[tree.root].fields.is_empty() {
             return String::new();
         }
+        // An empty object is declared only where the user kept it as an empty struct.
+        let mut dropped: HashSet<usize> =
+            (0..tree.objects.len()).filter(|&i| i != tree.root && tree.objects[i].fields.is_empty()).collect();
+        for (i, o) in tree.objects.iter().enumerate() {
+            for (n, f) in o.fields.iter().enumerate() {
+                if let Ty::Object(j) = jsontypes::innermost(&f.node.ty)
+                    && picks.choice.get(&(i, n)).is_some_and(|p| p == "struct{}")
+                {
+                    dropped.remove(j);
+                }
+            }
+        }
         let mut structs = Vec::new();
-        for i in order(tree) {
+        for i in order(tree).into_iter().filter(|i| !dropped.contains(i)) {
             let fields = &tree.objects[i].fields;
             let idents = field_names(fields.iter().map(|f| f.key.as_str()));
             let mut rows = Vec::new();
@@ -321,8 +469,9 @@ impl Lang for Go {
                     continue;
                 };
                 let pick = picks.choice.get(&(i, n)).map(String::as_str);
-                let ty = go_ty(&f.node.ty, names, pick);
-                let nil = holds_absent(&f.node.ty, pick);
+                let ty = go_ty(self, tree, &f.node.ty, names, pick);
+                let nil =
+                    holds_absent(tree, jsontypes::innermost(&f.node.ty), pick) && !matches!(f.node.ty, Ty::List(_));
                 let pointer = (f.optional || f.node.nullable) && !nil && !picks.plain.contains(&(i, n));
                 rows.push(Row::Field { name: ident, ty: if pointer { format!("*{ty}") } else { ty }, tag });
             }
@@ -331,7 +480,7 @@ impl Lang for Go {
         structs.join("\n")
     }
 
-    fn edit(&self, text: &str, caret: usize, block: &str) -> (Range<usize>, String) {
+    fn edit(&self, text: &str, caret: usize, block: &str) -> Vec<(Range<usize>, String)> {
         let mut caret = caret.min(text.len());
         while !text.is_char_boundary(caret) {
             caret -= 1;
@@ -341,23 +490,44 @@ impl Lang for Go {
         let k = lines.iter().rposition(|l| l.start <= caret).unwrap_or(0);
         let l = &lines[k];
         let blank = text[l.start..l.end].trim().is_empty();
-        let at = if l.depth == 0 && !l.inside && blank { l.start } else { item_end(&lines, text.len(), k) };
+        let at = if l.depth == 0 && !l.inside && blank { l.start } else { item_end(text, &lines, k) };
         let at = at.max(header.floor());
+        let (json, imported) = json_import(text);
+        let block = &requalify(block, &self.json, &json);
         let needs = block.lines().filter(|l| !l.trim_start().starts_with("//")).any(|l| {
-            l.split('`').next().is_some_and(|ty| ty.contains("json.RawMessage") || ty.contains("json.Number"))
+            l.split('`')
+                .next()
+                .is_some_and(|ty| ty.contains(&format!("{json}.RawMessage")) || ty.contains(&format!("{json}.Number")))
         });
-        match needs.then(|| header.import(text, &lines, at)).flatten() {
+        match (needs && !imported).then(|| header.import(text, &lines, at, &json)).flatten() {
             Some((ia, imp)) => {
-                let mut joined = String::with_capacity(text.len() + imp.len());
-                joined.push_str(&text[..ia]);
-                joined.push_str(&imp);
-                joined.push_str(&text[ia..]);
+                let joined = format!("{}{imp}{}", &text[..ia], &text[ia..]);
                 let add = jsontypes::spaced(&joined, at + imp.len(), block);
-                (ia..at, format!("{imp}{}{add}", &text[ia..at]))
+                if ia == at { vec![(at..at, format!("{imp}{add}"))] } else { vec![(ia..ia, imp), (at..at, add)] }
             }
-            None => (at..at, jsontypes::spaced(text, at, block)),
+            None => vec![(at..at, jsontypes::spaced(text, at, block))],
         }
     }
+}
+
+/// `block` with the name `encoding/json` has in the file in place of the one it was rendered with.
+fn requalify(block: &str, from: &str, to: &str) -> String {
+    if from == to {
+        return block.to_owned();
+    }
+    let word = Regex::new(&format!(r"\b{}\.(RawMessage|Number)\b", regex::escape(from))).expect("a fixed pattern");
+    block
+        .lines()
+        .map(|l| match l.split_once('`') {
+            Some((head, tags)) if !l.trim_start().starts_with("//") => {
+                format!("{}`{tags}", word.replace_all(head, format!("{to}.$1")))
+            }
+            _ if l.trim_start().starts_with("//") => l.to_owned(),
+            _ => word.replace_all(l, format!("{to}.$1")).into_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + if block.ends_with('\n') { "\n" } else { "" }
 }
 
 fn imported(text: &str, names: &mut HashSet<String>) {
@@ -467,10 +637,26 @@ fn lines(text: &str) -> Vec<Line> {
     out
 }
 
-/// The offset after the line where the declaration that line `from` is in (or, for a comment, precedes) ends: the
-/// first line with code that is back at depth 0.
-fn item_end(lines: &[Line], len: usize, from: usize) -> usize {
-    lines[from..].iter().find(|l| l.code && l.close == 0).map_or(len, |l| (l.end + 1).min(len))
+/// Whether the line starts a top-level declaration.
+fn starts_item(text: &str, l: &Line) -> bool {
+    l.depth == 0
+        && !l.inside
+        && l.code
+        && ["type", "func", "var", "const", "import"].iter().any(|k| keyword(text[l.start..l.end].trim_start(), k))
+}
+
+/// The offset after the declaration that line `from` is in, or for a comment or blank line the one that follows:
+/// the last line with code before the next top-level declaration (or the end of the text), with the comment that
+/// goes on after it.
+fn item_end(text: &str, lines: &[Line], from: usize) -> usize {
+    let from = (0..=from).rev().find(|&j| !lines[j].inside).unwrap_or(0);
+    let Some(first) = (from..lines.len()).find(|&j| lines[j].code) else { return text.len() };
+    let next = (first + 1..lines.len()).find(|&j| starts_item(text, &lines[j])).unwrap_or(lines.len());
+    let mut last = (first..next).rfind(|&j| lines[j].code).unwrap_or(first);
+    while last + 1 < next && lines[last + 1].inside {
+        last += 1;
+    }
+    (lines[last].end + 1).min(text.len())
 }
 
 /// The package clause and the import declarations: nothing may be declared before them.
@@ -491,8 +677,8 @@ impl Header {
                 .collect()
         };
         Header {
-            package_end: top("package").first().map(|&k| item_end(lines, text.len(), k)),
-            imports: top("import").into_iter().map(|k| (k, item_end(lines, text.len(), k))).collect(),
+            package_end: top("package").first().map(|&k| item_end(text, lines, k)),
+            imports: top("import").into_iter().map(|k| (k, item_end(text, lines, k))).collect(),
         }
     }
 
@@ -502,14 +688,9 @@ impl Header {
 
     /// Where `"encoding/json"` goes, as an offset and the text to put there, unless the file imports it. `at` is
     /// where the block goes, which is never before it.
-    fn import(&self, text: &str, lines: &[Line], at: usize) -> Option<(usize, String)> {
+    fn import(&self, text: &str, lines: &[Line], at: usize, json: &str) -> Option<(usize, String)> {
         let spec = |k: usize| &text[lines[k].start..lines[k].end];
-        for &(k, end) in &self.imports {
-            if (k..lines.len()).take_while(|&j| lines[j].start < end).any(|j| JSON_IMPORT.is_match(spec(j))) {
-                return None;
-            }
-        }
-        let quote = format!("\"{IMPORT}\"");
+        let quote = if json == "json" { format!("\"{IMPORT}\"") } else { format!("{json} \"{IMPORT}\"") };
         let block = self.imports.iter().find(|&&(k, _)| lines[k].close == 1 && spec(k).trim_end().ends_with('('));
         if let Some(&(k, end)) = block {
             let last = (k + 1..lines.len()).find(|&j| lines[j].start >= end).unwrap_or(lines.len()) - 1;
@@ -522,16 +703,28 @@ impl Header {
                     groups.last_mut()?.push(j);
                 }
             }
-            let path = |j: usize| IMPORT_PATH.captures(spec(j)).map(|c| c[1].to_owned());
+            let path = |j: usize| {
+                if !lines[j].code {
+                    return None;
+                }
+                IMPORT_PATH.captures(spec(j)).map(|c| c[1].to_owned())
+            };
             let std = groups.iter().find(|g| {
                 !g.is_empty()
                     && g.iter().all(|&j| path(j).is_none_or(|p| !p.split('/').next().unwrap_or("").contains('.')))
             });
             let line = format!("\t{quote}\n");
             return Some(match std {
-                Some(g) => match g.iter().find(|&&j| path(j).is_some_and(|p| p.as_str() > IMPORT)) {
-                    Some(&j) => (lines[j].start, line),
-                    None => (lines[*g.last()?].end + 1, line),
+                Some(g) => match g.iter().find(|&&j| path(j).is_some_and(|p| p.as_str() >= IMPORT)) {
+                    Some(&j) => {
+                        // A comment directly above the spec stays with it.
+                        let mut top = j;
+                        while top > k + 1 && !lines[top - 1].code && !spec(top - 1).trim().is_empty() {
+                            top -= 1;
+                        }
+                        (lines[top].start, line)
+                    }
+                    None => (lines[*g.iter().rfind(|&&j| path(j).is_some())?].end + 1, line),
                 },
                 None if groups.iter().all(Vec::is_empty) => (lines[k + 1].start, line),
                 None => (lines[k + 1].start, format!("{line}\n")),
@@ -597,7 +790,17 @@ mod tests {
     fn generate(json: &str, choice: &[(&str, &str, &str)], plain: &[(&str, &str)]) -> String {
         let tree = parse(json).unwrap();
         let names: Vec<String> = tree.objects.iter().map(|o| o.name.clone()).collect();
-        Go.render_with(&tree, &names, false, &picks(&tree, choice, plain))
+        Go::new("").render_with(&tree, &names, false, &picks(&tree, choice, plain))
+    }
+
+    /// `block` added to `text` with the edits `Go::new(text)` asks for.
+    fn go_edit(text: &str, caret: usize, block: &str) -> String {
+        let edits = Go::new(text).edit(text, caret, block);
+        let mut out = text.to_owned();
+        for (range, add) in edits.into_iter().rev() {
+            out.replace_range(range, &add);
+        }
+        out
     }
 
     fn names(keys: &[&str]) -> Vec<String> {
@@ -694,13 +897,13 @@ mod tests {
             .objects
             .iter()
             .flat_map(|o| &o.fields)
-            .filter(|f| !Go.choices(innermost_ty(&f.node.ty)).is_empty())
+            .filter(|f| !Go::new("").choices(&tree, innermost_ty(&f.node.ty)).is_empty())
             .map(|f| f.key.as_str())
             .collect();
         assert_eq!(open, ["nick", "big", "huge", "nothing", "mixed", "empty"]);
         let field = tree.objects[tree.root].fields.iter().find(|f| f.key == "nothing").unwrap();
-        assert!(!Go.pointer(field, Some("any")) && !Go.pointer(field, None));
-        assert!(Go.pointer(field, Some("string")), "null seen: a pointer unless made plain");
+        assert!(!Go::new("").pointer(&tree, field, Some("any")) && !Go::new("").pointer(&tree, field, None));
+        assert!(Go::new("").pointer(&tree, field, Some("string")), "null seen: a pointer unless made plain");
     }
 
     fn innermost_ty(ty: &Ty) -> &Ty {
@@ -710,10 +913,17 @@ mod tests {
     #[test]
     fn an_empty_object_has_nothing_to_generate() {
         assert_eq!(generate("{}", &[], &[]), "");
-        assert_eq!(
-            generate(r#"{"a": {}}"#, &[], &[]),
-            "type Root struct {\n\tA A `json:\"a\"`\n}\n\ntype A struct{}\n"
-        );
+        let kept = generate(r#"{"a": {}}"#, &[("Root", "a", "struct{}")], &[]);
+        assert_eq!(kept, "type Root struct {\n\tA A `json:\"a\"`\n}\n\ntype A struct{}\n");
+        let map = generate(r#"{"a": {}, "b": [{}]}"#, &[("Root", "a", "map[string]any"), ("Root", "b", "any")], &[]);
+        assert!(has(&map, "A map[string]any `json:\"a\"`") && has(&map, "B []any `json:\"b\"`"), "{map}");
+        assert!(!map.contains("struct{}"), "{map}");
+        assert!(generate(r#"{"a": {}}"#, &[], &[]).contains("A ? "));
+        let tree = parse(r#"{"a": {}}"#).unwrap();
+        let field = &tree.objects[tree.root].fields[0];
+        let options = Go::new("").choices(&tree, &field.node.ty);
+        assert_eq!(options.last(), Some(&"struct{}"));
+        assert!(!Go::new("").pointer(&tree, field, None));
     }
 
     #[test]
@@ -721,23 +931,22 @@ mod tests {
         let existing = "package p\n\nimport (\n\t\"fmt\"\n\tyaml \"gopkg.in/yaml.v3\"\n\t\"github.com/x/y/v2\"\n)\n\n\
             // Comment {\ntype A struct {\n\tB int\n}\n\ntype (\n\tC int\n\tD struct{ E int }\n)\n\nvar F, G = 1, 2\n\n\
             const (\n\tH = 1\n)\n\nfunc I() {\n\ttype J int\n}\n\nfunc (a A) K() {}\n";
-        let defined = Go.defined(existing);
+        let defined = Go::new("").defined(existing);
         let mut found: Vec<&str> = defined.iter().map(String::as_str).collect();
         found.sort();
         assert_eq!(found, ["A", "C", "D", "F", "G", "H", "I", "fmt", "y", "yaml"]);
-        assert_eq!(Go.name_error("A", &defined), Some("Already defined in this file"));
-        assert_eq!(Go.name_error("json", &defined), Some("Clashes with a type the generated code uses"));
+        assert_eq!(Go::new("").name_error("A", &defined), Some("Already defined in this file"));
+        assert_eq!(Go::new("").name_error("json", &defined), Some("Clashes with a type the generated code uses"));
         for bad in ["", "9a", "a b", "type", "_"] {
-            assert_eq!(Go.name_error(bad, &defined), Some("Not a valid Go type name"), "{bad:?}");
+            assert_eq!(Go::new("").name_error(bad, &defined), Some("Not a valid Go type name"), "{bad:?}");
         }
-        assert_eq!(Go.name_error("Item", &defined), None);
-        assert_eq!(Go.name_error("名前", &defined), None);
+        assert_eq!(Go::new("").name_error("Item", &defined), None);
+        assert_eq!(Go::new("").name_error("名前", &defined), None);
     }
 
     fn edit(text: &str, caret: &str, code: &str) -> String {
         let at = text.find(caret).unwrap_or_else(|| panic!("{caret}"));
-        let (range, add) = Go.edit(text, at, code);
-        format!("{}{}{}", &text[..range.start], add, &text[range.end..])
+        go_edit(text, at, code)
     }
 
     const RAW: &str = "type T struct {\n\tR json.RawMessage `json:\"r\"`\n}\n";
@@ -789,15 +998,12 @@ mod tests {
         assert!(at_blank.contains(")\n\ntype T struct {\n\tN int64"), "{at_blank}");
         builds(d, &at_blank);
         let at_end = format!("{base}\n");
-        let (range, add) = Go.edit(&at_end, at_end.len(), RAW);
-        let appended = format!("{}{}{}", &at_end[..range.start], add, &at_end[range.end..]);
+        let appended = go_edit(&at_end, at_end.len(), RAW);
         builds(d, &appended);
         assert!(appended.ends_with("}\n"), "{appended}");
-        let (range, add) = Go.edit(&base, base.len(), RAW);
-        builds(d, &format!("{}{}{}", &base[..range.start], add, &base[range.end..]));
+        builds(d, &go_edit(&base, base.len(), RAW));
         let unterminated = base.trim_end().to_owned();
-        let (range, add) = Go.edit(&unterminated, unterminated.len(), RAW);
-        builds(d, &format!("{}{}{}", &unterminated[..range.start], add, &unterminated[range.end..]));
+        builds(d, &go_edit(&unterminated, unterminated.len(), RAW));
     }
 
     #[test]
@@ -827,10 +1033,7 @@ mod tests {
         ];
         for (src, _) in cases {
             let src = &src.replace("package main", "package p").replace("func main()", "func f()");
-            let result = {
-                let (range, add) = Go.edit(src, 0, RAW);
-                format!("{}{}{}", &src[..range.start], add, &src[range.end..])
-            };
+            let result = go_edit(src, 0, RAW);
             if src.contains("golang.org") {
                 // Not resolvable offline: only the text is checked.
                 let diff = gofmt_diff(d, "head.go", &result);
@@ -841,8 +1044,7 @@ mod tests {
             }
             assert_eq!(result.matches("\"encoding/json\"").count(), 1, "{result}");
             builds(d, &result);
-            let (range, add) = Go.edit(src, src.len(), RAW);
-            let end = format!("{}{}{}", &src[..range.start], add, &src[range.end..]);
+            let end = go_edit(src, src.len(), RAW);
             builds(d, &end);
         }
     }
@@ -885,8 +1087,7 @@ func main() {
         let d = dir.path();
         let code = generate(sample, choice, &[]);
         let head = "package main\n";
-        let (range, add) = Go.edit(head, head.len(), &code);
-        let types = format!("{}{}{}", &head[..range.start], add, &head[range.end..]);
+        let types = go_edit(head, head.len(), &code);
         let diff = gofmt_diff(d, "types.go", &types);
         assert!(diff.is_empty(), "{diff}\n{types}");
         std::fs::write(d.join("main.go"), PROGRAM.replace("VALUE", value)).unwrap();
@@ -933,9 +1134,134 @@ func main() {
             r#"{"n": [null, 1], "m": [1, null], "o": [{"a": null}]}"#,
         ];
         for s in samples {
-            let code = generate(s, &[("Z", "w", "any"), ("O", "a", "any")], &[]);
+            let code =
+                generate(s, &[("Z", "w", "any"), ("O", "a", "any"), ("Root", "x", "any"), ("Root", "y", "any")], &[]);
             let diff = gofmt_diff(dir.path(), "t.go", &format!("package p\n\n{code}"));
             assert!(diff.is_empty(), "{diff}\n{code}");
+        }
+    }
+
+    fn two_edits(text: &str, caret: &str, code: &str) -> Vec<(Range<usize>, String)> {
+        Go::new(text).edit(text, text.find(caret).unwrap(), code)
+    }
+
+    #[test]
+    fn the_block_never_lands_inside_a_string_a_comment_or_an_expression() {
+        if !have("go") || !have("gofmt") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let raw = "package p\n\nvar s = `{\n  \"n\": 1\n}`\n\nvar _ = s\n";
+        for caret in ["s = `", "\"n\"", "}`"] {
+            let out = go_edit(raw, raw.find(caret).unwrap(), PLAIN_CODE);
+            assert!(out.contains("}`\n\ntype T struct {\n\tN int64 `json:\"n\"`\n}\n\nvar _ = s"), "{caret}\n{out}");
+            builds(d, &out);
+        }
+        let cases = [
+            ("package p\n\nconst s = \"a\" +\n\t\"b\"\n\nvar _ = s\n", "const"),
+            ("package p\n\nconst s = \"a\" +\n\t\"b\" +\n\t\"c\"\n\nvar _ = s\n", "\"b\""),
+            ("package p\n\nvar x = 1 /* a\nb */\n\nvar _ = x\n", "var x"),
+            ("package p\n\nvar x = 1 /* a\nb */\n\nvar _ = x\n", "b */"),
+        ];
+        for (src, caret) in cases {
+            let out = go_edit(src, src.find(caret).unwrap(), PLAIN_CODE);
+            assert!(out.contains("\n\ntype T struct {\n\tN int64 `json:\"n\"`\n}\n\nvar _ = "), "{out}");
+            builds(d, &out);
+        }
+    }
+
+    #[test]
+    fn the_import_and_the_block_are_two_edits_and_the_text_between_stays() {
+        let src = "package p\n\nimport (\n\t\"fmt\"\n)\n\nfunc a() {\n\tfmt.Println(1)\n}\n\nfunc b() {\n\tfmt.Println(2)\n}\n";
+        let edits = two_edits(src, "Println(2)", RAW);
+        assert_eq!(edits.len(), 2);
+        assert!(edits.iter().all(|(r, _)| r.is_empty()));
+        assert!(edits[0].0.end < src.find("func a").unwrap() && edits[1].0.start > src.find("func b").unwrap());
+        let mut out = src.to_owned();
+        for (r, add) in edits.iter().rev() {
+            out.replace_range(r.clone(), add);
+        }
+        let between = "func a() {\n\tfmt.Println(1)\n}\n\nfunc b() {\n\tfmt.Println(2)\n}\n\ntype T struct";
+        assert!(out.contains(between), "{out}");
+        let at_package = "package p\n";
+        assert_eq!(Go::new(at_package).edit(at_package, 0, RAW).len(), 1, "one place: one edit");
+    }
+
+    #[test]
+    fn encoding_json_is_used_under_the_name_the_file_allows() {
+        if !have("go") || !have("gofmt") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let cases = [
+            ("package p\n\nimport \"fmt\"\n\nvar json = fmt.Sprint(1)\n", "var json", "stdjson", true),
+            (
+                "package p\n\nimport (\n\t\"fmt\"\n\tjson \"strings\"\n)\n\nvar _ = fmt.Sprint(json.ToUpper(\"\"))\n",
+                "var _",
+                "stdjson",
+                true,
+            ),
+            ("package p\n\nimport enc \"encoding/json\"\n\nvar _ = enc.Valid\n", "var _", "enc", false),
+            (
+                "package p\n\nimport (\"fmt\"; \"encoding/json\")\n\nvar _ = fmt.Sprint(json.Valid)\n",
+                "var _",
+                "json",
+                false,
+            ),
+            (
+                "package p\n\nimport (\n\t_ \"encoding/json\"\n\t\"fmt\"\n)\n\nvar _ = fmt.Sprint\n",
+                "var _",
+                "json",
+                true,
+            ),
+            ("package p\n\nfunc json() {}\n", "func json", "stdjson", true),
+        ];
+        for (src, caret, name, adds) in cases {
+            let go = Go::new(src);
+            assert_eq!(go.json, name, "{src}");
+            let picks = Picks { choice: [((0, 0), "json.RawMessage".to_owned())].into(), plain: Default::default() };
+            let code = go.render_with(&parse(r#"{"r": null}"#).unwrap(), &["Root".to_owned()], false, &picks);
+            assert!(code.contains(&format!("{name}.RawMessage")), "{code}");
+            let out = go_edit(src, src.find(caret).unwrap(), &code);
+            let count = |t: &str| t.matches("\"encoding/json\"").count();
+            assert_eq!(count(&out), count(src) + usize::from(adds), "{out}");
+            if !src.contains("; ") {
+                builds(d, &out);
+            }
+        }
+    }
+
+    #[test]
+    fn a_comment_above_an_import_keeps_its_place() {
+        let src = "package p\n\nimport (\n\t\"bytes\"\n\t// Registers the pprof handlers.\n\t_ \"net/http/pprof\"\n)\n\nvar _ = 1\n";
+        let out = go_edit(src, src.find("var _").unwrap(), RAW);
+        assert!(
+            out.contains("\t\"bytes\"\n\t\"encoding/json\"\n\t// Registers the pprof handlers.\n\t_ \"net"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn collisions_are_listed_and_names_that_are_not_ours_are_refused() {
+        let tree = parse(r#"{"user_id": 1, "userId": 2, "UserID": 3}"#).unwrap();
+        let notes = Go::new("").notes(&tree, &["Root".to_owned()]);
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(notes[0].contains("user_id and userId") && notes[0].contains("UserID, UserID2"), "{notes:?}");
+        let go = Go::new("");
+        for name in ["error", "int", "init", "nil", "true", "len", "byte", "any", "string"] {
+            assert_eq!(go.name_error(name, &HashSet::new()), Some("Clashes with a predeclared Go name"), "{name}");
+        }
+        assert_eq!(go.name_error("main", &HashSet::new()), None);
+    }
+
+    #[test]
+    fn a_letter_whose_capital_is_not_one_letter_stays() {
+        assert_eq!(field_name("ßeta"), "Xßeta");
+        for key in ["ßeta", "ΐ", "ǆx", "ŉ", "ﬁx", "ǰ", "ǅ"] {
+            let name = field_name(key);
+            assert!(UPPER.is_match(&name) && TYPE_NAME.is_match(&name), "{key} gives {name}");
         }
     }
 }

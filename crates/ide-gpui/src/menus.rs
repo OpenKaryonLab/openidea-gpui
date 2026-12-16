@@ -190,7 +190,8 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
         });
         on!(go, crate::gojson::JsonToGoStruct, |this, window, cx| {
             if let Some(view) = this.active_editor(cx) {
-                crate::jsonstructs::open(this, view, Box::new(crate::gojson::Go), window, cx);
+                let lang = crate::gojson::Go::new(&view.read(cx).text(cx));
+                crate::jsonstructs::open(this, view, Box::new(lang), window, cx);
             }
         });
     }

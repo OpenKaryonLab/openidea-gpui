@@ -48,6 +48,7 @@
   "Choose a valid OpenIDEA settings file up to 8 MiB.": "Выберите файл настроек OpenIDEA объёмом до 8 МиБ.",
   "Choose how to combine local and remote settings.": "Выберите способ объединения локальных и удалённых настроек.",
   "Choose settings.zip": "Выбрать settings.zip",
+  "Clashes with a predeclared Go name": "Совпадает с предопределённым именем Go",
   "Clashes with a type the generated code uses": "Совпадает с типом, который использует созданный код",
   "Clean Build Folder": "Очистить папку сборки",
   "Close": "Закрыть",

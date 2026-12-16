@@ -1831,6 +1831,16 @@ impl DocView {
         self.show(vec![Replace { start: range.start, end: range.end, text }], window, cx);
     }
 
+    /// Replaces the byte `ranges` (ascending, not overlapping) as one undoable edit; the text between is untouched.
+    pub fn replace_texts(
+        &mut self,
+        edits: Vec<(std::ops::Range<usize>, String)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show(edits.into_iter().map(|(r, text)| Replace { start: r.start, end: r.end, text }).collect(), window, cx);
+    }
+
     /// Diagnostics again after a producer of the editor's own changed (dependency updates), keeping what the edits
     /// since the host's last report made stale.
     pub(crate) fn refresh_extra_diags(&mut self, cx: &mut Context<Self>) {
