@@ -2459,9 +2459,10 @@ pub fn apply_to_run_configs_in(configs: &mut [RunConfig], root: &Path, fallback:
                 let build_dir = c.cwd.as_ref().map(|p| root.join(p.as_ref())).unwrap_or_else(|| root.to_path_buf());
                 if matches!(c.command.as_str(), "gradle" | "gradle.bat") {
                     c.command = resolve_gradle_command(root, &build_dir, s, false).to_string_lossy().into_owned();
-                } else if matches!(c.command.as_str(), "./gradlew" | "gradlew") {
+                } else if Path::new(&c.command).file_stem().is_some_and(|name| name == "gradlew") {
                     // The wrapper script of a checkout without its jar: run the unpacked distribution.
-                    let command = resolve_gradle_command(root, &build_dir, s, true);
+                    let wrapper_dir = build_dir.join(Path::new(&c.command).parent().unwrap_or(Path::new("")));
+                    let command = resolve_gradle_command(root, &wrapper_dir, s, true);
                     if !command.file_stem().is_some_and(|name| name == "gradlew") {
                         c.command = command.to_string_lossy().into_owned();
                     }
@@ -3797,6 +3798,45 @@ mod gradle_jdk_tests {
         };
         apply_to_run_configs_in(std::slice::from_mut(&mut config), p.path(), None, &s);
         assert_eq!(config.command, hash.join("gradle-8.10/bin/gradle").to_string_lossy());
+    }
+
+    #[test]
+    fn a_nested_build_takes_the_local_gradle_and_the_unpacked_distribution_of_its_wrapper() {
+        let p = wrapper_project("8.10", false);
+        let nested = p.path().join("a/b");
+        std::fs::create_dir_all(&nested).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let hash = home.path().join("wrapper/dists/gradle-8.10-bin/abc");
+        std::fs::create_dir_all(hash.join("gradle-8.10/bin")).unwrap();
+        std::fs::write(hash.join("gradle-8.10/bin/gradle"), "").unwrap();
+        std::fs::write(hash.join("gradle-8.10-bin.zip.ok"), "").unwrap();
+        let config = || RunConfig {
+            id: "g".into(),
+            name: "g".into(),
+            kind: "gradle".into(),
+            command: "../../gradlew".into(),
+            args: vec!["test".into()],
+            cwd: Some("a/b".into()),
+            env: Default::default(),
+            detected: false,
+            is_test: true,
+            debug_adapter: None,
+            allow_parallel: false,
+            extras: Default::default(),
+        };
+        let mut s = Settings::default();
+        s.languages.java.gradle.user_home = home.path().to_string_lossy().into_owned();
+        let mut unpacked = config();
+        apply_to_run_configs_in(std::slice::from_mut(&mut unpacked), p.path(), None, &s);
+        assert_eq!(unpacked.command, hash.join("gradle-8.10/bin/gradle").to_string_lossy());
+
+        let local = p.path().join("local-gradle");
+        s.languages.java.gradle.distribution = ide_core::settings::GradleDistribution::Local;
+        s.languages.java.gradle.home = local.to_string_lossy().into_owned();
+        let mut chosen = config();
+        apply_to_run_configs_in(std::slice::from_mut(&mut chosen), p.path(), None, &s);
+        let name = if cfg!(windows) { "gradle.bat" } else { "gradle" };
+        assert_eq!(chosen.command, local.join("bin").join(name).to_string_lossy());
     }
 
     #[test]

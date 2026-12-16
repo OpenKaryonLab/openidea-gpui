@@ -1284,12 +1284,7 @@ impl Run {
                 if target.trim().is_empty() {
                     Err("The build tool project is unavailable or the command line is empty".to_owned())
                 } else {
-                    let wrapper = dir.join(ide_core::process::wrapper_file(
-                        if kind == "maven" { "mvnw" } else { "gradlew" },
-                        cfg!(windows),
-                    ));
-                    let program =
-                        if wrapper.exists() { wrapper.display().to_string() } else { kind.replace("maven", "mvn") };
+                    let program = before_launch_program(&dir, kind, cfg!(windows));
                     Ok(step_config(&config, &label, &program, split_args(&target), Some(dir.into())))
                 }
             }
@@ -2104,6 +2099,18 @@ fn step_label(task: &ide_run::BeforeLaunchTask, configs: &[RunConfig]) -> String
         "maven" => format!("Run Maven Goal: {}", task.target),
         "gradle" => format!("Run Gradle Task: {}", task.target),
         other => other.to_owned(),
+    }
+}
+
+/// The program of a Maven or Gradle step: the build's wrapper as `./mvnw` / `./gradlew` in `dir` (the
+/// start maps it to the `.cmd` / `.bat` on Windows, so a WSL, SSH or container target gets the script),
+/// else the tool on PATH.
+fn before_launch_program(dir: &Path, kind: &str, windows: bool) -> String {
+    let name = if kind == "maven" { "mvnw" } else { "gradlew" };
+    if dir.join(ide_core::process::wrapper_file(name, windows)).exists() {
+        format!("./{name}")
+    } else {
+        kind.replace("maven", "mvn")
     }
 }
 
@@ -4431,6 +4438,19 @@ impl Render for ConfigForm {
 mod tests {
     use super::*;
     use core::prelude::v1::test;
+
+    #[test]
+    fn a_before_launch_step_starts_the_wrapper_as_a_relative_posix_path() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(before_launch_program(dir.path(), "maven", true), "mvn");
+        assert_eq!(before_launch_program(dir.path(), "gradle", false), "gradle");
+        std::fs::write(dir.path().join("mvnw.cmd"), "").unwrap();
+        std::fs::write(dir.path().join("gradlew"), "").unwrap();
+        assert_eq!(before_launch_program(dir.path(), "maven", true), "./mvnw");
+        assert_eq!(before_launch_program(dir.path(), "maven", false), "mvn");
+        assert_eq!(before_launch_program(dir.path(), "gradle", false), "./gradlew");
+        assert_eq!(before_launch_program(dir.path(), "gradle", true), "gradle");
+    }
 
     #[test]
     fn a_deleted_detected_android_configuration_stays_hidden() {
