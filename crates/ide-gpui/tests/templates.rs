@@ -123,11 +123,7 @@ fn a_tab_switched_before_the_postfix_answer_leaves_both_editors_alone(cx: &mut T
         assert!(window.dispatch_keystroke(gpui_kit::Keystroke::parse("tab").unwrap(), cx));
         editors.update(cx, |e, cx| e.activate(0, cx));
     });
-    for _ in 0..40 {
-        rig.cx.executor().advance_clock(Duration::from_millis(30));
-        rig.cx.run_until_parked();
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    rig.settle(Duration::from_millis(1200));
     assert_eq!(text(&rig, &state).0, "items.iter().if");
     assert_eq!(text(&rig, &second).0, "");
     rig.cx.executor().advance_clock(Duration::from_secs(1));

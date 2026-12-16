@@ -37,7 +37,7 @@ impl Rig {
         let mut last = Instant::now();
         self.until(what, |cx| {
             let now = Instant::now();
-            cx.executor().advance_clock(now - last);
+            cx.executor().advance_clock((now - last).min(Duration::from_millis(50)));
             last = now;
             done(cx)
         });
@@ -84,9 +84,13 @@ pub fn rig_fake_with(
 
 impl Rig {
     pub fn asked(&self, method: &str) -> usize {
-        let log = std::fs::read_to_string(self.dir.path().join("fake_ls.log")).unwrap_or_default();
-        log.lines().filter(|l| l.split(' ').next() == Some(method)).count()
+        asked_in(&self.dir.path().join("fake_ls.log"), method)
     }
+}
+
+pub fn asked_in(log: &std::path::Path, method: &str) -> usize {
+    let log = std::fs::read_to_string(log).unwrap_or_default();
+    log.lines().filter(|l| l.split(' ').next() == Some(method)).count()
 }
 
 fn rig_in(cx: &mut TestAppContext, files: &[(&str, &[u8])], fake: bool) -> Rig {

@@ -193,7 +193,7 @@ fn the_usages_list_filters_groups_by_file_and_previews_the_unsaved_text(cx: &mut
 
 #[gpui_kit::test]
 fn references_open_without_the_find_form_and_rerun_in_place(cx: &mut TestAppContext) {
-    let (mut rig, _) = rig_fake(cx, &[("a.fk", b"class Base\n  fn run()\nclass Derived < Base\n")]);
+    let (mut rig, log) = rig_fake(cx, &[("a.fk", b"class Base\n  fn run()\nclass Derived < Base\n")]);
     rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
     open(&mut rig, "a.fk");
     let state =
@@ -216,8 +216,11 @@ fn references_open_without_the_find_form_and_rerun_in_place(cx: &mut TestAppCont
     assert!(!panel.read_with(&rig.cx, |p, _| p.preview_lines()).is_empty(), "the first usage is previewed");
     let (path, at) = panel.read_with(&rig.cx, |p, _| p.origin().cloned()).expect("the caret the usages came from");
     let intel = rig.ws.read_with(&rig.cx, |w, _| w.intel().clone());
+    let asked = common::asked_in(&log, "textDocument/references");
     rig.cx.update(|_, cx| intel.update(cx, |i, cx| i.rerun_usages(path, at, cx)));
-    rig.until_clocked("the rerun", |cx| panel.read_with(cx, |p, _| !p.groups().is_empty()));
+    rig.until_clocked("the rerun", |cx| {
+        panel.read_with(cx, |p, _| !p.groups().is_empty()) && common::asked_in(&log, "textDocument/references") > asked
+    });
     rig.cx.run_until_parked();
     assert_eq!(panel.read_with(&rig.cx, |p, _| p.tab_count()), 0, "the result is replaced, no tab is added");
 }

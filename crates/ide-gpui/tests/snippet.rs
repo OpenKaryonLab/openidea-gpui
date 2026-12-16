@@ -99,18 +99,11 @@ fn enter_accepts_a_completion_without_a_newline(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn a_completion_with_an_import_and_a_stop_selects_the_stop(cx: &mut TestAppContext) {
-    let (mut rig, _) = rig_fake(cx, &[("a.fk", b"")]);
+    let (mut rig, log) = rig_fake(cx, &[("a.fk", b"")]);
     let state = open(&mut rig);
     accept(&mut rig, &state, "i", 1);
-    for _ in 0..20 {
-        rig.cx.executor().advance_clock(Duration::from_millis(100));
-        rig.cx.run_until_parked();
-        if rig.asked("completionItem/resolve") >= 1 {
-            std::thread::sleep(Duration::from_millis(300));
-            rig.cx.run_until_parked();
-            break;
-        }
-    }
+    rig.until_clocked("the resolve", |_| common::asked_in(&log, "completionItem/resolved") >= 1);
+    rig.settle(Duration::from_millis(300));
     rig.cx.simulate_keystrokes("enter");
     rig.cx.run_until_parked();
     let (t, sel) = text(&rig, &state);
