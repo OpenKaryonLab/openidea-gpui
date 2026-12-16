@@ -619,7 +619,8 @@ fn declared_names(n: Node, src: &str, out: &mut Vec<String>) {
 }
 
 fn free_name(n: Node, src: &str, dep: &KotlinDeprecated, head: Node, lambda_names: &[String]) -> Option<String> {
-    let called = n.parent().is_some_and(|p| p.kind() == "call_expression" && p.named_child(0).is_some_and(|f| f.id() == n.id()));
+    let called =
+        n.parent().is_some_and(|p| p.kind() == "call_expression" && p.named_child(0).is_some_and(|f| f.id() == n.id()));
     if n.kind() == "identifier" && n.id() != head.id() && is_reference(n, src) && !called {
         let name = text_of(n, src);
         let skip = !name.starts_with(|c: char| c.is_lowercase())
@@ -760,8 +761,9 @@ fn expand(g: &Grammar, dep: &KotlinDeprecated, site: &Site) -> Result<String, St
             .filter(|h| holes.iter().all(|x| x.range != h.byte_range()))
             .ok_or("The receiver has no place in the expression")?;
         let name = text_of(at, src);
-        let qualified =
-            at.parent().is_some_and(|p| p.kind() == "navigation_expression" && p.named_child(0).is_some_and(|f| f.id() == at.id()));
+        let qualified = at.parent().is_some_and(|p| {
+            p.kind() == "navigation_expression" && p.named_child(0).is_some_and(|f| f.id() == at.id())
+        });
         let imported = dep.imports.iter().any(|i| i.rsplit('.').next() == Some(name));
         if qualified || imported || name.starts_with(|c: char| c.is_uppercase()) {
             return Err("The receiver cannot go before a qualified, imported or capitalised name".into());
@@ -967,12 +969,22 @@ fn render_usage(
         id.parent().filter(|p| p.kind() == "navigation_expression" && last_named(*p).is_some_and(|l| l.id() == id.id()))
     {
         let mut recv = p.named_child(0).ok_or("The usage cannot be read")?;
-        while prefix_op(recv, text) {
-            if text_of(recv, text).starts_with("++") || text_of(recv, text).starts_with("--") {
+        let mut recv_start = recv.start_byte();
+        let mut cur = recv;
+        loop {
+            let mut n = cur;
+            while matches!(n.kind(), "navigation_expression" | "call_expression" | "index_expression") {
+                n = n.named_child(0).ok_or("The usage cannot be read")?;
+            }
+            if !prefix_op(n, text) {
+                break;
+            }
+            if text_of(n, text).starts_with("++") || text_of(n, text).starts_with("--") {
                 return Err("An increment".into());
             }
-            recv = recv.child_by_field_name("argument").ok_or("The usage cannot be read")?;
-            start = Some(recv.start_byte());
+            cur = n.child_by_field_name("argument").ok_or("The usage cannot be read")?;
+            recv_start = cur.start_byte();
+            start = Some(recv_start);
         }
         let op = text[recv.end_byte()..id.start_byte()].trim();
         if op.contains("::") {
@@ -981,14 +993,16 @@ fn render_usage(
         if recv.kind() == "super_expression" {
             return Err("A call on super".into());
         }
-        qualifier = Some((value(g, text_of(recv, text), false), op.ends_with("?.")));
+        qualifier = Some((value(g, &text[recv_start..recv.end_byte()], false), op.ends_with("?.")));
         callee = p;
     }
     let mut holder = callee;
     if qualifier.is_none()
         && let Some(u) = callee.parent().filter(|u| {
             prefix_op(*u, text)
-                && u.parent().is_some_and(|c| c.kind() == "call_expression" && c.named_child(0).is_some_and(|f| f.id() == u.id()))
+                && u.parent().is_some_and(|c| {
+                    c.kind() == "call_expression" && c.named_child(0).is_some_and(|f| f.id() == u.id())
+                })
         })
     {
         if text_of(u, text).starts_with("++") || text_of(u, text).starts_with("--") {
@@ -1002,7 +1016,9 @@ fn render_usage(
     let call = up.filter(|c| c.kind() == "call_expression" && c.named_child(0).is_some_and(|f| f.id() == holder.id()));
     let own_declared = declared_names_of(id, root, text);
     let head_name = dep.expression.trim().split('.').next().unwrap_or_default();
-    let own = |why: &str| own_declared.iter().any(|d| d == head_name).then(|| format!("The file declares '{head_name}' itself{why}"));
+    let own = |why: &str| {
+        own_declared.iter().any(|d| d == head_name).then(|| format!("The file declares '{head_name}' itself{why}"))
+    };
     let call = call.map(|c| match c.parent() {
         Some(o)
             if o.kind() == "call_expression"
@@ -1028,7 +1044,10 @@ fn render_usage(
         let bare_name = !is_call
             && node.parent().is_some_and(|p| p.kind() == "interpolation")
             && text[..node.start_byte()].ends_with('$');
-        Ok(KotlinReplacement { range: start.unwrap_or(node.start_byte())..node.end_byte(), text: bare(&out, bare_name) })
+        Ok(KotlinReplacement {
+            range: start.unwrap_or(node.start_byte())..node.end_byte(),
+            text: bare(&out, bare_name),
+        })
     };
     match (dep.kind, call) {
         (DeprecatedKind::Function | DeprecatedKind::Constructor, None) => Err("Not a call".into()),

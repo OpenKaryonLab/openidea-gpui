@@ -4,7 +4,7 @@
 mod common;
 
 use common::{Rig, rig_with};
-use gpui_kit::{AppContext, Entity, Modifiers, TestAppContext};
+use gpui_kit::{AppContext, Entity, TestAppContext};
 use ide_core::{Pos, Range};
 use ide_gpui::kotlin_replace;
 use ide_gpui::workspace::Workspace;
@@ -24,12 +24,6 @@ fn usage(path: &Path, text: &str, line: u32, old: &str, new: &str, review: Optio
         after: row.replace(old, new),
         review: review.map(str::to_owned),
     }
-}
-
-fn click(rig: &mut Rig, selector: &'static str) {
-    let bounds = rig.cx.debug_bounds(selector).unwrap_or_else(|| panic!("no {selector}"));
-    rig.cx.simulate_click(bounds.center(), Modifiers::default());
-    rig.cx.run_until_parked();
 }
 
 fn active_text(ws: &Entity<Workspace>, cx: &impl AppContext) -> Option<String> {
@@ -70,8 +64,9 @@ fn one_usage_is_unchecked_the_rest_are_replaced_with_their_imports_and_one_undo_
     rig.cx.update(|window, cx| rig.ws.update(cx, |ws, cx| kotlin_replace::preview(ws, scan, window, cx)));
     rig.cx.run_until_parked();
 
-    click(&mut rig, "edit-preview-check-1");
-    click(&mut rig, "edit-preview-apply");
+    // The dialog has the focus: Down selects the second row, Space unchecks it, Enter applies.
+    rig.cx.simulate_keystrokes("down space enter");
+    rig.cx.run_until_parked();
     let done_a = "package app\n\nimport lib.fresh\nimport lib.old\n\nval a = fresh(1)\nval b = old(2)\nval c = ::old\n";
     let done_b = "package app\n\nimport lib.fresh\n\nval d = fresh(3)\n";
     rig.until("the first affected file", |cx| active_text(&ws, cx).as_deref() == Some(done_a));
