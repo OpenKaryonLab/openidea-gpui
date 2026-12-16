@@ -732,6 +732,8 @@ impl Workspace {
                         })
                     })
                 }
+                TreeEvent::Created(paths) => this.git_created(paths.clone(), true, window, cx),
+                TreeEvent::Deleted(paths) => this.git_created(paths.clone(), false, window, cx),
                 TreeEvent::CompareFiles(paths) => this.compare_files(paths.clone(), window, cx),
                 TreeEvent::CompareDirectories(left, right) => {
                     let (left, right) = (left.clone(), right.clone());
@@ -1012,6 +1014,7 @@ impl Workspace {
                         let git = this.git(cx);
                         cx.defer(move |cx| git.update(cx, |g, cx| g.stage_lines(path, start, lines, cx)));
                     }
+                    AreaEvent::Created(path) => this.git_created(vec![path.clone()], true, window, cx),
                     AreaEvent::Changed => this.schedule_session_save(cx),
                     AreaEvent::UndoFileMove(_) => {}
                 }
@@ -1272,6 +1275,14 @@ impl Workspace {
 
     pub fn git(&self, cx: &App) -> Entity<Git> {
         self.git_bar.read(cx).git().clone()
+    }
+
+    /// Files the user created or deleted in the IDE: Git adds them or stages the deletion, as the settings say.
+    fn git_created(&self, paths: Vec<PathBuf>, created: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let git = self.git(cx);
+        window.defer(cx, move |window, cx| {
+            git.update(cx, |g, cx| if created { g.created(paths, window, cx) } else { g.deleted(paths, window, cx) })
+        });
     }
 
     /// The side tool window and the bottom one: the split state holds the panel sizes.

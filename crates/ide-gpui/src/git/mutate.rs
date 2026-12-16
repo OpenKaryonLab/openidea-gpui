@@ -29,21 +29,34 @@ impl Git {
             body: "Items are moved to the Trash.".into(),
             input: None,
             choices: vec![
-                Choice::new("Delete", move |_, _, cx| git.update(cx, |g, cx| g.delete_files(paths, cx))).danger(),
+                Choice::new("Delete", move |_, window, cx| git.update(cx, |g, cx| g.delete_files(paths, window, cx)))
+                    .danger(),
                 Choice::cancel(),
             ],
         };
         self.ask(prompt, window, cx);
     }
 
-    fn delete_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+    fn delete_files(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         let task = self.backend.call_trusted(cx, move |host, w| async move {
+            let (mut gone, mut failures) = (Vec::new(), Vec::new());
             for path in paths {
-                ide_host::ops::fs::fs_delete(&host, &w, path).await?;
+                match ide_host::ops::fs::fs_delete(&host, &w, path.clone()).await {
+                    Ok(()) => gone.push(path),
+                    Err(e) => failures.push(e.message),
+                }
             }
-            Ok(())
+            Ok((gone, failures))
         });
-        self.exec("Deleting\u{2026}", task, cx, |_, (), _| {});
+        let (window, git) = (window.window_handle(), cx.entity());
+        self.exec("Deleting\u{2026}", task, cx, move |this, (gone, failures), cx| {
+            for failure in failures {
+                this.fail(failure, cx);
+            }
+            cx.defer(move |cx| {
+                window.update(cx, |_, window, cx| git.update(cx, |g, cx| g.deleted(gone, window, cx))).ok();
+            });
+        });
     }
 
     /// Abort Merge: back to the state before the merge started.

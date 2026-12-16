@@ -58,12 +58,40 @@ pub(super) fn pages() -> Vec<PageSpec> {
             )),
         PageSpec::new("vcs.confirmation", groups::VCS, "Confirmation")
             .order(20)
-            .keywords(&["confirm", "dialog", "drop commits"])
+            .keywords(&[
+                "confirm",
+                "dialog",
+                "drop commits",
+                "add to git",
+                "new files",
+                "stage deletion",
+                "update options",
+                "patch",
+                "reveal",
+            ])
             .project_scope()
-            .section(Section::plain(vec![Opt::toggle(
-                "vcs.confirmation.confirmDropCommits",
-                "Confirm before dropping commits",
-            )])),
+            .section(Section::plain(vec![
+                Opt::select(
+                    "vcs.confirmation.onCreate",
+                    "When files are created",
+                    &[("ask", "Ask"), ("silently", "Add to Git"), ("never", "Do not add")],
+                )
+                .hint("Files created in the Project view or with Save As that Git sees as new."),
+                Opt::select(
+                    "vcs.confirmation.onDelete",
+                    "When files are deleted",
+                    &[("ask", "Ask"), ("silently", "Stage the deletion"), ("never", "Do not stage")],
+                )
+                .hint("Tracked files deleted in the Project view or the Commit window."),
+                Opt::toggle("vcs.confirmation.showUpdateOptions", "Show options before Update Project")
+                    .hint("Off, Update Project updates at once with the update method of the Git page."),
+                Opt::toggle("vcs.confirmation.confirmDropCommits", "Confirm before dropping commits"),
+                Opt::select(
+                    "vcs.confirmation.onPatchCreated",
+                    "After a patch is created",
+                    &[("ask", "Ask"), ("no", "Do nothing"), ("reveal", "Show in the file manager")],
+                ),
+            ])),
         PageSpec::new("vcs.issueNavigation", groups::VCS, "Issue Navigation")
             .order(30)
             .keywords(&["issue links", "issue tracker", "jira", "youtrack", "commit message links"])

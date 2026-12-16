@@ -119,7 +119,7 @@ The editor gutter marks added, modified and deleted lines compared with HEAD. Cl
 ## Roll back, add and ignore
 
 - **Rollback…** opens **Rollback Changes**: pick the files, optionally **Delete local copies of added files**.
-- **Add to VCS** adds untracked files. When you create or delete files, OpenIDEA asks whether to add or remove them in Git; change this under **Settings › Version Control › Confirmation**.
+- **Add to VCS** adds untracked files. OpenIDEA does nothing when you create or delete files until you set **When files are created** (ask, or add to Git) and **When files are deleted** (ask, or stage the deletion) under **Settings › Version Control › Confirmation**; this covers the Project view, Save As and the Commit window's Delete.
 - **Add to .gitignore** writes a rule to the nearest `.gitignore` or to `.git/info/exclude`.
 
 ## Diff viewer
@@ -165,7 +165,7 @@ With several repositories, the popup shows branches common to all of them, plus 
 ## Sync with remotes
 
 - **Fetch** fetches all repositories. OpenIDEA also checks for incoming commits in the background, fetching every repository whose branch has an upstream one after another (after 20 seconds, then every 15 minutes by default); see **Explicitly check for incoming commits on remotes** and **Check for incoming commits every** in the Git settings.
-- **Update Project…** (`⌘T` / `Ctrl+T`) pulls all repositories, by merge or by rebase. Uncommitted changes are stashed and restored. The **Update Project** dialog only shows when **Show options before Update** is on.
+- **Update Project…** (`⌘T` / `Ctrl+T`) pulls all repositories, by merge or by rebase. Uncommitted changes are stashed and restored. The **Update Project** dialog only shows when **Show options before Update Project** is on.
 - **Pull…** pulls a chosen remote branch into the current branch, with `--rebase`, `--ff-only`, `--no-ff`, `--squash` and other options.
 - **Push…** (`⇧⌘K` / `Ctrl+Shift+K`) lists outgoing commits and their files. Edit the target branch, pick a remote, and choose **Force (with lease)**, **Set upstream** or push tags. Force push is not allowed to protected branches (`master; main` by default). If the push is rejected, OpenIDEA offers to merge or rebase and push again.
 - **Manage Remotes…** adds, edits and removes remotes.
@@ -277,7 +277,7 @@ Retention is set in the **Local History** section of **Settings › Appearance &
 | Page                   | Main options                                                                                                                                                                                                                                      |
 | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Commit**             | Non-modal commit interface, clearing the message after commit, message inspections (blank line after subject, subject and body length, right margin), default commit checks.                                                                      |
-| **Confirmation**       | What to do when files are created or deleted, **Show options before Update**, confirm before dropping commits, highlight modified folders in the Project view, history row limit.                                                                 |
+| **Confirmation**       | What to do when files are created or deleted (ask, add or stage silently, or nothing), **Show options before Update Project**, confirm before dropping commits, what to do after a patch is created.                                              |
 | **Directory Mappings** | Add and remove Git repository mappings and exclude auto-detected repositories from Git integration. Unreachable mapped repositories are marked unavailable while other repositories keep working.                                                 |
 | **Issue Navigation**   | Regex patterns that turn issue IDs in commit messages into links (presets for JIRA, YouTrack and GitHub).                                                                                                                                         |
 | **Log**                | Reference and time display, visible columns.                                                                                                                                                                                                      |

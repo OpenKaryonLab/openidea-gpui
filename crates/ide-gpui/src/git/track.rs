@@ -1,0 +1,122 @@
+//! Version Control › Confirmation: files the user created or deleted in the IDE are added to Git or have their
+//! deletion staged, asked first or silently, as the settings say.
+
+use super::Git;
+use crate::prompt::{Choice, Prompt};
+use gpui_kit::*;
+use ide_host::ops;
+use ide_vcs::ChangeKind;
+use std::path::PathBuf;
+use std::time::Duration;
+
+impl Git {
+    /// Files the user just created (Project view, Save As, paste): those Git sees as new are added or offered.
+    pub fn created(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        self.settle(true, paths, window, cx);
+    }
+
+    /// Files the user just deleted: the tracked ones get their deletion staged or offered.
+    pub fn deleted(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        self.settle(false, paths, window, cx);
+    }
+
+    fn settle(&mut self, created: bool, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        let task = self.backend.call_trusted(cx, move |host, w| async move {
+            let confirmation = crate::backend::effective_settings(&host, &w).vcs.confirmation;
+            let policy = if created { confirmation.on_create } else { confirmation.on_delete };
+            if !matches!(policy.as_str(), "ask" | "silently") {
+                return Ok((policy, Vec::new()));
+            }
+            let project = host.project(&w)?;
+            let paths: Vec<PathBuf> = paths.into_iter().filter(|p| project.backend_of(p).is_none()).collect();
+            if paths.is_empty() {
+                return Ok((policy, Vec::new()));
+            }
+            let wanted = if created { ChangeKind::Untracked } else { ChangeKind::Deleted };
+            let files = ops::vcs::vcs_status_paths(&host, &w, paths)
+                .await?
+                .into_iter()
+                .filter(|f| f.unstaged == Some(wanted))
+                .map(|f| f.path.0)
+                .collect::<Vec<_>>();
+            Ok((policy, files))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok((policy, files)) = task.await else { return };
+            if files.is_empty() {
+                return;
+            }
+            let ask = policy != "silently";
+            // Staging while another operation runs would replace its label, and a question replaces an open one.
+            while this
+                .update_in(cx, |this, window, cx| {
+                    let busy = this.busy.is_some() || (ask && this.prompt_open(cx));
+                    if !busy {
+                        if ask {
+                            this.offer_stage(created, files.clone(), window, cx)
+                        } else {
+                            this.do_stage(files.clone(), cx)
+                        }
+                    }
+                    busy
+                })
+                .unwrap_or(false)
+            {
+                cx.background_executor().timer(Duration::from_millis(100)).await;
+            }
+        })
+        .detach();
+    }
+
+    /// Stages without saving the tabs, once no other Git operation runs.
+    fn stage_when_idle(&mut self, files: Vec<PathBuf>, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            while this
+                .update(cx, |this, cx| {
+                    let busy = this.busy.is_some();
+                    if !busy {
+                        this.do_stage(files.clone(), cx);
+                    }
+                    busy
+                })
+                .unwrap_or(false)
+            {
+                cx.background_executor().timer(Duration::from_millis(100)).await;
+            }
+        })
+        .detach();
+    }
+
+    fn prompt_open(&self, cx: &App) -> bool {
+        self.workspace.read_with(cx, |w, cx| w.overlay().read(cx).is_open()).unwrap_or(false)
+    }
+
+    fn offer_stage(&mut self, created: bool, files: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        let name = match files.as_slice() {
+            [one] => {
+                let shown = self.key.as_deref().and_then(|r| one.strip_prefix(r).ok()).unwrap_or(one);
+                format!("'{}'", shown.display())
+            }
+            many => format!("{} files", many.len()),
+        };
+        let git = cx.entity();
+        let (title, body, action) = if created {
+            ("Add to Git", format!("Add {name} to Git?"), "Add")
+        } else {
+            ("Stage the Deletion", format!("Stage the deletion of {name}?"), "Stage")
+        };
+        let prompt = Prompt {
+            title: title.into(),
+            body,
+            input: None,
+            choices: vec![
+                Choice::new(action, move |_, _, cx| git.update(cx, |g, cx| g.stage_when_idle(files, cx))).primary(),
+                Choice::cancel(),
+            ],
+        };
+        self.ask(prompt, window, cx);
+    }
+}

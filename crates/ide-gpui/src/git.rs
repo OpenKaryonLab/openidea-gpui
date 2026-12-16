@@ -24,6 +24,7 @@ mod shelf;
 mod stash;
 mod submodules;
 mod sync;
+mod track;
 mod worktrees;
 
 pub use branchmenu::rows as branch_menu_rows;

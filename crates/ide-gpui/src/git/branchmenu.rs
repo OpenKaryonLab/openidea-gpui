@@ -93,6 +93,25 @@ impl Git {
         self.after_saving(move |this, cx| this.run_update_branch(name, cx), cx);
     }
 
+    /// Update Project: the options dialog, or an update with the configured method when the setting hides it.
+    pub fn update_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let shown = self.backend.call(cx, |host, w| async move {
+            Ok(crate::backend::effective_settings(&host, &w).vcs.confirmation.show_update_options)
+        });
+        let workspace = self.workspace.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            if shown.await.unwrap_or(true) {
+                this.update_in(cx, |_, window, cx| {
+                    workspace.update(cx, |w, cx| w.sync_dialog().update(cx, |d, cx| d.open_update(window, cx))).ok();
+                })
+                .ok();
+            } else {
+                this.update(cx, |this, cx| this.update_current(cx)).ok();
+            }
+        })
+        .detach();
+    }
+
     /// The checked out branch is pulled with the configured update method, as the web does.
     fn update_current(&mut self, cx: &mut Context<Self>) {
         let method = self.backend.call(cx, |host, w| async move {
@@ -153,16 +172,10 @@ impl Git {
     pub fn popup_action(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let workspace = self.workspace.clone();
         match id {
-            "git-act-update" | "git-act-push" => {
-                let push = id == "git-act-push";
+            "git-act-update" => self.update_project(window, cx),
+            "git-act-push" => {
                 window.defer(cx, move |window, cx| {
-                    workspace
-                        .update(cx, |w, cx| {
-                            w.sync_dialog().update(cx, |d, cx| {
-                                if push { d.open_push(window, cx) } else { d.open_update(window, cx) }
-                            })
-                        })
-                        .ok();
+                    workspace.update(cx, |w, cx| w.sync_dialog().update(cx, |d, cx| d.open_push(window, cx))).ok();
                 });
             }
             "git-act-commit" => {
