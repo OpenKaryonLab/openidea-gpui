@@ -530,6 +530,7 @@ pub fn keymap_actions() -> Vec<KeymapAction> {
         ),
         a::<crate::structural::LocateDuplicates>("Code", "analysis.locateDuplicates", "Locate Duplicates\u{2026}"),
         a::<crate::structural::PackageCycles>("Code", "analysis.packageCycles", "Analyze Java Package Cycles\u{2026}"),
+        a::<crate::structural::GoVetProject>("Code", "go.vetProject", "Check Project with go vet"),
         a::<crate::structural::DataFlowTo>("Code", "analysis.dataFlowTo", "Data Flow to Here\u{2026}"),
         a::<crate::structural::DataFlowFrom>("Code", "analysis.dataFlowFrom", "Data Flow from Here\u{2026}"),
         a::<FindReferences>("Find", "find.usages", "Find Usages"),

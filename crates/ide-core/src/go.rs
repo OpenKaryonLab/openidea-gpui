@@ -1,5 +1,30 @@
 //! Go workspace module paths shared by project builds and run detection.
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+/// The module folders a `go.work` in `root` uses that hold a go.mod.
+pub fn work_dirs(root: &Path) -> Vec<PathBuf> {
+    let used = std::fs::read_to_string(root.join("go.work")).map(|t| work_modules(&t));
+    used.unwrap_or_default()
+        .into_iter()
+        .map(|d| root.join(d).components().collect::<PathBuf>())
+        .filter(|d| d.join("go.mod").is_file())
+        .collect()
+}
+
+/// The folders Go tools run in for `root`: the modules of its `go.work`, its own module, the modules
+/// right below it, else the project folder.
+pub fn run_dirs(root: &Path) -> Vec<PathBuf> {
+    let is_module = |d: &PathBuf| d.join("go.mod").is_file();
+    let mut dirs = work_dirs(root);
+    if dirs.is_empty() && is_module(&root.to_path_buf()) {
+        return vec![root.to_path_buf()];
+    }
+    if dirs.is_empty() {
+        dirs = std::fs::read_dir(root).into_iter().flatten().flatten().map(|e| e.path()).filter(is_module).collect();
+        dirs.sort();
+    }
+    if dirs.is_empty() { vec![root.to_path_buf()] } else { dirs }
+}
 
 /// Module directories from a go.work file. Quoted paths and comments follow Go's file syntax.
 pub fn work_modules(text: &str) -> Vec<PathBuf> {
