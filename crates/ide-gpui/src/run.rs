@@ -42,7 +42,7 @@ use ide_core::{IdeEvent, Pos, RunId};
 use ide_host::ops::{self, Channel};
 pub use ide_run::import::split_args;
 use ide_run::{OutputChunk, RunConfig};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -94,6 +94,44 @@ fn removes_package(root: &Path, configs: &[RunConfig], removed: &[ide_core::IpcP
 
 const RESTRICTED: &str = "Running is off in restricted mode. Trust the project to run configurations.";
 
+const CONSOLE_ENDED: &str = "The console ended before the selection was run.";
+/// A console that still has bracketed paste on this long after a send is taken to be ready for the next snippet.
+const PASTE_SETTLE: std::time::Duration = std::time::Duration::from_millis(300);
+const CONSOLE_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Snippets waiting for a console's prompt, in order, and the task that sends them.
+#[derive(Default)]
+struct Console {
+    queue: std::collections::VecDeque<String>,
+    /// The console is ready only while its terminal has bracketed paste on (a line editor).
+    paste: bool,
+    waiter: Option<Task<()>>,
+    sent: Option<std::time::Instant>,
+    /// Bracketed paste was seen off since the last send.
+    off_seen: bool,
+}
+
+/// The snippets of a launch that has no tab yet (files are saved first). Dropped with the launch, which can be
+/// abandoned without a word (a save that failed, one that was typed over, a Cancel): then the user is told.
+struct Pending {
+    queue: std::collections::VecDeque<String>,
+    paste: bool,
+    /// The launch was refused with a message of its own.
+    silent: bool,
+    gone: Option<futures::channel::oneshot::Sender<()>>,
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        if !self.silent
+            && !self.queue.is_empty()
+            && let Some(gone) = self.gone.take()
+        {
+            gone.send(()).ok();
+        }
+    }
+}
+
 /// Rerun Failed derives fresh filters from the original command each time. The plain Rerun button
 /// repeats the filtered command(s), including a separate rustdoc invocation when necessary.
 struct CargoRerun {
@@ -124,6 +162,7 @@ struct RunTab {
     sanitizers: (sanitizers::Feed, Entity<SanitizerPanel>, Subscription),
     /// The Sanitizers view is shown instead of the console.
     show_sanitizers: bool,
+    console: Console,
 }
 
 /// Called when a before launch step or a launch is over: whether it succeeded.
@@ -167,6 +206,8 @@ struct Job {
     started: Option<Started>,
     /// Started by the IDE itself (a CMake project's first configure): its tab does not take over the tool window.
     quiet: bool,
+    /// The snippets of [`Run::send_to_console`] that belong to this launch.
+    console: Option<Rc<RefCell<Pending>>>,
     /// The folder a Rust Single File launch compiles into: it goes with the launch to its tab or debug session.
     rundir: Option<runtypes::RunDir>,
 }
@@ -230,6 +271,8 @@ pub struct Run {
     /// Exits that arrived before `run_start` returned the id.
     early: Vec<(RunId, Option<i32>)>,
     restarting: Vec<(RunConfig, Job)>,
+    /// The launch a console's snippets wait for while it has no tab, by configuration id: it lives as long as the launch.
+    pending: Vec<(String, std::rc::Weak<RefCell<Pending>>)>,
     /// Waiting for the exit of the tab with this serial.
     after: Vec<(usize, Done)>,
     /// Who waits for the start of a launch, by its serial.
@@ -372,6 +415,7 @@ impl Run {
             serial: 0,
             early: Vec::new(),
             restarting: Vec::new(),
+            pending: Vec::new(),
             after: Vec::new(),
             reporting: Vec::new(),
             launch_saves: Default::default(),
@@ -705,17 +749,28 @@ impl Run {
     /// The running tab of `config_id` once its process has started and printed something (a console's prompt). A
     /// console answers a first Stop's interrupt with a new prompt, so it stays ready.
     pub fn ready_tab(&self, config_id: &str, cx: &App) -> Option<usize> {
-        let i = self.tabs.iter().rposition(|t| {
-            t.config.id == config_id && t.exit.is_none() && (!t.stopping || t.config.extras.emulate_terminal)
-        })?;
+        let i = self.live_tab(config_id)?;
         let tab = &self.tabs[i];
         (tab.id.get().is_some() && !tab.view.read(cx).text().trim().is_empty()).then_some(i)
     }
 
+    /// [`Self::ready_tab`] once the process has turned bracketed paste on, which a line editor does when its
+    /// prompt is up.
+    pub fn paste_ready_tab(&self, config_id: &str, cx: &App) -> Option<usize> {
+        let i = self.live_tab(config_id).filter(|&i| self.tabs[i].view.read(cx).bracketed_paste())?;
+        self.ready_tab(config_id, cx).filter(|&ready| ready == i)
+    }
+
+    fn live_tab(&self, config_id: &str) -> Option<usize> {
+        self.tabs.iter().rposition(|t| {
+            t.config.id == config_id && t.exit.is_none() && (!t.stopping || t.config.extras.emulate_terminal)
+        })
+    }
+
     /// Types `text` into the process of `tab`.
     pub fn send_input(&mut self, tab: usize, text: String, cx: &mut Context<Self>) {
-        let Some(id) = self.tabs.get(tab).filter(|t| t.exit.is_none()).and_then(|t| t.id.get()) else { return };
-        self.backend.call_trusted(cx, move |host, _| async move { ops::run::run_stdin(&host, id, text) }).detach();
+        let Some(view) = self.tabs.get(tab).filter(|t| t.exit.is_none()).map(|t| t.view.clone()) else { return };
+        view.update(cx, |v, cx| v.input(text, cx));
     }
 
     /// Kills the running instances of `config` and starts it again, without asking: a console answers the
@@ -763,6 +818,95 @@ impl Run {
         .detach();
     }
 
+    /// Warns once that the snippets of a console that ended, was stopped or closed were not run.
+    fn tell_dropped(workspace: &WeakEntity<Workspace>, dropped: Console, cx: &mut Context<Self>) {
+        if !dropped.queue.is_empty() {
+            let workspace = workspace.clone();
+            cx.spawn(async move |_, cx| {
+                workspace.update(cx, |w, cx| w.notify(crate::prompt::Level::Warning, CONSOLE_ENDED, cx)).ok();
+            })
+            .detach();
+        }
+    }
+
+    /// Queues `code` for the console of `config` and starts the console when it is not running: the code belongs to
+    /// the run of this tab, or to the launch this call starts, and goes with it.
+    pub fn send_to_console(&mut self, config: RunConfig, code: String, paste: bool, cx: &mut Context<Self>) {
+        if let Some(i) = self.tabs.iter().rposition(|t| t.config.id == config.id && t.exit.is_none()) {
+            self.active = i;
+            let console = &mut self.tabs[i].console;
+            console.paste = paste;
+            console.queue.push_back(code);
+            self.wait_for_console(i, cx);
+            cx.notify();
+            return;
+        }
+        self.pending.retain(|p| p.1.strong_count() > 0);
+        if let Some(waiting) = self.pending.iter().find(|p| p.0 == config.id).and_then(|p| p.1.upgrade()) {
+            waiting.borrow_mut().queue.push_back(code);
+            return;
+        }
+        let (gone, told) = futures::channel::oneshot::channel();
+        let workspace = self.workspace.clone();
+        cx.spawn(async move |_, cx| {
+            if told.await.is_ok() {
+                workspace.update(cx, |w, cx| w.notify(crate::prompt::Level::Warning, CONSOLE_ENDED, cx)).ok();
+            }
+        })
+        .detach();
+        let pending = Rc::new(RefCell::new(Pending { queue: [code].into(), paste, silent: false, gone: Some(gone) }));
+        self.pending.push((config.id.clone(), Rc::downgrade(&pending)));
+        let refused = Rc::downgrade(&pending);
+        let done: Done = Box::new(move |_, ok, _| {
+            if let Some(pending) = refused.upgrade().filter(|_| !ok) {
+                pending.borrow_mut().silent = true;
+            }
+        });
+        self.start_job(config, Job { done: Some(done), console: Some(pending), ..Job::default() }, cx);
+    }
+
+    fn wait_for_console(&mut self, tab: usize, cx: &mut Context<Self>) {
+        let t = &mut self.tabs[tab];
+        if t.console.waiter.is_some() || t.console.queue.is_empty() {
+            return;
+        }
+        let serial = t.serial;
+        t.console.waiter = Some(cx.spawn(async move |this, cx| {
+            while this.update(cx, |this, cx| this.console_step(serial, cx)).unwrap_or(false) {
+                cx.background_executor().timer(CONSOLE_POLL).await;
+            }
+        }));
+    }
+
+    /// Sends the next waiting snippet when the console is ready for it; whether there are more to wait for.
+    fn console_step(&mut self, serial: usize, cx: &mut Context<Self>) -> bool {
+        let Some(i) = self.tabs.iter().position(|t| t.serial == serial && t.exit.is_none()) else { return false };
+        let (id, paste) = (self.tabs[i].config.id.clone(), self.tabs[i].console.paste);
+        let on = self.tabs[i].view.read(cx).bracketed_paste();
+        let ready = if paste { on.then(|| self.paste_ready_tab(&id, cx)).flatten() } else { self.ready_tab(&id, cx) }
+            == Some(i);
+        let console = &mut self.tabs[i].console;
+        console.off_seen |= console.sent.is_some() && !on;
+        let settled = console.sent.is_none_or(|at| console.off_seen || at.elapsed() >= PASTE_SETTLE);
+        if ready && (settled || !paste) {
+            let batch: Vec<String> =
+                if paste { console.queue.pop_front().into_iter().collect() } else { console.queue.drain(..).collect() };
+            console.sent = Some(std::time::Instant::now());
+            console.off_seen = false;
+            for code in batch {
+                self.send_input(i, code, cx);
+            }
+        }
+        let console = &mut self.tabs[i].console;
+        if console.queue.is_empty() {
+            if let Some(waiter) = console.waiter.take() {
+                waiter.detach();
+            }
+            return false;
+        }
+        true
+    }
+
     /// Reloads the list when the project or its trust changed.
     pub fn sync(&mut self, cx: &mut Context<Self>) {
         let key = self.workspace.read_with(cx, |w, _| w.project().map(|p| (p.root.clone(), p.trusted))).ok().flatten();
@@ -779,6 +923,9 @@ impl Run {
             self.kotlin.clear();
             self.templates.clear();
             self.selected = None;
+            for pending in self.pending.drain(..).filter_map(|p| p.1.upgrade()) {
+                pending.borrow_mut().queue.clear();
+            }
             self.loaded = false;
             while !self.tabs.is_empty() {
                 self.close_tab(0, cx);
@@ -1326,6 +1473,11 @@ impl Run {
             config
         };
         let config = crate::targets::with_project_cargo_options(config, &self.backend.host, &self.backend.window);
+        let config = if config.id == crate::evcxr::CONFIG_ID {
+            crate::evcxr::with_toolchain(config, &self.backend.host, &self.backend.window)
+        } else {
+            config
+        };
         if !self.trusted(cx) {
             self.message = Some(RESTRICTED.into());
             self.tell(RESTRICTED.into(), cx);
@@ -1794,6 +1946,7 @@ impl Run {
             first_failure: None,
             sanitizers: (san_feed, san_panel, san_sub),
             show_sanitizers: false,
+            console: Console::default(),
         };
         // A finished run of the same configuration is replaced; a running one is left alone.
         let mut config = launch;
@@ -1817,6 +1970,13 @@ impl Run {
         };
         if !keep_active {
             self.active = index;
+        }
+        if let Some(pending) = job.console.take() {
+            let mut pending = pending.borrow_mut();
+            let console = &mut self.tabs[index].console;
+            (console.queue, console.paste) = (std::mem::take(&mut pending.queue), pending.paste);
+            drop(pending);
+            self.wait_for_console(index, cx);
         }
         crate::flutter::prepare(&mut config, self.flutter_device());
         self.ios.apply(&mut config);
@@ -2016,8 +2176,10 @@ impl Run {
                 }
                 Err(e) => {
                     sink.try_send(format!("\x1b[31m{}\x1b[0m\r\n", e.message));
+                    let mut dropped = Console::default();
                     if let Some(tab) = this.tabs.iter_mut().find(|t| t.serial == serial) {
                         tab.exit = Some(None);
+                        dropped = std::mem::take(&mut tab.console);
                         tab.rundir.take();
                         tab.xcresult.take();
                         if let Some((feed, ..)) = &tab.tests {
@@ -2025,6 +2187,7 @@ impl Run {
                         }
                     }
                     this.tell(format!("Cannot run: {}", e.message), cx);
+                    Self::tell_dropped(&this.workspace, dropped, cx);
                     if let Some(at) = this.reporting.iter().position(|(s, _)| *s == serial) {
                         let (_, started) = this.reporting.remove(at);
                         started(this, Err(e.message.clone()), cx);
@@ -2110,6 +2273,8 @@ impl Run {
         }
         let combined = if code == Some(0) { tab.first_failure.or(code) } else { code };
         tab.exit = Some(combined);
+        let dropped = std::mem::take(&mut tab.console);
+        Self::tell_dropped(&self.workspace, dropped, cx);
         tab.rundir.take();
         if !cmake::configure_configs(std::slice::from_ref(&tab.config)).is_empty() {
             self.configure_ended = Some(std::time::Instant::now());
@@ -2200,15 +2365,24 @@ impl Run {
     /// it to stop the app on the device, and signals it only if it is still running [`FLUTTER_STOP_GRACE`] later.
     pub fn stop(&mut self, tab: usize, cx: &mut Context<Self>) {
         let Some(t) = self.tabs.get_mut(tab).filter(|t| t.exit.is_none()) else { return };
+        let dropped = std::mem::take(&mut t.console);
         let first = !t.stopping;
+        // evcxr answers the interrupt by ending only its evaluation process, which loses the values: its first Stop kills.
+        let kills = first && t.config.id == crate::evcxr::CONFIG_ID;
         t.stopping = true;
         match t.id.get() {
             Some(id) => match t.flutter.as_ref().filter(|_| first).and_then(|m| m.lock().unwrap().stop()) {
                 Some(request) => self.stop_flutter(id, request, cx),
-                None => self.send_stop(id, cx),
+                None => {
+                    self.send_stop(id, cx);
+                    if kills {
+                        self.send_stop(id, cx);
+                    }
+                }
             },
             None => t.stops = t.stops.saturating_add(1),
         }
+        Self::tell_dropped(&self.workspace, dropped, cx);
         cx.notify();
     }
 

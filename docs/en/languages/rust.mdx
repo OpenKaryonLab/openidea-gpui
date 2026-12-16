@@ -39,6 +39,10 @@ If rust-analyzer is missing, OpenIDEA shows a **rust-analyzer is not installed**
 
 Crates and the Rust standard library appear under **External Libraries** in the Project view.
 
+## Paste JSON as Structs
+
+**Edit › Paste JSON as Structs**, the editor's context menu and Find Action (`rust.pasteJsonAsStructs`, no default shortcut) turn the JSON on the clipboard into Rust structs. The dialog shows the JSON in an editable field, a name for each inferred type (renaming one renames every use), the fields the sample does not decide (only `null`, an empty list, mixed types) and a preview of the code. A field missing from some items, or `null` in some, becomes `Option<T>`; keys that are keywords or not valid identifiers get a valid field name and, with serde, a `#[serde(rename = "…")]`. **Derive Serialize and Deserialize** is available when the crate's `Cargo.toml` already has `serde` with the `derive` feature; `Cargo.toml` is never changed. Insert adds the code after the item at the caret (or at a blank caret line) as one edit, so one undo removes it. Nothing is sent anywhere. The ordinary paste is unchanged.
+
 ## Run and test
 
 OpenIDEA reads `Cargo.toml` (and the members of a `[workspace]`) and detects:
@@ -79,6 +83,14 @@ Select a workspace member in the **Cargo** tool window and click **Show Publish 
 ## New Cargo Crate
 
 In a project tree folder inside a Cargo workspace, **New › Cargo Crate** (also in **File** and Find Action) makes a library or binary member with the project's `cargo new`, offline. The dialog shows the crate folder and how the workspace `Cargo.toml` changes: a folder covered by a `members` glob such as `crates/*` leaves the manifest as it is, otherwise one entry is added and comments and formatting stay. Names that `cargo new` refuses, folders that already exist, paths under `workspace.exclude`, `target` or a nested workspace, and folders outside the workspace are refused in the dialog before anything is written. If the workspace `Cargo.toml` has unsaved changes, save it first. A single package without `[workspace]` does not offer the action. If cargo fails, the message lists what exists now; nothing is deleted.
+
+## Rust Console
+
+**View › Rust Console** opens an [evcxr](https://github.com/evcxr/evcxr) session in a Run tab, in a Cargo project. Values stay between submissions (`let x = 21;`, then `x * 2` gives `42`), and a compiler error leaves the session usable. **View › Restart Rust Console** starts a fresh session without the values. **Stop** ends the session at once, and so does closing the project. The console runs in the Cargo workspace of the open file (else the project folder's) and uses the toolchain chosen in the Rust settings. Each window has its own console.
+
+**Execute Selection in Rust Console** (`⌥⇧E` / `Alt+Shift+E`, also in the editor's context menu) sends the selection, or the caret's line, to the console as one paste (a multi-line snippet is submitted whole) and starts it when it is not running. Snippets sent while the console is busy wait their turn and are dropped when the console ends. Nothing is sent otherwise, and not on Windows, where evcxr takes no pasted code.
+
+evcxr is not installed by the IDE. If it is missing, a notification says so; install it with `cargo install evcxr_repl`. It is looked up on `PATH`, then in `bin` of the cargo home.
 
 ## Debugging
 

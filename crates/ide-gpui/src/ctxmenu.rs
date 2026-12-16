@@ -5,6 +5,7 @@
 use crate::actions::{FoldAll, ToggleColumnMode, UnfoldAll};
 use crate::ctxpop::{self, Row};
 use crate::editor::DocView;
+use crate::jsonstructs::PasteJsonAsStructs;
 use crate::lsp::{
     ExpandMacroRecursively, FindReferences, GenerateCode, GotoImplementation, GotoRelated, GotoSuperMethod,
     GotoTypeDeclaration, RefactorConstant, RefactorField, RefactorInline, RefactorInterface, RefactorMethod,
@@ -117,10 +118,12 @@ pub fn entries(selection: bool, read_only: bool, python: bool) -> Vec<Entry> {
     v
 }
 
-/// A Rust file's menu also has Expand Macro Recursively, after Go To.
-pub fn with_rust_items(mut v: Vec<Entry>) -> Vec<Entry> {
+/// A Rust file's menu also has Expand Macro Recursively, after Go To, and Paste JSON as Structs, after Paste.
+pub fn with_rust_items(mut v: Vec<Entry>, read_only: bool) -> Vec<Entry> {
     let at = v.iter().position(|e| e.label() == Some("Go To")).map_or(v.len(), |i| i + 1);
     v.insert(at, Entry::Item("Expand Macro Recursively".into(), Box::new(ExpandMacroRecursively), false));
+    let at = v.iter().position(|e| e.label() == Some("Paste")).map_or(v.len(), |i| i + 1);
+    v.insert(at, Entry::Item("Paste JSON as Structs".into(), Box::new(PasteJsonAsStructs), read_only));
     v
 }
 
@@ -318,7 +321,7 @@ pub fn menu_view(view: &DocView, window: &Window, cx: &mut Context<DocView>) -> 
                 !crate::compare::clipboard_has_text(cx),
             ));
             if view.language == "rust" {
-                list = with_rust_items(list);
+                list = with_rust_items(list, view.read_only);
             }
             if view.language == "kotlin" {
                 list = with_kotlin_items(list, view.read_only);
@@ -333,6 +336,14 @@ pub fn menu_view(view: &DocView, window: &Window, cx: &mut Context<DocView>) -> 
                 list.push(Entry::Item(
                     "Execute Selection in IRB Console".into(),
                     Box::new(crate::irb::ExecuteSelectionInIrbConsole),
+                    false,
+                ));
+            }
+            if view.language == "rust" {
+                list.push(Entry::Sep);
+                list.push(Entry::Item(
+                    "Execute Selection in Rust Console".into(),
+                    Box::new(crate::evcxr::ExecuteSelectionInRustConsole),
                     false,
                 ));
             }

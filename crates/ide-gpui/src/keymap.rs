@@ -136,6 +136,11 @@ pub fn bind(cx: &mut App) {
             crate::irb::ExecuteSelectionInIrbConsole,
             Some("RubyEditor > Input && mode == editor"),
         ),
+        KeyBinding::new(
+            "alt-shift-e",
+            crate::evcxr::ExecuteSelectionInRustConsole,
+            Some("RustEditor > Input && mode == editor"),
+        ),
         // code.insertLiveTemplate, code.surroundWith, code.surroundWithLiveTemplate
         KeyBinding::new("cmd-j", crate::templates::InsertLiveTemplate, ed),
         KeyBinding::new("cmd-alt-t", crate::templates::SurroundWith, ed),
@@ -597,6 +602,7 @@ pub fn keymap_actions() -> Vec<KeymapAction> {
         a::<ToggleCase>("Code", "code.toggleCase", "Toggle Case"),
         a::<StartNewLine>("Code", "code.startNewLine", "Start New Line"),
         a::<PasteFromHistory>("Code", "code.pasteFromHistory", "Paste from History\u{2026}"),
+        a::<crate::jsonstructs::PasteJsonAsStructs>("Code", "rust.pasteJsonAsStructs", "Paste JSON as Structs"),
         a::<AddNextOccurrence>("Code", "code.addCaretNextOccurrence", "Add Selection for Next Occurrence"),
         a::<SelectAllOccurrences>("Code", "code.selectAllOccurrences", "Select All Occurrences"),
         a::<UnselectOccurrence>("Code", "code.unselectOccurrence", "Unselect Occurrence"),

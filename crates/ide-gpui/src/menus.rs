@@ -175,6 +175,16 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
             PasteFromHistory,
             CopyReference
         );
+        let rust = ws.active_editor(cx).is_some_and(|v| {
+            let v = v.read(cx);
+            v.language == "rust" && !v.read_only
+        });
+        on!(rust, crate::jsonstructs::PasteJsonAsStructs, |this, window, cx| {
+            if let Some(view) = this.active_editor(cx) {
+                let lang = crate::jsonrust::Rust::for_file(&view.read(cx).path);
+                crate::jsonstructs::open(this, view, Box::new(lang), window, cx);
+            }
+        });
     }
     let project = ws.project().map(|p| p.trusted);
     let (run, configured, running) = ws.run_state(cx);
@@ -223,6 +233,11 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
     on!(ws.project().is_some(), crate::irb::RunIrbConsole, |this, _, cx| crate::irb::open(this, cx));
     on!(ws.active_editor(cx).is_some(), crate::irb::ExecuteSelectionInIrbConsole, |this, _, cx| {
         crate::irb::execute_selection(this, cx)
+    });
+    on!(ws.project().is_some(), crate::evcxr::RunRustConsole, |this, _, cx| crate::evcxr::open(this, cx));
+    on!(ws.project().is_some(), crate::evcxr::RestartRustConsole, |this, _, cx| crate::evcxr::restart(this, cx));
+    on!(ws.active_editor(cx).is_some(), crate::evcxr::ExecuteSelectionInRustConsole, |this, _, cx| {
+        crate::evcxr::execute_selection(this, cx)
     });
     on!(true, crate::lspconsole::ViewLspConsole, |this, window, cx| this.open_tool(ToolId::LspConsole, window, cx));
     on!(true, crate::lspconsole::ToggleTrace, |this, _, cx| {
@@ -688,6 +703,8 @@ fn tools() -> Vec<MenuItem> {
         MenuItem::action("Detach Terminal", DetachTerminal),
         MenuItem::action("Dock Terminal", DockTerminal),
         MenuItem::action("IRB Console", crate::irb::RunIrbConsole),
+        MenuItem::action("Rust Console", crate::evcxr::RunRustConsole),
+        MenuItem::action("Restart Rust Console", crate::evcxr::RestartRustConsole),
         MenuItem::action("Run", ViewRun),
         MenuItem::action("Debug", ViewDebug),
         MenuItem::separator(),
@@ -912,6 +929,7 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action("Copy Reference", CopyReference),
                 MenuItem::action("Paste", Paste),
                 MenuItem::action("Paste from History\u{2026}", PasteFromHistory),
+                MenuItem::action("Paste JSON as Structs", crate::jsonstructs::PasteJsonAsStructs),
                 MenuItem::action("Select All", SelectAll),
                 MenuItem::separator(),
                 MenuItem::action("Join Lines", JoinLines),
