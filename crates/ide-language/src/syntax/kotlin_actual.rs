@@ -79,8 +79,14 @@ fn keyword_end(n: Node, kinds: &[&str]) -> Option<usize> {
 /// The receiver and name of a property, read from its header: `val <T> List<T>.size: Int`.
 fn property_head(n: Node, text: &str) -> Option<(String, String)> {
     let from = child_kind(n, "type_parameters").map(|t| t.end_byte()).or_else(|| keyword_end(n, &["val", "var"]))?;
-    let (mut depth, mut dot, mut end) = (0, None, n.end_byte());
-    for (i, c) in text[from..n.end_byte()].char_indices() {
+    let stop = named_children(n)
+        .into_iter()
+        .filter(|c| matches!(c.kind(), "property_delegate" | "getter" | "setter"))
+        .map(|c| c.start_byte())
+        .min()
+        .unwrap_or(n.end_byte());
+    let (mut depth, mut dot, mut end) = (0, None, stop);
+    for (i, c) in text[from..stop].char_indices() {
         match c {
             '<' => depth += 1,
             '>' => depth -= 1,
@@ -454,9 +460,9 @@ mod tests {
 
     #[test]
     fn shapes_name_the_real_declaration() {
-        let delegated = shapes("actual val platform by lazy { \"iOS\" }\nactual val x get() = 1\n", "actual");
+        let delegated = shapes("actual val platform by lazy { \"iOS\" }\nactual val x get() = 1\nactual val y by lazy(LazyThreadSafetyMode.NONE) { 1 }\n", "actual");
         let names: Vec<&str> = delegated.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, ["platform", "x"]);
+        assert_eq!(names, ["platform", "x", "y"]);
         let text = "expect fun <T> decode(s: String): T\nexpect fun load(\n    x: kotlin.String,\n)\nexpect fun interface Action\nexpect fun String.shout(): String\nexpect val <T> List<T>.size: Int\nexpect class `Odd name`\n";
         let found: Vec<(String, u8, String, Option<Vec<String>>)> =
             shapes(text, "expect").into_iter().map(|s| (s.name, s.kind, s.receiver, s.params)).collect();

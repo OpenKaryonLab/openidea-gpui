@@ -79,12 +79,12 @@ fn only_the_missing_target_is_offered_and_the_stub_is_written_once(cx: &mut Test
     assert!(rig.cx.debug_bounds("edit-preview-row-1").is_none(), "only the target without an actual");
     rig.cx.simulate_keystrokes("enter");
     let ios = rig.project().canonicalize().unwrap().join("shared/src/iosArm64Main/kotlin/a/Platform.iosArm64.kt");
-    wait_for(&mut rig, "the new file", |_| ios.exists());
+    wait_for(&mut rig, "the dialog to close", |r| r.cx.debug_bounds("edit-preview").is_none());
+    assert!(ios.exists());
     assert_eq!(
         std::fs::read_to_string(&ios).unwrap(),
         "package a\n\nactual fun platform(): String = TODO(\"Not yet implemented\")\n"
     );
-    wait_for(&mut rig, "the dialog to close", |r| r.cx.debug_bounds("edit-preview").is_none());
     let jvm = rig.project().canonicalize().unwrap().join("shared/src/jvmMain/kotlin/a/Platform.jvm.kt");
     assert_eq!(std::fs::read_to_string(jvm).unwrap(), JVM);
 

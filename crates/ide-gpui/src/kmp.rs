@@ -203,7 +203,12 @@ pub fn target_info(
     if platform == "common" {
         return None;
     }
-    let own = (test && platform == "androidJvm").then(|| "androidUnitTest".to_owned());
+    let own = (test && platform == "androidJvm").then(|| {
+        let mine = |s: &&String| s.starts_with(name);
+        let unit = test_sets.iter().filter(mine).find(|s| s.contains("UnitTest"));
+        let any = || test_sets.iter().filter(mine).find(|s| s.ends_with("Test"));
+        unit.or_else(any).cloned().unwrap_or_else(|| "androidUnitTest".to_owned())
+    });
     Some(TargetInfo { name: name.to_owned(), sets: if test { test_sets } else { sets }.to_vec(), own })
 }
 
@@ -333,14 +338,16 @@ pub fn needs(
         }
         seen
     };
+    let own = |t: &TargetInfo| t.own.clone().unwrap_or_else(|| format!("{}{kind}", t.name));
     let reach: Vec<(&TargetInfo, BTreeSet<String>)> =
         input.targets.iter().map(|t| (t, t.sets.iter().flat_map(|s| closure(s)).collect())).collect();
     let needy: Vec<&TargetInfo> = reach
         .iter()
-        .filter(|(_, r)| r.contains(expect_set) && !r.iter().any(|s| s != expect_set && covered.contains(s)))
+        .filter(|(t, r)| {
+            own(t) != expect_set && r.contains(expect_set) && !r.iter().any(|s| s != expect_set && covered.contains(s))
+        })
         .map(|(t, _)| *t)
         .collect();
-    let own = |t: &TargetInfo| t.own.clone().unwrap_or_else(|| format!("{}{kind}", t.name));
     let own_sets: BTreeSet<String> = needy.iter().map(|t| own(t)).collect();
     let dir_of = |set: &str| {
         let known = input.sets.iter().find(|s| s.name == set).and_then(|s| s.src.first().cloned());
@@ -420,8 +427,16 @@ pub fn covered_sets(
     stub: &ActualStub,
     read: &dyn Fn(&Path) -> Option<String>,
     syntax: &ide_language::Syntax,
+    model: Option<&[SetInfo]>,
 ) -> Result<std::collections::BTreeSet<String>, String> {
-    let files = sibling_files(module, set, SCAN_LIMIT + 1);
+    let files: Vec<(Option<String>, PathBuf)> = match model {
+        Some(sets) => sets
+            .iter()
+            .filter(|s| s.name != set)
+            .flat_map(|s| s.src.iter().flat_map(|d| kotlin_files_in(d, SCAN_LIMIT + 1)).map(|f| (Some(s.name.clone()), f)))
+            .collect(),
+        None => sibling_files(module, set, SCAN_LIMIT + 1).into_iter().map(|f| (None, f)).collect(),
+    };
     if files.len() > SCAN_LIMIT {
         return Err(format!(
             "The module has more than {SCAN_LIMIT} Kotlin files in other source sets: its actuals can't be checked"
@@ -429,15 +444,34 @@ pub fn covered_sets(
     }
     let lang = ide_core::LanguageId::new("kotlin");
     let mut found = std::collections::BTreeSet::new();
-    for file in files {
+    for (named, file) in files {
         let Some(text) = read(&file).filter(|t| t.contains("actual") && package(t) == stub.package) else { continue };
         if syntax.kotlin_shapes(&lang, &text, "actual").iter().any(|a| stub.shape.pairs(a))
-            && let Some((_, other)) = source_set(&file)
+            && let Some(other) = named.or_else(|| source_set(&file).map(|(_, other)| other))
         {
             found.insert(other);
         }
     }
     Ok(found)
+}
+
+/// The Kotlin files below `dir`, at most `limit`.
+fn kotlin_files_in(dir: &Path, limit: usize) -> Vec<PathBuf> {
+    let (mut out, mut todo) = (Vec::new(), vec![dir.to_path_buf()]);
+    while let Some(dir) = todo.pop() {
+        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                todo.push(p);
+            } else if p.extension().is_some_and(|x| x == "kt") {
+                out.push(p);
+                if out.len() >= limit {
+                    return out;
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Where a stub for `set` goes: the file under the set's folder and the expect's package, `<Stem>.<set>.kt`.
@@ -691,6 +725,47 @@ mod tests {
     }
 
     #[test]
+    fn the_model_finds_actuals_in_custom_sets_and_extra_source_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let module = dir.path().join("m");
+        let write = |rel: &str, text: &str| {
+            let p = module.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, text).unwrap();
+        };
+        write("src/commonJvm/kotlin/a/A.kt", "package a\n\nactual fun platform(): String = \"x\"\n");
+        write("shared-extra/kotlin/a/B.kt", "package a\n\nactual fun other(): String = \"x\"\n");
+        let set = |name: &str, src: Vec<PathBuf>| SetInfo { name: name.into(), src, depends_on: vec![] };
+        let sets = [
+            set("commonJvm", vec![module.join("src/commonJvm/kotlin")]),
+            set("jvmMain", vec![module.join("shared-extra/kotlin")]),
+            set("androidMain", vec![module.join("shared-extra/kotlin")]),
+        ];
+        let syntax = ide_language::Syntax::new();
+        let stub = |text: &str| {
+            let at = text.find("expect").unwrap();
+            syntax.kotlin_actual_stub(&ide_core::LanguageId::new("kotlin"), text, at).unwrap().unwrap()
+        };
+        let read = |p: &Path| std::fs::read_to_string(p).ok();
+        let found = |text: &str| covered_sets(&module, "commonMain", &stub(text), &read, &syntax, Some(&sets)).unwrap();
+        assert_eq!(found("package a\n\nexpect fun platform(): String\n").into_iter().collect::<Vec<_>>(), ["commonJvm"]);
+        assert_eq!(
+            found("package a\n\nexpect fun other(): String\n").into_iter().collect::<Vec<_>>(),
+            ["androidMain", "jvmMain"]
+        );
+    }
+
+    #[test]
+    fn a_target_whose_own_set_is_the_expects_set_needs_nothing() {
+        let input = GradleInput {
+            sets: vec![],
+            targets: vec![TargetInfo { name: "common".into(), sets: vec!["commonMain".into()], own: None }],
+            unrecognised: vec![],
+        };
+        assert!(needs(Path::new("/m"), "commonMain", &Default::default(), &input).is_empty());
+    }
+
+    #[test]
     fn unknown_set_folders_are_named() {
         let dir = module_with(&["commonMain", "jvmMain", "webMain"]);
         assert_eq!(folder_input(dir.path(), "commonMain").unrecognised, ["webMain"]);
@@ -705,6 +780,8 @@ mod tests {
         assert_eq!((jvm.sets, jvm.own), (tests.clone(), None));
         let android = target_info("android", "androidJvm", &sets, &tests, true).unwrap();
         assert_eq!(android.own.as_deref(), Some("androidUnitTest"));
+        let named = vec!["mobileInstrumentedTest".to_owned(), "mobileUnitTest".to_owned(), "commonTest".to_owned()];
+        assert_eq!(target_info("mobile", "androidJvm", &sets, &named, true).unwrap().own.as_deref(), Some("mobileUnitTest"));
         assert_eq!(target_info("android", "androidJvm", &sets, &tests, false).unwrap().own, None);
     }
 
