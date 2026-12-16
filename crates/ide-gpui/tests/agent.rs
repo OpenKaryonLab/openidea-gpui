@@ -2227,7 +2227,10 @@ fn automations_start_marked_tasks_and_session_schedules_send_later(cx: &mut Test
     let meta = task.automation.clone().unwrap();
     assert_eq!((meta.automation_id.as_str(), meta.run_number), (auto.id.as_str(), 1));
     a.wait("the run", |p| {
-        p.automation_snapshot.as_ref().and_then(|s| s.as_ref().ok()).is_some_and(|s| s.runs.len() == 1)
+        p.automation_snapshot
+            .as_ref()
+            .and_then(|s| s.as_ref().ok())
+            .is_some_and(|s| s.runs.len() == 1 && s.runs[0].task_id.is_some())
     });
     let run = automations(&a).unwrap().runs[0].clone();
     assert_eq!(run.task_id.as_deref(), Some(task.id.as_str()));
@@ -2305,6 +2308,8 @@ fn quitting_interrupts_a_task_that_has_a_session_schedule(cx: &mut TestAppContex
     let AgentRig { rig, panel, .. } = a;
     let common::Rig { dir: _dir, ws: closed, cx: _closed } = rig;
     drop((closed, panel));
+    // The old workspace is released, and its project closed, before the project opens again.
+    cx.run_until_parked();
     let (handle, ws) = cx.update(|cx| {
         gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| Workspace::new(Some(project), window, cx))
