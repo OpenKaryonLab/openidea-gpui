@@ -1,5 +1,5 @@
 //! The Services tool window against the local Docker daemon: containers and a Compose project list, a log streams,
-//! Stop and Start work and the list follows. Skipped (passes) when no daemon answers.
+//! Stop and Start work and the list follows. Skipped (passes) when no daemon answers or it does not run Linux containers.
 
 mod common;
 
@@ -45,6 +45,10 @@ fn containers_and_compose_services_list_logs_stream_and_stop_and_start_work(cx: 
     if !docker(&["info"]) {
         eprintln!("no Docker daemon: skipped");
         return;
+    }
+    let os = Command::new("docker").args(["info", "--format", "{{.OSType}}"]).output().unwrap();
+    if String::from_utf8_lossy(&os.stdout).trim() != "linux" {
+        return common::skipped("the Docker daemon runs Windows containers, and busybox is a Linux image");
     }
     let loop_cmd = "i=0; while true; do echo tick $i; i=$((i+1)); sleep 0.2; done";
     let mut rig = rig_with(
