@@ -194,7 +194,8 @@ pub fn show(ws: &mut Workspace, mode: Mode, window: &mut Window, cx: &mut Contex
     if mode.structural() {
         panel.read(cx).pattern.clone().update(cx, |s, cx| s.focus(window, cx));
     } else if mode != Mode::Duplicates {
-        panel.update(cx, |p, cx| p.run(cx));
+        // The run reads the workspace, which is being updated here.
+        window.defer(cx, move |_, cx| panel.update(cx, |p, cx| p.run(cx)));
     }
 }
 
