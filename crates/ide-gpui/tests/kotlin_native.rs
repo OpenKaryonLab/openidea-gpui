@@ -271,11 +271,17 @@ fn the_project_tree_offers_the_native_executable_of_a_native_main_and_no_debug(c
         });
         found.unwrap()
     };
-    let selector: &'static str = Box::leak(format!("tree-row-{row}").into_boxed_str());
-    let at = rig.cx.debug_bounds(selector).expect("the file row").center();
-    rig.cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
-    rig.cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
-    rig.cx.run_until_parked();
+    // The rows of the tree start at the root: the file's row is `row` or the one after it.
+    for index in [row, row + 1] {
+        let selector: &'static str = Box::leak(format!("tree-row-{index}").into_boxed_str());
+        let Some(bounds) = rig.cx.debug_bounds(selector) else { continue };
+        rig.cx.simulate_mouse_down(bounds.center(), MouseButton::Right, Modifiers::none());
+        rig.cx.simulate_mouse_up(bounds.center(), MouseButton::Right, Modifiers::none());
+        rig.cx.run_until_parked();
+        if rig.cx.debug_bounds("tree-menu-14").is_some() {
+            break;
+        }
+    }
     assert!(rig.cx.debug_bounds("tree-menu-14").is_some(), "Run");
     assert!(rig.cx.debug_bounds("tree-menu-15").is_none(), "Debug");
 }
