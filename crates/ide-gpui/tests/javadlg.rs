@@ -190,9 +190,13 @@ fn the_reorder_arrows_work_from_the_keyboard_and_keep_the_focus(cx: &mut TestApp
         rig.cx.update(|window, _| handle.is_focused(window))
     };
     let preview = |rig: &mut Rig| view.read_with(&rig.cx, |v, cx| v.sig.as_ref().unwrap().preview(cx));
-    let press = |rig: &mut Rig, key: &str| {
+    let press = |rig: &mut Rig, key: &'static str| {
         let keystroke = Keystroke::parse(key).unwrap();
-        rig.cx.simulate_event(KeyDownEvent { keystroke: keystroke.clone(), is_held: false, prefer_character_input: false });
+        rig.cx.simulate_event(KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
         rig.cx.simulate_event(KeyUpEvent { keystroke });
     };
     for _ in 0..20 {

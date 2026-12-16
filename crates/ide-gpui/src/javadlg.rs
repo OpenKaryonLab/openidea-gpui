@@ -328,7 +328,8 @@ impl DocView {
         }
         let j = if up { i - 1 } else { i + 1 };
         let row = &c.params[j];
-        let (same, other, more) = if up { (&row.up, &row.down, j > 0) } else { (&row.down, &row.up, j + 1 < c.params.len()) };
+        let (same, other, more) =
+            if up { (&row.up, &row.down, j > 0) } else { (&row.down, &row.up, j + 1 < c.params.len()) };
         window.focus(if more { same } else { other }, cx);
     }
 
@@ -628,8 +629,12 @@ impl DocView {
         if let Some(c) = self.sig.as_ref() {
             let count = c.params.len();
             let rows = c.params.iter().enumerate().map(|(i, r)| {
-                let up = cx.listener(move |this, e: &ClickEvent, window, cx| this.move_param(i, true, e.is_keyboard(), window, cx));
-                let down = cx.listener(move |this, e: &ClickEvent, window, cx| this.move_param(i, false, e.is_keyboard(), window, cx));
+                let up = cx.listener(move |this, e: &ClickEvent, window, cx| {
+                    this.move_param(i, true, e.is_keyboard(), window, cx)
+                });
+                let down = cx.listener(move |this, e: &ClickEvent, window, cx| {
+                    this.move_param(i, false, e.is_keyboard(), window, cx)
+                });
                 div()
                     .flex()
                     .flex_row()
@@ -638,7 +643,16 @@ impl DocView {
                     .child(div().w(px(130.)).child(Input::new(&r.kind)))
                     .child(div().w(px(130.)).child(Input::new(&r.name)))
                     .child(div().w(px(110.)).child(Input::new(&r.default)))
-                    .child(row_button(("sig-up", i), format!("sig-up-{i}"), "arrow-up", "Move Up", i > 0, &r.up, up, cx))
+                    .child(row_button(
+                        ("sig-up", i),
+                        format!("sig-up-{i}"),
+                        "arrow-up",
+                        "Move Up",
+                        i > 0,
+                        &r.up,
+                        up,
+                        cx,
+                    ))
                     .child(row_button(
                         ("sig-down", i),
                         format!("sig-down-{i}"),
