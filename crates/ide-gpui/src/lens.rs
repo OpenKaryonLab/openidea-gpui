@@ -14,7 +14,7 @@ use gpui_kit::component::input::{EditorState, RopeExt as _, Spacer, SpacerProvid
 use gpui_kit::*;
 use ide_core::{Pos, RequestId, SymbolKind};
 use ide_vcs::BlameLine;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::PathBuf;
@@ -67,21 +67,23 @@ pub struct Hit {
     pub part: Part,
 }
 
+type TargetKey = (u32, u32, String);
+
 #[derive(Default)]
 pub struct Lens {
     /// Code vision is on (`editor.inlay.codeVision`), as last read.
     pub on: bool,
     pub rows: Rc<RefCell<Vec<Row>>>,
     pub hits: Rc<RefCell<Vec<Hit>>>,
-    counts: HashMap<(u32, u32, String), usize>,
+    counts: HashMap<TargetKey, usize>,
     counts_rev: u64,
     retries: u8,
     blame: Option<(u64, Option<Rc<Vec<BlameLine>>>)>,
     /// The server's lenses of the whole text, and the revision they belong to.
     server: Option<(u64, Vec<ServerLens>)>,
     seen: Option<(Range<usize>, u64)>,
-    /// The text revision and outline revision the latest pass was asked with.
-    asked: Cell<Option<(u64, u64)>>,
+    /// The text revision and the declarations the latest pass was asked with.
+    asked: RefCell<Option<(u64, Vec<TargetKey>)>>,
     task: Option<Task<()>>,
 }
 
@@ -250,7 +252,7 @@ struct Answer {
     rev: u64,
 }
 
-fn key(t: &Target) -> (u32, u32, String) {
+fn key(t: &Target) -> TargetKey {
     (t.at.line, t.at.col, t.name.clone())
 }
 
@@ -279,7 +281,9 @@ pub fn recount(view: &mut DocView, cx: &mut Context<DocView>) {
 
 /// The outline arrived: a pass asked before it had no declarations to count.
 pub fn outlined(view: &mut DocView, cx: &mut Context<DocView>) {
-    if view.lens.asked.get().is_some_and(|(rev, outline)| rev == view.decor.rev && outline != view.decor.outline_rev) {
+    let rows = visible(view.state.read(cx));
+    let now: Vec<_> = targets(view, rows).iter().map(key).collect();
+    if view.lens.asked.borrow().as_ref().is_some_and(|(rev, asked)| *rev == view.decor.rev && *asked != now) {
         later(view, Duration::ZERO, cx);
     }
 }
@@ -323,9 +327,9 @@ pub fn later(view: &mut DocView, delay: Duration, cx: &mut Context<DocView>) {
         false,
         move |v, cx| {
             let rev = v.decor.rev;
-            v.lens.asked.set(Some((rev, v.decor.outline_rev)));
             let rows = visible(v.state.read(cx));
             let mut targets = targets(v, rows);
+            *v.lens.asked.borrow_mut() = Some((rev, targets.iter().map(key).collect()));
             if v.lens.counts_rev == rev {
                 for t in &mut targets {
                     t.known = v.lens.counts.get(&key(t)).copied();
