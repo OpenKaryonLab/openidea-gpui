@@ -23,12 +23,120 @@ pub struct ActualStub {
     pub text: String,
     /// The `import` lines of the expect file that the stub uses (star imports always).
     pub imports: Vec<String>,
+    /// What tells the declaration apart from others of its name, for finding its actuals.
+    pub shape: DeclShape,
+    /// Something to check in the stub that cannot be settled without types.
+    pub warning: Option<String>,
+}
+
+/// What tells declarations of one name apart: functions, properties and classifiers (a class may be actual as a
+/// typealias), the receiver, and a function's parameter types without package qualifiers.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeclShape {
+    pub name: String,
+    pub kind: u8,
+    pub receiver: String,
+    pub params: Option<Vec<String>>,
+}
+
+impl DeclShape {
+    pub fn pairs(&self, other: &DeclShape) -> bool {
+        self.kind == other.kind
+            && self.name == other.name
+            && self.receiver == other.receiver
+            && (self.params.is_none() || other.params.is_none() || self.params == other.params)
+    }
+}
+
+/// `kotlin.collections.List<kotlin.String>` as `List<String>`: lower-case qualifiers are dropped.
+fn simplify(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let (mut out, mut word) = (String::new(), String::new());
+    for (i, &c) in chars.iter().enumerate() {
+        if c.is_alphanumeric() || c == '_' {
+            word.push(c);
+            continue;
+        }
+        let qualifier = c == '.'
+            && word.starts_with(char::is_lowercase)
+            && chars.get(i + 1).is_some_and(|n| n.is_alphabetic());
+        if qualifier {
+            word.clear();
+            continue;
+        }
+        out.push_str(&word);
+        word.clear();
+        out.push(c);
+    }
+    out.push_str(&word);
+    out
+}
+
+fn keyword_end(n: Node, kinds: &[&str]) -> Option<usize> {
+    let mut cursor = n.walk();
+    n.children(&mut cursor).find(|c| kinds.contains(&c.kind())).map(|c| c.end_byte())
+}
+
+/// The receiver and name of a property, read from its header: `val <T> List<T>.size: Int`.
+fn property_head(n: Node, text: &str) -> Option<(String, String)> {
+    let from = child_kind(n, "type_parameters").map(|t| t.end_byte()).or_else(|| keyword_end(n, &["val", "var"]))?;
+    let (mut depth, mut dot, mut end) = (0, None, n.end_byte());
+    for (i, c) in text[from..n.end_byte()].char_indices() {
+        match c {
+            '<' => depth += 1,
+            '>' => depth -= 1,
+            '.' if depth == 0 => dot = Some(from + i),
+            ':' | '=' | '\n' | '{' if depth == 0 => {
+                end = from + i;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let squash = |s: &str| simplify(&s.split_whitespace().collect::<String>());
+    let name = text[dot.map_or(from, |d| d + 1)..end].trim();
+    let receiver = dot.map_or(String::new(), |d| squash(&text[from..d]));
+    (!name.is_empty()).then(|| (receiver, name.to_owned()))
+}
+
+fn shape_of(n: Node, text: &str) -> Option<DeclShape> {
+    let squash = |s: &str| simplify(&s.split_whitespace().collect::<String>());
+    match n.kind() {
+        "function_declaration" => {
+            let name = n.child_by_field_name("name")?;
+            let from = child_kind(n, "type_parameters").map(|t| t.end_byte()).or_else(|| keyword_end(n, &["fun"]))?;
+            let receiver = squash(text[from..name.start_byte()].trim().trim_end_matches('.'));
+            let list = child_kind(n, "function_value_parameters")?;
+            let params = named_children(list)
+                .into_iter()
+                .filter(|c| c.kind() == "parameter")
+                .map(|p| {
+                    let ty = named_children(p).into_iter().find(|t| is_type(t.kind()));
+                    ty.map(|t| squash(text_of(t, text))).unwrap_or_default()
+                })
+                .collect();
+            Some(DeclShape { name: text_of(name, text).to_owned(), kind: 0, receiver, params: Some(params) })
+        }
+        "property_declaration" => {
+            let (receiver, name) = property_head(n, text)?;
+            Some(DeclShape { name, kind: 1, receiver, params: None })
+        }
+        "class_declaration" | "object_declaration" | "type_alias" => {
+            let name = n.child_by_field_name("name").or_else(|| child_kind(n, "identifier"))?;
+            Some(DeclShape { name: text_of(name, text).to_owned(), kind: 2, receiver: String::new(), params: None })
+        }
+        _ => None,
+    }
+}
+
+fn modifier_range(decl: Node, text: &str, word: &str) -> Option<Range<usize>> {
+    let modifiers = child_kind(decl, "modifiers")?;
+    let mut cursor = modifiers.walk();
+    modifiers.children(&mut cursor).find(|c| text_of(*c, text) == word).map(|c| c.byte_range())
 }
 
 fn expect_range(decl: Node, text: &str) -> Option<Range<usize>> {
-    let modifiers = child_kind(decl, "modifiers")?;
-    let mut cursor = modifiers.walk();
-    modifiers.children(&mut cursor).find(|c| text_of(*c, text) == "expect").map(|c| c.byte_range())
+    modifier_range(decl, text, "expect")
 }
 
 fn has_modifier(decl: Node, text: &str, word: &str) -> bool {
@@ -89,6 +197,9 @@ fn render(n: Node, text: &str, in_interface: bool) -> Result<String, String> {
             }
         }
         "property_declaration" => {
+            if has_child(n, "getter") || has_child(n, "setter") {
+                return Err(label("A property with accessors"));
+            }
             if !in_interface && !has_modifier(n, text, "abstract") {
                 let from = child_kind(n, "modifiers").map_or(n.start_byte(), |m| m.end_byte());
                 let mutable = text[from..n.end_byte()].split_whitespace().next() == Some("var");
@@ -197,10 +308,19 @@ fn stub(tree: &Tree, text: &str, at: usize) -> Result<Option<ActualStub>, String
             && expect_range(*d, text).is_some()
     });
     let Some(decl) = decl else { return Ok(None) };
+    let shape = shape_of(decl, text).ok_or("The declaration has no name")?;
+    if child_kind(decl, "modifiers").is_some_and(|m| text_of(m, text).contains("@OptionalExpectation")) {
+        return Err(format!("'{}' is an @OptionalExpectation: no actual is required", shape.name));
+    }
     let name = decl
         .child_by_field_name("name")
         .or_else(|| child_kind(decl, "variable_declaration").and_then(|v| child_kind(v, "identifier")))
+        .or_else(|| child_kind(decl, "identifier"))
         .ok_or("The declaration has no name")?;
+    let warning = (decl.kind() == "class_declaration"
+        && !has_child(decl, "interface")
+        && child_kind(decl, "delegation_specifiers").is_some())
+    .then(|| "The supertypes are copied as they are: a superclass needs its constructor call in the actual.".to_owned());
     let mut rendered = render(decl, text, false)?;
     rendered.push('\n');
     let imports = named_children(root)
@@ -213,11 +333,13 @@ fn stub(tree: &Tree, text: &str, at: usize) -> Result<Option<ActualStub>, String
         .map(|p| text_of(p, text).trim().trim_start_matches("package").trim().to_owned())
         .unwrap_or_default();
     Ok(Some(ActualStub {
-        name: text_of(name, text).to_owned(),
+        name: shape.name.clone(),
         row: name.start_position().row as u32,
         package,
         text: rendered,
         imports,
+        shape,
+        warning,
     }))
 }
 
@@ -229,6 +351,19 @@ impl Syntax {
             return Ok(None);
         }
         self.analyze(lang, text, |_, tree, text| Some(stub(tree, text, at))).unwrap_or(Ok(None))
+    }
+
+    /// The shapes of the top-level declarations of a Kotlin `text` that carry `modifier` (`actual`, `expect`).
+    pub fn kotlin_shapes(&self, lang: &LanguageId, text: &str, modifier: &str) -> Vec<DeclShape> {
+        if lang.as_str() != "kotlin" {
+            return Vec::new();
+        }
+        let found = self.analyze(lang, text, |_, tree, text| {
+            let decls = named_children(tree.root_node()).into_iter();
+            let found = decls.filter(|d| modifier_range(*d, text, modifier).is_some());
+            Some(found.filter_map(|d| shape_of(d, text)).collect::<Vec<_>>())
+        });
+        found.unwrap_or_default()
     }
 }
 
@@ -306,6 +441,50 @@ mod tests {
             stub_at(text, "f(").unwrap().unwrap().imports,
             ["import a.b.Used", "import c.*", "import d.E as Alias"]
         );
+    }
+
+    fn shapes(text: &str, modifier: &str) -> Vec<DeclShape> {
+        Syntax::new().kotlin_shapes(&LanguageId::new("kotlin"), text, modifier)
+    }
+
+    #[test]
+    fn shapes_name_the_real_declaration() {
+        let text = "expect fun <T> decode(s: String): T\nexpect fun load(\n    x: kotlin.String,\n)\nexpect fun interface Action\nexpect fun String.shout(): String\nexpect val <T> List<T>.size: Int\nexpect class `Odd name`\n";
+        let found: Vec<(String, u8, String, Option<Vec<String>>)> =
+            shapes(text, "expect").into_iter().map(|s| (s.name, s.kind, s.receiver, s.params)).collect();
+        assert_eq!(
+            found,
+            [
+                ("decode".to_owned(), 0, String::new(), Some(vec!["String".to_owned()])),
+                ("load".to_owned(), 0, String::new(), Some(vec!["String".to_owned()])),
+                ("Action".to_owned(), 2, String::new(), None),
+                ("shout".to_owned(), 0, "String".to_owned(), Some(vec![])),
+                ("size".to_owned(), 1, "List<T>".to_owned(), None),
+                ("`Odd name`".to_owned(), 2, String::new(), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn members_and_other_overloads_do_not_pair() {
+        let expect = shapes("expect fun <T> decode(s: String): T\nexpect fun platform()\n", "expect");
+        let actual = shapes(
+            "actual fun <T> encode(v: T) {}\nactual class Clock {\n    actual fun platform() {}\n}\nactual fun decode(s: kotlin.String) = 1\n",
+            "actual",
+        );
+        assert_eq!(actual.len(), 3);
+        assert!(!actual.iter().any(|a| a.name == "platform"), "a member is no top-level actual");
+        assert!(!expect[1].pairs(&actual[0]) && expect[0].pairs(actual.last().unwrap()));
+        let alias = shapes("actual typealias Action = Runnable\n", "actual");
+        assert!(shapes("expect fun interface Action\n", "expect")[0].pairs(&alias[0]));
+    }
+
+    #[test]
+    fn unsupported_declarations_are_refused_with_a_reason() {
+        assert!(stub_at("expect var x: Int\n    internal set\n", "x").unwrap_err().contains("accessors"));
+        assert!(stub_at("@OptionalExpectation\nexpect annotation class Hint\n", "Hint").unwrap_err().contains("no actual"));
+        let found = stub_at("expect class Oops(m: String) : Exception\n", "Oops").unwrap().unwrap();
+        assert!(found.warning.is_some());
     }
 
     #[test]

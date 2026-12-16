@@ -36,6 +36,10 @@ fn open(rig: &mut Rig, file: &Path) -> Entity<DocView> {
     rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap()
 }
 
+fn said(rig: &Rig, needle: &str) -> bool {
+    rig.ws.read_with(&rig.cx, |w, cx| w.overlay().read(cx).log().iter().any(|e| e.text.contains(needle)))
+}
+
 fn generate(rig: &mut Rig, view: &Entity<DocView>) {
     let state = view.read_with(&rig.cx, |v, _| v.state.clone());
     state.update_in(&mut rig.cx, |s, window, cx| {
@@ -85,6 +89,7 @@ fn only_the_missing_target_is_offered_and_the_stub_is_written_once(cx: &mut Test
     assert_eq!(std::fs::read_to_string(jvm).unwrap(), JVM);
 
     generate(&mut rig, &view);
+    wait_for(&mut rig, "the answer", |r| said(r, "has an actual for 'platform'"));
     assert!(rig.cx.debug_bounds("edit-preview").is_none(), "a second run offers nothing");
 }
 
@@ -100,5 +105,37 @@ fn an_actual_in_a_shared_set_suppresses_the_stubs_below_it(cx: &mut TestAppConte
         ],
     );
     generate(&mut rig, &view);
+    wait_for(&mut rig, "the answer", |r| said(r, "has an actual for 'platform'"));
     assert!(rig.cx.debug_bounds("edit-preview").is_none());
+}
+
+#[gpui_kit::test]
+fn one_undo_in_the_expect_editor_takes_back_a_new_and_an_extended_file(cx: &mut TestAppContext) {
+    const IOS: &str = "package a\n\nval ios = 1\n";
+    let (mut rig, view) = start(
+        cx,
+        &[
+            ("commonMain/kotlin/a/Platform.kt", EXPECT),
+            ("jvmMain/kotlin/a/Platform.jvm.kt", JVM),
+            ("iosArm64Main/kotlin/a/Platform.kt", IOS),
+            ("iosX64Main/kotlin/a/Other.kt", OTHER),
+        ],
+    );
+    rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
+    generate(&mut rig, &view);
+    wait_for(&mut rig, "the preview", |r| r.cx.debug_bounds("edit-preview-row-1").is_some());
+    rig.cx.simulate_keystrokes("enter");
+    let root = rig.project().canonicalize().unwrap().join("shared/src");
+    let (extended, created) =
+        (root.join("iosArm64Main/kotlin/a/Platform.kt"), root.join("iosX64Main/kotlin/a/Platform.iosX64.kt"));
+    wait_for(&mut rig, "both files", |_| created.exists());
+    let stub = "actual fun platform(): String = TODO(\"Not yet implemented\")\n";
+    assert_eq!(std::fs::read_to_string(&extended).unwrap(), format!("{IOS}\n{stub}"));
+    wait_for(&mut rig, "the dialog to close", |r| r.cx.debug_bounds("edit-preview").is_none());
+
+    let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+    state.update_in(&mut rig.cx, |s, window, cx| s.focus(window, cx));
+    rig.cx.simulate_keystrokes("cmd-z");
+    wait_for(&mut rig, "the undo", |_| !created.exists());
+    assert_eq!(std::fs::read_to_string(&extended).unwrap(), IOS);
 }

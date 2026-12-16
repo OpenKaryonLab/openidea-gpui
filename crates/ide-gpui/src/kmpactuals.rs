@@ -11,12 +11,14 @@ use gpui_kit::*;
 use ide_core::{FileEdit, IdeError, LanguageId, Pos, Range, TextEdit, WorkspaceEdit};
 use ide_host::ops;
 use ide_language::ActualStub;
+use std::sync::LazyLock;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 actions!(kmp, [GenerateMissingActuals]);
 
 const NOT_EXPECT: &str = "Caret is not on an expect declaration";
+static SYNTAX: LazyLock<ide_language::Syntax> = LazyLock::new(ide_language::Syntax::new);
 const STALE: &str = "The files changed. Open the preview again.";
 
 /// The stubs for one `expect` declaration and where they would go.
@@ -26,12 +28,16 @@ struct Plan {
     dests: Vec<Dest>,
     lands: Vec<Landing>,
     from_folders: bool,
+    unrecognised: Vec<String>,
+    unrecognised_has_actual: bool,
 }
 
+#[derive(Clone)]
 struct Ctx {
     path: PathBuf,
     module: PathBuf,
     set: String,
+    caret: usize,
 }
 
 fn read_with(overlay: &HashMap<PathBuf, String>, path: &Path) -> Option<String> {
@@ -48,26 +54,47 @@ fn overlay(ws: &Entity<Workspace>, module: &Path, cx: &App) -> HashMap<PathBuf, 
         .collect()
 }
 
-fn plan(stub: &ActualStub, ctx: &Ctx, overlay: &HashMap<PathBuf, String>) -> Result<Plan, String> {
+/// Reads the files, so it runs off the UI thread.
+fn plan(ctx: &Ctx, overlay: &HashMap<PathBuf, String>) -> Result<Plan, String> {
     let read = |p: &Path| read_with(overlay, p);
     let text = read(&ctx.path).ok_or("The file is gone")?;
-    let covered: BTreeSet<String> = kmp::counterparts_with(&ctx.path, &text, "expect", "actual", &read)
-        .into_iter()
-        .filter(|(row, _)| *row == stub.row)
-        .flat_map(|(_, places)| places)
-        .filter_map(|(file, _)| kmp::source_set(&file).map(|(_, set)| set))
-        .collect();
+    let lang = LanguageId::new("kotlin");
+    let stub = match SYNTAX.kotlin_actual_stub(&lang, &text, ctx.caret) {
+        Ok(Some(stub)) => stub,
+        Ok(None) => return Err(NOT_EXPECT.into()),
+        Err(why) => return Err(format!("Cannot generate actuals: {why}")),
+    };
+    let covered = kmp::covered_sets(&ctx.module, &ctx.set, &stub, &read, &SYNTAX)?;
     let modelled = kmp::gradle_input(&ctx.module, &ctx.set);
     let from_folders = modelled.is_none();
     let input = modelled.unwrap_or_else(|| kmp::folder_input(&ctx.module, &ctx.set));
-    let dests = kmp::needs(&ctx.module, &ctx.set, &covered, &input);
+    let mut dests = kmp::needs(&ctx.module, &ctx.set, &covered, &input);
+    let unrecognised_has_actual = input.unrecognised.iter().any(|s| covered.contains(s));
+    if unrecognised_has_actual {
+        dests.iter_mut().for_each(|d| d.checked = false);
+    }
     let file_stem = ctx.path.file_stem().and_then(|s| s.to_str()).unwrap_or("Actuals");
     let name = file_stem.split('.').next().unwrap_or(file_stem);
     let lands = dests.iter().map(|d| kmp::landing(&d.dir, &stub.package, name, &d.set, &read)).collect();
-    Ok(Plan { stub: stub.clone(), dests, lands, from_folders })
+    Ok(Plan { stub, dests, lands, from_folders, unrecognised: input.unrecognised, unrecognised_has_actual })
 }
 
 impl Plan {
+    fn note(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if self.from_folders {
+            parts.push("The Gradle project is not loaded: the list comes from the source set folders.".to_owned());
+            if !self.unrecognised.is_empty() {
+                parts.push(format!("Not recognised: {}.", self.unrecognised.join(", ")));
+            }
+            if self.unrecognised_has_actual {
+                parts.push("One of them has an actual, so nothing is selected: check which targets it serves.".into());
+            }
+        }
+        parts.extend(self.stub.warning.clone());
+        (!parts.is_empty()).then(|| parts.join(" "))
+    }
+
     fn insertion(&self, i: usize) -> Option<(Vec<(Pos, String)>, String)> {
         let existing = match &self.lands[i] {
             Landing::New(_) => None,
@@ -148,9 +175,9 @@ fn settle(rows: &mut [Row], dests: &[Dest], lands: &[Landing]) {
 /// The action: asks the editor's state, then continues outside of its update so the open tabs can be read.
 pub fn run(view: &mut DocView, window: &mut Window, cx: &mut Context<DocView>) {
     let Some(ws) = Workspace::of_window(window, cx) else { return };
-    let (path, text, caret) = (view.path.clone(), view.text(cx), view.state.read(cx).cursor());
+    let (path, caret) = (view.path.clone(), view.state.read(cx).cursor());
     let kotlin = view.language == "kotlin";
-    window.defer(cx, move |window, cx| start(ws, path, text, caret, kotlin, window, cx));
+    window.defer(cx, move |window, cx| start(ws, path, caret, kotlin, window, cx));
 }
 
 fn tell(ws: &Entity<Workspace>, level: Level, text: impl Into<String>, cx: &mut App) {
@@ -158,58 +185,66 @@ fn tell(ws: &Entity<Workspace>, level: Level, text: impl Into<String>, cx: &mut 
     ws.update(cx, |ws, cx| ws.notify(level, text, cx));
 }
 
-fn start(
-    ws: Entity<Workspace>,
-    path: PathBuf,
-    text: String,
-    caret: usize,
-    kotlin: bool,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    static SYNTAX: std::sync::LazyLock<ide_language::Syntax> = std::sync::LazyLock::new(ide_language::Syntax::new);
+fn start(ws: Entity<Workspace>, path: PathBuf, caret: usize, kotlin: bool, window: &mut Window, cx: &mut App) {
     let Some((module, set)) = kmp::source_set(&path).filter(|_| kotlin) else {
         return tell(&ws, Level::Info, NOT_EXPECT, cx);
     };
-    let stub = match SYNTAX.kotlin_actual_stub(&LanguageId::new("kotlin"), &text, caret) {
-        Ok(Some(stub)) => stub,
-        Ok(None) => return tell(&ws, Level::Info, NOT_EXPECT, cx),
-        Err(why) => return tell(&ws, Level::Error, format!("Cannot generate actuals: {why}"), cx),
-    };
-    let ctx = Ctx { path, module, set };
-    let first = match plan(&stub, &ctx, &overlay(&ws, &ctx.module, cx)) {
+    let ctx = Ctx { path, module, set, caret };
+    let overlay = overlay(&ws, &ctx.module, cx);
+    let backend = ws.read(cx).backend().clone();
+    let first = ctx.clone();
+    let task = backend.call(cx, move |_, _| async move {
+        ops::blocking(move || plan(&first, &overlay).map_err(IdeError::invalid)).await
+    });
+    window
+        .spawn(cx, async move |cx| {
+            let result = task.await;
+            cx.update(|window, cx| show(ws, ctx, result, window, cx)).ok();
+        })
+        .detach();
+}
+
+fn show(ws: Entity<Workspace>, ctx: Ctx, result: Result<Plan, IdeError>, window: &mut Window, cx: &mut App) {
+    let first = match result {
         Ok(plan) if !plan.dests.is_empty() => plan,
-        Ok(_) => return tell(&ws, Level::Info, format!("Every target has an actual for '{}'.", stub.name), cx),
-        Err(why) => return tell(&ws, Level::Error, why, cx),
+        Ok(plan) => {
+            let name = &plan.stub.name;
+            let said = if plan.from_folders {
+                format!(
+                    "Every existing source set folder has an actual for '{name}'. The Gradle project is not loaded, so targets without a folder were not checked."
+                )
+            } else {
+                format!("Every target has an actual for '{name}'.")
+            };
+            return tell(&ws, Level::Info, said, cx);
+        }
+        Err(e) if e.message == NOT_EXPECT => return tell(&ws, Level::Info, NOT_EXPECT, cx),
+        Err(e) => return tell(&ws, Level::Error, e.message, cx),
     };
-    let note = first
-        .from_folders
-        .then(|| "The Gradle project is not loaded: the list comes from the source set folders.".to_owned());
     let spec = Spec {
-        title: format!("Generate Missing Actuals for '{}'", stub.name),
-        note,
+        title: format!("Generate Missing Actuals for '{}'", first.stub.name),
+        note: first.note(),
         action: "Generate".into(),
         extra: None,
         rows: first.rows(&ctx.module),
     };
     let (dests, lands) = (first.dests.clone(), first.lands.clone());
     let backend = ws.read(cx).backend().clone();
-    let apply_ws = ws.clone();
     let handlers = Handlers {
         toggled: Some(Box::new(move |rows, _| settle(rows, &dests, &lands))),
         apply: Box::new(move |chosen, _, cx| {
-            let fresh = plan(&first.stub, &ctx, &overlay(&apply_ws, &ctx.module, cx));
-            let fresh = match fresh {
-                Ok(fresh) if fresh == first => fresh,
-                Ok(_) => return Task::ready(Err(STALE.to_owned())),
-                Err(why) => return Task::ready(Err(why)),
-            };
-            let edit = fresh.edit(&ctx.path, &chosen);
+            let overlay = overlay(&ws, &ctx.module, cx);
+            let (again, expected, count) = (ctx.clone(), first.clone(), chosen.len());
             let task = backend.call(cx, move |host, w| async move {
+                let edit = ops::blocking(move || match plan(&again, &overlay) {
+                    Ok(fresh) if fresh == expected => Ok(fresh.edit(&again.path, &chosen)),
+                    _ => Err(IdeError::invalid(STALE)),
+                })
+                .await?;
                 let edit = ops::lsp::prepare_workspace_edit(&host, &w, edit).await?;
                 ops::lsp::apply_workspace_edit(&host, &w, edit).await
             });
-            let (ws, count) = (apply_ws.clone(), chosen.len());
+            let ws = ws.clone();
             cx.spawn(async move |cx| {
                 let result = task.await.map_err(|e: IdeError| e.message);
                 if result.is_ok() {

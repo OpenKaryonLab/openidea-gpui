@@ -2,6 +2,7 @@
 //! declarations that pair across source sets, for the status bar and the gutter arrows.
 
 use ide_core::Pos;
+use ide_language::ActualStub;
 use std::path::{Path, PathBuf};
 
 /// The module folder and source set of a Kotlin file under `src/<set>/kotlin` (or `src/<set>/java`); `main` and `test`
@@ -144,23 +145,12 @@ pub fn sibling_files(module: &Path, own_set: &str, limit: usize) -> Vec<PathBuf>
 /// For each `expect` (or `actual`, `wanted` = "expect") declaration of the file at `path`, the matching declarations
 /// in the module's other source sets with the same package: (row of the declaration here, places there).
 pub fn counterparts(path: &Path, text: &str, here: &str, wanted: &str) -> Vec<(u32, Vec<(PathBuf, Pos)>)> {
-    counterparts_with(path, text, here, wanted, &|p| std::fs::read_to_string(p).ok())
-}
-
-/// [`counterparts`] reading the other files through `read`, so unsaved editor text can stand in for the disk.
-pub fn counterparts_with(
-    path: &Path,
-    text: &str,
-    here: &str,
-    wanted: &str,
-    read: &dyn Fn(&Path) -> Option<String>,
-) -> Vec<(u32, Vec<(PathBuf, Pos)>)> {
     let ours = shaped_declarations(text, here);
     let Some((module, set)) = source_set(path).filter(|_| !ours.is_empty()) else { return Vec::new() };
     let pkg = package(text);
     let mut found: Vec<(u32, Vec<(PathBuf, Pos)>)> = ours.iter().map(|d| (d.0, Vec::new())).collect();
     for file in sibling_files(&module, &set, 2000) {
-        let Some(other) = read(&file) else { continue };
+        let Ok(other) = std::fs::read_to_string(&file) else { continue };
         if !other.contains(wanted) || package(&other) != pkg {
             continue;
         }
@@ -189,12 +179,26 @@ pub struct SetInfo {
 pub struct TargetInfo {
     pub name: String,
     pub sets: Vec<String>,
+    /// The target's own source set when it is not `<name>Main` / `<name>Test` (`androidUnitTest`).
+    pub own: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GradleInput {
     pub sets: Vec<SetInfo>,
     pub targets: Vec<TargetInfo>,
+    /// Source set folders the default hierarchy does not know (folder mode only).
+    pub unrecognised: Vec<String>,
+}
+
+/// A target of the Gradle model as the planning reads it: none for the `common` metadata target, the test sets for an
+/// expect in a test set, and `androidUnitTest` as the own set of an Android target's tests.
+pub fn target_info(name: &str, platform: &str, sets: &[String], test_sets: &[String], test: bool) -> Option<TargetInfo> {
+    if platform == "common" {
+        return None;
+    }
+    let own = (test && platform == "androidJvm").then(|| "androidUnitTest".to_owned());
+    Some(TargetInfo { name: name.to_owned(), sets: if test { test_sets } else { sets }.to_vec(), own })
 }
 
 /// The Gradle model of the module, as the planning below reads it. Until the Gradle Kotlin model of `ide-build` is in
@@ -234,6 +238,15 @@ pub fn folder_input(module: &Path, expect_set: &str) -> GradleInput {
         .filter(|n| n.ends_with(kind) && (parent_set(n).is_some() || n.starts_with("common")))
         .collect();
     existing.sort();
+    let mut unrecognised: Vec<String> = std::fs::read_dir(&src)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| (n.ends_with("Main") || n.ends_with("Test")) && !n.starts_with("common") && parent_set(n).is_none())
+        .collect();
+    unrecognised.sort();
     let chain = |n: &str| {
         let mut v = vec![n.to_owned()];
         while let Some(p) = v.last().and_then(|l| parent_set(l)) {
@@ -254,9 +267,9 @@ pub fn folder_input(module: &Path, expect_set: &str) -> GradleInput {
         .iter()
         .filter(|n| *n != expect_set && chain(n).iter().any(|c| c == expect_set))
         .filter(|n| !existing.iter().any(|o| o != *n && chain(o).contains(n)))
-        .map(|n| TargetInfo { name: n[..n.len() - kind.len()].to_owned(), sets: chain(n) })
+        .map(|n| TargetInfo { name: n[..n.len() - kind.len()].to_owned(), sets: chain(n), own: None })
         .collect();
-    GradleInput { sets, targets }
+    GradleInput { sets, targets, unrecognised }
 }
 
 /// One place a stub can go: a source set, the targets it serves and whether it is on by default.
@@ -302,7 +315,7 @@ pub fn needs(
         .filter(|(_, r)| r.contains(expect_set) && !r.iter().any(|s| s != expect_set && covered.contains(s)))
         .map(|(t, _)| *t)
         .collect();
-    let own = |t: &TargetInfo| format!("{}{kind}", t.name);
+    let own = |t: &TargetInfo| t.own.clone().unwrap_or_else(|| format!("{}{kind}", t.name));
     let own_sets: BTreeSet<String> = needy.iter().map(|t| own(t)).collect();
     let dir_of = |set: &str| {
         let known = input.sets.iter().find(|s| s.name == set).and_then(|s| s.src.first().cloned());
@@ -333,7 +346,11 @@ pub fn needs(
             });
         }
     }
-    dests.sort_by(|a, b| b.covers.len().cmp(&a.covers.len()).then(a.set.cmp(&b.set)));
+    // The highest set first: of equal reach, the one with fewer sets above it.
+    dests.sort_by(|a, b| {
+        let key = |d: &Dest| (std::cmp::Reverse(d.covers.len()), d.ancestors.len());
+        key(a).cmp(&key(b)).then(a.set.cmp(&b.set))
+    });
     for t in &needy {
         let set = own(t);
         let mut ancestors = closure(&set);
@@ -365,6 +382,37 @@ pub fn needs(
         d.checked = true;
     }
     dests
+}
+
+/// Most Kotlin files of the other source sets that are read to find the existing actuals.
+pub const SCAN_LIMIT: usize = 2000;
+
+/// The source sets (other than `set`) that hold an `actual` for the `expect` described by `stub`, read through `read`
+/// so that unsaved text counts. An error when the module is too big to look through.
+pub fn covered_sets(
+    module: &Path,
+    set: &str,
+    stub: &ActualStub,
+    read: &dyn Fn(&Path) -> Option<String>,
+    syntax: &ide_language::Syntax,
+) -> Result<std::collections::BTreeSet<String>, String> {
+    let files = sibling_files(module, set, SCAN_LIMIT + 1);
+    if files.len() > SCAN_LIMIT {
+        return Err(format!(
+            "The module has more than {SCAN_LIMIT} Kotlin files in other source sets: its actuals can't be checked"
+        ));
+    }
+    let lang = ide_core::LanguageId::new("kotlin");
+    let mut found = std::collections::BTreeSet::new();
+    for file in files {
+        let Some(text) = read(&file).filter(|t| t.contains("actual") && package(t) == stub.package) else { continue };
+        if syntax.kotlin_shapes(&lang, &text, "actual").iter().any(|a| stub.shape.pairs(a))
+            && let Some((_, other)) = source_set(&file)
+        {
+            found.insert(other);
+        }
+    }
+    Ok(found)
 }
 
 /// Where a stub for `set` goes: the file under the set's folder and the expect's package, `<Stem>.<set>.kt`.
@@ -568,11 +616,55 @@ mod tests {
         let on: Vec<&str> = found.iter().filter(|(_, on)| *on).map(|(s, _)| s.as_str()).collect();
         assert_eq!(on, ["nativeMain"]);
         let names: Vec<&str> = found.iter().map(|(s, _)| s.as_str()).collect();
-        assert_eq!(names, ["appleMain", "iosMain", "nativeMain", "iosArm64Main", "iosX64Main"]);
+        assert_eq!(names, ["nativeMain", "appleMain", "iosMain", "iosArm64Main", "iosX64Main"]);
+        let both = module_with(&["commonMain", "jvmMain", "nativeMain", "iosMain", "iosArm64Main", "iosX64Main"]);
+        let on: Vec<String> =
+            offered(both.path(), &covered(&["jvmMain"])).into_iter().filter(|(_, on)| *on).map(|(s, _)| s).collect();
+        assert_eq!(on, ["nativeMain"], "of equal reach the highest set wins");
         let own = module_with(&["commonMain", "jvmMain", "iosArm64Main", "iosX64Main"]);
         let on: Vec<String> =
             offered(own.path(), &covered(&["jvmMain"])).into_iter().filter(|(_, on)| *on).map(|(s, _)| s).collect();
         assert_eq!(on, ["iosArm64Main", "iosX64Main"]);
+    }
+
+    #[test]
+    fn unknown_set_folders_are_named() {
+        let dir = module_with(&["commonMain", "jvmMain", "webMain"]);
+        assert_eq!(folder_input(dir.path(), "commonMain").unrecognised, ["webMain"]);
+    }
+
+    #[test]
+    fn the_gradle_model_adapter_skips_common_and_names_android_tests() {
+        let sets = vec!["jvmMain".to_owned()];
+        let tests = vec!["jvmTest".to_owned()];
+        assert_eq!(target_info("metadata", "common", &sets, &tests, false), None);
+        let jvm = target_info("jvm", "jvm", &sets, &tests, true).unwrap();
+        assert_eq!((jvm.sets, jvm.own), (tests.clone(), None));
+        let android = target_info("android", "androidJvm", &sets, &tests, true).unwrap();
+        assert_eq!(android.own.as_deref(), Some("androidUnitTest"));
+        assert_eq!(target_info("android", "androidJvm", &sets, &tests, false).unwrap().own, None);
+    }
+
+    #[test]
+    fn existing_actuals_are_found_by_their_declaration_not_their_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |rel: &str, text: &str| {
+            let p = dir.path().join("m/src").join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, text).unwrap();
+        };
+        write("jvmMain/kotlin/a/A.kt", "package a\n\nactual fun <T> encode(v: T) {}\nactual class Clock {\n    actual fun platform() {}\n}\n");
+        write("jsMain/kotlin/a/B.kt", "package a\n\nactual fun decode(s: kotlin.String): Int = 1\nactual typealias Action = Runnable\n");
+        let module = dir.path().join("m");
+        let syntax = ide_language::Syntax::new();
+        let read = |p: &Path| std::fs::read_to_string(p).ok();
+        let found = |expect: &str| {
+            let stub = syntax.kotlin_actual_stub(&ide_core::LanguageId::new("kotlin"), expect, expect.find("expect").unwrap()).unwrap().unwrap();
+            covered_sets(&module, "commonMain", &stub, &read, &syntax).unwrap().into_iter().collect::<Vec<_>>()
+        };
+        assert_eq!(found("package a\n\nexpect fun <T> decode(s: String): T\n"), ["jsMain"]);
+        assert_eq!(found("package a\n\nexpect fun platform()\n"), Vec::<String>::new());
+        assert_eq!(found("package a\n\nexpect fun <T> encode(v: T)\n"), ["jvmMain"]);
     }
 
     #[test]

@@ -22,7 +22,7 @@ pub use markers::{arduino_sketch_root, is_arduino_sketch_dir, marked_root, proje
 pub use plugin_point::PluginLanguages;
 pub use registry::{FileTypes, LanguageRegistry};
 pub use syntax::{
-    ActualStub, JavaToKotlin, KotlinArg, KotlinCall, KotlinClass, KotlinEdits, KotlinFunction, KotlinIntroduce,
+    ActualStub, DeclShape, JavaToKotlin, KotlinArg, KotlinCall, KotlinClass, KotlinEdits, KotlinFunction, KotlinIntroduce,
     KotlinMember, KotlinParam, NewParam, kotlin_call_edits, kotlin_extract_interface, kotlin_extract_superclass,
     kotlin_introduce_parameter, kotlin_introduce_property, kotlin_literal_type,
 };
