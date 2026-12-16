@@ -1,6 +1,7 @@
 //! Python Change Signature through the commands the app calls: the dialog's signature, the
 //! edit it computes from the open (unsaved) buffers, applying it and undoing it. `#[ignore]`d:
-//! it needs `pylsp` with rope on `PATH` (`pip install python-lsp-server pylsp-rope`).
+//! it needs `pylsp` with rope on `PATH` (`pip install python-lsp-server pylsp-rope`), or `$ROPE_PYTHON`:
+//! an interpreter with rope, used as the project's interpreter like a configured one.
 
 mod common;
 
@@ -9,6 +10,15 @@ use ide_host::{Host, HostConfig, ops};
 use ide_lsp::types::SignatureParameter;
 use parking_lot::Mutex;
 use std::sync::Arc;
+
+/// Selects `$ROPE_PYTHON` as the project's interpreter when it is set; else the pylsp environment runs the helper.
+fn use_rope_python(host: &Host) {
+    if let Ok(python) = std::env::var("ROPE_PYTHON") {
+        let value = serde_json::Value::String(python).to_string();
+        let scope = ide_workspace::settings::SettingsScope::Project;
+        ops::project::set_settings(host, "main", scope, "languages.python.interpreter", &value).unwrap();
+    }
+}
 
 fn row(name: &str, default: &str, index: i32) -> SignatureParameter {
     SignatureParameter {
@@ -37,6 +47,7 @@ async fn changes_a_signature_from_unsaved_buffers_then_undoes_it() {
         Host::new(HostConfig { sink_for: Box::new(move |_| sink.clone()), ..common::host_config(&root.join(".app")) });
     host.set_project_trust(&root, true, false).await.unwrap();
     host.open_project("main", &root).unwrap();
+    use_rope_python(&host);
     let lib = ops::doc::doc_open(&host, "main", root.join("lib.py")).await.unwrap();
     let usage = ops::doc::doc_open(&host, "main", root.join("use.py")).await.unwrap();
     // An unsaved call that exists only in the editor.
@@ -104,6 +115,7 @@ async fn a_closed_file_with_a_byte_order_mark_keeps_its_first_character() {
         Host::new(HostConfig { sink_for: Box::new(|_| Arc::new(|_| {})), ..common::host_config(&root.join(".app")) });
     host.set_project_trust(&root, true, false).await.unwrap();
     host.open_project("main", &root).unwrap();
+    use_rope_python(&host);
     let lib = ops::doc::doc_open(&host, "main", root.join("lib.py")).await.unwrap();
     let caret = Pos::new(0, 4);
     let mut changed = ops::lsp::lsp_signature_info(&host, "main", RequestId(1), lib.id, caret).await.unwrap();
@@ -129,6 +141,7 @@ async fn the_edit_carries_preconditions_and_lists_calls_nothing_resolved() {
         Host::new(HostConfig { sink_for: Box::new(|_| Arc::new(|_| {})), ..common::host_config(&root.join(".app")) });
     host.set_project_trust(&root, true, false).await.unwrap();
     host.open_project("main", &root).unwrap();
+    use_rope_python(&host);
     let lib = ops::doc::doc_open(&host, "main", root.join("lib.py")).await.unwrap();
     let caret = Pos::new(1, 8);
     let mut changed = ops::lsp::lsp_signature_info(&host, "main", RequestId(1), lib.id, caret).await.unwrap();

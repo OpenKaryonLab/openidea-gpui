@@ -703,6 +703,46 @@ def is_abstract_def(cls):
     return any(n in ABSTRACT for n in names)
 
 
+SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+
+
+def param_uses(src, fn, old):
+    """Spans of the parameter `old` in the body of `fn`. rope does not know positional-only and
+    keyword-only parameters as names, so those are renamed here. A nested scope that binds the name
+    itself is skipped (its decorators, defaults and first iterable still belong to `fn`)."""
+    spans = []
+
+    def outer(node):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            a = node.args
+            return list(getattr(node, "decorator_list", [])) + a.defaults + [d for d in a.kw_defaults if d]
+        return [node.generators[0].iter] if hasattr(node, "generators") else []
+
+    def visit(node):
+        if isinstance(node, SCOPES) and bindings(node, old):
+            for part in outer(node):
+                visit(part)
+            return
+        if isinstance(node, ast.Name) and node.id == old:
+            start, end = src.span(node)
+            if src.text[start:end] != old:  # f-string positions are unreliable before Python 3.12
+                raise Refused(f"Cannot rename '{old}' inside an f-string (line {node.lineno}); edit it by hand")
+            spans.append((start, end))
+        elif (
+            isinstance(node, ast.ExceptHandler) and node.name == old
+            or type(node).__name__ in ("MatchAs", "MatchStar") and getattr(node, "name", None) == old
+            or isinstance(node, (ast.Import, ast.ImportFrom)) and any((a.asname or a.name) == old for a in node.names)
+            or isinstance(node, (ast.Global, ast.Nonlocal)) and old in node.names
+        ):
+            raise Refused(f"'{old}' is bound in the body (line {getattr(node, 'lineno', fn.lineno)}) in a way that cannot be renamed here; edit it by hand")
+        for child in ast.iter_child_nodes(node):
+            visit(child)
+
+    for stmt in fn.body:
+        visit(stmt)
+    return spans
+
+
 def key_of(obj):
     try:
         return (obj.get_module().get_resource().real_path, obj.get_ast().lineno)
@@ -764,6 +804,8 @@ def other_function(project, module, src, parents, node, changing, related):
         obj = py.get_object() if py is not None else None
         if isinstance(obj, pyobjects.PyClass):  # a constructor call: through an inherited `__init__` too
             init = class_attribute(obj, "__init__")
+            if init is None and not unrelated(obj, related):  # a base rope cannot resolve may hold it
+                return False
             return key_of(init if init is not None else obj) not in changing
         if isinstance(obj, kinds):
             owner = getattr(obj, "parent", None)
@@ -785,6 +827,16 @@ def other_function(project, module, src, parents, node, changing, related):
                 return False
             found = class_attribute(owner, func.attr)
         return isinstance(found, kinds) and key_of(found) not in changing
+    except Exception:
+        return False
+
+
+def calls_changing(project, resource, src, node, changing):
+    """Whether rope resolves the call to one of the functions being changed."""
+    try:
+        py = evaluate.eval_location(project.get_pymodule(resource), src.span(node.func)[1] - 1)
+        obj = py.get_object() if py is not None else None
+        return isinstance(obj, pyobjects.PyFunction) and key_of(obj) in changing
     except Exception:
         return False
 
@@ -859,7 +911,12 @@ def function_at(project, path, caret):
             raise Refused("Caret should be on a function, a method or a call of one")
         found = Def(best, src)
         check_not_property(found)
-        return ChangeSignature(project, res, found.name_offset)
+        try:
+            return ChangeSignature(project, res, found.name_offset)
+        except RopeError as e:
+            if isinstance(best, ast.AsyncFunctionDef):
+                raise Refused(f"rope before 1.16 does not recognise an `async def` method: {e}")
+            raise
 
 
 def defs_by_name_offset(src):
@@ -1026,7 +1083,8 @@ def change(req):
             return r, next(v for v in defs.values() if v[0].node.lineno == line)[0]
 
         steps = [(file, line, None) for file, line in renames] if new_name != old_name else []
-        steps += [(file, line, one) for file, line in targets for one in renamed]
+        by_hand = {i for i, _ in renamed if d.rows[i].kind in ("posonly", "kwonly")}
+        steps += [(file, line, one) for file, line in targets for one in renamed if one[0] not in by_hand]
         for file, line, step in steps:
             project = open_project(req["root"])
             try:
@@ -1097,7 +1155,15 @@ def change(req):
                 uses = value_uses(s, tree)
                 file_defs, _ = defs_by_name_offset(s)
                 found_calls = {}  # end of the callee -> (node, is_ctor, receiver_is_class)
-                definitions = []
+                definitions, defined = [], set()
+
+                for file, line in targets:
+                    if file == resource.real_path:
+                        node = next(v[1] for v in file_defs.values() if v[1].lineno == line)
+                        for i, name in renamed:
+                            if i in by_hand:
+                                for a, b in param_uses(s, node, d.rows[i].base()):
+                                    add(file, a, b, name)
 
                 for f, is_ctor in finders:
                     for occ in f.find_occurrences(resource):
@@ -1109,6 +1175,7 @@ def change(req):
                             od = entry[0]
                             own = resource.real_path == path and od.node.lineno == target.node.lineno
                             own_found = own_found or own
+                            defined.add(od.node.lineno)
                             es, ee, et = definition_edit(od, rows if own else override_rows(rows, target, od))
                             if et != s.text[es:ee]:
                                 definitions.append((es, ee, et))
@@ -1121,6 +1188,14 @@ def change(req):
                             found_calls.setdefault(end, (node, is_ctor, is_class))
                         elif not is_ctor and end in uses:
                             used_as_value(resource.real_path, s.line_of(start))
+                for file, line in targets:  # rope before 1.16 does not report an `async def` as defined
+                    if file == resource.real_path and line not in defined:
+                        od = next(v[0] for v in file_defs.values() if v[0].node.lineno == line)
+                        own = file == path and line == target.node.lineno
+                        own_found = own_found or own
+                        es, ee, et = definition_edit(od, rows if own else override_rows(rows, target, od))
+                        if et != s.text[es:ee]:
+                            definitions.append((es, ee, et))
                 for index, is_ctor in site_calls.get(resource.real_path, {}).items():
                     node = every[index]
                     end = s.span(node.func)[1]
@@ -1136,6 +1211,13 @@ def change(req):
                     callee = getattr(node.func, "attr", getattr(node.func, "id", None))
                     if new_name != old_name and callee == old_name and not is_ctor:
                         add(resource.real_path, end - len(old_name), end, new_name)
+
+                if old_name != "__init__":  # rope's finder matches words, not the alias an import gives a function
+                    aliases = alias_map(tree)
+                    for node in candidate_calls(tree, {old_name, new_name}, False, fam):
+                        end = s.span(node.func)[1]
+                        if end not in found_calls and callee_name(node.func) in aliases and calls_changing(project, resource, s, node, changing):
+                            found_calls[end] = (node, False, False)
 
                 for inside, line, text_ in unresolved_calls(
                     project, resource, s, tree, found_calls, {old_name, new_name}, old_name == "__init__", changing, fam

@@ -1036,7 +1036,7 @@ fn constructors_are_not_virtual_and_unrelated_classes_with_the_same_shape_stay()
         "def __init__(self, a, b=1):",
         "__init__",
         "__init__",
-        vec![("self", "", 0), ("b", "1", 2), ("a", "", 1)],
+        vec![("self", "", 0), ("b", "", 2), ("a", "", 1)],
     );
     c.sites = vec![("m.py", "super().__init__(a, b)", "__init__(")];
     let (changed, _) = Project::new(&files).change(&c).unwrap();
@@ -1119,4 +1119,63 @@ fn an_async_definition_is_rewritten_or_the_change_is_refused() {
         Ok((changed, _)) => assert!(changed["m.py"].starts_with("async def f(b, a)"), "{changed:?}"),
         Err(e) => assert!(e.contains("1.16"), "{e}"),
     }
+}
+
+#[test]
+#[ignore = "needs rope"]
+fn renames_keyword_only_and_positional_only_parameters_in_nested_scopes_and_keyword_calls() {
+    let text = "def f(p, /, *, key=1):\n    g = lambda: key + p\n    def inner():\n        return key\n    def own(key):\n        return key\n    return [key for _ in range(2)], [p for key in range(3)], g, inner, own\n\n\nf(1, key=2)\n";
+    let rows = vec![("p", "", 0), ("/", "", 1), ("*", "", 2), ("limit", "1", 3)];
+    let c = change("m.py", "def f(", "f(", "f", rows);
+    let (changed, _) = Project::new(&[("m.py", text)]).change(&c).unwrap();
+    let want = "def f(p, /, *, limit=1):\n    g = lambda: limit + p\n    def inner():\n        return limit\n    def own(key):\n        return key\n    return [limit for _ in range(2)], [p for key in range(3)], g, inner, own\n\n\nf(1, limit=2)\n";
+    assert_eq!(changed["m.py"], want);
+    let rows = vec![("q", "", 0), ("/", "", 1), ("*", "", 2), ("key", "1", 3)];
+    let c = change("m.py", "def f(", "f(", "f", rows);
+    let (changed, _) = Project::new(&[("m.py", text)]).change(&c).unwrap();
+    assert!(
+        changed["m.py"].contains("def f(q, /, *, key=1):") && changed["m.py"].contains("lambda: key + q"),
+        "{changed:?}"
+    );
+}
+
+#[test]
+#[ignore = "needs rope"]
+fn a_keyword_only_parameter_bound_by_except_in_the_body_is_refused_with_the_reason() {
+    let rename = vec![("*", "", 0), ("limit", "1", 1)];
+    for body in ["    try:\n        pass\n    except Exception as key:\n        pass\n", "    import key\n"] {
+        let text = format!("def f(*, key=1):\n{body}");
+        let e = refused(&[("m.py", &text)], change("m.py", "def f(", "f(", "f", rename.clone()));
+        assert!(e.contains("by hand"), "{e}");
+    }
+}
+
+#[test]
+#[ignore = "needs rope"]
+fn async_definitions_are_rewritten_at_module_level_and_nested_and_methods_are_rewritten_or_refused() {
+    check(
+        &[("m.py", "def outer():\n    async def inner(x, y):\n        return x\n\n    return inner(1, 2)\n")],
+        change("m.py", "async def inner(", "inner(", "inner", vec![("y", "", 1), ("x", "", 0)]),
+        &[("m.py", "def outer():\n    async def inner(y, x):\n        return x\n\n    return inner(2, 1)\n")],
+    );
+    let text = "class K:\n    async def m(self, a, b):\n        return a\n\n    async def go(self):\n        await self.m(1, 2)\n";
+    let c = change("m.py", "async def m(", "m(", "m", vec![("self", "", 0), ("b", "", 2), ("a", "", 1)]);
+    match Project::new(&[("m.py", text)]).change(&c) {
+        Ok((changed, _)) => assert!(changed["m.py"].contains("await self.m(2, 1)"), "{changed:?}"),
+        Err(e) => assert!(e.contains("1.16"), "{e}"),
+    }
+}
+
+#[test]
+#[ignore = "needs rope"]
+fn calls_through_an_import_alias_are_rewritten_with_a_rename_and_a_reorder_in_one_request() {
+    let files = [
+        ("lib.py", "def f(a, b, *, k=3):\n    return a\n"),
+        ("use.py", "from lib import f as g\n\ng(1, 2, k=4)\ng(1, b=2)\n"),
+    ];
+    let c = change("lib.py", "def f(", "f(", "h", vec![("bb", "", 1), ("a", "", 0), ("*", "", 2), ("k", "3", 3)]);
+    let done = Project::new(&files).change_all(&c).unwrap();
+    assert_eq!(done.files["lib.py"], "def h(bb, a, *, k=3):\n    return a\n");
+    assert_eq!(done.files["use.py"], "from lib import h as g\n\ng(2, 1, k=4)\ng(bb=2, a=1)\n");
+    assert!(done.unresolved.is_empty(), "{:?}", done.unresolved);
 }
