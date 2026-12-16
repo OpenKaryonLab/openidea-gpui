@@ -75,6 +75,7 @@ fn a_task_streams_asks_for_approval_reports_a_denial_and_survives_a_reopened_win
     drop((closed, panel));
     // The old workspace is released, and its project closed, before the project opens again.
     cx.run_until_parked();
+    cx.update(|_| {});
     let (handle, ws) = cx.update(|cx| {
         gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| Workspace::new(Some(project), window, cx))
@@ -1188,6 +1189,7 @@ fn interrupted_tasks_are_reported_resumed_and_dismissed(cx: &mut TestAppContext)
     drop((closed, panel));
     // The old workspace is released, and its project closed, before the project opens again.
     cx.run_until_parked();
+    cx.update(|_| {});
     let (handle, ws) = cx.update(|cx| {
         gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| Workspace::new(Some(project), window, cx))
@@ -2310,6 +2312,7 @@ fn quitting_interrupts_a_task_that_has_a_session_schedule(cx: &mut TestAppContex
     drop((closed, panel));
     // The old workspace is released, and its project closed, before the project opens again.
     cx.run_until_parked();
+    cx.update(|_| {});
     let (handle, ws) = cx.update(|cx| {
         gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| Workspace::new(Some(project), window, cx))
