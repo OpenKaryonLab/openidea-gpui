@@ -166,6 +166,18 @@ pub fn ssh_node_debug_command(command: &RemoteCommand, port: u16) -> IdeResult<R
     Ok(RemoteCommand { program: line[0].clone(), args: line[1..].to_vec(), shell_line: None, ..command.clone() })
 }
 
+/// `command` (an SSH target's Go command) under a Delve headless server on the host's loopback
+/// `port`, which the IDE reaches through an SSH forward.
+pub fn ssh_go_debug_command(command: &RemoteCommand, port: u16, install: bool) -> IdeResult<RemoteCommand> {
+    if command.shell_line.is_some() {
+        return Err(IdeError::invalid(
+            "a shell command line can't be debugged on a run target: set Command to go and the package in Arguments",
+        ));
+    }
+    let line = crate::delve::delve_command(&command.program, &command.args, "127.0.0.1", port, install)?;
+    Ok(RemoteCommand { program: line[0].clone(), args: line[1..].to_vec(), shell_line: None, ..command.clone() })
+}
+
 /// The interpreter of an [`ssh_debug_command`] (with its options, or behind `uv run`).
 pub fn debug_interpreter(debug: &RemoteCommand, bootstrap: &str) -> RemoteCommand {
     let end = debug.args.iter().position(|a| a == bootstrap).unwrap_or(debug.args.len());
@@ -338,6 +350,8 @@ fn target_command(
 const KILL_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 struct RemoteRun {
+    /// The project (local folder) it was started for.
+    root: PathBuf,
     info: Mutex<RunInfo>,
     process: Mutex<Option<Arc<RemoteProcess>>>,
     cancel: CancellationToken,
@@ -402,6 +416,7 @@ impl RemoteRuns {
         let info =
             RunInfo { id, config_id: config.id.clone(), name: config.name.clone(), pid: None, running: true, pty };
         let run = Arc::new(RemoteRun {
+            root: start.root.clone(),
             info: Mutex::new(info.clone()),
             process: Mutex::new(None),
             cancel: CancellationToken::new(),
@@ -473,6 +488,20 @@ impl RemoteRuns {
         Ok(())
     }
 
+    /// Stops the running runs of the project at `root` (it is closing); other projects' runs go on.
+    pub fn stop_project(&self, root: &Path, grace: std::time::Duration) {
+        let ids: Vec<RunId> = self
+            .runs
+            .lock()
+            .iter()
+            .filter(|(_, r)| r.root == root && r.info.lock().running)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            let _ = self.stop(id, grace);
+        }
+    }
+
     fn process(&self, id: RunId) -> IdeResult<(Arc<RemoteProcess>, tokio::runtime::Handle)> {
         let run =
             self.runs.lock().get(&id).cloned().ok_or_else(|| IdeError::not_found(format!("no such run: {id}")))?;
@@ -526,6 +555,31 @@ async fn run_remote(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn closing_a_project_stops_its_runs_and_no_others() {
+        let runs = RemoteRuns::new();
+        let add = |id: RunId, root: &str, running: bool| {
+            let info = RunInfo { id, config_id: "c".into(), name: "c".into(), pid: None, running, pty: false };
+            let run = Arc::new(RemoteRun {
+                root: PathBuf::from(root),
+                info: Mutex::new(info),
+                process: Mutex::new(None),
+                cancel: CancellationToken::new(),
+                abandon: CancellationToken::new(),
+                stopping: AtomicBool::new(false),
+                runtime: tokio::runtime::Handle::current(),
+            });
+            runs.runs.lock().insert(id, run.clone());
+            run
+        };
+        let (mine, other, ended) =
+            (add(RunId::next(), "/a", true), add(RunId::next(), "/b", true), add(RunId::next(), "/a", false));
+        runs.stop_project(Path::new("/a"), std::time::Duration::from_secs(1));
+        assert!(mine.cancel.is_cancelled() && mine.stopping.load(Ordering::Acquire));
+        assert!(!other.cancel.is_cancelled(), "a run of another project goes on");
+        assert!(!ended.cancel.is_cancelled());
+    }
 
     #[cfg(unix)]
     fn config(command: &str, args: &[&str], cwd: Option<&str>) -> RunConfig {

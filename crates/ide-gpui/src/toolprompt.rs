@@ -35,7 +35,8 @@ pub fn installable<'a>(tools: &'a [ToolInfo], name: &str, offered: &HashSet<Stri
             && t.status != ToolStatus::Missing
             && t.languages.iter().any(|l| tool.languages.contains(l))
     });
-    (!served || tool.kind == ToolKind::Formatter).then_some(tool)
+    // ESLint adds to the language's server and is reported missing only below an ESLint configuration.
+    (!served || name == "eslint" || tool.kind == ToolKind::Formatter).then_some(tool)
 }
 
 /// The JDK a start error asks for ("jdtls needs JDK 25 or newer"): its version, and whether it is for the language server.
@@ -107,8 +108,9 @@ impl ToolPrompts {
                 let langs =
                     if tool.languages.is_empty() { "these files".to_owned() } else { tool.languages.join(", ") };
                 let how = tool.install_method.clone().unwrap_or_default();
+                let why = if name == "eslint" { "this project has an ESLint configuration, and " } else { "" };
                 let text = format!(
-                    "{} is not installed: code insight for {langs} needs {}. Install it via {how}?",
+                    "{} is not installed: {why}code insight for {langs} needs {}. Install it via {how}?",
                     tool.display_name, tool.command
                 );
                 let this_entity = cx.weak_entity();
@@ -359,12 +361,14 @@ pub type Handler = Rc<dyn Fn(&mut Window, &mut App)>;
 /// What a tool prompt does once the tool is installed.
 type Then = Rc<dyn Fn(&mut crate::workspace::Workspace, &mut Context<crate::workspace::Workspace>)>;
 
-/// The Run configuration of an install command a coverage or profiler plan names.
+/// The Run configuration of an install command a coverage or profiler plan names. `bundle` and `gem` run as a Ruby
+/// configuration, so that launching puts the project's Ruby first (see `apply_to_run_configs`).
 pub fn install_config(tool: &str, command: String, args: Vec<String>, cwd: Option<ide_core::IpcPath>) -> RunConfig {
+    let ruby = matches!(command.as_str(), "bundle" | "gem");
     RunConfig {
         id: format!("install-{tool}"),
         name: format!("Install {tool}"),
-        kind: "shell".into(),
+        kind: if ruby { "ruby" } else { "shell" }.into(),
         command,
         args,
         cwd,
@@ -464,6 +468,14 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_eslint_is_offered_next_to_an_installed_server() {
+        let tools = [tool("eslint", ToolStatus::Missing, &[]), tool("vtsls", ToolStatus::OnPath, &[])];
+        assert!(installable(&tools, "eslint", &HashSet::new()).is_some());
+        let other = [tool("oxlint", ToolStatus::Missing, &[]), tool("vtsls", ToolStatus::OnPath, &[])];
+        assert!(installable(&other, "oxlint", &HashSet::new()).is_none());
+    }
+
+    #[test]
     fn gradle_failures_a_jdk_fixes_are_recognised() {
         assert!(gradle_jdk_failure("jdtls: Can't use Java 25.0.5.1 and Gradle 8.10 to import Gradle project gshop"));
         assert!(gradle_jdk_failure("Cannot run: Unable to locate a Java Runtime"));
@@ -478,5 +490,25 @@ mod tests {
         assert_eq!(jdk_need("jdtls needs JDK 25 or newer to run (found JDK 8, 17)"), Some((25, true)));
         assert_eq!(jdk_need("This project targets Java 21: it needs JDK 21 or newer (found 17)."), Some((21, false)));
         assert_eq!(jdk_need("gopls was not found on PATH"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_bundle_install_runs_with_the_project_ruby() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("ruby-4.0/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for name in ["ruby", "bundle"] {
+            std::fs::write(bin.join(name), "#!/bin/sh\n").unwrap();
+        }
+        let mut settings = ide_core::settings::Settings::default();
+        settings.languages.ruby.interpreter = bin.join("ruby").to_string_lossy().into_owned();
+        let args = ["add", "simplecov"].map(String::from).to_vec();
+        let mut config = install_config("simplecov", "bundle".into(), args, None);
+        ide_sdk::apply::apply_to_run_configs(std::slice::from_mut(&mut config), tmp.path(), &settings);
+        assert_eq!(config.command, bin.join("bundle").to_string_lossy());
+        assert!(config.env["PATH"].starts_with(&*bin.to_string_lossy()), "{:?}", config.env);
+        let pip = install_config("coverage", "python3".into(), vec![], None);
+        assert_eq!(pip.kind, "shell");
     }
 }

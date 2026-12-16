@@ -342,7 +342,7 @@ static CRITERION_STEP: LazyLock<Regex> =
 static CRITERION_TIME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\S.*?)?\s+time:\s+\[.+\]").unwrap());
 static FAILURE_HEADER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^---- (.+?) (?:stdout|stderr) ----$").unwrap());
 static PANIC: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"panicked at (?:'.*', |".*", )?([^\s:'"][^:'"]*):(\d+):(\d+)"#).unwrap());
+    LazyLock::new(|| Regex::new(r#"panicked at (?:'.*', |".*", )?(\S.*?):(\d+):(\d+)"#).unwrap());
 static SUMMARY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"^test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;.*?(?:finished in ([\d.]+s))?$",
@@ -538,6 +538,8 @@ pub fn framework_of(config: &RunConfig) -> Option<Framework> {
     }
     match config.kind.as_str() {
         "cargo" => return Some(Framework::Cargo),
+        // A `rustc --test` binary prints libtest's output, as `cargo test` relays it.
+        "rustc" => return config.is_test.then_some(Framework::Cargo),
         "npm" | "deno" | "bun" => return Some(Framework::Js),
         "pytest" => return Some(Framework::Pytest),
         "go" => return Some(Framework::Go),
@@ -637,6 +639,7 @@ const GRADLE_VALUE_FLAGS: &[&str] = &["--tests", "-x", "--exclude-task", "-p", "
 /// Whether a run's output has tests this module can read.
 pub fn recognised(config: &RunConfig) -> bool {
     match framework_of(config) {
+        Some(Framework::Cargo) if config.kind == "rustc" => true,
         Some(Framework::Cargo) => {
             let cmd = std::iter::once(config.command.as_str()).chain(config.args.iter().map(String::as_str));
             cmd.into_iter().any(|a| matches!(a, "test" | "nextest" | "t" | "bench"))
@@ -2253,7 +2256,19 @@ fn cargo_parts(config: &RunConfig) -> (Vec<String>, Vec<String>) {
     }
 }
 
+/// A `rustc --test` binary runs the failed tests by name: its output has no `Running` line, so a path is the name.
+fn rerun_rustc(config: &RunConfig, failed: &[&Vec<String>]) -> Option<RunConfig> {
+    let mut names: Vec<String> = failed.iter().map(|p| p.join("::")).collect();
+    names.sort();
+    names.dedup();
+    let args: Vec<String> = names.into_iter().chain(["--exact".to_owned()]).collect();
+    (args.len() > 1).then(|| RunConfig { args, ..config.clone() })
+}
+
 fn rerun_cargo(config: &RunConfig, failed: Vec<&Vec<String>>) -> Option<RunConfig> {
+    if config.kind == "rustc" {
+        return rerun_rustc(config, &failed);
+    }
     let doctests: Vec<String> = unique(failed.iter().filter(|p| is_doctest(p)).map(|p| doctest_filter(p)));
     let mut names: Vec<String> = failed
         .iter()
@@ -3103,6 +3118,41 @@ mod tests {
         let again = rerun_failed(&config, &run(OUTPUT).failed_paths()).unwrap();
         assert_eq!(again.args, ["test", "--", "--nocapture", "math::fails", "--exact"]);
         assert_eq!(format_duration(1250.), "1.25 s");
+    }
+
+    #[test]
+    fn a_panic_location_may_have_a_drive_spaces_and_quotes_in_its_path() {
+        for (line, path) in [
+            ("thread 'm' panicked at src/math.rs:12:5:", "src/math.rs"),
+            (r"thread 'm' panicked at C:\my src\a.rs:3:5:", r"C:\my src\a.rs"),
+            ("thread 'm' (7) panicked at /tmp/it's here/x.rs:9:1:", "/tmp/it's here/x.rs"),
+            ("thread 'main' panicked at 'boom: 1:2:3', src/main.rs:3:5", "src/main.rs"),
+            ("thread 'main' panicked at \"a\", src/lib.rs:4:2", "src/lib.rs"),
+        ] {
+            let m = PANIC.captures(line).unwrap_or_else(|| panic!("{line}"));
+            assert_eq!(&m[1], path, "{line}");
+        }
+        assert_eq!(&PANIC.captures("panicked at /a b/c.rs:3:5:").unwrap()[3], "5");
+    }
+
+    #[test]
+    fn a_rustc_test_build_reads_libtest_output_and_reruns_the_failed_names_exactly() {
+        let mut config = cfg("rustc", "/run/hello-1", &["--exact"]);
+        assert_eq!((framework_of(&config), recognised(&config)), (Some(Framework::Cargo), true));
+        let r = parse(
+            &config,
+            "running 3 tests\ntest tests::a ... ok\ntest tests::b ... FAILED\ntest c ... FAILED\n\nfailures:\n",
+        );
+        assert_eq!(r.counts(), Counts { passed: 1, failed: 2, skipped: 0, running: 0 });
+        let failed = r.failed_paths();
+        assert!(failed.contains(&vec!["tests".to_owned(), "b".to_owned()]) && failed.contains(&vec!["c".to_owned()]));
+        assert_eq!(failed.len(), 2);
+        let again = rerun_failed(&config, &failed).unwrap();
+        assert_eq!((again.kind.as_str(), again.command.as_str()), ("rustc", "/run/hello-1"));
+        assert_eq!(again.args, ["c", "tests::b", "--exact"]);
+        assert!(rerun_failed(&config, &[]).is_none());
+        config.is_test = false;
+        assert_eq!((framework_of(&config), recognised(&config)), (None, false), "a program, not tests");
     }
 
     #[test]

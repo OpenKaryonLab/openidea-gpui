@@ -2428,6 +2428,22 @@ pub fn lsp_resend_diagnostics(host: &Host, window: &str) -> IdeResult<()> {
     Ok(())
 }
 
+/// What the LSP Console shows for one server: method names, times and outcomes, never contents.
+#[command(trust = always)]
+pub fn lsp_trace(host: &Host, window: &str, server: ServerId) -> IdeResult<ide_lsp::trace::LspTrace> {
+    host.project(window)?.lsp.trace(server)
+}
+
+#[command(trust = trusted)]
+pub fn lsp_set_trace(host: &Host, window: &str, server: ServerId, enabled: bool) -> IdeResult<()> {
+    host.project(window)?.lsp.set_trace(server, enabled)
+}
+
+#[command(trust = trusted)]
+pub fn lsp_clear_trace(host: &Host, window: &str, server: ServerId) -> IdeResult<()> {
+    host.project(window)?.lsp.clear_trace(server)
+}
+
 #[command(trust = trusted)]
 pub async fn lsp_restart(host: &Host, window: &str, server: ServerId) -> IdeResult<()> {
     let project = host.project(window)?;
@@ -3713,6 +3729,9 @@ ide_command::domain!(
     lsp_stop,
     lsp_semantic_tokens,
     lsp_servers,
+    lsp_trace,
+    lsp_set_trace,
+    lsp_clear_trace,
     lsp_document_servers,
     lsp_signature_help,
     lsp_signature_info,

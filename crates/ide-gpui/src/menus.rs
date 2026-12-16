@@ -163,6 +163,7 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
             crate::templates::SurroundWith,
             crate::templates::SurroundWithLiveTemplate,
             OptimizeImports,
+            RearrangeCode,
             crate::actions::RemoveUnusedImports,
             crate::actions::AddMissingImports,
             crate::actions::FixAllProblems,
@@ -207,6 +208,9 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
     on!(true, crate::pypackages::ShowPythonPackages, |this, window, cx| {
         this.open_tool(ToolId::PythonPackages, window, cx)
     });
+    on!(project.is_some(), crate::npmscripts::ShowNpmScripts, |this, window, cx| {
+        this.open_tool(ToolId::NpmScripts, window, cx)
+    });
     on!(project.is_some(), crate::pyconsole::ShowPythonConsole, |this, window, cx| {
         this.open_tool(ToolId::PythonConsole, window, cx)
     });
@@ -220,6 +224,14 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
     on!(ws.active_editor(cx).is_some(), crate::irb::ExecuteSelectionInIrbConsole, |this, _, cx| {
         crate::irb::execute_selection(this, cx)
     });
+    on!(true, crate::lspconsole::ViewLspConsole, |this, window, cx| this.open_tool(ToolId::LspConsole, window, cx));
+    on!(true, crate::lspconsole::ToggleTrace, |this, _, cx| {
+        this.lsp_console().update(cx, |p, cx| {
+            let on = !p.tracing();
+            p.set_tracing(on, cx)
+        })
+    });
+    on!(true, crate::lspconsole::ClearTrace, |this, _, cx| this.lsp_console().update(cx, |p, cx| p.clear(cx)));
     on!(true, ViewLogcat, |this, window, cx| this.open_tool(ToolId::Logcat, window, cx));
     on!(true, ViewBookmarks, |this, window, cx| this.open_tool(ToolId::Bookmarks, window, cx));
     let editing = ws.active_editor(cx).is_some();
@@ -572,6 +584,9 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
     on!(project == Some(true), crate::detekt::AddToDetektBaseline, |this, window, cx| {
         this.add_to_detekt_baseline(window, cx)
     });
+    on!(project == Some(true), crate::structural::GoVetProject, |this, window, cx| {
+        crate::structural::show(this, crate::structural::Mode::GoVet, window, cx)
+    });
     on!(project == Some(true), crate::golang::GoGeneratePackage, |this, _, cx| {
         this.go_generate(crate::golang::Scope::Package, cx)
     });
@@ -585,6 +600,10 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
         )*};
     }
     go_module!(GoModTidy Tidy, GoModDownload Download, GoModVendor Vendor, GoWorkSync Sync, GoWorkUse Use);
+    on!(project.is_some(), crate::golang::GoModGet, |this, window, cx| {
+        let path = this.active_editor(cx).map(|v| v.read(cx).path.clone());
+        this.add_go_module(path, window, cx)
+    });
     on!(true, RecentChanges, |this, window, cx| this.show_recent_changes(window, cx));
     on!(true, crate::viewopts::IncreaseFontSize, |this, _, cx| this.zoom_editors(1, cx));
     on!(true, crate::viewopts::DecreaseFontSize, |this, _, cx| this.zoom_editors(-1, cx));
@@ -649,12 +668,14 @@ fn tools() -> Vec<MenuItem> {
         MenuItem::action("Remote Host", crate::deploy::BrowseRemoteHost),
         MenuItem::action("Jupyter Variables", crate::notebook::ShowJupyterVariables),
         MenuItem::action("Agent", crate::agent::ShowAgent),
+        MenuItem::action("npm Scripts", crate::npmscripts::ShowNpmScripts),
         MenuItem::action("Python Packages", crate::pypackages::ShowPythonPackages),
         MenuItem::action("Python Console", crate::pyconsole::ShowPythonConsole),
         MenuItem::action("Plots", crate::plots::ShowPlots),
         MenuItem::action("GitHub Actions", ViewGitHubActions),
         MenuItem::action("Pull Requests", ViewPullRequests),
         MenuItem::action("Logcat", ViewLogcat),
+        MenuItem::action("LSP Console", crate::lspconsole::ViewLspConsole),
         MenuItem::action("Structure", ViewStructure),
         MenuItem::action("Bookmarks", ViewBookmarks),
         MenuItem::action("Find in Files", FindInFiles),
@@ -832,6 +853,7 @@ pub fn menus() -> Vec<Menu> {
             vec![
                 MenuItem::action("New Project\u{2026}", crate::newproject::NewProject),
                 MenuItem::action("New Python Project\u{2026}", crate::newpyproject::NewPythonProject),
+                MenuItem::action("New Cargo Crate\u{2026}", crate::newcrate::NewCargoCrate),
                 MenuItem::action("New Window", NewWindow),
                 MenuItem::action("New Scratch File\u{2026}", crate::scratch::NewScratchFile),
                 MenuItem::action("Open Folder\u{2026}", OpenFolder),
@@ -928,12 +950,16 @@ pub fn menus() -> Vec<Menu> {
             "Code",
             vec![
                 MenuItem::action("Rename\u{2026}", RenameSymbol),
+                MenuItem::action("Extract Interface\u{2026}", crate::lsp::RefactorInterface),
+                MenuItem::action("Extract Superclass\u{2026}", crate::lsp::RefactorSuperclass),
                 MenuItem::action("Reformat Code", FormatDocument),
                 MenuItem::action("Reformat Changed Text", ReformatChangedText),
                 MenuItem::action("Reformat with Prettier", crate::actions::ReformatWithPrettier),
                 MenuItem::action("Optimize Imports", OptimizeImports),
+                MenuItem::action("Rearrange Code", RearrangeCode),
                 MenuItem::action("Code Cleanup", crate::inspect::CodeCleanup),
                 MenuItem::action("Run golangci-lint", crate::golint::RunGolangciLint),
+                MenuItem::action("Check Project with go vet", crate::structural::GoVetProject),
                 MenuItem::action("Remove Unused Imports", crate::actions::RemoveUnusedImports),
                 MenuItem::action("Add Missing Imports", crate::actions::AddMissingImports),
                 MenuItem::action("Fix All Problems in File", crate::actions::FixAllProblems),
@@ -1020,6 +1046,7 @@ pub fn menus() -> Vec<Menu> {
             vec![
                 MenuItem::action("HTTP Client: Select Environment\u{2026}", crate::httpclient::SelectHttpEnvironment),
                 MenuItem::action("HTTP Client: Show History\u{2026}", crate::httpclient::ShowHttpHistory),
+                MenuItem::action("Show Publish Order", crate::cargo::ShowPublishOrder),
                 MenuItem::separator(),
                 MenuItem::Submenu(Menu {
                     name: "Deployment".into(),
@@ -1034,6 +1061,7 @@ pub fn menus() -> Vec<Menu> {
                 }),
                 MenuItem::separator(),
                 MenuItem::action("External Tools\u{2026}", crate::exttools::ExternalTools),
+                MenuItem::action("Explain npm Versions", crate::npmversionsview::ExplainNpmVersions),
                 MenuItem::separator(),
                 MenuItem::action("Plugins\u{2026}", crate::plugins::ShowPlugins),
                 MenuItem::action("Install Plugin from Disk\u{2026}", crate::plugins::InstallPluginFromDisk),

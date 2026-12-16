@@ -236,7 +236,7 @@ async fn rearrange_returns_utf16_edits_that_put_methods_in_order() {
     let text = "class Board:\n    def 移动(self):\n        return '→'\n\n    def __init__(self):\n        self.名前 = 1  # 初始化\n";
     std::fs::write(&path, text).unwrap();
     let doc = f.open(&path).await.id;
-    let edits = doc_rearrange(&f.host, "main", doc).await.unwrap();
+    let edits = doc_rearrange(&f.host, "main", doc).await.unwrap().edits;
     let mut rearranged = ide_text::Document::new(text);
     rearranged.apply_edits(&edits).unwrap();
     assert_eq!(
@@ -246,10 +246,66 @@ async fn rearrange_returns_utf16_edits_that_put_methods_in_order() {
     // Already in order, or broken: nothing to do.
     std::fs::write(&path, rearranged.text()).unwrap();
     f.sync().await;
-    assert!(doc_rearrange(&f.host, "main", doc).await.unwrap().is_empty());
+    assert!(doc_rearrange(&f.host, "main", doc).await.unwrap().edits.is_empty());
     std::fs::write(&path, "class A:\n    def b(self\n    def __init__(self): ...\n").unwrap();
     f.sync().await;
-    assert!(doc_rearrange(&f.host, "main", doc).await.unwrap().is_empty());
+    assert!(doc_rearrange(&f.host, "main", doc).await.unwrap().edits.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rearrange_puts_typescript_class_methods_in_order() {
+    let f = Fixture::new();
+    let path = f.project.root.join("board.ts");
+    let text = "class Board {\n  move(): string { return '→'; }\n\n  constructor(readonly 名前: string) {}\n}\n";
+    std::fs::write(&path, text).unwrap();
+    let doc = f.open(&path).await.id;
+    let found = doc_rearrange(&f.host, "main", doc).await.unwrap();
+    assert_eq!(found.moves.len(), 2);
+    let edits = found.edits;
+    let mut rearranged = ide_text::Document::new(text);
+    rearranged.apply_edits(&edits).unwrap();
+    assert_eq!(
+        rearranged.text(),
+        "class Board {\n  constructor(readonly 名前: string) {}\n\n  move(): string { return '→'; }\n}\n"
+    );
+    std::fs::write(&path, rearranged.text()).unwrap();
+    f.sync().await;
+    assert!(doc_rearrange(&f.host, "main", doc).await.unwrap().edits.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn outline_of_a_test_file_shows_suites_and_tests_and_follows_edits() {
+    let f = Fixture::new();
+    let path = f.project.root.join("cart.test.ts");
+    let suites = "describe(\"Cart\", () => {\n  it(\"adds\", () => {});\n});\n\
+                  describe.skip(\"Wishlist\", () => {\n  it(\"adds\", () => {});\n});\n";
+    use ide_core::SymbolKind::{Test, TestSuite};
+    std::fs::write(&path, suites).unwrap();
+    let doc = f.open(&path).await.id;
+    let shape = |items: &[ide_core::OutlineItem]| {
+        items
+            .iter()
+            .map(|s| {
+                let tests: Vec<_> =
+                    s.children.iter().map(|t| (t.kind, t.name.clone(), t.selection_range.start.line)).collect();
+                (s.kind, s.name.clone(), s.detail.clone(), s.selection_range.start.line, tests)
+            })
+            .collect::<Vec<_>>()
+    };
+    let outline = doc_outline(&f.host, "main", doc).await.unwrap();
+    assert_eq!(
+        shape(&outline),
+        [
+            (TestSuite, "Cart".to_owned(), None, 0, vec![(Test, "adds".to_owned(), 1)]),
+            (TestSuite, "Wishlist".to_owned(), Some(".skip".to_owned()), 3, vec![(Test, "adds".to_owned(), 4)]),
+        ]
+    );
+    std::fs::write(&path, format!("it(\"first\", () => {{}});\n{suites}")).unwrap();
+    f.sync().await;
+    let outline = doc_outline(&f.host, "main", doc).await.unwrap();
+    let lines: Vec<_> = outline.iter().map(|s| (s.name.as_str(), s.selection_range.start.line)).collect();
+    assert_eq!(lines, [("first", 0), ("Cart", 1), ("Wishlist", 4)]);
+    assert_eq!(outline[2].children[0].selection_range.start.line, 5);
 }
 
 const MAPPINGS_CHANGED: &str = "editor.encodings.mappings";

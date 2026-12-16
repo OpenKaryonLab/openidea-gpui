@@ -1442,19 +1442,32 @@ pub fn android_display(q: &Params) -> String {
     )
 }
 
-/// A file of the run cache named after `file` and its path's hash, so equal names in two folders do not meet.
-fn compiled(file: &str, ext: &str) -> String {
+/// A file of the run cache named after `file` and its path's hash, so equal names in two folders do not meet; `salt`
+/// keeps two outputs of one file apart.
+fn compiled(file: &str, salt: &str, ext: &str) -> String {
     use std::hash::{Hash as _, Hasher as _};
     let stem = std::path::Path::new(file).file_stem().map_or("main".into(), |s| s.to_string_lossy());
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     file.hash(&mut hasher);
+    if !salt.is_empty() {
+        salt.hash(&mut hasher);
+    }
     let name = format!("{stem}-{:08x}{ext}", hasher.finish() as u32);
     ide_sdk::locate::compile_dir().join(name).to_string_lossy().into_owned()
 }
 
+fn exe() -> &'static str {
+    if cfg!(windows) { ".exe" } else { "" }
+}
+
 /// The binary a C/C++ Single File configuration compiles `file` into, in the run cache (web: `compiled`).
 pub fn cc_output(file: &str) -> String {
-    compiled(file, if cfg!(windows) { ".exe" } else { "" })
+    compiled(file, "", exe())
+}
+
+/// The binary a Rust Single File configuration compiles `file` into: the test build and the program differ.
+pub fn rustc_output(file: &str, test: bool) -> String {
+    compiled(file, if test { "test" } else { "" }, exe())
 }
 
 /// The shell line that compiles a C/C++ Single File configuration: its before launch step.
@@ -1518,6 +1531,7 @@ fn sh_arg(word: &str, strict: bool) -> String {
 fn step_lines(id: &str, q: &Params) -> Vec<String> {
     let words = match id {
         "cc" => cc_words(q),
+        "rustc" => rustc_words(q, None, None),
         "kotlin-file" => kotlin_words(q).unwrap_or_default(),
         _ => return Vec::new(),
     };
@@ -1531,7 +1545,7 @@ fn step_lines(id: &str, q: &Params) -> Vec<String> {
 
 /// The jar a Kotlin File configuration compiles the `.kt` file `file` into, in the run cache.
 fn kotlin_jar(file: &str) -> String {
-    compiled(file, ".jar")
+    compiled(file, "", ".jar")
 }
 
 fn kotlin_compiler(q: &Params) -> &str {
@@ -1553,6 +1567,7 @@ fn kotlin_line(q: &Params, windows: bool) -> Option<String> {
 fn build_step(id: &str, q: &Params, windows: bool) -> Option<String> {
     match id {
         "cc" => Some(cc_line(q, windows)),
+        "rustc" => Some(compile_line(&rustc_words(q, None, None), windows, false)),
         "kotlin-file" => kotlin_line(q, windows),
         _ => None,
     }
@@ -1587,6 +1602,112 @@ pub fn kotlin_unavailable(config: &RunConfig, root: &std::path::Path) -> Option<
              or set Kotlin compiler in the run configuration."
         )
     })
+}
+
+/// The crate name `rustc` is given for `file`: its stem with every character a crate name cannot have replaced.
+fn crate_name(file: &str) -> String {
+    let stem = std::path::Path::new(file).file_stem().map_or("main".into(), |s| s.to_string_lossy());
+    let name: String = stem.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+    if name.is_empty() || name.starts_with(|c: char| c.is_ascii_digit()) { format!("_{name}") } else { name }
+}
+
+/// The words of the compile step of a Rust Single File configuration, into `out` (the launch's own folder; the preview
+/// path of [`rustc_output`] when none). `compiler` stands for the form's empty compiler (the project's `rustc`).
+fn rustc_words(q: &Params, compiler: Option<&str>, out: Option<&str>) -> Vec<Word> {
+    let (file, test) = (p(q, "file").trim(), p(q, "test") == "true");
+    let compiler = match p(q, "compiler").trim() {
+        "" => compiler.unwrap_or("rustc"),
+        compiler => compiler,
+    };
+    let flags = words(q, "flags");
+    let named = flags.iter().any(|f| f == "--crate-name" || f.starts_with("--crate-name="));
+    let lax = |w: String| (w, false);
+    let strict = |w: String| (w, true);
+    [
+        vec![lax(compiler.to_owned()), lax("-g".to_owned())],
+        if test { vec![lax("--test".to_owned())] } else { Vec::new() },
+        if named { Vec::new() } else { vec![lax("--crate-name".to_owned()), strict(crate_name(file))] },
+        flags.into_iter().map(lax).collect(),
+        vec![
+            lax("-o".to_owned()),
+            strict(out.map_or_else(|| rustc_output(file, test), str::to_owned)),
+            strict(file.to_owned()),
+        ],
+    ]
+    .concat()
+}
+
+pub fn rustc_build_line(q: &Params) -> String {
+    compile_line(&rustc_words(q, None, None), cfg!(windows), false)
+}
+
+/// The compile step a Rust Single File configuration runs for its saved `target`: the saved line, with `compiler`
+/// (the project's `rustc`) where the form names none and `out` as the output. On Windows a step saved as the `sh`
+/// line is the cmd one.
+pub fn rustc_step(q: &Params, target: &str, compiler: Option<&str>, out: &str) -> String {
+    rustc_step_for(q, target, compiler, out, cfg!(windows))
+}
+
+/// Whether `target` is the compile step this configuration saves, the only one whose output goes to the launch's folder.
+pub fn rustc_compiles(q: &Params, target: &str) -> bool {
+    rustc_compiles_for(q, target)
+}
+
+fn rustc_compiles_for(q: &Params, target: &str) -> bool {
+    step_lines("rustc", q).iter().any(|l| l == target)
+}
+
+fn rustc_step_for(q: &Params, target: &str, compiler: Option<&str>, out: &str, windows: bool) -> String {
+    if rustc_compiles_for(q, target) {
+        compile_line(&rustc_words(q, compiler, Some(out)), windows, false)
+    } else {
+        target.to_owned()
+    }
+}
+
+/// The folder one launch of a Rust Single File configuration compiles into, in the run cache. It is removed when
+/// dropped: after the run or debug session ended, or when the launch was refused, failed or cancelled.
+pub struct RunDir(std::path::PathBuf);
+
+const RUN_DIR: &str = "rustc-run-";
+
+impl RunDir {
+    /// A new folder; the folders of this kind a crash or a quit left over a day ago are removed first.
+    pub fn create() -> std::io::Result<RunDir> {
+        static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let base = ide_sdk::locate::compile_dir();
+        std::fs::create_dir_all(&base)?;
+        let day = std::time::Duration::from_secs(24 * 60 * 60);
+        for entry in std::fs::read_dir(&base)?.flatten() {
+            let old = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let owner = name.strip_prefix(RUN_DIR).and_then(|r| r.split('-').next()?.parse::<u32>().ok());
+            if owner.is_some_and(|pid| !ide_core::process::process_alive(pid)) && old.is_some_and(|age| age > day) {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+        let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = base.join(format!("{RUN_DIR}{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir(&path)?;
+        Ok(RunDir(path))
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+
+    /// The binary `file` compiles into here.
+    pub fn binary(&self, file: &str) -> String {
+        let ext = if cfg!(windows) { ".exe" } else { "" };
+        self.0.join(format!("{}{ext}", crate_name(file))).to_string_lossy().into_owned()
+    }
+}
+
+impl Drop for RunDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 /// The compile step a C/C++ Single File configuration runs for its saved `target`. On Windows a step saved before
@@ -1688,6 +1809,23 @@ static KOTLIN_FILE: Type = Type {
         let head = vec!["-cp".to_owned(), kotlin_jar(file), p(q, "mainClass").trim().to_owned()];
         line("java", [head, args].concat())
     },
+    // Only the IDE makes these, always with their params.
+    from: |_| None,
+};
+
+static RUSTC: Type = Type {
+    id: "rustc",
+    label: "Rust Single File",
+    owns_cwd: false,
+    defaults: &[("flags", "--edition 2024")],
+    fields: &[
+        req("file", "Source file"),
+        f("compiler", "Compiler"),
+        f("flags", "Compiler flags"),
+        f("programArgs", "Program arguments"),
+        check("test", "Build the tests (--test)"),
+    ],
+    line: |q| line(rustc_output(p(q, "file").trim(), p(q, "test") == "true"), words(q, "programArgs")),
     // Only the IDE makes these, always with their params.
     from: |_| None,
 };
@@ -1836,7 +1974,7 @@ static XCODE: Type = Type {
     },
 };
 
-pub static TYPES: [&Type; 26 + cfg!(target_os = "macos") as usize] = [
+pub static TYPES: [&Type; 27 + cfg!(target_os = "macos") as usize] = [
     #[cfg(target_os = "macos")]
     &XCODE,
     &SHELL,
@@ -1859,6 +1997,7 @@ pub static TYPES: [&Type; 26 + cfg!(target_os = "macos") as usize] = [
     &FLUTTER,
     &CC,
     &KOTLIN_FILE,
+    &RUSTC,
     &CMAKE_APPLICATION,
     &MESON_APPLICATION,
     &MAKE,
@@ -1907,7 +2046,7 @@ impl Type {
     /// `config` with `params` and the command line they produce.
     pub fn apply(&self, mut config: RunConfig, params: Params) -> RunConfig {
         let line = (self.line)(&params);
-        if matches!(self.id, "cc" | "kotlin-file") {
+        if matches!(self.id, "cc" | "rustc" | "kotlin-file") {
             // The compile step follows the file, compiler and flags; one saved with older quoting, or as the `sh`
             // line on Windows, goes too.
             let old = step_lines(self.id, &config.extras.params);
@@ -1935,6 +2074,9 @@ impl Type {
         config.extras.params = params;
         if self.id == "junit" {
             config.is_test = true;
+        }
+        if self.id == "rustc" {
+            config.is_test = p(&config.extras.params, "test") == "true";
         }
         if self.id == "cargo" {
             let q = &config.extras.params;
@@ -2249,6 +2391,145 @@ mod tests {
         assert_eq!(cc_step_for(&q, &cc_line(&q, false), true), line);
         assert_eq!(cc_step_for(&q, &cc_line(&q, false), false), cc_line(&q, false));
         assert_eq!(cc_step_for(&q, "make hello", true), "make hello");
+    }
+
+    fn rustc_test_line(q: &Params, windows: bool) -> String {
+        compile_line(&rustc_words(q, None, None), windows, false)
+    }
+
+    #[test]
+    fn a_path_is_quoted_the_same_in_the_rust_c_and_kotlin_steps() {
+        let file = "/p/R&D/a b/x.c";
+        let rs: Params = [("file", "/p/R&D/a b/x.rs")].iter().map(|(k, v)| ((*k).into(), (*v).into())).collect();
+        let c: Params = [("file", file)].iter().map(|(k, v)| ((*k).into(), (*v).into())).collect();
+        let kt: Params = [("file", "/p/R&D/a b/x.kt")].iter().map(|(k, v)| ((*k).into(), (*v).into())).collect();
+        for (id, q, quoted) in
+            [("rustc", &rs, "'/p/R&D/a b/x.rs'"), ("cc", &c, "'/p/R&D/a b/x.c'"), ("kotlin-file", &kt, "'/p/R&D/a b/x.kt'")]
+        {
+            let line = build_step(id, q, false).unwrap();
+            assert!(line.contains(quoted), "{id}: {line}");
+            assert!(step_lines(id, q).contains(&line), "{id}");
+        }
+    }
+
+    fn rustc_params(file: &str, test: bool) -> Params {
+        [("file", file), ("flags", "--edition 2024"), ("test", if test { "true" } else { "" })]
+            .iter()
+            .map(|(k, v)| ((*k).into(), (*v).into()))
+            .collect()
+    }
+
+    #[test]
+    fn a_rust_single_file_runs_its_binary_after_a_compile_step() {
+        let file = "/p/my dir/hello.rs";
+        let q = rustc_params(file, false);
+        let rc = RUSTC.apply(config("rustc", "", &[]), q.clone());
+        let output = rustc_output(file, false);
+        assert_eq!((rc.command.as_str(), rc.is_test), (output.as_str(), false), "the preview path");
+        assert_ne!(output, rustc_output(file, true));
+        assert_ne!(output, rustc_output("/p/other.rs", false));
+        let step = &rc.extras.before_launch[0];
+        assert_eq!(step.kind, "command");
+        let (out, src) = (sh_arg(&output, true), sh_arg(file, true));
+        let sh = rustc_test_line(&q, false);
+        assert!(sh.starts_with("mkdir -p "), "{sh}");
+        assert!(sh.ends_with(&format!(" && rustc -g --crate-name hello --edition 2024 -o {out} {src}")), "{sh}");
+        assert_eq!(RUSTC.form_params(&rc).unwrap(), q);
+
+        let test = RUSTC.apply(config("rustc", "", &[]), rustc_params(file, true));
+        assert!(test.is_test && test.command == rustc_output(file, true));
+        assert!(test.extras.before_launch[0].target.contains(" -g --test --crate-name hello --edition 2024 -o "));
+
+        let mut changed = q;
+        changed.insert("flags".into(), "-O --crate-name mine".into());
+        changed.insert("programArgs".into(), "a 'b c'".into());
+        let again = RUSTC.apply(rc, changed);
+        assert_eq!(again.extras.before_launch.len(), 1, "the compile step was replaced");
+        assert!(again.extras.before_launch[0].target.contains(" -g -O --crate-name mine -o "));
+        assert_eq!(again.args, ["a", "b c"]);
+    }
+
+    #[test]
+    fn the_crate_name_of_a_source_file_is_always_valid() {
+        for (file, name) in [
+            ("/p/hello.rs", "hello"),
+            ("/p/my file.rs", "my_file"),
+            ("/p/a.b.rs", "a_b"),
+            ("/p/2fast.rs", "_2fast"),
+            ("/p/my-tool.rs", "my_tool"),
+        ] {
+            assert_eq!(crate_name(file), name);
+        }
+        let q = rustc_params("/p/my file.rs", false);
+        assert!(rustc_test_line(&q, false).contains(" --crate-name my_file "));
+    }
+
+    #[test]
+    fn the_rust_compile_step_is_a_cmd_line_on_windows_and_uses_the_project_rustc() {
+        let file = r"C:\my src\hello.rs";
+        let q = rustc_params(file, false);
+        let line = rustc_test_line(&q, true);
+        assert!(line.starts_with("(if not exist ") && !line.contains("mkdir -p"), "{line}");
+        let name = crate_name(file);
+        assert!(line.contains(&format!(") && rustc -g --crate-name {name} --edition 2024 -o ")), "{line}");
+        assert!(line.ends_with(&format!(" ^\"{file}^\"")), "{line}");
+        let saved = rustc_test_line(&q, false);
+        let plain = rustc_step_for(&q, &saved, None, r"C:\run\hello.exe", true);
+        assert!(plain.contains(r" -o C:\run\hello.exe "), "{plain}");
+        let own = rustc_step_for(&q, &line, Some(r"C:\tool chain\bin\rustc.exe"), r"C:\run\hello.exe", true);
+        assert!(own.contains(") && \"C:\\tool chain\\bin\\rustc.exe\" -g "), "{own}");
+        assert!(own.contains(r" -o C:\run\hello.exe "), "{own}");
+        let sh = rustc_step_for(&q, &saved, Some("/tc/bin/rustc"), "/run/hello", false);
+        assert!(sh.contains(" && /tc/bin/rustc -g ") && sh.contains(" -o /run/hello "), "{sh}");
+        assert_eq!(rustc_step_for(&q, "make hello", Some("/tc/bin/rustc"), "/run/hello", false), "make hello");
+        let mut own_compiler = q;
+        own_compiler.insert("compiler".into(), "/mine/rustc".into());
+        let saved = rustc_test_line(&own_compiler, false);
+        let line = rustc_step_for(&own_compiler, &saved, Some("/tc/bin/rustc"), "/run/hello", false);
+        assert!(line.contains(" && /mine/rustc -g ") && !line.contains("/tc/"), "{line}");
+    }
+
+    #[test]
+    fn only_the_saved_compile_step_is_ours() {
+        let q = rustc_params("/p/hello.rs", false);
+        assert!(rustc_compiles_for(&q, &rustc_test_line(&q, false)));
+        assert!(!rustc_compiles_for(&q, "make hello"));
+        assert!(!rustc_compiles_for(&q, &rustc_test_line(&rustc_params("/p/other.rs", false), false)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_sweep_keeps_the_folder_of_a_live_owner() {
+        let base = ide_sdk::locate::compile_dir();
+        std::fs::create_dir_all(&base).unwrap();
+        let mine = base.join(format!("{RUN_DIR}{}-900000", std::process::id()));
+        let gone = base.join(format!("{RUN_DIR}4000000000-1"));
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 24 * 60 * 60);
+        for dir in [&mine, &gone] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::File::open(dir).unwrap().set_modified(old).unwrap();
+        }
+        drop(RunDir::create().unwrap());
+        let (kept, removed) = (mine.exists(), !gone.exists());
+        let _ = std::fs::remove_dir_all(&mine);
+        let _ = std::fs::remove_dir_all(&gone);
+        assert!(kept && removed);
+    }
+
+    #[test]
+    fn each_launch_of_a_rust_single_file_has_a_folder_that_goes_with_its_guard() {
+        let (a, b) = (RunDir::create().unwrap(), RunDir::create().unwrap());
+        assert_ne!(a.path(), b.path());
+        assert!(a.path().starts_with(ide_sdk::locate::compile_dir()));
+        let binary = a.binary("/p/my file.rs");
+        assert!(binary.ends_with(if cfg!(windows) { "my_file.exe" } else { "my_file" }), "{binary}");
+        std::fs::write(&binary, "").unwrap();
+        std::fs::create_dir(a.path().join("x.dSYM")).unwrap();
+        let (path, kept) = (a.path().to_path_buf(), b.path().to_path_buf());
+        drop(a);
+        assert!(!path.exists() && kept.exists());
+        drop(b);
+        assert!(!kept.exists());
     }
 
     /// What cmd and then the program's C runtime make of the arguments of a line: the words cmd_arg quoted come

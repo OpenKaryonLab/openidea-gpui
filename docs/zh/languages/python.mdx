@@ -23,6 +23,8 @@ Ruff 只为位于 Ruff 配置之下的文件启动：`ruff.toml`、`.ruff.toml`�
 
 移动或重命名模块、包时（项目视图中，勾选 **搜索引用**），引用它的 `import` 和 `from … import` 语句（包括相对导入）会一起更新，和移动操作显示在同一个预览里。basedpyright 不支持文件移动，所以这些导入由 IDE 根据语法树自己查找。如果重命名改变了导入绑定的名字，导入会用别名保留原名：`from pkg import models` 变成 `from pkg import domain as models`。字符串里的模块名（`importlib.import_module("pkg.models")`、`mock.patch("pkg.models.Task")`）不会更新。
 
+**重构 › Convert to Python Package** 把选中的 `foo.py` 变成 `foo/__init__.py`；**Convert to Python Module** 把只含 `__init__.py`（以及 `__pycache__`）的包变回 `foo.py`。点分名称 `foo` 不变，因此引用它的文件不受影响，只有被移动文件自身的相对导入会增加或减少一个点，对话框会先列出它们。`__init__.py` 中的 `from . import x` 和 `from .x import y` 指向包本身，无法改写：它们会被列出，按钮变为 **Convert Anyway**。如果 `foo/`、`foo.py` 或存根 `foo.pyi` 已存在，或包里还有其他文件，转换会被拒绝。撤销（项目视图中 `⌘Z`）可恢复原来的目录结构。
+
 想手动指定类型检查器，打开 **设置 › 语言和框架 › 语言服务器**，选中这四个服务器中的任意一个，修改 **Python 语言服务器**。**自动** 会按上表顺序使用第一个已安装的服务器；也可以固定选一个，或选 **无**。
 
 ## 环境配置
@@ -207,6 +209,10 @@ Django 项目（上层目录有 `manage.py`）中 `templates` 目录里的 HTML 
 - **Celery 应用** 留空时，发送任务会把任务所在的模块当作应用（`-A proj.tasks`）。如果任务用 `@shared_task` 声明，而所在模块没有导入应用，就需要填写 **Celery 应用**（`proj`）。
 - Windows 上默认的 prefork 进程池不能用，请在 **参数** 里加上 `-P solo`。Celery 在 Windows 上也不接受 `-B`，所以不要勾选 **运行 Beat 调度器**，改为单独运行 Beat（`celery -A proj beat`）。
 - 调试器附加到的每个进程池子进程都会显示为一个单独的调试会话。用 `-P solo` 时任务直接在 worker 进程里运行，只有一个会话。
+
+### Pydantic
+
+在 Pydantic 的 `@field_validator("a", "b")` 的字符串里，可以补全模型的字段名（先是自身字段，再是继承的字段），**转到声明** 会打开该字段的声明，基类在另一个模块中也可以。模型的任何字段都没有声明的名称会得到警告：`Field 'emial' is not declared in 'User'`，可以在检查项 **Undeclared field in a Pydantic validator** 中关闭。IDE 直接从源码读取类和导入，不会导入或运行你的代码。只有模型的所有基类都能追溯到 `pydantic.BaseModel`（或 `BaseSettings`）时才会警告；基类无法解析或是动态的、使用元类、或类被装饰时不会警告。`"*"`、`check_fields=False` 以及不是普通字符串字面量的名称会被跳过。只读取定义在模块顶层的模型，Pydantic v1 的 `validator` 不在支持范围内。在其他文件中编辑或保存模型的基类后，警告会随之更新。
 
 ## 限制
 

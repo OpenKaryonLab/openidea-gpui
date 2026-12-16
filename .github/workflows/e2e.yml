@@ -99,6 +99,10 @@ jobs:
           go install "golang.org/x/tools/gopls@$GOPLS"
           echo "OPENIDEA_GOPLS_BIN=$(go env GOPATH)/bin" >> "$GITHUB_ENV"
 
+      # jdtls needs a newer JDK than the projects compile with; setup-java exports it as JAVA_HOME_<n>_X64.
+      - if: matrix.language == 'java'
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with: { distribution: temurin, java-version: "${{ env.JDTLS_JAVA }}" }
       - if: matrix.language == 'java' || matrix.language == 'kotlin'
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with: { distribution: temurin, java-version: "${{ env.JAVA }}" }
@@ -141,11 +145,17 @@ jobs:
         if: matrix.language == 'java'
         working-directory: crates/ide-lsp
         run: |
+          # jdtls runs on its own JDK; Gradle 8.14 does not run on it, so the test gives Gradle the job's JDK.
+          jdtls_java="JAVA_HOME_${JDTLS_JAVA}_X64"
+          OPENIDEA_TEST_GRADLE_JAVA_HOME="$JAVA_HOME" JAVA_HOME="${!jdtls_java}" \
           ../../e2e-bin/real_servers --ignored --exact \
             shared_jdtls_imports_independent_gradle_builds_and_external_root \
             java_searches_skip_indexed_sources_but_keep_exclusions_outside_scope \
             lombok_generated_members_appear_in_document_symbols \
             intellij_java_formatter_preserves_manual_breaks_and_wraps_long_lines
+      - name: jdtls log
+        if: failure() && matrix.language == 'java'
+        run: tail -n +1 "$RUNNER_TEMP"/jdtls/configuration/*.log
       - name: yaml-language-server (ide-host)
         if: matrix.language == 'yaml'
         working-directory: crates/ide-host

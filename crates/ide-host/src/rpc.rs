@@ -30,7 +30,8 @@ use std::sync::{Arc, OnceLock};
 /// 3: binary arguments (`IpcBytes`) are base64 strings, not arrays of numbers.
 /// 4: a running tool's output arrives as `AgentEvent::ToolOutput` appends; a client that
 /// doesn't know the event would show stale output.
-pub const PROTOCOL_VERSION: u32 = 4;
+/// 5: `SymbolKind` has `TestSuite` and `Test`; a client that doesn't know them can't read an outline.
+pub const PROTOCOL_VERSION: u32 = 5;
 pub const SESSION_REPLACED: &str = "session_replaced";
 /// What `openidea-server --attach` reports when another build's backend keeps the project
 /// (clients match it to offer stopping that backend).

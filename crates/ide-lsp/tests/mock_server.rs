@@ -2617,6 +2617,45 @@ async fn a_malformed_diagnostic_does_not_drop_the_others() {
     .await;
 }
 
+/// A check that started on text older than the open version (a save, then more typing) answers late: its
+/// diagnostics show, but are not the answer for the current text, so closing the document still drops them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_publication_for_an_older_version_is_not_the_answer_for_the_current_text() {
+    let h = harness(&[("mock", incremental_caps())]);
+    let diag = json!({ "range": {"start":{"line":0,"character":0},"end":{"line":0,"character":1}}, "message": "late" });
+    let mut closed = Vec::new();
+    let docs = [("a.mk", 1), ("b.mk", 2)].map(|(name, published)| (h.open(name, "one"), published));
+    h.wait_status("mock", ServerStatus::Ready).await;
+    for ((doc, path), published) in docs {
+        h.mgr.did_change(doc, 2, &[change(rng(0, 0, 0, 0), " ")], &|| unreachable!());
+        h.launcher
+            .state("mock")
+            .peer()
+            .notify(
+                "textDocument/publishDiagnostics",
+                json!({ "uri": uri_of(&path), "version": published, "diagnostics": [diag] }),
+            )
+            .unwrap();
+        eventually(|| {
+            h.events
+                .lock()
+                .iter()
+                .any(|e| matches!(e, IdeEvent::Diagnostics { path: p, items, .. } if p == &path && items.len() == 1))
+        })
+        .await;
+        h.events.lock().clear();
+        h.mgr.did_close(doc);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let dropped = h
+            .events
+            .lock()
+            .iter()
+            .any(|e| matches!(e, IdeEvent::Diagnostics { path: p, items, .. } if p == &path && items.is_empty()));
+        closed.push(dropped);
+    }
+    assert_eq!(closed, [true, false], "only the older version's answer is dropped with the document");
+}
+
 /// The `initialize` error is the crash report's reason, not "terminated unexpectedly", and
 /// a server that never gets past `initialize` gives up like any other crash loop.
 #[tokio::test(flavor = "multi_thread")]
@@ -3146,6 +3185,10 @@ async fn settings_changes_reach_servers_without_restarts() {
         json!({ "settings": { "flag": true, "nested": { "deep": 1, "other": 2 } } })
     );
     assert_eq!(s.launches.load(Ordering::SeqCst), 1);
+    eventually(|| {
+        h.events.lock().iter().any(|e| matches!(e, IdeEvent::LspRefresh { kind: LspRefreshKind::InlayHints, .. }))
+    })
+    .await;
     let cfg: Value = s
         .peer()
         .request("workspace/configuration", json!({ "items": [{ "section": "nested.other" }] }), None)
@@ -10081,4 +10124,168 @@ async fn fill_arguments_leaves_out_a_private_constructor_the_call_cannot_use() {
         assert_eq!(labels, ["M(a: Int, b: Int)"], "{pointed_at}");
         assert_eq!(fills[0].snippet, ", b = ${1:TODO()}");
     }
+}
+
+
+
+fn hover_rows(h: &Harness, name: &str) -> Vec<ide_lsp::trace::TraceRow> {
+    h.mgr.trace(server_id(h, name)).unwrap().rows
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lsp_console_traces_only_the_chosen_server_and_tells_outcomes_apart() {
+    use ide_lsp::trace::Outcome;
+    let h = harness(&[("mock", incremental_caps()), ("other", incremental_caps())]);
+    let (doc, _) = h.open("a.mk", "x");
+    h.wait_status("mock", ServerStatus::Ready).await;
+    h.wait_status("other", ServerStatus::Ready).await;
+    let (mock, other) = (h.launcher.state("mock"), h.launcher.state("other"));
+    let id = server_id(&h, "mock");
+
+    h.mgr.hover(doc, Pos::new(0, 0), Default::default()).await.unwrap();
+    assert!(hover_rows(&h, "mock").is_empty(), "nothing is recorded while tracing is off");
+    assert!(mock.notified("$/setTrace").is_empty());
+
+    h.mgr.set_trace(id, true).unwrap();
+    eventually(|| mock.notified("$/setTrace") == vec![json!({ "value": "messages" })]).await;
+    h.mgr.hover(doc, Pos::new(0, 0), Default::default()).await.unwrap();
+    let rows = hover_rows(&h, "mock");
+    assert_eq!(rows.len(), 1);
+    assert_eq!((rows[0].method.as_str(), rows[0].outcome), ("textDocument/hover", Outcome::Ok));
+    assert!(hover_rows(&h, "other").is_empty());
+    assert!(other.notified("$/setTrace").is_empty());
+
+    // A failure counts as failed, with its code.
+    mock.errors.lock().insert("textDocument/hover".into(), (-32603, "boom".into()));
+    let _ = h.mgr.hover(doc, Pos::new(0, 0), Default::default()).await;
+    mock.errors.lock().clear();
+    let trace = h.mgr.trace(id).unwrap();
+    assert_eq!(trace.rows[1].outcome, Outcome::Failed);
+    assert_eq!(trace.rows[1].detail.as_deref(), Some("-32603"));
+    assert_eq!((trace.counts.ok, trace.counts.cancelled, trace.counts.failed), (1, 0, 1));
+
+    // A held request shows as running; cancelling it is not a failure.
+    let gate = Arc::new(Gate::default());
+    *mock.responder.lock() = Some({
+        let gate = gate.clone();
+        Arc::new(move |_: &MockState, method: &str, _: &Value| {
+            if method == "textDocument/hover" {
+                gate.hold();
+            }
+            None
+        })
+    });
+    let cancel = CancellationToken::new();
+    let call = {
+        let (mgr, cancel) = (h.mgr.clone(), cancel.clone());
+        tokio::spawn(async move { mgr.hover(doc, Pos::new(0, 0), cancel).await })
+    };
+    eventually(|| gate.entered()).await;
+    let running = hover_rows(&h, "mock").pop().unwrap();
+    assert_eq!((running.outcome, running.duration_ms), (Outcome::Running, None));
+    cancel.cancel();
+    let _ = call.await;
+    gate.open();
+    eventually(|| h.mgr.trace(id).unwrap().counts.cancelled == 1).await;
+    let counts = h.mgr.trace(id).unwrap().counts;
+    assert_eq!((counts.ok, counts.cancelled, counts.failed), (1, 1, 1));
+
+    // ContentModified is a withdrawn answer, not a failure.
+    *mock.responder.lock() = None;
+    mock.errors.lock().insert("textDocument/hover".into(), (-32801, "x".into()));
+    let _ = h.mgr.hover(doc, Pos::new(0, 0), Default::default()).await;
+    mock.errors.lock().clear();
+    assert_eq!(h.mgr.trace(id).unwrap().counts.failed, 1);
+
+    // Off: $/setTrace off, finished rows stay, nothing more is collected.
+    let before = h.mgr.trace(id).unwrap();
+    h.mgr.set_trace(id, false).unwrap();
+    eventually(|| mock.notified("$/setTrace").last() == Some(&json!({ "value": "off" }))).await;
+    h.mgr.hover(doc, Pos::new(0, 0), Default::default()).await.unwrap();
+    let after = h.mgr.trace(id).unwrap();
+    assert!(!after.enabled);
+    assert_eq!(after.rows.len(), before.rows.len());
+
+    h.mgr.clear_trace(id).unwrap();
+    let cleared = h.mgr.trace(id).unwrap();
+    assert!(cleared.rows.is_empty());
+    assert_eq!(cleared.counts.ok + cleared.counts.cancelled + cleared.counts.failed, 0);
+    h.mgr.shutdown_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lsp_console_keeps_no_contents_and_a_restart_asks_for_tracing_again() {
+    let h = harness(&[("mock", incremental_caps())]);
+    let (doc, path) = h.open("a.mk", "let SECRET_SNIPPET = 1;");
+    h.wait_status("mock", ServerStatus::Ready).await;
+    let s = h.launcher.state("mock");
+    let id = server_id(&h, "mock");
+    h.mgr.set_trace(id, true).unwrap();
+    s.errors.lock().insert("textDocument/hover".into(), (-32603, "token=hunter2 in SECRET_SNIPPET".into()));
+    let _ = h.mgr.hover(doc, Pos::new(0, 0), Default::default()).await;
+    s.errors.lock().clear();
+    s.respond("textDocument/hover", json!({ "contents": "hunter2 SECRET_SNIPPET" }));
+    h.mgr.hover(doc, Pos::new(0, 0), Default::default()).await.unwrap();
+    // A plugin names its own method and sends its own params.
+    let params = json!({ "token": "hunter2", "text": "SECRET_SNIPPET", "path": path });
+    h.mgr
+        .server_request(
+            &h.root,
+            "mock",
+            "custom/hunter2/SECRET_SNIPPET",
+            Some(params),
+            &CancellationToken::new(),
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+    assert!(hover_rows(&h, "mock").iter().any(|r| r.method == "plugin request"));
+    s.peer().notify("$/logTrace", json!({ "message": "hunter2", "verbose": "SECRET_SNIPPET" })).unwrap();
+    eventually(|| h.mgr.trace(id).unwrap().log_traces == 1).await;
+
+    let text = serde_json::to_string(&h.mgr.trace(id).unwrap()).unwrap();
+    for secret in ["hunter2", "SECRET_SNIPPET", "a.mk", "custom/", &h.root.to_string_lossy()] {
+        assert!(!text.contains(secret), "{secret} leaked into {text}");
+    }
+
+    h.mgr.restart(id).await.unwrap();
+    eventually(|| s.notified("$/setTrace").len() == 2).await;
+    let order: Vec<String> = s.notifications.lock().iter().map(|(m, _)| m.clone()).collect();
+    let last_initialized = order.iter().rposition(|m| m == "initialized").unwrap();
+    assert!(order.iter().rposition(|m| m == "$/setTrace").unwrap() > last_initialized);
+    h.mgr.shutdown_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lsp_console_tracing_turned_on_while_the_server_starts_reaches_it() {
+    let h = harness(&[("mock", incremental_caps())]);
+    let s = h.launcher.state("mock");
+    let gate = Arc::new(Gate::default());
+    *s.initialize_gate.lock() = Some(gate.clone());
+    h.open("a.mk", "x");
+    eventually(|| gate.entered()).await;
+    let id = server_id(&h, "mock");
+    h.mgr.set_trace(id, true).unwrap();
+    gate.open();
+    h.wait_status("mock", ServerStatus::Ready).await;
+    eventually(|| s.notified("$/setTrace") == vec![json!({ "value": "messages" })]).await;
+    let order: Vec<String> = s.notifications.lock().iter().map(|(m, _)| m.clone()).collect();
+    assert!(order.iter().position(|m| m == "$/setTrace") > order.iter().position(|m| m == "initialized"));
+    h.mgr.shutdown_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lsp_console_trace_goes_with_the_project() {
+    let h = harness(&[("mock", incremental_caps())]);
+    let (doc, _) = h.open("a.mk", "x");
+    h.wait_status("mock", ServerStatus::Ready).await;
+    let id = server_id(&h, "mock");
+    h.mgr.set_trace(id, true).unwrap();
+    h.mgr.hover(doc, Pos::new(0, 0), Default::default()).await.unwrap();
+    assert!(!hover_rows(&h, "mock").is_empty());
+    h.mgr.shutdown_all().await;
+    let mgr = Arc::downgrade(&h.mgr);
+    let Harness { mgr: owned, .. } = h;
+    drop(owned);
+    eventually(|| mgr.upgrade().is_none()).await;
 }

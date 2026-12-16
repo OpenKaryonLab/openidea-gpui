@@ -135,7 +135,7 @@ impl Render for Panel {
             .gap_2()
             .flex_wrap()
             .child(div().font_weight(FontWeight::SEMIBOLD).child(self.mode.name()));
-        if self.restrict.is_none() {
+        if self.restrict.is_none() && self.mode != Mode::GoVet {
             let scopes = self.scopes.iter().map(|scope| (scope.label(Some(&self.root)), scope.clone())).collect();
             tools = tools.child(self.choose(
                 "analysis-scope",

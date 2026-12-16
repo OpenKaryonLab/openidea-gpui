@@ -1607,7 +1607,12 @@ pub fn configure_server(cfg: &mut LanguageServerConfig, root: &Path, server_root
         let init = cfg.initialization_options.as_ref().and_then(|v| serde_json::to_value(v).ok());
         let user_init = s.language_servers.get(&cfg.name).and_then(|ls| ls.initialization_options.as_ref());
         // `staticcheck` stays unset: gopls then runs its own curated set of staticcheck's analyzers.
-        let defaults = [("buildFlags", json!([])), ("env", json!({})), ("gofumpt", json!(false))];
+        let defaults = [
+            ("buildFlags", json!([])),
+            ("env", json!({})),
+            ("gofumpt", json!(false)),
+            ("directoryFilters", json!(crate::go::directory_filters(server_root))),
+        ];
         for (key, default) in defaults {
             if settings.get(key).is_none() {
                 let explicit = user_init.and_then(|v| v.get(key)).or_else(|| init.as_ref()?.get(key));
@@ -1615,6 +1620,21 @@ pub fn configure_server(cfg: &mut LanguageServerConfig, root: &Path, server_root
             }
         }
         merge(&mut settings, build);
+        // Every category is sent, so a toggle reaches a running gopls. An override of one category,
+        // from the user or the server definition, leaves the others to the Go setting. `all_settings`
+        // lets `settings` win over the initialization options, so the override is copied here.
+        let user_settings = s.language_servers.get(&cfg.name).and_then(|ls| ls.settings.as_ref());
+        if !settings["hints"].is_object() {
+            settings["hints"] = json!({});
+        }
+        for (key, on) in s.languages.go.inlay_hints.categories() {
+            let hint = |v: Option<&Value>| v?.get("hints")?.get(key)?.as_bool();
+            let explicit = hint(user_settings)
+                .or_else(|| hint(user_init))
+                .or_else(|| hint(Some(&settings)))
+                .or_else(|| hint(init.as_ref()));
+            settings["hints"][key] = json!(explicit.unwrap_or(on));
+        }
         cfg.settings = Some(settings);
         if let Some(goroot) = goroot(root, s) {
             path_dirs.push(goroot.join("bin"));
