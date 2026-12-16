@@ -66,14 +66,8 @@ fn plan(ctx: &Ctx, overlay: &HashMap<PathBuf, String>) -> Result<Plan, String> {
         Err(why) => return Err(format!("Cannot generate actuals: {why}")),
     };
     let modelled = kmp::gradle_input(&ctx.models, &ctx.module, &ctx.set);
-    let covered = kmp::covered_sets(
-        &ctx.module,
-        &ctx.set,
-        &stub,
-        &read,
-        &SYNTAX,
-        modelled.as_ref().map(|g| g.sets.as_slice()),
-    )?;
+    let covered =
+        kmp::covered_sets(&ctx.module, &ctx.set, &stub, &read, &SYNTAX, modelled.as_ref().map(|g| g.sets.as_slice()))?;
     let from_folders = modelled.is_none();
     let input = modelled.unwrap_or_else(|| kmp::folder_input(&ctx.module, &ctx.set));
     let mut dests = kmp::needs(&ctx.module, &ctx.set, &covered, &input);
@@ -230,7 +224,11 @@ fn show(ws: Entity<Workspace>, ctx: Ctx, result: Result<Plan, IdeError>, window:
                     "No existing source set folder lacks an actual for '{name}'. The Gradle project is not loaded, so targets without a folder were not checked.{unknown}"
                 )
             } else {
-                crate::locale::message("Every target has an actual for '{name}', as of the last Gradle sync.", "name", name)
+                crate::locale::message(
+                    "Every target has an actual for '{name}', as of the last Gradle sync.",
+                    "name",
+                    name,
+                )
             };
             return tell(&ws, Level::Info, said, cx);
         }

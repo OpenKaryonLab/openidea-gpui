@@ -433,7 +433,9 @@ pub fn covered_sets(
         Some(sets) => sets
             .iter()
             .filter(|s| s.name != set)
-            .flat_map(|s| s.src.iter().flat_map(|d| kotlin_files_in(d, SCAN_LIMIT + 1)).map(|f| (Some(s.name.clone()), f)))
+            .flat_map(|s| {
+                s.src.iter().flat_map(|d| kotlin_files_in(d, SCAN_LIMIT + 1)).map(|f| (Some(s.name.clone()), f))
+            })
             .collect(),
         None => sibling_files(module, set, SCAN_LIMIT + 1).into_iter().map(|f| (None, f)).collect(),
     };
@@ -748,7 +750,10 @@ mod tests {
         };
         let read = |p: &Path| std::fs::read_to_string(p).ok();
         let found = |text: &str| covered_sets(&module, "commonMain", &stub(text), &read, &syntax, Some(&sets)).unwrap();
-        assert_eq!(found("package a\n\nexpect fun platform(): String\n").into_iter().collect::<Vec<_>>(), ["commonJvm"]);
+        assert_eq!(
+            found("package a\n\nexpect fun platform(): String\n").into_iter().collect::<Vec<_>>(),
+            ["commonJvm"]
+        );
         assert_eq!(
             found("package a\n\nexpect fun other(): String\n").into_iter().collect::<Vec<_>>(),
             ["androidMain", "jvmMain"]
@@ -781,7 +786,10 @@ mod tests {
         let android = target_info("android", "androidJvm", &sets, &tests, true).unwrap();
         assert_eq!(android.own.as_deref(), Some("androidUnitTest"));
         let named = vec!["mobileInstrumentedTest".to_owned(), "mobileUnitTest".to_owned(), "commonTest".to_owned()];
-        assert_eq!(target_info("mobile", "androidJvm", &sets, &named, true).unwrap().own.as_deref(), Some("mobileUnitTest"));
+        assert_eq!(
+            target_info("mobile", "androidJvm", &sets, &named, true).unwrap().own.as_deref(),
+            Some("mobileUnitTest")
+        );
         assert_eq!(target_info("android", "androidJvm", &sets, &tests, false).unwrap().own, None);
     }
 
@@ -809,7 +817,7 @@ mod tests {
                 .kotlin_actual_stub(&ide_core::LanguageId::new("kotlin"), expect, expect.find("expect").unwrap())
                 .unwrap()
                 .unwrap();
-            covered_sets(&module, "commonMain", &stub, &read, &syntax).unwrap().into_iter().collect::<Vec<_>>()
+            covered_sets(&module, "commonMain", &stub, &read, &syntax, None).unwrap().into_iter().collect::<Vec<_>>()
         };
         assert_eq!(found("package a\n\nexpect fun <T> decode(s: String): T\n"), ["jsMain"]);
         assert_eq!(found("package a\n\nexpect fun platform()\n"), Vec::<String>::new());

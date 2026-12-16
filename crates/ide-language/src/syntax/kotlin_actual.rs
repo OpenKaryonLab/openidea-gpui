@@ -460,7 +460,10 @@ mod tests {
 
     #[test]
     fn shapes_name_the_real_declaration() {
-        let delegated = shapes("actual val platform by lazy { \"iOS\" }\nactual val x get() = 1\nactual val y by lazy(LazyThreadSafetyMode.NONE) { 1 }\n", "actual");
+        let delegated = shapes(
+            "actual val platform by lazy { \"iOS\" }\nactual val x get() = 1\nactual val y by lazy(LazyThreadSafetyMode.NONE) { 1 }\n",
+            "actual",
+        );
         let names: Vec<&str> = delegated.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, ["platform", "x", "y"]);
         let text = "expect fun <T> decode(s: String): T\nexpect fun load(\n    x: kotlin.String,\n)\nexpect fun interface Action\nexpect fun String.shout(): String\nexpect val <T> List<T>.size: Int\nexpect class `Odd name`\n";
