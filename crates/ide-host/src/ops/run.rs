@@ -448,6 +448,11 @@ async fn start_inner(
             );
         }
         let target = ide_remote::service::run_target(&settings, id)?;
+        // Delve builds with the project's build constraints as a local run does (Settings › Go).
+        if config.kind == "go" && config.extras.params.get(ide_remote::target::DEBUG_PARAM).is_some_and(|v| v == "true")
+        {
+            ide_sdk::go::apply_to_run(&mut config, &settings.languages.go.build_tags);
+        }
         if target.kind != RunTargetKind::Ssh {
             // A local run of the docker CLI or `wsl.exe`: the command is resolved in the
             // container or distribution, and this machine's toolchains and `PYTHONPATH` don't apply.

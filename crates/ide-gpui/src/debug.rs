@@ -39,6 +39,7 @@ use std::rc::Rc;
 
 mod coroutines;
 mod edit;
+mod gotarget;
 mod jvm;
 mod memory;
 mod snapshot;
@@ -400,6 +401,8 @@ pub struct Debugger {
     key: Option<(PathBuf, bool)>,
     /// A start is on its way: another press does nothing.
     starting: bool,
+    /// Debug on a Go run target: the first-run answers and the start under way.
+    go_target: crate::godebugtarget::State,
     /// The before launch steps of a start are running: another press does not run them again.
     steps_running: bool,
     /// A tab of the Debug window somebody asked for; the panel takes it on its next frame.
@@ -584,6 +587,7 @@ impl Debugger {
             store,
             key: None,
             starting: false,
+            go_target: Default::default(),
             steps_running: false,
             report: None,
             tab_request: None,
@@ -1532,6 +1536,7 @@ impl Debugger {
     }
 
     pub fn stop(&mut self, cx: &mut Context<Self>) {
+        self.go_target.cancel();
         let ids: Vec<DebugSessionId> = self.sessions.iter().map(|s| s.id).collect();
         for id in ids {
             self.stop_session(id, cx);
@@ -2386,6 +2391,9 @@ impl Debugger {
         }
         if config.kind == "xcode" {
             return self.start_xcode(config, root, run, cx);
+        }
+        if crate::godebugtarget::target_of(&config).is_some() {
+            return self.start_go_target(config, root, run, cx);
         }
         if config.debug_adapter.is_none() && crate::jvmagent::debuggable(&config) {
             return self.start_agent(config, root, run, cx);

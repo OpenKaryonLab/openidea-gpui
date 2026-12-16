@@ -1,0 +1,388 @@
+//! Debugging Go on a run target: the program starts under a Delve headless server (`dlv debug`,
+//! `dlv test` or `dlv exec`) that waits on the debug port, and the IDE attaches to it as Go Remote
+//! does, with the project folder mapped. Before Delve starts, the IDE prints [`GO_DEBUG_FOLDER`]
+//! with the project folder there; Delve prints `API server listening at: …` itself.
+//!
+//! A target without `dlv` is not changed unless the run asks for it ([`INSTALL_PARAM`]): the start
+//! script then prints [`DELVE_MISSING`] and ends with [`EXIT_DELVE_MISSING`], and the IDE asks first.
+
+use ide_core::{IdeError, IdeResult};
+use ide_run::RunConfig;
+
+/// Start of the line printed before a Go program starts under Delve on a run target, followed by
+/// the project folder there.
+pub const GO_DEBUG_FOLDER: &str = "Starting Delve for the debugger, project folder ";
+
+/// The module the IDE installs Delve from (`ide_tools`' registry).
+pub const DELVE_MODULE: &str = "github.com/go-delve/delve/cmd/dlv@latest";
+
+/// Set (to `true`) on a debug run the user allowed to install Delve on the target for this run.
+pub const INSTALL_PARAM: &str = "targetDebugInstall";
+
+/// The one line the start script prints when the target has no Delve and the run may not install it.
+pub const DELVE_MISSING: &str = "OPENIDEA-DELVE-MISSING";
+
+/// Exit status of the start script without Delve ([`DELVE_MISSING`]) and without Go.
+pub const EXIT_DELVE_MISSING: u32 = 87;
+pub const EXIT_NO_GO: u32 = 86;
+
+/// Whether a debug run of `config` starts the program under Delve.
+pub fn go_debug(config: &RunConfig) -> bool {
+    config.debug_adapter.as_deref() == Some("delve")
+}
+
+/// Whether `config` may install Delve on the target for this run.
+pub fn install(config: &RunConfig) -> bool {
+    config.extras.params.get(INSTALL_PARAM).is_some_and(|v| v == "true")
+}
+
+/// Build flags that take a value as the next argument (`-tags x`); the others are switches. `-C`,
+/// `-exec` and `-o` change what runs, which Delve can't express, so they are refused.
+const BUILD_FLAGS_WITH_VALUE: &[&str] = &[
+    "-asmflags",
+    "-buildmode",
+    "-compiler",
+    "-coverpkg",
+    "-covermode",
+    "-gccgoflags",
+    "-gcflags",
+    "-installsuffix",
+    "-ldflags",
+    "-mod",
+    "-modfile",
+    "-overlay",
+    "-p",
+    "-pgo",
+    "-pkgdir",
+    "-tags",
+    "-toolexec",
+];
+const BUILD_SWITCHES: &[&str] =
+    &["-a", "-asan", "-buildvcs", "-cover", "-linkshared", "-msan", "-n", "-race", "-trimpath", "-v", "-work", "-x"];
+
+/// `go test` flags passed to the test binary (`-run X` becomes `-test.run=X`).
+const TEST_FLAGS_WITH_VALUE: &[&str] = &[
+    "-bench",
+    "-benchtime",
+    "-blockprofile",
+    "-count",
+    "-coverprofile",
+    "-cpu",
+    "-cpuprofile",
+    "-fuzz",
+    "-fuzztime",
+    "-list",
+    "-memprofile",
+    "-mutexprofile",
+    "-outputdir",
+    "-parallel",
+    "-run",
+    "-shuffle",
+    "-skip",
+    "-timeout",
+    "-trace",
+];
+const TEST_SWITCHES: &[&str] = &["-benchmem", "-failfast", "-short", "-v"];
+
+/// `-name` of `-name`, `--name` or `-name=value`.
+fn flag_name(arg: &str) -> &str {
+    let arg = if arg.starts_with("--") { &arg[1..] } else { arg };
+    arg.split('=').next().unwrap_or(arg)
+}
+
+/// `value` as one field of Delve's `--build-flags`, which it splits at whitespace outside single
+/// quotes (with no escapes).
+fn quoted(value: &str) -> IdeResult<String> {
+    if !value.is_empty() && !value.contains(char::is_whitespace) {
+        return Ok(value.to_owned());
+    }
+    if value.contains('\'') {
+        return Err(IdeError::invalid(format!(
+            "the build flag `{value}` can't be passed to Delve: it has both spaces and single quotes"
+        )));
+    }
+    Ok(format!("'{value}'"))
+}
+
+struct Split {
+    build: Vec<String>,
+    test: Vec<String>,
+    targets: Vec<String>,
+    program: Vec<String>,
+}
+
+/// The build flags, test flags, packages or files, and program arguments of `go run|test args`.
+fn split(test: bool, args: &[String]) -> IdeResult<Split> {
+    let mut out = Split { build: Vec::new(), test: Vec::new(), targets: Vec::new(), program: Vec::new() };
+    let mut i = 0;
+    while let Some(arg) = args.get(i) {
+        i += 1;
+        if test && (arg == "-args" || arg == "--args") {
+            out.program.extend(args[i..].iter().cloned());
+            break;
+        }
+        if !arg.starts_with('-') || arg == "-" {
+            let another_file = out.targets.iter().all(|t| t.ends_with(".go")) && arg.ends_with(".go");
+            if test || out.targets.is_empty() || another_file {
+                out.targets.push(arg.clone());
+                continue;
+            }
+            // `go run main.go arg…`: the program's arguments start here.
+            out.program.extend(args[i - 1..].iter().cloned());
+            break;
+        }
+        if !test && !out.targets.is_empty() {
+            // The `--` the IDE's Go forms write before the program's arguments.
+            out.program.extend(args[i - usize::from(arg != "--")..].iter().cloned());
+            break;
+        }
+        let name = flag_name(arg);
+        let inline = arg.contains('=');
+        if BUILD_FLAGS_WITH_VALUE.contains(&name) {
+            out.build.push(arg.clone());
+            if !inline {
+                let value = args.get(i).ok_or_else(|| IdeError::invalid(format!("`{arg}` has no value")))?;
+                out.build.push(value.clone());
+                i += 1;
+            }
+        } else if BUILD_SWITCHES.contains(&name) && !(test && name == "-v") {
+            out.build.push(arg.clone());
+        } else if test && TEST_FLAGS_WITH_VALUE.contains(&name) {
+            let value = match arg.split_once('=') {
+                Some((_, value)) => value.to_owned(),
+                None => {
+                    let value = args.get(i).ok_or_else(|| IdeError::invalid(format!("`{arg}` has no value")))?;
+                    i += 1;
+                    value.clone()
+                }
+            };
+            out.test.push(format!("-test.{}={value}", &name[1..]));
+        } else if test && TEST_SWITCHES.contains(&name) {
+            out.test.push(format!("-test.{}", arg.trim_start_matches('-')));
+        } else {
+            return Err(IdeError::invalid(format!(
+                "`go {}` with `{arg}` can't be debugged on a run target",
+                if test { "test" } else { "run" }
+            )));
+        }
+    }
+    Ok(out)
+}
+
+/// The `sh -c` script that starts Delve with its own arguments (`$@`): Delve from `PATH` or Go's
+/// bin folder; without it, [`DELVE_MISSING`] and [`EXIT_DELVE_MISSING`], or with `install` a
+/// `go install` first. `debug` and `test` build with Go, so a missing Go is reported first. As the first
+/// process of a container (`compose run` has no `--init`) it forwards `docker stop`'s signal, which PID 1 ignores.
+fn start_script(install: bool) -> String {
+    let go = "command -v go >/dev/null 2>&1";
+    let bin = "b=$(go env GOBIN); p=$(go env GOPATH); d=\"${b:-${p%%:*}/bin}/dlv\"";
+    let missing = if install {
+        format!(
+            "{go} || {{ echo 'Go was not found on this target: it is needed to install Delve'; exit {EXIT_NO_GO}; }}; \
+             echo 'Installing Delve for this run: go install {DELVE_MODULE}'; go install {DELVE_MODULE} || exit 1; {bin}; \
+             [ -x \"$d\" ] || {{ echo \"Delve was installed but is not at $d\"; exit 1; }}"
+        )
+    } else {
+        format!("echo {DELVE_MISSING}; exit {EXIT_DELVE_MISSING}")
+    };
+    format!(
+        "if [ \"$1\" != exec ] && ! {go}; then echo 'Go was not found on this target: Delve needs it to build the program'; exit {EXIT_NO_GO}; fi; \
+         d=$(command -v dlv) || d=; \
+         if [ -z \"$d\" ] && {go}; then {bin}; fi; \
+         if [ ! -x \"$d\" ]; then {missing}; fi; \
+         if [ $$ = 1 ]; then \"$d\" \"$@\" & p=$!; trap 'kill $p' TERM INT; wait $p; wait $p; exit $?; fi; \
+         exec \"$d\" \"$@\""
+    )
+}
+
+/// `program args` (a Go command on a run target) under a Delve headless server waiting for the
+/// debugger on `host:port`: `go run` as `dlv debug`, `go test` (one package) as `dlv test`, a built
+/// program as `dlv exec`. Delve runs through `sh` ([`start_script`]); `install` lets it install Delve.
+pub fn delve_command(program: &str, args: &[String], host: &str, port: u16, install: bool) -> IdeResult<Vec<String>> {
+    let name = program.rsplit(['/', '\\']).next().unwrap_or(program).trim_end_matches(".exe");
+    let (mode, target, build, mut rest) = if name == "go" {
+        let (test, args) = match args.split_first() {
+            Some((op, args)) if op == "run" => (false, args),
+            Some((op, args)) if op == "test" => (true, args),
+            _ => {
+                return Err(IdeError::invalid(
+                    "only `go run` and `go test` can be debugged on a run target: set Command to go run or go test",
+                ));
+            }
+        };
+        let s = split(test, args)?;
+        let target = match s.targets.as_slice() {
+            [] => ".".to_owned(),
+            [one] if !one.contains("...") && !(test && one.ends_with(".go")) => one.clone(),
+            _ if test => {
+                return Err(IdeError::invalid(
+                    "Go debugging requires one package: select a package or test instead of several",
+                ));
+            }
+            _ => {
+                return Err(IdeError::invalid(
+                    "Go debugging on a run target requires one package or one file: run the package instead of several files",
+                ));
+            }
+        };
+        let mut rest = s.test;
+        rest.extend(s.program);
+        (if test { "test" } else { "debug" }, target, s.build, rest)
+    } else {
+        ("exec", program.to_owned(), Vec::new(), args.to_vec())
+    };
+    let mut line = vec![
+        "sh".to_owned(),
+        "-c".to_owned(),
+        start_script(install),
+        "dlv".to_owned(),
+        mode.to_owned(),
+        target,
+        "--headless".to_owned(),
+        format!("--listen={host}:{port}"),
+        // One client: Delve ends with the debug session, and the run with it.
+        "--api-version=2".to_owned(),
+    ];
+    if mode != "exec" {
+        // Built outside the project folder, which may be the project itself (a bind mount).
+        line.push(format!("--output=/tmp/openidea-dlv-{port}"));
+    }
+    if !build.is_empty() {
+        let flags = build.iter().map(|f| quoted(f)).collect::<IdeResult<Vec<_>>>()?;
+        line.push(format!("--build-flags={}", flags.join(" ")));
+    }
+    if !rest.is_empty() {
+        line.push("--".to_owned());
+        line.append(&mut rest);
+    }
+    Ok(line)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn delve(program: &str, args: &[&str]) -> IdeResult<Vec<String>> {
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        delve_command(program, &args, "0.0.0.0", 40000, false)
+    }
+
+    /// The Delve part of the line, after `sh -c <script> dlv`.
+    fn dlv(line: &[String]) -> Vec<&str> {
+        assert_eq!(&line[..2], ["sh", "-c"]);
+        line[4..].iter().map(String::as_str).collect()
+    }
+
+    const SERVER: [&str; 3] = ["--headless", "--listen=0.0.0.0:40000", "--api-version=2"];
+    const OUTPUT: &str = "--output=/tmp/openidea-dlv-40000";
+
+    #[test]
+    fn go_run_debugs_the_package_with_its_build_flags_and_arguments() {
+        let line = delve("go", &["run", "-tags", "integration", "-race", "./cmd/server", "--port", "8080"]).unwrap();
+        let mut want = vec!["debug", "./cmd/server"];
+        want.extend(SERVER);
+        want.extend([OUTPUT, "--build-flags=-tags integration -race", "--", "--port", "8080"]);
+        assert_eq!(dlv(&line), want);
+        let line = delve("/usr/local/go/bin/go", &["run", "."]).unwrap();
+        assert_eq!(dlv(&line)[..2], ["debug", "."]);
+        assert!(!line.iter().any(|a| a == "--"));
+    }
+
+    #[test]
+    fn a_single_file_is_debugged_and_its_arguments_follow() {
+        let line = delve("go", &["run", "main.go", "serve", "-v"]).unwrap();
+        let d = dlv(&line);
+        assert_eq!(d[..2], ["debug", "main.go"]);
+        assert_eq!(d[d.len() - 3..], ["--", "serve", "-v"]);
+        assert!(delve("go", &["run", "main.go", "util.go"]).unwrap_err().message.contains("one package or one file"));
+        let line = delve("go", &["run", "-tags=a", ".", "--", "-tags", "x"]).unwrap();
+        let d = dlv(&line);
+        assert_eq!(d[d.len() - 3..], ["--", "-tags", "x"]);
+        assert_eq!(d.iter().filter(|a| **a == "--").count(), 1);
+        assert!(delve("go", &["test", "calc_test.go"]).unwrap_err().message.contains("one package"));
+    }
+
+    #[test]
+    fn go_test_passes_test_flags_to_the_test_binary() {
+        let line =
+            delve("go", &["test", "-v", "-run", "^TestOrders$", "-count=1", "-tags=it", "./orders", "-args", "-x"])
+                .unwrap();
+        let mut want = vec!["test", "./orders"];
+        want.extend(SERVER);
+        want.extend([
+            OUTPUT,
+            "--build-flags=-tags=it",
+            "--",
+            "-test.v",
+            "-test.run=^TestOrders$",
+            "-test.count=1",
+            "-x",
+        ]);
+        assert_eq!(dlv(&line), want);
+        assert!(delve("go", &["test", "./..."]).unwrap_err().message.contains("one package"));
+        assert!(delve("go", &["test", "./a", "./b"]).unwrap_err().message.contains("one package"));
+    }
+
+    #[test]
+    fn a_built_program_is_executed_under_delve() {
+        let line = delve("/app/server", &["--port", "8080"]).unwrap();
+        let mut want = vec!["exec", "/app/server"];
+        want.extend(SERVER);
+        want.extend(["--", "--port", "8080"]);
+        assert_eq!(dlv(&line), want);
+    }
+
+    #[test]
+    fn other_go_commands_and_unknown_flags_are_refused() {
+        assert!(delve("go", &["build", "."]).unwrap_err().message.contains("go run"));
+        assert!(delve("go", &["run", "-unknown", "."]).unwrap_err().message.contains("-unknown"));
+    }
+
+    #[test]
+    fn build_flag_values_with_spaces_are_quoted() {
+        let line = delve("go", &["run", "-ldflags", "-s -w -X main.v=1", "."]).unwrap();
+        assert!(line.contains(&"--build-flags=-ldflags '-s -w -X main.v=1'".to_owned()), "{line:?}");
+        assert!(delve("go", &["run", "-ldflags", "-X 'main.v=1 2'", "."]).unwrap_err().message.contains("quotes"));
+    }
+
+    #[test]
+    fn delve_is_installed_only_when_the_run_asks_for_it() {
+        let args = ["run".to_owned(), ".".to_owned()];
+        let plain = delve_command("go", &args, "0.0.0.0", 40000, false).unwrap();
+        assert!(!plain[2].contains("go install"), "{}", plain[2]);
+        assert!(plain[2].contains(&format!("echo {DELVE_MISSING}; exit {EXIT_DELVE_MISSING}")), "{}", plain[2]);
+        let allowed = delve_command("go", &args, "0.0.0.0", 40000, true).unwrap();
+        assert!(allowed[2].contains("go install github.com/go-delve/delve/cmd/dlv@latest"), "{}", allowed[2]);
+        assert!(!allowed[2].contains(DELVE_MISSING), "{}", allowed[2]);
+        assert_eq!(plain[3..], allowed[3..]);
+    }
+
+    #[test]
+    fn flags_that_change_what_runs_are_refused_not_dropped() {
+        for flag in ["-exec", "-C", "-o"] {
+            assert!(delve("go", &["run", flag, "x", "."]).unwrap_err().message.contains(flag), "{flag}");
+        }
+        assert!(delve("go", &["test", "-json", "."]).unwrap_err().message.contains("-json"));
+    }
+
+    #[test]
+    fn install_is_read_from_the_run_parameter() {
+        let mut config = RunConfig {
+            id: "c".into(),
+            name: "c".into(),
+            kind: "go".into(),
+            command: "go".into(),
+            args: Vec::new(),
+            cwd: None,
+            env: Default::default(),
+            detected: false,
+            is_test: false,
+            debug_adapter: Some("delve".into()),
+            allow_parallel: false,
+            extras: Default::default(),
+        };
+        assert!(go_debug(&config) && !install(&config));
+        config.extras.params.insert(INSTALL_PARAM.into(), "true".into());
+        assert!(install(&config));
+    }
+}

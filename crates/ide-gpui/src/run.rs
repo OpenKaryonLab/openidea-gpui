@@ -116,6 +116,7 @@ pub type StopAndroidRun = Box<dyn FnOnce(&mut App)>;
 enum OutputWatch {
     Jvm(futures::channel::mpsc::UnboundedSender<u16>, crate::jvmagent::PortWatch),
     Xcode(xcode_debug::Watch),
+    Delve(crate::godebugtarget::Watch),
 }
 
 /// What a start carries along: the configurations already launching (a cycle is refused) and who waits for the exit.
@@ -131,7 +132,7 @@ struct Job {
     step: bool,
     /// The JVM debug ports or simulator pid announced on the console.
     watch: Option<OutputWatch>,
-    /// Android Debug owns exactly this launch, even if another run later reuses its tab.
+    /// Android Debug or a Go debug on a run target owns exactly this launch, even if another run later reuses its tab.
     android_serial: Option<Rc<Cell<Option<usize>>>>,
     /// The steps end in a debug session of the configuration, not a run.
     debug: bool,
@@ -1126,17 +1127,43 @@ impl Run {
         let watch = Some(OutputWatch::Jvm(ports, crate::jvmagent::PortWatch::new(pinned)));
         let android_serial = (config.kind == "android").then(|| Rc::new(Cell::new(None)));
         self.start_job(config, Job { watch, android_serial: android_serial.clone(), ..Job::default() }, cx);
-        let serial = android_serial?;
+        Some(self.stop_launch(android_serial?, cx))
+    }
+
+    /// Starts `config`, a Go debug run on a run target, and tells `events` what its output and end announce. The
+    /// returned action stops exactly this launch.
+    pub fn start_delve(
+        &mut self,
+        config: RunConfig,
+        events: futures::channel::mpsc::UnboundedSender<crate::godebugtarget::Event>,
+        cx: &mut Context<Self>,
+    ) -> StopAndroidRun {
+        let ended = events.clone();
+        let done: Done = Box::new(move |run, _, _| {
+            ended.unbounded_send(crate::godebugtarget::Event::Ended(run.last_exit.take())).ok();
+        });
+        let watch = Some(OutputWatch::Delve(crate::godebugtarget::Watch::new(events)));
+        let owner = Rc::new(Cell::new(None));
+        self.start_job(
+            config,
+            Job { watch, done: Some(done), android_serial: Some(owner.clone()), ..Job::default() },
+            cx,
+        );
+        self.stop_launch(owner, cx)
+    }
+
+    /// Stops the launch `owner` is the tab serial of, unless it ended.
+    fn stop_launch(&self, owner: Rc<Cell<Option<usize>>>, cx: &mut Context<Self>) -> StopAndroidRun {
         let run = cx.weak_entity();
-        Some(Box::new(move |cx| {
-            let Some(serial) = serial.get() else { return };
+        Box::new(move |cx| {
+            let Some(serial) = owner.get() else { return };
             run.update(cx, |run, cx| {
                 if let Some(tab) = run.tabs.iter().position(|t| t.serial == serial && t.exit.is_none() && !t.stopping) {
                     run.stop(tab, cx);
                 }
             })
             .ok();
-        }))
+        })
     }
 
     /// An Android run goes to the device its configuration names (the Device field, else `ANDROID_SERIAL` in its
@@ -1738,6 +1765,7 @@ impl Run {
                             }
                         }
                         OutputWatch::Xcode(w) => w.push(&chunk),
+                        OutputWatch::Delve(w) => w.push(&chunk),
                     }
                 }
                 let chunk = match (&py_records, &swift, chunk) {
