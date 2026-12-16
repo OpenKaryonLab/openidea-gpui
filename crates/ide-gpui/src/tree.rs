@@ -92,7 +92,7 @@ pub mod cmd {
     pub const FILE_DETAILS: usize = 32;
     pub const REFORMAT: usize = 33;
     pub const OPTIMIZE_IMPORTS: usize = 34;
-    pub const REARRANGE: usize = 60;
+    pub const REARRANGE: usize = 62;
     pub const SAFE_DELETE: usize = 35;
     pub const ASSOCIATED_APP: usize = 36;
     pub const GIT_HISTORY: usize = 37;
