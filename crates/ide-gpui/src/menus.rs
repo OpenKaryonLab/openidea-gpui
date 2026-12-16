@@ -931,6 +931,8 @@ pub fn menus() -> Vec<Menu> {
             "Code",
             vec![
                 MenuItem::action("Rename\u{2026}", RenameSymbol),
+                MenuItem::action("Extract Interface\u{2026}", crate::lsp::RefactorInterface),
+                MenuItem::action("Extract Superclass\u{2026}", crate::lsp::RefactorSuperclass),
                 MenuItem::action("Reformat Code", FormatDocument),
                 MenuItem::action("Reformat Changed Text", ReformatChangedText),
                 MenuItem::action("Reformat with Prettier", crate::actions::ReformatWithPrettier),
@@ -1018,6 +1020,7 @@ pub fn menus() -> Vec<Menu> {
             vec![
                 MenuItem::action("HTTP Client: Select Environment\u{2026}", crate::httpclient::SelectHttpEnvironment),
                 MenuItem::action("HTTP Client: Show History\u{2026}", crate::httpclient::ShowHttpHistory),
+                MenuItem::action("Show Publish Order", crate::cargo::ShowPublishOrder),
                 MenuItem::separator(),
                 MenuItem::Submenu(Menu {
                     name: "Deployment".into(),
