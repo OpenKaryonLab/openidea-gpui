@@ -191,10 +191,15 @@ impl DocumentRangeSemanticTokensProvider for Semantic {
                         Some(f) => f.clone(),
                         None => ide_core::IdeError::internal(e.to_string()),
                     };
-                    if failure.kind != ide_core::error::ErrorKind::Cancelled {
-                        let last = crate::tokeninfo::Last { text, answer: Err(failure) };
-                        cx.update(|cx| crate::tokeninfo::publish(&answer, provider.view().upgrade(), last, cx));
-                    }
+                    cx.update(|cx| {
+                        let view = provider.view().upgrade();
+                        // A request cancelled for the same text was not superseded by an edit: nothing newer will answer.
+                        let current = view.as_ref().is_some_and(|v| *v.read(cx).state.read(cx).text() == text);
+                        if failure.kind != ide_core::error::ErrorKind::Cancelled || current {
+                            let last = crate::tokeninfo::Last { text, answer: Err(failure), servers: Vec::new() };
+                            crate::tokeninfo::publish(&answer, view, last, cx);
+                        }
+                    });
                     return Err(e);
                 }
             };
@@ -210,7 +215,7 @@ impl DocumentRangeSemanticTokensProvider for Semantic {
                     (data, tokens, text)
                 })
                 .await;
-            let last = crate::tokeninfo::Last { text, answer: Ok(tokens) };
+            let last = crate::tokeninfo::Last { text, answer: Ok(tokens), servers: Vec::new() };
             cx.update(|cx| crate::tokeninfo::publish(&answer, provider.view().upgrade(), last, cx));
             Ok(lsp_types::SemanticTokens { result_id: None, data })
         })

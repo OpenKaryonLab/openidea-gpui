@@ -139,6 +139,21 @@ fn the_close_button_and_escape_close_the_inspector(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn escape_in_the_find_bar_leaves_the_inspector_open(cx: &mut TestAppContext) {
+    let (mut rig, _) = rig_fake(cx, &[("a.fk", SOURCE)]);
+    let view = open_file(&mut rig, "a.fk", 1);
+    open_panel(&mut rig, &view);
+    rig.cx.dispatch_action(ide_gpui::find::FindInFile);
+    rig.cx.run_until_parked();
+    assert!(view.read_with(&rig.cx, |v, _| v.find.open));
+    rig.cx.simulate_keystrokes("escape");
+    assert!(!view.read_with(&rig.cx, |v, _| v.find.open));
+    assert!(view.read_with(&rig.cx, |v, _| v.inspecting_token()));
+    rig.cx.simulate_keystrokes("escape");
+    assert!(!view.read_with(&rig.cx, |v, _| v.inspecting_token()));
+}
+
+#[gpui_kit::test]
 fn the_same_index_is_a_different_type_under_another_servers_legend(cx: &mut TestAppContext) {
     let (mut rig, _) = common::rig_fake_with(cx, &[("a.fk", SOURCE), ("b.alt", SOURCE)], alt_server);
     let first = open_file(&mut rig, "a.fk", 1);
@@ -225,9 +240,9 @@ fn since(now: &BTreeMap<String, usize>, then: &BTreeMap<String, usize>) -> BTree
 
 /// The same caret move and edits every time, each waited for, and the log left quiet at the end.
 fn phase(rig: &mut common::Rig, view: &Entity<DocView>, log: &Path) -> BTreeMap<String, usize> {
-    let before = methods(log);
     caret(rig, view, 0, 1);
     settle(rig, log);
+    let before = methods(log);
     type_rounds(rig, view, log);
     settle(rig, log);
     since(&methods(log), &before)

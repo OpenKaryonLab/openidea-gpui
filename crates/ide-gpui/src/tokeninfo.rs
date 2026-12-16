@@ -26,13 +26,18 @@ pub struct Last {
     pub text: Rope,
     /// `Ok(None)`: the host found no server able to give tokens.
     pub answer: Result<Option<SemanticTokens>, IdeError>,
+    /// The states of the file's servers when an `Ok(None)` came in; filled by `publish`.
+    pub servers: Vec<ServerStatus>,
 }
 
 /// Shared by the highlighting, which fills it, and the inspector, which reads it.
 pub type Answer = Rc<RefCell<Option<Last>>>;
 
 /// Keeps `last` and has the panel, when open, draw it.
-pub fn publish(answer: &Answer, view: Option<Entity<DocView>>, last: Last, cx: &mut App) {
+pub fn publish(answer: &Answer, view: Option<Entity<DocView>>, mut last: Last, cx: &mut App) {
+    if let (Ok(None), Some(view)) = (&last.answer, &view) {
+        last.servers = view.read(cx).server_states().unwrap_or_default();
+    }
     *answer.borrow_mut() = Some(last);
     if let Some(view) = view.filter(|v| v.read(cx).inspecting_token()) {
         view.update(cx, |_, cx| cx.notify());
@@ -117,7 +122,7 @@ fn applied(
 }
 
 /// What the highlighting does with the token at `offset` of `text`. `style` is the theme's lookup of a highlight name and
-/// `servers` the state of the servers of the file. The painting lets the later of overlapping tokens win, so the last
+/// `now` the state of the servers of the file. The painting lets the later of overlapping tokens win, so the last
 /// non-empty token over the caret that gets a highlight is shown; when none gets one, the last token over it and why.
 /// With no token over the caret, one the caret stands right behind counts.
 pub fn inspect(
@@ -125,7 +130,7 @@ pub fn inspect(
     text: &Rope,
     offset: usize,
     c_family: bool,
-    servers: &[ServerStatus],
+    now: &[ServerStatus],
     style: impl Fn(&str) -> Option<HighlightStyle>,
 ) -> Outcome {
     let Some(last) = last.filter(|l| l.text.len() == text.len() && l.text == *text) else { return Outcome::Waiting };
@@ -133,11 +138,16 @@ pub fn inspect(
         Err(e) => return Outcome::Failed(e.message.clone()),
         Ok(Some(tokens)) => tokens,
         Ok(None) => {
-            let running = servers.iter().any(|s| matches!(s, ServerStatus::Ready | ServerStatus::Busy));
-            return match servers.first() {
-                None => Outcome::NoServer,
-                Some(down) if !running => Outcome::NotReady(*down),
-                Some(_) => Outcome::NoTokens,
+            let up = |s: &ServerStatus| matches!(s, ServerStatus::Ready | ServerStatus::Busy);
+            return if now.is_empty() {
+                Outcome::NoServer
+            } else if let Some(down) = now.iter().find(|s| !up(s)) {
+                Outcome::NotReady(*down)
+            } else if !last.servers.iter().all(up) {
+                // Asked while a server was still down: its answer says nothing about the server that runs now.
+                Outcome::Waiting
+            } else {
+                Outcome::NoTokens
             };
         }
     };
@@ -202,7 +212,10 @@ impl DocView {
         let answer = self.hints().answer();
         let last = answer.borrow();
         let servers = match last.as_ref().map(|l| &l.answer) {
-            Some(Ok(None)) => self.server_states(),
+            Some(Ok(None)) => match self.server_states() {
+                Ok(servers) => servers,
+                Err(e) => return Outcome::Failed(e.message),
+            },
             _ => Vec::new(),
         };
         let c_family = crate::lsp::is_c_family(&self.path);
@@ -212,11 +225,11 @@ impl DocView {
     }
 
     /// The state of the servers of this file as the host already knows it; nothing is asked of a server.
-    fn server_states(&self) -> Vec<ServerStatus> {
+    fn server_states(&self) -> Result<Vec<ServerStatus>, IdeError> {
         let (host, window) = (&self.backend.host, &self.backend.window);
-        let serving = ide_host::ops::lsp::lsp_document_servers(host, window, self.doc).unwrap_or_default();
-        let all = ide_host::ops::lsp::lsp_servers(host, window).unwrap_or_default();
-        all.into_iter().filter(|s| serving.contains(&s.id)).map(|s| s.status).collect()
+        let serving = ide_host::ops::lsp::lsp_document_servers(host, window, self.doc)?;
+        let all = ide_host::ops::lsp::lsp_servers(host, window)?;
+        Ok(all.into_iter().filter(|s| serving.contains(&s.id)).map(|s| s.status).collect())
     }
 }
 
@@ -340,7 +353,7 @@ pub fn view(v: &DocView, cx: &mut Context<DocView>) -> Option<AnyElement> {
         .relative()
         .w(px(340.))
         .max_w_full()
-        .max_h(px(320.))
+        .max_h_full()
         .overflow_y_scroll()
         .p_2()
         .rounded_md()
@@ -379,6 +392,8 @@ pub fn view(v: &DocView, cx: &mut Context<DocView>) -> Option<AnyElement> {
         div()
             .absolute()
             .right_2()
+            .bottom_2()
+            .max_w_full()
             .when(v.quick.is_pinned(), |d| d.top(px(QUICK_DOC_HEIGHT + 16.)))
             .when(!v.quick.is_pinned(), |d| d.top_2())
             .child(panel)
@@ -405,6 +420,7 @@ mod tests {
                 server: Some("fake".into()),
                 plugin_tokens: Vec::new(),
             })),
+            servers: Vec::new(),
         }
     }
 
@@ -547,12 +563,15 @@ mod tests {
     #[test]
     fn no_answer_is_told_apart_by_the_state_of_the_servers() {
         let text = "x\n";
-        let none = Last { text: Rope::from_str(text), answer: Ok(None) };
+        let none = Last { text: Rope::from_str(text), answer: Ok(None), servers: vec![ServerStatus::Ready] };
         let ask = |servers: &[ServerStatus]| inspect(Some(&none), &Rope::from_str(text), 0, false, servers, red);
         assert_eq!(ask(&[]), Outcome::NoServer);
         assert_eq!(ask(&[ServerStatus::Starting]), Outcome::NotReady(ServerStatus::Starting));
-        assert_eq!(ask(&[ServerStatus::Crashed, ServerStatus::Ready]), Outcome::NoTokens);
+        assert_eq!(ask(&[ServerStatus::Crashed, ServerStatus::Ready]), Outcome::NotReady(ServerStatus::Crashed));
         assert_eq!(ask(&[ServerStatus::Busy]), Outcome::NoTokens);
+        let early = Last { text: Rope::from_str(text), answer: Ok(None), servers: vec![ServerStatus::Starting] };
+        let now = inspect(Some(&early), &Rope::from_str(text), 0, false, &[ServerStatus::Busy], red);
+        assert_eq!(now, Outcome::Waiting);
     }
 
     #[test]
@@ -560,6 +579,7 @@ mod tests {
         let failed = Last {
             text: Rope::from_str("x\n"),
             answer: Err(IdeError::unavailable("Restricted mode: trust the project to run language servers")),
+            servers: Vec::new(),
         };
         let outcome = inspect(Some(&failed), &Rope::from_str("x\n"), 0, false, &[], red);
         assert_eq!(outcome, Outcome::Failed("Restricted mode: trust the project to run language servers".into()));

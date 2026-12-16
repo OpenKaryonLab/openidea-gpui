@@ -3566,7 +3566,7 @@ impl Render for DocView {
                     cx.stop_propagation();
                 }
             }))
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" {
                     if !this.list_open {
                         this.snippet = None;
@@ -3577,7 +3577,14 @@ impl Render for DocView {
                         cx.notify();
                     }
                     let closed = this.hints.close_signature() | this.quick.close_unpinned() | this.macros.close();
-                    if closed || (!menu && !this.list_open && this.rename.is_none() && this.close_token_inspector()) {
+                    let editing = this.state.read(cx).focus_handle(cx).is_focused(window);
+                    if closed
+                        || (editing
+                            && !menu
+                            && !this.list_open
+                            && this.rename.is_none()
+                            && this.close_token_inspector())
+                    {
                         cx.notify();
                     }
                 }
