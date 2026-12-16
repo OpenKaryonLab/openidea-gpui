@@ -713,7 +713,14 @@ impl Cx<'_> {
             if entry.attr("IS_ENABLED") == Some("false") || path.is_empty() {
                 continue;
             }
-            if entry.attr("PARSER").is_some_and(|p| p != "env") || entry.attr("IS_EXECUTABLE") == Some("true") {
+            // Declarative `yaml`/`json` entries stay when the path's extension reads them the same way.
+            let declarative = match entry.attr("PARSER") {
+                None | Some("env") => true,
+                Some("yaml") => crate::envfile::format_of(Path::new(path)) == crate::envfile::Format::Yaml,
+                Some("json") => crate::envfile::format_of(Path::new(path)) == crate::envfile::Format::Json,
+                Some(_) => false,
+            };
+            if !declarative || entry.attr("IS_EXECUTABLE") == Some("true") {
                 ignored.push(format!("EnvFile {path}"));
                 continue;
             }

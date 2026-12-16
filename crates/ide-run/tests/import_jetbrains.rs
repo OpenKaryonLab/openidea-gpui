@@ -612,6 +612,12 @@ fn macros_env_files_and_missing_manage_py() {
         <ENTRY IS_ENABLED="true" PARSER="env" IS_EXECUTABLE="false" PATH=".env" />
         <ENTRY IS_ENABLED="false" PARSER="env" IS_EXECUTABLE="false" PATH=".env.off" />
         <ENTRY IS_ENABLED="true" PARSER="yaml" IS_EXECUTABLE="false" PATH="secrets.yml" />
+        <ENTRY IS_ENABLED="true" PARSER="json" IS_EXECUTABLE="false" PATH="config/vars.json" />
+        <ENTRY IS_ENABLED="true" PARSER="yaml" IS_EXECUTABLE="true" PATH="gen.yml" />
+        <ENTRY IS_ENABLED="true" PARSER="json" IS_EXECUTABLE="true" PATH="gen.json" />
+        <ENTRY IS_ENABLED="true" PARSER="yaml" IS_EXECUTABLE="false" PATH="plain.env" />
+        <ENTRY IS_ENABLED="true" PARSER="json" IS_EXECUTABLE="false" PATH="vars.yaml" />
+        <ENTRY IS_ENABLED="true" PARSER="toml" IS_EXECUTABLE="false" PATH="vars.toml" />
       </ENTRIES>
     </extension>
     <method v="2" />
@@ -650,8 +656,11 @@ fn macros_env_files_and_missing_manage_py() {
     let sync = get(&r, "Sync");
     assert_eq!(cwd(sync), Some(PathBuf::from("jobs")));
     assert_eq!(sync.args, s(&["sync.py"]));
-    assert_eq!(sync.extras.env_files, s(&[".env"]));
-    assert_eq!(ignored(&r, "Sync"), ["EnvFile secrets.yml"]);
+    assert_eq!(sync.extras.env_files, s(&[".env", "secrets.yml", "config/vars.json"]));
+    assert_eq!(
+        ignored(&r, "Sync"),
+        ["EnvFile gen.yml", "EnvFile gen.json", "EnvFile plain.env", "EnvFile vars.yaml", "EnvFile vars.toml"]
+    );
     assert!(!sync.extras.local);
     assert_eq!(reason(&r, "Repo"), &SkipReason::PathVariable { variable: "$MAVEN_REPOSITORY$".into() });
     assert_eq!(reason(&r, "Server"), &SkipReason::MissingFile { file: "manage.py".into() });

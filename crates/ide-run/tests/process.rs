@@ -465,6 +465,31 @@ fn env_files_system_env_and_redirects() {
 }
 
 #[test]
+fn env_files_of_mixed_formats_keep_order_and_precedence() {
+    let h = harness();
+    let root = h.root.path();
+    std::fs::write(root.join(".env"), "A=env\nB=env\nC=env\nD=env\nREF=${A}\n").unwrap();
+    std::fs::write(root.join("vars.yaml"), "B: yaml\nC: yaml\nD: yaml\nREF2: ${A}\nV: 1.10\n").unwrap();
+    std::fs::write(root.join("vars.json"), "{\"C\": \"json\", \"D\": \"json\", \"N\": 8080}").unwrap();
+    let mut config = cfg("t:mixed", "/bin/sh", &["-c", "printf '%s|%s|%s|%s' \"$A\" \"$B\" \"$C\" \"$D\""]);
+    config.extras.include_system_env = false;
+    config.extras.env_files = vec![".env".into(), "vars.yaml".into(), "".into(), "vars.json".into()];
+    config.env.insert("D".into(), "config".into());
+    let vars = ide_run::resolved_env(root, &config).unwrap();
+    let get = |k: &str| vars.get(k).map(String::as_str);
+    assert_eq!((get("A"), get("B"), get("C"), get("D")), (Some("env"), Some("yaml"), Some("json"), Some("config")));
+    assert_eq!((get("REF"), get("REF2"), get("V"), get("N")), (Some("env"), Some("${A}"), Some("1.10"), Some("8080")));
+    let (id, chunks) = start(&h, &config);
+    assert_eq!(wait_exit(&h, id, Duration::from_secs(10)), Some(0));
+    assert_eq!(text(&chunks, stdout), "env|yaml|json|config");
+
+    std::fs::write(root.join("vars.yaml"), "TOKEN: &t hunter2\n").unwrap();
+    let err = ide_run::resolved_env(root, &config).unwrap_err().message;
+    assert!(err.contains("vars.yaml") && err.contains("line 1: TOKEN: anchors are not supported"), "{err}");
+    assert!(!err.contains("hunter2"), "{err}");
+}
+
+#[test]
 fn runs_get_the_project_environment_and_its_programs() {
     use std::os::unix::fs::PermissionsExt;
     let h = harness();
