@@ -9910,7 +9910,7 @@ async fn replace_deprecated_usages_come_from_the_references_of_the_declaration()
     assert_eq!(scan.usages[1].after.trim(), "fresh(b = 2, a = 1)");
 
     let checked: Vec<_> = scan.usages.iter().filter(|u| u.review.is_none()).cloned().collect();
-    let edit = h.mgr.kotlin_replace_edit(&scan.name, &scan.imports, &checked).unwrap();
+    let edit = h.mgr.kotlin_replace_edit(&scan.name, &scan.imports, &checked, &[]).unwrap();
     assert_eq!(
         replaced(one, &edit, "One.kt"),
         "package app\n\nimport lib.fresh\nimport lib.old\n\nfun one() {\n    val s = \"old(1, 2)\"\n    fresh(b = 2, a = 1)\n    old(\"x\")\n}\n"
@@ -9921,7 +9921,7 @@ async fn replace_deprecated_usages_come_from_the_references_of_the_declaration()
     );
 
     std::fs::write(&two_path, "package app\n").unwrap();
-    let stale = h.mgr.kotlin_replace_edit(&scan.name, &scan.imports, &checked).unwrap_err();
+    let stale = h.mgr.kotlin_replace_edit(&scan.name, &scan.imports, &checked, &[]).unwrap_err();
     assert_eq!(stale.kind, ide_core::error::ErrorKind::OutOfSync);
     h.mgr.shutdown_all().await;
 }
@@ -9938,5 +9938,24 @@ async fn replace_deprecated_usages_need_a_running_server_and_a_deprecated_declar
     );
     let err = h.mgr.kotlin_replace_scan(doc, Pos::new(0, 5), &CancellationToken::new()).await.unwrap_err();
     assert!(err.message.contains("no @Deprecated"), "{}", err.message);
+    h.mgr.shutdown_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replace_deprecated_usages_read_an_open_kts_buffer_not_the_disk() {
+    let h = harness_for("kotlin", "kt", &[("kotlin-lsp", incremental_caps())], &[]);
+    let (_, path) = h.open("build.gradle.kts", "val a = old(1)\n");
+    std::fs::write(&path, "// saved elsewhere\nval a = old(1)\n").unwrap();
+    let usage = ide_lsp::ReplaceUsage {
+        path: (&path).into(),
+        range: rng(0, 8, 0, 14),
+        old: "old(1)".into(),
+        new: "fresh(1)".into(),
+        before: String::new(),
+        after: String::new(),
+        review: None,
+    };
+    let edit = h.mgr.kotlin_replace_edit("old", &[], &[usage], &[]).unwrap();
+    assert!(matches!(&edit.files[..], [FileEdit::Edit { version: Some(_), .. }]), "{:?}", edit.files);
     h.mgr.shutdown_all().await;
 }

@@ -1816,7 +1816,7 @@ impl LspManager {
         self.docs
             .lock()
             .values()
-            .filter(|d| d.path.extension().is_some_and(|e| e == "kt"))
+            .filter(|d| d.path.extension().is_some_and(|e| e == "kt" || e == "kts"))
             .map(|d| (d.path.clone(), (d.text.clone(), d.version)))
             .collect()
     }

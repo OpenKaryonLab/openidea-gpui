@@ -4,6 +4,7 @@
 
 use crate::jdtls::configuration::syntax;
 use crate::kotlin_refactor::{overlaps, range_of, text_edits};
+use crate::text::DocText;
 use crate::types::GotoKind;
 use crate::{DocSnap, LspManager};
 use ide_core::error::ErrorKind;
@@ -41,6 +42,8 @@ pub struct ReplaceScan {
     pub usages: Vec<ReplaceUsage>,
     /// The server did not report every usage (it was still indexing, or gave up).
     pub incomplete: bool,
+    /// Usages in library sources, which cannot be edited.
+    pub in_libraries: usize,
 }
 
 fn kotlin() -> LanguageId {
@@ -54,6 +57,48 @@ fn lines_around(text: &str, range: &std::ops::Range<usize>, new: &str) -> (Strin
     let before = text[start..end].trim_end_matches('\r');
     let after = format!("{}{new}{}", &text[start..range.start], &text[range.end..end]);
     (before.to_owned(), after.trim_end_matches('\r').to_owned())
+}
+
+/// The rows of the usages named at `names` in the file at `path`, whose text is `text` when it is a Kotlin file.
+fn rows_of(dep: &KotlinDeprecated, path: &Path, text: Option<&DocText>, names: &[Range]) -> Vec<ReplaceUsage> {
+    let row = |range: Range, old: String, new: String, before: String, after: String, review: Option<String>| {
+        ReplaceUsage { path: path.into(), range, old, new, before, after, review }
+    };
+    let Some(doc) = text else {
+        let why = if path.extension().is_some_and(|e| e == "java") {
+            "A Java file: update it by hand"
+        } else {
+            "Not a Kotlin file"
+        };
+        return names
+            .iter()
+            .map(|n| row(*n, String::new(), String::new(), String::new(), String::new(), Some(why.into())))
+            .collect();
+    };
+    let text = doc.as_str();
+    names
+        .iter()
+        .filter_map(|&name| {
+            let at = doc.byte_offset(name.start);
+            let end = at + dep.name.len();
+            if text.get(at..end) != Some(dep.name.as_str()) {
+                let line = doc.line(name.start.line as usize).trim().to_owned();
+                let why = "Not resolved: the text there is not the old name";
+                return Some(row(name, String::new(), String::new(), line, String::new(), Some(why.into())));
+            }
+            match syntax().kotlin_replace_usage(&kotlin(), text, at, dep) {
+                ReplaceOutcome::Replace(r) => {
+                    let (before, after) = lines_around(text, &r.range, &r.text);
+                    Some(row(range_of(text, &r.range), text[r.range.clone()].to_owned(), r.text, before, after, None))
+                }
+                ReplaceOutcome::Review(why) => {
+                    let (before, _) = lines_around(text, &(at..end), "");
+                    Some(row(name, text[at..end].to_owned(), String::new(), before, String::new(), Some(why)))
+                }
+                ReplaceOutcome::Skip => None,
+            }
+        })
+        .collect()
 }
 
 impl LspManager {
@@ -97,12 +142,29 @@ impl LspManager {
         if cancel.is_cancelled() {
             return Err(IdeError::cancelled());
         }
-        let mut usages: Vec<ReplaceUsage> = found
-            .locations
-            .iter()
-            .filter(|l| l.uri.is_none())
-            .filter_map(|l| self.kotlin_replace_row(&dep, &l.path, l.range))
-            .collect();
+        let mut by_file: BTreeMap<PathBuf, Vec<Range>> = BTreeMap::new();
+        for l in found.locations.iter().filter(|l| l.uri.is_none()) {
+            by_file.entry(l.path.0.clone()).or_default().push(l.range);
+        }
+        let in_libraries = found.locations.iter().filter(|l| l.uri.is_some()).count();
+        let mut usages: Vec<ReplaceUsage> = Vec::new();
+        for (path, names) in by_file {
+            if cancel.is_cancelled() {
+                return Err(IdeError::cancelled());
+            }
+            let text = path
+                .extension()
+                .is_some_and(|e| e == "kt" || e == "kts")
+                .then(|| self.kotlin_source(&path))
+                .flatten()
+                .map(|s| s.text);
+            let dep = dep.clone();
+            usages.extend(
+                tokio::task::spawn_blocking(move || rows_of(&dep, &path, text.as_deref(), &names))
+                    .await
+                    .map_err(|e| IdeError::invalid(e.to_string()))?,
+            );
+        }
         usages.sort_by(|a, b| {
             (&a.path, a.range.start.line, a.range.start.col).cmp(&(&b.path, b.range.start.line, b.range.start.col))
         });
@@ -127,57 +189,19 @@ impl LspManager {
             imports: dep.imports,
             usages,
             incomplete: found.incomplete.is_some(),
+            in_libraries,
         })
     }
 
-    fn kotlin_replace_row(&self, dep: &KotlinDeprecated, path: &Path, name: Range) -> Option<ReplaceUsage> {
-        let row = |range: Range, old: String, new: String, before: String, after: String, review: Option<String>| {
-            ReplaceUsage { path: path.into(), range, old, new, before, after, review }
-        };
-        let Some(source) =
-            path.extension().is_some_and(|e| e == "kt" || e == "kts").then(|| self.kotlin_source(path)).flatten()
-        else {
-            let why = if path.extension().is_some_and(|e| e == "java") {
-                "A Java file: update it by hand"
-            } else {
-                "Not a Kotlin file"
-            };
-            return Some(row(name, String::new(), String::new(), String::new(), String::new(), Some(why.into())));
-        };
-        let text = source.text.as_str();
-        let at = source.text.byte_offset(name.start);
-        let end = at + dep.name.len();
-        if text.get(at..end) != Some(dep.name.as_str()) {
-            let line = source.text.line(name.start.line as usize).trim().to_owned();
-            return Some(row(
-                name,
-                String::new(),
-                String::new(),
-                line,
-                String::new(),
-                Some("Not resolved: the text there is not the old name".into()),
-            ));
-        }
-        match syntax().kotlin_replace_usage(&kotlin(), text, at, dep) {
-            ReplaceOutcome::Replace(r) => {
-                let (before, after) = lines_around(text, &r.range, &r.text);
-                Some(row(range_of(text, &r.range), text[r.range.clone()].to_owned(), r.text, before, after, None))
-            }
-            ReplaceOutcome::Review(why) => {
-                let (before, _) = lines_around(text, &(at..end), "");
-                Some(row(name, text[at..end].to_owned(), String::new(), before, String::new(), Some(why)))
-            }
-            ReplaceOutcome::Skip => None,
-        }
-    }
-
     /// The edit that migrates `usages` (the checked ones of a scan): their replacements and the imports of each file.
-    /// Open editors' text wins; a file that changed since the scan is refused.
+    /// Open editors' text wins; a file whose replaced text changed since the scan is refused. The old import stays in
+    /// the files of `unmigrated`, which keep usages that are not migrated.
     pub fn kotlin_replace_edit(
         &self,
         name: &str,
         imports: &[String],
         usages: &[ReplaceUsage],
+        unmigrated: &[PathBuf],
     ) -> IdeResult<WorkspaceEdit> {
         let mut by_file: BTreeMap<PathBuf, Vec<&ReplaceUsage>> = BTreeMap::new();
         for u in usages.iter().filter(|u| u.review.is_none()) {
@@ -213,7 +237,13 @@ impl LspManager {
             for (r, t) in sorted {
                 replaced.replace_range(r, &t);
             }
-            edits.extend(syntax().kotlin_replace_imports(&kotlin(), text, &replaced, imports, name));
+            edits.extend(syntax().kotlin_replace_imports(
+                &kotlin(),
+                text,
+                &replaced,
+                imports,
+                if unmigrated.contains(&path) { "" } else { name },
+            ));
             files.push(FileEdit::Edit { path: path.into(), edits: text_edits(text, edits), version: source.version });
         }
         Ok(WorkspaceEdit { files, ..Default::default() })

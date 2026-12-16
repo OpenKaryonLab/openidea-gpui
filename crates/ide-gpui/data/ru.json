@@ -472,5 +472,6 @@
   "Zoom IDE Out": "Уменьшить масштаб IDE",
   "{count} file with unsaved changes": "Файлов с изменениями — {count}",
   "{count} files with unsaved changes": "Файлов с изменениями — {count}",
+  "{n} usages are in library sources and cannot be changed": "Использований в исходниках библиотек, которые нельзя изменить: {n}",
   "{n} usages need a review: they are not checked and stay as they are": "Требуют проверки: {n}. Они не отмечены и останутся без изменений"
 }

@@ -64,15 +64,34 @@ struct EditPreview {
     busy: bool,
     error: Option<String>,
     focus: FocusHandle,
+    scroll: ScrollHandle,
 }
 
 impl EditPreview {
     fn new(spec: Spec, handlers: Handlers, cx: &mut Context<Self>) -> Self {
-        Self { spec, handlers, selected: 0, busy: false, error: None, focus: cx.focus_handle() }
+        Self {
+            spec,
+            handlers,
+            selected: 0,
+            busy: false,
+            error: None,
+            focus: cx.focus_handle(),
+            scroll: ScrollHandle::new(),
+        }
+    }
+
+    fn select(&mut self, i: usize, cx: &mut Context<Self>) {
+        self.selected = i;
+        self.scroll.scroll_to_item(i);
+        cx.notify();
     }
 
     fn toggle(&mut self, i: usize, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         self.selected = i;
+        self.scroll.scroll_to_item(i);
         if let Some(row) = self.spec.rows.get_mut(i).filter(|r| !r.fixed && r.blocked.is_none()) {
             row.checked = !row.checked;
             if let Some(toggled) = &self.handlers.toggled {
@@ -83,6 +102,9 @@ impl EditPreview {
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         if let Some(ws) = Workspace::of_window(window, cx) {
             ws.update(cx, |ws, cx| ws.close_dialog(window, cx));
         }
@@ -122,11 +144,13 @@ impl EditPreview {
 
     fn on_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let n = self.spec.rows.len();
+        // Enter and Space belong to a focused button or checkbox.
+        let own = self.focus.is_focused(window);
         match e.keystroke.key.as_str() {
-            "down" if n > 0 => self.selected = (self.selected + 1).min(n - 1),
-            "up" => self.selected = self.selected.saturating_sub(1),
-            "space" => self.toggle(self.selected, cx),
-            "enter" => self.apply(window, cx),
+            "down" if n > 0 => self.select((self.selected + 1).min(n - 1), cx),
+            "up" => self.select(self.selected.saturating_sub(1), cx),
+            "space" if own => self.toggle(self.selected, cx),
+            "enter" if own => self.apply(window, cx),
             _ => return,
         }
         cx.stop_propagation();
@@ -179,9 +203,13 @@ impl Render for EditPreview {
                     .cursor_pointer()
                     .when(!row.fixed, |r| {
                         r.child(
-                            div()
-                                .debug_selector(move || format!("edit-preview-check-{i}"))
-                                .child(Checkbox::new(("edit-preview-box", i)).checked(row.checked).disabled(off)),
+                            div().debug_selector(move || format!("edit-preview-check-{i}")).child(
+                                Checkbox::new(("edit-preview-box", i))
+                                    .checked(row.checked)
+                                    .disabled(off)
+                                    .tab_stop(false)
+                                    .on_click(cx.listener(move |this, _, _, cx| this.toggle(i, cx))),
+                            ),
                         )
                     })
                     .child(
@@ -191,15 +219,33 @@ impl Render for EditPreview {
                             .flex()
                             .flex_col()
                             .child(div().truncate().when(off, |d| d.text_color(p.fg_muted)).child(row.label.clone()))
-                            .when(!row.detail.is_empty(), |d| d.child(dialog::hint(row.detail.clone(), cx).truncate()))
-                            .when_some(row.blocked.clone(), |d, why| d.child(dialog::hint(why, cx).truncate())),
+                            .when(!row.detail.is_empty(), |d| {
+                                let detail = row.detail.clone();
+                                d.child(
+                                    dialog::hint(detail.clone(), cx)
+                                        .id(("edit-preview-detail", i))
+                                        .truncate()
+                                        .tooltip(theme::tooltip(detail)),
+                                )
+                            })
+                            .when_some(row.blocked.clone(), |d, why| {
+                                d.child(
+                                    dialog::hint(why.clone(), cx)
+                                        .id(("edit-preview-why", i))
+                                        .truncate()
+                                        .tooltip(theme::tooltip(why)),
+                                )
+                            }),
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle(i, cx)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.select(i, cx)))
                     .into_any_element()
             })
             .collect();
         let shown = self.spec.rows.get(self.selected);
         let body = div()
+            .id("edit-preview-body")
+            .min_h_0()
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap_2()
@@ -209,6 +255,7 @@ impl Render for EditPreview {
                     .id("edit-preview-rows")
                     .max_h(px(180.))
                     .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
                     .border_1()
                     .border_color(p.border)
                     .rounded(metrics::control_radius())
@@ -241,6 +288,7 @@ impl Render for EditPreview {
             Button::new("edit-preview-cancel")
                 .small()
                 .label("Cancel")
+                .disabled(self.busy)
                 .on_click(cx.listener(|this, _, window, cx| this.close(window, cx)))
                 .into_any_element(),
         ];

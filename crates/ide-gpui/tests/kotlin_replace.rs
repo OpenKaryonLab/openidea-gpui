@@ -55,6 +55,7 @@ fn one_usage_is_unchecked_the_rest_are_replaced_and_one_undo_restores_every_file
             usage(&b, B, 2, "old(3)", "fresh(3)"),
         ],
         incomplete: false,
+        in_libraries: 0,
     };
     rig.cx.update(|window, cx| rig.ws.update(cx, |ws, cx| kotlin_replace::preview(ws, scan, window, cx)));
     rig.cx.run_until_parked();

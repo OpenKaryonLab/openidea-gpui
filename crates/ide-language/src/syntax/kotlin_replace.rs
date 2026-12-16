@@ -125,7 +125,9 @@ fn atomic_node(n: Node, src: &str) -> bool {
 
 /// Whether `text` is a primary or postfix expression, which needs no parentheses as an operand or a receiver.
 fn is_atomic(g: &Grammar, text: &str) -> bool {
-    parse_expr(g, text).is_some_and(|p| p.expr().is_some_and(|e| atomic_node(e, &p.src)))
+    // A prefix operator may bind looser than a navigation that follows, so the whole text is wrapped.
+    !text.trim_start().starts_with(['+', '-', '!'])
+        && parse_expr(g, text).is_some_and(|p| p.expr().is_some_and(|e| atomic_node(e, &p.src)))
 }
 
 fn plain_string(n: Node) -> bool {
@@ -445,11 +447,13 @@ fn file_package(root: Node, text: &str) -> Option<(String, usize)> {
     Some((name.to_owned(), header.end_byte()))
 }
 
-fn import_clash(root: Node, text: &str, add: &[String]) -> Option<String> {
+fn import_clash(root: Node, text: &str, add: &[String], old_name: &str) -> Option<String> {
     let existing = file_imports(root, text);
     add.iter().find_map(|path| {
         let name = path.rsplit('.').next().unwrap_or_default();
-        let clash = existing.iter().find(|e| !e.star && e.name() == name && e.path != *path)?;
+        // The import of the old declaration goes away with its usages.
+        let old = |e: &Import| e.alias.is_none() && e.path.rsplit('.').next() == Some(old_name);
+        let clash = existing.iter().find(|e| !e.star && e.name() == name && e.path != *path && !old(e))?;
         Some(format!("{name} is already imported from {}", clash.path))
     })
 }
@@ -472,6 +476,8 @@ struct Hole {
     bare: bool,
     in_lambda: bool,
     conditional: bool,
+    /// Names the lambdas around it declare.
+    shadow: Vec<String>,
     trailing: Option<Trailing>,
 }
 
@@ -479,6 +485,7 @@ struct Hole {
 struct Scan {
     error: Option<String>,
     labeled_this: bool,
+    declared: Vec<String>,
 }
 
 fn operand(n: Node) -> bool {
@@ -574,6 +581,7 @@ fn collect(
             bare,
             in_lambda,
             conditional,
+            shadow: if in_lambda { scan.declared.clone() } else { Vec::new() },
             trailing: trailing_of(n),
         });
     }
@@ -586,15 +594,59 @@ fn collect(
             }
         }
     }
+    let mark = scan.declared.len();
+    if n.kind() == "lambda_literal"
+        && let Some(params) = child_kind(n, "lambda_parameters")
+    {
+        declared_names(params, src, &mut scan.declared);
+    }
     let lambda = in_lambda || matches!(n.kind(), "lambda_literal" | "anonymous_function");
     let branch = conditional || matches!(n.kind(), "if_expression" | "when_expression" | "try_expression");
     let short = n.kind() == "binary_expression"
         && n.child_by_field_name("operator").is_some_and(|o| matches!(o.kind(), "&&" | "||" | "?:"));
     let right = n.child_by_field_name("right").map(|r| r.id());
+    let first = n.named_child(0).map(|f| f.id());
+    let safe = n.kind() == "call_expression"
+        && n.named_child(0).is_some_and(|f| {
+            f.kind() == "navigation_expression"
+                && f.named_child(0).is_some_and(|r| src[r.end_byte()..f.end_byte()].contains("?."))
+        });
     let mut cursor = n.walk();
     for c in n.named_children(&mut cursor) {
-        collect(c, src, dep, lambda, branch || (short && Some(c.id()) == right), out, scan);
+        let cond = branch || (short && Some(c.id()) == right) || (safe && Some(c.id()) != first);
+        collect(c, src, dep, lambda, cond, out, scan);
     }
+    scan.declared.truncate(mark);
+}
+
+fn declared_names(n: Node, src: &str, out: &mut Vec<String>) {
+    for c in named_children(n) {
+        if c.kind() == "identifier" {
+            out.push(text_of(c, src).to_owned());
+        } else {
+            declared_names(c, src, out);
+        }
+    }
+}
+
+fn mentions_captured(text: &str, shadow: &[String]) -> bool {
+    text.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .any(|w| w == "it" || w == "this" || shadow.iter().any(|s| s == w))
+}
+
+fn free_name(n: Node, src: &str, dep: &KotlinDeprecated, head: Node, lambda_names: &[String]) -> Option<String> {
+    if n.kind() == "identifier" && n.id() != head.id() && is_reference(n, src) {
+        let name = text_of(n, src);
+        let skip = !name.starts_with(|c: char| c.is_lowercase())
+            || matches!(name, "true" | "false" | "null" | "it")
+            || dep.params.iter().any(|p| p.name == name)
+            || lambda_names.iter().any(|l| l == name)
+            || dep.imports.iter().any(|i| i.rsplit('.').next() == Some(name));
+        if !skip {
+            return Some(name.to_owned());
+        }
+    }
+    named_children(n).into_iter().find_map(|c| free_name(c, src, dep, head, lambda_names))
 }
 
 fn head(mut n: Node) -> Option<Node> {
@@ -611,11 +663,16 @@ fn head(mut n: Node) -> Option<Node> {
 struct Value {
     text: String,
     pure: bool,
+    /// A plain name: it can change when something else is evaluated first.
+    name: bool,
     trailing: bool,
 }
 
 fn value(g: &Grammar, text: &str, trailing: bool) -> Value {
-    Value { text: text.to_owned(), pure: is_pure(g, text), trailing }
+    let name = parse_expr(g, text).is_some_and(|p| {
+        p.expr().is_some_and(|e| e.kind() == "identifier" && !matches!(text.trim(), "true" | "false" | "null"))
+    });
+    Value { text: text.to_owned(), pure: is_pure(g, text), name, trailing }
 }
 
 fn shown(v: &Value) -> String {
@@ -632,12 +689,25 @@ struct Site {
     qualifier: Option<(Value, bool)>,
     values: Vec<Result<Value, String>>,
     written: Vec<usize>,
+    /// Names the file declares, which would win over the replacement's.
+    declared: Vec<String>,
+    /// `this` as written may mean another receiver where the usage stands.
+    shaky_this: bool,
 }
 
 fn expand(g: &Grammar, dep: &KotlinDeprecated, site: &Site) -> Result<String, String> {
     let parsed = parse_expr(g, &dep.expression).ok_or("The ReplaceWith expression cannot be read")?;
     let e = parsed.expr().ok_or("The ReplaceWith expression cannot be read")?;
     let src = &parsed.src;
+    for p in &dep.params {
+        let pat = format!("${}", p.name);
+        let used = src
+            .match_indices(&pat)
+            .any(|(i, _)| !src[i + pat.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_'));
+        if used {
+            return Err(format!("A string template of the expression uses '{}'", p.name));
+        }
+    }
     let (mut holes, mut scan) = (Vec::new(), Scan::default());
     collect(e, src, dep, false, false, &mut holes, &mut scan);
     if let Some(why) = scan.error {
@@ -650,9 +720,19 @@ fn expand(g: &Grammar, dep: &KotlinDeprecated, site: &Site) -> Result<String, St
     if explicit && scan.labeled_this {
         return Err("The expression names a labeled this".into());
     }
+    let head_node = head(e);
+    if let Some(h) = head_node {
+        let name = text_of(h, src);
+        if !dep.params.iter().any(|p| p.name == name) && site.declared.iter().any(|d| d == name) {
+            return Err(format!("The file declares '{name}' itself, which would win over the replacement"));
+        }
+    }
     let mut edits: Vec<(Range<usize>, String)> = Vec::new();
     let mut uses: Vec<(usize, Slot)> = Vec::new();
     let guard = |v: &Value, h: &Hole| -> Result<(), String> {
+        if h.in_lambda && mentions_captured(&v.text, &h.shadow) {
+            return Err(format!("{} would be captured by a name of the lambda around it", shown(v)));
+        }
         match (v.pure, h.in_lambda, h.conditional) {
             (false, true, _) => Err(format!("{} would be evaluated inside a lambda", shown(v))),
             (false, _, true) => Err(format!("{} would be evaluated only conditionally", shown(v))),
@@ -662,7 +742,12 @@ fn expand(g: &Grammar, dep: &KotlinDeprecated, site: &Site) -> Result<String, St
     for h in &holes {
         match h.slot {
             Slot::This => {
-                let Some((recv, safe)) = &site.qualifier else { continue };
+                let Some((recv, safe)) = &site.qualifier else {
+                    if site.shaky_this {
+                        return Err("'this' may mean another receiver inside a lambda or an extension function".into());
+                    }
+                    continue;
+                };
                 if *safe {
                     return Err("A safe call whose receiver moves into the expression".into());
                 }
@@ -687,33 +772,46 @@ fn expand(g: &Grammar, dep: &KotlinDeprecated, site: &Site) -> Result<String, St
     if let Some((recv, safe)) = &site.qualifier
         && !this_in
     {
-        let at = head(e)
+        let at = head_node
             .filter(|h| holes.iter().all(|x| x.range != h.byte_range()))
             .ok_or("The receiver has no place in the expression")?;
+        if text_of(at, src).starts_with(|c: char| c.is_uppercase()) {
+            return Err("The receiver cannot go before a capitalised or qualified name".into());
+        }
+        let mut lambda_names = Vec::new();
+        collect_lambda_names(e, src, &mut lambda_names);
+        if let Some(name) = free_name(e, src, dep, at, &lambda_names) {
+            return Err(format!("'{name}' would no longer come from the receiver of the call"));
+        }
         edits.push((
             at.start_byte()..at.start_byte(),
             format!("{}{}", wrapped(g, &recv.text, true), if *safe { "?." } else { "." }),
         ));
         uses.push((at.start_byte(), Slot::This));
     }
+    let any_impure = site.qualifier.iter().any(|(r, _)| !r.pure)
+        || site.written.iter().any(|&i| site.values[i].as_ref().is_ok_and(|v| !v.pure));
+    // A plain name is read when it is evaluated: next to a side effect it keeps its place too.
     let mut expected: Vec<(Slot, &Value)> = Vec::new();
-    if let Some((recv, _)) = site.qualifier.as_ref().filter(|(r, _)| !r.pure) {
+    if let Some((recv, _)) = site.qualifier.as_ref().filter(|(r, _)| !r.pure || (any_impure && r.name)) {
         expected.push((Slot::This, recv));
     }
     for &i in &site.written {
         if let Ok(v) = &site.values[i]
-            && !v.pure
+            && (!v.pure || (any_impure && v.name))
         {
             expected.push((Slot::Param(i), v));
         }
     }
     for (slot, v) in &expected {
-        match uses.iter().filter(|u| u.1 == *slot).count() {
-            0 => return Err(format!("{} would be dropped", shown(v))),
-            1 => {}
-            _ => return Err(format!("{} would be evaluated twice", shown(v))),
+        match (uses.iter().filter(|u| u.1 == *slot).count(), v.pure) {
+            (0, true) | (1, _) => {}
+            (0, false) => return Err(format!("{} would be dropped", shown(v))),
+            (_, false) => return Err(format!("{} would be evaluated twice", shown(v))),
+            (_, true) => return Err(format!("{} would be read more than once next to a side effect", shown(v))),
         }
     }
+    expected.retain(|(s, _)| uses.iter().any(|u| u.1 == *s));
     uses.sort_by_key(|u| u.0);
     let order: Vec<Slot> = uses.iter().map(|u| u.1).filter(|s| expected.iter().any(|(x, _)| x == s)).collect();
     if order != expected.iter().map(|(s, _)| *s).collect::<Vec<_>>() {
@@ -727,8 +825,19 @@ fn expand(g: &Grammar, dep: &KotlinDeprecated, site: &Site) -> Result<String, St
     Ok(out[WRAP.len()..].to_owned())
 }
 
+fn collect_lambda_names(n: Node, src: &str, out: &mut Vec<String>) {
+    if n.kind() == "lambda_parameters" {
+        declared_names(n, src, out);
+    }
+    for c in named_children(n) {
+        collect_lambda_names(c, src, out);
+    }
+}
+
 fn bare(text: &str, bare: bool) -> String {
-    if bare && !text.chars().all(|c| c.is_alphanumeric() || c == '_') { format!("{{{text}}}") } else { text.to_owned() }
+    let name = text.starts_with(|c: char| c.is_alphabetic() || c == '_')
+        && text.chars().all(|c| c.is_alphanumeric() || c == '_');
+    if bare && !name { format!("{{{text}}}") } else { text.to_owned() }
 }
 
 fn last_named(n: Node) -> Option<Node> {
@@ -753,14 +862,12 @@ fn refuse(up: Option<Node>, callee: Node) -> Result<(), String> {
 /// The values of the parameters, and the parameters in the order the call writes them.
 type Bound = (Vec<Result<Value, String>>, Vec<usize>);
 
-fn bind<'t>(
-    g: &Grammar,
-    call: Node<'t>,
-    text: &str,
-    dep: &KotlinDeprecated,
-) -> Result<Bound, String> {
+fn bind<'t>(g: &Grammar, call: Node<'t>, text: &str, dep: &KotlinDeprecated) -> Result<Bound, String> {
     if call.has_error() {
         return Err("The call cannot be read".into());
+    }
+    if has_comment(call) {
+        return Err("A comment inside the call would be lost".into());
     }
     // `f(a) { … }` can parse as the call `f(a)` called with the lambda.
     let inner =
@@ -823,7 +930,9 @@ fn bind<'t>(
         .zip(bound)
         .map(|(p, b)| match (b, &p.default) {
             (Some(v), _) => Ok(v),
-            (None, Some(d)) if is_literal(g, d) => Ok(Value { text: d.clone(), pure: true, trailing: false }),
+            (None, Some(d)) if is_literal(g, d) => {
+                Ok(Value { text: d.clone(), pure: true, name: false, trailing: false })
+            }
             (None, Some(_)) => Err(format!("The default of '{}' is not a literal", p.name)),
             (None, None) => Err(format!("There is no argument for '{}'", p.name)),
         })
@@ -859,7 +968,7 @@ fn render_usage(
     id: Node,
     dep: &KotlinDeprecated,
 ) -> Result<KotlinReplacement, String> {
-    if let Some(why) = import_clash(root, text, &dep.imports) {
+    if let Some(why) = import_clash(root, text, &dep.imports, &dep.name) {
         return Err(why);
     }
     let mut callee = id;
@@ -871,6 +980,12 @@ fn render_usage(
         let op = text[recv.end_byte()..id.start_byte()].trim();
         if op.contains("::") {
             return Err("A callable reference".into());
+        }
+        if recv.kind() == "super_expression" {
+            return Err("A call on super".into());
+        }
+        if text_of(recv, text).trim_start().starts_with(['+', '-', '!']) {
+            return Err("A prefix operator in front of the receiver".into());
         }
         qualifier = Some((value(g, text_of(recv, text), false), op.ends_with("?.")));
         callee = p;
@@ -889,7 +1004,13 @@ fn render_usage(
         _ => c,
     });
     let finish = |node: Node, site_qualifier, values, written, is_call: bool| -> Result<KotlinReplacement, String> {
-        let site = Site { qualifier: site_qualifier, values, written };
+        let site = Site {
+            qualifier: site_qualifier,
+            values,
+            written,
+            declared: declared_names_of(root, text),
+            shaky_this: shaky(node),
+        };
         let mut out = expand(g, dep, &site)?;
         if operand(node) && !is_atomic(g, &out) {
             out = format!("({out})");
@@ -906,11 +1027,14 @@ fn render_usage(
         (DeprecatedKind::Class, None) => {
             let user_type =
                 up.filter(|u| u.kind() == "user_type").ok_or("A use of the class that is not a type or a call")?;
-            let e = parse_expr(g, &dep.expression).ok_or("The ReplaceWith expression cannot be read")?;
-            let name_like = e.expr().is_some_and(|n| matches!(n.kind(), "identifier" | "navigation_expression"))
-                && !dep.expression.contains(['(', '<']);
-            if !name_like || (dep.expression.contains('.') && user_type.named_child_count() > 1) {
+            if !type_name_ok(g, dep) || (dep.expression.contains('.') && user_type.named_child_count() > 1) {
                 return Err("The ReplaceWith expression is not a type name".into());
+            }
+            Ok(KotlinReplacement { range: id.byte_range(), text: dep.expression.trim().to_owned() })
+        }
+        (DeprecatedKind::Class, Some(_)) if type_name_ok(g, dep) => {
+            if qualifier.is_some() {
+                return Err("A qualified call of the class".into());
             }
             Ok(KotlinReplacement { range: id.byte_range(), text: dep.expression.trim().to_owned() })
         }
@@ -919,6 +1043,53 @@ fn render_usage(
             finish(call, qualifier, values, written, true)
         }
     }
+}
+
+fn type_name_ok(g: &Grammar, dep: &KotlinDeprecated) -> bool {
+    parse_expr(g, &dep.expression)
+        .is_some_and(|e| e.expr().is_some_and(|n| matches!(n.kind(), "identifier" | "navigation_expression")))
+        && !dep.expression.contains(['(', '<'])
+}
+
+/// Names the file declares: a function, property or class of that name wins over an import.
+fn declared_names_of(root: Node, text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        if matches!(n.kind(), "function_declaration" | "class_declaration" | "object_declaration")
+            && let Some(name) = n.child_by_field_name("name")
+        {
+            out.push(text_of(name, text).to_owned());
+        } else if n.kind() == "variable_declaration"
+            && let Some(name) = named_children(n).into_iter().find(|c| c.kind() == "identifier")
+        {
+            out.push(text_of(name, text).to_owned());
+        }
+        stack.extend(named_children(n));
+    }
+    out
+}
+
+/// Whether `this` could mean another receiver at the usage: inside a lambda, an object or an extension function.
+fn shaky(n: Node) -> bool {
+    let mut up = n.parent();
+    while let Some(p) = up {
+        if matches!(p.kind(), "lambda_literal" | "anonymous_function" | "object_literal") {
+            return true;
+        }
+        if p.kind() == "function_declaration" {
+            let name = p.child_by_field_name("name").map_or(0, |n| n.start_byte());
+            if named_children(p).into_iter().any(|c| is_type(c.kind()) && c.end_byte() <= name) {
+                return true;
+            }
+        }
+        up = p.parent();
+    }
+    false
+}
+
+fn has_comment(n: Node) -> bool {
+    n.kind().ends_with("_comment") || named_children(n).into_iter().any(has_comment)
 }
 
 fn used_outside_imports(n: Node, text: &str, name: &str) -> bool {
@@ -930,6 +1101,18 @@ fn used_outside_imports(n: Node, text: &str, name: &str) -> bool {
     }
     let mut cursor = n.walk();
     n.named_children(&mut cursor).any(|c| used_outside_imports(c, text, name))
+}
+
+/// After a shebang and the `@file:` annotations at the top.
+fn header_end(text: &str) -> usize {
+    let mut end = 0;
+    for line in text.split_inclusive('\n') {
+        if !(line.starts_with("#!") || line.starts_with("@file:")) {
+            break;
+        }
+        end += line.len();
+    }
+    end
 }
 
 fn line_end(text: &str, at: usize) -> usize {
@@ -965,7 +1148,8 @@ fn imports_edits(
     for path in add {
         let path = path.clone();
         let parent = path.rsplit_once('.').map_or("", |p| p.0);
-        let known = imports.iter().any(|i| (!i.star && i.path == path) || (i.star && i.path == parent));
+        let known =
+            imports.iter().any(|i| (!i.star && i.alias.is_none() && i.path == path) || (i.star && i.path == parent));
         let local = package.as_ref().is_some_and(|p| p.0 == parent) || DEFAULT_PACKAGES.contains(&parent);
         if !known && !local && !wanted.contains(&path) {
             wanted.push(path);
@@ -981,13 +1165,8 @@ fn imports_edits(
             None => match (imports.last(), &package) {
                 (Some(last), _) => line_end(original, last.range.end),
                 (None, Some((_, end))) => line_end(original, *end),
-                (None, None) => 0,
+                (None, None) => header_end(original),
             },
-        };
-        let line = match (imports.is_empty(), &package) {
-            (true, Some(_)) => format!("\n{line}"),
-            (true, None) => format!("{line}\n"),
-            _ => line,
         };
         inserts.entry(place).or_default().push(line);
     }
@@ -995,6 +1174,9 @@ fn imports_edits(
     for (at, lines) in inserts {
         let at = removals.iter().find(|r| r.start == at).map_or(at, |r| r.end);
         let mut joined = lines.concat();
+        if imports.is_empty() {
+            joined = if package.is_some() || at > 0 { format!("\n{joined}") } else { format!("{joined}\n") };
+        }
         if at == original.len() && !original.is_empty() && !original.ends_with('\n') {
             joined.insert(0, '\n');
         }
@@ -1297,6 +1479,71 @@ mod tests {
         let at = clash.rfind("old").unwrap();
         let ReplaceOutcome::Review(why) = s.kotlin_replace_usage(&lang(), clash, at, &dep) else { panic!() };
         assert!(why.contains("already imported from other.fresh"), "{why}");
+    }
+
+    #[test]
+    fn review_findings_are_reported_not_guessed() {
+        let class = with("Fresh", "class Old(val a: Int)");
+        assert_eq!(migrate(&class, "val v = Old(1)").unwrap(), "val v = Fresh(1)");
+        let utils = member("Utils.fresh(n)", "fun old(n: Int) {}");
+        assert!(migrate(&utils, "fun f() { Utils.old(1) }").unwrap_err().contains("capitalised"));
+        let size = member("fresh(size, n)", "fun old(n: Int) {}");
+        assert!(migrate(&size, "fun f() { x.old(1) }").unwrap_err().contains("'size'"));
+        let lambda = with("update { it + n }", "fun old(n: Int) {}");
+        assert!(migrate(&lambda, "fun f() { xs.forEach { old(it) } }").unwrap_err().contains("captured"));
+        let this = with("fresh(this, n)", "fun Box.old(n: Int) {}");
+        assert!(migrate(&this, "fun f() { \"s\".apply { old(1) } }").unwrap_err().contains("another receiver"));
+        let own = with("fresh(n)", "fun old(n: Int) {}");
+        assert!(migrate(&own, "fun fresh(n: Int): Int = old(n)").unwrap_err().contains("declares 'fresh'"));
+        let not = migrate(&member("fresh(n)", "fun old(n: Int) {}"), "fun f() = !x.old(1)");
+        match not {
+            Ok(text) => assert_eq!(text, "fun f() = !x.fresh(1)"),
+            Err(why) => assert!(why.contains("prefix"), "{why}"),
+        }
+        let abs = with("n.abs()", "fun old(n: Int) = n");
+        assert_eq!(migrate(&abs, "val v = old(-x.y())").unwrap(), "val v = (-x.y()).abs()");
+        let swapped = with("fresh(b, a)", "fun old(a: Int, b: Int) {}");
+        assert!(migrate(&swapped, "fun f() { old(i, i++) }").unwrap_err().contains("order"));
+        let safe = with("b?.fresh(a)", "fun old(a: Int, b: Int?) {}");
+        assert!(migrate(&safe, "fun f() { old(next(), b) }").unwrap_err().contains("conditionally"));
+        let comment = with("fresh(a, b)", "fun old(a: Int, b: Int) {}");
+        assert!(migrate(&comment, "fun f() { old(1, /* w */ 2) }").unwrap_err().contains("comment"));
+        let template = with("\\\"\\$n\\\"", "fun old(n: Int) {}");
+        assert!(migrate(&template, "fun f() { old(5) }").unwrap_err().contains("template"));
+        let sup = member("fresh(n)", "fun old(n: Int) {}");
+        assert!(migrate(&sup, "fun f() { super.old(1) }").unwrap_err().contains("super"));
+    }
+
+    #[test]
+    fn a_move_to_another_package_under_the_same_name_is_migrated() {
+        let dep = read(
+            "@Deprecated(\"m\", ReplaceWith(\"runTest(a)\", \"new.pkg.runTest\"))\nfun runTest(a: Int) {}",
+            "fun ",
+        )
+        .unwrap();
+        let file = "import old.pkg.runTest\n\nfun f() { runTest(1) }\n";
+        let at = file.rfind("runTest").unwrap();
+        let outcome = Syntax::new().kotlin_replace_usage(&lang(), file, at, &dep);
+        assert!(matches!(outcome, ReplaceOutcome::Replace(_)), "{outcome:?}");
+    }
+
+    #[test]
+    fn imports_survive_aliases_and_unmigrated_rows_and_stay_below_file_annotations() {
+        let aliased = "import a.b.fresh as f\n\nfun g() {}\n";
+        assert_eq!(
+            imports(aliased, aliased, &["a.b.fresh"]),
+            "import a.b.fresh as f\nimport a.b.fresh\n\nfun g() {}\n"
+        );
+        let file = "import a.b.old\n\nfun f() { a + b }\n";
+        let add = vec!["a.b.fresh".to_owned()];
+        let kept = apply(file, Syntax::new().kotlin_replace_imports(&lang(), file, file, &add, ""));
+        assert_eq!(kept, "import a.b.fresh\nimport a.b.old\n\nfun f() { a + b }\n");
+        let annotated = "@file:Suppress(\"x\")\n\nfun f() {}\n";
+        assert_eq!(imports(annotated, annotated, &["m.M"]), "@file:Suppress(\"x\")\n\nimport m.M\n\nfun f() {}\n");
+        let bare = "fun f() {}\n";
+        assert_eq!(imports(bare, bare, &["a.A", "b.B"]), "import a.A\nimport b.B\n\nfun f() {}\n");
+        let pkg = "package p\n\nfun f() {}\n";
+        assert_eq!(imports(pkg, pkg, &["a.A", "b.B"]), "package p\n\nimport a.A\nimport b.B\n\nfun f() {}\n");
     }
 
     fn imports(original: &str, replaced: &str, add: &[&str]) -> String {

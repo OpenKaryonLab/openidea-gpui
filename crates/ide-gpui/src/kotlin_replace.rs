@@ -1,4 +1,4 @@
-//! Refactor › Replace Deprecated Usages…: the usages of the Kotlin declaration under the caret that is deprecated with a
+//! Code › Replace Deprecated Usages… (Refactor in the context menu): the usages of the Kotlin declaration under the caret that is deprecated with a
 //! `ReplaceWith`, listed in the edit preview with the lines before and after. What cannot be migrated safely stays
 //! unchecked with its reason. Applying is one undo step: the first affected file is opened so its editor owns the undo.
 
@@ -8,6 +8,7 @@ use crate::locale;
 use crate::prompt::Level;
 use crate::workspace::Workspace;
 use gpui_kit::*;
+use ide_core::IpcPath;
 use ide_host::ops;
 use ide_lsp::{ReplaceScan, ReplaceUsage};
 use std::cell::{Cell, RefCell};
@@ -63,7 +64,11 @@ pub fn run(ws: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>)
 /// The preview of a scan: one row per usage, the ones that need review unchecked with the reason.
 pub fn preview(ws: &mut Workspace, scan: ReplaceScan, window: &mut Window, cx: &mut Context<Workspace>) {
     if scan.usages.is_empty() {
-        let text = locale::message("No usages of {name} found", "name", &scan.name);
+        let text = if scan.incomplete {
+            locale::text("The language server did not report every usage").to_string()
+        } else {
+            locale::message("No usages of {name} found", "name", &scan.name)
+        };
         return ws.notify(Level::Info, text, cx);
     }
     let root = ws.project().map(|p| p.root.clone()).unwrap_or_default();
@@ -74,6 +79,13 @@ pub fn preview(ws: &mut Workspace, scan: ReplaceScan, window: &mut Window, cx: &
             "{n} usages need a review: they are not checked and stay as they are",
             "n",
             &review.len().to_string(),
+        ));
+    }
+    if scan.in_libraries > 0 {
+        note.push(locale::message(
+            "{n} usages are in library sources and cannot be changed",
+            "n",
+            &scan.in_libraries.to_string(),
         ));
     }
     if scan.incomplete {
@@ -100,7 +112,11 @@ pub fn preview(ws: &mut Workspace, scan: ReplaceScan, window: &mut Window, cx: &
             let (me, scan, backend) = (me.clone(), scan.clone(), backend);
             move |checked, window, cx| {
                 let usages: Vec<ReplaceUsage> = checked.iter().map(|i| scan.usages[*i].clone()).collect();
-                apply(&me, &backend, &scan, usages, window, cx)
+                let unmigrated = (0..scan.usages.len())
+                    .filter(|i| !checked.contains(i))
+                    .map(|i| scan.usages[i].path.clone())
+                    .collect();
+                apply(&me, &backend, &scan, usages, unmigrated, window, cx)
             }
         }),
         extra: Some(Box::new({
@@ -110,7 +126,12 @@ pub fn preview(ws: &mut Workspace, scan: ReplaceScan, window: &mut Window, cx: &
                 next.set(at + 1);
                 let Some(u) = review.get(at).map(|i| &scan.usages[*i]) else { return };
                 let (path, pos) = (u.path.0.clone(), u.range.start);
-                me.update(cx, |ws, cx| ws.open_file(path, Some(pos), window, cx)).ok();
+                // The editor would take the keys from the dialog, so the preview closes first.
+                me.update(cx, |ws, cx| {
+                    ws.close_dialog(window, cx);
+                    ws.open_file(path, Some(pos), window, cx)
+                })
+                .ok();
             }
         })),
     };
@@ -123,6 +144,7 @@ fn apply(
     backend: &Backend,
     scan: &ReplaceScan,
     usages: Vec<ReplaceUsage>,
+    unmigrated: Vec<IpcPath>,
     window: &mut Window,
     cx: &mut App,
 ) -> Task<Result<(), String>> {
@@ -131,7 +153,7 @@ fn apply(
     };
     let (name, imports) = (scan.name.clone(), scan.imports.clone());
     let edit = backend.call(cx, move |host, w| async move {
-        ops::lsp::lsp_kotlin_replace_edit(&host, &w, name, imports, usages).await
+        ops::lsp::lsp_kotlin_replace_edit(&host, &w, name, imports, usages, unmigrated).await
     });
     let (me, backend) = (me.clone(), backend.clone());
     window.spawn(cx, async move |cx| {

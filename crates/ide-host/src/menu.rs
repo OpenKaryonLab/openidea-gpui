@@ -638,6 +638,7 @@ pub fn spec(os: Os) -> Vec<Entry> {
             SEP,
             act("refactor.rename", "Rename…"),
             act("refactor.changeSignature", "Change Signature…"),
+            act("refactor.replaceDeprecatedUsages", "Replace Deprecated Usages…"),
             SEP,
             act("refactor.extractVariable", "Introduce Variable…"),
             act("refactor.extractConstant", "Introduce Constant…"),
