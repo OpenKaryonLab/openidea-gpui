@@ -316,6 +316,12 @@ fn a_real_session_stops_steps_evaluates_and_ends(cx: &mut TestAppContext) {
     rig.cx.update(|_, cx| dbg.update(cx, |d, cx| d.resume(cx)));
     let d = dbg.clone();
     rig.until("the end", |cx| d.read_with(cx, |d, _| !d.is_live() && d.finished().is_some()));
+    let ws = rig.ws.clone();
+    rig.until("the values to clear", |cx| {
+        let view = ws.read_with(cx, |w, cx| w.active_editor(cx)).expect("the editor");
+        let state = view.read_with(cx, |v, _| v.state.clone());
+        state.read_with(cx, |s, _| s.inlay_hints().is_empty())
+    });
     assert!(shown(&rig).is_empty(), "no values once the program runs on");
     dbg.read_with(&rig.cx, |d, _| {
         let finished = d.finished().unwrap();
@@ -991,6 +997,22 @@ fn a_late_output_of_an_ended_session_does_not_bring_it_back(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
+fn a_session_that_ended_before_its_start_was_reported_can_be_rerun(cx: &mut TestAppContext) {
+    use ide_core::event::DebugEvent as E;
+    let mut rig = rig(cx);
+    let dbg = debugger(&mut rig);
+    let id = ide_core::DebugSessionId(8);
+    let started = E::Started { name: "t".into(), adapter: "lldb-dap".into(), parent: None };
+    for event in [started, E::Exited { code: 7 }, E::Terminated] {
+        rig.cx.update(|_, cx| dbg.update(cx, |d, cx| d.deliver(id, &event, cx)));
+    }
+    rig.cx.update(|_, cx| dbg.update(cx, |d, cx| d.started_for_test(id, config(&["run"]), cx)));
+    let (live, rerun, active, code) =
+        dbg.read_with(&rig.cx, |d, _| (d.is_live(), d.can_rerun(), d.active(), d.finished().and_then(|f| f.code)));
+    assert_eq!((live, rerun, active, code), (false, true, None, Some(7)));
+}
+
+#[gpui_kit::test]
 fn a_click_in_the_debug_window_moves_the_key_focus_into_it(cx: &mut TestAppContext) {
     let mut rig = rig(cx);
     rig.trust();
@@ -1325,16 +1347,20 @@ fn rust_collections_show_their_items_and_short_types_and_raw_view_shows_their_fi
     let button = rig.cx.debug_bounds("run-debug").expect("the Debug button");
     rig.cx.simulate_click(button.center(), Modifiers::default());
     let d = dbg.clone();
-    rig.until("the variables", |cx| d.read_with(cx, |d, _| row(d, "o").is_some_and(|r| !r.value.is_empty())));
+    // LLDB's PDB reader does not know locals of type Option or Result (`frame variable o`: undeclared
+    // identifier), so on Windows the row `o` never comes, and the type of a map's key reads `i32`, not DWARF's `int`.
+    let last = if cfg!(windows) { "m" } else { "o" };
+    rig.until("the variables", |cx| d.read_with(cx, |d, _| row(d, last).is_some_and(|r| !r.value.is_empty())));
 
-    let (v, m, o) = dbg.read_with(&rig.cx, |d, _| (row(d, "v").unwrap(), row(d, "m").unwrap(), row(d, "o").unwrap()));
-    println!(
-        "v = {} : {:?}\nm = {} : {:?}\no = {} : {:?}",
-        v.value, v.type_name, m.value, m.type_name, o.value, o.type_name
-    );
+    let (v, m) = dbg.read_with(&rig.cx, |d, _| (row(d, "v").unwrap(), row(d, "m").unwrap()));
+    println!("v = {} : {:?}\nm = {} : {:?}", v.value, v.type_name, m.value, m.type_name);
     assert_eq!((v.value.as_str(), v.type_name.as_deref()), ("size=2", Some("Vec<String>")));
-    assert_eq!((m.value.as_str(), m.type_name.as_deref()), ("size=1", Some("HashMap<String, int>")));
-    assert_eq!((o.value.as_str(), o.type_name.as_deref()), ("Some(5)", Some("Option<i32>")));
+    let map_type = if cfg!(windows) { "HashMap<String, i32>" } else { "HashMap<String, int>" };
+    assert_eq!((m.value.as_str(), m.type_name.as_deref()), ("size=1", Some(map_type)));
+    if !cfg!(windows) {
+        let o = dbg.read_with(&rig.cx, |d, _| row(d, "o").unwrap());
+        assert_eq!((o.value.as_str(), o.type_name.as_deref()), ("Some(5)", Some("Option<i32>")));
+    }
     let items = expand(&mut rig, &dbg, "v");
     assert_eq!(&items[..2], [("[0]".to_owned(), "\"a\"".to_owned()), ("[1]".to_owned(), "\"b\"".to_owned())]);
     assert_eq!(expand(&mut rig, &dbg, "m"), [("[0]".to_owned(), "(\"one\", 1)".to_owned())]);
@@ -1754,11 +1780,14 @@ fn attach_to_process_lists_filters_and_stops_a_running_rust_program_and_drops_on
     let file = write_project(&rig);
     std::fs::write(&file, SERVE).unwrap();
     let dir = dunce::canonicalize(rig.project()).unwrap();
+    // The attach history ranks by process name: not one the other tests' programs (`dbgtest`) share.
+    let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap();
+    std::fs::write(dir.join("Cargo.toml"), manifest.replace("\"dbgtest\"", "\"attachtest\"")).unwrap();
     let built = std::process::Command::new("cargo").args(["build", "--quiet"]).current_dir(&dir).status().unwrap();
     assert!(built.success());
-    let child = Killed(std::process::Command::new(dir.join("target/debug/dbgtest")).spawn().unwrap());
+    let child = Killed(std::process::Command::new(dir.join("target/debug/attachtest")).spawn().unwrap());
     let pid = child.0.id();
-    attach_and_stop(&mut rig, pid, "dbgtest", &file, 1, "tick");
+    attach_and_stop(&mut rig, pid, "attachtest", &file, 1, "tick");
 
     // Listed again, the recent one first; once it exits, it leaves the open list.
     let dbg = debugger(&mut rig);

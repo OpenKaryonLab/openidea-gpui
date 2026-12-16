@@ -74,7 +74,11 @@ impl Run {
         let run = cx.weak_entity();
         let prompt = Prompt {
             title: "Rerun Automatically".into(),
-            body: format!("Rerun {} after saving. Delay in milliseconds (100–60000)", tab.config.name),
+            body: crate::locale::message(
+                "Rerun {name} after saving. Delay in milliseconds (100–60000)",
+                "name",
+                &tab.config.name,
+            ),
             input: Some("1000".into()),
             choices: vec![
                 Choice::new("Enable", move |value, _, cx| {

@@ -9711,6 +9711,50 @@ async fn razor_documents_opened_for_a_search_are_released_by_whoever_holds_them_
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn formatting_on_type_asks_only_for_the_characters_the_server_lists() {
+    let mut caps = incremental_caps();
+    caps["documentOnTypeFormattingProvider"] = json!({ "firstTriggerCharacter": ";", "moreTriggerCharacter": ["}"] });
+    let h = harness(&[("mock", caps)]);
+    let (doc, path) = h.open("a.mk", "🙂 a = 1;\n");
+    h.wait_status("mock", ServerStatus::Ready).await;
+    let s = h.launcher.state("mock");
+    s.respond(
+        "textDocument/onTypeFormatting",
+        json!([{ "range": { "start": { "line": 0, "character": 8 }, "end": { "line": 0, "character": 9 } }, "newText": "; " }]),
+    );
+    let options = || FormatOptions { tab_size: 4, insert_spaces: false, on_save: false, tool: None };
+    let edits =
+        h.mgr.format_on_type(doc, Pos::new(0, 9), ';', options(), CancellationToken::new()).await.unwrap().unwrap();
+    assert_eq!(edits, vec![ide_core::TextEdit { range: rng(0, 8, 0, 9), new_text: "; ".into() }]);
+    let asked = s.requested("textDocument/onTypeFormatting");
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0]["ch"], ";");
+    assert_eq!(asked[0]["position"], json!({ "line": 0, "character": 9 }));
+    assert_eq!(asked[0]["options"], json!({ "tabSize": 4, "insertSpaces": false }));
+    assert_eq!(asked[0]["textDocument"]["uri"], uri_of(&path));
+
+    assert!(
+        h.mgr.format_on_type(doc, Pos::new(0, 9), '}', options(), CancellationToken::new()).await.unwrap().is_some()
+    );
+    assert!(
+        h.mgr.format_on_type(doc, Pos::new(0, 9), ')', options(), CancellationToken::new()).await.unwrap().is_none()
+    );
+    assert_eq!(s.requested("textDocument/onTypeFormatting").len(), 2, "an unlisted character sends nothing");
+    h.mgr.shutdown_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn formatting_on_type_needs_the_capability() {
+    let h = harness(&[("mock", incremental_caps())]);
+    let (doc, _) = h.open("a.mk", "a;\n");
+    h.wait_status("mock", ServerStatus::Ready).await;
+    let options = FormatOptions { tab_size: 4, insert_spaces: true, on_save: false, tool: None };
+    assert!(h.mgr.format_on_type(doc, Pos::new(0, 2), ';', options, CancellationToken::new()).await.is_err());
+    assert!(h.launcher.state("mock").requested("textDocument/onTypeFormatting").is_empty());
+    h.mgr.shutdown_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn razor_snapshot_formatting_follows_the_selectors_for_the_snapshot_sent() {
     let mut caps = incremental_caps();
     caps.as_object_mut().unwrap().remove("documentFormattingProvider");
@@ -9888,6 +9932,242 @@ async fn a_server_is_sent_the_documents_it_registers_a_selector_for() {
     eventually(|| own.notified("textDocument/didChange").len() == 3).await;
     assert!(!fw.docs.lock().contains_key(&uri_of(&unrelated)));
     h.mgr.shutdown_all().await;
+}
+
+fn replaced(text: &str, edit: &WorkspaceEdit, file: &str) -> String {
+    let starts: Vec<usize> = std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).collect();
+    let offset = |p: Pos| starts[p.line as usize] + p.col as usize;
+    let mut edits: Vec<ide_core::TextEdit> = edit
+        .files
+        .iter()
+        .find_map(|f| match f {
+            FileEdit::Edit { path, edits, .. } if path.0.ends_with(file) => Some(edits.clone()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    edits.sort_by_key(|e| std::cmp::Reverse((e.range.start.line, e.range.start.col)));
+    let mut out = text.to_owned();
+    for e in edits {
+        out.replace_range(offset(e.range.start)..offset(e.range.end), &e.new_text);
+    }
+    out
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replace_deprecated_usages_come_from_the_references_of_the_declaration() {
+    let h = harness_for("kotlin", "kt", &[("kotlin-lsp", incremental_caps())], &[]);
+    let old = "package lib\n\n@Deprecated(\"use fresh\", ReplaceWith(\"fresh(b = b, a = a)\", \"lib.fresh\"))\nfun old(a: Int, b: Int) = a - b\n\nfun old(name: String) = name\n\nfun fresh(a: Int, b: Int) = a - b\n";
+    let one = "package app\n\nimport lib.old\n\nfun one() {\n    val s = \"old(1, 2)\"\n    old(b = 2, a = 1)\n    old(\"x\")\n}\n";
+    let two = "package app\n\nimport lib.old\n\nfun two(x: Int) = old(x, 3) + 1\n";
+    let (doc, _) = h.open("Old.kt", old);
+    let (one_path, two_path) = (h.root.join("One.kt"), h.root.join("Two.kt"));
+    std::fs::write(&one_path, one).unwrap();
+    std::fs::write(&two_path, two).unwrap();
+    h.wait_status("kotlin-lsp", ServerStatus::Ready).await;
+    let at = |text: &str, needle: &str| {
+        let i = text.find(needle).unwrap();
+        let line = text[..i].matches('\n').count() as u32;
+        Pos::new(line, (i - text[..i].rfind('\n').map_or(0, |n| n + 1)) as u32)
+    };
+    let location = |path: &Path, text: &str, needle: &str, len: u32| {
+        let s = at(text, needle);
+        json!({ "uri": uri_of(path), "range": {
+            "start": { "line": s.line, "character": s.col },
+            "end": { "line": s.line, "character": s.col + len } } })
+    };
+    // The server reports the import, a call that is not at the old name, and the two calls; the unrelated
+    // overload `old("x")` and the string are not among them.
+    h.launcher.state("kotlin-lsp").respond(
+        "textDocument/references",
+        json!([
+            location(&one_path, one, "old\n", 3),
+            location(&one_path, one, "val s", 3),
+            location(&one_path, one, "old(b = 2", 3),
+            location(&two_path, two, "old(x", 3),
+        ]),
+    );
+
+    let scan = h.mgr.kotlin_replace_scan(doc, at(old, "old(a"), &CancellationToken::new()).await.unwrap();
+    assert_eq!((scan.name.as_str(), scan.imports.as_slice()), ("old", ["lib.fresh".to_owned()].as_slice()));
+    assert_eq!(scan.usages.len(), 3, "{:?}", scan.usages);
+    let news: Vec<&str> = scan.usages.iter().map(|u| u.new.as_str()).collect();
+    assert_eq!(news, ["", "fresh(b = 2, a = 1)", "fresh(b = 3, a = x)"]);
+    assert!(scan.usages[0].review.as_deref().unwrap().starts_with("Not resolved"));
+    assert!(scan.usages[1..].iter().all(|u| u.review.is_none()));
+    assert_eq!(scan.usages[1].after.trim(), "fresh(b = 2, a = 1)");
+
+    let checked: Vec<_> = scan.usages.iter().filter(|u| u.review.is_none()).cloned().collect();
+    let edit = h.mgr.kotlin_replace_edit(&scan.name, &scan.imports, &checked, &[]).unwrap();
+    assert_eq!(
+        replaced(one, &edit, "One.kt"),
+        "package app\n\nimport lib.fresh\nimport lib.old\n\nfun one() {\n    val s = \"old(1, 2)\"\n    fresh(b = 2, a = 1)\n    old(\"x\")\n}\n"
+    );
+    assert_eq!(
+        replaced(two, &edit, "Two.kt"),
+        "package app\n\nimport lib.fresh\n\nfun two(x: Int) = fresh(b = 3, a = x) + 1\n"
+    );
+
+    let kept = h.mgr.kotlin_replace_edit(&scan.name, &scan.imports, &checked, std::slice::from_ref(&two_path)).unwrap();
+    assert_eq!(
+        replaced(two, &kept, "Two.kt"),
+        "package app\n\nimport lib.fresh\nimport lib.old\n\nfun two(x: Int) = fresh(b = 3, a = x) + 1\n"
+    );
+    let moved = ["new.pkg.old".to_owned()];
+    let refused = h.mgr.kotlin_replace_edit(&scan.name, &moved, &checked, std::slice::from_ref(&two_path)).unwrap_err();
+    assert!(refused.message.contains("migrate every usage"), "{}", refused.message);
+
+    std::fs::write(&two_path, "package app\n").unwrap();
+    let stale = h.mgr.kotlin_replace_edit(&scan.name, &scan.imports, &checked, &[]).unwrap_err();
+    assert_eq!(stale.kind, ide_core::error::ErrorKind::OutOfSync);
+    h.mgr.shutdown_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replace_deprecated_usages_need_a_running_server_and_a_deprecated_declaration() {
+    let h = harness_for("kotlin", "kt", &[("kotlin-lsp", incremental_caps())], &[]);
+    let (doc, path) = h.open("Plain.kt", "fun plain() {}\n");
+    h.wait_status("kotlin-lsp", ServerStatus::Ready).await;
+    h.launcher.state("kotlin-lsp").respond(
+        "textDocument/definition",
+        json!([{ "uri": uri_of(&path), "range": {
+            "start": { "line": 0, "character": 4 }, "end": { "line": 0, "character": 9 } } }]),
+    );
+    let err = h.mgr.kotlin_replace_scan(doc, Pos::new(0, 5), &CancellationToken::new()).await.unwrap_err();
+    assert!(err.message.contains("no @Deprecated"), "{}", err.message);
+    h.mgr.shutdown_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replace_deprecated_usages_read_an_open_kts_buffer_not_the_disk() {
+    let h = harness_for("kotlin", "kt", &[("kotlin-lsp", incremental_caps())], &[]);
+    let (_, path) = h.open("build.gradle.kts", "val a = old(1)\n");
+    std::fs::write(&path, "// saved elsewhere\nval a = old(1)\n").unwrap();
+    let usage = ide_lsp::ReplaceUsage {
+        path: (&path).into(),
+        range: rng(0, 8, 0, 14),
+        old: "old(1)".into(),
+        new: "fresh(1)".into(),
+        before: String::new(),
+        after: String::new(),
+        review: None,
+    };
+    let edit = h.mgr.kotlin_replace_edit("old", &[], &[usage], &[]).unwrap();
+    assert!(matches!(&edit.files[..], [FileEdit::Edit { version: Some(_), .. }]), "{:?}", edit.files);
+    h.mgr.shutdown_all().await;
+}
+
+fn kotlin_location(path: &Path, text: &str, needle: &str) -> Value {
+    let at = text.find(needle).unwrap();
+    let line = text[..at].matches('\n').count();
+    let col = at - text[..at].rfind('\n').map_or(0, |i| i + 1);
+    json!({ "uri": uri_of(path), "range": {"start":{"line":line,"character":col},"end":{"line":line,"character":col + 5}} })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fill_arguments_offers_the_overloads_the_call_fits_from_every_file() {
+    let h = harness_for("kotlin", "kt", &[("mock", incremental_caps())], &[]);
+    let shop = "package shop\n\nfun order(id: Int, note: String) {}\n";
+    let more = "package shop\n\nfun order(id: Int, qty: Int, note: String = \"\") {}\nfun order(a: Boolean) {}\n";
+    let other = "package other\n\nfun order(id: Int, x: Int) {}\n";
+    let shop_path = h.root.join("Shop.kt");
+    std::fs::write(&shop_path, shop).unwrap();
+    std::fs::write(h.root.join("More.kt"), more).unwrap();
+    std::fs::write(h.root.join("Other.kt"), other).unwrap();
+    let main = "package shop\n\nfun f() = order(1)\n";
+    let (doc, _) = h.open("Main.kt", main);
+    h.wait_status("mock", ServerStatus::Ready).await;
+    let s = h.launcher.state("mock");
+    s.respond("textDocument/definition", kotlin_location(&shop_path, shop, "order"));
+    let fills = h.mgr.kotlin_fill_arguments(doc, Pos::new(2, 16), false).await.unwrap();
+    let labels: Vec<_> = fills.iter().map(|f| f.label.as_str()).collect();
+    assert_eq!(labels, ["order(id: Int, note: String)", "order(id: Int, qty: Int, note: String)"]);
+    assert_eq!(fills[0].snippet, ", note = ${1:TODO()}");
+    assert_eq!(fills[0].range, rng(2, 17, 2, 17));
+    assert_eq!(fills[1].snippet, ", qty = ${1:TODO()}");
+    let all = h.mgr.kotlin_fill_arguments(doc, Pos::new(2, 16), true).await.unwrap();
+    assert_eq!(all[1].snippet, ", qty = ${1:TODO()}, note = ${2:TODO()}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fill_arguments_refuses_what_it_cannot_resolve_or_pass_by_name() {
+    let h = harness_for("kotlin", "kt", &[("mock", incremental_caps())], &[]);
+    let shop = "fun order(id: Int, note: String) {}\nclass Box(val v: Int)\ntypealias Crate = Box\n";
+    let shop_path = h.root.join("Shop.kt");
+    std::fs::write(&shop_path, shop).unwrap();
+    let main = "fun f() { order(1, \"a\"); order(\"x\"); Crate(); order(1) }\n";
+    let (doc, _) = h.open("Main.kt", main);
+    h.wait_status("mock", ServerStatus::Ready).await;
+    let s = h.launcher.state("mock");
+    let at = |needle: &str, skip: usize| Pos::new(0, (main.find(needle).unwrap() + skip) as u32);
+    let fail = |r: ide_core::IdeResult<Vec<KotlinFill>>| r.unwrap_err().message;
+
+    s.respond("textDocument/definition", json!([]));
+    let message = fail(h.mgr.kotlin_fill_arguments(doc, at("order(1)", 6), false).await);
+    assert_eq!(message, "The Kotlin language server did not resolve 'order'.");
+
+    let java = h.root.join("Order.java");
+    s.respond("textDocument/definition", kotlin_location(&java, "class Order {}", "Order"));
+    let message = fail(h.mgr.kotlin_fill_arguments(doc, at("order(1)", 6), false).await);
+    assert_eq!(message, "Java parameters cannot be passed by name.");
+
+    s.respond("textDocument/definition", kotlin_location(&shop_path, shop, "order"));
+    let message = fail(h.mgr.kotlin_fill_arguments(doc, at("order(1, \"a\")", 6), false).await);
+    assert!(message.starts_with("Nothing to fill"), "{message}");
+    let message = fail(h.mgr.kotlin_fill_arguments(doc, at("order(\"x\")", 6), false).await);
+    assert!(message.contains("does not fit"), "{message}");
+
+    s.respond("textDocument/definition", kotlin_location(&shop_path, shop, "Crate"));
+    let message = fail(h.mgr.kotlin_fill_arguments(doc, at("Crate()", 5), false).await);
+    assert_eq!(message, "The Kotlin language server did not resolve 'Crate'.");
+    let message = fail(h.mgr.kotlin_fill_arguments(doc, Pos::new(0, 0), false).await);
+    assert!(message.contains("caret"), "{message}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fill_arguments_sees_only_what_the_call_can_use() {
+    let h = harness_for("kotlin", "kt", &[("mock", incremental_caps())], &[]);
+    std::fs::write(h.root.join("Hidden.kt"), "package p\n\nprivate fun row(id: Int, other: Int) {}\n").unwrap();
+    std::fs::write(h.root.join("Plain.kt"), "package p\n\nfun row(x: Int) {}\n").unwrap();
+    let main = "package p\n\nprivate fun row(id: Int, name: String) {}\nfun action(action: (Int) -> Unit) { action(1) }\nval s = \"\u{e9}\u{1f600}\"; fun f(uid: Int) = row(uid)\n";
+    let (doc, path) = h.open("Main.kt", main);
+    h.wait_status("mock", ServerStatus::Ready).await;
+    let s = h.launcher.state("mock");
+    s.respond("textDocument/definition", kotlin_location(&path, main, "row"));
+    let line = main.lines().nth(4).unwrap();
+    let units = |upto: &str| line[..line.find(upto).unwrap()].encode_utf16().count() as u32;
+    let fills = h.mgr.kotlin_fill_arguments(doc, Pos::new(4, units("row(uid") + 1), false).await.unwrap();
+    let labels: Vec<_> = fills.iter().map(|f| f.label.as_str()).collect();
+    assert_eq!(labels, ["row(id: Int, name: String)"], "another file's private overload is not offered");
+    let end = units("row(uid") + "row(uid".encode_utf16().count() as u32;
+    assert_eq!(fills[0].range, rng(4, end, 4, end));
+    assert_eq!(fills[0].snippet, ", name = ${1:TODO()}");
+
+    s.respond("textDocument/definition", kotlin_location(&path, main, "action: (Int)"));
+    let at = Pos::new(3, main.lines().nth(3).unwrap().find("action(1)").unwrap() as u32 + 1);
+    let message = h.mgr.kotlin_fill_arguments(doc, at, false).await.unwrap_err().message;
+    assert_eq!(message, "The Kotlin language server did not resolve 'action'.", "a parameter is not the function");
+
+    let class = h.root.join("Lib.class");
+    s.respond("textDocument/definition", kotlin_location(&class, "class Lib {}", "Lib"));
+    let message = h.mgr.kotlin_fill_arguments(doc, Pos::new(4, units("row(uid") + 1), false).await.unwrap_err().message;
+    assert!(message.contains("compiled library"), "{message}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fill_arguments_leaves_out_a_private_constructor_the_call_cannot_use() {
+    let h = harness_for("kotlin", "kt", &[("mock", incremental_caps())], &[]);
+    let main = "class M private constructor(val c: Long) { constructor(a: Int, b: Int) : this(0L) }\nfun f() = M(1)\n";
+    let (doc, path) = h.open("Main.kt", main);
+    h.wait_status("mock", ServerStatus::Ready).await;
+    let s = h.launcher.state("mock");
+    let call = Pos::new(1, 11);
+    for pointed_at in ["class M", "private constructor", "(val c"] {
+        s.respond("textDocument/definition", kotlin_location(&path, main, pointed_at));
+        let fills = h.mgr.kotlin_fill_arguments(doc, call, false).await.unwrap();
+        let labels: Vec<_> = fills.iter().map(|f| f.label.as_str()).collect();
+        assert_eq!(labels, ["M(a: Int, b: Int)"], "{pointed_at}");
+        assert_eq!(fills[0].snippet, ", b = ${1:TODO()}");
+    }
 }
 
 fn hover_rows(h: &Harness, name: &str) -> Vec<ide_lsp::trace::TraceRow> {

@@ -933,18 +933,19 @@ impl SearchPanel {
             return self.overlay.update(cx, |o, cx| o.notify(Level::Warning, text, cx));
         }
         let with = self.replace.read(cx).value().to_string();
-        let more = if self.limit_hit { "at least " } else { "" };
         let (matches, files) = self.kept();
         if matches == 0 {
             return;
         }
         let prompt = Prompt {
             title: "Replace in files?".into(),
-            body: format!(
-                "Replace {more}{} matches in {}{} files with \"{with}\"? Open files without unsaved changes are saved; files that already have unsaved changes stay unsaved.",
-                matches,
-                if self.limit_hit { "at least " } else { "" },
-                files
+            body: crate::locale::messages(
+                if self.limit_hit {
+                    "Replace at least {matches} matches in at least {files} files with \"{with}\"? Open files without unsaved changes are saved; files that already have unsaved changes stay unsaved."
+                } else {
+                    "Replace {matches} matches in {files} files with \"{with}\"? Open files without unsaved changes are saved; files that already have unsaved changes stay unsaved."
+                },
+                &[("matches", &matches.to_string()), ("files", &files.to_string()), ("with", &with)],
             ),
             input: None,
             choices: vec![
@@ -1443,7 +1444,7 @@ impl Render for SearchPanel {
             if kind == Menu::Masks { list.masks.clone() } else { list.finds.clone() }
         });
         let menu = self.menu.zip(recent).map(|((kind, at), items)| {
-            let rows: Vec<_> = items.iter().enumerate().map(|(i, t)| crate::ctxpop::Row::item(i, t.clone())).collect();
+            let rows: Vec<_> = items.iter().enumerate().map(|(i, t)| crate::ctxpop::Row::data(i, t.clone())).collect();
             let (pick, close) = (cx.entity(), cx.entity());
             crate::ctxpop::menu(
                 "search-recent",

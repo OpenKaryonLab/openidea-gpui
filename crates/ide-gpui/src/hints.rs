@@ -69,7 +69,7 @@ const HOVER_DELAY: Duration = Duration::from_millis(500);
 const BULB_DELAY: Duration = Duration::from_millis(500);
 const SIGNATURE_DELAY: Duration = Duration::from_millis(120);
 
-const TOKEN_TYPES: [&str; 12] = [
+pub(crate) const TOKEN_TYPES: [&str; 12] = [
     "keyword",
     "comment",
     "string",
@@ -85,7 +85,7 @@ const TOKEN_TYPES: [&str; 12] = [
     "comment.inactive",
 ];
 
-fn token_name(lsp_type: &str, declaration: bool, c_family: bool) -> Option<usize> {
+pub(crate) fn token_name(lsp_type: &str, declaration: bool, c_family: bool) -> Option<usize> {
     let name = match lsp_type {
         "keyword" | "modifier" => "keyword",
         "comment" if c_family => "comment.inactive",
@@ -105,6 +105,15 @@ fn token_name(lsp_type: &str, declaration: bool, c_family: bool) -> Option<usize
     TOKEN_TYPES.iter().position(|t| *t == name)
 }
 
+/// The modifier bits of the legend that mark a declaration.
+pub(crate) fn declaration_mask(modifiers: &[String]) -> u32 {
+    modifiers
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| matches!(m.as_str(), "declaration" | "definition"))
+        .fold(0, |mask, (i, _)| mask | 1 << i)
+}
+
 /// Host tokens (absolute `[line, utf16 col, utf16 len, type, modifiers]`) as the kit's delta encoding in
 /// character columns. `line` yields the text of a line; in a C-family file `comment` tokens are inactive code.
 pub fn delta_tokens(
@@ -114,11 +123,7 @@ pub fn delta_tokens(
     c_family: bool,
     line: impl Fn(u32) -> String,
 ) -> Vec<lsp_types::SemanticToken> {
-    let declares: u32 = modifiers
-        .iter()
-        .enumerate()
-        .filter(|(_, m)| matches!(m.as_str(), "declaration" | "definition"))
-        .fold(0, |mask, (i, _)| mask | 1 << i);
+    let declares = declaration_mask(modifiers);
     let (mut out, mut prev) = (Vec::with_capacity(data.len() / 5), (0u32, 0u32));
     let mut cached: Option<(u32, String)> = None;
     for t in data.as_chunks::<5>().0 {
@@ -150,6 +155,7 @@ pub fn delta_tokens(
 pub struct Semantic {
     provider: Rc<Provider>,
     slot: Slot,
+    answer: crate::tokeninfo::Answer,
 }
 
 impl DocumentRangeSemanticTokensProvider for Semantic {
@@ -168,6 +174,7 @@ impl DocumentRangeSemanticTokensProvider for Semantic {
         cx: &mut App,
     ) -> Task<Result<lsp_types::SemanticTokens>> {
         let (provider, slot, text) = (self.provider.clone(), self.slot.clone(), text.clone());
+        let answer = self.answer.clone();
         let c_family = provider.is_c_family(cx);
         cx.spawn(async move |cx| {
             cx.background_executor().timer(SEMANTIC_DELAY).await;
@@ -177,20 +184,39 @@ impl DocumentRangeSemanticTokensProvider for Semantic {
                     ide_host::ops::lsp::lsp_semantic_tokens(&host, &w, doc).await
                 })
             });
-            let tokens = ask.await?.unwrap_or(ide_lsp::types::SemanticTokens {
-                data: Vec::new(),
-                token_types: Vec::new(),
-                token_modifiers: Vec::new(),
-            });
-            let data = cx
+            let tokens = match ask.await {
+                Ok(tokens) => tokens,
+                Err(e) => {
+                    let failure = match e.downcast_ref::<ide_core::IdeError>() {
+                        Some(f) => f.clone(),
+                        None => ide_core::IdeError::internal(e.to_string()),
+                    };
+                    cx.update(|cx| {
+                        let view = provider.view().upgrade();
+                        // A request cancelled for the same text was not superseded by an edit: nothing newer will answer.
+                        let current = view.as_ref().is_some_and(|v| *v.read(cx).state.read(cx).text() == text);
+                        if failure.kind != ide_core::error::ErrorKind::Cancelled || current {
+                            let last = crate::tokeninfo::Last { text, answer: Err(failure), servers: Vec::new() };
+                            crate::tokeninfo::publish(&answer, view, last, cx);
+                        }
+                    });
+                    return Err(e);
+                }
+            };
+            let (data, tokens, text) = cx
                 .background_spawn(async move {
                     let line = |l: u32| {
                         let row = (l as usize).min(text.lines_len().saturating_sub(1));
                         text.slice(text.line_start_offset(row)..text.line_end_offset(row)).to_string()
                     };
-                    delta_tokens(&tokens.data, &tokens.token_types, &tokens.token_modifiers, c_family, line)
+                    let data = tokens.as_ref().map_or_else(Vec::new, |t| {
+                        delta_tokens(&t.data, &t.token_types, &t.token_modifiers, c_family, line)
+                    });
+                    (data, tokens, text)
                 })
                 .await;
+            let last = crate::tokeninfo::Last { text, answer: Ok(tokens), servers: Vec::new() };
+            cx.update(|cx| crate::tokeninfo::publish(&answer, provider.view().upgrade(), last, cx));
             Ok(lsp_types::SemanticTokens { result_id: None, data })
         })
     }
@@ -503,6 +529,7 @@ pub struct Hints {
     sig_task: Option<Task<()>>,
     inlay_slot: Slot,
     inlay_task: Option<Task<()>>,
+    answer: crate::tokeninfo::Answer,
     /// The last answer of the language server and the values of a stopped debug session; both share the kit's one slot.
     lsp: Vec<InlayHint>,
     values: Vec<InlayHint>,
@@ -556,10 +583,16 @@ impl Hints {
             sig_task: None,
             inlay_slot: Slot::default(),
             inlay_task: None,
+            answer: Rc::default(),
             lsp: Vec::new(),
             values: Vec::new(),
             shown: None,
         }
+    }
+
+    /// The server's last semantic tokens, as the inspector reads them.
+    pub fn answer(&self) -> crate::tokeninfo::Answer {
+        self.answer.clone()
     }
 
     pub fn bulb_row(&self) -> Rc<Cell<Option<usize>>> {
@@ -616,10 +649,11 @@ impl Hints {
         state.lsp_mut().code_action_menu.row_height = crate::theme::metrics::row();
     }
 
-    pub fn install(provider: &Rc<Provider>, state: &mut EditorState) {
+    pub fn install(provider: &Rc<Provider>, answer: crate::tokeninfo::Answer, state: &mut EditorState) {
         Self::set_density(state);
         let lsp = state.lsp_mut();
-        lsp.semantic_tokens_provider = Some(Rc::new(Semantic { provider: provider.clone(), slot: Slot::default() }));
+        lsp.semantic_tokens_provider =
+            Some(Rc::new(Semantic { provider: provider.clone(), slot: Slot::default(), answer }));
         lsp.code_action_providers.push(Rc::new(Fixes {
             provider: provider.clone(),
             slot: Slot::default(),

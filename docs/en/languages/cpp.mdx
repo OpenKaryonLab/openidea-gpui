@@ -71,7 +71,7 @@ Code that an `#if`, `#ifdef` or `#else` branch leaves out for the current compil
 
 **File › New › Project › C/C++** creates a CMake project in C or C++: an **Executable** (`src/main.cpp` or `src/main.c`) or a **Library**, static or shared (`include/<name>.h` and `src/<name>.cpp` or `.c`, the `include` folder public to the targets that link it). A shared library exports all its symbols on Windows too (`CMAKE_WINDOWS_EXPORT_ALL_SYMBOLS`).
 
-When clangd is missing, opening a C or C++ file shows a "clangd is not installed" notification with **Install**. You can also install it from **Settings › Languages & Frameworks › Language Servers**.
+When clangd is missing, opening a C or C++ file shows a "clangd is not installed" notification with **Install**.
 
 | Tool     | How it is installed                                                             | Notes                                                                                                                          |
 | -------- | ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
@@ -80,7 +80,7 @@ When clangd is missing, opening a C or C++ file shows a "clangd is not installed
 | lldb-dap | Not installed by the IDE                                                        | Comes with LLVM (`brew install llvm`). On macOS the IDE also finds Xcode's copy through `xcrun -f lldb-dap`.                   |
 | GDB      | Not installed by the IDE                                                        | Needs GDB 14 or newer.                                                                                                         |
 
-A clangd or debugger already on your `PATH` is used as is. To use a specific binary, select it on the tool's page in **Settings › Languages & Frameworks › Language Servers**.
+A clangd or debugger already on your `PATH` is used as is. To use a specific clangd binary, set `command` under `[languageServers.clangd]` in `settings.toml`.
 
 The compiler is not managed by the IDE. Single-file runs look for `clang`, `gcc` or `cc` (C) and `clang++`, `g++` or `c++` (C++) on `PATH`.
 
@@ -171,7 +171,7 @@ See [Debugging](/en/guide/debugging) for breakpoints, stepping and the variables
 
 `.ino` sketches use the Arduino Language Server, which drives clangd with Arduino's generated compile context. The IDE does not install it: install Arduino IDE 2 (it includes the Arduino Language Server, Arduino CLI and clangd) and the board's core. OpenIDEA finds those tools on `PATH` or inside Arduino IDE 2.
 
-To override the paths, set them in **Settings › Languages & Frameworks › Language Servers**, or set `languages.arduino.cli`, `languages.arduino.clangd`, `languages.arduino.languageServer` and `languages.arduino.cliConfig` in `settings.toml`. Set the board FQBN in `sketch.yaml` or `languages.arduino.fqbn`. Plain `.cpp` files next to a sketch are still served by clangd.
+To override the paths, set `languages.arduino.cli`, `languages.arduino.clangd`, `languages.arduino.languageServer` and `languages.arduino.cliConfig` in `settings.toml`. Set the board FQBN in `sketch.yaml` or `languages.arduino.fqbn`. Plain `.cpp` files next to a sketch are still served by clangd.
 
 There are no upload or serial monitor actions for Arduino.
 

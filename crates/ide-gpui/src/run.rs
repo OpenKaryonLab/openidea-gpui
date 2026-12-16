@@ -42,7 +42,7 @@ use ide_core::{IdeEvent, Pos, RunId};
 use ide_host::ops::{self, Channel};
 pub use ide_run::import::split_args;
 use ide_run::{OutputChunk, RunConfig};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -94,6 +94,44 @@ fn removes_package(root: &Path, configs: &[RunConfig], removed: &[ide_core::IpcP
 
 const RESTRICTED: &str = "Running is off in restricted mode. Trust the project to run configurations.";
 
+const CONSOLE_ENDED: &str = "The console ended before the selection was run.";
+/// A console that still has bracketed paste on this long after a send is taken to be ready for the next snippet.
+const PASTE_SETTLE: std::time::Duration = std::time::Duration::from_millis(300);
+const CONSOLE_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Snippets waiting for a console's prompt, in order, and the task that sends them.
+#[derive(Default)]
+struct Console {
+    queue: std::collections::VecDeque<String>,
+    /// The console is ready only while its terminal has bracketed paste on (a line editor).
+    paste: bool,
+    waiter: Option<Task<()>>,
+    sent: Option<std::time::Instant>,
+    /// Bracketed paste was seen off since the last send.
+    off_seen: bool,
+}
+
+/// The snippets of a launch that has no tab yet (files are saved first). Dropped with the launch, which can be
+/// abandoned without a word (a save that failed, one that was typed over, a Cancel): then the user is told.
+struct Pending {
+    queue: std::collections::VecDeque<String>,
+    paste: bool,
+    /// The launch was refused with a message of its own.
+    silent: bool,
+    gone: Option<futures::channel::oneshot::Sender<()>>,
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        if !self.silent
+            && !self.queue.is_empty()
+            && let Some(gone) = self.gone.take()
+        {
+            gone.send(()).ok();
+        }
+    }
+}
+
 /// Rerun Failed derives fresh filters from the original command each time. The plain Rerun button
 /// repeats the filtered command(s), including a separate rustdoc invocation when necessary.
 struct CargoRerun {
@@ -124,6 +162,7 @@ struct RunTab {
     sanitizers: (sanitizers::Feed, Entity<SanitizerPanel>, Subscription),
     /// The Sanitizers view is shown instead of the console.
     show_sanitizers: bool,
+    console: Console,
 }
 
 /// Called when a before launch step or a launch is over: whether it succeeded.
@@ -167,6 +206,8 @@ struct Job {
     started: Option<Started>,
     /// Started by the IDE itself (a CMake project's first configure): its tab does not take over the tool window.
     quiet: bool,
+    /// The snippets of [`Run::send_to_console`] that belong to this launch.
+    console: Option<Rc<RefCell<Pending>>>,
     /// The folder a Rust Single File launch compiles into: it goes with the launch to its tab or debug session.
     rundir: Option<runtypes::RunDir>,
 }
@@ -216,6 +257,10 @@ pub struct Run {
     workspace: WeakEntity<Workspace>,
     backend: Backend,
     configs: Vec<RunConfig>,
+    /// The Gradle projects with a Kotlin Multiplatform model (see `kotlinnative`).
+    kotlin: Vec<ide_build::GradleModel>,
+    /// Bumped by each load or set of `kotlin`: an older load that finishes last is dropped.
+    kotlin_serial: u64,
     selected: Option<String>,
     message: Option<String>,
     /// A detection has finished for the current project.
@@ -226,6 +271,8 @@ pub struct Run {
     /// Exits that arrived before `run_start` returned the id.
     early: Vec<(RunId, Option<i32>)>,
     restarting: Vec<(RunConfig, Job)>,
+    /// The launch a console's snippets wait for while it has no tab, by configuration id: it lives as long as the launch.
+    pending: Vec<(String, std::rc::Weak<RefCell<Pending>>)>,
     /// Waiting for the exit of the tab with this serial.
     after: Vec<(usize, Done)>,
     /// Who waits for the start of a launch, by its serial.
@@ -356,6 +403,8 @@ impl Run {
             workspace,
             backend,
             configs: Vec::new(),
+            kotlin: Vec::new(),
+            kotlin_serial: 0,
             flutter: Default::default(),
             ios: Default::default(),
             selected: None,
@@ -366,6 +415,7 @@ impl Run {
             serial: 0,
             early: Vec::new(),
             restarting: Vec::new(),
+            pending: Vec::new(),
             after: Vec::new(),
             reporting: Vec::new(),
             launch_saves: Default::default(),
@@ -511,6 +561,38 @@ impl Run {
 
     pub fn configs(&self) -> &[RunConfig] {
         &self.configs
+    }
+
+    pub fn kotlin(&self) -> &[ide_build::GradleModel] {
+        &self.kotlin
+    }
+
+    pub fn root(&self) -> Option<&Path> {
+        self.key.as_ref().map(|k| k.0.as_path())
+    }
+
+    /// Takes the Kotlin Multiplatform projects of a Gradle model (a finished sync brings new executables).
+    pub fn set_kotlin(&mut self, models: &[ide_build::GradleModel], cx: &mut Context<Self>) {
+        self.kotlin_serial += 1;
+        self.kotlin = crate::kotlinnative::only_kotlin(models);
+        cx.notify();
+    }
+
+    fn load_kotlin(&mut self, cx: &mut Context<Self>) {
+        self.kotlin_serial += 1;
+        let serial = self.kotlin_serial;
+        let task = self.backend.call_trusted(cx, |host, w| async move { ops::build::build_model(&host, &w).await });
+        let asked = self.key.clone();
+        cx.spawn(async move |this, cx| {
+            let Ok(model) = task.await else { return };
+            this.update(cx, |this, cx| {
+                if this.key == asked && this.kotlin_serial == serial {
+                    this.set_kotlin(&model.gradle, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// The configuration of the list that runs the same thing as `config` (a gutter or context run of a detected
@@ -667,17 +749,28 @@ impl Run {
     /// The running tab of `config_id` once its process has started and printed something (a console's prompt). A
     /// console answers a first Stop's interrupt with a new prompt, so it stays ready.
     pub fn ready_tab(&self, config_id: &str, cx: &App) -> Option<usize> {
-        let i = self.tabs.iter().rposition(|t| {
-            t.config.id == config_id && t.exit.is_none() && (!t.stopping || t.config.extras.emulate_terminal)
-        })?;
+        let i = self.live_tab(config_id)?;
         let tab = &self.tabs[i];
         (tab.id.get().is_some() && !tab.view.read(cx).text().trim().is_empty()).then_some(i)
     }
 
+    /// [`Self::ready_tab`] once the process has turned bracketed paste on, which a line editor does when its
+    /// prompt is up.
+    pub fn paste_ready_tab(&self, config_id: &str, cx: &App) -> Option<usize> {
+        let i = self.live_tab(config_id).filter(|&i| self.tabs[i].view.read(cx).bracketed_paste())?;
+        self.ready_tab(config_id, cx).filter(|&ready| ready == i)
+    }
+
+    fn live_tab(&self, config_id: &str) -> Option<usize> {
+        self.tabs.iter().rposition(|t| {
+            t.config.id == config_id && t.exit.is_none() && (!t.stopping || t.config.extras.emulate_terminal)
+        })
+    }
+
     /// Types `text` into the process of `tab`.
     pub fn send_input(&mut self, tab: usize, text: String, cx: &mut Context<Self>) {
-        let Some(id) = self.tabs.get(tab).filter(|t| t.exit.is_none()).and_then(|t| t.id.get()) else { return };
-        self.backend.call_trusted(cx, move |host, _| async move { ops::run::run_stdin(&host, id, text) }).detach();
+        let Some(view) = self.tabs.get(tab).filter(|t| t.exit.is_none()).map(|t| t.view.clone()) else { return };
+        view.update(cx, |v, cx| v.input(text, cx));
     }
 
     /// Kills the running instances of `config` and starts it again, without asking: a console answers the
@@ -725,6 +818,95 @@ impl Run {
         .detach();
     }
 
+    /// Warns once that the snippets of a console that ended, was stopped or closed were not run.
+    fn tell_dropped(workspace: &WeakEntity<Workspace>, dropped: Console, cx: &mut Context<Self>) {
+        if !dropped.queue.is_empty() {
+            let workspace = workspace.clone();
+            cx.spawn(async move |_, cx| {
+                workspace.update(cx, |w, cx| w.notify(crate::prompt::Level::Warning, CONSOLE_ENDED, cx)).ok();
+            })
+            .detach();
+        }
+    }
+
+    /// Queues `code` for the console of `config` and starts the console when it is not running: the code belongs to
+    /// the run of this tab, or to the launch this call starts, and goes with it.
+    pub fn send_to_console(&mut self, config: RunConfig, code: String, paste: bool, cx: &mut Context<Self>) {
+        if let Some(i) = self.tabs.iter().rposition(|t| t.config.id == config.id && t.exit.is_none()) {
+            self.active = i;
+            let console = &mut self.tabs[i].console;
+            console.paste = paste;
+            console.queue.push_back(code);
+            self.wait_for_console(i, cx);
+            cx.notify();
+            return;
+        }
+        self.pending.retain(|p| p.1.strong_count() > 0);
+        if let Some(waiting) = self.pending.iter().find(|p| p.0 == config.id).and_then(|p| p.1.upgrade()) {
+            waiting.borrow_mut().queue.push_back(code);
+            return;
+        }
+        let (gone, told) = futures::channel::oneshot::channel();
+        let workspace = self.workspace.clone();
+        cx.spawn(async move |_, cx| {
+            if told.await.is_ok() {
+                workspace.update(cx, |w, cx| w.notify(crate::prompt::Level::Warning, CONSOLE_ENDED, cx)).ok();
+            }
+        })
+        .detach();
+        let pending = Rc::new(RefCell::new(Pending { queue: [code].into(), paste, silent: false, gone: Some(gone) }));
+        self.pending.push((config.id.clone(), Rc::downgrade(&pending)));
+        let refused = Rc::downgrade(&pending);
+        let done: Done = Box::new(move |_, ok, _| {
+            if let Some(pending) = refused.upgrade().filter(|_| !ok) {
+                pending.borrow_mut().silent = true;
+            }
+        });
+        self.start_job(config, Job { done: Some(done), console: Some(pending), ..Job::default() }, cx);
+    }
+
+    fn wait_for_console(&mut self, tab: usize, cx: &mut Context<Self>) {
+        let t = &mut self.tabs[tab];
+        if t.console.waiter.is_some() || t.console.queue.is_empty() {
+            return;
+        }
+        let serial = t.serial;
+        t.console.waiter = Some(cx.spawn(async move |this, cx| {
+            while this.update(cx, |this, cx| this.console_step(serial, cx)).unwrap_or(false) {
+                cx.background_executor().timer(CONSOLE_POLL).await;
+            }
+        }));
+    }
+
+    /// Sends the next waiting snippet when the console is ready for it; whether there are more to wait for.
+    fn console_step(&mut self, serial: usize, cx: &mut Context<Self>) -> bool {
+        let Some(i) = self.tabs.iter().position(|t| t.serial == serial && t.exit.is_none()) else { return false };
+        let (id, paste) = (self.tabs[i].config.id.clone(), self.tabs[i].console.paste);
+        let on = self.tabs[i].view.read(cx).bracketed_paste();
+        let ready = if paste { on.then(|| self.paste_ready_tab(&id, cx)).flatten() } else { self.ready_tab(&id, cx) }
+            == Some(i);
+        let console = &mut self.tabs[i].console;
+        console.off_seen |= console.sent.is_some() && !on;
+        let settled = console.sent.is_none_or(|at| console.off_seen || at.elapsed() >= PASTE_SETTLE);
+        if ready && (settled || !paste) {
+            let batch: Vec<String> =
+                if paste { console.queue.pop_front().into_iter().collect() } else { console.queue.drain(..).collect() };
+            console.sent = Some(std::time::Instant::now());
+            console.off_seen = false;
+            for code in batch {
+                self.send_input(i, code, cx);
+            }
+        }
+        let console = &mut self.tabs[i].console;
+        if console.queue.is_empty() {
+            if let Some(waiter) = console.waiter.take() {
+                waiter.detach();
+            }
+            return false;
+        }
+        true
+    }
+
     /// Reloads the list when the project or its trust changed.
     pub fn sync(&mut self, cx: &mut Context<Self>) {
         let key = self.workspace.read_with(cx, |w, _| w.project().map(|p| (p.root.clone(), p.trusted))).ok().flatten();
@@ -738,8 +920,12 @@ impl Run {
         if project_changed {
             self.clangd_db = cmake::Database::default();
             self.configs.clear();
+            self.kotlin.clear();
             self.templates.clear();
             self.selected = None;
+            for pending in self.pending.drain(..).filter_map(|p| p.1.upgrade()) {
+                pending.borrow_mut().queue.clear();
+            }
             self.loaded = false;
             while !self.tabs.is_empty() {
                 self.close_tab(0, cx);
@@ -751,6 +937,8 @@ impl Run {
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         if !self.trusted(cx) {
             self.configs.clear();
+            self.kotlin.clear();
+            self.kotlin_serial += 1;
             self.selected = None;
             self.message = self.key.is_some().then(|| RESTRICTED.to_owned());
             self.loaded = true;
@@ -759,6 +947,7 @@ impl Run {
             return;
         }
         self.message = None;
+        self.load_kotlin(cx);
         self.cmake_settings = self.cmake_settings();
         let task = self.backend.call_trusted(cx, |host, w| async move { ops::run::run_configs(&host, &w).await });
         let root = self.key.as_ref().map(|k| k.0.clone());
@@ -1284,13 +1473,19 @@ impl Run {
             config
         };
         let config = crate::targets::with_project_cargo_options(config, &self.backend.host, &self.backend.window);
+        let config = if config.id == crate::evcxr::CONFIG_ID {
+            crate::evcxr::with_toolchain(config, &self.backend.host, &self.backend.window)
+        } else {
+            config
+        };
         if !self.trusted(cx) {
             self.message = Some(RESTRICTED.into());
             self.tell(RESTRICTED.into(), cx);
             cx.notify();
             return job.fail(self, RESTRICTED.into(), cx);
         }
-        if let Err(why) = self.supported(&config, job.debug, 0) {
+        let checked = crate::targets::with_project_jdk(config.clone(), &self.backend.host, &self.backend.window);
+        if let Err(why) = self.supported(&checked, job.debug, 0) {
             self.tell(why.clone(), cx);
             return job.fail(self, why, cx);
         }
@@ -1332,6 +1527,9 @@ impl Run {
         let has_sh = || runtypes::finds_sh(config, &root);
         if let Some(why) = runtypes::unavailable(config, debug, cfg!(windows), has_sh) {
             return Err(why.to_owned());
+        }
+        if let Some(why) = runtypes::kotlin_unavailable(config, &root) {
+            return Err(why);
         }
         if config.kind == "compound" {
             for id in &config.extras.compound {
@@ -1421,7 +1619,18 @@ impl Run {
                     }
                     _ => target,
                 };
-                Ok(step_config(&config, &line, &line, Vec::new(), config.cwd.clone()))
+                let mut step = step_config(&config, &line, &line, Vec::new(), config.cwd.clone());
+                if config.kind == "kotlin-file" {
+                    // kotlinc needs the configuration's PATH and the JAVA_HOME of the project JDK, here.
+                    let local =
+                        crate::targets::with_project_jdk(config.clone(), &self.backend.host, &self.backend.window);
+                    step.env = if local.extras.target.as_deref().is_none_or(str::is_empty) {
+                        local.env
+                    } else {
+                        config.env.clone()
+                    };
+                }
+                Ok(step)
             }
             kind @ ("maven" | "gradle") => {
                 let dir = task.project_dir.as_deref().filter(|d| !d.is_empty()).map(|d| root.join(d));
@@ -1429,9 +1638,7 @@ impl Run {
                 if target.trim().is_empty() {
                     Err("The build tool project is unavailable or the command line is empty".to_owned())
                 } else {
-                    let wrapper = dir.join(if kind == "maven" { "mvnw" } else { "gradlew" });
-                    let program =
-                        if wrapper.exists() { wrapper.display().to_string() } else { kind.replace("maven", "mvn") };
+                    let program = before_launch_program(&dir, kind, cfg!(windows));
                     Ok(step_config(&config, &label, &program, split_args(&target), Some(dir.into())))
                 }
             }
@@ -1573,7 +1780,7 @@ impl Run {
         };
         let run = cx.entity();
         let prompt = Prompt {
-            title: format!("\"{}\" is running", config.name),
+            title: crate::locale::message("\"{name}\" is running", "name", &config.name),
             body: "Stop it and run it again?".into(),
             input: None,
             choices: vec![
@@ -1737,6 +1944,7 @@ impl Run {
             first_failure: None,
             sanitizers: (san_feed, san_panel, san_sub),
             show_sanitizers: false,
+            console: Console::default(),
         };
         // A finished run of the same configuration is replaced; a running one is left alone.
         let mut config = launch;
@@ -1760,6 +1968,13 @@ impl Run {
         };
         if !keep_active {
             self.active = index;
+        }
+        if let Some(pending) = job.console.take() {
+            let mut pending = pending.borrow_mut();
+            let console = &mut self.tabs[index].console;
+            (console.queue, console.paste) = (std::mem::take(&mut pending.queue), pending.paste);
+            drop(pending);
+            self.wait_for_console(index, cx);
         }
         crate::flutter::prepare(&mut config, self.flutter_device());
         self.ios.apply(&mut config);
@@ -1959,8 +2174,10 @@ impl Run {
                 }
                 Err(e) => {
                     sink.try_send(format!("\x1b[31m{}\x1b[0m\r\n", e.message));
+                    let mut dropped = Console::default();
                     if let Some(tab) = this.tabs.iter_mut().find(|t| t.serial == serial) {
                         tab.exit = Some(None);
+                        dropped = std::mem::take(&mut tab.console);
                         tab.rundir.take();
                         tab.xcresult.take();
                         if let Some((feed, ..)) = &tab.tests {
@@ -1968,6 +2185,7 @@ impl Run {
                         }
                     }
                     this.tell(format!("Cannot run: {}", e.message), cx);
+                    Self::tell_dropped(&this.workspace, dropped, cx);
                     if let Some(at) = this.reporting.iter().position(|(s, _)| *s == serial) {
                         let (_, started) = this.reporting.remove(at);
                         started(this, Err(e.message.clone()), cx);
@@ -2053,6 +2271,8 @@ impl Run {
         }
         let combined = if code == Some(0) { tab.first_failure.or(code) } else { code };
         tab.exit = Some(combined);
+        let dropped = std::mem::take(&mut tab.console);
+        Self::tell_dropped(&self.workspace, dropped, cx);
         tab.rundir.take();
         if !cmake::configure_configs(std::slice::from_ref(&tab.config)).is_empty() {
             self.configure_ended = Some(std::time::Instant::now());
@@ -2143,15 +2363,24 @@ impl Run {
     /// it to stop the app on the device, and signals it only if it is still running [`FLUTTER_STOP_GRACE`] later.
     pub fn stop(&mut self, tab: usize, cx: &mut Context<Self>) {
         let Some(t) = self.tabs.get_mut(tab).filter(|t| t.exit.is_none()) else { return };
+        let dropped = std::mem::take(&mut t.console);
         let first = !t.stopping;
+        // evcxr answers the interrupt by ending only its evaluation process, which loses the values: its first Stop kills.
+        let kills = first && t.config.id == crate::evcxr::CONFIG_ID;
         t.stopping = true;
         match t.id.get() {
             Some(id) => match t.flutter.as_ref().filter(|_| first).and_then(|m| m.lock().unwrap().stop()) {
                 Some(request) => self.stop_flutter(id, request, cx),
-                None => self.send_stop(id, cx),
+                None => {
+                    self.send_stop(id, cx);
+                    if kills {
+                        self.send_stop(id, cx);
+                    }
+                }
             },
             None => t.stops = t.stops.saturating_add(1),
         }
+        Self::tell_dropped(&self.workspace, dropped, cx);
         cx.notify();
     }
 
@@ -2262,6 +2491,18 @@ fn step_label(task: &ide_run::BeforeLaunchTask, configs: &[RunConfig]) -> String
         "maven" => format!("Run Maven Goal: {}", task.target),
         "gradle" => format!("Run Gradle Task: {}", task.target),
         other => other.to_owned(),
+    }
+}
+
+/// The program of a Maven or Gradle step: the build's wrapper as `./mvnw` / `./gradlew` in `dir` (the
+/// start maps it to the `.cmd` / `.bat` on Windows, so a WSL, SSH or container target gets the script),
+/// else the tool on PATH.
+fn before_launch_program(dir: &Path, kind: &str, windows: bool) -> String {
+    let name = if kind == "maven" { "mvnw" } else { "gradlew" };
+    if dir.join(ide_core::process::wrapper_file(name, windows)).exists() {
+        format!("./{name}")
+    } else {
+        kind.replace("maven", "mvn")
     }
 }
 
@@ -2782,7 +3023,7 @@ pub fn config_icon(kind: &str, is_test: bool) -> &'static str {
         "dart" => "file-dart",
         "elixir" => "file-elixir",
         "scala-cli" | "sbt" => "file-scala",
-        "kotlinc" => "file-kotlin",
+        "kotlinc" | "kotlin-file" => "file-kotlin",
         "kotlin" => "file-kotlin-script",
         "zig" | "zig-application" => "file-zig",
         "native" => "file-binary",
@@ -2889,7 +3130,7 @@ impl RunBar {
         let Some(overlay) = self.workspace.read_with(cx, |w, _| w.overlay().clone()).ok() else { return };
         let run = self.run.clone();
         let prompt = Prompt {
-            title: format!("Delete \"{}\"?", config.name),
+            title: crate::locale::message("Delete \"{name}\"?", "name", &config.name),
             body: if config.detected {
                 "It is detected from the project and will be hidden.".into()
             } else {
@@ -2950,18 +3191,28 @@ impl RunBar {
         let _ = (templates, all);
         window.open_dialog(cx, move |dialog, _, _| {
             let (state, save_run) = (dialog_state.clone(), run.clone());
-            dialog.title("Run/Debug Configurations").width(px(860.)).child(dialog_state.clone()).footer(
-                DialogFooter::new()
-                    .child(Button::new("cfg-cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
-                    .child(Button::new("cfg-save").primary().label("Save").on_click(move |_, window, cx| {
-                        let form = state.read(cx).form.clone();
-                        let config = form.read(cx).config(cx);
-                        if form.read(cx).is_complete(cx) {
-                            save_run.update(cx, |run, cx| run.save(config, cx));
-                            window.close_dialog(cx);
-                        }
-                    })),
-            )
+            dialog
+                .title(crate::locale::text("Run/Debug Configurations"))
+                .width(px(860.))
+                .child(dialog_state.clone())
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("cfg-cancel")
+                                .label(crate::locale::text("Cancel"))
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(Button::new("cfg-save").primary().label(crate::locale::text("Save")).on_click(
+                            move |_, window, cx| {
+                                let form = state.read(cx).form.clone();
+                                let config = form.read(cx).config(cx);
+                                if form.read(cx).is_complete(cx) {
+                                    save_run.update(cx, |run, cx| run.save(config, cx));
+                                    window.close_dialog(cx);
+                                }
+                            },
+                        )),
+                )
         });
     }
 }
@@ -3124,14 +3375,20 @@ impl RunBar {
         let run = self.run.clone();
         window.open_dialog(cx, move |dialog, _, _| {
             let (save_form, save_run) = (form.clone(), run.clone());
-            dialog.title("Run configuration templates").child(form.clone()).footer(
+            dialog.title(crate::locale::text("Run configuration templates")).child(form.clone()).footer(
                 DialogFooter::new()
-                    .child(Button::new("cfg-cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
-                    .child(Button::new("cfg-save").primary().label("Save").on_click(move |_, window, cx| {
-                        let config = save_form.read(cx).config(cx);
-                        save_run.update(cx, |run, cx| run.save_template(config, cx));
-                        window.close_dialog(cx);
-                    })),
+                    .child(
+                        Button::new("cfg-cancel")
+                            .label(crate::locale::text("Cancel"))
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(Button::new("cfg-save").primary().label(crate::locale::text("Save")).on_click(
+                        move |_, window, cx| {
+                            let config = save_form.read(cx).config(cx);
+                            save_run.update(cx, |run, cx| run.save_template(config, cx));
+                            window.close_dialog(cx);
+                        },
+                    )),
             )
         });
     }
@@ -3239,7 +3496,11 @@ impl Render for RunBar {
                     }),
                 )
             }))
-            .child(div().truncate().child(name.clone().unwrap_or_else(|| "Select Configuration".into())))
+            .child(
+                div()
+                    .truncate()
+                    .child(name.clone().unwrap_or_else(|| crate::locale::text("Select Configuration").to_string())),
+            )
             .child(icons::icon_tinted("chevron-down", px(14.), Some(p.fg_muted), cx))
             .tooltip(theme::tooltip("Run/Debug Configurations"))
             .on_click(cx.listener(|this, _, _, cx| this.toggle_menu(Menu::Chooser, cx)));
@@ -3247,8 +3508,12 @@ impl Render for RunBar {
         let stopping = selected.as_ref().is_some_and(|c| run.is_stopping(&c.id));
         let paused = self.debugger.read(cx).is_stopped();
         let quoted = name.clone().unwrap_or_default();
-        let run_tip = name.as_ref().map_or("Run (\u{2303}R)".to_string(), |n| format!("Run '{n}' (\u{2303}R)"));
-        let debug_tip = name.as_ref().map_or("Debug (\u{2303}D)".to_string(), |n| format!("Debug '{n}' (\u{2303}D)"));
+        let run_tip = name.as_ref().map_or(crate::locale::text("Run (\u{2303}R)").to_string(), |n| {
+            crate::locale::message("Run '{name}' (\u{2303}R)", "name", n)
+        });
+        let debug_tip = name.as_ref().map_or(crate::locale::text("Debug (\u{2303}D)").to_string(), |n| {
+            crate::locale::message("Debug '{name}' (\u{2303}D)", "name", n)
+        });
         let go = selected.is_some();
         let spinner = |id: &'static str| {
             div()
@@ -4059,16 +4324,22 @@ impl ConfigForm {
         let form = cx.entity();
         window.open_dialog(cx, move |dialog, _, _| {
             let (ok_editor, ok_form) = (editor.clone(), form.clone());
-            dialog.title("Environment Variables").child(editor.clone()).footer(
+            dialog.title(crate::locale::text("Environment Variables")).child(editor.clone()).footer(
                 DialogFooter::new()
-                    .child(Button::new("env-cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
-                    .child(Button::new("env-ok").primary().label("OK").on_click(move |_, window, cx| {
-                        let include = ok_editor.read(cx).include;
-                        if let Ok(env) = ok_editor.read(cx).env(cx) {
-                            ok_form.update(cx, |f, cx| f.apply_env(&env, include, window, cx));
-                            window.close_dialog(cx);
-                        }
-                    })),
+                    .child(
+                        Button::new("env-cancel")
+                            .label(crate::locale::text("Cancel"))
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(Button::new("env-ok").primary().label(crate::locale::text("OK")).on_click(
+                        move |_, window, cx| {
+                            let include = ok_editor.read(cx).include;
+                            if let Ok(env) = ok_editor.read(cx).env(cx) {
+                                ok_form.update(cx, |f, cx| f.apply_env(&env, include, window, cx));
+                                window.close_dialog(cx);
+                            }
+                        },
+                    )),
             )
         });
     }
@@ -4260,7 +4531,7 @@ impl Render for ConfigForm {
                 .flex_row()
                 .items_center()
                 .gap_2()
-                .child(div().w(px(130.)).flex_none().text_color(muted).child(label))
+                .child(div().w(px(130.)).flex_none().text_color(muted).child(crate::locale::text(label)))
                 .child(div().flex_1().child(Input::new(state)))
                 .child(
                     div()
@@ -4281,7 +4552,7 @@ impl Render for ConfigForm {
                 .flex_row()
                 .items_center()
                 .gap_2()
-                .child(div().w(px(130.)).flex_none().text_color(muted).child(label))
+                .child(div().w(px(130.)).flex_none().text_color(muted).child(crate::locale::text(label)))
                 .child(div().flex_1().child(Input::new(state)))
         };
         let error = |key: &'static str| {
@@ -4309,13 +4580,15 @@ impl Render for ConfigForm {
                 .child(label.to_owned())
         };
         let check = |id: &'static str, label: &'static str, on: bool| {
-            div().debug_selector(move || id.to_owned()).child(Checkbox::new(id).label(label).checked(on))
+            div()
+                .debug_selector(move || id.to_owned())
+                .child(Checkbox::new(id).label(crate::locale::text(label)).checked(on))
         };
         let check_dyn = |id: String, label: &'static str, on: bool| {
             let key = id.clone();
             div()
                 .debug_selector(move || key.clone())
-                .child(Checkbox::new(SharedString::from(id)).label(label).checked(on))
+                .child(Checkbox::new(SharedString::from(id)).label(crate::locale::text(label)).checked(on))
         };
         let compound = self.kind == "compound";
         let ty = runtypes::type_for(&self.kind).filter(|_| self.typed);
@@ -4337,7 +4610,7 @@ impl Render for ConfigForm {
                         .flex()
                         .flex_row()
                         .gap_2()
-                        .child(div().w(px(130.)).flex_none().text_color(muted).child(field.label))
+                        .child(div().w(px(130.)).flex_none().text_color(muted).child(crate::locale::text(field.label)))
                         .child(div().flex_1().child(Textarea::new(&self.areas[key]).h(px(96.))))
                         .into_any_element(),
                     Control::Select(options) => div()
@@ -4346,7 +4619,7 @@ impl Render for ConfigForm {
                         .flex_wrap()
                         .items_center()
                         .gap_1()
-                        .child(div().w(px(130.)).flex_none().text_color(muted).child(field.label))
+                        .child(div().w(px(130.)).flex_none().text_color(muted).child(crate::locale::text(field.label)))
                         .children(options.iter().map(|&(value, label)| {
                             let on = params.get(key).map_or(options[0].0 == value, |v| v == value);
                             chip(format!("{id}-{value}"), label, on).on_click(
@@ -4368,7 +4641,9 @@ impl Render for ConfigForm {
                             .flex_wrap()
                             .items_center()
                             .gap_1()
-                            .child(div().w(px(130.)).flex_none().text_color(muted).child(field.label))
+                            .child(
+                                div().w(px(130.)).flex_none().text_color(muted).child(crate::locale::text(field.label)),
+                            )
                             .children(choices.enumerate().map(|(i, (value, label))| {
                                 let on = value == current;
                                 chip(format!("{id}-{i}"), &label, on)
@@ -4396,7 +4671,13 @@ impl Render for ConfigForm {
                                     .flex_wrap()
                                     .items_center()
                                     .gap_1()
-                                    .child(div().w(px(130.)).flex_none().text_color(muted).child(field.label))
+                                    .child(
+                                        div()
+                                            .w(px(130.))
+                                            .flex_none()
+                                            .text_color(muted)
+                                            .child(crate::locale::text(field.label)),
+                                    )
                                     .children(choices.enumerate().map(|(i, (value, label))| {
                                         let on = value == current;
                                         chip(format!("{id}-{i}"), &label, on)
@@ -4453,7 +4734,7 @@ impl Render for ConfigForm {
             .flex_wrap()
             .items_center()
             .gap_1()
-            .child(div().w(px(130.)).flex_none().text_color(muted).child("Configurations"))
+            .child(div().w(px(130.)).flex_none().text_color(muted).child(crate::locale::text("Configurations")))
             .children(
                 candidates
                     .map(|c| (c.id.clone(), c.name.clone()))
@@ -4487,7 +4768,7 @@ impl Render for ConfigForm {
                     .flex_wrap()
                     .items_center()
                     .gap_1()
-                    .child(div().w(px(130.)).text_color(muted).child("Type"))
+                    .child(div().w(px(130.)).text_color(muted).child(crate::locale::text("Type")))
                     .children(kinds),
             )
             .when(!self.template, |d| d.child(row("Name", &self.name)).children(error("name")))
@@ -4498,7 +4779,7 @@ impl Render for ConfigForm {
                         .pl(px(138.))
                         .text_color(muted)
                         .text_size(metrics::fs_small())
-                        .child(format!("Command line: {preview}")),
+                        .child(crate::locale::message("Command line: {command}", "command", &preview)),
                 )
             })
             .when(!compound && !self.typed, |d| {
@@ -4508,8 +4789,12 @@ impl Render for ConfigForm {
                 d.when(ty.is_none_or(|t| !t.owns_cwd), |d| d.child(cwd_row))
                     .child(
                         row("Environment", &self.env).child(
-                            chip("cfg-env-dialog".into(), "Edit\u{2026}", false)
-                                .on_click(cx.listener(|this, _, window, cx| this.open_env(window, cx))),
+                            chip(
+                                "cfg-env-dialog".into(),
+                                &format!("{}\u{2026}", crate::locale::text_in_context("button", "Edit")),
+                                false,
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| this.open_env(window, cx))),
                         ),
                     )
                     .child(env_files_row)
@@ -4521,7 +4806,13 @@ impl Render for ConfigForm {
                             .flex_row()
                             .items_center()
                             .gap_2()
-                            .child(div().w(px(130.)).flex_none().text_color(muted).child("Debug adapter"))
+                            .child(
+                                div()
+                                    .w(px(130.))
+                                    .flex_none()
+                                    .text_color(muted)
+                                    .child(crate::locale::text("Debug adapter")),
+                            )
                             .child(
                                 div()
                                     .flex_1()
@@ -4568,7 +4859,7 @@ impl Render for ConfigForm {
                     },
                 ),
             ))
-            .child(div().text_color(muted).child("Before launch"))
+            .child(div().text_color(muted).child(crate::locale::text("Before launch")))
             .children(steps)
             .children(error("beforeLaunch"))
             .child(div().flex().flex_row().items_center().gap_1().children(launch_kinds))
@@ -4580,7 +4871,7 @@ impl Render for ConfigForm {
                     .gap_2()
                     .child(div().flex_1().child(Input::new(&self.launch_target)))
                     .child(
-                        chip("cfg-step-add".into(), "Add", false)
+                        chip("cfg-step-add".into(), &crate::locale::text("Add"), false)
                             .on_click(cx.listener(|this, _, _, cx| this.add_step(cx))),
                     ),
             )
@@ -4625,6 +4916,19 @@ mod tests {
         assert!(rustc_found(&config, || true).is_ok());
         config.extras.params.insert("compiler".into(), "/mine/rustc".into());
         assert!(rustc_found(&config, || false).is_ok());
+    }
+
+    #[test]
+    fn a_before_launch_step_starts_the_wrapper_as_a_relative_posix_path() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(before_launch_program(dir.path(), "maven", true), "mvn");
+        assert_eq!(before_launch_program(dir.path(), "gradle", false), "gradle");
+        std::fs::write(dir.path().join("mvnw.cmd"), "").unwrap();
+        std::fs::write(dir.path().join("gradlew"), "").unwrap();
+        assert_eq!(before_launch_program(dir.path(), "maven", true), "./mvnw");
+        assert_eq!(before_launch_program(dir.path(), "maven", false), "mvn");
+        assert_eq!(before_launch_program(dir.path(), "gradle", false), "./gradlew");
+        assert_eq!(before_launch_program(dir.path(), "gradle", true), "gradle");
     }
 
     #[test]

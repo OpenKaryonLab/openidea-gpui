@@ -201,35 +201,46 @@ impl AgentPanel {
         let can_remove =
             worktree && files.is_some() && (t.comparison.is_none() || (!super::busy(&t) && t.background.is_empty()));
         let body = if worktree {
-            let mut text = format!(
-                "Delete \u{201c}{}\u{201d}? Delete keeps the branch {} and the worktree folder.",
-                t.title,
-                t.branch.clone().unwrap_or_default()
+            let mut text = crate::locale::messages(
+                "Delete \u{201c}{name}\u{201d}? Delete keeps the branch {branch} and the worktree folder.",
+                &[("name", &t.title), ("branch", &t.branch.clone().unwrap_or_default())],
             );
             if t.comparison.is_some() && files.is_some() && !can_remove {
-                text.push_str("\n\nStop this attempt before removing its worktree folder.");
+                text.push_str(&format!(
+                    "\n\n{}",
+                    crate::locale::text("Stop this attempt before removing its worktree folder.")
+                ));
             } else if let Some(files) = files.clone() {
-                text.push_str("\n\nDelete with Worktree removes the entire folder, including ignored files.");
+                text.push_str(&format!(
+                    "\n\n{}",
+                    crate::locale::text("Delete with Worktree removes the entire folder, including ignored files.")
+                ));
                 if !commits.is_empty() {
-                    text.push_str("\n\nCommits that stay on the branch");
+                    text.push_str(&format!("\n\n{}", crate::locale::text("Commits that stay on the branch")));
                     for commit in &commits {
                         text.push_str("\n• ");
                         text.push_str(&commit.replace(['\r', '\n'], " "));
                     }
                 }
                 if !files.is_empty() {
-                    text.push_str("\n\nUncommitted, untracked and ignored files that will be lost");
+                    text.push_str(&format!(
+                        "\n\n{}",
+                        crate::locale::text("Uncommitted, untracked and ignored files that will be lost")
+                    ));
                     for file in files {
                         text.push_str("\n• ");
                         text.push_str(&file.replace(['\r', '\n'], " "));
                     }
                 }
             } else {
-                text.push_str("\n\nCould not check the worktree for changes. Its folder will be kept.");
+                text.push_str(&format!(
+                    "\n\n{}",
+                    crate::locale::text("Could not check the worktree for changes. Its folder will be kept.")
+                ));
             }
             text
         } else {
-            format!("Delete \u{201c}{}\u{201d}? Files it changed are kept.", t.title)
+            crate::locale::message("Delete \u{201c}{name}\u{201d}? Files it changed are kept.", "name", &t.title)
         };
         let run = |remove_worktree: bool| {
             let (panel, id) = (cx.entity(), t.id.clone());

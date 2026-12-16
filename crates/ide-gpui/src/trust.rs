@@ -56,9 +56,11 @@ fn dunce_parent(root: &Path) -> ide_core::IdeResult<PathBuf> {
 /// The text of the first-open question under the path of the project.
 pub fn question_body(root: &Path) -> String {
     let parent = root.parent().map(|p| p.display().to_string()).unwrap_or_default();
-    format!(
+    crate::locale::message(
         "Loading, running or building a project may run code from its build scripts. Trust Parent Folder trusts \
-         every project in {parent}. In Restricted Mode runs, builds and MCP tools stay off until you trust it."
+         every project in {parent}. In Restricted Mode runs, builds and MCP tools stay off until you trust it.",
+        "parent",
+        &parent,
     )
 }
 
@@ -117,7 +119,7 @@ impl Render for TrustQuestion {
             .into_iter()
             .rev()
             .map(|d| {
-                let b = Button::new(d.label()).label(d.label());
+                let b = Button::new(d.label()).label(crate::locale::text(d.label()));
                 let b = if d == Decision::TrustProject { b.primary() } else { b };
                 b.debug_selector(move || format!("trust-{d:?}"))
                     .on_click(cx.listener(move |this, _, _, cx| this.answer(d, cx)))
@@ -289,7 +291,7 @@ impl Render for TrustedLocations {
                             Button::new((id, i))
                                 .debug_selector(move || format!("{id}-{i}"))
                                 .small()
-                                .label(label)
+                                .label(crate::locale::text(label))
                                 .on_click(cx.listener(move |this, _, _, cx| act(this, target.clone(), cx)))
                                 .into_any_element(),
                         ],
@@ -303,7 +305,7 @@ impl Render for TrustedLocations {
         let locations = rows(&d.locations, "trust-location", "Remove", cx, Self::remove_location);
         let projects = rows(&d.projects, "trust-project", "Revoke", cx, Self::revoke);
         let restricted = rows(&d.restricted, "trust-restricted", "Trust", cx, Self::trust);
-        let empty = |text: &'static str| div().px_2().py_1().text_color(p.fg_muted).child(text);
+        let empty = |text: &'static str| div().px_2().py_1().text_color(p.fg_muted).child(crate::locale::text(text));
         let body = div()
             .id("trust-list")
             .flex()
@@ -322,7 +324,7 @@ impl Render for TrustedLocations {
                     .child(
                         Button::new("trust-add-location")
                             .small()
-                            .label("Add Folder\u{2026}")
+                            .label(crate::locale::text("Add Folder\u{2026}"))
                             .on_click(cx.listener(|this, _, window, cx| this.browse(window, cx))),
                     ),
             )
@@ -348,7 +350,7 @@ impl Render for TrustedLocations {
             vec![
                 Button::new("trust-close")
                     .primary()
-                    .label("Close")
+                    .label(crate::locale::text("Close"))
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(LocationsEvent::Close)))
                     .into_any_element(),
             ],

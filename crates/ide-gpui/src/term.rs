@@ -566,6 +566,16 @@ impl TermView {
         }
     }
 
+    /// Whether the program asked for pasted text to be bracketed (it reads input as an editor does).
+    pub fn bracketed_paste(&self) -> bool {
+        self.term.mode().contains(TermMode::BRACKETED_PASTE)
+    }
+
+    /// Sends `text` to the program, in order with the keys typed into this view.
+    pub fn input(&self, text: String, cx: &mut App) {
+        (self.send)(text, cx);
+    }
+
     pub fn paste(&mut self, cx: &mut Context<Self>) {
         let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else { return };
         let text = text.replace("\r\n", "\r").replace('\n', "\r");
@@ -2314,7 +2324,7 @@ impl Render for TermPanel {
         });
         let shell_menu = self.shell_menu.map(|(at, group)| {
             let mut rows: Vec<ctxpop::Row> =
-                shell_labels(&self.shells).into_iter().enumerate().map(|(i, l)| ctxpop::Row::item(i, l)).collect();
+                shell_labels(&self.shells).into_iter().enumerate().map(|(i, l)| ctxpop::Row::data(i, l)).collect();
             if rows.is_empty() {
                 rows.push(ctxpop::Row::item(usize::MAX, "No shells found").when(false));
             }

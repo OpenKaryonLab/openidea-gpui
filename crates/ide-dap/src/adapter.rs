@@ -799,6 +799,14 @@ impl AdapterLauncher for ProcessLauncher {
     }
 }
 
+const LLDB_SERVER: &str = "LLDB_USE_LLDB_SERVER";
+
+/// Whether lldb-dap starts with `LLDB_USE_LLDB_SERVER=0`: on Windows, unless the environment of the child
+/// (`inherited`: the user's, the project's) or the configuration's adapter environment already sets it.
+fn disables_lldb_server(adapter: &str, windows: bool, env: &[(String, String)], inherited: bool) -> bool {
+    windows && adapter == "lldb-dap" && !inherited && !env.iter().any(|(k, _)| k.eq_ignore_ascii_case(LLDB_SERVER))
+}
+
 /// Starts `binary` with `args`, then connects to it when `port` is set (a TCP adapter)
 /// or hands back its stdio when it is not. The child is stopped if it never accepts.
 async fn spawn_adapter(
@@ -820,6 +828,15 @@ async fn spawn_adapter(
     // (java-debug's JVM) joins the group, so a forced stop reaches the whole tree with
     // one `kill(-pgid)`. On Windows the same coverage comes from the session's job object.
     ide_core::process::own_group(cmd.as_std_mut());
+    // From LLVM 23 lldb on Windows works through lldb-server, whose detach ends the attached program (0xC0000354).
+    if disables_lldb_server(
+        &spec.adapter,
+        cfg!(windows),
+        &spec.env,
+        ide_core::process::host_var_os_in(&spec.cwd, LLDB_SERVER).is_some(),
+    ) {
+        cmd.env(LLDB_SERVER, "0");
+    }
     cmd.args(args)
         .envs(spec.env.iter().map(|(k, v)| (k, v)))
         .stdin(if port.is_some() { Stdio::null() } else { Stdio::piped() })
@@ -1050,6 +1067,17 @@ mod tests {
         assert_eq!(k, "PYTHONPATH");
         assert!(v.starts_with(&*lib.to_string_lossy()), "{v}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_lldb_dap_on_windows_starts_without_the_lldb_server_unless_it_was_set() {
+        let set = [("lldb_use_lldb_server".to_owned(), "1".to_owned())];
+        assert!(disables_lldb_server("lldb-dap", true, &[], false));
+        assert!(!disables_lldb_server("lldb-dap", false, &[], false));
+        assert!(!disables_lldb_server("lldb-dap", true, &[], true));
+        assert!(!disables_lldb_server("lldb-dap", true, &set, false));
+        assert!(!disables_lldb_server("codelldb", true, &[], false));
+        assert!(!disables_lldb_server("gdb", true, &[], false));
     }
 
     #[test]

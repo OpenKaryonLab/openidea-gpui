@@ -24,6 +24,7 @@ mod shelf;
 mod stash;
 mod submodules;
 mod sync;
+mod track;
 mod worktrees;
 
 pub use branchmenu::rows as branch_menu_rows;
@@ -189,6 +190,9 @@ pub struct Git {
     pub output: String,
     refreshing: bool,
     lists_edits: u64,
+    /// The list (id, name) a stopped Cherry-pick or Revert created; it goes away once its changes are committed or
+    /// reverted. Remembered for this session only: after a restart it stays until the user deletes it.
+    auto_list: Option<(String, String)>,
     again: bool,
     /// The refresh that waits for files changed outside the editor to settle.
     files_changed: Option<Task<()>>,
@@ -199,6 +203,9 @@ pub struct Git {
     /// The repositories of the project, the primary first (submodules and nested repositories after it).
     pub roots: Vec<vcs::VcsRoot>,
     _events: Subscription,
+    /// Created or deleted files waiting for their question or staging.
+    pending: Vec<track::Request>,
+    wakers: Vec<Subscription>,
 }
 
 /// Debounce of the web version's `fsChanged` handler.
@@ -232,6 +239,7 @@ impl Git {
         });
         Self {
             files_changed: None,
+            auto_list: None,
             workspace,
             backend,
             key: None,
@@ -281,6 +289,8 @@ impl Git {
             remotes: Vec::new(),
             roots: Vec::new(),
             _events: events,
+            pending: Vec::new(),
+            wakers: Vec::new(),
         }
     }
 
@@ -291,6 +301,7 @@ impl Git {
             return;
         }
         self.key = key;
+        self.auto_list = None;
         self.repo = RepoState::Unknown;
         self.changes.clear();
         self.lists = ChangelistState::initial();
@@ -372,6 +383,7 @@ impl Git {
         }
         self.refreshing = true;
         let edits = self.lists_edits;
+        let auto = self.auto_list.clone();
         let task = self.backend.call(cx, |host, w| async move {
             let status = ops::vcs::vcs_status(&host, &w).await?;
             let info = vcs::vcs_branch_info(&host, &w, None).await?;
@@ -400,6 +412,9 @@ impl Git {
                         this.branches_version += 1;
                         if edits == this.lists_edits {
                             this.lists = lists;
+                        }
+                        if let Some(auto) = auto {
+                            this.drop_auto_list(&auto, cx);
                         }
                         this.reload_diff(cx);
                         this.sync_merge(cx);
@@ -517,18 +532,34 @@ impl Git {
             return;
         }
         let untracked = hit.iter().any(|c| c.unstaged == Some(ChangeKind::Untracked));
-        let name = if let [one] = hit.as_slice() { one.rel_path.clone() } else { format!("{} files", hit.len()) };
+        let name = if let [one] = hit.as_slice() {
+            one.rel_path.clone()
+        } else {
+            crate::locale::message("{n} files", "n", &hit.len().to_string())
+        };
         let paths: Vec<PathBuf> = hit.iter().map(|c| c.path.0.clone()).collect();
         let body = if untracked {
-            format!("{name}: untracked files are deleted by a rollback; this cannot be undone.")
+            crate::locale::message(
+                "{name}: untracked files are deleted by a rollback; this cannot be undone.",
+                "name",
+                &name,
+            )
         } else if paths.iter().all(|p| self.is_submodule(p)) {
-            format!("{name} goes back to the commit the project records; the files inside it are kept.")
+            crate::locale::message(
+                "{name} goes back to the commit the project records; the files inside it are kept.",
+                "name",
+                &name,
+            )
         } else {
-            format!("All uncommitted changes to {name} in the working tree are lost; this cannot be undone.")
+            crate::locale::message(
+                "All uncommitted changes to {name} in the working tree are lost; this cannot be undone.",
+                "name",
+                &name,
+            )
         };
         let git = cx.entity();
         let prompt = Prompt {
-            title: format!("Roll back {name}?"),
+            title: crate::locale::message("Roll back {name}?", "name", &name),
             body,
             input: None,
             choices: vec![
@@ -635,16 +666,16 @@ impl Git {
             })
             .collect();
         if found.len() > 5 {
-            items.push(format!("and {} more", found.len() - 5));
+            items.push(crate::locale::message("and {count} more", "count", &(found.len() - 5).to_string()));
         }
         let git = cx.entity();
         let prompt = Prompt {
             title: if found.len() == 1 {
-                "1 TODO item found".into()
+                crate::locale::text("1 TODO item found").to_string()
             } else {
-                format!("{} TODO items found", found.len())
+                crate::locale::message("{count} TODO items found", "count", &found.len().to_string())
             },
-            body: format!("The changes add:\n{}", items.join("\n")),
+            body: crate::locale::message("The changes add:\n{items}", "items", &items.join("\n")),
             input: None,
             choices: vec![
                 Choice::new("Commit Anyway", move |_, window, cx| {
@@ -706,16 +737,19 @@ impl Git {
             })
             .collect();
         if large.len() > 5 {
-            names.push(format!("and {} more", large.len() - 5));
+            names.push(crate::locale::message("and {count} more", "count", &(large.len() - 5).to_string()));
         }
         let git = cx.entity();
         let prompt = Prompt {
             title: if large.len() == 1 {
-                "Commit a large file?".into()
+                crate::locale::text("Commit a large file?").to_string()
             } else {
-                format!("Commit {} large files?", large.len())
+                crate::locale::message("Commit {count} large files?", "count", &large.len().to_string())
             },
-            body: format!("Larger than {limit_mb} MB: {}.", names.join(", ")),
+            body: crate::locale::messages(
+                "Larger than {limit} MB: {files}.",
+                &[("limit", &limit_mb.to_string()), ("files", &names.join(", "))],
+            ),
             input: None,
             choices: vec![
                 Choice::new("Commit Anyway", move |_, _, cx| git.update(cx, |g, cx| g.commit_with(request, cx))),
@@ -814,16 +848,62 @@ impl Git {
         }
         edit(&mut self.lists);
         self.lists_edits += 1;
-        let state = self.lists.clone();
-        let task =
-            self.backend.call_trusted(cx, move |host, w| async move { vcs::vcs_changelists_save(&host, &w, state) });
-        cx.spawn(async move |this, cx| {
-            if let Err(e) = task.await {
-                this.update(cx, |this, cx| this.fail(e.message, cx)).ok();
+        // Written before returning so saves land in order, and never into another project than the one shown.
+        let saved = (|| {
+            let (host, window) = (&self.backend.host, &self.backend.window);
+            host.require_trust(window)?;
+            if self.key.as_deref() != Some(host.project(window)?.root.as_path()) {
+                return Err(ide_core::IdeError::new(
+                    ErrorKind::Unavailable,
+                    "The project changed: the changelists were not saved",
+                ));
             }
-        })
-        .detach();
+            vcs::vcs_changelists_save(host, window, self.lists.clone())
+        })();
+        if let Err(e) = saved {
+            self.fail(e.message, cx);
+        }
         cx.notify();
+    }
+
+    /// Puts `paths` into the list `name`, adding it unless it exists; only a list added here is remembered for removal.
+    fn list_paths(&mut self, name: &str, paths: &[String], cx: &mut Context<Self>) {
+        let mut created = None;
+        self.edit_lists(
+            |state| {
+                let id = match state.lists.iter().find(|l| l.name == name) {
+                    Some(list) => list.id.clone(),
+                    None => {
+                        let id = add_list(state, name);
+                        created = Some(id.clone());
+                        id
+                    }
+                };
+                move_files(state, paths, &id);
+            },
+            cx,
+        );
+        if let Some(id) = created {
+            self.auto_list = Some((id, name.to_owned()));
+        }
+    }
+
+    /// Removes the automatic list once no Cherry-pick or Revert is in progress and none of its files is changed;
+    /// a list the user made active, renamed or filled with files that are still changed stays.
+    fn drop_auto_list(&mut self, auto: &(String, String), cx: &mut Context<Self>) {
+        if self.auto_list.as_ref() != Some(auto) || stopped_operation(self.info.as_ref()) {
+            return;
+        }
+        let (id, name) = auto;
+        let kept =
+            self.lists.lists.iter().find(|l| &l.id == id).is_some_and(|l| &l.name == name) && self.lists.active != *id;
+        if kept && self.changes.iter().any(|c| list_of(&self.lists, &c.rel_path) == id) {
+            return;
+        }
+        self.auto_list = None;
+        if kept {
+            self.edit_lists(|state| _ = remove_list(state, id), cx);
+        }
     }
 
     /// Keep unsaved buffers in memory for a context switch. Other Git operations retain
@@ -1753,6 +1833,11 @@ pub struct CommitRequest {
     pub include: Option<Vec<PathBuf>>,
     /// Push once the commit is made.
     pub push: bool,
+}
+
+/// A Cherry-pick or Revert is waiting for its conflicts or its commit.
+fn stopped_operation(info: Option<&BranchInfo>) -> bool {
+    info.is_some_and(|i| matches!(i.operation.as_deref(), Some("cherry-pick" | "revert")))
 }
 
 /// The change list a file belongs to: its own, or the active one.

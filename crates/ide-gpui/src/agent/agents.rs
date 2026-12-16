@@ -613,15 +613,16 @@ impl AgentPanel {
             })
         };
         let body = if registry {
-            format!(
-                "Remove {} from this computer? Its tasks stay, but can't continue until it is installed again.",
-                agent.name
+            crate::locale::message(
+                "Remove {name} from this computer? Its tasks stay, but can't continue until it is installed again.",
+                "name",
+                &agent.name,
             )
         } else {
-            format!("Remove \u{201c}{}\u{201d} and its agent file?", agent.name)
+            crate::locale::message("Remove \u{201c}{name}\u{201d} and its agent file?", "name", &agent.name)
         };
         let prompt = Prompt {
-            title: format!("Remove {}", agent.name),
+            title: crate::locale::message("Remove {name}", "name", &agent.name),
             body,
             input: None,
             choices: vec![Choice::new("Remove", run).danger().primary(), Choice::cancel()],

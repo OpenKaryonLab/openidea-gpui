@@ -28,6 +28,7 @@ pub mod java_project;
 pub mod jdtls;
 mod kotlin_lsp;
 mod kotlin_refactor;
+mod kotlin_replace;
 mod launch;
 mod library_source;
 mod loading;
@@ -64,9 +65,10 @@ pub use jdtls::exception_breakpoints::JdtExceptionBreakpoints;
 pub use jdtls::jvm_inspect::JdtJvmInspector;
 pub use jdtls::stream_trace::JdtStreamTracer;
 pub use kotlin_lsp::{KotlinDebugServer, KotlinDebugUnavailable};
+pub use kotlin_replace::{ReplaceScan, ReplaceUsage};
 pub use launch::{LaunchError, Launcher, ProcessLauncher};
 pub use message_requests::answer as answer_message_request;
-pub use notebook::{NotebookCell, NotebookCellDoc, NotebookCellText, cell_uri};
+pub use notebook::{NotebookCell, NotebookCellDoc, NotebookCellText, cell_uri, parse_cell_uri};
 pub use plugin_requests::plugin_method_allowed;
 pub use scope::{CandidateFiles, CandidateFn, CandidateQuery, MAX_CANDIDATES};
 pub use uri::{path_to_uri_string, uri_target, uri_to_path};
@@ -1817,7 +1819,7 @@ impl LspManager {
         self.docs
             .lock()
             .values()
-            .filter(|d| d.path.extension().is_some_and(|e| e == "kt"))
+            .filter(|d| d.path.extension().is_some_and(|e| e == "kt" || e == "kts"))
             .map(|d| (d.path.clone(), (d.text.clone(), d.version)))
             .collect()
     }
@@ -4052,6 +4054,33 @@ impl LspManager {
         Ok(self.conv(t.enc()).text_edits(&snap.path, edits.unwrap_or_default()))
     }
 
+    /// What the server formats when `ch` is typed at `pos` (the character is already in the text); `None` when
+    /// the server does not list `ch` as a trigger, in which case nothing is sent.
+    pub async fn format_on_type(
+        &self,
+        doc: DocId,
+        pos: Pos,
+        ch: char,
+        options: FormatOptions,
+        cancel: CancellationToken,
+    ) -> IdeResult<Option<Vec<TextEdit>>> {
+        let (snap, targets) =
+            self.doc_targets(doc, "formatting while typing", |c| c.has("documentOnTypeFormattingProvider")).await?;
+        let t = &targets[0];
+        if !t.caps().on_type_triggers().iter().any(|trigger| trigger.chars().eq([ch])) {
+            return Ok(None);
+        }
+        let params = json!({
+            "textDocument": snap.ident(),
+            "position": snap.position(t, pos),
+            "ch": ch.to_string(),
+            "options": { "tabSize": options.tab_size, "insertSpaces": options.insert_spaces },
+        });
+        let edits: Option<Vec<lsp::TextEdit>> =
+            self.call(t, "textDocument/onTypeFormatting", params, Some(&cancel), DEFAULT_TIMEOUT).await?;
+        Ok(Some(self.conv(t.enc()).text_edits(&snap.path, edits.unwrap_or_default())))
+    }
+
     pub async fn inlay_hints(&self, doc: DocId, range: Range) -> IdeResult<Vec<InlayHint>> {
         let (snap, targets) = self.doc_targets(doc, "inlay hints", |c| c.has("inlayHintProvider")).await?;
         let angular = angular::serves_inlay_hints(snap.language.as_str(), snap.text.as_str());
@@ -4120,6 +4149,8 @@ impl LspManager {
             data: convert::decode_semantic_tokens(&data, enc, text.as_deref()),
             token_types: legend.0,
             token_modifiers: legend.1,
+            server: Some(t.server.display_name().unwrap_or_else(|| t.server.name.clone())),
+            plugin_tokens: Vec::new(),
         }))
     }
 

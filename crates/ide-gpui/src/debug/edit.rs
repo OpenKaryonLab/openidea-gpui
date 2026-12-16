@@ -72,7 +72,7 @@ impl Debugger {
         let debugger = cx.weak_entity();
         let prompt = Prompt {
             title: "Set Value".into(),
-            body: format!("New value for {}", edit.name),
+            body: crate::locale::message("New value for {name}", "name", &edit.name),
             input: Some(edit.initial.clone()),
             choices: vec![
                 Choice::new("Set Value", move |text, _, cx| {

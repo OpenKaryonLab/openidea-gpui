@@ -369,7 +369,7 @@ impl ConflictsDialog {
         }
     }
 
-    fn pane(&self, id: &'static str, title: String, state: &Entity<EditorState>, cx: &App) -> Div {
+    fn pane(&self, id: &'static str, title: String, state: &Entity<EditorState>, readonly: bool, cx: &App) -> Div {
         let p = *theme::palette(cx);
         div()
             .flex_1()
@@ -392,6 +392,7 @@ impl ConflictsDialog {
             .child(
                 div().id(id).flex_1().min_h_0().child(
                     Editor::new(state)
+                        .readonly(readonly)
                         .h(relative(1.))
                         .bordered(false)
                         .text_size(crate::viewopts::code_size())
@@ -433,9 +434,9 @@ impl Render for ConflictsDialog {
             })
             .collect();
         let summary = match files.len() {
-            0 => "All conflicts resolved".to_owned(),
-            1 => "1 file with conflicts".to_owned(),
-            n => format!("{n} files with conflicts"),
+            0 => crate::locale::text("All conflicts resolved").to_string(),
+            1 => crate::locale::text("1 file with conflicts").to_string(),
+            n => crate::locale::message("{n} files with conflicts", "n", &n.to_string()),
         };
         let text = self.text(cx);
         let blocks = parse(&text);
@@ -450,21 +451,23 @@ impl Render for ConflictsDialog {
             l.tinted = ranges;
         }
         let right = match &self.loaded {
-            Some(l) if l.versions.binary => div().p_3().child("Binary file: accept one side as a whole."),
+            Some(l) if l.versions.binary => {
+                div().p_3().child(crate::locale::text("Binary file: accept one side as a whole."))
+            }
             Some(l) => {
                 let sides = &l.versions.sides;
-                let yours =
-                    format!("Your version{}", sides.branch.as_ref().map(|b| format!(" ({b})")).unwrap_or_default());
-                let theirs = format!(
-                    "Their version{}",
-                    sides.other_branch.as_ref().map(|b| format!(" ({b})")).unwrap_or_default()
-                );
+                let version = |source: &str, branch: &Option<String>| match branch {
+                    Some(b) => crate::locale::message(&format!("{source} ({{branch}})"), "branch", b),
+                    None => crate::locale::text(source).to_string(),
+                };
+                let yours = version("Your version", &sides.branch);
+                let theirs = version("Their version", &sides.other_branch);
                 let strip: Vec<AnyElement> = blocks
                     .iter()
                     .enumerate()
                     .map(|(i, _)| {
                         let button = |id: &'static str, label: &'static str, how: How, cx: &mut Context<Self>| {
-                            Button::new((id, i)).ghost().small().label(label).on_click(
+                            Button::new((id, i)).ghost().small().label(crate::locale::text(label)).on_click(
                                 cx.listener(move |this, _, window, cx| this.resolve(Some(i), how, window, cx)),
                             )
                         };
@@ -473,7 +476,11 @@ impl Render for ConflictsDialog {
                             .flex_row()
                             .items_center()
                             .gap_1()
-                            .child(div().text_color(p.fg_muted).child(format!("Conflict {}", i + 1)))
+                            .child(div().text_color(p.fg_muted).child(crate::locale::message(
+                                "Conflict {number}",
+                                "number",
+                                &(i + 1).to_string(),
+                            )))
                             .child(button("conflict-yours", "Yours", How::Ours, cx))
                             .child(button("conflict-theirs", "Theirs", How::Theirs, cx))
                             .child(button("conflict-both", "Both", How::Both, cx))
@@ -500,7 +507,11 @@ impl Render for ConflictsDialog {
                             .border_color(p.border)
                             .children(strip)
                             .when(blocks.is_empty(), |d| {
-                                d.child(div().text_color(p.success).child("All changes have been processed."))
+                                d.child(
+                                    div()
+                                        .text_color(p.success)
+                                        .child(crate::locale::text("All changes have been processed.")),
+                                )
                             }),
                     )
                     .child(
@@ -509,21 +520,31 @@ impl Render for ConflictsDialog {
                             .min_h_0()
                             .flex()
                             .flex_row()
-                            .child(self.pane("conflict-yours-pane", yours, &l.yours, cx))
-                            .child(self.pane("conflict-result-pane", "Result".into(), &l.result, cx))
-                            .child(self.pane("conflict-theirs-pane", theirs, &l.theirs, cx)),
+                            .child(self.pane("conflict-yours-pane", yours, &l.yours, true, cx))
+                            .child(self.pane(
+                                "conflict-result-pane",
+                                crate::locale::text("Result").to_string(),
+                                &l.result,
+                                false,
+                                cx,
+                            ))
+                            .child(self.pane("conflict-theirs-pane", theirs, &l.theirs, true, cx)),
                     )
             }
             None => div().p_3().text_color(p.fg_muted).child(
-                self.error
-                    .clone()
-                    .unwrap_or_else(|| if files.is_empty() { "No conflicts".into() } else { "Loading\u{2026}".into() }),
+                self.error.as_deref().map(|e| crate::locale::text(e).to_string()).unwrap_or_else(|| {
+                    if files.is_empty() {
+                        crate::locale::text("No conflicts").to_string()
+                    } else {
+                        crate::locale::text("Loading\u{2026}").to_string()
+                    }
+                }),
             ),
         };
         let can_apply = self.loaded.as_ref().is_some_and(|l| !l.versions.binary) && blocks.is_empty() && !busy;
         let whole = |id: &'static str, label: &'static str, side: ConflictSide, cx: &mut Context<Self>| {
             Button::new(id)
-                .label(label)
+                .label(crate::locale::text(label))
                 .disabled(busy || self.selected.is_none())
                 .on_click(cx.listener(move |this, _, _, cx| this.accept(side, cx)))
         };
@@ -566,26 +587,31 @@ impl Render for ConflictsDialog {
                             .h(px(40.))
                             .border_b_1()
                             .border_color(p.border)
-                            .child(div().font_weight(FontWeight::SEMIBOLD).text_color(p.fg_strong).child("Conflicts"))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.fg_strong)
+                                    .child(crate::locale::text("Conflicts")),
+                            )
                             .child(div().flex_1().text_color(p.fg_muted).child(summary))
                             .children(
                                 self.error
                                     .clone()
                                     .filter(|_| self.loaded.is_some())
-                                    .map(|e| div().text_color(p.danger).child(e)),
+                                    .map(|e| div().text_color(p.danger).child(crate::locale::text(&e))),
                             )
                             .child(whole("conflict-accept-yours", "Accept Yours", ConflictSide::Ours, cx))
                             .child(whole("conflict-accept-theirs", "Accept Theirs", ConflictSide::Theirs, cx))
                             .child(
                                 Button::new("conflict-apply")
                                     .primary()
-                                    .label("Apply")
+                                    .label(crate::locale::text("Apply"))
                                     .disabled(!can_apply)
                                     .on_click(cx.listener(|this, _, _, cx| this.apply(cx))),
                             )
                             .child(
                                 Button::new("conflict-close")
-                                    .label("Close")
+                                    .label(crate::locale::text("Close"))
                                     .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
                             ),
                     )

@@ -1999,7 +1999,7 @@ fn a_module_and_its_stub_mark_each_others_declarations_and_the_marker_opens_the_
         &[("pyproject.toml", b"[project]\nname = \"stubs\"\nversion = \"0\"\n"), ("m.py", STUB_MODULE.as_bytes())];
     let mut rig = rig_prepared(cx, files, false, |_| {});
     rig.trust();
-    let root = rig.project().canonicalize().unwrap();
+    let root = dunce::canonicalize(rig.project()).unwrap();
     let module = open_focused(&mut rig, &root.join("m.py"));
     rig.cx.executor().advance_clock(std::time::Duration::from_secs(1));
     rig.cx.run_until_parked();

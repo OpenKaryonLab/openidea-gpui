@@ -261,11 +261,20 @@ impl DirCompareDialog {
         if row.status != Status::Different {
             return self.copy(to_right, cx);
         }
-        let (from, to) = if to_right { ("left", "right") } else { ("right", "left") };
         let dialog = cx.entity();
         let prompt = Prompt {
-            title: format!("Replace {} on the {to}?", row.name()),
-            body: format!("{} on the {to} is replaced by the one on the {from}; this cannot be undone.", row.path),
+            title: crate::locale::messages(
+                if to_right { "Replace {name} on the right?" } else { "Replace {name} on the left?" },
+                &[("name", row.name())],
+            ),
+            body: crate::locale::messages(
+                if to_right {
+                    "{path} on the right is replaced by the one on the left; this cannot be undone."
+                } else {
+                    "{path} on the left is replaced by the one on the right; this cannot be undone."
+                },
+                &[("path", &row.path)],
+            ),
             input: None,
             choices: vec![
                 Choice::new("Replace", move |_, _, cx| dialog.update(cx, |d, cx| d.copy(to_right, cx))).danger(),

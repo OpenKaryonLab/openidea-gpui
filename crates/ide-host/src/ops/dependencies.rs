@@ -1,12 +1,16 @@
 //! Repository version lookups for manifest inspections and completion.
 use crate::Host;
 use ide_command::command;
-use ide_core::{CancellationToken, DocId, IdeError, IdeResult, RequestId};
+use ide_core::{
+    CancellationToken, DocId, FileEdit, IdeError, IdeResult, RequestId, WorkspaceEdit, WorkspaceEditPrecondition,
+};
 use ide_workspace::dependencies::{
     CargoCompletion, CargoCompletionItem, DependencyVersionSource, DependencyVersions, PythonRequirements,
-    UnsatisfiedRequirement, cargo, go, gradle, maven, npm, pypi, python,
+    RequirementsSync, UnsatisfiedRequirement, cargo, go, gradle, maven, npm, pypi, python, python_sync,
 };
-use std::collections::BTreeMap;
+use ide_workspace::file_moves::read_text;
+use parking_lot::Mutex;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -464,6 +468,340 @@ pub async fn python_requirements(
     result
 }
 
+/// Python files bigger than this are not scanned for imports.
+const MAX_SCANNED_BYTES: u64 = 2 * 1024 * 1024;
+/// Requirements files included with `-r` and bigger than this are not read.
+const MAX_INCLUDED_BYTES: u64 = 1024 * 1024;
+
+/// The text of a file as the editor sees it: an open buffer's, else the disk's.
+fn file_text(documents: &ide_workspace::Documents, path: &Path) -> Option<String> {
+    documents.text_of(path).or_else(|| std::fs::read(path).ok().map(|b| String::from_utf8_lossy(&b).into_owned()))
+}
+
+/// A file included from a requirements file, decoded as a document is (BOM, UTF-16); regular files only.
+fn included_text(documents: &ide_workspace::Documents, path: &Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    (meta.is_file() && meta.len() <= MAX_INCLUDED_BYTES).then(|| read_text(documents, path).ok()).flatten()
+}
+
+fn top(name: &str) -> &str {
+    name.split('.').next().unwrap_or(name)
+}
+
+/// A folder the files of a requirements file's module do not include: hidden, a virtualenv, vendored
+/// packages, or a module of its own (it has a manifest).
+fn is_other_module(dir: &Path) -> bool {
+    let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    name.starts_with('.')
+        || matches!(name, "node_modules" | "__pycache__" | "site-packages")
+        || dir.join("pyvenv.cfg").is_file()
+        || dir.join("conda-meta").is_dir()
+        || dir.join("pyproject.toml").is_file()
+        || std::fs::read_dir(dir).is_ok_and(|entries| {
+            entries.flatten().any(|e| e.file_name().to_str().is_some_and(python::is_requirements_file))
+        })
+}
+
+/// Whether `dir` holds Python modules, at any depth up to a few levels.
+fn holds_python(dir: &Path) -> bool {
+    let mut pending = vec![(dir.to_path_buf(), 3)];
+    while let Some((dir, depth)) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for e in entries.flatten() {
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                if depth > 0 && !e.file_name().to_string_lossy().starts_with('.') {
+                    pending.push((e.path(), depth - 1));
+                }
+            } else if e.path().extension().is_some_and(|x| x == "py" || x == "pyi") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Local modules and packages, and folders that may be namespace packages.
+type Locals = (BTreeSet<String>, BTreeSet<String>);
+
+/// What `import` finds in `dirs`: the modules and regular packages (always local), and the folders of Python
+/// files without an `__init__.py` (local unless an installed distribution provides the name: `alembic/env.py`
+/// importing `alembic`).
+fn local_names(dirs: &[PathBuf]) -> Locals {
+    let (mut certain, mut namespace) = (BTreeSet::new(), BTreeSet::new());
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                if name.starts_with('.') {
+                    continue;
+                }
+                if path.join("__init__.py").is_file() || path.join("__init__.pyi").is_file() {
+                    certain.insert(name);
+                } else if holds_python(&path) {
+                    namespace.insert(name);
+                }
+            } else if path.extension().is_some_and(|x| x == "py" || x == "pyi")
+                && let Some(stem) = path.file_stem()
+            {
+                certain.insert(stem.to_string_lossy().into_owned());
+            }
+        }
+    }
+    (certain, namespace)
+}
+
+/// The folders `import` resolves in besides the importing file's own: the module's folder, its `src`, the
+/// project folder and the project's Python source roots.
+fn local_modules(project: &crate::Project, folder: &Path) -> Locals {
+    let mut dirs = vec![folder.to_path_buf(), folder.join("src"), project.root.to_path_buf(), project.root.join("src")];
+    dirs.extend(
+        project
+            .roots()
+            .roots
+            .iter()
+            .filter(|r| matches!(r.kind, ide_workspace::roots::RootKind::Source | ide_workspace::roots::RootKind::Test))
+            .map(|r| project.root.join(&r.path)),
+    );
+    local_names(&dirs)
+}
+
+#[derive(Default)]
+struct Scan {
+    /// Dotted names the Python files import, but for the modules beside each file.
+    imports: BTreeSet<String>,
+    /// Top names of folders beside an importing file that may be namespace packages.
+    namespaced: BTreeSet<String>,
+    files: u32,
+}
+
+/// The imports of the Python files under `folder`.
+fn scanned_imports(
+    project: &crate::Project,
+    folder: &Path,
+    syntax: &ide_language::Syntax,
+    cancel: &CancellationToken,
+) -> IdeResult<Scan> {
+    let found = Mutex::new(Scan::default());
+    let skipped: Mutex<HashMap<PathBuf, bool>> = Mutex::default();
+    let beside: Mutex<HashMap<PathBuf, Locals>> = Mutex::default();
+    let excludes = ide_vfs::ExcludeMatcher::new(&project.exclude_globs());
+    let excluded = |dir: &Path| dir.strip_prefix(&project.root).is_ok_and(|rel| excludes.is_match(rel));
+    ide_vfs::walk_files(folder, &[], |path| {
+        if cancel.is_cancelled() || path.extension().is_none_or(|e| e != "py") || excluded(path) {
+            return;
+        }
+        let mut dir = path.parent();
+        while let Some(d) = dir.filter(|d| *d != folder) {
+            if *skipped.lock().entry(d.to_path_buf()).or_insert_with(|| is_other_module(d) || excluded(d)) {
+                return;
+            }
+            dir = d.parent();
+        }
+        if std::fs::metadata(path).is_ok_and(|m| m.len() > MAX_SCANNED_BYTES) {
+            return;
+        }
+        let Some(text) = file_text(&project.documents, path) else { return };
+        let imports = syntax.python_imports(&text);
+        let near = path.parent().map(|d| {
+            let known = beside.lock().get(d).cloned();
+            known.unwrap_or_else(|| {
+                // A package imports its siblings by their package name, not by the bare module name.
+                // Folders above it without an `__init__.py` are import roots too (`backend/` of a Django project).
+                let dirs: Vec<PathBuf> = d
+                    .ancestors()
+                    .take_while(|a| a.starts_with(folder))
+                    .filter(|a| !a.join("__init__.py").is_file())
+                    .map(Path::to_path_buf)
+                    .collect();
+                let names = local_names(&dirs);
+                beside.lock().insert(d.to_path_buf(), names.clone());
+                names
+            })
+        });
+        let (certain, namespace) = near.unwrap_or_default();
+        let mut found = found.lock();
+        found.files += 1;
+        for import in imports {
+            let name = top(&import);
+            if certain.contains(name) {
+                continue;
+            }
+            if namespace.contains(name) {
+                found.namespaced.insert(name.to_owned());
+            }
+            found.imports.insert(import);
+        }
+    });
+    if cancel.is_cancelled() {
+        return Err(IdeError::cancelled());
+    }
+    Ok(found.into_inner())
+}
+
+/// A requirements file of the project, as the sync ops need it.
+fn sync_target(project: &crate::Project, path: &Path) -> IdeResult<()> {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    if !python::is_requirements_file(name) {
+        return Err(IdeError::invalid("not a requirements file"));
+    }
+    let roots: Vec<PathBuf> = std::iter::once(project.root.to_path_buf())
+        .chain(project.content_roots())
+        .filter_map(|r| dunce::canonicalize(r).ok())
+        .collect();
+    let real = dunce::canonicalize(path)?;
+    if !super::fs::inside_any_root(&real, &roots) {
+        return Err(IdeError::invalid("the file is outside the project"));
+    }
+    Ok(())
+}
+
+/// What the requirements file `path` lacks for the imports of the Python files of its folder (a folder
+/// with a manifest of its own belongs to itself): distributions to add, imports with several candidates,
+/// distributions installed from a path or URL, and imports no installed distribution provides. Asks the project's
+/// interpreter, so only in a trusted project. Declared requirements are never reported for removal.
+#[command(trust = trusted)]
+pub async fn python_requirements_sync(
+    host: &Host,
+    window: &str,
+    path: PathBuf,
+    request: RequestId,
+) -> IdeResult<RequirementsSync> {
+    let project = host.project(window)?;
+    let config_dir = host.config_dir.clone();
+    let syntax = host.syntax();
+    let cancel = host.begin_project_read_request(window, request);
+    let result = host
+        .blocking(move || {
+            sync_target(&project, &path)?;
+            project.require_trust()?;
+            let folder = path.parent().ok_or_else(|| IdeError::invalid("not a requirements file"))?;
+            let Some(python) = crate::ops::sdk::effective_python(&config_dir, &project, Some(folder)) else {
+                return Err(IdeError::unavailable("No Python interpreter is selected for this project"));
+            };
+            // Captured before the text is read: a change in between refuses the edit.
+            let mut guard = WorkspaceEdit {
+                files: vec![FileEdit::Edit { path: path.clone().into(), edits: Vec::new(), version: None }],
+                preconditions: Vec::new(),
+            };
+            project.documents.prepare_workspace_edit(&mut guard)?;
+            let text = read_text(&project.documents, &path)?;
+            let mut declared = python_sync::declared(&path, &text, &|p| included_text(&project.documents, p));
+            let scan = scanned_imports(&project, folder, &syntax, &cancel)?;
+            let (certain, namespace) = local_modules(&project, folder);
+            let names: Vec<String> = scan.imports.into_iter().filter(|n| !certain.contains(top(n))).collect();
+            let mut found = ide_sdk::python::ImportMetadata::default();
+            if !names.is_empty() {
+                found = ide_sdk::python::import_metadata(&python, &names, &cancel)?;
+            }
+            let rest: BTreeSet<String> = names
+                .iter()
+                .filter(|n| !found.stdlib.contains(*n))
+                .filter(|n| {
+                    let maybe_local = namespace.contains(top(n)) || scan.namespaced.contains(top(n));
+                    !maybe_local || found.distributions.contains_key(found.module(n))
+                })
+                .map(|n| found.module(n).to_owned())
+                .collect();
+            let rest: Vec<String> = rest.into_iter().collect();
+            // Installed from a path or URL: the project's own editable install is not listed; the others are
+            // covered by a requirement that names their source.
+            let mut direct = BTreeSet::new();
+            let own = [
+                python_sync::direct_key(&folder.to_string_lossy()),
+                python_sync::direct_key(&project.root.to_string_lossy()),
+            ];
+            for (dist, url) in &found.direct {
+                let key = python_sync::direct_key(url);
+                if own.contains(&key) || declared.refs.contains(&key) {
+                    declared.names.insert(python_sync::normalize(dist));
+                } else {
+                    direct.insert(python_sync::normalize(dist));
+                }
+            }
+            let mut found_sync = python_sync::classify(&rest, &found.distributions, &declared.names, &direct);
+            let this = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            let siblings: Vec<(String, BTreeSet<String>)> = std::fs::read_dir(folder)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|e| {
+                    let name = e.file_name().to_str()?.to_owned();
+                    let other = e.path();
+                    if name == this || !python::is_requirements_file(&name) || !other.is_file() {
+                        return None;
+                    }
+                    let text = included_text(&project.documents, &other)?;
+                    Some((name, python_sync::declared(&other, &text, &|p| included_text(&project.documents, p)).names))
+                })
+                .collect();
+            let declared_in = |packages: &[&str]| {
+                siblings
+                    .iter()
+                    .find(|(_, names)| packages.iter().any(|p| names.contains(&python_sync::normalize(p))))
+                    .map(|(n, _)| n.clone())
+            };
+            for addition in &mut found_sync.additions {
+                addition.declared_in = declared_in(&[&addition.package]);
+            }
+            for choice in &mut found_sync.choices {
+                let all: Vec<&str> = choice.candidates.iter().map(String::as_str).collect();
+                choice.declared_in = declared_in(&all);
+            }
+            Ok(RequirementsSync {
+                python: python.into(),
+                file: path.into(),
+                additions: found_sync.additions,
+                choices: found_sync.choices,
+                manual: found_sync.manual,
+                scanned: scan.files,
+                pins_hashes: declared.hashes,
+                unresolved: found_sync.unresolved,
+                preconditions: guard.preconditions,
+            })
+        })
+        .await;
+    host.end_request(request);
+    result
+}
+
+/// The edit that appends `packages` (bare distribution names the user accepted) to the requirements file
+/// `path`, skipping any it declares by now. Applied with [`crate::ops::lsp::apply_workspace_edit`], it is
+/// refused when the file differs from what `preconditions` (from the scan) fingerprinted. Empty when
+/// nothing is left to add; a file that pins hashes gets no edit.
+#[command(trust = always)]
+pub async fn python_requirements_sync_edit(
+    host: &Host,
+    window: &str,
+    path: PathBuf,
+    packages: Vec<String>,
+    preconditions: Vec<WorkspaceEditPrecondition>,
+) -> IdeResult<WorkspaceEdit> {
+    let project = host.project(window)?;
+    host.blocking(move || {
+        sync_target(&project, &path)?;
+        if let Some(bad) = packages.iter().find(|p| !python_sync::is_plain_name(p)) {
+            return Err(IdeError::invalid(format!("{bad} is not a package name")));
+        }
+        let text = read_text(&project.documents, &path)?;
+        let mut declared = python_sync::declared(&path, &text, &|p| included_text(&project.documents, p));
+        if declared.hashes {
+            return Err(IdeError::invalid("The file pins hashes: change it with the tool that generates it"));
+        }
+        let wanted: Vec<String> =
+            packages.into_iter().filter(|p| declared.names.insert(python_sync::normalize(p))).collect();
+        let Some(edit) = python_sync::append_edit(&text, &wanted) else { return Ok(WorkspaceEdit::default()) };
+        let mut edit = WorkspaceEdit {
+            files: vec![FileEdit::Edit { path: path.into(), edits: vec![edit], version: None }],
+            preconditions,
+        };
+        project.documents.prepare_workspace_edit(&mut edit)?;
+        Ok(edit)
+    })
+    .await
+}
+
 /// A project on pypi.org by its exact name; `None` when PyPI has no such project.
 #[command(trust = outside_restricted)]
 pub async fn pypi_package(
@@ -612,6 +950,145 @@ mod tests {
         host.close_project("main");
     }
 
+    fn write_dist(site: &Path, folder: &str, name: &str, files: &[&str]) {
+        let dir = site.join(folder);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("METADATA"), format!("Metadata-Version: 2.1\nName: {name}\nVersion: 1\n")).unwrap();
+        std::fs::write(dir.join("RECORD"), files.iter().map(|f| format!("{f},,\n")).collect::<String>()).unwrap();
+        // Python 3.12 leaves the files of RECORD that are missing out of the distribution's file list.
+        for file in files {
+            let path = site.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn requirements_sync_proposes_what_the_imports_need_and_applies_it() {
+        use ide_core::error::ErrorKind;
+        let Some(base) = ide_core::tool_path::find_command(
+            "python3",
+            &ide_core::tool_path::search_path_in(&std::env::temp_dir()),
+            &std::env::temp_dir(),
+        ) else {
+            return;
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let base_dir = dunce::canonicalize(temp.path()).unwrap();
+        let root = base_dir.join("project");
+        std::fs::create_dir_all(root.join("pkg")).unwrap();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::create_dir_all(root.join("alembic")).unwrap();
+        std::fs::create_dir_all(root.join("scripts")).unwrap();
+        let venv = root.join(".venv");
+        let made = std::process::Command::new(&base).args(["-I", "-m", "venv", "--without-pip"]).arg(&venv).status();
+        assert!(made.unwrap().success());
+        let python = [venv.join("bin/python"), venv.join("Scripts/python.exe")].into_iter().find(|p| p.exists());
+        let site = std::process::Command::new(python.unwrap())
+            .args(["-I", "-c", "import sysconfig; print(sysconfig.get_paths()['purelib'])"])
+            .output()
+            .unwrap();
+        let site = PathBuf::from(String::from_utf8(site.stdout).unwrap().trim());
+        write_dist(&site, "Requests-2.dist-info", "Requests", &["requests/__init__.py"]);
+        write_dist(&site, "PyYAML-6.dist-info", "PyYAML", &["yaml/__init__.py"]);
+        write_dist(&site, "google_x-1.dist-info", "google-x", &["google/protobuf/__init__.py", "google/x.py"]);
+        write_dist(&site, "google_y-1.dist-info", "google-y", &["google/protobuf/__init__.py"]);
+        write_dist(&site, "Alembic-1.dist-info", "Alembic", &["alembic/__init__.py"]);
+        write_dist(&site, "localdist-1.dist-info", "localdist", &["localmod.py"]);
+        std::fs::write(
+            site.join("localdist-1.dist-info/direct_url.json"),
+            "{\"url\": \"file:///elsewhere/localdist\", \"dir_info\": {\"editable\": true}}",
+        )
+        .unwrap();
+        let original = "# 中文 pins\nflask==2.0 ; python_version >= \"3\"\n-r base.txt\n";
+        let path = root.join("requirements.txt");
+        std::fs::write(&path, original).unwrap();
+        std::fs::write(root.join("base.txt"), "numpy>=1  # core\n").unwrap();
+        let app = "import os\nimport requests\nimport helper\nimport flask\nimport numpy\nfrom google import protobuf\n\
+                   import vanished\nfrom . import sibling\nfrom google.cloud import storage\n\
+                   from google.genai import types, errors\nfrom google import genai\n\ndef f():\n    import yaml\n";
+        std::fs::write(root.join("app.py"), app).unwrap();
+        std::fs::write(root.join("helper.py"), "import json\n").unwrap();
+        std::fs::write(root.join("pkg/__init__.py"), "import pkgdep\n").unwrap();
+        std::fs::write(root.join("pkg/celery.py"), "from celery import Celery\n").unwrap();
+        std::fs::write(root.join("requirements-dev.txt"), "google-y\n").unwrap();
+        std::fs::write(root.join("alembic/env.py"), "from alembic import context\n").unwrap();
+        std::fs::write(root.join("scripts/run.py"), "import util\nimport localmod\n").unwrap();
+        std::fs::write(root.join("scripts/util.py"), "").unwrap();
+        // Source roots below the requirements file: a Django project and a test folder without packages.
+        std::fs::create_dir_all(root.join("backend/config")).unwrap();
+        std::fs::create_dir_all(root.join("backend/shop")).unwrap();
+        std::fs::create_dir_all(root.join("suite/unit")).unwrap();
+        std::fs::write(root.join("backend/manage.py"), "").unwrap();
+        std::fs::write(root.join("backend/config/__init__.py"), "").unwrap();
+        std::fs::write(root.join("backend/config/urls.py"), "from shop import views\nimport nowhere\n").unwrap();
+        std::fs::write(root.join("backend/shop/__init__.py"), "").unwrap();
+        std::fs::write(root.join("suite/helpers.py"), "").unwrap();
+        std::fs::write(root.join("suite/unit/test_a.py"), "import helpers\n").unwrap();
+        std::fs::write(root.join("sub/requirements.txt"), "x\n").unwrap();
+        std::fs::write(root.join("sub/own.py"), "import belongs_to_sub\n").unwrap();
+        let host = Host::new(HostConfig { local_data_dir: base_dir.join("local"), ..HostConfig::for_test(&base_dir) });
+        let project = host.open_project("main", &root).unwrap();
+        // Restricted Mode never runs the interpreter.
+        assert!(python_requirements_sync(&host, "main", path.clone(), RequestId(440)).await.is_err());
+        project.trusted.store(true, std::sync::atomic::Ordering::Release);
+        let found = python_requirements_sync(&host, "main", path.clone(), RequestId(441)).await.unwrap();
+        assert!(found.python.0.starts_with(&venv));
+        let added: Vec<(&str, Vec<&str>)> = found
+            .additions
+            .iter()
+            .map(|a| (a.package.as_str(), a.imports.iter().map(String::as_str).collect()))
+            .collect();
+        assert_eq!(added, [("Alembic", vec!["alembic"]), ("PyYAML", vec!["yaml"]), ("Requests", vec!["requests"])]);
+        assert_eq!(found.choices.len(), 1);
+        assert_eq!(found.choices[0].import, "google.protobuf");
+        assert_eq!(found.manual.len(), 1);
+        assert_eq!(found.manual[0].package, "localdist");
+        assert!(!found.pins_hashes && found.scanned >= 5);
+        assert_eq!(found.choices[0].candidates, ["google-x", "google-y"]);
+        assert_eq!(found.choices[0].declared_in.as_deref(), Some("requirements-dev.txt"));
+        assert_eq!(
+            found.unresolved,
+            ["celery", "google.cloud.storage", "google.genai", "nowhere", "pkgdep", "vanished"]
+        );
+        assert_eq!(found.preconditions.len(), 1);
+
+        let packages = ["Alembic", "PyYAML", "Requests", "google-x"].map(String::from).to_vec();
+        let edit = python_requirements_sync_edit(&host, "main", path.clone(), packages.clone(), found.preconditions)
+            .await
+            .unwrap();
+        // Nothing is written until the edit is applied.
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        let bad = vec!["-e .".to_owned()];
+        assert!(python_requirements_sync_edit(&host, "main", path.clone(), bad, Vec::new()).await.is_err());
+        crate::ops::lsp::apply_workspace_edit(&host, "main", edit).await.unwrap();
+        let synced = format!("{original}Alembic\nPyYAML\nRequests\ngoogle-x\n");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), synced);
+
+        let again = python_requirements_sync(&host, "main", path.clone(), RequestId(442)).await.unwrap();
+        assert!(again.additions.is_empty() && again.choices.is_empty());
+        let precondition = again.preconditions.clone();
+        let none = python_requirements_sync_edit(&host, "main", path.clone(), packages, precondition).await.unwrap();
+        assert!(none.files.is_empty());
+
+        let late = vec!["late".to_owned()];
+        let edit = python_requirements_sync_edit(&host, "main", path.clone(), late, again.preconditions).await.unwrap();
+        std::fs::write(&path, format!("{synced}other\n")).unwrap();
+        let refused = crate::ops::lsp::apply_workspace_edit(&host, "main", edit).await.unwrap_err();
+        assert_eq!(refused.kind, ErrorKind::OutOfSync);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{synced}other\n"));
+
+        // A file that pins hashes is scanned but gets no edit.
+        std::fs::write(&path, "flask==2.0 --hash=sha256:ab\n").unwrap();
+        let pinned = python_requirements_sync(&host, "main", path.clone(), RequestId(443)).await.unwrap();
+        assert!(pinned.pins_hashes && !pinned.additions.is_empty());
+        let packages = vec!["Requests".to_owned()];
+        assert!(
+            python_requirements_sync_edit(&host, "main", path.clone(), packages, pinned.preconditions).await.is_err()
+        );
+        host.close_project("main");
+    }
+
     struct CachedNpm;
     impl DependencyVersionSource for CachedNpm {
         fn id(&self) -> &'static str {
@@ -654,6 +1131,8 @@ ide_command::domain!(
     dependencies: dependency_versions,
     cargo_completion,
     python_requirements,
+    python_requirements_sync,
+    python_requirements_sync_edit,
     pypi_package,
     pypi_search
 );

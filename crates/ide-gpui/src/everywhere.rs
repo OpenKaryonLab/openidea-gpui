@@ -1072,7 +1072,7 @@ impl Render for Everywhere {
                     .cursor_pointer()
                     .when(tab == self.tab, |d| d.bg(p.selected))
                     .when(tab != self.tab, |d| d.hover(|d| d.bg(p.hover)))
-                    .child(label)
+                    .child(crate::locale::text(label))
                     .on_click(cx.listener(move |this, _, window, cx| this.set_tab(tab, window, cx)))
             })
             .collect::<Vec<_>>();
@@ -1142,7 +1142,7 @@ impl Render for Everywhere {
                             .cursor_pointer()
                             .text_color(p.fg_secondary)
                             .when(i == this.selected, |d| d.bg(p.selected))
-                            .child("More\u{2026}")
+                            .child(crate::locale::text("More\u{2026}"))
                             .on_click(cx.listener(move |this, _, window, cx| this.choose(i, window, cx)))
                             .into_any_element(),
                         Row::Entry(sec, n) => {
@@ -1248,7 +1248,7 @@ impl Render for Everywhere {
                                         .debug_selector(|| "se-hint".to_owned())
                                         .text_size(metrics::fs_small())
                                         .text_color(p.fg_subtle)
-                                        .child("Type / to see commands"),
+                                        .child(crate::locale::text("Type / to see commands")),
                                 )
                             }),
                     )

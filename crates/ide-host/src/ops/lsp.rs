@@ -1718,6 +1718,19 @@ pub async fn lsp_kotlin_introduce_info(
 }
 
 #[command(trust = trusted)]
+pub async fn lsp_kotlin_fill_arguments(
+    host: &Host,
+    window: &str,
+    doc: DocId,
+    pos: Pos,
+    include_defaults: bool,
+) -> IdeResult<Vec<KotlinFill>> {
+    // The ways to add the missing named arguments to the Kotlin call around `pos`, one per overload it fits.
+    let project = host.project(window)?;
+    project.lsp.kotlin_fill_arguments(doc, pos, include_defaults).await
+}
+
+#[command(trust = trusted)]
 pub async fn lsp_kotlin_introduce(
     host: &Host,
     window: &str,
@@ -1731,6 +1744,51 @@ pub async fn lsp_kotlin_introduce(
     let project = host.project(window)?;
     blocking(move || {
         let mut edit = project.lsp.kotlin_introduce(doc, range, property, &name, &type_name)?;
+        project.documents.prepare_workspace_edit(&mut edit)?;
+        Ok(edit)
+    })
+    .await
+}
+
+#[command(trust = trusted)]
+pub async fn lsp_kotlin_replace_scan(
+    host: &Host,
+    window: &str,
+    request: RequestId,
+    doc: DocId,
+    pos: Pos,
+) -> IdeResult<ide_lsp::ReplaceScan> {
+    // The usages of the deprecated Kotlin declaration at `pos` with their ReplaceWith migrations; cancel with `cancel_request(request)`.
+    let project = host.project(window)?;
+    let cancel = host.begin_request(request);
+    let result = project.lsp.kotlin_replace_scan(doc, pos, &cancel).await;
+    host.end_request(request);
+    result
+}
+
+#[command(trust = trusted)]
+pub async fn lsp_kotlin_replace_edit(
+    host: &Host,
+    window: &str,
+    name: String,
+    imports: Vec<String>,
+    usages: Vec<ide_lsp::ReplaceUsage>,
+    unmigrated: Vec<ide_core::IpcPath>,
+    anchor: Option<ide_core::IpcPath>,
+) -> IdeResult<WorkspaceEdit> {
+    // The edit migrating the checked `usages` of a scan and fixing the imports of their files, not applied. The old
+    // import stays in the files of `unmigrated`, which keep usages that are not migrated.
+    let project = host.project(window)?;
+    blocking(move || {
+        let unmigrated: Vec<_> = unmigrated.into_iter().map(|p| p.0).collect();
+        let mut edit = project.lsp.kotlin_replace_edit(&name, &imports, &usages, &unmigrated)?;
+        // The editor of `anchor` takes part with an empty edit, so that it owns the Undo of every file.
+        if let Some(anchor) = anchor
+            && !edit.files.iter().any(|f| matches!(f, ide_core::FileEdit::Edit { path, .. } if *path == anchor))
+        {
+            let nothing = TextEdit { range: Range::point(Pos::new(0, 0)), new_text: String::new() };
+            edit.files.push(ide_core::FileEdit::Edit { path: anchor, edits: vec![nothing], version: None });
+        }
         project.documents.prepare_workspace_edit(&mut edit)?;
         Ok(edit)
     })
@@ -2101,6 +2159,41 @@ pub async fn lsp_format_text(
     options: FormatOptions,
 ) -> IdeResult<Vec<TextEdit>> {
     crate::formatter::format_text(host, window, path, text, options).await
+}
+
+/// What the language server formats when `ch` was typed at `pos`, straight from the server: no external
+/// formatter runs. `None` when the server does not take `ch` as a trigger; `OutOfSync` when the text moved on.
+#[command(trust = trusted)]
+pub async fn lsp_format_on_type(
+    host: &Host,
+    window: &str,
+    request: RequestId,
+    doc: DocId,
+    pos: Pos,
+    ch: String,
+    options: FormatOptions,
+) -> IdeResult<Option<Vec<TextEdit>>> {
+    let project = host.project(window)?;
+    let mut chars = ch.chars();
+    let (Some(ch), None) = (chars.next(), chars.next()) else {
+        return Err(ide_core::IdeError::new(ErrorKind::InvalidInput, "one trigger character is expected"));
+    };
+    let cancel = host.begin_request(request);
+    let version = project.documents.version(doc);
+    let result = match version {
+        Ok(version) => {
+            let asked = project.lsp.format_on_type(doc, pos, ch, options, cancel);
+            let edits = asked.await;
+            match project.documents.version(doc) {
+                Ok(now) if now == version => edits,
+                Ok(_) => Err(ide_core::IdeError::new(ErrorKind::OutOfSync, "the document changed while formatting")),
+                Err(e) => Err(e),
+            }
+        }
+        Err(e) => Err(e),
+    };
+    host.end_request(request);
+    result
 }
 
 /// Apply Ruff's safe lint fixes (`ruff check --fix-only`) to the current unsaved Python document.
@@ -3627,6 +3720,7 @@ ide_command::domain!(
     lsp_format,
     lsp_format_changed,
     lsp_format_text,
+    lsp_format_on_type,
     ruff_fix,
     ruff_fix_text,
     lsp_snapshot_completion,
@@ -3639,8 +3733,11 @@ ide_command::domain!(
     lsp_hierarchy_refactor,
     lsp_hover,
     lsp_implementation_locations,
+    lsp_kotlin_fill_arguments,
     lsp_kotlin_introduce,
     lsp_kotlin_introduce_info,
+    lsp_kotlin_replace_edit,
+    lsp_kotlin_replace_scan,
     lsp_file_references,
     lsp_switch_source_header,
     lsp_expand_macro,

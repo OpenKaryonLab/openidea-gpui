@@ -43,7 +43,8 @@ If you edit a detected configuration, the change is saved as a user configuratio
     A ▶ icon appears next to `main` functions, tests and test classes in Rust, Go, Java, Kotlin, Scala, Groovy,
     JavaScript / TypeScript, Python, PHP, Ruby, C# and C / C++. It also appears on `scripts` entries in `package.json`.
     Click it to choose **Run '…'**, **Debug '…'**, other executors (such as coverage or profiling) or **Modify Run
-    Configuration…**.
+    Configuration…**. A Kotlin `.kt` or `.kts` file outside a Gradle or Maven build runs with `kotlinc` from the `PATH`:
+    the jar goes to the run cache, not the project, and build scripts (`*.gradle.kts`) are not run.
   </Step>
   <Step title="Or run the context">
     **Run › Run Context Configuration** runs the test or program at the caret, or the current file. The same items
@@ -57,6 +58,11 @@ If you edit a detected configuration, the change is saved as a user configuratio
 </Steps>
 
 After a test run, the gutter icon turns green or red to show the last result of that test.
+
+In a Kotlin Multiplatform module, a top-level `main` of a native source set runs through the Gradle run task of the
+native executable that starts at it, one **Run '…'** item per executable (reload the Gradle project after changing
+`binaries`). Executables for another platform or without a run task are listed greyed out with the reason, and a
+native-only source set is never started as a JVM class.
 
 ## Launch a configuration
 

@@ -44,6 +44,7 @@ pub fn modal(
                 .id(SharedString::from(format!("{id}-card")))
                 .debug_selector(move || format!("{id}-card"))
                 .w(width)
+                .max_w(relative(0.9))
                 .max_h(relative(0.9))
                 .p_4()
                 .gap_3()
@@ -56,7 +57,12 @@ pub fn modal(
                 .text_color(p.fg)
                 .shadow_lg()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(div().font_weight(FontWeight::SEMIBOLD).text_color(p.fg_strong).child(title.into()))
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.fg_strong)
+                        .child(crate::locale::text(&title.into())),
+                )
                 .child(div().flex_1().min_h_0().flex().flex_col().child(body))
                 .when(!buttons.is_empty(), |d| {
                     d.child(div().flex().flex_row().justify_end().gap_2().children(buttons))
@@ -89,10 +95,10 @@ pub fn list_row(
 /// A muted line of text under a heading of a dialog.
 pub fn hint(text: impl Into<SharedString>, cx: &App) -> Div {
     let p = *theme::palette(cx);
-    div().text_size(metrics::fs_small()).text_color(p.fg_secondary).child(text.into())
+    div().text_size(metrics::fs_small()).text_color(p.fg_secondary).child(crate::locale::text(&text.into()))
 }
 
 pub fn heading(text: impl Into<SharedString>, cx: &App) -> Div {
     let p = *theme::palette(cx);
-    div().pt_2().font_weight(FontWeight::MEDIUM).text_color(p.fg_strong).child(text.into())
+    div().pt_2().font_weight(FontWeight::MEDIUM).text_color(p.fg_strong).child(crate::locale::text(&text.into()))
 }

@@ -70,7 +70,7 @@ pub(crate) fn query_in(
 
 /// [`query`] of a command built by the caller; `PATH` is the search path unless it sets one.
 pub(crate) fn query_command(mut cmd: Command, timeout: Duration) -> Option<String> {
-    query_command_cancellable(&mut cmd, timeout, None)
+    query_command_cancellable(&mut cmd, timeout, None, None)
 }
 
 pub(crate) fn query_in_cancellable(
@@ -83,13 +83,28 @@ pub(crate) fn query_in_cancellable(
 ) -> Option<String> {
     let mut cmd = Command::new(program);
     cmd.args(args).current_dir(cwd).envs(env.iter().copied());
-    query_command_cancellable(&mut cmd, timeout, Some(cancel))
+    query_command_cancellable(&mut cmd, timeout, Some(cancel), None)
+}
+
+/// [`query_in_cancellable`] with `input` written to the program's stdin.
+pub(crate) fn query_in_cancellable_input(
+    program: &Path,
+    args: &[&str],
+    cwd: &Path,
+    input: Vec<u8>,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Option<String> {
+    let mut cmd = Command::new(program);
+    cmd.args(args).current_dir(cwd);
+    query_command_cancellable(&mut cmd, timeout, Some(cancel), Some(input))
 }
 
 fn query_command_cancellable(
     cmd: &mut Command,
     timeout: Duration,
     cancel: Option<&CancellationToken>,
+    input: Option<Vec<u8>>,
 ) -> Option<String> {
     if cancel.is_some_and(CancellationToken::is_cancelled) {
         return None;
@@ -98,7 +113,7 @@ fn query_command_cancellable(
         cmd.env("PATH", search_path_for(cmd));
     }
     let mut child = ide_core::process::prepare(cmd)
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -108,6 +123,11 @@ fn query_command_cancellable(
             }
         })
         .ok()?;
+    if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+        std::thread::spawn(move || {
+            let _ = std::io::Write::write_all(&mut stdin, &input);
+        });
+    }
     // Chunks as they come, `None` at the end of a pipe. A reader stops once the query
     // has returned, closing the pipe on whatever still writes to it.
     let (tx, rx) = mpsc::channel::<(bool, Option<Vec<u8>>)>();

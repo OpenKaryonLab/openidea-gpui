@@ -35,6 +35,8 @@ pub const ENV_DATA_DIR: &str = "OPENIDEA_GPUI_DATA_DIR";
 pub struct Dirs {
     pub config: PathBuf,
     pub data: PathBuf,
+    /// The user's home folder when it is not the system's.
+    pub home: Option<PathBuf>,
 }
 
 impl Dirs {
@@ -47,11 +49,12 @@ impl Dirs {
         Self {
             config: var(ENV_CONFIG_DIR).unwrap_or_else(|| under(dirs::config_dir())),
             data: var(ENV_DATA_DIR).unwrap_or_else(|| under(dirs::data_dir())),
+            home: None,
         }
     }
 
     pub fn under(base: &Path) -> Self {
-        Self { config: base.join("config"), data: base.join("data") }
+        Self { config: base.join("config"), data: base.join("data"), home: Some(base.join("home")) }
     }
 }
 
@@ -350,22 +353,25 @@ impl Backend {
         let languages = Arc::new(ide_language::LanguageRegistry::load(Some(&dirs.config.join("languages")))?);
         let (tx, mut rx) = unbounded::<Tagged>();
         let sink_tx = tx.clone();
-        let host = Arc::new(Host::new(HostConfig {
-            config_dir: dirs.config.clone(),
-            data_dir: dirs.data.clone(),
-            local_data_dir: dirs.data.clone(),
-            languages,
-            syntax: Arc::default(),
-            sink_for: Box::new(move |label| {
-                let (tx, label): (_, Arc<str>) = (sink_tx.clone(), label.into());
-                Arc::new(move |event| {
-                    tx.unbounded_send((label.clone(), BackendEvent::Ide(event))).ok();
-                })
-            }),
-            owner: |w| w,
-            runtime: runtime.handle().clone(),
-            project_environment: false,
-        }));
+        let host = Arc::new(
+            Host::new(HostConfig {
+                config_dir: dirs.config.clone(),
+                data_dir: dirs.data.clone(),
+                local_data_dir: dirs.data.clone(),
+                languages,
+                syntax: Arc::default(),
+                sink_for: Box::new(move |label| {
+                    let (tx, label): (_, Arc<str>) = (sink_tx.clone(), label.into());
+                    Arc::new(move |event| {
+                        tx.unbounded_send((label.clone(), BackendEvent::Ide(event))).ok();
+                    })
+                }),
+                owner: |w| w,
+                runtime: runtime.handle().clone(),
+                project_environment: false,
+            })
+            .with_home_dir(dirs.home.clone()),
+        );
         // Agent automations and session schedules fire while the app runs. The app has no headless
         // `--scheduler` worker, so the login-service file stays in its data folder instead of the OS's.
         host.automations.boot.set_override_dir(Some(dirs.data.join("scheduler-service")));

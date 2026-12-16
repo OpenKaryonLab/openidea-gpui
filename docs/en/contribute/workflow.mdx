@@ -80,6 +80,8 @@ A workflow (`.github/workflows/pr-check.yml`) reads each PR's description when i
 - **Linux (ide-gpui tests)**: the `ide-gpui` tests under `xvfb-run`; the ones that fail on Linux are listed in `.github/linux-test-skips.txt`.
 - **macOS arm64**: `cargo build -p ide-gpui`.
 
+`.github/workflows/platform-tests.yml` (Windows and macOS tests) runs nightly and by hand the whole test suite on Windows and macOS.
+
 `.github/workflows/e2e.yml` (Real-server e2e) runs nightly and by hand the `#[ignore]`d [language smoke tests](/en/contribute/testing/smoke) and other real-server tests.
 
 ## Product decisions

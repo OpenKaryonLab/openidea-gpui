@@ -907,6 +907,14 @@ impl PackagesPanel {
                             d.on_click(cx.listener(|this, _, window, cx| this.install_from_disk(window, cx)))
                         }),
                 )
+                .child(
+                    icon_button("packages-sync-requirements", "download", "Sync Requirements from Imports\u{2026}", cx)
+                        .when(self.python.is_some(), |d| {
+                            d.on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(crate::reqsync::SyncRequirements), cx)
+                            })
+                        }),
+                )
             });
         let root = self.backend.host.project(&self.backend.window).ok().map(|p| p.root.clone());
         let interpreter = self.python.as_ref().map(|python| {

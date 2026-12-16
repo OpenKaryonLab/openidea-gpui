@@ -342,8 +342,12 @@ impl AgentPanel {
             })
         };
         let prompt = Prompt {
-            title: format!("Reset {label}'s Memory"),
-            body: format!("Delete the notes {label} has learned in its auto-memory? This can't be undone."),
+            title: crate::locale::message("Reset {agent}'s Memory", "agent", label),
+            body: crate::locale::message(
+                "Delete the notes {agent} has learned in its auto-memory? This can't be undone.",
+                "agent",
+                label,
+            ),
             input: None,
             choices: vec![Choice::new("Reset", run).danger().primary(), Choice::cancel()],
         };
@@ -365,8 +369,8 @@ impl AgentPanel {
             })
         };
         let prompt = Prompt {
-            title: format!("Delete {}", state.entry.title),
-            body: format!("Delete the file {}?", state.entry.path.0.display()),
+            title: crate::locale::message("Delete {name}", "name", &state.entry.title),
+            body: crate::locale::message("Delete the file {path}?", "path", &state.entry.path.0.display().to_string()),
             input: None,
             choices: vec![Choice::new("Delete", run).danger().primary(), Choice::cancel()],
         };

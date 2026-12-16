@@ -4,6 +4,7 @@
 //! fields a page does not show are kept. After Apply the run list reloads and the CMake projects configure
 //! again (`Run::cmake_settings_changed`).
 
+use crate::locale::{message, text as tr};
 use crate::settings::{Draft, Opt, PageScope, PageSpec, Section, groups};
 use crate::theme::{self, metrics};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -98,7 +99,7 @@ struct Current(Vec<AnyWeakEntity>);
 
 impl Global for Current {}
 
-fn remember<V: 'static>(cx: &mut Context<V>) {
+pub(super) fn remember<V: 'static>(cx: &mut Context<V>) {
     let me = cx.weak_entity().into();
     let list = &mut cx.default_global::<Current>().0;
     list.retain(|v| v.upgrade().is_some());
@@ -208,7 +209,7 @@ fn row(label: &'static str, field: impl IntoElement) -> Div {
         .flex()
         .items_center()
         .gap_2()
-        .child(div().w(px(130.)).flex_none().child(label))
+        .child(div().w(px(130.)).flex_none().child(tr(label)))
         .child(div().flex_1().min_w_0().child(field))
 }
 
@@ -231,7 +232,7 @@ fn toolbar<V: 'static>(
             .icon(icon)
             .xsmall()
             .ghost()
-            .tooltip(tip)
+            .tooltip(tr(tip))
             .disabled(!on)
             .on_click(cx.listener(move |this, _, window, cx| act(this, edit, window, cx)))
     };
@@ -267,7 +268,7 @@ fn list_rows<V: 'static>(
     let mut list =
         div().id(id).flex().flex_col().w_full().border_1().border_color(p.border).rounded(px(6.)).py_1().min_h(px(60.));
     if rows.is_empty() {
-        list = list.child(div().px_2().child(note(empty, cx)));
+        list = list.child(div().px_2().child(note(tr(empty), cx)));
     }
     for (i, (name, badge, enabled)) in rows.into_iter().enumerate() {
         list = list.child(
@@ -283,7 +284,7 @@ fn list_rows<V: 'static>(
                 .when(!enabled, |r| r.text_color(p.fg_muted))
                 .child(div().min_w_0().truncate().child(name))
                 .when_some(badge, |r, b| {
-                    r.child(div().text_size(metrics::fs_small()).text_color(p.fg_secondary).child(b))
+                    r.child(div().text_size(metrics::fs_small()).text_color(p.fg_secondary).child(tr(b)))
                 })
                 .on_click(cx.listener(move |this, _, _, cx| select(this, i, cx))),
         );
@@ -512,8 +513,8 @@ impl ProfilesView {
             }
             let placeholder = default_build_dir(&text(&profile, "buildType"));
             self.inputs[4].update(cx, |i, cx| i.set_placeholder(placeholder, window, cx));
-            self.inputs[2].update(cx, |i, cx| i.set_placeholder("Let CMake decide", window, cx));
-            self.inputs[1].update(cx, |i, cx| i.set_placeholder("Default", window, cx));
+            self.inputs[2].update(cx, |i, cx| i.set_placeholder(tr("Let CMake decide"), window, cx));
+            self.inputs[1].update(cx, |i, cx| i.set_placeholder(tr("Default"), window, cx));
             let env = join_env(&profile);
             self.env.update(cx, |i, cx| i.set_value(env, window, cx));
             self.shown = Some((index, profile.clone()));
@@ -596,8 +597,8 @@ impl ProfilesView {
             .child(list)
             .when(!is_saved, |d| {
                 d.child(note(
-                    "Not saved yet: until a profile is edited or added, the build directories already configured in \
-                     the project (else build/) are used.",
+                    tr("Not saved yet: until a profile is edited or added, the build directories already configured in \
+                     the project (else build/) are used."),
                     cx,
                 ))
             })
@@ -607,7 +608,7 @@ impl ProfilesView {
     fn fields(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         self.sync(window, cx);
         let Some((profile, read_only)) = self.current(cx) else {
-            return note("Select a profile.", cx).into_any_element();
+            return note(tr("Select a profile."), cx).into_any_element();
         };
         let enabled = if read_only {
             let name = profile.pointer("/preset/configure").and_then(Json::as_str).unwrap_or_default();
@@ -617,13 +618,15 @@ impl ProfilesView {
         };
         let mut col = div().flex().flex_col().gap_2().w_full().child(
             Checkbox::new("cmake-profile-enabled")
-                .label("Enable profile")
+                .label(tr("Enable profile"))
                 .checked(enabled)
                 .on_click(cx.listener(|this, on: &bool, _, cx| this.set_enabled(*on, cx))),
         );
         if read_only {
-            col = col
-                .child(note("From CMakePresets.json: read-only. Copy it (Ctrl+D) to edit a profile of your own.", cx));
+            col = col.child(note(
+                tr("From CMakePresets.json: read-only. Copy it (Ctrl+D) to edit a profile of your own."),
+                cx,
+            ));
         }
         for (i, (key, label)) in PROFILE_FIELDS.iter().enumerate() {
             if *key == "generator" {
@@ -635,8 +638,8 @@ impl ProfilesView {
         col = col.child(self.cache_table(&profile, read_only, window, cx));
         col.child(row("Environment", Input::new(&self.env).small().disabled(read_only)))
             .child(note(
-                "Quote arguments containing spaces. Build options go to cmake --build; use -- before native build \
-                 tool options.",
+                tr("Quote arguments containing spaces. Build options go to cmake --build; use -- before native build \
+                 tool options."),
                 cx,
             ))
             .into_any_element()
@@ -644,11 +647,11 @@ impl ProfilesView {
 
     fn toolchain_picker(&self, profile: &Json, read_only: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let toolchains = self.draft.read(cx).get(TOOLCHAINS, PageScope::Global);
-        let mut choices = vec![("Use Default".to_owned(), String::new())];
+        let mut choices = vec![(tr("Use Default").to_string(), String::new())];
         choices.extend(names(toolchains.as_array().map_or(&[][..], Vec::as_slice)).into_iter().map(|n| (n.clone(), n)));
         let current = text(profile, "toolchain");
         if !current.is_empty() && !choices.iter().any(|(_, v)| *v == current) {
-            choices.push((format!("{current} (not found)"), current.clone()));
+            choices.push((message("{name} (not found)", "name", &current), current.clone()));
         }
         let shown = choices.iter().find(|(_, v)| *v == current).map(|(l, _)| l.clone()).unwrap_or_default();
         let view = cx.entity();
@@ -673,7 +676,7 @@ impl ProfilesView {
     /// CLion's Cache variables: the build directory's `CMakeCache.txt`, edited through the profile's CMake options.
     fn cache_table(&mut self, profile: &Json, read_only: bool, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let p = *theme::palette(cx);
-        let mut col = div().flex().flex_col().gap_1().w_full().child("Cache variables");
+        let mut col = div().flex().flex_col().gap_1().w_full().child(tr("Cache variables"));
         let Some((_, Some(entries))) = self.cache.clone() else { return col };
         let overrides: Vec<(String, String)> = args(profile, "cmakeArgs")
             .iter()
@@ -681,10 +684,10 @@ impl ProfilesView {
             .collect();
         let overridden = |name: &str| overrides.iter().rev().find(|(n, _)| n == name).map(|(_, v)| v.clone());
         if entries.is_empty() {
-            col = col.child(note("No CMakeCache.txt yet: the variables show once the profile is configured.", cx));
+            col = col.child(note(tr("No CMakeCache.txt yet: the variables show once the profile is configured."), cx));
         } else {
             col = col.child(
-                Checkbox::new("cmake-cache-advanced").label("Show advanced").checked(self.advanced).on_click(
+                Checkbox::new("cmake-cache-advanced").label(tr("Show advanced")).checked(self.advanced).on_click(
                     cx.listener(|this, on: &bool, _, cx| {
                         this.advanced = *on;
                         cx.notify();
@@ -757,7 +760,7 @@ impl ProfilesView {
                                 .icon(IconName::Undo)
                                 .xsmall()
                                 .ghost()
-                                .tooltip("Revert")
+                                .tooltip(tr("Revert"))
                                 .on_click(cx.listener(move |this, _, _, cx| this.set_cache(&name, &kind, None, cx))),
                         )
                     })),
@@ -801,11 +804,11 @@ impl ProfilesView {
             .flex()
             .flex_col()
             .gap_2()
-            .child(Checkbox::new("cmake-use-presets").label("Use CMakePresets.json").checked(!ignore).on_click(
+            .child(Checkbox::new("cmake-use-presets").label(tr("Use CMakePresets.json")).checked(!ignore).on_click(
                 move |on: &bool, _, cx| draft.update(cx, |d, cx| d.set(IGNORE_PRESETS, (!on).into(), SCOPE, cx)),
             ))
             .when_some(self.presets_error.clone(), |d, e| d.child(note(e, cx).text_color(theme::palette(cx).danger)))
-            .child(note("Presets are listed with the profiles, disabled until enabled.", cx))
+            .child(note(tr("Presets are listed with the profiles, disabled until enabled."), cx))
             .into_any_element()
     }
 
@@ -990,16 +993,16 @@ impl ToolchainsView {
             .when(cfg!(windows), |d| {
                 d.child(
                     Button::new("toolchains-detect")
-                        .label(if self.detecting { "Detecting…" } else { "Detect MinGW" })
+                        .label(tr(if self.detecting { "Detecting…" } else { "Detect MinGW" }))
                         .small()
                         .disabled(self.detecting)
                         .on_click(cx.listener(|this, _, _, cx| this.detect(cx))),
                 )
             })
-            .child(note("The first toolchain is the default one; a CMake profile can choose another.", cx))
+            .child(note(tr("The first toolchain is the default one; a CMake profile can choose another."), cx))
             .when(!saved, |d| {
                 d.child(note(
-                    "Not saved yet: until a toolchain is edited or added, the tools found on PATH are used.",
+                    tr("Not saved yet: until a toolchain is edited or added, the tools found on PATH are used."),
                     cx,
                 ))
             })
@@ -1056,7 +1059,7 @@ impl ToolchainsView {
         let kind = text(&t, "kind");
         let view = cx.entity();
         let kind_picker = Button::new("toolchain-kind")
-            .label(if kind == "mingw" { "MinGW" } else { "System" })
+            .label(tr(if kind == "mingw" { "MinGW" } else { "System" }))
             .small()
             .outline()
             .dropdown_caret(true)
@@ -1064,7 +1067,7 @@ impl ToolchainsView {
                 for (label, value) in [("System", "system"), ("MinGW", "mingw")] {
                     let view = view.clone();
                     let checked = value == kind;
-                    menu = menu.item(PopupMenuItem::new(label).checked(checked).on_click(move |_, _, cx| {
+                    menu = menu.item(PopupMenuItem::new(tr(label)).checked(checked).on_click(move |_, _, cx| {
                         view.update(cx, |v, cx| v.update_toolchain(|t| t["kind"] = value.into(), cx));
                     }));
                 }
@@ -1086,8 +1089,8 @@ impl ToolchainsView {
                 .filter(|c| c.problem.is_none())
                 .and_then(|c| c.path.as_deref())
                 .and_then(|p| std::path::Path::new(p).file_name())
-                .map(|n| format!("Detected: {}", n.to_string_lossy()));
-            let placeholder = detected.unwrap_or_else(|| "Detect".into());
+                .map(|n| message("Detected: {name}", "name", &n.to_string_lossy()));
+            let placeholder = detected.unwrap_or_else(|| tr("Detect").to_string());
             if self.placeholders[i] != placeholder {
                 self.placeholders[i] = placeholder.clone();
                 input.update(cx, |s, cx| s.set_placeholder(placeholder, window, cx));
@@ -1096,7 +1099,8 @@ impl ToolchainsView {
                 None => note("…", cx),
                 Some(c) => match &c.problem {
                     Some(problem) => {
-                        let text = c.path.as_ref().map_or(problem.clone(), |path| format!("{problem}: {path}"));
+                        let shown = tr(problem).to_string();
+                        let text = c.path.as_ref().map_or(shown.clone(), |path| format!("{shown}: {path}"));
                         note(text, cx).text_color(p.danger)
                     }
                     None => {
@@ -1118,9 +1122,9 @@ impl ToolchainsView {
             ));
         }
         col.child(note(
-            "Empty fields are detected: from the MinGW toolset, else from PATH. The compilers and the build tool are \
+            tr("Empty fields are detected: from the MinGW toolset, else from PATH. The compilers and the build tool are \
              passed to CMake as CMAKE_C_COMPILER, CMAKE_CXX_COMPILER and CMAKE_MAKE_PROGRAM. The debugger is gdb, \
-             lldb-dap or a path to either.",
+             lldb-dap or a path to either."),
             cx,
         ))
         .into_any_element()

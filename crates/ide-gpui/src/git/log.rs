@@ -495,7 +495,7 @@ impl LogPanel {
             })
             .unwrap_or_default();
         let short: String = id.chars().take(8).collect();
-        let mut checkout: Vec<Row> = heads.iter().enumerate().map(|(i, b)| Row::item(100 + i, (*b).clone())).collect();
+        let mut checkout: Vec<Row> = heads.iter().enumerate().map(|(i, b)| Row::data(100 + i, (*b).clone())).collect();
         checkout.push(Row::item(8, format!("Revision '{short}'")));
         let remotes: Vec<&str> = git.remotes.iter().map(|r| r.name.as_str()).take(TAG_REMOTES).collect();
         let tags: Vec<Row> = commit
@@ -1851,7 +1851,12 @@ impl LogPanel {
                 let mut rows = vec![Row::item(0, "All")];
                 let options = self.filter_options(kind, cx);
                 let count = options.len();
-                rows.extend(options.into_iter().enumerate().map(|(i, l)| Row::item(i + 1, l)));
+                rows.extend(
+                    options
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, l)| if kind == FilterKind::Date { Row::item(i + 1, l) } else { Row::data(i + 1, l) }),
+                );
                 if kind == FilterKind::Date {
                     rows.push(Row::Sep);
                     rows.push(Row::item(count + 1, "Select\u{2026}"));

@@ -9,7 +9,7 @@ OpenIDEA uses gopls for Go code intelligence, runs and tests modules with the `g
 
 gopls serves `.go`, `go.mod` and `go.work` files. A workspace starts at the nearest `go.work`, else the nearest `go.mod`. Semantic highlighting from gopls is turned on. Named templates in `.gotmpl` and `.tmpl` files are found in files that are not open; the `templates` folders of Helm charts are left to Helm, and `templateExtensions` in the gopls options changes or turns this off.
 
-If gopls is missing, OpenIDEA shows a **gopls is not installed** notification with an **Install** button. You can also install it in **Settings › Languages & Frameworks › Language Servers**, or select your own `gopls` there. The IDE installs it with `go install golang.org/x/tools/gopls@latest` into its own tools folder, so Go must be on `PATH`. A `gopls` already on `PATH` is used as is.
+If gopls is missing, OpenIDEA shows a **gopls is not installed** notification with an **Install** button. The IDE installs it with `go install golang.org/x/tools/gopls@latest` into its own tools folder, so Go must be on `PATH`. A `gopls` already on `PATH` is used as is.
 
 ## Setup
 
@@ -37,6 +37,10 @@ Right-click a `go.mod` (in the Project view, an editor tab or the editor) for **
 **Add Go Module…** (on `go.mod` and `go.work`) searches pkg.go.dev for a module, lists its versions, lets you choose the `go.mod` of the workspace to change and shows the exact `go get` before it runs in the Run window. Typing sends nothing: only Enter or **Search** sends the query, and never when `GOPRIVATE`, `GONOPROXY` or `GOPROXY=off` forbids it. A private module path typed in full can still be added. Afterwards the IDE lists anything besides the module itself that changed, and puts the manifests back when the run fails or is stopped.
 
 GOROOT and the module cache appear under **External Libraries** in the Project view.
+
+## JSON to Go Struct
+
+**Code › JSON to Go Struct…**, the editor's context menu in a Go file and Find Action (`go.jsonToStruct`, no default shortcut) turn a JSON sample into Go structs. The sample starts as the selected text when that is JSON; the clipboard is not read. The dialog shows the sample in an editable field (a syntax error is shown with its line and column), a name for each inferred type (renaming one renames every use; names the file already declares are refused), and a preview formatted as gofmt prints it. Keys become exported field names (`user_id` gives `UserID`, `html_url` gives `HTMLURL`) with a `json:"<key>"` tag; a key that `encoding/json` cannot hold in a tag is left out with a comment. A field missing from some list items becomes a pointer with `omitempty`, one that is `null` in some becomes a pointer; **Keep as a plain value** changes that per field. Fields the sample does not decide (only `null`, an empty list, mixed types, an integer beyond `int64`) need a type picked, and Insert stays disabled until each has one. Insert adds the code after the declaration at the caret (or at a blank caret line, never before the package clause or the imports), adds `encoding/json` to the imports when the code needs it, and is one edit, so one undo removes both. Nothing is sent anywhere.
 
 ## Run and test
 
@@ -74,6 +78,6 @@ See [Debugging](/en/guide/debugging) for breakpoints and stepping.
 
 ## Limitations
 
-- gopls and Delve are installed with `go install`, which needs Go on `PATH`. Without Go, install them yourself and select them in **Settings › Languages & Frameworks › Language Servers**.
+- gopls and Delve are installed with `go install`, which needs Go on `PATH`. Without Go, install them yourself and put them on `PATH`.
 - The profiler does not support Go programs.
 - Gutter icons come from a lightweight scan of the file, not from gopls; tests built in unusual ways may not get an icon, but still run with `go test`.

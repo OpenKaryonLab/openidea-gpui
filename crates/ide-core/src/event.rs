@@ -189,6 +189,11 @@ pub enum IdeEvent {
         /// Made by an agent through the MCP server's tools: undoable like a refactoring, but
         /// not announced as one.
         by_agent: bool,
+        /// The open documents whose text the edit changed; a refactoring undone through the host leaves a step only in
+        /// their editors. Missing: not known, as if every document changed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[specta(optional)]
+        changed: Option<Vec<crate::DocId>>,
     },
     /// An open document's language changed (Settings › File Types, Override File
     /// Type), or its UI mode (a framework's root marker appeared or went).

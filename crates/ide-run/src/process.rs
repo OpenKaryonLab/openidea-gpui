@@ -347,7 +347,18 @@ fn shell_invocation(command: &str, windows: bool, comspec: Option<String>) -> In
 fn resolve_program(command: &str, cwd: &Path, config: &RunConfig, windows: bool) -> PathBuf {
     let path = Path::new(command);
     if path.is_relative() && path.components().count() > 1 {
-        return cwd.join(path);
+        let local = cwd.join(path);
+        // A saved `./gradlew` stays portable: on Windows it starts the build's `gradlew.bat`.
+        if windows
+            && let Some(script) = ["gradlew", "mvnw"]
+                .into_iter()
+                .find(|name| path.file_name().is_some_and(|f| f == *name))
+                .map(|name| local.with_file_name(ide_core::process::wrapper_file(name, true)))
+            && script.is_file()
+        {
+            return script;
+        }
+        return local;
     }
     if path.components().count() == 1 && path.is_relative() {
         let search = crate::wrap::search_path_in(config, cwd);
@@ -1795,6 +1806,18 @@ mod tests {
         assert_eq!(resolve_program("kotlinc", cwd, &config, false), PathBuf::from("kotlinc"));
         // Relative paths resolve against the run directory on every platform.
         assert_eq!(resolve_program("./gradlew", cwd, &config, true), cwd.join("./gradlew"));
+        let build = cwd.join("build");
+        std::fs::create_dir_all(build.join("sub")).unwrap();
+        for (saved, script) in [("./gradlew", "gradlew.bat"), ("./mvnw", "mvnw.cmd"), ("sub/gradlew", "gradlew.bat")] {
+            assert_eq!(resolve_program(saved, &build, &config, true), build.join(saved));
+            let on_disk = build.join(saved).with_file_name(script);
+            std::fs::write(&on_disk, "@echo off\n").unwrap();
+            assert_eq!(resolve_program(saved, &build, &config, true), on_disk);
+            assert_eq!(resolve_program(saved, &build, &config, false), build.join(saved));
+        }
+        let sub = build.join("sub");
+        assert_eq!(resolve_program("../gradlew", &sub, &config, true), sub.join("../gradlew.bat"));
+        assert_eq!(resolve_program("../gradlew", &sub, &config, false), sub.join("../gradlew"));
         assert_eq!(resolve_program(".venv/bin/python", cwd, &config, false), cwd.join(".venv/bin/python"));
     }
 

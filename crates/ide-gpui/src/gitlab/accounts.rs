@@ -310,7 +310,7 @@ impl AccountsDialog {
         let me = cx.entity();
         let prompt = Prompt {
             title: "Remove GitLab Account".into(),
-            body: format!("Remove {} and forget its token?", account.label()),
+            body: crate::locale::message("Remove {name} and forget its token?", "name", &account.label()),
             input: None,
             choices: vec![
                 Choice::new("Remove", move |_, _, cx| me.update(cx, |d, cx| d.remove(account.id, cx))).danger(),

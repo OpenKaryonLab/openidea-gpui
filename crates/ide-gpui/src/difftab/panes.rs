@@ -388,6 +388,7 @@ impl DiffTab {
             .children(buttons);
         let editor = |state: &Entity<EditorState>, cx: &App| {
             Editor::new(state)
+                .readonly(true)
                 .h(relative(1.))
                 .bordered(false)
                 .line_height(metrics::LH_CODE)

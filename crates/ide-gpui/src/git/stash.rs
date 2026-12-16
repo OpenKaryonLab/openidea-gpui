@@ -85,7 +85,7 @@ impl Git {
         let git = cx.entity();
         let prompt = Prompt {
             title: "Drop Stash?".into(),
-            body: format!("{} will be deleted.", stash.message),
+            body: crate::locale::message("{name} will be deleted.", "name", &stash.message),
             input: None,
             choices: vec![
                 Choice::new("Drop", move |_, _, cx| git.update(cx, |g, cx| g.drop_stash(stash, cx))).danger(),
@@ -215,7 +215,9 @@ impl Render for StashPanel {
                         cx,
                     ))),
             )
-            .when(stashes.is_empty(), |d| d.child(div().p_2().text_color(p.fg_muted).child("No stashes")))
+            .when(stashes.is_empty(), |d| {
+                d.child(div().p_2().text_color(p.fg_muted).child(crate::locale::text("No stashes")))
+            })
             .child(div().id("stash-list").flex_none().max_h(relative(0.5)).overflow_y_scroll().children(
                 stashes.iter().enumerate().map(|(i, s)| {
                     let id = s.id.clone();

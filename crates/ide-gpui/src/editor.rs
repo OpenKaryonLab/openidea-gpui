@@ -134,6 +134,8 @@ struct Refactor {
     undone: bool,
     /// A file move of the Project tree (a rename that updated imports); it is undone, not redone.
     file_move: bool,
+    /// The refactoring changed this editor's text: only then it left a history step to skip when the host undoes it.
+    touched: bool,
 }
 
 /// Scrolls the caret line to the middle when it is outside the visible rows or near their edge.
@@ -207,6 +209,8 @@ pub struct DocView {
     pub(crate) provider: Option<Rc<Provider>>,
     /// Newer versions of the dependencies of a Gradle script or version catalog.
     pub updates: crate::depupdates::Updates,
+    /// The check of the names a pydantic `field_validator` lists.
+    pub pydantic: crate::pydantic::Check,
     /// The tab stops of the snippet just inserted, while the user walks them.
     snippet: Option<Session>,
     /// Whether the completion list was open at the last frame: the kit closes it before the Escape key reaches us.
@@ -245,6 +249,7 @@ pub struct DocView {
     /// Where a Kotlin call that takes arguments was accepted: the caret goes inside the `()` the server inserts there.
     pub(crate) call_inside: Option<usize>,
     pub(crate) quick: crate::quickdoc::QuickDoc,
+    pub(crate) token_panel: bool,
     /// Expand Macro Recursively's popup.
     pub macros: crate::macroexp::MacroPopup,
     pub(crate) rename: Option<crate::rename::Session>,
@@ -287,6 +292,9 @@ pub struct DocView {
     /// The host refused an idle save (the file changed on disk): no more until an explicit save or a reload.
     idle_refused: bool,
     saving: bool,
+    typed: Option<TypedFormat>,
+    /// Saves started on this document (owner views only).
+    saves: u32,
     reload_wanted: bool,
     /// Backend events that arrived while an input method was composing, in order.
     held: Vec<BackendEvent>,
@@ -303,6 +311,31 @@ pub struct DocView {
     /// The user threw the unsaved text away: nothing is written until they type again.
     discarded: bool,
     _subscriptions: Vec<Subscription>,
+}
+
+/// Sets the squiggles of `state` to `diags` (typos aside), ranges in its current text.
+pub(crate) fn show_diags(state: &Entity<EditorState>, diags: Vec<lsp::Diag>, cx: &mut App) {
+    state.update(cx, |state, cx| {
+        let text = state.text().clone();
+        let Some(set) = state.diagnostics_mut() else { return };
+        set.reset(&text);
+        for d in diags.into_iter().filter(|d| !d.typo) {
+            let (start, end) = (text.offset_to_position(d.range.start), text.offset_to_position(d.range.end));
+            let severity = match d.severity {
+                Severity::Error => lsp_types::DiagnosticSeverity::ERROR,
+                Severity::Warning => lsp_types::DiagnosticSeverity::WARNING,
+                Severity::Info => lsp_types::DiagnosticSeverity::INFORMATION,
+                Severity::Hint => lsp_types::DiagnosticSeverity::HINT,
+            };
+            set.push(lsp_types::Diagnostic {
+                range: lsp_types::Range::new(start, end),
+                severity: Some(severity),
+                message: d.message,
+                ..Default::default()
+            });
+        }
+        cx.notify();
+    });
 }
 
 impl DocView {
@@ -361,6 +394,7 @@ impl DocView {
             state.update(cx, |state, cx| state.set_readonly(true, cx));
         }
         let python = language == "python";
+        let hints = Hints::new();
         let provider = (!plain).then(|| {
             Provider::new(cx.weak_entity(), info.id, python, backend.clone(), intel.clone(), debugger.clone())
         });
@@ -368,7 +402,7 @@ impl DocView {
             let weak = cx.weak_entity();
             state.update(cx, |state, _| {
                 provider.install(state);
-                Hints::install(provider, state);
+                Hints::install(provider, hints.answer(), state);
                 if crate::depupdates::applies(&info.path) {
                     crate::depupdates::Fix::install(weak, state);
                 }
@@ -393,7 +427,6 @@ impl DocView {
             // Ahead of the servers' actions, as PyCharm lists Create function before a suppression comment.
             state.update(cx, |state, _| state.lsp_mut().code_action_providers.insert(0, Rc::new(intentions)));
         }
-        let hints = Hints::new();
         if let Some(provider) = provider.as_ref().filter(|_| crate::manifest::is_manifest(&info.path)) {
             provider.cargo_manifest.set(!info.read_only);
         }
@@ -405,6 +438,9 @@ impl DocView {
             cx.on_release(move |_, cx| crate::manifest::forget(path, &intel, cx)).detach();
             crate::manifest::Check::default()
         });
+        if provider.is_some() && crate::pydantic::applies(&info.path) {
+            crate::pydantic::track(info.path.to_path_buf(), intel.clone(), cx);
+        }
         let find = crate::find::Find::new(&state, window, cx);
         let rename_marks = crate::rename::new_marks(&state, cx);
         let path = info.path.to_path_buf();
@@ -448,7 +484,16 @@ impl DocView {
             cx.subscribe_in(&state, window, |this, _, event: &InputEditsEvent, window, cx| {
                 this.on_edits(event, window, cx)
             }),
-            cx.subscribe_in(&state, window, |this, _, event: &InputEvent, _, cx| {
+            cx.subscribe_in(&state, window, |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::Typed(text) = event
+                    && let Some(ch) = match text.as_str() {
+                        ";" => Some(';'),
+                        "}" => Some('}'),
+                        _ => None,
+                    }
+                {
+                    this.format_typed(ch, window, cx);
+                }
                 if let (InputEvent::CompletionAccepted(data), Some(p)) = (event, &this.provider) {
                     let calls = p.accepted(data.as_ref().and_then(|d| d.as_u64()).map(|n| n as usize), cx);
                     this.call_inside = calls.then(|| this.state.read(cx).cursor());
@@ -457,7 +502,10 @@ impl DocView {
             cx.subscribe_in(&events, window, |this, _, event: &BackendEvent, window, cx| {
                 this.on_backend(event, window, cx)
             }),
-            cx.observe(&state, |_, _, cx| cx.notify()),
+            cx.observe(&state, |this, _, cx| {
+                this.drop_stale_typed(cx);
+                cx.notify()
+            }),
             cx.observe_global::<gpui_kit::component::Theme>(|this, cx| Self::fold_chip(&this.state, cx)),
         ];
         if let Some(r) = &requirements {
@@ -520,6 +568,7 @@ impl DocView {
             sync: DocSync::new(&info.text, info.version),
             provider,
             updates: Default::default(),
+            pydantic: Default::default(),
             snippet: None,
             list_open: false,
             mirrored: 0,
@@ -544,6 +593,7 @@ impl DocView {
             away: 0,
             call_inside: None,
             quick: Default::default(),
+            token_panel: false,
             macros: Default::default(),
             rename: None,
             rename_old: None,
@@ -574,6 +624,8 @@ impl DocView {
             idle_skip: false,
             idle_refused: false,
             saving: false,
+            typed: None,
+            saves: 0,
             reload_wanted: false,
             held: Vec::new(),
             watching: None,
@@ -591,6 +643,7 @@ impl DocView {
         this.refresh_diags(cx);
         decor::open(&mut this, cx);
         crate::depupdates::schedule(&mut this, true, cx);
+        crate::pydantic::schedule(&mut this, true, cx);
         this.ktlint_check(cx);
         this.check_requirements(cx);
         this
@@ -607,6 +660,7 @@ impl DocView {
     ) -> Self {
         let mut this = Self::new(info, overlay, services, window, cx);
         this.owner = Some(owner.downgrade());
+        cx.observe(owner, |this, _, cx| this.drop_stale_typed(cx)).detach();
         this.focus_pending = false;
         this
     }
@@ -791,28 +845,7 @@ impl DocView {
     }
 
     fn push_diags(&mut self, cx: &mut Context<Self>) {
-        let diags = self.diags.clone();
-        self.state.update(cx, |state, cx| {
-            let text = state.text().clone();
-            let Some(set) = state.diagnostics_mut() else { return };
-            set.reset(&text);
-            for d in diags.into_iter().filter(|d| !d.typo) {
-                let (start, end) = (text.offset_to_position(d.range.start), text.offset_to_position(d.range.end));
-                let severity = match d.severity {
-                    Severity::Error => lsp_types::DiagnosticSeverity::ERROR,
-                    Severity::Warning => lsp_types::DiagnosticSeverity::WARNING,
-                    Severity::Info => lsp_types::DiagnosticSeverity::INFORMATION,
-                    Severity::Hint => lsp_types::DiagnosticSeverity::HINT,
-                };
-                set.push(lsp_types::Diagnostic {
-                    range: lsp_types::Range::new(start, end),
-                    severity: Some(severity),
-                    message: d.message,
-                    ..Default::default()
-                });
-            }
-            cx.notify();
-        });
+        show_diags(&self.state, self.diags.clone(), cx);
     }
 
     /// Runs `call` on the host once it holds the editor's text, then hands the answer to `done`.
@@ -1051,7 +1084,10 @@ impl DocView {
         let (view, kind) = (cx.entity(), format!("{kind:?}").to_lowercase());
         let prompt = Prompt {
             title: "Safe Delete".into(),
-            body: format!("Delete {kind} '{name}'?"),
+            body: crate::locale::messages(
+                "Delete {kind} '{name}'?",
+                &[("kind", &crate::locale::text_in_context("safe delete", &kind)), ("name", &name)],
+            ),
             input: None,
             choices: vec![
                 Choice::new("OK", move |_, window, cx| {
@@ -1099,7 +1135,10 @@ impl DocView {
                 let title = format!("Usages of {name}");
                 let prompt = Prompt {
                     title: "Usages Detected".into(),
-                    body: format!("'{name}' has {} usage(s) outside its declaration.", outside.len()),
+                    body: crate::locale::messages(
+                        "'{name}' has {count} usage(s) outside its declaration.",
+                        &[("name", &name), ("count", &outside.len().to_string())],
+                    ),
                     input: None,
                     choices: vec![
                         Choice::new("View Usages", move |_, _, cx| {
@@ -1471,7 +1510,7 @@ impl DocView {
             return;
         }
         let prompt = Prompt {
-            title: format!("Rename {old}"),
+            title: crate::locale::message("Rename {name}", "name", &old),
             body: "Every reference is renamed.".into(),
             input: Some(initial),
             choices: vec![
@@ -1552,7 +1591,8 @@ impl DocView {
         let state = self.state.read(cx);
         let text = state.text().to_string();
         let loose = self.decor.marks.is_loose();
-        let found = crate::targets::find_as(&rel, &text, loose);
+        let mut found = crate::targets::find_as(&rel, &text, loose);
+        found.retain(|t| !crate::targets::kotlin_main_runs_nothing(t, &self.path));
         let row = state.cursor_position().line;
         let kinds = [crate::targets::Kind::Test, crate::targets::Kind::Suite, crate::targets::Kind::Script];
         let found_at = |kind| found.iter().find(|t| t.kind == kind);
@@ -1573,8 +1613,47 @@ impl DocView {
     }
 
     /// Run or Debug [`Self::context_target`] as its play icon would.
-    pub fn run_context(&mut self, debug: bool, cx: &mut Context<Self>) {
+    pub fn run_context(&mut self, debug: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(target) = self.context_target(cx) else { return };
+        if let Some(native) = crate::decor::native_kotlin(self, &target, cx) {
+            let jvm = crate::decor::target_config(self, target.row, &target, cx).filter(|_| native.jvm);
+            let mut choices = if debug { Vec::new() } else { native.native };
+            choices.extend(jvm.filter(|c| !debug || crate::targets::can_debug(&target, c)));
+            let trusted = self.backend.host.project(&self.backend.window).is_ok_and(|p| p.is_trusted());
+            match choices.len() {
+                0 if debug => self.say(Level::Info, "Debugging Kotlin/Native is not supported".into(), cx),
+                0 if !trusted => self.say(Level::Info, "Trust the project to find its native executables".into(), cx),
+                0 => self.say(Level::Info, native.blocked.join("\n"), cx),
+                1 => {
+                    let config = Box::new(choices.remove(0));
+                    cx.emit(if debug { DocEvent::Debug(config) } else { DocEvent::Run(config) });
+                }
+                _ => {
+                    use crate::chooser::{Item, Picked};
+                    let items: Vec<Item> = choices
+                        .iter()
+                        .map(|c| {
+                            let how = if c.id.starts_with(crate::kotlinnative::ID) { "Kotlin/Native" } else { "JVM" };
+                            Item::new(c.name.clone()).detail(how)
+                        })
+                        .collect();
+                    let view = cx.entity();
+                    window.defer(cx, move |window, cx| {
+                        let Some(ws) = crate::workspace::Workspace::of_window(window, cx) else { return };
+                        let chooser = ws.read(cx).chooser().clone();
+                        chooser.update(cx, |c, cx| {
+                            let pick = move |picked: Picked, _: &mut Window, cx: &mut App| {
+                                let Picked::Item(i) = picked else { return };
+                                let config = Box::new(choices[i].clone());
+                                view.update(cx, |_, cx| cx.emit(DocEvent::Run(config)));
+                            };
+                            c.show("Run", "Choose what to run", items, false, pick, window, cx)
+                        });
+                    });
+                }
+            }
+            return;
+        }
         let Some(config) = crate::decor::target_config(self, target.row, &target, cx) else { return };
         if debug && !crate::targets::can_debug(&target, &config) {
             return;
@@ -1867,7 +1946,22 @@ impl DocView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.read_only {
+            return;
+        }
         self.show(vec![Replace { start: range.start, end: range.end, text }], window, cx);
+    }
+
+    /// Replaces the byte `edits` (ascending, not overlapping) as one undoable edit; the text between is untouched.
+    pub fn replace_texts(
+        &mut self,
+        edits: Vec<(std::ops::Range<usize>, String)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // A batch goes from the end of the text to its start.
+        let replaces = edits.into_iter().rev().map(|(r, text)| Replace { start: r.start, end: r.end, text });
+        self.show(replaces.collect(), window, cx);
     }
 
     /// Diagnostics again after a producer of the editor's own changed (dependency updates), keeping what the edits
@@ -1961,6 +2055,7 @@ impl DocView {
         if let Some(owner) = self.owner.as_ref().and_then(|o| o.upgrade()) {
             return owner.update(cx, |v, cx| v.save(cx));
         }
+        self.save_started(cx);
         (self.idle_task, self.idle_refused) = (None, false);
         self.save_wanted = true;
         self.save_auto = false;
@@ -1975,6 +2070,7 @@ impl DocView {
         if let Some(owner) = self.owner.as_ref().and_then(|o| o.upgrade()) {
             return owner.update(cx, |v, cx| v.autosave(cx));
         }
+        self.save_started(cx);
         self.save_auto = !self.save_wanted || self.save_auto;
         self.save_wanted = true;
         self.save_idle = false;
@@ -2032,6 +2128,7 @@ impl DocView {
         if self.save_wanted || self.saving {
             return self.schedule_idle_save(cx);
         }
+        self.save_started(cx);
         self.save_auto = true;
         self.save_idle = true;
         self.save_wanted = true;
@@ -2053,6 +2150,7 @@ impl DocView {
 
     /// Writes the text, as saving this document would, to `path`.
     pub fn write_as(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.save_started(cx);
         let (text, doc) = (self.text(cx), self.doc);
         let task = self.backend.call(cx, {
             let (path, text) = (path.clone(), text.clone());
@@ -2213,6 +2311,7 @@ impl DocView {
         }
         crate::importpaste::edited(self, cx);
         crate::depupdates::schedule(self, false, cx);
+        crate::pydantic::schedule(self, false, cx);
         let mut last = None;
         let mut typed_here = false;
         let mut pasted_cr = false;
@@ -2318,10 +2417,13 @@ impl DocView {
         if let Some((span, indent)) = dedent
             && self.state.read(cx).selected_range().is_empty()
         {
-            let units = |t: &str, b: usize| t[..b].encode_utf16().count();
-            let text = self.state.read(cx).text().to_string();
-            let range = units(&text, span.start)..units(&text, span.end);
-            self.state.update(cx, |s, cx| s.replace_text_in_range(Some(range), &indent, window, cx));
+            let caret = self.state.read(cx).selected_range().start;
+            let caret = (caret + indent.len()).saturating_sub(span.len());
+            self.state.update(cx, |s, cx| {
+                let out =
+                    crate::actions::Out { edits: vec![(span, indent)], sels: vec![crate::actions::Sel::caret(caret)] };
+                crate::actions::apply(s, out, window, cx);
+            });
         }
         if let Some((start, deleted, inserted)) = typed {
             self.follow_tags(start, &deleted, &inserted, window, cx);
@@ -2367,6 +2469,92 @@ impl DocView {
         self.pump(cx);
         self.release_held(window, cx);
         cx.notify();
+    }
+
+    fn save_started(&mut self, cx: &mut Context<Self>) {
+        self.saves += 1;
+        self.typed = None;
+        cx.notify();
+    }
+
+    /// Saves started on the document and whether one is under way, as the view that owns saving has them.
+    fn save_state(&self, cx: &App) -> (u32, bool) {
+        match self.owner.as_ref().and_then(|o| o.upgrade()) {
+            Some(owner) => owner.read(cx).save_state(cx),
+            None => (self.saves, self.saving || self.save_wanted),
+        }
+    }
+
+    /// Drops (and so cancels) the pending request once the text, the caret or the saves are not what it was asked for.
+    fn drop_stale_typed(&mut self, cx: &mut Context<Self>) {
+        let Some(asked) = &self.typed else { return };
+        let state = self.state.read(cx);
+        let (text, caret) = (state.text(), state.selected_range());
+        if caret != asked.caret
+            || text.len() != asked.text.len()
+            || *text != asked.text
+            || self.save_state(cx).0 != asked.saves
+        {
+            self.typed = None;
+        }
+    }
+
+    /// `languages.typescript.formatOnType`: `;` or `}` typed in TypeScript asks the language service to format the
+    /// statement or block, and the answer is applied only to the very text and caret it was asked for.
+    fn format_typed(&mut self, ch: char, window: &mut Window, cx: &mut Context<Self>) {
+        self.drop_stale_typed(cx);
+        let (saves, saving) = self.save_state(cx);
+        if self.read_only
+            || self.snippet.is_some()
+            || self.rename_active()
+            || saving
+            || !matches!(self.language.as_str(), "typescript" | "typescriptreact")
+        {
+            return;
+        }
+        let Some(provider) = self.provider.clone() else { return };
+        let read = |s: &ide_core::settings::Settings| s.languages.typescript.format_on_type;
+        let on = match self.backend.host.project(&self.backend.window) {
+            Ok(project) => project.settings.read_effective(read),
+            Err(_) => self.backend.host.global_settings.read_effective(read),
+        };
+        let (text, caret, pos) = {
+            let s = self.state.read(cx);
+            let sels = crate::actions::selections(s);
+            if !on || sels.len() != 1 || sels[0].anchor != sels[0].head {
+                return;
+            }
+            (s.text().clone(), s.selected_range(), lsp::pos_at(s.text(), sels[0].head))
+        };
+        let format = self.format_indent;
+        let call = move |host: std::sync::Arc<ide_host::Host>, w: std::sync::Arc<str>, id, doc| async move {
+            let options = ide_lsp::types::FormatOptions {
+                tab_size: if format.insert_spaces { format.width() } else { format.tab_size } as u32,
+                insert_spaces: format.insert_spaces,
+                on_save: false,
+                tool: None,
+            };
+            ops::lsp::lsp_format_on_type(&host, &w, id, doc, pos, ch.to_string(), options).await
+        };
+        let answer = provider.ask(&provider.typing, text.len(), cx, call);
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let answer = answer.await;
+            this.update_in(cx, |this, window, cx| match answer {
+                Ok(Some(edits)) => this.apply_typed(edits, window, cx),
+                _ => this.typed = None,
+            })
+            .ok();
+        });
+        self.typed = Some(TypedFormat { text, caret, saves, _task: task });
+    }
+
+    fn apply_typed(&mut self, edits: Vec<ide_core::TextEdit>, window: &mut Window, cx: &mut Context<Self>) {
+        self.drop_stale_typed(cx);
+        let Some(_asked) = self.typed.take() else { return };
+        if edits.is_empty() || self.read_only || self.save_state(cx).1 || self.snippet.is_some() {
+            return;
+        }
+        self.state.update(cx, |state, cx| apply_text_edits(state, &edits, &[], window, cx));
     }
 
     /// JSX: `>` closes the tag, `</` completes the closing tag, and the other tag of a pair takes a tag's new name
@@ -2580,6 +2768,7 @@ impl DocView {
             selection,
             indent,
             postfix: Vec::new(),
+            rev: None,
         });
         cx.notify();
     }
@@ -2588,6 +2777,9 @@ impl DocView {
         use crate::templates as t;
         let Some(pop) = self.surround.take() else { return };
         cx.notify();
+        if pop.rev.is_some_and(|rev| rev != self.decor.rev) {
+            return;
+        }
         if let Some(row) = pop.postfix.get(id) {
             self.apply_row(row, pop.range.start, window, cx);
             self.state.update(cx, |s, cx| s.focus(window, cx));
@@ -2693,6 +2885,7 @@ impl DocView {
                         selection: String::new(),
                         indent: String::new(),
                         postfix: rows.drain(..).map(|r| r.1).collect(),
+                        rev: None,
                     });
                     cx.notify();
                 }
@@ -2715,7 +2908,13 @@ impl DocView {
         }
     }
 
-    fn apply_row(&mut self, row: &crate::templates::Row, caret: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn apply_row(
+        &mut self,
+        row: &crate::templates::Row,
+        caret: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         use crate::templates as t;
         let Some(provider) = self.provider.clone() else { return };
         let text = self.state.read(cx).text().clone();
@@ -2845,6 +3044,7 @@ impl DocView {
 
     fn on_backend(&mut self, event: &BackendEvent, window: &mut Window, cx: &mut Context<Self>) {
         decor::backend_event(self, event, cx);
+        crate::pydantic::on_event(self, event, cx);
         if let BackendEvent::Ide(IdeEvent::LspRefresh { server, kind: ide_core::event::LspRefreshKind::InlayHints }) =
             event
             && (self.path.extension().is_some_and(|e| e == "dart")
@@ -2921,11 +3121,17 @@ impl DocView {
     /// Remembers the refactoring that just changed this file, and follows the host when it undoes or redoes it.
     fn refactoring_event(&mut self, event: &BackendEvent, cx: &mut Context<Self>) {
         match event {
-            BackendEvent::Ide(IdeEvent::WorkspaceEditApplied { id, paths, .. })
+            BackendEvent::Ide(IdeEvent::WorkspaceEditApplied { id, paths, changed, .. })
                 if paths.iter().any(|p| p.0 == self.path) =>
             {
-                self.refactor =
-                    Some(Refactor { id: *id, hash: recovery::hash(&self.text(cx)), undone: false, file_move: false });
+                let touched = changed.as_ref().is_none_or(|c| c.contains(&self.doc));
+                self.refactor = Some(Refactor {
+                    id: *id,
+                    hash: recovery::hash(&self.text(cx)),
+                    undone: false,
+                    file_move: false,
+                    touched,
+                });
             }
             BackendEvent::Refactored { id, redo, file_move, result }
                 if self.refactor.is_some_and(|r| r.id == *id && r.file_move == *file_move) =>
@@ -2934,7 +3140,9 @@ impl DocView {
                 self.state.update(cx, |s, _| s.set_history_paused(false));
                 match result {
                     Ok(_) => {
-                        self.state.update(cx, |s, _| s.skip_history_step(*redo));
+                        if self.refactor.is_some_and(|r| r.touched) {
+                            self.state.update(cx, |s, _| s.skip_history_step(*redo));
+                        }
                         self.refactor = self.refactor.filter(|r| !r.file_move).map(|r| Refactor {
                             hash: recovery::hash(&self.text(cx)),
                             undone: !*redo,
@@ -2964,7 +3172,8 @@ impl DocView {
     /// The Project tree moved this file, or updated its references, as file move `id`: undo goes to the host while the
     /// text is still what the move left.
     pub fn remember_file_move(&mut self, id: u32, cx: &mut Context<Self>) {
-        self.refactor = Some(Refactor { id, hash: recovery::hash(&self.text(cx)), undone: false, file_move: true });
+        self.refactor =
+            Some(Refactor { id, hash: recovery::hash(&self.text(cx)), undone: false, file_move: true, touched: true });
     }
 
     /// The text is still what a refactoring left, so the next undo goes to the host.
@@ -3096,6 +3305,7 @@ impl DocView {
                         (self.conflict, self.gone, self.idle_refused) = (None, false, false);
                         self.base = self.save_base.take().or(self.base);
                         self.ktlint_check(cx);
+                        self.detekt_check(cx);
                         self.check_requirements(cx);
                         if self.path.file_name().is_some_and(|n| n == "go.mod") && self.edits != self.edits_at_save {
                             self.tidy_due = true;
@@ -3178,6 +3388,7 @@ impl DocView {
             return;
         }
         let inside = self.call_inside.take();
+        let locked = self.read_only;
         self.state.update(cx, |state, cx| {
             let selection = state.selected_range();
             let (mut start, mut end) = (selection.start, selection.end);
@@ -3195,7 +3406,13 @@ impl DocView {
             if selection.is_empty() && inside == Some(selection.start) && replaces.iter().any(|r| landed(&r)) {
                 (start, end) = (start - 1, end - 1);
             }
+            if locked {
+                state.set_readonly(false, cx);
+            }
             state.edit_atomic(&edits, &[(start..end, false)], window, cx);
+            if locked {
+                state.set_readonly(true, cx);
+            }
         });
         self.settle_echoes(window, cx);
     }
@@ -3450,6 +3667,7 @@ impl Render for DocView {
         }
         let quick_doc = self.quick.view(&self.state.clone(), cx);
         let macro_popup = crate::macroexp::view(self, cx);
+        let token_panel = crate::tokeninfo::view(self, cx);
         if std::mem::take(&mut self.focus_pending) {
             let grid = self.grid_focus().filter(|_| !show_text);
             let handle = grid.unwrap_or_else(|| self.state.read(cx).focus_handle(cx));
@@ -3483,6 +3701,7 @@ impl Render for DocView {
             .flex_col()
             .when(self.language == "python", |d| d.key_context("PythonEditor"))
             .when(self.language == "ruby", |d| d.key_context("RubyEditor"))
+            .when(self.language == "rust", |d| d.key_context("RustEditor"))
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Back),
                 cx.listener(|_, _, window, cx| window.dispatch_action(crate::lsp::NavBack.boxed_clone(), cx)),
@@ -3506,8 +3725,8 @@ impl Render for DocView {
             .on_action(cx.listener(|this, _: &crate::actions::ReformatChangedText, window, cx| {
                 this.format_scope(None, true, window, cx)
             }))
-            .on_action(cx.listener(|this, _: &crate::menus::RunContext, _, cx| this.run_context(false, cx)))
-            .on_action(cx.listener(|this, _: &crate::menus::DebugContext, _, cx| this.run_context(true, cx)))
+            .on_action(cx.listener(|this, _: &crate::menus::RunContext, w, cx| this.run_context(false, w, cx)))
+            .on_action(cx.listener(|this, _: &crate::menus::DebugContext, w, cx| this.run_context(true, w, cx)))
             .on_action(
                 cx.listener(|this, _: &crate::templates::InsertLiveTemplate, w, cx| this.insert_live_template(w, cx)),
             )
@@ -3518,6 +3737,9 @@ impl Render for DocView {
             .on_action(
                 cx.listener(|this, _: &ExpandMacroRecursively, window, cx| crate::macroexp::expand(this, window, cx)),
             )
+            .on_action(cx.listener(|this, _: &crate::kmpactuals::GenerateMissingActuals, window, cx| {
+                crate::kmpactuals::run(this, window, cx)
+            }))
             .on_action(cx.listener(|this, _: &GotoImplementation, window, cx| {
                 this.goto_kind(ide_lsp::types::GotoKind::Implementation, "Implementations", window, cx)
             }))
@@ -3606,6 +3828,21 @@ impl Render for DocView {
             .when(self.language == "java" && !self.read_only, |d| {
                 d.on_action(cx.listener(|this, _: &ConvertJavaToKotlin, w, cx| this.convert_to_kotlin(w, cx)))
             })
+            .when(self.language == "kotlin", |d| {
+                d.on_action(cx.listener(|this, _: &crate::tsclient::GenerateTypeScriptClient, w, cx| {
+                    this.generate_ts_client(w, cx)
+                }))
+            })
+            .when(self.language == "kotlin" && !self.read_only, |d| {
+                d.on_action(cx.listener(|this, _: &crate::kotlinfill::FillMissingArguments, w, cx| {
+                    this.fill_arguments(false, w, cx)
+                }))
+                .on_action(
+                    cx.listener(|this, _: &crate::kotlinfill::FillAllArguments, w, cx| {
+                        this.fill_arguments(true, w, cx)
+                    }),
+                )
+            })
             .on_action(cx.listener(|this, _: &ParameterInfo, _, cx| {
                 if let Some(provider) = this.provider.clone() {
                     let state = this.state.clone();
@@ -3630,18 +3867,41 @@ impl Render for DocView {
                     window.defer(cx, move |_, cx| crate::quickdoc::QuickDoc::open(view, &provider, &state, cx));
                 }
             }))
-            .capture_action(cx.listener(|this, _: &gpui_kit::base::input::Enter, w, cx| {
+            .capture_action(cx.listener(|this, action: &gpui_kit::base::input::Enter, w, cx| {
                 if !this.focused(w, cx) {
                     return;
                 }
                 if this.rename.is_some() {
                     this.rename_key(true, w, cx)
+                } else if this.read_only {
+                    if this.state.update(cx, |s, cx| s.route_overlay_action(Box::new(action.clone()), w, cx)) {
+                        cx.stop_propagation();
+                    }
                 } else if crate::doccomment::enter(this, w, cx) {
                     cx.stop_propagation();
                 }
             }))
-            .capture_action(cx.listener(|this, _: &gpui_kit::base::input::Escape, w, cx| {
+            .capture_action(cx.listener(|this, action: &gpui_kit::base::input::Escape, w, cx| {
                 if !this.focused(w, cx) {
+                    return;
+                }
+                if this.read_only {
+                    let handled = this.state.update(cx, |s, cx| {
+                        if s.route_overlay_action(Box::new(action.clone()), w, cx) {
+                            return true;
+                        }
+                        s.dismiss_completion_overlay(cx);
+                        s.dismiss_code_action_overlay(cx);
+                        if s.selections().len() > 1 {
+                            let range = s.selected_range();
+                            s.set_selected_range(range, cx);
+                            return true;
+                        }
+                        false
+                    });
+                    if handled {
+                        cx.stop_propagation();
+                    }
                     return;
                 }
                 this.rename_key(false, w, cx)
@@ -3681,16 +3941,25 @@ impl Render for DocView {
                     cx.stop_propagation();
                 }
             }))
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" {
                     if !this.list_open {
                         this.snippet = None;
                     }
-                    if this.decor.run_menu.take().is_some() {
+                    let menu = this.decor.run_menu.take().is_some();
+                    if menu {
                         cx.stop_propagation();
                         cx.notify();
                     }
-                    if this.hints.close_signature() | this.quick.close_unpinned() | this.macros.close() {
+                    let closed = this.hints.close_signature() | this.quick.close_unpinned() | this.macros.close();
+                    let editing = this.state.read(cx).focus_handle(cx).is_focused(window);
+                    if closed
+                        || (editing
+                            && !menu
+                            && !this.list_open
+                            && this.rename.is_none()
+                            && this.close_token_inspector())
+                    {
                         cx.notify();
                     }
                 }
@@ -3729,6 +3998,7 @@ impl Render for DocView {
                                 .capture_any_mouse_down(cx.listener(Self::gutter_click))
                                 .child(
                                     Editor::new(&self.state)
+                                        .readonly(self.read_only)
                                         .h(relative(1.))
                                         .bordered(false)
                                         .text_size(crate::viewopts::code_size())
@@ -3740,6 +4010,7 @@ impl Render for DocView {
                                 .children(signature)
                                 .children(quick_doc)
                                 .children(macro_popup)
+                                .children(token_panel)
                                 .children(self.hierarchy_view(cx))
                                 .children(self.java_card_view(cx))
                                 .children(self.chooser_view(cx))
@@ -3846,6 +4117,13 @@ pub(crate) fn organize_imports_action(found: Vec<ide_lsp::types::CodeAction>) ->
                 .as_deref()
                 .is_some_and(|k| k == "source.organizeImports" || k.starts_with("source.organizeImports."))
     })
+}
+
+struct TypedFormat {
+    text: gpui_kit::component::input::Rope,
+    caret: std::ops::Range<usize>,
+    saves: u32,
+    _task: Task<()>,
 }
 
 /// The edits `step` makes to `doc` as the host has it.
@@ -4105,8 +4383,12 @@ pub enum AreaEvent {
     Notebook(PathBuf),
     /// Resolve or Update Swift Packages on this `Package.swift`.
     SwiftPackage(crate::swift::PackageOperation, PathBuf),
+    /// Sync Requirements from Imports on this requirements file.
+    SyncRequirements(PathBuf),
     /// Undo in a tab the Project tree's file move `id` left: the tree takes the move back.
     UndoFileMove(u32),
+    /// Save As wrote this file.
+    Created(PathBuf),
 }
 
 impl EventEmitter<AreaEvent> for EditorArea {}
@@ -4275,6 +4557,7 @@ mod cmd {
     pub const COPY_REFERENCE: usize = 25;
     pub const SWIFT_RESOLVE: usize = 26;
     pub const SWIFT_UPDATE: usize = 27;
+    pub const SYNC_REQUIREMENTS: usize = 28;
     /// Rows of the File Color submenu: `COLOR + index`, then `CLEAR_COLOR`.
     pub const COLOR: usize = 30;
     pub const CLEAR_COLOR: usize = 37;
@@ -4685,6 +4968,10 @@ impl EditorArea {
     }
 
     fn changed(&mut self, cx: &mut Context<Self>) {
+        // What is shown or open changed: a model's file may be one of them.
+        for view in self.shown() {
+            cx.defer(move |cx| view.update(cx, |v, cx| crate::pydantic::schedule(v, false, cx)));
+        }
         cx.emit(AreaEvent::Changed);
         cx.notify();
     }
@@ -5342,6 +5629,9 @@ impl EditorArea {
             DocEvent::SavedAs(path) | DocEvent::Converted(path) => {
                 self.remove(view, window, cx);
                 self.open(path.clone(), None, window, cx);
+                if matches!(event, DocEvent::SavedAs(_)) {
+                    cx.emit(AreaEvent::Created(path.clone()));
+                }
             }
             DocEvent::OpenSources { from, to, at } => {
                 self.open(to.clone(), Some(*at), window, cx);
@@ -5618,7 +5908,8 @@ impl EditorArea {
 
     /// Edits the host makes while refactoring `id` is undone stay out of the tabs' histories.
     pub fn pause_for(&mut self, id: u32, file_move: bool, cx: &mut Context<Self>) {
-        for tab in self.tabs.clone() {
+        let diffs = self.diff_views.iter().map(|(v, _)| v.clone());
+        for tab in self.views().into_iter().chain(diffs).collect::<Vec<_>>() {
             tab.update(cx, |v, cx| v.pause_for(id, file_move, cx));
         }
     }
@@ -6025,6 +6316,10 @@ impl EditorArea {
                 Row::item(SWIFT_UPDATE, crate::swift::PackageOperation::Update.title()),
             ]);
         }
+        let requirements = view.read(cx).path.file_name().and_then(|n| n.to_str());
+        if requirements.is_some_and(ide_workspace::dependencies::python::is_requirements_file) {
+            rows.extend([Row::Sep, Row::item(SYNC_REQUIREMENTS, "Sync Requirements from Imports\u{2026}")]);
+        }
         rows.extend([
             Row::Sep,
             Row::item(REOPEN, "Reopen Closed Tab").hint("\u{2325}\u{21E7}\u{2318}T").when(!self.closed.is_empty()),
@@ -6107,6 +6402,7 @@ impl EditorArea {
             REVEAL => cx.reveal_path(&path),
             SWIFT_RESOLVE => cx.emit(AreaEvent::SwiftPackage(crate::swift::PackageOperation::Resolve, path)),
             SWIFT_UPDATE => cx.emit(AreaEvent::SwiftPackage(crate::swift::PackageOperation::Update, path)),
+            SYNC_REQUIREMENTS => cx.emit(AreaEvent::SyncRequirements(path)),
             n @ COLOR..=CLEAR_COLOR => {
                 self.set_file_color(&path, crate::filecolor::NAMES.get(n - COLOR).map(|c| c.0), cx)
             }
@@ -6207,7 +6503,7 @@ impl EditorArea {
                     .tabs
                     .iter()
                     .enumerate()
-                    .map(|(i, t)| Row::item(cmd::TAB + i, t.read(cx).name()).active(i == g.active))
+                    .map(|(i, t)| Row::data(cmd::TAB + i, t.read(cx).name()).active(i == g.active))
                     .collect();
                 (*at, *gid, None, rows, "tabs-menu")
             }

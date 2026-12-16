@@ -176,7 +176,8 @@ fn the_typescript_page_edits_the_typescript_service(cx: &mut TestAppContext) {
             "languages.typescript.version",
             "languages.typescript.tsserverMaxMemory",
             "languages.typescript.tsserverLog",
-            "languages.typescript.watchProblems"
+            "languages.typescript.watchProblems",
+            "languages.typescript.formatOnType"
         ]
     );
     let inlay = keys("editor.inlayHints");

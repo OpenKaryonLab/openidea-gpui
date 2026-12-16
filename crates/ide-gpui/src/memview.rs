@@ -79,6 +79,8 @@ pub fn is_sequence(value: &str, type_name: Option<&str>) -> bool {
         || t.starts_with("&[")
         || t.starts_with("&mut [")
         || t.starts_with('[')
+        || t.starts_with("ref$<slice2$<")
+        || t.starts_with("ref_mut$<slice2$<")
         || t.starts_with("alloc::vec::Vec<")
         || t.starts_with("Vec<")
 }
@@ -128,6 +130,8 @@ mod tests {
         assert_eq!(pointee("287454020", Some("unsigned int")), None);
         assert_eq!(pointee("0x0000000000000000", Some("int *")), None, "null");
         assert!(is_sequence("size=12", Some("&[u8]")));
+        assert!(is_sequence("{...}", Some("ref$<slice2$<u8> >")));
+        assert!(is_sequence("{...}", Some("alloc::vec::Vec<i32,alloc::alloc::Global>")));
         assert!(!is_sequence("0x00007fffffffaa14", Some("unsigned int *")));
     }
 

@@ -122,6 +122,7 @@ pub fn rig_opened(
     #[cfg(unix)]
     ide_gpui::signals::restore_defaults();
     keep_git_line_endings();
+    stand_in_for_adb();
     cx.executor().allow_parking();
     // Not under a `.tmpXYZ` folder: yaml-language-server's file globs skip dot segments.
     let dir = tempfile::Builder::new().prefix("gpui-test-").tempdir_in(temp_dir()).unwrap();
@@ -171,6 +172,37 @@ pub fn rig_opened(
     let ws = rig.ws.clone();
     rig.until("the project", |cx| ws.read_with(cx, |w, _| w.project().is_some()));
     rig
+}
+
+/// The Logcat panel asks `adb devices` when it first renders, which starts the machine's adb server: a process that
+/// outlives the test and holds the pipe of whoever runs it. Unless a test chose its own, `OPENIDEA_ADB` is a copy of
+/// the fake alone in a folder of its own: no devices, and nothing is written into the source tree. The folder is one
+/// per version of the fake under Cargo's temporary folder, shared by the test processes (built aside, then renamed).
+fn stand_in_for_adb() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if std::env::var_os("OPENIDEA_ADB").is_some() {
+            return;
+        }
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/adb/fake-adb");
+        let hash = fnv(&std::fs::read(&source).unwrap());
+        let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
+        let dir = root.join(format!("no-adb-{hash:016x}"));
+        if !dir.is_dir() {
+            let build = tempfile::Builder::new().prefix("no-adb-build-").tempdir_in(root).unwrap().keep();
+            std::fs::copy(&source, build.join("fake-adb")).unwrap();
+            python_program(&build.join("fake-adb"), &build, "fake-adb");
+            // Another test process may have put it there first.
+            if std::fs::rename(&build, &dir).is_err() {
+                let _ = std::fs::remove_dir_all(&build);
+                assert!(dir.is_dir(), "the stand-in for adb was not moved to {}", dir.display());
+            }
+        }
+        let script = dir.join("fake-adb");
+        let adb = if cfg!(unix) { script } else { dir.join("fake-adb.exe") };
+        // SAFETY: before the first window of the process opens and any adb lookup.
+        unsafe { std::env::set_var("OPENIDEA_ADB", adb) };
+    });
 }
 
 /// Runs git in `dir`, as a user would in a terminal next to the IDE, and returns its output; panics if it fails.
@@ -290,16 +322,17 @@ pub fn python_program(script: &Path, dir: &Path, name: &str) -> PathBuf {
     exe
 }
 
+fn fnv(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3))
+}
+
 /// `common/launcher.rs` built by `rustc` into Cargo's temporary folder, once per version of its source: test binaries
 /// that run at the same time share it.
 fn launcher() -> &'static Path {
     static EXE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     EXE.get_or_init(|| {
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/common/launcher.rs");
-        let hash = std::fs::read(&source)
-            .unwrap()
-            .iter()
-            .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3));
+        let hash = fnv(&std::fs::read(&source).unwrap());
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
         let exe = dir.join(format!("launcher-{hash:016x}{}", std::env::consts::EXE_SUFFIX));
         if !exe.is_file() {

@@ -11,8 +11,8 @@ OpenIDEA highlights PHP files (`.php`, `.phtml`, `.phpt` and older `.php3`–`.p
 | ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `intelephense`    | Default. Workspace root: `composer.json`, `.phpactor.json` or `index.php`.                                                                                                                                            |
 | `phpactor`        | Fallback: used only while Intelephense is not installed.                                                                                                                                                              |
-| `phoxite`         | Alternative with its own Laravel and Blade support: used while neither server above is installed, or when you pick it in **Settings › Languages & Frameworks › Language Servers**.                                    |
-| `devsense-php-ls` | Alternative whose engine ships as native builds, so the server itself needs no Node or PHP: used while no server above is installed, or when you pick it in **Settings › Languages & Frameworks › Language Servers**. |
+| `phoxite`         | Alternative with its own Laravel and Blade support: used while neither server above is installed.                                    |
+| `devsense-php-ls` | Alternative whose engine ships as native builds, so the server itself needs no Node or PHP: used while no server above is installed. |
 | `laravel-lsp`     | Laravel projects only (below an `artisan` file): hover, definition and completion inside `config('…')`, `route('…')` and `view('…')`.                                                                                 |
 
 While Phoxite or DEVSENSE serves a project, `laravel-lsp` is not started: they answer the Laravel strings themselves.
@@ -25,7 +25,7 @@ Intelephense checks code against the project's PHP version (see [Language level]
 
 ### Installing the tools
 
-When a `.php` file opens and Intelephense is missing, a notification offers **Install**. The IDE installs it with npm into its own tools folder (needs `npm` or `pnpm` on `PATH`). Everything is also listed in **Settings › Languages & Frameworks › Language Servers**.
+When a `.php` file opens and Intelephense is missing, a notification offers **Install**. The IDE installs it with npm into its own tools folder (needs `npm` or `pnpm` on `PATH`).
 
 | Tool               | Installed with                                                         |
 | ------------------ | ---------------------------------------------------------------------- |

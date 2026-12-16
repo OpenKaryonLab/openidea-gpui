@@ -22,21 +22,30 @@ pub use markers::{arduino_sketch_root, is_arduino_sketch_dir, marked_root, proje
 pub use plugin_point::PluginLanguages;
 pub use registry::{FileTypes, LanguageRegistry};
 pub use syntax::{
+    ActualStub, DeclShape, JavaToKotlin, KotlinArg, KotlinCall, KotlinClass, KotlinDecl, KotlinEdits, KotlinFunction,
+    KotlinIntroduce, KotlinMember, KotlinParam, KotlinTypes, KotlinVariable, NewParam, kotlin_call_edits,
+    kotlin_extract_interface, kotlin_extract_superclass, kotlin_fill_arguments, kotlin_introduce_parameter,
+    kotlin_introduce_property, kotlin_literal_type,
+};
+pub use syntax::{
     CSS_CLASS, CSS_ID, CSS_VARIABLE, ClassBases, ConfigurationKey, ExternalFold, ExternalSymbol, ExternalSyntax,
     ExternalToken, FileReference, Literal, LiteralKind, MAX_CACHED_TREES, MAX_PARSE_BYTES, ParsedTree, SpellingKind,
     SpellingRegion, Syntax, SyntaxCache, SyntaxCacheStats, SyntaxHighlightKind, SyntaxHighlights, TreeError,
     VueComponentImport, VueRefAccess, VueRefElement, WebReference, WebReferenceKind, merge_impl_traits, merge_kinds,
     merge_visibility, set_external_syntax, shift_pos, shift_range,
 };
+pub use syntax::{DeprecatedKind, KotlinDeprecated, KotlinReplacement, ReceiverKind, ReplaceOutcome, ReplaceParam};
 pub use syntax::{
-    JavaToKotlin, KotlinArg, KotlinCall, KotlinClass, KotlinEdits, KotlinFunction, KotlinIntroduce, KotlinMember,
-    KotlinParam, NewParam, kotlin_call_edits, kotlin_extract_interface, kotlin_extract_superclass,
-    kotlin_introduce_parameter, kotlin_introduce_property, kotlin_literal_type,
+    KotlinHandler, KotlinUnit, TsClient, TsDeclared, TsItemKind, TsItemState, TsPlanItem, insertion_text,
+    kotlin_ts_client, plan_insertion,
 };
 pub use syntax::{
     MethodBody, PhpAlignment, PytestFixture, PytestFixtureSlot, PytestFixtureUse, PytestFixtureUseKind, PytestImport,
     PytestModule, PythonClassFacts, PythonFacts, PythonIntention, PythonMethodFacts, PythonSuppression,
     UNDEFINED_NAME_CODES, bundler_aliases, resolve_fixture, visible_fixtures,
+};
+pub use syntax::{
+    PydanticArg, PydanticBinding, PydanticClass, PydanticField, PydanticLookup, PydanticModule, PydanticValidator,
 };
 pub use syntax::{ScriptTest, merge_script_tests};
 pub use syntax::{

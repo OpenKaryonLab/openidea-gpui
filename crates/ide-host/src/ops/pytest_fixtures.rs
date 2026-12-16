@@ -175,7 +175,7 @@ impl Scope {
 
 /// The file of `module` imported from `path`: relative (`.fixtures`, `..`) from its folder, else
 /// from the import search path.
-fn import_file(module: &str, path: &Path, search: &[PathBuf]) -> Option<PathBuf> {
+pub(super) fn import_file(module: &str, path: &Path, search: &[PathBuf]) -> Option<PathBuf> {
     let rest = module.trim_start_matches('.');
     let dots = module.len() - rest.len();
     if dots == 0 {
@@ -617,6 +617,13 @@ fn glob_match(pattern: &str, name: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let n: Vec<char> = name.chars().collect();
     go(&p, &n)
+}
+
+/// The folders a module of the project imports from: the project's sources, then the interpreter's `site-packages`.
+pub(super) fn import_search(project: &Project) -> Vec<PathBuf> {
+    let mut search = super::python::paths(project);
+    search.extend(interpreter_site_packages(project));
+    search
 }
 
 /// The `site-packages` of the project's interpreter: its virtualenv's, else its install prefix's.

@@ -1578,6 +1578,13 @@ pub fn attach(window: &mut Window, cx: &mut App) {
 pub fn tooltip(
     text: impl Into<gpui_kit::SharedString>,
 ) -> impl Fn(&mut Window, &mut App) -> gpui_kit::AnyView + 'static {
+    tooltip_raw(crate::locale::text(&text.into()))
+}
+
+/// [`tooltip`] for text that is data (a variable's value), shown as it is.
+pub fn tooltip_raw(
+    text: impl Into<gpui_kit::SharedString>,
+) -> impl Fn(&mut Window, &mut App) -> gpui_kit::AnyView + 'static {
     let text = text.into();
     move |window, cx| {
         let p = *palette(cx);

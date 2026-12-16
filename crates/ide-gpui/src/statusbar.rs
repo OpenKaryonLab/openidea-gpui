@@ -855,8 +855,10 @@ impl StatusBar {
         choices.push(Choice::cancel());
         let prompt = Prompt {
             title: "Change File Encoding".into(),
-            body: format!(
-                "Use {label} for this file?\nReload reads the file again. Convert keeps the current text and changes its encoding on save."
+            body: crate::locale::message(
+                "Use {encoding} for this file?\nReload reads the file again. Convert keeps the current text and changes its encoding on save.",
+                "encoding",
+                label,
             ),
             input: None,
             choices,
@@ -1031,6 +1033,7 @@ impl StatusBar {
         };
         let backend = self.backend.clone();
         let target = view.downgrade();
+        let editors = self.editors.downgrade();
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let prompt = Prompt {
             title: if read_only { "Make file writable?" } else { "Make file read-only?" }.into(),
@@ -1042,9 +1045,20 @@ impl StatusBar {
                     let task = backend.call(cx, move |host, w| async move {
                         ide_host::ops::fs::fs_set_writable(&host, &w, p, read_only).await
                     });
-                    let target = target.clone();
+                    let (target, editors) = (target.clone(), editors.clone());
                     cx.spawn(async move |cx| {
                         if let Ok(now) = task.await {
+                            let Ok(doc) = target.update(cx, |v, _| v.doc) else { return };
+                            let views = editors
+                                .update(cx, |e, _| e.views().into_iter().chain(e.diff_views()).collect::<Vec<_>>())
+                                .unwrap_or_default();
+                            for v in views {
+                                v.update(cx, |v, cx| {
+                                    if v.doc == doc {
+                                        v.set_read_only(now, cx)
+                                    }
+                                });
+                            }
                             target.update(cx, |v, cx| v.set_read_only(now, cx)).ok();
                         }
                     })

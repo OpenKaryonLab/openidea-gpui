@@ -220,12 +220,16 @@ impl Confirm {
 impl Render for Confirm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = *theme::palette(cx);
-        let client = if self.client.is_empty() { "An MCP client".to_owned() } else { self.client.clone() };
+        let client =
+            if self.client.is_empty() { crate::locale::text("An MCP client").to_string() } else { self.client.clone() };
         let body = div()
             .flex()
             .flex_col()
             .gap_2()
-            .child(div().child(format!("{client} wants to run the tool \u{201c}{}\u{201d}.", self.tool)))
+            .child(div().child(crate::locale::messages(
+                "{client} wants to run the tool \u{201c}{tool}\u{201d}.",
+                &[("client", &client), ("tool", &self.tool)],
+            )))
             .child(div().font_weight(FontWeight::SEMIBOLD).text_color(p.fg_strong).child(self.subject.clone()))
             .when_some(self.detail.clone(), |d, detail| {
                 d.child(
@@ -239,27 +243,29 @@ impl Render for Confirm {
                         .children(detail.lines().map(|l| div().child(l.to_owned())).collect::<Vec<_>>()),
                 )
             })
-            .child(
-                div().text_size(metrics::fs_small()).text_color(p.fg_muted).child(format!("Project: {}", self.project)),
-            );
+            .child(div().text_size(metrics::fs_small()).text_color(p.fg_muted).child(crate::locale::message(
+                "Project: {project}",
+                "project",
+                &self.project,
+            )));
         let id = self.id;
         let deny = Button::new("mcp-deny")
             .debug_selector(|| "mcp-deny".into())
             .small()
-            .label("Deny")
+            .label(crate::locale::text("Deny"))
             .on_click(cx.listener(move |_, _, _, cx| cx.emit(ConfirmEvent::Answer(id, false))))
             .into_any_element();
         let allow = Button::new("mcp-allow")
             .debug_selector(|| "mcp-allow".into())
             .small()
             .primary()
-            .label("Allow")
+            .label(crate::locale::text("Allow"))
             .on_click(cx.listener(move |_, _, _, cx| cx.emit(ConfirmEvent::Answer(id, true))))
             .into_any_element();
         let me = cx.weak_entity();
         dialog::modal(
             "mcp-confirm",
-            "Allow the MCP Tool Call?",
+            crate::locale::text("Allow the MCP Tool Call?"),
             px(460.),
             &self.focus,
             body,

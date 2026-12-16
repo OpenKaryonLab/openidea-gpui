@@ -160,7 +160,7 @@ impl Run {
         };
         let prompt = Prompt {
             title: "CMake Install".into(),
-            body: format!("cmake {}\nOptional install prefix", config.args.join(" ")),
+            body: crate::locale::message("cmake {args}\nOptional install prefix", "args", &config.args.join(" ")),
             input: Some(prefix.unwrap_or_default()),
             choices: vec![choice(false).primary(), choice(true), Choice::cancel()],
         };

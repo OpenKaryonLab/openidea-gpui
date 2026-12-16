@@ -123,3 +123,86 @@ fn a_refused_host_undo_gives_cmd_z_back_to_the_editor(cx: &mut TestAppContext) {
     rig.until("the refusal", |cx| a.read_with(cx, |v, _| !v.refactoring()));
     assert_eq!(texts(&rig), ["world\nworld\n", "xworld\n"]);
 }
+
+fn run_edit(rig: &mut Rig, edit: WorkspaceEdit) {
+    let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    let task = rig.cx.update(|_, cx| {
+        backend.call(cx, move |host, w| async move { ops::lsp::apply_workspace_edit(&host, &w, edit).await })
+    });
+    rig.cx.update(|_, cx| cx.spawn(async move |_| drop(task.await)).detach());
+}
+
+fn nothing(path: std::path::PathBuf) -> FileEdit {
+    let at = TextEdit { range: Range::new(Pos::new(0, 0), Pos::new(0, 0)), new_text: String::new() };
+    FileEdit::Edit { path: path.into(), edits: vec![at], version: None }
+}
+
+fn focus_editor(rig: &mut Rig, view: &Entity<DocView>) {
+    let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+    state.update_in(&mut rig.cx, |s, window, cx| s.focus(window, cx));
+}
+
+#[gpui_kit::test]
+fn a_refactoring_that_leaves_the_text_alone_takes_no_undo_step_of_the_editor(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &files(&[("a.txt", "hello\n"), ("b.txt", "hello\n")]));
+    rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
+    open(&mut rig, "a.txt", 1);
+    let a = views(&rig)[0].clone();
+    focus_editor(&mut rig, &a);
+    let p = rig.project();
+    let text = |rig: &Rig| a.read_with(&rig.cx, |v, cx| v.text(cx));
+
+    run_edit(&mut rig, WorkspaceEdit { files: vec![edit(p.join("a.txt"), vec![(0, 0)])], preconditions: Vec::new() });
+    rig.until("the first refactoring", |cx| a.read_with(cx, |v, cx| v.text(cx) == "world\n" && v.refactoring()));
+    rig.cx.simulate_keystrokes(common::UNDO);
+    rig.until("its undo", |cx| a.read_with(cx, |v, cx| v.text(cx) == "hello\n" && !v.refactoring()));
+
+    rig.cx.simulate_keystrokes("x");
+    rig.cx.run_until_parked();
+    assert_eq!(text(&rig), "xhello\n");
+    let other = WorkspaceEdit {
+        files: vec![nothing(p.join("a.txt")), edit(p.join("b.txt"), vec![(0, 0)])],
+        preconditions: Vec::new(),
+    };
+    run_edit(&mut rig, other);
+    rig.until("the second refactoring", |cx| {
+        std::fs::read_to_string(p.join("b.txt")).unwrap() == "world\n" && a.read_with(cx, |v, _| v.refactoring())
+    });
+    rig.cx.simulate_keystrokes(common::UNDO);
+    rig.until("its undo", |cx| {
+        std::fs::read_to_string(p.join("b.txt")).unwrap() == "hello\n" && a.read_with(cx, |v, _| !v.refactoring())
+    });
+    assert_eq!(text(&rig), "xhello\n");
+    rig.cx.simulate_keystrokes(common::UNDO);
+    rig.until("the typing undone", |cx| a.read_with(cx, |v, cx| v.text(cx) == "hello\n"));
+}
+
+#[gpui_kit::test]
+fn a_refactoring_of_a_file_in_two_groups_is_undone_in_both_views(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &files(&[("a.txt", "hello\n")]));
+    rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
+    open(&mut rig, "a.txt", 1);
+    rig.cx.simulate_keystrokes("cmd-\\");
+    let ws = rig.ws.clone();
+    let shown = move |cx: &gpui_kit::VisualTestContext| ws.read_with(cx, |w, cx| w.editors().read(cx).shown());
+    rig.until("two views", |cx| shown(cx).len() == 2);
+    let p = rig.project();
+    run_edit(&mut rig, WorkspaceEdit { files: vec![edit(p.join("a.txt"), vec![(0, 0)])], preconditions: Vec::new() });
+    rig.until("both views changed", |cx| shown(cx).iter().all(|v| v.read_with(cx, |v, cx| v.text(cx) == "world\n")));
+    rig.until("the host to announce it", |cx| shown(cx).iter().all(|v| v.read_with(cx, |v, _| v.refactoring())));
+    let first = shown(&rig.cx)[0].clone();
+    focus_editor(&mut rig, &first);
+    rig.cx.simulate_keystrokes(common::UNDO);
+    rig.until("both views restored", |cx| shown(cx).iter().all(|v| v.read_with(cx, |v, cx| v.text(cx) == "hello\n")));
+    // The host's answer ends the pause of every view's history; a letter typed before it would not be recorded.
+    rig.until("the pause to end", |cx| shown(cx).iter().all(|v| v.read_with(cx, |v, _| !v.refactoring())));
+    rig.cx.simulate_keystrokes("x");
+    rig.until("the typing in both", |cx| shown(cx).iter().all(|v| v.read_with(cx, |v, cx| v.text(cx) == "xhello\n")));
+    rig.until("the typing synced", |cx| {
+        shown(cx).iter().all(|v| v.read_with(cx, |v, cx| v.sync_state(v.state.read(cx).text().len()) == Some(true)))
+    });
+    rig.cx.simulate_keystrokes(common::UNDO);
+    rig.until("only the typing undone", |cx| {
+        shown(cx).iter().all(|v| v.read_with(cx, |v, cx| v.text(cx) == "hello\n"))
+    });
+}

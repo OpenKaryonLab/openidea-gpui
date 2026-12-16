@@ -1365,6 +1365,24 @@ fn cmd_f_on_a_reused_find_bar_focuses_it_instead_of_typing_into_the_program(cx: 
     rig.cx.update(|_, cx| run.update(cx, |r, cx| r.stop(0, cx)));
 }
 
+#[gpui_kit::test]
+fn text_sent_to_a_program_arrives_in_the_order_it_was_sent(cx: &mut TestAppContext) {
+    let mut rig = common::rig(cx);
+    rig.trust();
+    let run = run(&rig);
+    start(&mut rig, sh("lines", "echo ready; while read l; do echo \"got $l\"; done"));
+    let r = run.clone();
+    rig.until("the program", |cx| r.read_with(cx, |r, cx| r.ready_tab("test:lines", cx).is_some()));
+    for n in 0..200 {
+        rig.cx.update(|_, cx| run.update(cx, |r, cx| r.send_input(0, format!("{n}\n"), cx)));
+    }
+    wait_text(&mut rig, &run, 0, "got 199");
+    let got: Vec<u32> =
+        text(&rig, &run, 0).lines().filter_map(|l| l.strip_prefix("got ")?.trim().parse().ok()).collect();
+    assert_eq!(got, (0..200).collect::<Vec<_>>());
+    rig.cx.update(|_, cx| run.update(cx, |r, cx| r.stop(0, cx)));
+}
+
 fn confirm_rerun_off(rig: &Rig) {
     let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
     ide_host::ops::project::settings_set(

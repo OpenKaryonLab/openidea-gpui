@@ -500,7 +500,7 @@ impl AgentPanel {
         };
         let prompt = Prompt {
             title: "Delete Automation".into(),
-            body: format!("Delete \u{201c}{name}\u{201d} and its run history?"),
+            body: crate::locale::message("Delete \u{201c}{name}\u{201d} and its run history?", "name", &name),
             input: None,
             choices: vec![Choice::new("Delete", run).danger().primary(), Choice::cancel()],
         };

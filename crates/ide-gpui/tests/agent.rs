@@ -73,6 +73,9 @@ fn a_task_streams_asks_for_approval_reports_a_denial_and_survives_a_reopened_win
     let AgentRig { rig, panel, .. } = a;
     let common::Rig { dir: _dir, ws: closed, cx: _closed } = rig;
     drop((closed, panel));
+    // The old workspace is released, and its project closed, before the project opens again.
+    cx.run_until_parked();
+    cx.update(|_| {});
     let (handle, ws) = cx.update(|cx| {
         gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| Workspace::new(Some(project), window, cx))
@@ -1184,6 +1187,9 @@ fn interrupted_tasks_are_reported_resumed_and_dismissed(cx: &mut TestAppContext)
     let AgentRig { rig, panel, .. } = a;
     let common::Rig { dir: _dir, ws: closed, cx: _closed } = rig;
     drop((closed, panel));
+    // The old workspace is released, and its project closed, before the project opens again.
+    cx.run_until_parked();
+    cx.update(|_| {});
     let (handle, ws) = cx.update(|cx| {
         gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| Workspace::new(Some(project), window, cx))
@@ -1900,22 +1906,20 @@ fn memory_is_listed_set_off_added_promoted_and_deleted(cx: &mut TestAppContext) 
     use ide_core::settings::{AgentMemoryMode, AutoMemoryMode};
     use ide_gpui::agent::memory::entry_key;
     let mut a = agent_rig(cx, &[("AGENTS.md", b"Use tabs.\n")], false);
-    // Claude Code keeps this project's learned notes under the home folder; the test's project has its own folder.
-    let home = dirs::home_dir().expect("a home folder");
+    // Claude Code keeps this project's learned notes under the home folder; the rig's home is its own.
+    let home = a.rig.dir.path().join("home");
     let project = a.rig.project().to_path_buf();
-    let escaped: String =
-        project.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    // The folder the host knows the project by (macOS puts the temp folder behind a symlink).
+    let escaped: String = dunce::canonicalize(&project)
+        .unwrap()
+        .to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
     let store = home.join(".claude/projects").join(escaped);
     std::fs::create_dir_all(store.join("memory")).unwrap();
     std::fs::write(store.join("memory/build.md"), "Run the build with make.\n").unwrap();
     std::fs::write(store.join("memory/stale.md"), "An old note.\n").unwrap();
-    struct Cleanup(std::path::PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            std::fs::remove_dir_all(&self.0).ok();
-        }
-    }
-    let _cleanup = Cleanup(store.clone());
     let entries = |a: &AgentRig| -> Vec<AgentMemoryState> {
         a.read(|p, _| {
             p.memory_page
@@ -2225,7 +2229,10 @@ fn automations_start_marked_tasks_and_session_schedules_send_later(cx: &mut Test
     let meta = task.automation.clone().unwrap();
     assert_eq!((meta.automation_id.as_str(), meta.run_number), (auto.id.as_str(), 1));
     a.wait("the run", |p| {
-        p.automation_snapshot.as_ref().and_then(|s| s.as_ref().ok()).is_some_and(|s| s.runs.len() == 1)
+        p.automation_snapshot
+            .as_ref()
+            .and_then(|s| s.as_ref().ok())
+            .is_some_and(|s| s.runs.len() == 1 && s.runs[0].task_id.is_some())
     });
     let run = automations(&a).unwrap().runs[0].clone();
     assert_eq!(run.task_id.as_deref(), Some(task.id.as_str()));
@@ -2303,6 +2310,9 @@ fn quitting_interrupts_a_task_that_has_a_session_schedule(cx: &mut TestAppContex
     let AgentRig { rig, panel, .. } = a;
     let common::Rig { dir: _dir, ws: closed, cx: _closed } = rig;
     drop((closed, panel));
+    // The old workspace is released, and its project closed, before the project opens again.
+    cx.run_until_parked();
+    cx.update(|_| {});
     let (handle, ws) = cx.update(|cx| {
         gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| Workspace::new(Some(project), window, cx))
@@ -2369,6 +2379,22 @@ fn a_second_send_before_the_first_settles_starts_no_second_task(cx: &mut TestApp
     std::thread::sleep(std::time::Duration::from_millis(300));
     a.cx().run_until_parked();
     assert_eq!(panel.read_with(a.cx(), |p, _| p.tasks.len()), 1);
+}
+
+/// A provider list asked for before an agent was added can be answered after the one asked for since; it must not
+/// reset the agent picked for new tasks.
+#[gpui_kit::test]
+fn an_older_provider_list_does_not_reset_the_picked_agent(cx: &mut TestAppContext) {
+    let mut a = agent_rig(cx, &[], false);
+    let picked = a.read(|p, _| p.provider.clone());
+    assert!(picked.is_some());
+    let stale = a.read(|p, _| p.providers_asked);
+    a.update(|p, _, cx| {
+        p.load_providers(cx);
+        p.providers_answered(stale, Vec::new(), cx);
+    });
+    assert_eq!(a.read(|p, _| p.provider.clone()), picked);
+    assert!(a.read(|p, _| !p.providers.is_empty()));
 }
 
 /// Generate Commit Message with Agent: the scripted agent reads the changes in a throwaway task, its reply fills

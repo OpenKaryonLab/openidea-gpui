@@ -755,6 +755,8 @@ impl Workspace {
                         })
                     })
                 }
+                TreeEvent::Created(paths) => this.git_created(paths.clone(), true, window, cx),
+                TreeEvent::Deleted(paths) => this.git_created(paths.clone(), false, window, cx),
                 TreeEvent::CompareFiles(paths) => this.compare_files(paths.clone(), window, cx),
                 TreeEvent::CompareDirectories(left, right) => {
                     let (left, right) = (left.clone(), right.clone());
@@ -781,6 +783,7 @@ impl Workspace {
                     this.new_cargo_crate(workspace.clone(), folder.clone(), window, cx)
                 }
                 TreeEvent::SwiftPackage(operation, path) => this.swift_package(*operation, Some(path.clone()), cx),
+                TreeEvent::SyncRequirements(path) => crate::reqsync::start(this, Some(path.clone()), window, cx),
                 TreeEvent::XcodeContainer { path, delete_derived_data } => {
                     use crate::run::xcode::Operation;
                     let action = if *delete_derived_data { Operation::Delete } else { Operation::Clean };
@@ -979,6 +982,9 @@ impl Workspace {
                 IntelEvent::Show(tool) => this.show_tool(*tool, cx),
                 IntelEvent::QuickFixes(path, pos) => {
                     this.open_file(path.clone(), Some(*pos), window, cx);
+                    if crate::notebook::cell_target(path).is_some() {
+                        return;
+                    }
                     let pos = *pos;
                     this.when_synced(path.clone(), window, cx, move |view, window, cx| {
                         view.update(cx, |v, cx| {
@@ -1051,12 +1057,14 @@ impl Workspace {
                         }
                     }
                     AreaEvent::SwiftPackage(operation, path) => this.swift_package(*operation, Some(path.clone()), cx),
+                    AreaEvent::SyncRequirements(path) => crate::reqsync::start(this, Some(path.clone()), window, cx),
                     AreaEvent::Diff(path) => this.open_diff(path.clone(), cx),
                     AreaEvent::StageHunk(path, start, lines) => {
                         let (path, start, lines) = (path.clone(), *start, *lines);
                         let git = this.git(cx);
                         cx.defer(move |cx| git.update(cx, |g, cx| g.stage_lines(path, start, lines, cx)));
                     }
+                    AreaEvent::Created(path) => this.git_created(vec![path.clone()], true, window, cx),
                     AreaEvent::Changed => this.schedule_session_save(cx),
                     AreaEvent::UndoFileMove(_) => {}
                 }
@@ -1282,7 +1290,7 @@ impl Workspace {
     ) {
         let Some(root) = self.project().map(|p| p.root.clone()) else { return };
         let key = target.key();
-        let title: SharedString = format!("Dependencies: {}", target.name).into();
+        let title: SharedString = crate::locale::message("Dependencies: {name}", "name", &target.name).into();
         let (weak, backend) = (cx.entity().downgrade(), self.backend.clone());
         let view = cx.new(|cx| crate::depanalyzer::DepAnalyzer::new(weak, backend, root, target, window, cx));
         let tab = crate::editor::ViewTab { key, title, icon: "build-dependencies", view: view.into() };
@@ -1321,6 +1329,14 @@ impl Workspace {
 
     pub fn git(&self, cx: &App) -> Entity<Git> {
         self.git_bar.read(cx).git().clone()
+    }
+
+    /// Files the user created or deleted in the IDE: Git adds them or stages the deletion, as the settings say.
+    fn git_created(&self, paths: Vec<PathBuf>, created: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let git = self.git(cx);
+        window.defer(cx, move |window, cx| {
+            git.update(cx, |g, cx| if created { g.created(paths, window, cx) } else { g.deleted(paths, window, cx) })
+        });
     }
 
     /// The side tool window and the bottom one: the split state holds the panel sizes.
@@ -1752,11 +1768,20 @@ impl Workspace {
         self.editors.read(cx).extra(&crate::notebook::tab_key(path)).and_then(|v| v.downcast().ok())
     }
 
+    /// The open notebook at `path`, however the tab was opened (the host's paths are canonical).
+    fn notebook_at(&self, path: &Path, cx: &App) -> Option<Entity<crate::notebook::NotebookView>> {
+        let area = self.editors.read(cx);
+        area.extra_keys()
+            .iter()
+            .filter_map(|key| area.extra(key)?.downcast::<crate::notebook::NotebookView>().ok())
+            .find(|v| v.read(cx).is_at(path))
+    }
+
     /// Opens `path` in the notebook editor: a tab of its cells, whose runs the Jupyter Variables tool window follows.
     pub fn open_notebook(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let key = crate::notebook::tab_key(&path);
         let title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let backend = self.backend.clone();
+        let (backend, intel) = (self.backend.clone(), self.intel.clone());
         let mut made = None;
         let view = self.editors.update(cx, |a, cx| {
             a.open_extra(
@@ -1764,7 +1789,8 @@ impl Workspace {
                 title,
                 "file-jupyter",
                 |cx| {
-                    let view = cx.new(|cx| crate::notebook::NotebookView::new(backend, path.clone(), window, cx));
+                    let view =
+                        cx.new(|cx| crate::notebook::NotebookView::new(backend, intel, path.clone(), window, cx));
                     made = Some(view.clone());
                     view.into()
                 },
@@ -2803,7 +2829,42 @@ impl Workspace {
     }
 
     pub fn open_file(&mut self, path: PathBuf, pos: Option<Pos>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((notebook, cell)) = crate::notebook::cell_target(&path) {
+            return self.open_notebook_cell(notebook, cell, pos, window, cx);
+        }
         self.editors.update(cx, |area, cx| area.open(path, pos, window, cx));
+    }
+
+    /// Opens the notebook of a cell (a definition or a problem in it) and puts the caret in the cell.
+    fn open_notebook_cell(
+        &mut self,
+        notebook: PathBuf,
+        cell: String,
+        pos: Option<Pos>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let open = self.notebook_at(&notebook, cx).map_or_else(|| notebook.clone(), |v| v.read(cx).path.clone());
+        self.open_file(open, None, window, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            for _ in 0..100 {
+                // The tab opens on the next frame and takes the focus; the caret follows once it has.
+                cx.background_executor().timer(Duration::from_millis(50)).await;
+                let revealed = this.update_in(cx, |this, window, cx| {
+                    let Some(view) = this.notebook_at(&notebook, cx).filter(|_| this.notebook_pending.is_none()) else {
+                        return false;
+                    };
+                    let key = crate::notebook::tab_key(&view.read(cx).path);
+                    // Another tab came to the front meanwhile: the caret is not wanted any more.
+                    this.editors.read(cx).front_extra().as_ref() != Some(&key)
+                        || view.update(cx, |v, cx| v.reveal(&cell, pos, window, cx))
+                });
+                if revealed.unwrap_or(true) {
+                    return;
+                }
+            }
+        })
+        .detach();
     }
 
     /// A folder a navigation ended in (a `go.mod` replace target): shown open in the Project tree; one outside the
@@ -3338,10 +3399,11 @@ impl Workspace {
         };
         let prompt = Prompt {
             title: "Rust Test Runner".into(),
-            body: format!(
-                "Gutter test runs and Rerun Failed use {} in this project. cargo nextest run needs cargo-nextest \
+            body: crate::locale::message(
+                "Gutter test runs and Rerun Failed use {runner} in this project. cargo nextest run needs cargo-nextest \
                  (cargo install cargo-nextest); doctests always run with cargo test.",
-                if nextest { "cargo nextest run" } else { "cargo test" }
+                "runner",
+                if nextest { "cargo nextest run" } else { "cargo test" },
             ),
             input: None,
             choices: vec![
@@ -3380,11 +3442,16 @@ impl Workspace {
         let on_save = !rust.check_on_save;
         let prompt = Prompt {
             title: "Rust External Linter".into(),
-            body: format!(
-                "rust-analyzer shows the warnings of {} in this project{}, and their suggested fixes \
-                 under Show Context Actions. Extra arguments go after the command, for example -- -W clippy::pedantic.",
+            body: crate::locale::message(
+                if rust.check_on_save {
+                    "rust-analyzer shows the warnings of {tool} in this project each time a file is saved, and their suggested fixes \
+                     under Show Context Actions. Extra arguments go after the command, for example -- -W clippy::pedantic."
+                } else {
+                    "rust-analyzer shows the warnings of {tool} in this project; it does not run on save, and their suggested fixes \
+                     under Show Context Actions. Extra arguments go after the command, for example -- -W clippy::pedantic."
+                },
+                "tool",
                 if clippy { "cargo clippy" } else { "cargo check" },
-                if rust.check_on_save { " each time a file is saved" } else { "; it does not run on save" },
             ),
             input: Some(rust.check_args.clone()),
             choices: vec![
@@ -4193,7 +4260,15 @@ impl Workspace {
         }
         // A query console closes with its project and keeps no file: its SQL would go without a word.
         let prompt = Prompt {
-            title: format!("Close {consoles} query console{} with SQL?", if consoles == 1 { "" } else { "s" }),
+            title: crate::locale::message(
+                if consoles == 1 {
+                    "Close {count} query console with SQL?"
+                } else {
+                    "Close {count} query consoles with SQL?"
+                },
+                "count",
+                &consoles.to_string(),
+            ),
             body: "The SQL typed in them is lost when another project opens.".into(),
             input: None,
             choices: vec![
@@ -4376,10 +4451,14 @@ impl Workspace {
         );
         let n = found.len();
         let prompt = Prompt {
-            title: format!(
-                "Unsaved changes of {n} file{} {} recovered",
-                if n == 1 { "" } else { "s" },
-                if n == 1 { "was" } else { "were" }
+            title: crate::locale::message(
+                if n == 1 {
+                    "Unsaved changes of {count} file was recovered"
+                } else {
+                    "Unsaved changes of {count} files were recovered"
+                },
+                "count",
+                &n.to_string(),
             ),
             body: "Restore them as unsaved edits, or discard them. Closing this keeps them for the next start.".into(),
             input: None,
@@ -4674,7 +4753,10 @@ impl Workspace {
                     let me = cx.weak_entity();
                     let consent = crate::plugins::consent_for(&preview);
                     let prompt = Prompt {
-                        title: format!("Install {} {}?", preview.name, preview.version),
+                        title: crate::locale::messages(
+                            "Install {name} {version}?",
+                            &[("name", &preview.name), ("version", &preview.version)],
+                        ),
                         body: crate::plugins::consent_text(&preview),
                         input: None,
                         choices: vec![
@@ -5477,6 +5559,9 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &crate::gototest::CreateTest, window, cx| {
                 crate::gototest::run(this, true, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &crate::kotlin_replace::ReplaceDeprecatedUsages, window, cx| {
+                crate::kotlin_replace::run(this, window, cx)
             }))
             .on_action(cx.listener(|this, _: &ReopenClosedTab, window, cx| {
                 this.editors.update(cx, |a, cx| a.reopen_closed(window, cx))

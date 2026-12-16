@@ -428,21 +428,26 @@ impl Render for Overlay {
                 .text_color(p.fg)
                 .on_hover(cx.listener(move |this, hover: &bool, _, cx| this.hover_balloon(id, *hover, cx)))
                 .child(
-                    div().flex().flex_row().gap_2().child(div().flex_1().min_w_0().child(e.text.clone())).child(
-                        div()
-                            .id(("balloon-close", id as usize))
-                            .debug_selector(move || format!("balloon-close-{id}"))
-                            .size(px(18.))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(3.))
-                            .cursor_pointer()
-                            .hover(|d| d.bg(p.hover))
-                            .child("\u{00d7}")
-                            .on_click(cx.listener(move |this, _, _, cx| this.dismiss_balloon(id, cx))),
-                    ),
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap_2()
+                        .child(div().flex_1().min_w_0().child(crate::locale::text(&e.text)))
+                        .child(
+                            div()
+                                .id(("balloon-close", id as usize))
+                                .debug_selector(move || format!("balloon-close-{id}"))
+                                .size(px(18.))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(3.))
+                                .cursor_pointer()
+                                .hover(|d| d.bg(p.hover))
+                                .child("\u{00d7}")
+                                .on_click(cx.listener(move |this, _, _, cx| this.dismiss_balloon(id, cx))),
+                        ),
                 )
                 .when(!e.actions.is_empty(), |d| d.child(div().flex().flex_row().gap_1().children(actions)))
         };
@@ -481,7 +486,7 @@ impl Render for Overlay {
                                 Level::Warning => p.warning,
                                 Level::Info => p.fg,
                             })
-                            .child(div().flex_1().min_w_0().child(e.text.clone()))
+                            .child(div().flex_1().min_w_0().child(crate::locale::text(&e.text)))
                             .child(div().text_color(p.fg_muted).text_size(metrics::fs_small()).child(e.time.clone()))
                             .child(
                                 div()
@@ -517,20 +522,20 @@ impl Render for Overlay {
                         .flex()
                         .flex_row()
                         .justify_between()
-                        .child(div().font_weight(FontWeight::SEMIBOLD).child("Notifications"))
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child(crate::locale::text("Notifications")))
                         .child(
                             div()
                                 .id("log-clear")
                                 .debug_selector(|| "log-clear".into())
                                 .cursor_pointer()
                                 .text_color(p.fg_muted)
-                                .child("Clear All")
+                                .child(crate::locale::text("Clear All"))
                                 .on_click(cx.listener(|this, _, _, cx| this.clear_log(cx))),
                         ),
                 )
                 .children(rows)
                 .when(self.log.is_empty(), |d| {
-                    d.child(div().px_2().py_1().text_color(p.fg_muted).child("No notifications"))
+                    d.child(div().px_2().py_1().text_color(p.fg_muted).child(crate::locale::text("No notifications")))
                 })
         });
         let Some(prompt) = &self.prompt else {

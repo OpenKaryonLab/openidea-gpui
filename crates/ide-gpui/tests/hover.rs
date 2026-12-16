@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::rig_fake;
+use common::{Rig, rig_fake};
 use gpui_kit::{Modifiers, MouseMoveEvent, TestAppContext};
 use std::time::Duration;
 
@@ -36,7 +36,7 @@ fn hover_is_asked_after_half_a_second(cx: &mut TestAppContext) {
     assert_eq!(rig.asked("textDocument/hover"), 1);
 }
 
-fn type_paren_after_setting(cx: &mut TestAppContext, key: &str, value: &str, wait: u64) -> usize {
+fn type_paren_after_setting(cx: &mut TestAppContext, key: &str, value: &str) -> Rig {
     let (mut rig, _) = rig_fake(cx, &[("a.fk", b"run\n")]);
     let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
     ide_host::ops::project::settings_set(
@@ -61,24 +61,32 @@ fn type_paren_after_setting(cx: &mut TestAppContext, key: &str, value: &str, wai
     });
     rig.cx.run_until_parked();
     rig.cx.simulate_input("(");
-    let mut waited = 0;
-    while waited < wait {
-        rig.cx.executor().advance_clock(Duration::from_millis(50));
-        rig.cx.run_until_parked();
-        std::thread::sleep(Duration::from_millis(5));
-        waited += 50;
-    }
-    rig.asked("textDocument/signatureHelp")
+    rig
 }
 
 #[gpui_kit::test]
 fn the_parameter_info_delay_setting_sets_when_the_popup_is_asked(cx: &mut TestAppContext) {
-    assert_eq!(type_paren_after_setting(cx, "editor.completion.parameterInfoDelay", "100", 600), 1);
+    let mut rig = type_paren_after_setting(cx, "editor.completion.parameterInfoDelay", "100");
+    rig.cx.executor().advance_clock(Duration::from_millis(50));
+    rig.cx.run_until_parked();
+    assert_eq!(rig.asked("textDocument/signatureHelp"), 0);
+    let log = rig.dir.path().join("fake_ls.log");
+    rig.until("the signature help request", |cx| {
+        cx.executor().advance_clock(Duration::from_millis(50));
+        std::fs::read_to_string(&log).unwrap_or_default().lines().any(|l| l.starts_with("textDocument/signatureHelp"))
+    });
+    assert_eq!(rig.asked("textDocument/signatureHelp"), 1);
 }
 
 #[gpui_kit::test]
 fn parameter_info_off_asks_nothing_after_a_paren(cx: &mut TestAppContext) {
-    assert_eq!(type_paren_after_setting(cx, "editor.completion.parameterInfo", "false", 1500), 0);
+    let rig = type_paren_after_setting(cx, "editor.completion.parameterInfo", "false");
+    for _ in 0..30 {
+        rig.cx.executor().advance_clock(Duration::from_millis(50));
+        rig.cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(rig.asked("textDocument/signatureHelp"), 0);
 }
 
 #[gpui_kit::test]

@@ -3,6 +3,7 @@
 //! staged in the dialog's [`Draft`] until Apply like every other option; the editor reads the file
 //! again at the next expansion.
 
+use crate::locale::text as tr;
 use crate::settings::{Draft, Opt, PageSpec, Section, groups};
 use crate::templates::{self as t, Live};
 use crate::theme::metrics;
@@ -52,7 +53,7 @@ pub struct LiveTemplatesView {
 impl LiveTemplatesView {
     pub fn new(draft: Entity<Draft>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = |hint: &'static str, window: &mut Window, cx: &mut Context<Self>| {
-            cx.new(|cx| InputState::new(window, cx).placeholder(hint))
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr(hint)))
         };
         let filter = input("Filter templates", window, cx);
         let abbrev = input("Abbreviation", window, cx);
@@ -60,7 +61,7 @@ impl LiveTemplatesView {
         let description = input("Description", window, cx);
         let contexts = input("Contexts: language ids, e.g. rust, or any", window, cx);
         let body = cx.new(|cx| {
-            TextareaState::new(window, cx).auto_grow(3, 12).placeholder("Template text, e.g. println!(\"$END$\");")
+            TextareaState::new(window, cx).auto_grow(3, 12).placeholder(tr("Template text, e.g. println!(\"$END$\");"))
         });
         let mut subs = vec![cx.observe(&draft, |_, _, cx| cx.notify())];
         for state in [&filter, &abbrev, &group, &description, &contexts] {
@@ -265,9 +266,9 @@ impl Render for LiveTemplatesView {
             )
             .child(Textarea::new(&self.body))
             .child(
-                div().text_size(metrics::fs_small()).text_color(muted).child(
+                div().text_size(metrics::fs_small()).text_color(muted).child(tr(
                     "$NAME$ is a variable the expansion asks for; $END$ is where the caret ends; $SELECTION$ is the surrounded text.",
-                ),
+                )),
             );
         let buttons = div()
             .flex()
@@ -276,14 +277,14 @@ impl Render for LiveTemplatesView {
             .gap_2()
             .child(
                 Button::new("live-template-add")
-                    .label("Add")
+                    .label(tr("Add"))
                     .small()
                     .disabled(!filled)
                     .on_click(cx.listener(|this, _, _, cx| this.add(cx))),
             )
             .child(
                 Button::new("live-template-save")
-                    .label("Save Template")
+                    .label(tr("Save Template"))
                     .small()
                     .primary()
                     .disabled(!filled || !has_selection)
@@ -291,21 +292,21 @@ impl Render for LiveTemplatesView {
             )
             .child(
                 Button::new("live-template-delete")
-                    .label("Delete")
+                    .label(tr("Delete"))
                     .small()
                     .disabled(!has_selection)
                     .on_click(cx.listener(|this, _, window, cx| this.delete(window, cx))),
             )
             .child(
                 Button::new("live-template-new")
-                    .label("Clear")
+                    .label(tr("Clear"))
                     .small()
                     .ghost()
                     .on_click(cx.listener(|this, _, window, cx| this.clear(window, cx))),
             )
             .child(
                 Button::new("live-template-restore")
-                    .label("Restore Built-in Templates")
+                    .label(tr("Restore Built-in Templates"))
                     .small()
                     .ghost()
                     .on_click(cx.listener(|this, _, window, cx| this.restore(window, cx))),

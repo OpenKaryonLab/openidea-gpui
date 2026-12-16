@@ -666,7 +666,8 @@ fn gradle_distribution_version(build_dir: &Path, command: &str) -> Option<(u32, 
         Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
     };
     if Path::new(command).file_stem().is_some_and(|name| name == "gradlew") {
-        let properties = std::fs::read_to_string(build_dir.join("gradle/wrapper/gradle-wrapper.properties")).ok()?;
+        let wrapper_dir = build_dir.join(command).parent()?.to_path_buf();
+        let properties = std::fs::read_to_string(wrapper_dir.join("gradle/wrapper/gradle-wrapper.properties")).ok()?;
         let url = properties.lines().find_map(|line| line.trim().strip_prefix("distributionUrl="))?;
         return version(url.rsplit_once("gradle-")?.1.split('-').next()?);
     }
@@ -2478,9 +2479,12 @@ pub fn apply_to_run_configs_in(configs: &mut [RunConfig], root: &Path, fallback:
                 let build_dir = c.cwd.as_ref().map(|p| root.join(p.as_ref())).unwrap_or_else(|| root.to_path_buf());
                 if matches!(c.command.as_str(), "gradle" | "gradle.bat") {
                     c.command = resolve_gradle_command(root, &build_dir, s, false).to_string_lossy().into_owned();
-                } else if matches!(c.command.as_str(), "./gradlew" | "gradlew") {
+                } else if !Path::new(&c.command).is_absolute()
+                    && Path::new(&c.command).file_stem().is_some_and(|name| name == "gradlew")
+                {
                     // The wrapper script of a checkout without its jar: run the unpacked distribution.
-                    let command = resolve_gradle_command(root, &build_dir, s, true);
+                    let wrapper_dir = build_dir.join(Path::new(&c.command).parent().unwrap_or(Path::new("")));
+                    let command = resolve_gradle_command(root, &wrapper_dir, s, true);
                     if !command.file_stem().is_some_and(|name| name == "gradlew") {
                         c.command = command.to_string_lossy().into_owned();
                     }
@@ -2529,6 +2533,16 @@ pub fn apply_to_run_configs_in(configs: &mut [RunConfig], root: &Path, fallback:
                 }
             }
             // JAR Application's default JRE is the project JDK; a chosen JRE is an absolute `java`.
+            "kotlin-file" => {
+                // kotlinc finds its JVM through JAVA_HOME; a value the configuration sets stays.
+                if let Some(jdk) = &jdk {
+                    c.env.entry("JAVA_HOME".into()).or_insert_with(|| jdk.home.to_string_lossy().into_owned());
+                    let java = crate::java::java_executable(&jdk.home);
+                    if c.command == "java" && java.is_file() {
+                        c.command = java.to_string_lossy().into_owned();
+                    }
+                }
+            }
             "jar-application" => {
                 if let Some(jdk) = &jdk
                     && c.command == "java"
@@ -2568,6 +2582,7 @@ pub fn apply_to_run_configs_in(configs: &mut [RunConfig], root: &Path, fallback:
                 if let Some(mvn) = &mvn
                     && (c.detected
                         || generated_maven_goal(c)
+                        || c.id.starts_with("gutter:")
                         || matches!(c.command.as_str(), "mvn" | "mvn.cmd" | "mvn.bat"))
                 {
                     c.command = mvn.to_string_lossy().into_owned();
@@ -3039,6 +3054,17 @@ mod gradle_runtime_tests {
         for command in ["./gradlew", "gradlew.bat"] {
             assert_eq!(gradle_distribution_version(root, command), Some((8, 4)));
         }
+        let nested = root.join("module");
+        std::fs::create_dir_all(nested.join("gradle/wrapper")).unwrap();
+        std::fs::write(
+            nested.join("gradle/wrapper/gradle-wrapper.properties"),
+            "distributionUrl=https\\://services.gradle.org/distributions/gradle-9.0.0-bin.zip\n",
+        )
+        .unwrap();
+        assert_eq!(gradle_distribution_version(&nested, "./gradlew"), Some((9, 0)));
+        std::fs::create_dir_all(nested.join("sub")).unwrap();
+        assert_eq!(gradle_distribution_version(&nested.join("sub"), "../gradlew"), Some((9, 0)));
+        assert_eq!(gradle_distribution_version(&nested, "../gradlew"), Some((8, 4)));
         for layout in ["lib", "libexec/lib"] {
             let home = root.join(layout.replace('/', "-"));
             std::fs::create_dir_all(home.join("bin")).unwrap();
@@ -3377,6 +3403,45 @@ mod maven_linkage_tests {
         configure_gradle_runtime(&mut cfg, root, root, &settings);
         let gradle = &cfg.settings.as_ref().unwrap()["java"]["import"]["gradle"];
         assert_eq!(gradle["java"]["home"], json!(setting_path(root, "/gradle-jdk").unwrap().to_string_lossy()));
+    }
+
+    #[test]
+    fn a_kotlin_file_run_gets_the_project_jdk_and_saving_drops_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let jdk = root.join("jdk21");
+        std::fs::create_dir_all(jdk.join("bin")).unwrap();
+        std::fs::write(jdk.join("bin").join(crate::exe("java")), "").unwrap();
+        std::fs::write(jdk.join("release"), "JAVA_VERSION=\"21.0.1\"\n").unwrap();
+        let mut settings = Settings::default();
+        settings.languages.java.jdk = jdk.to_string_lossy().into_owned();
+        let config = RunConfig {
+            id: "context:file:A.kt:AKt".into(),
+            name: "A.kt".into(),
+            kind: "kotlin-file".into(),
+            command: "java".into(),
+            args: vec!["-cp".into(), "a.jar".into(), "AKt".into()],
+            cwd: None,
+            env: Default::default(),
+            detected: false,
+            is_test: false,
+            debug_adapter: None,
+            allow_parallel: false,
+            extras: Default::default(),
+        };
+        let mut applied = config.clone();
+        apply_to_run_configs(std::slice::from_mut(&mut applied), root, &settings);
+        assert!(applied.env["JAVA_HOME"].ends_with("jdk21"), "{:?}", applied.env);
+        assert!(applied.command.contains("jdk21"), "{}", applied.command);
+
+        let saved = without_derived(&applied, root, &settings);
+        assert!(!saved.env.contains_key("JAVA_HOME"), "{:?}", saved.env);
+        assert_eq!(saved.command, "java");
+
+        let mut own = config;
+        own.env.insert("JAVA_HOME".into(), "/mine".into());
+        apply_to_run_configs(std::slice::from_mut(&mut own), root, &settings);
+        assert_eq!(own.env["JAVA_HOME"], "/mine");
     }
 
     #[test]
@@ -3804,5 +3869,75 @@ mod gradle_jdk_tests {
         };
         apply_to_run_configs_in(std::slice::from_mut(&mut config), p.path(), None, &s);
         assert_eq!(config.command, hash.join("gradle-8.10/bin/gradle").to_string_lossy());
+    }
+
+    #[test]
+    fn a_nested_build_takes_the_local_gradle_and_the_unpacked_distribution_of_its_wrapper() {
+        let p = wrapper_project("8.10", false);
+        let nested = p.path().join("a/b");
+        std::fs::create_dir_all(&nested).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let hash = home.path().join("wrapper/dists/gradle-8.10-bin/abc");
+        std::fs::create_dir_all(hash.join("gradle-8.10/bin")).unwrap();
+        std::fs::write(hash.join("gradle-8.10/bin/gradle"), "").unwrap();
+        std::fs::write(hash.join("gradle-8.10-bin.zip.ok"), "").unwrap();
+        let config = || RunConfig {
+            id: "g".into(),
+            name: "g".into(),
+            kind: "gradle".into(),
+            command: "../../gradlew".into(),
+            args: vec!["test".into()],
+            cwd: Some("a/b".into()),
+            env: Default::default(),
+            detected: false,
+            is_test: true,
+            debug_adapter: None,
+            allow_parallel: false,
+            extras: Default::default(),
+        };
+        let mut s = Settings::default();
+        s.languages.java.gradle.user_home = home.path().to_string_lossy().into_owned();
+        let mut unpacked = config();
+        apply_to_run_configs_in(std::slice::from_mut(&mut unpacked), p.path(), None, &s);
+        assert_eq!(unpacked.command, hash.join("gradle-8.10/bin/gradle").to_string_lossy());
+
+        let local = p.path().join("local-gradle");
+        s.languages.java.gradle.distribution = ide_core::settings::GradleDistribution::Local;
+        s.languages.java.gradle.home = local.to_string_lossy().into_owned();
+        let mut chosen = config();
+        apply_to_run_configs_in(std::slice::from_mut(&mut chosen), p.path(), None, &s);
+        let name = if cfg!(windows) { "gradle.bat" } else { "gradle" };
+        assert_eq!(chosen.command, local.join("bin").join(name).to_string_lossy());
+    }
+
+    #[test]
+    fn a_gutter_maven_run_takes_the_configured_maven_else_keeps_its_wrapper() {
+        let p = tempfile::tempdir().unwrap();
+        let name = if cfg!(windows) { "mvn.cmd" } else { "mvn" };
+        let mvn = p.path().join("maven/bin").join(name);
+        std::fs::create_dir_all(mvn.parent().unwrap()).unwrap();
+        std::fs::write(&mvn, "").unwrap();
+        let config = || RunConfig {
+            id: "gutter:m/src/test/java/ATest.java:adds".into(),
+            name: "Test adds".into(),
+            kind: "maven".into(),
+            command: "../mvnw".into(),
+            args: vec!["test".into()],
+            cwd: Some("m".into()),
+            env: Default::default(),
+            detected: false,
+            is_test: true,
+            debug_adapter: None,
+            allow_parallel: false,
+            extras: Default::default(),
+        };
+        let mut s = Settings::default();
+        let mut plain = config();
+        apply_to_run_configs(std::slice::from_mut(&mut plain), p.path(), &s);
+        assert_eq!(plain.command, "../mvnw");
+        s.languages.java.maven.home = p.path().join("maven").to_string_lossy().into_owned();
+        let mut configured = config();
+        apply_to_run_configs(std::slice::from_mut(&mut configured), p.path(), &s);
+        assert_eq!(configured.command, mvn.to_string_lossy());
     }
 }

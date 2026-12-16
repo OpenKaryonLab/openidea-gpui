@@ -235,6 +235,7 @@ const DEFAULT_ARGUMENTS: [&str; 2] = ["Global", "RandomState"];
 /// The type column's text: every path cut to its last segment and default arguments left out, so
 /// `alloc::vec::Vec<alloc::string::String, alloc::alloc::Global>` reads `Vec<String>`.
 pub fn short_type(full: &str) -> String {
+    let full = msvc_names(full);
     let mut out = String::with_capacity(full.len());
     let mut word = String::new();
     let mut chars = full.chars().peekable();
@@ -254,6 +255,80 @@ pub fn short_type(full: &str) -> String {
         out = out.replace(&format!(", {default}>"), ">").replace(&format!(", {default},"), ",");
     }
     out
+}
+
+/// `text` cut at the commas outside any brackets, the spaces after them dropped.
+fn top_level_split(text: &str) -> Vec<&str> {
+    let (mut depth, mut start, mut parts) = (0i32, 0, Vec::new());
+    for (i, c) in text.char_indices() {
+        match c {
+            '<' | '(' | '[' => depth += 1,
+            '>' | ')' | ']' => depth -= 1,
+            ',' if depth == 0 => {
+                parts.push(text[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(text[start..].trim());
+    parts
+}
+
+/// A type as the MSVC debug info names it (`enum2$<core::option::Option<i32> >`, `ref$<str$>`,
+/// `Vec<i32,alloc::alloc::Global>`) written the way Rust does (`core::option::Option<i32>`, `&str`, `Vec<i32, Global>`).
+fn msvc_names(full: &str) -> String {
+    const MARKERS: [&str; 6] =
+        ["enum2$<", "ref$<", "slice2$<", "str$", "alloc::alloc::Global", "hash::random::RandomState"];
+    const WRAPPERS: [(&str, &str, &str); 9] = [
+        ("enum2$<", "", ""),
+        ("ref$<", "&", ""),
+        ("ref_mut$<", "&mut ", ""),
+        ("ptr_const$<", "*const ", ""),
+        ("ptr_mut$<", "*mut ", ""),
+        ("slice2$<", "[", "]"),
+        ("tuple$<", "(", ")"),
+        ("array$<", "[", "]"),
+        ("dyn$<", "dyn ", ""),
+    ];
+    if !(MARKERS.iter().chain(WRAPPERS.iter().map(|(n, ..)| n)).any(|m| full.contains(m))) {
+        return full.to_string();
+    }
+    let mut text = full.replace("str$", "str").replace(" >", ">");
+    let mut spaced = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        spaced.push(c);
+        if c == ',' && chars.peek().is_some_and(|n| !n.is_whitespace()) {
+            spaced.push(' ');
+        }
+    }
+    text = spaced;
+    for (name, open, close) in WRAPPERS {
+        while let Some(at) = text
+            .match_indices(name)
+            .map(|(i, _)| i)
+            .find(|i| !text[..*i].ends_with(|c: char| c.is_alphanumeric() || c == '_'))
+        {
+            let inner = at + name.len();
+            let mut depth = 1;
+            let end = text[inner..].char_indices().find_map(|(i, c)| {
+                depth += i32::from(c == '<') - i32::from(c == '>');
+                (depth == 0).then_some(inner + i)
+            });
+            let Some(end) = end else { break };
+            let mut body = text[inner..end].to_string();
+            if name == "array$<"
+                && let Some(comma) = body.rfind(", ")
+            {
+                body.replace_range(comma..comma + 2, "; ");
+            } else if name == "dyn$<" {
+                body = top_level_split(&body).join(" + ");
+            }
+            text = format!("{}{open}{body}{close}{}", &text[..at], &text[end + 1..]);
+        }
+    }
+    text
 }
 
 /// Whether a value of type `full` lists key-value pairs as its children (a Rust map's entries are `(K, V)`).
@@ -276,6 +351,41 @@ mod tests {
             "HashMap<String, int>"
         );
         assert_eq!(short_type("core::option::Option<i32>"), "Option<i32>");
+        assert_eq!(short_type("enum2$<core::option::Option<i32> >"), "Option<i32>");
+        assert_eq!(short_type("alloc::vec::Vec<i32,alloc::alloc::Global>"), "Vec<i32>");
+        assert_eq!(
+            short_type("alloc::vec::Vec<enum2$<core::option::Option<i32> >,alloc::alloc::Global>"),
+            "Vec<Option<i32>>"
+        );
+        assert_eq!(
+            short_type("alloc::vec::Vec<enum2$<core::option::Option<ref$<str$> > >,alloc::alloc::Global>"),
+            "Vec<Option<&str>>"
+        );
+        assert_eq!(
+            short_type("enum2$<core::option::Option<enum2$<core::option::Option<i32> > > >"),
+            "Option<Option<i32>>"
+        );
+        assert_eq!(short_type("ref$<slice2$<enum2$<core::option::Option<i32> > > >"), "&[Option<i32>]");
+        assert_eq!(short_type("array$<u8,4>"), "[u8; 4]");
+        assert_eq!(short_type("ref$<array$<alloc::string::String,4> >"), "&[String; 4]");
+        assert_eq!(short_type("ref$<dyn$<core::fmt::Debug> >"), "&dyn Debug");
+        assert_eq!(
+            short_type(
+                "alloc::boxed::Box<dyn$<core::error::Error,core::marker::Send,core::marker::Sync>,alloc::alloc::Global>"
+            ),
+            "Box<dyn Error + Send + Sync>"
+        );
+        assert_eq!(short_type("int[,]"), "int[,]");
+        assert_eq!(short_type("std::vector<std::vector<int> >"), "vector<vector<int> >");
+        assert_eq!(short_type("ref$<str$>"), "&str");
+        assert_eq!(short_type("ref_mut$<slice2$<u8> >"), "&mut [u8]");
+        assert_eq!(short_type("tuple$<alloc::string::String,i32>"), "(String, i32)");
+        assert_eq!(
+            short_type(
+                "std::collections::hash::map::HashMap<alloc::string::String,i32,std::hash::random::RandomState>"
+            ),
+            "HashMap<String, i32>"
+        );
         assert_eq!(short_type("(alloc::string::String, i32)"), "(String, i32)");
         assert_eq!(short_type("&[u8]"), "&[u8]");
         assert_eq!(short_type("int *"), "int *");

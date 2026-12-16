@@ -157,7 +157,7 @@ pub(super) fn pages(cx: &App) -> Vec<PageSpec> {
                     Opt::custom("Attribute ids", &["keyword", "string", "comment", "number"], |_, _, _, cx| {
                         let names = crate::theme::ATTRIBUTES
                             .iter()
-                            .map(|(id, name, _)| format!("{id} ({name})"))
+                            .map(|(id, name, _)| format!("{id} ({})", crate::locale::text(name)))
                             .collect::<Vec<_>>()
                             .join(", ");
                         div().text_color(cx.theme().muted_foreground).child(names).into_any_element()

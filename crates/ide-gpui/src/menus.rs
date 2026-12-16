@@ -175,6 +175,26 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
             PasteFromHistory,
             CopyReference
         );
+        let rust = ws.active_editor(cx).is_some_and(|v| {
+            let v = v.read(cx);
+            v.language == "rust" && !v.read_only
+        });
+        on!(rust, crate::jsonstructs::PasteJsonAsStructs, |this, window, cx| {
+            if let Some(view) = this.active_editor(cx) {
+                let lang = crate::jsonrust::Rust::for_file(&view.read(cx).path);
+                crate::jsonstructs::open(this, view, Box::new(lang), window, cx);
+            }
+        });
+        let go = ws.active_editor(cx).is_some_and(|v| {
+            let v = v.read(cx);
+            v.language == "go" && !v.read_only
+        });
+        on!(go, crate::gojson::JsonToGoStruct, |this, window, cx| {
+            if let Some(view) = this.active_editor(cx) {
+                let lang = crate::gojson::Go::new(&view.read(cx).text(cx));
+                crate::jsonstructs::open(this, view, Box::new(lang), window, cx);
+            }
+        });
     }
     let project = ws.project().map(|p| p.trusted);
     let (run, configured, running) = ws.run_state(cx);
@@ -211,6 +231,9 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
     on!(project.is_some(), crate::npmscripts::ShowNpmScripts, |this, window, cx| {
         this.open_tool(ToolId::NpmScripts, window, cx)
     });
+    on!(project == Some(true), crate::reqsync::SyncRequirements, |this, window, cx| {
+        crate::reqsync::start(this, None, window, cx)
+    });
     on!(project.is_some(), crate::pyconsole::ShowPythonConsole, |this, window, cx| {
         this.open_tool(ToolId::PythonConsole, window, cx)
     });
@@ -223,6 +246,11 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
     on!(ws.project().is_some(), crate::irb::RunIrbConsole, |this, _, cx| crate::irb::open(this, cx));
     on!(ws.active_editor(cx).is_some(), crate::irb::ExecuteSelectionInIrbConsole, |this, _, cx| {
         crate::irb::execute_selection(this, cx)
+    });
+    on!(ws.project().is_some(), crate::evcxr::RunRustConsole, |this, _, cx| crate::evcxr::open(this, cx));
+    on!(ws.project().is_some(), crate::evcxr::RestartRustConsole, |this, _, cx| crate::evcxr::restart(this, cx));
+    on!(ws.active_editor(cx).is_some(), crate::evcxr::ExecuteSelectionInRustConsole, |this, _, cx| {
+        crate::evcxr::execute_selection(this, cx)
     });
     on!(true, crate::lspconsole::ViewLspConsole, |this, window, cx| this.open_tool(ToolId::LspConsole, window, cx));
     on!(true, crate::lspconsole::ToggleTrace, |this, _, cx| {
@@ -491,7 +519,7 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
     });
     on!(in_repo, GitRefresh, |this, _, cx| this.git(cx).update(cx, |g, cx| g.refresh(cx)));
     on!(in_repo, GitFetch, |this, _, cx| this.git(cx).update(cx, |g, cx| g.fetch(cx)));
-    on!(in_repo, GitPull, |this, window, cx| this.sync_dialog().update(cx, |d, cx| d.open_update(window, cx)));
+    on!(in_repo, GitPull, |this, window, cx| this.git(cx).update(cx, |g, cx| g.update_project(window, cx)));
     on!(in_repo, GitPush, |this, window, cx| this.sync_dialog().update(cx, |d, cx| d.open_push(window, cx)));
     on!(in_repo, GitManageRemotes, |this, window, cx| {
         let git = this.git(cx);
@@ -580,6 +608,10 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
         this.go_generate(crate::golang::Scope::File, cx)
     });
     on!(project == Some(true), crate::golint::RunGolangciLint, |this, _, cx| this.golangci_lint(cx));
+    on!(project == Some(true), crate::detekt::RunDetekt, |this, _, cx| this.run_detekt(cx));
+    on!(project == Some(true), crate::detekt::AddToDetektBaseline, |this, window, cx| {
+        this.add_to_detekt_baseline(window, cx)
+    });
     on!(project == Some(true), crate::structural::GoVetProject, |this, window, cx| {
         crate::structural::show(this, crate::structural::Mode::GoVet, window, cx)
     });
@@ -608,6 +640,11 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
     on!(true, crate::viewopts::ZoomIdeOut, |this, window, cx| this.zoom_ide(-1, window, cx));
     on!(true, crate::viewopts::ZoomIdeReset, |this, window, cx| this.zoom_ide(0, window, cx));
     on!(editing, crate::viewopts::ToggleSoftWrap, |this, window, cx| this.toggle_soft_wrap(window, cx));
+    on!(editing, crate::tokeninfo::InspectSemanticToken, |this, _, cx| {
+        if let Some(view) = this.active_editor(cx) {
+            view.update(cx, |v, cx| v.toggle_token_inspector(cx));
+        }
+    });
     on!(editing, crate::viewopts::ToggleWhitespaces, |this, window, cx| this.toggle_whitespaces(window, cx));
     on!(in_repo, crate::viewopts::ToggleInlineBlame, |this, _, cx| this.toggle_inline_blame(cx));
     on!(project.is_some(), crate::viewopts::ToggleCodeVision, |this, _, cx| this.toggle_code_vision(cx));
@@ -679,6 +716,8 @@ fn tools() -> Vec<MenuItem> {
         MenuItem::action("Detach Terminal", DetachTerminal),
         MenuItem::action("Dock Terminal", DockTerminal),
         MenuItem::action("IRB Console", crate::irb::RunIrbConsole),
+        MenuItem::action("Rust Console", crate::evcxr::RunRustConsole),
+        MenuItem::action("Restart Rust Console", crate::evcxr::RestartRustConsole),
         MenuItem::action("Run", ViewRun),
         MenuItem::action("Debug", ViewDebug),
         MenuItem::separator(),
@@ -700,6 +739,7 @@ fn tools() -> Vec<MenuItem> {
         MenuItem::action("Method Separators", crate::rainbow::ToggleMethodSeparators)
             .checked(crate::rainbow::look().separators),
         MenuItem::action("Show Macro Expansion", crate::lsp::ShowMacroExpansion),
+        MenuItem::action("Inspect Semantic Token", crate::tokeninfo::InspectSemanticToken),
         MenuItem::action("Increase Font Size", crate::viewopts::IncreaseFontSize),
         MenuItem::action("Decrease Font Size", crate::viewopts::DecreaseFontSize),
         MenuItem::action("Reset Font Size", crate::viewopts::ResetFontSize),
@@ -902,6 +942,7 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action("Copy Reference", CopyReference),
                 MenuItem::action("Paste", Paste),
                 MenuItem::action("Paste from History\u{2026}", PasteFromHistory),
+                MenuItem::action("Paste JSON as Structs", crate::jsonstructs::PasteJsonAsStructs),
                 MenuItem::action("Select All", SelectAll),
                 MenuItem::separator(),
                 MenuItem::action("Join Lines", JoinLines),
@@ -969,8 +1010,14 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action("Override Methods\u{2026}", crate::memberchooser::OverrideMethods),
                 MenuItem::action("Implement Methods\u{2026}", crate::memberchooser::ImplementMethods),
                 MenuItem::action("Generate\u{2026}", crate::lsp::GenerateCode),
+                MenuItem::action("Generate Missing Actuals\u{2026}", crate::kmpactuals::GenerateMissingActuals),
+                MenuItem::action("Fill Missing Arguments", crate::kotlinfill::FillMissingArguments),
+                MenuItem::action("Fill All Arguments", crate::kotlinfill::FillAllArguments),
+                MenuItem::action("JSON to Go Struct\u{2026}", crate::gojson::JsonToGoStruct),
                 MenuItem::separator(),
                 MenuItem::action("Convert Java File to Kotlin File", crate::lsp::ConvertJavaToKotlin),
+                MenuItem::action("Generate TypeScript Client\u{2026}", crate::tsclient::GenerateTypeScriptClient),
+                MenuItem::action("Replace Deprecated Usages\u{2026}", crate::kotlin_replace::ReplaceDeprecatedUsages),
                 MenuItem::separator(),
                 MenuItem::action("Comment with Line Comment", CommentLine),
                 MenuItem::action("Comment with Block Comment", CommentBlock),
@@ -987,6 +1034,7 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action("Select All Occurrences", SelectAllOccurrences),
                 MenuItem::separator(),
                 MenuItem::action("Inspect Code\u{2026}", crate::inspect::InspectCode),
+                MenuItem::action("Run Detekt", crate::detekt::RunDetekt),
                 MenuItem::action("Locate Duplicates\u{2026}", crate::structural::LocateDuplicates),
                 MenuItem::action("Analyze Java Package Cycles\u{2026}", crate::structural::PackageCycles),
                 MenuItem::action("Data Flow to Here\u{2026}", crate::structural::DataFlowTo),
@@ -994,6 +1042,7 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action("Inspect Current File", crate::inspect::InspectCurrentFile),
                 MenuItem::action("Run Inspection by Name\u{2026}", crate::inspect::RunInspectionByName),
                 MenuItem::action("Rust External Linter\u{2026}", RustExternalLinter),
+                MenuItem::action("Sync Requirements from Imports\u{2026}", crate::reqsync::SyncRequirements),
             ],
         ),
         menu("Run", run),
