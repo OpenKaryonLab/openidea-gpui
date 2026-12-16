@@ -420,6 +420,9 @@ pub struct Workspace {
     session_task: Option<Task<()>>,
     /// Settings › Trusted Locations, while open.
     trust_dialog: Option<Entity<crate::trust::TrustedLocations>>,
+    /// Show Publish Order of a Cargo package, while open.
+    publish_order: Option<Entity<crate::publishorder::PublishOrder>>,
+    publish_restore: Option<FocusHandle>,
     /// Deployment Configuration, Sync with Deployed or a password question.
     deploy_dialog: Option<AnyView>,
     /// Credential prompts of `ssh`, `git` and `svn`, shown while this window is the active one.
@@ -732,6 +735,8 @@ impl Workspace {
                         })
                     })
                 }
+                TreeEvent::Created(paths) => this.git_created(paths.clone(), true, window, cx),
+                TreeEvent::Deleted(paths) => this.git_created(paths.clone(), false, window, cx),
                 TreeEvent::CompareFiles(paths) => this.compare_files(paths.clone(), window, cx),
                 TreeEvent::CompareDirectories(left, right) => {
                     let (left, right) = (left.clone(), right.clone());
@@ -764,7 +769,7 @@ impl Workspace {
                     cx.defer(move |cx| run.update(cx, |r, cx| r.xcode_action_on(action, Some(&path), cx)));
                 }
             }),
-            cx.subscribe(&cargo, |this, _, event: &crate::cargo::CargoEvent, cx| match event {
+            cx.subscribe_in(&cargo, window, |this, _, event: &crate::cargo::CargoEvent, window, cx| match event {
                 crate::cargo::CargoEvent::Run(config) => {
                     let run = this.run_bar.read(cx).run().clone();
                     this.show_tool(ToolId::Run, cx);
@@ -779,6 +784,12 @@ impl Workspace {
                 crate::cargo::CargoEvent::Open(path) => {
                     let path = path.clone();
                     this.intel.update(cx, |i, cx| i.open(path, None, cx));
+                }
+                crate::cargo::CargoEvent::SelectMember => {
+                    this.notify(Level::Info, "Select a workspace member in the Cargo window", cx)
+                }
+                crate::cargo::CargoEvent::PublishOrder(package, plan) => {
+                    this.show_publish_order(package.clone(), (**plan).clone(), window, cx)
                 }
             }),
             cx.subscribe(&gitlab_share, |this, _, event: &crate::gitlab::share::Shared, cx| {
@@ -1012,6 +1023,7 @@ impl Workspace {
                         let git = this.git(cx);
                         cx.defer(move |cx| git.update(cx, |g, cx| g.stage_lines(path, start, lines, cx)));
                     }
+                    AreaEvent::Created(path) => this.git_created(vec![path.clone()], true, window, cx),
                     AreaEvent::Changed => this.schedule_session_save(cx),
                     AreaEvent::UndoFileMove(_) => {}
                 }
@@ -1086,6 +1098,8 @@ impl Workspace {
             stripe_menu: None,
             gear: None,
             trust_dialog: None,
+            publish_order: None,
+            publish_restore: None,
             deploy_dialog: None,
             askpass,
             deploy_restore: None,
@@ -1272,6 +1286,14 @@ impl Workspace {
 
     pub fn git(&self, cx: &App) -> Entity<Git> {
         self.git_bar.read(cx).git().clone()
+    }
+
+    /// Files the user created or deleted in the IDE: Git adds them or stages the deletion, as the settings say.
+    fn git_created(&self, paths: Vec<PathBuf>, created: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let git = self.git(cx);
+        window.defer(cx, move |window, cx| {
+            git.update(cx, |g, cx| if created { g.created(paths, window, cx) } else { g.deleted(paths, window, cx) })
+        });
     }
 
     /// The side tool window and the bottom one: the split state holds the panel sizes.
@@ -2472,6 +2494,18 @@ impl Workspace {
         self.overlay.update(cx, |o, cx| o.ask(prompt, window, cx));
     }
 
+    /// [`Self::run_config`], then `then` once the process ends, with how it ended (none: it never started).
+    pub fn run_config_then(
+        &mut self,
+        config: ide_run::RunConfig,
+        then: impl FnOnce(&mut crate::run::Run, Option<crate::run::Exit>, &mut Context<crate::run::Run>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let run = self.run_bar.read(cx).run().clone();
+        self.show_tool(ToolId::Run, cx);
+        cx.defer(move |cx| run.update(cx, |r, cx| r.start_then(config, then, cx)));
+    }
+
     /// View > Recent Changes: the project's latest Local History events; choosing one opens its history.
     /// Runs `config` in the Run window, as the play icons do.
     pub fn run_config(&mut self, config: ide_run::RunConfig, cx: &mut Context<Self>) {
@@ -2532,6 +2566,9 @@ impl Workspace {
 
     /// A `go mod` / `go work` command on the `go.mod` or `go.work` at `path`; Add Directory asks which one first.
     pub fn go_module(&mut self, op: crate::golang::ModOp, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if op == crate::golang::ModOp::Get {
+            return self.add_go_module(Some(path), window, cx);
+        }
         if op != crate::golang::ModOp::Use {
             let Some(config) = crate::golang::module_command(op, &path, None) else { return };
             if op != crate::golang::ModOp::Tidy {
@@ -2581,6 +2618,21 @@ impl Workspace {
             ],
         };
         self.overlay.update(cx, |o, cx| o.ask(prompt, window, cx));
+    }
+
+    /// Add Go Module…: the dialog that finds a module, picks its version and the `go.mod`, and runs `go get`.
+    pub fn add_go_module(&mut self, from: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(project) = self.project.as_ref() else { return };
+        if !project.trusted {
+            let root = project.root.clone();
+            self.notify(
+                Level::Warning,
+                "Adding a Go module is off in restricted mode. Trust the project to add modules.",
+                cx,
+            );
+            return self.ask_trust(root, window, cx);
+        }
+        crate::goadd::open(self, from, window, cx);
     }
 
     pub fn show_recent_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4044,6 +4096,8 @@ impl Workspace {
                         if let Ok(cargo) = this.panel(ToolId::Cargo).downcast::<crate::cargo::CargoPanel>() {
                             cargo.update(cx, |c, cx| c.project_changed(cx));
                         }
+                        this.publish_order = None;
+                        this.publish_restore = None;
                         this.session_root = Some(root);
                         for file in file.into_iter().chain(std::mem::take(&mut this.pending)) {
                             this.open_file(file, None, window, cx);
@@ -4253,6 +4307,38 @@ impl Workspace {
             .ok();
         })
         .detach();
+    }
+
+    fn show_publish_order(
+        &mut self,
+        package: String,
+        plan: ide_sdk::cargo::PublishPlan,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.publish_restore.is_none() {
+            self.publish_restore = window.focused(cx);
+        }
+        let dialog = cx.new(|cx| crate::publishorder::PublishOrder::new(package, plan, window, cx));
+        cx.subscribe_in(&dialog, window, |this, _, event: &crate::publishorder::PublishEvent, window, cx| {
+            this.publish_order = None;
+            let restore = this.publish_restore.take();
+            match event {
+                crate::publishorder::PublishEvent::Close => {
+                    if let Some(focus) = restore {
+                        window.focus(&focus, cx);
+                    }
+                }
+                crate::publishorder::PublishEvent::Open(path) => {
+                    let path = path.clone();
+                    this.intel.update(cx, |i, cx| i.open(path, None, cx));
+                }
+            }
+            cx.notify();
+        })
+        .detach();
+        self.publish_order = Some(dialog);
+        cx.notify();
     }
 
     /// Settings › Trusted Locations.
@@ -5321,6 +5407,17 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this, _: &crate::scratch::NewScratchFile, window, cx| this.new_scratch_file(window, cx)),
             )
+            .on_action(cx.listener(|this, _: &crate::cargo::ShowPublishOrder, window, cx| {
+                let Ok(cargo) = this.panel(ToolId::Cargo).downcast::<crate::cargo::CargoPanel>() else { return };
+                if !cargo.update(cx, |c, cx| c.show_publish_order(cx)) {
+                    this.show_tool(ToolId::Cargo, cx);
+                    let focus = cargo.read(cx).focus_handle(cx);
+                    window.focus(&focus, cx);
+                    if !cargo.read(cx).publish_pending() {
+                        this.notify(Level::Info, "Select a workspace member in the Cargo window", cx);
+                    }
+                }
+            }))
             .on_action(cx.listener(|this, _: &crate::trust::ManageTrustedLocations, window, cx| {
                 this.manage_trusted_locations(window, cx)
             }));
@@ -5882,6 +5979,7 @@ impl Render for Workspace {
             .child(self.gitlab_snippet.clone())
             .child(self.conflicts.clone())
             .children(self.trust_dialog.clone())
+            .children(self.publish_order.clone())
             .children(self.assistant_popup(cx))
             .child(self.overlay.clone())
             .children(self.trust_question.clone())

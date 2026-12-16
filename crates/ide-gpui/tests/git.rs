@@ -697,7 +697,7 @@ fn an_unticked_staged_rename_is_left_out_whole(cx: &mut TestAppContext) {
     });
     let c = git.read_with(&rig.cx, |g, _| g.changes.iter().find(|c| c.rel_path == "c.txt").unwrap().path.0.clone());
     commit_ticked(&mut rig, &git, vec![c]);
-    wait(&mut rig, &git, "the commit", |g| g.changes.len() == 1);
+    wait(&mut rig, &git, "the commit", |g| own_changes(g) == 1);
     let tree = git_cli(&dir, &["ls-tree", "--name-only", "HEAD"]);
     assert!(tree.contains("a.txt") && tree.contains("c.txt") && !tree.contains("b.txt"), "{tree}");
 }
@@ -2021,4 +2021,629 @@ fn an_automatic_save_after_a_context_checkout_keeps_the_checked_out_file(cx: &mu
     assert!(!ran.get(), "the operation ran after overwriting the file");
     assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "other\n");
     rig.until("the conflict bar", |cx| view.read_with(cx, |v, _| v.is_dirty() && v.conflict.is_some()));
+}
+
+fn confirmation(rig: &Rig, key: &str, value: &str) {
+    let (key, value) = (format!("vcs.confirmation.{key}"), format!("\"{value}\""));
+    set_setting(rig, ide_workspace::settings::SettingsScope::Project, &key, &value);
+}
+
+fn staged(dir: &Path) -> String {
+    git_cli(dir, &["diff", "--cached", "--name-status"])
+}
+
+fn made(rig: &mut Rig, git: &Entity<Git>, paths: &[std::path::PathBuf]) {
+    let paths = paths.to_vec();
+    rig.cx.update(|window, cx| git.update(cx, |g, cx| g.created(paths, window, cx)));
+}
+
+/// The Project view lists a file written after it loaded once its watcher has run.
+fn listed(rig: &mut Rig, tree: &Entity<ide_gpui::tree::Tree>, names: &[&str]) {
+    let tree = tree.clone();
+    rig.until("the Project view listing", |cx| {
+        cx.executor().advance_clock(std::time::Duration::from_millis(300));
+        tree.read_with(cx, |t, _| names.iter().all(|n| t.visible().iter().any(|v| v == n)))
+    });
+}
+
+fn removed(rig: &mut Rig, git: &Entity<Git>, paths: &[std::path::PathBuf]) {
+    let paths = paths.to_vec();
+    rig.cx.update(|window, cx| git.update(cx, |g, cx| g.deleted(paths, window, cx)));
+}
+
+fn question(rig: &Rig) -> (Option<String>, Option<String>) {
+    let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    overlay.read_with(&rig.cx, |o, _| (o.title().map(str::to_owned), o.body().map(str::to_owned)))
+}
+
+/// With one of the two settings changed, the other kind of change must leave the file alone: the changed
+/// one follows the unchanged one, so its staging proves the unchanged one was already over.
+#[gpui_kit::test]
+fn a_new_file_is_left_untracked_by_default(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir) = repo(&mut rig);
+    confirmation(&rig, "onDelete", "silently");
+    std::fs::write(dir.join("new.txt"), "n\n").unwrap();
+    std::fs::remove_file(dir.join("a.txt")).unwrap();
+    made(&mut rig, &git, &[dir.join("new.txt")]);
+    removed(&mut rig, &git, &[dir.join("a.txt")]);
+    wait(&mut rig, &git, "the deletion staged", |_| staged(&dir).contains("a.txt"));
+    assert_eq!(question(&rig).0, None);
+    assert!(git_cli(&dir, &["status", "--porcelain"]).contains("?? new.txt"));
+}
+
+#[gpui_kit::test]
+fn a_deleted_file_is_left_unstaged_by_default(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir) = repo(&mut rig);
+    confirmation(&rig, "onCreate", "silently");
+    std::fs::write(dir.join("new.txt"), "n\n").unwrap();
+    std::fs::remove_file(dir.join("a.txt")).unwrap();
+    removed(&mut rig, &git, &[dir.join("a.txt")]);
+    made(&mut rig, &git, &[dir.join("new.txt")]);
+    wait(&mut rig, &git, "the file added", |_| staged(&dir).contains("new.txt"));
+    assert_eq!(question(&rig).0, None);
+    assert!(!staged(&dir).contains("a.txt"), "{}", staged(&dir));
+}
+
+#[gpui_kit::test]
+fn a_created_file_is_offered_to_git_and_cancel_leaves_it_untracked(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir) = repo(&mut rig);
+    confirmation(&rig, "onCreate", "ask");
+    std::fs::create_dir(dir.join("pkg")).unwrap();
+    std::fs::write(dir.join("pkg/one.txt"), "1\n").unwrap();
+    std::fs::write(dir.join("pkg/two.txt"), "2\n").unwrap();
+    made(&mut rig, &git, &[dir.join("pkg")]);
+    let (_, labels) = asked(&mut rig);
+    assert_eq!(labels, ["Add", "Cancel"]);
+    let (title, body) = question(&rig);
+    assert_eq!(title.as_deref(), Some("Add to Git"));
+    assert!(body.is_some_and(|b| b.contains("2 files")));
+    choose(&mut rig, "Cancel");
+    assert_eq!(staged(&dir), "");
+
+    made(&mut rig, &git, &[dir.join("pkg/one.txt")]);
+    asked(&mut rig);
+    choose(&mut rig, "Add");
+    wait(&mut rig, &git, "the file added", |_| staged(&dir).contains("pkg/one.txt"));
+    assert!(!staged(&dir).contains("two.txt"));
+}
+
+#[gpui_kit::test]
+fn an_ignored_file_is_never_offered_and_a_silent_add_takes_only_the_new_one(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir) = repo(&mut rig);
+    std::fs::write(dir.join(".gitignore"), ".env\n").unwrap();
+    git_cli(&dir, &["add", ".gitignore"]);
+    git_cli(&dir, &["commit", "-m", "ignore"]);
+    std::fs::write(dir.join(".env"), "secret\n").unwrap();
+    std::fs::write(dir.join("new.txt"), "n\n").unwrap();
+    confirmation(&rig, "onCreate", "ask");
+    made(&mut rig, &git, &[dir.join(".env"), dir.join("new.txt")]);
+    asked(&mut rig);
+    assert!(question(&rig).1.is_some_and(|b| b.contains("new.txt") && !b.contains("files")), "{:?}", question(&rig));
+    choose(&mut rig, "Cancel");
+    confirmation(&rig, "onCreate", "silently");
+    made(&mut rig, &git, &[dir.join(".env"), dir.join("new.txt")]);
+    wait(&mut rig, &git, "the new file added", |_| staged(&dir).contains("new.txt"));
+    assert!(!staged(&dir).contains(".env"));
+}
+
+#[gpui_kit::test]
+fn two_quick_creations_are_offered_one_after_the_other(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir) = repo(&mut rig);
+    confirmation(&rig, "onCreate", "ask");
+    std::fs::write(dir.join("one.txt"), "1\n").unwrap();
+    std::fs::write(dir.join("two.txt"), "2\n").unwrap();
+    made(&mut rig, &git, &[dir.join("one.txt")]);
+    made(&mut rig, &git, &[dir.join("two.txt")]);
+    asked(&mut rig);
+    choose(&mut rig, "Add");
+    let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    rig.until("the second question", |cx| overlay.read_with(cx, |o, _| o.is_open()));
+    choose(&mut rig, "Add");
+    wait(&mut rig, &git, "both added", |_| {
+        let added = staged(&dir);
+        added.contains("one.txt") && added.contains("two.txt")
+    });
+}
+
+#[gpui_kit::test]
+fn a_deleted_tracked_file_has_its_deletion_staged_when_asked_or_silently(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir) = repo(&mut rig);
+    std::fs::write(dir.join("b.txt"), "b\n").unwrap();
+    git_cli(&dir, &["add", "b.txt"]);
+    git_cli(&dir, &["commit", "-qm", "b"]);
+    confirmation(&rig, "onDelete", "ask");
+    std::fs::remove_file(dir.join("a.txt")).unwrap();
+    removed(&mut rig, &git, &[dir.join("a.txt")]);
+    let (_, labels) = asked(&mut rig);
+    assert_eq!(labels, ["Stage", "Cancel"]);
+    assert_eq!(question(&rig).0.as_deref(), Some("Stage the Deletion"));
+    choose(&mut rig, "Cancel");
+    assert_eq!(staged(&dir), "");
+
+    confirmation(&rig, "onDelete", "silently");
+    std::fs::remove_file(dir.join("b.txt")).unwrap();
+    removed(&mut rig, &git, &[dir.join("a.txt"), dir.join("b.txt")]);
+    wait(&mut rig, &git, "both deletions staged", |_| staged(&dir).lines().count() == 2);
+    assert!(staged(&dir).lines().all(|l| l.starts_with('D')), "{}", staged(&dir));
+}
+
+#[gpui_kit::test]
+fn the_project_view_stages_what_it_deletes_and_adds_what_it_creates(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir) = repo(&mut rig);
+    std::fs::write(dir.join("b.txt"), "b\n").unwrap();
+    git_cli(&dir, &["add", "b.txt"]);
+    git_cli(&dir, &["commit", "-qm", "b"]);
+    confirmation(&rig, "onDelete", "silently");
+    confirmation(&rig, "onCreate", "silently");
+    let tree = rig.ws.read_with(&rig.cx, |w, _| w.tree().clone());
+    let root = dir.canonicalize().unwrap();
+    listed(&mut rig, &tree, &["a.txt", "b.txt"]);
+    rig.cx.update(|window, cx| {
+        tree.update(cx, |t, cx| {
+            t.select_many(vec![root.join("a.txt"), root.join("b.txt")], cx);
+            t.delete_selected(window, cx);
+        })
+    });
+    asked(&mut rig);
+    choose(&mut rig, "Delete");
+    wait(&mut rig, &git, "both deletions staged", |_| staged(&dir).lines().count() == 2);
+
+    std::fs::create_dir_all(dir.join("a")).unwrap();
+    std::fs::write(dir.join("a/__init__.py"), "").unwrap();
+    rig.cx.update(|window, cx| tree.update(cx, |t, cx| t.new_package(ide_gpui::tree::PackageKind::Python, window, cx)));
+    let input = tree.read_with(&rig.cx, |t, _| t.inline_input()).expect("the name editor");
+    rig.cx.update(|window, cx| input.update(cx, |s, cx| s.set_value("a.b".to_owned(), window, cx)));
+    rig.cx.simulate_keystrokes("enter");
+    wait(&mut rig, &git, "the new init file added", |_| staged(&dir).contains("a/b/__init__.py"));
+    assert!(!staged(&dir).contains("a/__init__.py"), "{}", staged(&dir));
+}
+
+#[gpui_kit::test]
+fn a_new_file_adds_only_itself_and_not_the_untracked_files_around_it(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir) = repo(&mut rig);
+    confirmation(&rig, "onCreate", "silently");
+    std::fs::create_dir(dir.join("folder")).unwrap();
+    std::fs::write(dir.join("folder/other.txt"), "o\n").unwrap();
+    let tree = rig.ws.read_with(&rig.cx, |w, _| w.tree().clone());
+    let root = dir.canonicalize().unwrap();
+    listed(&mut rig, &tree, &["folder"]);
+    rig.cx.update(|window, cx| {
+        tree.update(cx, |t, cx| {
+            t.select(root.join("folder"), cx);
+            t.new_item(false, window, cx);
+        })
+    });
+    let input = tree.read_with(&rig.cx, |t, _| t.inline_input()).expect("the name editor");
+    rig.cx.update(|window, cx| input.update(cx, |s, cx| s.set_value("new.txt".to_owned(), window, cx)));
+    rig.cx.simulate_keystrokes("enter");
+    wait(&mut rig, &git, "the new file added", |_| staged(&dir).contains("folder/new.txt"));
+    assert!(!staged(&dir).contains("other.txt"), "{}", staged(&dir));
+}
+
+fn set_busy(rig: &mut Rig, git: &Entity<Git>, busy: Option<&str>) {
+    rig.cx.update(|_, cx| {
+        git.update(cx, |g, cx| {
+            g.busy = busy.map(str::to_owned);
+            cx.notify();
+        })
+    });
+}
+
+fn idle_for_a_while(rig: &mut Rig) {
+    rig.cx.run_until_parked();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    rig.cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn a_request_made_while_git_is_busy_is_done_after_it(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir) = repo(&mut rig);
+    confirmation(&rig, "onCreate", "silently");
+    std::fs::write(dir.join("new.txt"), "n\n").unwrap();
+    set_busy(&mut rig, &git, Some("Pushing"));
+    made(&mut rig, &git, &[dir.join("new.txt")]);
+    idle_for_a_while(&mut rig);
+    assert!(!staged(&dir).contains("new.txt"), "{}", staged(&dir));
+    assert_eq!(git.read_with(&rig.cx, |g, _| g.busy.clone()).as_deref(), Some("Pushing"));
+    set_busy(&mut rig, &git, None);
+    wait(&mut rig, &git, "the file added", |_| staged(&dir).contains("new.txt"));
+}
+
+#[gpui_kit::test]
+fn a_request_of_the_project_left_is_dropped(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir) = repo(&mut rig);
+    confirmation(&rig, "onCreate", "silently");
+    std::fs::write(dir.join("new.txt"), "n\n").unwrap();
+    set_busy(&mut rig, &git, Some("Pushing"));
+    made(&mut rig, &git, &[dir.join("new.txt")]);
+    idle_for_a_while(&mut rig);
+    let other = rig.dir.path().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_project(other, None, window, cx)));
+    let ws = rig.ws.clone();
+    rig.until("the other project", |cx| {
+        cx.update(|window, _| window.refresh());
+        ws.read_with(cx, |w, _| w.project().is_some_and(|p| p.root.ends_with("other")))
+    });
+    set_busy(&mut rig, &git, None);
+    idle_for_a_while(&mut rig);
+    assert!(!staged(&dir).contains("new.txt"), "{}", staged(&dir));
+}
+
+#[gpui_kit::test]
+fn a_file_that_is_no_longer_new_is_not_staged_later(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir) = repo(&mut rig);
+    confirmation(&rig, "onCreate", "silently");
+    std::fs::write(dir.join("new.txt"), "n\n").unwrap();
+    std::fs::write(dir.join("kept.txt"), "k\n").unwrap();
+    set_busy(&mut rig, &git, Some("Pushing"));
+    made(&mut rig, &git, &[dir.join("new.txt"), dir.join("kept.txt")]);
+    idle_for_a_while(&mut rig);
+    std::fs::remove_file(dir.join("new.txt")).unwrap();
+    set_busy(&mut rig, &git, None);
+    wait(&mut rig, &git, "the other file added", |_| staged(&dir).contains("kept.txt"));
+    assert!(git.read_with(&rig.cx, |g, _| g.output.is_empty()));
+}
+
+#[gpui_kit::test]
+fn a_file_in_a_new_folder_is_added_alone(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir) = repo(&mut rig);
+    confirmation(&rig, "onCreate", "silently");
+    std::fs::create_dir(dir.join("newdir")).unwrap();
+    std::fs::write(dir.join("newdir/a.txt"), "a\n").unwrap();
+    std::fs::write(dir.join("newdir/b.txt"), "b\n").unwrap();
+    made(&mut rig, &git, &[dir.join("newdir/a.txt")]);
+    wait(&mut rig, &git, "the file added", |_| staged(&dir).contains("newdir/a.txt"));
+    assert!(!staged(&dir).contains("b.txt"), "{}", staged(&dir));
+}
+
+#[gpui_kit::test]
+fn save_as_adds_the_new_file_to_git(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir) = repo(&mut rig);
+    confirmation(&rig, "onCreate", "silently");
+    let ws = rig.ws.clone();
+    rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_file(dir.join("a.txt"), None, window, cx)));
+    rig.until("the editor", |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some()));
+    let view = ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+    rig.cx.update(|_, cx| view.update(cx, |v, cx| v.write_as(dir.join("copy.txt"), cx)));
+    wait(&mut rig, &git, "the copy added", |_| staged(&dir).contains("copy.txt"));
+}
+
+/// The actions of the notice a patch saved to a file leaves, with `after` as the project's setting.
+fn patch_notice_actions(cx: &mut TestAppContext, after: Option<&str>) -> Vec<&'static str> {
+    let mut rig = rig(cx);
+    let (git, dir, _panel) = linear(&mut rig);
+    if let Some(after) = after {
+        confirmation(&rig, "onPatchCreated", after);
+    }
+    let c = id_of(&dir, "c");
+    let out = dir.join("out").join("c.patch");
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.create_patch(vec![c.clone()], Some(out.clone()), cx)));
+    wait(&mut rig, &git, "the patch", |_| out.exists());
+    rig.cx.run_until_parked();
+    let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    overlay.read_with(&rig.cx, |o, _| {
+        let saved = o.log().iter().find(|e| e.text == "Patch saved to c.patch").expect("the notice");
+        saved.actions.iter().map(|a| a.0).collect()
+    })
+}
+
+#[gpui_kit::test]
+fn a_saved_patch_only_says_so_by_default(cx: &mut TestAppContext) {
+    assert!(patch_notice_actions(cx, None).is_empty());
+}
+
+#[gpui_kit::test]
+fn a_saved_patch_offers_the_file_manager_when_asked(cx: &mut TestAppContext) {
+    assert_eq!(patch_notice_actions(cx, Some("ask")), ["Finder"]);
+}
+
+fn commit_all(dir: &Path, message: &str) -> String {
+    git_cli(dir, &["add", "-A"]);
+    git_cli(dir, &["commit", "-qm", message]);
+    git_cli(dir, &["rev-parse", "HEAD"]).trim().to_owned()
+}
+
+fn edit_a(dir: &Path, line: &str) {
+    let text: String = (1..=40).map(|i| if i == 5 { format!("{line}\n") } else { format!("line {i}\n") }).collect();
+    std::fs::write(dir.join("a.txt"), text).unwrap();
+}
+
+/// The commit to pick conflicts in a.txt and adds s.txt; b.txt has a local change made before the pick.
+fn pick_setup(rig: &mut Rig) -> (Entity<Git>, std::path::PathBuf, String) {
+    let (git, dir) = repo(rig);
+    std::fs::write(dir.join("b.txt"), "b\n").unwrap();
+    commit_all(&dir, "add b");
+    let base = git_cli(&dir, &["branch", "--show-current"]).trim().to_owned();
+    git_cli(&dir, &["checkout", "-q", "-b", "side"]);
+    edit_a(&dir, "from side");
+    std::fs::write(dir.join("s.txt"), "s\n").unwrap();
+    let side = commit_all(&dir, "side edit");
+    git_cli(&dir, &["checkout", "-q", &base]);
+    edit_a(&dir, "from main");
+    commit_all(&dir, "main edit");
+    std::fs::write(dir.join("b.txt"), "b local\n").unwrap();
+    refresh(rig, &git);
+    show_log(rig, &git, false);
+    wait(rig, &git, "the log and the local change", |g| g.log.iter().any(|c| c.id == side) && !g.changes.is_empty());
+    (git, dir, side)
+}
+
+/// The changes without the project's own `.openidea` files, which saving the changelists creates.
+fn own_changes(g: &Git) -> usize {
+    g.changes.iter().filter(|c| !c.rel_path.starts_with(".openidea/")).count()
+}
+
+fn lists_of(git: &Entity<Git>, rig: &Rig) -> Vec<(String, Vec<String>)> {
+    git.read_with(&rig.cx, |g, _| {
+        let files: Vec<&str> =
+            g.changes.iter().map(|c| c.rel_path.as_str()).filter(|p| !p.starts_with(".openidea/")).collect();
+        g.lists
+            .lists
+            .iter()
+            .map(|l| {
+                let mut own: Vec<String> = files
+                    .iter()
+                    .filter(|f| ide_gpui::git::list_of(&g.lists, f) == l.id)
+                    .map(|f| f.to_string())
+                    .collect();
+                own.sort();
+                (l.name.clone(), own)
+            })
+            .collect()
+    })
+}
+
+/// Two refreshes in a row: at least one of them started after everything before the call.
+fn settle(rig: &mut Rig, git: &Entity<Git>) {
+    let rev = git.read_with(&rig.cx, |g, _| g.revision);
+    refresh(rig, git);
+    refresh(rig, git);
+    wait(rig, git, "a refresh after the failure", |g| g.revision >= rev + 2);
+}
+
+fn automatic_lists(rig: &Rig, scope: ide_workspace::settings::SettingsScope) {
+    set_setting(rig, scope, "vcs.createChangelistsAutomatically", "true");
+}
+
+#[gpui_kit::test]
+fn a_conflicting_cherry_pick_puts_its_changes_in_a_list_named_after_the_commit(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir, side) = pick_setup(&mut rig);
+    automatic_lists(&rig, ide_workspace::settings::SettingsScope::Global);
+    let active = git.read_with(&rig.cx, |g, _| g.lists.active.clone());
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.cherry_pick(vec![side], cx)));
+    wait(&mut rig, &git, "the new list", |g| g.lists.lists.len() == 2);
+    wait(&mut rig, &git, "the conflict", |g| g.changes.iter().any(|c| c.rel_path == "a.txt"));
+    assert!(dir.join("s.txt").exists());
+    let lists = lists_of(&git, &rig);
+    assert_eq!(lists[1], ("side edit".to_owned(), vec!["a.txt".to_owned(), "s.txt".to_owned()]), "{lists:?}");
+    assert_eq!(lists[0].1, vec!["b.txt".to_owned()], "{lists:?}");
+    assert_eq!(git.read_with(&rig.cx, |g, _| g.lists.active.clone()), active);
+}
+
+#[gpui_kit::test]
+fn a_conflicting_revert_puts_its_changes_in_a_list_named_after_the_commit(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir) = repo(&mut rig);
+    std::fs::write(dir.join("b.txt"), "b\n").unwrap();
+    commit_all(&dir, "add b");
+    edit_a(&dir, "from x");
+    std::fs::write(dir.join("s.txt"), "s\n").unwrap();
+    let x = commit_all(&dir, "x edit");
+    edit_a(&dir, "from y");
+    commit_all(&dir, "y edit");
+    std::fs::write(dir.join("b.txt"), "b local\n").unwrap();
+    refresh(&mut rig, &git);
+    show_log(&mut rig, &git, false);
+    wait(&mut rig, &git, "the log and the local change", |g| g.log.iter().any(|c| c.id == x) && !g.changes.is_empty());
+    automatic_lists(&rig, ide_workspace::settings::SettingsScope::Global);
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.revert_commits(vec![x], cx)));
+    wait(&mut rig, &git, "the new list", |g| g.lists.lists.len() == 2);
+    wait(&mut rig, &git, "the conflict", |g| g.changes.iter().any(|c| c.rel_path == "a.txt"));
+    let lists = lists_of(&git, &rig);
+    assert_eq!(lists[1], ("x edit".to_owned(), vec!["a.txt".to_owned(), "s.txt".to_owned()]), "{lists:?}");
+    assert_eq!(lists[0].1, vec!["b.txt".to_owned()], "{lists:?}");
+}
+
+#[gpui_kit::test]
+fn a_conflicting_cherry_pick_adds_no_list_while_the_option_is_off(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, _dir, side) = pick_setup(&mut rig);
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.cherry_pick(vec![side], cx)));
+    wait(&mut rig, &git, "the failure", |g| !g.output.is_empty());
+    settle(&mut rig, &git);
+    wait(&mut rig, &git, "the conflict", |g| g.changes.iter().any(|c| c.rel_path == "a.txt"));
+    assert_eq!(lists_of(&git, &rig).len(), 1, "{:?}", lists_of(&git, &rig));
+}
+
+#[gpui_kit::test]
+fn a_refused_cherry_pick_adds_no_list(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir) = repo(&mut rig);
+    let base = git_cli(&dir, &["branch", "--show-current"]).trim().to_owned();
+    git_cli(&dir, &["checkout", "-q", "-b", "side"]);
+    let text: String =
+        (1..=40).map(|i| if i == 30 { "from side\n".to_owned() } else { format!("line {i}\n") }).collect();
+    std::fs::write(dir.join("a.txt"), text).unwrap();
+    let side = commit_all(&dir, "side edit");
+    git_cli(&dir, &["checkout", "-q", &base]);
+    refresh(&mut rig, &git);
+    show_log(&mut rig, &git, false);
+    wait(&mut rig, &git, "the log", |g| g.log.iter().any(|c| c.id == side));
+    automatic_lists(&rig, ide_workspace::settings::SettingsScope::Project);
+    // the pick starts before any refresh has seen the file
+    edit_a(&dir, "local");
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.cherry_pick(vec![side], cx)));
+    wait(&mut rig, &git, "the refusal", |g| !g.output.is_empty());
+    settle(&mut rig, &git);
+    wait(&mut rig, &git, "the refreshed tree", |g| g.changes.iter().any(|c| c.rel_path == "a.txt"));
+    assert_eq!(lists_of(&git, &rig).len(), 1, "{:?}", lists_of(&git, &rig));
+}
+
+#[gpui_kit::test]
+fn the_project_setting_turns_automatic_changelists_on(cx: &mut TestAppContext) {
+    use ide_workspace::settings::SettingsScope::{Global, Project};
+    let mut rig = rig(cx);
+    let (git, _dir, side) = pick_setup(&mut rig);
+    set_setting(&rig, Global, "vcs.createChangelistsAutomatically", "false");
+    automatic_lists(&rig, Project);
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.cherry_pick(vec![side], cx)));
+    wait(&mut rig, &git, "the new list", |g| g.lists.lists.iter().any(|l| l.name == "side edit"));
+}
+
+#[gpui_kit::test]
+fn a_pick_of_several_commits_names_the_list_after_the_operation(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir, side) = pick_setup(&mut rig);
+    git_cli(&dir, &["checkout", "-q", "side"]);
+    std::fs::write(dir.join("t.txt"), "t\n").unwrap();
+    git_cli(&dir, &["add", "t.txt"]);
+    git_cli(&dir, &["commit", "-qm", "side two"]);
+    let two = git_cli(&dir, &["rev-parse", "HEAD"]).trim().to_owned();
+    git_cli(&dir, &["checkout", "-q", "-"]);
+    show_log(&mut rig, &git, false);
+    wait(&mut rig, &git, "both commits", |g| g.log.iter().any(|c| c.id == two) && g.log.iter().any(|c| c.id == side));
+    automatic_lists(&rig, ide_workspace::settings::SettingsScope::Global);
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.cherry_pick(vec![side, two], cx)));
+    wait(&mut rig, &git, "the new list", |g| g.lists.lists.len() == 2);
+    assert_eq!(lists_of(&git, &rig)[1].0, "Cherry-pick");
+}
+
+#[gpui_kit::test]
+fn an_existing_list_of_that_name_is_reused_and_kept(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir, side) = pick_setup(&mut rig);
+    automatic_lists(&rig, ide_workspace::settings::SettingsScope::Global);
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.edit_lists(|s| _ = ide_gpui::git::add_list(s, "side edit"), cx)));
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.cherry_pick(vec![side], cx)));
+    wait(&mut rig, &git, "the files in the list", |g| {
+        g.changes.iter().any(|c| c.rel_path == "s.txt") && g.lists.files.contains_key("s.txt")
+    });
+    let lists = lists_of(&git, &rig);
+    assert_eq!(lists.len(), 2, "{lists:?}");
+    assert_eq!(lists[1], ("side edit".to_owned(), vec!["a.txt".to_owned(), "s.txt".to_owned()]), "{lists:?}");
+    git_cli(&dir, &["cherry-pick", "--abort"]);
+    settle(&mut rig, &git);
+    wait(&mut rig, &git, "the abort", |g| own_changes(g) == 1);
+    assert_eq!(lists_of(&git, &rig).len(), 2, "a list that existed stays");
+}
+
+#[gpui_kit::test]
+fn the_automatic_list_goes_away_when_the_pick_is_aborted(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir, side) = pick_setup(&mut rig);
+    automatic_lists(&rig, ide_workspace::settings::SettingsScope::Global);
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.cherry_pick(vec![side], cx)));
+    wait(&mut rig, &git, "the new list", |g| g.lists.lists.len() == 2 && g.lists.files.contains_key("s.txt"));
+    git_cli(&dir, &["cherry-pick", "--abort"]);
+    settle(&mut rig, &git);
+    wait(&mut rig, &git, "the list removed", |g| g.lists.lists.len() == 1 && own_changes(g) == 1);
+    assert_eq!(lists_of(&git, &rig)[0].1, vec!["b.txt".to_owned()]);
+}
+
+#[gpui_kit::test]
+fn the_automatic_list_goes_away_when_the_pick_is_committed(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir, side) = pick_setup(&mut rig);
+    automatic_lists(&rig, ide_workspace::settings::SettingsScope::Global);
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.cherry_pick(vec![side], cx)));
+    wait(&mut rig, &git, "the new list", |g| g.lists.lists.len() == 2 && g.lists.files.contains_key("s.txt"));
+    std::fs::write(dir.join("a.txt"), "resolved\n").unwrap();
+    git_cli(&dir, &["add", "a.txt"]);
+    git_cli(&dir, &["-c", "core.editor=true", "cherry-pick", "--continue"]);
+    settle(&mut rig, &git);
+    wait(&mut rig, &git, "the list removed", |g| g.lists.lists.len() == 1 && own_changes(g) == 1);
+}
+
+#[gpui_kit::test]
+fn a_pick_that_stops_without_a_conflict_adds_no_list(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir) = repo(&mut rig);
+    let base = git_cli(&dir, &["branch", "--show-current"]).trim().to_owned();
+    git_cli(&dir, &["checkout", "-q", "-b", "side"]);
+    std::fs::write(dir.join("s.txt"), "s\n").unwrap();
+    let side = commit_all(&dir, "side edit");
+    git_cli(&dir, &["checkout", "-q", &base]);
+    git_cli(&dir, &["config", "commit.gpgsign", "true"]);
+    git_cli(&dir, &["config", "gpg.program", "false"]);
+    refresh(&mut rig, &git);
+    show_log(&mut rig, &git, false);
+    wait(&mut rig, &git, "the log", |g| g.log.iter().any(|c| c.id == side));
+    automatic_lists(&rig, ide_workspace::settings::SettingsScope::Global);
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.cherry_pick(vec![side], cx)));
+    wait(&mut rig, &git, "the failure", |g| !g.output.is_empty());
+    settle(&mut rig, &git);
+    wait(&mut rig, &git, "the pick left waiting", |g| {
+        g.changes.iter().any(|c| c.rel_path == "s.txt") && g.info.as_ref().is_some_and(|i| i.operation.is_some())
+    });
+    assert_eq!(lists_of(&git, &rig).len(), 1, "{:?}", lists_of(&git, &rig));
+}
+
+/// Picks with the option on, lets `touch` change the automatic list while the pick waits, aborts it and
+/// returns the lists once a refresh after the abort has run.
+fn keep_after_abort(
+    cx: &mut TestAppContext,
+    touch: impl FnOnce(&mut ide_vcs::ChangelistState, &str) + 'static,
+) -> Vec<(String, Vec<String>)> {
+    let mut rig = rig(cx);
+    let (git, dir, side) = pick_setup(&mut rig);
+    automatic_lists(&rig, ide_workspace::settings::SettingsScope::Global);
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.cherry_pick(vec![side], cx)));
+    wait(&mut rig, &git, "the new list", |g| g.lists.lists.len() == 2 && g.lists.files.contains_key("s.txt"));
+    let id = git.read_with(&rig.cx, |g, _| g.lists.lists[1].id.clone());
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.edit_lists(|s| touch(s, &id), cx)));
+    git_cli(&dir, &["cherry-pick", "--abort"]);
+    settle(&mut rig, &git);
+    wait(&mut rig, &git, "the abort", |g| own_changes(g) == 1);
+    lists_of(&git, &rig)
+}
+
+#[gpui_kit::test]
+fn an_automatic_list_the_user_made_active_stays(cx: &mut TestAppContext) {
+    let lists = keep_after_abort(cx, |s, id| s.active = id.to_owned());
+    assert_eq!(lists.len(), 2, "{lists:?}");
+}
+
+#[gpui_kit::test]
+fn an_automatic_list_the_user_renamed_stays(cx: &mut TestAppContext) {
+    let lists =
+        keep_after_abort(cx, |s, id| s.lists.iter_mut().filter(|l| l.id == id).for_each(|l| l.name = "mine".into()));
+    assert_eq!(lists.len(), 2, "{lists:?}");
+    assert_eq!(lists[1].0, "mine");
+}
+
+#[gpui_kit::test]
+fn an_automatic_list_with_a_file_still_changed_stays(cx: &mut TestAppContext) {
+    let lists = keep_after_abort(cx, |s, id| ide_gpui::git::move_files(s, &["b.txt".to_owned()], id));
+    assert_eq!(lists.len(), 2, "{lists:?}");
+    assert_eq!(lists[1].1, vec!["b.txt".to_owned()]);
+}
+
+#[gpui_kit::test]
+fn two_quick_list_edits_both_survive_a_refresh(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, _dir) = repo(&mut rig);
+    rig.cx.update(|_, cx| {
+        git.update(cx, |g, cx| {
+            g.edit_lists(|s| _ = ide_gpui::git::add_list(s, "one"), cx);
+            g.edit_lists(|s| _ = ide_gpui::git::add_list(s, "two"), cx);
+        })
+    });
+    settle(&mut rig, &git);
+    let names: Vec<String> = lists_of(&git, &rig).into_iter().map(|l| l.0).collect();
+    assert_eq!(names, ["Changes", "one", "two"]);
 }

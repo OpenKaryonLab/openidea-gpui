@@ -2745,8 +2745,11 @@ impl DocView {
 
     fn on_backend(&mut self, event: &BackendEvent, window: &mut Window, cx: &mut Context<Self>) {
         decor::backend_event(self, event, cx);
-        if let BackendEvent::Ide(IdeEvent::LspRefresh { kind: ide_core::event::LspRefreshKind::InlayHints, .. }) = event
-            && self.path.extension().is_some_and(|e| e == "dart")
+        if let BackendEvent::Ide(IdeEvent::LspRefresh { server, kind: ide_core::event::LspRefreshKind::InlayHints }) =
+            event
+            && (self.path.extension().is_some_and(|e| e == "dart")
+                || ide_host::ops::lsp::lsp_document_servers(&self.backend.host, &self.backend.window, self.doc)
+                    .is_ok_and(|servers| servers.contains(server)))
             && let Some(provider) = self.provider.clone()
         {
             self.hints.lookup_inlay(&provider, &self.state, std::time::Duration::ZERO, 0, cx);
@@ -3963,6 +3966,8 @@ pub enum AreaEvent {
     SwiftPackage(crate::swift::PackageOperation, PathBuf),
     /// Undo in a tab the Project tree's file move `id` left: the tree takes the move back.
     UndoFileMove(u32),
+    /// Save As wrote this file.
+    Created(PathBuf),
 }
 
 impl EventEmitter<AreaEvent> for EditorArea {}
@@ -5186,6 +5191,9 @@ impl EditorArea {
             DocEvent::SavedAs(path) | DocEvent::Converted(path) => {
                 self.remove(view, window, cx);
                 self.open(path.clone(), None, window, cx);
+                if matches!(event, DocEvent::SavedAs(_)) {
+                    cx.emit(AreaEvent::Created(path.clone()));
+                }
             }
             DocEvent::OpenSources { from, to, at } => {
                 self.open(to.clone(), Some(*at), window, cx);

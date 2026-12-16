@@ -248,7 +248,15 @@ impl Repos {
         let roots: Vec<&Path> = self.repos.iter().map(|r| r.root()).collect();
         let found = innermost(&roots, path, true).or_else(|| {
             // Another spelling of the same location (symlinks, /var vs /private/var).
-            let canon = dunce::canonicalize(path).ok()?;
+            // The deepest existing ancestor is canonical: the file itself may be deleted.
+            let mut canon = path.to_path_buf();
+            let mut tail = Vec::new();
+            while dunce::canonicalize(&canon).is_err() {
+                tail.push(canon.file_name()?.to_os_string());
+                canon.pop();
+            }
+            let mut canon = dunce::canonicalize(&canon).ok()?;
+            canon.extend(tail.iter().rev());
             let roots: Vec<PathBuf> =
                 roots.iter().map(|r| dunce::canonicalize(r).unwrap_or_else(|_| r.to_path_buf())).collect();
             innermost(&roots.iter().map(PathBuf::as_path).collect::<Vec<_>>(), &canon, true)
@@ -404,6 +412,23 @@ mod tests {
             assert_eq!(Repos::searched(&root, &dir, &skip), found.contains(&dir), "{}", dir.display());
         }
         assert!(!Repos::searched(&root, &root, &skip), "the project root itself is no nested repository");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_deleted_file_is_found_under_another_spelling_of_the_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = dunce::canonicalize(tmp.path()).unwrap().join("real");
+        git_init(&real);
+        std::fs::write(real.join("a.txt"), "a\n").unwrap();
+        git(&real, &["add", "a.txt"]);
+        git(&real, &["commit", "-qm", "a"]);
+        let link = real.parent().unwrap().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let repos = Repos::discover(&link, &|_| false).unwrap();
+        std::fs::remove_file(real.join("a.txt")).unwrap();
+        assert!(repos.for_path(&real.join("a.txt")).is_some());
+        assert!(repos.for_path(&real.join("sub/gone/b.txt")).is_some());
     }
 
     #[test]

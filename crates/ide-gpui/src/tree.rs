@@ -244,6 +244,10 @@ pub enum TreeEvent {
     /// Where other files use a file: shown in the Find window.
     Usages(String, Vec<(PathBuf, ide_core::Range)>),
     Git(GitCommand, Vec<PathBuf>),
+    /// The user created these files or folders (New, paste): Git may add them.
+    Created(Vec<PathBuf>),
+    /// The user deleted these files or folders: Git may stage the deletion.
+    Deleted(Vec<PathBuf>),
     /// Compare Directories: the left folder and the right one.
     CompareDirectories(PathBuf, PathBuf),
     CompareFiles(Vec<PathBuf>),
@@ -1180,6 +1184,14 @@ impl Tree {
         matches!(self.menu, Some(Pop::Options(_)))
     }
 
+    /// A `go get` ended: the module folders and libraries are read again, also when no manifest changed.
+    pub fn go_modules_changed(&mut self, cx: &mut Context<Self>) {
+        self.load_extras(cx);
+        if self.libs.is_some() {
+            self.load_libs(cx);
+        }
+    }
+
     /// Include the package the user just resolved, even if External Libraries has yet to be expanded.
     pub fn swift_resolved(&mut self, package: PathBuf, cx: &mut Context<Self>) {
         if self.root.as_ref().is_none_or(|r| !package.starts_with(r)) {
@@ -1604,21 +1616,27 @@ impl Tree {
                     ));
                 }
                 if !folder {
-                    return ops::fs::fs_create_file(&host, &w, path);
+                    ops::fs::fs_create_file(&host, &w, path.clone())?;
+                    return Ok(vec![path]);
                 }
                 ops::fs::fs_create_dir(path.clone())?;
+                let mut made = Vec::new();
                 if package == Some(PackageKind::Python) {
-                    for made in path.ancestors().take_while(|p| *p != dir) {
-                        ops::fs::fs_create_file(&host, &w, made.join("__init__.py")).ok();
+                    for level in path.ancestors().take_while(|p| *p != dir) {
+                        let init = level.join("__init__.py");
+                        if ops::fs::fs_create_file(&host, &w, init.clone()).is_ok() {
+                            made.push(init);
+                        }
                     }
                 }
-                Ok(())
+                Ok(made)
             }
         });
-        self.after(task, dir.clone(), window, cx, move |this, window, cx| {
+        self.after_with(task, dir.clone(), window, cx, move |this, created, window, cx| {
             this.open_chain(&dir);
             this.select(path.clone(), cx);
             this.load(dir, window, cx);
+            cx.emit(TreeEvent::Created(created));
             if !folder {
                 cx.emit(TreeEvent::Open(path));
             }
@@ -1667,6 +1685,7 @@ impl Tree {
         let guard =
             t.needs == nf::Needs::Cpp && nf::uses_include_guards(&target_dir, self.root.as_deref().unwrap_or(&dir));
         let files = nf::with_companion(k, &name, &file, text, guard);
+        let created: Vec<PathBuf> = files.iter().map(|(f, _)| target_dir.join(f)).collect();
         let task = self.backend.call(cx, {
             let target_dir = target_dir.clone();
             move |host, w| async move {
@@ -1686,6 +1705,7 @@ impl Tree {
         self.after(task, dir.clone(), window, cx, move |this, window, cx| {
             this.open_chain(&dir);
             this.load(dir, window, cx);
+            cx.emit(TreeEvent::Created(created));
             cx.emit(TreeEvent::Open(path));
         });
     }
@@ -1959,27 +1979,43 @@ impl Tree {
             body: "They move to the trash.".into(),
             input: None,
             choices: vec![
-                Choice::new("Delete", move |_, window, cx| {
-                    this.update(cx, |t, cx| paths.into_iter().for_each(|p| t.delete(p, window, cx)))
-                })
-                .danger(),
+                Choice::new("Delete", move |_, window, cx| this.update(cx, |t, cx| t.delete(paths, window, cx)))
+                    .danger(),
                 Choice::cancel(),
             ],
         };
         self.overlay.update(cx, |o, cx| o.ask(prompt, window, cx));
     }
 
-    fn delete(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(parent) = path.parent().map(Path::to_path_buf) else { return };
+    fn delete(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         let task = self.backend.call(cx, {
-            let path = path.clone();
-            move |host, w| async move { ops::fs::fs_delete(&host, &w, path).await }
+            let paths = paths.clone();
+            move |host, w| async move {
+                let mut gone = Vec::new();
+                let mut failures = Vec::new();
+                for path in paths {
+                    match ops::fs::fs_delete(&host, &w, path.clone()).await {
+                        Ok(()) => gone.push(path),
+                        Err(e) => failures.push(e),
+                    }
+                }
+                Ok((gone, failures))
+            }
         });
         let editors = self.editors.clone();
-        self.after(task, parent.clone(), window, cx, move |this, window, cx| {
-            editors.update(cx, |a, cx| a.forget_under(&path, window, cx));
+        let reload = paths.first().and_then(|p| p.parent()).map(Path::to_path_buf).unwrap_or_default();
+        self.after_with(task, reload, window, cx, move |this, (gone, failures), window, cx| {
             this.selected = None;
-            this.load(parent, window, cx);
+            for path in &gone {
+                editors.update(cx, |a, cx| a.forget_under(path, window, cx));
+            }
+            for parent in paths.iter().filter_map(|p| p.parent()).collect::<std::collections::BTreeSet<_>>() {
+                this.load(parent.to_path_buf(), window, cx);
+            }
+            for e in failures {
+                this.overlay.update(cx, |o, cx| o.notify(Level::Error, e.message, cx));
+            }
+            cx.emit(TreeEvent::Deleted(gone));
         });
     }
 }
@@ -2689,6 +2725,9 @@ impl Tree {
                         }
                     }
                     this.load(dir, window, cx);
+                    if !cut {
+                        cx.emit(TreeEvent::Created(moves.into_iter().map(|(_, to)| to).collect()));
+                    }
                 }
                 Err(e) if e.kind == ide_core::error::ErrorKind::Cancelled => {}
                 Err(e) => {

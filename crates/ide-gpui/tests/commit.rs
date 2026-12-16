@@ -470,6 +470,69 @@ fn the_update_dialog_rebases_and_says_what_it_did(cx: &mut TestAppContext) {
     assert_eq!(notice(&rig).as_deref(), Some("Updated by rebase: 1 commit"));
 }
 
+fn update_project_without_the_dialog(
+    cx: &mut TestAppContext,
+    method: &str,
+    popup: bool,
+) -> (Rig, Entity<Git>, PathBuf) {
+    use ide_workspace::settings::SettingsScope::Project;
+    let mut rig = rig(cx);
+    let (git, dir) = repo(&mut rig);
+    let bare = rig.dir.path().join("remote.git");
+    git_cli(rig.dir.path(), &["init", "--bare", bare.to_str().unwrap()]);
+    git_cli(&dir, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    git_cli(&dir, &["push", "-q", "-u", "origin", "HEAD"]);
+    let other = rig.dir.path().join("other");
+    git_cli(rig.dir.path(), &["clone", "-q", bare.to_str().unwrap(), other.to_str().unwrap()]);
+    for args in [
+        ["config", "user.name", "Other"],
+        ["config", "user.email", "o@example.com"],
+        ["config", "commit.gpgsign", "false"],
+    ] {
+        git_cli(&other, &args);
+    }
+    commit_file(&other, "theirs.txt", "t\n", "theirs");
+    git_cli(&other, &["push", "-q"]);
+    commit_file(&dir, "mine.txt", "m\n", "mine");
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.refresh(cx)));
+    wait(&mut rig, &git, "one commit ahead", |g| g.info.as_ref().is_some_and(|i| i.ahead == 1));
+    let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    for (key, value) in
+        [("vcs.confirmation.showUpdateOptions", "false".to_owned()), ("vcs.git.updateMethod", format!("\"{method}\""))]
+    {
+        ide_host::ops::project::settings_set(&backend.host, &backend.window, Project, key.into(), value).unwrap();
+    }
+    if popup {
+        rig.cx.update(|window, cx| git.update(cx, |g, cx| g.popup_action("git-act-update", window, cx)));
+    } else {
+        focus_workspace(&mut rig);
+        rig.cx.simulate_keystrokes("cmd-t");
+    }
+    rig.until("their commit", |_| dir.join("theirs.txt").exists());
+    wait(&mut rig, &git, "the update", |g| g.info.as_ref().is_some_and(|i| i.behind == 0));
+    assert!(rig.cx.debug_bounds("update-dialog-run").is_none(), "no dialog");
+    (rig, git, dir)
+}
+
+#[gpui_kit::test]
+fn update_project_rebases_without_the_dialog_when_its_options_are_hidden(cx: &mut TestAppContext) {
+    let (rig, _git, dir) = update_project_without_the_dialog(cx, "rebase", false);
+    assert!(git_cli(&dir, &["log", "--merges", "--format=%s"]).trim().is_empty(), "rebased, not merged");
+    assert_eq!(notice(&rig).as_deref(), Some("Updated by rebase: 1 commit"));
+}
+
+#[gpui_kit::test]
+fn update_project_merges_without_the_dialog_when_its_options_are_hidden(cx: &mut TestAppContext) {
+    let (_rig, _git, dir) = update_project_without_the_dialog(cx, "merge", false);
+    assert!(!git_cli(&dir, &["log", "--merges", "--format=%s"]).trim().is_empty(), "merged");
+}
+
+#[gpui_kit::test]
+fn the_branch_popup_updates_without_the_dialog_when_its_options_are_hidden(cx: &mut TestAppContext) {
+    let (_rig, _git, dir) = update_project_without_the_dialog(cx, "merge", true);
+    assert!(!git_cli(&dir, &["log", "--merges", "--format=%s"]).trim().is_empty(), "merged");
+}
+
 #[gpui_kit::test]
 fn cmd_alt_k_commits_the_ticked_files_and_pushes(cx: &mut TestAppContext) {
     let mut rig = rig(cx);
@@ -696,6 +759,34 @@ fn delete_in_the_change_menu_asks_and_removes_the_file(cx: &mut TestAppContext) 
         overlay.update(cx, |o, cx| o.choose("Delete", window, cx))
     });
     wait(&mut rig, &git, "the deletion", |_| !dir.join("a.txt").exists());
+}
+
+#[gpui_kit::test]
+fn delete_in_the_change_menu_stages_the_deletion_when_the_setting_says_so(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir, _panel) = changed(&mut rig);
+    let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    let on = ide_workspace::settings::SettingsScope::Project;
+    ide_host::ops::project::settings_set(
+        &backend.host,
+        &backend.window,
+        on,
+        "vcs.confirmation.onDelete".into(),
+        "\"silently\"".into(),
+    )
+    .unwrap();
+    let at = bounds(&mut rig, "commit-file-a.txt").center();
+    rig.cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+    rig.cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+    let at = bounds(&mut rig, "commit-menu-12").center();
+    rig.cx.simulate_click(at, Modifiers::none());
+    rig.cx.run_until_parked();
+    rig.cx.update(|window, cx| {
+        let overlay = rig.ws.read(cx).overlay().clone();
+        overlay.update(cx, |o, cx| o.choose("Delete", window, cx))
+    });
+    wait(&mut rig, &git, "the deletion", |_| !dir.join("a.txt").exists());
+    rig.until("the deletion staged", |_| git_cli(&dir, &["diff", "--cached", "--name-status"]).starts_with("D\ta.txt"));
 }
 
 #[gpui_kit::test]
