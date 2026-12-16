@@ -77,7 +77,7 @@ fn setting(rig: &Rig, key: &str, value: &str) {
 
 fn runs(bin: &Path, input: &Path) -> usize {
     let log = std::fs::read_to_string(bin.join("args.log")).unwrap_or_default();
-    log.lines().filter(|l| l.starts_with(&format!("--input {}", input.display()))).count()
+    log.lines().filter(|l| l.starts_with(&format!("--input {} ", input.display()))).count()
 }
 
 /// Types into the open file and saves it.
@@ -160,7 +160,10 @@ fn detekt_findings_reach_problems_and_the_baseline_hides_one(cx: &mut TestAppCon
     assert_eq!(found(&rig, &b)[0].range.start, Pos::new(1, 0));
     let args = std::fs::read_to_string(&log).unwrap();
     assert!(args.contains(&format!("--input {}", root(&rig).display())), "{args}");
-    assert!(!args.contains("--baseline"), "a project run without a pinned baseline filters each finding itself: {args}");
+    assert!(
+        !args.contains("--baseline"),
+        "a project run without a pinned baseline filters each finding itself: {args}"
+    );
     assert!(args.contains("--report sarif:") && args.contains("--report txt:"), "{args}");
 
     // Cancel: nothing is written.
