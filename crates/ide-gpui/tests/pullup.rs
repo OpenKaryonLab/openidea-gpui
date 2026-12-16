@@ -60,10 +60,7 @@ fn the_pull_up_card_collects_the_members_and_the_destination_from_clicks(cx: &mu
         "methods pulled up to an interface are only declared there"
     );
     click(&mut rig, "hier-ok");
-    // The host answers on a real worker. Advancing only the test clock can exhaust
-    // the entire wait before that worker gets scheduled.
-    rig.until("Refactor to report that the host has no Java server", |cx| {
-        cx.executor().advance_clock(std::time::Duration::from_millis(50));
+    rig.until_clocked("Refactor to report that the host has no Java server", |cx| {
         view.read_with(cx, |v, _| v.hier.as_ref().is_some_and(|d| d.error.is_some()))
     });
     click(&mut rig, "hier-cancel");
