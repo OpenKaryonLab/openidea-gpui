@@ -141,6 +141,7 @@ pub enum ToolId {
     Actions,
     PullRequests,
     Logcat,
+    LspConsole,
     FlutterProperties,
 }
 
@@ -166,6 +167,7 @@ impl ToolId {
         ToolId::MergeRequests,
         ToolId::Pipelines,
         ToolId::Logcat,
+        ToolId::LspConsole,
         ToolId::FlutterProperties,
         ToolId::Hierarchy,
         ToolId::Gradle,
@@ -214,6 +216,7 @@ impl ToolId {
             ToolId::Cargo => "Cargo",
             ToolId::NpmScripts => "npm Scripts",
             ToolId::Logcat => "Logcat",
+            ToolId::LspConsole => "LSP Console",
             ToolId::FlutterProperties => "Flutter Property Editor",
         }
     }
@@ -277,6 +280,7 @@ impl ToolId {
             ToolId::Cargo => "file-cargo",
             ToolId::NpmScripts => "file-npm",
             ToolId::Logcat => "toolwindow-logcat",
+            ToolId::LspConsole => "toolwindow-logcat",
             ToolId::FlutterProperties => "file-dart",
         }
     }
@@ -318,7 +322,8 @@ impl ToolId {
             | ToolId::Inspection
             | ToolId::Coverage
             | ToolId::FlutterProperties
-            | ToolId::Logcat => None,
+            | ToolId::Logcat
+            | ToolId::LspConsole => None,
         }
     }
 }
@@ -655,6 +660,10 @@ impl Workspace {
                 cx.new(|cx| crate::flutter::properties::Properties::new(editors.clone(), cx)).into(),
             ),
             (ToolId::Logcat, cx.new(|cx| crate::logcat::LogcatPanel::new(window, cx)).into()),
+            (
+                ToolId::LspConsole,
+                cx.new(|cx| crate::lspconsole::LspConsolePanel::new(backend.clone(), &intel, cx)).into(),
+            ),
             (ToolId::Search, search_panel.clone().into()),
             (ToolId::Database, database.clone().into()),
             (ToolId::RemoteHost, remote_host.clone().into()),
@@ -3188,6 +3197,9 @@ impl Workspace {
         }
         *self.slot(tool) = Some(tool);
         self.pinned.insert(tool);
+        if tool == ToolId::LspConsole {
+            self.lsp_console().update(cx, |p, cx| p.reload(cx));
+        }
         self.schedule_session_save(cx);
         cx.notify();
     }
@@ -3431,6 +3443,7 @@ impl Workspace {
                 cx.defer(move |cx| later.update(cx, |p, cx| p.select_first(cx)));
                 panel.read(cx).focus_handle(cx)
             }
+            ToolId::LspConsole => self.lsp_console().read(cx).focus_handle().clone(),
             _ => self.focus.clone(),
         };
         window.focus(&focus, cx);
@@ -3475,6 +3488,9 @@ impl Workspace {
         *slot = if *slot == Some(tool) { None } else { Some(tool) };
         if *slot == Some(tool) {
             self.pinned.insert(tool);
+            if tool == ToolId::LspConsole {
+                self.lsp_console().update(cx, |p, cx| p.reload(cx));
+            }
         } else if self.maximized == Some(tool) {
             self.maximized = None;
         }
@@ -4141,6 +4157,7 @@ impl Workspace {
                         this.tree.update(cx, |t, cx| t.set_root(Some(root.clone()), window, cx));
                         this.bookmarks.update(cx, |b, cx| b.set_root(Some(root.clone()), cx));
                         this.logcat().update(cx, |l, cx| l.set_root(Some(root.clone()), cx));
+                        this.lsp_console().update(cx, |p, cx| p.reset(cx));
                         this.editors.update(cx, |a, cx| a.set_root(Some(root.clone()), cx));
                         this.reset_database(window, cx);
                         let servers = this.deployment_settings();
@@ -5243,6 +5260,10 @@ impl Workspace {
 
     pub fn logcat(&self) -> Entity<crate::logcat::LogcatPanel> {
         self.panel(ToolId::Logcat).downcast().expect("the logcat panel")
+    }
+
+    pub fn lsp_console(&self) -> Entity<crate::lspconsole::LspConsolePanel> {
+        self.panel(ToolId::LspConsole).downcast().expect("the LSP console panel")
     }
 
     pub fn problems(&self) -> Entity<ProblemsPanel> {
