@@ -4,6 +4,7 @@ use crate::godebugtarget::{self as target, Event};
 use crate::prompt::{Choice, Prompt};
 use futures::StreamExt as _;
 use ide_core::remote_settings::{RunTarget, RunTargetKind};
+use std::cell::RefCell;
 
 /// What a debug start of one configuration works with.
 struct Go {
@@ -51,22 +52,32 @@ impl Debugger {
             return self.launch_go_target(Go { config, root, run, target }, false, cx);
         }
         let (answered, declined) = futures::channel::oneshot::channel();
+        let report = Rc::new(RefCell::new(self.report.take()));
         let debugger = cx.entity();
         let prompt = target::first_run(&config, &plain, &target, {
-            let (config, root, run, target) = (config.clone(), root.clone(), run.clone(), target.clone());
+            let (config, root, run, target, report) =
+                (config.clone(), root.clone(), run.clone(), target.clone(), report.clone());
             Choice::new("Debug", move |_, _, cx| {
                 answered.send(()).ok();
                 debugger.update(cx, |d, cx| {
+                    d.report = report.borrow_mut().take();
                     d.go_target.approve(&config, &target);
                     d.launch_go_target(Go { config, root, run, target }, false, cx)
                 })
             })
         });
-        self.ask_go_target(prompt, declined, cx);
+        self.ask_go_target(prompt, declined, report, cx);
     }
 
-    /// Asks `prompt`; `declined` ends without a value when the answer that goes on was not chosen (Cancel, Escape).
-    fn ask_go_target(&self, prompt: Prompt, declined: futures::channel::oneshot::Receiver<()>, cx: &mut Context<Self>) {
+    /// Asks `prompt`, which keeps the agent's `report` until an answer hands it back; `declined` ends without a value
+    /// when the answer that goes on was not chosen (Cancel, Escape), and the report is answered then.
+    fn ask_go_target(
+        &self,
+        prompt: Prompt,
+        declined: futures::channel::oneshot::Receiver<()>,
+        report: Rc<RefCell<Option<DebugReport>>>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(workspace) = self.workspace.clone() else { return };
         let (Some(handle), Ok(overlay)) =
             (Workspace::window_of(&workspace, cx), workspace.read_with(cx, |w, _| w.overlay().clone()))
@@ -75,8 +86,10 @@ impl Debugger {
         };
         cx.spawn(async move |this, cx| {
             handle.update(cx, |_, window, cx| overlay.update(cx, |o, cx| o.ask(prompt, window, cx))).ok();
-            if declined.await.is_err() {
-                this.update(cx, |d, cx| d.go_target_answer(Err("Debugging was cancelled".into()), cx)).ok();
+            if declined.await.is_err()
+                && let Some(report) = report.borrow_mut().take()
+            {
+                this.update(cx, |_, cx| report(Err("Debugging was cancelled".into()), cx)).ok();
             }
         })
         .detach();
@@ -203,6 +216,7 @@ impl Debugger {
                 self.stop_session(id, cx);
                 Err(End::Silent)
             }
+            Err(End::Failed(_)) if cancelled => Err(End::Silent),
             end => end,
         };
         let end = match (end, stop) {
@@ -227,21 +241,27 @@ impl Debugger {
             }
             Err(End::Missing) => {
                 self.starting = false;
-                self.go_target_answer(Err(format!("Delve is not installed on {}", go.target.name)), cx);
                 cx.notify();
                 let (answered, declined) = futures::channel::oneshot::channel();
+                let report = Rc::new(RefCell::new(self.report.take()));
                 let debugger = cx.entity();
                 let prompt = {
                     let target = go.target.clone();
                     target::install_delve(
                         &target,
-                        Choice::new("Install and Debug", move |_, _, cx| {
-                            answered.send(()).ok();
-                            debugger.update(cx, |d, cx| d.launch_go_target(go, true, cx))
+                        Choice::new("Install and Debug", {
+                            let report = report.clone();
+                            move |_, _, cx| {
+                                answered.send(()).ok();
+                                debugger.update(cx, |d, cx| {
+                                    d.report = report.borrow_mut().take();
+                                    d.launch_go_target(go, true, cx)
+                                })
+                            }
                         }),
                     )
                 };
-                self.ask_go_target(prompt, declined, cx);
+                self.ask_go_target(prompt, declined, report, cx);
             }
         }
     }

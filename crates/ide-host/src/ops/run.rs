@@ -492,10 +492,16 @@ async fn start_inner(
         let config = if go_debug { ssh_go_debug_config(host, &project, config)? } else { config };
         let out = on_output.clone();
         let debugpy = container::ide_debugpy(&host.data_dir);
-        return host
+        let info = host
             .remote
             .run(&settings, &project.root, &config, debugpy.as_deref(), sink.clone(), Box::new(move |c| out(c)))
-            .await;
+            .await?;
+        // The window closed while it connected: the run registered after the close stopped the project's runs.
+        if project.closed.is_cancelled() {
+            let _ = host.remote.runs.stop(info.id, Duration::ZERO);
+            return Err(IdeError::cancelled());
+        }
+        return Ok(info);
     }
     let mut config = config;
     let (root, settings, fallback) = settings_for(host, &project, &mut config)?;

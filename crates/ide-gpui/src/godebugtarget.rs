@@ -156,13 +156,9 @@ pub fn run_config(config: &RunConfig, root: &str, install: bool) -> Result<RunCo
         true => crate::launch::go_form_plain(config, root),
         false => config.clone(),
     };
-    if matches!(config.extras.params.get("goKind").map(String::as_str), Some("build" | "run")) {
-        // `go run` hands a `--` to the program: only the one the form inserted before its program arguments goes.
-        let program: Vec<String> =
-            config.extras.params.get("programArgv").and_then(|a| serde_json::from_str(a).ok()).unwrap_or_default();
-        if !program.is_empty() {
-            run.args.remove(run.args.len() - program.len() - 1);
-        }
+    if !config.extras.params.contains_key("goKind") {
+        // The form wrote its own `--` before the program's arguments; a typed command gets one.
+        ide_remote::delve::mark_program(&run.command, &mut run.args);
     }
     ide_remote::delve::delve_command(&run.command, &run.args, "127.0.0.1", 0, false).map_err(|e| e.message)?;
     // The before launch steps ran before Debug started.
@@ -310,16 +306,18 @@ mod tests {
     }
 
     #[test]
-    fn the_separator_of_a_go_form_is_dropped_and_a_typed_one_is_kept() {
+    fn the_separator_before_the_program_arguments_stays_for_the_build_flags_merge() {
         let mut c = go(&["build", "-tags=dbg", "."]);
         c.extras.params =
-            [("goKind", "build"), ("scope", "package"), ("target", "."), ("programArgv", r#"["-port","1"]"#)]
+            [("goKind", "build"), ("scope", "package"), ("target", "."), ("programArgv", r#"["-tags","prod","x.go"]"#)]
                 .into_iter()
                 .map(|(k, v)| (k.to_owned(), v.to_owned()))
                 .collect();
         let run = run_config(&c, "/p", false).unwrap();
-        assert_eq!(run.args, ["run", "-tags=dbg", ".", "-port", "1"]);
-        assert_eq!(run_config(&go(&["run", ".", "--", "-x"]), "/p", false).unwrap().args, ["run", ".", "--", "-x"]);
+        assert_eq!(run.args, ["run", "-tags=dbg", ".", "--", "-tags", "prod", "x.go"]);
+        let typed = |args: &[&str]| run_config(&go(args), "/p", false).unwrap().args;
+        assert_eq!(typed(&["run", ".", "-tags", "prod"]), ["run", ".", "--", "-tags", "prod"]);
+        assert_eq!(typed(&["run", ".", "--", "-x"]), ["run", ".", "--", "--", "-x"], "a typed `--` survives");
     }
 
     #[test]

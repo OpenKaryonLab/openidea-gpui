@@ -1651,7 +1651,7 @@ impl Run {
         }
         // Only what is launched is the debug run; the tab keeps the configuration as it is.
         if let Some(OutputWatch::Delve(w)) = &job.watch {
-            config = w.launch().clone();
+            config = testtree::with_reporting(w.launch().clone());
         }
         if matches!(job.watch, Some(OutputWatch::Xcode(_))) {
             config.extras.params.insert(ide_run::xcode::WAIT_FOR_DEBUGGER_PARAM.into(), "true".into());

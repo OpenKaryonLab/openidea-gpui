@@ -105,6 +105,8 @@ fn quoted(value: &str) -> IdeResult<String> {
 }
 
 struct Split {
+    /// Where the program's arguments start in the arguments given (at the `--` that leads them, if any).
+    program_at: Option<usize>,
     build: Vec<String>,
     test: Vec<String>,
     targets: Vec<String>,
@@ -113,7 +115,8 @@ struct Split {
 
 /// The build flags, test flags, packages or files, and program arguments of `go run|test args`.
 fn split(test: bool, args: &[String]) -> IdeResult<Split> {
-    let mut out = Split { build: Vec::new(), test: Vec::new(), targets: Vec::new(), program: Vec::new() };
+    let mut out =
+        Split { program_at: None, build: Vec::new(), test: Vec::new(), targets: Vec::new(), program: Vec::new() };
     let mut i = 0;
     while let Some(arg) = args.get(i) {
         i += 1;
@@ -128,12 +131,14 @@ fn split(test: bool, args: &[String]) -> IdeResult<Split> {
                 continue;
             }
             // `go run main.go arg…`: the program's arguments start here.
+            out.program_at = Some(i - 1);
             out.program.extend(args[i - 1..].iter().cloned());
             break;
         }
         if !test && !out.targets.is_empty() {
-            // As `go run` does, a `--` here is the program's own first argument.
-            out.program.extend(args[i - 1..].iter().cloned());
+            // The first `--` after the target only leads the program's arguments (see [`mark_program`]).
+            out.program_at = Some(i - 1);
+            out.program.extend(args[i - usize::from(arg != "--")..].iter().cloned());
             break;
         }
         let name = flag_name(arg);
@@ -177,38 +182,57 @@ fn split(test: bool, args: &[String]) -> IdeResult<Split> {
 /// stdin, which a background job of a non-interactive shell would lose. Under a parent that is not PID 0 or 1 (an
 /// SSH session) a watcher ends the script when that parent is gone, so a dropped connection leaves nothing.
 fn start_script(install: bool) -> String {
+    // The script's own variables are `_oi_…`, unset first: the program and `go` keep the environment they were given
+    // (`t`, `p`, `d` …), and nothing inherited can name the folder removed at the end.
     let go = "command -v go >/dev/null 2>&1";
-    let bin = "b=$(go env GOBIN); p=$(go env GOPATH); d=\"${b:-${p%%:*}/bin}/dlv\"";
+    let bin = "_oi_b=$(go env GOBIN); _oi_p=$(go env GOPATH); _oi_d=\"${_oi_b:-${_oi_p%%:*}/bin}/dlv\"";
     let missing = if install {
         format!(
             "{go} || {{ echo 'Go was not found on this target: it is needed to install Delve'; exit {EXIT_NO_GO}; }}; \
              echo 'Installing Delve for this run: go install {DELVE_MODULE}'; go install {DELVE_MODULE} || exit 1; {bin}; \
-             [ -x \"$d\" ] || {{ echo \"Delve was installed but is not at $d\"; exit 1; }}"
+             [ -x \"$_oi_d\" ] || {{ echo \"Delve was installed but is not at $_oi_d\"; exit 1; }}"
         )
     } else {
         format!("echo {DELVE_MISSING}; exit {EXIT_DELVE_MISSING}")
     };
     format!(
-        "if [ \"$1\" != exec ] && ! {go}; then echo 'Go was not found on this target: Delve needs it to build the program'; exit {EXIT_NO_GO}; fi; \
-         d=$(command -v dlv) || d=; \
-         if [ -z \"$d\" ] && {go}; then {bin}; fi; \
-         if [ ! -x \"$d\" ]; then {missing}; fi; \
-         if [ \"$1\" != exec ]; then t=$(mktemp -d \"${{TMPDIR:-/tmp}}/openidea-dlv.XXXXXX\") || exit 1; m=$1; g=$2; shift 2; set -- \"$m\" \"$g\" \"--output=$t/dlv\" \"$@\"; fi; \
+        "unset _oi_b _oi_p _oi_d _oi_t _oi_m _oi_g _oi_c _oi_w _oi_pp _oi_s; \
+         if [ \"$1\" != exec ] && ! {go}; then echo 'Go was not found on this target: Delve needs it to build the program'; exit {EXIT_NO_GO}; fi; \
+         _oi_d=$(command -v dlv) || _oi_d=; \
+         if [ -z \"$_oi_d\" ] && {go}; then {bin}; fi; \
+         if [ ! -x \"$_oi_d\" ]; then {missing}; fi; \
+         if [ \"$1\" != exec ]; then _oi_t=$(mktemp -d \"${{TMPDIR:-/tmp}}/openidea-dlv.XXXXXX\") || exit 1; _oi_m=$1; _oi_g=$2; shift 2; set -- \"$_oi_m\" \"$_oi_g\" \"--output=$_oi_t/dlv\" \"$@\"; fi; \
          (exec 3<&0) 2>/dev/null && exec 3<&0 || exec 3</dev/null; \
-         \"$d\" \"$@\" <&3 & p=$!; trap 'kill $p 2>/dev/null' TERM INT HUP; \
-         if [ \"${{PPID:-0}}\" -gt 1 ]; then pp=$PPID; s=$$; \
-         ( while kill -0 $pp 2>/dev/null && kill -0 $s 2>/dev/null; do sleep 2; done; kill -0 $pp 2>/dev/null || kill $s 2>/dev/null ) </dev/null >/dev/null 2>&1 & w=$!; fi; \
-         wait $p; c=$?; \
-         while [ $c -gt 128 ] && kill -0 $p 2>/dev/null; do wait $p; c=$?; done; \
-         [ -z \"$w\" ] || kill $w 2>/dev/null; [ -z \"$t\" ] || rm -rf \"$t\"; exit $c"
+         \"$_oi_d\" \"$@\" <&3 & _oi_p=$!; trap 'kill $_oi_p 2>/dev/null' TERM INT HUP; \
+         if [ \"${{PPID:-0}}\" -gt 1 ] && kill -0 $PPID 2>/dev/null; then _oi_pp=$PPID; _oi_s=$$; \
+         ( while kill -0 $_oi_pp 2>/dev/null && kill -0 $_oi_s 2>/dev/null; do sleep 2; done; kill -0 $_oi_pp 2>/dev/null || kill $_oi_s 2>/dev/null ) </dev/null >/dev/null 2>&1 & _oi_w=$!; fi; \
+         wait $_oi_p; _oi_c=$?; \
+         while [ $_oi_c -gt 128 ] && kill -0 $_oi_p 2>/dev/null; do wait $_oi_p; _oi_c=$?; done; \
+         [ -z \"$_oi_w\" ] || kill $_oi_w 2>/dev/null; [ -z \"$_oi_t\" ] || rm -rf \"$_oi_t\"; exit $_oi_c"
     )
+}
+
+/// The program name without its folder and `.exe`.
+fn tool_name(program: &str) -> &str {
+    program.rsplit(['/', '\\']).next().unwrap_or(program).trim_end_matches(".exe")
+}
+
+/// Puts a `--` before the program's arguments of a typed `go run`, so the one [`delve_command`] drops is this one
+/// and a `--` the user typed reaches the program. It also keeps the arguments past the border Go flags are merged at.
+pub fn mark_program(program: &str, args: &mut Vec<String>) {
+    if tool_name(program) != "go" || args.first().map(String::as_str) != Some("run") {
+        return;
+    }
+    if let Ok(Split { program_at: Some(at), .. }) = split(false, &args[1..]) {
+        args.insert(at + 1, "--".into());
+    }
 }
 
 /// `program args` (a Go command on a run target) under a Delve headless server waiting for the
 /// debugger on `host:port`: `go run` as `dlv debug`, `go test` (one package) as `dlv test`, a built
 /// program as `dlv exec`. Delve runs through `sh` ([`start_script`]); `install` lets it install Delve.
 pub fn delve_command(program: &str, args: &[String], host: &str, port: u16, install: bool) -> IdeResult<Vec<String>> {
-    let name = program.rsplit(['/', '\\']).next().unwrap_or(program).trim_end_matches(".exe");
+    let name = tool_name(program);
     let (mode, target, build, mut rest) = if name == "go" {
         let (test, args) = match args.split_first() {
             Some((op, args)) if op == "run" => (false, args),
@@ -301,7 +325,12 @@ mod tests {
         assert!(delve("go", &["run", "main.go", "util.go"]).unwrap_err().message.contains("one package or one file"));
         let line = delve("go", &["run", "-tags=a", ".", "--", "-tags", "x"]).unwrap();
         let d = dlv(&line);
-        assert_eq!(d[d.len() - 4..], ["--", "--", "-tags", "x"], "go run hands its own `--` to the program");
+        assert_eq!(d[d.len() - 3..], ["--", "-tags", "x"]);
+        assert_eq!(d.iter().filter(|a| **a == "--").count(), 1, "the first `--` only leads the arguments");
+        let line = delve("go", &["run", ".", "--", "--", "-x"]).unwrap();
+        assert_eq!(dlv(&line)[dlv(&line).len() - 3..], ["--", "--", "-x"], "a typed `--` reaches the program");
+        let line = delve("go", &["run", "main.go", "--", "x.go", "-tags", "prod"]).unwrap();
+        assert_eq!(dlv(&line)[dlv(&line).len() - 4..], ["--", "x.go", "-tags", "prod"]);
         assert!(delve("go", &["test", "calc_test.go"]).unwrap_err().message.contains("one package"));
     }
 
@@ -358,11 +387,30 @@ mod tests {
         assert!(!line.iter().any(|a| a.starts_with("--output")), "{line:?}");
         let script = &line[2];
         for part in
-            ["mktemp -d", "--output=$t/dlv", "exec 3<&0", "<&3 &", "rm -rf \"$t\"", "trap", "kill -0 $pp", "kill $w"]
+            ["mktemp -d", "--output=$_oi_t/dlv", "exec 3<&0", "<&3 &", "rm -rf \"$_oi_t\"", "trap", "kill -0 $_oi_pp"]
         {
             assert!(script.contains(part), "{part}: {script}");
         }
-        assert!(!script.contains("exec \"$d\""), "Delve is a child, so the folder can be removed: {script}");
+        for name in ["t", "w", "d", "p", "m", "g", "c", "b", "s", "pp"] {
+            let at = |i: usize| script[..i].chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_');
+            let own = script.match_indices(&format!("{name}=")).any(|(i, _)| !at(i));
+            assert!(!own, "`{name}` is assigned without the private prefix: {script}");
+        }
+        assert!(!script.contains("exec \"$_oi_d\""), "Delve is a child, so the folder can be removed: {script}");
+    }
+
+    #[test]
+    fn a_typed_go_run_gets_one_separator_before_the_program() {
+        let mark = |args: &[&str]| {
+            let mut args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            mark_program("go", &mut args);
+            args
+        };
+        assert_eq!(mark(&["run", ".", "-tags", "prod"]), ["run", ".", "--", "-tags", "prod"]);
+        assert_eq!(mark(&["run", ".", "--", "-x"]), ["run", ".", "--", "--", "-x"]);
+        assert_eq!(mark(&["run", "main.go", "x.go"]), ["run", "main.go", "x.go"], "another file is a target");
+        assert_eq!(mark(&["run", "."]), ["run", "."]);
+        assert_eq!(mark(&["test", ".", "-x"]), ["test", ".", "-x"]);
     }
 
     #[test]
