@@ -43,8 +43,10 @@ fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
 /// Opens New › Cargo Crate on the project folder and waits for the first plan.
 fn open_dialog(rig: &mut Rig) -> Entity<NewCrateDialog> {
     let tree = rig.ws.read_with(&rig.cx, |w, _| w.tree().clone());
-    let rows = tree.clone();
-    rig.until("the tree", move |cx| rows.read_with(cx, |t, _| !t.visible().is_empty()));
+    rig.until("the tree", |cx| cx.debug_bounds("tree-root").is_some());
+    let root = rig.cx.debug_bounds("tree-root").expect("the project root row").center();
+    rig.cx.simulate_click(root, Modifiers::none());
+    rig.cx.run_until_parked();
     rig.cx.update(|window, cx| {
         let handle = gpui_kit::Focusable::focus_handle(tree.read(cx), cx);
         window.focus(&handle, cx)

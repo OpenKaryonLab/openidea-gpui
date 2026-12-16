@@ -3935,15 +3935,15 @@ impl Workspace {
         let backend = self.backend.clone();
         let dialog = cx.new(|cx| NewCrateDialog::new(backend, workspace, folder, window, cx));
         cx.observe(&dialog, |_, _, cx| cx.notify()).detach();
-        cx.subscribe_in(&dialog, window, |this, _, event: &NewCrateEvent, window, cx| {
+        cx.subscribe_in(&dialog, window, |this, origin, event: &NewCrateEvent, window, cx| {
             let NewCrateEvent::Create(request) = event;
-            let request = request.clone();
+            let (request, origin) = (request.clone(), origin.clone());
             let call = this
                 .backend
                 .call(cx, move |host, w| async move { ops::build::cargo_crate_create(&host, &w, request).await });
             cx.spawn_in(window, async move |this, cx| {
                 let result = call.await;
-                this.update_in(cx, |this, window, cx| this.crate_made(result, window, cx)).ok();
+                this.update_in(cx, |this, window, cx| this.crate_made(result, &origin, window, cx)).ok();
             })
             .detach();
         })
@@ -3984,17 +3984,20 @@ impl Workspace {
         window.defer(cx, move |window, cx| name.update(cx, |n, cx| n.focus(window, cx)));
     }
 
-    /// The answer to Create: shows the crate and opens it, or puts the message in the dialog if it is still open (a
-    /// closed dialog does not lose the result).
+    /// The answer to Create: shows the crate and opens it, or puts the message in the dialog that asked if it is still
+    /// open (a closed dialog does not lose the result).
     fn crate_made(
         &mut self,
         result: ide_core::IdeResult<ide_sdk::cargo_crate::CrateCreated>,
+        origin: &Entity<crate::newcrate::NewCrateDialog>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let asked_from_open = self.new_crate.as_ref().is_some_and(|d| d.entity_id() == origin.entity_id());
         match result {
             Ok(made) => {
-                if self.new_crate.take().is_some() {
+                if asked_from_open {
+                    self.new_crate = None;
                     window.close_dialog(cx);
                 }
                 self.tree.update(cx, |t, cx| t.show_new(&made.folder, window, cx));
@@ -4006,10 +4009,8 @@ impl Workspace {
                     self.notify(Level::Warning, warning, cx);
                 }
             }
-            Err(e) => match self.new_crate.clone() {
-                Some(dialog) => dialog.update(cx, |d, cx| d.failed(e.message, cx)),
-                None => self.notify(Level::Error, e.message, cx),
-            },
+            Err(e) if asked_from_open => origin.update(cx, |d, cx| d.failed(e.message, cx)),
+            Err(e) => self.notify(Level::Error, e.message, cx),
         }
     }
 

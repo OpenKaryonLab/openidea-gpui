@@ -86,7 +86,7 @@ const KEYWORDS: [&str; 52] = [
 ];
 
 /// Why `cargo new --name` would refuse `name`.
-pub fn name_error(name: &str) -> Option<String> {
+pub fn name_error(name: &str, kind: CrateKind) -> Option<String> {
     let mut chars = name.chars();
     let first = chars.next()?;
     if !(first.is_alphabetic() || first == '_') {
@@ -94,6 +94,9 @@ pub fn name_error(name: &str) -> Option<String> {
     }
     if let Some(bad) = chars.find(|c| !(c.is_alphanumeric() || *c == '-' || *c == '_')) {
         return Some(format!("`{bad}` is not allowed in a crate name: use letters, digits, `-` and `_`"));
+    }
+    if kind == CrateKind::Binary && ["build", "deps", "examples", "incremental"].contains(&name) {
+        return Some(format!("`{name}` conflicts with a folder cargo uses in `target`"));
     }
     KEYWORDS.contains(&name).then(|| format!("`{name}` is a Rust keyword or conflicts with the test library"))
 }
@@ -125,8 +128,21 @@ fn strings(item: Option<&Item>) -> Vec<String> {
     list.filter_map(|v| v.as_str().map(str::to_owned)).collect()
 }
 
-/// `path` with links resolved as far as it exists and `..` applied to the rest.
+/// `path` with links resolved as far as it exists and `..` applied to the rest, until nothing changes: a `..` after a
+/// missing folder can lead back to a link.
 pub fn resolve(path: &Path) -> PathBuf {
+    let mut current = path.to_path_buf();
+    for _ in 0..16 {
+        let next = resolve_once(&current);
+        if next == current {
+            break;
+        }
+        current = next;
+    }
+    current
+}
+
+fn resolve_once(path: &Path) -> PathBuf {
     let Some(base) = path.ancestors().find(|a| dunce::canonicalize(a).is_ok()) else { return path.to_path_buf() };
     let mut out = dunce::canonicalize(base).unwrap_or_default();
     for part in path.strip_prefix(base).unwrap_or(path).components() {
@@ -235,7 +251,7 @@ fn check(request: &CrateRequest, plan: &mut CratePlan) -> Result<(), CrateReject
     if name.is_empty() {
         return Err(refuse(name_field, "Enter a crate name".into()));
     }
-    if let Some(message) = name_error(name) {
+    if let Some(message) = name_error(name, kind) {
         return Err(refuse(name_field, message));
     }
     let manifest = root.join("Cargo.toml");
@@ -278,6 +294,16 @@ fn check(request: &CrateRequest, plan: &mut CratePlan) -> Result<(), CrateReject
         }
     }
     let members = strings(workspace.get("members"));
+    let mut prefix = String::new();
+    let parents = rel.rsplit_once('/').map_or("", |(parents, _)| parents);
+    for part in parents.split('/').filter(|p| !p.is_empty()) {
+        prefix = if prefix.is_empty() { part.to_owned() } else { format!("{prefix}/{part}") };
+        if let Some(pattern) = covering(&members, &prefix)
+            && !root.join(&prefix).join("Cargo.toml").is_file()
+        {
+            return Err(refuse(place, format!("{prefix} would match `{pattern}` and has no Cargo.toml")));
+        }
+    }
     if package_names(root, &doc, &members).iter().chain(taken).any(|n| n == name) {
         return Err(refuse(name_field, format!("The workspace already has a package named {name}")));
     }
@@ -298,8 +324,9 @@ fn check(request: &CrateRequest, plan: &mut CratePlan) -> Result<(), CrateReject
 
 fn message_of(stderr: &[u8]) -> String {
     let text = String::from_utf8_lossy(stderr);
-    let errors: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("error: ")).collect();
-    if errors.is_empty() { text.trim().to_owned() } else { errors.join("\n") }
+    let from = text.lines().position(|l| l.starts_with("error: ")).unwrap_or(0);
+    let kept = text.lines().skip(from).collect::<Vec<_>>().join("\n");
+    kept.trim().strip_prefix("error: ").unwrap_or(kept.trim()).to_owned()
 }
 
 fn warning_of(stderr: &[u8]) -> Option<String> {
@@ -312,7 +339,8 @@ fn warning_of(stderr: &[u8]) -> Option<String> {
 /// Runs `cargo new` for the crate [`plan`] describes and lists the folder in the workspace's `members` unless it
 /// already does. Nothing is deleted: when it fails the message says what cargo said and what exists now.
 pub fn create(cargo: &Path, request: &CrateRequest) -> IdeResult<CrateCreated> {
-    let CratePlan { folder, member, mut files, rejection, manifest_text, manifest_preview, .. } = plan(request);
+    let CratePlan { folder, member, mut files, covered_by, rejection, manifest_text, manifest_preview, .. } =
+        plan(request);
     if let Some(rejection) = rejection {
         return Err(IdeError::invalid(rejection.message));
     }
@@ -346,6 +374,10 @@ pub fn create(cargo: &Path, request: &CrateRequest) -> IdeResult<CrateCreated> {
     if !out.status.success() {
         return Err(IdeError::invalid(format!("{}\n{}", message_of(&out.stderr), summary(&left))));
     }
+    if covered_by.is_some() {
+        restore_previewed(&manifest, &manifest_text, &member)
+            .map_err(|e| IdeError::invalid(format!("{e}\n{}", summary(&left))))?;
+    }
     add_member(&manifest, &member, crlf(&manifest_text))
         .map_err(|e| IdeError::invalid(format!("{e}\n{}", summary(&left))))?;
     Ok(CrateCreated { entry: files.pop().unwrap_or_default(), folder, warning: warning_of(&out.stderr) })
@@ -369,14 +401,41 @@ fn add_member(manifest: &Path, member: &str, was_crlf: bool) -> Result<(), Strin
     if new == text {
         return Ok(());
     }
-    if std::fs::read_to_string(manifest).ok().as_deref() != Some(&text) {
+    replace_manifest(manifest, &text, &new, &hint)
+}
+
+/// A glob like `./crates/*` covers the folder, but `cargo new` does not see it that way and lists the folder too: put
+/// the previewed text back when that entry is the only difference.
+fn restore_previewed(manifest: &Path, previewed: &str, member: &str) -> Result<(), String> {
+    let Ok(now) = std::fs::read_to_string(manifest) else { return Ok(()) };
+    let (Ok(mut table), Ok(old)) = (now.parse::<toml::Table>(), previewed.parse::<toml::Table>()) else {
+        return Ok(());
+    };
+    let list = table.get_mut("workspace").and_then(|w| w.get_mut("members")).and_then(toml::Value::as_array_mut);
+    if let Some(list) = list
+        && let Some(at) = list.iter().position(|m| m.as_str() == Some(member))
+    {
+        list.remove(at);
+    }
+    if now == previewed || table != old {
+        return Ok(());
+    }
+    let hint = format!("Remove \"{member}\" from workspace.members in {} yourself.", manifest.display());
+    replace_manifest(manifest, &now, previewed, &hint)
+}
+
+fn replace_manifest(manifest: &Path, was: &str, new: &str, hint: &str) -> Result<(), String> {
+    let shown = manifest.display();
+    if std::fs::read_to_string(manifest).ok().as_deref() != Some(was) {
         return Err(format!("{shown} changed meanwhile and was left alone. {hint}"));
     }
-    write_atomic(manifest, &new).map_err(|e| format!("Cannot write {shown}: {e}. {hint}"))
+    write_atomic(manifest, new).map_err(|e| format!("Cannot write {shown}: {e}. {hint}"))
 }
 
 fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     use std::io::Write as _;
+    let path = dunce::canonicalize(path)?;
+    let path = path.as_path();
     let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
     file.write_all(text.as_bytes())?;
     file.as_file().set_permissions(std::fs::metadata(path)?.permissions())?;
@@ -451,22 +510,27 @@ mod tests {
     #[test]
     fn names_follow_what_cargo_new_refuses() {
         for bad in ["1x", "-x", "a b", "a.b", "fn", "self", "test", "crate"] {
-            assert!(name_error(bad).is_some(), "{bad}");
+            assert!(name_error(bad, LIB).is_some(), "{bad}");
         }
         for good in ["foo", "foo-bar", "_x", "Foo", "core", "gen", "x2"] {
-            assert_eq!(name_error(good), None, "{good}");
+            assert_eq!(name_error(good, LIB), None, "{good}");
+        }
+        for name in ["build", "deps", "examples", "incremental"] {
+            assert!(name_error(name, CrateKind::Binary).is_some(), "{name}");
+            assert_eq!(name_error(name, LIB), None, "{name}");
         }
     }
 
     #[test]
     fn a_glob_member_covers_the_folder_and_the_manifest_stays() {
-        let dir = workspace("[workspace]\nmembers = [\"crates/*\"]\n", &[("crates/a", "a")]);
+        let dir = workspace("[workspace]\nmembers = [\"crates/*\"]\n", &[("crates/a", "a"), ("crates/x", "x")]);
         let plan = plan_of(dir.path(), &dir.path().join("crates/b"), "b", LIB);
         assert_eq!(plan.rejection, None);
         assert_eq!(plan.covered_by.as_deref(), Some("crates/*"));
         assert!(plan.manifest_preview.is_empty());
         assert_eq!(plan.files[1], dir.path().join("crates/b/src/lib.rs"));
         let deep = plan_of(dir.path(), &dir.path().join("crates/x/b"), "b", LIB);
+        assert_eq!(deep.rejection, None);
         assert_eq!(deep.covered_by, None, "`*` stops at a slash");
         assert_eq!(deep.manifest_preview.len(), 2, "{:?}", deep.manifest_preview);
         let Some(cargo) = cargo() else { return };
@@ -475,6 +539,45 @@ mod tests {
         assert_eq!(made.entry, dir.path().join("crates/b/src/lib.rs"));
         assert!(made.entry.is_file());
         assert_eq!(manifest(dir.path()), before);
+    }
+
+    #[test]
+    fn a_glob_spelled_differently_leaves_the_manifest_as_previewed() {
+        let Some(cargo) = cargo() else { return };
+        for glob in ["./crates/*", "crates/*/"] {
+            let text = format!("[workspace]\nmembers = [\"{glob}\"]\n");
+            let dir = workspace(&text, &[("crates/a", "a")]);
+            let mut req = request(dir.path(), &dir.path().join("crates/b"), "b", LIB);
+            let shown = plan(&req);
+            assert_eq!(shown.covered_by.as_deref(), Some(glob));
+            req.previewed = Some(Previewed { manifest: shown.manifest_text, changes: false });
+            create(&cargo, &req).unwrap();
+            assert_eq!(manifest(dir.path()), text);
+            assert!(dir.path().join("crates/b/src/lib.rs").is_file());
+        }
+    }
+
+    #[test]
+    fn a_covering_glob_with_other_changes_is_left_alone() {
+        let text = "[workspace]\nmembers = [\"./crates/*\"]\n";
+        let dir = workspace(text, &[("crates/a", "a")]);
+        let rewrite =
+            "printf '[workspace]\\nmembers = [\"./crates/*\", \"crates/b\"]\\nresolver = \"2\"\\n' > Cargo.toml";
+        let fake = fake_cargo(dir.path(), rewrite);
+        create_of(&fake, dir.path(), &dir.path().join("crates/b"), "b", LIB).unwrap();
+        assert!(manifest(dir.path()).contains("resolver"), "{}", manifest(dir.path()));
+    }
+
+    #[test]
+    fn a_crate_below_a_glob_member_without_a_manifest_is_refused() {
+        let dir = workspace("[workspace]\nmembers = [\"crates/*\", \"w/**\"]\n", &[("crates/a", "a")]);
+        let root = dir.path();
+        let net = "crates/net would match `crates/*` and has no Cargo.toml";
+        assert_eq!(rejected(root, "crates/net/http", "http"), net);
+        fs::create_dir_all(root.join("crates/net")).unwrap();
+        assert_eq!(rejected(root, "crates/net/http", "http"), net, "a broken workspace stays refused");
+        assert!(rejected(root, "w/a/b/k", "k").starts_with("w/a would match `w/**`"));
+        assert_eq!(plan_of(root, &root.join("crates/a/sub/k"), "k", LIB).rejection, None);
     }
 
     #[test]
@@ -540,6 +643,7 @@ mod tests {
         assert_eq!(fields("k", "skip/k"), Some(CrateField::Location));
         let single = workspace("[package]\nname = \"p\"\nversion = \"0.1.0\"\n", &[]);
         assert!(rejected(single.path(), "k", "k").contains("no [workspace]"));
+        assert!(rejected(root, "nested/n/k", "k").starts_with("nested/n would match `nested/*`"));
     }
 
     #[cfg(unix)]
@@ -549,6 +653,7 @@ mod tests {
         let dir = workspace("[workspace]\nmembers = []\n", &[]);
         std::os::unix::fs::symlink(outside.path(), dir.path().join("link")).unwrap();
         assert!(rejected(dir.path(), "link/k", "k").contains("inside the workspace"));
+        assert!(rejected(dir.path(), "missing/../link/k", "k").contains("inside the workspace"));
     }
 
     #[cfg(unix)]
@@ -676,6 +781,24 @@ mod tests {
         assert_eq!((rejection.field, rejection.message.contains("package named dep")), (CrateField::Name, true));
         let globbed = plan_of(&root, &root.join("skip/k"), "k", LIB);
         assert_eq!(globbed.rejection, None, "`exclude` is paths, not globs");
+    }
+
+    #[test]
+    fn cargo_new_failures_keep_their_reason() {
+        let stderr = b"    Creating library `b` package\nwarning: x\nerror: failed to create package `b`\n\nCaused by:\n  no space left\n";
+        assert_eq!(message_of(stderr), "failed to create package `b`\n\nCaused by:\n  no space left");
+        assert_eq!(message_of(b" plain \n"), "plain");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writing_the_manifest_keeps_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("real.toml"), "a").unwrap();
+        std::os::unix::fs::symlink("real.toml", dir.path().join("Cargo.toml")).unwrap();
+        write_atomic(&dir.path().join("Cargo.toml"), "b").unwrap();
+        assert!(fs::symlink_metadata(dir.path().join("Cargo.toml")).unwrap().is_symlink());
+        assert_eq!(fs::read_to_string(dir.path().join("real.toml")).unwrap(), "b");
     }
 
     #[test]

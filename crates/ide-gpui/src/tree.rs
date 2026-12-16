@@ -1492,6 +1492,9 @@ impl Tree {
     /// Where a new item goes: the selected folder, the selected file's folder, or the project root.
     fn target_dir(&self) -> Option<PathBuf> {
         let selected = self.selected.as_ref()?;
+        if self.root.as_ref() == Some(selected) {
+            return self.root.clone();
+        }
         let row = self.rows.iter().find(|r| &r.path == selected);
         match row {
             Some(r) if r.dir => Some(r.path.clone()),
