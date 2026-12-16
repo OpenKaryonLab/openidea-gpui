@@ -950,6 +950,7 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action("Generate Missing Actuals\u{2026}", crate::kmpactuals::GenerateMissingActuals),
                 MenuItem::separator(),
                 MenuItem::action("Convert Java File to Kotlin File", crate::lsp::ConvertJavaToKotlin),
+                MenuItem::action("Generate TypeScript Client\u{2026}", crate::tsclient::GenerateTypeScriptClient),
                 MenuItem::separator(),
                 MenuItem::action("Comment with Line Comment", CommentLine),
                 MenuItem::action("Comment with Block Comment", CommentBlock),
