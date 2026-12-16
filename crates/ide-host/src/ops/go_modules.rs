@@ -132,11 +132,17 @@ fn is_version(version: &str) -> bool {
 /// search word: user info (also the scp form), another scheme, other characters than letters, digits and `._~-/`.
 fn normalise(word: &str) -> Option<String> {
     let mut rest = word.trim_matches(['"', '\'', '`']);
+    let mut schemed = false;
     if let Some((scheme, after)) = rest.split_once("://") {
         if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
             return None;
         }
+        // Whatever follows an `@` before the first `/` is a host, so what precedes it is user info.
+        if after.split('/').next().is_some_and(|host| host.contains('@')) {
+            return None;
+        }
         rest = after;
+        schemed = true;
     }
     rest = rest.trim_end_matches('/');
     if let Some((path, version)) = rest.rsplit_once('@') {
@@ -165,8 +171,14 @@ fn normalise(word: &str) -> Option<String> {
     {
         last.truncate(last.len() - 4);
     }
-    if path.len() > 1 {
-        path[0] = path[0].trim_end_matches('.').to_lowercase();
+    if path.len() > 1 || schemed {
+        path[0] = path[0].trim_end_matches('.').to_owned();
+    }
+    if path.len() > 1
+        && let Some(host) = path[0].get(..4).filter(|www| www.eq_ignore_ascii_case("www."))
+    {
+        let host = host.len();
+        path[0].drain(..host);
     }
     let plain = |c: char| c.is_alphanumeric() || "._~-".contains(c);
     path.iter().all(|p| p.chars().all(plain)).then(|| path.join("/"))
@@ -178,6 +190,9 @@ fn verdict(query: &str, env: &Privacy) -> Verdict {
     }
     let mut words = Vec::new();
     for word in query.split_whitespace() {
+        if word.trim_matches(['"', '\'', '`']).starts_with(['/', '~']) {
+            return Verdict::Refuse("A word of the query is a local path; nothing was sent to pkg.go.dev.".into());
+        }
         match normalise(word) {
             Some(word) if word.is_empty() => {}
             Some(word) => words.push(word),
@@ -193,21 +208,55 @@ fn verdict(query: &str, env: &Privacy) -> Verdict {
     if words.is_empty() {
         return Verdict::Refuse("There is nothing to search for; nothing was sent to pkg.go.dev.".into());
     }
-    let patterns = format!("{},{}", env.goprivate, env.gonoproxy).to_lowercase();
-    if let Some(word) = words.iter().find(|w| covered(&patterns, &w.to_lowercase())) {
-        if words.len() == 1 && ide_core::go::valid_module_path(word) {
-            return Verdict::Private(word.clone());
+    let exact = format!("{},{}", env.goprivate, env.gonoproxy);
+    let lower = exact.to_lowercase();
+    for word in &words {
+        let parts: Vec<&str> = word.split('/').collect();
+        if covered(&exact, word) {
+            if words.len() == 1 && ide_core::go::valid_module_path(word) {
+                return Verdict::Private(word.clone());
+            }
+            return Verdict::Refuse(format!(
+                "`{word}` is private (GOPRIVATE or GONOPROXY); the query was not sent to pkg.go.dev."
+            ));
         }
-        return Verdict::Refuse(format!(
-            "`{word}` is private (GOPRIVATE or GONOPROXY); the query was not sent to pkg.go.dev."
-        ));
+        if covered(&lower, &word.to_lowercase()) {
+            return Verdict::Refuse(format!(
+                "`{word}` differs from a GOPRIVATE or GONOPROXY pattern only in case, which Go does not match; nothing was sent to pkg.go.dev and `go list` was not asked."
+            ));
+        }
+        // A copy of a private path inside a longer one: a vendor folder, a module cache path, a proxy URL.
+        if (1..parts.len()).any(|i| covered(&lower, &parts[i..].join("/").to_lowercase())) {
+            return Verdict::Refuse(format!(
+                "`{word}` contains a private module path (GOPRIVATE or GONOPROXY); the query was not sent to pkg.go.dev."
+            ));
+        }
     }
+    let patterns = lower;
     if let Some(word) = words.iter().find(|w| leads(&patterns, &w.to_lowercase())) {
         return Verdict::Refuse(format!(
             "`{word}` is the beginning of a private module path (GOPRIVATE or GONOPROXY); the query was not sent to pkg.go.dev."
         ));
     }
     Verdict::Send(words.join(" "))
+}
+
+/// A GOPRIVATE exported only by the login shell is unknown until the shell was read, which a warm start does in the
+/// background. Waits for it once, up to 10 seconds; not where the IDE does not read it.
+fn wait_for_login_env(cancel: &CancellationToken) {
+    static GAVE_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    use std::sync::atomic::Ordering::Relaxed;
+    if cfg!(not(unix)) || std::env::var_os("OPENIDEA_SKIP_SHELL_ENV").is_some() {
+        return;
+    }
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while ide_core::process::login_env().is_none() && !GAVE_UP.load(Relaxed) && !cancel.is_cancelled() {
+        if std::time::Instant::now() >= end {
+            GAVE_UP.store(true, Relaxed);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }
 
 fn go_environment(source: &GoModules, cancel: &CancellationToken) -> IdeResult<Privacy> {
@@ -238,6 +287,7 @@ fn search(
         );
     }
     ide_core::project_env::wait(&project.root, cancel);
+    wait_for_login_env(cancel);
     let source = go_source(project, config_dir, &project.root)?;
     let env = match go_environment(&source, cancel) {
         Ok(env) => env,
@@ -385,24 +435,54 @@ mod tests {
             "ghp_token@github.com",
             "github.com:443/acme/secret",
             "yaml github.com/acme/secret.git",
+            "~/go/pkg/mod/github.com/acme/secret@v1.2.3",
+            "vendor/github.com/acme/secret",
+            "/Users/x/go/src/github.com/acme/secret",
+            "https://godoc.org/github.com/acme/secret",
+            "https://proxy.golang.org/github.com/acme/secret",
+            "www.github.com/acme/secret",
+            "https://www.GitHub.com/acme/secret",
+            "https://ghp_tok@v1.corp.example",
+            "https://ghp_tok@github.com",
+            "github.com./acme/secret/",
         ] {
             assert!(!matches!(verdict(query, &acme), Verdict::Send(_)), "{query}");
         }
         for (query, sent) in [
             ("github.com/spf13/cobra", "github.com/spf13/cobra"),
-            ("https://GitHub.com/spf13/cobra.git@v1.8.0/", "github.com/spf13/cobra"),
+            ("https://GitHub.com/spf13/cobra.git@v1.8.0/", "GitHub.com/spf13/cobra"),
+            ("https://www.github.com./spf13/cobra", "github.com/spf13/cobra"),
             ("yaml", "yaml"),
             ("http router", "http router"),
             ("\"yaml\"  parser//", "yaml parser"),
         ] {
             assert!(matches!(verdict(query, &acme), Verdict::Send(words) if words == sent), "{query}");
         }
-        for query in ["a:b", "a%2Fb", "tok@github.com/x", "c++", "ftp://x.example/y", "", " / "] {
+        for query in [
+            "https://ghp_tok@v1.corp.example",
+            "https://u@host",
+            "~/x",
+            "/x",
+            "a:b",
+            "a%2Fb",
+            "tok@github.com/x",
+            "c++",
+            "ftp://x.example/y",
+            "",
+            " / ",
+        ] {
             assert!(refuses(query, &acme), "{query}");
         }
         assert!(
-            matches!(verdict("GitHub.com/acme/Secret.git", &acme), Verdict::Private(m) if m == "github.com/acme/Secret")
+            matches!(verdict("github.com/acme/Secret.git", &acme), Verdict::Private(m) if m == "github.com/acme/Secret")
         );
+        for differs in ["GitHub.com/acme/secret", "github.com/ACME/secret"] {
+            let why = match verdict(differs, &acme) {
+                Verdict::Refuse(why) => why,
+                _ => String::new(),
+            };
+            assert!(why.contains("only in case"), "{differs}: {why}");
+        }
     }
 
     #[test]

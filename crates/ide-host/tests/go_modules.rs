@@ -199,6 +199,9 @@ async fn private_spellings_send_nothing_and_a_public_one_goes_out_normalised() {
         "GitHub.com/acme/secret",
         "https://pkg.go.dev/github.com/acme/secret",
         "yaml github.com/acme/secret.git",
+        "vendor/github.com/acme/secret",
+        "~/go/pkg/mod/github.com/acme/secret@v1.2.3",
+        "https://proxy.golang.org/github.com/acme/secret",
     ] {
         search(&project, query).await.unwrap();
     }
@@ -206,7 +209,7 @@ async fn private_spellings_send_nothing_and_a_public_one_goes_out_normalised() {
     assert_eq!(found.refused, None);
     let log = ASKED.lock().unwrap().clone();
     assert!(log.iter().all(|q| !q.to_lowercase().contains("secret") && !q.contains("tok")), "{log:?}");
-    assert_eq!(asked("github.com/spf13/Cobra"), 1, "{log:?}");
+    assert_eq!(asked("GitHub.com/spf13/Cobra"), 1, "{log:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

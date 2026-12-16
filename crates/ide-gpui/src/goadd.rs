@@ -126,7 +126,7 @@ impl GoAddDialog {
             }),
             cx.subscribe(&versions, |_, _, _: &SelectEvent<Vec<Pick>>, cx| cx.notify()),
             cx.subscribe_in(&target, window, |this, _, _: &SelectEvent<Vec<Pick>>, window, cx| {
-                this.load_versions(window, cx)
+                this.load_versions(true, window, cx)
             }),
         ];
         Self {
@@ -264,14 +264,14 @@ impl GoAddDialog {
         }
         self.cursor = Some(i);
         self.chosen = Some(i);
-        self.load_versions(window, cx);
+        self.load_versions(false, window, cx);
     }
 
     /// Asks `go list` for the versions of the chosen module with the settings of the chosen `go.mod`.
-    fn load_versions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn load_versions(&mut self, keep: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(hit) = self.chosen.and_then(|i| self.hits.get(i)) else { return };
         let module = hit.module.clone();
-        let kept = self.version(cx);
+        let kept = self.version(cx).filter(|_| keep);
         self.cancel();
         self.generation += 1;
         let generation = self.generation;
@@ -356,7 +356,7 @@ impl GoAddDialog {
                 .or_else(|| (self.targets.len() == 1).then_some(0));
             if let Some(at) = at {
                 self.target.update(cx, |t, cx| t.set_selected_index(Some(IndexPath::new(at)), window, cx));
-                self.load_versions(window, cx);
+                self.load_versions(false, window, cx);
             }
         }
         cx.notify();
@@ -369,7 +369,7 @@ impl GoAddDialog {
     pub fn pick_target(&mut self, go_mod: &Path, window: &mut Window, cx: &mut Context<Self>) {
         let value = go_mod.to_string_lossy().into_owned();
         self.target.update(cx, |t, cx| t.set_selected_value(&value, window, cx));
-        self.load_versions(window, cx);
+        self.load_versions(true, window, cx);
     }
 
     fn step(&mut self, by: isize, cx: &mut Context<Self>) {
@@ -702,10 +702,11 @@ fn finished(
         let body = format!(
             "go get {what} {why}.\n{}\n{}",
             locale::text(
-                "It left these files changed. Restore puts back what they held before the run, unless a file was edited since."
+                "These files changed during the run. Restore puts back what they held before it and also removes edits made to them in that time, unless a file was edited after this question."
             ),
             names.join("\n")
         );
+        ws.notify(Level::Warning, format!("go get {what} {why}; changed during the run: {}.", names.join(", ")), cx);
         let this = cx.entity();
         let root = add.root;
         let prompt = Prompt {
