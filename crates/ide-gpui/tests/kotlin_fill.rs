@@ -173,8 +173,8 @@ fn the_context_menu_has_the_two_fills_in_a_kotlin_file_only(cx: &mut TestAppCont
     let other = menu_rows(&mut rig, "a.json", 1);
     let kotlin = menu_rows(&mut rig, "a.kt", 2);
     assert!(other > 0, "the menu of the other file is drawn");
-    let kotlin_items = 2 + 1 + 1 + 1 + 3;
-    assert_eq!(kotlin, other + kotlin_items, "the Kotlin items: fills, replace, actuals, a separator, client, Detekt");
+    let kotlin_items = 2 + 1 + 1 + 1 + 2;
+    assert_eq!(kotlin, other + kotlin_items, "the Kotlin items: fills, replace, actuals, client, Detekt");
 }
 
 #[gpui_kit::test]

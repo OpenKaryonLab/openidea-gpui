@@ -258,7 +258,7 @@ fn the_project_tree_offers_the_native_executable_of_a_native_main_and_no_debug(c
     let mut target = native_target(host());
     target["binaries"] = json!([binary(host(), "RELEASE")]);
     cache_sync(&mut rig, vec![target], true);
-    let tree =rig.ws.read_with(&rig.cx, |w, _| w.tree().clone());
+    let tree = rig.ws.read_with(&rig.cx, |w, _| w.tree().clone());
     let files = [rig.project().join(NATIVE), dunce::canonicalize(rig.project()).unwrap().join(NATIVE)];
     rig.cx.update(|window, cx| {
         for file in &files {
