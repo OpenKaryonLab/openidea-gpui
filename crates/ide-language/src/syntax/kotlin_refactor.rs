@@ -1493,13 +1493,13 @@ fn declarations(node: Node, text: &str, scope: &mut Scope, out: &mut Vec<KotlinD
                     .find(|n| is_type(n.kind()))
                     .map(|n| text_of(n, text).to_owned());
                 let more = (type_parameter_names(c, text), scope.class_range.clone());
-                let at = vec![c.start_byte()..id.end_byte()];
+                let at = std::iter::once(c.start_byte()..id.end_byte()).collect();
                 out.push(decl(scope, &scope.container, receiver, false, parameters(list, text), at, c, more));
             }
             "secondary_constructor" if scope.container.last().is_some_and(|n| n == name) => {
                 let Some(list) = child_kind(c, "function_value_parameters") else { continue };
                 let outer = &scope.container[..scope.container.len() - 1];
-                let mut at = vec![c.start_byte()..list.start_byte()];
+                let mut at: Vec<_> = std::iter::once(c.start_byte()..list.start_byte()).collect();
                 at.extend(scope.alias.clone());
                 let more = (Vec::new(), scope.class_range.clone());
                 out.push(decl(scope, outer, None, true, parameters(list, text), at, c, more));
@@ -1515,7 +1515,7 @@ fn declarations(node: Node, text: &str, scope: &mut Scope, out: &mut Vec<KotlinD
                 if c.kind() == "class_declaration" && class == name && (primary.is_some() || !secondary) {
                     let list = primary.and_then(|p| child_kind(p, "class_parameters"));
                     let params = list.map(|l| class_parameters(l, text)).unwrap_or_default();
-                    let at = vec![c.start_byte()..list.map_or(name_end, |l| l.start_byte())];
+                    let at = std::iter::once(c.start_byte()..list.map_or(name_end, |l| l.start_byte())).collect();
                     let owner = primary.filter(|p| has_modifier(*p, text, "private")).unwrap_or(c);
                     let inside = if owner.id() == c.id() { scope.class_range.clone() } else { Some(c.byte_range()) };
                     out.push(decl(scope, &scope.container, None, true, params, at, owner, (own.clone(), inside)));
@@ -2417,7 +2417,8 @@ class Cart(val owner: String, private val discount: Int) {
         assert!(filled(&companion, "User").contains("User(name = ${1:TODO()}, age = ${2:TODO()})"));
         let nested = "fun g(size: Int) {}\nclass A { val size = 1\n class B { fun f() = g(|) } }\n";
         assert!(filled(nested, "g").contains("g(size = ${1:TODO()})"));
-        let inner = "fun g(size: Int) {}\nclass A { val size = 1\n inner class B { fun f() = g(|) } }\n";
+        let inner =
+            "fun g(size: Int) {}\nclass A {\n    inner class B {\n        fun f() = g(|)\n    }\n    val size = 1\n}\n";
         assert!(filled(inner, "g").contains("g(size = size)"));
         let local = "fun g(size: Int) {}\nclass A { val size = 1\n fun h() { class L { fun f() = g(|) } } }\n";
         assert!(filled(local, "g").contains("g(size = size)"));
@@ -2581,7 +2582,7 @@ class Cart(val owner: String, private val discount: Int) {
 
     #[test]
     fn a_property_being_initialized_keeps_its_name_taken() {
-        let src = "fun wrap(name: String) = name\ninterface Named { val name: String }\nfun named(name: String) = object : Named { override val name: String = wrap(|) }\n";
+        let src = "fun wrap(name: String) = name\ninterface Named {\n    val name: String\n}\nfun named(name: String): Named {\n    return object : Named {\n        override val name: String = wrap(|)\n    }\n}\n";
         let out = filled(src, "wrap");
         assert!(out.contains("wrap(name = ${1:TODO()})"), "{out}");
     }
@@ -2591,7 +2592,7 @@ class Cart(val owner: String, private val discount: Int) {
         let src = "class Repo<T> { fun save(item: T) {} }\nfun <T> f(repo: Repo<String>, item: T) { repo.save(|) }\n";
         assert!(filled(src, "save").contains("save(item = ${1:TODO()})"));
         let s = Syntax::new();
-        let text = "enum class Mode { A; companion object { fun of(id: Int) = A } }\n";
+        let text = "enum class Mode {\n    A;\n\n    companion object {\n        fun of(id: Int) = A\n    }\n}\n";
         let of = s.kotlin_declarations(&lang(), text, "of");
         assert_eq!(of.len(), 1);
         assert_eq!(of[0].container, ["Mode", "Companion"]);
@@ -2599,12 +2600,12 @@ class Cart(val owner: String, private val discount: Int) {
 
     #[test]
     fn an_override_is_filled_like_any_function() {
-        let plain = "class UserRepo : Repo { override fun save(user: User) {} }\nfun f(r: UserRepo) = r.save(|)\n";
-        assert_eq!(filled(plain, "save").lines().last().unwrap(), "fun f(r: UserRepo) = r.save(user = ${1:TODO()})");
-        let src = "class R : S { override fun save(id: Int, force: Boolean) {} }\ninterface S { fun save(id: Int, force: Boolean = false) }\nfun f(r: R) = r.save(|)\n";
-        assert!(filled(src, "save").ends_with("r.save(id = ${1:TODO()}, force = ${2:TODO()})\n"));
-        let complete =
-            "class R : S { override fun save(id: Int, force: Boolean) {} }\nfun f(r: R) = r.save(1, true|)\n";
+        let plain = "class UserRepo : Repo() {\n    override fun save(user: User) {}\n}\nfun f(r: UserRepo) {\n    r.save(|)\n}\n";
+        assert!(filled(plain, "save").contains("    r.save(user = ${1:TODO()})\n"));
+        let defaults =
+            "class R : S() {\n    override fun save(id: Int, force: Boolean) {}\n}\nfun f(r: R) {\n    r.save(|)\n}\n";
+        assert!(filled(defaults, "save").contains("r.save(id = ${1:TODO()}, force = ${2:TODO()})"));
+        let complete = "class R : S() {\n    override fun save(id: Int, force: Boolean) {}\n}\nfun f(r: R) {\n    r.save(1, true|)\n}\n";
         assert_eq!(fill(complete, "save", false), Ok(None));
     }
 

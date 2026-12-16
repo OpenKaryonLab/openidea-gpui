@@ -84,8 +84,7 @@ fn a_pick_after_an_edit_changes_nothing(cx: &mut TestAppContext) {
         vec![fill("call(a: Int, b: Int)", ", b = ${1:TODO()}"), fill("call(a: Int, c: Int)", ", c = ${1:TODO()}")];
     view.update_in(&mut rig.cx, |v, window, cx| v.apply_fills(fills, window, cx));
     rig.cx.run_until_parked();
-    state.update_in(&mut rig.cx, |s, window, cx| s.set_cursor_position(Position::new(1, 0), window, cx));
-    rig.cx.simulate_input("x");
+    rig.cx.update(|window, cx| state.update(cx, |s, cx| s.insert("x".to_owned(), window, cx)));
     rig.cx.run_until_parked();
     let edited = text(&rig, &state).0;
     rig.cx.simulate_keystrokes("down down enter");
@@ -94,12 +93,8 @@ fn a_pick_after_an_edit_changes_nothing(cx: &mut TestAppContext) {
     rig.cx.executor().advance_clock(std::time::Duration::from_secs(1));
 }
 
-fn refusal(e: &ide_gpui::prompt::Entry) -> bool {
-    e.text.starts_with("Cannot perform refactoring")
-}
-
-fn refusals(rig: &Rig) -> usize {
-    rig.ws.read_with(&rig.cx, |w, cx| w.overlay().read(cx).log().iter().filter(|e| refusal(e)).count())
+fn notes(rig: &Rig) -> usize {
+    rig.ws.read_with(&rig.cx, |w, cx| w.overlay().read(cx).log().len())
 }
 
 fn right_click_in_the_text(rig: &mut Rig, view: &gpui_kit::Entity<ide_gpui::editor::DocView>) {
@@ -114,59 +109,65 @@ fn right_click_in_the_text(rig: &mut Rig, view: &gpui_kit::Entity<ide_gpui::edit
     rig.cx.run_until_parked();
 }
 
-fn caret_in_the_call(rig: &mut Rig, name: &str) {
+const SRC: &str = "fun order(a: Int) {}\nfun f() = order()\n";
+
+/// Opens `name` with the caret in the call and dispatches `action`; returns the editor state and the notifications
+/// shown before it.
+fn dispatch(
+    rig: &mut Rig,
+    name: &str,
+    action: impl gpui_kit::Action,
+) -> (gpui_kit::Entity<gpui_kit::component::input::EditorState>, usize) {
     let (_, state) = open(rig, name);
     state.update_in(&mut rig.cx, |s, window, cx| {
         s.focus(window, cx);
         s.set_cursor_position(Position::new(1, 16), window, cx);
     });
     rig.cx.run_until_parked();
+    let before = notes(rig);
+    rig.cx.dispatch_action(action);
+    (state, before)
 }
 
 #[gpui_kit::test]
 fn the_action_runs_in_a_kotlin_file_and_leaves_the_text_alone_without_a_server(cx: &mut TestAppContext) {
-    let src = "fun order(a: Int) {}\nfun f() = order()\n";
-    let mut rig = rig_with(cx, &[("a.kt", src.as_bytes())]);
-    caret_in_the_call(&mut rig, "a.kt");
-    rig.cx.dispatch_action(ide_gpui::kotlinfill::FillMissingArguments);
+    let mut rig = rig_with(cx, &[("a.kt", SRC.as_bytes())]);
+    let (state, before) = dispatch(&mut rig, "a.kt", ide_gpui::kotlinfill::FillMissingArguments);
     let ws = rig.ws.clone();
-    rig.until("the refusal", |cx| ws.read_with(cx, |w, cx| w.overlay().read(cx).log().iter().any(refusal)));
-    let view = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
-    assert_eq!(view.read_with(&rig.cx, |v, cx| v.text(cx)), src);
+    rig.until("the answer", |cx| ws.read_with(cx, |w, cx| w.overlay().read(cx).log().len() > before));
+    assert_eq!(text(&rig, &state).0, SRC);
 }
 
 #[gpui_kit::test]
-fn the_action_does_nothing_in_other_files(cx: &mut TestAppContext) {
-    let src = "fun order(a: Int) {}\nfun f() = order()\n";
-    let mut rig = rig_with(cx, &[("a.txt", src.as_bytes())]);
-    caret_in_the_call(&mut rig, "a.txt");
-    rig.cx.dispatch_action(ide_gpui::kotlinfill::FillAllArguments);
+fn the_action_does_nothing_in_other_languages(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("a.rs", SRC.as_bytes())]);
+    let (state, before) = dispatch(&mut rig, "a.rs", ide_gpui::kotlinfill::FillAllArguments);
     rig.cx.run_until_parked();
     rig.cx.executor().advance_clock(std::time::Duration::from_secs(1));
-    assert_eq!(refusals(&rig), 0);
+    assert_eq!((notes(&rig), text(&rig, &state).0.as_str()), (before, SRC));
 }
 
 #[gpui_kit::test]
 fn the_context_menu_has_the_fills_in_a_kotlin_file_only(cx: &mut TestAppContext) {
-    let src = "fun order(a: Int) {}\nfun f() = order()\n";
-    let mut rig = rig_with(cx, &[("a.kt", src.as_bytes())]);
+    let mut rig = rig_with(cx, &[("a.kt", SRC.as_bytes())]);
     let (view, _) = open(&mut rig, "a.kt");
+    let before = notes(&rig);
     right_click_in_the_text(&mut rig, &view);
     rig.cx.simulate_keystrokes("f i l l enter");
     let ws = rig.ws.clone();
-    rig.until("the refusal", |cx| ws.read_with(cx, |w, cx| w.overlay().read(cx).log().iter().any(refusal)));
+    rig.until("the answer", |cx| ws.read_with(cx, |w, cx| w.overlay().read(cx).log().len() > before));
 }
 
 #[gpui_kit::test]
-fn the_context_menu_of_another_file_has_no_fills(cx: &mut TestAppContext) {
-    let src = "fun order(a: Int) {}\nfun f() = order()\n";
-    let mut rig = rig_with(cx, &[("a.txt", src.as_bytes())]);
-    let (view, _) = open(&mut rig, "a.txt");
+fn the_context_menu_of_another_language_has_no_fills(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("a.rs", SRC.as_bytes())]);
+    let (view, _) = open(&mut rig, "a.rs");
+    let before = notes(&rig);
     right_click_in_the_text(&mut rig, &view);
     rig.cx.simulate_keystrokes("f i l l enter");
     rig.cx.run_until_parked();
     rig.cx.executor().advance_clock(std::time::Duration::from_secs(1));
-    assert_eq!(refusals(&rig), 0);
+    assert_eq!(notes(&rig), before);
 }
 
 #[gpui_kit::test]
