@@ -662,7 +662,14 @@ fn macros_env_files_and_missing_manage_py() {
     assert_eq!(sync.extras.env_files, s(&[".env", "secrets.yml", "config/vars.json"]));
     assert_eq!(
         ignored(&r, "Sync"),
-        ["EnvFile gen.yml", "EnvFile gen.json", "EnvFile plain.env", "EnvFile vars.yaml", "EnvFile vars.toml", "EnvFile vars.json"]
+        [
+            "EnvFile gen.yml",
+            "EnvFile gen.json",
+            "EnvFile plain.env",
+            "EnvFile vars.yaml",
+            "EnvFile vars.toml",
+            "EnvFile vars.json"
+        ]
     );
     assert!(!sync.extras.local);
     assert_eq!(reason(&r, "Repo"), &SkipReason::PathVariable { variable: "$MAVEN_REPOSITORY$".into() });

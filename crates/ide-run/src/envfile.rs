@@ -150,7 +150,6 @@ const BLANK: [char; 2] = [' ', '\t'];
 
 fn at(line: usize, key: Option<&str>, reason: &str) -> String {
     match key {
-        Some(k) if k.is_empty() => format!("line {line}: \"\": {reason}"),
         Some(k) => format!("line {line}: {k}: {reason}"),
         None => format!("line {line}: {reason}"),
     }
