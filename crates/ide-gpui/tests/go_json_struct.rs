@@ -98,7 +98,7 @@ fn the_selected_json_becomes_structs_after_every_open_field_has_a_type_and_one_u
     let person = name_at(&rig, &dialog, "Profile");
     rig.cx.update(|window, cx| dialog.update(cx, |d, cx| d.rename(person, "Person", window, cx)));
     let raw = options.iter().position(|o| *o == "json.RawMessage").unwrap();
-    click(&mut rig, &format!("json-structs-choice-{object}-{field}-{raw}"));
+    click(&mut rig, format!("json-structs-choice-{object}-{field}-{raw}"));
     assert!(dialog.read_with(&rig.cx, |d, _| d.ready()));
     let code = dialog.read_with(&rig.cx, |d, _| d.code().to_owned());
     for line in [
