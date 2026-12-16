@@ -7,7 +7,6 @@ use gpui_kit::*;
 use ide_host::ops;
 use ide_vcs::ChangeKind;
 use std::path::PathBuf;
-use std::time::Duration;
 
 impl Git {
     /// Files the user just created (Project view, Save As, paste): those Git sees as new are added or offered.
@@ -49,45 +48,39 @@ impl Git {
             if files.is_empty() {
                 return;
             }
-            let ask = policy != "silently";
-            // Staging while another operation runs would replace its label, and a question replaces an open one.
-            while this
-                .update_in(cx, |this, window, cx| {
-                    let busy = this.busy.is_some() || (ask && this.prompt_open(cx));
-                    if !busy {
-                        if ask {
-                            this.offer_stage(created, files.clone(), window, cx)
-                        } else {
-                            this.do_stage(files.clone(), cx)
-                        }
-                    }
-                    busy
-                })
-                .unwrap_or(false)
-            {
-                cx.background_executor().timer(Duration::from_millis(100)).await;
-            }
+            this.update_in(cx, |this, window, cx| {
+                this.pending.push((created, policy != "silently", files));
+                this.wake_when_idle(window, cx);
+                this.flush(window, cx);
+            })
+            .ok();
         })
         .detach();
     }
 
-    /// Stages without saving the tabs, once no other Git operation runs.
-    fn stage_when_idle(&mut self, files: Vec<PathBuf>, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            while this
-                .update(cx, |this, cx| {
-                    let busy = this.busy.is_some();
-                    if !busy {
-                        this.do_stage(files.clone(), cx);
-                    }
-                    busy
-                })
-                .unwrap_or(false)
-            {
-                cx.background_executor().timer(Duration::from_millis(100)).await;
-            }
-        })
-        .detach();
+    /// Staging while another operation runs would replace its label, and a question replaces an open one:
+    /// the oldest request goes on when the operation ends or the question closes.
+    fn flush(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(&(created, ask, _)) = self.pending.first() else { return };
+        if self.busy.is_some() || (ask && self.prompt_open(cx)) {
+            return;
+        }
+        let (_, _, files) = self.pending.remove(0);
+        if ask {
+            self.offer_stage(created, files, window, cx);
+        } else {
+            self.do_stage(files, cx);
+        }
+    }
+
+    fn wake_when_idle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.wakers.is_empty() {
+            return;
+        }
+        self.wakers.push(cx.observe_in(&cx.entity(), window, |this, _, window, cx| this.flush(window, cx)));
+        if let Ok(overlay) = self.workspace.read_with(cx, |w, _| w.overlay().clone()) {
+            self.wakers.push(cx.observe_in(&overlay, window, |this, _, window, cx| this.flush(window, cx)));
+        }
     }
 
     fn prompt_open(&self, cx: &App) -> bool {
@@ -113,7 +106,13 @@ impl Git {
             body,
             input: None,
             choices: vec![
-                Choice::new(action, move |_, _, cx| git.update(cx, |g, cx| g.stage_when_idle(files, cx))).primary(),
+                Choice::new(action, move |_, window, cx| {
+                    git.update(cx, |g, cx| {
+                        g.pending.push((created, false, files));
+                        g.flush(window, cx);
+                    })
+                })
+                .primary(),
                 Choice::cancel(),
             ],
         };

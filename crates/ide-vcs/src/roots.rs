@@ -248,7 +248,15 @@ impl Repos {
         let roots: Vec<&Path> = self.repos.iter().map(|r| r.root()).collect();
         let found = innermost(&roots, path, true).or_else(|| {
             // Another spelling of the same location (symlinks, /var vs /private/var).
-            let canon = dunce::canonicalize(path).ok()?;
+            // The deepest existing ancestor is canonical: the file itself may be deleted.
+            let mut canon = path.to_path_buf();
+            let mut tail = Vec::new();
+            while let Err(_) = dunce::canonicalize(&canon) {
+                tail.push(canon.file_name()?.to_os_string());
+                canon.pop();
+            }
+            let mut canon = dunce::canonicalize(&canon).ok()?;
+            canon.extend(tail.iter().rev());
             let roots: Vec<PathBuf> =
                 roots.iter().map(|r| dunce::canonicalize(r).unwrap_or_else(|_| r.to_path_buf())).collect();
             innermost(&roots.iter().map(PathBuf::as_path).collect::<Vec<_>>(), &canon, true)

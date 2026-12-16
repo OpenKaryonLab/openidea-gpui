@@ -2037,6 +2037,15 @@ fn made(rig: &mut Rig, git: &Entity<Git>, paths: &[std::path::PathBuf]) {
     rig.cx.update(|window, cx| git.update(cx, |g, cx| g.created(paths, window, cx)));
 }
 
+/// The Project view lists a file written after it loaded once its watcher has run.
+fn listed(rig: &mut Rig, tree: &Entity<ide_gpui::tree::Tree>, names: &[&str]) {
+    let tree = tree.clone();
+    rig.until("the Project view listing", |cx| {
+        cx.executor().advance_clock(std::time::Duration::from_millis(300));
+        tree.read_with(cx, |t, _| names.iter().all(|n| t.visible().iter().any(|v| v == n)))
+    });
+}
+
 fn removed(rig: &mut Rig, git: &Entity<Git>, paths: &[std::path::PathBuf]) {
     let paths = paths.to_vec();
     rig.cx.update(|window, cx| git.update(cx, |g, cx| g.deleted(paths, window, cx)));
@@ -2174,9 +2183,11 @@ fn the_project_view_stages_what_it_deletes_and_adds_what_it_creates(cx: &mut Tes
     confirmation(&rig, "onDelete", "silently");
     confirmation(&rig, "onCreate", "silently");
     let tree = rig.ws.read_with(&rig.cx, |w, _| w.tree().clone());
+    let root = dir.canonicalize().unwrap();
+    listed(&mut rig, &tree, &["a.txt", "b.txt"]);
     rig.cx.update(|window, cx| {
         tree.update(cx, |t, cx| {
-            t.select_many(vec![dir.join("a.txt"), dir.join("b.txt")], cx);
+            t.select_many(vec![root.join("a.txt"), root.join("b.txt")], cx);
             t.delete_selected(window, cx);
         })
     });
@@ -2202,9 +2213,11 @@ fn a_new_file_adds_only_itself_and_not_the_untracked_files_around_it(cx: &mut Te
     std::fs::create_dir(dir.join("folder")).unwrap();
     std::fs::write(dir.join("folder/other.txt"), "o\n").unwrap();
     let tree = rig.ws.read_with(&rig.cx, |w, _| w.tree().clone());
+    let root = dir.canonicalize().unwrap();
+    listed(&mut rig, &tree, &["folder"]);
     rig.cx.update(|window, cx| {
         tree.update(cx, |t, cx| {
-            t.select(dir.join("folder"), cx);
+            t.select(root.join("folder"), cx);
             t.new_item(false, window, cx);
         })
     });
