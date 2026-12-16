@@ -362,6 +362,7 @@
   "Run Context Configuration": "Запустить текущую конфигурацию",
   "Run Inspection by Name": "Запустить проверку по имени",
   "Run Widget": "Виджет запуска",
+  "Run external linter on the fly": "Запускать внешний линтер на лету",
   "Run golangci-lint": "Запустить golangci-lint",
   "Run npm ci?": "Запустить npm ci?",
   "Run npm install?": "Запустить npm install?",
