@@ -247,6 +247,7 @@ pub struct DocView {
     /// Where a Kotlin call that takes arguments was accepted: the caret goes inside the `()` the server inserts there.
     pub(crate) call_inside: Option<usize>,
     pub(crate) quick: crate::quickdoc::QuickDoc,
+    pub(crate) token_panel: bool,
     /// Expand Macro Recursively's popup.
     pub macros: crate::macroexp::MacroPopup,
     pub(crate) rename: Option<crate::rename::Session>,
@@ -366,6 +367,7 @@ impl DocView {
             state.update(cx, |state, cx| state.set_readonly(true, cx));
         }
         let python = language == "python";
+        let hints = Hints::new();
         let provider = (!plain).then(|| {
             Provider::new(cx.weak_entity(), info.id, python, backend.clone(), intel.clone(), debugger.clone())
         });
@@ -373,7 +375,7 @@ impl DocView {
             let weak = cx.weak_entity();
             state.update(cx, |state, _| {
                 provider.install(state);
-                Hints::install(provider, state);
+                Hints::install(provider, hints.answer(), state);
                 if crate::depupdates::applies(&info.path) {
                     crate::depupdates::Fix::install(weak, state);
                 }
@@ -398,7 +400,6 @@ impl DocView {
             // Ahead of the servers' actions, as PyCharm lists Create function before a suppression comment.
             state.update(cx, |state, _| state.lsp_mut().code_action_providers.insert(0, Rc::new(intentions)));
         }
-        let hints = Hints::new();
         if let Some(provider) = provider.as_ref().filter(|_| crate::manifest::is_manifest(&info.path)) {
             provider.cargo_manifest.set(!info.read_only);
         }
@@ -565,6 +566,7 @@ impl DocView {
             away: 0,
             call_inside: None,
             quick: Default::default(),
+            token_panel: false,
             macros: Default::default(),
             rename: None,
             rename_old: None,
@@ -3570,6 +3572,7 @@ impl Render for DocView {
         }
         let quick_doc = self.quick.view(&self.state.clone(), cx);
         let macro_popup = crate::macroexp::view(self, cx);
+        let token_panel = crate::tokeninfo::view(self, cx);
         if std::mem::take(&mut self.focus_pending) {
             let grid = self.grid_focus().filter(|_| !show_text);
             let handle = grid.unwrap_or_else(|| self.state.read(cx).focus_handle(cx));
@@ -3801,16 +3804,25 @@ impl Render for DocView {
                     cx.stop_propagation();
                 }
             }))
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" {
                     if !this.list_open {
                         this.snippet = None;
                     }
-                    if this.decor.run_menu.take().is_some() {
+                    let menu = this.decor.run_menu.take().is_some();
+                    if menu {
                         cx.stop_propagation();
                         cx.notify();
                     }
-                    if this.hints.close_signature() | this.quick.close_unpinned() | this.macros.close() {
+                    let closed = this.hints.close_signature() | this.quick.close_unpinned() | this.macros.close();
+                    let editing = this.state.read(cx).focus_handle(cx).is_focused(window);
+                    if closed
+                        || (editing
+                            && !menu
+                            && !this.list_open
+                            && this.rename.is_none()
+                            && this.close_token_inspector())
+                    {
                         cx.notify();
                     }
                 }
@@ -3860,6 +3872,7 @@ impl Render for DocView {
                                 .children(signature)
                                 .children(quick_doc)
                                 .children(macro_popup)
+                                .children(token_panel)
                                 .children(self.hierarchy_view(cx))
                                 .children(self.java_card_view(cx))
                                 .children(self.chooser_view(cx))

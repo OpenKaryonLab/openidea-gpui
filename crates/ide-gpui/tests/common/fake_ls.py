@@ -121,7 +121,7 @@ def handle(req):
             "inlayHintProvider": True,
             "codeLensProvider": {"resolveProvider": True},
             "completionProvider": {"resolveProvider": True, "triggerCharacters": ["."]},
-            "semanticTokensProvider": {"legend": {"tokenTypes": ["keyword"], "tokenModifiers": []}, "full": True},
+            "semanticTokensProvider": {"legend": {"tokenTypes": os.environ.get("FAKE_LS_LEGEND", "keyword").split(","), "tokenModifiers": []}, "full": True},
             "hoverProvider": True,
             "signatureHelpProvider": {"triggerCharacters": ["(", ","]},
             "definitionProvider": True,

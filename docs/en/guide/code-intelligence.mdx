@@ -96,6 +96,8 @@ In the **Documentation** tool window, click the **Find in Documentation** toolba
 
 **Quick Definition** shows the source of the definition in a popup without leaving the file. **Context Info** shows the declaration lines around the caret (class, method and block headers), which helps when they have scrolled out of view.
 
+**View › Inspect Semantic Token** (also in Find Action) opens a panel at the top right of the editor that follows the caret and explains the semantic token under it: its text and range, the server that answered, the type and modifiers by the server's own legend (an index the legend does not have shows as `unknown (N)`), and the highlight the editor applied, with its colour. When no highlight applies it says why and that the syntax highlighting colours the word instead. The panel reads the answer that highlighting already received and asks the server for nothing; after an edit it shows *Waiting for the server* until the next answer arrives. It closes with its close button, `Escape` or the same action.
+
 ## Inlay hints
 
 Inline hints for parameter names, inferred types and other details (such as chained call types) come from the language server. Turn them on or off per kind and per language in **Settings › Editor › Inlay Hints**, or right-click a hint to disable that kind. `⌘`-click / `Ctrl`-click a hint part that names a declaration to go there.
