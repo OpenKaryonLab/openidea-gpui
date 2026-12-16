@@ -26,7 +26,6 @@ pub mod cppgen;
 pub mod cpptests;
 pub mod ctxmenu;
 pub mod ctxpop;
-#[cfg(unix)]
 pub mod daemons;
 pub mod db;
 pub mod dbgdata;

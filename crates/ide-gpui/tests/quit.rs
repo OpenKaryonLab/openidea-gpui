@@ -7,7 +7,7 @@ use common::rig_fake_with;
 use gpui_kit::TestAppContext;
 
 fn alive(pid: &str) -> bool {
-    std::process::Command::new("kill").args(["-0", pid]).output().is_ok_and(|o| o.status.success())
+    pid.trim().parse().is_ok_and(ide_core::process::process_alive)
 }
 
 #[gpui_kit::test]
@@ -31,18 +31,20 @@ fn quitting_waits_until_the_language_server_is_gone(cx: &mut TestAppContext) {
     assert!(!alive(&pid), "the server {pid} outlived the shutdown");
 }
 
-/// The test binary asked to run only this test, which sleeps: its name puts "GradleDaemon" in the command line.
+/// The test binary asked to run only this test, which sleeps; its command line also names the daemon class, as a
+/// filter that matches no test.
 #[test]
 #[ignore = "the body of a fake daemon process"]
-#[allow(non_snake_case)]
-fn GradleDaemon_sleeps() {
+fn fake_daemon_sleeps() {
     std::thread::sleep(std::time::Duration::from_secs(300));
 }
 
 /// A process that looks like a Gradle daemon to `ps`; `owner` is what its environment says started it.
 fn fake_daemon(owner: Option<u32>) -> std::process::Child {
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-    command.args(["--ignored", "--exact", "GradleDaemon_sleeps"]).env_remove("OPENIDEA_GPUI_OWNER");
+    command
+        .args(["--ignored", "--exact", "fake_daemon_sleeps", "org.gradle.launcher.daemon.bootstrap.GradleDaemon"])
+        .env_remove("OPENIDEA_GPUI_OWNER");
     if let Some(owner) = owner {
         command.env("OPENIDEA_GPUI_OWNER", owner.to_string());
     }
@@ -63,6 +65,7 @@ fn quitting_stops_only_the_gradle_daemons_the_app_started(cx: &mut TestAppContex
         common::make_executable(&script);
     });
     let (mut ours, mut foreign) = (fake_daemon(Some(std::process::id())), fake_daemon(None));
+    let mut other = fake_daemon(Some(std::process::id() + 1));
     let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
     let (done, finished) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -73,18 +76,25 @@ fn quitting_stops_only_the_gradle_daemons_the_app_started(cx: &mut TestAppContex
     assert!(gone(&mut ours), "the daemon the app started is still running");
     assert!(!gone(&mut foreign), "a daemon the app did not start was stopped");
     assert!(!rig.project().join("stopped").exists(), "gradlew --stop reaches every daemon of the user");
-    foreign.kill().ok();
-    foreign.wait().ok();
+    assert!(!gone(&mut other), "a daemon another app started was stopped");
+    for survivor in [&mut foreign, &mut other] {
+        survivor.kill().ok();
+        survivor.wait().ok();
+    }
 }
 
 #[gpui_kit::test]
 fn closing_a_project_window_stops_the_daemons_its_servers_started(cx: &mut TestAppContext) {
     let (mut rig, _) = rig_fake_with(cx, &[], |_| {});
     let (mut ours, mut foreign) = (fake_daemon(Some(std::process::id())), fake_daemon(None));
+    let mut other = fake_daemon(Some(std::process::id() + 1));
     let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
     rig.cx.update(|_, cx| backend.close_window(cx));
     rig.until("the daemon", |_| gone(&mut ours));
     assert!(!gone(&mut foreign), "a daemon the app did not start was stopped");
-    foreign.kill().ok();
-    foreign.wait().ok();
+    assert!(!gone(&mut other), "a daemon another app started was stopped");
+    for survivor in [&mut foreign, &mut other] {
+        survivor.kill().ok();
+        survivor.wait().ok();
+    }
 }
