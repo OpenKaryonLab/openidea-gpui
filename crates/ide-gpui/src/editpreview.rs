@@ -251,6 +251,7 @@ impl Render for EditPreview {
             .child(
                 div()
                     .id("edit-preview-rows")
+                    .flex_none()
                     .max_h(px(180.))
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)

@@ -89,7 +89,7 @@ fn only_the_missing_target_is_offered_and_the_stub_is_written_once(cx: &mut Test
     assert_eq!(std::fs::read_to_string(jvm).unwrap(), JVM);
 
     generate(&mut rig, &view);
-    wait_for(&mut rig, "the answer", |r| said(r, "has an actual for 'platform'"));
+    wait_for(&mut rig, "the answer", |r| said(r, "lacks an actual for 'platform'"));
     assert!(rig.cx.debug_bounds("edit-preview").is_none(), "a second run offers nothing");
 }
 
@@ -105,7 +105,7 @@ fn an_actual_in_a_shared_set_suppresses_the_stubs_below_it(cx: &mut TestAppConte
         ],
     );
     generate(&mut rig, &view);
-    wait_for(&mut rig, "the answer", |r| said(r, "has an actual for 'platform'"));
+    wait_for(&mut rig, "the answer", |r| said(r, "lacks an actual for 'platform'"));
     assert!(rig.cx.debug_bounds("edit-preview").is_none());
 }
 
@@ -135,7 +135,7 @@ fn one_undo_in_the_expect_editor_takes_back_a_new_and_an_extended_file(cx: &mut 
 
     let state = view.read_with(&rig.cx, |v, _| v.state.clone());
     state.update_in(&mut rig.cx, |s, window, cx| s.focus(window, cx));
-    rig.cx.simulate_keystrokes("cmd-z");
+    rig.cx.simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-z" } else { "ctrl-z" });
     wait_for(&mut rig, "the undo", |_| !created.exists());
     assert_eq!(std::fs::read_to_string(&extended).unwrap(), IOS);
 }

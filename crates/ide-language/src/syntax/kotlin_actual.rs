@@ -94,7 +94,11 @@ fn property_head(n: Node, text: &str) -> Option<(String, String)> {
         }
     }
     let squash = |s: &str| simplify(&s.split_whitespace().collect::<String>());
-    let name = text[dot.map_or(from, |d| d + 1)..end].trim();
+    let tail = text[dot.map_or(from, |d| d + 1)..end].trim_start();
+    let name = match tail.strip_prefix('`') {
+        Some(quoted) => &tail[..quoted.find('`').map_or(tail.len(), |i| i + 2)],
+        None => &tail[..tail.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(tail.len())],
+    };
     let receiver = dot.map_or(String::new(), |d| squash(&text[from..d]));
     (!name.is_empty()).then(|| (receiver, name.to_owned()))
 }
@@ -449,6 +453,9 @@ mod tests {
 
     #[test]
     fn shapes_name_the_real_declaration() {
+        let delegated = shapes("actual val platform by lazy { \"iOS\" }\nactual val x get() = 1\n", "actual");
+        let names: Vec<&str> = delegated.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["platform", "x"]);
         let text = "expect fun <T> decode(s: String): T\nexpect fun load(\n    x: kotlin.String,\n)\nexpect fun interface Action\nexpect fun String.shout(): String\nexpect val <T> List<T>.size: Int\nexpect class `Odd name`\n";
         let found: Vec<(String, u8, String, Option<Vec<String>>)> =
             shapes(text, "expect").into_iter().map(|s| (s.name, s.kind, s.receiver, s.params)).collect();

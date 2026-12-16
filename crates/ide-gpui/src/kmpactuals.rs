@@ -12,7 +12,7 @@ use ide_core::{FileEdit, IdeError, LanguageId, Pos, Range, TextEdit, WorkspaceEd
 use ide_host::ops;
 use ide_language::ActualStub;
 use std::sync::LazyLock;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 actions!(kmp, [GenerateMissingActuals]);
@@ -210,8 +210,12 @@ fn show(ws: Entity<Workspace>, ctx: Ctx, result: Result<Plan, IdeError>, window:
         Ok(plan) => {
             let name = &plan.stub.name;
             let said = if plan.from_folders {
+                let unknown = match plan.unrecognised.as_slice() {
+                    [] => String::new(),
+                    sets => format!(" Not checked, as not recognised: {}.", sets.join(", ")),
+                };
                 format!(
-                    "Every existing source set folder has an actual for '{name}'. The Gradle project is not loaded, so targets without a folder were not checked."
+                    "No existing source set folder lacks an actual for '{name}'. The Gradle project is not loaded, so targets without a folder were not checked.{unknown}"
                 )
             } else {
                 format!("Every target has an actual for '{name}'.")
