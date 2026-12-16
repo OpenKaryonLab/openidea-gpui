@@ -39,6 +39,9 @@ pub use syntax::{
     UNDEFINED_NAME_CODES, bundler_aliases, resolve_fixture, visible_fixtures,
 };
 pub use syntax::{
+    PydanticArg, PydanticBinding, PydanticClass, PydanticField, PydanticLookup, PydanticModule, PydanticValidator,
+};
+pub use syntax::{
     YamlAnchor, YamlDialect, YamlKeyStep, YamlName, YamlNameKind, YamlNames, decode_uri_component, shape_yaml_outline,
 };
 

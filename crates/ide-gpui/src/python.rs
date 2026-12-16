@@ -1044,9 +1044,13 @@ pub async fn missing_debugpy(host: &ide_host::Host, window: &str, error: &str) -
 // there, and Find Usages / Rename on a fixture cover every place that gets it. The host resolves
 // them (conftest.py files, plugins, pytest's own fixtures); the language servers know none of it.
 
-/// Text before the caret that may be inside a parameter list or a `usefixtures` / `getfixturevalue` string.
+/// Text before the caret that may be inside a parameter list or a `usefixtures` / `getfixturevalue` / pydantic
+/// `field_validator` string.
 static FIXTURE_SLOT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-    regex::Regex::new(r#"\bdef\s+\w+\s*\([^)]*$|\b(?:usefixtures|getfixturevalue)\s*\([^)]*["']\w*$"#).unwrap()
+    regex::Regex::new(
+        r#"\bdef\s+\w+\s*\([^)]*$|\b(?:usefixtures|getfixturevalue|field_validator)\s*\([^)]*["']\w*$"#,
+    )
+    .unwrap()
 });
 
 /// Whether a fixture name may go at the end of `before` (the text before the caret).
@@ -1076,19 +1080,30 @@ pub async fn fixture_completions(
 ) -> Vec<(String, String)> {
     let root = host.project(window).ok().map(|p| p.root.clone());
     let at = ops::nav::nav_pytest_fixtures(host, window, doc, pos).await.unwrap_or_default();
+    if let Some(fixtures) = at.completions {
+        return fixtures.into_iter().map(|i| (i.name, fixture_where(&i.path, root.as_deref()))).collect();
+    }
+    // The fields of a pydantic model, in the strings of its `field_validator`s.
+    let at = ops::nav::nav_pydantic_fields(host, window, doc, pos).await.unwrap_or_default();
     let items = at.completions.unwrap_or_default().into_iter();
-    items.map(|i| (fixture_where(&i.path, root.as_deref()), i.name)).map(|(place, name)| (name, place)).collect()
+    items.map(|i| (i.name, format!("{} ({})", i.class, fixture_where(&i.path, root.as_deref())))).collect()
 }
 
-/// The fixture pytest uses for the name at `pos`: the name's range and the fixture's definition.
+/// The fixture pytest uses for the name at `pos`: the name's range and the fixture's definition. In the string of a
+/// pydantic `field_validator`: the field's declaration, the server's answer first when it has one.
 pub async fn fixture_definition(
     host: &ide_host::Host,
     window: &str,
     doc: ide_core::DocId,
     pos: ide_core::Pos,
 ) -> Option<(ide_core::Range, ide_core::Location)> {
-    let reference = ops::nav::nav_pytest_fixtures(host, window, doc, pos).await.ok()?.reference?;
-    Some((reference.range, reference.definition?))
+    if let Some(reference) = ops::nav::nav_pytest_fixtures(host, window, doc, pos).await.ok()?.reference {
+        return Some((reference.range, reference.definition?));
+    }
+    let reference = ops::nav::nav_pydantic_fields(host, window, doc, pos).await.ok()?.reference?;
+    let served = ops::lsp::lsp_goto(host, window, doc, pos, ide_lsp::types::GotoKind::Definition).await;
+    let found = served.ok().and_then(|found| found.into_iter().next()).or(reference.definition)?;
+    Some((reference.range, found))
 }
 
 /// The usages of the symbol at `pos` of a Python document: every place that gets the pytest

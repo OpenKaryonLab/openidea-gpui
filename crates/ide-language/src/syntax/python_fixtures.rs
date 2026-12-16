@@ -539,7 +539,7 @@ fn plugins(statement: Node, text: &str, idx: &LineIndex, out: &mut Vec<String>) 
 
 /// The content of a plain string literal and its range (between the quotes); none for
 /// f-strings, byte strings and concatenations.
-fn string_content(node: Node, text: &str, idx: &LineIndex) -> Option<(String, Range)> {
+pub(super) fn string_content(node: Node, text: &str, idx: &LineIndex) -> Option<(String, Range)> {
     if node.kind() != "string" {
         return None;
     }
@@ -557,7 +557,7 @@ fn string_content(node: Node, text: &str, idx: &LineIndex) -> Option<(String, Ra
     Some((text.get(from..to)?.to_owned(), idx.range(from, to)))
 }
 
-fn text_of(node: Node, text: &str) -> String {
+pub(super) fn text_of(node: Node, text: &str) -> String {
     text.get(node.byte_range()).unwrap_or_default().to_owned()
 }
 

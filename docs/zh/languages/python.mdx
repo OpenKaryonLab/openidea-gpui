@@ -208,6 +208,10 @@ Django 项目（上层目录有 `manage.py`）中 `templates` 目录里的 HTML 
 - Windows 上默认的 prefork 进程池不能用，请在 **参数** 里加上 `-P solo`。Celery 在 Windows 上也不接受 `-B`，所以不要勾选 **运行 Beat 调度器**，改为单独运行 Beat（`celery -A proj beat`）。
 - 调试器附加到的每个进程池子进程都会显示为一个单独的调试会话。用 `-P solo` 时任务直接在 worker 进程里运行，只有一个会话。
 
+### Pydantic
+
+在 Pydantic 的 `@field_validator("a", "b")` 的字符串里，可以补全模型的字段名（先是自身字段，再是继承的字段），**转到声明** 会打开该字段的声明，基类在另一个模块中也可以。模型的任何字段都没有声明的名称会得到警告：`Field 'emial' is not declared in 'User'`，可以在检查项 **Undeclared field in a Pydantic validator** 中关闭。IDE 直接从源码读取类和导入，不会导入或运行你的代码。只有模型的所有基类都能追溯到 `pydantic.BaseModel`（或 `BaseSettings`）时才会警告；基类无法解析或是动态的、使用元类、或类被装饰时不会警告。`"*"`、`check_fields=False` 以及不是普通字符串字面量的名称会被跳过。Pydantic v1 的 `validator` 不在支持范围内。
+
 ## 限制
 
 - 同一时间只运行一个类型检查器。Ruff 只在有 Ruff 配置的项目中运行。

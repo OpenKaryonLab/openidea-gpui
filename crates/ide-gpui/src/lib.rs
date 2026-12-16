@@ -123,6 +123,7 @@ pub mod profiler;
 pub mod prompt;
 pub mod pullup;
 pub mod pyconsole;
+pub mod pydantic;
 pub mod pyintent;
 pub mod pypackages;
 pub mod python;

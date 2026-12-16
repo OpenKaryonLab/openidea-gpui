@@ -19,6 +19,7 @@ mod python_facts;
 mod python_fixtures;
 mod python_imports;
 mod python_intentions;
+mod python_models;
 mod rearrange;
 mod rst;
 mod selection;
@@ -53,6 +54,9 @@ pub use python_fixtures::{
     resolve_fixture, visible_fixtures,
 };
 pub use python_intentions::{PythonIntention, UNDEFINED_NAME_CODES};
+pub use python_models::{
+    PydanticArg, PydanticBinding, PydanticClass, PydanticField, PydanticLookup, PydanticModule, PydanticValidator,
+};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::OnceLock;
