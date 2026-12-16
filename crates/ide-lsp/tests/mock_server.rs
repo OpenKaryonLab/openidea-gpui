@@ -10126,8 +10126,6 @@ async fn fill_arguments_leaves_out_a_private_constructor_the_call_cannot_use() {
     }
 }
 
-
-
 fn hover_rows(h: &Harness, name: &str) -> Vec<ide_lsp::trace::TraceRow> {
     h.mgr.trace(server_id(h, name)).unwrap().rows
 }

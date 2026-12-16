@@ -2403,9 +2403,11 @@ mod tests {
         let rs: Params = [("file", "/p/R&D/a b/x.rs")].iter().map(|(k, v)| ((*k).into(), (*v).into())).collect();
         let c: Params = [("file", file)].iter().map(|(k, v)| ((*k).into(), (*v).into())).collect();
         let kt: Params = [("file", "/p/R&D/a b/x.kt")].iter().map(|(k, v)| ((*k).into(), (*v).into())).collect();
-        for (id, q, quoted) in
-            [("rustc", &rs, "'/p/R&D/a b/x.rs'"), ("cc", &c, "'/p/R&D/a b/x.c'"), ("kotlin-file", &kt, "'/p/R&D/a b/x.kt'")]
-        {
+        for (id, q, quoted) in [
+            ("rustc", &rs, "'/p/R&D/a b/x.rs'"),
+            ("cc", &c, "'/p/R&D/a b/x.c'"),
+            ("kotlin-file", &kt, "'/p/R&D/a b/x.kt'"),
+        ] {
             let line = build_step(id, q, false).unwrap();
             assert!(line.contains(quoted), "{id}: {line}");
             assert!(step_lines(id, q).contains(&line), "{id}");
