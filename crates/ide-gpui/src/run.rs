@@ -412,6 +412,10 @@ impl Run {
     pub fn debug_active(&mut self, cx: &mut Context<Self>) {
         let Some(config) = self.tabs.get(self.active).map(|t| t.config.clone()) else { return };
         if let Ok(debugger) = self.workspace.read_with(cx, |w, _| w.debugger().clone()) {
+            // A Rust Single File launch compiles into a folder of its own: the debug session compiles afresh.
+            if config.kind == "rustc" {
+                return cx.defer(move |cx| debugger.update(cx, |d, cx| d.start_with(Some(config), cx)));
+            }
             cx.defer(move |cx| debugger.update(cx, |d, cx| d.start_after_steps(config, None, cx)));
         }
     }
@@ -632,13 +636,26 @@ impl Run {
                 self.stop(i, cx);
             }
         }
-        self.restart(config, Job::default(), cx);
+        self.rerun(config, cx);
+    }
+
+    /// A Rust Single File rerun compiles into a new folder first, beside the program that is stopping.
+    fn rerun(&mut self, config: RunConfig, cx: &mut Context<Self>) {
+        if config.kind != "rustc" {
+            return self.restart(config, Job::default(), cx);
+        }
+        for i in 0..self.tabs.len() {
+            if self.tabs[i].config.id == config.id {
+                self.stop(i, cx);
+            }
+        }
+        self.start_job(config, Job { step: true, ..Job::default() }, cx);
     }
 
     /// Stops the running instances of the selected configuration and starts it again, without asking.
     pub fn rerun_selected(&mut self, cx: &mut Context<Self>) {
         match self.selected_config().cloned() {
-            Some(config) => self.restart(config, Job::default(), cx),
+            Some(config) => self.rerun(config, cx),
             None => self.run_selected(cx),
         }
     }
@@ -1228,15 +1245,7 @@ impl Run {
             ));
         }
         let root = self.key.as_ref().map(|k| PathBuf::from(&k.0)).unwrap_or_default();
-        if config.kind == "rustc"
-            && config.extras.params.get("compiler").is_none_or(|c| c.trim().is_empty())
-            && self.rustc().is_none()
-        {
-            return Err(format!(
-                "'{name}' was not started: no Rust compiler was found. Choose the Rust toolchain in Settings › \
-                 Languages › Rust, or put rustc on the PATH. Nothing is downloaded."
-            ));
-        }
+        rustc_found(config, || self.rustc().is_some())?;
         let has_sh = || runtypes::finds_sh(config, &root);
         if let Some(why) = runtypes::unavailable(config, debug, cfg!(windows), has_sh) {
             return Err(why.to_owned());
@@ -1261,7 +1270,12 @@ impl Run {
             return job.finish(self, false, cx);
         }
         let mut config = config;
-        if config.kind == "rustc" && job.rundir.is_none() {
+        let compiles = config
+            .extras
+            .before_launch
+            .iter()
+            .any(|t| t.kind == "command" && runtypes::rustc_compiles(&config.extras.params, &t.target));
+        if config.kind == "rustc" && compiles && job.rundir.is_none() {
             match runtypes::RunDir::create() {
                 Ok(dir) => {
                     config.command = dir.binary(config.extras.params.get("file").map_or("", |f| f.trim()));
@@ -4474,10 +4488,45 @@ impl Render for ConfigForm {
     }
 }
 
+/// A `rustc` configuration that names no compiler needs the project's, else the one on the search path.
+fn rustc_found(config: &RunConfig, found: impl FnOnce() -> bool) -> Result<(), String> {
+    if config.kind == "rustc" && config.extras.params.get("compiler").is_none_or(|c| c.trim().is_empty()) && !found() {
+        return Err(format!(
+            "'{}' was not started: no Rust compiler was found. Choose the Rust toolchain in Settings › \
+             Languages › Rust, or put rustc on the PATH. Nothing is downloaded.",
+            config.name
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use core::prelude::v1::test;
+
+    #[test]
+    fn a_rust_single_file_without_a_compiler_is_refused_naming_the_toolchain_setting() {
+        let mut config = RunConfig {
+            id: "r".into(),
+            name: "hello".into(),
+            kind: "rustc".into(),
+            command: String::new(),
+            args: Vec::new(),
+            cwd: None,
+            env: Default::default(),
+            detected: false,
+            is_test: false,
+            debug_adapter: None,
+            allow_parallel: false,
+            extras: Default::default(),
+        };
+        let why = rustc_found(&config, || false).unwrap_err();
+        assert!(why.contains("Rust toolchain in Settings") && why.contains("'hello' was not started"), "{why}");
+        assert!(rustc_found(&config, || true).is_ok());
+        config.extras.params.insert("compiler".into(), "/mine/rustc".into());
+        assert!(rustc_found(&config, || false).is_ok());
+    }
 
     #[test]
     fn a_deleted_detected_android_configuration_stays_hidden() {

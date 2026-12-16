@@ -1537,12 +1537,17 @@ pub fn rustc_step(q: &Params, target: &str, compiler: Option<&str>, out: &str) -
     rustc_step_for(q, target, compiler, out, cfg!(windows))
 }
 
+/// Whether `target` is the compile step this configuration saves, the only one whose output goes to the launch's folder.
+pub fn rustc_compiles(q: &Params, target: &str) -> bool {
+    rustc_compiles_for(q, target, cfg!(windows))
+}
+
+fn rustc_compiles_for(q: &Params, target: &str, windows: bool) -> bool {
+    target == rustc_line(q, windows, None, None) || target == rustc_line(q, false, None, None)
+}
+
 fn rustc_step_for(q: &Params, target: &str, compiler: Option<&str>, out: &str, windows: bool) -> String {
-    if target == rustc_line(q, windows, None, None) || target == rustc_line(q, false, None, None) {
-        rustc_line(q, windows, compiler, Some(out))
-    } else {
-        target.to_owned()
-    }
+    if rustc_compiles_for(q, target, windows) { rustc_line(q, windows, compiler, Some(out)) } else { target.to_owned() }
 }
 
 /// The folder one launch of a Rust Single File configuration compiles into, in the run cache. It is removed when
@@ -1560,7 +1565,9 @@ impl RunDir {
         let day = std::time::Duration::from_secs(24 * 60 * 60);
         for entry in std::fs::read_dir(&base)?.flatten() {
             let old = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
-            if entry.file_name().to_string_lossy().starts_with(RUN_DIR) && old.is_some_and(|age| age > day) {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let owner = name.strip_prefix(RUN_DIR).and_then(|r| r.split('-').next()?.parse::<u32>().ok());
+            if owner.is_some_and(|pid| !ide_core::process::process_alive(pid)) && old.is_some_and(|age| age > day) {
                 let _ = std::fs::remove_dir_all(entry.path());
             }
         }
@@ -2191,6 +2198,33 @@ mod tests {
         let saved = rustc_line(&own_compiler, false, None, None);
         let line = rustc_step_for(&own_compiler, &saved, Some("/tc/bin/rustc"), "/run/hello", false);
         assert!(line.contains(" && /mine/rustc -g ") && !line.contains("/tc/"), "{line}");
+    }
+
+    #[test]
+    fn only_the_saved_compile_step_is_ours() {
+        let q = rustc_params("/p/hello.rs", false);
+        assert!(rustc_compiles_for(&q, &rustc_line(&q, false, None, None), false));
+        assert!(!rustc_compiles_for(&q, "make hello", false));
+        assert!(!rustc_compiles_for(&q, &rustc_line(&rustc_params("/p/other.rs", false), false, None, None), false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_sweep_keeps_the_folder_of_a_live_owner() {
+        let base = ide_sdk::locate::compile_dir();
+        std::fs::create_dir_all(&base).unwrap();
+        let mine = base.join(format!("{RUN_DIR}{}-900000", std::process::id()));
+        let gone = base.join(format!("{RUN_DIR}4000000000-1"));
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 24 * 60 * 60);
+        for dir in [&mine, &gone] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::File::open(dir).unwrap().set_modified(old).unwrap();
+        }
+        drop(RunDir::create().unwrap());
+        let (kept, removed) = (mine.exists(), !gone.exists());
+        let _ = std::fs::remove_dir_all(&mine);
+        let _ = std::fs::remove_dir_all(&gone);
+        assert!(kept && removed);
     }
 
     #[test]

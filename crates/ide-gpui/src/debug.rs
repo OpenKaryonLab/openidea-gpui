@@ -2326,6 +2326,9 @@ impl Debugger {
         rundir: Option<crate::runtypes::RunDir>,
         cx: &mut Context<Self>,
     ) {
+        if self.starting {
+            return;
+        }
         self.pending_rundir = rundir;
         self.start_checked(Some(config), false, true, cx)
     }
@@ -2622,6 +2625,9 @@ impl Debugger {
                 session.config = config;
                 session.module = module;
                 session.rundir = rundir;
+                if self.ended.contains(&id) {
+                    self.late = None;
+                }
                 self.activate(Some(id));
                 self.finished = None;
                 cx.notify();

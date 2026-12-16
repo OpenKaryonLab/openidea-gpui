@@ -263,3 +263,57 @@ fn stop_and_run_again_starts_the_new_binary_and_removes_the_old_folder(cx: &mut 
     until(&mut rig, "the stop", move |cx| r.read_with(cx, |r, _| r.exit_code(second).is_some()));
     no_folders_left(&mut rig);
 }
+
+#[gpui_kit::test]
+fn the_title_bar_rerun_while_it_runs_starts_the_new_binary(cx: &mut TestAppContext) {
+    if !has_rustc() {
+        return common::skipped("rustc is not installed");
+    }
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut rig = rig_of(cx, &[("sample code/sleeper.rs", SLEEPER)]);
+    let config = config_of(&rig, "sample code/sleeper.rs");
+
+    let first = start_until(&mut rig, &config, |text, _| text.contains("up "));
+    let first_exe =
+        text_of(&rig, first).lines().find_map(|l| l.strip_prefix("up ").map(|p| p.trim().to_owned())).unwrap();
+    let run = run(&rig);
+    let before = launches(&rig);
+    rig.cx.update(|_, cx| run.update(cx, |r, cx| r.kill_and_restart(config.clone(), cx)));
+    let mut second = None;
+    until(&mut rig, "the new binary", |cx| {
+        run.read_with(cx, |r, cx| {
+            second = (0..r.tab_count()).rev().find(|&t| {
+                let text = r.view(t).map(|v| v.read(cx).text()).unwrap_or_default();
+                text.contains("up ") && !text.contains(&first_exe) && r.exit_code(t).is_none()
+            });
+            r.launches() > before && second.is_some()
+        })
+    });
+    let second = second.unwrap();
+    let text = text_of(&rig, second);
+    let second_exe = text.lines().find_map(|l| l.strip_prefix("up ").map(|p| p.trim().to_owned())).unwrap();
+    assert!(!text.contains("not found"), "{text}");
+    assert_ne!(first_exe, second_exe);
+    assert!(Path::new(&second_exe).is_file());
+
+    rig.cx.update(|_, cx| run.update(cx, |r, cx| r.stop(second, cx)));
+    let r = run.clone();
+    until(&mut rig, "the stop", move |cx| r.read_with(cx, |r, _| r.exit_code(second).is_some()));
+    no_folders_left(&mut rig);
+}
+
+#[gpui_kit::test]
+fn a_compile_step_the_user_replaced_runs_the_saved_command(cx: &mut TestAppContext) {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut rig = rig_of(cx, &[("sample code/hello.rs", HELLO)]);
+    let mut config = config_of(&rig, "sample code/hello.rs");
+    for step in &mut config.extras.before_launch {
+        step.target = "echo replaced step".into();
+    }
+    let saved = config.command.clone();
+    let tab = start_until(&mut rig, &config, |text, exit| exit.is_some() && text.contains("replaced step"));
+    assert!(our_folders().is_empty(), "no folder for a step that is not ours");
+    let text = text_of(&rig, tab);
+    assert!(!text.contains("hello from rustc"), "{text}");
+    assert!(saved.contains("hello") && !saved.contains("rustc-run-"), "{saved}");
+}
