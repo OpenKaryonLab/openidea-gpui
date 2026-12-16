@@ -11,16 +11,22 @@ pub fn mark_process() {
     unsafe { std::env::set_var(OWNER, std::process::id().to_string()) };
 }
 
+fn is_daemon(command: &str) -> bool {
+    DAEMONS.iter().any(|d| command.contains(d))
+}
+
 /// The daemon pids in a `ps` listing (`pid command... environment`) whose environment names `owner`.
+#[cfg(unix)]
 fn owned_in(listing: &str, owner: u32) -> Vec<u32> {
     let mark = format!("{OWNER}={owner}");
     listing
         .lines()
-        .filter(|l| DAEMONS.iter().any(|d| l.contains(d)) && l.split_whitespace().any(|w| w == mark))
+        .filter(|l| is_daemon(l) && l.split_whitespace().any(|w| w == mark))
         .filter_map(|l| l.split_whitespace().next()?.parse().ok())
         .collect()
 }
 
+#[cfg(unix)]
 fn listing() -> String {
     let flags: &[&str] = if cfg!(target_os = "macos") { &["-Eww", "-x"] } else { &["ewwx"] };
     std::process::Command::new("ps")
@@ -32,6 +38,16 @@ fn listing() -> String {
 }
 
 /// Stops the daemons this process started; the others are not touched.
+#[cfg(windows)]
+pub fn stop_owned() {
+    let owner = std::process::id().to_string();
+    // Windows environment names ignore case.
+    let ours = |entry: &String| entry.split_once('=').is_some_and(|(k, v)| k.eq_ignore_ascii_case(OWNER) && v == owner);
+    ide_core::process::terminate_matching(|p| is_daemon(&p.command_line) && p.environment.iter().any(ours));
+}
+
+/// Stops the daemons this process started; the others are not touched.
+#[cfg(unix)]
 pub fn stop_owned() {
     for pid in owned_in(&listing(), std::process::id()) {
         // SAFETY: plain signal to a pid read from the process list.
@@ -43,6 +59,7 @@ pub fn stop_owned() {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn only_daemons_with_our_marker_are_found() {
         let list = "11 java org.gradle.launcher.daemon.bootstrap.GradleDaemon 8.10 HOME=/h OPENIDEA_GPUI_OWNER=7 X=1\n\

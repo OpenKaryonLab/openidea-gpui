@@ -172,7 +172,6 @@ impl Core {
                 tracing::warn!("the host did not stop within {limit:?}");
             }
             crate::android::attach::close_all();
-            #[cfg(unix)]
             crate::daemons::stop_owned();
             done.send(()).ok();
         });
@@ -528,9 +527,7 @@ impl Backend {
         }
         self.host.close_project_detached(&self.window);
         // The window's servers are gone, so the daemons they started idle: stop ours unless another window still builds.
-        #[cfg(unix)]
         let (host, core) = (self.host.clone(), self.core.clone());
-        #[cfg(unix)]
         self.core.runtime.spawn(async move {
             host.wait_closes().await;
             let others = core.labels.lock().map(|l| l.clone()).unwrap_or_default();

@@ -7,7 +7,7 @@ use common::rig_fake_with;
 use gpui_kit::TestAppContext;
 
 fn alive(pid: &str) -> bool {
-    std::process::Command::new("kill").args(["-0", pid]).output().is_ok_and(|o| o.status.success())
+    pid.trim().parse().is_ok_and(ide_core::process::process_alive)
 }
 
 #[gpui_kit::test]
