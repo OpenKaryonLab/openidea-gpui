@@ -645,23 +645,18 @@ impl Host {
     /// Waits only for detached closes whose root overlaps `root`, so opening an unrelated project
     /// never blocks on another project's background shutdown.
     pub(crate) fn wait_detached_closes_for(&self, root: &std::path::Path) {
-        let matching = {
-            let mut closing = self.closing.lock();
-            closing.retain(|entry| !entry.handle.is_finished());
-            let mut wait = Vec::new();
-            let mut keep = Vec::new();
-            for entry in closing.drain(..) {
-                if entry.root.as_deref().is_some_and(|other| roots_overlap(other, root)) {
-                    wait.push(entry.handle);
-                } else {
-                    keep.push(entry);
+        // The entries stay listed: a `wait_closes` running at the same time must keep waiting too.
+        loop {
+            {
+                let mut closing = self.closing.lock();
+                closing.retain(|entry| !entry.handle.is_finished());
+                let overlaps =
+                    |entry: &DetachedClose| entry.root.as_deref().is_some_and(|other| roots_overlap(other, root));
+                if !closing.iter().any(overlaps) {
+                    return;
                 }
             }
-            *closing = keep;
-            wait
-        };
-        for handle in matching {
-            self.wait_blocking(handle);
+            Self::in_place(|| std::thread::sleep(std::time::Duration::from_millis(20)));
         }
     }
 
@@ -959,6 +954,33 @@ mod tests {
         });
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         assert!(!open.is_finished(), "the open did not wait for the close that another wait had already taken");
+        release.send(()).unwrap();
+        open.join().unwrap();
+        all.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_open_waiting_for_closes_leaves_them_listed_for_the_wait_for_every_close() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(temp.path()).unwrap();
+        let host =
+            Arc::new(Host::new(HostConfig { local_data_dir: base.join("local"), ..HostConfig::for_test(&base) }));
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let handle = std::thread::spawn(move || {
+            held.recv().ok();
+        });
+        host.closing.lock().push(DetachedClose { root: Some(base.clone()), handle });
+        let open = std::thread::spawn({
+            let (host, base) = (host.clone(), base.clone());
+            move || host.wait_detached_closes_for(&base)
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let all = tokio::spawn({
+            let host = host.clone();
+            async move { host.wait_closes().await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!all.is_finished(), "wait_closes returned before the shutdown ended");
         release.send(()).unwrap();
         open.join().unwrap();
         all.await.unwrap();
