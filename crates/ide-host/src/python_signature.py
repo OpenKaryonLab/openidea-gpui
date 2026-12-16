@@ -930,30 +930,37 @@ def unrelated(cls, related):
 
 
 def reaches(project, resource, src, node, root, seen):
-    """Whether the class `node` derives from the class with key `root`: True or False when every
-    base resolves, None when one does not."""
+    """Whether the class `node` derives from the class with key `root`: True when any base does,
+    None when none does but a base does not resolve or its name is bound more than once (rope
+    keeps only the last binding), False when every base resolves to something else."""
     module = project.get_pymodule(resource)
+    tree = ast.parse(src.text)
+    unsure = False
     for base in node.bases:
+        base = base.value if isinstance(base, ast.Subscript) else base
+        head = base
+        while isinstance(head, ast.Attribute):
+            head = head.value
         try:
-            py = evaluate.eval_location(module, src.span(base.value if isinstance(base, ast.Subscript) else base)[1] - 1)
+            py = evaluate.eval_location(module, src.span(base)[1] - 1)
             obj = py.get_object() if py is not None else None
         except Exception:
             obj = None
-        if isinstance(obj, builtins.BuiltinClass):
-            continue
-        if not isinstance(obj, pyobjects.PyClass):
-            return None
-        key = key_of(obj)
-        if key == root:
-            return True
-        if key in seen:
-            continue
-        seen.add(key)
-        where = obj.get_module().get_resource()
-        found = reaches(project, where, Src(where.read()), obj.get_ast(), root, seen)
-        if found is not False:
-            return found
-    return False
+        if isinstance(obj, pyobjects.PyClass):
+            key = key_of(obj)
+            if key == root:
+                return True
+            if key not in seen:
+                seen.add(key)
+                where = obj.get_module().get_resource()
+                found = reaches(project, where, Src(where.read()), obj.get_ast(), root, seen)
+                if found:
+                    return True
+                unsure = unsure or found is None
+        elif not isinstance(obj, builtins.BuiltinClass):
+            unsure = True
+        unsure = unsure or isinstance(head, ast.Name) and bindings(tree, head.id) > 1
+    return None if unsure else False
 
 
 def other_function(project, module, src, parents, node, changing, related):

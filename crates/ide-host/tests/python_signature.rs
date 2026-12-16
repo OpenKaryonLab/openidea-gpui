@@ -1947,3 +1947,50 @@ fn oracle_a_global_declaration_in_a_nested_function_is_not_the_parameter() {
     oracle(program("assign", &files, change("m.py", "def f(", "f(", "f", rows.clone()), true));
     oracle(program("augmented", &files, change("m.py", "def g(", "g(", "g", rows), true));
 }
+
+const BASE_RUN: &str = "class Base:\n    def run(self, a, b=0):\n        return ('base', a, b)\n";
+
+#[track_caller]
+fn rename_b_in_base(extra: &[(&str, &str)]) -> Done {
+    let mut files = vec![("pkg/__init__.py", ""), ("pkg/base.py", BASE_RUN)];
+    files.extend_from_slice(extra);
+    let rows = vec![("self", "", 0), ("a", "", 1), ("z", "0", 2)];
+    Project::new(&files).change_all(&change("pkg/base.py", "def run(", "run(", "run", rows)).unwrap()
+}
+
+#[test]
+#[ignore = "needs rope"]
+fn a_conditional_base_is_warned_about_and_not_edited() {
+    let loud = "    def run(self, a, b=0):\n        return b\n";
+    for (what, head) in [
+        (
+            "TYPE_CHECKING",
+            "from typing import TYPE_CHECKING\nfrom pkg.base import Base\n\nif TYPE_CHECKING:\n    _Base = Base\nelse:\n    _Base = object\n\n\nclass Loud(_Base):\n",
+        ),
+        (
+            "try",
+            "try:\n    from pkg.base import Base\nexcept ImportError:\n    class Base:\n        pass\n\n\nclass Loud(Base):\n",
+        ),
+    ] {
+        let text = format!("{head}{loud}");
+        let done = rename_b_in_base(&[("m.py", &text)]);
+        assert!(!done.files.contains_key("m.py"), "{what}: {:?}", done.files);
+        assert!(done.warnings.iter().any(|w| w.starts_with("m.py:")), "{what}: {:?}", done.warnings);
+    }
+}
+
+#[test]
+#[ignore = "needs rope"]
+fn an_unresolved_base_next_to_a_resolved_one_does_not_hide_the_override() {
+    let m = "from nowhere import Mixin\nfrom pkg.base import Base\n\n\nclass A(Mixin, Base):\n    def run(self, a, b=0):\n        return b\n";
+    let done = rename_b_in_base(&[("m.py", m)]);
+    assert!(done.files["m.py"].contains("def run(self, a, z=0)"), "{:?}", done.files);
+}
+
+#[test]
+#[ignore = "needs rope"]
+fn an_unrelated_base_bound_once_is_left_alone_without_a_warning() {
+    let other = "class Base:\n    pass\n\n\nclass Task(Base):\n    def run(self, a, b=0):\n        return b\n";
+    let done = rename_b_in_base(&[("other.py", other)]);
+    assert!(!done.files.contains_key("other.py") && done.warnings.is_empty(), "{:?} {:?}", done.files, done.warnings);
+}
