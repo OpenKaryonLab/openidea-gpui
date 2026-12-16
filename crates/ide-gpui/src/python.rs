@@ -1049,9 +1049,9 @@ static FIXTURE_SLOT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::ne
     regex::Regex::new(r#"\bdef\s+\w+\s*\([^)]*$|\b(?:usefixtures|getfixturevalue)\s*\([^)]*["']\w*$"#).unwrap()
 });
 
-/// Text before the caret that may be inside a string of a pydantic `field_validator(…)`.
+/// Text before the caret that may be inside a string argument of a decorator (`@field_validator("`, or its alias).
 static PYDANTIC_SLOT: std::sync::LazyLock<regex::Regex> =
-    std::sync::LazyLock::new(|| regex::Regex::new(r#"\bfield_validator\s*\([^)]*["']\w*$"#).unwrap());
+    std::sync::LazyLock::new(|| regex::Regex::new(r#"@\s*[\w.]+\s*\([^)]*["']\w*$"#).unwrap());
 
 /// Whether a fixture name may go at the end of `before` (the text before the caret).
 pub fn maybe_fixture_slot(before: &str) -> bool {

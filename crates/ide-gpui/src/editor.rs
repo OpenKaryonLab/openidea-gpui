@@ -4532,6 +4532,10 @@ impl EditorArea {
     }
 
     fn changed(&mut self, cx: &mut Context<Self>) {
+        // What is shown or open changed: a model's file may be one of them.
+        for view in self.shown() {
+            cx.defer(move |cx| view.update(cx, |v, cx| crate::pydantic::schedule(v, false, cx)));
+        }
         cx.emit(AreaEvent::Changed);
         cx.notify();
     }
@@ -4791,10 +4795,7 @@ impl EditorArea {
             self.cur_mut().active = index;
             self.cur_mut().show_files();
             self.reveal = true;
-            self.cur().tabs[index].clone().update(cx, |v, cx| {
-                v.request_focus(cx);
-                crate::pydantic::schedule(v, true, cx);
-            });
+            self.cur().tabs[index].clone().update(cx, |v, cx| v.request_focus(cx));
             self.changed(cx);
         }
     }

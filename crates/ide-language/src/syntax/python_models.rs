@@ -195,6 +195,28 @@ fn extract(tree: &Tree, text: &str) -> PydanticModule {
     out
 }
 
+/// The names an assignment binds: its targets, tuple and chained ones included.
+fn targets(node: Node, text: &str, out: &mut Vec<String>) {
+    match node.kind() {
+        "identifier" => out.push(text_of(node, text)),
+        "assignment" => {
+            for side in ["left", "right"] {
+                let target = node.child_by_field_name(side).filter(|n| side == "left" || n.kind() == "assignment");
+                if let Some(target) = target {
+                    targets(target, text, out);
+                }
+            }
+        }
+        "pattern_list" | "tuple_pattern" | "list_pattern" | "list_splat_pattern" => {
+            let mut c = node.walk();
+            for child in node.named_children(&mut c) {
+                targets(child, text, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// The names `node` binds other than as a top-level class, imports aside.
 fn rebinds(node: Node, top: bool, text: &str, out: &mut Vec<String>) {
     match node.kind() {
@@ -208,9 +230,9 @@ fn rebinds(node: Node, top: bool, text: &str, out: &mut Vec<String>) {
             out.extend(node.child_by_field_name("name").map(|n| text_of(n, text)));
         }
         "expression_statement" => {
-            let assignment = node.named_child(0).filter(|a| a.kind() == "assignment");
-            let target = assignment.and_then(|a| a.child_by_field_name("left")).filter(|l| l.kind() == "identifier");
-            out.extend(target.map(|l| text_of(l, text)));
+            if let Some(assignment) = node.named_child(0) {
+                targets(assignment, text, out);
+            }
         }
         "import_statement" | "import_from_statement" => {}
         _ => {
@@ -513,6 +535,8 @@ class N: ...
             r#"from a import P, Q, R, S
 
 P = make()
+Q2, R2 = other()
+S2 = T2 = 1
 
 def Q(): ...
 
@@ -524,6 +548,7 @@ class Own: ...
 from b import *
 "#,
         );
+        assert!(["Q2", "R2", "S2", "T2"].iter().all(|n| m.rebound.iter().any(|r| r == n)), "{:?}", m.rebound);
         for name in ["P", "Q", "R"] {
             assert_eq!(m.lookup(name), PydanticLookup::Ambiguous, "{name}");
         }

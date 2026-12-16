@@ -20,7 +20,7 @@ class Base(BaseModel):
 ";
 
 const USER: &str = "\
-from pydantic import field_validator
+from pydantic import field_validator, field_validator as fv
 
 from models import Base
 
@@ -34,6 +34,10 @@ class User(Base):
 
     @field_validator(\"id\")
     def ident(cls, v):
+        return v
+
+    @fv(\"name\")
+    def aliased(cls, v):
         return v
 ";
 
@@ -97,6 +101,31 @@ fn declaration(rig: &mut Rig, view: &Entity<DocView>, text: &str, into: usize, f
     assert_eq!(caret_line_in(rig, file), line, "{text}");
 }
 
+/// Replaces the first `from` in `view`'s text.
+fn replace(rig: &mut Rig, view: &Entity<DocView>, from: &str, to: &str) {
+    let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+    let at = state.read_with(&rig.cx, |s, _| s.text().to_string().find(from).unwrap());
+    state.update_in(&mut rig.cx, |s, window, cx| {
+        s.set_selected_range(at..at + from.len(), cx);
+        s.insert(to, window, cx);
+    });
+}
+
+/// Waits until `file` has a pydantic warning with `message` (`None`: none at all).
+fn warned(rig: &mut Rig, file: &Path, message: Option<&str>) {
+    let (ws, file, message) = (rig.ws.clone(), file.to_path_buf(), message.map(str::to_owned));
+    rig.until("the warnings", move |cx| {
+        ws.read_with(cx, |w, cx| {
+            let found = w.intel().read(cx).diagnostics_for(&file);
+            let mut ours = found.iter().filter(|d| d.source.as_deref() == Some("pydantic"));
+            match &message {
+                Some(m) => ours.any(|d| d.message == *m),
+                None => ours.next().is_none(),
+            }
+        })
+    });
+}
+
 fn warnings(rig: &mut Rig, file: &Path) -> Vec<(u32, String)> {
     rig.ws.read_with(&rig.cx, |w, cx| {
         w.intel()
@@ -140,6 +169,21 @@ fn a_validator_name_completes_leads_to_its_field_and_a_misspelled_one_is_flagged
     declaration(&mut rig, &view, "\"name\"", 2, &user, 7);
     let view = open_focused(&mut rig, &user);
     declaration(&mut rig, &view, "field_validator(\"id\"", 18, &models, 5);
+    let view = open_focused(&mut rig, &user);
+    declaration(&mut rig, &view, "fv(\"name\"", 5, &user, 7);
+
+    // Editing the base model in its own tab changes the warnings of the file that uses it.
+    let base_view = open_focused(&mut rig, &models);
+    replace(&mut rig, &base_view, "id: int", "ident: int");
+    warned(&mut rig, &user, Some("Field 'id' is not declared in 'User'"));
+    replace(&mut rig, &base_view, "ident: int", "id: int");
+    let (ws, file) = (rig.ws.clone(), user.clone());
+    rig.until("only the misspelling", move |cx| {
+        ws.read_with(cx, |w, cx| {
+            let found = w.intel().read(cx).diagnostics_for(&file);
+            found.iter().filter(|d| d.source.as_deref() == Some("pydantic")).count() == 1
+        })
+    });
 
     // Completion in a new validator's string lists the own fields and the inherited ones.
     let view = open_focused(&mut rig, &user);
@@ -190,23 +234,14 @@ fn a_validator_name_completes_leads_to_its_field_and_a_misspelled_one_is_flagged
     assert_eq!(warnings(&mut rig, &user).len(), 1, "the other view keeps the warning");
 
     // Fixing the name clears it; a new misspelling is flagged again, and the inspection can be turned off.
-    let misspell = |rig: &mut Rig, from: &str, to: &str| {
-        let state = view.read_with(&rig.cx, |v, _| v.state.clone());
-        let text = state.read_with(&rig.cx, |s, _| s.text().to_string());
-        let at = text.find(from).unwrap();
-        state.update_in(&mut rig.cx, |s, window, cx| {
-            s.set_selected_range(at..at + from.len(), cx);
-            s.insert(to, window, cx);
-        });
-    };
-    misspell(&mut rig, "emial", "name");
+    replace(&mut rig, &view, "emial", "name");
     let (ws, file) = (rig.ws.clone(), user.clone());
     rig.until("the warning goes", move |cx| {
         ws.read_with(cx, |w, cx| {
             !w.intel().read(cx).diagnostics_for(&file).iter().any(|d| d.source.as_deref() == Some("pydantic"))
         })
     });
-    misspell(&mut rig, "\"name\", \"name\"", "\"name\", \"ghost\"");
+    replace(&mut rig, &view, "\"name\", \"name\"", "\"name\", \"ghost\"");
     let (ws, file) = (rig.ws.clone(), user.clone());
     rig.until("the warning is back", move |cx| {
         ws.read_with(cx, |w, cx| {

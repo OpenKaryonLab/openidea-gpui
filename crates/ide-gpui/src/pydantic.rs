@@ -27,7 +27,7 @@ pub struct Check {
 
 thread_local! {
     /// The tabs open on each file: split views share the warnings.
-    static OPEN: RefCell<HashMap<PathBuf, usize>> = RefCell::default();
+    static OPEN: RefCell<HashMap<(EntityId, PathBuf), usize>> = RefCell::default();
 }
 
 pub fn applies(path: &Path) -> bool {
@@ -70,16 +70,17 @@ pub fn schedule(view: &mut DocView, now: bool, cx: &mut Context<DocView>) {
 
 /// Counts the tab; the warnings go when the last tab of the file closes.
 pub fn track(path: PathBuf, intel: Entity<Intel>, cx: &mut Context<DocView>) {
-    OPEN.with(|open| *open.borrow_mut().entry(path.clone()).or_default() += 1);
+    let key = (intel.entity_id(), path.clone());
+    OPEN.with(|open| *open.borrow_mut().entry(key.clone()).or_default() += 1);
     cx.on_release(move |_, cx| {
         let last = OPEN.with(|open| {
             let mut open = open.borrow_mut();
-            let left = open.get_mut(&path).map_or(0, |n| {
+            let left = open.get_mut(&key).map_or(0, |n| {
                 *n -= 1;
                 *n
             });
             if left == 0 {
-                open.remove(&path);
+                open.remove(&key);
             }
             left == 0
         });
@@ -92,8 +93,12 @@ pub fn track(path: PathBuf, intel: Entity<Intel>, cx: &mut Context<DocView>) {
 
 /// Another document changed or was saved, or the project became trusted: the models this file reads may differ.
 pub fn on_event(view: &mut DocView, event: &BackendEvent, cx: &mut Context<DocView>) {
+    let python = |doc: &ide_core::DocId| {
+        let project = view.backend.host.project(&view.backend.window).ok();
+        project.and_then(|p| p.documents.identity(*doc).ok()).is_some_and(|(path, _)| applies(&path))
+    };
     let stale = match event {
-        BackendEvent::Edited { doc, .. } | BackendEvent::Saved { doc, .. } => *doc != view.doc,
+        BackendEvent::Edited { doc, .. } | BackendEvent::Saved { doc, .. } => *doc != view.doc && python(doc),
         BackendEvent::Ide(IdeEvent::ProjectTrustChanged { trusted: true, .. }) => true,
         _ => false,
     };
