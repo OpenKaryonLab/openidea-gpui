@@ -257,6 +257,7 @@ impl Render for EditPreview {
             .child(
                 div()
                     .id("edit-preview-rows")
+                    .flex_none()
                     .max_h(px(180.))
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
@@ -290,6 +291,7 @@ impl Render for EditPreview {
         let ready = !self.busy && self.spec.rows.iter().any(|r| r.checked && !r.fixed && r.blocked.is_none());
         let mut buttons = vec![
             Button::new("edit-preview-cancel")
+                .debug_selector(|| "edit-preview-cancel".to_owned())
                 .small()
                 .label("Cancel")
                 .disabled(self.busy)
@@ -300,6 +302,7 @@ impl Render for EditPreview {
             buttons.insert(
                 0,
                 Button::new("edit-preview-extra")
+                    .debug_selector(|| "edit-preview-extra".to_owned())
                     .small()
                     .label(extra)
                     .disabled(self.busy)
@@ -313,6 +316,7 @@ impl Render for EditPreview {
         }
         buttons.push(
             Button::new("edit-preview-apply")
+                .debug_selector(|| "edit-preview-apply".to_owned())
                 .small()
                 .primary()
                 .label(if self.busy { "Working\u{2026}".to_owned() } else { self.spec.action.clone() })

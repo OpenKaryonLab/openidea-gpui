@@ -170,13 +170,16 @@ fn attach(found: &mut [Found], signed: &[Signed], root: &Path) {
     for f in found {
         let Some(rule) = f.diag.code.clone() else { continue };
         let (line, col) = (f.diag.range.start.line + 1, f.diag.range.start.col + 1);
+        // `C:\p\src/A.kt` and `C:\p\src\A.kt` are one file.
+        let norm = |s: &str| s.replace('\\', "/");
         let places: Vec<String> = [Some(f.path.as_path()), f.path.strip_prefix(root).ok()]
             .into_iter()
             .flatten()
-            .map(|p| format!(" at {}:{line}:{col}", p.display()))
+            .map(|p| norm(&format!(" at {}:{line}:{col}", p.display())))
             .collect();
         let hit = signed.iter().enumerate().position(|(i, s)| {
-            !used[i] && s.head.starts_with(&format!("{rule} - ")) && places.iter().any(|p| s.head.ends_with(p))
+            let head = norm(&s.head);
+            !used[i] && head.starts_with(&norm(&format!("{rule} - "))) && places.iter().any(|p| head.ends_with(p))
         });
         if let Some(i) = hit {
             used[i] = true;
@@ -465,8 +468,10 @@ pub fn run(setup: &Setup, root: &Path, input: &Path, cancel: &CancellationToken)
     if let Some(config) = &setup.config {
         args.extend(["--config".into(), config.into(), "--build-upon-default-config".into()]);
     }
-    // A project run without a pinned baseline gives detekt none: each finding is filtered by its own below.
-    let passed = if setup.pinned || !input.is_dir() { setup.baseline.clone() } else { None };
+    // A project run without a pinned baseline gives detekt none when its findings carry signatures (detekt 1.x):
+    // each finding is filtered by its own baseline below. Without signatures only detekt can apply one.
+    let per_finding = !setup.pinned && input.is_dir() && major(&setup.bin, root) == Ok(1);
+    let passed = if per_finding { None } else { setup.baseline.clone() };
     if let Some(baseline) = &passed {
         args.extend(["--baseline".into(), baseline.into()]);
     }
@@ -1056,6 +1061,37 @@ mod tests {
         assert_eq!(got, [Some("A.kt$one"), Some("A.kt$three")]);
     }
 
+    #[test]
+    fn a_windows_path_matches_the_txt_line() {
+        let root = PathBuf::from("C:\\p");
+        let json = format!(r#"{{"runs":[{{"results":[{}]}}]}}"#, sarif_at("src/A.kt", "Magic", 3, 5, 6));
+        let mut found = parse_sarif(&json, &root).unwrap();
+        found[0].path = PathBuf::from("C:\\p\\src/A.kt");
+        let line = "Magic - [x] m at C:\\p\\src\\A.kt:3:5 - Signature=A.kt$f";
+        attach(&mut found, &parse_txt(line), &root);
+        assert_eq!(found[0].signature.as_deref(), Some("A.kt$f"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detekt_2_gets_the_baseline_because_its_findings_have_no_signatures() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (bin, log) = (root.join("detekt"), root.join("args.log"));
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 2.0.0-alpha.1; exit 0; fi\necho \"$*\" > {}\nwhile [ $# -gt 0 ]; do case \"$1\" in --report) case \"$2\" in sarif:*) s=${{2#sarif:}};; txt:*) t=${{2#txt:}};; esac; shift 2;; *) shift;; esac; done\necho '{{\"runs\":[{{\"results\":[]}}]}}' > \"$s\"\n: > \"$t\"\n",
+            log.display()
+        );
+        std::fs::write(&bin, script).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let baseline = root.join("detekt-baseline.xml");
+        let setup = Setup { bin, config: None, baseline: Some(baseline.clone()), pinned: false };
+        run(&setup, root, root, &CancellationToken::new()).unwrap();
+        let args = std::fs::read_to_string(log).unwrap();
+        assert!(args.contains(&format!("--baseline {}", baseline.display())), "{args}");
+    }
+
     #[cfg(unix)]
     #[test]
     fn output_is_kept_when_a_descendant_holds_the_pipe() {
@@ -1186,7 +1222,7 @@ mod tests {
             r = root.display()
         );
         let script = format!(
-            "#!/bin/sh\nwhile [ $# -gt 0 ]; do case \"$1\" in --report) case \"$2\" in sarif:*) s=${{2#sarif:}};; txt:*) t=${{2#txt:}};; esac; shift 2;; *) shift;; esac; done\ncat > \"$s\" <<'EOS'\n{sarif}\nEOS\ncat > \"$t\" <<'EOS'\n{txt}\nEOS\nexit 2\n"
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 1.23.6; exit 0; fi\nwhile [ $# -gt 0 ]; do case \"$1\" in --report) case \"$2\" in sarif:*) s=${{2#sarif:}};; txt:*) t=${{2#txt:}};; esac; shift 2;; *) shift;; esac; done\ncat > \"$s\" <<'EOS'\n{sarif}\nEOS\ncat > \"$t\" <<'EOS'\n{txt}\nEOS\nexit 2\n"
         );
         std::fs::write(&bin, script).unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();

@@ -31,7 +31,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 if [ -f "$dir/hang" ]; then echo $$ > "$dir/pid"; sleep 30; exit 0; fi
-if [ -f "$dir/pause" ]; then sleep 2; fi
+while [ -f "$dir/pause" ]; do sleep 0.1; done
 results=""
 : > "$txt"
 add() {
@@ -257,13 +257,14 @@ fn a_save_during_a_project_run_and_a_cancel_leave_the_results_alone(cx: &mut Tes
     std::fs::write(bin.join("shift"), "").unwrap();
     std::fs::remove_file(bin.join("done")).unwrap();
     let before_runs = runs(&bin, &all);
+    open(&mut rig, &a);
     rig.cx.update(|_, cx| rig.ws.update(cx, |w, cx| w.run_detekt(cx)));
     rig.until("the run to start", |_| runs(&bin, &all) > before_runs);
     edit_and_save(&mut rig, &a);
+    std::fs::remove_file(bin.join("pause")).unwrap();
     rig.until("the run to end", |_| bin.join("done").exists());
     settle(&mut rig);
     assert_eq!(found(&rig, &a)[0].range, before, "A's old finding stays: the run read other text");
-    std::fs::remove_file(bin.join("pause")).unwrap();
     std::fs::remove_file(bin.join("shift")).unwrap();
 
     // Cancelling the task of a project run kills the tool and publishes nothing.
