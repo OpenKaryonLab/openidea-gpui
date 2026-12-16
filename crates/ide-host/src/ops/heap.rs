@@ -199,6 +199,7 @@ async fn open(
             remove_dir(host, dir).await;
             return Ok(HeapOpenResult::NotEnoughDiskSpace { needed, available });
         }
+        #[cfg(not(target_os = "macos"))]
         Ok(Copied::Cancelled) => {
             remove_dir(host, dir).await;
             return Ok(HeapOpenResult::Cancelled);
@@ -464,10 +465,12 @@ async fn remove_dir(host: &Host, dir: PathBuf) {
 enum Copied {
     Done(PathBuf),
     NoSpace { needed: u64, available: u64 },
+    #[cfg(not(target_os = "macos"))]
     Cancelled,
 }
 
 /// Bytes copied between two looks at Cancel.
+#[cfg(not(target_os = "macos"))]
 const COPY_CHUNK: u64 = 64 << 20;
 
 /// Copies an opened dump into its snapshot directory, unless the disk can't hold the copy or Cancel stops it.
