@@ -1754,11 +1754,14 @@ fn attach_to_process_lists_filters_and_stops_a_running_rust_program_and_drops_on
     let file = write_project(&rig);
     std::fs::write(&file, SERVE).unwrap();
     let dir = dunce::canonicalize(rig.project()).unwrap();
+    // The attach history ranks by process name: not one the other tests' programs (`dbgtest`) share.
+    let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap();
+    std::fs::write(dir.join("Cargo.toml"), manifest.replace("\"dbgtest\"", "\"attachtest\"")).unwrap();
     let built = std::process::Command::new("cargo").args(["build", "--quiet"]).current_dir(&dir).status().unwrap();
     assert!(built.success());
-    let child = Killed(std::process::Command::new(dir.join("target/debug/dbgtest")).spawn().unwrap());
+    let child = Killed(std::process::Command::new(dir.join("target/debug/attachtest")).spawn().unwrap());
     let pid = child.0.id();
-    attach_and_stop(&mut rig, pid, "dbgtest", &file, 1, "tick");
+    attach_and_stop(&mut rig, pid, "attachtest", &file, 1, "tick");
 
     // Listed again, the recent one first; once it exits, it leaves the open list.
     let dbg = debugger(&mut rig);
