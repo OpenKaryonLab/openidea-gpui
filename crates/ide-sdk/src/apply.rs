@@ -2509,7 +2509,17 @@ pub fn apply_to_run_configs_in(configs: &mut [RunConfig], root: &Path, fallback:
                 }
             }
             // JAR Application's default JRE is the project JDK; a chosen JRE is an absolute `java`.
-            "jar-application" | "kotlin-file" => {
+            "kotlin-file" => {
+                // kotlinc finds its JVM through JAVA_HOME; a value the configuration sets stays.
+                if let Some(jdk) = &jdk {
+                    c.env.entry("JAVA_HOME".into()).or_insert_with(|| jdk.home.to_string_lossy().into_owned());
+                    let java = crate::java::java_executable(&jdk.home);
+                    if c.command == "java" && java.is_file() {
+                        c.command = java.to_string_lossy().into_owned();
+                    }
+                }
+            }
+            "jar-application" => {
                 if let Some(jdk) = &jdk
                     && c.command == "java"
                 {

@@ -1536,7 +1536,8 @@ impl DocView {
         let rel = self.rel_path().to_string_lossy().into_owned();
         let state = self.state.read(cx);
         let text = state.text().to_string();
-        let found = crate::targets::find(&rel, &text);
+        let mut found = crate::targets::find(&rel, &text);
+        found.retain(|t| !crate::targets::kotlin_main_runs_nothing(t, &self.path));
         let row = state.cursor_position().line;
         let kinds = [crate::targets::Kind::Test, crate::targets::Kind::Suite, crate::targets::Kind::Script];
         let found_at = |kind| found.iter().find(|t| t.kind == kind);

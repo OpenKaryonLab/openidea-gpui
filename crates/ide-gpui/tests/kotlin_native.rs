@@ -152,8 +152,8 @@ fn the_gutter_runs_the_chosen_native_binary_through_gradle_and_rerun_keeps_it(cx
     cache_sync(&mut rig, vec![native_target(host()), native_target(other_host())], true);
     open_menu(&mut rig);
 
-    let release = format!("run-native-kotlin-native::app:runReleaseExecutable{}", suffix(host()));
-    let debug = format!("run-native-kotlin-native::app:runDebugExecutable{}", suffix(host()));
+    let release = format!("run-native-kotlin-native:::app:runReleaseExecutable{}", suffix(host()));
+    let debug = format!("run-native-kotlin-native:::app:runDebugExecutable{}", suffix(host()));
     for id in [release.as_str(), debug.as_str(), "run-item", "run-blocked-0", "run-blocked-1"] {
         let id: &'static str = Box::leak(id.to_owned().into_boxed_str());
         assert!(rig.cx.debug_bounds(id).is_some(), "{id}");
@@ -203,7 +203,7 @@ fn a_native_main_and_a_jvm_main_of_one_module_run_their_own_way(cx: &mut TestApp
     let mut rig = rig_fake_with(cx, &[], layout).0;
     cache_sync(&mut rig, vec![native_target(host())], true);
     open_menu_of(&mut rig, NATIVE);
-    let native = format!("run-native-kotlin-native::app:runReleaseExecutable{}", suffix(host()));
+    let native = format!("run-native-kotlin-native:::app:runReleaseExecutable{}", suffix(host()));
     assert!(rig.cx.debug_bounds(Box::leak(native.into_boxed_str())).is_some());
     assert!(rig.cx.debug_bounds("run-item").is_none());
 }
@@ -229,4 +229,71 @@ fn a_binary_of_another_architecture_is_explained_and_no_jvm_run_is_offered(cx: &
     assert!(rig.cx.debug_bounds("run-blocked-0").is_some() && rig.cx.debug_bounds("run-blocked-1").is_some());
     let run = rig.ws.read_with(&rig.cx, |w, cx| w.run_bar().read(cx).run().clone());
     assert_eq!(run.read_with(&rig.cx, |r, _| r.launches()), 0);
+}
+
+#[gpui_kit::test]
+fn debug_context_of_a_native_only_main_says_it_is_not_supported(cx: &mut TestAppContext) {
+    let mut rig = rig_fake_with(cx, &[], layout).0;
+    cache_sync(&mut rig, vec![native_target(host())], true);
+    let file = rig.project().join(NATIVE);
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(file, None, window, cx)));
+    let ws = rig.ws.clone();
+    rig.until("the tab", |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some()));
+    rig.cx.dispatch_action(ide_gpui::menus::DebugContext);
+    let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    rig.until("the message", |cx| {
+        overlay.read_with(cx, |o, _| o.balloons().iter().any(|b| b.text.contains("Debugging Kotlin/Native")))
+    });
+    let run = rig.ws.read_with(&rig.cx, |w, cx| w.run_bar().read(cx).run().clone());
+    assert_eq!(run.read_with(&rig.cx, |r, _| r.launches()), 0);
+}
+
+#[gpui_kit::test]
+fn the_project_tree_offers_the_native_executable_of_a_native_main_and_no_debug(cx: &mut TestAppContext) {
+    let mut rig = rig_fake_with(cx, &[], layout).0;
+    cache_sync(&mut rig, vec![native_target(host())], true);
+    let file = rig.project().join(NATIVE);
+    let tree = rig.ws.read_with(&rig.cx, |w, _| w.tree().clone());
+    rig.cx.update(|window, cx| tree.update(cx, |t, cx| t.select_opened(&file, window, cx)));
+    let row = {
+        let mut found = None;
+        rig.until("the file row", |cx| {
+            cx.update(|window, _| window.refresh());
+            found = tree.read_with(cx, |t, _| t.visible().iter().position(|n| n == "Native.kt"));
+            found.is_some()
+        });
+        found.unwrap()
+    };
+    let selector: &'static str = Box::leak(format!("tree-row-{row}").into_boxed_str());
+    let at = rig.cx.debug_bounds(selector).expect("the file row").center();
+    rig.cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+    rig.cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+    rig.cx.run_until_parked();
+    assert!(rig.cx.debug_bounds("tree-menu-14").is_some(), "Run");
+    assert!(rig.cx.debug_bounds("tree-menu-15").is_none(), "Debug");
+}
+
+#[gpui_kit::test]
+fn a_finished_gradle_sync_gives_the_run_list_the_native_executables(cx: &mut TestAppContext) {
+    let mut rig = rig_fake_with(cx, &[], layout).0;
+    fake_jdk(&mut rig);
+    let root = dunce::canonicalize(rig.project()).unwrap();
+    let src = |set: &str| root.join("app/src").join(set).join("kotlin").to_string_lossy().into_owned();
+    let sets = ["commonMain", "nativeMain"];
+    let app = json!({"path": ":app", "dir": root.join("app"), "kotlin": {
+        "sets": [{"name": "nativeMain", "src": [src("nativeMain")], "dependsOn": []}],
+        "targets": [{"name": "native", "platform": "native", "konan": host(), "sets": sets,
+            "compilations": [{"name": "main", "sets": sets}], "binaries": [binary(host(), "DEBUG")]}],
+    }});
+    let lines = [json!({"path": ":", "dir": root}), app].map(|p| format!("@openidea-model\t{p}\n")).concat();
+    std::fs::write(root.join("model.txt"), lines).unwrap();
+    std::fs::write(
+        root.join("gradlew"),
+        "#!/bin/sh\ncase \"$*\" in *init-script*) cat \"$(dirname \"$0\")/model.txt\";; *) echo \"GRADLEW $*\";; esac\n",
+    )
+    .unwrap();
+    let gradle = rig.ws.read_with(&rig.cx, |w, _| w.gradle().clone());
+    rig.cx.update(|_, cx| gradle.update(cx, |g, cx| g.reload(None, cx)));
+    let run = rig.ws.read_with(&rig.cx, |w, cx| w.run_bar().read(cx).run().clone());
+    rig.until("the Kotlin model of the sync", |cx| run.read_with(cx, |r, _| !r.kotlin().is_empty()));
 }
