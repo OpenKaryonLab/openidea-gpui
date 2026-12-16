@@ -89,3 +89,23 @@ fn a_click_on_a_row_selects_it_without_toggling(cx: &mut TestAppContext) {
     rig.cx.run_until_parked();
     assert_eq!(*calls.borrow(), vec![vec![2]]);
 }
+
+fn click(rig: &mut Rig, selector: &'static str) {
+    let at = rig.cx.debug_bounds(selector).unwrap_or_else(|| panic!("no {selector}")).center();
+    rig.cx.simulate_click(at, gpui_kit::Modifiers::none());
+    rig.cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn the_buttons_apply_and_cancel_by_their_selectors(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    open(&mut rig, &calls, false);
+    click(&mut rig, "edit-preview-apply");
+    assert_eq!(*calls.borrow(), vec![vec![2]]);
+    assert!(rig.cx.debug_bounds("edit-preview").is_none());
+    open(&mut rig, &calls, false);
+    click(&mut rig, "edit-preview-cancel");
+    assert_eq!(calls.borrow().len(), 1);
+    assert!(rig.cx.debug_bounds("edit-preview").is_none());
+}

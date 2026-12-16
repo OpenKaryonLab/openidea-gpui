@@ -57,9 +57,8 @@ fn simplify(s: &str) -> String {
             word.push(c);
             continue;
         }
-        let qualifier = c == '.'
-            && word.starts_with(char::is_lowercase)
-            && chars.get(i + 1).is_some_and(|n| n.is_alphabetic());
+        let qualifier =
+            c == '.' && word.starts_with(char::is_lowercase) && chars.get(i + 1).is_some_and(|n| n.is_alphabetic());
         if qualifier {
             word.clear();
             continue;
@@ -324,7 +323,9 @@ fn stub(tree: &Tree, text: &str, at: usize) -> Result<Option<ActualStub>, String
     let warning = (decl.kind() == "class_declaration"
         && !has_child(decl, "interface")
         && child_kind(decl, "delegation_specifiers").is_some())
-    .then(|| "The supertypes are copied as they are: a superclass needs its constructor call in the actual.".to_owned());
+    .then(|| {
+        "The supertypes are copied as they are: a superclass needs its constructor call in the actual.".to_owned()
+    });
     let mut rendered = render(decl, text, false)?;
     rendered.push('\n');
     let imports = named_children(root)
@@ -489,7 +490,9 @@ mod tests {
     #[test]
     fn unsupported_declarations_are_refused_with_a_reason() {
         assert!(stub_at("expect var x: Int\n    internal set\n", "x").unwrap_err().contains("accessors"));
-        assert!(stub_at("@OptionalExpectation\nexpect annotation class Hint\n", "Hint").unwrap_err().contains("no actual"));
+        assert!(
+            stub_at("@OptionalExpectation\nexpect annotation class Hint\n", "Hint").unwrap_err().contains("no actual")
+        );
         let found = stub_at("expect class Oops(m: String) : Exception\n", "Oops").unwrap().unwrap();
         assert!(found.warning.is_some());
     }

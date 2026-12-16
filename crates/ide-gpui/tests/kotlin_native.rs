@@ -175,7 +175,8 @@ fn the_gutter_runs_the_chosen_native_binary_through_gradle_and_rerun_keeps_it(cx
     rig.cx.run_until_parked();
     click(&mut rig, "run-rerun");
     let log = rig.project().join("args.log");
-    let lines = |log: &Path| std::fs::read_to_string(log).unwrap_or_default().lines().map(str::to_owned).collect::<Vec<_>>();
+    let lines =
+        |log: &Path| std::fs::read_to_string(log).unwrap_or_default().lines().map(str::to_owned).collect::<Vec<_>>();
     rig.until("the second launch", |_| lines(&log).len() >= 2);
     assert_eq!(lines(&log), [task.clone(), task]);
 }

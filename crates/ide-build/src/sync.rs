@@ -1157,7 +1157,11 @@ kotlin {
             assert!(set(name).is_some(), "{}", report(&format!("no source set {name}")));
         }
         assert!(set("jvmMain").unwrap().depends_on.contains(&"commonMain".to_owned()), "{}", report("jvmMain"));
-        assert!(set("commonMain").unwrap().src.iter().any(|d| d.ends_with("src/commonMain/kotlin")), "{}", report("src"));
+        assert!(
+            set("commonMain").unwrap().src.iter().any(|d| d.ends_with("src/commonMain/kotlin")),
+            "{}",
+            report("src")
+        );
         let target = |name: &str| app.targets.iter().find(|t| t.name == name);
         let jvm = target("jvm").unwrap_or_else(|| panic!("{}", report("no jvm target")));
         assert!(jvm.platform == "jvm" && jvm.sets.contains(&"commonMain".to_owned()), "{}", report("jvm"));

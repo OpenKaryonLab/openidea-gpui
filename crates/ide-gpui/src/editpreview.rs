@@ -73,7 +73,15 @@ struct EditPreview {
 
 impl EditPreview {
     fn new(spec: Spec, handlers: Handlers, cx: &mut Context<Self>) -> Self {
-        Self { spec, handlers, selected: 0, busy: false, error: None, focus: cx.focus_handle(), scroll: ScrollHandle::new() }
+        Self {
+            spec,
+            handlers,
+            selected: 0,
+            busy: false,
+            error: None,
+            focus: cx.focus_handle(),
+            scroll: ScrollHandle::new(),
+        }
     }
 
     fn select(&mut self, i: usize, cx: &mut Context<Self>) {
@@ -199,15 +207,13 @@ impl Render for EditPreview {
                     .cursor_pointer()
                     .when(!row.fixed, |r| {
                         r.child(
-                            div()
-                                .debug_selector(move || format!("edit-preview-check-{i}"))
-                                .child(
-                                    Checkbox::new(("edit-preview-box", i))
-                                        .checked(row.checked)
-                                        .disabled(off)
-                                        .tab_stop(false)
-                                        .on_click(cx.listener(move |this, _, _, cx| this.toggle(i, cx))),
-                                ),
+                            div().debug_selector(move || format!("edit-preview-check-{i}")).child(
+                                Checkbox::new(("edit-preview-box", i))
+                                    .checked(row.checked)
+                                    .disabled(off)
+                                    .tab_stop(false)
+                                    .on_click(cx.listener(move |this, _, _, cx| this.toggle(i, cx))),
+                            ),
                         )
                     })
                     .child(
@@ -285,6 +291,7 @@ impl Render for EditPreview {
         let ready = !self.busy && self.spec.rows.iter().any(|r| r.checked && !r.fixed && r.blocked.is_none());
         let mut buttons = vec![
             Button::new("edit-preview-cancel")
+                .debug_selector(|| "edit-preview-cancel".to_owned())
                 .small()
                 .label("Cancel")
                 .disabled(self.busy)
@@ -295,6 +302,7 @@ impl Render for EditPreview {
             buttons.insert(
                 0,
                 Button::new("edit-preview-extra")
+                .debug_selector(|| "edit-preview-extra".to_owned())
                     .small()
                     .label(extra)
                     .disabled(self.busy)
@@ -308,6 +316,7 @@ impl Render for EditPreview {
         }
         buttons.push(
             Button::new("edit-preview-apply")
+                .debug_selector(|| "edit-preview-apply".to_owned())
                 .small()
                 .primary()
                 .label(if self.busy { "Working\u{2026}".to_owned() } else { self.spec.action.clone() })

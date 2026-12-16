@@ -11,9 +11,9 @@ use gpui_kit::*;
 use ide_core::{FileEdit, IdeError, LanguageId, Pos, Range, TextEdit, WorkspaceEdit};
 use ide_host::ops;
 use ide_language::ActualStub;
-use std::sync::LazyLock;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 actions!(kmp, [GenerateMissingActuals]);
 

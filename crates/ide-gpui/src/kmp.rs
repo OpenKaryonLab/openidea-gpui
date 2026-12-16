@@ -193,7 +193,13 @@ pub struct GradleInput {
 
 /// A target of the Gradle model as the planning reads it: none for the `common` metadata target, the test sets for an
 /// expect in a test set, and `androidUnitTest` as the own set of an Android target's tests.
-pub fn target_info(name: &str, platform: &str, sets: &[String], test_sets: &[String], test: bool) -> Option<TargetInfo> {
+pub fn target_info(
+    name: &str,
+    platform: &str,
+    sets: &[String],
+    test_sets: &[String],
+    test: bool,
+) -> Option<TargetInfo> {
     if platform == "common" {
         return None;
     }
@@ -208,7 +214,9 @@ pub fn gradle_input(models: &[ide_build::GradleModel], module: &Path, expect_set
     let module = canonical(module);
     let test = expect_set.ends_with("Test");
     let kotlin = models.iter().flat_map(|m| &m.projects).filter_map(|p| p.kotlin.as_ref()).find(|k| {
-        k.sets.iter().any(|s| s.name == expect_set && s.src.iter().any(|d| canonical(Path::new(d)).starts_with(&module)))
+        k.sets
+            .iter()
+            .any(|s| s.name == expect_set && s.src.iter().any(|d| canonical(Path::new(d)).starts_with(&module)))
     })?;
     let sets = kotlin
         .sets
@@ -219,11 +227,8 @@ pub fn gradle_input(models: &[ide_build::GradleModel], module: &Path, expect_set
             depends_on: s.depends_on.clone(),
         })
         .collect();
-    let targets = kotlin
-        .targets
-        .iter()
-        .filter_map(|t| target_info(&t.name, &t.platform, &t.sets, &t.test_sets, test))
-        .collect();
+    let targets =
+        kotlin.targets.iter().filter_map(|t| target_info(&t.name, &t.platform, &t.sets, &t.test_sets, test)).collect();
     Some(GradleInput { sets, targets, unrecognised: Vec::new() })
 }
 
@@ -678,7 +683,10 @@ mod tests {
         let input = gradle_input(&models, module, "commonMain").unwrap();
         assert_eq!(input.targets.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["jvm", "desktop"]);
         let found = needs(module, "commonMain", &covered(&["jvmMain"]), &input);
-        assert_eq!(found.iter().map(|d| (d.set.as_str(), d.exists, d.checked)).collect::<Vec<_>>(), [("desktopMain", false, true)]);
+        assert_eq!(
+            found.iter().map(|d| (d.set.as_str(), d.exists, d.checked)).collect::<Vec<_>>(),
+            [("desktopMain", false, true)]
+        );
         assert_eq!(gradle_input(&models, module, "iosMain"), None);
     }
 
@@ -708,13 +716,22 @@ mod tests {
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(&p, text).unwrap();
         };
-        write("jvmMain/kotlin/a/A.kt", "package a\n\nactual fun <T> encode(v: T) {}\nactual class Clock {\n    actual fun platform() {}\n}\n");
-        write("jsMain/kotlin/a/B.kt", "package a\n\nactual fun decode(s: kotlin.String): Int = 1\nactual typealias Action = Runnable\n");
+        write(
+            "jvmMain/kotlin/a/A.kt",
+            "package a\n\nactual fun <T> encode(v: T) {}\nactual class Clock {\n    actual fun platform() {}\n}\n",
+        );
+        write(
+            "jsMain/kotlin/a/B.kt",
+            "package a\n\nactual fun decode(s: kotlin.String): Int = 1\nactual typealias Action = Runnable\n",
+        );
         let module = dir.path().join("m");
         let syntax = ide_language::Syntax::new();
         let read = |p: &Path| std::fs::read_to_string(p).ok();
         let found = |expect: &str| {
-            let stub = syntax.kotlin_actual_stub(&ide_core::LanguageId::new("kotlin"), expect, expect.find("expect").unwrap()).unwrap().unwrap();
+            let stub = syntax
+                .kotlin_actual_stub(&ide_core::LanguageId::new("kotlin"), expect, expect.find("expect").unwrap())
+                .unwrap()
+                .unwrap();
             covered_sets(&module, "commonMain", &stub, &read, &syntax).unwrap().into_iter().collect::<Vec<_>>()
         };
         assert_eq!(found("package a\n\nexpect fun <T> decode(s: String): T\n"), ["jsMain"]);

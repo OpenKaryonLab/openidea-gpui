@@ -90,11 +90,8 @@ pub fn resolve(models: &[GradleModel], root: &Path, file: &Path, package: &str, 
         jvm: others.iter().any(|t| matches!(t.platform.as_str(), "jvm" | "androidJvm")),
         ..Choices::default()
     };
-    let this = if host.is_empty() {
-        format!("{} {}", std::env::consts::OS, std::env::consts::ARCH)
-    } else {
-        host.to_owned()
-    };
+    let this =
+        if host.is_empty() { format!("{} {}", std::env::consts::OS, std::env::consts::ARCH) } else { host.to_owned() };
     let entry = if package.is_empty() { "main".to_owned() } else { format!("{package}.main") };
     let mut matched = false;
     for target in native {
@@ -236,8 +233,16 @@ mod tests {
     #[test]
     fn the_executable_of_this_host_runs_and_that_of_another_architecture_is_explained() {
         let m = models(vec![
-            native("macos_arm64", &["nativeMain", "commonMain"], vec![binary(Some("runReleaseExecutableMacosArm64"), None)]),
-            native("macos_x64", &["nativeMain", "commonMain"], vec![binary(Some("runReleaseExecutableMacosX64"), None)]),
+            native(
+                "macos_arm64",
+                &["nativeMain", "commonMain"],
+                vec![binary(Some("runReleaseExecutableMacosArm64"), None)],
+            ),
+            native(
+                "macos_x64",
+                &["nativeMain", "commonMain"],
+                vec![binary(Some("runReleaseExecutableMacosX64"), None)],
+            ),
         ]);
         let c = resolve_at(&m, "nativeMain", "", "macos_arm64").unwrap();
         assert_eq!(tasks(&c), [":app:runReleaseExecutableMacosArm64"]);
@@ -251,7 +256,11 @@ mod tests {
 
     #[test]
     fn an_unsupported_host_is_named_by_its_system() {
-        let m = models(vec![native("mingw_x64", &["nativeMain"], vec![binary(Some("runReleaseExecutableMingwX64"), None)])]);
+        let m = models(vec![native(
+            "mingw_x64",
+            &["nativeMain"],
+            vec![binary(Some("runReleaseExecutableMingwX64"), None)],
+        )]);
         let c = resolve_at(&m, "nativeMain", "", "").unwrap();
         let this = format!("{} {}", std::env::consts::OS, std::env::consts::ARCH);
         assert_eq!(c.blocked, [format!("'runReleaseExecutableMingwX64' is for mingw_x64; this computer is {this}.")]);
@@ -259,7 +268,8 @@ mod tests {
 
     #[test]
     fn a_linux_host_runs_its_own_executable() {
-        let m = models(vec![native("linux_x64", &["nativeMain"], vec![binary(Some("runDebugExecutableLinuxX64"), None)])]);
+        let m =
+            models(vec![native("linux_x64", &["nativeMain"], vec![binary(Some("runDebugExecutableLinuxX64"), None)])]);
         assert_eq!(tasks(&resolve_at(&m, "nativeMain", "", "linux_x64").unwrap()), [":app:runDebugExecutableLinuxX64"]);
     }
 
@@ -295,7 +305,11 @@ mod tests {
     fn common_main_keeps_the_jvm_run_and_jvm_main_is_left_alone() {
         let m = models(vec![
             jvm(&["commonMain", "jvmMain"]),
-            native("macos_arm64", &["commonMain", "nativeMain"], vec![binary(Some("runDebugExecutableMacosArm64"), None)]),
+            native(
+                "macos_arm64",
+                &["commonMain", "nativeMain"],
+                vec![binary(Some("runDebugExecutableMacosArm64"), None)],
+            ),
         ]);
         let c = resolve_at(&m, "commonMain", "", "macos_arm64").unwrap();
         assert_eq!((tasks(&c), c.jvm), ([":app:runDebugExecutableMacosArm64"].to_vec(), true));
@@ -306,7 +320,11 @@ mod tests {
     fn separate_native_and_jvm_mains_each_run_their_own_way() {
         let m = models(vec![
             jvm(&["commonMain", "jvmMain"]),
-            native("macos_arm64", &["commonMain", "nativeMain"], vec![binary(Some("runDebugExecutableMacosArm64"), None)]),
+            native(
+                "macos_arm64",
+                &["commonMain", "nativeMain"],
+                vec![binary(Some("runDebugExecutableMacosArm64"), None)],
+            ),
         ]);
         let c = resolve_at(&m, "nativeMain", "", "macos_arm64").unwrap();
         assert_eq!((tasks(&c), c.jvm), ([":app:runDebugExecutableMacosArm64"].to_vec(), false));
@@ -315,7 +333,11 @@ mod tests {
 
     #[test]
     fn a_native_test_set_and_a_main_inside_an_object_never_run_as_jvm() {
-        let m = models(vec![native("macos_arm64", &["nativeMain"], vec![binary(Some("runDebugExecutableMacosArm64"), None)])]);
+        let m = models(vec![native(
+            "macos_arm64",
+            &["nativeMain"],
+            vec![binary(Some("runDebugExecutableMacosArm64"), None)],
+        )]);
         let c = resolve_at(&m, "nativeTest", "", "macos_arm64").unwrap();
         assert!(c.native.is_empty() && !c.jvm && c.blocked.len() == 1, "{c:?}");
         let c = resolve_at(&m, "nativeMain", "a.Tool", "macos_arm64").unwrap();
@@ -325,7 +347,8 @@ mod tests {
 
     #[test]
     fn a_binary_of_another_compilation_does_not_start_at_the_main_of_this_one() {
-        let mut target = native("macos_arm64", &["nativeMain"], vec![binary(Some("runDebugExecutableMacosArm64"), None)]);
+        let mut target =
+            native("macos_arm64", &["nativeMain"], vec![binary(Some("runDebugExecutableMacosArm64"), None)]);
         target.compilations.push(compilation("cli", &["macosArm64Cli"]));
         target.binaries.push(NativeBinary {
             compilation: "cli".into(),
@@ -333,8 +356,14 @@ mod tests {
             ..binary(None, None)
         });
         let m = models(vec![target]);
-        assert_eq!(tasks(&resolve_at(&m, "nativeMain", "", "macos_arm64").unwrap()), [":app:runDebugExecutableMacosArm64"]);
-        assert_eq!(tasks(&resolve_at(&m, "macosArm64Cli", "", "macos_arm64").unwrap()), [":app:runCliDebugExecutableMacosArm64"]);
+        assert_eq!(
+            tasks(&resolve_at(&m, "nativeMain", "", "macos_arm64").unwrap()),
+            [":app:runDebugExecutableMacosArm64"]
+        );
+        assert_eq!(
+            tasks(&resolve_at(&m, "macosArm64Cli", "", "macos_arm64").unwrap()),
+            [":app:runCliDebugExecutableMacosArm64"]
+        );
     }
 
     #[test]
@@ -347,7 +376,11 @@ mod tests {
         };
         let m = models(vec![
             android,
-            native("macos_arm64", &["commonMain", "nativeMain"], vec![binary(Some("runDebugExecutableMacosArm64"), None)]),
+            native(
+                "macos_arm64",
+                &["commonMain", "nativeMain"],
+                vec![binary(Some("runDebugExecutableMacosArm64"), None)],
+            ),
         ]);
         assert!(resolve_at(&m, "commonMain", "", "macos_arm64").unwrap().jvm);
     }
@@ -357,7 +390,9 @@ mod tests {
         let none: Vec<GradleModel> = Vec::new();
         let c = resolve_at(&none, "nativeMain", "", "macos_arm64").unwrap();
         assert_eq!((c.native.len(), c.blocked, c.jvm), (0, vec![RELOAD.to_owned()], false));
-        for set in ["macosArm64Main", "linuxX64Main", "iosMain", "mingwX64Main", "appleMain", "nativeTest", "macosArm64Test"] {
+        for set in
+            ["macosArm64Main", "linuxX64Main", "iosMain", "mingwX64Main", "appleMain", "nativeTest", "macosArm64Test"]
+        {
             assert!(resolve_at(&none, set, "", "macos_arm64").is_some(), "{set}");
         }
         for set in ["commonMain", "jvmMain", "jsMain", "wasmJsMain", "main"] {
@@ -367,7 +402,11 @@ mod tests {
 
     #[test]
     fn the_config_runs_the_task_of_a_nested_module_from_the_build_with_its_wrapper() {
-        let mut m = models(vec![native("macos_arm64", &["nativeMain"], vec![binary(Some("runDebugExecutableMacosArm64"), None)])]);
+        let mut m = models(vec![native(
+            "macos_arm64",
+            &["nativeMain"],
+            vec![binary(Some("runDebugExecutableMacosArm64"), None)],
+        )]);
         m[0].dir = "build".into();
         m[0].projects[0].path = ":libs:app".into();
         let c = resolve_at(&m, "nativeMain", "", "macos_arm64").unwrap();
@@ -387,17 +426,27 @@ mod tests {
 
     #[test]
     fn two_builds_with_the_same_project_path_get_their_own_ids() {
-        let mut m = models(vec![native("macos_arm64", &["nativeMain"], vec![binary(Some("runDebugExecutableMacosArm64"), None)])]);
+        let mut m = models(vec![native(
+            "macos_arm64",
+            &["nativeMain"],
+            vec![binary(Some("runDebugExecutableMacosArm64"), None)],
+        )]);
         let mut other = m[0].clone();
         m[0].dir = "a".into();
         other.dir = "b".into();
-        let id = |m: &GradleModel| resolve_at(std::slice::from_ref(m), "nativeMain", "", "macos_arm64").unwrap().native[0].id.clone();
+        let id = |m: &GradleModel| {
+            resolve_at(std::slice::from_ref(m), "nativeMain", "", "macos_arm64").unwrap().native[0].id.clone()
+        };
         assert_ne!(id(&m[0]), id(&other));
     }
 
     #[test]
     fn the_root_project_task_has_one_colon() {
-        let mut m = models(vec![native("macos_arm64", &["nativeMain"], vec![binary(Some("runDebugExecutableMacosArm64"), None)])]);
+        let mut m = models(vec![native(
+            "macos_arm64",
+            &["nativeMain"],
+            vec![binary(Some("runDebugExecutableMacosArm64"), None)],
+        )]);
         m[0].projects[0].path = ":".into();
         let c = resolve_at(&m, "nativeMain", "", "macos_arm64").unwrap();
         assert_eq!(c.native[0].args, [":runDebugExecutableMacosArm64"]);
