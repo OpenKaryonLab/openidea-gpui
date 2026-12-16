@@ -4469,6 +4469,11 @@ impl EditorArea {
         self.tabs.iter().chain(self.mirrors.values()).cloned().collect()
     }
 
+    /// The editable diff views, which `views` leaves out.
+    pub fn diff_views(&self) -> Vec<Entity<DocView>> {
+        self.diff_views.iter().map(|(v, _)| v.clone()).collect()
+    }
+
     fn at(&self, id: usize) -> Option<usize> {
         self.groups.iter().position(|g| g.id == id)
     }

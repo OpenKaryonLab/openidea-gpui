@@ -650,7 +650,7 @@ impl Tree {
                 if go {
                     this.load_extras(cx);
                 }
-                if (go || installed) && this.libs.is_some() {
+                if go || installed {
                     this.load_libs(cx);
                 }
                 let changed: HashSet<PathBuf> = created
@@ -1223,18 +1223,24 @@ impl Tree {
         self.libs_request += 1;
         let request = self.libs_request;
         let packages = self.swift_packages.clone();
+        let known = self.libs.is_some();
         let caches = self.caches.clone();
         let task = self.backend.call(cx, move |host, w| async move {
             let build = ops::build::build_model(&host, &w).await.ok();
             let project = host.project(&w).ok();
             Ok(tokio::task::spawn_blocking(move || {
+                // The last good roots stay while a manifest is half-typed or has merge markers.
+                if known && crate::modules::manifests_unreadable(&root) {
+                    return None;
+                }
                 let (libs, names, local) = crate::modules::libraries(&root, build.as_ref(), &caches, &packages);
                 let own: Vec<PathBuf> = std::iter::once(root.clone())
                     .chain(project.iter().flat_map(|p| p.content_roots()))
                     .chain(local)
                     .collect();
                 let roots = LibraryRoots::new(&own, libs.iter().cloned());
-                let locked = project.map(|p| p.documents.set_libraries(roots.clone())).unwrap_or_default();
+                let locked =
+                    project.map(|p| p.documents.set_libraries(request as u64, roots.clone())).unwrap_or_default();
                 let libs = libs
                     .into_iter()
                     .map(|l| {
@@ -1242,17 +1248,23 @@ impl Tree {
                         (l, dir)
                     })
                     .collect::<Vec<_>>();
-                (libs, names, roots, locked)
+                Some((libs, names, roots, locked))
             })
             .await
             .unwrap_or_default())
         });
         cx.spawn(async move |this, cx| {
-            let (libs, names, roots, locked) = task.await.unwrap_or_default();
+            let Some((libs, names, roots, locked)) = task.await.ok().flatten() else { return };
             this.update(cx, |this, cx| {
-                for view in this.editors.read(cx).views() {
-                    if locked.contains(&view.read(cx).doc) {
-                        view.update(cx, |v, cx| v.set_read_only(true, cx));
+                // The state of the document now, not the one the scan saw: scans may finish in any order.
+                let project = this.backend.host.project(&this.backend.window).ok();
+                let editors = this.editors.read(cx);
+                for view in editors.views().into_iter().chain(editors.diff_views()) {
+                    let doc = view.read(cx).doc;
+                    if locked.contains(&doc)
+                        && let Some(read_only) = project.as_ref().and_then(|p| p.documents.is_read_only(doc).ok())
+                    {
+                        view.update(cx, |v, cx| v.set_read_only(read_only, cx));
                     }
                 }
                 if this.libs_request != request {

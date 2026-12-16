@@ -413,12 +413,24 @@ fn the_branch_popup_searches_and_its_menu_merges_renames_and_asks_before_delete(
 }
 
 fn conflicted_repo(rig: &mut Rig) -> (Entity<Git>, std::path::PathBuf) {
+    conflicted_repo_at(rig, "a.txt")
+}
+
+/// `conflicted_repo` with the conflict in `file`, which is committed first when it is not `a.txt`.
+fn conflicted_repo_at(rig: &mut Rig, file: &str) -> (Entity<Git>, std::path::PathBuf) {
     let (git, dir) = repo(rig);
+    if file != "a.txt" {
+        std::fs::create_dir_all(dir.join(file).parent().unwrap()).unwrap();
+        std::fs::write(dir.join(file), (1..=40).map(|i| format!("line {i}\n")).collect::<String>()).unwrap();
+        std::fs::write(dir.join("package.json"), r#"{"dependencies":{"dep":"1.0.0"}}"#).unwrap();
+        git_cli(&dir, &["add", "-A"]);
+        git_cli(&dir, &["commit", "-qm", "dep"]);
+    }
     let base = git.read_with(&rig.cx, |g, _| g.branch_name().unwrap().to_owned());
     git_cli(&dir, &["checkout", "-q", "-b", "side"]);
     let edit = |line: &str| {
         let text: String = (1..=40).map(|i| if i == 5 { format!("{line}\n") } else { format!("line {i}\n") }).collect();
-        std::fs::write(dir.join("a.txt"), text).unwrap();
+        std::fs::write(dir.join(file), text).unwrap();
     };
     edit("from side");
     git_cli(&dir, &["commit", "-qam", "side edit"]);
@@ -752,6 +764,31 @@ fn resolved_blocks_survive_reselecting_and_closing_the_resolver(cx: &mut TestApp
     rig.until("the panes after closing", |cx| dialog.read_with(cx, |d, _| d.result().is_some()));
     let reopened = dialog.read_with(&rig.cx, |d, cx| d.result().unwrap().read(cx).value().to_string());
     assert_eq!(reopened, resolved, "closing and reopening keeps them too");
+}
+
+#[gpui_kit::test]
+fn a_conflict_in_a_library_file_is_resolved_and_the_file_stays_read_only(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir) = conflicted_repo_at(&mut rig, "node_modules/dep/index.js");
+    let file = dir.join("node_modules/dep/index.js");
+    let (host, window) = rig.ws.read_with(&rig.cx, |w, _| (w.backend().host.clone(), w.backend().window.clone()));
+    let docs = host.project(&window).unwrap().documents.clone();
+    // Open as a tab would be; the lock follows once the libraries are scanned.
+    let held = docs.open(&file).unwrap();
+    rig.until("the libraries to be scanned", |_| docs.is_read_only(held.id).unwrap());
+
+    let dialog = rig.ws.read_with(&rig.cx, |w, _| w.conflicts().clone());
+    rig.cx.update(|window, cx| dialog.update(cx, |d, cx| d.show(window, cx)));
+    rig.until("the three panes", |cx| dialog.read_with(cx, |d, _| d.result().is_some()));
+    rig.cx.update(|window, cx| dialog.update(cx, |d, cx| d.resolve(None, ide_gpui::git::How::Theirs, window, cx)));
+    rig.cx.update(|_, cx| dialog.update(cx, |d, cx| d.apply(cx)));
+    wait(&mut rig, &git, "the file resolved", |g| ide_gpui::git::ConflictsDialog::conflicted(g).is_empty());
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.contains("from side") && !text.contains("<<<<<<<") && !text.contains("from main"), "{text}");
+    assert!(git_cli(&dir, &["diff", "--name-only", "--diff-filter=U"]).trim().is_empty());
+    assert!(docs.is_read_only(held.id).unwrap(), "the tab stays locked");
+    docs.close(held.id);
+    assert!(docs.open(&file).unwrap().read_only, "and so does the file when opened again");
 }
 
 #[gpui_kit::test]

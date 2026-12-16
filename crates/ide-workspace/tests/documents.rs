@@ -2683,7 +2683,7 @@ fn with_libraries(f: &Fixture) -> ide_workspace::LibraryRoots {
 fn a_library_file_opens_read_only_and_a_linked_workspace_package_does_not() {
     let f = fixture();
     let libraries = with_libraries(&f);
-    assert!(f.docs.set_libraries(libraries).is_empty());
+    assert!(f.docs.set_libraries(1, libraries).is_empty());
 
     let lib = f.docs.open(&f.root.join("node_modules/lib/index.d.ts")).unwrap();
     assert!(lib.read_only);
@@ -2711,7 +2711,7 @@ fn open_documents_of_a_library_turn_read_only_unless_they_have_unsaved_changes()
     assert!(!clean.read_only);
     let version = f.docs.edit(edited.id, edited.version, change(0, 0, "x")).unwrap();
 
-    assert_eq!(f.docs.set_libraries(libraries.clone()), [clean.id]);
+    assert_eq!(f.docs.set_libraries(1, libraries.clone()), [clean.id]);
     assert!(f.docs.edit(clean.id, clean.version, change(0, 0, "x")).is_err());
     f.docs.edit(edited.id, version, change(0, 0, "y")).unwrap();
     f.docs.edit(own.id, own.version, change(0, 0, "z")).unwrap();
@@ -2719,6 +2719,79 @@ fn open_documents_of_a_library_turn_read_only_unless_they_have_unsaved_changes()
     // Made writable on purpose (the status bar's lock), it stays so when the libraries are read again.
     let path = f.root.join("node_modules/lib/index.d.ts");
     assert!(!f.docs.set_writable(&path, true).unwrap());
-    assert!(f.docs.set_libraries(libraries).is_empty());
+    assert!(f.docs.set_libraries(1, libraries).is_empty());
     f.docs.edit(clean.id, clean.version, change(0, 0, "x")).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_removed_library_lifts_the_lock_unless_the_file_is_read_only_on_disk() {
+    let f = fixture();
+    let libraries = with_libraries(&f);
+    for name in ["disk", "unlocked", "locked"] {
+        fs::write(f.root.join(format!("node_modules/lib/{name}.d.ts")), "export {};\n").unwrap();
+    }
+    let open = |name: &str| f.docs.open(&f.root.join(format!("node_modules/lib/{name}.d.ts"))).unwrap();
+    let (plain, disk, unlocked, locked) = (open("index"), open("disk"), open("unlocked"), open("locked"));
+    assert_eq!(f.docs.set_libraries(1, libraries.clone()).len(), 4);
+    let path = |name: &str| f.root.join(format!("node_modules/lib/{name}.d.ts"));
+    assert!(!f.docs.set_writable(&path("unlocked"), true).unwrap());
+    assert!(f.docs.set_writable(&path("locked"), false).unwrap());
+    let mut mode = fs::metadata(path("disk")).unwrap().permissions();
+    mode.set_readonly(true);
+    fs::set_permissions(path("disk"), mode).unwrap();
+
+    let none = ide_workspace::LibraryRoots::default();
+    let changed = f.docs.set_libraries(2, none);
+    assert_eq!(changed, [plain.id]);
+    assert!(!f.docs.is_read_only(plain.id).unwrap());
+    assert!(f.docs.is_read_only(disk.id).unwrap());
+    assert!(f.docs.is_read_only(locked.id).unwrap());
+    assert!(!f.docs.is_read_only(unlocked.id).unwrap());
+    f.docs.edit(plain.id, plain.version, change(0, 0, "x")).unwrap();
+
+    // A library the user unlocked stays unlocked when a scan misses it and the next one lists it again.
+    assert!(f.docs.set_libraries(3, libraries).is_empty());
+    assert!(!f.docs.is_read_only(unlocked.id).unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_merge_can_write_a_library_file_past_its_lock_but_not_past_its_permissions() {
+    let f = fixture();
+    let libraries = with_libraries(&f);
+    fs::write(f.root.join("node_modules/lib/disk.d.ts"), "export {};\n").unwrap();
+    let lib = f.docs.open(&f.root.join("node_modules/lib/index.d.ts")).unwrap();
+    let disk = f.docs.open(&f.root.join("node_modules/lib/disk.d.ts")).unwrap();
+    let own = f.docs.open(&f.root.join("packages/a/index.ts")).unwrap();
+    f.docs.set_libraries(1, libraries);
+    let mut mode = fs::metadata(f.root.join("node_modules/lib/disk.d.ts")).unwrap().permissions();
+    mode.set_readonly(true);
+    fs::set_permissions(f.root.join("node_modules/lib/disk.d.ts"), mode).unwrap();
+
+    assert!(f.docs.edit(lib.id, lib.version, change(0, 0, "x")).is_err());
+    let version = f.docs.edit_library(lib.id, lib.version, change(0, 0, "x")).unwrap();
+    f.docs.save(lib.id).unwrap();
+    assert!(version > lib.version);
+    assert_eq!(fs::read_to_string(f.root.join("node_modules/lib/index.d.ts")).unwrap(), "xexport {};\n");
+    assert!(f.docs.is_read_only(lib.id).unwrap(), "the lock stays");
+
+    let refused = f.docs.edit_library(disk.id, disk.version, change(0, 0, "x")).unwrap_err();
+    assert_eq!(refused.kind, ErrorKind::PermissionDenied, "{refused:?}");
+    // Not a library file: the lock a user set on it stays.
+    f.docs.set_writable(&f.root.join("packages/a/index.ts"), false).unwrap();
+    assert!(f.docs.edit_library(own.id, own.version, change(0, 0, "x")).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn an_older_library_scan_changes_nothing() {
+    let f = fixture();
+    let libraries = with_libraries(&f);
+    let lib = f.docs.open(&f.root.join("node_modules/lib/index.d.ts")).unwrap();
+    assert_eq!(f.docs.set_libraries(5, libraries.clone()), [lib.id]);
+    assert!(f.docs.set_libraries(4, ide_workspace::LibraryRoots::default()).is_empty());
+    assert!(f.docs.is_read_only(lib.id).unwrap());
+    assert!(f.docs.open(&f.root.join("node_modules/lib/index.d.ts")).unwrap().read_only);
+    assert_eq!(f.docs.set_libraries(6, ide_workspace::LibraryRoots::default()), [lib.id]);
 }

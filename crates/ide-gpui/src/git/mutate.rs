@@ -410,9 +410,11 @@ async fn write_document(
     let changes = ide_core::ChangeSet {
         changes: vec![ide_core::TextChange { from: 0, to: info.text.encode_utf16().count() as u32, insert }],
     };
-    let version = doc::doc_edit(host, window, info.id, info.version, changes.clone()).await?;
-    doc::doc_save(host, window, info.id).await?;
-    // A plain edit raises no event: tell the tabs that show the file.
+    // The user resolves this file on purpose: a library lock (not a file permission) gives way.
+    let documents = host.project(window)?.documents.clone();
+    let (doc, base, edited) = (info.id, info.version, changes.clone());
+    let version = host.blocking(move || documents.edit_library(doc, base, edited)).await?;
+    // A plain edit raises no event: tell the tabs that show the file, before a save that may fail.
     events.emit(ide_core::IdeEvent::DocPatched {
         doc: info.id,
         base_version: info.version,
@@ -420,5 +422,5 @@ async fn write_document(
         changes: changes.changes,
         workspace_edit: false,
     });
-    Ok(())
+    doc::doc_save(host, window, info.id).await
 }
