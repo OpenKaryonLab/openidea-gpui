@@ -78,7 +78,7 @@ pub(super) fn project_configs(
 
 /// A project's detected configurations (minus removed ones and unlinked Maven projects), then
 /// its saved ones; toolchains from Languages & Frameworks applied. Build-tool choices stay as saved:
-/// derived defaults must not be written back as explicit environment.
+/// derived defaults must not be written back as explicit environment. A Kotlin File gets its JDK at launch.
 fn detected_and_saved(
     root: &std::path::Path,
     settings: &ide_core::settings::Settings,
@@ -104,7 +104,7 @@ fn detected_and_saved(
         .filter(|d| linked_config(root, gradle.as_deref(), &excluded_poms, d))
         .collect();
     all.extend(saved);
-    for config in all.iter_mut().filter(|c| !matches!(c.kind.as_str(), "gradle" | "maven")) {
+    for config in all.iter_mut().filter(|c| !matches!(c.kind.as_str(), "gradle" | "maven" | "kotlin-file")) {
         ide_sdk::apply::apply_to_run_configs(std::slice::from_mut(config), root, settings);
     }
     all
@@ -260,6 +260,15 @@ fn settings_only(
         }
         None => (project.root.clone(), project.settings.effective()),
     })
+}
+
+/// `config` with the toolchain its project's settings choose (a workspace member's own), as a local start gets it.
+pub fn with_project_settings(host: &Host, window: &str, mut config: RunConfig) -> IdeResult<RunConfig> {
+    let project = host.project(window)?;
+    let (root, settings, fallback) = settings_for(host, &project, &mut config)?;
+    let slot = std::slice::from_mut(&mut config);
+    ide_sdk::apply::apply_to_run_configs_in(slot, &root, fallback.as_deref(), &settings);
+    Ok(config)
 }
 
 /// Temporary configurations as they are kept between sessions: without what settings derived.
@@ -448,6 +457,12 @@ async fn start_inner(
             );
         }
         let target = ide_remote::service::run_target(&settings, id)?;
+        let go_debug = config.kind == "go"
+            && config.extras.params.get(ide_remote::target::DEBUG_PARAM).is_some_and(|v| v == "true");
+        // Delve builds with the project's build constraints as a local run does (Settings › Go).
+        if go_debug {
+            ide_sdk::go::apply_to_run(&mut config, &settings.languages.go.build_tags);
+        }
         if target.kind != RunTargetKind::Ssh {
             // A local run of the docker CLI or `wsl.exe`: the command is resolved in the
             // container or distribution, and this machine's toolchains and `PYTHONPATH` don't apply.
@@ -483,12 +498,19 @@ async fn start_inner(
                 Box::new(move |c| on_output(c)),
             );
         }
+        let config = if go_debug { ssh_go_debug_config(host, &project, config)? } else { config };
         let out = on_output.clone();
         let debugpy = container::ide_debugpy(&host.data_dir);
-        return host
+        let info = host
             .remote
             .run(&settings, &project.root, &config, debugpy.as_deref(), sink.clone(), Box::new(move |c| out(c)))
-            .await;
+            .await?;
+        // The window closed while it connected: the run registered after the close stopped the project's runs.
+        if project.closed.is_cancelled() {
+            let _ = host.remote.runs.stop(info.id, Duration::ZERO);
+            return Err(IdeError::cancelled());
+        }
+        return Ok(info);
     }
     let mut config = config;
     let (root, settings, fallback) = settings_for(host, &project, &mut config)?;
@@ -499,7 +521,7 @@ async fn start_inner(
     // what makes the setting take effect without reopening the project.
     if config.kind == "maven" {
         ide_sdk::apply::prepare_maven_run(&mut config, root, &settings);
-    } else if matches!(config.kind.as_str(), "gradle" | "tomcat" | "junit") {
+    } else if matches!(config.kind.as_str(), "gradle" | "tomcat" | "junit" | "kotlin-file") {
         ide_sdk::apply::apply_to_run_configs_in(
             std::slice::from_mut(&mut config),
             root,
@@ -643,7 +665,7 @@ async fn start_inner(
         conda_prefix,
     };
     project.require_trust()?;
-    if config.kind == "go" && matches!(config.args.first().map(String::as_str), Some("mod" | "work")) {
+    if config.kind == "go" && matches!(config.args.first().map(String::as_str), Some("mod" | "work" | "get")) {
         let previous = sink;
         let root = project.root.clone();
         sink = std::sync::Arc::new(move |event: ide_core::IdeEvent| {
@@ -1055,6 +1077,34 @@ pub use commands::*;
 mod ownership_tests {
     use super::*;
 
+    #[test]
+    fn a_saved_kotlin_file_configuration_is_listed_without_a_derived_jdk() {
+        let temp = tempfile::tempdir().unwrap();
+        let jdk = temp.path().join("jdk21");
+        std::fs::create_dir_all(jdk.join("bin")).unwrap();
+        std::fs::write(jdk.join("bin").join(if cfg!(windows) { "java.exe" } else { "java" }), "").unwrap();
+        std::fs::write(jdk.join("release"), "JAVA_VERSION=\"21.0.1\"\n").unwrap();
+        let mut settings = ide_core::settings::Settings::default();
+        settings.languages.java.jdk = jdk.to_string_lossy().into_owned();
+        let saved = RunConfig {
+            id: "context:file:A.kt:AKt".into(),
+            name: "A.kt".into(),
+            kind: "kotlin-file".into(),
+            command: "java".into(),
+            args: Vec::new(),
+            cwd: None,
+            env: Default::default(),
+            detected: false,
+            is_test: false,
+            debug_adapter: None,
+            allow_parallel: false,
+            extras: Default::default(),
+        };
+        let listed = detected_and_saved(temp.path(), &settings, &[saved], &[]);
+        let listed = listed.iter().find(|c| c.kind == "kotlin-file").unwrap();
+        assert_eq!((listed.command.as_str(), listed.env.contains_key("JAVA_HOME")), ("java", false));
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_remote_run_gets_none_of_this_machines_derived_values() {
@@ -1374,6 +1424,20 @@ fn remote_config(config: &RunConfig, derived: Derived<'_>, root: &Path, python_r
         container_python_path(&mut out.env, python_roots, root);
     }
     out
+}
+
+/// A Go debug run on an SSH host: like a container run it gets none of this machine's toolchain paths, and the
+/// configuration's `.env` files are read here, since the host does not have them.
+fn ssh_go_debug_config(host: &Host, project: &crate::project::Project, config: RunConfig) -> IdeResult<RunConfig> {
+    let mut member = config.clone();
+    let (member_root, member_settings, fallback) = settings_for(host, project, &mut member)?;
+    let derived = Derived { root: &member_root, fallback: fallback.as_deref(), settings: &member_settings };
+    let mut out = remote_config(&config, derived, &project.root, &[]);
+    let mut env = container::env_files(&project.root, &config)?;
+    env.extend(std::mem::take(&mut out.env));
+    out.env = env;
+    out.extras.env_files.clear();
+    Ok(out)
 }
 
 /// The settings a configuration's derived values come from (see [`settings_for`]).

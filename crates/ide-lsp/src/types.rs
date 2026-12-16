@@ -293,6 +293,12 @@ pub struct SemanticTokens {
     pub data: Vec<u32>,
     pub token_types: Vec<String>,
     pub token_modifiers: Vec<String>,
+    /// The server that answered: its label, or its name.
+    #[serde(default)]
+    pub server: Option<String>,
+    /// Indices (in `data`, counted in tokens) of the tokens a plugin added; they do not come from `server`.
+    #[serde(default)]
+    pub plugin_tokens: Vec<u32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Type)]
@@ -623,6 +629,16 @@ pub struct KotlinIntroduceInfo {
     pub suggested_name: String,
     pub parameter_error: Option<String>,
     pub property_error: Option<String>,
+}
+
+/// One way to fill the missing arguments of a Kotlin call: the signature it fills for, the range of the call's text to
+/// replace (UTF-16) and the snippet to put there.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct KotlinFill {
+    pub label: String,
+    pub range: Range,
+    pub snippet: String,
 }
 
 /// A refactoring checked by the server (Change Signature, Move, Extract Interface): problems to show, the edit when

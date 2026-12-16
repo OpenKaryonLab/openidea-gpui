@@ -10,7 +10,16 @@ pub(super) fn pages() -> Vec<PageSpec> {
     vec![
         PageSpec::new("languages.go", groups::LANGUAGES, "Go")
             .order(40)
-            .keywords(&["gopls", "goroot", "gopath", "gofumpt", "golang"])
+            .keywords(&[
+                "gopls",
+                "goroot",
+                "gopath",
+                "gofumpt",
+                "golang",
+                "inlay hints",
+                "parameter names",
+                "type hints",
+            ])
             .project_scope()
             .section(Section::new(
                 "GOROOT",
@@ -29,6 +38,28 @@ pub(super) fn pages() -> Vec<PageSpec> {
                 vec![
                     Opt::toggle("languages.go.gofumpt", "Format with gofumpt")
                         .hint("gopls applies gofumpt's stricter rules on top of gofmt when reformatting."),
+                ],
+            ))
+            .section(Section::new(
+                "Inlay Hints",
+                vec![
+                    Opt::toggle("languages.go.inlayHints.parameterNames", "Parameter names").hint(
+                        "For all hints below: Editor › Inlay Hints still decides whether hints are shown at all, and options given for gopls under Language Servers win over these switches. Here: add(left: 1, right: 2).",
+                    ),
+                    Opt::toggle("languages.go.inlayHints.assignVariableTypes", "Types of assigned variables")
+                        .hint("x := f() shows the type of x."),
+                    Opt::toggle("languages.go.inlayHints.rangeVariableTypes", "Types of range variables")
+                        .hint("for k, v := range m shows the types of k and v."),
+                    Opt::toggle("languages.go.inlayHints.functionTypeParameters", "Inferred type arguments")
+                        .hint("Map[int, string](x, f) when the call is written Map(x, f)."),
+                    Opt::toggle("languages.go.inlayHints.compositeLiteralFields", "Struct field names")
+                        .hint("P{A: 1, B: \"x\"} when the literal is written P{1, \"x\"}."),
+                    Opt::toggle("languages.go.inlayHints.compositeLiteralTypes", "Types in composite literals")
+                        .hint("The type of an element written without one, as in []P{{1}}."),
+                    Opt::toggle("languages.go.inlayHints.constantValues", "Constant values")
+                        .hint("const K = 1 << 3 shows = 8."),
+                    Opt::toggle("languages.go.inlayHints.ignoredError", "Ignored errors")
+                        .hint("os.Remove(name) shows // ignore error when the result is dropped."),
                 ],
             )),
         PageSpec::new("languages.go.buildTags", groups::LANGUAGES, "Go › Build Tags")

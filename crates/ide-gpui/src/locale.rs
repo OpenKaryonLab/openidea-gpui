@@ -32,7 +32,59 @@ pub fn text(source: &str) -> SharedString {
 
 /// Substitute only after translation. Braces and non-ASCII characters in the value are literal.
 pub fn message(source: &str, name: &str, value: &str) -> String {
-    text(source).replace(&format!("{{{name}}}"), value)
+    messages(source, &[(name, value)])
+}
+
+/// As [`message`] for several placeholders, filled in one pass so a value never meets a later placeholder.
+pub fn messages(source: &str, values: &[(&str, &str)]) -> String {
+    let template = text(source);
+    let mut out = String::with_capacity(template.len());
+    let mut rest: &str = &template;
+    while let Some(at) = rest.find('{') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        match values.iter().find(|(name, _)| rest[1..].strip_prefix(name).is_some_and(|r| r.starts_with('}'))) {
+            Some((name, value)) => {
+                out.push_str(value);
+                rest = &rest[name.len() + 2..];
+            }
+            None => {
+                out.push('{');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The `{source} ({context})` entry when the catalog has one: the same English word, another Russian one.
+pub fn text_in_context(context: &str, source: &str) -> SharedString {
+    let own = format!("{source} ({context})");
+    let translated = text(&own);
+    if translated.as_ref() == own { text(source) } else { translated }
+}
+
+/// A status kept in English and translated each time it is shown, so a language switch reaches it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Note {
+    Fixed(&'static str),
+    With(&'static str, Vec<(&'static str, String)>),
+    /// A sentence of an error: the app's own fixed ones are in the catalog, anything else shows as it is.
+    Error(String),
+}
+
+impl Note {
+    pub fn show(&self) -> String {
+        match self {
+            Note::Fixed(source) => text(source).to_string(),
+            Note::With(source, values) => {
+                let values: Vec<(&str, &str)> = values.iter().map(|(n, v)| (*n, v.as_str())).collect();
+                messages(source, &values)
+            }
+            Note::Error(message) => text(message).to_string(),
+        }
+    }
 }
 
 pub fn menus(menus: &mut [Menu]) {
@@ -83,11 +135,30 @@ mod tests {
     }
 
     #[test]
+    fn several_placeholders_are_filled_in_one_pass() {
+        set("en");
+        assert_eq!(
+            messages("Remove {shortcut} from {action}", &[("shortcut", "{action}"), ("action", "Run")]),
+            "Remove {action} from Run"
+        );
+        assert_eq!(messages("{unknown} {", &[("name", "x")]), "{unknown} {");
+    }
+
+    #[test]
     fn catalog_is_complete_for_message_parameters() {
         for (english, russian) in catalog() {
-            for token in ["{file}", "{count}"] {
-                assert_eq!(english.matches(token).count(), russian.matches(token).count(), "{english}");
-            }
+            let names = |text: &str| {
+                let mut names: Vec<String> = text
+                    .split('{')
+                    .skip(1)
+                    .filter_map(|rest| rest.split_once('}'))
+                    .map(|(name, _)| name.to_owned())
+                    .filter(|name| !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+                    .collect();
+                names.sort();
+                names
+            };
+            assert_eq!(names(english), names(russian), "{english}");
             assert!(!russian.trim().is_empty(), "{english}");
         }
     }

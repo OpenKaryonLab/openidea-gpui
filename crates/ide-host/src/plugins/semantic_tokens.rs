@@ -7,6 +7,8 @@ pub(crate) fn merge(server: Option<SemanticTokens>, plugin: Vec<SemanticToken>) 
         data: Vec::new(),
         token_types: Vec::new(),
         token_modifiers: Vec::new(),
+        server: None,
+        plugin_tokens: Vec::new(),
     });
     let mut added: Vec<[u32; 5]> = Vec::with_capacity(plugin.len());
     let mut lines: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
@@ -42,10 +44,12 @@ pub(crate) fn merge(server: Option<SemanticTokens>, plugin: Vec<SemanticToken>) 
     let covered = |t: &[u32; 5]| {
         lines.get(&t[0]).is_some_and(|ranges| ranges.iter().any(|&(from, to)| t[1] < to && from < t[1] + t[2]))
     };
-    let mut data: Vec<[u32; 5]> = out.data.as_chunks::<5>().0.iter().filter(|t| !covered(t)).copied().collect();
-    data.extend(added);
-    data.sort_by_key(|t| (t[0], t[1]));
-    out.data = data.into_iter().flatten().collect();
+    let mut data: Vec<([u32; 5], bool)> =
+        out.data.as_chunks::<5>().0.iter().filter(|t| !covered(t)).map(|t| (*t, false)).collect();
+    data.extend(added.into_iter().map(|t| (t, true)));
+    data.sort_by_key(|(t, _)| (t[0], t[1]));
+    out.plugin_tokens = data.iter().enumerate().filter(|(_, (_, plugin))| *plugin).map(|(i, _)| i as u32).collect();
+    out.data = data.into_iter().flat_map(|(t, _)| t).collect();
     out
 }
 
@@ -83,6 +87,8 @@ mod tests {
             data: vec![0, 0, 6, 0, 0, 1, 4, 5, 1, 1, 1, 12, 3, 1, 0],
             token_types: vec!["variable".into(), "property".into()],
             token_modifiers: vec!["readonly".into()],
+            server: Some("rust-analyzer".into()),
+            plugin_tokens: Vec::new(),
         }
     }
 
@@ -91,6 +97,14 @@ mod tests {
         let merged = merge(Some(server()), vec![token(1, 6, 10, "method", &[])]);
         assert_eq!(merged.token_types, ["variable", "property", "method"]);
         assert_eq!(merged.data, [0, 0, 6, 0, 0, 1, 6, 4, 2, 0, 1, 12, 3, 1, 0]);
+    }
+
+    #[test]
+    fn merged_plugin_tokens_are_marked_one_by_one() {
+        let merged = merge(Some(server()), vec![token(1, 6, 10, "method", &[])]);
+        assert_eq!(merged.plugin_tokens, [1]);
+        assert_eq!(merged.server.as_deref(), Some("rust-analyzer"));
+        assert!(merge(Some(server()), Vec::new()).plugin_tokens.is_empty());
     }
 
     #[test]

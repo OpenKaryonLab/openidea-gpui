@@ -70,17 +70,11 @@ fn postfix_tab_wraps_a_call_chain(cx: &mut TestAppContext) {
     rig.cx.simulate_keystrokes("i t e m s . i t e r ( ) . i f");
     // The list opens when the host answers, at any time; Tab belongs to the template only once it is closed.
     let s = state.clone();
-    rig.until("the menu", move |cx| {
-        cx.executor().advance_clock(Duration::from_millis(30));
-        s.read_with(cx, |s, _| s.completion_menu_state().open)
-    });
+    rig.until_clocked("the menu", move |cx| s.read_with(cx, |s, _| s.completion_menu_state().open));
     rig.cx.simulate_keystrokes("escape");
     rig.cx.simulate_keystrokes("tab");
     let s = state.clone();
-    rig.until("the expansion", move |cx| {
-        cx.executor().advance_clock(Duration::from_millis(30));
-        s.read_with(cx, |s, _| s.text() != "items.iter().if")
-    });
+    rig.until_clocked("the expansion", move |cx| s.read_with(cx, |s, _| s.text() != "items.iter().if"));
     assert_eq!(text(&rig, &state), ("if items.iter() {\n    \n}".into(), 22..22));
     rig.cx.executor().advance_clock(Duration::from_secs(1));
 }
@@ -88,10 +82,7 @@ fn postfix_tab_wraps_a_call_chain(cx: &mut TestAppContext) {
 fn type_postfix_key(rig: &mut Rig, state: &Entity<EditorState>) {
     rig.cx.simulate_keystrokes("i t e m s . i t e r ( ) . i f");
     let s = state.clone();
-    rig.until("the menu", move |cx| {
-        cx.executor().advance_clock(Duration::from_millis(30));
-        s.read_with(cx, |s, _| s.completion_menu_state().open)
-    });
+    rig.until_clocked("the menu", move |cx| s.read_with(cx, |s, _| s.completion_menu_state().open));
     rig.cx.simulate_keystrokes("escape");
 }
 
@@ -102,10 +93,7 @@ fn a_key_typed_before_the_postfix_answer_drops_the_expansion_and_tab_indents(cx:
     type_postfix_key(&mut rig, &state);
     rig.cx.simulate_keystrokes("tab x");
     let s = state.clone();
-    rig.until("the plain Tab", move |cx| {
-        cx.executor().advance_clock(Duration::from_millis(30));
-        s.read_with(cx, |s, _| s.text().to_string().ends_with("    "))
-    });
+    rig.until_clocked("the plain Tab", move |cx| s.read_with(cx, |s, _| s.text().to_string().ends_with("    ")));
     rig.cx.run_until_parked();
     assert_eq!(text(&rig, &state).0, "items.iter().ifx    ");
     rig.cx.executor().advance_clock(Duration::from_secs(1));
@@ -135,11 +123,7 @@ fn a_tab_switched_before_the_postfix_answer_leaves_both_editors_alone(cx: &mut T
         assert!(window.dispatch_keystroke(gpui_kit::Keystroke::parse("tab").unwrap(), cx));
         editors.update(cx, |e, cx| e.activate(0, cx));
     });
-    for _ in 0..40 {
-        rig.cx.executor().advance_clock(Duration::from_millis(30));
-        rig.cx.run_until_parked();
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    rig.settle(Duration::from_millis(1200));
     assert_eq!(text(&rig, &state).0, "items.iter().if");
     assert_eq!(text(&rig, &second).0, "");
     rig.cx.executor().advance_clock(Duration::from_secs(1));
@@ -151,10 +135,7 @@ fn the_completion_list_offers_templates_and_postfix_rows(cx: &mut TestAppContext
     let state = open(&mut rig);
     rig.cx.simulate_keystrokes("p d");
     let s = state.clone();
-    rig.until("the menu", move |cx| {
-        cx.executor().advance_clock(Duration::from_millis(30));
-        s.read_with(cx, |s, _| s.completion_menu_state().open)
-    });
+    rig.until_clocked("the menu", move |cx| s.read_with(cx, |s, _| s.completion_menu_state().open));
     let labels: Vec<String> =
         state.read_with(&rig.cx, |s, _| s.completion_menu_state().items.iter().map(|i| i.label.clone()).collect());
     assert_eq!(labels.first().map(String::as_str), Some("pd"), "{labels:?}");
@@ -163,8 +144,7 @@ fn the_completion_list_offers_templates_and_postfix_rows(cx: &mut TestAppContext
 
     rig.cx.simulate_keystrokes("enter v . m a");
     let s = state.clone();
-    rig.until("the postfix menu", move |cx| {
-        cx.executor().advance_clock(Duration::from_millis(30));
+    rig.until_clocked("the postfix menu", move |cx| {
         s.read_with(cx, |s, _| {
             s.completion_menu_state().open && s.completion_menu_state().items.iter().any(|i| i.label == "match")
         })
@@ -181,10 +161,7 @@ fn cmd_j_lists_templates_only(cx: &mut TestAppContext) {
     let state = open(&mut rig);
     rig.cx.simulate_keystrokes("cmd-j");
     let s = state.clone();
-    rig.until("the template list", move |cx| {
-        cx.executor().advance_clock(Duration::from_millis(30));
-        s.read_with(cx, |s, _| s.completion_menu_state().open)
-    });
+    rig.until_clocked("the template list", move |cx| s.read_with(cx, |s, _| s.completion_menu_state().open));
     let labels: Vec<String> =
         state.read_with(&rig.cx, |s, _| s.completion_menu_state().items.iter().map(|i| i.label.clone()).collect());
     assert!(labels.contains(&"fn".to_string()) && labels.contains(&"tmod".to_string()), "{labels:?}");
@@ -253,10 +230,7 @@ fn postfix_on_a_wider_expression_asks_which_one(cx: &mut TestAppContext) {
         s.set_cursor_position(gpui_kit::component::input::Position::new(1, 21), window, cx)
     });
     rig.cx.simulate_keystrokes("tab");
-    rig.until("the Expressions chooser", |cx| {
-        cx.executor().advance_clock(Duration::from_millis(30));
-        cx.debug_bounds("surround-menu-1").is_some()
-    });
+    rig.until_clocked("the Expressions chooser", |cx| cx.debug_bounds("surround-menu-1").is_some());
     rig.cx.simulate_keystrokes("down down enter");
     rig.cx.run_until_parked();
     assert_eq!(text(&rig, &state).0, "fn f() {\n    let c = (a + b)\n}");
@@ -272,10 +246,7 @@ fn surround_without_selection_wraps_the_whole_statement(cx: &mut TestAppContext)
         s.set_cursor_position(gpui_kit::component::input::Position::new(1, 6), window, cx)
     });
     rig.cx.simulate_keystrokes("cmd-alt-t");
-    rig.until("the popup", |cx| {
-        cx.executor().advance_clock(Duration::from_millis(30));
-        cx.debug_bounds("surround-menu-0").is_some()
-    });
+    rig.until_clocked("the popup", |cx| cx.debug_bounds("surround-menu-0").is_some());
     rig.cx.simulate_keystrokes("down enter");
     rig.cx.run_until_parked();
     assert_eq!(text(&rig, &state).0, "fn f() {\n    if  {\n        foo(\n            1,\n        );\n    }\n}");
@@ -288,10 +259,7 @@ fn tab_with_the_list_open_takes_the_selected_template_row(cx: &mut TestAppContex
     let state = open(&mut rig);
     rig.cx.simulate_keystrokes("p d");
     let s = state.clone();
-    rig.until("the menu", move |cx| {
-        cx.executor().advance_clock(Duration::from_millis(30));
-        s.read_with(cx, |s, _| s.completion_menu_state().open)
-    });
+    rig.until_clocked("the menu", move |cx| s.read_with(cx, |s, _| s.completion_menu_state().open));
     rig.cx.simulate_keystrokes("tab");
     assert_eq!(text(&rig, &state), ("println!(\"{:?}\", );".into(), 17..17));
     rig.cx.simulate_keystrokes(common::UNDO);
@@ -306,10 +274,7 @@ fn typing_the_closing_quote_over_the_auto_closed_one_closes_the_list(cx: &mut Te
     let state = open(&mut rig);
     rig.cx.simulate_keystrokes("\" d");
     let s = state.clone();
-    rig.until("the menu", move |cx| {
-        cx.executor().advance_clock(Duration::from_millis(30));
-        s.read_with(cx, |s, _| s.completion_menu_state().open)
-    });
+    rig.until_clocked("the menu", move |cx| s.read_with(cx, |s, _| s.completion_menu_state().open));
     assert_eq!(text(&rig, &state), ("\"d\"".into(), 2..2));
     rig.cx.simulate_keystrokes("\"");
     assert_eq!(text(&rig, &state), ("\"d\"".into(), 3..3), "the caret stepped over the quote");
@@ -326,10 +291,7 @@ fn typing_a_closing_bracket_over_the_auto_closed_one_closes_the_list(cx: &mut Te
     let state = open(&mut rig);
     rig.cx.simulate_keystrokes("( d");
     let s = state.clone();
-    rig.until("the menu", move |cx| {
-        cx.executor().advance_clock(Duration::from_millis(30));
-        s.read_with(cx, |s, _| s.completion_menu_state().open)
-    });
+    rig.until_clocked("the menu", move |cx| s.read_with(cx, |s, _| s.completion_menu_state().open));
     rig.cx.simulate_keystrokes(")");
     assert_eq!(text(&rig, &state), ("(d)".into(), 3..3));
     assert!(!state.read_with(&rig.cx, |s, _| s.completion_menu_state().open), "the list closed");

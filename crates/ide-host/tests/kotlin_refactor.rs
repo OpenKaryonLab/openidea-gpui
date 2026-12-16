@@ -227,3 +227,16 @@ async fn kotlin_extract_superclass_moves_the_members_and_the_gradle_fixture_stil
 
     gradle_test(&host, &root).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fill_arguments_needs_the_language_server_to_resolve_the_callee() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = dunce::canonicalize(tmp.path()).unwrap();
+    let (host, root) = project(&base);
+    let (doc, app) = text(&host, &root, APP).await;
+    let pos = at(&app, "library.add(Book(", "Book");
+    let err = ops::lsp::lsp_kotlin_fill_arguments(&host, WINDOW, doc, pos, false).await.unwrap_err();
+    assert_eq!(err.message, "The Kotlin language server did not resolve 'Book'.");
+    let err = ops::lsp::lsp_kotlin_fill_arguments(&host, WINDOW, doc, Pos::new(0, 0), false).await.unwrap_err();
+    assert!(err.message.contains("caret"), "{}", err.message);
+}

@@ -148,6 +148,8 @@ pub enum InputEvent {
     Blur,
     /// OpenIDEA: a completion item was accepted; the payload is its `data`.
     CompletionAccepted(Option<serde_json::Value>),
+    /// OpenIDEA: text was typed (not a replay), after the edits event of the keystroke, or alone when a closer was typed over.
+    Typed(SharedString),
 }
 
 /// OpenIDEA: a label drawn in the row before the character at `offset`. It owns no text: the
@@ -5373,6 +5375,9 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
                 M::clear_inline_completion(self, cx);
                 self.set_cursor_to(target);
                 self.update_preferred_column();
+                if !self.committed_by_char {
+                    cx.emit(InputEvent::Typed(new_text.to_owned().into()));
+                }
                 cx.notify();
                 return;
             }
@@ -5437,6 +5442,9 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
 
             if !self.silent_replace_text {
                 M::on_text_typed(self, &range, new_text, window, cx);
+                if !self.committed_by_char {
+                    cx.emit(InputEvent::Typed(new_text.to_owned().into()));
+                }
             }
             return;
         }
@@ -5568,6 +5576,9 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
         }
         if !self.silent_replace_text {
             M::on_text_typed(self, &range, &new_text, window, cx);
+            if !self.committed_by_char {
+                cx.emit(InputEvent::Typed(new_text.to_string().into()));
+            }
         }
         if self.emit_events {
             self.emit_change(cx);

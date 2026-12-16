@@ -143,15 +143,19 @@ static GROUP: LazyLock<Regex> =
 static BENCH_FUNCTION: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?:(\w+)\s*)?\.\s*bench_function\(\s*"([^"]*)""#).unwrap());
 
-fn rust(text: &str, rel: &str) -> Vec<Target> {
+/// `loose`: no Cargo package owns the file, so it is its own crate root: its `main` runs it and its tests have no
+/// module prefix of a `src/` folder.
+fn rust(text: &str, rel: &str, loose: bool) -> Vec<Target> {
     let mut out = Vec::new();
-    let binary = rel.ends_with("src/main.rs")
+    let binary = loose
+        || rel.ends_with("src/main.rs")
         || rel.contains("src/bin/")
         || rel.starts_with("examples/")
         || rel.contains("/examples/");
     let prefix: Vec<String> = rel
         .strip_prefix("src/")
         .or_else(|| rel.split_once("/src/").map(|(_, r)| r))
+        .filter(|_| !loose)
         .and_then(|r| r.strip_suffix(".rs"))
         .map(|r| r.split('/').map(str::to_owned).collect::<Vec<_>>())
         .filter(|p| !(p.len() == 1 && (p[0] == "lib" || p[0] == "main")) && p[0] != "bin")
@@ -1190,6 +1194,46 @@ pub fn single_file_config(file: &Path, rel: &str) -> Option<RunConfig> {
     Some(ty.apply(config, params.iter().map(|(k, v)| ((*k).to_owned(), v.clone())).collect()))
 }
 
+/// The configuration that runs a Rust file no Cargo package owns: `rustc` compiles it into the run cache by a before
+/// launch step (with the test harness for `test`), then the binary runs with `args`; Debug launches the same binary.
+pub fn rustc_config(file: &Path, id: String, name: String, test: bool, args: &[String]) -> Option<RunConfig> {
+    let ty = crate::runtypes::type_for("rustc")?;
+    let mut params = ty.new_params();
+    params.insert("file".into(), file.to_string_lossy().into_owned());
+    params.insert("programArgs".into(), crate::run::join_args(args));
+    if test {
+        params.insert("test".into(), "true".into());
+    }
+    let config = RunConfig {
+        id,
+        name,
+        kind: "rustc".into(),
+        command: String::new(),
+        args: Vec::new(),
+        cwd: Some(file.parent()?.to_path_buf().into()),
+        env: Default::default(),
+        detected: false,
+        is_test: test,
+        debug_adapter: Some("codelldb".into()),
+        allow_parallel: false,
+        extras: Default::default(),
+    };
+    Some(ty.apply(config, params))
+}
+
+/// What a play icon of a loose Rust file runs; nothing for a doctest or benchmark, which only Cargo runs.
+fn loose_config(target: &Target, file: &Path, rel: &str) -> Option<RunConfig> {
+    let (test, args) = match target.kind {
+        Kind::Main => (false, Vec::new()),
+        Kind::Test => (true, vec![target.path.join("::"), "--exact".to_owned()]),
+        Kind::Suite if target.path.is_empty() => (true, Vec::new()),
+        Kind::Suite => (true, vec![target.path.join("::") + "::"]),
+        _ => return None,
+    };
+    let id = format!("gutter:{rel}:{}", target.name);
+    rustc_config(file, id, format!("{} {}", if test { "Test" } else { "Run" }, target.name), test, &args)
+}
+
 fn is_package_json(rel: &str) -> bool {
     rel.rsplit(['/', '\\']).next() == Some("package.json")
 }
@@ -1315,6 +1359,42 @@ fn slashes(rel: &str) -> std::borrow::Cow<'_, str> {
     if rel.contains('\\') { rel.replace('\\', "/").into() } else { rel.into() }
 }
 
+/// [`find`] for the file at `file`: a Rust file no Cargo package owns runs on its own, so it has a `main` target and
+/// tests without a module prefix, and no doctests or benchmarks (only Cargo runs those).
+pub fn find_at(file: &Path, rel: &str, text: &str) -> Vec<Target> {
+    find_as(rel, text, file.extension().is_some_and(|e| e == "rs") && is_loose(file))
+}
+
+/// [`find_at`] where `loose` (from [`is_loose`], which reads the disk) is already known.
+pub fn find_as(rel: &str, text: &str, loose: bool) -> Vec<Target> {
+    if loose && text.len() <= MAX_SCAN {
+        let mut found = rust(text, &slashes(rel), true);
+        found.retain(|t| !matches!(t.kind, Kind::Bench | Kind::Doctest));
+        return found;
+    }
+    find(rel, text)
+}
+
+/// Whether `file` is an existing `.rs` file that no Cargo package owns: none of the folders above it, up to the root
+/// of the disk, has a `Cargo.toml` with a `[package]`. A manifest that cannot be read or parsed counts as a package
+/// (Cargo keeps the file), a virtual workspace's does not.
+pub fn is_loose(file: &Path) -> bool {
+    file.extension().is_some_and(|e| e == "rs")
+        && file.is_file()
+        && file.ancestors().skip(1).all(|dir| match std::fs::read_to_string(dir.join("Cargo.toml")) {
+            Ok(text) => toml::from_str::<toml::Value>(&text).is_ok_and(|m| m.get("package").is_none()),
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        })
+}
+
+/// The target that runs a loose file's tests as a whole (a Suite with no path), for a file with tests and no `main`.
+pub fn loose_whole(found: &[Target], file: &Path, loose: bool) -> Option<Target> {
+    let tests = found.iter().any(|t| t.kind == Kind::Test);
+    let main = found.iter().any(|t| t.kind == Kind::Main);
+    let name = file.file_name()?.to_string_lossy().into_owned();
+    (tests && !main && loose).then_some(Target { row: 0, kind: Kind::Suite, name, path: Vec::new() })
+}
+
 /// The targets of `text`, a file at `rel` (relative to the project); empty for languages without any.
 pub fn find(rel: &str, text: &str) -> Vec<Target> {
     if text.len() > MAX_SCAN {
@@ -1334,7 +1414,7 @@ pub fn find(rel: &str, text: &str) -> Vec<Target> {
         return compose(rel, text);
     }
     match Path::new(rel).extension().and_then(|e| e.to_str()) {
-        Some("rs") => rust(text, rel),
+        Some("rs") => rust(text, rel, false),
         Some("go") => go(text, rel),
         Some("py") => crate::python::targets(text),
         Some("js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts")
@@ -1363,7 +1443,14 @@ pub fn find(rel: &str, text: &str) -> Vec<Target> {
             found.sort_by_key(|t| t.row);
             found
         }
-        Some("kt" | "kts") => jvm(text, true),
+        Some("kts") if rel.ends_with(".gradle.kts") => Vec::new(),
+        // A `main` in a script is no entry point: the script itself runs.
+        Some("kts") => {
+            let name = rel.rsplit('/').next().unwrap_or(rel).to_owned();
+            let main = Target { row: 0, kind: Kind::Main, name, path: Vec::new() };
+            std::iter::once(main).chain(jvm(text, true).into_iter().filter(|t| t.kind != Kind::Main)).collect()
+        }
+        Some("kt") => jvm(text, true),
         Some("cs") => csharp(text),
         Some("http" | "rest") => http(text),
         Some("swift") => crate::swift::targets(text, rel),
@@ -1505,26 +1592,34 @@ fn node_versions() -> std::sync::MutexGuard<'static, NodeVersions> {
 
 /// `node --version` of the Node.js a script started in `dir` runs with: the one the launcher finds on that folder's
 /// search path.
-fn ask_node_version(dir: &Path, interpreter: Option<&Path>) -> Option<String> {
+/// `None` when `node` did not answer in time: that is not an answer to remember.
+fn ask_node_version(dir: &Path, interpreter: Option<&Path>) -> Option<Option<String>> {
     // Run prepends the project SDK to PATH. In particular .nvmrc can select a Node
     // that still needs --experimental-strip-types even when the global Node does not.
     let mut settings = ide_core::settings::Settings::default();
     if let Some(path) = interpreter {
         settings.languages.node.interpreter = path.to_string_lossy().into_owned();
     }
-    let node = ide_sdk::apply::node_dir(dir, &settings)
+    let Some(node) = ide_sdk::apply::node_dir(dir, &settings)
         .and_then(|bin| ide_core::process::find_executable("node", bin.as_os_str()))
-        .or_else(|| ide_core::process::find_executable("node", &ide_core::tool_path::search_path_in(dir)))?;
+        .or_else(|| ide_core::process::find_executable("node", &ide_core::tool_path::search_path_in(dir)))
+    else {
+        return Some(None);
+    };
     probe_version(std::process::Command::new(node), dir, NODE_PROBE_TIMEOUT)
 }
 
-/// What `command --version` prints, or `None` when it fails or outlives `timeout`.
-fn probe_version(mut command: std::process::Command, dir: &Path, timeout: std::time::Duration) -> Option<String> {
+/// What `command --version` prints (`Some(None)` when it exits with an error), or `None` when it outlives `timeout`.
+fn probe_version(
+    mut command: std::process::Command,
+    dir: &Path,
+    timeout: std::time::Duration,
+) -> Option<Option<String>> {
     const NODE: ide_core::cli_process::CliTool =
         ide_core::cli_process::CliTool::new("node", ide_core::cli_process::Decoding::Utf8Lossy);
     command.arg("--version").current_dir(dir);
     let out = NODE.run(command, timeout, None).ok()?;
-    out.success.then(|| out.stdout.trim().to_owned())
+    Some(out.success.then(|| out.stdout.trim().to_owned()))
 }
 
 /// The Node.js version [`warm_node_version`] found for scripts started in `dir`: `None` until it answered,
@@ -1550,16 +1645,19 @@ fn record_node_version(dir: &Path, interpreter: Option<&Path>, version: Option<S
     }
 }
 
-/// Resolve a project-relative SDK against the project, even when the script is in a nested package.
-/// An untrusted project's configured executable must not be run, even to ask for its version.
+/// The project's configured Node.js, resolved against the project, once it is trusted; `None` while it is not: an
+/// untrusted project's configured executable must not be run, even to ask for its version.
+pub(crate) fn trusted_node_interpreter(backend: &crate::backend::Backend) -> Option<Option<PathBuf>> {
+    let project = backend.host.project(&backend.window).ok()?;
+    project.is_trusted().then(|| {
+        project.settings.read_effective(|s| ide_sdk::apply::setting_path(&project.root, &s.languages.node.interpreter))
+    })
+}
+
 pub(crate) fn warm_project_node_version(dir: &Path, backend: &crate::backend::Backend) {
-    let Ok(project) = backend.host.project(&backend.window) else { return };
-    if !project.is_trusted() {
-        return;
+    if let Some(interpreter) = trusted_node_interpreter(backend) {
+        warm_node_version_with(dir, interpreter);
     }
-    let interpreter =
-        project.settings.read_effective(|s| ide_sdk::apply::setting_path(&project.root, &s.languages.node.interpreter));
-    warm_node_version_with(dir, interpreter);
 }
 
 /// Probes a folder outside an open editor using its version manager or PATH.
@@ -1574,9 +1672,40 @@ fn warm_node_version_with(dir: &Path, interpreter: Option<PathBuf>) {
     }
     let dir = dir.to_path_buf();
     std::thread::spawn(move || {
-        let version = ask_node_version(&dir, interpreter.as_deref());
-        record_node_version(&dir, interpreter.as_deref(), version);
+        if let Some(version) = ask_node_version(&dir, interpreter.as_deref()) {
+            record_node_version(&dir, interpreter.as_deref(), version);
+        }
     });
+}
+
+/// Whether `config` is a generated TypeScript script that runs through `npx tsx`, which it may only have been given
+/// because the Node.js version of its folder was not known when it was built. Decided by the configuration alone: the
+/// version may arrive at any moment between building it and starting it.
+pub fn awaits_node_version(config: &RunConfig) -> bool {
+    config.id.starts_with("gutter:")
+        && config.kind == "node"
+        && config.command == "npx"
+        && config.args.first().is_some_and(|a| a == "tsx")
+}
+
+/// [`script_config`] again with the Node.js version of the folder of `config` (see [`awaits_node_version`]), asked for
+/// when it is not known yet. Blocks for the probe: call it off the UI thread. A probe that times out leaves `config`.
+pub fn with_node_version(config: RunConfig, interpreter: Option<PathBuf>) -> RunConfig {
+    let rebuilt = || {
+        let package = config.cwd.as_ref()?.to_path_buf();
+        let rel = config.id.strip_prefix("gutter:")?.strip_suffix(&format!(":{}", config.name))?;
+        let version = match node_version_of(&package) {
+            Some(version) => version,
+            None => {
+                claim_node_version(&package, interpreter.as_deref());
+                let version = ask_node_version(&package, interpreter.as_deref())?;
+                record_node_version(&package, interpreter.as_deref(), version.clone());
+                version
+            }
+        };
+        script_config_with(&script(rel)?, &package.join(config.args.last()?), rel, None, version)
+    };
+    if awaits_node_version(&config) { rebuilt().unwrap_or(config) } else { config }
 }
 
 /// The folder a TypeScript file at `rel` runs from: that of its nearest `package.json` in the project, else its own.
@@ -1590,6 +1719,17 @@ pub fn script_dir<'a>(file: &'a Path, rel: &str) -> Option<&'a Path> {
 /// folder (it never waits for [`warm_node_version`]), whether `text` (else the file's) needs more than stripping types,
 /// and the project's tsx or ts-node (`node_modules/.bin`, as the platform names them).
 pub fn script_config(target: &Target, file: &Path, rel: &str, text: Option<&str>) -> Option<RunConfig> {
+    let node = node_version_of(script_dir(file, rel)?).flatten();
+    script_config_with(target, file, rel, text, node)
+}
+
+fn script_config_with(
+    target: &Target,
+    file: &Path,
+    rel: &str,
+    text: Option<&str>,
+    node: Option<String>,
+) -> Option<RunConfig> {
     let package = script_dir(file, rel)?;
     let root = file.ancestors().nth(Path::new(rel).components().count())?;
     let mut arg = file.strip_prefix(package).ok()?.to_string_lossy().into_owned();
@@ -1607,7 +1747,7 @@ pub fn script_config(target: &Target, file: &Path, rel: &str, text: Option<&str>
     };
     let bin = |name: &str| ide_run::wrap::node_bin(name, package, root);
     // Node's type stripping does not take `.tsx` files.
-    let node = node_version_of(package).flatten().filter(|_| !rel.ends_with(".tsx"));
+    let node = node.filter(|_| !rel.ends_with(".tsx"));
     let runtime = if is_js(rel) {
         TsRuntime::Node
     } else {
@@ -1872,17 +2012,93 @@ fn wrapper(root: &Path, file: &str, wrapped: &'static str, plain: &'static str) 
     if !cfg!(windows) && root.join(file).is_file() { wrapped } else { plain }
 }
 
+/// The class that holds the top-level functions of a Kotlin file: `<File>Kt`, the file name made a Java identifier with
+/// its first letter in capitals, or the name of `@file:JvmName` when `text` has one.
+fn file_class(package: &str, file: &Path, text: Option<&str>) -> Option<String> {
+    let stem = file.file_stem()?.to_string_lossy();
+    let mut chars = stem.chars().map(|c| if c.is_alphanumeric() || c == '_' { c } else { '_' });
+    let first = chars.next()?;
+    let mut name: String = if first.is_ascii_digit() { format!("_{first}") } else { first.to_uppercase().collect() };
+    name.extend(chars);
+    let jvm_name = text.and_then(|t| {
+        let rest = &t[t.find("@file:JvmName(\"")? + "@file:JvmName(\"".len()..];
+        Some(rest[..rest.find('"')?].to_owned()).filter(|n| !n.is_empty())
+    });
+    let name = jvm_name.unwrap_or_else(|| format!("{name}Kt"));
+    Some(if package.is_empty() { name } else { format!("{package}.{name}") })
+}
+
+/// The configuration that runs a Kotlin file no build owns, with `kotlinc`: a `.kts` script as it is, a `.kt` file
+/// compiled into the run cache by a before launch step and started on the class of its `main`.
+fn kotlin_file_config(target: &Target, file: &Path, rel: &str, text: Option<&str>) -> Option<RunConfig> {
+    let script = rel.ends_with(".kts");
+    let mut params = vec![("file", file.to_string_lossy().into_owned())];
+    let id = if script {
+        format!("context:file:{rel}")
+    } else {
+        let saved = text.is_none().then(|| std::fs::read_to_string(file).ok()).flatten();
+        let class = match target.path.as_slice() {
+            [package, top] if top == "top-level" => file_class(package, file, text.or(saved.as_deref()))?,
+            [class] if !class.is_empty() => class.clone(),
+            _ => return None,
+        };
+        params.push(("mainClass", class.clone()));
+        format!("context:file:{rel}:{class}")
+    };
+    let config = RunConfig {
+        id,
+        name: file.file_name()?.to_string_lossy().into_owned(),
+        kind: "kotlin-file".into(),
+        command: String::new(),
+        args: Vec::new(),
+        cwd: Some(file.parent()?.to_path_buf().into()),
+        env: Default::default(),
+        detected: false,
+        is_test: false,
+        debug_adapter: None,
+        allow_parallel: false,
+        extras: Default::default(),
+    };
+    let ty = crate::runtypes::type_for("kotlin-file")?;
+    Some(ty.apply(config, params.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()))
+}
+
+/// Whether a build descriptor sits in a folder of `file` or above it.
+fn has_build(file: &Path) -> bool {
+    const BUILDS: [&str; 5] = ["pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"];
+    file.ancestors().skip(1).any(|d| BUILDS.iter().any(|b| d.join(b).exists()))
+}
+
+/// The nearest folder at or above `file` with a Maven or Gradle build file.
+fn build_root(file: &Path) -> Option<&Path> {
+    file.ancestors()
+        .find(|d| d.join("pom.xml").exists() || d.join("build.gradle").exists() || d.join("build.gradle.kts").exists())
+}
+
+/// Whether `target`, a `main` of the Kotlin file `file`, has nothing to run: a script inside a build, or a `main`
+/// that only a settings file owns. The play icon, the tree menu and Run Context leave it out.
+pub fn kotlin_main_runs_nothing(target: &Target, file: &Path) -> bool {
+    let ext = file.extension().and_then(|e| e.to_str());
+    target.kind == Kind::Main
+        && matches!(ext, Some("kt" | "kts"))
+        && has_build(file)
+        && (ext == Some("kts") || build_root(file).is_none())
+}
+
+/// A Kotlin File `config` as a local start gets it from Settings: its run target, `JAVA_HOME` (kotlinc needs it)
+/// and `java`. Only for checks and the compile step: the configuration itself stays as it was, so a Rerun after a JDK
+/// change uses the new one.
+pub fn with_project_jdk(config: RunConfig, host: &ide_host::Host, window: &str) -> RunConfig {
+    if config.kind != "kotlin-file" {
+        return config;
+    }
+    ide_host::ops::run::with_project_settings(host, window, config.clone()).unwrap_or(config)
+}
+
 /// An Application configuration for the class of a `main`: the module's classpath is resolved at launch.
 fn main_config(target: &Target, file: &Path, project: &Path, module_dir: &Path) -> Option<RunConfig> {
-    let top_level = target.path.len() > 1;
-    let class = if top_level {
-        let stem = file.file_stem()?.to_string_lossy();
-        let stem: String =
-            stem.chars().enumerate().map(|(i, c)| if i == 0 { c.to_ascii_uppercase() } else { c }).collect();
-        match target.path[0].as_str() {
-            "" => format!("{stem}Kt"),
-            package => format!("{package}.{stem}Kt"),
-        }
+    let class = if target.path.len() > 1 {
+        file_class(&target.path[0], file, None)?
     } else {
         target.path.first().filter(|c| !c.is_empty())?.clone()
     };
@@ -2133,6 +2349,7 @@ pub fn config_in(target: &Target, file: &Path, rel: &str, text: Option<&str>) ->
     let mut ruby_root = None::<PathBuf>;
     let (kind, command, args, test, cwd): (&str, &str, Vec<String>, bool, Option<&Path>) =
         match Path::new(rel).extension().map_or(Some(""), |e| e.to_str())? {
+            "rs" if is_loose(file) => return loose_config(target, file, rel),
             "rs" => match target.kind {
                 Kind::Main => {
                     let mut args = vec!["run".to_owned()];
@@ -2207,9 +2424,13 @@ pub fn config_in(target: &Target, file: &Path, rel: &str, text: Option<&str>) ->
                 (kind, "ruby", args, test, None)
             }
             "java" | "kt" | "kts" => {
-                let root = file.ancestors().find(|d| {
-                    d.join("pom.xml").exists() || d.join("build.gradle").exists() || d.join("build.gradle.kts").exists()
-                })?;
+                let Some(root) = build_root(file) else {
+                    let standalone = !rel.ends_with(".java")
+                        && !rel.ends_with(".gradle.kts")
+                        && target.kind == Kind::Main
+                        && !has_build(file);
+                    return if standalone { kotlin_file_config(target, file, rel, text) } else { None };
+                };
                 let class = target.path.first()?;
                 // A Kotest spec runs as a class; Kotest itself picks the tests from `kotest_filter_*`. A JUnit class
                 // beside a spec in the same file stays a JUnit one.
@@ -2439,7 +2660,7 @@ mod tests {
         let node = dir.path().join("node");
         std::fs::write(&node, "#!/bin/sh\ntest \"$1\" = --version && echo v22.17.1\n").unwrap();
         std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let version = ask_node_version(dir.path(), Some(&node)).unwrap();
+        let version = ask_node_version(dir.path(), Some(&node)).unwrap().unwrap();
         assert_eq!(version, "v22.17.1");
         assert_eq!(node_type_stripping(&version), Some(TsRuntime::NodeFlag));
     }
@@ -2563,6 +2784,34 @@ mod tests {
         let c = script_config(&script("src/a.ts").unwrap(), &file, "src/a.ts", None).unwrap();
         assert_eq!((c.command.as_str(), c.args.first().map(String::as_str)), ("npx", Some("tsx")));
         assert!(node_versions().get(&dir.path().join("src")).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_script_built_before_the_node_version_was_known_is_rebuilt_once_it_is() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        let file = dir.path().join("src/a.ts");
+        std::fs::write(&file, "").unwrap();
+        let node = dir.path().join("node");
+        std::fs::write(&node, "#!/bin/sh\ntest \"$1\" = --version && echo v22.17.1\n").unwrap();
+        std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let early = config(&script("src/a.ts").unwrap(), &file, "src/a.ts").unwrap();
+        assert!(awaits_node_version(&early));
+        // The warm-up answers after the configuration was built, before it starts.
+        let package = dir.path().join("src");
+        claim_node_version(&package, None);
+        record_node_version(&package, None, Some("v24.1.0".into()));
+        assert!(awaits_node_version(&early));
+        let c = with_node_version(early.clone(), None);
+        assert_eq!((c.command.as_str(), c.args.as_slice()), ("node", &["a.ts".to_owned()][..]));
+        claim_node_version(&package, Some(&node));
+        let c = with_node_version(early, Some(node));
+        assert_eq!(c.command, "node");
+        assert_eq!(c.args, ["--experimental-strip-types", "a.ts"]);
+        assert!(!awaits_node_version(&c));
     }
 
     #[test]
@@ -2746,6 +2995,127 @@ criterion_main!(benches);
         let args = config(&found[0], file, "benches\\speed.rs").unwrap().args;
         assert!(args[0] == "bench" && args.ends_with(&["--bench".to_owned(), "speed".to_owned()]), "{args:?}");
         assert!(find("src\\main.rs", doc).is_empty());
+    }
+
+    fn write(root: &Path, rel: &str, text: &str) -> PathBuf {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    const LOOSE: &str = "fn main() {}\n#[test]\nfn a() {}\nmod tests {\n    #[test]\n    fn b() {}\n}\n\
+        /// ```\n/// f();\n/// ```\npub fn f() {}\ncriterion_main!(benches);\n";
+
+    #[test]
+    fn only_a_file_no_cargo_package_owns_is_loose() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let loose = write(root, "my dir/a.rs", "fn main() {}\n");
+        write(root, "member/Cargo.toml", "[package]\nname = \"m\"\n");
+        let member = write(root, "member/src/lib.rs", "");
+        write(root, "virtual/Cargo.toml", "[workspace]\nmembers = []\n");
+        let under_virtual = write(root, "virtual/b.rs", "");
+        write(root, "broken/Cargo.toml", "[package\nname =");
+        let under_broken = write(root, "broken/c.rs", "");
+        assert!(is_loose(&loose) && is_loose(&under_virtual));
+        assert!(!is_loose(&member) && !is_loose(&under_broken));
+        assert!(!is_loose(&root.join("missing.rs")), "nothing to compile");
+        write(root, "Cargo.toml", "[package]\nname = \"top\"\n");
+        assert!(!is_loose(&loose), "a package above the project owns it too");
+        assert!(!is_loose(&under_virtual));
+    }
+
+    #[test]
+    fn a_jvm_test_file_in_a_gradle_project_is_not_a_loose_file() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "build.gradle.kts", "");
+        let text = "import org.junit.jupiter.api.Test\nclass ATest {\n    @Test\n    fn_a() {}\n}\n";
+        for name in ["src/test/kotlin/ATest.kt", "src/test/java/ATest.java"] {
+            let file = write(dir.path(), name, text);
+            assert!(!is_loose(&file), "{name}");
+            let found = find_at(&file, name, text);
+            assert!(loose_whole(&found, &file, is_loose(&file)).is_none(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_loose_rust_file_is_its_own_crate_and_runs_with_rustc() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = write(dir.path(), "my dir/src/x.rs", LOOSE);
+        let rel = "my dir/src/x.rs";
+        let found = find_at(&file, rel, LOOSE);
+        let list = |found: &[Target]| found.iter().map(|t| (t.kind, t.path.join("::"))).collect::<Vec<_>>();
+        assert_eq!(
+            list(&found),
+            [
+                (Kind::Main, String::new()),
+                (Kind::Test, "a".into()),
+                (Kind::Suite, "tests".into()),
+                (Kind::Test, "tests::b".into())
+            ]
+        );
+        assert!(list(&find(rel, LOOSE)).contains(&(Kind::Test, "x::a".into())), "Cargo's paths carry the file");
+
+        let main = config(&found[0], &file, rel).unwrap();
+        let output = crate::runtypes::rustc_output(&file.to_string_lossy(), false);
+        assert_eq!((main.kind.as_str(), main.command.as_str(), main.is_test), ("rustc", output.as_str(), false));
+        assert_eq!(main.cwd.as_ref().map(|c| c.to_path_buf()), file.parent().map(Path::to_path_buf));
+        assert_eq!(main.debug_adapter.as_deref(), Some("codelldb"));
+        let step = &main.extras.before_launch[0];
+        assert_eq!(step.kind, "command");
+        assert!(step.target.contains(" -g --crate-name x --edition 2024 -o "), "{}", step.target);
+        assert!(step.target.contains("my dir/src/x.rs"), "the absolute path: {}", step.target);
+
+        let test = config(&found[3], &file, rel).unwrap();
+        assert_eq!(
+            (test.args.as_slice(), test.is_test),
+            (["tests::b".to_owned(), "--exact".to_owned()].as_slice(), true)
+        );
+        assert_eq!(test.command, crate::runtypes::rustc_output(&file.to_string_lossy(), true));
+        assert!(test.extras.before_launch[0].target.contains(" -g --test "));
+        assert_eq!(config(&found[2], &file, rel).unwrap().args, ["tests::"]);
+
+        let doctest = Target { row: 0, kind: Kind::Doctest, name: "f (line 9)".into(), path: vec!["f".into()] };
+        let bench = Target { row: 0, kind: Kind::Bench, name: "benches".into(), path: Vec::new() };
+        assert!(config(&doctest, &file, rel).is_none() && config(&bench, &file, rel).is_none());
+    }
+
+    #[test]
+    fn a_loose_file_with_only_tests_runs_them_as_a_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = "#[test]\nfn a() {}\n#[test]\nfn b() { panic!(); }\n";
+        let file = write(dir.path(), "t.rs", text);
+        let found = find_at(&file, "t.rs", text);
+        assert!(found.iter().all(|t| t.kind == Kind::Test));
+        let whole = loose_whole(&found, &file, true).unwrap();
+        let c = config(&whole, &file, "t.rs").unwrap();
+        assert_eq!((c.kind.as_str(), c.is_test, c.args.len()), ("rustc", true, 0));
+        assert_eq!(loose_whole(&find_at(&file, "t.rs", "fn main() {}\n#[test]\nfn a() {}\n"), &file, true), None);
+    }
+
+    #[test]
+    fn rust_files_of_a_package_keep_cargo() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(root, "app/Cargo.toml", "[package]\nname = \"app\"\n");
+        write(root, "broken/Cargo.toml", "[package\n");
+        let text = "fn main() {}\n#[test]\nfn a() {}\n/// ```\n/// f();\n/// ```\npub fn f() {}\n";
+        for (rel, kinds) in [
+            ("app/src/main.rs", vec![Kind::Main, Kind::Test]),
+            ("app/src/lib.rs", vec![Kind::Test, Kind::Doctest]),
+            ("app/examples/demo.rs", vec![Kind::Main, Kind::Test]),
+            ("app/tests/it.rs", vec![Kind::Test]),
+            ("broken/src/lib.rs", vec![Kind::Test, Kind::Doctest]),
+        ] {
+            let file = write(root, rel, text);
+            let found = find_at(&file, rel, text);
+            assert_eq!(found.iter().map(|t| t.kind).collect::<Vec<_>>(), kinds, "{rel}");
+            assert_eq!(found, find(rel, text), "{rel}");
+            for t in &found {
+                assert_eq!(config(t, &file, rel).map(|c| c.kind), Some("cargo".to_owned()), "{rel}");
+            }
+        }
     }
 
     #[test]
@@ -3168,6 +3538,76 @@ class OrderSpec : BehaviorSpec({
         let go = find("a_test.go", "package main\n\nfunc TestAdd(t *testing.T) {\n}\n");
         let go = config(&go[0], Path::new("/p/a_test.go"), "a_test.go").unwrap();
         assert_eq!(go.debug_adapter.as_deref(), Some("delve"));
+    }
+
+    #[test]
+    fn a_kotlin_file_outside_any_build_runs_with_kotlinc() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("my app/9-hello world.kt");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let rel = "my app/9-hello world.kt";
+        let found = find(
+            rel,
+            "package a.b
+
+fun main() {}
+",
+        );
+        let c = config(&found[0], &file, rel).unwrap();
+        assert_eq!((c.kind.as_str(), c.command.as_str()), ("kotlin-file", "java"));
+        assert_eq!(c.args[2], "a.b._9_hello_worldKt");
+        assert_eq!(c.cwd.as_ref().unwrap().0, file.parent().unwrap());
+        assert_eq!(c.extras.before_launch.len(), 1);
+        assert!(!c.detected && c.debug_adapter.is_none());
+
+        std::fs::write(&file, "@file:JvmName(\"Tool\")\nfun main() {}\n").unwrap();
+        let c = config(&found[0], &file, rel).unwrap();
+        assert_eq!(c.args[2], "a.b.Tool", "JvmName keeps the package");
+
+        let object = find("A.kt", "object App {\n    @JvmStatic\n    fun main(a: Array<String>) {}\n}\n");
+        let c = config(&object[0], &dir.path().join("A.kt"), "A.kt").unwrap();
+        assert_eq!(c.args[2], "App");
+        assert!(c.id.ends_with(":App"));
+
+        let java = find("A.java", "public class A {\n  public static void main(String[] a) {}\n}\n");
+        assert!(config(&java[0], &dir.path().join("A.java"), "A.java").is_none());
+    }
+
+    #[test]
+    fn a_kts_script_is_one_target_unless_it_is_a_build_script() {
+        let found = find("tools/run.kts", "fun main() {}\nprintln(1)\n");
+        assert_eq!((found.len(), found[0].kind, found[0].name.as_str()), (1, Kind::Main, "run.kts"));
+        assert!(find("build.gradle.kts", "plugins {}\n").is_empty());
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("tools/run.kts");
+        let c = config(&found[0], &file, "tools/run.kts").unwrap();
+        assert_eq!(
+            (c.kind.as_str(), c.command.as_str(), c.args.clone()),
+            ("kotlin-file", "kotlinc", vec!["-script".into(), file.to_string_lossy().into_owned()])
+        );
+        assert!(c.extras.before_launch.is_empty());
+
+        std::fs::write(dir.path().join("build.gradle.kts"), "").unwrap();
+        assert!(config(&found[0], &file, "tools/run.kts").is_none());
+        let kt = find("src/Main.kt", "fun main() {}\n");
+        let c = config(&kt[0], &dir.path().join("src/Main.kt"), "src/Main.kt").unwrap();
+        assert_eq!((c.kind.as_str(), c.args[2].as_str()), ("application", "MainKt"));
+    }
+
+    #[test]
+    fn a_kotlin_main_a_build_owns_but_no_config_runs_has_no_run_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let kts = find("a.kts", "println(1)\n");
+        let kt = find("src/A.kt", "fun main() {}\n");
+        let (kts_file, kt_file) = (dir.path().join("a.kts"), dir.path().join("src/A.kt"));
+        assert!(!kotlin_main_runs_nothing(&kts[0], &kts_file) && !kotlin_main_runs_nothing(&kt[0], &kt_file));
+        std::fs::write(dir.path().join("settings.gradle.kts"), "").unwrap();
+        assert!(kotlin_main_runs_nothing(&kts[0], &kts_file), "a script in a build");
+        assert!(kotlin_main_runs_nothing(&kt[0], &kt_file), "only a settings file above it");
+        std::fs::write(dir.path().join("build.gradle.kts"), "").unwrap();
+        assert!(!kotlin_main_runs_nothing(&kt[0], &kt_file), "a build runs it as before");
+        let c = find("a$b.kt", "fun main() {}\n");
+        assert_eq!(config(&c[0], &dir.path().join("a$b.kt"), "a$b.kt").unwrap().args[2], "A_bKt");
     }
 
     #[test]

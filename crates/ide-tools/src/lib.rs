@@ -39,8 +39,8 @@ use parking_lot::Mutex;
 use platform::{Os, Platform};
 pub use process::progress_event;
 pub use process::{
-    Emit, Http, PUBLIC_NPM_REGISTRY, is_npm_registry_miss, npm_public_registry_args, run_npm_with_public_fallback,
-    run_quiet, run_streamed,
+    Emit, Http, PUBLIC_NPM_REGISTRY, Streams, is_npm_registry_miss, npm_public_registry_args,
+    run_npm_with_public_fallback, run_quiet, run_split, run_streamed,
 };
 use process::{run_collect, run_streamed_picking};
 pub use registry::{Method, ReleaseSource, TOOLS, ToolKind, ToolSpec};

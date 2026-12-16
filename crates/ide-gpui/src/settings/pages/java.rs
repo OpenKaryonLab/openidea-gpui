@@ -96,6 +96,24 @@ pub(super) fn pages() -> Vec<PageSpec> {
                     Opt::toggle("languages.kotlin.warningsAsErrors", "Report compiler warnings as errors"),
                 ],
             )),
+        PageSpec::new("languages.detekt", groups::LANGUAGES, "Detekt")
+            .order(46)
+            .keywords(&["kotlin", "detekt", "baseline", "static analysis", "lint"])
+            .project_scope()
+            .section(Section::new(
+                "Detekt",
+                vec![
+                    Opt::toggle("languages.detekt.checkOnSave", "Check a Kotlin file when it is saved"),
+                    Opt::text("languages.detekt.executable", "Detekt executable")
+                        .hint("Empty: detekt on the PATH (brew install detekt)."),
+                    Opt::text("languages.detekt.config", "Configuration file").hint(
+                        "Empty: detekt.yml, .detekt.yml, config/detekt/detekt.yml or config/detekt.yml in the project.",
+                    ),
+                    Opt::text("languages.detekt.baseline", "Baseline file").hint(
+                        "Empty: detekt-baseline.xml, config/detekt/baseline.xml or config/detekt/detekt-baseline.xml.",
+                    ),
+                ],
+            )),
     ]
 }
 
@@ -137,11 +155,15 @@ fn missing_jdk_banner() -> Opt {
             .rounded_md()
             .border_1()
             .border_color(theme.warning)
-            .child(div().flex_1().child("No JDK found. Gradle needs a JDK to run: add one or choose its home."))
+            .child(
+                div()
+                    .flex_1()
+                    .child(crate::locale::text("No JDK found. Gradle needs a JDK to run: add one or choose its home.")),
+            )
             .child(
                 Button::new("gradle-choose-jdk")
                     .debug_selector(|| "gradle-choose-jdk".into())
-                    .label("Choose JDK\u{2026}")
+                    .label(crate::locale::text("Choose JDK\u{2026}"))
                     .small()
                     .on_click(|_, window, cx| {
                         if let Some(view) = crate::settings::dialog_view(cx) {
@@ -202,6 +224,11 @@ mod tests {
         let keys = page.keys();
         for key in ["languageVersion", "apiVersion", "jvmTarget", "warningsAsErrors"] {
             assert!(keys.iter().any(|k| *k == format!("languages.kotlin.{key}")), "{key}");
+        }
+        let detekt = pages().into_iter().find(|p| p.id == "languages.detekt").unwrap();
+        for key in ["checkOnSave", "executable", "config", "baseline"] {
+            assert!(detekt.keys().iter().any(|k| *k == format!("languages.detekt.{key}")), "{key}");
+            assert!(!keys.iter().any(|k| *k == format!("languages.detekt.{key}")), "{key} is not a compiler key");
         }
         let gradle = pages().into_iter().find(|p| p.id == "build.gradle").unwrap();
         assert!(gradle.keys().iter().any(|k| k == "languages.java.gradle.parallel"));

@@ -127,6 +127,7 @@ pub fn client_capabilities() -> Value {
             "colorProvider": { "dynamicRegistration": false },
             "formatting": { "dynamicRegistration": false },
             "rangeFormatting": { "dynamicRegistration": false },
+            "onTypeFormatting": { "dynamicRegistration": false },
             "rename": {
                 "dynamicRegistration": false,
                 "prepareSupport": true,
@@ -488,6 +489,14 @@ impl ServerCaps {
             .and_then(Value::as_array)
             .map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_owned)).collect())
             .unwrap_or_default()
+    }
+
+    /// `documentOnTypeFormattingProvider`'s first and more trigger characters.
+    pub fn on_type_triggers(&self) -> Vec<String> {
+        let Some(provider) = self.raw.get("documentOnTypeFormattingProvider") else { return Vec::new() };
+        let first = provider.get("firstTriggerCharacter").and_then(Value::as_str).map(str::to_owned);
+        let more = provider.get("moreTriggerCharacter").and_then(Value::as_array);
+        first.into_iter().chain(more.into_iter().flatten().filter_map(|s| s.as_str().map(str::to_owned))).collect()
     }
 
     /// `codeActionProvider.codeActionKinds`; `None` when the server does not list them.

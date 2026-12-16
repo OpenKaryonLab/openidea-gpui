@@ -7,9 +7,9 @@ OpenIDEA uses gopls for Go code intelligence, runs and tests modules with the `g
 
 ## Language server
 
-gopls serves `.go`, `go.mod` and `go.work` files. A workspace starts at the nearest `go.work`, else the nearest `go.mod`. Semantic highlighting from gopls is turned on.
+gopls serves `.go`, `go.mod` and `go.work` files. A workspace starts at the nearest `go.work`, else the nearest `go.mod`. Semantic highlighting from gopls is turned on. Named templates in `.gotmpl` and `.tmpl` files are found in files that are not open; the `templates` folders of Helm charts are left to Helm, and `templateExtensions` in the gopls options changes or turns this off.
 
-If gopls is missing, OpenIDEA shows a **gopls is not installed** notification with an **Install** button. You can also install it in **Settings › Languages & Frameworks › Language Servers**, or select your own `gopls` there. The IDE installs it with `go install golang.org/x/tools/gopls@latest` into its own tools folder, so Go must be on `PATH`. A `gopls` already on `PATH` is used as is.
+If gopls is missing, OpenIDEA shows a **gopls is not installed** notification with an **Install** button. The IDE installs it with `go install golang.org/x/tools/gopls@latest` into its own tools folder, so Go must be on `PATH`. A `gopls` already on `PATH` is used as is.
 
 ## Setup
 
@@ -20,6 +20,7 @@ If gopls is missing, OpenIDEA shows a **gopls is not installed** notification wi
 - **GOROOT**: the Go SDK used by gopls and the go run and test configurations. **Default** uses `go` on `PATH`; if the project pins a Go version for mise or asdf, that install is used instead.
 - **Project GOPATH**: empty uses `go env GOPATH`.
 - **Format with gofumpt**: gopls formats with [gofumpt](https://github.com/mvdan/gofumpt), a stricter gofmt, when you reformat code (gopls `gofumpt` setting). Off by default.
+- **Inlay Hints**: which hints gopls produces: parameter names, assigned and range variable types, inferred type arguments, struct field names, composite literal types, constant values (on by default) and ignored errors. **Settings › Editor › Inlay Hints** still decides whether hints are shown at all, and options given for gopls under **Settings › Language Servers** win over these switches.
 
 The GOROOT list shows the SDKs the IDE finds: the `go` on `PATH`, `/usr/local/go`, Homebrew and `/usr/lib/go` installs, SDKs in `~/sdk` (installed with `golang.org/dl`), toolchains Go downloaded itself (`~/go/pkg/mod/golang.org/toolchain@…`), and mise and asdf installs.
 
@@ -33,7 +34,13 @@ The GOROOT list shows the SDKs the IDE finds: the `go` on `PATH`, `/usr/local/go
 
 Right-click a `go.mod` (in the Project view, an editor tab or the editor) for **Go Mod Tidy** and **Download Go Modules**; right-click a `go.work` for **Sync Go Workspace** and **Add Directory to Go Workspace…**. A `.go` file offers **Go Generate File** and **Go Generate Package**.
 
+**Add Go Module…** (on `go.mod` and `go.work`) searches pkg.go.dev for a module, lists its versions, lets you choose the `go.mod` of the workspace to change and shows the exact `go get` before it runs in the Run window. Typing sends nothing: only Enter or **Search** sends the query, and never when `GOPRIVATE`, `GONOPROXY` or `GOPROXY=off` forbids it. A private module path typed in full can still be added. Afterwards the IDE lists anything besides the module itself that changed, and puts the manifests back when the run fails or is stopped.
+
 GOROOT and the module cache appear under **External Libraries** in the Project view.
+
+## JSON to Go Struct
+
+**Code › JSON to Go Struct…**, the editor's context menu in a Go file and Find Action (`go.jsonToStruct`, no default shortcut) turn a JSON sample into Go structs. The sample starts as the selected text when that is JSON; the clipboard is not read. The dialog shows the sample in an editable field (a syntax error is shown with its line and column), a name for each inferred type (renaming one renames every use; names the file already declares are refused), and a preview formatted as gofmt prints it. Keys become exported field names (`user_id` gives `UserID`, `html_url` gives `HTMLURL`) with a `json:"<key>"` tag; a key that `encoding/json` cannot hold in a tag is left out with a comment. A field missing from some list items becomes a pointer with `omitempty`, one that is `null` in some becomes a pointer; **Keep as a plain value** changes that per field. Fields the sample does not decide (only `null`, an empty list, mixed types, an integer beyond `int64`) need a type picked, and Insert stays disabled until each has one. Insert adds the code after the declaration at the caret (or at a blank caret line, never before the package clause or the imports), adds `encoding/json` to the imports when the code needs it, and is one edit, so one undo removes both. Nothing is sent anywhere.
 
 ## Run and test
 
@@ -63,6 +70,7 @@ Go debugging uses Delve (`dlv dap`). If it is missing when you start a debug ses
 
 - **Attach to Process…** (`⌥⇧F5` / `Ctrl+Alt+F5`) lists local Go processes under **Go (Delve)**.
 - The **Go Remote** configuration attaches to a Delve server (`dlv --headless`, Delve 1.7.3 or later) on this or another machine, with local and remote root mapping. The form shows the command to start the remote side.
+- A Go configuration with a run target (an SSH host, a Docker image or a Compose service) debugs there: **Debug** starts the package or the selected test under Delve on the target and attaches to it, with your local files mapped to the project folder there. The target needs Go (unless the command is a built program) and Delve; if Delve is missing, OpenIDEA shows the install command and installs it only if you agree, for this run only on Docker and Compose. The first time, a prompt names the target and the command. The debugger port is open on this computer's loopback only. Stop ends that run and nothing else.
 
 <Tip>On macOS, Delve may need Developer Mode before it can debug: run `sudo DevToolsSecurity -enable` once.</Tip>
 
@@ -70,6 +78,6 @@ See [Debugging](/en/guide/debugging) for breakpoints and stepping.
 
 ## Limitations
 
-- gopls and Delve are installed with `go install`, which needs Go on `PATH`. Without Go, install them yourself and select them in **Settings › Languages & Frameworks › Language Servers**.
+- gopls and Delve are installed with `go install`, which needs Go on `PATH`. Without Go, install them yourself and put them on `PATH`.
 - The profiler does not support Go programs.
 - Gutter icons come from a lightweight scan of the file, not from gopls; tests built in unusual ways may not get an icon, but still run with `go test`.

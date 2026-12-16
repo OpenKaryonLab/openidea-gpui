@@ -42,7 +42,7 @@ use ide_core::{IdeEvent, Pos, RunId};
 use ide_host::ops::{self, Channel};
 pub use ide_run::import::split_args;
 use ide_run::{OutputChunk, RunConfig};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -66,7 +66,71 @@ pub fn is_config_file(path: &Path) -> bool {
     CONFIG_FILES.is_match(&path.to_string_lossy().replace('\\', "/"))
 }
 
+/// The workspace file or a lock file of a package manager: a package may appear or change its manager.
+fn is_node_workspace_file(path: &Path) -> bool {
+    crate::npminstall::watched(path) || path.file_name().is_some_and(|n| n == "pnpm-workspace.yaml")
+}
+
+/// Whether one of the folders has a `package.json` of its own or in a folder directly below it.
+fn holds_package(dirs: &[PathBuf]) -> bool {
+    dirs.iter().any(|dir| {
+        dir.join("package.json").is_file()
+            || std::fs::read_dir(dir).is_ok_and(|mut e| {
+                e.by_ref()
+                    .take(200)
+                    .flatten()
+                    .any(|e| e.file_name() != "node_modules" && e.path().join("package.json").is_file())
+            })
+    })
+}
+
+/// Whether a removed path is, or holds, the folder of a package that has configurations.
+fn removes_package(root: &Path, configs: &[RunConfig], removed: &[ide_core::IpcPath]) -> bool {
+    configs.iter().filter_map(|c| c.extras.module.as_deref().filter(|m| !m.is_empty())).any(|module| {
+        let folder = root.join(module);
+        removed.iter().any(|gone| folder.starts_with(&gone.0))
+    })
+}
+
 const RESTRICTED: &str = "Running is off in restricted mode. Trust the project to run configurations.";
+
+const CONSOLE_ENDED: &str = "The console ended before the selection was run.";
+/// A console that still has bracketed paste on this long after a send is taken to be ready for the next snippet.
+const PASTE_SETTLE: std::time::Duration = std::time::Duration::from_millis(300);
+const CONSOLE_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Snippets waiting for a console's prompt, in order, and the task that sends them.
+#[derive(Default)]
+struct Console {
+    queue: std::collections::VecDeque<String>,
+    /// The console is ready only while its terminal has bracketed paste on (a line editor).
+    paste: bool,
+    waiter: Option<Task<()>>,
+    sent: Option<std::time::Instant>,
+    /// Bracketed paste was seen off since the last send.
+    off_seen: bool,
+}
+
+/// The snippets of a launch that has no tab yet (files are saved first). Dropped with the launch, which can be
+/// abandoned without a word (a save that failed, one that was typed over, a Cancel): then the user is told.
+struct Pending {
+    queue: std::collections::VecDeque<String>,
+    paste: bool,
+    /// The launch was refused with a message of its own.
+    silent: bool,
+    gone: Option<futures::channel::oneshot::Sender<()>>,
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        if !self.silent
+            && !self.queue.is_empty()
+            && let Some(gone) = self.gone.take()
+        {
+            gone.send(()).ok();
+        }
+    }
+}
 
 /// Rerun Failed derives fresh filters from the original command each time. The plain Rerun button
 /// repeats the filtered command(s), including a separate rustdoc invocation when necessary.
@@ -91,11 +155,14 @@ struct RunTab {
     started: std::time::SystemTime,
     tests: Option<(testtree::Feed, Entity<TestPanel>, Subscription)>,
     cargo_rerun: Option<Rc<CargoRerun>>,
+    /// Removed with the process's end.
+    rundir: Option<runtypes::RunDir>,
     doctest_output: Option<Sink>,
     first_failure: Option<i32>,
     sanitizers: (sanitizers::Feed, Entity<SanitizerPanel>, Subscription),
     /// The Sanitizers view is shown instead of the console.
     show_sanitizers: bool,
+    console: Console,
 }
 
 /// Called when a before launch step or a launch is over: whether it succeeded.
@@ -116,6 +183,7 @@ pub type StopAndroidRun = Box<dyn FnOnce(&mut App)>;
 enum OutputWatch {
     Jvm(futures::channel::mpsc::UnboundedSender<u16>, crate::jvmagent::PortWatch),
     Xcode(xcode_debug::Watch),
+    Delve(Box<crate::godebugtarget::Watch>),
 }
 
 /// What a start carries along: the configurations already launching (a cycle is refused) and who waits for the exit.
@@ -131,13 +199,17 @@ struct Job {
     step: bool,
     /// The JVM debug ports or simulator pid announced on the console.
     watch: Option<OutputWatch>,
-    /// Android Debug owns exactly this launch, even if another run later reuses its tab.
+    /// Android Debug or a Go debug on a run target owns exactly this launch, even if another run later reuses its tab.
     android_serial: Option<Rc<Cell<Option<usize>>>>,
     /// The steps end in a debug session of the configuration, not a run.
     debug: bool,
     started: Option<Started>,
     /// Started by the IDE itself (a CMake project's first configure): its tab does not take over the tool window.
     quiet: bool,
+    /// The snippets of [`Run::send_to_console`] that belong to this launch.
+    console: Option<Rc<RefCell<Pending>>>,
+    /// The folder a Rust Single File launch compiles into: it goes with the launch to its tab or debug session.
+    rundir: Option<runtypes::RunDir>,
 }
 
 impl Job {
@@ -185,14 +257,22 @@ pub struct Run {
     workspace: WeakEntity<Workspace>,
     backend: Backend,
     configs: Vec<RunConfig>,
+    /// The Gradle projects with a Kotlin Multiplatform model (see `kotlinnative`).
+    kotlin: Vec<ide_build::GradleModel>,
+    /// Bumped by each load or set of `kotlin`: an older load that finishes last is dropped.
+    kotlin_serial: u64,
     selected: Option<String>,
     message: Option<String>,
+    /// A detection has finished for the current project.
+    loaded: bool,
     tabs: Vec<RunTab>,
     active: usize,
     serial: usize,
     /// Exits that arrived before `run_start` returned the id.
     early: Vec<(RunId, Option<i32>)>,
     restarting: Vec<(RunConfig, Job)>,
+    /// The launch a console's snippets wait for while it has no tab, by configuration id: it lives as long as the launch.
+    pending: Vec<(String, std::rc::Weak<RefCell<Pending>>)>,
     /// Waiting for the exit of the tab with this serial.
     after: Vec<(usize, Done)>,
     /// Who waits for the start of a launch, by its serial.
@@ -278,8 +358,27 @@ impl Run {
                         this.check_pods(cx);
                     }
                 }
-                if changed().any(|p| is_config_file(p)) {
+                let root = this.key.as_ref().map(|k| k.0.as_path());
+                if changed().any(|p| is_config_file(p) || is_node_workspace_file(p))
+                    || root.is_some_and(|root| removes_package(root, &this.configs, removed))
+                {
                     this.schedule_reload(cx);
+                } else {
+                    // A folder moved in (macOS reports only the directory) may hold packages; looked up off the UI thread.
+                    let made: Vec<PathBuf> = created
+                        .iter()
+                        .map(|p| p.0.clone())
+                        .filter(|p| p.extension().is_none() && !p.components().any(|c| c.as_os_str() == "node_modules"))
+                        .collect();
+                    if !made.is_empty() {
+                        cx.spawn(async move |this, cx| {
+                            let found = cx.background_executor().spawn(async move { holds_package(&made) }).await;
+                            if found {
+                                this.update(cx, |this, cx| this.schedule_reload(cx)).ok();
+                            }
+                        })
+                        .detach();
+                    }
                 }
                 let dirs = this.cmake_build_dirs();
                 if !dirs.is_empty() && !this.configuring() && changed().any(|p| cmake::is_project_file(p, &dirs)) {
@@ -304,15 +403,19 @@ impl Run {
             workspace,
             backend,
             configs: Vec::new(),
+            kotlin: Vec::new(),
+            kotlin_serial: 0,
             flutter: Default::default(),
             ios: Default::default(),
             selected: None,
             message: None,
+            loaded: false,
             tabs: Vec::new(),
             active: 0,
             serial: 0,
             early: Vec::new(),
             restarting: Vec::new(),
+            pending: Vec::new(),
             after: Vec::new(),
             reporting: Vec::new(),
             launch_saves: Default::default(),
@@ -408,7 +511,11 @@ impl Run {
     pub fn debug_active(&mut self, cx: &mut Context<Self>) {
         let Some(config) = self.tabs.get(self.active).map(|t| t.config.clone()) else { return };
         if let Ok(debugger) = self.workspace.read_with(cx, |w, _| w.debugger().clone()) {
-            cx.defer(move |cx| debugger.update(cx, |d, cx| d.start_after_steps(config, cx)));
+            // A Rust Single File launch compiles into a folder of its own: the debug session compiles afresh.
+            if config.kind == "rustc" {
+                return cx.defer(move |cx| debugger.update(cx, |d, cx| d.start_with(Some(config), cx)));
+            }
+            cx.defer(move |cx| debugger.update(cx, |d, cx| d.start_after_steps(config, None, cx)));
         }
     }
 
@@ -456,6 +563,38 @@ impl Run {
         &self.configs
     }
 
+    pub fn kotlin(&self) -> &[ide_build::GradleModel] {
+        &self.kotlin
+    }
+
+    pub fn root(&self) -> Option<&Path> {
+        self.key.as_ref().map(|k| k.0.as_path())
+    }
+
+    /// Takes the Kotlin Multiplatform projects of a Gradle model (a finished sync brings new executables).
+    pub fn set_kotlin(&mut self, models: &[ide_build::GradleModel], cx: &mut Context<Self>) {
+        self.kotlin_serial += 1;
+        self.kotlin = crate::kotlinnative::only_kotlin(models);
+        cx.notify();
+    }
+
+    fn load_kotlin(&mut self, cx: &mut Context<Self>) {
+        self.kotlin_serial += 1;
+        let serial = self.kotlin_serial;
+        let task = self.backend.call_trusted(cx, |host, w| async move { ops::build::build_model(&host, &w).await });
+        let asked = self.key.clone();
+        cx.spawn(async move |this, cx| {
+            let Ok(model) = task.await else { return };
+            this.update(cx, |this, cx| {
+                if this.key == asked && this.kotlin_serial == serial {
+                    this.set_kotlin(&model.gradle, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// The configuration of the list that runs the same thing as `config` (a gutter or context run of a detected
     /// `package.json` script), so its runs share the detected one's name, test settings and tab.
     pub fn same_as_listed(&self, config: &RunConfig) -> Option<RunConfig> {
@@ -477,6 +616,10 @@ impl Run {
 
     pub fn message(&self) -> Option<&str> {
         self.message.as_deref()
+    }
+
+    pub fn loaded(&self) -> bool {
+        self.loaded
     }
 
     pub fn tab_count(&self) -> usize {
@@ -606,17 +749,28 @@ impl Run {
     /// The running tab of `config_id` once its process has started and printed something (a console's prompt). A
     /// console answers a first Stop's interrupt with a new prompt, so it stays ready.
     pub fn ready_tab(&self, config_id: &str, cx: &App) -> Option<usize> {
-        let i = self.tabs.iter().rposition(|t| {
-            t.config.id == config_id && t.exit.is_none() && (!t.stopping || t.config.extras.emulate_terminal)
-        })?;
+        let i = self.live_tab(config_id)?;
         let tab = &self.tabs[i];
         (tab.id.get().is_some() && !tab.view.read(cx).text().trim().is_empty()).then_some(i)
     }
 
+    /// [`Self::ready_tab`] once the process has turned bracketed paste on, which a line editor does when its
+    /// prompt is up.
+    pub fn paste_ready_tab(&self, config_id: &str, cx: &App) -> Option<usize> {
+        let i = self.live_tab(config_id).filter(|&i| self.tabs[i].view.read(cx).bracketed_paste())?;
+        self.ready_tab(config_id, cx).filter(|&ready| ready == i)
+    }
+
+    fn live_tab(&self, config_id: &str) -> Option<usize> {
+        self.tabs.iter().rposition(|t| {
+            t.config.id == config_id && t.exit.is_none() && (!t.stopping || t.config.extras.emulate_terminal)
+        })
+    }
+
     /// Types `text` into the process of `tab`.
     pub fn send_input(&mut self, tab: usize, text: String, cx: &mut Context<Self>) {
-        let Some(id) = self.tabs.get(tab).filter(|t| t.exit.is_none()).and_then(|t| t.id.get()) else { return };
-        self.backend.call_trusted(cx, move |host, _| async move { ops::run::run_stdin(&host, id, text) }).detach();
+        let Some(view) = self.tabs.get(tab).filter(|t| t.exit.is_none()).map(|t| t.view.clone()) else { return };
+        view.update(cx, |v, cx| v.input(text, cx));
     }
 
     /// Kills the running instances of `config` and starts it again, without asking: a console answers the
@@ -628,13 +782,26 @@ impl Run {
                 self.stop(i, cx);
             }
         }
-        self.restart(config, Job::default(), cx);
+        self.rerun(config, cx);
+    }
+
+    /// A Rust Single File rerun compiles into a new folder first, beside the program that is stopping.
+    fn rerun(&mut self, config: RunConfig, cx: &mut Context<Self>) {
+        if config.kind != "rustc" {
+            return self.restart(config, Job::default(), cx);
+        }
+        for i in 0..self.tabs.len() {
+            if self.tabs[i].config.id == config.id {
+                self.stop(i, cx);
+            }
+        }
+        self.start_job(config, Job { step: true, ..Job::default() }, cx);
     }
 
     /// Stops the running instances of the selected configuration and starts it again, without asking.
     pub fn rerun_selected(&mut self, cx: &mut Context<Self>) {
         match self.selected_config().cloned() {
-            Some(config) => self.restart(config, Job::default(), cx),
+            Some(config) => self.rerun(config, cx),
             None => self.run_selected(cx),
         }
     }
@@ -651,6 +818,95 @@ impl Run {
         .detach();
     }
 
+    /// Warns once that the snippets of a console that ended, was stopped or closed were not run.
+    fn tell_dropped(workspace: &WeakEntity<Workspace>, dropped: Console, cx: &mut Context<Self>) {
+        if !dropped.queue.is_empty() {
+            let workspace = workspace.clone();
+            cx.spawn(async move |_, cx| {
+                workspace.update(cx, |w, cx| w.notify(crate::prompt::Level::Warning, CONSOLE_ENDED, cx)).ok();
+            })
+            .detach();
+        }
+    }
+
+    /// Queues `code` for the console of `config` and starts the console when it is not running: the code belongs to
+    /// the run of this tab, or to the launch this call starts, and goes with it.
+    pub fn send_to_console(&mut self, config: RunConfig, code: String, paste: bool, cx: &mut Context<Self>) {
+        if let Some(i) = self.tabs.iter().rposition(|t| t.config.id == config.id && t.exit.is_none()) {
+            self.active = i;
+            let console = &mut self.tabs[i].console;
+            console.paste = paste;
+            console.queue.push_back(code);
+            self.wait_for_console(i, cx);
+            cx.notify();
+            return;
+        }
+        self.pending.retain(|p| p.1.strong_count() > 0);
+        if let Some(waiting) = self.pending.iter().find(|p| p.0 == config.id).and_then(|p| p.1.upgrade()) {
+            waiting.borrow_mut().queue.push_back(code);
+            return;
+        }
+        let (gone, told) = futures::channel::oneshot::channel();
+        let workspace = self.workspace.clone();
+        cx.spawn(async move |_, cx| {
+            if told.await.is_ok() {
+                workspace.update(cx, |w, cx| w.notify(crate::prompt::Level::Warning, CONSOLE_ENDED, cx)).ok();
+            }
+        })
+        .detach();
+        let pending = Rc::new(RefCell::new(Pending { queue: [code].into(), paste, silent: false, gone: Some(gone) }));
+        self.pending.push((config.id.clone(), Rc::downgrade(&pending)));
+        let refused = Rc::downgrade(&pending);
+        let done: Done = Box::new(move |_, ok, _| {
+            if let Some(pending) = refused.upgrade().filter(|_| !ok) {
+                pending.borrow_mut().silent = true;
+            }
+        });
+        self.start_job(config, Job { done: Some(done), console: Some(pending), ..Job::default() }, cx);
+    }
+
+    fn wait_for_console(&mut self, tab: usize, cx: &mut Context<Self>) {
+        let t = &mut self.tabs[tab];
+        if t.console.waiter.is_some() || t.console.queue.is_empty() {
+            return;
+        }
+        let serial = t.serial;
+        t.console.waiter = Some(cx.spawn(async move |this, cx| {
+            while this.update(cx, |this, cx| this.console_step(serial, cx)).unwrap_or(false) {
+                cx.background_executor().timer(CONSOLE_POLL).await;
+            }
+        }));
+    }
+
+    /// Sends the next waiting snippet when the console is ready for it; whether there are more to wait for.
+    fn console_step(&mut self, serial: usize, cx: &mut Context<Self>) -> bool {
+        let Some(i) = self.tabs.iter().position(|t| t.serial == serial && t.exit.is_none()) else { return false };
+        let (id, paste) = (self.tabs[i].config.id.clone(), self.tabs[i].console.paste);
+        let on = self.tabs[i].view.read(cx).bracketed_paste();
+        let ready = if paste { on.then(|| self.paste_ready_tab(&id, cx)).flatten() } else { self.ready_tab(&id, cx) }
+            == Some(i);
+        let console = &mut self.tabs[i].console;
+        console.off_seen |= console.sent.is_some() && !on;
+        let settled = console.sent.is_none_or(|at| console.off_seen || at.elapsed() >= PASTE_SETTLE);
+        if ready && (settled || !paste) {
+            let batch: Vec<String> =
+                if paste { console.queue.pop_front().into_iter().collect() } else { console.queue.drain(..).collect() };
+            console.sent = Some(std::time::Instant::now());
+            console.off_seen = false;
+            for code in batch {
+                self.send_input(i, code, cx);
+            }
+        }
+        let console = &mut self.tabs[i].console;
+        if console.queue.is_empty() {
+            if let Some(waiter) = console.waiter.take() {
+                waiter.detach();
+            }
+            return false;
+        }
+        true
+    }
+
     /// Reloads the list when the project or its trust changed.
     pub fn sync(&mut self, cx: &mut Context<Self>) {
         let key = self.workspace.read_with(cx, |w, _| w.project().map(|p| (p.root.clone(), p.trusted))).ok().flatten();
@@ -664,8 +920,13 @@ impl Run {
         if project_changed {
             self.clangd_db = cmake::Database::default();
             self.configs.clear();
+            self.kotlin.clear();
             self.templates.clear();
             self.selected = None;
+            for pending in self.pending.drain(..).filter_map(|p| p.1.upgrade()) {
+                pending.borrow_mut().queue.clear();
+            }
+            self.loaded = false;
             while !self.tabs.is_empty() {
                 self.close_tab(0, cx);
             }
@@ -676,13 +937,17 @@ impl Run {
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         if !self.trusted(cx) {
             self.configs.clear();
+            self.kotlin.clear();
+            self.kotlin_serial += 1;
             self.selected = None;
             self.message = self.key.is_some().then(|| RESTRICTED.to_owned());
+            self.loaded = true;
             cx.emit(());
             cx.notify();
             return;
         }
         self.message = None;
+        self.load_kotlin(cx);
         self.cmake_settings = self.cmake_settings();
         let task = self.backend.call_trusted(cx, |host, w| async move { ops::run::run_configs(&host, &w).await });
         let root = self.key.as_ref().map(|k| k.0.clone());
@@ -727,6 +992,7 @@ impl Run {
                     Err(e) => this.message = Some(e.message),
                 }
                 this.load_templates(cx);
+                this.loaded = true;
                 cx.emit(());
                 cx.notify();
             })
@@ -1126,17 +1392,44 @@ impl Run {
         let watch = Some(OutputWatch::Jvm(ports, crate::jvmagent::PortWatch::new(pinned)));
         let android_serial = (config.kind == "android").then(|| Rc::new(Cell::new(None)));
         self.start_job(config, Job { watch, android_serial: android_serial.clone(), ..Job::default() }, cx);
-        let serial = android_serial?;
+        Some(self.stop_launch(android_serial?, cx))
+    }
+
+    /// Starts `config`, a Go configuration Debug runs under Delve on its run target as `watch` says, and tells
+    /// the watch's listener what its output and end announce. The tab keeps `config`. The returned action stops
+    /// exactly this launch.
+    pub fn start_delve(
+        &mut self,
+        config: RunConfig,
+        watch: crate::godebugtarget::Watch,
+        cx: &mut Context<Self>,
+    ) -> StopAndroidRun {
+        let ended = watch.events();
+        let done: Done = Box::new(move |run, _, _| {
+            ended.unbounded_send(crate::godebugtarget::Event::Ended(run.last_exit.take())).ok();
+        });
+        let owner = Rc::new(Cell::new(None));
+        let watch = Some(OutputWatch::Delve(Box::new(watch)));
+        self.start_job(
+            config,
+            Job { watch, done: Some(done), android_serial: Some(owner.clone()), ..Job::default() },
+            cx,
+        );
+        self.stop_launch(owner, cx)
+    }
+
+    /// Stops the launch `owner` is the tab serial of, unless it ended.
+    fn stop_launch(&self, owner: Rc<Cell<Option<usize>>>, cx: &mut Context<Self>) -> StopAndroidRun {
         let run = cx.weak_entity();
-        Some(Box::new(move |cx| {
-            let Some(serial) = serial.get() else { return };
+        Box::new(move |cx| {
+            let Some(serial) = owner.get() else { return };
             run.update(cx, |run, cx| {
                 if let Some(tab) = run.tabs.iter().position(|t| t.serial == serial && t.exit.is_none() && !t.stopping) {
                     run.stop(tab, cx);
                 }
             })
             .ok();
-        }))
+        })
     }
 
     /// An Android run goes to the device its configuration names (the Device field, else `ANDROID_SERIAL` in its
@@ -1180,13 +1473,19 @@ impl Run {
             config
         };
         let config = crate::targets::with_project_cargo_options(config, &self.backend.host, &self.backend.window);
+        let config = if config.id == crate::evcxr::CONFIG_ID {
+            crate::evcxr::with_toolchain(config, &self.backend.host, &self.backend.window)
+        } else {
+            config
+        };
         if !self.trusted(cx) {
             self.message = Some(RESTRICTED.into());
             self.tell(RESTRICTED.into(), cx);
             cx.notify();
             return job.fail(self, RESTRICTED.into(), cx);
         }
-        if let Err(why) = self.supported(&config, job.debug, 0) {
+        let checked = crate::targets::with_project_jdk(config.clone(), &self.backend.host, &self.backend.window);
+        if let Err(why) = self.supported(&checked, job.debug, 0) {
             self.tell(why.clone(), cx);
             return job.fail(self, why, cx);
         }
@@ -1206,6 +1505,12 @@ impl Run {
             .update(cx, |e, cx| e.save_all_then(move |_, cx| run.update(cx, |r, cx| r.steps(config, 0, job, cx)), cx));
     }
 
+    /// The `rustc` of the project's Rust toolchain, else the one on the search path.
+    fn rustc(&self) -> Option<PathBuf> {
+        let project = self.backend.host.project(&self.backend.window).ok()?;
+        ide_sdk::cargo::rustc(&project.root, &project.settings.effective())
+    }
+
     fn supported(&self, config: &RunConfig, debug: bool, depth: usize) -> Result<(), String> {
         let name = &config.name;
         if depth > 8 {
@@ -1218,9 +1523,13 @@ impl Run {
             ));
         }
         let root = self.key.as_ref().map(|k| PathBuf::from(&k.0)).unwrap_or_default();
+        rustc_found(config, || self.rustc().is_some())?;
         let has_sh = || runtypes::finds_sh(config, &root);
         if let Some(why) = runtypes::unavailable(config, debug, cfg!(windows), has_sh) {
             return Err(why.to_owned());
+        }
+        if let Some(why) = runtypes::kotlin_unavailable(config, &root) {
+            return Err(why);
         }
         if config.kind == "compound" {
             for id in &config.extras.compound {
@@ -1235,11 +1544,29 @@ impl Run {
 
     /// The before launch steps in order (as the web's `runBeforeLaunch`): a step that runs a process gets its own
     /// tab, the next one starts when it exits with 0, the first failure stops the launch.
-    fn steps(&mut self, config: RunConfig, at: usize, job: Job, cx: &mut Context<Self>) {
+    fn steps(&mut self, config: RunConfig, at: usize, mut job: Job, cx: &mut Context<Self>) {
         if let Some(state) = &job.automatic
             && self.scheduled_tab(state).is_none_or(|i| self.tabs[i].exit.is_none())
         {
             return job.finish(self, false, cx);
+        }
+        let mut config = config;
+        let compiles = config
+            .extras
+            .before_launch
+            .iter()
+            .any(|t| t.kind == "command" && runtypes::rustc_compiles(&config.extras.params, &t.target));
+        if config.kind == "rustc" && compiles && job.rundir.is_none() {
+            match runtypes::RunDir::create() {
+                Ok(dir) => {
+                    config.command = dir.binary(config.extras.params.get("file").map_or("", |f| f.trim()));
+                    job.rundir = Some(dir);
+                }
+                Err(e) => {
+                    let why = format!("Cannot create the output folder: {e}");
+                    return self.step_failed(&config.name, "Rust Single File", &why, job, cx);
+                }
+            }
         }
         if config.kind == "cmake"
             && config.args.first().is_some_and(|a| a == "--install")
@@ -1254,7 +1581,9 @@ impl Run {
                 cx,
             );
         }
-        let Some(task) = config.extras.before_launch.get(at).cloned() else {
+        // A Go debug run on a target starts after Debug ran the steps.
+        let debugger_ran_them = matches!(job.watch, Some(OutputWatch::Delve(_)));
+        let Some(task) = config.extras.before_launch.get(at).filter(|_| !debugger_ran_them).cloned() else {
             return self.proceed(config, job, cx);
         };
         let root = self.key.as_ref().map(|k| k.0.clone()).unwrap_or_default();
@@ -1275,8 +1604,33 @@ impl Run {
             },
             "command" if target.trim().is_empty() => Err("No command".to_owned()),
             "command" => {
-                let line = if config.kind == "cc" { runtypes::cc_step(&config.extras.params, &target) } else { target };
-                Ok(step_config(&config, &line, &line, Vec::new(), config.cwd.clone()))
+                let line = match config.kind.as_str() {
+                    "cc" => runtypes::cc_step(&config.extras.params, &target),
+                    "rustc" => {
+                        let rustc = self.rustc();
+                        let file = config.extras.params.get("file").map_or("", |f| f.trim());
+                        let out = job.rundir.as_ref().map(|d| d.binary(file)).unwrap_or_default();
+                        runtypes::rustc_step(
+                            &config.extras.params,
+                            &target,
+                            rustc.as_deref().and_then(|p| p.to_str()),
+                            &out,
+                        )
+                    }
+                    _ => target,
+                };
+                let mut step = step_config(&config, &line, &line, Vec::new(), config.cwd.clone());
+                if config.kind == "kotlin-file" {
+                    // kotlinc needs the configuration's PATH and the JAVA_HOME of the project JDK, here.
+                    let local =
+                        crate::targets::with_project_jdk(config.clone(), &self.backend.host, &self.backend.window);
+                    step.env = if local.extras.target.as_deref().is_none_or(str::is_empty) {
+                        local.env
+                    } else {
+                        config.env.clone()
+                    };
+                }
+                Ok(step)
             }
             kind @ ("maven" | "gradle") => {
                 let dir = task.project_dir.as_deref().filter(|d| !d.is_empty()).map(|d| root.join(d));
@@ -1349,11 +1703,12 @@ impl Run {
         self.start_job(config, Job { debug: true, done: Some(done), ..Job::default() }, cx);
     }
 
-    fn proceed(&mut self, config: RunConfig, job: Job, cx: &mut Context<Self>) {
+    fn proceed(&mut self, config: RunConfig, mut job: Job, cx: &mut Context<Self>) {
         if job.debug {
             // The steps have run: the session starts without running them again.
+            let rundir = job.rundir.take();
             if let Ok(debugger) = self.workspace.read_with(cx, |w, _| w.debugger().clone()) {
-                cx.defer(move |cx| debugger.update(cx, |d, cx| d.start_after_steps(config, cx)));
+                cx.defer(move |cx| debugger.update(cx, |d, cx| d.start_after_steps(config, rundir, cx)));
             }
             return job.finish(self, true, cx);
         }
@@ -1395,10 +1750,12 @@ impl Run {
             members.into_iter().for_each(|m| self.start(m, cx));
             return job.finish(self, true, cx);
         }
-        if job.started.is_some() && !config.allow_parallel && self.is_running(&config.id) {
+        // The debugger replaced its own session of a Go target run: no question about the run it ended.
+        let parallel = config.allow_parallel || matches!(job.watch, Some(OutputWatch::Delve(_)));
+        if job.started.is_some() && !parallel && self.is_running(&config.id) {
             return job.fail(self, format!("{} is still running", config.name), cx);
         }
-        if !job.step && !config.allow_parallel && self.is_running(&config.id) {
+        if !job.step && !parallel && self.is_running(&config.id) {
             let confirm = self
                 .backend
                 .call(cx, |host, _| async move { Ok(ops::project::settings_get_global(&host).run.confirm_rerun) });
@@ -1484,6 +1841,11 @@ impl Run {
     fn launch_on(&mut self, config: RunConfig, mut job: Job, cx: &mut Context<Self>) {
         if let Some(state) = &job.automatic
             && self.scheduled_tab(state).is_none_or(|i| self.tabs[i].exit.is_none())
+        {
+            return job.finish(self, false, cx);
+        }
+        if let Some(OutputWatch::Delve(w)) = &job.watch
+            && w.cancelled()
         {
             return job.finish(self, false, cx);
         }
@@ -1579,10 +1941,12 @@ impl Run {
             started: std::time::SystemTime::now(),
             tests,
             cargo_rerun: job.cargo_rerun,
+            rundir: job.rundir,
             doctest_output,
             first_failure: None,
             sanitizers: (san_feed, san_panel, san_sub),
             show_sanitizers: false,
+            console: Console::default(),
         };
         // A finished run of the same configuration is replaced; a running one is left alone.
         let mut config = launch;
@@ -1607,10 +1971,21 @@ impl Run {
         if !keep_active {
             self.active = index;
         }
+        if let Some(pending) = job.console.take() {
+            let mut pending = pending.borrow_mut();
+            let console = &mut self.tabs[index].console;
+            (console.queue, console.paste) = (std::mem::take(&mut pending.queue), pending.paste);
+            drop(pending);
+            self.wait_for_console(index, cx);
+        }
         crate::flutter::prepare(&mut config, self.flutter_device());
         self.ios.apply(&mut config);
         if job.update_snapshots {
             config.args.push("-u".into());
+        }
+        // Only what is launched is the debug run; the tab keeps the configuration as it is.
+        if let Some(OutputWatch::Delve(w)) = &job.watch {
+            config = testtree::with_reporting(w.launch().clone());
         }
         if matches!(job.watch, Some(OutputWatch::Xcode(_))) {
             config.extras.params.insert(ide_run::xcode::WAIT_FOR_DEBUGGER_PARAM.into(), "true".into());
@@ -1738,6 +2113,7 @@ impl Run {
                             }
                         }
                         OutputWatch::Xcode(w) => w.push(&chunk),
+                        OutputWatch::Delve(w) => w.push(&chunk),
                     }
                 }
                 let chunk = match (&py_records, &swift, chunk) {
@@ -1800,14 +2176,18 @@ impl Run {
                 }
                 Err(e) => {
                     sink.try_send(format!("\x1b[31m{}\x1b[0m\r\n", e.message));
+                    let mut dropped = Console::default();
                     if let Some(tab) = this.tabs.iter_mut().find(|t| t.serial == serial) {
                         tab.exit = Some(None);
+                        dropped = std::mem::take(&mut tab.console);
+                        tab.rundir.take();
                         tab.xcresult.take();
                         if let Some((feed, ..)) = &tab.tests {
                             feed.lock().unwrap().finish(None);
                         }
                     }
                     this.tell(format!("Cannot run: {}", e.message), cx);
+                    Self::tell_dropped(&this.workspace, dropped, cx);
                     if let Some(at) = this.reporting.iter().position(|(s, _)| *s == serial) {
                         let (_, started) = this.reporting.remove(at);
                         started(this, Err(e.message.clone()), cx);
@@ -1893,6 +2273,9 @@ impl Run {
         }
         let combined = if code == Some(0) { tab.first_failure.or(code) } else { code };
         tab.exit = Some(combined);
+        let dropped = std::mem::take(&mut tab.console);
+        Self::tell_dropped(&self.workspace, dropped, cx);
+        tab.rundir.take();
         if !cmake::configure_configs(std::slice::from_ref(&tab.config)).is_empty() {
             self.configure_ended = Some(std::time::Instant::now());
         }
@@ -1982,15 +2365,24 @@ impl Run {
     /// it to stop the app on the device, and signals it only if it is still running [`FLUTTER_STOP_GRACE`] later.
     pub fn stop(&mut self, tab: usize, cx: &mut Context<Self>) {
         let Some(t) = self.tabs.get_mut(tab).filter(|t| t.exit.is_none()) else { return };
+        let dropped = std::mem::take(&mut t.console);
         let first = !t.stopping;
+        // evcxr answers the interrupt by ending only its evaluation process, which loses the values: its first Stop kills.
+        let kills = first && t.config.id == crate::evcxr::CONFIG_ID;
         t.stopping = true;
         match t.id.get() {
             Some(id) => match t.flutter.as_ref().filter(|_| first).and_then(|m| m.lock().unwrap().stop()) {
                 Some(request) => self.stop_flutter(id, request, cx),
-                None => self.send_stop(id, cx),
+                None => {
+                    self.send_stop(id, cx);
+                    if kills {
+                        self.send_stop(id, cx);
+                    }
+                }
             },
             None => t.stops = t.stops.saturating_add(1),
         }
+        Self::tell_dropped(&self.workspace, dropped, cx);
         cx.notify();
     }
 
@@ -2621,7 +3013,7 @@ pub fn config_icon(kind: &str, is_test: bool) -> &'static str {
         "dart" => "file-dart",
         "elixir" => "file-elixir",
         "scala-cli" | "sbt" => "file-scala",
-        "kotlinc" => "file-kotlin",
+        "kotlinc" | "kotlin-file" => "file-kotlin",
         "kotlin" => "file-kotlin-script",
         "zig" | "zig-application" => "file-zig",
         "native" => "file-binary",
@@ -3523,7 +3915,7 @@ impl ConfigForm {
         let x = b.map(|c| &c.extras);
         let env_files = text(
             x.map(|x| x.env_files.join(";")).unwrap_or_default(),
-            "Paths to .env files, separated by ;",
+            "Paths to .env, .yaml or .json files, separated by ;",
             window,
             cx,
         );
@@ -4092,6 +4484,8 @@ impl Render for ConfigForm {
         let danger = cx.theme().danger;
         let browse_row = |label: &'static str, state: &Entity<InputState>, field: Browse, cx: &mut Context<Self>| {
             let id = format!("cfg-browse-{field:?}");
+            let tip =
+                if field == Browse::EnvFiles { "Browse\u{2026} (.env, .yaml or .json)" } else { "Browse\u{2026}" };
             div()
                 .flex()
                 .flex_row()
@@ -4108,7 +4502,7 @@ impl Render for ConfigForm {
                         .rounded(metrics::control_radius())
                         .hover(|d| d.bg(p.toolbar_hover))
                         .child(icons::icon("folder", px(14.), cx))
-                        .tooltip(theme::tooltip("Browse\u{2026}"))
+                        .tooltip(theme::tooltip(tip))
                         .on_click(cx.listener(move |this, _, window, cx| this.browse(field, window, cx))),
                 )
         };
@@ -4262,7 +4656,7 @@ impl Render for ConfigForm {
             })
             .collect::<Vec<_>>();
         let cwd_row = browse_row("Working dir", &self.cwd, Browse::Cwd, cx);
-        let env_files_row = browse_row(".env files", &self.env_files, Browse::EnvFiles, cx);
+        let env_files_row = browse_row("Env files", &self.env_files, Browse::EnvFiles, cx);
         let stdin_row = browse_row("Redirect input", &self.stdin_file, Browse::Stdin, cx);
         let kinds = KINDS.iter().filter(|&&k| !self.template || k != "compound").map(|&k| {
             chip(format!("cfg-kind-{k}"), if k == "xcode" { "Xcode App" } else { k }, self.kind == k)
@@ -4424,10 +4818,45 @@ impl Render for ConfigForm {
     }
 }
 
+/// A `rustc` configuration that names no compiler needs the project's, else the one on the search path.
+fn rustc_found(config: &RunConfig, found: impl FnOnce() -> bool) -> Result<(), String> {
+    if config.kind == "rustc" && config.extras.params.get("compiler").is_none_or(|c| c.trim().is_empty()) && !found() {
+        return Err(format!(
+            "'{}' was not started: no Rust compiler was found. Choose the Rust toolchain in Settings › \
+             Languages › Rust, or put rustc on the PATH. Nothing is downloaded.",
+            config.name
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use core::prelude::v1::test;
+
+    #[test]
+    fn a_rust_single_file_without_a_compiler_is_refused_naming_the_toolchain_setting() {
+        let mut config = RunConfig {
+            id: "r".into(),
+            name: "hello".into(),
+            kind: "rustc".into(),
+            command: String::new(),
+            args: Vec::new(),
+            cwd: None,
+            env: Default::default(),
+            detected: false,
+            is_test: false,
+            debug_adapter: None,
+            allow_parallel: false,
+            extras: Default::default(),
+        };
+        let why = rustc_found(&config, || false).unwrap_err();
+        assert!(why.contains("Rust toolchain in Settings") && why.contains("'hello' was not started"), "{why}");
+        assert!(rustc_found(&config, || true).is_ok());
+        config.extras.params.insert("compiler".into(), "/mine/rustc".into());
+        assert!(rustc_found(&config, || false).is_ok());
+    }
 
     #[test]
     fn a_deleted_detected_android_configuration_stays_hidden() {

@@ -92,6 +92,10 @@ pub struct Draft {
     /// Whole files of the config directory a page edits (Live Templates): name → new text.
     files: BTreeMap<String, String>,
     error: Option<String>,
+    /// Why Apply and OK do nothing while a page holds input it cannot stage.
+    blocking: Option<String>,
+    /// Counts Resets, for a page that keeps its own copy of what it edits.
+    resets: u64,
     applying: bool,
 }
 
@@ -108,6 +112,8 @@ impl Draft {
             pending: Default::default(),
             files: BTreeMap::new(),
             error: None,
+            blocking: None,
+            resets: 0,
             applying: false,
         };
         draft.reload();
@@ -234,6 +240,12 @@ impl Draft {
         self.pending[index(self.scope_of(key, page))].contains_key(key)
     }
 
+    /// The keys with an unapplied edit that start with `prefix`, without it, in the page's scope.
+    pub fn pending_keys(&self, prefix: &str, page: PageScope) -> Vec<String> {
+        let pending = &self.pending[index(self.scope_of(prefix, page))];
+        pending.keys().filter_map(|k| k.strip_prefix(prefix).map(str::to_owned)).collect()
+    }
+
     /// The unapplied edits: scope, key, value.
     pub fn changes(&self) -> Vec<(SettingsScope, String, Json)> {
         let mut changes: Vec<_> = [SettingsScope::Global, SettingsScope::Project]
@@ -279,7 +291,21 @@ impl Draft {
         self.pending = Default::default();
         self.files.clear();
         self.error = None;
+        self.blocking = None;
+        self.resets += 1;
         cx.notify();
+    }
+
+    pub fn resets(&self) -> u64 {
+        self.resets
+    }
+
+    /// A page that holds invalid input sets the message Apply answers with (and does nothing); `None` clears it.
+    pub fn set_blocking(&mut self, message: Option<String>, cx: &mut Context<Self>) {
+        if self.blocking != message {
+            self.blocking = message;
+            cx.notify();
+        }
     }
 
     pub fn error(&self) -> Option<&str> {
@@ -293,6 +319,13 @@ impl Draft {
     /// Writes the edits; resolves to whether all of them were stored. The edits that were stored
     /// leave the draft (unless they were edited again meanwhile), a failed one stays with the error shown.
     pub fn apply(draft: &Entity<Self>, window: &mut Window, cx: &mut App) -> Task<bool> {
+        if let Some(message) = draft.read(cx).blocking.clone() {
+            draft.update(cx, |d, cx| {
+                d.error = Some(message);
+                cx.notify();
+            });
+            return Task::ready(false);
+        }
         let changes = draft.read(cx).changes();
         let files: Vec<(String, String)> = draft.read(cx).files.clone().into_iter().collect();
         if changes.is_empty() && files.is_empty() {
@@ -307,10 +340,28 @@ impl Draft {
             let d = draft.read(cx);
             changes.iter().map(|(scope, key, value)| (*scope, key.clone(), d.rebased(*scope, key, value))).collect()
         };
+        // An edit of one field of a language server whose entry is gone from the user settings would recreate
+        // half of it: it is dropped instead.
+        let stored =
+            serde_json::to_value(backend.host.global_settings.layer(SettingsScope::Global)).unwrap_or_default();
+        let gone: BTreeMap<String, String> = changes
+            .iter()
+            .filter(|(scope, _, _)| *scope == SettingsScope::Global)
+            .filter_map(|(_, key, _)| {
+                let name = key.strip_prefix("languageServers.")?.split_once('.')?.0;
+                let exists = stored.pointer(&pointer(&format!("languageServers.{name}"))).is_some_and(|v| !v.is_null());
+                (!exists).then(|| (key.clone(), crate::locale::message("`{name}` no longer exists", "name", name)))
+            })
+            .collect();
+        let missing = gone.clone();
         let (file_writes, config) = (files.clone(), backend.dirs.config.clone());
         let task = backend.call(cx, move |host, w| async move {
             let mut results = Vec::new();
             for (scope, key, value) in writes {
+                if let Some(message) = missing.get(&key) {
+                    results.push(Err(message.clone()));
+                    continue;
+                }
                 let result = ide_host::ops::project::settings_set(&host, &w, scope, key.clone(), value.to_string());
                 results.push(result.map(drop).map_err(|e| format!("{key}: {}", e.message)));
             }
@@ -341,6 +392,9 @@ impl Draft {
                                 written.push(key.clone());
                             }
                             Err(e) => {
+                                if gone.contains_key(key) {
+                                    d.pending[index(*scope)].remove(key);
+                                }
                                 error.get_or_insert(e);
                             }
                         }

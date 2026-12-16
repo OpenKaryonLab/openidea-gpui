@@ -7,7 +7,9 @@
 mod common;
 
 use common::rig_with;
-use gpui_kit::{KeyContext, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, TestAppContext};
+#[cfg(not(target_os = "macos"))]
+use gpui_kit::{KeyContext, Keystroke};
+use gpui_kit::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, TestAppContext};
 
 fn click(rig: &mut common::Rig, selector: &'static str, count: usize) {
     rig.cx.update(|window, _| window.refresh());

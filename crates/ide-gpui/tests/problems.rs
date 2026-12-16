@@ -173,7 +173,7 @@ fn show_quick_fixes_on_a_problem_lists_the_fixes_of_its_place_and_applies_one(cx
     rig.cx.update(|_, cx| panel.update(cx, |p, cx| p.show_quick_fixes(file.clone(), Pos::new(0, 4), cx)));
     let view = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
     let state = view.read_with(&rig.cx, |v, _| v.state.clone());
-    rig.until("the list", |cx| state.read_with(cx, |s, _| s.code_action_menu_state().open));
+    rig.until_clocked("the list", |cx| state.read_with(cx, |s, _| s.code_action_menu_state().open));
     rig.cx.simulate_keystrokes("enter");
     rig.until("the fix", |cx| view.read_with(cx, |v, cx| v.text(cx)) == "_let value = 1;\n");
 }
@@ -195,14 +195,12 @@ fn quick_fixes_of(cx: &mut TestAppContext, open: &[&str]) {
     rig.cx.run_until_parked();
     rig.cx.update(|_, cx| panel.update(cx, |p, cx| p.show_quick_fixes(file.clone(), Pos::new(0, 4), cx)));
     let ws = rig.ws.clone();
-    // The retry of `when_synced` waits on a timer, which the test clock only fires when it is advanced.
-    rig.until("a.fk active", |cx| {
-        cx.executor().advance_clock(std::time::Duration::from_millis(50));
+    rig.until_clocked("a.fk active", |cx| {
         ws.read_with(cx, |w, cx| w.active_editor(cx).is_some_and(|v| v.read(cx).path == file))
     });
     let view = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
     let state = view.read_with(&rig.cx, |v, _| v.state.clone());
-    rig.until("the list", |cx| state.read_with(cx, |s, _| s.code_action_menu_state().open));
+    rig.until_clocked("the list", |cx| state.read_with(cx, |s, _| s.code_action_menu_state().open));
     rig.cx.simulate_keystrokes("enter");
     rig.until("the fix", |cx| view.read_with(cx, |v, cx| v.text(cx)) == "_let value = 1;\n");
 }
@@ -294,15 +292,21 @@ fn a_problem_row_of_an_older_text_does_not_list_fixes_at_its_old_place(cx: &mut 
     rig.cx.update(|window, cx| state.update(cx, |s, cx| s.insert("// moved\n".to_owned(), window, cx)));
     rig.cx.run_until_parked();
     rig.cx.update(|_, cx| panel.update(cx, |p, cx| p.show_quick_fixes(file.clone(), Pos::new(0, 4), cx)));
-    let end = std::time::Instant::now() + std::time::Duration::from_millis(800);
-    rig.until("the time to pass", |cx| {
-        cx.executor().advance_clock(std::time::Duration::from_millis(50));
-        std::time::Instant::now() >= end
-    });
+    let ws = rig.ws.clone();
+    rig.until_clocked("the notice", |cx| out_of_date_said(cx, &ws));
     assert!(!state.read_with(&rig.cx, |s, _| s.code_action_menu_state().open));
     assert_eq!(view.read_with(&rig.cx, |v, cx| v.text(cx)), "// moved\nlet value = 1;\n");
     let notice = rig.ws.read_with(&rig.cx, |w, cx| w.overlay().read(cx).notice().map(|n| n.1.clone()));
     assert_eq!(notice.as_deref(), Some("The problem is out of date: the file changed since it was reported"));
+}
+
+fn out_of_date_said(
+    cx: &mut gpui_kit::VisualTestContext,
+    ws: &gpui_kit::Entity<ide_gpui::workspace::Workspace>,
+) -> bool {
+    ws.read_with(cx, |w, cx| {
+        w.overlay().read(cx).notice().is_some_and(|n| n.1.starts_with("The problem is out of date"))
+    })
 }
 
 /// Edits `a.fk` (row 0 holds the problem, row 1 is another line) with `edit`, then asks for the fixes of the row at row 0.
@@ -354,14 +358,12 @@ fn fixes_after_reported(
     let target = if row == 9 { other.clone() } else { file.clone() };
     let at = Pos::new(if row == 9 { 0 } else { row }, 4);
     rig.cx.update(|_, cx| panel.update(cx, |p, cx| p.show_quick_fixes(target.clone(), at, cx)));
-    let end = std::time::Instant::now() + std::time::Duration::from_millis(1500);
     let ws = rig.ws.clone();
     let mut opened = false;
-    rig.until("the answer", |cx| {
-        cx.executor().advance_clock(std::time::Duration::from_millis(50));
+    rig.until_clocked("the list or the notice", |cx| {
         let active = ws.read_with(cx, |w, cx| w.active_editor(cx).map(|v| v.read(cx).state.clone()));
         opened = active.is_some_and(|s| s.read_with(cx, |s, _| s.code_action_menu_state().open));
-        opened || std::time::Instant::now() >= end
+        opened || out_of_date_said(cx, &ws)
     });
     opened
 }

@@ -3,6 +3,7 @@
 //! settings and open tabs take the view options at once; the proxy applies to the next request
 //! once written; automatic sync runs on startup and after a change (`settingsync.rs`).
 
+use crate::locale::Note;
 use crate::settings::rows::{Codec, Column, KEEPING_RECORDS, rows_with};
 use crate::settings::{Draft, Opt, PageScope, PageSpec, Section, groups};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -254,7 +255,7 @@ impl Render for PasswordField {
 #[derive(Default)]
 struct SyncState {
     running: bool,
-    message: Option<(bool, String)>,
+    message: Option<(bool, crate::locale::Note)>,
     /// The repository has settings this machine never synced: merge or replace.
     needs_choice: bool,
     /// The repository that asked for the choice.
@@ -320,9 +321,11 @@ fn webdav_password(draft: &Entity<Draft>, _: PageScope, window: &mut Window, cx:
                             let state = cx.default_global::<SyncState>();
                             state.running = false;
                             state.message = Some(match result {
-                                Ok(true) => (true, "Connected to WebDAV.".into()),
-                                Ok(false) => (true, "Server reachable. Sync Now will try to create the file.".into()),
-                                Err(e) => (false, e.message),
+                                Ok(true) => (true, Note::Fixed("Connected to WebDAV.")),
+                                Ok(false) => {
+                                    (true, Note::Fixed("Server reachable. Sync Now will try to create the file."))
+                                }
+                                Err(e) => (false, Note::Error(e.message)),
                             });
                             cx.refresh_windows();
                         });
@@ -362,13 +365,13 @@ fn render_sync(draft: &Entity<Draft>, _: PageScope, _: &mut Window, cx: &mut App
         row = row.child(button("settings-sync-now", "Sync Now", None));
     }
     let note = if running {
-        Some((muted, "Syncing…".to_owned()))
+        Some((muted, crate::locale::text("Syncing…").to_string()))
     } else if unsaved {
-        Some((muted, "Apply your changes first.".to_owned()))
+        Some((muted, crate::locale::text("Apply your changes first.").to_string()))
     } else {
-        message.map(|(ok, text)| (if ok { muted } else { danger }, text))
+        message.map(|(ok, note)| (if ok { muted } else { danger }, note.show()))
     };
-    row.children(note.map(|(color, text)| div().text_color(color).child(crate::locale::text(&text)))).into_any_element()
+    row.children(note.map(|(color, text)| div().text_color(color).child(text))).into_any_element()
 }
 
 fn sync(draft: &Entity<Draft>, mode: Option<SettingsSyncMode>, cx: &mut App) {
@@ -376,7 +379,7 @@ fn sync(draft: &Entity<Draft>, mode: Option<SettingsSyncMode>, cx: &mut App) {
     let state = cx.default_global::<SyncState>();
     if mode.is_some() && !state.choice_pending(&repository) {
         state.needs_choice = false;
-        state.message = Some((false, "The settings repository changed: sync again.".into()));
+        state.message = Some((false, Note::Fixed("The settings repository changed: sync again.")));
         cx.refresh_windows();
         return;
     }
@@ -406,16 +409,25 @@ fn sync(draft: &Entity<Draft>, mode: Option<SettingsSyncMode>, cx: &mut App) {
                     state.needs_choice = true;
                     state.repository = repository;
                     state.message = Some(if overwritten.is_empty() {
-                        (true, "Choose how to combine local and remote settings.".into())
+                        (true, Note::Fixed("Choose how to combine local and remote settings."))
                     } else {
-                        (false, format!("Conflicting changes in {}. Merge keeps local values.", overwritten.join(", ")))
+                        (
+                            false,
+                            Note::With(
+                                "Conflicting changes in {settings}. Merge keeps local values.",
+                                vec![("settings", overwritten.join(", "))],
+                            ),
+                        )
                     });
                 }
                 Ok((result, _)) => {
                     let text = if result.overwritten.is_empty() {
-                        "Settings synced.".to_owned()
+                        Note::Fixed("Settings synced.")
                     } else {
-                        format!("Settings synced; this computer's values replaced: {}", result.overwritten.join(", "))
+                        Note::With(
+                            "Settings synced; this computer's values replaced: {settings}",
+                            vec![("settings", result.overwritten.join(", "))],
+                        )
                     };
                     state.message = Some((true, text));
                     crate::settingsync::synced(cx);
@@ -428,7 +440,7 @@ fn sync(draft: &Entity<Draft>, mode: Option<SettingsSyncMode>, cx: &mut App) {
                         backend.emit(ide_core::IdeEvent::SettingsChanged { key: "settings.toml".into() });
                     }
                 }
-                Err(e) => state.message = Some((false, e.message)),
+                Err(e) => state.message = Some((false, Note::Error(e.message))),
             }
             cx.refresh_windows();
         });

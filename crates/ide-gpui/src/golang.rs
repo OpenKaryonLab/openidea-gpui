@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 gpui_kit::actions!(
     go,
-    [GoGenerateFile, GoGeneratePackage, GoModTidy, GoModDownload, GoModVendor, GoWorkSync, GoWorkUse]
+    [GoGenerateFile, GoGeneratePackage, GoModTidy, GoModDownload, GoModVendor, GoModGet, GoWorkSync, GoWorkUse]
 );
 
 /// A `go mod` command on a `go.mod`, or a `go work` command on a `go.work`.
@@ -17,11 +17,12 @@ pub enum ModOp {
     Vendor,
     Sync,
     Use,
+    Get,
 }
 
 impl ModOp {
-    pub const MODULE: [ModOp; 3] = [ModOp::Tidy, ModOp::Download, ModOp::Vendor];
-    pub const WORK: [ModOp; 2] = [ModOp::Sync, ModOp::Use];
+    pub const MODULE: [ModOp; 4] = [ModOp::Tidy, ModOp::Download, ModOp::Vendor, ModOp::Get];
+    pub const WORK: [ModOp; 3] = [ModOp::Sync, ModOp::Use, ModOp::Get];
 
     pub fn title(self) -> &'static str {
         match self {
@@ -30,6 +31,7 @@ impl ModOp {
             ModOp::Vendor => "Vendor Go Modules",
             ModOp::Sync => "Sync Go Workspace",
             ModOp::Use => "Add Directory to Go Workspace\u{2026}",
+            ModOp::Get => "Add Go Module\u{2026}",
         }
     }
 
@@ -44,6 +46,7 @@ impl ModOp {
             ModOp::Vendor => ["mod", "vendor"],
             ModOp::Sync => ["work", "sync"],
             ModOp::Use => ["work", "use"],
+            ModOp::Get => ["get", "--"],
         }
     }
 
@@ -54,6 +57,7 @@ impl ModOp {
             ModOp::Vendor => Box::new(GoModVendor),
             ModOp::Sync => Box::new(GoWorkSync),
             ModOp::Use => Box::new(GoWorkUse),
+            ModOp::Get => Box::new(GoModGet),
         }
     }
 
@@ -70,7 +74,7 @@ impl ModOp {
 /// The command `op` runs for the `go.mod` / `go.work` at `path`, in its folder; `Use` adds `directory`
 /// (relative to `go.work` or absolute). A `go work` command works on that `go.work`, whatever `GOWORK` says.
 pub fn module_command(op: ModOp, path: &Path, directory: Option<&str>) -> Option<RunConfig> {
-    if path.file_name()? != op.file() {
+    if op == ModOp::Get || path.file_name()? != op.file() {
         return None;
     }
     let dir = path.parent()?;
@@ -85,6 +89,24 @@ pub fn module_command(op: ModOp, path: &Path, directory: Option<&str>) -> Option
         config.env.insert("GOWORK".into(), path.to_string_lossy().into_owned());
     }
     Some(config)
+}
+
+/// `go get -- module@version` in the folder of the `go.mod` at `go_mod`. The arguments are checked, never passed
+/// through a shell.
+pub fn get_command(go_mod: &Path, module: &str, version: &str) -> Option<RunConfig> {
+    if go_mod.file_name()? != "go.mod" || !ide_core::go::valid_module_path(module) {
+        return None;
+    }
+    if !ide_core::go::valid_module_version(version) {
+        return None;
+    }
+    let args = vec!["get".to_owned(), "--".into(), format!("{module}@{version}")];
+    Some(config(format!("go:get:{}", go_mod.display()), format!("go get {module}@{version}"), args, go_mod.parent()?))
+}
+
+/// The command line a run shows: `go` and its arguments.
+pub fn command_line(config: &RunConfig) -> String {
+    std::iter::once(config.command.as_str()).chain(config.args.iter().map(String::as_str)).collect::<Vec<_>>().join(" ")
 }
 
 /// Whether a finished run was one of these commands: the module folders and libraries may have changed.
@@ -150,7 +172,7 @@ fn cache_in(var: impl Fn(&str) -> Option<String>, home: Option<PathBuf>) -> Opti
 }
 
 /// `dir/to` with its `.` and `..` resolved by name (a replace target need not exist yet).
-fn local(dir: &Path, to: &str) -> PathBuf {
+pub fn local(dir: &Path, to: &str) -> PathBuf {
     let mut out = PathBuf::new();
     for c in dir.join(to).components() {
         match c {
@@ -399,6 +421,25 @@ mod tests {
         assert_eq!(ModOp::for_file(w), &ModOp::WORK);
         assert!(ModOp::for_file(Path::new("/w/main.go")).is_empty());
         assert!(!changes_modules(&generate(Path::new("/w/a.go"), Scope::File, &[]).unwrap()));
+    }
+
+    #[test]
+    fn go_get_adds_one_checked_module_version_in_the_folder_of_its_go_mod() {
+        let get = get_command(Path::new("/w/a/go.mod"), "gopkg.in/yaml.v3", "v3.0.1").unwrap();
+        assert_eq!(get.args, ["get", "--", "gopkg.in/yaml.v3@v3.0.1"]);
+        assert_eq!(command_line(&get), "go get -- gopkg.in/yaml.v3@v3.0.1");
+        assert_eq!(get.cwd.as_ref().unwrap().0, Path::new("/w/a"));
+        assert!(get.env.is_empty());
+        assert_ne!(get.id, get_command(Path::new("/w/b/go.mod"), "gopkg.in/yaml.v3", "v3.0.1").unwrap().id);
+        for (module, version) in
+            [("-u", "v1.0.0"), ("a b", "v1.0.0"), ("a@v1", "v1.0.0"), ("a", "latest"), ("a", "-v1.0.0")]
+        {
+            assert!(get_command(Path::new("/w/a/go.mod"), module, version).is_none(), "{module} {version}");
+        }
+        assert!(get_command(Path::new("/w/go.work"), "a", "v1.0.0").is_none());
+        assert!(module_command(ModOp::Get, Path::new("/w/a/go.mod"), None).is_none());
+        assert!(ModOp::for_file(Path::new("/w/a/go.mod")).contains(&ModOp::Get));
+        assert!(ModOp::for_file(Path::new("/w/go.work")).contains(&ModOp::Get));
     }
 
     #[test]

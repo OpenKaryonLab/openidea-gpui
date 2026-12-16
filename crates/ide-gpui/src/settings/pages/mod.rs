@@ -2,6 +2,7 @@
 //! page group of the web version (`features/settings/pages/`) and lists the options the native app
 //! acts on.
 
+mod actions_on_save;
 mod appearance;
 mod build;
 pub mod cmake;
@@ -15,6 +16,7 @@ mod profiles;
 mod python;
 mod ruby;
 mod rust;
+pub mod servers;
 mod swift;
 pub mod templates;
 mod toolchain_download;
@@ -63,11 +65,13 @@ pub(super) fn ensure_builtins(cx: &mut App) {
     builtins.extend(java::pages());
     builtins.extend(rust::pages());
     builtins.push(swift::page());
+    builtins.push(servers::page());
     builtins.extend(go::pages());
     builtins.extend(typescript::pages());
     builtins.extend(python::pages());
     builtins.extend(ruby::pages());
     builtins.extend(tools::pages(cx));
+    builtins.push(actions_on_save::page());
     builtins.push(import::page());
     builtins.push(updates::page());
     let registry = cx.default_global::<Registry>();
@@ -153,22 +157,23 @@ pub(super) fn sdk_picker(
         if kind == SdkKind::Python && backend.host.require_trust_if_project(&backend.window).is_err() {
             return div()
                 .text_color(cx.theme().muted_foreground)
-                .child("Trust this project to detect Python interpreters.")
+                .child(crate::locale::text("Trust this project to detect Python interpreters."))
                 .into_any_element();
         }
         let root = backend.host.project(&backend.window).ok().map(|p| p.root.clone());
         let sdks = detected(kind, root, cx);
         let current = draft.read(cx).get(key, scope);
         let current = current.as_str().unwrap_or_default().to_owned();
+        let default = crate::locale::text(default);
         let shown = if current.is_empty() {
-            default.to_owned()
+            default.to_string()
         } else {
             sdks.iter().flatten().find(|s| s.path.to_string_lossy() == current).map_or(current.clone(), sdk_label)
         };
         let muted = cx.theme().muted_foreground;
         let draft = draft.clone();
         let menu = move |mut menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
-            let mut choices = vec![(default.to_owned(), String::new())];
+            let mut choices = vec![(default.to_string(), String::new())];
             choices.extend(sdks.iter().flatten().map(|s| (sdk_label(s), s.path.to_string_lossy().into_owned())));
             for (label, path) in choices {
                 let draft = draft.clone();
@@ -191,7 +196,9 @@ pub(super) fn sdk_picker(
                     .dropdown_caret(true)
                     .dropdown_menu(menu),
             )
-            .when(sdks_pending(kind, cx), |row| row.child(div().text_color(muted).child("Detecting…")))
+            .when(sdks_pending(kind, cx), |row| {
+                row.child(div().text_color(muted).child(crate::locale::text("Detecting…")))
+            })
             .into_any_element()
     })
 }
@@ -208,15 +215,19 @@ pub(super) fn jdk_download() -> crate::settings::Opt {
             for version in DOWNLOADABLE_JDKS {
                 let window = window.clone();
                 menu = menu.item(
-                    PopupMenuItem::new(format!("JDK {version} (Eclipse Temurin)"))
-                        .on_click(move |_, _, cx| download_jdk(&window, version, cx)),
+                    PopupMenuItem::new(crate::locale::message(
+                        "JDK {version} (Eclipse Temurin)",
+                        "version",
+                        &version.to_string(),
+                    ))
+                    .on_click(move |_, _, cx| download_jdk(&window, version, cx)),
                 );
             }
             menu
         };
         Button::new("sdk-download-jdk")
             .debug_selector(|| "sdk-download-jdk".into())
-            .label("Download JDK\u{2026}")
+            .label(crate::locale::text("Download JDK\u{2026}"))
             .small()
             .outline()
             .dropdown_caret(true)

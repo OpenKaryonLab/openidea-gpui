@@ -125,7 +125,7 @@ Each entry starts one LSP server. Servers are listed in order; all regular serve
 | `tsserver-project`        | bool         | For TypeScript servers: register source files with tsserver when the folder has no `tsconfig.json` / `jsconfig.json`.                                                                                                                                                                                                                                                                                                                                                           |
 | `resync-on-configuration` | bool         | Send the open documents again once `workspace/configuration` has been answered, for servers that apply some settings only when they parse a document.                                                                                                                                                                                                                                                                                                                           |
 
-Users can override most of these per server in **Settings › Languages & Frameworks › Language Servers** (executable, arguments, environment, initialization options, workspace configuration), without editing the definition.
+Users can override most of these per server under `[languageServers.<name>]` in `settings.toml` (executable, arguments, environment, initialization options, workspace configuration), without editing the definition.
 
 ### TCP servers
 

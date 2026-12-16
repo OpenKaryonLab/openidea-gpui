@@ -150,7 +150,7 @@ pub struct RunExtras {
     #[serde(default = "yes", skip_serializing_if = "is_true")]
     #[specta(optional)]
     pub include_system_env: bool,
-    /// `.env` files (relative to the project root) loaded before `env`, in order.
+    /// Environment files (`.env`, `.yaml`/`.yml`, `.json`; relative to the project root) loaded before `env`, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[specta(optional)]
     pub env_files: Vec<String>,
@@ -419,6 +419,12 @@ pub fn system_env_in(root: &Path) -> BTreeMap<String, String> {
 
 fn strings(vars: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>) -> BTreeMap<String, String> {
     vars.filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))).collect()
+}
+
+/// Variables of the configuration's environment files (`.env`, `.yaml`, `.json`), as a run
+/// loads them; a debug launch calls this too, so both see the same values.
+pub fn env_file_vars(root: &Path, config: &RunConfig) -> IdeResult<BTreeMap<String, String>> {
+    process::env_file_vars(root, config)
 }
 
 /// Complete environment for a preparatory tool belonging to this run configuration.

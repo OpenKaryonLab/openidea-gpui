@@ -15,7 +15,7 @@ use ide_core::{
     CancellationToken, DocId, FileEdit, IdeError, IdeResult, IpcPath, LanguageId, Pos, Range, RequestId, TextEdit,
     WorkspaceEdit,
 };
-use ide_language::JavaToKotlin;
+use ide_language::{JavaToKotlin, Syntax, TsClient, TsDeclared, TsPlanItem, insertion_text, plan_insertion};
 use ide_syntax::{
     ExpressionAt, FileIdentifiers, IdentifierOccurrence, Locals, NodeAt, Snapshot, StructuralRanges, StructureResult,
     StructureService, StructureSupport, SyntaxErrors,
@@ -217,6 +217,205 @@ fn end_of(text: &str) -> Pos {
     Pos::new(line, last.encode_utf16().count() as u32)
 }
 
+/// Preview of a TypeScript client for the Spring handler at the caret: the client, and what the destination file
+/// makes of each piece. Nothing runs and nothing is written.
+#[derive(Clone, Debug, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct KotlinTsPreview {
+    pub client: TsClient,
+    /// `Transport`, the interfaces and the function, in the order they are written.
+    pub items: Vec<TsPlanItem>,
+    pub destination: Option<IpcPath>,
+}
+
+const KOTLIN_FILE_LIMIT: usize = 20_000;
+const KOTLIN_BYTES_LIMIT: usize = 128 * 1024 * 1024;
+
+/// The texts of the project's Kotlin files (the editor's text for an open one), by the project's ignore rules and
+/// excludes, and whether the limits left some out.
+fn kotlin_texts(project: &Project) -> (Vec<String>, bool) {
+    let paths = std::sync::Mutex::new(Vec::new());
+    let truncated = std::sync::atomic::AtomicBool::new(false);
+    ide_vfs::walk_files(&project.root, &project.search_excludes_in(&project.root), |path| {
+        if path.extension().is_some_and(|e| e == "kt") {
+            match paths.lock() {
+                Ok(mut paths) if paths.len() < KOTLIN_FILE_LIMIT => paths.push(path.to_path_buf()),
+                _ => truncated.store(true, std::sync::atomic::Ordering::Relaxed),
+            }
+        }
+    });
+    let mut paths = paths.into_inner().unwrap_or_default();
+    paths.sort();
+    let (mut out, mut bytes) = (Vec::new(), 0);
+    let mut truncated = truncated.into_inner();
+    for path in paths {
+        if bytes >= KOTLIN_BYTES_LIMIT {
+            truncated = true;
+            break;
+        }
+        if let Ok(text) = project.text_of(&path) {
+            bytes += text.len();
+            out.push(text);
+        }
+    }
+    (out, truncated)
+}
+
+fn byte_at(text: &str, pos: Pos) -> usize {
+    let mut start = 0;
+    for _ in 0..pos.line {
+        match text[start..].find('\n') {
+            Some(i) => start += i + 1,
+            None => return text.len(),
+        }
+    }
+    let line = text[start..].split('\n').next().unwrap_or("");
+    let mut units = 0;
+    for (i, c) in line.char_indices() {
+        if units >= pos.col as usize {
+            return start + i;
+        }
+        units += c.len_utf16();
+    }
+    start + line.len()
+}
+
+/// The TypeScript file a client goes into: inside the project, `.ts`-like, not a folder.
+fn ts_destination(root: &std::path::Path, destination: &std::path::Path) -> IdeResult<PathBuf> {
+    let joined = if destination.is_absolute() { destination.to_path_buf() } else { root.join(destination) };
+    let mut path = PathBuf::new();
+    for part in joined.components() {
+        match part {
+            std::path::Component::ParentDir => {
+                path.pop();
+            }
+            std::path::Component::CurDir => {}
+            part => path.push(part),
+        }
+    }
+    if !path.starts_with(root) {
+        return Err(IdeError::invalid("the destination must be a file of the project"));
+    }
+    if !path.extension().is_some_and(|e| matches!(e.to_str(), Some("ts" | "tsx" | "mts" | "cts"))) {
+        return Err(IdeError::invalid("the destination must be a TypeScript file (.ts)"));
+    }
+    if path.is_dir() {
+        return Err(IdeError::invalid("the destination is a folder"));
+    }
+    Ok(path)
+}
+
+fn declared_in(project: &Project, syntax: &Syntax, path: &std::path::Path) -> IdeResult<Vec<TsDeclared>> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let text = project.text_of(path)?;
+    let tsx = path.extension().is_some_and(|e| e == "tsx");
+    syntax.typescript_declared(&text, tsx).map_err(|why| IdeError::invalid(format!("the destination {why}")))
+}
+
+/// The route (`POST /api/orders`) of the Spring handler at `pos` of the Kotlin file `path`, or why there is none.
+/// Reads the file only, so the action can answer at once before it asks where the client goes.
+#[command(trust = always)]
+pub async fn syntax_kotlin_ts_handler(host: &Host, window: &str, path: PathBuf, pos: Pos) -> IdeResult<String> {
+    let project = host.project(window)?;
+    let syntax = host.syntax();
+    blocking(move || {
+        let text = project.text_of(&path)?;
+        let handler = syntax
+            .kotlin_handler_at(&LanguageId::new("kotlin"), &text, byte_at(&text, pos))
+            .map_err(IdeError::invalid)?;
+        Ok(format!("{} {}", handler.method, handler.path))
+    })
+    .await
+}
+
+/// Code › Generate TypeScript Client: reads the Spring handler at `pos` of the Kotlin file `path` and its DTOs from
+/// the project's Kotlin files, and checks `destination` (a project `.ts` file, new or existing) for names the client
+/// would collide with. Refuses with the reason when the caret is not in a handler that can be typed.
+#[command(trust = always)]
+pub async fn syntax_kotlin_ts_client(
+    host: &Host,
+    window: &str,
+    path: PathBuf,
+    pos: Pos,
+    destination: Option<PathBuf>,
+) -> IdeResult<KotlinTsPreview> {
+    let project = host.project(window)?;
+    let syntax = host.syntax();
+    blocking(move || {
+        let text = project.text_of(&path)?;
+        let lang = LanguageId::new("kotlin");
+        let handler = syntax.kotlin_handler_at(&lang, &text, byte_at(&text, pos)).map_err(IdeError::invalid)?;
+        let unit =
+            syntax.kotlin_unit(&lang, &text).ok_or_else(|| IdeError::unavailable("no Kotlin grammar is loaded"))?;
+        let (files, truncated) = kotlin_texts(&project);
+        let mut client = ide_language::kotlin_ts_client(&handler, &unit, &mut |name| {
+            files.iter().filter(|t| t.contains(name)).filter_map(|t| syntax.kotlin_unit(&lang, t)).collect()
+        });
+        if truncated {
+            client.notes.push(format!(
+                "only the first {KOTLIN_FILE_LIMIT} Kotlin files or {} MB were searched for DTOs",
+                KOTLIN_BYTES_LIMIT >> 20
+            ));
+        }
+        let destination = destination.map(|d| ts_destination(&project.root, &d)).transpose()?;
+        let existing = match &destination {
+            Some(d) => declared_in(&project, &syntax, d)?,
+            None => Vec::new(),
+        };
+        let items = plan_insertion(&client, &existing);
+        Ok(KotlinTsPreview { client, items, destination: destination.map(Into::into) })
+    })
+    .await
+}
+
+/// The edit that appends the `include`d new pieces of `client` to `destination` (created when it is missing), checked
+/// against the file as it is now. Never replaces existing text. Not applied.
+#[command(trust = always)]
+pub async fn syntax_kotlin_ts_insert(
+    host: &Host,
+    window: &str,
+    client: TsClient,
+    destination: PathBuf,
+    include: Vec<String>,
+) -> IdeResult<WorkspaceEdit> {
+    let project = host.project(window)?;
+    let syntax = host.syntax();
+    blocking(move || {
+        if !client.problems.is_empty() {
+            return Err(IdeError::invalid("the client has problems: fix them first"));
+        }
+        let path = ts_destination(&project.root, &destination)?;
+        let existing = declared_in(&project, &syntax, &path)?;
+        let body = insertion_text(&plan_insertion(&client, &existing), &include).map_err(IdeError::invalid)?;
+        let mut files = Vec::new();
+        let text = if path.exists() {
+            project.text_of(&path)?
+        } else {
+            files.push(FileEdit::Create { path: path.clone().into(), overwrite: false });
+            String::new()
+        };
+        let separator = if text.is_empty() {
+            ""
+        } else if text.ends_with('\n') {
+            "\n"
+        } else {
+            "\n\n"
+        };
+        let end = end_of(&text);
+        files.push(FileEdit::Edit {
+            path: path.into(),
+            edits: vec![TextEdit { range: Range::new(end, end), new_text: format!("{separator}{body}") }],
+            version: None,
+        });
+        let mut edit = WorkspaceEdit { files, ..Default::default() };
+        project.documents.prepare_workspace_edit(&mut edit)?;
+        Ok(edit)
+    })
+    .await
+}
+
 ide_command::domain!(
     syntax:
     syntax_errors,
@@ -225,6 +424,9 @@ ide_command::domain!(
     syntax_java_fragment_to_kotlin,
     syntax_identifiers,
     syntax_identifiers_in_files,
+    syntax_kotlin_ts_client,
+    syntax_kotlin_ts_handler,
+    syntax_kotlin_ts_insert,
     syntax_locals,
     syntax_node_at,
     syntax_structural_ranges,
