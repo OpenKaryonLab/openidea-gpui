@@ -6,7 +6,7 @@
 
 use crate::dialog;
 use crate::editor::DocView;
-use crate::jsontypes::{self, Choice, JsonError, Lang, Tree, Why};
+use crate::jsontypes::{self, Choice, JsonError, Lang, Picks, Tree, Why};
 use crate::locale;
 use crate::syntax::LineStyles;
 use crate::theme::{self, metrics};
@@ -20,6 +20,8 @@ use gpui_kit::*;
 use std::collections::{HashMap, HashSet};
 
 actions!(rust, [PasteJsonAsStructs]);
+
+const MAX_PREFILL: usize = 1 << 20;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum JsonStructsEvent {
@@ -46,6 +48,14 @@ pub struct JsonStructsDialog {
     /// A parse is on its way: what is shown is of an older text.
     pending: bool,
     errors: Vec<Option<&'static str>>,
+    /// What the user settled, by the suggested name of the type and the key of the field so that it survives a new
+    /// reading of the sample; `picks` is the same by index into the tree.
+    chosen: HashMap<(String, String), String>,
+    plain: HashSet<(String, String)>,
+    picks: Picks,
+    /// The fields the language wants a type for, and those it would make a pointer.
+    open: Vec<(usize, usize, &'static [&'static str])>,
+    pointers: Vec<(usize, usize)>,
     code: String,
     styles: Vec<LineStyles>,
     generation: u64,
@@ -79,7 +89,7 @@ impl JsonStructsDialog {
             }
         })
         .detach();
-        let clipboard_empty = clipboard.trim().is_empty();
+        let clipboard_empty = lang.reads_clipboard() && clipboard.trim().is_empty();
         json.update(cx, |s, cx| s.set_value(clipboard, window, cx));
         let defined = lang.defined(&existing);
         let mut this = Self {
@@ -95,6 +105,11 @@ impl JsonStructsDialog {
             suggested: Vec::new(),
             pending: false,
             errors: Vec::new(),
+            chosen: HashMap::new(),
+            plain: HashSet::new(),
+            picks: Picks::default(),
+            open: Vec::new(),
+            pointers: Vec::new(),
             code: String::new(),
             styles: Vec::new(),
             generation: 0,
@@ -124,9 +139,49 @@ impl JsonStructsDialog {
         self.names.iter().map(|i| i.read(cx).value().trim().to_owned()).collect()
     }
 
-    /// Whether Insert would write: the sample reads, every type has a good name, and there is code.
+    /// Whether Insert would write: the sample reads, every type has a good name, every field the language wants
+    /// a type for has one, and there is code.
     pub fn ready(&self) -> bool {
-        !self.pending && self.tree.is_some() && self.errors.iter().all(Option::is_none) && !self.code.is_empty()
+        !self.pending
+            && self.tree.is_some()
+            && self.errors.iter().all(Option::is_none)
+            && self.settled()
+            && !self.code.is_empty()
+    }
+
+    fn settled(&self) -> bool {
+        self.open.iter().all(|(i, n, _)| self.picks.choice.contains_key(&(*i, *n)))
+    }
+
+    /// The fields to settle, as `(type, field)` indexes with the types to choose from.
+    pub fn open_fields(&self) -> &[(usize, usize, &'static [&'static str])] {
+        &self.open
+    }
+
+    pub fn choose(&mut self, object: usize, field: usize, option: &str, cx: &mut Context<Self>) {
+        if let Some(key) = self.key(object, field) {
+            self.chosen.insert(key, option.to_owned());
+            self.refresh(cx);
+        }
+    }
+
+    pub fn toggle_plain(&mut self, object: usize, field: usize, cx: &mut Context<Self>) {
+        if let Some(key) = self.key(object, field) {
+            if !self.plain.remove(&key) {
+                self.plain.insert(key);
+            }
+            self.refresh(cx);
+        }
+    }
+
+    fn key(&self, object: usize, field: usize) -> Option<(String, String)> {
+        let f = self.tree.as_ref()?.objects.get(object)?.fields.get(field)?;
+        Some((self.suggested.get(object)?.clone(), f.key.clone()))
+    }
+
+    /// The edit that adds `code` to `text` for a caret at `caret`.
+    pub fn edit(&self, text: &str, caret: usize, code: &str) -> (std::ops::Range<usize>, String) {
+        self.lang.edit(text, caret, code)
     }
 
     pub fn option_on(&self) -> bool {
@@ -209,8 +264,32 @@ impl JsonStructsDialog {
                     .or_else(|| (count[n.as_str()] > 1).then_some("Used by another type here"))
             })
             .collect();
+        self.open.clear();
+        self.pointers.clear();
+        self.picks = Picks::default();
+        if let Some(tree) = &self.tree {
+            for (i, o) in tree.objects.iter().enumerate() {
+                for (n, f) in o.fields.iter().enumerate() {
+                    let key = (self.suggested[i].clone(), f.key.clone());
+                    let options = self.lang.choices(jsontypes::innermost(&f.node.ty));
+                    if !options.is_empty() {
+                        self.open.push((i, n, options));
+                    }
+                    let pick = self.chosen.get(&key).filter(|c| options.contains(&c.as_str()));
+                    if let Some(pick) = pick {
+                        self.picks.choice.insert((i, n), pick.clone());
+                    }
+                    if self.lang.pointer(f, pick.map(String::as_str)) {
+                        self.pointers.push((i, n));
+                        if self.plain.contains(&key) {
+                            self.picks.plain.insert((i, n));
+                        }
+                    }
+                }
+            }
+        }
         self.code = match &self.tree {
-            Some(tree) => self.lang.render(tree, &names, self.option_on()),
+            Some(tree) => self.lang.render_with(tree, &names, self.option_on(), &self.picks),
             None => String::new(),
         };
         let lines: Vec<String> = self.code.lines().map(str::to_owned).collect();
@@ -268,6 +347,54 @@ impl Render for JsonStructsDialog {
             })
             .collect();
         let weak = cx.entity().downgrade();
+        let names = self.names(cx);
+        let path = |i: usize, n: usize| {
+            let key = self.tree.as_ref().map(|t| t.objects[i].fields[n].key.as_str()).unwrap_or_default();
+            format!("{}.{key}", names[i])
+        };
+        let chooser: Vec<AnyElement> = self
+            .open
+            .iter()
+            .map(|&(i, n, options)| {
+                let picked = self.picks.choice.get(&(i, n));
+                let id = (i << 16) | n;
+                let chips = options.iter().enumerate().map(|(k, option)| {
+                    div().debug_selector(move || format!("json-structs-choice-{i}-{n}-{k}")).child(
+                        Button::new(("json-structs-choice", id * 16 + k))
+                            .small()
+                            .label(*option)
+                            .when(picked.is_some_and(|p| p.as_str() == *option), |b| b.primary())
+                            .on_click(cx.listener(move |this, _, _, cx| this.choose(i, n, option, cx))),
+                    )
+                });
+                div()
+                    .id(("json-structs-open", id))
+                    .flex_none()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(div().w(px(220.)).truncate().child(path(i, n)))
+                    .children(chips)
+                    .into_any_element()
+            })
+            .collect();
+        let plains: Vec<AnyElement> = self
+            .pointers
+            .iter()
+            .map(|&(i, n)| {
+                let weak = weak.clone();
+                let plain = self.picks.plain.contains(&(i, n));
+                Checkbox::new(("json-structs-plain", (i << 16) | n))
+                    .label(path(i, n))
+                    .checked(plain)
+                    .on_change(move |_, _, _, cx| {
+                        weak.update(cx, |this, cx| this.toggle_plain(i, n, cx)).ok();
+                    })
+                    .into_any_element()
+            })
+            .collect();
         let option = self.choice.as_ref().map(|c| {
             let enabled = c.disabled.is_none();
             div()
@@ -350,6 +477,19 @@ impl Render for JsonStructsDialog {
             .when(!flags.is_empty(), |d| {
                 d.child(dialog::heading(locale::text("Not decided by the sample"), cx).flex_none()).children(flags)
             })
+            .when(!chooser.is_empty(), |d| {
+                d.child(dialog::heading(locale::text("Choose a type"), cx).flex_none()).children(chooser)
+            })
+            .when(!self.settled(), |d| {
+                d.child(dialog::hint(locale::text("Insert needs a type for every field above."), cx).flex_none())
+            })
+            .when(!plains.is_empty(), |d| {
+                d.child(dialog::heading(locale::text("Keep as a plain value, not a pointer"), cx).flex_none())
+                    .children(plains)
+            })
+            .when(self.tree.is_some() && !self.pending && self.code.is_empty(), |d| {
+                d.child(dialog::hint(locale::text("Nothing to generate from this sample."), cx).flex_none())
+            })
             .children(option)
             .when(!self.code.is_empty(), |d| {
                 d.child(dialog::heading(locale::text("Preview"), cx).flex_none()).child(preview)
@@ -379,7 +519,7 @@ impl Render for JsonStructsDialog {
         let weak = cx.entity().downgrade();
         dialog::modal(
             "json-structs",
-            locale::text("Paste JSON as Structs"),
+            locale::text(self.lang.title()),
             px(680.),
             &self.focus,
             body,
@@ -392,8 +532,9 @@ impl Render for JsonStructsDialog {
     }
 }
 
-/// Paste JSON as Structs on the active editor `view`, for the language `lang`. Insert recomputes the place from
-/// the buffer and caret as they are then, and adds the code as one undoable edit.
+/// Paste JSON as Structs on the active editor `view`, for the language `lang`: the sample starts as the clipboard's
+/// text, or as the selection when the language says so and it is JSON (up to 1 MiB). Insert asks the language for the
+/// edit against the buffer and caret as they are then, and makes it one undoable edit.
 pub fn open(
     ws: &mut Workspace,
     view: Entity<DocView>,
@@ -402,17 +543,27 @@ pub fn open(
     cx: &mut Context<Workspace>,
 ) {
     let existing = view.read(cx).text(cx);
-    let clipboard = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
-    let dialog = cx.new(|cx| JsonStructsDialog::new(lang, existing, clipboard, window, cx));
-    cx.subscribe_in(&dialog, window, move |ws, _, event: &JsonStructsEvent, window, cx| {
+    let sample = if lang.reads_clipboard() {
+        cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default()
+    } else {
+        let range = view.read(cx).state.read(cx).selected_range();
+        let selected = existing.get(range).unwrap_or_default();
+        let json = selected.len() <= MAX_PREFILL && jsontypes::parse(selected).is_ok();
+        if json { selected.to_owned() } else { String::new() }
+    };
+    let dialog = cx.new(|cx| JsonStructsDialog::new(lang, existing, sample, window, cx));
+    cx.subscribe_in(&dialog, window, move |ws, d, event: &JsonStructsEvent, window, cx| {
+        let edit = match event {
+            JsonStructsEvent::Insert(code) => {
+                let v = view.read(cx);
+                let (text, caret) = (v.text(cx), v.state.read(cx).cursor());
+                Some(d.read(cx).edit(&text, caret, code))
+            }
+            JsonStructsEvent::Close => None,
+        };
         ws.close_dialog(window, cx);
-        if let JsonStructsEvent::Insert(code) = event {
-            view.update(cx, |v, cx| {
-                let text = v.text(cx);
-                let caret = v.state.read(cx).cursor();
-                let (at, add) = jsontypes::insertion(&text, caret, code);
-                v.replace_text(at..at, add, window, cx);
-            });
+        if let Some((range, add)) = edit {
+            view.update(cx, |v, cx| v.replace_text(range, add, window, cx));
         }
     })
     .detach();

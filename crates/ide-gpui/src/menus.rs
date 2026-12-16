@@ -184,6 +184,15 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
                 crate::jsonstructs::open(this, view, Box::new(lang), window, cx);
             }
         });
+        let go = ws.active_editor(cx).is_some_and(|v| {
+            let v = v.read(cx);
+            v.language == "go" && !v.read_only
+        });
+        on!(go, crate::gojson::JsonToGoStruct, |this, window, cx| {
+            if let Some(view) = this.active_editor(cx) {
+                crate::jsonstructs::open(this, view, Box::new(crate::gojson::Go), window, cx);
+            }
+        });
     }
     let project = ws.project().map(|p| p.trusted);
     let (run, configured, running) = ws.run_state(cx);
@@ -954,6 +963,7 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action("Override Methods\u{2026}", crate::memberchooser::OverrideMethods),
                 MenuItem::action("Implement Methods\u{2026}", crate::memberchooser::ImplementMethods),
                 MenuItem::action("Generate\u{2026}", crate::lsp::GenerateCode),
+                MenuItem::action("JSON to Go Struct\u{2026}", crate::gojson::JsonToGoStruct),
                 MenuItem::separator(),
                 MenuItem::action("Convert Java File to Kotlin File", crate::lsp::ConvertJavaToKotlin),
                 MenuItem::separator(),

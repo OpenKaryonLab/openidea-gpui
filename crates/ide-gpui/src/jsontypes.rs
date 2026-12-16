@@ -103,6 +103,48 @@ pub trait Lang {
     fn name_error(&self, name: &str, defined: &std::collections::HashSet<String>) -> Option<&'static str>;
     /// The declarations of `tree`, the types named `names` (by index into `tree.objects`).
     fn render(&self, tree: &Tree, names: &[String], option: bool) -> String;
+    /// The title of the dialog.
+    fn title(&self) -> &'static str {
+        "Paste JSON as Structs"
+    }
+    /// Whether the sample starts as the clipboard's text; otherwise as the selection, when that is JSON.
+    fn reads_clipboard(&self) -> bool {
+        true
+    }
+    /// The types a field whose innermost type is `ty` can be given when the sample does not settle it; the field
+    /// has to be given one before Insert. Empty: nothing to settle.
+    fn choices(&self, _ty: &Ty) -> &'static [&'static str] {
+        &[]
+    }
+    /// Whether the field would be an optional value of its own kind (a pointer) that the user may make plain.
+    fn pointer(&self, _field: &Field, _choice: Option<&str>) -> bool {
+        false
+    }
+    /// [`Lang::render`] with what the user settled on top of the names.
+    fn render_with(&self, tree: &Tree, names: &[String], option: bool, _picks: &Picks) -> String {
+        self.render(tree, names, option)
+    }
+    /// The byte range of `text` to replace, and with what, to add `block` for a caret at `caret`.
+    fn edit(&self, text: &str, caret: usize, block: &str) -> (std::ops::Range<usize>, String) {
+        let (at, add) = insertion(text, caret, block);
+        (at..at, add)
+    }
+}
+
+/// What the user settled for fields, by `(object, field)` index into the tree: the type picked for a field the
+/// sample leaves open, and the fields to keep as plain values.
+#[derive(Clone, Debug, Default)]
+pub struct Picks {
+    pub choice: HashMap<(usize, usize), String>,
+    pub plain: std::collections::HashSet<(usize, usize)>,
+}
+
+/// The type under the lists of `ty`.
+pub fn innermost(ty: &Ty) -> &Ty {
+    match ty {
+        Ty::List(item) => innermost(&item.ty),
+        _ => ty,
+    }
 }
 
 pub struct Choice {
@@ -807,6 +849,11 @@ pub fn insertion(text: &str, caret: usize, block: &str) -> (usize, String) {
     let line_end = text[caret..].find('\n').map_or(text.len(), |i| caret + i);
     let (top, end) = item_end(text, line_start);
     let at = if top && text[line_start..line_end].trim().is_empty() { line_start } else { end };
+    (at, spaced(text, at, block))
+}
+
+/// `block` with the blank lines that keep it apart from the text around `at`.
+pub fn spaced(text: &str, at: usize, block: &str) -> String {
     let head = &text[..at];
     let mut add = String::new();
     if at == text.len() && !text.is_empty() && !text.ends_with('\n') {
@@ -823,7 +870,7 @@ pub fn insertion(text: &str, caret: usize, block: &str) -> (usize, String) {
     if text[at..].lines().next().is_some_and(|l| !l.trim().is_empty()) {
         add.push('\n');
     }
-    (at, add)
+    add
 }
 
 #[cfg(test)]
