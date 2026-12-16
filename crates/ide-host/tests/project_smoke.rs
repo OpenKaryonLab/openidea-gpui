@@ -401,19 +401,34 @@ kotlin {
     );
     write("app/src/commonMain/kotlin/Main.kt", "fun main() {}\n");
     write("app/src/jvmMain/kotlin/Jvm.kt", "fun main() {}\n");
-    write("plain/build.gradle.kts", "plugins { kotlin(\"jvm\") version \"2.1.20\" }\nrepositories { mavenCentral() }\n");
+    write(
+        "plain/build.gradle.kts",
+        "plugins { kotlin(\"jvm\") version \"2.1.20\" }\nrepositories { mavenCentral() }\n",
+    );
     let host = Arc::new(Host::new(common::host_config(&tmp.path().join("app-data"))));
     host.trust.decide(&root, true, false).unwrap();
     ops::project::open(&host, WINDOW, &root).await.unwrap();
     let progress = ops::Channel::new(|_: ide_build::SyncProgress| {});
-    let sync = ops::build::build_sync(&host, WINDOW, ide_build::BuildTool::Gradle, ide_core::RequestId(2), false, vec![], None, progress);
-    let model = tokio::time::timeout(Duration::from_secs(600), sync).await.expect("Gradle took over 10 minutes").unwrap();
+    let sync = ops::build::build_sync(
+        &host,
+        WINDOW,
+        ide_build::BuildTool::Gradle,
+        ide_core::RequestId(2),
+        false,
+        vec![],
+        None,
+        progress,
+    );
+    let model =
+        tokio::time::timeout(Duration::from_secs(600), sync).await.expect("Gradle took over 10 minutes").unwrap();
     let gradle = &model.gradle[0];
     let report = |why: &str| format!("{why}; sync error: {:?}", gradle.sync_error);
     assert_eq!(gradle.sync_error, None, "the KMP build did not sync");
     let project = |path: &str| gradle.projects.iter().find(|p| p.path == path);
     assert!(project(":plain").is_some(), "{}", report(":plain is not reported"));
-    assert!(project(":plain").unwrap().kotlin.as_ref().is_none_or(|k| k.targets.iter().all(|t| t.platform != "native")));
+    assert!(
+        project(":plain").unwrap().kotlin.as_ref().is_none_or(|k| k.targets.iter().all(|t| t.platform != "native"))
+    );
     let app = project(":app").unwrap_or_else(|| panic!("{}", report("no :app")));
     let tasks: Vec<&str> = app.tasks.iter().map(|t| t.name.as_str()).collect();
     assert!(tasks.contains(&"compileKotlinJvm"), "{}", report(&format!("no compileKotlinJvm in {tasks:?}")));
