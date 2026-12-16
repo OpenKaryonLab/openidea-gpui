@@ -526,6 +526,9 @@ impl Host {
         // Detach runs and terminals synchronously so a new project opened in the same window
         // never collides with them, then terminate them and shut down agents on the background thread.
         let processes = self.processes.detach_project_kills(&project.root);
+        let grace =
+            std::time::Duration::from_millis(u64::from(project.settings.effective().run.termination_timeout_ms));
+        self.remote.runs.stop_project(&project.root, grace);
         let terminals = self.terminals.detach_key(self.owner_window(window));
         let root = (!project.light).then(|| project.root.clone());
         let shutdown_agents = if !project.light

@@ -750,7 +750,7 @@ fn unsupported_reason(rc: &RunConfig, adapter: &str) -> Option<String> {
 
 /// A Go configuration of the form as the command line Delve builds: a build becomes `run` with its program
 /// arguments, in the module folder (or the chosen directory); the build tags stay among the tool flags.
-fn go_form_plain(rc: &RunConfig, root: &str) -> RunConfig {
+pub(crate) fn go_form_plain(rc: &RunConfig, root: &str) -> RunConfig {
     let p = &rc.extras.params;
     let get = |k: &str| p.get(k).map_or("", String::as_str);
     let mut plain = rc.clone();

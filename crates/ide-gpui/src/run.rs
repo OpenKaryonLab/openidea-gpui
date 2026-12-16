@@ -144,6 +144,7 @@ pub type StopAndroidRun = Box<dyn FnOnce(&mut App)>;
 enum OutputWatch {
     Jvm(futures::channel::mpsc::UnboundedSender<u16>, crate::jvmagent::PortWatch),
     Xcode(xcode_debug::Watch),
+    Delve(Box<crate::godebugtarget::Watch>),
 }
 
 /// What a start carries along: the configurations already launching (a cycle is refused) and who waits for the exit.
@@ -159,7 +160,7 @@ struct Job {
     step: bool,
     /// The JVM debug ports or simulator pid announced on the console.
     watch: Option<OutputWatch>,
-    /// Android Debug owns exactly this launch, even if another run later reuses its tab.
+    /// Android Debug or a Go debug on a run target owns exactly this launch, even if another run later reuses its tab.
     android_serial: Option<Rc<Cell<Option<usize>>>>,
     /// The steps end in a debug session of the configuration, not a run.
     debug: bool,
@@ -1202,17 +1203,44 @@ impl Run {
         let watch = Some(OutputWatch::Jvm(ports, crate::jvmagent::PortWatch::new(pinned)));
         let android_serial = (config.kind == "android").then(|| Rc::new(Cell::new(None)));
         self.start_job(config, Job { watch, android_serial: android_serial.clone(), ..Job::default() }, cx);
-        let serial = android_serial?;
+        Some(self.stop_launch(android_serial?, cx))
+    }
+
+    /// Starts `config`, a Go configuration Debug runs under Delve on its run target as `watch` says, and tells
+    /// the watch's listener what its output and end announce. The tab keeps `config`. The returned action stops
+    /// exactly this launch.
+    pub fn start_delve(
+        &mut self,
+        config: RunConfig,
+        watch: crate::godebugtarget::Watch,
+        cx: &mut Context<Self>,
+    ) -> StopAndroidRun {
+        let ended = watch.events();
+        let done: Done = Box::new(move |run, _, _| {
+            ended.unbounded_send(crate::godebugtarget::Event::Ended(run.last_exit.take())).ok();
+        });
+        let owner = Rc::new(Cell::new(None));
+        let watch = Some(OutputWatch::Delve(Box::new(watch)));
+        self.start_job(
+            config,
+            Job { watch, done: Some(done), android_serial: Some(owner.clone()), ..Job::default() },
+            cx,
+        );
+        self.stop_launch(owner, cx)
+    }
+
+    /// Stops the launch `owner` is the tab serial of, unless it ended.
+    fn stop_launch(&self, owner: Rc<Cell<Option<usize>>>, cx: &mut Context<Self>) -> StopAndroidRun {
         let run = cx.weak_entity();
-        Some(Box::new(move |cx| {
-            let Some(serial) = serial.get() else { return };
+        Box::new(move |cx| {
+            let Some(serial) = owner.get() else { return };
             run.update(cx, |run, cx| {
                 if let Some(tab) = run.tabs.iter().position(|t| t.serial == serial && t.exit.is_none() && !t.stopping) {
                     run.stop(tab, cx);
                 }
             })
             .ok();
-        }))
+        })
     }
 
     /// An Android run goes to the device its configuration names (the Device field, else `ANDROID_SERIAL` in its
@@ -1355,7 +1383,9 @@ impl Run {
                 cx,
             );
         }
-        let Some(task) = config.extras.before_launch.get(at).cloned() else {
+        // A Go debug run on a target starts after Debug ran the steps.
+        let debugger_ran_them = matches!(job.watch, Some(OutputWatch::Delve(_)));
+        let Some(task) = config.extras.before_launch.get(at).filter(|_| !debugger_ran_them).cloned() else {
             return self.proceed(config, job, cx);
         };
         let root = self.key.as_ref().map(|k| k.0.clone()).unwrap_or_default();
@@ -1511,10 +1541,12 @@ impl Run {
             members.into_iter().for_each(|m| self.start(m, cx));
             return job.finish(self, true, cx);
         }
-        if job.started.is_some() && !config.allow_parallel && self.is_running(&config.id) {
+        // The debugger replaced its own session of a Go target run: no question about the run it ended.
+        let parallel = config.allow_parallel || matches!(job.watch, Some(OutputWatch::Delve(_)));
+        if job.started.is_some() && !parallel && self.is_running(&config.id) {
             return job.fail(self, format!("{} is still running", config.name), cx);
         }
-        if !job.step && !config.allow_parallel && self.is_running(&config.id) {
+        if !job.step && !parallel && self.is_running(&config.id) {
             let confirm = self
                 .backend
                 .call(cx, |host, _| async move { Ok(ops::project::settings_get_global(&host).run.confirm_rerun) });
@@ -1600,6 +1632,11 @@ impl Run {
     fn launch_on(&mut self, config: RunConfig, mut job: Job, cx: &mut Context<Self>) {
         if let Some(state) = &job.automatic
             && self.scheduled_tab(state).is_none_or(|i| self.tabs[i].exit.is_none())
+        {
+            return job.finish(self, false, cx);
+        }
+        if let Some(OutputWatch::Delve(w)) = &job.watch
+            && w.cancelled()
         {
             return job.finish(self, false, cx);
         }
@@ -1729,6 +1766,10 @@ impl Run {
         if job.update_snapshots {
             config.args.push("-u".into());
         }
+        // Only what is launched is the debug run; the tab keeps the configuration as it is.
+        if let Some(OutputWatch::Delve(w)) = &job.watch {
+            config = testtree::with_reporting(w.launch().clone());
+        }
         if matches!(job.watch, Some(OutputWatch::Xcode(_))) {
             config.extras.params.insert(ide_run::xcode::WAIT_FOR_DEBUGGER_PARAM.into(), "true".into());
         }
@@ -1855,6 +1896,7 @@ impl Run {
                             }
                         }
                         OutputWatch::Xcode(w) => w.push(&chunk),
+                        OutputWatch::Delve(w) => w.push(&chunk),
                     }
                 }
                 let chunk = match (&py_records, &swift, chunk) {

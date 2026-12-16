@@ -39,6 +39,7 @@ use std::rc::Rc;
 
 mod coroutines;
 mod edit;
+mod gotarget;
 mod jvm;
 mod memory;
 mod snapshot;
@@ -403,6 +404,8 @@ pub struct Debugger {
     key: Option<(PathBuf, bool)>,
     /// A start is on its way: another press does nothing.
     starting: bool,
+    /// Debug on a Go run target: the first-run answers and the start under way.
+    go_target: crate::godebugtarget::State,
     /// The before launch steps of a start are running: another press does not run them again.
     steps_running: bool,
     /// The folder of the Rust Single File start under way, which its session takes.
@@ -589,6 +592,7 @@ impl Debugger {
             store,
             key: None,
             starting: false,
+            go_target: Default::default(),
             steps_running: false,
             pending_rundir: None,
             report: None,
@@ -1539,6 +1543,7 @@ impl Debugger {
     }
 
     pub fn stop(&mut self, cx: &mut Context<Self>) {
+        self.go_target.cancel();
         let ids: Vec<DebugSessionId> = self.sessions.iter().map(|s| s.id).collect();
         for id in ids {
             self.stop_session(id, cx);
@@ -2403,6 +2408,9 @@ impl Debugger {
         if config.kind == "xcode" {
             return self.start_xcode(config, root, run, cx);
         }
+        if crate::godebugtarget::target_of(&config).is_some() {
+            return self.start_go_target(config, root, run, cx);
+        }
         if config.debug_adapter.is_none() && crate::jvmagent::debuggable(&config) {
             return self.start_agent(config, root, run, cx);
         }
@@ -2944,9 +2952,9 @@ impl Missing {
 /// reads the workspace.
 pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
     let debugger = ws.debugger().clone();
-    let (stopped, live, rerunnable) = {
+    let (stopped, live, rerunnable, can_stop) = {
         let d = debugger.read(cx);
-        (d.is_stopped(), d.is_live(), d.can_rerun())
+        (d.is_stopped(), d.is_live(), d.can_rerun(), d.can_stop())
     };
     let (can_run, ..) = ws.run_state(cx);
     let editor = ws.active_editor(cx).is_some();
@@ -2980,7 +2988,7 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
     on!(stopped, StepOut, |d, cx| d.step(StepKind::Out, cx));
     on!(stopped, Resume, |d, cx| d.resume(cx));
     on!(live && !stopped, PauseDebug, |d, cx| d.pause(cx));
-    on!(live, StopDebug, |d, cx| d.stop(cx));
+    on!(can_stop, StopDebug, |d, cx| d.stop(cx));
     on!(stopped && editor, RunToCursor, |d, cx| d.run_to_cursor(cx));
     on!(live, ReloadChangedClasses, |d, cx| d.reload_changed_classes(cx));
     on!(rerunnable, RerunDebug, |d, cx| d.rerun(cx));
@@ -3744,7 +3752,10 @@ impl Render for DebugPanel {
             )
         };
         let running = live && !stopped;
-        let can_rerun = self.debugger.read(cx).can_rerun();
+        let (can_rerun, can_stop) = {
+            let d = self.debugger.read(cx);
+            (d.can_rerun(), d.can_stop())
+        };
         let (frames, frame_index, threads, selected_thread, variables, watches, console, finished_name) = {
             let d = self.debugger.read(cx);
             let finished = d.finished().map(|f| format!("{} finished", f.name));
@@ -3911,7 +3922,9 @@ impl Render for DebugPanel {
                 ))
             })
             .child(
-                self.tool("dbg-stop", "stop", "Stop (\u{2318}F2)", live, false, Some(p.danger), cx, |d, cx| d.stop(cx)),
+                self.tool("dbg-stop", "stop", "Stop (\u{2318}F2)", can_stop, false, Some(p.danger), cx, |d, cx| {
+                    d.stop(cx)
+                }),
             )
             .child(sep())
             .child(self.tool("dbg-resume", "resume", "Resume (F9)", stopped, false, None, cx, |d, cx| d.resume(cx)))
