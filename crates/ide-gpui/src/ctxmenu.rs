@@ -124,8 +124,8 @@ pub fn with_rust_items(mut v: Vec<Entry>) -> Vec<Entry> {
     v
 }
 
-/// A Kotlin file's menu also has the argument fills, Replace Deprecated Usages and Generate Missing Actuals
-/// after Generate, and the TypeScript client and Detekt items at the end.
+/// A Kotlin file's menu also has the argument fills and Generate Missing Actuals after Generate, Replace Deprecated
+/// Usages in Refactor after Change Signature, and the TypeScript client and Detekt items at the end.
 pub fn with_kotlin_items(mut v: Vec<Entry>, read_only: bool) -> Vec<Entry> {
     let at = v.iter().position(|e| e.label() == Some("Generate\u{2026}")).map_or(v.len(), |i| i + 1);
     let item = |label: &'static str, action: Box<dyn Action>| Entry::Item(label.into(), action, read_only);
@@ -134,7 +134,6 @@ pub fn with_kotlin_items(mut v: Vec<Entry>, read_only: bool) -> Vec<Entry> {
         [
             item("Fill Missing Arguments", Box::new(crate::kotlinfill::FillMissingArguments)),
             item("Fill All Arguments", Box::new(crate::kotlinfill::FillAllArguments)),
-            item("Replace Deprecated Usages\u{2026}", Box::new(crate::kotlin_replace::ReplaceDeprecatedUsages)),
             Entry::Item(
                 "Generate Missing Actuals\u{2026}".into(),
                 Box::new(crate::kmpactuals::GenerateMissingActuals),
@@ -142,6 +141,18 @@ pub fn with_kotlin_items(mut v: Vec<Entry>, read_only: bool) -> Vec<Entry> {
             ),
         ],
     );
+    if let Some(Entry::Sub(_, items)) = v.iter_mut().find(|e| e.label() == Some("Refactor")) {
+        let at =
+            items.iter().position(|e| e.label() == Some("Change Signature\u{2026}")).map_or(items.len(), |i| i + 1);
+        items.insert(
+            at,
+            Entry::Item(
+                "Replace Deprecated Usages\u{2026}".into(),
+                Box::new(crate::kotlin_replace::ReplaceDeprecatedUsages),
+                false,
+            ),
+        );
+    }
     v.extend([
         Entry::Sep,
         item("Generate TypeScript Client\u{2026}", Box::new(crate::tsclient::GenerateTypeScriptClient)),

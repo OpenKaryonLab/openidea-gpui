@@ -1375,11 +1375,12 @@ pub fn find_as(rel: &str, text: &str, loose: bool) -> Vec<Target> {
     find(rel, text)
 }
 
-/// Whether `file` is an existing Rust file that no Cargo package owns: none of the folders above it, up to the root
+/// Whether `file` is an existing `.rs` file that no Cargo package owns: none of the folders above it, up to the root
 /// of the disk, has a `Cargo.toml` with a `[package]`. A manifest that cannot be read or parsed counts as a package
 /// (Cargo keeps the file), a virtual workspace's does not.
 pub fn is_loose(file: &Path) -> bool {
-    file.is_file()
+    file.extension().is_some_and(|e| e == "rs")
+        && file.is_file()
         && file.ancestors().skip(1).all(|dir| match std::fs::read_to_string(dir.join("Cargo.toml")) {
             Ok(text) => toml::from_str::<toml::Value>(&text).is_ok_and(|m| m.get("package").is_none()),
             Err(e) => e.kind() == std::io::ErrorKind::NotFound,
@@ -3023,6 +3024,19 @@ criterion_main!(benches);
         write(root, "Cargo.toml", "[package]\nname = \"top\"\n");
         assert!(!is_loose(&loose), "a package above the project owns it too");
         assert!(!is_loose(&under_virtual));
+    }
+
+    #[test]
+    fn a_jvm_test_file_in_a_gradle_project_is_not_a_loose_file() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "build.gradle.kts", "");
+        let text = "import org.junit.jupiter.api.Test\nclass ATest {\n    @Test\n    fn_a() {}\n}\n";
+        for name in ["src/test/kotlin/ATest.kt", "src/test/java/ATest.java"] {
+            let file = write(dir.path(), name, text);
+            assert!(!is_loose(&file), "{name}");
+            let found = find_at(&file, name, text);
+            assert!(loose_whole(&found, &file, is_loose(&file)).is_none(), "{name}");
+        }
     }
 
     #[test]
