@@ -801,8 +801,8 @@ impl AdapterLauncher for ProcessLauncher {
 
 const LLDB_SERVER: &str = "LLDB_USE_LLDB_SERVER";
 
-/// Whether lldb-dap starts with `LLDB_USE_LLDB_SERVER=0`: on Windows, unless the user's environment
-/// (`inherited`) or the configuration's adapter environment already sets it.
+/// Whether lldb-dap starts with `LLDB_USE_LLDB_SERVER=0`: on Windows, unless the environment of the child
+/// (`inherited`: the user's, the project's) or the configuration's adapter environment already sets it.
 fn disables_lldb_server(adapter: &str, windows: bool, env: &[(String, String)], inherited: bool) -> bool {
     windows && adapter == "lldb-dap" && !inherited && !env.iter().any(|(k, _)| k.eq_ignore_ascii_case(LLDB_SERVER))
 }
@@ -829,7 +829,12 @@ async fn spawn_adapter(
     // one `kill(-pgid)`. On Windows the same coverage comes from the session's job object.
     ide_core::process::own_group(cmd.as_std_mut());
     // From LLVM 23 lldb on Windows works through lldb-server, whose detach ends the attached program (0xC0000354).
-    if disables_lldb_server(&spec.adapter, cfg!(windows), &spec.env, std::env::var_os(LLDB_SERVER).is_some()) {
+    if disables_lldb_server(
+        &spec.adapter,
+        cfg!(windows),
+        &spec.env,
+        ide_core::process::host_var_os_in(&spec.cwd, LLDB_SERVER).is_some(),
+    ) {
         cmd.env(LLDB_SERVER, "0");
     }
     cmd.args(args)
