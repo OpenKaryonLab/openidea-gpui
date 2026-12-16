@@ -15,6 +15,14 @@ fn dist(site: &Path, folder: &str, name: &str, files: &[&str]) {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("METADATA"), format!("Metadata-Version: 2.1\nName: {name}\nVersion: 1\n")).unwrap();
     std::fs::write(dir.join("RECORD"), files.iter().map(|f| format!("{f},,\n")).collect::<String>()).unwrap();
+    // Python 3.12 leaves the files of RECORD that are missing out of the distribution's file list.
+    for file in files {
+        let path = site.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        if !path.exists() {
+            std::fs::write(path, "").unwrap();
+        }
+    }
 }
 
 #[test]
@@ -32,32 +40,60 @@ fn names_map_to_installed_distributions() {
     let site = PathBuf::from(String::from_utf8(site.stdout).unwrap().trim());
     dist(&site, "Requests-2.0.dist-info", "Requests", &["requests/__init__.py"]);
     dist(&site, "PyYAML-6.dist-info", "PyYAML", &["yaml/__init__.py", "PyYAML-6.dist-info/METADATA"]);
-    dist(&site, "google_x-1.dist-info", "google-x", &["google/x.py"]);
-    dist(&site, "google_y-1.dist-info", "google-y", &["google/y.py"]);
-    dist(&site, "single-1.dist-info", "single_file", &["onefile.py", "../../bin/tool"]);
+    dist(&site, "google_x-1.dist-info", "google-x", &["google/shared/__init__.py", "google/x.py"]);
+    dist(&site, "google_y-1.dist-info", "google-y", &["google/shared/__init__.py"]);
+    dist(&site, "single-1.dist-info", "single_file", &["onefile.py", "../bin/tool"]);
     dist(&site, "gcs-1.dist-info", "google-cloud-storage", &["google/cloud/storage/__init__.py"]);
-    dist(&site, "pb-1.dist-info", "protobuf", &["google/protobuf/message.py"]);
+    dist(&site, "pb-1.dist-info", "protobuf", &["google/protobuf/message.py", "google/protobuf/__init__.py"]);
+    dist(&site, "cv-1.dist-info", "opencv-python", &["cv2/__init__.py", "cv2/cv2.abi3.so"]);
     dist(&site, "loc-1.dist-info", "localdist", &["localmod.py"]);
     std::fs::write(site.join("loc-1.dist-info/direct_url.json"), "{\"url\": \"file:///src/localdist\"}").unwrap();
-    let names: Vec<String> =
-        ["os.path", "json", "requests.adapters", "yaml", "google", "onefile", "missing", "localmod"]
-            .map(String::from)
-            .to_vec();
-    let namespaced = ["google.cloud.storage", "google.protobuf.message"].map(String::from).to_vec();
+    let names: Vec<String> = [
+        "os.path",
+        "json",
+        "requests.adapters",
+        "yaml",
+        "onefile",
+        "missing",
+        "localmod",
+        "cv2.imread",
+        "cv2.imshow",
+        "google",
+        "google.shared.thing",
+        "google.cloud.storage.Client",
+        "google.protobuf.message",
+        "google.cloud.bigquery.Client",
+        "google.cloud.bigquery.Table",
+    ]
+    .map(String::from)
+    .to_vec();
     let found = import_metadata(&python, &names, &CancellationToken::new()).unwrap();
-    assert_eq!(found.stdlib, ["json", "os.path"]);
-    let dists = |name: &str| found.distributions.get(name).cloned();
-    assert_eq!(dists("requests.adapters"), Some(vec!["Requests".to_owned()]));
-    assert_eq!(dists("yaml"), Some(vec!["PyYAML".to_owned()]));
-    assert_eq!(dists("google").map(|d| d.len()), Some(4));
-    assert_eq!(dists("localmod"), Some(vec!["localdist".to_owned()]));
+    let mut stdlib = found.stdlib.clone();
+    stdlib.sort();
+    assert_eq!(stdlib, ["json", "os.path"]);
+    let dists = |module: &str| found.distributions.get(module).cloned();
+    let owned = |names: &[&str]| Some(names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>());
+    assert_eq!(dists("requests"), owned(&["Requests"]));
+    assert_eq!(dists("yaml"), owned(&["PyYAML"]));
+    assert_eq!(dists("localmod"), owned(&["localdist"]));
+    assert_eq!(dists("onefile"), owned(&["single_file"]));
     assert_eq!(found.direct.get("localdist").map(String::as_str), Some("file:///src/localdist"));
-    let found = import_metadata(&python, &namespaced, &CancellationToken::new()).unwrap();
-    let alone = |name: &str| found.distributions.get(name).cloned();
-    assert_eq!(alone("google.cloud.storage"), Some(vec!["google-cloud-storage".to_owned()]));
-    assert_eq!(alone("google.protobuf.message"), Some(vec!["protobuf".to_owned()]));
-    assert_eq!(dists("onefile"), Some(vec!["single_file".to_owned()]));
-    assert_eq!(dists("missing"), None);
+    // The symbols of one module are one module.
+    assert_eq!(dists("cv2"), owned(&["opencv-python"]));
+    assert_eq!((found.module("cv2.imread"), found.module("cv2.imshow")), ("cv2", "cv2"));
+    // A namespace is told apart by the module a distribution ships.
+    assert_eq!(dists("google.shared"), owned(&["google-x", "google-y"]));
+    assert_eq!(found.module("google.shared.thing"), "google.shared");
+    assert_eq!(dists("google.cloud.storage"), owned(&["google-cloud-storage"]));
+    assert_eq!(dists("google.protobuf"), owned(&["protobuf"]));
+    assert_eq!(found.module("google.protobuf.message"), "google.protobuf");
+    // Nothing ships it: not resolved, once per module.
+    assert_eq!(found.module("google.cloud.bigquery.Client"), "google.cloud.bigquery");
+    assert_eq!(found.module("google.cloud.bigquery.Table"), "google.cloud.bigquery");
+    assert_eq!(dists("google.cloud.bigquery"), None);
+    assert_eq!(dists("google"), None);
+    assert_eq!(found.module("google"), "google");
+    assert_eq!((found.module("missing"), dists("missing")), ("missing", None));
     let cancel = CancellationToken::new();
     cancel.cancel();
     assert!(import_metadata(&python, &names, &cancel).is_err());

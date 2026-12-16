@@ -23,37 +23,58 @@ impl Syntax {
     }
 }
 
-fn visit(node: Node, text: &str, names: &mut Vec<String>) {
-    match node.kind() {
-        "import_statement" => {
-            let mut cursor = node.walk();
-            for item in node.children_by_field_name("name", &mut cursor) {
-                let name = if item.kind() == "aliased_import" { item.child_by_field_name("name") } else { Some(item) };
-                names.extend(name.and_then(|n| dotted(n, text)));
+fn visit(root: Node, text: &str, names: &mut Vec<String>) {
+    let mut cursor = root.walk();
+    'walk: loop {
+        let node = cursor.node();
+        let nested = match node.kind() {
+            "import_statement" => {
+                imported(node, text, names);
+                false
             }
-            return;
+            "import_from_statement" => {
+                imported_from(node, text, names);
+                false
+            }
+            _ => true,
+        };
+        if nested && cursor.goto_first_child() {
+            continue;
         }
-        "import_from_statement" => {
-            let Some(module) = node.child_by_field_name("module_name").and_then(|n| dotted(n, text)) else { return };
-            let mut cursor = node.walk();
-            let mut any = false;
-            for item in node.children_by_field_name("name", &mut cursor) {
-                let name = if item.kind() == "aliased_import" { item.child_by_field_name("name") } else { Some(item) };
-                if let Some(name) = name.and_then(|n| dotted(n, text)) {
-                    names.push(format!("{module}.{name}"));
-                    any = true;
-                }
+        loop {
+            if cursor.goto_next_sibling() {
+                continue 'walk;
             }
-            if !any {
-                names.push(module);
+            if !cursor.goto_parent() {
+                return;
             }
-            return;
         }
-        _ => {}
     }
+}
+
+fn imported_name(item: Node<'_>) -> Option<Node<'_>> {
+    if item.kind() == "aliased_import" { item.child_by_field_name("name") } else { Some(item) }
+}
+
+fn imported(node: Node, text: &str, names: &mut Vec<String>) {
     let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        visit(child, text, names);
+    for item in node.children_by_field_name("name", &mut cursor) {
+        names.extend(imported_name(item).and_then(|n| dotted(n, text)));
+    }
+}
+
+fn imported_from(node: Node, text: &str, names: &mut Vec<String>) {
+    let Some(module) = node.child_by_field_name("module_name").and_then(|n| dotted(n, text)) else { return };
+    let mut cursor = node.walk();
+    let mut any = false;
+    for item in node.children_by_field_name("name", &mut cursor) {
+        if let Some(name) = imported_name(item).and_then(|n| dotted(n, text)) {
+            names.push(format!("{module}.{name}"));
+            any = true;
+        }
+    }
+    if !any {
+        names.push(module);
     }
 }
 

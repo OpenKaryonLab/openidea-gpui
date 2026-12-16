@@ -1,7 +1,7 @@
 //! Python environments: creating virtualenvs and managing packages with pip
 //! (or `uv pip` for environments created by uv, which ship without pip).
 
-use crate::exec::{query_in, query_in_cancellable, stream, which};
+use crate::exec::{query_in, query_in_cancellable, query_in_cancellable_input, stream, which};
 use crate::{Sdk, bin_dir, exe, venv_of};
 use ide_core::{CancellationToken, IdeError, IdeResult};
 use serde::{Deserialize, Serialize};
@@ -905,12 +905,14 @@ pub fn unsatisfied_requirements(
     Ok(result)
 }
 
-/// Run by the interpreter with `-I`: of the dotted import names in `argv[1]` (a JSON list) it prints which are
-/// standard library, for the others the installed distributions that provide them (a namespace package such as
-/// `google` is narrowed by the files of each distribution), and the URL of those installed from a path or URL.
+/// Run by the interpreter with `-I`: of the dotted import names read as JSON from stdin it prints which are
+/// standard library, the module each of the others belongs to (`cv2.imread` is in `cv2`), the installed
+/// distributions that ship that module, and the URL of those installed from a path or URL. A top package that no
+/// distribution ships as a module is a namespace (`google`): it is narrowed by the files of each distribution, and
+/// a name no distribution has a module for is not resolved.
 const IMPORT_METADATA: &str = r#"
 import json, os, re, sys
-names = json.loads(sys.argv[1])
+names = json.loads(sys.stdin.buffer.read().decode("utf-8"))
 norm = lambda n: re.sub(r"[-_.]+", "-", n).lower()
 stdlib = set(getattr(sys, "stdlib_module_names", ()))
 if not stdlib:
@@ -928,9 +930,23 @@ if not stdlib:
 from importlib import metadata
 found = {}
 objects = {}
+mods = {}
 def add(top, dist):
     if top and dist:
         found.setdefault(top, {}).setdefault(norm(dist), dist)
+def modules(files):
+    out = set()
+    for f in files:
+        p = f.as_posix()
+        d, _, base = p.rpartition("/")
+        dotted = d.replace("/", ".")
+        if base == "__init__.py" or base.startswith("__init__.") and p.endswith((".so", ".pyd")):
+            out.add(dotted)
+        elif p.endswith(".py"):
+            out.add((dotted + "." if d else "") + base[:-3])
+        elif p.endswith((".so", ".pyd")):
+            out.add((dotted + "." if d else "") + base.split(".")[0])
+    return out
 try:
     for top, dists in metadata.packages_distributions().items():
         for dist in dists:
@@ -947,10 +963,12 @@ if sys.prefix == getattr(sys, "base_prefix", sys.prefix):
 for d in found_dists:
     try:
         name = d.metadata["Name"]
+        files = list(d.files or ())
         objects.setdefault(norm(name), d)
+        mods.setdefault(norm(name), modules(files) if files else None)
         tops = [t.split("/")[0] for t in (d.read_text("top_level.txt") or "").split()]
         if not tops:
-            for f in d.files or ():
+            for f in files:
                 parts = f.parts
                 if not parts or parts[0] in ("..", "__pycache__") or parts[0].endswith((".dist-info", ".egg-info", ".data")):
                     continue
@@ -959,33 +977,31 @@ for d in found_dists:
             add(top, name)
     except Exception:
         continue
-def provides(dist, prefix):
-    try:
-        for f in objects[norm(dist)].files or ():
-            p = f.as_posix()
-            if p.startswith(prefix + "/") or p.startswith(prefix + "."):
-                return True
-    except Exception:
-        pass
-    return False
+def ships(dist, module):
+    known = mods.get(norm(dist))
+    return known is None or module in known
 def resolve(name):
     parts = name.split(".")
     cands = found.get(parts[0], {})
-    if len(cands) < 2:
-        return sorted(cands.values())
-    for n in range(len(parts), 0, -1):
-        hit = [v for v in cands.values() if provides(v, "/".join(parts[:n]))]
+    regular = [v for v in cands.values() if ships(v, parts[0])]
+    if regular:
+        return parts[0], sorted(regular)
+    for n in range(2, len(parts) + 1):
+        module = ".".join(parts[:n])
+        hit = [v for v in cands.values() if ships(v, module)]
         if hit:
-            return sorted(hit)
-    return sorted(cands.values())
-out = {"stdlib": [], "dists": {}, "direct": {}}
+            return module, sorted(hit)
+    return ".".join(parts[:3 if cands else 1]), []
+out = {"stdlib": [], "modules": {}, "dists": {}, "direct": {}}
 for n in names:
     if n.split(".")[0] in stdlib:
         out["stdlib"].append(n)
         continue
-    dists = resolve(n)
-    if dists:
-        out["dists"][n] = dists
+    module, hit = resolve(n)
+    out["modules"][n] = module
+    if hit:
+        out["dists"][module] = hit
+for dists in out["dists"].values():
     for dist in dists:
         try:
             raw = objects[norm(dist)].read_text("direct_url.json")
@@ -1000,7 +1016,10 @@ print(json.dumps(out))
 pub struct ImportMetadata {
     /// The asked names that belong to the standard library.
     pub stdlib: Vec<String>,
-    /// For the others that an installed distribution provides, the distributions.
+    /// For each of the others, the module it is in: `cv2` for `cv2.imread`, the namespace module that no
+    /// distribution has when it is not installed.
+    pub modules: std::collections::BTreeMap<String, String>,
+    /// For the modules that installed distributions ship, the distributions.
     #[serde(rename = "dists")]
     pub distributions: std::collections::BTreeMap<String, Vec<String>>,
     /// The distributions among those installed from a local path or a URL (`direct_url.json`), with that URL.
@@ -1008,16 +1027,23 @@ pub struct ImportMetadata {
     pub direct: std::collections::BTreeMap<String, String>,
 }
 
+impl ImportMetadata {
+    /// The module the import `name` is in.
+    pub fn module<'a>(&'a self, name: &'a str) -> &'a str {
+        self.modules.get(name).map_or(name, String::as_str)
+    }
+}
+
 /// Which of the dotted import names `python` has in its standard library, and which installed distributions
 /// provide the others. Runs the interpreter (isolated mode), so only for a trusted project.
 pub fn import_metadata(python: &Path, names: &[String], cancel: &CancellationToken) -> IdeResult<ImportMetadata> {
-    let list = serde_json::to_string(names).map_err(|e| IdeError::internal(e.to_string()))?;
+    let list = serde_json::to_vec(names).map_err(|e| IdeError::internal(e.to_string()))?;
     let dir = neutral_dir().ok_or_else(|| IdeError::internal("no temporary directory"))?;
-    let out = query_in_cancellable(
+    let out = query_in_cancellable_input(
         python,
-        &["-I", "-c", IMPORT_METADATA, &list],
+        &["-I", "-c", IMPORT_METADATA],
         dir.path(),
-        &[],
+        list,
         Duration::from_secs(30),
         cancel,
     );

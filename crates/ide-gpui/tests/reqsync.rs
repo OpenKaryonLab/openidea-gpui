@@ -15,6 +15,12 @@ fn dist(site: &Path, folder: &str, name: &str, files: &[&str]) {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("METADATA"), format!("Metadata-Version: 2.1\nName: {name}\nVersion: 1\n")).unwrap();
     std::fs::write(dir.join("RECORD"), files.iter().map(|f| format!("{f},,\n")).collect::<String>()).unwrap();
+    // Python 3.12 leaves the files of RECORD that are missing out of the distribution's file list.
+    for file in files {
+        let path = site.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "").unwrap();
+    }
 }
 
 /// The project's `.venv` with a few distributions installed; `false` when there is no python3 to make it.
@@ -32,8 +38,8 @@ fn environment(project: &Path) -> bool {
     let site = PathBuf::from(String::from_utf8(site.stdout).unwrap().trim());
     dist(&site, "Requests-2.dist-info", "Requests", &["requests/__init__.py"]);
     dist(&site, "PyYAML-6.dist-info", "PyYAML", &["yaml/__init__.py"]);
-    dist(&site, "google_x-1.dist-info", "google-x", &["google/x.py"]);
-    dist(&site, "google_y-1.dist-info", "google-y", &["google/y.py"]);
+    dist(&site, "google_x-1.dist-info", "google-x", &["google/protobuf/__init__.py", "google/x.py"]);
+    dist(&site, "google_y-1.dist-info", "google-y", &["google/protobuf/__init__.py"]);
     true
 }
 
@@ -51,7 +57,8 @@ fn sync_requirements_chooses_applies_cancels_and_finds_nothing_more(cx: &mut Tes
         ("requirements.txt", b"# pins\nflask==2.0\n"),
         (
             "app.py",
-            b"import os\nimport requests\nimport helper\nimport flask\nfrom google import protobuf\nimport yaml\n",
+            b"import os\nimport requests\nimport helper\nimport flask\nfrom google import protobuf\nimport yaml\n\
+              from google.cloud import storage\n",
         ),
         ("helper.py", b"import json\n"),
     ];
@@ -73,6 +80,7 @@ fn sync_requirements_chooses_applies_cancels_and_finds_nothing_more(cx: &mut Tes
     assert_eq!(added, ["PyYAML", "Requests"], "{plan:?}");
     assert_eq!(plan.picks.len(), 1);
     assert_eq!(plan.picks[0].import, "google.protobuf");
+    assert_eq!(plan.unresolved, ["google.cloud.storage"]);
     rig.cx.simulate_keystrokes("escape");
     assert!(rig.ws.read_with(&rig.cx, |w, _| w.deploy_dialog::<SyncDialog>().is_none()));
     rig.cx.run_until_parked();
@@ -165,6 +173,65 @@ fn an_unsaved_requirements_buffer_is_scanned_and_apply_can_be_undone(cx: &mut Te
     let v = view.clone();
     rig.until("the names in the buffer", |cx| v.read_with(cx, |v, cx| v.text(cx).contains("Requests")));
     assert_eq!(view.read_with(&rig.cx, |v, cx| v.text(cx)), format!("{before}Requests\n"));
+    // Undo goes to the host only once the editor has seen the host announce the edit.
+    let v = view.clone();
+    rig.until("the host to announce it", move |cx| v.read_with(cx, |v, _| v.refactoring()));
+    state.update_in(&mut rig.cx, |s, window, cx| s.focus(window, cx));
     rig.cx.simulate_keystrokes(common::UNDO);
-    assert!(!view.read_with(&rig.cx, |v, cx| v.text(cx)).contains("Requests"));
+    let v = view.clone();
+    let want = before.clone();
+    rig.until("the host's undo", move |cx| v.read_with(cx, |v, cx| v.text(cx) == want));
+    assert_eq!(view.read_with(&rig.cx, |v, cx| v.text(cx)), before);
+}
+
+/// Space toggles the focused checkbox; Enter on a focused control does not apply; closing returns the focus.
+#[gpui_kit::test]
+fn the_keyboard_toggles_checkboxes_never_applies_from_a_control_and_focus_returns(cx: &mut TestAppContext) {
+    use gpui_kit::{Focusable as _, KeyDownEvent, KeyUpEvent, Keystroke};
+    let files: &[(&str, &[u8])] = &[("requirements.txt", b"flask\n"), ("app.py", b"import requests\nimport flask\n")];
+    let mut ready = true;
+    let mut rig = rig_prepared(cx, files, false, |project| ready = environment(project));
+    if !ready {
+        return common::skipped("python3 with venv is not installed");
+    }
+    rig.trust();
+    let path = rig.project().join("requirements.txt");
+    let f = path.clone();
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(f, None, window, cx)));
+    let ws = rig.ws.clone();
+    let want = path.clone();
+    rig.until("the file", |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some_and(|v| v.read(cx).path == want)));
+    let view = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+    let editor = view.read_with(&rig.cx, |v, cx| v.state.read(cx).focus_handle(cx));
+    rig.cx.update(|window, cx| window.focus(&editor, cx));
+
+    let key = |rig: &mut common::Rig, name: &'static str| {
+        let keystroke = Keystroke::parse(name).unwrap();
+        rig.cx.simulate_event(KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        rig.cx.simulate_event(KeyUpEvent { keystroke });
+    };
+    let dialog = open_dialog(&mut rig, &path);
+    let d = dialog.clone();
+    rig.until("the proposal", |cx| d.read_with(cx, |d, _| d.plan().is_some()));
+    let ticked = |rig: &mut common::Rig| dialog.read_with(&rig.cx, |d, _| d.plan().unwrap().additions[0].on);
+    assert!(ticked(&mut rig));
+    rig.cx.update(|window, cx| window.focus_next(cx));
+
+    key(&mut rig, "space");
+    assert!(!ticked(&mut rig), "Space unticks the focused checkbox");
+    key(&mut rig, "space");
+    assert!(ticked(&mut rig));
+
+    key(&mut rig, "enter");
+    rig.cx.run_until_parked();
+    assert!(rig.ws.read_with(&rig.cx, |w, _| w.deploy_dialog::<SyncDialog>().is_some()), "Enter on a control applied");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "flask\n");
+
+    rig.cx.simulate_keystrokes("escape");
+    assert!(rig.ws.read_with(&rig.cx, |w, _| w.deploy_dialog::<SyncDialog>().is_none()));
+    assert!(rig.cx.update(|window, _| editor.is_focused(window)), "the focus went back to the editor");
 }

@@ -39,6 +39,8 @@ pub struct Pick {
     pub candidates: Vec<String>,
     pub chosen: Option<usize>,
     pub on: bool,
+    /// Another requirements file that declares a candidate: the row starts unticked.
+    pub declared_in: Option<String>,
 }
 
 /// What the dialog proposes and what the user kept of it.
@@ -66,7 +68,13 @@ impl Plan {
             picks: found
                 .choices
                 .iter()
-                .map(|c| Pick { import: c.import.clone(), candidates: c.candidates.clone(), chosen: None, on: true })
+                .map(|c| Pick {
+                    import: c.import.clone(),
+                    candidates: c.candidates.clone(),
+                    chosen: None,
+                    on: c.declared_in.is_none(),
+                    declared_in: c.declared_in.clone(),
+                })
                 .collect(),
             manual: found.manual.iter().map(addition).collect(),
             unresolved: found.unresolved.clone(),
@@ -266,6 +274,15 @@ impl Render for SyncDialog {
                                     }),
                             )
                             .children(chips)
+                            .when_some(pick.declared_in.clone(), |d, file| {
+                                d.child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(p.fg_secondary)
+                                        .child(format!("(declared in {file})")),
+                                )
+                            })
                             .into_any_element(),
                     );
                 }
@@ -463,6 +480,7 @@ mod tests {
             choices: vec![SyncChoice {
                 import: "google".into(),
                 candidates: vec!["google-x".into(), "google-y".into()],
+                declared_in: None,
             }],
             manual: Vec::new(),
             scanned: 3,
@@ -512,6 +530,15 @@ mod tests {
         let plan = Plan::new(&data);
         assert!(!plan.additions[0].on && plan.additions[1].on);
         assert_eq!(plan.additions[0].declared_in.as_deref(), Some("requirements-dev.txt"));
+    }
+
+    #[test]
+    fn a_choice_with_a_candidate_another_file_declares_starts_unticked() {
+        let mut data = found();
+        data.choices[0].declared_in = Some("requirements-dev.txt".into());
+        let plan = Plan::new(&data);
+        assert!(!plan.picks[0].on && plan.ready());
+        assert_eq!(plan.picks[0].declared_in.as_deref(), Some("requirements-dev.txt"));
     }
 
     #[test]

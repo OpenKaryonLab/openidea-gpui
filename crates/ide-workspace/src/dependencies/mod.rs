@@ -102,8 +102,12 @@ pub struct SyncAddition {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncChoice {
+    /// The module that several distributions ship.
     pub import: String,
     pub candidates: Vec<String>,
+    /// Another requirements file of the folder that declares one of the candidates.
+    #[specta(optional)]
+    pub declared_in: Option<String>,
 }
 
 /// What a requirements file lacks for the imports of its folder's Python files.

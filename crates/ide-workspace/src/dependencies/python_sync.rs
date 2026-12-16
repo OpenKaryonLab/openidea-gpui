@@ -24,13 +24,22 @@ pub fn normalize(name: &str) -> String {
     out
 }
 
+/// A requirements line without its trailing comment (`#` at the start or after whitespace).
+fn uncommented(line: &str) -> &str {
+    let line = line.trim();
+    let cut = if line.starts_with('#') {
+        0
+    } else {
+        [" #", "\t#"].iter().filter_map(|m| line.find(m)).min().unwrap_or(line.len())
+    };
+    line[..cut].trim_end()
+}
+
 /// The files `-r` / `--requirement` lines include (`-c` constraints declare nothing).
 fn includes(text: &str) -> Vec<String> {
     text.lines()
         .filter_map(|line| {
-            let line = line.trim();
-            let cut = [" #", "\t#"].iter().filter_map(|m| line.find(m)).min().unwrap_or(line.len());
-            let line = line[..cut].trim_end();
+            let line = uncommented(line);
             let rest = ["--requirement", "-r"].iter().find_map(|flag| line.strip_prefix(flag))?;
             let rest = rest.strip_prefix('=').unwrap_or(rest).trim();
             (!rest.is_empty() && !rest.contains("://")).then(|| rest.to_owned())
@@ -53,19 +62,50 @@ pub struct Declared {
 /// fragment, trailing slash or `.git`.
 pub fn direct_key(target: &str) -> String {
     let t = target.trim().split('#').next().unwrap_or_default();
+    let decoded;
+    let t = if t.contains("://") {
+        decoded = percent_decode(t);
+        decoded.as_str()
+    } else {
+        t
+    };
     let t = t.strip_prefix("file://").map_or(t, |p| p.strip_prefix("localhost").unwrap_or(p));
     let t = match t.split_once('+') {
         Some(("git" | "hg" | "svn" | "bzr", rest)) => rest,
         _ => t,
     };
     let mut t = t;
-    if t.contains("://")
-        && let Some(at) = t.rfind('@')
-        && t.rfind('/').is_some_and(|slash| at > slash)
+    // The revision (a branch may hold slashes) follows the first `@` of the path, not the one of `git@host`.
+    if let Some((scheme, rest)) = t.split_once("://")
+        && let Some(slash) = rest.find('/')
+        && let Some(at) = rest[slash..].find('@')
     {
-        t = &t[..at];
+        t = &t[..scheme.len() + 3 + slash + at];
     }
     t.trim_end_matches('/').trim_end_matches(".git").to_owned()
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = bytes
+            .get(i + 1..i + 3)
+            .and_then(|h| std::str::from_utf8(h).ok())
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        match (bytes[i], hex) {
+            (b'%', Some(byte)) => {
+                out.push(byte);
+                i += 3;
+            }
+            (byte, _) => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// The distribution a wheel or sdist file name belongs to.
@@ -121,9 +161,7 @@ pub fn declared(file: &Path, text: &str, read: &dyn Fn(&Path) -> Option<String>)
         }
         let dir = file.parent().unwrap_or(Path::new(""));
         out.names.extend(python::requirements("requirements.txt", text).iter().map(|d| normalize(&d.package)));
-        out.hashes |= text
-            .lines()
-            .any(|l| !l.trim_start().starts_with('#') && (l.contains("--hash") || l.contains("--require-hashes")));
+        out.hashes |= text.lines().map(uncommented).any(|l| l.contains("--hash") || l.contains("--require-hashes"));
         for target in targets(text) {
             let (base, fragment) = target.split_once('#').unwrap_or((&target, ""));
             for part in fragment.split('&') {
@@ -137,6 +175,7 @@ pub fn declared(file: &Path, text: &str, read: &dyn Fn(&Path) -> Option<String>)
             if base.contains("://") {
                 out.refs.insert(direct_key(base));
             } else {
+                let base = base.strip_suffix(']').and_then(|b| b.rfind('[').map(|i| &b[..i])).unwrap_or(base);
                 let path: PathBuf = dir.join(base).components().collect();
                 out.refs.insert(direct_key(&dunce::canonicalize(&path).unwrap_or(path).to_string_lossy()));
             }
@@ -163,9 +202,10 @@ pub struct Classified {
     pub unresolved: Vec<String>,
 }
 
-/// What the imports need, given `dists` (import name → installed distributions providing it), the names
-/// `declared` and the normalised names of the distributions installed `direct`ly. Imports whose requirement is
-/// declared are covered.
+/// What the imports need, given `dists` (module → installed distributions that ship it), the names `declared`
+/// and the normalised names of the distributions installed `direct`ly. `imports` are modules, each once. A module
+/// is covered when a dotted prefix of it or one of its distributions is declared; a distribution installed from a
+/// path or URL is never a choice, and a module that only such ones ship is left to add by hand.
 pub fn classify(
     imports: &[String],
     dists: &BTreeMap<String, Vec<String>>,
@@ -177,7 +217,9 @@ pub fn classify(
     let mut manual: BTreeMap<String, SyncAddition> = BTreeMap::new();
     for import in imports {
         let candidates = dists.get(import).map(Vec::as_slice).unwrap_or_default();
-        if declared.contains(&normalize(import)) || candidates.iter().any(|c| declared.contains(&normalize(c))) {
+        let parts: Vec<&str> = import.split('.').collect();
+        let named = (1..=parts.len()).any(|n| declared.contains(&normalize(&parts[..n].join("."))));
+        if named || candidates.iter().any(|c| declared.contains(&normalize(c))) {
             continue;
         }
         let add = |map: &mut BTreeMap<String, SyncAddition>, one: &String| {
@@ -186,11 +228,17 @@ pub fn classify(
                 .imports
                 .push(import.clone())
         };
-        match candidates {
-            [] => found.unresolved.push(import.clone()),
-            [one] if direct.contains(&normalize(one)) => add(&mut manual, one),
+        let (local, plain): (Vec<&String>, Vec<&String>) =
+            candidates.iter().partition(|c| direct.contains(&normalize(c)));
+        match plain.as_slice() {
+            [] if local.is_empty() => found.unresolved.push(import.clone()),
+            [] => local.into_iter().for_each(|one| add(&mut manual, one)),
             [one] => add(&mut additions, one),
-            many => found.choices.push(SyncChoice { import: import.clone(), candidates: many.to_vec() }),
+            many => found.choices.push(SyncChoice {
+                import: import.clone(),
+                candidates: many.iter().map(|c| (*c).clone()).collect(),
+                declared_in: None,
+            }),
         }
     }
     found.additions = additions.into_values().collect();
@@ -293,6 +341,48 @@ mod tests {
         assert!(found.refs.contains("/p/local/pkg"));
         assert_eq!(direct_key("file:///p/local/pkg/"), "/p/local/pkg");
         assert_eq!(direct_key("git+https://github.com/org/Tool.git@v1#egg=x"), "https://github.com/org/Tool");
+    }
+
+    #[test]
+    fn sources_lose_extras_revisions_and_percent_encoding() {
+        let text = "-e ./libs/foo[extra]\n-e git+https://github.com/org/Tool.git@feature/x-1#egg=tool\n\
+            lib @ file:///src/my%20lib\n";
+        let found = declared(Path::new("/p/requirements.txt"), text, &files(&[]));
+        assert!(found.refs.contains("/p/libs/foo"), "{:?}", found.refs);
+        assert!(found.refs.contains("https://github.com/org/Tool"), "{:?}", found.refs);
+        assert!(found.refs.contains("/src/my lib"), "{:?}", found.refs);
+        assert_eq!(direct_key("file:///src/my%20lib"), direct_key("file:///src/my lib"));
+    }
+
+    #[test]
+    fn a_prefix_of_the_module_that_is_declared_covers_it() {
+        let found = classify(&["flask.Flask".to_owned()], &BTreeMap::new(), &set(&["flask"]), &BTreeSet::new());
+        assert_eq!(found, Classified::default());
+        let found = classify(
+            &["google.cloud.storage".to_owned()],
+            &BTreeMap::new(),
+            &set(&["google-cloud-storage"]),
+            &set(&[]),
+        );
+        assert_eq!(found, Classified::default());
+    }
+
+    #[test]
+    fn a_distribution_installed_from_a_path_is_never_a_choice() {
+        let map =
+            dists(&[("m", &["a-local", "b-plain", "c-plain"]), ("n", &["a-local", "b-plain"]), ("o", &["a-local"])]);
+        let imports = ["m", "n", "o"].map(String::from).to_vec();
+        let found = classify(&imports, &map, &set(&[]), &set(&["a-local"]));
+        assert_eq!(found.choices.len(), 1);
+        assert_eq!(found.choices[0].candidates, ["b-plain", "c-plain"]);
+        let added: Vec<&str> = found.additions.iter().map(|a| a.package.as_str()).collect();
+        assert_eq!(added, ["b-plain"]);
+        assert_eq!(found.manual.len(), 1);
+        assert_eq!(
+            (found.manual[0].package.as_str(), found.manual[0].imports.as_slice()),
+            ("a-local", ["o".to_owned()].as_slice())
+        );
+        assert!(found.unresolved.is_empty());
     }
 
     fn dists(list: &[(&str, &[&str])]) -> BTreeMap<String, Vec<String>> {

@@ -581,7 +581,9 @@ fn scanned_imports(
         let near = path.parent().map(|d| {
             let known = beside.lock().get(d).cloned();
             known.unwrap_or_else(|| {
-                let names = local_names(&[d.to_path_buf()]);
+                // A package imports its siblings by their package name, not by the bare module name.
+                let names =
+                    if d.join("__init__.py").is_file() { Locals::default() } else { local_names(&[d.to_path_buf()]) };
                 beside.lock().insert(d.to_path_buf(), names.clone());
                 names
             })
@@ -661,14 +663,16 @@ pub async fn python_requirements_sync(
             if !names.is_empty() {
                 found = ide_sdk::python::import_metadata(&python, &names, &cancel)?;
             }
-            let rest: Vec<String> = names
-                .into_iter()
-                .filter(|n| !found.stdlib.contains(n))
+            let rest: BTreeSet<String> = names
+                .iter()
+                .filter(|n| !found.stdlib.contains(*n))
                 .filter(|n| {
                     let maybe_local = namespace.contains(top(n)) || scan.namespaced.contains(top(n));
-                    !maybe_local || found.distributions.contains_key(n)
+                    !maybe_local || found.distributions.contains_key(found.module(n))
                 })
+                .map(|n| found.module(n).to_owned())
                 .collect();
+            let rest: Vec<String> = rest.into_iter().collect();
             // Installed from a path or URL: the project's own editable install is not listed; the others are
             // covered by a requirement that names their source.
             let mut direct = BTreeSet::new();
@@ -700,10 +704,18 @@ pub async fn python_requirements_sync(
                     Some((name, python_sync::declared(&other, &text, &|p| included_text(&project.documents, p)).names))
                 })
                 .collect();
+            let declared_in = |packages: &[&str]| {
+                siblings
+                    .iter()
+                    .find(|(_, names)| packages.iter().any(|p| names.contains(&python_sync::normalize(p))))
+                    .map(|(n, _)| n.clone())
+            };
             for addition in &mut found_sync.additions {
-                let package = python_sync::normalize(&addition.package);
-                addition.declared_in =
-                    siblings.iter().find(|(_, names)| names.contains(&package)).map(|(n, _)| n.clone());
+                addition.declared_in = declared_in(&[&addition.package]);
+            }
+            for choice in &mut found_sync.choices {
+                let all: Vec<&str> = choice.candidates.iter().map(String::as_str).collect();
+                choice.declared_in = declared_in(&all);
             }
             Ok(RequirementsSync {
                 python: python.into(),
@@ -911,6 +923,12 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("METADATA"), format!("Metadata-Version: 2.1\nName: {name}\nVersion: 1\n")).unwrap();
         std::fs::write(dir.join("RECORD"), files.iter().map(|f| format!("{f},,\n")).collect::<String>()).unwrap();
+        // Python 3.12 leaves the files of RECORD that are missing out of the distribution's file list.
+        for file in files {
+            let path = site.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -941,8 +959,8 @@ mod tests {
         let site = PathBuf::from(String::from_utf8(site.stdout).unwrap().trim());
         write_dist(&site, "Requests-2.dist-info", "Requests", &["requests/__init__.py"]);
         write_dist(&site, "PyYAML-6.dist-info", "PyYAML", &["yaml/__init__.py"]);
-        write_dist(&site, "google_x-1.dist-info", "google-x", &["google/x.py"]);
-        write_dist(&site, "google_y-1.dist-info", "google-y", &["google/y.py"]);
+        write_dist(&site, "google_x-1.dist-info", "google-x", &["google/protobuf/__init__.py", "google/x.py"]);
+        write_dist(&site, "google_y-1.dist-info", "google-y", &["google/protobuf/__init__.py"]);
         write_dist(&site, "Alembic-1.dist-info", "Alembic", &["alembic/__init__.py"]);
         write_dist(&site, "localdist-1.dist-info", "localdist", &["localmod.py"]);
         std::fs::write(
@@ -955,10 +973,12 @@ mod tests {
         std::fs::write(&path, original).unwrap();
         std::fs::write(root.join("base.txt"), "numpy>=1  # core\n").unwrap();
         let app = "import os\nimport requests\nimport helper\nimport flask\nimport numpy\nfrom google import protobuf\n\
-                   import vanished\nfrom . import sibling\n\ndef f():\n    import yaml\n";
+                   import vanished\nfrom . import sibling\nfrom google.cloud import storage\n\ndef f():\n    import yaml\n";
         std::fs::write(root.join("app.py"), app).unwrap();
         std::fs::write(root.join("helper.py"), "import json\n").unwrap();
         std::fs::write(root.join("pkg/__init__.py"), "import pkgdep\n").unwrap();
+        std::fs::write(root.join("pkg/celery.py"), "from celery import Celery\n").unwrap();
+        std::fs::write(root.join("requirements-dev.txt"), "google-y\n").unwrap();
         std::fs::write(root.join("alembic/env.py"), "from alembic import context\n").unwrap();
         std::fs::write(root.join("scripts/run.py"), "import util\nimport localmod\n").unwrap();
         std::fs::write(root.join("scripts/util.py"), "").unwrap();
@@ -976,17 +996,15 @@ mod tests {
             .iter()
             .map(|a| (a.package.as_str(), a.imports.iter().map(String::as_str).collect()))
             .collect();
-        assert_eq!(
-            added,
-            [("Alembic", vec!["alembic.context"]), ("PyYAML", vec!["yaml"]), ("Requests", vec!["requests"])]
-        );
+        assert_eq!(added, [("Alembic", vec!["alembic"]), ("PyYAML", vec!["yaml"]), ("Requests", vec!["requests"])]);
         assert_eq!(found.choices.len(), 1);
         assert_eq!(found.choices[0].import, "google.protobuf");
         assert_eq!(found.manual.len(), 1);
         assert_eq!(found.manual[0].package, "localdist");
         assert!(!found.pins_hashes && found.scanned >= 5);
         assert_eq!(found.choices[0].candidates, ["google-x", "google-y"]);
-        assert_eq!(found.unresolved, ["pkgdep", "vanished"]);
+        assert_eq!(found.choices[0].declared_in.as_deref(), Some("requirements-dev.txt"));
+        assert_eq!(found.unresolved, ["celery", "google.cloud.storage", "pkgdep", "vanished"]);
         assert_eq!(found.preconditions.len(), 1);
 
         let packages = ["Alembic", "PyYAML", "Requests", "google-x"].map(String::from).to_vec();
