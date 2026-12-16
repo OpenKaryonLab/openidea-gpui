@@ -980,6 +980,9 @@ impl Workspace {
                 IntelEvent::Show(tool) => this.show_tool(*tool, cx),
                 IntelEvent::QuickFixes(path, pos) => {
                     this.open_file(path.clone(), Some(*pos), window, cx);
+                    if crate::notebook::cell_target(path).is_some() {
+                        return;
+                    }
                     let pos = *pos;
                     this.when_synced(path.clone(), window, cx, move |view, window, cx| {
                         view.update(cx, |v, cx| {
@@ -1754,11 +1757,20 @@ impl Workspace {
         self.editors.read(cx).extra(&crate::notebook::tab_key(path)).and_then(|v| v.downcast().ok())
     }
 
+    /// The open notebook at `path`, however the tab was opened (the host's paths are canonical).
+    fn notebook_at(&self, path: &Path, cx: &App) -> Option<Entity<crate::notebook::NotebookView>> {
+        let area = self.editors.read(cx);
+        area.extra_keys()
+            .iter()
+            .filter_map(|key| area.extra(key)?.downcast::<crate::notebook::NotebookView>().ok())
+            .find(|v| v.read(cx).is_at(path))
+    }
+
     /// Opens `path` in the notebook editor: a tab of its cells, whose runs the Jupyter Variables tool window follows.
     pub fn open_notebook(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let key = crate::notebook::tab_key(&path);
         let title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let backend = self.backend.clone();
+        let (backend, intel) = (self.backend.clone(), self.intel.clone());
         let mut made = None;
         let view = self.editors.update(cx, |a, cx| {
             a.open_extra(
@@ -1766,7 +1778,8 @@ impl Workspace {
                 title,
                 "file-jupyter",
                 |cx| {
-                    let view = cx.new(|cx| crate::notebook::NotebookView::new(backend, path.clone(), window, cx));
+                    let view =
+                        cx.new(|cx| crate::notebook::NotebookView::new(backend, intel, path.clone(), window, cx));
                     made = Some(view.clone());
                     view.into()
                 },
@@ -2805,7 +2818,42 @@ impl Workspace {
     }
 
     pub fn open_file(&mut self, path: PathBuf, pos: Option<Pos>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((notebook, cell)) = crate::notebook::cell_target(&path) {
+            return self.open_notebook_cell(notebook, cell, pos, window, cx);
+        }
         self.editors.update(cx, |area, cx| area.open(path, pos, window, cx));
+    }
+
+    /// Opens the notebook of a cell (a definition or a problem in it) and puts the caret in the cell.
+    fn open_notebook_cell(
+        &mut self,
+        notebook: PathBuf,
+        cell: String,
+        pos: Option<Pos>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let open = self.notebook_at(&notebook, cx).map_or_else(|| notebook.clone(), |v| v.read(cx).path.clone());
+        self.open_file(open, None, window, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            for _ in 0..100 {
+                // The tab opens on the next frame and takes the focus; the caret follows once it has.
+                cx.background_executor().timer(Duration::from_millis(50)).await;
+                let revealed = this.update_in(cx, |this, window, cx| {
+                    let Some(view) = this.notebook_at(&notebook, cx).filter(|_| this.notebook_pending.is_none()) else {
+                        return false;
+                    };
+                    let key = crate::notebook::tab_key(&view.read(cx).path);
+                    // Another tab came to the front meanwhile: the caret is not wanted any more.
+                    this.editors.read(cx).front_extra().as_ref() != Some(&key)
+                        || view.update(cx, |v, cx| v.reveal(&cell, pos, window, cx))
+                });
+                if revealed.unwrap_or(true) {
+                    return;
+                }
+            }
+        })
+        .detach();
     }
 
     /// A folder a navigation ended in (a `go.mod` replace target): shown open in the Project tree; one outside the

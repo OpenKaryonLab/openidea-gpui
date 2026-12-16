@@ -435,6 +435,8 @@ pub fn group(mut items: Vec<Diagnostic>) -> Vec<(Diagnostic, Vec<Diagnostic>)> {
 
 /// The path as the project shows it: relative to the root, or as it is outside the root.
 pub fn shown(path: &Path, root: Option<&Path>) -> String {
+    let notebook = crate::notebook::cell_target(path).map(|(notebook, _)| notebook);
+    let path = notebook.as_deref().unwrap_or(path);
     root.and_then(|root| path.strip_prefix(root).ok()).unwrap_or(path).display().to_string()
 }
 
