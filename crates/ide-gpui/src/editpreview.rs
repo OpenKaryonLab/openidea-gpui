@@ -302,7 +302,7 @@ impl Render for EditPreview {
             buttons.insert(
                 0,
                 Button::new("edit-preview-extra")
-                .debug_selector(|| "edit-preview-extra".to_owned())
+                    .debug_selector(|| "edit-preview-extra".to_owned())
                     .small()
                     .label(extra)
                     .disabled(self.busy)
