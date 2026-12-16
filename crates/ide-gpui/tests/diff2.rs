@@ -316,6 +316,10 @@ fn abort_merge_restores_the_branch(cx: &mut TestAppContext) {
     let (git, dir) = conflicted(&mut rig);
     let head = git_cli(&dir, &["rev-parse", "HEAD"]);
     rig.cx.update(|_, cx| rig.ws.update(cx, |w, cx| w.show_tool(ide_gpui::workspace::ToolId::Commit, cx)));
+    let panel = rig.ws.read_with(&rig.cx, |w, _| w.commit_panel());
+    rig.until("the prepared message", |cx| {
+        panel.read_with(cx, |p, cx| p.message().read(cx).value().contains("Merge branch 'side'"))
+    });
     click(&mut rig, "commit-abort-merge");
     let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
     overlay.read_with(&rig.cx, |o, _| assert_eq!(o.labels(), ["Abort Merge", "Cancel"]));
