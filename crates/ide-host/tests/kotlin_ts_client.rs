@@ -158,3 +158,31 @@ async fn an_existing_file_keeps_its_text_and_reuses_what_is_identical() {
     .unwrap_err();
     assert!(outside.message.contains("file of the project"), "{}", outside.message);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_without_a_final_newline_gets_a_blank_line_and_a_client_with_problems_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = dunce::canonicalize(tmp.path()).unwrap();
+    let (host, root, controller) = open(&base).await;
+    let file = write(&root, "src/api/orders.ts", "export const base = \"/api\";");
+
+    let at = Pos::new(line_of(CONTROLLER, "fun addItem"), 8);
+    let preview = ops::syntax::syntax_kotlin_ts_client(&host, WINDOW, controller.clone(), at, Some(file.clone()))
+        .await
+        .unwrap();
+    ops::doc::doc_open(&host, WINDOW, file.clone()).await.unwrap();
+    let include: Vec<String> = preview.items.iter().map(|i| i.name.clone()).collect();
+    let edit =
+        ops::syntax::syntax_kotlin_ts_insert(&host, WINDOW, preview.client.clone(), file.clone(), include.clone())
+            .await
+            .unwrap();
+    ops::lsp::apply_workspace_edit(&host, WINDOW, edit).await.unwrap();
+    ops::doc::doc_save_all(&host, WINDOW).await.unwrap();
+    let after = std::fs::read_to_string(&file).unwrap();
+    assert!(after.starts_with("export const base = \"/api\";\n\nexport interface Transport {"), "{after}");
+
+    let mut broken = preview.client;
+    broken.problems.push("a type cannot be typed".into());
+    let error = ops::syntax::syntax_kotlin_ts_insert(&host, WINDOW, broken, file, include).await.unwrap_err();
+    assert!(error.message.contains("problems"), "{}", error.message);
+}

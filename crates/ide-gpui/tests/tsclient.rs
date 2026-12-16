@@ -151,12 +151,33 @@ fn insert_creates_a_new_file(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn a_different_declaration_of_the_same_name_blocks_the_insertion(cx: &mut TestAppContext) {
+fn a_different_declaration_of_the_same_name_disables_the_insertion(cx: &mut TestAppContext) {
     let before = "export interface NewItem {\n  sku: number;\n}\n";
     let mut rig = rig_with(cx, &files(Some(before)));
     let (_, client) = preview(&mut rig, false);
     click(&mut rig, "edit-preview-apply");
-    assert!(rig.cx.debug_bounds("edit-preview-error").is_some(), "the reason is shown in the dialog");
     assert!(rig.cx.debug_bounds("edit-preview").is_some(), "the dialog stays open");
     assert_eq!(std::fs::read_to_string(&client).unwrap(), before, "the file is untouched");
+    click(&mut rig, "edit-preview-extra");
+    let copied = rig.cx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()));
+    assert!(copied.is_none_or(|t| !t.contains("addItem")), "Copy is refused too");
+}
+
+#[gpui_kit::test]
+fn a_client_with_problems_can_be_neither_inserted_nor_copied(cx: &mut TestAppContext) {
+    let flow = CONTROLLER.replace("): Order = orders.add(id, item)", "): Flow<Order> = orders.add(id, item)");
+    let mut rig = rig_with(
+        cx,
+        &[
+            ("src/main/kotlin/shop/web/OrderController.kt", flow.as_bytes()),
+            ("src/main/kotlin/shop/model/Models.kt", MODEL.as_bytes()),
+        ],
+    );
+    let (_, client) = preview(&mut rig, false);
+    click(&mut rig, "edit-preview-apply");
+    click(&mut rig, "edit-preview-extra");
+    let copied = rig.cx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()));
+    assert!(copied.is_none_or(|t| !t.contains("addItem")), "Copy is refused");
+    assert!(rig.cx.debug_bounds("edit-preview").is_some(), "the dialog stays open");
+    assert!(!client.exists(), "nothing is written");
 }

@@ -229,30 +229,36 @@ pub struct KotlinTsPreview {
 }
 
 const KOTLIN_FILE_LIMIT: usize = 20_000;
-const KOTLIN_BYTES_LIMIT: usize = 256 * 1024 * 1024;
+const KOTLIN_BYTES_LIMIT: usize = 128 * 1024 * 1024;
 
-/// The texts of the Kotlin files under `root` (not hidden or build folders), as far as the limits allow.
-fn kotlin_texts(root: &std::path::Path) -> Vec<String> {
-    let mut out = Vec::new();
-    let (mut bytes, mut stack) = (0, vec![root.to_path_buf()]);
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-        for entry in entries.flatten() {
-            let (path, name) = (entry.path(), entry.file_name().to_string_lossy().into_owned());
-            let Ok(kind) = entry.file_type() else { continue };
-            if kind.is_dir() {
-                if !(name.starts_with('.') || matches!(name.as_str(), "build" | "target" | "node_modules" | "out")) {
-                    stack.push(path);
-                }
-            } else if name.ends_with(".kt") && out.len() < KOTLIN_FILE_LIMIT && bytes < KOTLIN_BYTES_LIMIT {
-                if let Ok(text) = std::fs::read_to_string(&path) {
-                    bytes += text.len();
-                    out.push(text);
-                }
+/// The texts of the project's Kotlin files (the editor's text for an open one), by the project's ignore rules and
+/// excludes, and whether the limits left some out.
+fn kotlin_texts(project: &Project) -> (Vec<String>, bool) {
+    let paths = std::sync::Mutex::new(Vec::new());
+    let truncated = std::sync::atomic::AtomicBool::new(false);
+    ide_vfs::walk_files(&project.root, &project.search_excludes_in(&project.root), |path| {
+        if path.extension().is_some_and(|e| e == "kt") {
+            match paths.lock() {
+                Ok(mut paths) if paths.len() < KOTLIN_FILE_LIMIT => paths.push(path.to_path_buf()),
+                _ => truncated.store(true, std::sync::atomic::Ordering::Relaxed),
             }
         }
+    });
+    let mut paths = paths.into_inner().unwrap_or_default();
+    paths.sort();
+    let (mut out, mut bytes) = (Vec::new(), 0);
+    let mut truncated = truncated.into_inner();
+    for path in paths {
+        if bytes >= KOTLIN_BYTES_LIMIT {
+            truncated = true;
+            break;
+        }
+        if let Ok(text) = project.text_of(&path) {
+            bytes += text.len();
+            out.push(text);
+        }
     }
-    out
+    (out, truncated)
 }
 
 fn byte_at(text: &str, pos: Pos) -> usize {
@@ -304,7 +310,8 @@ fn declared_in(project: &Project, syntax: &Syntax, path: &std::path::Path) -> Id
         return Ok(Vec::new());
     }
     let text = project.text_of(path)?;
-    syntax.typescript_declared(&text).ok_or_else(|| IdeError::unavailable("no TypeScript grammar is loaded"))
+    let tsx = path.extension().is_some_and(|e| e == "tsx");
+    syntax.typescript_declared(&text, tsx).map_err(|why| IdeError::invalid(format!("the destination {why}")))
 }
 
 /// Code › Generate TypeScript Client: reads the Spring handler at `pos` of the Kotlin file `path` and its DTOs from
@@ -326,10 +333,16 @@ pub async fn syntax_kotlin_ts_client(
         let handler = syntax.kotlin_handler_at(&lang, &text, byte_at(&text, pos)).map_err(IdeError::invalid)?;
         let unit =
             syntax.kotlin_unit(&lang, &text).ok_or_else(|| IdeError::unavailable("no Kotlin grammar is loaded"))?;
-        let files = kotlin_texts(&project.root);
-        let client = ide_language::kotlin_ts_client(&handler, &unit, &mut |name| {
+        let (files, truncated) = kotlin_texts(&project);
+        let mut client = ide_language::kotlin_ts_client(&handler, &unit, &mut |name| {
             files.iter().filter(|t| t.contains(name)).filter_map(|t| syntax.kotlin_unit(&lang, t)).collect()
         });
+        if truncated {
+            client.notes.push(format!(
+                "only the first {KOTLIN_FILE_LIMIT} Kotlin files or {} MB were searched for DTOs",
+                KOTLIN_BYTES_LIMIT >> 20
+            ));
+        }
         let destination = destination.map(|d| ts_destination(&project.root, &d)).transpose()?;
         let existing = match &destination {
             Some(d) => declared_in(&project, &syntax, d)?,
@@ -354,6 +367,9 @@ pub async fn syntax_kotlin_ts_insert(
     let project = host.project(window)?;
     let syntax = host.syntax();
     blocking(move || {
+        if !client.problems.is_empty() {
+            return Err(IdeError::invalid("the client has problems: fix them first"));
+        }
         let path = ts_destination(&project.root, &destination)?;
         let existing = declared_in(&project, &syntax, &path)?;
         let body = insertion_text(&plan_insertion(&client, &existing), &include).map_err(IdeError::invalid)?;

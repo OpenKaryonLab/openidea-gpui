@@ -41,7 +41,7 @@ fn kind_label(item: &TsPlanItem) -> String {
 /// The rows of the preview, and for each the name of the piece it stands for: problems first, then the function,
 /// the interfaces and `Transport`.
 fn rows(preview: &KotlinTsPreview) -> (Vec<Row>, Vec<Option<String>>) {
-    let blocking = !preview.client.problems.is_empty();
+    let stop = refusal(preview);
     let place = preview
         .destination
         .as_ref()
@@ -58,15 +58,12 @@ fn rows(preview: &KotlinTsPreview) -> (Vec<Row>, Vec<Option<String>>) {
     for item in of(TsItemKind::Function).chain(of(TsItemKind::Interface)).chain(of(TsItemKind::Transport)) {
         let mut r = row(kind_label(item), place.clone(), item.text.clone());
         match &item.state {
-            TsItemState::New => {
-                r.checked = !blocking;
-                r.blocked = blocking.then(|| BLOCKED.to_owned());
-                if item.kind == TsItemKind::Transport {
-                    r.fixed = true;
-                    r.checked = false;
-                    r.blocked = None;
-                }
+            TsItemState::New if item.kind == TsItemKind::Function => {
+                r.checked = stop.is_none();
+                r.blocked = stop.clone();
             }
+            // What the function needs is written with it.
+            TsItemState::New => r.fixed = true,
             TsItemState::Reused => {
                 r.fixed = true;
                 r.detail = if place.is_empty() { String::new() } else { format!("Already in {place}") };
@@ -79,10 +76,10 @@ fn rows(preview: &KotlinTsPreview) -> (Vec<Row>, Vec<Option<String>>) {
     (rows, names)
 }
 
-/// The names to write: the checked rows, and `Transport` whenever it is new.
-fn included(names: &[Option<String>], checked: &[bool]) -> Vec<String> {
+/// The names to write: the checked rows, and the interfaces and `Transport` the function needs.
+fn included(preview: &KotlinTsPreview, names: &[Option<String>], checked: &[bool]) -> Vec<String> {
     let mut out: Vec<String> = names.iter().zip(checked).filter(|(_, c)| **c).filter_map(|(n, _)| n.clone()).collect();
-    out.push("Transport".into());
+    out.extend(preview.items.iter().filter(|i| i.kind != TsItemKind::Function).map(|i| i.name.clone()));
     out
 }
 
@@ -196,7 +193,7 @@ fn open_preview(view: Entity<DocView>, at: Pos, preview: KotlinTsPreview, window
             for i in picked {
                 flags[i] = true;
             }
-            let include = included(&names, &flags);
+            let include = included(&preview, &names, &flags);
             let (client, file) = (preview.client.clone(), destination.clone());
             let backend = view.read(cx).backend.clone();
             let task = backend.call(cx, move |host, w| async move {
@@ -223,7 +220,7 @@ fn open_preview(view: Entity<DocView>, at: Pos, preview: KotlinTsPreview, window
     let copy = {
         let (view, preview, names) = (view.clone(), preview.clone(), names.clone());
         Box::new(move |_: &mut Window, cx: &mut App| {
-            let picked = included(&names, &checked.borrow());
+            let picked = included(&preview, &names, &checked.borrow());
             let text = match refusal(&preview) {
                 Some(why) => Err(why),
                 None => insertion_text(&preview.items, &picked),

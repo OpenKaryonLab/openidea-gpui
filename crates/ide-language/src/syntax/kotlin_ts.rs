@@ -100,6 +100,8 @@ pub struct KotlinUnit {
     pub imports: Vec<KotlinImport>,
     /// Top-level classes.
     pub decls: Vec<KotlinDecl>,
+    /// Names of classes declared inside other classes of the file.
+    pub nested: Vec<String>,
 }
 
 /// One TypeScript declaration of the client.
@@ -326,6 +328,9 @@ fn one_path(a: &Annotation, text: &str) -> Result<String, String> {
     let Some(arg) = a.named_arg("value").or_else(|| a.named_arg("path")).or_else(|| a.arg("value")) else {
         return Ok(String::new());
     };
+    if a.args.iter().filter(|(n, _)| n.is_none()).count() > 1 {
+        return Err(format!("@{} has several paths", a.name));
+    }
     let paths =
         plain_strings(arg, text).ok_or_else(|| format!("the path of @{} is not a plain string literal", a.name))?;
     match paths.as_slice() {
@@ -343,7 +348,8 @@ fn join_paths(prefix: &str, path: &str) -> String {
         }
         out.push(c);
     }
-    if out.len() > 1 { out.trim_end_matches('/').to_owned() } else { out }
+    let slash = path.ends_with('/') || (path.is_empty() && prefix.ends_with('/'));
+    if out.len() > 1 && !slash { out.trim_end_matches('/').to_owned() } else { out }
 }
 
 /// The request method an annotation maps to; `None` when it maps none.
@@ -404,7 +410,6 @@ const FRAMEWORK_TYPES: &[&str] = &[
     "ServerHttpRequest",
     "ServerHttpResponse",
     "ServerWebExchange",
-    "HttpEntity",
     "RedirectAttributes",
     "SessionStatus",
     "Pageable",
@@ -415,9 +420,13 @@ fn bool_arg(a: &Annotation, name: &str, text: &str) -> Option<bool> {
     a.named_arg(name).map(|v| text_of(v, text) == "true")
 }
 
-/// The name an annotation gives its parameter (`@RequestParam("q")`, `@PathVariable(name = "id")`).
-fn name_arg(a: &Annotation, text: &str) -> Option<String> {
-    a.named_arg("name").or_else(|| a.named_arg("value")).or_else(|| a.arg("name")).and_then(|v| plain_string(v, text))
+/// The name an annotation gives its parameter (`@RequestParam("q")`, `@PathVariable(name = "id")`); `None` when
+/// it gives none, an error when it gives one that is not a string literal.
+fn name_arg(a: &Annotation, text: &str) -> Result<Option<String>, String> {
+    let Some(v) = a.named_arg("name").or_else(|| a.named_arg("value")).or_else(|| a.arg("name")) else {
+        return Ok(None);
+    };
+    plain_string(v, text).map(Some).ok_or_else(|| format!("the name in @{} is not a string literal", a.name))
 }
 
 fn function_at(root: Node, at: usize) -> Option<Node> {
@@ -461,13 +470,14 @@ fn read_handler(func: Node, text: &str) -> Result<KotlinHandler, String> {
         _ => return Err("the function has several request mappings".into()),
     };
     let path = join_paths(&prefix, &path);
-    if path.contains('*') || path.contains('?') {
+    if path_parts(&path).iter().any(|(var, t)| if *var { t.starts_with('*') } else { t.contains(['*', '?']) }) {
         return Err("the path has a wildcard".into());
     }
     let mut h = KotlinHandler { name, method, path, ..Default::default() };
     let list = first_of(func, "function_value_parameters").ok_or("the function has no parameter list")?;
     let mut pending: Vec<Node> = Vec::new();
     let mut bodies = 0;
+    let mut last_bound = false;
     for c in named(list) {
         match c.kind() {
             "annotation" | "modifiers" | "parameter_modifiers" => pending.push(c),
@@ -481,17 +491,28 @@ fn read_handler(func: Node, text: &str) -> Result<KotlinHandler, String> {
                 pending.clear();
                 let has = |n: &str| notes.iter().find(|a| a.name == n);
                 let short = ty.name.rsplit('.').next().unwrap_or("").to_owned();
+                let bound = |a: &Annotation, h: &mut KotlinHandler| match name_arg(a, text) {
+                    Ok(name) => name.unwrap_or_else(|| pname.clone()),
+                    Err(why) => {
+                        h.problems.push(format!("parameter {pname}: {why}"));
+                        pname.clone()
+                    }
+                };
+                last_bound = true;
                 if let Some(a) = has("PathVariable") {
-                    let var = name_arg(a, text).unwrap_or_else(|| pname.clone());
+                    let var = bound(a, &mut h);
+                    if ty.nullable {
+                        h.problems.push(format!("parameter {pname}: a path variable cannot be nullable"));
+                    }
                     h.params.push(HandlerParam { name: pname, ty, kind: ParamKind::Path(var) });
                 } else if let Some(a) = has("RequestParam") {
-                    let name = name_arg(a, text).unwrap_or_else(|| pname.clone());
+                    let name = bound(a, &mut h);
                     let optional = bool_arg(a, "required", text) == Some(false)
                         || a.named_arg("defaultValue").is_some()
                         || ty.nullable;
                     h.params.push(HandlerParam { name: pname, ty, kind: ParamKind::Query { name, optional } });
                 } else if let Some(a) = has("RequestHeader") {
-                    let name = name_arg(a, text).unwrap_or_else(|| pname.clone());
+                    let name = bound(a, &mut h);
                     let optional = bool_arg(a, "required", text) == Some(false)
                         || a.named_arg("defaultValue").is_some()
                         || ty.nullable;
@@ -503,15 +524,33 @@ fn read_handler(func: Node, text: &str) -> Result<KotlinHandler, String> {
                 } else if let Some(a) = notes.iter().find(|a| {
                     matches!(a.name.as_str(), "RequestPart" | "ModelAttribute" | "CookieValue" | "MatrixVariable")
                 }) {
+                    last_bound = false;
                     h.problems.push(format!("parameter {pname}: @{} is not supported", a.name));
+                } else if matches!(short.as_str(), "HttpEntity" | "RequestEntity") {
+                    last_bound = false;
+                    h.problems.push(format!("parameter {pname}: {short} carries a request body that is not typed"));
                 } else if FRAMEWORK_TYPES.contains(&short.as_str()) {
+                    last_bound = false;
                     h.notes
                         .push(format!("parameter {pname} ({short}) comes from the framework and is not in the client"));
                 } else {
+                    last_bound = false;
                     h.notes.push(format!("parameter {pname} has no binding annotation and is not in the client"));
                 }
             }
-            _ => {}
+            kind if kind.contains("comment") => {}
+            _ => {
+                if last_bound {
+                    if let Some(HandlerParam {
+                        kind: ParamKind::Query { optional, .. } | ParamKind::Header { optional, .. },
+                        ..
+                    }) = h.params.last_mut()
+                    {
+                        *optional = true;
+                    }
+                }
+                last_bound = false;
+            }
         }
     }
     if bodies > 1 {
@@ -595,12 +634,36 @@ fn declared_unit(root: Node, text: &str) -> KotlinUnit {
                     None => unit.imports.push(KotlinImport { path: path.to_owned(), alias, star: false }),
                 }
             }
-            "class_declaration" => unit.decls.extend(read_decl(n, text)),
+            "class_declaration" => {
+                unit.decls.extend(read_decl(n, text));
+                nested_names(n, text, &mut unit.nested);
+            }
             _ => {}
         }
     }
     unit
 }
+
+fn nested_names(class: Node, text: &str, out: &mut Vec<String>) {
+    for member in first_of(class, "class_body").map(named).unwrap_or_default() {
+        if member.kind() == "class_declaration" {
+            out.extend(member.child_by_field_name("name").map(|n| text_of(n, text).to_owned()));
+            nested_names(member, text, out);
+        }
+    }
+}
+
+/// Jackson annotations that change the JSON in ways the interface does not follow.
+const JACKSON_UNSUPPORTED: &[&str] = &[
+    "JsonNaming",
+    "JsonIgnoreProperties",
+    "JsonValue",
+    "JsonUnwrapped",
+    "JsonAnyGetter",
+    "JsonSerialize",
+    "JsonTypeInfo",
+    "JsonRawValue",
+];
 
 /// The words of a node's modifiers that are no annotations.
 fn modifier_words<'a>(decl: Node, text: &'a str) -> Vec<&'a str> {
@@ -627,6 +690,14 @@ fn read_decl(class: Node, text: &str) -> Option<KotlinDecl> {
     if first_of(class, "type_parameters").is_some() {
         return unsupported("a generic class");
     }
+    if let Some(specs) = first_of(class, "delegation_specifiers") {
+        if named(specs).iter().any(|d| first_of(*d, "constructor_invocation").is_some()) {
+            return unsupported("a class with a superclass, whose properties are not listed");
+        }
+    }
+    if let Some(a) = JACKSON_UNSUPPORTED.iter().find(|a| text_of(class, text).contains(*a)) {
+        return unsupported(&format!("a class with @{a}, which changes its JSON"));
+    }
     for w in &words {
         match *w {
             "sealed" => return unsupported("a sealed class"),
@@ -642,10 +713,17 @@ fn read_decl(class: Node, text: &str) -> Option<KotlinDecl> {
                 named(b)
                     .into_iter()
                     .filter(|e| e.kind() == "enum_entry")
-                    .filter_map(|e| first_of(e, "identifier").map(|i| text_of(i, text).to_owned()))
-                    .collect()
+                    .map(|e| {
+                        let id = first_of(e, "identifier").map(|i| text_of(i, text).to_owned())?;
+                        match annotations(&named(e), text).iter().find(|a| a.name == "JsonProperty") {
+                            None => Some(id),
+                            Some(a) => a.arg("value").and_then(|v| plain_string(v, text)).or(Some(id)),
+                        }
+                    })
+                    .collect::<Option<Vec<_>>>()
             })
             .unwrap_or_default();
+        let Some(values) = values else { return unsupported("an enum with an unreadable entry") };
         return Some(KotlinDecl { name, kind: DeclKind::Enum(values) });
     }
     let params = first_of(class, "primary_constructor").and_then(|p| first_of(p, "class_parameters"));
@@ -669,11 +747,13 @@ fn read_decl(class: Node, text: &str) -> Option<KotlinDecl> {
             return unsupported("a class with a property without a type");
         };
         let pname = text_of(*id, text).trim_matches('`').to_owned();
-        let json_name = notes
-            .iter()
-            .find(|a| a.name == "JsonProperty")
-            .and_then(|a| a.arg("value").and_then(|v| plain_string(v, text)))
-            .unwrap_or_else(|| pname.clone());
+        let json_name = match notes.iter().find(|a| a.name == "JsonProperty").and_then(|a| a.arg("value")) {
+            None => pname.clone(),
+            Some(v) => match plain_string(v, text) {
+                Some(n) => n,
+                None => return unsupported("a class with a @JsonProperty name that is not a string literal"),
+            },
+        };
         let has_default = text[ty_node.end_byte()..p.end_byte()].trim_start().starts_with('=');
         props.push(KotlinProp { name: pname, json_name, ty: ktype(*ty_node, text), has_default });
     }
@@ -715,14 +795,19 @@ impl Syntax {
     }
 
     /// The names the top level of a TypeScript file declares or imports.
-    pub fn typescript_declared(&self, text: &str) -> Option<Vec<TsDeclared>> {
-        self.analyze(&LanguageId::new("typescript"), text, |_, tree, text| {
+    pub fn typescript_declared(&self, text: &str, tsx: bool) -> Result<Vec<TsDeclared>, String> {
+        let lang = LanguageId::new(if tsx { "tsx" } else { "typescript" });
+        self.analyze(&lang, text, |_, tree, text| {
+            if tree.root_node().has_error() {
+                return Some(Err("has syntax errors: fix them first".to_owned()));
+            }
             let mut out = Vec::new();
             for n in named(tree.root_node()) {
                 declared_in(n, text, &mut out);
             }
-            Some(out)
+            Some(Ok(out))
         })
+        .unwrap_or_else(|| Err("cannot be parsed".to_owned()))
     }
 }
 
@@ -780,7 +865,7 @@ const TS_RESERVED: &[&str] = &[
     "yield",
 ];
 
-const TRANSPORT: &str = "export interface Transport {\n  request<T>(init: {\n    method: string;\n    path: string;\n    query?: Record<string, string | number | boolean | (string | number | boolean)[] | undefined>;\n    headers?: Record<string, string | undefined>;\n    body?: unknown;\n  }): Promise<T>;\n}\n";
+const TRANSPORT: &str = "export interface Transport {\n  request<T>(init: {\n    method: string;\n    path: string;\n    query?: Record<string, string | number | boolean | (string | number | boolean)[] | undefined>;\n    headers?: Record<string, string | number | boolean | (string | number | boolean)[] | undefined>;\n    body?: unknown;\n  }): Promise<T>;\n}\n";
 
 const JAVA_PACKAGES: &[&str] = &["java.util", "java.time", "java.math", "java.lang", "kotlin", "kotlin.collections"];
 
@@ -921,7 +1006,11 @@ impl Generator<'_> {
 
     fn base(&mut self, ty: &KotlinType, from: &KotlinUnit, place: &str) -> String {
         let (package, name) = simple_name(&ty.name);
-        if package.is_empty() || JAVA_PACKAGES.contains(&package) {
+        // A class of the project (imported, or of the same package) hides a built-in of the same name.
+        let shadowed = package.is_empty()
+            && (TEMPORAL.contains(&name) || matches!(name, "BigDecimal" | "BigInteger"))
+            && !self.candidates(ty, from).is_empty();
+        if !shadowed && (package.is_empty() || JAVA_PACKAGES.contains(&package)) {
             match (name, ty.args.len()) {
                 ("String" | "Char" | "CharSequence", 0) => return "string".into(),
                 ("Int" | "Short" | "Byte" | "Double" | "Float", 0) => return "number".into(),
@@ -972,15 +1061,25 @@ impl Generator<'_> {
     /// The declarations of the project `ty` can mean in the file `from`: an explicit import first, then the same
     /// package, then star imports.
     fn candidates(&mut self, ty: &KotlinType, from: &KotlinUnit) -> Vec<Found> {
-        let (qualifier, name) = simple_name(&ty.name);
-        if !self.cache.contains_key(name) {
-            let units = (self.lookup)(name);
-            self.cache.insert(name.to_owned(), units);
+        let (qualifier, written) = simple_name(&ty.name);
+        let explicit: Vec<&KotlinImport> = if qualifier.is_empty() {
+            from.imports
+                .iter()
+                .filter(|i| !i.star && i.alias.as_deref().unwrap_or(simple_name(&i.path).1) == written)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        // An alias names the class by the last part of the import.
+        let name = explicit.first().map_or(written, |i| simple_name(&i.path).1).to_owned();
+        if !self.cache.contains_key(&name) {
+            let units = (self.lookup)(&name);
+            self.cache.insert(name.clone(), units);
         }
         let mut found = Vec::new();
-        for unit in &self.cache[name] {
+        for unit in &self.cache[&name] {
             for decl in unit.decls.iter().filter(|d| d.name == name) {
-                let fqn = if unit.package.is_empty() { name.to_owned() } else { format!("{}.{name}", unit.package) };
+                let fqn = if unit.package.is_empty() { name.clone() } else { format!("{}.{name}", unit.package) };
                 found.push(Found { fqn, package: unit.package.clone(), unit: unit.clone(), decl: decl.clone() });
             }
         }
@@ -988,11 +1087,6 @@ impl Generator<'_> {
             found.retain(|f| f.package == qualifier);
             return found;
         }
-        let explicit: Vec<&KotlinImport> = from
-            .imports
-            .iter()
-            .filter(|i| !i.star && i.alias.as_deref().unwrap_or(simple_name(&i.path).1) == name)
-            .collect();
         if !explicit.is_empty() {
             found.retain(|f| explicit.iter().any(|i| i.path == f.fqn));
             return found;
@@ -1012,6 +1106,10 @@ impl Generator<'_> {
             return "unknown".into();
         }
         let name = simple_name(&ty.name).1.to_owned();
+        if !ty.name.contains('.') && from.nested.contains(&name) {
+            self.problem(format!("{place}: {name} is declared inside a class, which is not supported"));
+            return "unknown".into();
+        }
         let mut found = self.candidates(ty, from);
         let mut fqns: Vec<String> = found.iter().map(|f| f.fqn.clone()).collect();
         fqns.sort();
@@ -1028,6 +1126,7 @@ impl Generator<'_> {
             self.problem(format!("{place}: the type {shown} is not declared in the project's Kotlin files or imports"));
             return "unknown".into();
         };
+        let name = decl.name.clone();
         let parent = self.stack.last().copied();
         if let Some(&i) = self.index.get(&fqn) {
             if self.stack.contains(&i) {
@@ -1202,7 +1301,7 @@ pub fn kotlin_ts_client(
             }
             kind => {
                 let classes = touched.iter().any(|i| matches!(g.dtos[*i].shape, Shape::Interface(_)));
-                if classes || ty.contains("Record<") || ty.contains("unknown") {
+                if classes || ty.contains("Record<") || ty.contains("unknown") || ty.contains("| null)") {
                     g.problem(format!(
                         "{place}: only strings, numbers, booleans, enums and lists of them fit in a path, query or header"
                     ));
@@ -1238,7 +1337,12 @@ pub fn kotlin_ts_client(
             push_unique(&mut g.notes, note);
         }
     }
-    if g.dtos.iter().any(|d| d.name == "Transport" || d.name == function) {
+    for bad in std::iter::once(&handler.name).chain(handler.params.iter().map(|p| &p.name)) {
+        if !is_identifier(bad.trim_matches('`')) {
+            g.problem(format!("the Kotlin name {bad} is not a valid TypeScript identifier"));
+        }
+    }
+    if g.dtos.iter().any(|d| matches!(d.name.as_str(), "Transport" | "Record" | "Promise") || d.name == function) {
         g.problem(format!("a type of the client is named like Transport or like the function {function}"));
     }
 
@@ -1303,6 +1407,29 @@ pub fn kotlin_ts_client(
     }
 }
 
+/// The names a binding pattern (`x`, `{ a, b: c }`, `[d]`) declares.
+fn pattern_names(node: Node, text: &str, out: &mut Vec<String>) {
+    match node.kind() {
+        "identifier" | "shorthand_property_identifier_pattern" => out.push(text[node.byte_range()].to_owned()),
+        "pair_pattern" => {
+            if let Some(v) = node.child_by_field_name("value") {
+                pattern_names(v, text, out);
+            }
+        }
+        "object_pattern" | "array_pattern" | "rest_pattern" | "assignment_pattern" | "object_assignment_pattern" => {
+            for c in named(node) {
+                if matches!(node.kind(), "assignment_pattern" | "object_assignment_pattern")
+                    && Some(c) != node.child_by_field_name("left")
+                {
+                    continue;
+                }
+                pattern_names(c, text, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn declared_in(node: Node, text: &str, out: &mut Vec<TsDeclared>) {
     let body = |n: Node| text[n.byte_range()].trim().to_owned();
     match node.kind() {
@@ -1311,26 +1438,51 @@ fn declared_in(node: Node, text: &str, out: &mut Vec<TsDeclared>) {
                 declared_in(child, text, out);
             }
         }
+        "export_clause" => {
+            for spec in named(node) {
+                let local = spec.child_by_field_name("alias").or_else(|| spec.child_by_field_name("name"));
+                out.extend(local.map(|n| TsDeclared {
+                    name: text[n.byte_range()].to_owned(),
+                    text: String::new(),
+                    imported: true,
+                }));
+            }
+        }
+        "namespace_export" => {
+            out.extend(named(node).into_iter().filter(|n| n.kind() == "identifier").map(|n| TsDeclared {
+                name: text[n.byte_range()].to_owned(),
+                text: String::new(),
+                imported: true,
+            }));
+        }
+        "import_alias" => {
+            out.extend(named(node).into_iter().find(|n| n.kind() == "identifier").map(|n| TsDeclared {
+                name: text[n.byte_range()].to_owned(),
+                text: String::new(),
+                imported: true,
+            }));
+        }
         "interface_declaration"
         | "type_alias_declaration"
         | "function_declaration"
         | "class_declaration"
         | "abstract_class_declaration"
         | "enum_declaration"
-        | "generator_function_declaration" => {
+        | "generator_function_declaration"
+        | "function_signature"
+        | "internal_module"
+        | "module" => {
             if let Some(name) = node.child_by_field_name("name") {
                 out.push(TsDeclared { name: text[name.byte_range()].to_owned(), text: body(node), imported: false });
             }
         }
         "lexical_declaration" | "variable_declaration" => {
             for d in named(node).into_iter().filter(|d| d.kind() == "variable_declarator") {
-                if let Some(name) = d.child_by_field_name("name").filter(|n| n.kind() == "identifier") {
-                    out.push(TsDeclared {
-                        name: text[name.byte_range()].to_owned(),
-                        text: body(node),
-                        imported: false,
-                    });
+                let mut names = Vec::new();
+                if let Some(name) = d.child_by_field_name("name") {
+                    pattern_names(name, text, &mut names);
                 }
+                out.extend(names.into_iter().map(|name| TsDeclared { name, text: body(node), imported: false }));
             }
         }
         "import_statement" => {
@@ -1338,7 +1490,7 @@ fn declared_in(node: Node, text: &str, out: &mut Vec<TsDeclared>) {
             while let Some(n) = stack.pop() {
                 for child in named(n) {
                     match child.kind() {
-                        "identifier" if matches!(n.kind(), "import_clause" | "namespace_import") => {
+                        "identifier" if matches!(n.kind(), "import_clause" | "namespace_import" | "import_require_clause") => {
                             out.push(TsDeclared {
                                 name: text[child.byte_range()].to_owned(),
                                 text: String::new(),
@@ -1356,7 +1508,7 @@ fn declared_in(node: Node, text: &str, out: &mut Vec<TsDeclared>) {
                                 });
                             }
                         }
-                        "import_clause" | "named_imports" | "namespace_import" => stack.push(child),
+                        "import_clause" | "named_imports" | "namespace_import" | "import_require_clause" => stack.push(child),
                         _ => {}
                     }
                 }
@@ -1696,7 +1848,7 @@ data class Order(val id: Long, val status: Status, val items: List<NewItem>, val
     fn plans_an_insertion_into_a_file_that_has_some_of_it() {
         let c = client_with(ORDERS, "fun addItem", &[MODEL]);
         let s = Syntax::new();
-        let plan = |ts: &str| plan_insertion(&c, &s.typescript_declared(ts).unwrap());
+        let plan = |ts: &str| plan_insertion(&c, &s.typescript_declared(ts, false).unwrap());
         let states = |p: &[TsPlanItem]| p.iter().map(|i| (i.name.clone(), i.state.clone())).collect::<Vec<_>>();
 
         let fresh = plan("// nothing yet\n");
@@ -1733,14 +1885,35 @@ data class Order(val id: Long, val status: Status, val items: List<NewItem>, val
         assert!(insertion_text(&plan("export interface Other {}\n"), &[]).is_err());
     }
 
-    /// `tsc --noEmit --strict` on the example with a fixture transport; skipped without a TypeScript compiler.
-    #[test]
-    fn the_generated_client_passes_tsc_strict() {
+    const WIDE_CONTROLLER: &str = r#"package a.web
+
+import a.model.*
+
+@RestController
+@RequestMapping("/api/items")
+class ItemController {
+    @PostMapping("/{id}/{kind}")
+    fun update(
+        @PathVariable id: Long,
+        @PathVariable kind: Kind,
+        @RequestHeader("X-User-Id") userId: Long,
+        @RequestHeader("X-Tags") tags: List<String>,
+        @RequestParam ids: List<Int>,
+        @RequestParam(required = false) note: String?,
+        @RequestParam page: Int = 0,
+        @RequestBody body: Payload,
+    ): Answer = x()
+}
+"#;
+
+    const WIDE_MODEL: &str = "package a.model\n\nenum class Kind { A, B }\n\ndata class Payload(val labels: Map<String, Int>, val tags: List<String>?, val kind: Kind)\n\ndata class Answer(val ok: Boolean, val ids: List<Long?>)\n";
+
+    fn tsc_check(what: &str, c: &TsClient, calls: &str) {
         let Some(tsc) = find_tsc() else {
-            eprintln!("skipped: no TypeScript compiler (set OPENIDEA_TSC to tsc.js, or put tsc on PATH)");
+            println!("SKIPPED {what}: no TypeScript compiler (set OPENIDEA_TSC to tsc.js, or put tsc on PATH)");
             return;
         };
-        let c = client_with(ORDERS, "fun addItem", &[MODEL]);
+        assert!(c.problems.is_empty(), "{:?}", c.problems);
         let mut ts = c.transport.clone();
         for d in &c.interfaces {
             ts.push('\n');
@@ -1748,10 +1921,10 @@ data class Order(val id: Long, val status: Status, val items: List<NewItem>, val
         }
         ts.push('\n');
         ts.push_str(&c.function);
-        ts.push_str(
-            "\nconst calls: Parameters<Transport[\"request\"]>[0][] = [];\nconst transport: Transport = {\n  request: async <T>(init: Parameters<Transport[\"request\"]>[0]) => {\n    calls.push(init);\n    return {} as T;\n  },\n};\nasync function main(): Promise<void> {\n  const order: Order = await addItem(transport, 7, \"t-1\", { sku: \"a\", qty: 1, \"unit-price\": null }, true);\n  const status: Status = order.status;\n  console.log(status, calls.length);\n}\nmain();\n",
-        );
-        let dir = std::env::temp_dir().join(format!("kotlin-ts-{}", std::process::id()));
+        ts.push_str("\nconst seen: Parameters<Transport[\"request\"]>[0][] = [];\nconst transport: Transport = {\n  request: async <T>(init: Parameters<Transport[\"request\"]>[0]) => {\n    seen.push(init);\n    return {} as T;\n  },\n};\nasync function main(): Promise<void> {\n");
+        ts.push_str(calls);
+        ts.push_str("  console.log(seen.length);\n}\nmain();\n");
+        let dir = std::env::temp_dir().join(format!("kotlin-ts-{}-{what}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("client.ts");
         std::fs::write(&file, ts).unwrap();
@@ -1763,10 +1936,152 @@ data class Order(val id: Long, val status: Status, val items: List<NewItem>, val
         let _ = std::fs::remove_dir_all(&dir);
         assert!(
             out.status.success(),
-            "{}{}",
+            "{what}: {}{}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    /// `tsc --noEmit --strict` on generated clients with a fixture transport; skipped (and said so) without a
+    /// TypeScript compiler.
+    #[test]
+    fn the_generated_client_passes_tsc_strict() {
+        let c = client_with(ORDERS, "fun addItem", &[MODEL]);
+        tsc_check(
+            "orders",
+            &c,
+            "  const order: Order = await addItem(transport, 7, \"t-1\", { sku: \"a\", qty: 1, \"unit-price\": null }, true);\n  const status: Status = order.status;\n  console.log(status);\n",
+        );
+        let wide = client_with(WIDE_CONTROLLER, "fun update", &[WIDE_MODEL]);
+        tsc_check(
+            "wide",
+            &wide,
+            "  const a: Answer = await update(transport, 1, \"A\", 2, [\"x\"], [1, 2], { labels: { a: 1 }, tags: null, kind: \"B\" });\n  await update(transport, 1, \"B\", 2, [], [], { labels: {}, tags: [\"t\"], kind: \"A\" }, \"n\", 3);\n  console.log(a.ids);\n",
+        );
+    }
+
+    fn kt(body: &str) -> String {
+        format!("package a\nimport b.*\n@RestController\n@RequestMapping(\"/api/orders\")\nclass C {{\n{body}\n}}\n")
+    }
+
+    fn client_of(controller: &str, model: &str) -> TsClient {
+        client_with(controller, "fun f", &[model])
+    }
+
+    #[test]
+    fn several_positional_paths_and_constant_names_are_refused_or_flagged() {
+        let err = handler(&kt("@GetMapping(\"/a\", \"/b\") fun f() {}"), "fun f").unwrap_err();
+        assert!(err.contains("several paths"), "{err}");
+        for param in ["@RequestHeader(HttpHeaders.AUTHORIZATION) auth: String", "@RequestParam(Params.PAGE) p: Int", "@PathVariable(IDS.X) id: Int"] {
+            let h = handler(&kt(&format!("@GetMapping(\"/x/{{id}}\") fun f({param}) {{}}")), "fun f").unwrap();
+            assert!(h.problems.iter().any(|p| p.contains("not a string literal")), "{param}: {:?}", h.problems);
+        }
+        let model = "package b\ndata class P(@JsonProperty(NAME) val a: Int)\n";
+        let c = client_of(&kt("@GetMapping(\"/x\") fun f(): P = x()"), model);
+        assert!(c.problems.iter().any(|p| p.contains("@JsonProperty name")), "{:?}", c.problems);
+    }
+
+    #[test]
+    fn keeps_the_trailing_slash_of_the_method_path() {
+        let h = handler(&kt("@PostMapping(\"/\") fun f() {}"), "fun f").unwrap();
+        assert_eq!(h.path, "/api/orders/");
+        let h = handler(&kt("@PostMapping(\"/x\") fun f() {}"), "fun f").unwrap();
+        assert_eq!(h.path, "/api/orders/x");
+        assert_eq!(join_paths("", ""), "/");
+    }
+
+    #[test]
+    fn a_regex_in_a_path_variable_is_no_wildcard_but_a_catch_all_is() {
+        let src = kt("@GetMapping(\"/{slug:[a-z0-9-]*}\") fun f(@PathVariable slug: String) {}");
+        let h = handler(&src, "fun f").unwrap();
+        assert!(h.problems.is_empty(), "{:?}", h.problems);
+        let err = handler(&kt("@GetMapping(\"/{*path}\") fun f(@PathVariable path: String) {}"), "fun f").unwrap_err();
+        assert!(err.contains("wildcard"), "{err}");
+    }
+
+    #[test]
+    fn kotlin_defaults_make_parameters_optional_and_odd_parameters_are_flagged() {
+        let h = handler(&kt("@GetMapping(\"/x\") fun f(@RequestParam page: Int = 0, @RequestParam q: String) {}"), "fun f").unwrap();
+        let kinds: Vec<_> = h.params.iter().map(|p| p.kind.clone()).collect();
+        assert_eq!(
+            kinds,
+            [
+                ParamKind::Query { name: "page".into(), optional: true },
+                ParamKind::Query { name: "q".into(), optional: false }
+            ]
+        );
+        let h = handler(&kt("@GetMapping(\"/x/{id}\") fun f(@PathVariable(required = false) id: Long?) {}"), "fun f").unwrap();
+        assert!(h.problems.iter().any(|p| p.contains("cannot be nullable")), "{:?}", h.problems);
+        let h = handler(&kt("@PostMapping(\"/x\") fun f(e: HttpEntity<NewItem>) {}"), "fun f").unwrap();
+        assert!(h.problems.iter().any(|p| p.contains("HttpEntity")), "{:?}", h.problems);
+        let c = client_of(&kt("@GetMapping(\"/x\") fun f(@RequestParam ids: List<Int?>) {}"), "package b\n");
+        assert!(c.problems.iter().any(|p| p.contains("fit in a path")), "{:?}", c.problems);
+        let c = client_with(&kt("@GetMapping(\"/x\") fun `do-it`() {}"), "fun `do-it`", &[]);
+        assert!(c.problems.iter().any(|p| p.contains("valid TypeScript identifier")), "{:?}", c.problems);
+    }
+
+    #[test]
+    fn a_non_string_header_fits_the_transport() {
+        let c = client_of(&kt("@GetMapping(\"/x\") fun f(@RequestHeader(\"X-User-Id\") userId: Long) {}"), "package b\n");
+        assert!(c.function.contains("headers: { \"X-User-Id\": userId }"), "{}", c.function);
+        assert!(c.transport.contains("headers?: Record<string, string | number | boolean"), "{}", c.transport);
+    }
+
+    #[test]
+    fn a_project_class_hides_a_builtin_of_the_same_name() {
+        let model = "package shop.model\nimport java.time.LocalDate\ndata class Period(val from: LocalDate, val to: LocalDate)\n";
+        let src = "package a\nimport shop.model.Period\n@RestController\nclass C {\n @GetMapping(\"/p\") fun f(): Period = x()\n}\n";
+        let c = client_of(src, model);
+        assert_eq!(c.interfaces[0].text, "export interface Period {\n  from: string;\n  to: string;\n}\n");
+        assert!(!c.notes.iter().any(|n| n.contains("Period is a string")), "{:?}", c.notes);
+    }
+
+    #[test]
+    fn an_aliased_import_resolves_to_the_declared_name() {
+        let src = "package a\nimport b.Order as OrderDto\n@RestController\nclass C {\n @GetMapping(\"/p\") fun f(): OrderDto = x()\n}\n";
+        let c = client_of(src, "package b\ndata class Order(val id: Int)\n");
+        assert!(c.problems.is_empty(), "{:?}", c.problems);
+        assert_eq!(c.interfaces[0].name, "Order");
+        assert!(c.function.contains("Promise<Order>"), "{}", c.function);
+    }
+
+    #[test]
+    fn nested_classes_inherited_properties_and_json_changes_are_flagged() {
+        let ret = |ty: &str| format!("package a\nimport b.*\n@RestController\nclass C {{\n @GetMapping(\"/p\") fun f(): {ty} = x()\n}}\n");
+        let nested = "package b\ndata class Order(val item: Item) {\n data class Item(val sku: String)\n}\ndata class Item(val id: Long)\n";
+        let c = client_of(&ret("Order"), nested);
+        assert!(c.problems.iter().any(|p| p.contains("declared inside a class")), "{:?}", c.problems);
+        let inherited = "package b\nopen class Audited { val createdAt: Long = 0 }\ndata class Order(val id: Long) : Audited()\n";
+        let c = client_of(&ret("Order"), inherited);
+        assert!(c.problems.iter().any(|p| p.contains("superclass")), "{:?}", c.problems);
+        let naming = "package b\n@JsonNaming(PropertyNamingStrategies.SnakeCaseStrategy::class)\ndata class Order(val fooBar: Int)\n";
+        let c = client_of(&ret("Order"), naming);
+        assert!(c.problems.iter().any(|p| p.contains("JsonNaming")), "{:?}", c.problems);
+        let value = "package b\nenum class Order { A; @JsonValue fun code() = 1 }\n";
+        let c = client_of(&ret("Order"), value);
+        assert!(c.problems.iter().any(|p| p.contains("JsonValue")), "{:?}", c.problems);
+        let entries = "package b\nenum class Status { @JsonProperty(\"open\") OPEN, PAID }\n";
+        let c = client_of(&ret("Status"), entries);
+        assert_eq!(c.interfaces[0].text, "export type Status = \"open\" | \"PAID\";\n");
+        let record = "package b\ndata class Record(val a: Int)\n";
+        let c = client_of(&ret("Record"), record);
+        assert!(c.problems.iter().any(|p| p.contains("named like")), "{:?}", c.problems);
+    }
+
+    #[test]
+    fn finds_what_a_typescript_file_declares_however_it_says_so() {
+        let s = Syntax::new();
+        let names = |ts: &str, tsx: bool| -> Vec<String> {
+            s.typescript_declared(ts, tsx).unwrap().into_iter().map(|d| d.name).collect()
+        };
+        assert_eq!(names("export { Order } from \"./types\";\n", false), ["Order"]);
+        assert_eq!(names("export type { Order as Item } from \"./types\";\n", false), ["Item"]);
+        assert_eq!(names("export const { addItem, b: other } = api;\n", false), ["addItem", "other"]);
+        assert_eq!(names("export namespace Api {}\ndeclare function g(): void;\n", false), ["Api", "g"]);
+        assert_eq!(names("import fs = require(\"fs\");\n", false), ["fs"]);
+        assert_eq!(names("export const A = <div />;\n", true), ["A"]);
+        let err = s.typescript_declared("export const = ;\n", false).unwrap_err();
+        assert!(err.contains("syntax errors"), "{err}");
     }
 
     fn find_tsc() -> Option<Vec<String>> {
