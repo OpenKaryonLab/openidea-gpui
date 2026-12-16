@@ -273,21 +273,36 @@ impl Go {
     }
 }
 
-/// The line without its comment (`//`, or `/*` to the end) that is not inside a string.
-fn code_part(line: &str) -> &str {
+/// The line without its comments: `//` to the end, and `/* */` that closes on the line (one that does not, to the
+/// end); text in a string stays.
+fn code_part(line: &str) -> String {
     let (mut quote, mut escaped) = (None, false);
+    let mut out = String::new();
+    let mut skip_to = 0;
     for (i, c) in line.char_indices() {
+        if i < skip_to {
+            continue;
+        }
         match (quote, c) {
             (Some(_), _) if escaped => escaped = false,
             (Some('"' | '\''), '\\') => escaped = true,
             (Some(q), c) if c == q => quote = None,
             (Some(_), _) => {}
             (None, '"' | '\'' | '`') => quote = Some(c),
-            (None, '/') if line[i..].starts_with("//") || line[i..].starts_with("/*") => return &line[..i],
+            (None, '/') if line[i..].starts_with("//") => return out,
+            (None, '/') if line[i..].starts_with("/*") => match line[i + 2..].find("*/") {
+                Some(n) => {
+                    skip_to = i + 2 + n + 2;
+                    out.push(' ');
+                    continue;
+                }
+                None => return out,
+            },
             _ => {}
         }
+        out.push(c);
     }
-    line
+    out
 }
 
 /// The name `encoding/json` has in the file and whether the file imports it; else the name it should be imported
@@ -298,7 +313,7 @@ fn json_import(text: &str) -> (String, bool) {
     for &(k, end) in &header.imports {
         let code = (k..lines.len()).take_while(|&j| lines[j].start < end).filter(|&j| !lines[j].inside);
         for j in code {
-            for c in JSON_IMPORT.captures_iter(code_part(&text[lines[j].start..lines[j].end])) {
+            for c in JSON_IMPORT.captures_iter(&code_part(&text[lines[j].start..lines[j].end])) {
                 match c.get(1).map(|m| m.as_str()) {
                     None => return ("json".to_owned(), true),
                     Some("_" | ".") => {}
@@ -689,6 +704,11 @@ fn item_end(text: &str, lines: &[Line], from: usize) -> usize {
     (lines[last].end + 1).min(text.len())
 }
 
+/// The offset after the declaration that starts at line `from`: the first line with code back at depth 0.
+fn decl_end(text: &str, lines: &[Line], from: usize) -> usize {
+    lines[from..].iter().find(|l| l.code && l.close == 0).map_or(text.len(), |l| (l.end + 1).min(text.len()))
+}
+
 /// The package clause and the import declarations: nothing may be declared before them.
 struct Header {
     package_end: Option<usize>,
@@ -707,8 +727,8 @@ impl Header {
                 .collect()
         };
         Header {
-            package_end: top("package").first().map(|&k| item_end(text, lines, k)),
-            imports: top("import").into_iter().map(|k| (k, item_end(text, lines, k))).collect(),
+            package_end: top("package").first().map(|&k| decl_end(text, lines, k)),
+            imports: top("import").into_iter().map(|k| (k, decl_end(text, lines, k))).collect(),
         }
     }
 
@@ -737,7 +757,7 @@ impl Header {
                 if !lines[j].code {
                     return None;
                 }
-                IMPORT_PATH.captures(code_part(spec(j))).map(|c| c[1].to_owned())
+                IMPORT_PATH.captures(&code_part(spec(j))).map(|c| c[1].to_owned())
             };
             let std = groups.iter().find(|g| {
                 g.iter().any(|&j| path(j).is_some())
@@ -1330,5 +1350,17 @@ func main() {
         assert!(go.declares(&tree, &picks, root) && !go.declares(&tree, &picks, meta));
         picks.choice.insert((root, 0), "struct{}".to_owned());
         assert!(go.declares(&tree, &picks, meta));
+    }
+
+    #[test]
+    fn an_import_ends_where_it_closes_and_a_comment_ends_where_it_closes() {
+        let src = "package p\n\nimport \"fmt\"\n  var _ = fmt.Sprint\n";
+        let lines = lines(src);
+        let header = Header::of(src, &lines);
+        assert_eq!(header.imports[0].1, src.find("  var").unwrap());
+        assert_eq!(code_part("/* x */ \"encoding/json\" // y"), "  \"encoding/json\" ");
+        assert_eq!(code_part("\"a // b\" /* c"), "\"a // b\" ");
+        let commented = "package p\n\nimport (\n\t/* x */ \"encoding/json\"\n)\n";
+        assert_eq!(json_import(commented), ("json".to_owned(), true));
     }
 }
