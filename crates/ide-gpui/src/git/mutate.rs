@@ -132,25 +132,29 @@ impl Git {
         let task = self.backend.call_trusted(cx, move |host, w| async move {
             let paths =
                 |status: Vec<ide_vcs::FileStatus>| status.into_iter().map(|c| (c.rel_path, c.staged, c.unstaged));
-            let before: Vec<String> = if listing {
-                ide_host::ops::vcs::vcs_status(&host, &w).await?.into_iter().map(|c| c.rel_path).collect()
-            } else {
-                Vec::new()
+            let before = match listing {
+                true => ide_host::ops::vcs::vcs_status(&host, &w)
+                    .await
+                    .ok()
+                    .map(|s| s.into_iter().map(|c| c.rel_path).collect::<Vec<_>>()),
+                false => None,
             };
             let sink = Channel::new(|_: String| {});
             let done = vcs::vcs_operation(&host, &w, None, RequestId::next(), op, sink).await.map(|_| ());
             let mut new = Vec::new();
-            if listing && done.is_err() {
-                let info = vcs::vcs_branch_info(&host, &w, None).await?;
-                if super::stopped_operation(Some(&info)) {
-                    let now = paths(ide_host::ops::vcs::vcs_status(&host, &w).await?);
-                    // shortcut: paths are relative to their repository, as in the changelist model, so equal
-                    // paths in two repositories of one project count as one; upgrade with per-root lists
-                    let fresh: Vec<_> = now.filter(|(rel, ..)| !before.contains(rel)).collect();
-                    let conflicted = |k: &Option<ide_vcs::ChangeKind>| *k == Some(ide_vcs::ChangeKind::Conflicted);
-                    if fresh.iter().any(|(_, s, u)| conflicted(s) || conflicted(u)) {
-                        new = fresh.into_iter().map(|(rel, ..)| rel).collect();
-                    }
+            // a failed read here must not replace the operation's own error: no list then
+            if let (Some(before), true) = (&before, done.is_err())
+                && let (Ok(info), Ok(status)) =
+                    (vcs::vcs_branch_info(&host, &w, None).await, ide_host::ops::vcs::vcs_status(&host, &w).await)
+                && super::stopped_operation(Some(&info))
+            {
+                let now = paths(status);
+                // shortcut: paths are relative to their repository, as in the changelist model, so equal
+                // paths in two repositories of one project count as one; upgrade with per-root lists
+                let fresh: Vec<_> = now.filter(|(rel, ..)| !before.contains(rel)).collect();
+                let conflicted = |k: &Option<ide_vcs::ChangeKind>| *k == Some(ide_vcs::ChangeKind::Conflicted);
+                if fresh.iter().any(|(_, s, u)| conflicted(s) || conflicted(u)) {
+                    new = fresh.into_iter().map(|(rel, ..)| rel).collect();
                 }
             }
             Ok((done, new))

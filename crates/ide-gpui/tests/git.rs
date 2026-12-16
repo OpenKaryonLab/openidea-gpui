@@ -2264,3 +2264,58 @@ fn a_pick_that_stops_without_a_conflict_adds_no_list(cx: &mut TestAppContext) {
     });
     assert_eq!(lists_of(&git, &rig).len(), 1, "{:?}", lists_of(&git, &rig));
 }
+
+/// Picks with the option on, lets `touch` change the automatic list while the pick waits, aborts it and
+/// returns the lists once a refresh after the abort has run.
+fn keep_after_abort(
+    cx: &mut TestAppContext,
+    touch: impl FnOnce(&mut ide_vcs::ChangelistState, &str) + 'static,
+) -> Vec<(String, Vec<String>)> {
+    let mut rig = rig(cx);
+    let (git, dir, side) = pick_setup(&mut rig);
+    automatic_lists(&rig, ide_workspace::settings::SettingsScope::Global);
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.cherry_pick(vec![side], cx)));
+    wait(&mut rig, &git, "the new list", |g| g.lists.lists.len() == 2 && g.lists.files.contains_key("s.txt"));
+    let id = git.read_with(&rig.cx, |g, _| g.lists.lists[1].id.clone());
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.edit_lists(|s| touch(s, &id), cx)));
+    git_cli(&dir, &["cherry-pick", "--abort"]);
+    settle(&mut rig, &git);
+    wait(&mut rig, &git, "the abort", |g| own_changes(g) == 1);
+    lists_of(&git, &rig)
+}
+
+#[gpui_kit::test]
+fn an_automatic_list_the_user_made_active_stays(cx: &mut TestAppContext) {
+    let lists = keep_after_abort(cx, |s, id| s.active = id.to_owned());
+    assert_eq!(lists.len(), 2, "{lists:?}");
+}
+
+#[gpui_kit::test]
+fn an_automatic_list_the_user_renamed_stays(cx: &mut TestAppContext) {
+    let lists =
+        keep_after_abort(cx, |s, id| s.lists.iter_mut().filter(|l| l.id == id).for_each(|l| l.name = "mine".into()));
+    assert_eq!(lists.len(), 2, "{lists:?}");
+    assert_eq!(lists[1].0, "mine");
+}
+
+#[gpui_kit::test]
+fn an_automatic_list_with_a_file_still_changed_stays(cx: &mut TestAppContext) {
+    let lists = keep_after_abort(cx, |s, id| ide_gpui::git::move_files(s, &["b.txt".to_owned()], id));
+    assert_eq!(lists.len(), 2, "{lists:?}");
+    assert_eq!(lists[1].1, vec!["b.txt".to_owned()]);
+}
+
+#[gpui_kit::test]
+fn two_quick_list_edits_both_survive_a_refresh(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, _dir) = repo(&mut rig);
+    rig.cx.update(|_, cx| {
+        git.update(cx, |g, cx| {
+            g.edit_lists(|s| _ = ide_gpui::git::add_list(s, "one"), cx);
+            g.edit_lists(|s| _ = ide_gpui::git::add_list(s, "two"), cx);
+        })
+    });
+    settle(&mut rig, &git);
+    let names: Vec<String> = lists_of(&git, &rig).into_iter().map(|l| l.0).collect();
+    assert_eq!(names, ["Changes", "one", "two"]);
+}

@@ -189,9 +189,8 @@ pub struct Git {
     pub output: String,
     refreshing: bool,
     lists_edits: u64,
-    /// The newest edit of `lists` that is written to disk; a refresh that read the file before that must not replace them.
-    lists_saved: u64,
-    /// The list (id, name) a stopped Cherry-pick or Revert created; it goes away with the operation's changes.
+    /// The list (id, name) a stopped Cherry-pick or Revert created; it goes away once its changes are committed or
+    /// reverted. Remembered for this session only: after a restart it stays until the user deletes it.
     auto_list: Option<(String, String)>,
     again: bool,
     /// The refresh that waits for files changed outside the editor to settle.
@@ -236,7 +235,6 @@ impl Git {
         });
         Self {
             files_changed: None,
-            lists_saved: 0,
             auto_list: None,
             workspace,
             backend,
@@ -379,7 +377,6 @@ impl Git {
         }
         self.refreshing = true;
         let edits = self.lists_edits;
-        let saved = self.lists_saved == edits;
         let auto = self.auto_list.clone();
         let task = self.backend.call(cx, |host, w| async move {
             let status = ops::vcs::vcs_status(&host, &w).await?;
@@ -407,7 +404,7 @@ impl Git {
                             Err(e) => this.shelf_error = Some(e.message),
                         }
                         this.branches_version += 1;
-                        if saved && edits == this.lists_edits {
+                        if edits == this.lists_edits {
                             this.lists = lists;
                         }
                         if let Some(auto) = auto {
@@ -826,21 +823,21 @@ impl Git {
         }
         edit(&mut self.lists);
         self.lists_edits += 1;
-        let edit_no = self.lists_edits;
-        let state = self.lists.clone();
-        let task =
-            self.backend.call_trusted(cx, move |host, w| async move { vcs::vcs_changelists_save(&host, &w, state) });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            this.update(cx, |this, cx| {
-                this.lists_saved = this.lists_saved.max(edit_no);
-                if let Err(e) = result {
-                    this.fail(e.message, cx);
-                }
-            })
-            .ok();
-        })
-        .detach();
+        // Written before returning so saves land in order, and never into another project than the one shown.
+        let saved = (|| {
+            let (host, window) = (&self.backend.host, &self.backend.window);
+            host.require_trust(window)?;
+            if self.key.as_deref() != Some(host.project(window)?.root.as_path()) {
+                return Err(ide_core::IdeError::new(
+                    ErrorKind::Unavailable,
+                    "The project changed: the changelists were not saved",
+                ));
+            }
+            vcs::vcs_changelists_save(host, window, self.lists.clone())
+        })();
+        if let Err(e) = saved {
+            self.fail(e.message, cx);
+        }
         cx.notify();
     }
 
