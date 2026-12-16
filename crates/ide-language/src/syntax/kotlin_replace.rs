@@ -1631,10 +1631,7 @@ mod tests {
     #[test]
     fn plain_member_and_extension_migrations_work_and_risky_ones_are_reviewed() {
         let title = member("title", "val old: Int\n        get() = 1");
-        assert_eq!(
-            migrate(&title, "fun f() { val title = page.old }").unwrap(),
-            "fun f() { val title = page.title }"
-        );
+        assert_eq!(migrate(&title, "fun f() { val title = page.old }").unwrap(), "fun f() { val title = page.title }");
         let ext = "@Deprecated(\"m\", ReplaceWith(\"fresh(n)\", \"lib.fresh\"))\nfun String.old(n: Int) {}\n";
         assert_eq!(migrate(ext, "fun f() { \"a\".old(1) }").unwrap(), "fun f() { \"a\".fresh(1) }");
         let generic = "@Deprecated(\"m\", ReplaceWith(\"fresh<T>(s)\"))\nfun <T> old(s: T) {}\n";

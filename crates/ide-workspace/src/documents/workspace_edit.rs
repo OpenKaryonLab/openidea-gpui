@@ -538,7 +538,9 @@ impl Documents {
             let changed: Vec<DocId> = record
                 .documents
                 .iter()
-                .filter(|(id, before)| self.with_doc(*id, |now| Ok(now.doc.text() != before.doc.text())).unwrap_or(true))
+                .filter(|(id, before)| {
+                    self.with_doc(*id, |now| Ok(now.doc.text() != before.doc.text())).unwrap_or(true)
+                })
                 .map(|(id, _)| *id)
                 .collect();
             let mut history = self.workspace_edits.lock();
@@ -566,7 +568,13 @@ impl Documents {
                 });
             }
             history.prune(SystemTime::now(), MAX_HISTORY_BYTES, MAX_HISTORY_AGE);
-            self.sink.emit(IdeEvent::WorkspaceEditApplied { id, paths: affected, moves, by_agent, changed: Some(changed) });
+            self.sink.emit(IdeEvent::WorkspaceEditApplied {
+                id,
+                paths: affected,
+                moves,
+                by_agent,
+                changed: Some(changed),
+            });
         }
         Ok(())
     }
