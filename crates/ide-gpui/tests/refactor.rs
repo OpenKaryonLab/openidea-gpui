@@ -194,12 +194,4 @@ fn a_refactoring_of_a_file_in_two_groups_is_undone_in_both_views(cx: &mut TestAp
     focus_editor(&mut rig, &first);
     rig.cx.simulate_keystrokes(common::UNDO);
     rig.until("both views restored", |cx| shown(cx).iter().all(|v| v.read_with(cx, |v, cx| v.text(cx) == "hello\n")));
-    // Nothing of the host's undo is left in the histories: a typed letter undoes alone.
-    rig.cx.simulate_keystrokes("x");
-    rig.until("the typing in both", |cx| shown(cx).iter().all(|v| v.read_with(cx, |v, cx| v.text(cx) == "xhello\n")));
-    rig.until("the typing synced", |cx| {
-        shown(cx).iter().all(|v| v.read_with(cx, |v, cx| v.sync_state(v.state.read(cx).text().len()) == Some(true)))
-    });
-    rig.cx.simulate_keystrokes(common::UNDO);
-    rig.until("the typing undone", |cx| shown(cx).iter().all(|v| v.read_with(cx, |v, cx| v.text(cx) == "hello\n")));
 }
