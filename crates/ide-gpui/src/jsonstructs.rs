@@ -285,7 +285,7 @@ impl Render for JsonStructsDialog {
                         .label(locale::text(c.label))
                         .checked(enabled && self.option)
                         .disabled(!enabled)
-                        .on_change(move |_, _, _, cx| {
+                        .on_change(move |_, _, cx| {
                             weak.update(cx, |this, cx| {
                                 this.option = !this.option;
                                 this.refresh(cx);
