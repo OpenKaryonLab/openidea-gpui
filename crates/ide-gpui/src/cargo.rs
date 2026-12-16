@@ -238,8 +238,8 @@ pub struct CargoPanel {
     /// The `Cargo.lock` packages from a member to each listed crate, as `rows` last listed them.
     chains: RefCell<Vec<Vec<usize>>>,
     selected: Option<Row>,
-    /// Counts the project changes, so a reload that a previous project asked for is dropped.
-    project: u64,
+    /// Counts the loads asked for (a reload, a project change), so only the latest one's result is shown.
+    generation: u64,
     command: Entity<InputState>,
     history: Vec<String>,
     /// Where Up/Down stand in the history; `None` while typing a new line.
@@ -267,7 +267,7 @@ impl CargoPanel {
             lock: Vec::new(),
             chains: RefCell::default(),
             selected: None,
-            project: 0,
+            generation: 0,
             command,
             history: Vec::new(),
             recalled: None,
@@ -277,7 +277,7 @@ impl CargoPanel {
 
     /// The window opened another project: forgets the old one's metadata and loads the new one's when shown.
     pub fn project_changed(&mut self, cx: &mut Context<Self>) {
-        self.project += 1;
+        self.generation += 1;
         self.load = Load::Idle;
         self.previous = None;
         self.lock.clear();
@@ -294,7 +294,8 @@ impl CargoPanel {
             self.previous = Some(w);
         }
         cx.notify();
-        let project = self.project;
+        self.generation += 1;
+        let generation = self.generation;
         let call = self.backend.call(cx, |host, w| async move { ops::build::cargo_workspace(&host, &w).await });
         cx.spawn(async move |this, cx| {
             let result = call.await;
@@ -309,7 +310,7 @@ impl CargoPanel {
                 Err(_) => Vec::new(),
             };
             this.update(cx, |this, cx| {
-                if this.project != project {
+                if this.generation != generation {
                     return;
                 }
                 this.lock = lock;
@@ -322,7 +323,10 @@ impl CargoPanel {
                         this.selected = this.selected.and_then(|row| restore(old.as_ref()?, &w, row));
                         Load::Loaded(w)
                     }
-                    Err(e) => Load::Failed(e.message),
+                    Err(e) => {
+                        this.previous = old;
+                        Load::Failed(e.message)
+                    }
                 };
                 cx.notify();
             })
