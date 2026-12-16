@@ -5,7 +5,7 @@
 mod common;
 
 use common::{Rig, rig_fake};
-use gpui_kit::{Entity, Modifiers, TestAppContext};
+use gpui_kit::{Entity, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, TestAppContext};
 use ide_core::{FileEdit, IpcPath, Pos, Range, TextEdit, WorkspaceEdit};
 use ide_gpui::editor::DocView;
 use ide_gpui::javadlg::{InterfaceCard, IntroduceCard, SignatureCard};
@@ -159,6 +159,66 @@ fn the_kotlin_signature_card_reorders_parameters_and_shows_the_declaration(cx: &
     assert_eq!(preview(&mut rig), "fun total(price: Int, qty: Int = 1): Int");
     let order = view.read_with(&rig.cx, |v, cx| v.sig.as_ref().unwrap().signature(cx).unwrap().parameters);
     assert_eq!(order.iter().map(|p| p.original_index).collect::<Vec<_>>(), [0, 1]);
+}
+
+#[gpui_kit::test]
+fn the_reorder_arrows_work_from_the_keyboard_and_keep_the_focus(cx: &mut TestAppContext) {
+    let (mut rig, view) = view(cx);
+    let param = |name: &str, index| SignatureParameter {
+        type_name: "Int".into(),
+        name: name.into(),
+        default_value: String::new(),
+        original_index: index,
+    };
+    let info = MethodSignature {
+        method_identifier: "kotlin".into(),
+        modifier: String::new(),
+        return_type: "Int".into(),
+        method_name: "total".into(),
+        parameters: vec![param("a", 0), param("b", 1), param("c", 2)],
+        exceptions: Vec::new(),
+    };
+    rig.cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.sig = Some(SignatureCard::new(info, 0, window, cx));
+            cx.notify();
+        })
+    });
+    rig.cx.update(|window, _| window.refresh());
+    rig.cx.run_until_parked();
+    let focused = |rig: &mut Rig, row: usize, down: bool| {
+        let handle = view.read_with(&rig.cx, |v, _| {
+            let r = &v.sig.as_ref().unwrap().params[row];
+            if down { r.down.clone() } else { r.up.clone() }
+        });
+        rig.cx.update(|window, _| handle.is_focused(window))
+    };
+    let preview = |rig: &mut Rig| view.read_with(&rig.cx, |v, cx| v.sig.as_ref().unwrap().preview(cx));
+    let press = |rig: &mut Rig, key: &'static str| {
+        let keystroke = Keystroke::parse(key).unwrap();
+        rig.cx.simulate_event(KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        rig.cx.simulate_event(KeyUpEvent { keystroke });
+    };
+    for _ in 0..20 {
+        if focused(&mut rig, 2, false) {
+            break;
+        }
+        rig.cx.simulate_keystrokes("tab");
+    }
+    assert!(focused(&mut rig, 2, false), "Tab from the card's opening focus reaches the last row's Move Up arrow");
+    press(&mut rig, "enter");
+    assert_eq!(preview(&mut rig), "fun total(a: Int, c: Int, b: Int): Int");
+    assert!(focused(&mut rig, 1, false), "the focus follows the parameter");
+    press(&mut rig, "space");
+    assert_eq!(preview(&mut rig), "fun total(c: Int, a: Int, b: Int): Int");
+    assert!(focused(&mut rig, 0, true), "at the top the focus moves to the other arrow");
+    press(&mut rig, "enter");
+    assert_eq!(preview(&mut rig), "fun total(a: Int, c: Int, b: Int): Int");
+    assert!(focused(&mut rig, 1, true));
 }
 
 #[gpui_kit::test]
@@ -343,6 +403,49 @@ fn the_python_card_has_name_and_default_rows_and_a_preview_button(cx: &mut TestA
     assert_eq!(e.as_deref(), Some("Parameter name is not specified"), "the new row is empty");
 }
 
+#[gpui_kit::test]
+fn the_python_rows_reorder_from_the_keyboard_and_the_preview_shows_the_new_order(cx: &mut TestAppContext) {
+    let (mut rig, _) = rig_fake(cx, &[("a.fk", b"let value = 1;\n"), ("b.fk", b"let value = 2;\n")]);
+    let a = rig.project().join("a.fk");
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(a.clone(), None, window, cx)));
+    let ws = rig.ws.clone();
+    rig.until("the tab", |cx| ws.read_with(cx, |w, cx| w.editors().read(cx).tabs().len() == 1));
+    let view = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+    rig.cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.sig = Some(SignatureCard::new(python_info(), 0, window, cx));
+            cx.notify();
+        })
+    });
+    rig.cx.update(|window, _| window.refresh());
+    rig.cx.run_until_parked();
+    let up_focused = |rig: &mut Rig, row: usize| {
+        let handle = view.read_with(&rig.cx, |v, _| v.sig.as_ref().unwrap().params[row].up.clone());
+        rig.cx.update(|window, _| handle.is_focused(window))
+    };
+    for _ in 0..40 {
+        if up_focused(&mut rig, 4) {
+            break;
+        }
+        rig.cx.simulate_keystrokes("tab");
+    }
+    assert!(up_focused(&mut rig, 4), "Tab reaches the Move Up arrow of the last row");
+    let keystroke = Keystroke::parse("enter").unwrap();
+    rig.cx.simulate_event(KeyDownEvent { keystroke: keystroke.clone(), is_held: false, prefer_character_input: false });
+    rig.cx.simulate_event(KeyUpEvent { keystroke });
+    let declaration = |rig: &mut Rig| view.read_with(&rig.cx, |v, cx| v.sig.as_ref().unwrap().preview(cx));
+    assert_eq!(declaration(&mut rig), "def m(self, a, /, key: int = 3, *) -> None:");
+    assert!(up_focused(&mut rig, 3), "the focus follows the parameter");
+
+    show_preview(&mut rig, &view, rename_edit(&[(a.as_path(), "total")]), &[]);
+    rig.cx.update(|window, _| window.refresh());
+    rig.cx.run_until_parked();
+    assert!(rig.cx.debug_bounds("sig-up-3").is_none(), "no reordering while the preview step is shown");
+    assert!(rig.cx.debug_bounds("py-file-0").is_some());
+    let sent = view.read_with(&rig.cx, |v, cx| v.sig.as_ref().unwrap().signature(cx).unwrap());
+    assert_eq!(sent.parameters.iter().map(|p| p.original_index).collect::<Vec<_>>(), [0, 1, 2, 4, 3]);
+}
+
 fn warning(message: &str) -> RefactoringProblem {
     RefactoringProblem { severity: ProblemSeverity::Warning, message: message.into() }
 }
@@ -373,7 +476,9 @@ fn show_preview(rig: &mut Rig, view: &Entity<DocView>, edit: WorkspaceEdit, note
         ServerRefactored { problems: notes.iter().map(|n| warning(n)).collect(), edit: Some(edit), confirmation: None };
     rig.cx.update(|window, cx| {
         view.update(cx, |v, cx| {
-            v.sig = Some(SignatureCard::new(python_info(), 0, window, cx));
+            if v.sig.is_none() {
+                v.sig = Some(SignatureCard::new(python_info(), 0, window, cx));
+            }
             v.sig.as_mut().unwrap().busy = true;
             v.signature_answer(Ok(answer), window, cx);
         })

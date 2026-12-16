@@ -131,7 +131,7 @@ fn the_editor_menu_runs_and_debugs_a_ts_file(cx: &mut TestAppContext) {
     let name = view.read_with(&rig.cx, |v, cx| v.context_target(cx).map(|t| ide_gpui::targets::label(&t)));
     assert_eq!(name.as_deref(), Some("index.ts"));
     let labels = |name: &str| {
-        let list = ide_gpui::ctxmenu::with_run_items(ide_gpui::ctxmenu::entries(false, false, false), name);
+        let list = ide_gpui::ctxmenu::with_run_items(ide_gpui::ctxmenu::entries(false, false, false), name, true);
         list.iter().filter_map(|e| e.label().map(str::to_owned)).collect::<Vec<_>>()
     };
     let list = labels("index.ts");
@@ -253,4 +253,39 @@ fn comment_line_in_jsx_children_uses_a_jsx_comment(cx: &mut TestAppContext) {
         let text = view.read_with(&rig.cx, |v, cx| v.text(cx));
         assert_eq!(text, "export const A = () => (\n  <main>\n    {/* <b>x</b> */}\n  </main>\n);\n", "{file}");
     }
+}
+
+/// A Run right after Trust, while the project's Node.js has not answered yet, starts with that Node.js and not `npx tsx`,
+/// and a second press while it is awaited starts nothing.
+#[cfg(unix)]
+#[gpui_kit::test]
+fn run_right_after_trust_waits_for_the_project_node(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let mut rig = rig_with(cx, &[("a.ts", b"console.log(1);\n")]);
+    let node = rig.project().join("node");
+    std::fs::write(&node, "#!/bin/sh\nsleep 0.5\ntest \"$1\" = --version && echo v22.18.0\n").unwrap();
+    std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let _ = open(&mut rig, "a.ts");
+    rig.trust();
+    let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    ide_host::ops::project::settings_set(
+        &backend.host,
+        &backend.window,
+        ide_workspace::settings::SettingsScope::Project,
+        "languages.node.interpreter".into(),
+        serde_json::Value::String(node.display().to_string()).to_string(),
+    )
+    .unwrap();
+    rig.cx.simulate_keystrokes("ctrl-shift-r");
+    rig.cx.simulate_keystrokes("ctrl-shift-r");
+    let run = rig.ws.read_with(&rig.cx, |w, cx| w.run_bar().read(cx).run().clone());
+    rig.until("the Run tab", |cx| run.read_with(cx, |r, _| r.tab_count() > 0));
+    std::thread::sleep(std::time::Duration::from_millis(800));
+    rig.cx.run_until_parked();
+    run.read_with(&rig.cx, |r, _| {
+        assert_eq!(r.tab_count(), 1);
+        let config = r.tab_config(0).unwrap();
+        assert_eq!((config.command.as_str(), config.args.as_slice()), ("node", &["a.ts".to_owned()][..]));
+    });
 }

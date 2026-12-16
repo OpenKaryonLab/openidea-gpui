@@ -42,6 +42,8 @@ fn scope(kind: SymbolKind) -> bool {
             | Namespace
             | Package
             | Macro
+            | TestSuite
+            | Test
     )
 }
 

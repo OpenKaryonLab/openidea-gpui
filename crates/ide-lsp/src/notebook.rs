@@ -9,7 +9,7 @@ use crate::text::DocText;
 use crate::{Attached, DocState, LspManager, uri};
 use ide_core::{DocId, LanguageId, ServerId};
 use lsp_types as lsp;
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde::Serialize;
 use serde_json::{Value, json};
 use specta::Type;
@@ -67,6 +67,17 @@ pub fn cell_uri(path: &Path, cell: &str) -> String {
     // `file:///C:/a` → `…:/C:/a`; a share (`file://server/s/a`) keeps its authority.
     let authority = if rest.starts_with('/') { "" } else { "//" };
     format!("{CELL_SCHEME}:{authority}{rest}#{}", utf8_percent_encode(cell, FRAGMENT))
+}
+
+/// The notebook path and the cell id a [`cell_uri`] names; `None` for any other string.
+pub fn parse_cell_uri(uri: &str) -> Option<(PathBuf, String)> {
+    let rest = uri.strip_prefix(CELL_SCHEME)?.strip_prefix(':')?;
+    let (file, cell) = rest.split_once('#')?;
+    let file = match file.strip_prefix("//") {
+        Some(share) => format!("file://{share}"),
+        None => format!("file://{file}"),
+    };
+    Some((uri::uri_to_path(&file)?, percent_decode_str(cell).decode_utf8().ok()?.into_owned()))
 }
 
 pub(crate) fn is_cell_uri(uri: &str) -> bool {
@@ -408,6 +419,17 @@ mod tests {
         assert_eq!(uri, expected);
         assert!(is_cell_uri(&uri) && parse_uri(&uri).is_some());
         assert!(!is_cell_uri("file:///a.ipynb") && !is_cell_uri("vscode-notebook-cellx:/a"));
+    }
+
+    #[test]
+    fn cell_uris_parse_back_to_the_notebook_and_the_cell() {
+        let root = if cfg!(windows) { PathBuf::from(r"C:\work\my nb") } else { PathBuf::from("/work/my nb") };
+        for cell in ["f3-x_1.", "a b#c%", "ячейка"] {
+            let path = root.join("a#1.ipynb");
+            assert_eq!(parse_cell_uri(&cell_uri(&path, cell)), Some((path, cell.to_owned())));
+        }
+        assert_eq!(parse_cell_uri("file:///work/a.ipynb"), None);
+        assert_eq!(parse_cell_uri("vscode-notebook-cell:/work/a.ipynb"), None);
     }
 
     /// A cell lives in `docs` only, never in `documents`; formatting asks for its buffer here.

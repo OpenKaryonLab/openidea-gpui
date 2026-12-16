@@ -566,6 +566,16 @@ impl TermView {
         }
     }
 
+    /// Whether the program asked for pasted text to be bracketed (it reads input as an editor does).
+    pub fn bracketed_paste(&self) -> bool {
+        self.term.mode().contains(TermMode::BRACKETED_PASTE)
+    }
+
+    /// Sends `text` to the program, in order with the keys typed into this view.
+    pub fn input(&self, text: String, cx: &mut App) {
+        (self.send)(text, cx);
+    }
+
     pub fn paste(&mut self, cx: &mut Context<Self>) {
         let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else { return };
         let text = text.replace("\r\n", "\r").replace('\n', "\r");

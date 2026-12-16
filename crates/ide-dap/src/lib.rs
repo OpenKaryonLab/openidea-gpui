@@ -1209,6 +1209,16 @@ impl DebugManager {
                 }
             }
         }
+        // A Rust program built outside Cargo: lldb-dap loads the toolchain's formatters for it too.
+        if arguments.as_object_mut().and_then(|o| o.remove("rustFormatters")).is_some()
+            && config.adapter == "lldb-dap"
+            && let Some(mut load) = rust_formatters::init_commands(&cwd, None).await
+        {
+            if let Some(Value::Array(own)) = arguments.get("initCommands") {
+                load.extend(own.iter().filter_map(|c| c.as_str().map(str::to_owned)));
+            }
+            arguments["initCommands"] = json!(load);
+        }
         if let Some(spm) = arguments.as_object_mut().and_then(|o| o.remove("swiftpm")) {
             let built = swiftpm::program(&cwd, &spm, &cancel).await?;
             swiftpm::apply(&mut arguments, &spm, &built);

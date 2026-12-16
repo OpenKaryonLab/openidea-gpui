@@ -138,7 +138,7 @@ impl LspManager {
                 params["identifier"] = identifier.clone();
             }
             let request = t.run.peer.request::<Value, Value>("textDocument/diagnostic", params, None);
-            let report = match tokio::time::timeout(TIMEOUT, request).await {
+            let report = match t.run.trace.timed("textDocument/diagnostic", TIMEOUT, request).await {
                 Ok(Ok(report)) => report,
                 // This request has no cancellation of its own: the server cancelled it
                 // (`ServerCancelled` while busy, which asks to be asked again).

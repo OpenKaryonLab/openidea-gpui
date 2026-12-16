@@ -568,8 +568,10 @@ impl SettingsStore {
 
     /// Re-reads all layers from disk.
     pub fn reload(&self) -> Settings {
+        // Computed under the lock: a read of the files from before a write cannot land after it.
+        let mut effective = self.effective.write();
         let settings = self.compute();
-        *self.effective.write() = settings.clone();
+        *effective = settings.clone();
         settings
     }
 

@@ -75,9 +75,16 @@ pub struct Marks {
     /// The last test result of each play icon's row, read by the gutter every frame.
     states: RefCell<std::collections::HashMap<u32, crate::testtree::Status>>,
     runs: RefCell<Option<WeakEntity<crate::run::Run>>>,
+    /// No Cargo package owns the Rust file: read once per scan, where the targets are found.
+    loose: std::cell::Cell<bool>,
 }
 
 impl Marks {
+    /// Whether no Cargo package owns the Rust file, as the last scan read it.
+    pub fn is_loose(&self) -> bool {
+        self.loose.get()
+    }
+
     /// The rows of the play icons.
     pub fn run_rows(&self) -> Vec<u32> {
         self.run.borrow().iter().map(|m| m.row).collect()
@@ -427,10 +434,14 @@ fn run_targets(view: &mut DocView, delay: Duration, cx: &mut Context<DocView>) {
         cx,
         delay,
         false,
-        |v, cx| (v.state.read(cx).text().clone(), rel_of(v)),
-        |_, _, _, (text, rel)| async move { Ok(targets::find(&rel, &text.to_string())) },
-        |v, found: Option<Vec<Target>>, cx| {
-            let Some(found) = found else { return };
+        |v, cx| (v.state.read(cx).text().clone(), rel_of(v), v.path.clone()),
+        |_, _, _, (text, rel, path)| async move {
+            let loose = path.extension().is_some_and(|e| e == "rs") && targets::is_loose(&path);
+            Ok((targets::find_as(&rel, &text.to_string(), loose), loose))
+        },
+        |v, found: Option<(Vec<Target>, bool)>, cx| {
+            let Some((found, loose)) = found else { return };
+            v.decor.marks.loose.set(loose);
             *v.decor.marks.found.borrow_mut() = found;
             let run = v.decor.marks.runs.borrow().as_ref().and_then(|r| r.upgrade());
             show_targets(&v.decor.marks, &v.path, run.as_ref().map(|r| r.read(cx)));
@@ -455,6 +466,7 @@ fn show_targets(marks: &Marks, path: &std::path::Path, run: Option<&crate::run::
         .borrow()
         .iter()
         .filter(|t| t.kind != targets::Kind::Test || test)
+        .filter(|t| !targets::kotlin_main_runs_nothing(t, path))
         .map(|t| Mark { row: t.row, kind: MarkKind::Run(t.clone()) })
         .collect();
 }
@@ -463,7 +475,7 @@ fn show_targets(marks: &Marks, path: &std::path::Path, run: Option<&crate::run::
 pub fn target_config(view: &DocView, row: u32, target: &Target, cx: &App) -> Option<ide_run::RunConfig> {
     let rel = view.rel_path().to_string_lossy().into_owned();
     if !targets::is_native(&view.path) {
-        let buffer = rel.ends_with(".py").then(|| view.state.read(cx).text().to_string());
+        let buffer = (rel.ends_with(".py") || rel.ends_with(".kt")).then(|| view.state.read(cx).text().to_string());
         return targets::config_in(target, &view.path, &rel, buffer.as_deref());
     }
     let run = view.decor.marks.runs.borrow().as_ref().and_then(|r| r.upgrade())?;
@@ -473,6 +485,12 @@ pub fn target_config(view: &DocView, row: u32, target: &Target, cx: &App) -> Opt
     targets::native_config(target, &view.path, &rel, &line, run.read(cx).configs()).or_else(|| {
         (target.kind == targets::Kind::Main).then(|| targets::single_file_config(&view.path, &rel)).flatten()
     })
+}
+
+/// What the play icon of a Kotlin `main` of a multiplatform source set runs natively, when it does.
+pub fn native_kotlin(view: &DocView, target: &Target, cx: &App) -> Option<crate::kotlinnative::Choices> {
+    let run = view.decor.marks.runs.borrow().as_ref().and_then(|r| r.upgrade())?;
+    crate::kotlinnative::resolve_in(run.read(cx), &view.path, target)
 }
 
 /// The last result of each test icon; a Python test's results are those of its own file.
@@ -537,6 +555,7 @@ fn outline_later(view: &mut DocView, delay: Duration, cx: &mut Context<DocView>)
             let Some(items) = items else { return };
             v.decor.outline = Outline::new(&items);
             v.decor.outline_rev += 1;
+            crate::lens::outlined(v, cx);
             let head = {
                 let text = v.state.read(cx).text();
                 text.slice(0..text.len().min(16_384)).to_string()

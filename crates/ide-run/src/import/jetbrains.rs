@@ -683,7 +683,9 @@ impl Cx<'_> {
         rc.extras.include_system_env = c.option("PARENT_ENVS") != Some("false");
         // PyCharm 2024+: "Paths to .env files", joined with `File.pathSeparator`.
         for file in split_env_files(c.option("ENV_FILES").unwrap_or_default(), PATH_SEPARATOR) {
-            if let Some(file) = self.path(Some(file))? {
+            if crate::envfile::format_of(Path::new(file)) != crate::envfile::Format::Dotenv {
+                ignored.push(format!("ENV_FILES {file}"));
+            } else if let Some(file) = self.path(Some(file))? {
                 rc.extras.env_files.push(path_from(self.root, file, self.root));
             }
         }
@@ -713,7 +715,14 @@ impl Cx<'_> {
             if entry.attr("IS_ENABLED") == Some("false") || path.is_empty() {
                 continue;
             }
-            if entry.attr("PARSER").is_some_and(|p| p != "env") || entry.attr("IS_EXECUTABLE") == Some("true") {
+            // Declarative `yaml`/`json` entries stay when the path's extension reads them the same way.
+            let declarative = match entry.attr("PARSER") {
+                None | Some("env") => crate::envfile::format_of(Path::new(path)) == crate::envfile::Format::Dotenv,
+                Some("yaml") => crate::envfile::format_of(Path::new(path)) == crate::envfile::Format::Yaml,
+                Some("json") => crate::envfile::format_of(Path::new(path)) == crate::envfile::Format::Json,
+                Some(_) => false,
+            };
+            if !declarative || entry.attr("IS_EXECUTABLE") == Some("true") {
                 ignored.push(format!("EnvFile {path}"));
                 continue;
             }

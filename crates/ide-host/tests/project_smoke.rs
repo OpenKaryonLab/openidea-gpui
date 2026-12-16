@@ -367,6 +367,95 @@ async fn gradle_sync() {
     for task in ["run", "compileKotlin", "test"] {
         assert!(tasks.contains(&task), "no {task} in {tasks:?}");
     }
+    kotlin_multiplatform_model().await;
+}
+
+/// A small Kotlin Multiplatform build (JVM and four native targets, next to a plain Kotlin/JVM module) synced through
+/// the same path: its source sets, targets, entry points and the tasks that run them.
+async fn kotlin_multiplatform_model() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = dunce::canonicalize(tmp.path()).unwrap().join("kmp");
+    let write = |name: &str, text: &str| {
+        let file = root.join(name);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    };
+    write("settings.gradle.kts", "rootProject.name = \"kmp\"\ninclude(\":app\", \":plain\")\n");
+    write(
+        "app/build.gradle.kts",
+        r#"plugins { kotlin("multiplatform") version "2.1.20" }
+repositories { mavenCentral() }
+kotlin {
+    jvm()
+    macosArm64 {
+        binaries {
+            executable()
+            executable("cli") { entryPoint = "cli.main" }
+        }
+    }
+    macosX64 { binaries.executable() }
+    linuxX64 { binaries.executable() }
+    mingwX64 { binaries.executable() }
+}
+"#,
+    );
+    write("app/src/commonMain/kotlin/Main.kt", "fun main() {}\n");
+    write("app/src/jvmMain/kotlin/Jvm.kt", "fun main() {}\n");
+    write(
+        "plain/build.gradle.kts",
+        "plugins { kotlin(\"jvm\") version \"2.1.20\" }\nrepositories { mavenCentral() }\n",
+    );
+    let host = Arc::new(Host::new(common::host_config(&tmp.path().join("app-data"))));
+    host.trust.decide(&root, true, false).unwrap();
+    ops::project::open(&host, WINDOW, &root).await.unwrap();
+    let progress = ops::Channel::new(|_: ide_build::SyncProgress| {});
+    let sync = ops::build::build_sync(
+        &host,
+        WINDOW,
+        ide_build::BuildTool::Gradle,
+        ide_core::RequestId(2),
+        false,
+        vec![],
+        None,
+        progress,
+    );
+    let model =
+        tokio::time::timeout(Duration::from_secs(600), sync).await.expect("Gradle took over 10 minutes").unwrap();
+    let gradle = &model.gradle[0];
+    let report = |why: &str| format!("{why}; sync error: {:?}", gradle.sync_error);
+    assert_eq!(gradle.sync_error, None, "the KMP build did not sync");
+    let project = |path: &str| gradle.projects.iter().find(|p| p.path == path);
+    assert!(project(":plain").is_some(), "{}", report(":plain is not reported"));
+    assert!(
+        project(":plain").unwrap().kotlin.as_ref().is_none_or(|k| k.targets.iter().all(|t| t.platform != "native"))
+    );
+    let app = project(":app").unwrap_or_else(|| panic!("{}", report("no :app")));
+    let tasks: Vec<&str> = app.tasks.iter().map(|t| t.name.as_str()).collect();
+    assert!(tasks.contains(&"compileKotlinJvm"), "{}", report(&format!("no compileKotlinJvm in {tasks:?}")));
+    let kotlin = app.kotlin.as_ref().unwrap_or_else(|| panic!("{}", report("no Kotlin model of :app")));
+    let set = |name: &str| kotlin.sets.iter().find(|s| s.name == name);
+    for name in ["commonMain", "jvmMain", "macosArm64Main", "linuxX64Main"] {
+        assert!(set(name).is_some(), "{}", report(&format!("no source set {name}")));
+    }
+    assert!(set("jvmMain").unwrap().depends_on.contains(&"commonMain".to_owned()), "{}", report("jvmMain"));
+    assert!(set("commonMain").unwrap().src.iter().any(|d| d.ends_with("src/commonMain/kotlin")), "{kotlin:?}");
+    let target = |name: &str| kotlin.targets.iter().find(|t| t.name == name);
+    let jvm = target("jvm").unwrap_or_else(|| panic!("{}", report("no jvm target")));
+    assert!(jvm.platform == "jvm" && jvm.sets.contains(&"commonMain".to_owned()), "{jvm:?}");
+    for (name, konan) in
+        [("macosArm64", "macos_arm64"), ("macosX64", "macos_x64"), ("linuxX64", "linux_x64"), ("mingwX64", "mingw_x64")]
+    {
+        let t = target(name).unwrap_or_else(|| panic!("{}", report(&format!("no target {name}"))));
+        assert_eq!((t.platform.as_str(), t.konan.as_deref()), ("native", Some(konan)), "{t:?}");
+        assert!(t.sets.contains(&"commonMain".to_owned()), "{t:?}");
+        assert!(t.compilations.iter().any(|c| c.name == "main"), "{t:?}");
+        assert!(!t.binaries.is_empty() && t.binaries.iter().all(|b| b.compilation == "main"), "{t:?}");
+    }
+    let arm = target("macosArm64").unwrap();
+    assert!(arm.binaries.iter().any(|b| b.entry_point.as_deref() == Some("cli.main")), "{arm:?}");
+    assert!(arm.binaries.iter().any(|b| b.entry_point.is_none()), "{arm:?}");
+    let run_tasks: Vec<_> = kotlin.targets.iter().flat_map(|t| &t.binaries).filter_map(|b| b.task.as_deref()).collect();
+    assert!(run_tasks.iter().any(|t| t.starts_with("runDebugExecutable")), "{run_tasks:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

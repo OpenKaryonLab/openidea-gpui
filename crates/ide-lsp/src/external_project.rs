@@ -127,7 +127,7 @@ async fn send(run: &Running, command: &str, args: Value, is_async: bool, timeout
         }),
         None,
     );
-    match tokio::time::timeout(timeout, request).await {
+    match run.trace.timed("workspace/executeCommand", timeout, request).await {
         Ok(Ok(result)) if is_async || result.get("success").and_then(Value::as_bool) == Some(true) => true,
         result => {
             tracing::debug!("tsserver {command}: {result:?}");

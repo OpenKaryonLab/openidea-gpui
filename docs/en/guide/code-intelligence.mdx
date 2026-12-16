@@ -96,6 +96,8 @@ In the **Documentation** tool window, click the **Find in Documentation** toolba
 
 **Quick Definition** shows the source of the definition in a popup without leaving the file. **Context Info** shows the declaration lines around the caret (class, method and block headers), which helps when they have scrolled out of view.
 
+**View › Inspect Semantic Token** (also in Find Action) opens a panel at the top right of the editor that follows the caret and explains the semantic token under it: its text and range, the server that answered, the type and modifiers by the server's own legend (an index the legend does not have shows as `unknown (N)`), and the highlight the editor applied, with its colour. When no highlight applies it says why and that the syntax highlighting colours the word instead. The panel reads the answer that highlighting already received and asks the server for nothing; after an edit it shows *Waiting for the server* until the next answer arrives. It closes with its close button, `Escape` or the same action.
+
 ## Inlay hints
 
 Inline hints for parameter names, inferred types and other details (such as chained call types) come from the language server. Turn them on or off per kind and per language in **Settings › Editor › Inlay Hints**, or right-click a hint to disable that kind. `⌘`-click / `Ctrl`-click a hint part that names a declaration to go there.
@@ -126,6 +128,12 @@ These list what the language server can generate at the caret (constructors, get
 ## Semantic highlighting
 
 Besides syntax highlighting, colours from the language server's semantic tokens are applied. **Semantic Highlighting** (each local variable and parameter name gets its own colour throughout the file) and **Rainbow Brackets** are toggle actions you can run from Find Action; both are also in **Settings › Editor › Color Scheme**.
+
+## LSP Console
+
+The **LSP Console** tool window shows the requests the IDE sends to one language server: the method, when it was sent, how long it took and how it ended. Open it from the **Language Services** widget in the status bar, or from **View › Tool Windows › LSP Console**. Pick a server, then turn on **Trace**. Tracing is off by default and stops when you turn it off. Requests the server withdrew or you cancelled are counted as cancelled, not failed. **Clear** empties the list and the counters.
+
+The console keeps method names, times and outcomes only, the last 500 requests per server and only in memory. File contents, paths, request parameters, results and server messages are never recorded, and nothing is exported.
 
 ## When something doesn't work
 

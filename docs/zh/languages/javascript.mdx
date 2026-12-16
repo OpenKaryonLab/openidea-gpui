@@ -32,6 +32,10 @@ TypeScript 服务器以 `tsconfig.json`、`jsconfig.json` 或 `package.json` 所
 
 语言服务器只检查已打开的文件。要在 Problems 工具窗口里保留整个项目的类型错误，在 Problems 工具窗口的 ⋮ 菜单中打开 **TypeScript 项目错误（tsc --watch）**（默认关闭，保存在项目设置中）。IDE 会对每个没有被其他配置引用的 `tsconfig.json` 运行项目自己的 `node_modules/.bin/tsc --noEmit --watch`（带项目引用的解决方案配置运行 `tsc -b --watch`），每次编译后替换这些错误。它不会向项目写入任何文件：编译输出和 `.tsbuildinfo` 都写到临时目录。被 `.gitignore` 忽略、被排除、隐藏或名为 `fixtures`、`examples`、`testdata` 的目录里的配置会被跳过。在编辑器中打开的文件改为显示语言服务器的错误；Build 也报告过的同一个错误只列出一次。没有本地 `typescript` 或处于受限模式时不会运行。
 
+### 输入时格式化
+
+默认关闭。打开 **Settings › Languages & Frameworks › TypeScript › Format statements and blocks as you type** 后，输入 `;` 会格式化该语句，输入 `}` 会格式化该代码块，由 TypeScript 服务（`vtsls`）完成。仅在 TypeScript 和 TSX 文件中生效，且服务必须列出该字符。只有在文本和光标仍停留在输入时的位置时才会应用结果：继续输入、移动光标、保存或关闭文件都会丢弃它。格式化是单独的一步撤销，撤销一次即可回到刚输入的内容。Prettier、Biome 等外部格式化工具不会在按键时运行。
+
 ### TypeScript 版本
 
 **设置 › 语言和框架 › TypeScript** 决定 `vtsls` 和 `typescript-language-server` 加载哪个 TypeScript：
@@ -73,6 +77,10 @@ Vue、Astro 和 Angular 服务器也会使用这里选择的版本。TypeScript 
 - **在目标中运行**：在本机，或在 **设置 › 构建、执行、部署 › 运行目标** 中配置的某个运行目标里执行 Node 和包管理器命令。
 - **软件包管理器**：检测出的脚本配置使用 `npm`、`pnpm`、`yarn` 还是 `bun`。**自动** 先读 `package.json` 的 `packageManager`，再看锁文件（`pnpm-lock.yaml`、`yarn.lock`、`bun.lock` / `bun.lockb`、`package-lock.json`），都没有时用 npm。
 
+### npm 版本
+
+**工具 › Explain npm Versions** 会打开一个标签页，对项目各 `package.json`（含工作区成员）中的每个依赖列出声明的范围、`package-lock.json` 锁定的版本和 `node_modules` 中的实际版本。它只读取文件，不会安装任何东西，也不会运行项目脚本。不一致的依赖排在最前。只有 `node_modules` 落后于锁文件时，提供 **Clean Install**（`npm ci`）；锁文件不满足声明的范围时，提供 **Install**（`npm install`），因为 `npm ci` 会拒绝执行。两个命令都会先询问，且只在受信任的项目中运行；`npm ci` 会提示它将替换 `node_modules`。命令结束后标签页自动刷新。`package-lock.json` 和 `npm-shrinkwrap.json`（版本 2 或 3）以外的锁文件、其他包管理器、标签、别名、`file:` 与 git 范围，以及被 `overrides` 替换的包会标为未知。
+
 ## 格式化
 
 **重新格式化代码**（`⌥⌘L` / `Ctrl+Alt+L`）默认交给语言服务器，除非配置了优先使用外部格式化工具：
@@ -91,6 +99,10 @@ Vue、Astro 和 Angular 服务器也会使用这里选择的版本。TypeScript 
 **设置 › 编辑器 › 代码样式 › JavaScript** 和 **TypeScript** 有 **空格**（逗号后、运算符两侧、花括号内等）和 **标点**（分号：保持原样、使用或不使用；引号：与文件一致、单引号或双引号）两个标签页。它们和其他代码样式设置一起按项目保存，并发送给 TypeScript 服务器：服务器将其用于 **重新格式化代码**，以及它添加的代码，包括快速修复、自动导入、重构和 **优化导入**。JSX 文件跟随 JavaScript，TSX 文件跟随 TypeScript。启用 EditorConfig 支持时，项目 `.editorconfig` 中设置的 `quote_type` 或 IntelliJ 属性 `ij_typescript_use_semicolon_after_statement`、`ij_typescript_use_double_quotes`、`ij_typescript_space_after_comma`、`ij_typescript_spaces_within_object_literal_braces` 等（JavaScript 用 `ij_javascript_*`）优先。tsserver 没有尾随逗号选项，尾随逗号保持原样。
 
 **导入** 标签页决定 TypeScript 服务器添加导入（自动导入、快速修复、移动文件）时的写法：**导入路径**（最短、相对路径、通过 `paths` / `baseUrl` 的非相对路径，或项目内使用相对路径）、**导入路径结尾**（自动、`./components`、`./components/index` 或 `./components/index.js`）、**不从以下位置自动导入**（glob，例如用 `**/index.ts` 排除 barrel 文件）和 **不自动导入匹配以下表达式的路径**（匹配导入路径的正则表达式，例如 `^node:`）。和其他标签页一样，它们按项目保存，JavaScript 和 TypeScript 分开设置，修改后无需重启服务器即可生效。
+
+### 重新排列代码
+
+**重新排列代码**（查找操作、代码菜单，或项目树中文件右键菜单里的 **Rearrange Code**）会整理 JavaScript、TypeScript、JSX 和 TSX 文件中每个类的方法顺序：先是构造函数，然后是静态方法，再是实例方法，每组内按 public、protected、private（`private` 或 `#name`）排列，组内保持原有顺序。它没有默认快捷键。打开 **设置 › 工具 › 保存时操作 › Rearrange code**（`[actionsOnSave]` 中的 `rearrange`，默认关闭）即可在保存时运行，顺序在优化导入之后。方法移动时，光标仍留在原来的方法中。第一个方法之前的字段和静态块保持原位，因为它们的初始化器按顺序执行。方法会带着它的装饰器和紧挨其上的注释一起移动，重载签名和 getter/setter 对（带引号的名称视为普通名称）作为一个整体移动。如果移动可能改变类的行为，该类保持原样：方法之间有字段、静态块或索引签名，方法名是计算属性，两个带装饰器的方法（自身或参数上的装饰器，构造函数除外）会交换位置，成员之间有 `// #region`、`// prettier-ignore`、`/* eslint-disable */`、`c8 ignore` 等标记，方法所在行还有类的右花括号、其他语句或多于一条注释，或者结果重新解析后语法树不同（该检查针对整个文件：失败时文件中的所有类都不会被重新排列）。有语法错误的文件不会被重新排列。再次运行不会有任何变化，**撤销**一步即可还原。
 
 ### Biome 检查
 
@@ -112,6 +124,8 @@ Vue、Astro 和 Angular 服务器也会使用这里选择的版本。TypeScript 
 - 测试文件（`*.test.*`、`*.spec.*`，或 `__tests__/` 下的文件）通过最近的测试脚本运行，并把该文件作为参数传入。`test`、`it`、`describe` 块旁的边栏图标通过追加 `-t <name>` 只运行单个测试或测试组。
 - 其他 `.js` 文件用 `node` 运行（项目含 `deno.json` 或 `bun.lock` 时改用 `deno run` 或 `bun run`）。
 - `.ts` 文件在 Node.js 22.18+ / 23.6+ 上直接运行，在 22.6–22.17 和 23.0–23.5 上加 `--experimental-strip-types`，更早的版本则通过 `tsx` 或 `ts-node` 运行。
+
+在测试文件里，Structure 工具窗口会在运行任何测试之前，把 Jest、Vitest、Mocha、Playwright 和 `node:test` 的 `describe` / `suite` / `context` 块以及 `test` / `it` / `specify` 用例显示为嵌套节点。`.skip`、`.only`、`.todo`、`.each` 等修饰符显示在名称旁，选中节点会跳到对应的调用。不是字面量的标题（`describe(Cart.name, …)`、带 `${}` 的模板）按源码显示，不会被求值；循环生成的用例只显示其中的 `it(…)` 一次。
 
 Jest、Vitest、Playwright Test、`node --test`、Mocha 和 Jasmine 的输出会解析成测试树，支持 **重新运行失败的测试**。Playwright 运行时使用它的 `list` 报告器（配置里指定了其他报告器时除外）；从行号栏运行单个测试时按行号选择（`file:line`），有多个 project 的运行会在文件下按 project 分组。`node --test` 运行时，IDE 通过 `NODE_OPTIONS` 在 `spec` 旁加上自己的报告器（脚本自己指定了 `--test-reporter` 时不显示测试树）；单个测试和重新运行按完整名称选择（`--test-name-pattern`）。Mocha 运行保留它自己的报告器，并通过 `NODE_OPTIONS` 加载 IDE 的钩子，逐个报告测试及其所在行；单个测试和重新运行使用 `--grep`，在用 Mocha 或 `node --test` 测试的项目里，`test/` 目录下的测试不论文件名都有行号栏图标。Jasmine 运行的方式相同，用 `--filter=` 代替 `--grep`；`fdescribe`、`fit` 和 `xit` 也有行号栏图标，在用 Jasmine 测试的项目里，`spec/` 目录下的测试（`cartSpec.js`）也有。**使用覆盖率运行** 支持调用 `vitest` 或 `jest` 的脚本（Vitest 需要 `@vitest/coverage-v8` 之类的覆盖率 provider，缺失时 IDE 会提示添加），以及通过 `c8` 运行的 `node` / `tsx` / `ts-node`。详见[测试](/zh/guide/testing)和[覆盖率](/zh/guide/coverage)。
 

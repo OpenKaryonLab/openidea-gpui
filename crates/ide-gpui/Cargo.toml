@@ -63,8 +63,10 @@ ide-build.workspace = true
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 imagesize = "0.15"
 lsp-types.workspace = true
+semver = "1"
 serde.workspace = true
 serde_json.workspace = true
+quick-xml = "0.42"
 toml.workspace = true
 similar = { version = "2.7", default-features = false }
 # gpui-kit embeds its icons through this crate; without the feature a debug build reads them from the cargo registry at run time.
@@ -85,6 +87,7 @@ gpui-kit = { version = "=0.12.0", features = ["tree-sitter-languages", "test-sup
 ide-scaffold.workspace = true
 ide-gitlab = { workspace = true, features = ["mock"] }
 ide-ssh = { workspace = true, features = ["testing"] }
+syn.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

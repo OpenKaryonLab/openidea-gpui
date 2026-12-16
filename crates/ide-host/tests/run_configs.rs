@@ -146,20 +146,72 @@ async fn gradle_init_scripts_are_written_by_the_host_that_runs_the_build() {
     assert!(escaped.is_err(), "{escaped:?}");
 }
 
+fn env_config(files: &[&str]) -> ide_run::RunConfig {
+    ide_run::RunConfig {
+        id: "user:env".into(),
+        name: "env".into(),
+        kind: "python".into(),
+        command: "python3".into(),
+        args: vec!["app.py".into()],
+        cwd: None,
+        env: std::collections::BTreeMap::new(),
+        detected: false,
+        is_test: false,
+        debug_adapter: None,
+        allow_parallel: false,
+        extras: ide_run::RunExtras {
+            env_files: files.iter().map(|f| (*f).to_owned()).collect(),
+            include_system_env: false,
+            ..Default::default()
+        },
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn debug_env_files_load_in_order_like_a_run() {
     let tmp = tempfile::tempdir().unwrap();
-    let first = tmp.path().join("first.env");
-    let second = tmp.path().join("second.env");
-    std::fs::write(&first, "SHARED=one\nONLY_FIRST=1\nREF=${SHARED}-suffix\n").unwrap();
-    std::fs::write(&second, "SHARED=two\nONLY_SECOND=2\n").unwrap();
-    let vars = ops::run::run_env_files(vec![first, second]).await.unwrap();
-    // Later files win; references resolve against earlier files, then the system environment.
+    let root = dunce::canonicalize(tmp.path()).unwrap();
+    std::fs::write(root.join("first.env"), "SHARED=one\nONLY_FIRST=1\nREF=${SHARED}-suffix\n").unwrap();
+    std::fs::write(root.join("second.env"), "SHARED=two\nONLY_SECOND=2\n").unwrap();
+    let host = host(&root.join("app"));
+    host.trust.decide(&root, true, false).unwrap();
+    host.open_project("main", &root).unwrap();
+    let config = env_config(&["first.env", "second.env"]);
+    let vars = ops::run::run_env_files(&host, "main", config).await.unwrap();
+    // Later files win; references resolve against earlier files, then the base environment.
     assert_eq!(vars.get("SHARED").map(String::as_str), Some("two"));
     assert_eq!(vars.get("ONLY_FIRST").map(String::as_str), Some("1"));
     assert_eq!(vars.get("ONLY_SECOND").map(String::as_str), Some("2"));
     assert_eq!(vars.get("REF").map(String::as_str), Some("one-suffix"));
     // An unreadable file is an error, like a run that names a missing `.env`.
-    let missing = ops::run::run_env_files(vec![tmp.path().join("nope.env")]).await;
+    let missing = ops::run::run_env_files(&host, "main", env_config(&["nope.env"])).await;
     assert!(missing.is_err(), "{missing:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn debug_and_run_see_the_same_values_from_dotenv_yaml_and_json() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = dunce::canonicalize(tmp.path()).unwrap();
+    std::fs::write(root.join(".env"), "A=env\nB=env\nC=env\nFROM_BASE=${HOME}\nREF=${A}-x\n").unwrap();
+    std::fs::write(root.join("vars.yaml"), "B: yaml\nC: yaml\nVER: 3.10\nREF2: ${A}\n").unwrap();
+    std::fs::write(root.join("vars.json"), "{\"C\": \"json\", \"PORT\": 8080, \"DEBUG\": true}").unwrap();
+    let host = host(&root.join("app"));
+    host.trust.decide(&root, true, false).unwrap();
+    host.open_project("main", &root).unwrap();
+    let mut config = env_config(&[".env", "vars.yaml", "", "vars.json"]);
+    config.env.insert("C".into(), "config".into());
+    let mut debug = ops::run::run_env_files(&host, "main", config.clone()).await.unwrap();
+    debug.extend(config.env.clone());
+    let mut run = ide_run::resolved_env(&root, &config).unwrap();
+    // A run adds this for Python; it is not part of the files.
+    assert_eq!(run.remove("PYTHONUNBUFFERED").as_deref(), Some("1"));
+    assert_eq!(debug, run);
+    let get = |k: &str| debug.get(k).map(String::as_str);
+    assert_eq!((get("A"), get("B"), get("C")), (Some("env"), Some("yaml"), Some("config")));
+    assert_eq!((get("VER"), get("PORT"), get("DEBUG")), (Some("3.10"), Some("8080"), Some("true")));
+    assert_eq!((get("REF"), get("REF2"), get("FROM_BASE")), (Some("env-x"), Some("${A}"), Some("")));
+
+    std::fs::write(root.join("vars.json"), "{\"TOKEN\": null}").unwrap();
+    let err = ops::run::run_env_files(&host, "main", config).await.unwrap_err();
+    assert!(err.message.contains("vars.json") && err.message.contains("TOKEN"), "{}", err.message);
 }

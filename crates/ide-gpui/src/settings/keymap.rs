@@ -374,7 +374,8 @@ pub struct KeymapView {
 
 impl KeymapView {
     pub fn new(draft: Entity<Draft>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter by name or shortcut"));
+        let filter =
+            cx.new(|cx| InputState::new(window, cx).placeholder(crate::locale::text("Filter by name or shortcut")));
         let me = cx.entity().downgrade();
         let intercept = cx.intercept_keystrokes(move |event, window, cx| {
             let Some(me) = me.upgrade() else { return };
@@ -576,7 +577,7 @@ impl KeymapView {
                         .icon(gpui_kit::component::IconName::Close)
                         .xsmall()
                         .ghost()
-                        .tooltip(format!("Remove {label}"))
+                        .tooltip(crate::locale::message("Remove {shortcut}", "shortcut", &label))
                         .on_click(cx.listener(move |this, _, _, cx| this.remove_key(&id, &key, cx))),
                 )
         });
@@ -610,7 +611,7 @@ impl KeymapView {
                         .border_1()
                         .border_color(theme.ring)
                         .text_size(metrics::fs_small())
-                        .child("Press a shortcut\u{2026}"),
+                        .child(crate::locale::text("Press a shortcut\u{2026}")),
                 )
             }))
             .child(
@@ -634,8 +635,8 @@ impl KeymapView {
     fn conflict_prompt(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let c = self.conflict.as_ref()?;
         let theme = cx.theme();
-        let names: Vec<&str> = c.others.iter().filter_map(|o| self.entry(o)).map(|e| e.label.as_str()).collect();
-        let me = self.entry(&c.action).map(|e| e.label.as_str()).unwrap_or_default();
+        let names: Vec<SharedString> = c.others.iter().filter_map(|o| self.entry(o)).map(translated_label).collect();
+        let me = self.entry(&c.action).map(translated_label).unwrap_or_default();
         Some(
             div()
                 .debug_selector(|| "keymap-conflict".into())
@@ -646,10 +647,13 @@ impl KeymapView {
                 .rounded_md()
                 .border_1()
                 .border_color(theme.warning)
-                .child(format!(
-                    "The shortcut {} is already assigned to {}. Assign it to {me} as well, or remove it from the other actions?",
-                    display(&c.key),
-                    names.join(", ")
+                .child(crate::locale::messages(
+                    "The shortcut {shortcut} is already assigned to {actions}. Assign it to {action} as well, or remove it from the other actions?",
+                    &[
+                        ("shortcut", display(&c.key).as_str()),
+                        ("actions", names.iter().map(|n| n.as_ref()).collect::<Vec<_>>().join(", ").as_str()),
+                        ("action", me.as_ref()),
+                    ],
                 ))
                 .child(
                     div()
@@ -716,7 +720,7 @@ impl Render for KeymapView {
                 .max_h(px(420.))
                 .overflow_y_scroll()
                 .children(rows)
-                .when(count == 0, |d| d.child("No actions match the filter")),
+                .when(count == 0, |d| d.child(crate::locale::text("No actions match the filter"))),
         )
     }
 }

@@ -5,6 +5,7 @@
 use crate::actions::{FoldAll, ToggleColumnMode, UnfoldAll};
 use crate::ctxpop::{self, Row};
 use crate::editor::DocView;
+use crate::jsonstructs::PasteJsonAsStructs;
 use crate::lsp::{
     ExpandMacroRecursively, FindReferences, GenerateCode, GotoImplementation, GotoRelated, GotoSuperMethod,
     GotoTypeDeclaration, RefactorConstant, RefactorField, RefactorInline, RefactorInterface, RefactorMethod,
@@ -117,22 +118,69 @@ pub fn entries(selection: bool, read_only: bool, python: bool) -> Vec<Entry> {
     v
 }
 
-/// A Rust file's menu also has Expand Macro Recursively, after Go To.
-pub fn with_rust_items(mut v: Vec<Entry>) -> Vec<Entry> {
+/// A Rust file's menu also has Expand Macro Recursively, after Go To, and Paste JSON as Structs, after Paste.
+pub fn with_rust_items(mut v: Vec<Entry>, read_only: bool) -> Vec<Entry> {
     let at = v.iter().position(|e| e.label() == Some("Go To")).map_or(v.len(), |i| i + 1);
     v.insert(at, Entry::Item("Expand Macro Recursively".into(), Box::new(ExpandMacroRecursively), false));
+    let at = v.iter().position(|e| e.label() == Some("Paste")).map_or(v.len(), |i| i + 1);
+    v.insert(at, Entry::Item("Paste JSON as Structs".into(), Box::new(PasteJsonAsStructs), read_only));
+    v
+}
+
+/// A Kotlin file's menu also has the argument fills and Generate Missing Actuals after Generate, Replace Deprecated
+/// Usages in Refactor after Change Signature, and the TypeScript client and Detekt items at the end.
+pub fn with_kotlin_items(mut v: Vec<Entry>, read_only: bool) -> Vec<Entry> {
+    let at = v.iter().position(|e| e.label() == Some("Generate\u{2026}")).map_or(v.len(), |i| i + 1);
+    let item = |label: &'static str, action: Box<dyn Action>| Entry::Item(label.into(), action, read_only);
+    v.splice(
+        at..at,
+        [
+            item("Fill Missing Arguments", Box::new(crate::kotlinfill::FillMissingArguments)),
+            item("Fill All Arguments", Box::new(crate::kotlinfill::FillAllArguments)),
+            Entry::Item(
+                "Generate Missing Actuals\u{2026}".into(),
+                Box::new(crate::kmpactuals::GenerateMissingActuals),
+                false,
+            ),
+        ],
+    );
+    if let Some(Entry::Sub(_, items)) = v.iter_mut().find(|e| e.label() == Some("Refactor")) {
+        let at =
+            items.iter().position(|e| e.label() == Some("Change Signature\u{2026}")).map_or(items.len(), |i| i + 1);
+        items.insert(
+            at,
+            Entry::Item(
+                "Replace Deprecated Usages\u{2026}".into(),
+                Box::new(crate::kotlin_replace::ReplaceDeprecatedUsages),
+                false,
+            ),
+        );
+    }
+    v.extend([
+        Entry::Sep,
+        item("Generate TypeScript Client\u{2026}", Box::new(crate::tsclient::GenerateTypeScriptClient)),
+        Entry::Item("Run Detekt".into(), Box::new(crate::detekt::RunDetekt), false),
+        Entry::Item("Add to Detekt Baseline\u{2026}".into(), Box::new(crate::detekt::AddToDetektBaseline), false),
+    ]);
+    v
+}
+
+/// A Go file's menu also has JSON to Go Struct, after Generate.
+pub fn with_go_items(mut v: Vec<Entry>, read_only: bool) -> Vec<Entry> {
+    let at = v.iter().position(|e| e.label() == Some("Generate\u{2026}")).map_or(v.len(), |i| i + 1);
+    v.insert(at, Entry::Item("JSON to Go Struct\u{2026}".into(), Box::new(crate::gojson::JsonToGoStruct), read_only));
     v
 }
 
 /// Run '<name>' and Debug '<name>' for what Run Context Configuration runs here, before Split Right.
-pub fn with_run_items(mut v: Vec<Entry>, name: &str) -> Vec<Entry> {
+pub fn with_run_items(mut v: Vec<Entry>, name: &str, debug: bool) -> Vec<Entry> {
     let at = v.iter().position(|e| e.label() == Some("Split Right")).unwrap_or(v.len());
     let items = [
-        Entry::Item(format!("Run '{name}'").into(), Box::new(RunContext), false),
-        Entry::Item(format!("Debug '{name}'").into(), Box::new(DebugContext), false),
-        Entry::Sep,
+        Some(Entry::Item(format!("Run '{name}'").into(), Box::new(RunContext), false)),
+        debug.then(|| Entry::Item(format!("Debug '{name}'").into(), Box::new(DebugContext), false)),
+        Some(Entry::Sep),
     ];
-    v.splice(at..at, items);
+    v.splice(at..at, items.into_iter().flatten());
     v
 }
 
@@ -280,10 +328,17 @@ pub fn menu_view(view: &DocView, window: &Window, cx: &mut Context<DocView>) -> 
                 !crate::compare::clipboard_has_text(cx),
             ));
             if view.language == "rust" {
-                list = with_rust_items(list);
+                list = with_rust_items(list, view.read_only);
+            }
+            if view.language == "kotlin" {
+                list = with_kotlin_items(list, view.read_only);
+            }
+            if view.language == "go" {
+                list = with_go_items(list, view.read_only);
             }
             if let Some(target) = view.context_target(cx) {
-                list = with_run_items(list, &crate::targets::label(&target));
+                let debug = crate::decor::native_kotlin(view, &target, cx).is_none_or(|n| n.jvm);
+                list = with_run_items(list, &crate::targets::label(&target), debug);
             }
             list.extend(file_entries(&view.path));
             if view.language == "ruby" {
@@ -291,6 +346,14 @@ pub fn menu_view(view: &DocView, window: &Window, cx: &mut Context<DocView>) -> 
                 list.push(Entry::Item(
                     "Execute Selection in IRB Console".into(),
                     Box::new(crate::irb::ExecuteSelectionInIrbConsole),
+                    false,
+                ));
+            }
+            if view.language == "rust" {
+                list.push(Entry::Sep);
+                list.push(Entry::Item(
+                    "Execute Selection in Rust Console".into(),
+                    Box::new(crate::evcxr::ExecuteSelectionInRustConsole),
                     false,
                 ));
             }

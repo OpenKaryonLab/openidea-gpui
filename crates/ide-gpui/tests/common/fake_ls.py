@@ -15,6 +15,7 @@ import time
 docs = {}
 asked = {}
 published = set()
+held_ontype = {}
 log = open(os.environ["FAKE_LS_LOG"], "a", buffering=1) if os.environ.get("FAKE_LS_LOG") else None
 
 
@@ -116,11 +117,11 @@ def handle(req):
         if log:
             open(log.name + ".pid", "w").write(str(os.getpid()))
         reply(req, {"capabilities": {
-            "textDocumentSync": 1,
+            "textDocumentSync": {"openClose": True, "change": 1, "save": True} if os.environ.get("FAKE_LS_SAVE") else 1,
             "inlayHintProvider": True,
             "codeLensProvider": {"resolveProvider": True},
             "completionProvider": {"resolveProvider": True, "triggerCharacters": ["."]},
-            "semanticTokensProvider": {"legend": {"tokenTypes": ["keyword"], "tokenModifiers": []}, "full": True},
+            "semanticTokensProvider": {"legend": {"tokenTypes": os.environ.get("FAKE_LS_LEGEND", "keyword").split(","), "tokenModifiers": []}, "full": True},
             "hoverProvider": True,
             "signatureHelpProvider": {"triggerCharacters": ["(", ","]},
             "definitionProvider": True,
@@ -132,6 +133,8 @@ def handle(req):
             "codeActionProvider": True,
             "documentFormattingProvider": True,
             "documentRangeFormattingProvider": True,
+            **({"documentOnTypeFormattingProvider": {"firstTriggerCharacter": ";", "moreTriggerCharacter": [] if os.environ.get("FAKE_LS_ONTYPE") == "semicolon" else ["}"]}}
+               if os.environ.get("FAKE_LS_ONTYPE") else {}),
             "renameProvider": {"prepareProvider": True},
             "workspace": {"fileOperations": {"willRename": {"filters": [
                 {"scheme": "file", "pattern": {"glob": "**/rename-retry.fk", "matches": "file"}}
@@ -173,6 +176,8 @@ def handle(req):
                 prev = n
         reply(req, {"data": data})
     elif method == "textDocument/documentSymbol":
+        if log and os.path.exists(log.name + ".slow_outline"):
+            time.sleep(1.5)
         all_lines = lines_of(params["textDocument"]["uri"])
         fns = []
         for n, line in enumerate(all_lines):
@@ -198,6 +203,23 @@ def handle(req):
         line = lines_of(uri)[row]
         reply(req, [] if line.startswith("LET") else [
             {"range": {"start": {"line": row, "character": 0}, "end": {"line": row, "character": 3}}, "newText": "LET"}])
+    elif method == "textDocument/onTypeFormatting":
+        # The typed character gets a "!" behind it. With a `.slow_ontype` file next to the log the answer is held
+        # until the client cancels the request, then sent late.
+        if log:
+            log.write("ontype-id %s\n" % json.dumps(req["id"]))
+        p = params["position"]
+        edits = [{"range": {"start": {"line": p["line"], "character": p["character"] - 1},
+                            "end": {"line": p["line"], "character": p["character"]}},
+                  "newText": params["ch"] + "!"}]
+        if log and os.path.exists(log.name + ".slow_ontype"):
+            held_ontype[req["id"]] = (req, edits)
+        else:
+            reply(req, edits)
+    elif method == "$/cancelRequest":
+        held = held_ontype.pop(params["id"], None)
+        if held:
+            reply(held[0], held[1])
     elif method == "textDocument/codeAction":
         uri = params["textDocument"]["uri"]
         bad = [d for d in params.get("context", {}).get("diagnostics", []) if d.get("code") == "E0425"]
@@ -275,8 +297,12 @@ def handle(req):
         if log:
             log.write("completionItem/resolved\n")
     elif method == "textDocument/hover":
-        m = re.match(r"fn (\w+)", lines_of(params["textDocument"]["uri"])[params["position"]["line"]])
-        value = "```rust\nfn " + m.group(1) + "()\n```\n\ndocs of " + m.group(1) if m else "hover text"
+        line = lines_of(params["textDocument"]["uri"])[params["position"]["line"]]
+        m = re.match(r"fn (\w+)", line)
+        if line.startswith("data class "):
+            value = "```kotlin\n" + line.rstrip() + "\n```\n\n```kotlin\n" + line.rstrip() + "\n```"
+        else:
+            value = "```rust\nfn " + m.group(1) + "()\n```\n\ndocs of " + m.group(1) if m else "hover text"
         reply(req, {"contents": {"kind": "markdown", "value": value}})
     elif method in ("textDocument/definition", "textDocument/references"):
         uri = params["textDocument"]["uri"]
