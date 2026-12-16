@@ -930,10 +930,11 @@ fn one_undo_takes_back_new_and_extended_files_and_names_the_untouched_one() {
     docs.apply_workspace_edit(&change).unwrap();
     assert_eq!(std::fs::read_to_string(&created).unwrap(), "actual fun f() {}\n");
     assert_eq!(std::fs::read_to_string(&appended).unwrap(), "package a\n\nactual fun f() {}\n");
+    let real = dunce::canonicalize(&expect).unwrap();
     let named = events
         .lock()
         .iter()
-        .any(|e| matches!(e, IdeEvent::WorkspaceEditApplied { paths, .. } if paths.iter().any(|p| **p == *expect)));
+        .any(|e| matches!(e, IdeEvent::WorkspaceEditApplied { paths, .. } if paths.iter().any(|p| **p == *real)));
     assert!(named, "the expect file's editor must hear about the edit to own the Undo");
     docs.undo_workspace_edit(undo_id(&events)).unwrap();
     assert!(!tmp.path().join("nativeMain").exists());
