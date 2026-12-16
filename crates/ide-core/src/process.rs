@@ -983,6 +983,16 @@ pub fn executable_names(name: &str, windows: bool, pathext: Option<&str>) -> Vec
     exts.iter().map(|e| format!("{name}{}", e.to_ascii_lowercase())).collect()
 }
 
+/// File name of a build's wrapper script: `gradlew` and `mvnw` are `gradlew.bat` and `mvnw.cmd` on
+/// Windows (a POSIX script cannot be started there); any other name is returned as is.
+pub fn wrapper_file(name: &'static str, windows: bool) -> &'static str {
+    match (name, windows) {
+        ("gradlew", true) => "gradlew.bat",
+        ("mvnw", true) => "mvnw.cmd",
+        _ => name,
+    }
+}
+
 /// First `search` directory holding `name` (see [`executable_names`]).
 pub fn find_executable_in(
     name: &str,
@@ -1636,6 +1646,11 @@ mod tests {
         // Already has an executable extension (any case): only that file.
         assert_eq!(executable_names("rustc.EXE", true, None), ["rustc.EXE"]);
         assert_eq!(executable_names("gradlew.bat", true, None), ["gradlew.bat"]);
+        assert_eq!(wrapper_file("gradlew", true), "gradlew.bat");
+        assert_eq!(wrapper_file("mvnw", true), "mvnw.cmd");
+        assert_eq!(wrapper_file("gradlew", false), "gradlew");
+        assert_eq!(wrapper_file("mvnw", false), "mvnw");
+        assert_eq!(wrapper_file("make", true), "make");
         // A dot that is not an executable extension (`clang++`, `python3.12`).
         assert_eq!(executable_names("python3.12", true, Some(".EXE")), ["python3.12.exe"]);
     }

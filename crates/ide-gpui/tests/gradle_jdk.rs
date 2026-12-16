@@ -10,7 +10,6 @@ use ide_core::event::NotifyLevel;
 use ide_gpui::backend::Backend;
 use ide_gpui::targets::{Kind, Target};
 use ide_host::ops;
-#[cfg(unix)]
 use ide_run::OutputChunk;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -38,6 +37,30 @@ fn gradle_project(project: &Path) {
     let script = project.join("gradlew");
     std::fs::write(&script, "#!/bin/sh\necho \"JAVA_HOME=$JAVA_HOME\"\n").unwrap();
     common::make_executable(&script);
+    std::fs::write(project.join("gradlew.bat"), "@echo off\r\necho JAVA_HOME=%JAVA_HOME%\r\n").unwrap();
+}
+
+/// The tests are about a machine without a system JDK. On Windows the scan looks at `JAVA_HOME`, the `java` on
+/// `PATH` and the vendor folders below `ProgramFiles`, `ProgramW6432` and `LOCALAPPDATA`; the first scan of
+/// the process runs after this, so a runner's own JDKs are not seen. Elsewhere CI hides the folders.
+fn without_system_jdks() {
+    #[cfg(windows)]
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let kept = std::env::split_paths(&path).filter(|d| !d.join("java.exe").is_file());
+            let empty = std::env::temp_dir().join("no-system-jdks");
+            // SAFETY: the first thing each test does, and `call_once` holds the others until it is through.
+            unsafe {
+                std::env::remove_var("JAVA_HOME");
+                std::env::set_var("PATH", std::env::join_paths(kept).unwrap());
+                for var in ["ProgramFiles", "ProgramW6432", "LOCALAPPDATA"] {
+                    std::env::set_var(var, &empty);
+                }
+            }
+        });
+    }
 }
 
 fn balloons(rig: &Rig) -> Vec<(String, Vec<&'static str>)> {
@@ -49,6 +72,7 @@ fn balloons(rig: &Rig) -> Vec<(String, Vec<&'static str>)> {
 
 #[gpui_kit::test]
 fn the_app_jdk_folder_is_scanned_and_a_mismatch_offers_the_jdk_gradle_runs_on(cx: &mut TestAppContext) {
+    without_system_jdks();
     let mut rig = rig_fake_with(cx, &[], gradle_project).0;
     let data = rig.cx.update(|_, cx| Backend::data_dir(cx));
     fake_jdk(&ide_tools::jdk::jdks_dir(&data), 11);
@@ -76,9 +100,9 @@ fn the_app_jdk_folder_is_scanned_and_a_mismatch_offers_the_jdk_gradle_runs_on(cx
     assert_eq!(balloons(&rig).len(), 1, "an offer waits for the user");
 }
 
-#[cfg(unix)] // runs the sh `gradlew`
 #[gpui_kit::test]
 fn a_gutter_gradle_test_runs_on_the_jdk_gradle_supports(cx: &mut TestAppContext) {
+    without_system_jdks();
     let mut rig = rig_fake_with(cx, &[("src/MoneyTest.kt", b"")], gradle_project).0;
     let data = rig.cx.update(|_, cx| Backend::data_dir(cx));
     fake_jdk(&ide_tools::jdk::jdks_dir(&data), 21);
@@ -106,13 +130,14 @@ fn a_gutter_gradle_test_runs_on_the_jdk_gradle_supports(cx: &mut TestAppContext)
         .detach();
     });
     rig.until("the run output", |_| out.lock().unwrap().contains('\n'));
-    let expected = data.canonicalize().unwrap().join("tools/jdks/jdk-21");
+    let expected = dunce::canonicalize(&data).unwrap().join("tools").join("jdks").join("jdk-21");
     let text = out.lock().unwrap().clone();
     assert!(text.contains(&format!("JAVA_HOME={}", expected.display())), "{text:?} vs {}", expected.display());
 }
 
 #[gpui_kit::test]
 fn a_toolchain_the_build_asks_for_is_offered_and_gradle_sees_the_app_jdks(cx: &mut TestAppContext) {
+    without_system_jdks();
     let mut rig = rig_fake_with(cx, &[], |project| {
         gradle_project(project);
         let plugins = project.join("build-logic/src/main/kotlin");
@@ -158,6 +183,7 @@ fn a_toolchain_the_build_asks_for_is_offered_and_gradle_sees_the_app_jdks(cx: &m
 
 #[gpui_kit::test]
 fn the_start_balloon_of_a_failed_gradle_sync_offers_the_toolchain_jdk(cx: &mut TestAppContext) {
+    without_system_jdks();
     let mut rig = rig_fake_with(cx, &[], |project| {
         gradle_project(project);
         let plugins = project.join("build-logic/src/main/kotlin");
@@ -183,9 +209,9 @@ fn the_start_balloon_of_a_failed_gradle_sync_offers_the_toolchain_jdk(cx: &mut T
     assert!(shown[0].0.contains("This build needs JDK 17"), "{shown:?}");
 }
 
-#[cfg(unix)] // runs the sh `gradlew`
 #[gpui_kit::test]
 fn a_gutter_run_in_a_module_uses_the_wrapper_of_the_build(cx: &mut TestAppContext) {
+    without_system_jdks();
     let mut rig = rig_fake_with(cx, &[("feature/billing/src/test/kotlin/MoneyTest.kt", b"")], gradle_project).0;
     let data = rig.cx.update(|_, cx| Backend::data_dir(cx));
     fake_jdk(&ide_tools::jdk::jdks_dir(&data), 11);
@@ -225,6 +251,7 @@ fn a_gutter_run_in_a_module_uses_the_wrapper_of_the_build(cx: &mut TestAppContex
 
 #[gpui_kit::test]
 fn a_missing_toolchain_jdk_is_offered_at_the_project_open_without_any_server_error(cx: &mut TestAppContext) {
+    without_system_jdks();
     let mut rig = rig_fake_with(cx, &[], |project| {
         gradle_project(project);
         let plugins = project.join("build-logic/src/main/kotlin");
