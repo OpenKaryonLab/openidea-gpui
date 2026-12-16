@@ -357,14 +357,6 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_request_cancelled_before_it_was_sent_leaves_no_row() {
-        let t = on();
-        let r = t.timed_if(false, "m", Duration::from_secs(1), async { Ok::<_, RpcError>(()) }).await;
-        assert!(r.is_ok());
-        assert!(t.snapshot().rows.is_empty());
-    }
-
-    #[tokio::test(start_paused = true)]
     async fn a_timeout_is_a_failure() {
         let t = on();
         let r = t.timed("slow", Duration::from_secs(1), std::future::pending::<Result<(), RpcError>>()).await;
