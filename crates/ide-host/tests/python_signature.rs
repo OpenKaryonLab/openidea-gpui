@@ -919,4 +919,56 @@ assert ns["is_super_call"](calls[9].func.value) and not ns["is_super_call"](call
 assert ns["enclosing"](calls[9], parents, ast.ClassDef).name == "C"
 assert ast.unparse(ns["receiver_annotation"]("o", calls[10], parents)) == "B"
 assert ns["receiver_annotation"]("p", calls[11], parents) is None
+
+src2 = """
+from lib import Job as J, run as r
+class Base:
+    def __init__(self, a): pass
+    @classmethod
+    def make(cls): return cls(1)
+class Sub(Base): pass
+class Own(Base):
+    def __init__(self): super().__init__(1)
+class SubSub(Sub): pass
+Sub(1); SubSub(2); Own(); J(3); Base(4)
+r(1)
+def f(o: Base, p: Base, q: Base, w: Base):
+    o.run(1)
+    p = other()
+    p.run(2)
+    [q.run(3) for q in items]
+    w.run(4)
+    def inner(w): w.run(5)
+"""
+tree2 = ast.parse(src2)
+def lines2(name, ctor=None):
+    return [n.func.end_lineno for n in ns["candidate_calls"](tree2, name, ctor)]
+assert lines2("__init__", "Base") == [6, 9, 11, 11, 11], lines2("__init__", "Base")
+assert lines2("Job") == [11], "an import alias"
+assert lines2("run") == [12, 14, 16, 17, 18, 19], lines2("run")
+parents2 = ns["parent_map"](tree2)
+by_line = {n.func.end_lineno: n for n in ns["candidate_calls"](tree2, "run", None)}
+assert ast.unparse(ns["receiver_annotation"]("o", by_line[14], parents2)) == "Base"
+for line, name in [(16, "p"), (17, "q"), (18, "w"), (19, "w")]:
+    assert ns["receiver_annotation"](name, by_line[line], parents2) is None, (line, name)
 "#;
+
+#[test]
+#[ignore = "needs rope"]
+fn calls_through_a_subclass_a_receiver_of_the_hierarchy_or_a_protocol_stay_listed() {
+    let files = [
+        (
+            "lib.py",
+            "class Base:\n    def run(self, a, b):\n        return a\n\n\nclass Sub(Base):\n    def run(self, a, b):\n        return b\n",
+        ),
+        (
+            "use.py",
+            "from typing import Protocol\nfrom lib import Base, Sub\n\n\nclass Runner(Protocol):\n    def run(self, a, b): ...\n\n\ndef go(o: Sub, p: Runner, q: Base):\n    o.run(1, 2)\n    p.run(3, 4)\n    q.run(5, 6)\n",
+        ),
+    ];
+    let c = change("lib.py", "def run(self, a", "run", "run", vec![("self", "", 0), ("b", "", 2), ("a", "", 1)]);
+    let done = Project::new(&files).change_all(&c).unwrap();
+    for line in ["use.py:10: o.run(1, 2)", "use.py:11: p.run(3, 4)", "use.py:12: q.run(5, 6)"] {
+        assert!(done.unresolved.iter().any(|u| u == line), "{line}: {:?}", done.unresolved);
+    }
+}

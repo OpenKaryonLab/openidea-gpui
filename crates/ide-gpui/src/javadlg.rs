@@ -495,6 +495,8 @@ impl DocView {
         }
         if let Some(c) = self.intro.as_mut() {
             (c.busy, c.error) = (false, Some(text));
+        } else if self.sig.is_none() && self.iface.is_none() {
+            self.say(Level::Error, text, cx);
         }
         cx.notify();
     }
@@ -690,10 +692,12 @@ impl DocView {
         let c = self.sig.as_ref()?;
         let title =
             div().font_weight(FontWeight::SEMIBOLD).child(format!("Change Signature of '{}'", c.info.method_name));
+        let applying = c.busy && c.preview.is_some();
         let cancel = div().debug_selector(|| "sig-cancel".to_owned()).child(
             Button::new("sig-cancel")
                 .small()
                 .label("Cancel")
+                .disabled(applying)
                 .on_click(cx.listener(|this, _, window, cx| this.close_python_card(window, cx))),
         );
         let error = c.error.clone().map(|e| div().text_color(p.danger).child(e));
@@ -755,8 +759,9 @@ impl DocView {
                 card_shell("sig-card", &p)
                     .track_focus(&c.focus)
                     .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                        let own = this.sig.as_ref().is_some_and(|c| c.focus.is_focused(window));
                         match event.keystroke.key.as_str() {
-                            "enter" => this.preview_apply(window, cx),
+                            "enter" if own => this.preview_apply(window, cx),
                             "escape" => this.close_python_card(window, cx),
                             _ => return,
                         }
@@ -803,10 +808,11 @@ impl DocView {
                             )
                             .child(div().debug_selector(|| "py-back".to_owned()).child(
                                 Button::new("py-back").small().label("Back").disabled(busy).on_click(cx.listener(
-                                    |this, _, _, cx| {
+                                    |this, _, window, cx| {
                                         if let Some(c) = this.sig.as_mut() {
                                             (c.preview, c.error) = (None, None);
                                         }
+                                        this.focus_signature_name(window, cx);
                                         cx.notify();
                                     },
                                 )),
@@ -896,7 +902,7 @@ impl DocView {
     fn card_apply(&mut self, edit: ide_core::WorkspaceEdit, window: &mut Window, cx: &mut Context<Self>) {
         self.ask(
             move |host, w, _, _, _| async move { Ok(ide_host::ops::lsp::apply_workspace_edit(&host, &w, edit).await) },
-            |this, applied, _, cx| match applied {
+            |this, applied, window, cx| match applied {
                 Ok(()) => {
                     (this.sig, this.iface, this.intro) = (None, None, None);
                     cx.notify();
@@ -905,6 +911,7 @@ impl DocView {
                     if let Some(card) = this.sig.as_mut() {
                         card.preview = None;
                     }
+                    this.focus_signature_name(window, cx);
                     this.card_failed(e.message, cx)
                 }
             },
@@ -952,11 +959,20 @@ impl DocView {
         );
     }
 
+    /// The name field of the signature card has the keyboard, so Enter cannot reach the source file.
+    fn focus_signature_name(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(card) = self.sig.as_ref() {
+            let handle = card.name.read(cx).focus_handle(cx);
+            window.focus(&handle, cx);
+        }
+    }
+
     /// Closes the Python card, cancelling what it asked the host, and gives the keyboard back to the editor.
     pub(crate) fn close_python_card(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.sig.take().is_none() {
+        if self.sig.as_ref().is_none_or(|c| c.busy && c.preview.is_some()) {
             return;
         }
+        self.sig = None;
         if let Some(provider) = &self.provider {
             provider.cancel_action();
         }

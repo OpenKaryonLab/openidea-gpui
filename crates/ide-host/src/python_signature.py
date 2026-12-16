@@ -528,13 +528,19 @@ def read_sites(project, req, names, ctor):
                 for a in node.names:
                     if a.asname and a.name.split(".")[-1] in names:
                         aliases[a.asname] = a.name.split(".")[-1]
-        by_end = {src.span(c.func)[1]: i for i, c in enumerate(calls_of(tree))}
+        every = calls_of(tree)
+        by_end = {src.span(c.func)[1]: i for i, c in enumerate(every)}
         uses = value_uses(src, tree)
+        _, inherit, family = ctor_family(tree, ctor)
+        parents = parent_map(tree) if family else {}
         for site in found:
             begin = src.pos(site["line"], site["col"])
             end = begin + site["len"]
             word = src.text[begin:end]
             target = aliases.get(word, word)
+            holder = enclosing(every[by_end[end]], parents, ast.ClassDef) if word == "cls" and end in by_end else None
+            if target in inherit or (holder is not None and holder.name in family):
+                target = ctor  # constructs through the class's `__init__`
             if target not in names:
                 continue
             if end in by_end:
@@ -555,18 +561,55 @@ def callee_name(func):
     return getattr(func, "attr", getattr(func, "id", None))
 
 
+def import_aliases(tree, wanted):
+    return {
+        a.asname for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom))
+        for a in n.names if a.asname and a.name.split(".")[-1] in wanted
+    }
+
+
+def has_init(cls):
+    return any(isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == "__init__" for n in cls.body)
+
+
+def derived(tree, roots, keep):
+    """Names of the classes of this file deriving from `roots` through classes `keep` accepts."""
+    names, grown = set(roots), True
+    while grown:
+        grown = False
+        for c in ast.walk(tree):
+            if isinstance(c, ast.ClassDef) and c.name not in names and keep(c) and any(callee_name(b) in names for b in c.bases):
+                names.add(c.name)
+                grown = True
+    return names - set(roots)
+
+
+def ctor_family(tree, ctor):
+    """(names of the class, subclasses that inherit its `__init__`, all its subclasses)."""
+    roots = ({ctor} | import_aliases(tree, {ctor})) if ctor else set()
+    return roots, derived(tree, roots, lambda c: not has_init(c)), derived(tree, roots, lambda c: True) | roots
+
+
 def candidate_calls(tree, name, ctor):
-    """Calls that may be calls of the function: named like it; for a constructor change (`name` is
-    `__init__`) only `Class(...)` and `X.__init__(...)`, so `super().__init__` and the class name."""
-    out = []
+    """Calls that may be calls of the function: named like it or like an import alias of it. For a
+    constructor change (`name` is `__init__`): `Class(...)`, the subclasses without their own
+    `__init__`, `cls(...)` inside the class and its subclasses, and `X.__init__(...)`."""
+    out, parents = [], parent_map(tree)
+    roots, inherit, family = ctor_family(tree, ctor)
+    names = {name} | import_aliases(tree, {name})
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
         callee = callee_name(node.func)
         if name == "__init__":
-            if callee == ctor or (callee == "__init__" and isinstance(node.func, ast.Attribute)):
-                out.append(node)
-        elif callee == name:
+            holder = enclosing(node, parents, ast.ClassDef) if callee == "cls" and isinstance(node.func, ast.Name) else None
+            hit = (
+                callee in roots or callee in inherit or (callee == "__init__" and isinstance(node.func, ast.Attribute))
+                or (holder is not None and holder.name in family)
+            )
+        else:
+            hit = callee in names
+        if hit:
             out.append(node)
     return sorted(out, key=lambda n: (n.func.end_lineno, n.func.end_col_offset))
 
@@ -583,19 +626,48 @@ def enclosing(node, parents, kinds):
     return None
 
 
+def bindings(scope, name):
+    """How often `name` is bound in `scope`, nested scopes included (a nested one may shadow it)."""
+    n = 0
+    for sub in ast.walk(scope):
+        if isinstance(sub, ast.arg):
+            n += sub.arg == name
+        elif isinstance(sub, ast.Name):
+            n += sub.id == name and not isinstance(sub.ctx, ast.Load)
+        elif isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            n += sub is not scope and sub.name == name
+        elif isinstance(sub, ast.ExceptHandler) or type(sub).__name__ in ("MatchAs", "MatchStar"):
+            n += getattr(sub, "name", None) == name
+        elif isinstance(sub, (ast.Import, ast.ImportFrom)):
+            n += sum((a.asname or a.name.split(".")[0]) == name for a in sub.names)
+        elif isinstance(sub, (ast.Global, ast.Nonlocal)):
+            n += 2 * (name in sub.names)
+    return n
+
+
 def receiver_annotation(name, node, parents):
-    """The annotation of the parameter or variable `name` visible at `node`, or None."""
+    """The annotation of the parameter or variable `name` of the function holding `node`, only when
+    that is the one place the name is bound (anywhere in the function, nested scopes included)."""
     scope = enclosing(node, parents, (ast.FunctionDef, ast.AsyncFunctionDef))
-    while scope is not None:
-        a = scope.args
-        for arg in a.posonlyargs + a.args + a.kwonlyargs + [x for x in (a.vararg, a.kwarg) if x]:
-            if arg.arg == name and arg.annotation is not None:
-                return arg.annotation
-        for sub in ast.walk(scope):
-            if isinstance(sub, ast.AnnAssign) and isinstance(sub.target, ast.Name) and sub.target.id == name:
-                return sub.annotation
-        scope = enclosing(scope, parents, (ast.FunctionDef, ast.AsyncFunctionDef))
+    if scope is None or bindings(scope, name) != 1:
+        return None
+    a = scope.args
+    for arg in a.posonlyargs + a.args + a.kwonlyargs + [x for x in (a.vararg, a.kwarg) if x]:
+        if arg.arg == name:
+            return arg.annotation
+    for sub in ast.walk(scope):
+        if isinstance(sub, ast.AnnAssign) and isinstance(sub.target, ast.Name) and sub.target.id == name:
+            return sub.annotation
     return None
+
+
+ABSTRACT = {"Protocol", "ABC", "ABCMeta"}
+
+
+def is_abstract_def(cls):
+    """A class that may stand for any subclass: a Protocol or an ABC."""
+    names = [callee_name(b) for b in cls.bases] + [callee_name(k.value) for k in cls.keywords if k.arg == "metaclass"]
+    return any(n in ABSTRACT for n in names)
 
 
 def key_of(obj):
@@ -627,13 +699,26 @@ def as_class(project, module, src, expr):
     return obj if isinstance(obj, pyobjects.PyClass) else None
 
 
-def other_function(project, module, src, parents, node, changing):
-    """Whether rope can tie the call to a function or class that is not being changed."""
+def lineage(cls, seen=None):
+    seen = [] if seen is None else seen
+    if not any(c is cls for c in seen):
+        seen.append(cls)
+        for base in cls.get_superclasses():
+            lineage(base, seen)
+    return seen
+
+
+def other_function(project, module, src, parents, node, changing, related):
+    """Whether rope can tie the call to a function or class that is not being changed. Whatever
+    could still reach the function (its class, a base, a subclass, a Protocol) is no proof."""
     kinds = tuple(getattr(pyobjects, n) for n in ("PyFunction", "PyClass", "AbstractFunction", "AbstractClass") if hasattr(pyobjects, n))
     func = node.func
     try:
         py = evaluate.eval_location(module, src.span(func)[1] - 1)
         obj = py.get_object() if py is not None else None
+        if isinstance(obj, pyobjects.PyClass):  # a constructor call: through an inherited `__init__` too
+            init = class_attribute(obj, "__init__")
+            return key_of(init if init is not None else obj) not in changing
         if isinstance(obj, kinds):
             return key_of(obj) not in changing
         if not isinstance(func, ast.Attribute):
@@ -649,13 +734,15 @@ def other_function(project, module, src, parents, node, changing):
         elif isinstance(receiver, ast.Name):
             annotation = receiver_annotation(receiver.id, node, parents)
             owner = as_class(project, module, src, annotation) if isinstance(annotation, (ast.Name, ast.Attribute)) else None
-            found = owner and class_attribute(owner, func.attr)
+            if owner is None or key_of(owner) in related or any(is_abstract_def(c.get_ast()) for c in lineage(owner)):
+                return False
+            found = class_attribute(owner, func.attr)
         return isinstance(found, kinds) and key_of(found) not in changing
     except Exception:
         return False
 
 
-def unresolved_calls(project, resource, src, tree, found, name, ctor, changing):
+def unresolved_calls(project, resource, src, tree, found, name, ctor, changing, related):
     """(line of the callee's name, source line) of the calls nobody resolved and rope can't tie to
     another function."""
     out, module, parents = [], None, None
@@ -667,7 +754,7 @@ def unresolved_calls(project, resource, src, tree, found, name, ctor, changing):
         except Exception:
             module = None
         parents = parents or parent_map(tree)
-        if module is None or not other_function(project, module, src, parents, node, changing):
+        if module is None or not other_function(project, module, src, parents, node, changing, related):
             line = node.func.end_lineno
             out.append((line, src.lines[line - 1].strip()))
     return out
@@ -858,7 +945,7 @@ def change(req):
         site_calls, site_values = read_sites(project, req, names, ctor)
         # the function and, for a method, the overrides that take the same parameters
         targets = [(path, def_line)]
-        if hierarchy and renamed and cs.is_method():
+        if hierarchy and cs.is_method():
             finder = occurrences.create_finder(project, cs.name, cs.pyname, instance=cs.primary, in_hierarchy=True)
             for resource in project.get_python_files():
                 if old_name not in resource.read():
@@ -874,6 +961,9 @@ def change(req):
                         targets.append(key)
         # shortcut: overrides are known only when a rename made rope look for them
         changing = set(targets) | class_keys(project, targets)
+        related = set()
+        if in_class:  # the class and its bases: a receiver typed as one of them may be the target
+            related = {key_of(c) for c in lineage(cs.pyname.get_object().parent)}
         project.close()
 
         def find_def(project, file, line):
@@ -992,7 +1082,7 @@ def change(req):
                     if new_name != old_name and callee == old_name and not is_ctor:
                         add(resource.real_path, end - len(old_name), end, new_name)
 
-                for line, text_ in unresolved_calls(project, resource, s, tree, found_calls, old_name, ctor, changing):
+                for line, text_ in unresolved_calls(project, resource, s, tree, found_calls, old_name, ctor, changing, related):
                     message = f"{rel(req, resource.real_path)}:{line}: {text_}"
                     if message not in unresolved:
                         unresolved.append(message)

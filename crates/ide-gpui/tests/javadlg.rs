@@ -453,16 +453,22 @@ fn a_python_preview_of_a_changed_file_is_refused_then_apply_and_one_undo_restore
     let v = view.clone();
     rig.until("the rename", move |cx| v.read_with(cx, |v, cx| v.text(cx)) == "let total = 1;\n");
     assert!(view.read_with(&rig.cx, |v, _| v.sig.is_none()), "the card closes");
-    assert_eq!(std::fs::read_to_string(&b).unwrap(), "let total = 3;\n");
+    let written = b.clone();
+    rig.until("the closed file written", move |_| {
+        std::fs::read_to_string(&written).is_ok_and(|t| t == "let total = 3;\n")
+    });
 
+    let announced = view.clone();
+    rig.until("the host to announce it", move |cx| announced.read_with(cx, |v, _| v.refactoring()));
     let state = view.read_with(&rig.cx, |v, _| v.state.clone());
     rig.cx.update(|window, cx| state.update(cx, |s, cx| s.focus(window, cx)));
     rig.cx.simulate_keystrokes(common::UNDO);
     let v = view.clone();
     rig.until("the undo", move |cx| v.read_with(cx, |v, cx| v.text(cx)) == "let value = 1;\n");
-    let end = std::time::Instant::now() + std::time::Duration::from_millis(300);
-    rig.until("the time to pass", |_| std::time::Instant::now() >= end);
-    assert_eq!(std::fs::read_to_string(&b).unwrap(), "let value = 3;\n", "one undo restores every file");
+    let closed = b.clone();
+    rig.until("the closed file restored too", move |_| {
+        std::fs::read_to_string(&closed).is_ok_and(|t| t == "let value = 3;\n")
+    });
 }
 
 #[gpui_kit::test]
@@ -499,5 +505,60 @@ fn enter_applies_the_python_preview_and_escape_closes_it_and_a_late_answer_is_ig
     rig.cx.simulate_keystrokes("enter");
     let v = view.clone();
     rig.until("the rename", move |cx| v.read_with(cx, |v, cx| v.text(cx)) == "let total = 1;\n");
-    assert_eq!(std::fs::read_to_string(&b).unwrap(), "let total = 2;\n");
+    let written = b.clone();
+    rig.until("the closed file written", move |_| {
+        std::fs::read_to_string(&written).is_ok_and(|t| t == "let total = 2;\n")
+    });
+}
+
+#[gpui_kit::test]
+fn after_back_and_after_a_refused_edit_enter_stays_out_of_the_source_file(cx: &mut TestAppContext) {
+    let (mut rig, _) = rig_fake(cx, &[("a.fk", b"let value = 1;\n"), ("b.fk", b"let value = 2;\n")]);
+    rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
+    let (a, b) = (rig.project().join("a.fk"), rig.project().join("b.fk"));
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(a.clone(), None, window, cx)));
+    let ws = rig.ws.clone();
+    rig.until("the tab", |cx| ws.read_with(cx, |w, cx| w.editors().read(cx).tabs().len() == 1));
+    rig.cx.run_until_parked();
+    let view = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+    let edit = || rename_edit(&[(a.as_path(), "total"), (b.as_path(), "total")]);
+    let source = |rig: &Rig| view.read_with(&rig.cx, |v, cx| v.text(cx));
+
+    show_preview(&mut rig, &view, edit(), &[]);
+    click(&mut rig, "py-back");
+    rig.cx.simulate_keystrokes("enter");
+    rig.cx.run_until_parked();
+    assert_eq!(source(&rig), "let value = 1;\n", "enter did not reach the source");
+    assert!(view.read_with(&rig.cx, |v, _| v.sig.as_ref().is_some_and(|c| c.preview.is_none())));
+
+    show_preview(&mut rig, &view, edit(), &[]);
+    std::fs::write(&b, "let value = 3;\n").unwrap();
+    click(&mut rig, "py-apply");
+    let refused = error(&mut rig, &view, |v| v.sig.as_ref().and_then(|c| c.error.clone()));
+    assert!(refused.is_some());
+    rig.cx.simulate_keystrokes("enter");
+    rig.cx.run_until_parked();
+    assert_eq!(source(&rig), "let value = 1;\n", "enter did not reach the source");
+}
+
+#[gpui_kit::test]
+fn enter_on_a_focused_preview_button_does_not_apply_the_edit(cx: &mut TestAppContext) {
+    let (mut rig, _) = rig_fake(cx, &[("a.fk", b"let value = 1;\n"), ("b.fk", b"let value = 2;\n")]);
+    rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
+    let (a, b) = (rig.project().join("a.fk"), rig.project().join("b.fk"));
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(a.clone(), None, window, cx)));
+    let ws = rig.ws.clone();
+    rig.until("the tab", |cx| ws.read_with(cx, |w, cx| w.editors().read(cx).tabs().len() == 1));
+    rig.cx.run_until_parked();
+    let view = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+
+    show_preview(&mut rig, &view, rename_edit(&[(a.as_path(), "total"), (b.as_path(), "total")]), &[]);
+    rig.cx.run_until_parked();
+    rig.cx.simulate_keystrokes("tab");
+    let own = rig.cx.update(|window, cx| view.read(cx).sig.as_ref().is_some_and(|c| c.focus.is_focused(window)));
+    assert!(!own, "tab moved the focus to a button");
+    rig.cx.simulate_keystrokes("enter");
+    rig.cx.run_until_parked();
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "let value = 2;\n");
+    assert_eq!(view.read_with(&rig.cx, |v, cx| v.text(cx)), "let value = 1;\n");
 }
