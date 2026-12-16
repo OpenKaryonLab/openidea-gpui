@@ -3457,7 +3457,7 @@ impl Render for DocView {
                 }
             }))
             .on_action(cx.listener(|this, _: &RefactorSignature, w, cx| {
-                if matches!(this.language.as_str(), "java" | "kotlin") {
+                if matches!(this.language.as_str(), "java" | "kotlin" | "python") {
                     this.start_signature(w, cx)
                 } else {
                     this.actions_only(Only::Signature, w, cx)
@@ -3569,6 +3569,11 @@ impl Render for DocView {
                         this.snippet = None;
                     }
                     if this.decor.run_menu.take().is_some() {
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    if this.sig.as_ref().is_some_and(|c| c.python) {
+                        this.sig = None;
                         cx.stop_propagation();
                         cx.notify();
                     }

@@ -2,6 +2,8 @@
 //! the host reads the method or class at the caret, a card over the editor edits what the web dialog edits, the host checks
 //! the change and computes the edit, problems are confirmed first (`confirmation` token) and the edit is applied as one
 //! change. Introduce Parameter and Introduce Property for Kotlin use a card of the same kind.
+//! A Python function gets the same card reduced to name and default value; its Preview lists every changed line of the
+//! project and what was left for the user, and Refactor applies the edit the host computed.
 
 use crate::editor::DocView;
 use crate::prompt::{Choice, Level, Prompt};
@@ -14,6 +16,7 @@ use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use ide_core::Range as PosRange;
+use ide_core::{TextEdit, WorkspaceEdit};
 use ide_lsp::types::{
     ExtractInterfaceInfo, KotlinIntroduceInfo, MethodSignature, ServerRefactored, SignatureParameter,
 };
@@ -33,9 +36,33 @@ pub struct SignatureCard {
     pub delegate: bool,
     /// A Kotlin function: the default column holds the declaration's default values, and there is no delegate.
     pub kotlin: bool,
+    /// A Python function: rows are name and default value, the annotation is shown but not edited.
+    pub python: bool,
+    /// The project-wide changes of a Python signature, shown before they are applied.
+    pub preview: Option<Preview>,
     pub error: Option<String>,
     pub busy: bool,
     at: usize,
+}
+
+/// What a Python Change Signature would do: the edit as computed, and what to show of it.
+pub struct Preview {
+    pub edit: WorkspaceEdit,
+    pub files: Vec<PreviewFile>,
+    /// Warnings and calls that were not updated and are left to review by hand.
+    pub notes: Vec<String>,
+}
+
+pub struct PreviewFile {
+    pub path: String,
+    pub lines: Vec<ChangedLine>,
+}
+
+pub struct ChangedLine {
+    /// 1-based.
+    pub line: u32,
+    pub old: String,
+    pub new: String,
 }
 
 /// Introduce Parameter (`property` false) or Introduce Property for the selected Kotlin expression.
@@ -100,6 +127,8 @@ impl SignatureCard {
             returns: input(&info.return_type, window, cx),
             params,
             kotlin: info.method_identifier == "kotlin",
+            python: info.method_identifier == "python",
+            preview: None,
             info,
             delegate: false,
             error: None,
@@ -114,6 +143,9 @@ impl SignatureCard {
         let (name, returns) = (text(&self.name), text(&self.returns));
         if !is_name(&name) {
             return Err("Method name is not a valid identifier".into());
+        }
+        if self.python {
+            return self.python_signature(name, cx);
         }
         if returns.is_empty() {
             return Err("Return type is not specified".into());
@@ -147,6 +179,25 @@ impl SignatureCard {
         Ok(MethodSignature { method_name: name, return_type: returns, parameters, ..self.info.clone() })
     }
 
+    /// The Python rows: `*`, `/`, `*args` and `**kwargs` are rows too, so the host makes the checks.
+    fn python_signature(&self, name: String, cx: &App) -> Result<MethodSignature, String> {
+        let text = |e: &Entity<InputState>| e.read(cx).value().trim().to_owned();
+        let mut parameters = Vec::new();
+        for p in &self.params {
+            let pname = text(&p.name);
+            if pname.is_empty() {
+                return Err("Parameter name is not specified".into());
+            }
+            parameters.push(SignatureParameter {
+                type_name: text(&p.kind),
+                name: pname,
+                default_value: text(&p.default),
+                original_index: p.original,
+            });
+        }
+        Ok(MethodSignature { method_name: name, parameters, ..self.info.clone() })
+    }
+
     /// The declaration as it will read: `fun total(qty: Int = 1): Int` in Kotlin, `int total(int qty)` in Java.
     pub fn preview(&self, cx: &App) -> String {
         let text = |e: &Entity<InputState>| e.read(cx).value().trim().to_owned();
@@ -163,6 +214,26 @@ impl SignatureCard {
             })
             .collect();
         let (name, returns) = (text(&self.name), text(&self.returns));
+        if self.python {
+            let params: Vec<String> = self
+                .params
+                .iter()
+                .map(|p| {
+                    let (annotation, name, default) = (text(&p.kind), text(&p.name), text(&p.default));
+                    match (annotation.is_empty(), default.is_empty()) {
+                        (true, true) => name,
+                        (true, false) => format!("{name}={default}"),
+                        (false, true) => format!("{name}: {annotation}"),
+                        (false, false) => format!("{name}: {annotation} = {default}"),
+                    }
+                })
+                .collect();
+            let arrow = match self.info.return_type.as_str() {
+                "" => String::new(),
+                returns => format!(" -> {returns}"),
+            };
+            return format!("def {name}({}){arrow}:", params.join(", "));
+        }
         if self.kotlin {
             let returns = if returns.is_empty() || returns == "Unit" { String::new() } else { format!(": {returns}") };
             format!("fun {name}({}){returns}", params.join(", "))
@@ -235,6 +306,64 @@ impl InterfaceCard {
             at,
         }
     }
+}
+
+/// The lines `edits` change in `text`: each touched line (or run of lines) before and after, in file order.
+pub fn changed_lines(text: &str, edits: &[TextEdit]) -> Vec<ChangedLine> {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut groups: std::collections::BTreeMap<u32, Vec<&TextEdit>> = std::collections::BTreeMap::new();
+    for edit in edits {
+        groups.entry(edit.range.start.line).or_default().push(edit);
+    }
+    let mut found = Vec::new();
+    for (first, group) in groups {
+        let last = group.iter().map(|e| e.range.end.line).max().unwrap_or(first);
+        let Some(old) = lines.get(first as usize..=(last as usize).min(lines.len() - 1)) else { continue };
+        let old = old.join("\n");
+        let shifted: Vec<TextEdit> = group
+            .iter()
+            .map(|e| {
+                let mut e = (*e).clone();
+                e.range.start.line -= first;
+                e.range.end.line -= first;
+                e
+            })
+            .collect();
+        let mut doc = ide_text::Document::new(&old);
+        if doc.apply_edits(&shifted).is_ok() {
+            found.push(ChangedLine { line: first + 1, old, new: doc.text() });
+        }
+    }
+    found
+}
+
+fn relative(root: &std::path::Path, path: &std::path::Path) -> String {
+    let inside = path.strip_prefix(root).ok().map(std::path::Path::to_path_buf).or_else(|| {
+        let (root, path) = (std::fs::canonicalize(root).ok()?, std::fs::canonicalize(path).ok()?);
+        path.strip_prefix(root).ok().map(std::path::Path::to_path_buf)
+    });
+    inside.as_deref().unwrap_or(path).to_string_lossy().replace('\\', "/")
+}
+
+/// The files of `edit` with their changed lines, paths relative to the project.
+async fn preview_files(
+    host: &ide_host::Host,
+    window: &str,
+    edit: &WorkspaceEdit,
+) -> ide_core::IdeResult<Vec<PreviewFile>> {
+    let project = host.project(window)?;
+    let edit = edit.clone();
+    ide_host::ops::blocking(move || {
+        let mut files = Vec::new();
+        for file in &edit.files {
+            let ide_core::FileEdit::Edit { path, edits, .. } = file else { continue };
+            let text = ide_workspace::file_moves::read_text(&project.documents, &path.0).unwrap_or_default();
+            let shown = relative(&project.root, &path.0);
+            files.push(PreviewFile { path: shown, lines: changed_lines(&text, edits) });
+        }
+        Ok(files)
+    })
+    .await
 }
 
 enum Next {
@@ -474,6 +603,9 @@ impl DocView {
             Ok(r) => r,
             Err(e) => return self.card_failed(e.message, cx),
         };
+        if signature && self.sig.as_ref().is_some_and(|c| c.python) {
+            return self.python_preview(refactored, window, cx);
+        }
         match next(refactored) {
             Next::Fail(text) => self.card_failed(text, cx),
             Next::Apply(edit) => self.card_apply(edit, window, cx),
@@ -510,6 +642,195 @@ impl DocView {
         }
     }
 
+    /// The Python Change Signature card: the form of name and default value rows, then the project-wide preview.
+    fn python_card(&self, p: theme::Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let c = self.sig.as_ref()?;
+        let title = div()
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(format!("Change Signature of '{}'", c.info.method_name));
+        let cancel = div().debug_selector(|| "sig-cancel".to_owned()).child(
+            Button::new("sig-cancel").small().label("Cancel").on_click(cx.listener(|this, _, _, cx| {
+                this.sig = None;
+                cx.notify();
+            })),
+        );
+        let error = c.error.clone().map(|e| div().text_color(p.danger).child(e));
+        let one_line = |text: String| {
+            div().overflow_hidden().text_ellipsis().whitespace_nowrap().font_family(theme::CODE_FONT).child(text)
+        };
+        if let Some(v) = c.preview.as_ref() {
+            let changes: usize = v.files.iter().map(|f| f.lines.len()).sum();
+            let files = v.files.iter().enumerate().map(|(i, f)| {
+                div()
+                    .debug_selector(move || format!("py-file-{i}"))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(f.path.clone()))
+                    .children(f.lines.iter().map(|l| {
+                        let flat = |t: &str| t.replace('\n', " ");
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_2()
+                            .pl_2()
+                            .child(div().w(px(36.)).flex_none().text_color(p.fg_secondary).child(l.line.to_string()))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(one_line(flat(&l.old)).text_color(p.fg_secondary))
+                                    .child(one_line(format!("-> {}", flat(&l.new)))),
+                            )
+                    }))
+            });
+            let notes = (!v.notes.is_empty()).then(|| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Not updated, review by hand"))
+                    .child(
+                        div()
+                            .id("py-notes")
+                            .debug_selector(|| "py-notes".to_owned())
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .max_h(px(110.))
+                            .overflow_y_scroll()
+                            .text_color(p.fg_secondary)
+                            .children(v.notes.iter().map(|n| div().pl_2().child(n.clone()))),
+                    )
+            });
+            let busy = c.busy;
+            return Some(
+                card_shell("sig-card", &p)
+                    .child(title)
+                    .child(div().text_color(p.fg_secondary).child(format!(
+                        "{changes} {} in {} {}",
+                        if changes == 1 { "change" } else { "changes" },
+                        v.files.len(),
+                        if v.files.len() == 1 { "file" } else { "files" }
+                    )))
+                    .child(
+                        div()
+                            .id("py-preview")
+                            .debug_selector(|| "py-preview".to_owned())
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .max_h(px(240.))
+                            .overflow_y_scroll()
+                            .children(files),
+                    )
+                    .children(notes)
+                    .children(error)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .gap_2()
+                            .child(div().debug_selector(|| "py-apply".to_owned()).child(
+                                Button::new("py-apply").small().primary().label("Refactor").disabled(busy).on_click(
+                                    cx.listener(|this, _, window, cx| this.preview_apply(window, cx)),
+                                ),
+                            ))
+                            .child(div().debug_selector(|| "py-back".to_owned()).child(
+                                Button::new("py-back").small().label("Back").disabled(busy).on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        if let Some(c) = this.sig.as_mut() {
+                                            (c.preview, c.error) = (None, None);
+                                        }
+                                        cx.notify();
+                                    },
+                                )),
+                            ))
+                            .child(cancel),
+                    )
+                    .into_any_element(),
+            );
+        }
+        let count = c.params.len();
+        let rows = c.params.iter().enumerate().map(|(i, r)| {
+            let up = cx.listener(move |this, _: &ClickEvent, _, cx| this.move_param(i, true, cx));
+            let down = cx.listener(move |this, _: &ClickEvent, _, cx| this.move_param(i, false, cx));
+            let annotation = r.kind.read(cx).value().trim().to_owned();
+            let annotation = if annotation.len() <= 18 && !annotation.contains(char::is_whitespace) {
+                annotation
+            } else {
+                String::new()
+            };
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .child(div().w(px(70.)).flex_none().text_color(p.fg_secondary).overflow_hidden().child(annotation))
+                .child(div().w(px(150.)).child(Input::new(&r.name)))
+                .child(div().flex_1().child(Input::new(&r.default)))
+                .child(row_button(("sig-up", i), format!("sig-up-{i}"), "arrow-up", "Move Up", i > 0, cx).on_click(up))
+                .child(
+                    row_button(("sig-down", i), format!("sig-down-{i}"), "arrow-down", "Move Down", i + 1 < count, cx)
+                        .on_click(down),
+                )
+                .child(div().debug_selector(move || format!("sig-remove-{i}")).child(
+                    Button::new(("sig-remove", i)).small().label("\u{d7}").on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            if let Some(c) = this.sig.as_mut().filter(|c| i < c.params.len()) {
+                                c.params.remove(i);
+                            }
+                            cx.notify();
+                        },
+                    )),
+                ))
+        });
+        let ready = !c.busy;
+        Some(
+            card_shell("sig-card", &p)
+                .child(title)
+                .child(Input::new(&c.name))
+                .child(div().text_color(p.fg_secondary).child("Parameters: name, default value"))
+                .child(div().id("sig-params").flex().flex_col().gap_1().overflow_y_scroll().children(rows))
+                .child(div().debug_selector(|| "sig-add".to_owned()).child(
+                    Button::new("sig-add").small().label("Add parameter").on_click(cx.listener(
+                        |this, _, window, cx| {
+                            if let Some(c) = this.sig.as_mut() {
+                                c.params.push(ParamRow {
+                                    kind: input("", window, cx),
+                                    name: input("", window, cx),
+                                    default: input("", window, cx),
+                                    original: -1,
+                                });
+                            }
+                            cx.notify();
+                        },
+                    )),
+                ))
+                .child(
+                    one_line(c.preview(cx)).debug_selector(|| "sig-preview".to_owned()).text_color(p.fg_secondary),
+                )
+                .children(error)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_end()
+                        .gap_2()
+                        .child(div().debug_selector(|| "sig-ok".to_owned()).child(
+                            Button::new("sig-ok").small().primary().label("Preview").disabled(!ready).on_click(
+                                cx.listener(|this, _, window, cx| this.signature_submit(None, window, cx)),
+                            ),
+                        ))
+                        .child(cancel),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn card_apply(&mut self, edit: ide_core::WorkspaceEdit, window: &mut Window, cx: &mut Context<Self>) {
         self.ask(
             move |host, w, _, _, _| async move { Ok(ide_host::ops::lsp::apply_workspace_edit(&host, &w, edit).await) },
@@ -518,38 +839,54 @@ impl DocView {
                     (this.sig, this.iface, this.intro) = (None, None, None);
                     cx.notify();
                 }
-                Err(e) => this.card_failed(e.message, cx),
+                Err(e) => {
+                    if let Some(card) = this.sig.as_mut() {
+                        card.preview = None;
+                    }
+                    this.card_failed(e.message, cx)
+                }
             },
             window,
             cx,
         );
     }
 
+    /// Shows what a Python Change Signature would do, from the host's answer: its problems are not asked about first,
+    /// the preview is where they are reviewed.
+    pub fn python_preview(&mut self, refactored: ServerRefactored, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = fatal(&refactored.problems) {
+            return self.card_failed(text.to_owned(), cx);
+        }
+        let notes = conflicts(&refactored.problems);
+        let Some(edit) = refactored.edit.filter(|e| !e.files.is_empty()) else {
+            return self.card_failed("Nothing to change".into(), cx);
+        };
+        let shown = edit.clone();
+        self.ask(
+            move |host, w, _, _, _| async move { preview_files(&host, &w, &shown).await },
+            move |this, files, _, cx| {
+                if let Some(card) = this.sig.as_mut() {
+                    (card.busy, card.error) = (false, None);
+                    card.preview = Some(Preview { edit, files, notes });
+                }
+                cx.notify();
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Refactor of the preview: applies the edit the host computed.
+    fn preview_apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(card) = self.sig.as_mut().filter(|c| !c.busy) else { return };
+        let Some(edit) = card.preview.as_ref().map(|p| p.edit.clone()) else { return };
+        (card.busy, card.error) = (true, None);
+        self.card_apply(edit, window, cx);
+    }
+
     pub(crate) fn java_card_view(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = *theme::palette(cx);
-        let shell = |id: &'static str| {
-            div()
-                .id(id)
-                .debug_selector(move || id.to_owned())
-                .occlude()
-                .absolute()
-                .top(metrics::titlebar())
-                .left_0()
-                .right_0()
-                .mx_auto()
-                .w(px(560.))
-                .max_h(px(480.))
-                .p_3()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .rounded(metrics::control_radius())
-                .border_1()
-                .border_color(p.border)
-                .bg(p.island)
-                .text_size(metrics::fs_ui())
-                .shadow_md()
-        };
+        let shell = |id: &'static str| card_shell(id, &p);
         let buttons = |ok: &'static str, cancel: &'static str, ready: bool, cx: &mut Context<Self>| {
             div()
                 .flex()
@@ -606,6 +943,9 @@ impl DocView {
                     .child(buttons("intro-ok", "intro-cancel", ready, cx))
                     .into_any_element(),
             );
+        }
+        if self.sig.as_ref().is_some_and(|c| c.python) {
+            return self.python_card(p, cx);
         }
         if let Some(c) = self.sig.as_ref() {
             let count = c.params.len();
@@ -784,6 +1124,30 @@ impl DocView {
     }
 }
 
+fn card_shell(id: &'static str, p: &theme::Palette) -> Stateful<Div> {
+    div()
+        .id(id)
+        .debug_selector(move || id.to_owned())
+        .occlude()
+        .absolute()
+        .top(metrics::titlebar())
+        .left_0()
+        .right_0()
+        .mx_auto()
+        .w(px(560.))
+        .max_h(px(480.))
+        .p_3()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .rounded(metrics::control_radius())
+        .border_1()
+        .border_color(p.border)
+        .bg(p.island)
+        .text_size(metrics::fs_ui())
+        .shadow_md()
+}
+
 /// A small icon button of a card row, with its tooltip; dimmed and inert when `enabled` is false.
 fn row_button(
     id: (&'static str, usize),
@@ -811,8 +1175,26 @@ fn row_button(
 
 #[cfg(test)]
 mod tests {
-    use super::{Next, next, package_label};
+    use super::{Next, changed_lines, next, package_label};
+    use ide_core::{Pos, Range, TextEdit};
     use ide_lsp::types::{ProblemSeverity, RefactoringProblem, ServerRefactored};
+
+    fn edit(line: u32, from: u32, to: u32, text: &str) -> TextEdit {
+        TextEdit { range: Range { start: Pos::new(line, from), end: Pos::new(line, to) }, new_text: text.into() }
+    }
+
+    #[test]
+    fn changed_lines_show_each_touched_line_before_and_after() {
+        let found = changed_lines("f(1, 2)\nx = 0\nf(3, 4)\n", &[edit(2, 2, 6, "4, 3"), edit(0, 2, 6, "2, 1")]);
+        let found: Vec<_> = found.iter().map(|l| (l.line, l.old.as_str(), l.new.as_str())).collect();
+        assert_eq!(found, [(1, "f(1, 2)", "f(2, 1)"), (3, "f(3, 4)", "f(4, 3)")]);
+    }
+
+    #[test]
+    fn two_edits_on_one_line_are_one_changed_line() {
+        let found = changed_lines("f(a, b)\n", &[edit(0, 2, 3, "b"), edit(0, 5, 6, "a")]);
+        assert_eq!((found.len(), found[0].new.as_str()), (1, "f(b, a)"));
+    }
 
     #[test]
     fn interface_shows_the_destination_label_without_its_uri() {
