@@ -110,8 +110,9 @@ pub struct Documents {
     detect_ui_mode: Box<DetectUiMode>,
     editorconfig: EditorConfig,
     defaults: RwLock<FileDefaults>,
-    /// The project's external libraries: their files open read-only.
-    libraries: RwLock<LibraryRoots>,
+    /// The project's external libraries: their files open read-only. Kept with the number of the scan
+    /// that found them, so an older scan finishing late changes nothing.
+    libraries: RwLock<(u64, LibraryRoots)>,
 }
 
 /// Hook so other subsystems (LSP sync, local history) observe document life-cycle
@@ -611,7 +612,7 @@ impl Documents {
         let in_archive = ide_vfs::is_archive_path(path);
         let meta = if in_archive { None } else { std::fs::metadata(path).ok() };
         let writable = !in_archive && meta.as_ref().map(|m| !m.permissions().readonly()).unwrap_or(true);
-        let library = !in_archive && self.libraries.read().contains(path);
+        let library = !in_archive && self.libraries.read().1.contains(path);
         let empty_file = meta.as_ref().is_some_and(|m| m.len() == 0);
         let observed = !(loaded.binary || loaded.too_large || in_archive);
         let mut doc = Document::new(&loaded.text);
@@ -1031,8 +1032,16 @@ impl Documents {
 
     /// Applies an edit from the UI. Returns the new version.
     pub fn edit(&self, doc: DocId, base_version: u32, changes: ChangeSet) -> IdeResult<u32> {
+        self.edit_past(doc, base_version, changes, false)
+    }
+
+    fn edit_past(&self, doc: DocId, base_version: u32, changes: ChangeSet, past_library: bool) -> IdeResult<u32> {
         self.with_doc(doc, |st| {
-            if st.read_only {
+            let lifted = past_library
+                && st.library
+                && st.observed
+                && std::fs::metadata(&st.path).map(|m| !m.permissions().readonly()).unwrap_or(true);
+            if st.read_only && !lifted {
                 tracing::warn!("edit rejected: {} is read-only", st.path.display());
                 return Err(read_only_error(&st.path));
             }
@@ -1469,28 +1478,62 @@ impl Documents {
         }
     }
 
-    /// Sets the project's external libraries: their files open read-only from now on, and so do the
-    /// open documents of them without unsaved changes. Returns those documents. A document the user
-    /// made writable (`set_writable`) stays so.
-    pub fn set_libraries(&self, libraries: LibraryRoots) -> Vec<DocId> {
+    /// Sets the project's external libraries as found by scan `request`: their files open read-only from
+    /// now on, and so do the open documents of them without unsaved changes. A document of a library
+    /// that is gone is writable again unless its file is read-only on disk. Returns the documents whose
+    /// read-only state changed (read it with [`Documents::is_read_only`]). A document the user made
+    /// writable (`set_writable`) stays so. A scan older than the last applied one changes nothing.
+    pub fn set_libraries(&self, request: u64, libraries: LibraryRoots) -> Vec<DocId> {
         let _operation = self.operations.lock();
-        *self.libraries.write() = libraries.clone();
+        {
+            let mut current = self.libraries.write();
+            if request < current.0 {
+                return Vec::new();
+            }
+            *current = (request, libraries.clone());
+        }
         let slots: Vec<(DocId, Slot)> = self.registry.lock().docs.iter().map(|(id, e)| (*id, e.slot.clone())).collect();
-        let mut locked = Vec::new();
+        let mut changed = Vec::new();
         for (id, slot) in slots {
             let mut st = slot.lock();
-            if st.closed || st.uri.is_some() || st.library || st.dirty || ide_vfs::is_archive_path(&st.path) {
+            if st.closed || st.uri.is_some() || ide_vfs::is_archive_path(&st.path) {
                 continue;
             }
             if libraries.contains(&st.path) {
-                st.library = true;
-                if !st.read_only {
-                    st.read_only = true;
-                    locked.push(id);
+                if !st.dirty && !st.library {
+                    st.library = true;
+                    if !st.read_only {
+                        st.read_only = true;
+                        changed.push(id);
+                    }
+                }
+            } else if st.library && st.read_only {
+                st.library = false;
+                let writable = std::fs::metadata(&st.path).map(|m| !m.permissions().readonly()).unwrap_or(true);
+                if st.read_only && st.observed && writable {
+                    st.read_only = false;
+                    changed.push(id);
                 }
             }
         }
-        locked
+        changed
+    }
+
+    /// Whether the document refuses edits. Reads the document's own lock only, so a workspace edit
+    /// in progress does not hold it up.
+    pub fn is_read_only(&self, doc: DocId) -> IdeResult<bool> {
+        let slot = self.slot(doc)?;
+        let st = slot.lock();
+        if st.closed {
+            return Err(IdeError::not_found(format!("document {doc} is not open")));
+        }
+        Ok(st.read_only)
+    }
+
+    /// [`Documents::edit`] for a write the user asked for on a library file (resolving a merge): the
+    /// library lock gives way, a file permission or an unobserved document does not.
+    pub fn edit_library(&self, doc: DocId, base_version: u32, changes: ChangeSet) -> IdeResult<u32> {
+        self.edit_past(doc, base_version, changes, true)
     }
 
     /// Whether the document has unsaved changes.
