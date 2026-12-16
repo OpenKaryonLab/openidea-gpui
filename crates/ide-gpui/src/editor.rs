@@ -2487,7 +2487,7 @@ impl DocView {
         if edits.is_empty() || self.read_only || self.save_state(cx).1 || self.snippet.is_some() {
             return;
         }
-        self.state.update(cx, |state, cx| apply_text_edits(state, &edits, window, cx));
+        self.state.update(cx, |state, cx| apply_text_edits(state, &edits, &[], window, cx));
     }
 
     /// JSX: `>` closes the tag, `</` completes the closing tag, and the other tag of a pair takes a tag's new name
