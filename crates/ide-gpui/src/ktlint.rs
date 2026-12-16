@@ -196,7 +196,7 @@ pub fn format(bin: &Path, file: &Path, text: &str) -> IdeResult<String> {
     String::from_utf8(out.stdout).map_err(|e| IdeError::internal(format!("ktlint: {e}")))
 }
 
-fn pos_of(text: &str, at: usize) -> Pos {
+pub(crate) fn pos_of(text: &str, at: usize) -> Pos {
     let before = &text[..at];
     let line = before.matches('\n').count() as u32;
     let start = before.rfind('\n').map_or(0, |i| i + 1);

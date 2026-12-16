@@ -37,6 +37,7 @@ pub mod depanalyzer;
 pub mod deploy;
 pub mod depupdates;
 pub mod derive;
+pub mod detekt;
 pub mod dialog;
 pub mod difftab;
 pub mod dircompare;

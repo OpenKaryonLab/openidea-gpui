@@ -117,6 +117,14 @@ IDE 会把代理设置传给 jdtls，所以在代理环境下也能解析依赖�
 
 存根保留声明的修饰符、可见性、注解、带上界的类型参数、接收者、参数名与类型以及返回类型；默认值和 KDoc 不会复制，函数体为 `TODO("Not yet implemented")`。存根写入该源集同包目录下的 `<Name>.<set>.kt`；若 `<Name>.kt` 或该文件已存在，则追加到其中。已有文本从不被替换，包名不同的文件所在行会被禁用。**Generate** 把所有文件作为一次修改应用，在 `expect` 文件的编辑器中一次 **撤销** 即可还原所有文件并删除新建的文件。Gradle 项目未加载时，列表来自 `src/` 下的文件夹和默认源集层级。
 
+### Detekt
+
+**代码 › Run Detekt**（Kotlin 文件的编辑器菜单里也有）对项目运行 `detekt`，把结果列在 **问题** 中，来源为 `detekt`，代码为规则名。基线已排除的发现不会出现。打开 **设置 › 语言和框架 › Detekt › 保存 Kotlin 文件时检查**，可以在每次保存时只检查该文件。Detekt 只在受信任的项目中运行。
+
+请先安装它（例如 `brew install detekt`），或在同一设置页填写路径。配置文件留空时使用 `detekt.yml`、`.detekt.yml`、`config/detekt/detekt.yml`、`config/detekt.yml` 中第一个存在的；基线留空时使用 `detekt-baseline.xml`、`config/detekt/baseline.xml`、`config/detekt/detekt-baseline.xml` 中第一个存在的。填写了但不存在的路径会作为错误显示。
+
+对于有基线的 detekt 1.x 项目，在 **问题** 中右键某条发现并选择 **Add to Detekt Baseline…**。预览会显示将添加到 `CurrentIssues` 的那一行 `<ID>`；点击 **添加** 后它作为可撤销的编辑写入，并重新检查该文件。如果文件或基线在检查之后发生变化，或基线不是 detekt 1.x 格式，则不会写入任何内容。
+
 ## 运行与测试
 
 | 对象                          | 运行方式                                                                                                             |

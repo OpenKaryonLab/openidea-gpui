@@ -3026,6 +3026,7 @@ impl DocView {
                         (self.conflict, self.gone) = (None, false);
                         self.base = self.save_base.take().or(self.base);
                         self.ktlint_check(cx);
+                        self.detekt_check(cx);
                         self.check_requirements(cx);
                         if self.path.file_name().is_some_and(|n| n == "go.mod") && self.edits != self.edits_at_save {
                             self.tidy_due = true;

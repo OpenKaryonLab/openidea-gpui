@@ -65,6 +65,7 @@ imagesize = "0.15"
 lsp-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+quick-xml = "0.42"
 toml.workspace = true
 similar = { version = "2.7", default-features = false }
 # gpui-kit embeds its icons through this crate; without the feature a debug build reads them from the cargo registry at run time.

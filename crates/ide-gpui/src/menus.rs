@@ -568,6 +568,10 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
         this.go_generate(crate::golang::Scope::File, cx)
     });
     on!(project == Some(true), crate::golint::RunGolangciLint, |this, _, cx| this.golangci_lint(cx));
+    on!(project == Some(true), crate::detekt::RunDetekt, |this, _, cx| this.run_detekt(cx));
+    on!(project == Some(true), crate::detekt::AddToDetektBaseline, |this, window, cx| {
+        this.add_to_detekt_baseline(window, cx)
+    });
     on!(project == Some(true), crate::golang::GoGeneratePackage, |this, _, cx| {
         this.go_generate(crate::golang::Scope::Package, cx)
     });
@@ -962,6 +966,7 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action("Select All Occurrences", SelectAllOccurrences),
                 MenuItem::separator(),
                 MenuItem::action("Inspect Code\u{2026}", crate::inspect::InspectCode),
+                MenuItem::action("Run Detekt", crate::detekt::RunDetekt),
                 MenuItem::action("Locate Duplicates\u{2026}", crate::structural::LocateDuplicates),
                 MenuItem::action("Analyze Java Package Cycles\u{2026}", crate::structural::PackageCycles),
                 MenuItem::action("Data Flow to Here\u{2026}", crate::structural::DataFlowTo),
