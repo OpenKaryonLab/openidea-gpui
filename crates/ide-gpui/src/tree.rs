@@ -110,6 +110,7 @@ pub mod cmd {
     pub const FILE_NESTING: usize = 57;
     pub const NESTING_RULES: usize = 58;
     pub const COMPARE_FILES: usize = 59;
+    pub const SYNC_REQUIREMENTS: usize = 60;
     pub const LOCAL_HISTORY: usize = 38;
     pub const PUT_LABEL: usize = 39;
     pub const NEW_PACKAGE: usize = 100;
@@ -254,6 +255,8 @@ pub enum TreeEvent {
     GoModule(crate::golang::ModOp, PathBuf),
     /// Resolve or Update Swift Packages on this `Package.swift`.
     SwiftPackage(crate::swift::PackageOperation, PathBuf),
+    /// Sync Requirements from Imports on this requirements file.
+    SyncRequirements(PathBuf),
     XcodeContainer {
         path: PathBuf,
         delete_derived_data: bool,
@@ -2130,6 +2133,13 @@ impl Tree {
                 ],
             );
         }
+        let name = sel.first().and_then(|p| p.file_name()?.to_str());
+        if file && name.is_some_and(ide_workspace::dependencies::python::is_requirements_file) {
+            let at =
+                rows.iter().position(|r| matches!(r, MenuRow::Item { id, .. } if *id == BESIDE)).unwrap_or(rows.len());
+            let sync = MenuRow::item(SYNC_REQUIREMENTS, "Sync Requirements from Imports\u{2026}");
+            rows.splice(at..at, [sync, MenuRow::Sep]);
+        }
         if let Some(target) = self.runnable.as_ref().filter(|_| file) {
             let title = match &self.native {
                 Some(config) => format!("Run '{}'", config.name),
@@ -2423,6 +2433,11 @@ impl Tree {
                         crate::swift::PackageOperation::Update
                     };
                     cx.emit(TreeEvent::SwiftPackage(operation, path.clone()));
+                }
+            }
+            SYNC_REQUIREMENTS => {
+                if let Some(path) = paths.first() {
+                    cx.emit(TreeEvent::SyncRequirements(path.clone()));
                 }
             }
             BOOKMARK => self.toggle_bookmark(cx),

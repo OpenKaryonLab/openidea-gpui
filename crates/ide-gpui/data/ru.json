@@ -406,6 +406,7 @@
   "Swift Packages": "Пакеты Swift",
   "Switch Header/Source": "Переключить заголовок и исходный файл",
   "Sync Now": "Синхронизировать",
+  "Sync Requirements from Imports": "Синхронизировать requirements с импортами",
   "Sync automatically": "Синхронизировать автоматически",
   "Sync now": "Синхронизировать",
   "Sync with Deployed": "Синхронизировать с сервером",

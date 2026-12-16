@@ -756,6 +756,7 @@ impl Workspace {
                     cx.defer(move |cx| debugger.update(cx, |d, cx| d.start_with(Some(config), cx)));
                 }
                 TreeEvent::SwiftPackage(operation, path) => this.swift_package(*operation, Some(path.clone()), cx),
+                TreeEvent::SyncRequirements(path) => crate::reqsync::start(this, Some(path.clone()), window, cx),
                 TreeEvent::XcodeContainer { path, delete_derived_data } => {
                     use crate::run::xcode::Operation;
                     let action = if *delete_derived_data { Operation::Delete } else { Operation::Clean };
@@ -1006,6 +1007,7 @@ impl Workspace {
                         }
                     }
                     AreaEvent::SwiftPackage(operation, path) => this.swift_package(*operation, Some(path.clone()), cx),
+                    AreaEvent::SyncRequirements(path) => crate::reqsync::start(this, Some(path.clone()), window, cx),
                     AreaEvent::Diff(path) => this.open_diff(path.clone(), cx),
                     AreaEvent::StageHunk(path, start, lines) => {
                         let (path, start, lines) = (path.clone(), *start, *lines);

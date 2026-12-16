@@ -19,6 +19,7 @@ mod python_facts;
 mod python_fixtures;
 mod python_imports;
 mod python_intentions;
+mod python_top_imports;
 mod rearrange;
 mod rst;
 mod selection;

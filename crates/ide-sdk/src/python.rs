@@ -905,6 +905,86 @@ pub fn unsatisfied_requirements(
     Ok(result)
 }
 
+/// Run by the interpreter with `-I`: of the import names in `argv[1]` (a JSON list) it prints which are
+/// standard library and, for the others, the installed distributions that provide them.
+const IMPORT_METADATA: &str = r#"
+import json, os, re, sys
+names = json.loads(sys.argv[1])
+norm = lambda n: re.sub(r"[-_.]+", "-", n).lower()
+stdlib = set(getattr(sys, "stdlib_module_names", ()))
+if not stdlib:
+    import sysconfig
+    stdlib.update(sys.builtin_module_names)
+    lib = sysconfig.get_paths()["stdlib"]
+    for base in (lib, os.path.join(lib, "lib-dynload")):
+        try:
+            entries = os.listdir(base)
+        except OSError:
+            continue
+        for entry in entries:
+            if entry not in ("site-packages", "dist-packages") and not entry.startswith("."):
+                stdlib.add(entry.split(".")[0])
+from importlib import metadata
+found = {}
+def add(top, dist):
+    if top and dist:
+        found.setdefault(top, {}).setdefault(norm(dist), dist)
+try:
+    for top, dists in metadata.packages_distributions().items():
+        for dist in dists:
+            add(top, dist)
+except Exception:
+    pass
+for d in metadata.distributions():
+    try:
+        name = d.metadata["Name"]
+        tops = [t.split("/")[0] for t in (d.read_text("top_level.txt") or "").split()]
+        if not tops:
+            for f in d.files or ():
+                parts = f.parts
+                if not parts or parts[0] in ("..", "__pycache__") or parts[0].endswith((".dist-info", ".egg-info", ".data")):
+                    continue
+                tops.append(parts[0].split(".")[0] if len(parts) == 1 else parts[0])
+        for top in tops:
+            add(top, name)
+    except Exception:
+        continue
+print(json.dumps({
+    "stdlib": sorted(n for n in names if n in stdlib),
+    "dists": {n: sorted(found[n].values()) for n in names if n in found and n not in stdlib},
+}))
+"#;
+
+#[derive(Debug, Default, Deserialize, PartialEq)]
+pub struct ImportMetadata {
+    /// The asked names that belong to the standard library.
+    pub stdlib: Vec<String>,
+    /// For the others that an installed distribution provides, the distributions.
+    #[serde(rename = "dists")]
+    pub distributions: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+/// Which of the import names `python` has in its standard library, and which installed distributions
+/// provide the others. Runs the interpreter (isolated mode), so only for a trusted project.
+pub fn import_metadata(python: &Path, names: &[String], cancel: &CancellationToken) -> IdeResult<ImportMetadata> {
+    let list = serde_json::to_string(names).map_err(|e| IdeError::internal(e.to_string()))?;
+    let dir = neutral_dir().ok_or_else(|| IdeError::internal("no temporary directory"))?;
+    let out = query_in_cancellable(
+        python,
+        &["-I", "-c", IMPORT_METADATA, &list],
+        dir.path(),
+        &[],
+        Duration::from_secs(30),
+        cancel,
+    );
+    if cancel.is_cancelled() {
+        return Err(IdeError::cancelled());
+    }
+    let out = out.ok_or_else(|| IdeError::unavailable(format!("cannot inspect {}", python.display())))?;
+    let json = out.lines().rev().find(|l| l.starts_with('{')).unwrap_or("");
+    serde_json::from_str(json).map_err(|e| IdeError::internal(format!("unexpected output: {e}")))
+}
+
 pub fn uninstall_package(
     python: &Path,
     name: &str,

@@ -135,6 +135,7 @@ pub mod recovery;
 pub mod remote;
 pub mod rename;
 pub mod requirements;
+pub mod reqsync;
 pub mod rubies;
 pub mod run;
 pub mod runany;
