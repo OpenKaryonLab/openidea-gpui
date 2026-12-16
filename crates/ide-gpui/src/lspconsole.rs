@@ -412,6 +412,7 @@ impl Render for LspConsolePanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::prelude::v1::test;
 
     #[test]
     fn durations_read_in_ms_then_seconds() {

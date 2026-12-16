@@ -192,7 +192,7 @@ impl Guard<'_> {
         let (outcome, detail) = match result {
             Ok(_) => (Outcome::Ok, None),
             // ContentModified, RequestCancelled, ServerCancelled
-            Err(RpcError::Server { code: -32801 | -32800 | -32802, .. }) => (Outcome::Cancelled, None),
+            Err(RpcError::Server { code: -32802..=-32800, .. }) => (Outcome::Cancelled, None),
             Err(RpcError::Server { code, .. }) => (Outcome::Failed, Some(code.to_string())),
             Err(RpcError::Cancelled) => (Outcome::Cancelled, None),
             Err(RpcError::Closed) => (Outcome::Failed, Some("closed".into())),
