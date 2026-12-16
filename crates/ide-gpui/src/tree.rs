@@ -3149,14 +3149,8 @@ impl Render for Tree {
             }))
             .on_action(cx.listener(|this, _: &MoveTo, window, cx| this.run_command(cmd::MOVE, window, cx)))
             .on_action(cx.listener(|this, _: &CopyTo, window, cx| this.run_command(cmd::COPY_TO, window, cx)))
-            .on_action(cx.listener(|this, _: &ConvertToPackage, window, cx| {
-                this.run_command(cmd::CONVERT_PY_PACKAGE, window, cx)
-            }))
-            .on_action(
-                cx.listener(|this, _: &ConvertToModule, window, cx| {
-                    this.run_command(cmd::CONVERT_PY_MODULE, window, cx)
-                }),
-            )
+            .on_action(cx.listener(|this, _: &ConvertToPackage, window, cx| this.convert_action(true, window, cx)))
+            .on_action(cx.listener(|this, _: &ConvertToModule, window, cx| this.convert_action(false, window, cx)))
             .on_action(cx.listener(|this, _: &Delete, window, cx| {
                 if this.query.pop().is_some() {
                     this.jump(cx);
