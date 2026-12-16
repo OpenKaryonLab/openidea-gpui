@@ -32,7 +32,7 @@ pub enum Why {
     DuplicateKey,
     /// An object without a field: its type is a guess.
     EmptyObject,
-    /// An integer beyond `u64` (or beyond what a 128-bit integer holds): few readers keep it exact.
+    /// An integer beyond `u64`: few readers keep it exact.
     BigInteger,
 }
 
@@ -43,7 +43,7 @@ pub enum Ty {
     Int,
     /// Above `i64::MAX`, up to `u64::MAX`; the text of the first such number.
     Uint(String),
-    /// Beyond `u64`, or integers of both kinds above; the text of the first such number.
+    /// Beyond `u64` and within `i128`, or integers of both kinds above; the text of the first such number.
     Big(String),
     Float,
     Str,
@@ -103,6 +103,10 @@ pub trait Lang {
     fn name_error(&self, name: &str, defined: &std::collections::HashSet<String>) -> Option<&'static str>;
     /// The declarations of `tree`, the types named `names` (by index into `tree.objects`).
     fn render(&self, tree: &Tree, names: &[String], option: bool) -> String;
+    /// Whether the checkbox of `option` starts ticked.
+    fn option_default(&self) -> bool {
+        true
+    }
 }
 
 pub struct Choice {
@@ -332,14 +336,16 @@ impl Parser<'_> {
             }
         }
         let text = &self.text[start..self.i];
-        Ok(if float {
+        Ok(if float || text == "-0" {
             Value::Float
         } else if text.parse::<i64>().is_ok() {
             Value::Int
         } else if text.parse::<u64>().is_ok() {
             Value::Uint(text.to_owned())
-        } else {
+        } else if text.parse::<i128>().is_ok() {
             Value::Big(text.to_owned())
+        } else {
+            Value::Float
         })
     }
 }
@@ -423,7 +429,7 @@ fn merge(a: Shape, b: Shape) -> Shape {
         (Int, Int) => Int,
         (Float, Float) => Float,
         (Uint(a), Uint(_)) => Uint(a),
-        (Big(a), Big(b)) => Big(if a.parse::<i128>().is_ok() { b } else { a }),
+        (Big(a), Big(_)) => Big(a),
         (Big(t), Int) | (Int, Big(t)) | (Big(t), Uint(_)) | (Uint(_), Big(t)) | (Int, Uint(t)) | (Uint(t), Int) => {
             Big(t)
         }
@@ -556,7 +562,7 @@ impl Builder {
                 continue;
             }
             match self.objects.iter().position(|o| o.name == candidate) {
-                Some(i) if self.objects[i].fields == out => return i,
+                Some(i) if same_fields(&self.objects[i].fields, &out) => return i,
                 Some(_) => {}
                 None if self.objects.len() >= MAX_TYPES => {
                     self.overflow = true;
@@ -570,6 +576,22 @@ impl Builder {
         }
         unreachable!()
     }
+}
+
+/// Whether two field lists are one shape: the sample text kept in `Uint` and `Big` does not tell shapes apart.
+fn same_fields(a: &[Field], b: &[Field]) -> bool {
+    fn same(a: &Node, b: &Node) -> bool {
+        a.nullable == b.nullable
+            && match (&a.ty, &b.ty) {
+                (Ty::Uint(_), Ty::Uint(_)) | (Ty::Big(_), Ty::Big(_)) => true,
+                (Ty::List(a), Ty::List(b)) => same(a, b),
+                (a, b) => a == b,
+            }
+    }
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(a, b)| {
+            a.key == b.key && a.optional == b.optional && a.duplicate == b.duplicate && same(&a.node, &b.node)
+        })
 }
 
 /// The types of the sample: an object, or an array of objects merged into one type named `Root`.
@@ -626,6 +648,31 @@ pub fn order(tree: &Tree) -> Vec<usize> {
     out
 }
 
+/// The suggested names, each with `Type` (and a number) added when `lang` would reject it, so that the dialog
+/// does not open with an error (a key `self` is the type `Self`).
+pub fn fit_names<'a>(
+    lang: &dyn Lang,
+    defined: &std::collections::HashSet<String>,
+    suggested: impl IntoIterator<Item = &'a String>,
+) -> Vec<String> {
+    let suggested: Vec<&String> = suggested.into_iter().collect();
+    let mut taken: std::collections::HashSet<String> = suggested.iter().map(|s| (*s).clone()).collect();
+    suggested
+        .into_iter()
+        .map(|s| {
+            let mut name = s.clone();
+            for n in 1.. {
+                if lang.name_error(&name, defined).is_none() && (n == 1 || !taken.contains(&name)) {
+                    break;
+                }
+                name = if n == 1 { format!("{s}Type") } else { format!("{s}Type{n}") };
+            }
+            taken.insert(name.clone());
+            name
+        })
+        .collect()
+}
+
 /// The names to give the types after the sample is read again: an edited name stays with the type it was edited
 /// on, found by its suggested name; the others take their new suggestion.
 pub fn keep_renames(old_suggested: &[String], old_names: &[String], new_suggested: &[String]) -> Vec<String> {
@@ -636,6 +683,11 @@ pub fn keep_renames(old_suggested: &[String], old_names: &[String], new_suggeste
             kept.map_or_else(|| s.clone(), |(_, n)| n.clone())
         })
         .collect()
+}
+
+/// Whether a token (a raw string, a prefix `b` or `c` of one) may start at `i`: no word byte before it.
+fn starts_token(b: &[u8], i: usize) -> bool {
+    i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_')
 }
 
 enum Ev {
@@ -675,7 +727,7 @@ fn scan(text: &str, mut f: impl FnMut(Ev) -> bool) -> i32 {
                 }
                 Some((j + 1).min(b.len()))
             }
-            b'r' if i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_') => {
+            b'r' if starts_token(b, i - usize::from(i > 0 && matches!(b[i - 1], b'b' | b'c'))) => {
                 let hashes = b[i + 1..].iter().take_while(|c| **c == b'#').count();
                 (b.get(i + 1 + hashes) == Some(&b'"')).then(|| {
                     let close = format!("\"{}", "#".repeat(hashes));
@@ -761,6 +813,43 @@ fn ends_at_semicolon(head: &str) -> bool {
     })
 }
 
+/// A `///` or `/** */` comment: it belongs to the item that follows.
+fn is_outer_doc(comment: &str) -> bool {
+    (comment.starts_with("///") && !comment.starts_with("////"))
+        || (comment.starts_with("/**") && !comment.starts_with("/***") && comment != "/**/")
+}
+
+/// The offset after the last inner attribute or inner doc comment (`#![..]`, `//!`, `/*! */`) of the file head,
+/// or 0: nothing can go before it.
+fn head_end(text: &str) -> usize {
+    let eol = |i: usize| text[i..].find('\n').map_or(text.len(), |n| i + n + 1);
+    let (mut end, mut attr) = (0, false);
+    scan(text, |ev| match ev {
+        Ev::Skip { start, end: e } if !attr => {
+            let rest = &text[start..];
+            if rest.starts_with("//!") || rest.starts_with("/*!") {
+                end = eol(e);
+            }
+            !(rest.starts_with("//") || rest.starts_with("/*"))
+        }
+        Ev::Skip { .. } => false,
+        Ev::Code { i, byte, depth } => {
+            if attr {
+                if byte == b']' && depth == 1 {
+                    (attr, end) = (false, eol(i));
+                }
+                false
+            } else if byte.is_ascii_whitespace() {
+                false
+            } else {
+                attr = text[i..].starts_with("#![");
+                !attr
+            }
+        }
+    });
+    end
+}
+
 /// Whether the line starting at `line_start` is at the top level, outside comments and strings, and the offset
 /// after the line where the first top-level item closing on or after that line closes (or the end of the text).
 fn item_end(text: &str, line_start: usize) -> (bool, usize) {
@@ -768,6 +857,7 @@ fn item_end(text: &str, line_start: usize) -> (bool, usize) {
     let (mut top, mut decided, mut last_end, mut end, mut started) = (false, false, 0, None, false);
     let depth = scan(text, |ev| match ev {
         Ev::Skip { start, end } => {
+            started |= start < line_start && is_outer_doc(&text[start..end]);
             if !decided && start < line_start && end > line_start {
                 decided = true;
             }
@@ -808,6 +898,7 @@ pub fn insertion(text: &str, caret: usize, block: &str) -> (usize, String) {
     let line_end = text[caret..].find('\n').map_or(text.len(), |i| caret + i);
     let (top, end) = item_end(text, line_start);
     let at = if top && text[line_start..line_end].trim().is_empty() { line_start } else { end };
+    let at = at.max(head_end(text));
     let head = &text[..at];
     let mut add = String::new();
     if at == text.len() && !text.is_empty() && !text.ends_with('\n') {
@@ -943,6 +1034,18 @@ mod tests {
     }
 
     #[test]
+    fn a_suggestion_the_language_rejects_gets_type_added() {
+        let rust = crate::jsonrust::Rust::new(false, false);
+        let defined = ["Item".to_owned(), "ItemType".to_owned()].into();
+        let tree = parse(r#"{"self": {"a": 1}, "option": {"b": 1}, "item": {"c": 1}, "String": {"d": 1}}"#).unwrap();
+        let names = fit_names(&rust, &defined, tree.objects.iter().map(|o| &o.name));
+        assert_eq!(names, ["SelfType", "OptionType", "ItemType2", "StringType", "Root"]);
+        let tree = parse(r#"{"self": {"a": 1}, "selfType": {"b": 1}}"#).unwrap();
+        let names = fit_names(&rust, &Default::default(), tree.objects.iter().map(|o| &o.name));
+        assert_eq!(names, ["SelfType2", "SelfType", "Root"]);
+    }
+
+    #[test]
     fn names_come_from_keys() {
         assert_eq!(pascal("shipping_address"), "ShippingAddress");
         assert_eq!(pascal("shippingAddress"), "ShippingAddress");
@@ -1019,6 +1122,17 @@ mod tests {
             "#[derive(Debug)]\nstruct A {\n    x: u8,\n}\nfn z() {}\n",
             "#[derive(Debug)]\n#[allow(x)]\nstruct A;\nfn z() {}",
             "#[derive(Debug)]\n\nstruct A;\nfn z() {}\n",
+            "const A: &[u8] = br#\"\n{}\n\n\"#;\nconst B: &[u8] = br\"\\\";\nconst C: &CStr = cr#\"\n\n\"#;\nfn z() {}\n",
+            "fn f() {\n    let a = b\"x\n\n\";\n    let b = b'\"';\n    let c = c\"y\n\n\";\n    let d = b'\\'';\n}\nfn z() {}\n",
+            "const A: &[u8] = br#\"a\";\n\n b\"#;\nconst C: &CStr = cr#\"a\";\n\n b\"#;\nfn z() {}\n",
+            "\n//! a\nfn z() {}\n",
+            "/*! a */\n\n/*! b */\nfn z() {}\n",
+            "//! a\n\n//! b\n\nfn z() {}\n",
+            "/*! a\n\n b */\n\nfn z() {}\n",
+            "#![allow(x)]\n\n#![cfg_attr(a, doc = \"]\")]\n\nfn z() {}\n",
+            "//! a\n#![allow(x)]",
+            "/// d\n\nstruct A;\nfn z() {}\n",
+            "/** d */\n\nstruct A;\nfn z() {}\n",
             "fn a() {}\n",
             "fn a() {}",
             "",
@@ -1083,13 +1197,25 @@ mod tests {
     }
 
     #[test]
-    fn a_big_integer_is_flagged_and_the_one_that_does_not_fit_wins() {
+    fn a_big_integer_is_flagged_and_one_beyond_i128_or_minus_zero_is_a_float() {
         let tree = parse(r#"{"d": 123456789012345678901234567890}"#).unwrap();
         assert_eq!(tree.flags, [Flag { path: "d".into(), why: Why::BigInteger }]);
+        let min = "-170141183460469231731687303715884105728";
         let long = "1".repeat(60);
-        let tree = parse(&format!(r#"[{{"x": 18446744073709551616}}, {{"x": {long}}}, {{"x": 7}}]"#)).unwrap();
-        assert_eq!(tree.objects[0].fields[0].node.ty, Ty::Big(long));
-        assert!(tree.flags.iter().any(|f| f.why == Why::BigInteger));
+        let tree = parse(&format!(r#"{{"a": {min}, "b": {min}1, "c": {long}, "d": -0, "e": [-0, 1]}}"#)).unwrap();
+        let ty = |k: usize| tree.objects[0].fields[k].node.ty.clone();
+        assert_eq!(ty(0), Ty::Big(min.into()));
+        assert_eq!((ty(1), ty(2), ty(3)), (Ty::Float, Ty::Float, Ty::Float));
+        assert_eq!(ty(4), Ty::List(Box::new(Node { ty: Ty::Float, nullable: false })));
+        let tree = parse(&format!(r#"[{{"x": 18446744073709551616}}, {{"x": {long}}}]"#)).unwrap();
+        assert_eq!(tree.objects[0].fields[0].node.ty, Ty::Float);
+    }
+
+    #[test]
+    fn the_sample_text_of_a_big_number_does_not_make_a_new_shape() {
+        let tree = parse(r#"{"a": {"x": 9223372036854775808, "y": [30000000000000000000000]}, "list": [{"a": {"x": 9223372036854775809, "y": [30000000000000000000001]}}]}"#).unwrap();
+        let names: Vec<_> = tree.objects.iter().map(|o| o.name.as_str()).collect();
+        assert_eq!(names, ["A", "List", "Root"]);
     }
 
     #[test]

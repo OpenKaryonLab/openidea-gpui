@@ -52,6 +52,10 @@ pub struct JsonStructsDialog {
     focus: FocusHandle,
 }
 
+/// What the dialog shows of a long preview or list of open fields; Insert adds all of the code.
+const SHOWN_LINES: usize = 500;
+const SHOWN_FLAGS: usize = 100;
+
 fn why_text(why: Why) -> &'static str {
     match why {
         Why::Null => "only null",
@@ -84,8 +88,8 @@ impl JsonStructsDialog {
         let defined = lang.defined(&existing);
         let mut this = Self {
             choice: lang.option(),
+            option: lang.option_default(),
             lang,
-            option: true,
             defined,
             json,
             clipboard_empty,
@@ -170,7 +174,7 @@ impl JsonStructsDialog {
         match result {
             Some(Ok(tree)) => {
                 self.names.clear();
-                let suggested: Vec<String> = tree.objects.iter().map(|o| o.name.clone()).collect();
+                let suggested = jsontypes::fit_names(&*self.lang, &self.defined, tree.objects.iter().map(|o| &o.name));
                 for name in jsontypes::keep_renames(&old_suggested, &old_names, &suggested) {
                     let input = cx.new(|cx| {
                         let mut s = InputState::new(window, cx);
@@ -213,7 +217,7 @@ impl JsonStructsDialog {
             Some(tree) => self.lang.render(tree, &names, self.option_on()),
             None => String::new(),
         };
-        let lines: Vec<String> = self.code.lines().map(str::to_owned).collect();
+        let lines: Vec<String> = self.code.lines().take(SHOWN_LINES).map(str::to_owned).collect();
         self.styles = crate::syntax::line_styles(self.lang.syntax(), &lines, cx);
         cx.notify();
     }
@@ -261,12 +265,21 @@ impl Render for JsonStructsDialog {
             .tree
             .iter()
             .flat_map(|t| &t.flags)
+            .take(SHOWN_FLAGS)
             .enumerate()
             .map(|(n, f)| {
                 let text = format!("{}: {}", f.path, locale::text(why_text(f.why)));
                 dialog::list_row(("json-structs-flag", n), text, Vec::new(), cx).flex_none().into_any_element()
             })
             .collect();
+        let more = |n: usize, source: &str| {
+            (n > 0).then(|| {
+                dialog::hint(locale::message(source, "count", &n.to_string()), cx).flex_none().into_any_element()
+            })
+        };
+        let more_flags =
+            more(self.tree.iter().map(|t| t.flags.len()).sum::<usize>().saturating_sub(SHOWN_FLAGS), "{count} more");
+        let more_lines = more(self.code.lines().count().saturating_sub(SHOWN_LINES), "{count} more lines");
         let weak = cx.entity().downgrade();
         let option = self.choice.as_ref().map(|c| {
             let enabled = c.disabled.is_none();
@@ -305,13 +318,14 @@ impl Render for JsonStructsDialog {
             .border_color(p.border)
             .rounded(metrics::control_radius())
             .font_family(theme::CODE_FONT)
-            .children(self.code.lines().enumerate().map(|(n, line)| {
+            .children(self.code.lines().take(SHOWN_LINES).enumerate().map(|(n, line)| {
                 let text = if line.is_empty() { " ".to_owned() } else { line.to_owned() };
                 div()
                     .px_2()
                     .bg(p.diff_inserted_stripe.opacity(0.18))
                     .child(StyledText::new(text).with_highlights(self.styles.get(n).cloned().unwrap_or_default()))
-            }));
+            }))
+            .children(more_lines);
         let body = div()
             .id("json-structs-body")
             .flex()
@@ -348,7 +362,9 @@ impl Render for JsonStructsDialog {
                 d.child(dialog::heading(locale::text("Types"), cx).flex_none()).children(types)
             })
             .when(!flags.is_empty(), |d| {
-                d.child(dialog::heading(locale::text("Not decided by the sample"), cx).flex_none()).children(flags)
+                d.child(dialog::heading(locale::text("Not decided by the sample"), cx).flex_none())
+                    .children(flags)
+                    .children(more_flags)
             })
             .children(option)
             .when(!self.code.is_empty(), |d| {
