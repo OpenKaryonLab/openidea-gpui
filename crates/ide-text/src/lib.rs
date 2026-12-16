@@ -260,13 +260,45 @@ struct KeptBreaks {
     base: ropey::Rope,
     /// The line breaks of `base` (by line number, ascending) that end otherwise than the document's line ending.
     others: Vec<(u32, LineEnding)>,
+    /// The file as last read, which a save does not replace: the breaks of lines edited away and typed
+    /// back come from here. It has no origin of its own.
+    origin: Option<Arc<KeptBreaks>>,
 }
 
 impl KeptBreaks {
+    /// `others` for the breaks of `now`: the last write's where its runs cover a line, the file as read's
+    /// for the new lines they leave.
+    fn breaks_for(&self, now: &ropey::Rope, deadline: Instant) -> Vec<(u32, LineEnding)> {
+        let Some(origin) = self.origin.as_ref().filter(|o| !o.others.is_empty()) else {
+            return self.carried_to(now, deadline, false).0;
+        };
+        if *now == origin.base {
+            return origin.others.clone();
+        }
+        let (mut breaks, covered) = self.carried_to(now, deadline, false);
+        if covered.iter().map(|r| r.len()).sum::<usize>() >= now.len_lines() - 1 {
+            return breaks;
+        }
+        let is_new = |line: u32| {
+            let at = covered.partition_point(|r| r.end <= line as usize);
+            covered.get(at).is_none_or(|r| r.start > line as usize)
+        };
+        breaks.extend(origin.carried_to(now, deadline, true).0.into_iter().filter(|&(line, _)| is_new(line)));
+        breaks.sort_by_key(|&(line, _)| line);
+        breaks
+    }
+
     /// `others` moved to the line breaks of `now`. A break keeps its ending where its line is unchanged,
     /// or changed in place: a changed run of lines with as many breaks as before keeps them in order,
     /// otherwise the breaks in the run's unchanged start and end keep theirs. Other breaks are new.
-    fn carried_to(&self, now: &ropey::Rope, deadline: Instant) -> Vec<(u32, LineEnding)> {
+    /// Also the lines of `now` that the runs cover, ascending. `same_text`: only breaks whose line reads the
+    /// same in `now`.
+    fn carried_to(
+        &self,
+        now: &ropey::Rope,
+        deadline: Instant,
+        same_text: bool,
+    ) -> (Vec<(u32, LineEnding)>, Vec<LineRange>) {
         let base = &self.base;
         let new = now.to_string();
         let (prefix, suffix) = rope_common_ends(base, &new);
@@ -326,7 +358,12 @@ impl KeptBreaks {
         let last = old_breaks - base.byte_to_line(base.len_bytes() - suffix);
         runs.push((old_breaks - last..old_breaks, new_breaks as isize - old_breaks as isize));
 
-        let mut runs = runs.into_iter().filter(|(r, _)| !r.is_empty()).peekable();
+        let runs: Vec<_> = runs.into_iter().filter(|(r, _)| !r.is_empty()).collect();
+        let covered = runs
+            .iter()
+            .map(|(r, shift)| (r.start as isize + shift) as usize..(r.end as isize + shift) as usize)
+            .collect();
+        let mut runs = runs.into_iter().peekable();
         let mut carried = Vec::new();
         for &(line, ending) in &self.others {
             let line = line as usize;
@@ -336,10 +373,13 @@ impl KeptBreaks {
             if let Some((r, shift)) = runs.peek()
                 && r.start <= line
             {
-                carried.push(((line as isize + shift) as u32, ending));
+                let at = (line as isize + shift) as usize;
+                if !same_text || base.line(line) == now.line(at) {
+                    carried.push((at as u32, ending));
+                }
             }
         }
-        carried
+        (carried, covered)
     }
 }
 
@@ -388,21 +428,27 @@ impl Document {
 
     /// Whether the file has line breaks that end otherwise than [`Document::line_ending`] and a save keeps.
     pub fn has_mixed_line_endings(&self) -> bool {
-        self.kept.is_some()
+        self.kept.as_ref().is_some_and(|k| !k.others.is_empty())
     }
 
     /// The document holds `text` again, its file as read: a save writes back the line breaks of `text`
     /// where their lines are unchanged, and `line_ending` elsewhere.
     pub fn reread(&mut self, text: &str, line_ending: LineEnding) {
+        if line_ending == self.line_ending && self.text_for_save() == text {
+            return;
+        }
         self.line_ending = line_ending;
         let others = other_breaks(text, line_ending);
-        self.kept = (!others.is_empty()).then(|| Arc::new(KeptBreaks { base: self.rope.clone(), others }));
+        self.kept =
+            (!others.is_empty()).then(|| Arc::new(KeptBreaks { base: self.rope.clone(), others, origin: None }));
     }
 
     /// The document was written as `text`, its [`Document::text_for_save`]: those line breaks are the file's now.
     pub fn saved(&mut self, text: &str) {
-        if self.kept.is_some() {
-            self.reread(text, self.line_ending);
+        if let Some(kept) = self.kept.take() {
+            let origin = kept.origin.clone().unwrap_or(kept);
+            let others = other_breaks(text, self.line_ending);
+            self.kept = Some(Arc::new(KeptBreaks { base: self.rope.clone(), others, origin: Some(origin) }));
         }
     }
 
@@ -440,7 +486,7 @@ impl Document {
         if self.rope == kept.base {
             return self.text_with_breaks(&kept.others);
         }
-        self.text_with_breaks(&kept.carried_to(&self.rope, Instant::now() + DIFF_BUDGET))
+        self.text_with_breaks(&kept.breaks_for(&self.rope, Instant::now() + DIFF_BUDGET))
     }
 
     /// The text with `line_ending` after each line, except the lines of `others` (ascending). An empty line
@@ -867,6 +913,18 @@ mod tests {
         assert_eq!(saved_after("a\rb\nc\n", &[("b", "")]), "a\r\rc\n");
         assert_eq!(saved_after("a\rb\nc\r\nd\r\n", &[("b", "")]), "a\r\r\nc\r\nd\r\n");
         assert_eq!(saved_after("a\rb\rc\nd\r", &[("c", "")]), "a\rb\r\rd\r");
+    }
+
+    #[test]
+    fn a_line_the_last_write_covers_keeps_its_ending_over_the_files_origin() {
+        let mut doc = Document::new("a\r\nb\nc\r\nd\r\n");
+        doc.apply(0, &cs(vec![tc(2, 3, "x\ny")])).unwrap();
+        let written = doc.text_for_save();
+        assert_eq!(written, "a\r\nx\r\ny\nc\r\nd\r\n");
+        doc.saved(&written);
+        let at = doc.text().find('d').unwrap() as u32;
+        doc.apply(1, &cs(vec![tc(at, at + 1, "D")])).unwrap();
+        assert_eq!(doc.text_for_save(), written.replace('d', "D"));
     }
 
     #[test]
