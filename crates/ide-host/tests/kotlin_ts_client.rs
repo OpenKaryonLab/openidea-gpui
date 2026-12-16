@@ -57,6 +57,8 @@ async fn open(base: &Path) -> (Arc<Host>, PathBuf, PathBuf) {
     let root = base.join("shop");
     let controller = write(&root, "src/main/kotlin/shop/web/OrderController.kt", CONTROLLER);
     write(&root, "src/main/kotlin/shop/model/Models.kt", MODEL);
+    write(&root, "build.gradle.kts", "plugins { kotlin(\"jvm\") }\n");
+    write(&root, "build/generated/Ignored.kt", "package shop.model\ndata class NewItem(val other: Int)\n");
     let host = Arc::new(Host::new(common::host_config(&base.join("app"))));
     host.trust.decide(&root, true, false).unwrap();
     host.open_project(WINDOW, &root).unwrap();

@@ -74,6 +74,11 @@ pub struct KotlinProp {
     pub json_name: String,
     pub ty: KotlinType,
     pub has_default: bool,
+    /// `@JsonInclude(NON_NULL ...)`: the key may be absent.
+    pub omittable: bool,
+    /// `@JsonProperty(access = WRITE_ONLY)` / `READ_ONLY`.
+    pub write_only: bool,
+    pub read_only: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -656,6 +661,22 @@ fn nested_names(class: Node, text: &str, out: &mut Vec<String>) {
     }
 }
 
+/// `@JsonIgnoreProperties` that lists properties (`ignoreUnknown` and the accessor switches change nothing).
+fn names_properties(a: &Annotation) -> bool {
+    a.name == "JsonIgnoreProperties"
+        && a.args.iter().any(|(n, _)| !matches!(n.as_deref(), Some("ignoreUnknown" | "allowGetters" | "allowSetters")))
+}
+
+/// The annotations that give a property or an enum constant its JSON name.
+fn renames(a: &Annotation) -> bool {
+    matches!(a.name.as_str(), "JsonProperty" | "SerialName")
+}
+
+/// `@JsonInclude(NON_NULL)` and its kin: null or empty values are left out of the JSON.
+fn omits_keys(a: &Annotation, text: &str) -> bool {
+    a.name == "JsonInclude" && a.args.iter().any(|(_, v)| text_of(*v, text).contains("NON_"))
+}
+
 /// Jackson annotations that change the JSON in ways the interface does not follow.
 const JACKSON_UNSUPPORTED: &[&str] =
     &["JsonNaming", "JsonValue", "JsonUnwrapped", "JsonAnyGetter", "JsonSerialize", "JsonTypeInfo", "JsonRawValue"];
@@ -690,15 +711,11 @@ fn read_decl(class: Node, text: &str) -> Option<KotlinDecl> {
     {
         return unsupported("a class with a superclass, whose properties are not listed");
     }
-    let ignores = annotations(&named(class), text);
-    if ignores.iter().any(|a| {
-        a.name == "JsonIgnoreProperties"
-            && a.args
-                .iter()
-                .any(|(n, _)| !matches!(n.as_deref(), Some("ignoreUnknown" | "allowGetters" | "allowSetters")))
-    }) {
+    let class_notes = annotations(&named(class), text);
+    if class_notes.iter().any(names_properties) {
         return unsupported("a class with @JsonIgnoreProperties naming properties, which changes its JSON");
     }
+    let class_omits = class_notes.iter().any(|a| omits_keys(a, text));
     if let Some(a) = JACKSON_UNSUPPORTED.iter().find(|a| text_of(class, text).contains(*a)) {
         return unsupported(&format!("a class with @{a}, which changes its JSON"));
     }
@@ -719,7 +736,7 @@ fn read_decl(class: Node, text: &str) -> Option<KotlinDecl> {
                     .filter(|e| e.kind() == "enum_entry")
                     .map(|e| {
                         let id = first_of(e, "identifier").map(|i| text_of(i, text).to_owned())?;
-                        match annotations(&named(e), text).iter().find(|a| a.name == "JsonProperty") {
+                        match annotations(&named(e), text).iter().find(|a| renames(a)) {
                             None => Some((id.clone(), id)),
                             Some(a) => match a.arg("value") {
                                 None => Some((id.clone(), id)),
@@ -756,19 +773,32 @@ fn read_decl(class: Node, text: &str) -> Option<KotlinDecl> {
         if notes.iter().any(|a| a.name == "JsonIgnore") {
             continue;
         }
+        if notes.iter().any(names_properties) {
+            return unsupported("a class with @JsonIgnoreProperties naming properties, which changes its JSON");
+        }
         let Some(ty_node) = parts.iter().find(|n| is_type(n.kind())) else {
             return unsupported("a class with a property without a type");
         };
         let pname = text_of(*id, text).trim_matches('`').to_owned();
-        let json_name = match notes.iter().find(|a| a.name == "JsonProperty").and_then(|a| a.arg("value")) {
+        let json_name = match notes.iter().find(|a| renames(a)).and_then(|a| a.arg("value")) {
             None => pname.clone(),
             Some(v) => match plain_string(v, text) {
                 Some(n) => n,
                 None => return unsupported("a class with a @JsonProperty name that is not a string literal"),
             },
         };
+        let access = notes.iter().find(|a| a.name == "JsonProperty").and_then(|a| a.named_arg("access"));
+        let access = access.map(|v| text_of(v, text)).unwrap_or("");
         let has_default = text[ty_node.end_byte()..p.end_byte()].trim_start().starts_with('=');
-        props.push(KotlinProp { name: pname, json_name, ty: ktype(*ty_node, text), has_default });
+        props.push(KotlinProp {
+            name: pname,
+            json_name,
+            ty: ktype(*ty_node, text),
+            has_default,
+            omittable: notes.iter().find(|a| a.name == "JsonInclude").map_or(class_omits, |a| omits_keys(a, text)),
+            write_only: access.contains("WRITE_ONLY"),
+            read_only: access.contains("READ_ONLY"),
+        });
     }
     if props.is_empty() {
         return unsupported("a class without constructor properties");
@@ -978,6 +1008,9 @@ struct Field {
     name: String,
     ty: String,
     has_default: bool,
+    omittable: bool,
+    write_only: bool,
+    read_only: bool,
 }
 
 struct Found {
@@ -1194,7 +1227,14 @@ impl Generator<'_> {
                 let mut fields = Vec::new();
                 for prop in props {
                     let ty = self.ts(&prop.ty, &unit, &format!("{name}.{}", prop.name));
-                    fields.push(Field { name: prop.json_name.clone(), ty, has_default: prop.has_default });
+                    fields.push(Field {
+                        name: prop.json_name.clone(),
+                        ty,
+                        has_default: prop.has_default,
+                        omittable: prop.omittable && prop.ty.nullable,
+                        write_only: prop.write_only,
+                        read_only: prop.read_only,
+                    });
                 }
                 Shape::Interface(fields)
             }
@@ -1366,6 +1406,21 @@ pub fn kotlin_ts_client(
             push_unique(&mut g.notes, note);
         }
     }
+    let mut access = Vec::new();
+    for d in &g.dtos {
+        let Shape::Interface(fields) = &d.shape else { continue };
+        for f in fields {
+            if f.write_only && d.usage & RESPONSE != 0 {
+                access.push(format!("{}.{} is WRITE_ONLY but is in a response", d.name, f.name));
+            }
+            if f.read_only && d.usage & REQUEST != 0 {
+                access.push(format!("{}.{} is READ_ONLY but is in a request", d.name, f.name));
+            }
+        }
+    }
+    for message in access {
+        g.problem(message);
+    }
     for bad in std::iter::once(&handler.name).chain(handler.params.iter().map(|p| &p.name)) {
         if !is_identifier(bad.trim_matches('`')) {
             g.problem(format!("the Kotlin name {bad} is not a valid TypeScript identifier"));
@@ -1414,7 +1469,7 @@ pub fn kotlin_ts_client(
                 Shape::Interface(fields) => {
                     let mut t = format!("export interface {} {{\n", d.name);
                     for f in fields {
-                        let optional = f.has_default && d.usage == REQUEST;
+                        let optional = (f.has_default && d.usage == REQUEST) || f.omittable;
                         let key = property_key(&f.name);
                         t.push_str(&format!("  {key}{}: {};\n", if optional { "?" } else { "" }, f.ty));
                     }
@@ -2176,6 +2231,38 @@ class ItemController {
         let named = "package b\n@JsonIgnoreProperties(\"a\")\ndata class Req(val a: Int)\n";
         let c = client_of(&ret("Req"), named);
         assert!(c.problems.iter().any(|p| p.contains("JsonIgnoreProperties")), "{:?}", c.problems);
+    }
+
+    #[test]
+    fn property_level_json_annotations_are_respected() {
+        let ret = |ty: &str| format!("package a\nimport b.*\n@RestController\nclass C {{\n @GetMapping(\"/p\") fun f(): {ty} = x()\n}}\n");
+        let body = "package a\nimport b.*\n@RestController\nclass C {\n @PostMapping(\"/p\") fun f(@RequestBody r: P) {}\n}\n";
+        let ignores = "package b\ndata class P(@JsonIgnoreProperties(\"passwordHash\") val owner: Int)\n";
+        let c = client_of(&ret("P"), ignores);
+        assert!(c.problems.iter().any(|p| p.contains("JsonIgnoreProperties")), "{:?}", c.problems);
+        let serial = "package b\ndata class P(@SerialName(\"unit_price\") val unitPrice: Int)\nenum class E { @SerialName(\"open\") OPEN }\n";
+        let c = client_of(&ret("P"), serial);
+        assert_eq!(c.interfaces[0].text, "export interface P {\n  unit_price: number;\n}\n");
+        let c = client_of(&ret("E"), serial);
+        assert_eq!(c.interfaces[0].text, "export type E = \"open\";\n");
+        let constant = "package b\ndata class P(@SerialName(NAME) val unitPrice: Int)\n";
+        let c = client_of(&ret("P"), constant);
+        assert!(c.problems.iter().any(|p| p.contains("not a string literal")), "{:?}", c.problems);
+        let include = "package b\n@JsonInclude(JsonInclude.Include.NON_NULL)\ndata class P(val a: String?, val b: String, @JsonInclude(value = JsonInclude.Include.ALWAYS) val c: Int?)\ndata class Q(val a: String?, @JsonInclude(JsonInclude.Include.NON_EMPTY) val b: String?)\n";
+        let c = client_of(&ret("P"), include);
+        assert_eq!(c.interfaces[0].text, "export interface P {\n  a?: string | null;\n  b: string;\n  c: number | null;\n}\n");
+        let c = client_of(&ret("Q"), include);
+        assert_eq!(c.interfaces[0].text, "export interface Q {\n  a: string | null;\n  b?: string | null;\n}\n");
+        let write = "package b\ndata class P(@JsonProperty(access = JsonProperty.Access.WRITE_ONLY) val password: String)\n";
+        let c = client_of(&ret("P"), write);
+        assert!(c.problems.iter().any(|p| p.contains("WRITE_ONLY")), "{:?}", c.problems);
+        let c = client_of(body, write);
+        assert!(c.problems.is_empty(), "{:?}", c.problems);
+        let read = "package b\ndata class P(@JsonProperty(access = JsonProperty.Access.READ_ONLY) val id: Long)\n";
+        let c = client_of(body, read);
+        assert!(c.problems.iter().any(|p| p.contains("READ_ONLY")), "{:?}", c.problems);
+        let c = client_of(&ret("P"), read);
+        assert!(c.problems.is_empty(), "{:?}", c.problems);
     }
 
     #[test]
