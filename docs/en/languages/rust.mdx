@@ -71,7 +71,7 @@ A single test runs as `cargo test -- <path> --exact`. Results appear in the test
 
 **View › Rust Console** opens an [evcxr](https://github.com/evcxr/evcxr) session in a Run tab, in a Cargo project. Values stay between submissions (`let x = 21;`, then `x * 2` gives `42`), and a compiler error leaves the session usable. **View › Restart Rust Console** starts a fresh session without the values. **Stop** ends the session at once, and so does closing the project. The console runs in the Cargo workspace of the open file (else the project folder's) and uses the toolchain chosen in the Rust settings. Each window has its own console.
 
-**Execute Selection in Rust Console** (`⌥⇧E` / `Alt+Shift+E`, also in the editor's context menu) sends the selection, or the caret's line, to the console as one paste (a multi-line snippet is submitted whole) and starts it when it is not running. Nothing is sent otherwise.
+**Execute Selection in Rust Console** (`⌥⇧E` / `Alt+Shift+E`, also in the editor's context menu) sends the selection, or the caret's line, to the console as one paste (a multi-line snippet is submitted whole) and starts it when it is not running. Snippets sent while the console is busy wait their turn and are dropped when the console ends. Nothing is sent otherwise, and not on Windows, where evcxr takes no pasted code.
 
 evcxr is not installed by the IDE. If it is missing, a notification says so; install it with `cargo install evcxr_repl`. It is looked up on `PATH`, then in `bin` of the cargo home.
 

@@ -7,7 +7,6 @@ use crate::workspace::{ToolId, Workspace};
 use gpui_kit::*;
 use ide_run::RunConfig;
 use std::path::Path;
-use std::time::{Duration, Instant};
 
 actions!(irb, [RunIrbConsole, ExecuteSelectionInIrbConsole]);
 
@@ -114,38 +113,12 @@ pub fn execute_selection(ws: &mut Workspace, cx: &mut Context<Workspace>) {
 }
 
 /// Sends `code` to the console of `config`, starting it first when it is not running. `paste`: the console is ready
-/// only once its terminal has bracketed paste on (a line editor), not when it printed something.
+/// only while its terminal has bracketed paste on (a line editor), not once it printed something.
 pub fn send(ws: &mut Workspace, config: RunConfig, code: String, paste: bool, cx: &mut Context<Workspace>) {
     let run = ws.run_bar().read(cx).run().clone();
     ws.show_tool(ToolId::Run, cx);
-    let id = config.id.clone();
-    if !run.read(cx).is_running(&id) {
-        let run = run.clone();
-        cx.defer(move |cx| run.update(cx, |r, cx| r.start(config, cx)));
-    }
-    // A console that is starting takes the code once its prompt is shown. Starting can first save the files, so
-    // the console is not running yet: the wait ends when it ran and exited, or after a minute.
-    let end = Instant::now() + Duration::from_secs(60);
-    cx.spawn(async move |_, cx| {
-        let mut started = false;
-        loop {
-            let ready = run.update(cx, |r, cx| if paste { r.paste_ready_tab(&id, cx) } else { r.ready_tab(&id, cx) });
-            if let Some(tab) = ready {
-                run.update(cx, |r, cx| {
-                    r.show_running(&id, cx);
-                    r.send_input(tab, code, cx)
-                });
-                return;
-            }
-            let running = run.update(cx, |r, _| r.is_running(&id));
-            if Instant::now() > end || (started && !running) {
-                return;
-            }
-            started |= running;
-            cx.background_executor().timer(Duration::from_millis(100)).await;
-        }
-    })
-    .detach();
+    // Starting reads the workspace, which is being updated here.
+    cx.defer(move |cx| run.update(cx, |r, cx| r.send_to_console(config, code, paste, cx)));
 }
 
 #[cfg(test)]

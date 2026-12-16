@@ -15,8 +15,9 @@ use std::ffi::OsString;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
-/// A line editor in miniature: it turns bracketed paste on once `go` exists, keeps its values, answers an error and goes
-/// on. A snippet submitted line by line is a parse error; a pasted one has its whitespace collapsed.
+/// A line editor in miniature: it turns bracketed paste on once `go` exists and off while it evaluates a line, keeps its
+/// values, answers an error and goes on. `slow` evaluates until the file `release` appears. A snippet submitted line by
+/// line is a parse error; a pasted one has its whitespace collapsed.
 fn fake(go: &Path) -> String {
     format!(
         r#"#!/bin/sh
@@ -40,18 +41,21 @@ while IFS= read -r line; do
       line=$(printf '%s' "$block" | tr -s '[:space:]' ' ')
       line=${{line% }} ;;
   esac
+  printf '\033[?2004l'
   case "$line" in
     "") ;;
+    "slow") while [ ! -f '{}' ]; do sleep 0.05; done; echo 'slow done' ;;
     "let x = 4321;") x=4321 ;;
     "let w = x + 1;") w=$((x + 1)) ;;
     "w") echo "w=$w" ;;
     "x * 2") if [ -n "$x" ]; then echo $((x * 2)); else echo 'error: cannot find value x'; fi ;;
     *) echo "error: cannot parse: $line" ;;
   esac
-  printf '>> '
+  printf '\033[?2004h>> '
 done
 "#,
-        go.display()
+        go.display(),
+        go.with_file_name("release").display()
     )
 }
 
@@ -91,7 +95,14 @@ impl Drop for Env {
 
 /// A trusted Cargo project with a Rust file of two lines; `fake` puts its script first on `PATH` as `evcxr`.
 fn console_rig(cx: &mut TestAppContext, env: &mut Env, fake: Option<fn(&Path) -> String>) -> Rig {
-    let mut rig = rig_prepared(cx, &[], false, |project| {
+    let mut rig = restricted_rig(cx, env, fake);
+    rig.trust();
+    rig
+}
+
+/// [`console_rig`] before anybody trusted the project.
+fn restricted_rig(cx: &mut TestAppContext, env: &mut Env, fake: Option<fn(&Path) -> String>) -> Rig {
+    rig_prepared(cx, &[], false, |project| {
         std::fs::write(project.join("Cargo.toml"), "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n").unwrap();
         std::fs::write(project.join("sample.rs"), "let w = x\n\t+ 1;\n").unwrap();
         if let Some(fake) = fake {
@@ -104,9 +115,7 @@ fn console_rig(cx: &mut TestAppContext, env: &mut Env, fake: Option<fn(&Path) ->
             let path = std::env::var_os("PATH").unwrap_or_default();
             env.set("PATH", std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path))).unwrap());
         }
-    });
-    rig.trust();
-    rig
+    })
 }
 
 fn run(rig: &Rig) -> Entity<Run> {
@@ -252,4 +261,96 @@ fn the_real_evcxr_evaluates_a_value_defined_before(cx: &mut TestAppContext) {
     send(&mut rig, tab, "\x1b[200~let = ;\x1b[201~\r");
     send(&mut rig, tab, "\x1b[200~x * 3\x1b[201~\r");
     on_a_line(&mut rig, "63");
+}
+
+/// Sets the active editor's selection and runs Execute Selection in Rust Console.
+fn execute(rig: &mut Rig, range: std::ops::Range<usize>) {
+    let view = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx).unwrap());
+    rig.cx.update(|_, cx| view.update(cx, |v, cx| v.state.update(cx, |s, cx| s.set_selected_range(range, cx))));
+    rig.cx.dispatch_action(ExecuteSelectionInRustConsole);
+}
+
+fn open_sample(rig: &mut Rig) {
+    let file = rig.project().join("sample.rs");
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(file.clone(), None, window, cx)));
+    let ws = rig.ws.clone();
+    rig.until("the file", move |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some()));
+}
+
+/// Waits `ms` of the console's clock, for what must not happen.
+fn settle(rig: &mut Rig, ms: u64) {
+    for _ in 0..ms / 50 {
+        rig.cx.executor().advance_clock(std::time::Duration::from_millis(50));
+        rig.cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+fn busy(rig: &mut Rig, tab: usize) {
+    send(rig, tab, "\x1b[200~slow\x1b[201~\r");
+    let run = run(rig);
+    rig.until("the console is busy", move |cx| run.read_with(cx, |r, cx| r.paste_ready_tab(CONFIG_ID, cx).is_none()));
+}
+
+fn release(rig: &Rig) {
+    std::fs::write(rig.dir.path().join("release"), "").unwrap();
+}
+
+#[gpui_kit::test]
+fn selections_executed_while_it_is_busy_arrive_in_order_once_it_is_ready(cx: &mut TestAppContext) {
+    let mut env = Env::new();
+    let mut rig = console_rig(cx, &mut env, Some(fake));
+    rig.cx.dispatch_action(RunRustConsole);
+    std::fs::write(rig.dir.path().join("go"), "").unwrap();
+    let (tab, _) = console_ready(&mut rig, None);
+    open_sample(&mut rig);
+    busy(&mut rig, tab);
+    execute(&mut rig, 0..9);
+    execute(&mut rig, 11..15);
+    settle(&mut rig, 300);
+    assert!(!text(&rig, tab).contains("cannot parse"), "nothing is sent while it evaluates");
+    release(&rig);
+    console_shows(&mut rig, tab, "parse: + 1;");
+    let out = text(&rig, tab);
+    let at = |what: &str| out.find(what).unwrap_or_else(|| panic!("{what}\n{out}"));
+    assert!(at("slow done") < at("parse: let w = x") && at("parse: let w = x") < at("parse: + 1;"), "{out}");
+    assert_eq!(out.matches("parse: let w = x").count(), 1, "{out}");
+}
+
+#[gpui_kit::test]
+fn a_restart_drops_the_selection_that_waited_for_the_old_session(cx: &mut TestAppContext) {
+    let mut env = Env::new();
+    let mut rig = console_rig(cx, &mut env, Some(fake));
+    rig.cx.dispatch_action(RunRustConsole);
+    std::fs::write(rig.dir.path().join("go"), "").unwrap();
+    let (tab, first) = console_ready(&mut rig, None);
+    open_sample(&mut rig);
+    busy(&mut rig, tab);
+    execute(&mut rig, 0..9);
+    rig.cx.dispatch_action(RestartRustConsole);
+    release(&rig);
+    let (tab, second) = console_ready(&mut rig, Some(first));
+    assert_ne!(first, second);
+    settle(&mut rig, 600);
+    send(&mut rig, tab, "x * 2\r");
+    console_shows(&mut rig, tab, "error: cannot find value x");
+    assert!(!text(&rig, tab).contains("cannot parse"), "the new session did not run it: {}", text(&rig, tab));
+}
+
+#[gpui_kit::test]
+fn a_selection_refused_in_a_restricted_project_does_not_run_once_it_is_trusted(cx: &mut TestAppContext) {
+    let mut env = Env::new();
+    let mut rig = restricted_rig(cx, &mut env, Some(fake));
+    open_sample(&mut rig);
+    execute(&mut rig, 0..9);
+    settle(&mut rig, 300);
+    assert!(!run(&rig).read_with(&rig.cx, |r, _| r.is_running(CONFIG_ID)));
+    rig.trust();
+    rig.cx.dispatch_action(RunRustConsole);
+    std::fs::write(rig.dir.path().join("go"), "").unwrap();
+    let (tab, _) = console_ready(&mut rig, None);
+    settle(&mut rig, 600);
+    send(&mut rig, tab, "x * 2\r");
+    console_shows(&mut rig, tab, "error: cannot find value x");
+    assert!(!text(&rig, tab).contains("cannot parse"), "{}", text(&rig, tab));
 }

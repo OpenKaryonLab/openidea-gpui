@@ -18,6 +18,9 @@ pub const CONFIG_ID: &str = "rust-console";
 pub const MISSING: &str = "evcxr was not found. Install it with `cargo install evcxr_repl` and make sure its folder \
      (`bin` in the cargo home, usually ~/.cargo/bin) is on PATH, then open the Rust Console again.";
 
+pub const NO_PASTE: &str =
+    "Execute Selection in Rust Console is not available on Windows: evcxr does not take pasted code there.";
+
 pub const NO_CARGO: &str =
     "The Rust Console needs a Cargo.toml: none was found above the open file or in the project folder.";
 
@@ -38,6 +41,8 @@ pub fn console_config(root: &Path, evcxr: &Path) -> RunConfig {
         extras: Default::default(),
     };
     config.extras.emulate_terminal = true;
+    // Local, whatever the default run target is: the paths are this machine's.
+    config.extras.target = Some(String::new());
     config
 }
 
@@ -123,6 +128,10 @@ pub fn restart(ws: &mut Workspace, cx: &mut Context<Workspace>) {
 
 /// Execute Selection in Rust Console, from the active Rust editor.
 pub fn execute_selection(ws: &mut Workspace, cx: &mut Context<Workspace>) {
+    if cfg!(windows) {
+        ws.notify(Level::Info, NO_PASTE, cx);
+        return;
+    }
     let Some(code) = irb::editor_code(ws, "rust", cx) else { return };
     if let Some(config) = prepared(ws, cx) {
         irb::send(ws, config, bracketed(&code), true, cx);
@@ -131,7 +140,7 @@ pub fn execute_selection(ws: &mut Workspace, cx: &mut Context<Workspace>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{MISSING, bracketed, cargo_root, console_config, find};
+    use super::{MISSING, bracketed, cargo_root, console_config, find, with_toolchain};
     use core::prelude::v1::test;
     use std::ffi::OsString;
 
@@ -148,6 +157,7 @@ mod tests {
         assert_eq!((config.command.as_str(), config.args.len()), ("/c/bin/evcxr", 0));
         assert_eq!(config.cwd.clone().map(|c| c.0), Some(std::path::PathBuf::from("/p")));
         assert!(config.extras.emulate_terminal && !config.detected && !config.is_test);
+        assert_eq!(config.extras.target.as_deref(), Some(""), "local, not the default run target");
     }
 
     #[test]
@@ -182,6 +192,41 @@ mod tests {
         assert_eq!(cargo_root(None, root), None, "the project root itself has none");
         write("", "[package]\n");
         assert_eq!(cargo_root(Some(&root.join("elsewhere.rs")), root).as_deref(), Some(root));
+    }
+
+    #[tokio::test]
+    async fn a_toolchain_rustup_does_not_manage_is_named_and_put_first_on_the_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap().join("proj");
+        let toolchain = dunce::canonicalize(dir.path()).unwrap().join("custom");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(toolchain.join("bin")).unwrap();
+        std::fs::write(toolchain.join("bin").join(if cfg!(windows) { "cargo.exe" } else { "cargo" }), "").unwrap();
+        let host = std::sync::Arc::new(ide_host::Host::new(ide_host::HostConfig {
+            config_dir: dir.path().join("config"),
+            data_dir: dir.path().join("data"),
+            local_data_dir: dir.path().join("data"),
+            languages: std::sync::Arc::new(ide_language::LanguageRegistry::load(None).unwrap()),
+            syntax: Default::default(),
+            sink_for: Box::new(|_| std::sync::Arc::new(ide_core::NullSink)),
+            owner: |w| w,
+            runtime: tokio::runtime::Handle::current(),
+            project_environment: false,
+        }));
+        host.trust.decide(&root, true, false).unwrap();
+        ide_host::ops::project::open(&host, "w", &root).await.unwrap();
+        ide_host::ops::project::settings_set(
+            &host,
+            "w",
+            ide_workspace::settings::SettingsScope::Global,
+            "languages.rust.toolchain".into(),
+            serde_json::Value::from(toolchain.to_string_lossy().into_owned()).to_string(),
+        )
+        .unwrap();
+        let config = with_toolchain(console_config(&root, "/c/bin/evcxr".as_ref()), &host, "w");
+        assert_eq!(config.env.get("RUSTUP_TOOLCHAIN"), Some(&toolchain.to_string_lossy().into_owned()));
+        let path = config.env.get("PATH").expect("a PATH");
+        assert_eq!(std::env::split_paths(path).next(), Some(toolchain.join("bin")), "{path}");
     }
 
     #[test]
