@@ -25,6 +25,13 @@ fn wait_active(rig: &mut Rig, file: &PathBuf) {
     rig.until(&what, |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some_and(|v| v.read(cx).path == *file)));
 }
 
+fn wait_indexed(rig: &mut Rig, name: &str) {
+    let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    rig.until(&format!("{name} in the file index"), |_| {
+        backend.host.project(&backend.window).is_ok_and(|p| !p.index.files_named(name).is_empty())
+    });
+}
+
 fn quick_items(rig: &Rig) -> Vec<String> {
     rig.ws.read_with(&rig.cx, |w, cx| w.quick().read(cx).items().iter().map(|i| i.label.clone()).collect())
 }
@@ -269,12 +276,14 @@ fn copy_dir(from: &Path, to: &Path) {
 /// `fixtures/ruby-app`: the flat `spec/book_spec.rb` (its mirrored `spec/shelf/book_spec.rb` does not exist) is the one
 /// test of `book.rb` and opens at once; the Minitest test goes straight back to its class.
 #[gpui_kit::test]
-fn ruby_fixture_lists_its_spec_and_its_minitest_test_goes_back_to_the_class(cx: &mut TestAppContext) {
+fn ruby_fixture_opens_its_only_spec_and_goes_back_from_its_minitest_test(cx: &mut TestAppContext) {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/ruby-app");
     let mut rig = rig_prepared(cx, &[], false, |project| copy_dir(&fixture, project));
     rig.trust();
     rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
 
+    wait_indexed(&mut rig, "book_spec.rb");
+    wait_indexed(&mut rig, "library.rb");
     open(&mut rig, "lib/shelf/book.rb");
     rig.cx.simulate_keystrokes("cmd-shift-t");
     let spec = rig.project().join("spec/book_spec.rb");
