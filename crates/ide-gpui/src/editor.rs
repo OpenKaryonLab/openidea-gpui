@@ -294,6 +294,31 @@ pub struct DocView {
     _subscriptions: Vec<Subscription>,
 }
 
+/// Sets the squiggles of `state` to `diags` (typos aside), ranges in its current text.
+pub(crate) fn show_diags(state: &Entity<EditorState>, diags: Vec<lsp::Diag>, cx: &mut App) {
+    state.update(cx, |state, cx| {
+        let text = state.text().clone();
+        let Some(set) = state.diagnostics_mut() else { return };
+        set.reset(&text);
+        for d in diags.into_iter().filter(|d| !d.typo) {
+            let (start, end) = (text.offset_to_position(d.range.start), text.offset_to_position(d.range.end));
+            let severity = match d.severity {
+                Severity::Error => lsp_types::DiagnosticSeverity::ERROR,
+                Severity::Warning => lsp_types::DiagnosticSeverity::WARNING,
+                Severity::Info => lsp_types::DiagnosticSeverity::INFORMATION,
+                Severity::Hint => lsp_types::DiagnosticSeverity::HINT,
+            };
+            set.push(lsp_types::Diagnostic {
+                range: lsp_types::Range::new(start, end),
+                severity: Some(severity),
+                message: d.message,
+                ..Default::default()
+            });
+        }
+        cx.notify();
+    });
+}
+
 impl DocView {
     /// The `\u{2026}` chip of a folded block, in the colour of the current theme.
     fn fold_chip(state: &Entity<EditorState>, cx: &mut App) {
@@ -776,28 +801,7 @@ impl DocView {
     }
 
     fn push_diags(&mut self, cx: &mut Context<Self>) {
-        let diags = self.diags.clone();
-        self.state.update(cx, |state, cx| {
-            let text = state.text().clone();
-            let Some(set) = state.diagnostics_mut() else { return };
-            set.reset(&text);
-            for d in diags.into_iter().filter(|d| !d.typo) {
-                let (start, end) = (text.offset_to_position(d.range.start), text.offset_to_position(d.range.end));
-                let severity = match d.severity {
-                    Severity::Error => lsp_types::DiagnosticSeverity::ERROR,
-                    Severity::Warning => lsp_types::DiagnosticSeverity::WARNING,
-                    Severity::Info => lsp_types::DiagnosticSeverity::INFORMATION,
-                    Severity::Hint => lsp_types::DiagnosticSeverity::HINT,
-                };
-                set.push(lsp_types::Diagnostic {
-                    range: lsp_types::Range::new(start, end),
-                    severity: Some(severity),
-                    message: d.message,
-                    ..Default::default()
-                });
-            }
-            cx.notify();
-        });
+        show_diags(&self.state, self.diags.clone(), cx);
     }
 
     /// Runs `call` on the host once it holds the editor's text, then hands the answer to `done`.

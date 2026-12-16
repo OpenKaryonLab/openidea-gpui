@@ -4,11 +4,15 @@
 
 mod common;
 
-use common::rig_with;
-use gpui_kit::{Entity, Modifiers, TestAppContext};
+use common::{Rig, rig_fake_with, rig_with};
+use gpui_kit::component::input::Position;
+use gpui_kit::{Entity, Focusable as _, Modifiers, TestAppContext};
+use ide_core::Pos;
 use ide_gpui::notebook::{NotebookView, Output, VariablesPanel, mime_text, outputs};
 use ide_gpui::workspace::ToolId;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 const NOTEBOOK: &str = r##"{
  "cells": [
@@ -268,4 +272,220 @@ fn close_tab_closes_the_notebook_in_front_not_the_file_behind_it(cx: &mut TestAp
     rig.cx.run_until_parked();
     assert!(rig.ws.read_with(&rig.cx, |w, cx| w.notebook(&nb, cx)).is_none());
     assert_eq!(rig.ws.read_with(&rig.cx, |w, cx| w.editors().read(cx).tabs().len()), 1);
+}
+
+const TYPED: &str = r##"{
+ "cells": [
+  {"cell_type": "markdown", "id": "intro", "metadata": {}, "source": ["# Calc"]},
+  {"cell_type": "code", "execution_count": null, "id": "one", "metadata": {}, "outputs": [],
+   "source": ["def add_one(n: int) -> int:\n", "    return n + 1"]},
+  {"cell_type": "code", "execution_count": null, "id": "two", "metadata": {}, "outputs": [], "source": ["add_one(\"x\")"]},
+  {"cell_type": "code", "execution_count": null, "id": "three", "metadata": {}, "outputs": [], "source": ["add_one(\"y\")"]}
+ ],
+ "metadata": {"kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"}},
+ "nbformat": 4,
+ "nbformat_minor": 5
+}
+"##;
+
+fn open_notebook(rig: &mut Rig, name: &str) -> (PathBuf, Entity<NotebookView>) {
+    let ws = rig.ws.clone();
+    let path = rig.project().join(name);
+    let p = path.clone();
+    rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_file(p, None, window, cx)));
+    let p = path.clone();
+    rig.until("the notebook", |cx| {
+        ws.read_with(cx, |w, cx| w.notebook(&p, cx).is_some_and(|n| n.read(cx).snapshot.is_some()))
+    });
+    let view = rig.ws.read_with(&rig.cx, |w, cx| w.notebook(&path, cx)).unwrap();
+    // The host spells paths canonically (`/private/var` for `/var` on macOS).
+    (std::fs::canonicalize(&path).unwrap(), view)
+}
+
+/// A notebook of four cells whose Python server is `fake_nb_ls.py`, which syncs notebooks.
+fn typed_rig(cx: &mut TestAppContext) -> (Rig, PathBuf, Entity<NotebookView>) {
+    let (mut rig, _) = rig_fake_with(cx, &[("calc.ipynb", TYPED.as_bytes())], |project| {
+        let base = project.parent().unwrap();
+        let script = common::toml_str(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/common/fake_nb_ls.py"));
+        let log = common::toml_str(base.join("fake_ls.log").display().to_string());
+        let config = format!(
+            "id = \"python\"\nname = \"Python\"\nextensions = [\"py\"]\n\n[[language-servers]]\nname = \"fake-nb\"\ncommand = \"python3\"\nargs = [{script}]\nenv = {{ FAKE_LS_LOG = {log} }}\n"
+        );
+        std::fs::write(base.join("config/languages/python.toml"), config).unwrap();
+    });
+    let (path, view) = open_notebook(&mut rig, "calc.ipynb");
+    (rig, path, view)
+}
+
+fn advance(rig: &mut Rig, what: &str, mut done: impl FnMut(&mut gpui_kit::VisualTestContext) -> bool) {
+    rig.until(what, |cx| {
+        cx.executor().advance_clock(Duration::from_millis(30));
+        done(cx)
+    });
+}
+
+/// The byte ranges of the squiggles the editor of `cell` shows.
+fn squiggles(view: &Entity<NotebookView>, cell: &str, cx: &gpui_kit::VisualTestContext) -> Vec<std::ops::Range<usize>> {
+    view.read_with(cx, |v, cx| {
+        let state = v.editor(cell).expect("the cell's editor").read(cx);
+        state.diagnostics().map(|d| d.iter().map(|d| d.range.clone()).collect()).unwrap_or_default()
+    })
+}
+
+fn reported(rig: &Rig, path: &Path, cell: &str) -> Vec<ide_core::Diagnostic> {
+    reported_in(&rig.ws, &rig.cx, path, cell)
+}
+
+fn reported_in(
+    ws: &Entity<ide_gpui::workspace::Workspace>,
+    cx: &gpui_kit::VisualTestContext,
+    path: &Path,
+    cell: &str,
+) -> Vec<ide_core::Diagnostic> {
+    let uri = ide_lsp::cell_uri(path, cell);
+    ws.read_with(cx, |w, cx| w.intel().read(cx).diagnostics_for(Path::new(&uri)))
+}
+
+fn order(view: &Entity<NotebookView>, cx: &gpui_kit::VisualTestContext) -> Vec<String> {
+    view.read_with(cx, |v, _| v.snapshot.as_ref().unwrap().cells.iter().map(|c| c.id.clone()).collect())
+}
+
+#[gpui_kit::test]
+fn a_string_for_an_int_parameter_is_flagged_without_running_and_follows_the_cells(cx: &mut TestAppContext) {
+    let (mut rig, path, view) = typed_rig(cx);
+
+    // The int parameter is defined in cell one, the string passed in cell two: flagged at the argument.
+    advance(&mut rig, "the diagnostic in cell two", |cx| !squiggles(&view, "two", cx).is_empty());
+    assert_eq!(squiggles(&view, "two", &rig.cx), [8..11]);
+    assert!(squiggles(&view, "one", &rig.cx).is_empty() && squiggles(&view, "intro", &rig.cx).is_empty());
+    let found = reported(&rig, &path, "two");
+    assert_eq!(found[0].range.start, Pos::new(0, 8));
+    assert!(found[0].message.contains("parameter \"n\" of type \"int\""), "{}", found[0].message);
+    assert!(!view.read_with(&rig.cx, |v, _| v.running), "nothing ran");
+    let intro = view.read_with(&rig.cx, |v, _| v.editor("intro").cloned()).unwrap();
+    assert!(intro.read_with(&rig.cx, |e, _| e.lsp().completion_provider.is_none()), "Markdown has no provider");
+
+    // Moving cell one below cell two: the definition is no longer above the call, so cell two's report goes.
+    click(&mut rig, "nb-move-down");
+    advance(&mut rig, "the move", |cx| order(&view, cx) == ["intro", "two", "one", "three"]);
+    advance(&mut rig, "cell two to be cleared", |cx| squiggles(&view, "two", cx).is_empty());
+    assert!(reported(&rig, &path, "two").is_empty(), "the Problems window drops it too");
+    assert_eq!(squiggles(&view, "three", &rig.cx), [8..11], "cell three still follows the definition");
+
+    // And back above it.
+    click(&mut rig, "nb-move-up");
+    advance(&mut rig, "the move back", |cx| order(&view, cx) == ["intro", "one", "two", "three"]);
+    advance(&mut rig, "cell two to be flagged again", |cx| squiggles(&view, "two", cx) == [8..11]);
+
+    // A removed cell's report leaves the editor and the Problems window.
+    view.update(&mut rig.cx, |v, cx| v.select("three".into(), cx));
+    click(&mut rig, "nb-delete");
+    advance(&mut rig, "the removal", |cx| order(&view, cx) == ["intro", "one", "two"]);
+    let ws = rig.ws.clone();
+    advance(&mut rig, "cell three's report to go", |cx| reported_in(&ws, cx, &path, "three").is_empty());
+    assert_eq!(squiggles(&view, "two", &rig.cx), [8..11]);
+}
+
+#[gpui_kit::test]
+fn completion_hover_and_go_to_definition_work_in_a_code_cell(cx: &mut TestAppContext) {
+    let (mut rig, path, view) = typed_rig(cx);
+    advance(&mut rig, "the server", |cx| !squiggles(&view, "two", cx).is_empty());
+
+    // Hover answers for the cell's own document.
+    let two = view.read_with(&rig.cx, |v, _| v.editor("two").cloned()).unwrap();
+    let provider = two.read_with(&rig.cx, |e, _| e.lsp().hover_provider.clone()).unwrap();
+    let text = two.read_with(&rig.cx, |e, _| e.text().clone());
+    let answer = std::rc::Rc::new(std::cell::RefCell::new(None));
+    rig.cx.update(|window, cx| {
+        let task = provider.hover(&text, 3, window, cx);
+        let answer = answer.clone();
+        cx.spawn(async move |_| *answer.borrow_mut() = Some(task.await)).detach();
+    });
+    advance(&mut rig, "the hover", |_| answer.borrow().is_some());
+    let hover = answer.borrow_mut().take().unwrap().unwrap().expect("a hover");
+    assert!(format!("{hover:?}").contains("hover of add_one"), "{hover:?}");
+
+    // Go to definition from the call in cell two lands in cell one, at the name.
+    rig.cx.update(|window, cx| {
+        two.update(cx, |e, cx| {
+            e.set_cursor_position(Position::new(0, 3), window, cx);
+            e.focus(window, cx);
+        })
+    });
+    view.update(&mut rig.cx, |v, cx| v.select("three".into(), cx));
+    rig.cx.dispatch_action(gpui_kit::component::input::GoToDefinition);
+    advance(&mut rig, "cell one", |cx| view.read_with(cx, |v, _| v.selected.as_deref() == Some("one")));
+    let one = view.read_with(&rig.cx, |v, _| v.editor("one").cloned()).unwrap();
+    advance(&mut rig, "the caret", |cx| one.read_with(cx, |e, _| e.cursor() == 4));
+    let focused = rig.cx.update(|window, cx| one.read(cx).focus_handle(cx).is_focused(window));
+    assert!(focused, "the cell is focused");
+
+    // A click in Problems opens the notebook the same way.
+    let uri = ide_lsp::cell_uri(&path, "three");
+    let target = PathBuf::from(uri);
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(target, Some(Pos::new(0, 8)), window, cx)));
+    let three = view.read_with(&rig.cx, |v, _| v.editor("three").cloned()).unwrap();
+    advance(&mut rig, "cell three", |cx| three.read_with(cx, |e, _| e.cursor() == 8));
+    assert_eq!(view.read_with(&rig.cx, |v, _| v.selected.clone()).as_deref(), Some("three"));
+
+    // Completion lists the server's items; the accepted one brings its import above it, in the same cell.
+    let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    for (key, value) in [("editor.completion.showDocumentation", "true"), ("editor.completion.documentationDelay", "0")]
+    {
+        ide_host::ops::project::settings_set(
+            &backend.host,
+            &backend.window,
+            ide_workspace::settings::SettingsScope::Global,
+            key.into(),
+            value.into(),
+        )
+        .unwrap();
+    }
+    rig.cx.update(|window, cx| {
+        three.update(cx, |e, cx| {
+            e.set_value("ad", window, cx);
+            e.set_cursor_position(Position::new(0, 2), window, cx);
+            e.focus(window, cx);
+        })
+    });
+    rig.cx.simulate_keystrokes("d");
+    advance(&mut rig, "the menu", |cx| three.read_with(cx, |e, _| e.completion_menu_state().items.len() == 1));
+    assert_eq!(three.read_with(&rig.cx, |e, _| e.completion_menu_state().items[0].label.clone()), "add_one");
+    advance(&mut rig, "the resolve", |cx| {
+        three
+            .read_with(cx, |e, _| format!("{:?}", e.completion_menu_state().items[0].documentation).contains("docs of"))
+    });
+    rig.cx.simulate_keystrokes("enter");
+    advance(&mut rig, "the import", |cx| {
+        three.read_with(cx, |e, _| e.value() == "from helpers import add_one\nadd_one()")
+    });
+}
+
+#[gpui_kit::test]
+fn without_a_server_a_notebook_edits_moves_and_saves_as_before(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("calc.ipynb", TYPED.as_bytes())]);
+    rig.trust();
+    let (path, view) = open_notebook(&mut rig, "calc.ipynb");
+    let two = view.read_with(&rig.cx, |v, _| v.editor("two").cloned()).unwrap();
+    rig.cx.update(|window, cx| {
+        two.update(cx, |e, cx| {
+            e.set_value("add_one(2)", window, cx);
+            e.set_cursor_position(Position::new(0, 10), window, cx);
+            e.focus(window, cx);
+        })
+    });
+    rig.cx.simulate_keystrokes("a");
+    rig.cx.run_until_parked();
+    assert_eq!(two.read_with(&rig.cx, |e, _| e.value()), "add_one(2)a", "typing is not answered or altered");
+    view.update(&mut rig.cx, |v, cx| v.select("two".into(), cx));
+    assert!(reported(&rig, &path, "two").is_empty());
+
+    click(&mut rig, "nb-move-up");
+    advance(&mut rig, "the move", |cx| order(&view, cx) == ["intro", "two", "one", "three"]);
+    rig.cx.update(|window, cx| view.update(cx, |v, cx| v.save(window, cx)));
+    advance(&mut rig, "the save", |cx| view.read_with(cx, |v, cx| !v.is_dirty(cx)));
+    let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(saved["cells"][1]["id"], "two");
+    assert_eq!(saved["cells"][1]["source"], serde_json::json!(["add_one(2)a"]));
+    assert!(view.read_with(&rig.cx, |v, _| v.error.is_none()));
 }

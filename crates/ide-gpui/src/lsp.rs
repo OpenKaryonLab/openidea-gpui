@@ -23,6 +23,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+pub mod cells;
+
 actions!(
     lsp,
     [
