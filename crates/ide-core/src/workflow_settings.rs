@@ -768,6 +768,8 @@ pub struct ActionsOnSaveSettings {
     pub optimize_imports: bool,
     /// Run code cleanup (`source.fixAll`).
     pub cleanup: bool,
+    /// Rearrange class members (Python, TypeScript, JavaScript).
+    pub rearrange: bool,
 }
 
 /// Editor › TODO: the patterns the TODO tool window looks for in comments.
@@ -881,6 +883,14 @@ mod tests {
         let c: VcsConfirmationSettings = serde_json::from_str("{}").unwrap();
         assert_eq!((c.on_create.as_str(), c.on_delete.as_str(), c.on_patch_created.as_str()), ("never", "never", "no"));
         assert!(c.show_update_options && c.confirm_drop_commits);
+    }
+
+    #[test]
+    fn rearrange_on_save_defaults_off_for_settings_of_the_previous_version() {
+        let old: ActionsOnSaveSettings = serde_json::from_str(r#"{"optimizeImports":true,"cleanup":true}"#).unwrap();
+        assert!(old.optimize_imports && old.cleanup && !old.rearrange);
+        let on: ActionsOnSaveSettings = serde_json::from_str(r#"{"rearrange":true}"#).unwrap();
+        assert!(on.rearrange);
     }
 
     #[test]

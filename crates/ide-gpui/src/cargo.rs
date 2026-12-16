@@ -295,6 +295,13 @@ impl CargoPanel {
         cx.notify();
     }
 
+    /// Reloads when the window has been loaded or is loading (an unloaded one reads when it is shown).
+    pub fn reload_if_shown(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.load, Load::Idle) {
+            self.reload(cx);
+        }
+    }
+
     /// Reload Project: reads `cargo metadata` and the Rust settings again.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         let rust = ops::project::settings_get(&self.backend.host, &self.backend.window).languages.rust;

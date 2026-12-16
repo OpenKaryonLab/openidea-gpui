@@ -80,7 +80,7 @@ impl LspManager {
         timeout: Duration,
     ) -> IdeResult<Value> {
         let t = self.plugin_target(root, server, method)?;
-        self.call(&t, method, params.unwrap_or(Value::Null), Some(cancel), timeout).await
+        self.call_as(&t, method, "plugin request", params.unwrap_or(Value::Null), Some(cancel), timeout).await
     }
 
     /// The same for a notification.

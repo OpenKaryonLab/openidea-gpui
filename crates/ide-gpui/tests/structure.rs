@@ -19,8 +19,12 @@ fn wait(rig: &mut Rig, what: &str, mut done: impl FnMut(&mut gpui_kit::VisualTes
 }
 
 fn setup(cx: &mut TestAppContext) -> (Rig, Entity<DocView>) {
-    let mut rig = rig_with(cx, &[("main.rs", RUST.as_bytes())]);
-    let file = rig.project().join("main.rs");
+    setup_file(cx, "main.rs", RUST)
+}
+
+fn setup_file(cx: &mut TestAppContext, name: &str, text: &str) -> (Rig, Entity<DocView>) {
+    let mut rig = rig_with(cx, &[(name, text.as_bytes())]);
+    let file = rig.project().join(name);
     rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(file, None, window, cx)));
     let ws = rig.ws.clone();
     rig.until("the tab", |cx| ws.read_with(cx, |w, cx| w.editors().read(cx).tabs().len() == 1));
@@ -46,6 +50,35 @@ fn the_panel_follows_the_caret_and_a_click_goes_there(cx: &mut TestAppContext) {
     rig.cx.simulate_click(row.center(), Modifiers::default());
     rig.cx.run_until_parked();
     assert_eq!(view.read_with(&rig.cx, |v, cx| v.cursor(cx).line), 8);
+}
+
+const CART: &str = "describe(\"Cart\", () => {\n  it(\"adds\", () => {});\n});\n\
+                    describe(\"Wishlist\", () => {\n  it(\"adds\", () => {});\n});\n";
+
+#[gpui_kit::test]
+fn same_named_tests_of_two_suites_go_to_their_own_line_and_new_tests_show_up(cx: &mut TestAppContext) {
+    let (mut rig, view) = setup_file(cx, "cart.test.ts", CART);
+    let panel = rig.ws.read_with(&rig.cx, |w, _| w.structure());
+    let rows = |rig: &Rig| panel.read_with(&rig.cx, |p, cx| p.rows(cx));
+    assert_eq!(rows(&rig), ["Cart", "adds", "Wishlist", "adds"]);
+
+    // Rows are as tall as the first one; `structure-row-adds` would name two of them.
+    rig.cx.update(|window, _| window.refresh());
+    let first = rig.cx.debug_bounds("structure-row-Cart").expect("the row of Cart");
+    for (row, line) in [(1., 1), (3., 4), (2., 3)] {
+        let at = first.center() + gpui_kit::point(gpui_kit::px(0.), first.size.height * row);
+        rig.cx.simulate_click(at, Modifiers::default());
+        rig.cx.run_until_parked();
+        assert_eq!(view.read_with(&rig.cx, |v, cx| v.cursor(cx).line), line);
+    }
+
+    let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+    state.update_in(&mut rig.cx, |s, window, cx| {
+        s.set_cursor_position(Position::new(0, 0), window, cx);
+        s.insert("it(\"first\", () => {});\n".to_owned(), window, cx);
+    });
+    wait(&mut rig, "the new test", |cx| view.read_with(cx, |v, _| v.decor.outline.len() == 5));
+    assert_eq!(rows(&rig), ["first", "Cart", "adds", "Wishlist", "adds"]);
 }
 
 #[gpui_kit::test]

@@ -51,6 +51,59 @@ fn a_missing_javascript_debugger_offers_install_and_retry(cx: &mut TestAppContex
     });
 }
 
+/// The install itself needs the network (js-debug comes from the GitHub release API and no override exists), so this
+/// ends it by hand and checks what the debugger does next: retry the offered configuration, or only show the error, or,
+/// after another project was opened, only say it is installed.
+#[gpui_kit::test]
+fn a_finished_js_debug_install_retries_the_offered_configuration_only_in_its_project(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("app.js", b"console.log('hello');")]);
+    rig.trust();
+    let root = rig.ws.read_with(&rig.cx, |w, _| w.project().unwrap().root.clone());
+    let file = rig.project().join("app.js");
+    let config = ide_gpui::targets::config(&ide_gpui::targets::script("app.js").unwrap(), &file, "app.js").unwrap();
+    let debugger = rig.ws.read_with(&rig.cx, |w, _| w.debugger().clone());
+    let finish = |rig: &mut Rig, root: std::path::PathBuf, result: Result<(), String>| {
+        let (debugger, config) = (debugger.clone(), config.clone());
+        rig.cx.update(|_, cx| debugger.update(cx, |d, cx| d.finish_install_for_test((root, config), result, cx)));
+    };
+    // A retry that ran: a live session, or the offer made again (no error, not installing, the install hint). A
+    // failed start only leaves a message.
+    let started = |cx: &mut gpui_kit::VisualTestContext| {
+        debugger.read_with(cx, |d, _| {
+            d.is_live()
+                || d.message().is_none()
+                    && d.missing().is_some_and(|m| m.error.is_none() && !m.installing && m.note.contains("retry"))
+        })
+    };
+    let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+
+    finish(&mut rig, root.clone(), Err("offline".into()));
+    for _ in 0..100 {
+        rig.cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    debugger.read_with(&rig.cx, |d, _| {
+        let missing = d.missing().expect("the offer stays");
+        assert_eq!(missing.error.as_deref(), Some("offline"));
+        assert!(!missing.installing && d.message().is_none() && !d.is_live());
+    });
+
+    let elsewhere = rig.dir.path().join("elsewhere");
+    finish(&mut rig, elsewhere, Ok(()));
+    for _ in 0..100 {
+        rig.cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(!started(&mut rig.cx), "another project's configuration is not started");
+    let told = overlay
+        .read_with(&rig.cx, |o, _| o.log().iter().any(|e| e.text == "js-debug installed. Press Debug to start."));
+    assert!(told, "the install is only announced");
+
+    finish(&mut rig, root, Ok(()));
+    assert!(debugger.read_with(&rig.cx, |d, _| d.missing().is_none()), "the offer is gone");
+    rig.until("the retry", started);
+}
+
 #[gpui_kit::test]
 fn ctrl_shift_r_runs_the_javascript_file_with_node_from_its_package(cx: &mut TestAppContext) {
     if !has("node") {
@@ -778,6 +831,9 @@ mod js_debug {
     // Real js-debug sessions from the native editor's launch configurations.
     // With js-debug-adapter, node, npm and fixture dependencies installed:
     // cargo test -p ide-gpui --test javascript -- --ignored js_debug
+    // The adapter is the `js-debug-adapter` command: the tools folder's `js-debug` (the app's install, or a release
+    // `js-debug-dap-*.tar.gz` unpacked there) or a `js-debug-adapter` wrapper on PATH that runs
+    // `node <unpacked js-debug>/src/dapDebugServer.js`.
 
     use ide_core::event::DebugEvent;
     use ide_core::{DebugSessionId, IdeEvent};
@@ -808,18 +864,27 @@ mod js_debug {
         manager: Arc<DebugManager>,
         session: DebugSessionId,
         stops: mpsc::UnboundedReceiver<(DebugSessionId, i64)>,
+        ends: mpsc::UnboundedReceiver<(DebugSessionId, DebugEvent)>,
     }
 
     impl Debug {
         async fn start(root: &Path, config: RunConfig, locations: &[(&str, u32)]) -> Self {
             let manager = DebugManager::new(Arc::new(ide_language::LanguageRegistry::from_configs(Vec::new())));
             let (tx, stops) = mpsc::unbounded_channel();
+            let (end_tx, ends) = mpsc::unbounded_channel();
             let owner = SessionOwner::new(
                 "js",
-                Arc::new(move |event: IdeEvent| {
-                    if let IdeEvent::Debug { session, event: DebugEvent::Stopped { thread_id, .. } } = event {
+                Arc::new(move |event: IdeEvent| match event {
+                    IdeEvent::Debug { session, event: DebugEvent::Stopped { thread_id, .. } } => {
                         let _ = tx.send((session, thread_id));
                     }
+                    IdeEvent::Debug {
+                        session,
+                        event: event @ (DebugEvent::Terminated | DebugEvent::Exited { .. } | DebugEvent::Output { .. }),
+                    } => {
+                        let _ = end_tx.send((session, event));
+                    }
+                    _ => {}
                 }),
             );
             for &(file, line) in locations {
@@ -834,10 +899,11 @@ mod js_debug {
             }
             let launch = launch::launch_config(&config, root.to_str().unwrap()).unwrap();
             let session = manager.start(launch, owner).await.unwrap();
-            Self { manager, session, stops }
+            Self { manager, session, stops, ends }
         }
 
-        async fn hit(&mut self, path: &Path, line: u32, expression: &str, resume: bool) -> String {
+        /// The next stop, which must be at `path`:`line`; returns the session, thread and top frame.
+        async fn stop_at(&mut self, path: &Path, line: u32) -> (DebugSessionId, i64, i64) {
             let stopped = tokio::time::timeout(Duration::from_secs(45), self.stops.recv()).await;
             let Ok(Some((session, thread))) = stopped else {
                 let _ = self.manager.stop(self.session).await;
@@ -847,11 +913,81 @@ mod js_debug {
             let top = &frames[0];
             assert_eq!(top.path.as_ref().unwrap().canonicalize().unwrap(), path.canonicalize().unwrap());
             assert_eq!(top.line + 1, line);
-            let value = self.manager.evaluate(session, Some(top.id), expression.into()).await.unwrap().value;
+            (session, thread, top.id)
+        }
+
+        async fn hit(&mut self, path: &Path, line: u32, expression: &str, resume: bool) -> String {
+            let (session, thread, frame) = self.stop_at(path, line).await;
+            let value = self.manager.evaluate(session, Some(frame), expression.into()).await.unwrap().value;
             if resume {
                 self.manager.resume(session, thread).await.unwrap();
             }
             value
+        }
+
+        /// Like `hit`, but reads `name` from the frame's scopes and their variable lists (what the Variables view shows).
+        async fn hit_local(&mut self, path: &Path, line: u32, name: &str, resume: bool) -> String {
+            let (session, thread, frame) = self.stop_at(path, line).await;
+            let scopes = self.manager.scopes(session, frame).await.unwrap();
+            let mut vars = Vec::new();
+            for scope in scopes.iter().filter(|s| !s.expensive) {
+                vars.extend(self.manager.variables(session, scope.variables_reference).await.unwrap());
+            }
+            let value = vars
+                .iter()
+                .find(|v| v.name == name)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "no `{name}` in {vars:?} (scopes {:?})",
+                        scopes.iter().map(|s| s.name.as_str()).collect::<Vec<_>>()
+                    )
+                })
+                .value
+                .clone();
+            if resume {
+                self.manager.resume(session, thread).await.unwrap();
+            }
+            value
+        }
+
+        /// The program ends on its own after the last resume: the session terminates, none is left, and the program's own
+        /// last line, `last_line`, was printed (js-debug sends no `exited`, so a non-zero exit code after that line is not
+        /// noticed). Output may arrive after `Terminated`, so it is read for up to 5 s more; the line may span two chunks.
+        async fn ends_with_the_program(mut self, last_line: &str) {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+            let mut printed = String::new();
+            let mut terminated = false;
+            let mut grace = None;
+            loop {
+                let until = grace.unwrap_or(deadline);
+                match tokio::time::timeout_at(until, self.ends.recv()).await {
+                    Ok(Some((_, DebugEvent::Exited { code }))) => assert_eq!(code, 0, "the program's exit code"),
+                    Ok(Some((_, DebugEvent::Output { category, output }))) if category == "stdout" => {
+                        printed.push_str(&output);
+                    }
+                    Ok(Some((session, DebugEvent::Terminated))) if session == self.session => {
+                        terminated = true;
+                        grace = Some(tokio::time::Instant::now() + Duration::from_secs(5));
+                    }
+                    Ok(Some(_)) => {}
+                    _ if terminated => break,
+                    _ => {
+                        let _ = self.manager.stop(self.session).await;
+                        panic!("the session did not end with the program");
+                    }
+                }
+                if terminated && printed.contains(last_line) {
+                    break;
+                }
+            }
+            assert!(
+                printed.contains(last_line),
+                "the program did not print `{last_line}` before the session ended; output: {printed:?}"
+            );
+            while !self.manager.sessions(None).is_empty() {
+                assert!(tokio::time::Instant::now() < deadline, "sessions left: {:?}", self.manager.sessions(None));
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
         }
 
         async fn stop(self) {
@@ -859,24 +995,51 @@ mod js_debug {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "needs js-debug-adapter, Node and npm"]
-    async fn npm_start_stops_in_both_imported_esm_and_commonjs_modules() {
+    /// An ESM entry that imports an ESM module, which imports a CommonJS one; `start` is its npm script.
+    fn esm_and_commonjs_project() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         std::fs::write(root.join("package.json"), r#"{"private":true,"scripts":{"start":"node index.mjs"}}"#).unwrap();
-        std::fs::write(root.join("index.mjs"), "import sum from './sum.mjs';\nconsole.log(sum(3));\n").unwrap();
+        std::fs::write(root.join("index.mjs"), "import sum from './sum.mjs';\nconsole.log(`sum is ${sum(3)}`);\n")
+            .unwrap();
         std::fs::write(
             root.join("sum.mjs"),
             "import inc from './inc.cjs';\nexport default function sum(n) {\n  return inc(n + 2);\n}\n",
         )
         .unwrap();
         std::fs::write(root.join("inc.cjs"), "module.exports = function inc(n) {\n  return n + 1;\n};\n").unwrap();
+        (dir, root)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs js-debug-adapter, Node and npm"]
+    async fn npm_start_stops_in_both_imported_esm_and_commonjs_modules() {
+        let (_dir, root) = esm_and_commonjs_project();
         let mut d =
             Debug::start(&root, gutter(&root, "package.json", "start"), &[("sum.mjs", 3), ("inc.cjs", 2)]).await;
-        assert_eq!(d.hit(&root.join("sum.mjs"), 3, "n", true).await, "3");
-        assert_eq!(d.hit(&root.join("inc.cjs"), 2, "n", false).await, "5");
-        d.stop().await;
+        assert_eq!(d.hit_local(&root.join("sum.mjs"), 3, "n", true).await, "3");
+        assert_eq!(d.hit_local(&root.join("inc.cjs"), 2, "n", true).await, "5");
+        d.ends_with_the_program("sum is 6").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs js-debug-adapter and Node"]
+    async fn a_file_debugged_directly_stops_in_its_imported_esm_and_commonjs_modules() {
+        let (_dir, root) = esm_and_commonjs_project();
+        let mut d = Debug::start(&root, script(&root, "index.mjs"), &[("sum.mjs", 3), ("inc.cjs", 2)]).await;
+        assert_eq!(d.hit_local(&root.join("sum.mjs"), 3, "n", true).await, "3");
+        assert_eq!(d.hit_local(&root.join("inc.cjs"), 2, "n", true).await, "5");
+        d.ends_with_the_program("sum is 6").await;
+    }
+
+    /// fixtures/js-app's ESM report imports its CommonJS modules; no `npm install` is needed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs js-debug-adapter and Node"]
+    async fn the_fixtures_esm_report_stops_in_a_commonjs_module() {
+        let root = fixture("js-app");
+        let mut d = Debug::start(&root, script(&root, "src/report/summary.mjs"), &[("src/money.js", 26)]).await;
+        assert_eq!(d.hit_local(&root.join("src/money.js"), 26, "b", true).await, "120000");
+        d.ends_with_the_program("Report:").await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

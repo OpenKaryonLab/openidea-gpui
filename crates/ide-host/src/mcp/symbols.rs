@@ -513,12 +513,22 @@ fn fill_line_texts(places: &mut [&mut Place], text: &str) {
 }
 
 /// The innermost function, method or constructor of `outline` whose extent holds `pos`,
-/// as the IDE's Call Hierarchy finds it.
+/// as the IDE's Call Hierarchy finds it. Inside a test or suite (whose symbol sits on the
+/// `it` / `describe` name, where a hierarchy resolves to that function) there is none, even
+/// when a function registers the tests.
 fn enclosing_callable(outline: &[OutlineItem], pos: Pos) -> Option<&OutlineItem> {
-    let item = outline.iter().find(|i| i.range.start <= pos && pos <= i.range.end)?;
-    enclosing_callable(&item.children, pos).or_else(|| {
-        matches!(item.kind, SymbolKind::Function | SymbolKind::Method | SymbolKind::Constructor).then_some(item)
-    })
+    fn decide(outline: &[OutlineItem], pos: Pos) -> Option<Option<&OutlineItem>> {
+        let item = outline.iter().find(|i| i.range.start <= pos && pos <= i.range.end)?;
+        if let Some(found) = decide(&item.children, pos) {
+            return Some(found);
+        }
+        match item.kind {
+            SymbolKind::Test | SymbolKind::TestSuite => Some(None),
+            SymbolKind::Function | SymbolKind::Method | SymbolKind::Constructor => Some(Some(item)),
+            _ => None,
+        }
+    }
+    decide(outline, pos).flatten()
 }
 
 fn mcp_position(text: &str, line: i64, column: i64) -> IdeResult<Pos> {
@@ -684,5 +694,13 @@ mod tests {
         assert_eq!(name(Pos::new(7, 0)), Some("total"));
         assert_eq!(name(Pos::new(0, 3)), None, "a struct is not callable");
         assert_eq!(name(Pos::new(12, 0)), None);
+
+        let test = outline("adds", SymbolKind::Test, range(3, 2, 5, 5), vec![]);
+        let suite = outline("Cart", SymbolKind::TestSuite, range(2, 0, 6, 3), vec![test]);
+        let items = vec![outline("register", SymbolKind::Function, range(1, 0, 8, 1), vec![suite])];
+        let name = |pos| enclosing_callable(&items, pos).map(|i| i.name.as_str());
+        assert_eq!(name(Pos::new(4, 0)), None, "a test does not climb to the function around it");
+        assert_eq!(name(Pos::new(6, 2)), None, "nor from a suite");
+        assert_eq!(name(Pos::new(7, 0)), Some("register"));
     }
 }

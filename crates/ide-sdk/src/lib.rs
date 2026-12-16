@@ -10,6 +10,7 @@ pub mod apply;
 pub mod arduino;
 mod astro;
 pub mod cargo;
+pub mod cargo_crate;
 pub mod container_python;
 mod css_modules;
 mod discover;

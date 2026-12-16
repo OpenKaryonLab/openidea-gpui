@@ -2,6 +2,7 @@
 //! page group of the web version (`features/settings/pages/`) and lists the options the native app
 //! acts on.
 
+mod actions_on_save;
 mod appearance;
 mod build;
 pub mod cmake;
@@ -68,6 +69,7 @@ pub(super) fn ensure_builtins(cx: &mut App) {
     builtins.extend(python::pages());
     builtins.extend(ruby::pages());
     builtins.extend(tools::pages(cx));
+    builtins.push(actions_on_save::page());
     builtins.push(import::page());
     builtins.push(updates::page());
     let registry = cx.default_global::<Registry>();
