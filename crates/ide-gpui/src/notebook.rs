@@ -1,7 +1,7 @@
 //! Jupyter notebooks (`features/notebook`): an `.ipynb` file opens in a tab of cells that run on a kernel, with
 //! their outputs below them, and the Jupyter Variables tool window lists the values of the kernel.
 
-use crate::backend::Backend;
+use crate::backend::{Backend, BackendEvent};
 use crate::lsp::cells::CellProvider;
 use crate::lsp::{self, Intel, IntelEvent};
 use crate::theme::{self, metrics};
@@ -52,6 +52,7 @@ enum After {
     Flush,
     Save,
     Edit(NotebookEdit),
+    Restart,
 }
 
 /// One output of a cell, as it is shown.
@@ -167,6 +168,9 @@ pub struct NotebookView {
     intel: Entity<Intel>,
     /// The last change made to the host: the next one waits for it.
     tail: Option<Shared<Task<()>>>,
+    /// The last send failed: its message is the one a good send clears.
+    send_error: bool,
+    _backend: Subscription,
     diags: HashMap<String, Vec<lsp::Diag>>,
     /// The source of each cell the host holds: a cell whose editor differs has edits to send.
     sent: HashMap<String, String>,
@@ -201,7 +205,15 @@ impl NotebookView {
             }
         })
         .detach();
+        let events = backend.events.clone();
         let mut this = Self {
+            _backend: cx.subscribe(&events, |this, _, event: &BackendEvent, cx| {
+                if matches!(event, BackendEvent::Ide(ide_core::event::IdeEvent::SettingsChanged { .. })) {
+                    for (cell, editor) in &this.editors {
+                        this.set_indent(editor, this.is_code(cell), cx);
+                    }
+                }
+            }),
             backend,
             path,
             snapshot: None,
@@ -216,6 +228,7 @@ impl NotebookView {
             }),
             intel,
             tail: None,
+            send_error: false,
             diags: HashMap::new(),
             sent: HashMap::new(),
             selected: None,
@@ -302,7 +315,7 @@ impl NotebookView {
             self.selected = snapshot.cells.iter().find(|c| c.cell_type == "code").map(|c| c.id.clone());
         }
         self.snapshot = Some(snapshot);
-        for cell in self.editors.keys().cloned().collect::<Vec<_>>() {
+        for cell in self.editors.keys().filter(|c| !self.diags.contains_key(*c)).cloned().collect::<Vec<_>>() {
             self.show_diags(&cell, cx);
         }
         cx.emit(NotebookEvent::Changed);
@@ -340,14 +353,8 @@ impl NotebookView {
         })
         .detach();
         cx.observe(&editor, |_, _, cx| cx.notify()).detach();
+        self.set_indent(&editor, code, cx);
         if code {
-            let settings = ops::project::settings_get(&self.backend.host, &self.backend.window);
-            let known = crate::indent::convention(&self.backend.host, "python");
-            let indent =
-                crate::indent::effective(&settings, "python", known, None, crate::indent::detect(&cell.source));
-            editor.update(cx, |state, cx| {
-                state.set_tab_size(TabSize { tab_size: indent.width(), hard_tabs: !indent.insert_spaces }, cx);
-            });
             let provider =
                 CellProvider::new(cx.weak_entity(), cell.id.clone(), self.backend.clone(), self.intel.clone());
             editor.update(cx, |state, _| provider.install(state));
@@ -361,9 +368,29 @@ impl NotebookView {
         editor
     }
 
+    fn is_code(&self, cell: &str) -> bool {
+        self.snapshot.as_ref().is_some_and(|s| s.cells.iter().any(|c| c.id == cell && c.cell_type == "code"))
+    }
+
+    /// The indent of a cell: the language's, as Code Style and what the cell's own text uses say.
+    fn set_indent(&self, editor: &Entity<EditorState>, code: bool, cx: &mut App) {
+        let language = if code { "python" } else { "markdown" };
+        let settings = ops::project::settings_get(&self.backend.host, &self.backend.window);
+        let known = crate::indent::convention(&self.backend.host, language);
+        let detected = crate::indent::detect(editor.read(cx).value().as_ref());
+        let indent = crate::indent::effective(&settings, language, known, None, detected);
+        editor.update(cx, |state, cx| {
+            state.set_tab_size(TabSize { tab_size: indent.width(), hard_tabs: !indent.insert_spaces }, cx);
+        });
+    }
+
     /// Shows what the servers report about `cell` in its editor.
     fn show_diags(&mut self, cell: &str, cx: &mut Context<Self>) {
         let (Some(editor), Some(snapshot)) = (self.editors.get(cell), &self.snapshot) else { return };
+        // The report is about the text the host holds: the one that follows the send fits the editor.
+        if self.sent.get(cell).is_some_and(|s| s.as_str() != editor.read(cx).value().as_ref()) {
+            return;
+        }
         let uri = ide_lsp::cell_uri(&snapshot.path, cell);
         let items = self.intel.read(cx).diagnostics_for(Path::new(&uri));
         let diags = lsp::diags_in(editor.read(cx).text(), &items);
@@ -393,7 +420,11 @@ impl NotebookView {
         let editor = self.editors.get(cell)?.read(cx);
         let text = editor.value().to_string();
         let fits = len.is_none_or(|n| editor.text().len() == n);
-        (fits && !self.running && self.sent.get(cell) == Some(&text)).then(|| self.id()).flatten()
+        let there = match len {
+            Some(_) => self.sent.get(cell) == Some(&text),
+            None => !self.send_error,
+        };
+        (fits && !self.running && there).then(|| self.id()).flatten()
     }
 
     /// Resolves to the notebook's id once the host holds the text of `cell`, which was `len` bytes when the request
@@ -469,6 +500,7 @@ impl NotebookView {
                 previous.await;
             }
             let source_only = matches!(after, After::Send | After::Flush | After::Save);
+            let by_send = matches!(after, After::Send | After::Flush);
             let started = this
                 .update(cx, |this, cx| {
                     let id = this.id()?;
@@ -476,7 +508,7 @@ impl NotebookView {
                     let idle = match &after {
                         After::Send => edits.is_empty() || this.running,
                         After::Flush => edits.is_empty(),
-                        After::Save | After::Edit(_) => false,
+                        After::Save | After::Edit(_) | After::Restart => false,
                     };
                     if idle {
                         return None;
@@ -488,6 +520,10 @@ impl NotebookView {
                             After::Save => ops::notebook::notebook_save(&host, &w, id).await,
                             After::Edit(edit) => {
                                 ops::notebook::notebook_edit(&host, &w, id, snapshot.version, edit).await
+                            }
+                            After::Restart => {
+                                host.require_trust(&w)?;
+                                ops::notebook::notebook_restart(&host, &w, id).await
                             }
                             After::Send | After::Flush => Ok(snapshot),
                         }
@@ -512,9 +548,14 @@ impl NotebookView {
                         if source_only && !this.is_older(snapshot) {
                             this.snapshot = Some(snapshot.clone());
                         }
-                        this.error = None;
+                        if std::mem::take(&mut this.send_error) {
+                            this.error = None;
+                        }
                     }
-                    Err(e) => this.error = Some(e.message.clone()),
+                    Err(e) => {
+                        this.error = Some(e.message.clone());
+                        this.send_error = by_send;
+                    }
                 }
                 cx.emit(NotebookEvent::Changed);
                 cx.notify();
@@ -634,6 +675,8 @@ impl NotebookView {
                         this.refresh(window, cx);
                     }
                 }
+                // What was typed during the run goes now; a good send leaves the run's message.
+                drop(this.enqueue(After::Send, cx));
                 cx.notify();
             })
             .ok();
@@ -663,19 +706,16 @@ impl NotebookView {
     /// Restart Kernel: the kernel starts afresh and its variables are gone.
     pub fn restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.id() else { return };
-        let task = self.backend.call_trusted(cx, {
-            let id = id.clone();
-            move |host, w| async move { ops::notebook::notebook_restart(&host, &w, id).await }
-        });
+        let done = self.enqueue(After::Restart, cx);
         cx.emit(NotebookEvent::KernelGone(id));
         cx.spawn_in(window, async move |this, cx| {
-            let result = task.await;
+            let Ok(Some(result)) = done.await else { return };
             this.update_in(cx, |this, window, cx| match result {
-                Ok(snapshot) => this.apply(snapshot, window, cx),
-                Err(e) => {
-                    this.error = Some(e.message);
-                    cx.notify();
+                Ok(snapshot) => {
+                    this.apply(snapshot, window, cx);
+                    drop(this.enqueue(After::Send, cx));
                 }
+                Err(_) => cx.notify(),
             })
             .ok();
         })

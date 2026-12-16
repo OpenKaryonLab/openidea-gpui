@@ -111,7 +111,7 @@ def handle(req):
             docs.pop(d["uri"], None)
         order[:] = []
     elif method == "textDocument/completion":
-        text = docs[params["textDocument"]["uri"]]
+        text = docs.get(params["textDocument"]["uri"], "")
         slow[0] = "slow" in text
         items = [
             {"label": "add_one", "kind": 3, "detail": "(n: int) -> int", "sortText": "1", "data": "add_one"},

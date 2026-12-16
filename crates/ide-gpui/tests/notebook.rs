@@ -2,6 +2,8 @@
 //! and Jupyter Variables lists the kernel's values. Skipped when no Python with ipykernel is found
 //! (`OPENIDEA_TEST_PYTHON`, else `python3`).
 
+#![allow(clippy::single_range_in_vec_init)]
+
 mod common;
 
 use common::{Rig, rig_fake_with, rig_with};
@@ -226,8 +228,9 @@ fn the_save_all_action_writes_a_dirty_notebook(cx: &mut TestAppContext) {
     rig.trust();
     let (path, view) = open_dirty_notebook(&mut rig);
     rig.cx.dispatch_action(ide_gpui::workspace::SaveAll);
-    rig.until("the notebook to be written", |_| std::fs::read_to_string(&path).is_ok_and(|t| t.contains("x = 7")));
-    assert!(!view.read_with(&rig.cx, |v, cx| v.is_dirty(cx)));
+    rig.until("the notebook to be written and clean", |cx| {
+        std::fs::read_to_string(&path).is_ok_and(|t| t.contains("x = 7")) && !view.read_with(cx, |v, cx| v.is_dirty(cx))
+    });
 }
 
 #[gpui_kit::test]
@@ -689,4 +692,86 @@ fn a_problem_in_a_cell_opens_at_its_utf16_column(cx: &mut TestAppContext) {
     rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(target, Some(Pos::new(0, col)), window, cx)));
     let editor = view.read_with(&rig.cx, |v, _| v.editor("u").cloned()).unwrap();
     advance(&mut rig, "the caret", |cx| editor.read_with(cx, |e, _| e.cursor() == source.find('y').unwrap()));
+}
+
+#[gpui_kit::test]
+fn tab_with_the_completion_list_open_accepts_the_item(cx: &mut TestAppContext) {
+    let (mut rig, _, view) = typed_rig(cx);
+    advance(&mut rig, "the server", |cx| !squiggles(&view, "two", cx).is_empty());
+    let three = set_text(&view, "three", "ad", &mut rig);
+    rig.cx.simulate_keystrokes("d");
+    advance(&mut rig, "the menu", |cx| three.read_with(cx, |e, _| e.completion_menu_state().items.len() == 1));
+    rig.cx.simulate_keystrokes("tab");
+    advance(&mut rig, "the item", |cx| three.read_with(cx, |e, _| e.value().ends_with("add_one()")));
+    assert!(!three.read_with(&rig.cx, |e, _| e.value().contains('\t')), "Tab did not indent");
+}
+
+#[gpui_kit::test]
+fn tab_without_a_list_indents(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("sums.ipynb", NOTEBOOK.as_bytes())]);
+    let (_, view) = open_notebook(&mut rig, "sums.ipynb");
+    let sum = set_text(&view, "sum", "x", &mut rig);
+    rig.cx.simulate_keystrokes("tab");
+    let text = sum.read_with(&rig.cx, |e, _| e.value().to_string());
+    assert!(text.len() > 1 && text.starts_with("x ") || text.starts_with("x\t"), "{text:?}");
+}
+
+#[gpui_kit::test]
+fn text_typed_during_a_run_is_sent_when_it_ends(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("sums.ipynb", NOTEBOOK.as_bytes())]);
+    let (_, view) = open_notebook(&mut rig, "sums.ipynb");
+    rig.cx.update(|window, cx| view.update(cx, |v, cx| v.run(vec!["sum".into()], window, cx)));
+    rig.cx.run_until_parked();
+    set_text(&view, "sum", "x = 9", &mut rig);
+    advance(&mut rig, "the run to end", |cx| view.read_with(cx, |v, _| !v.running && v.error.is_some()));
+    for _ in 0..150 {
+        rig.cx.executor().advance_clock(Duration::from_millis(30));
+        rig.cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let (held, running, error) = view
+        .read_with(&rig.cx, |v, _| (v.snapshot.as_ref().unwrap().cells[1].source.clone(), v.running, v.error.clone()));
+    assert_eq!(held, "x = 9", "running: {running}, error: {error:?}");
+    assert!(view.read_with(&rig.cx, |v, _| v.error.is_some()), "the run's message stays");
+}
+
+#[gpui_kit::test]
+fn a_saved_notebook_keeps_the_squiggles_where_the_text_moved_them(cx: &mut TestAppContext) {
+    let (mut rig, _, view) = typed_rig(cx);
+    advance(&mut rig, "the diagnostic in cell two", |cx| squiggles(&view, "two", cx) == [8..11]);
+    let two = view.read_with(&rig.cx, |v, _| v.editor("two").cloned()).unwrap();
+    rig.cx.update(|window, cx| {
+        two.update(cx, |e, cx| {
+            e.set_selected_range(0..0, cx);
+            e.focus(window, cx);
+        })
+    });
+    rig.cx.simulate_keystrokes("enter");
+    rig.cx.update(|window, cx| view.update(cx, |v, cx| v.save(window, cx)));
+    let v = view.clone();
+    rig.until("the save", |cx| v.read_with(cx, |v, cx| !v.is_dirty(cx)));
+    assert_eq!(squiggles(&view, "two", &rig.cx), [9..12]);
+}
+
+#[gpui_kit::test]
+fn a_late_import_is_dropped_when_the_text_above_it_changed(cx: &mut TestAppContext) {
+    let (mut rig, _, view) = typed_rig(cx);
+    advance(&mut rig, "the server", |cx| !squiggles(&view, "two", cx).is_empty());
+    let three = set_text(&view, "three", "slow\na", &mut rig);
+    rig.cx.simulate_keystrokes("d");
+    advance(&mut rig, "the menu", |cx| three.read_with(cx, |e, _| e.completion_menu_state().items.len() == 1));
+    rig.cx.simulate_keystrokes("enter");
+    rig.cx.update(|window, cx| {
+        three.update(cx, |e, cx| {
+            e.set_selected_range(0..0, cx);
+            e.focus(window, cx);
+        })
+    });
+    rig.cx.simulate_keystrokes("#");
+    for _ in 0..100 {
+        rig.cx.executor().advance_clock(Duration::from_millis(30));
+        rig.cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(three.read_with(&rig.cx, |e, _| e.value().to_string()), "#slow\nadd_one()");
 }
