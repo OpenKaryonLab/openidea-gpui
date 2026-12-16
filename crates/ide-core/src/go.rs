@@ -1,5 +1,31 @@
 //! Go workspace module paths shared by project builds and run detection.
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+/// The module folders a `go.work` in `root` uses that hold a go.mod.
+pub fn work_dirs(root: &Path) -> Vec<PathBuf> {
+    let used = std::fs::read_to_string(root.join("go.work")).map(|t| work_modules(&t));
+    used.unwrap_or_default()
+        .into_iter()
+        .map(|d| root.join(d).components().collect::<PathBuf>())
+        .filter(|d| d.join("go.mod").is_file())
+        .collect()
+}
+
+/// The folders Go tools run in for `root`: the modules of its `go.work`, its own module, the modules
+/// right below it, else the project folder.
+pub fn run_dirs(root: &Path) -> Vec<PathBuf> {
+    let is_module = |d: &PathBuf| d.join("go.mod").is_file();
+    let mut dirs = work_dirs(root);
+    if dirs.is_empty() && is_module(&root.to_path_buf()) {
+        return vec![root.to_path_buf()];
+    }
+    if dirs.is_empty() {
+        dirs = std::fs::read_dir(root).into_iter().flatten().flatten().map(|e| e.path()).filter(is_module).collect();
+        dirs.sort();
+    }
+    if dirs.is_empty() { vec![root.to_path_buf()] } else { dirs }
+}
 
 /// Module directories from a go.work file. Quoted paths and comments follow Go's file syntax.
 pub fn work_modules(text: &str) -> Vec<PathBuf> {
@@ -68,6 +94,146 @@ pub fn work_modules(text: &str) -> Vec<PathBuf> {
     out
 }
 
+/// Whether `text` can be an argument of `go get` that no option parser mistakes: not empty, no leading `-`, no
+/// whitespace or control characters.
+fn plain_argument(text: &str) -> bool {
+    !text.is_empty() && !text.starts_with('-') && !text.contains(|c: char| c.is_whitespace() || c.is_control())
+}
+
+/// A module path `go get` is given.
+pub fn valid_module_path(path: &str) -> bool {
+    plain_argument(path) && !path.contains(['@', '\\'])
+}
+
+/// A module version `go get` is given: `v`, a digit, then the characters of a semantic version.
+pub fn valid_module_version(version: &str) -> bool {
+    plain_argument(version)
+        && version.strip_prefix('v').is_some_and(|v| {
+            v.starts_with(|c: char| c.is_ascii_digit())
+                && v.chars().all(|c| c.is_ascii_alphanumeric() || "-.+".contains(c))
+        })
+}
+
+/// The text of manifest files (`go.mod`, `go.sum`, `go.work`, `go.work.sum`) by path; `None` for a missing file.
+pub type Manifests = BTreeMap<PathBuf, Option<String>>;
+
+pub fn snapshot(paths: impl IntoIterator<Item = PathBuf>) -> Manifests {
+    paths.into_iter().map(|path| (path.clone(), std::fs::read_to_string(path).ok())).collect()
+}
+
+/// The modules a `go.mod` requires, with their versions.
+pub fn requirements(text: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let mut block = false;
+    for line in text.lines() {
+        let line = line.split("//").next().unwrap_or_default();
+        let words: Vec<&str> = line.split_whitespace().map(|w| w.trim_matches(['"', '`'])).collect();
+        match words.as_slice() {
+            [")"] => block = false,
+            ["require", "("] => block = true,
+            ["require", module, version] | [module, version] if block || words[0] == "require" => {
+                out.insert((*module).to_owned(), (*version).to_owned());
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The value of the `go` or `toolchain` line of a `go.mod`.
+pub fn directive_value(text: &str, name: &str) -> Option<String> {
+    text.lines().find_map(|line| match line.split("//").next()?.split_whitespace().collect::<Vec<_>>()[..] {
+        [word, value] if word == name => Some(value.to_owned()),
+        _ => None,
+    })
+}
+
+/// What a `go get` of `module@version` in the `go.mod` at `target` did to the manifests under `root`.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Comparison {
+    /// `target` requires `module` at `version` now.
+    pub added: bool,
+    /// Everything besides the module itself and its `go.sum`: requirements that moved or came with it, a changed `go` or
+    /// `toolchain` line, a sibling `go.mod` or a `go.work` that changed.
+    pub unexpected: Vec<String>,
+}
+
+pub fn compare(
+    before: &Manifests,
+    after: &Manifests,
+    root: &Path,
+    target: &Path,
+    module: &str,
+    version: &str,
+) -> Comparison {
+    let mut out = Comparison::default();
+    let text = |all: &Manifests, path: &Path| all.get(path).cloned().flatten();
+    let paths: std::collections::BTreeSet<&PathBuf> = before.keys().chain(after.keys()).collect();
+    for path in paths {
+        let (old, new) = (text(before, path), text(after, path));
+        if old == new {
+            continue;
+        }
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        if path == target {
+            let (old, new) = (old.unwrap_or_default(), new.unwrap_or_default());
+            let (was, now) = (requirements(&old), requirements(&new));
+            for (m, v) in was.iter().filter(|(m, _)| *m != module) {
+                match now.get(m) {
+                    Some(n) if n == v => {}
+                    Some(n) => out.unexpected.push(format!("{m} {v} \u{2192} {n}")),
+                    None => out.unexpected.push(format!("{m} {v} removed")),
+                }
+            }
+            for (m, v) in now.iter().filter(|(m, _)| *m != module && !was.contains_key(*m)) {
+                out.unexpected.push(format!("{m} {v} added"));
+            }
+            for line in ["go", "toolchain"] {
+                let (a, b) = (directive_value(&old, line), directive_value(&new, line));
+                if a != b {
+                    let shown = |v: Option<String>| v.unwrap_or_else(|| "none".into());
+                    out.unexpected.push(format!("{line} {} \u{2192} {}", shown(a), shown(b)));
+                }
+            }
+        } else if matches!(name, "go.mod" | "go.work") {
+            let shown = path.strip_prefix(root).unwrap_or(path).display().to_string().replace('\\', "/");
+            out.unexpected.push(format!("{shown} changed"));
+        }
+    }
+    let now = requirements(&text(after, target).unwrap_or_default());
+    out.added = now.get(module).is_some_and(|v| v == version);
+    if !out.added {
+        match now.get(module) {
+            Some(v) => out.unexpected.push(format!("{module} is at {v}, not {version}")),
+            None => out.unexpected.push(format!("{module} is not in go.mod")),
+        }
+    }
+    out
+}
+
+/// The manifests whose text differs between `before` and `after`.
+pub fn changed(before: &Manifests, after: &Manifests) -> Vec<PathBuf> {
+    before.iter().filter(|(path, old)| after.get(*path) != Some(*old)).map(|(path, _)| path.clone()).collect()
+}
+
+/// Puts back the manifests that `after` shows changed from `before`, unless one was edited since: the files that
+/// still hold what `after` has are written as `before` has them (removed when they did not exist).
+pub fn restore(before: &Manifests, after: &Manifests) -> std::io::Result<Vec<PathBuf>> {
+    let mut restored = Vec::new();
+    for (path, old) in before {
+        let new = after.get(path).cloned().flatten();
+        if *old == new || std::fs::read_to_string(path).ok() != new {
+            continue;
+        }
+        match old {
+            Some(text) => std::fs::write(path, text)?,
+            None => std::fs::remove_file(path)?,
+        }
+        restored.push(path.clone());
+    }
+    Ok(restored)
+}
+
 fn quoted_work_path(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, quote: char) -> Option<String> {
     let mut bytes = Vec::new();
     while let Some(ch) = chars.next() {
@@ -121,4 +287,120 @@ fn quoted_work_path(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, quote:
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn go_get_arguments_cannot_be_options_or_carry_whitespace() {
+        assert!(valid_module_path("gopkg.in/yaml.v3"));
+        for bad in ["", "-u", "a b", "a\tb", "a\u{7}b", "a@v1.0.0", "a\\b"] {
+            assert!(!valid_module_path(bad), "{bad:?}");
+        }
+        assert!(valid_module_version("v3.0.1") && valid_module_version("v1.2.0-rc.1+meta"));
+        for bad in ["", "v", "3.0.1", "-v1.0.0", "v1 .0", "latest", "v1.0.0\n"] {
+            assert!(!valid_module_version(bad), "{bad:?}");
+        }
+    }
+
+    fn manifests(files: &[(&str, &str)]) -> Manifests {
+        files.iter().map(|(p, t)| (PathBuf::from(p), Some((*t).to_owned()))).collect()
+    }
+
+    const BEFORE: &str = "module a\n\ngo 1.21\n\nrequire (\n\texample.com/dep v1.0.0 // indirect\n)\n\nrequire example.com/other v1.1.0\n";
+
+    #[test]
+    fn requirements_and_directives_are_read_from_go_mod() {
+        let found = requirements(BEFORE);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found["example.com/dep"], "v1.0.0");
+        assert_eq!(found["example.com/other"], "v1.1.0");
+        assert_eq!(directive_value("module a\ngo 1.21 // x\ntoolchain go1.22.1\n", "go").as_deref(), Some("1.21"));
+        assert_eq!(directive_value(BEFORE, "toolchain"), None);
+    }
+
+    #[test]
+    fn only_the_module_and_its_sums_are_expected() {
+        let root = Path::new("/w");
+        let before = manifests(&[("/w/a/go.mod", BEFORE), ("/w/a/go.sum", ""), ("/w/b/go.mod", "module b\n")]);
+        let mut after = before.clone();
+        after.insert("/w/a/go.mod".into(), Some(format!("{BEFORE}require example.com/lib v1.1.0\n")));
+        after.insert("/w/a/go.sum".into(), Some("x\n".into()));
+        let found = compare(&before, &after, root, Path::new("/w/a/go.mod"), "example.com/lib", "v1.1.0");
+        assert_eq!(found, Comparison { added: true, unexpected: Vec::new() });
+    }
+
+    #[test]
+    fn moved_requirements_a_new_go_line_and_siblings_are_unexpected() {
+        let root = Path::new("/w");
+        let before = manifests(&[("/w/a/go.mod", BEFORE), ("/w/b/go.mod", "module b\n"), ("/w/go.work", "go 1.21\n")]);
+        let mut after = before.clone();
+        let moved = BEFORE.replace("dep v1.0.0", "dep v1.2.0").replace("go 1.21", "go 1.23\ntoolchain go1.23.1");
+        after.insert("/w/a/go.mod".into(), Some(format!("{moved}require example.com/lib v1.1.0\n")));
+        after.insert("/w/b/go.mod".into(), Some("module b\n\ngo 1.23\n".into()));
+        after.insert("/w/go.work".into(), None);
+        let found = compare(&before, &after, root, Path::new("/w/a/go.mod"), "example.com/lib", "v1.1.0");
+        assert!(found.added);
+        assert_eq!(
+            found.unexpected,
+            [
+                "example.com/dep v1.0.0 \u{2192} v1.2.0",
+                "go 1.21 \u{2192} 1.23",
+                "toolchain none \u{2192} go1.23.1",
+                "b/go.mod changed",
+                "go.work changed"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_module_left_at_another_version_is_reported() {
+        let before = manifests(&[("/w/go.mod", "module a\n")]);
+        let after = manifests(&[("/w/go.mod", "module a\n\nrequire example.com/lib v1.3.0\n")]);
+        let found = compare(&before, &after, Path::new("/w"), Path::new("/w/go.mod"), "example.com/lib", "v1.1.0");
+        assert_eq!(
+            (found.added, found.unexpected),
+            (false, vec!["example.com/lib is at v1.3.0, not v1.1.0".to_owned()])
+        );
+    }
+
+    #[test]
+    fn a_requirement_that_came_with_the_module_is_reported_and_changed_files_are_listed() {
+        let before = manifests(&[("/w/go.mod", "module a\n"), ("/w/go.sum", ""), ("/w/b/go.mod", "module b\n")]);
+        let mut after = before.clone();
+        after.insert(
+            "/w/go.mod".into(),
+            Some("module a\n\nrequire (\n\texample.com/lib v1.1.0\n\texample.com/new v1.0.0\n)\n".into()),
+        );
+        let found = compare(&before, &after, Path::new("/w"), Path::new("/w/go.mod"), "example.com/lib", "v1.1.0");
+        assert_eq!((found.added, found.unexpected), (true, vec!["example.com/new v1.0.0 added".to_owned()]));
+        assert_eq!(changed(&before, &after), [PathBuf::from("/w/go.mod")]);
+        assert!(changed(&before, &before).is_empty());
+    }
+
+    #[test]
+    fn restore_writes_back_only_files_nobody_edited_since() {
+        let dir = std::env::temp_dir().join(format!("go-restore-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (kept, edited, created) = (dir.join("go.mod"), dir.join("go.work"), dir.join("go.sum"));
+        std::fs::write(&kept, "run\n").unwrap();
+        std::fs::write(&edited, "run\n").unwrap();
+        std::fs::write(&created, "run\n").unwrap();
+        let before: Manifests = [
+            (kept.clone(), Some("old\n".to_owned())),
+            (edited.clone(), Some("old\n".to_owned())),
+            (created.clone(), None),
+        ]
+        .into();
+        let after = snapshot([kept.clone(), edited.clone(), created.clone()]);
+        std::fs::write(&edited, "mine\n").unwrap();
+        let restored = restore(&before, &after).unwrap();
+        assert_eq!(restored, [kept.clone(), created.clone()]);
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "old\n");
+        assert_eq!(std::fs::read_to_string(&edited).unwrap(), "mine\n");
+        assert!(!created.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

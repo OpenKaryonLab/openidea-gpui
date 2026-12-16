@@ -568,6 +568,9 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
         this.go_generate(crate::golang::Scope::File, cx)
     });
     on!(project == Some(true), crate::golint::RunGolangciLint, |this, _, cx| this.golangci_lint(cx));
+    on!(project == Some(true), crate::structural::GoVetProject, |this, window, cx| {
+        crate::structural::show(this, crate::structural::Mode::GoVet, window, cx)
+    });
     on!(project == Some(true), crate::golang::GoGeneratePackage, |this, _, cx| {
         this.go_generate(crate::golang::Scope::Package, cx)
     });
@@ -581,6 +584,10 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
         )*};
     }
     go_module!(GoModTidy Tidy, GoModDownload Download, GoModVendor Vendor, GoWorkSync Sync, GoWorkUse Use);
+    on!(project.is_some(), crate::golang::GoModGet, |this, window, cx| {
+        let path = this.active_editor(cx).map(|v| v.read(cx).path.clone());
+        this.add_go_module(path, window, cx)
+    });
     on!(true, RecentChanges, |this, window, cx| this.show_recent_changes(window, cx));
     on!(true, crate::viewopts::IncreaseFontSize, |this, _, cx| this.zoom_editors(1, cx));
     on!(true, crate::viewopts::DecreaseFontSize, |this, _, cx| this.zoom_editors(-1, cx));
@@ -930,6 +937,7 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action("Optimize Imports", OptimizeImports),
                 MenuItem::action("Code Cleanup", crate::inspect::CodeCleanup),
                 MenuItem::action("Run golangci-lint", crate::golint::RunGolangciLint),
+                MenuItem::action("Check Project with go vet", crate::structural::GoVetProject),
                 MenuItem::action("Remove Unused Imports", crate::actions::RemoveUnusedImports),
                 MenuItem::action("Add Missing Imports", crate::actions::AddMissingImports),
                 MenuItem::action("Fix All Problems in File", crate::actions::FixAllProblems),

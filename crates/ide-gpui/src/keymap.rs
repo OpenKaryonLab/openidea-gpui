@@ -530,6 +530,7 @@ pub fn keymap_actions() -> Vec<KeymapAction> {
         ),
         a::<crate::structural::LocateDuplicates>("Code", "analysis.locateDuplicates", "Locate Duplicates\u{2026}"),
         a::<crate::structural::PackageCycles>("Code", "analysis.packageCycles", "Analyze Java Package Cycles\u{2026}"),
+        a::<crate::structural::GoVetProject>("Code", "go.vetProject", "Check Project with go vet"),
         a::<crate::structural::DataFlowTo>("Code", "analysis.dataFlowTo", "Data Flow to Here\u{2026}"),
         a::<crate::structural::DataFlowFrom>("Code", "analysis.dataFlowFrom", "Data Flow from Here\u{2026}"),
         a::<FindReferences>("Find", "find.usages", "Find Usages"),
@@ -551,6 +552,7 @@ pub fn keymap_actions() -> Vec<KeymapAction> {
         a::<OptimizeImports>("Code", "code.optimizeImports", "Optimize Imports"),
         a::<GenerateCode>("Code", "code.generate", "Generate\u{2026}"),
         a::<ConvertJavaToKotlin>("Code", "code.convertJavaToKotlin", "Convert Java File to Kotlin File"),
+        a::<crate::golang::GoModGet>("Code", "go.addModule", "Add Go Module\u{2026}"),
         a::<crate::templates::InsertLiveTemplate>("Code", "code.insertLiveTemplate", "Insert Live Template\u{2026}"),
         a::<crate::templates::SurroundWith>("Code", "code.surroundWith", "Surround With\u{2026}"),
         a::<crate::templates::SurroundWithLiveTemplate>(
