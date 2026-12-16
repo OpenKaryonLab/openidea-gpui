@@ -41,6 +41,7 @@ jobs:
         run: cargo build --locked -p ide-gpui
       # Maven Central answers some runners' addresses with HTTP 429 to every request, however few or slow.
       # Google's mirror of it serves the tests' plugins and artifacts instead.
+      # The id stays central, so the repository cached on main counts as downloaded from it.
       - name: Use the Maven Central mirror
         run: |
           mkdir -p ~/.m2
@@ -48,7 +49,7 @@ jobs:
           <settings>
             <mirrors>
               <mirror>
-                <id>google-central</id>
+                <id>central</id>
                 <mirrorOf>central</mirrorOf>
                 <url>https://maven-central.storage-download.googleapis.com/maven2/</url>
               </mirror>
