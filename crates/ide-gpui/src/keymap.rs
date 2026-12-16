@@ -598,6 +598,7 @@ pub fn keymap_actions() -> Vec<KeymapAction> {
         a::<crate::viewopts::ZoomIdeOut>("View", "view.zoomOut", "Zoom IDE Out"),
         a::<crate::viewopts::ZoomIdeReset>("View", "view.resetZoom", "Reset IDE Zoom"),
         a::<RunSelected>("Run", "run.run", "Run"),
+        a::<crate::cargo::ShowPublishOrder>("Run", "cargo.showPublishOrder", "Show Publish Order"),
         a::<InstallCMake>("Run", "run.cmakeInstall", "CMake Install…"),
         a::<ImportIdeaRuns>("Run", "run.importJetBrains", "Import JetBrains Run Configurations…"),
         a::<AutoRerunTests>("Run", "run.autoRerunTests", "Rerun Automatically…"),
