@@ -1556,6 +1556,7 @@ impl Documents {
         self.with_doc(doc, |st| {
             // Choosing the most common ending of a file with several converts its other line breaks.
             if st.doc.line_ending() == le && !st.doc.has_mixed_line_endings() {
+                st.doc.set_line_ending(le);
                 return Ok(());
             }
             if st.read_only {
