@@ -19,6 +19,9 @@ use std::rc::Rc;
 /// The tallest the pinned Quick Documentation window gets (`quickdoc.rs`); the panel sits below it.
 const QUICK_DOC_HEIGHT: f32 = 320.;
 
+/// Below the problem counter of the editor (`deco_ui::inspection`: 4 px from the top, 22 px high), which would cover the close button.
+const INSPECTION_BELOW: Pixels = px(30.);
+
 actions!(tokeninfo, [InspectSemanticToken]);
 
 /// The last answer of the language service, or why there is none, and the text it was asked for.
@@ -381,8 +384,9 @@ pub fn view(v: &DocView, cx: &mut Context<DocView>) -> Option<AnyElement> {
                         .hover(|d| d.bg(p.toolbar_hover))
                         .tooltip(theme::tooltip(tr("Close")))
                         .child(crate::icons::icon("close", px(12.), cx))
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .on_click(cx.listener(|this, _, window, cx| {
                             this.close_token_inspector();
+                            this.state.read(cx).focus_handle(cx).focus(window, cx);
                             cx.notify();
                         })),
                 ),
@@ -391,11 +395,11 @@ pub fn view(v: &DocView, cx: &mut Context<DocView>) -> Option<AnyElement> {
     Some(
         div()
             .absolute()
-            .right_2()
+            .right(crate::lane::WIDTH + px(8.))
             .bottom_2()
             .max_w_full()
             .when(v.quick.is_pinned(), |d| d.top(px(QUICK_DOC_HEIGHT + 16.)))
-            .when(!v.quick.is_pinned(), |d| d.top_2())
+            .when(!v.quick.is_pinned(), |d| d.top(INSPECTION_BELOW))
             .child(panel)
             .into_any_element(),
     )

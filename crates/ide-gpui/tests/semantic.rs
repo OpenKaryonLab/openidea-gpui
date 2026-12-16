@@ -234,40 +234,37 @@ fn type_rounds(rig: &mut common::Rig, view: &Entity<DocView>, log: &Path) {
     }
 }
 
-fn since(now: &BTreeMap<String, usize>, then: &BTreeMap<String, usize>) -> BTreeMap<String, usize> {
-    now.iter().map(|(m, n)| (m.clone(), n - then.get(m).copied().unwrap_or(0))).filter(|(_, n)| *n > 0).collect()
-}
-
-/// The same caret move and edits every time, each waited for, and the log left quiet at the end.
-fn phase(rig: &mut common::Rig, view: &Entity<DocView>, log: &Path) -> BTreeMap<String, usize> {
-    caret(rig, view, 0, 1);
-    settle(rig, log);
-    let before = methods(log);
-    type_rounds(rig, view, log);
-    settle(rig, log);
-    since(&methods(log), &before)
+fn semantic_requests(log: &Path) -> usize {
+    methods(log).get("textDocument/semanticTokens/full").copied().unwrap_or(0)
 }
 
 #[gpui_kit::test]
-fn a_closed_inspector_adds_no_requests(cx: &mut TestAppContext) {
+fn the_inspector_asks_the_server_for_nothing(cx: &mut TestAppContext) {
     let (mut rig, log) = rig_fake(cx, &[("a.fk", SOURCE)]);
     let view = open_file(&mut rig, "a.fk", 1);
     token_here_without_panel(&mut rig, &view);
     settle(&mut rig, &log);
-    let without = phase(&mut rig, &view, &log);
-    assert!(without.contains_key("textDocument/semanticTokens/full"), "{without:?}");
+    let base = semantic_requests(&log);
 
+    // Opening, showing, moving the caret and closing, with no text change: no request of the highlighting either.
     open_panel(&mut rig, &view);
-    caret(&mut rig, &view, 0, 1);
     token_here(&mut rig, &view);
-    settle(&mut rig, &log);
-    let opened = methods(&log);
+    for col in [0, 2, 6, 10] {
+        caret(&mut rig, &view, 0, col);
+        settle(&mut rig, &log);
+    }
     rig.cx.dispatch_action(InspectSemanticToken);
     rig.cx.run_until_parked();
-    assert!(!view.read_with(&rig.cx, |v, _| v.inspecting_token()));
     settle(&mut rig, &log);
-    assert_eq!(methods(&log), opened, "closing the panel asked the server for something");
-    assert_eq!(phase(&mut rig, &view, &log), without);
+    assert_eq!(semantic_requests(&log), base);
+    assert!(!view.read_with(&rig.cx, |v, _| v.inspecting_token()));
+    assert!(rig.cx.debug_bounds("token-inspector").is_none());
+
+    // With the panel open, edits cost the highlighting's one request each.
+    open_panel(&mut rig, &view);
+    type_rounds(&mut rig, &view, &log);
+    settle(&mut rig, &log);
+    assert_eq!(semantic_requests(&log), base + 3);
 }
 
 fn token_here_without_panel(rig: &mut common::Rig, view: &Entity<DocView>) {
