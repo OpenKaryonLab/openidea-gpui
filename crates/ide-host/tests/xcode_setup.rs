@@ -31,7 +31,7 @@ fn setup_names_the_generator_and_generate_runs_it_in_the_project() {
     std::fs::create_dir_all(root.join("App.xcodeproj")).unwrap();
     std::fs::create_dir_all(&bin).unwrap();
     assert!(Command::new("git").arg("-C").arg(&root).args(["init", "-q"]).status().unwrap().success());
-    let (record, fail, xcodebuild_ran) = (tmp.join("record"), tmp.join("fail"), tmp.join("xcodebuild_ran"));
+    let (record, fail, build_root) = (tmp.join("record"), tmp.join("fail"), tmp.join("DerivedData"));
     let project_path = |dirs: &[&Path]| {
         let path = std::env::join_paths(dirs).unwrap();
         ide_core::project_env::set(&root, vec![(OsString::from("PATH"), Some(path))]);
@@ -65,14 +65,14 @@ fn setup_names_the_generator_and_generate_runs_it_in_the_project() {
         assert_eq!(setup(), Some(XcodeBspSetup { container: "App.xcodeproj".into(), tool: None }));
     }
 
-    script(&bin.join("xcodebuild"), &format!("touch '{}'\nexit 1\n", xcodebuild_ran.display()));
     script(
         &bin.join("xcode-build-server"),
         &format!(
             "printf '%s\\n' \"$PWD\" \"$@\" > '{}'\n[ -f '{}' ] && {{ echo 'no scheme found' >&2; exit 1; }}\n\
-             echo '{{\"kind\":\"xcode\"}}' > buildServer.json\n",
+             echo '{{\"kind\":\"xcode\",\"build_root\":\"{}\"}}' > buildServer.json\n",
             record.display(),
-            fail.display()
+            fail.display(),
+            build_root.display()
         ),
     );
     project_path(&[bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")]);
@@ -101,11 +101,10 @@ fn setup_names_the_generator_and_generate_runs_it_in_the_project() {
     assert_eq!(setup(), None);
     let exclude = std::fs::read_to_string(root.join(".git/info/exclude")).unwrap();
     assert!(exclude.lines().any(|l| l == "/buildServer.json"), "{exclude}");
-    assert!(!xcodebuild_ran.exists());
 
     #[cfg(not(target_os = "macos"))]
     assert_eq!(
-        runtime.block_on(xcode_index_build(&host, "main")).unwrap(),
+        runtime.block_on(ide_host::ops::xcode_bsp::xcode_index_build(&host, "main")).unwrap(),
         ide_run::xcode_index::XcodeIndexBuild::NotNeeded
     );
 
