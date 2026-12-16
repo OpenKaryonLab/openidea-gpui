@@ -13,8 +13,19 @@ use std::time::Duration;
 const MAIN: &str = "let a = 1;\nlet b = 2;\n";
 
 fn rig_rust(cx: &mut TestAppContext, settings: &str, trusted: bool, files: &[(&str, &[u8])]) -> Rig {
+    rig_rust_with(cx, settings, trusted, files, |_| {})
+}
+
+fn rig_rust_with(
+    cx: &mut TestAppContext,
+    settings: &str,
+    trusted: bool,
+    files: &[(&str, &[u8])],
+    extra: impl FnOnce(&Path) + 'static,
+) -> Rig {
     let settings = settings.to_owned();
     let mut rig = rig_prepared(cx, files, false, move |project| {
+        extra(project);
         let base = project.parent().unwrap();
         let languages = base.join("config/languages");
         std::fs::create_dir_all(&languages).unwrap();
@@ -212,6 +223,7 @@ fn a_file_changed_on_disk_is_not_overwritten(cx: &mut TestAppContext) {
     let view = open_served(&mut rig, "a.rs");
     let log = rig.dir.path().join("fake_ls.log");
     type_at_start(&mut rig, &view, "x");
+    quiesce(&mut rig);
     std::fs::write(rig.project().join("a.rs"), "// changed elsewhere\n").unwrap();
     advance(&mut rig, 5000);
     assert_eq!(disk(&rig, "a.rs"), "// changed elsewhere\n");
@@ -248,4 +260,143 @@ fn the_idle_save_does_not_format_but_a_later_explicit_save_does(cx: &mut TestApp
         asked(&log, "textDocument/didSave") == 2 && std::fs::read_to_string(&file).unwrap().starts_with("LET")
     });
     assert_eq!(asked(&log, "textDocument/formatting"), 1);
+}
+
+fn answer(rig: &mut Rig, label: &'static str) {
+    let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    rig.cx.update(|window, cx| overlay.update(cx, |o, cx| o.choose(label, window, cx)));
+    rig.cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn nothing_is_written_under_the_close_prompt_and_dont_save_leaves_the_file_alone(cx: &mut TestAppContext) {
+    let mut rig = rig_rust(cx, ON, true, &[("a.rs", MAIN.as_bytes())]);
+    let log = rig.dir.path().join("fake_ls.log");
+    let view = open_served(&mut rig, "a.rs");
+    type_at_start(&mut rig, &view, "x");
+    advance(&mut rig, 500);
+    rig.cx.dispatch_action(ide_gpui::workspace::CloseTab);
+    let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    rig.until("the question", |cx| overlay.read_with(cx, |o, _| o.title().is_some()));
+    advance(&mut rig, 5000);
+    assert_eq!(disk(&rig, "a.rs"), MAIN);
+    assert_eq!(asked(&log, "textDocument/didSave"), 0);
+    answer(&mut rig, "Don't Save");
+    advance(&mut rig, 5000);
+    assert_eq!(disk(&rig, "a.rs"), MAIN);
+}
+
+#[gpui_kit::test]
+fn nothing_is_written_under_the_quit_prompt(cx: &mut TestAppContext) {
+    let mut rig = rig_rust(cx, ON, true, &[("a.rs", MAIN.as_bytes())]);
+    let log = rig.dir.path().join("fake_ls.log");
+    let view = open_served(&mut rig, "a.rs");
+    type_at_start(&mut rig, &view, "x");
+    advance(&mut rig, 500);
+    rig.cx.dispatch_action(ide_gpui::workspace::Quit);
+    let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    rig.until("the question", |cx| overlay.read_with(cx, |o, _| o.title().is_some()));
+    advance(&mut rig, 5000);
+    assert_eq!(disk(&rig, "a.rs"), MAIN);
+    assert_eq!(asked(&log, "textDocument/didSave"), 0);
+    answer(&mut rig, "Cancel");
+}
+
+#[gpui_kit::test]
+fn restored_text_is_not_written_until_the_user_saves(cx: &mut TestAppContext) {
+    let mut rig = rig_rust_with(cx, ON, true, &[("a.rs", MAIN.as_bytes())], |project| {
+        let base = project.parent().unwrap();
+        let recovery = base.join("data/recovery");
+        std::fs::create_dir_all(&recovery).unwrap();
+        std::fs::write(recovery.join("old.lock"), "").unwrap();
+        let root = project.canonicalize().unwrap();
+        let entry = ide_gpui::recovery::Entry {
+            path: root.join("a.rs"),
+            root,
+            base: None,
+            text: format!("x{MAIN}"),
+            lock: "old.lock".into(),
+            mode: None,
+        };
+        std::fs::write(recovery.join("1.json"), serde_json::to_vec(&entry).unwrap()).unwrap();
+    });
+    let log = rig.dir.path().join("fake_ls.log");
+    let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    rig.until("the question", |cx| overlay.read_with(cx, |o, _| o.title().is_some()));
+    answer(&mut rig, "Restore");
+    let ws = rig.ws.clone();
+    rig.until("the restored text", |cx| {
+        ws.read_with(cx, |w, cx| w.active_editor(cx).is_some_and(|v| v.read(cx).text(cx).starts_with('x')))
+    });
+    advance(&mut rig, 5000);
+    assert_eq!(disk(&rig, "a.rs"), MAIN);
+    assert_eq!(asked(&log, "textDocument/didSave"), 0);
+}
+
+#[gpui_kit::test]
+fn typing_in_two_views_of_one_file_keeps_one_pause_and_one_save(cx: &mut TestAppContext) {
+    let mut rig = rig_rust(cx, ON, true, &[("a.rs", MAIN.as_bytes())]);
+    let log = rig.dir.path().join("fake_ls.log");
+    rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
+    open_served(&mut rig, "a.rs");
+    rig.cx.simulate_keystrokes("cmd-\\");
+    let ws = rig.ws.clone();
+    rig.until("two views", |cx| ws.read_with(cx, |w, cx| w.editors().read(cx).shown().len() == 2));
+    let views = rig.ws.read_with(&rig.cx, |w, cx| w.editors().read(cx).shown());
+    type_at_start(&mut rig, &views[0], "x");
+    advance(&mut rig, 900);
+    type_at_start(&mut rig, &views[1], "y");
+    advance(&mut rig, 999);
+    assert_eq!(asked(&log, "textDocument/didSave"), 0, "the second view's edit restarted the one pause");
+    rig.cx.executor().advance_clock(Duration::from_millis(1));
+    rig.until("the save", |cx| {
+        cx.run_until_parked();
+        asked(&log, "textDocument/didSave") == 1
+    });
+    advance(&mut rig, 5000);
+    assert_eq!(asked(&log, "textDocument/didSave"), 1);
+}
+
+#[gpui_kit::test]
+fn switching_the_option_off_while_the_pause_runs_cancels_the_save(cx: &mut TestAppContext) {
+    let mut rig = rig_rust(cx, ON, true, &[("a.rs", MAIN.as_bytes())]);
+    let log = rig.dir.path().join("fake_ls.log");
+    let view = open_served(&mut rig, "a.rs");
+    type_at_start(&mut rig, &view, "x");
+    advance(&mut rig, 500);
+    let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    ide_host::ops::project::settings_set(
+        &backend.host,
+        &backend.window,
+        ide_workspace::settings::SettingsScope::Global,
+        "languages.rust.checkOnTheFly".into(),
+        "false".into(),
+    )
+    .unwrap();
+    advance(&mut rig, 5000);
+    assert_eq!(disk(&rig, "a.rs"), MAIN);
+    assert_eq!(asked(&log, "textDocument/didSave"), 0);
+}
+
+#[gpui_kit::test]
+fn an_explicit_save_arriving_with_the_pause_still_runs_the_save_steps(cx: &mut TestAppContext) {
+    let mut rig = rig_rust(
+        cx,
+        "[editor]\nformatOnSave = true\n\n[languages.rust]\ncheckOnTheFly = true\n",
+        true,
+        &[("a.rs", MAIN.as_bytes())],
+    );
+    let log = rig.dir.path().join("fake_ls.log");
+    let view = open_served(&mut rig, "a.rs");
+    type_at_start(&mut rig, &view, "x");
+    rig.cx.executor().advance_clock(Duration::from_millis(1000));
+    rig.cx.update(|_, cx| view.update(cx, |v, cx| v.save(cx)));
+    let file = rig.project().join("a.rs");
+    rig.until("the explicit save with its steps", |cx| {
+        cx.run_until_parked();
+        std::fs::read_to_string(&file).unwrap().starts_with("LET")
+    });
+    advance(&mut rig, 5000);
+    assert_eq!(asked(&log, "textDocument/formatting"), 1);
+    assert_eq!(asked(&log, "textDocument/didSave"), 1);
 }

@@ -3547,6 +3547,11 @@ impl Workspace {
         if dirty == 0 {
             return window.defer(cx, then);
         }
+        self.editors.update(cx, |a, cx| {
+            for view in a.dirty(cx) {
+                view.update(cx, |v, cx| v.drop_idle_save(cx));
+            }
+        });
         let (save_editors, discard_editors, then) =
             (self.editors.clone(), self.editors.clone(), std::rc::Rc::new(std::cell::RefCell::new(Some(then))));
         let (skip, run) = (then.clone(), then);

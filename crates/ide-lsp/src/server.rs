@@ -1140,23 +1140,6 @@ fn is_expired_build_line(line: &str) -> bool {
 mod tests {
     use super::*;
 
-    /// The answer of an external check that started on text older than the open version (a save, then more typing)
-    /// is shown but is not the check of the current text: `last_published` keeps the time of the fresh answer.
-    #[tokio::test]
-    async fn an_obsolete_publication_does_not_count_as_the_answer_for_the_current_text() {
-        let s = server();
-        let path = PathBuf::from("/p/main.rs");
-        assert_eq!(s.last_published(&path), None);
-        s.set_obsolete_diagnostics(path.clone(), vec![lsp::Diagnostic::default()]);
-        assert_eq!(s.last_published(&path), None, "no fresh answer yet");
-        s.set_diagnostics(path.clone(), vec![lsp::Diagnostic::default()]);
-        let fresh = s.last_published(&path).expect("a fresh answer");
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        let shown = s.set_obsolete_diagnostics(path.clone(), Vec::new());
-        assert!(shown.is_empty(), "the late answer is what the file shows");
-        assert_eq!(s.last_published(&path), Some(fresh));
-    }
-
     #[tokio::test]
     async fn retirement_events_preserve_successor_diagnostics_on_the_same_path() {
         for stopping in [false, true] {

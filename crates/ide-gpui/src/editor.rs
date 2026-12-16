@@ -282,6 +282,10 @@ pub struct DocView {
     save_idle: bool,
     /// Runs the idle save of a Rust file; a new edit or an explicit save drops it.
     idle_task: Option<Task<()>>,
+    /// The next edit event is the editor's own (restored text): it does not start the pause.
+    idle_skip: bool,
+    /// The host refused an idle save (the file changed on disk): no more until an explicit save or a reload.
+    idle_refused: bool,
     saving: bool,
     reload_wanted: bool,
     /// Backend events that arrived while an input method was composing, in order.
@@ -567,6 +571,8 @@ impl DocView {
             save_auto: false,
             save_idle: false,
             idle_task: None,
+            idle_skip: false,
+            idle_refused: false,
             saving: false,
             reload_wanted: false,
             held: Vec::new(),
@@ -1928,10 +1934,10 @@ impl DocView {
     }
 
     pub fn save(&mut self, cx: &mut Context<Self>) {
-        self.idle_task = None;
         if let Some(owner) = self.owner.as_ref().and_then(|o| o.upgrade()) {
             return owner.update(cx, |v, cx| v.save(cx));
         }
+        (self.idle_task, self.idle_refused) = (None, false);
         self.save_wanted = true;
         self.save_auto = false;
         self.save_idle = false;
@@ -1955,13 +1961,25 @@ impl DocView {
     /// Run external linter on the fly: (re)starts the pause after which a Rust file is saved, when the project
     /// asks for it. Nothing runs with the option off.
     fn schedule_idle_save(&mut self, cx: &mut Context<Self>) {
-        let on = self.path.extension().is_some_and(|e| e == "rs") && self.idle_save_wanted();
+        // One pause per document, on the view that owns saving.
+        if let Some(owner) = self.owner.as_ref().and_then(|o| o.upgrade()) {
+            return owner.update(cx, |v, cx| v.schedule_idle_save(cx));
+        }
+        let on = self.path.extension().is_some_and(|e| e == "rs") && !self.idle_refused && self.idle_save_wanted();
         self.idle_task = on.then(|| {
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(IDLE_SAVE).await;
                 this.update(cx, |this, cx| this.idle_save(cx)).ok();
             })
         });
+    }
+
+    /// A prompt about the unsaved text is open: nothing may write it meanwhile.
+    pub fn drop_idle_save(&mut self, cx: &mut Context<Self>) {
+        if let Some(owner) = self.owner.as_ref().and_then(|o| o.upgrade()) {
+            return owner.update(cx, |v, cx| v.drop_idle_save(cx));
+        }
+        self.idle_task = None;
     }
 
     fn idle_save_wanted(&self) -> bool {
@@ -1981,12 +1999,14 @@ impl DocView {
             || self.read_only
             || self.gone
             || self.conflict.is_some()
-            || self.save_wanted
-            || self.saving
+            || self.idle_refused
             || !self.idle_save_wanted()
             || !self.is_dirty()
         {
             return;
+        }
+        if self.save_wanted || self.saving {
+            return self.schedule_idle_save(cx);
         }
         self.save_auto = true;
         self.save_idle = true;
@@ -2126,6 +2146,7 @@ impl DocView {
         }
         self.base = base;
         if current != text {
+            self.idle_skip = true;
             self.state.update(cx, |state, cx| {
                 state.set_selected_range(0..state.text().len(), cx);
                 state.replace(text, window, cx);
@@ -2140,6 +2161,7 @@ impl DocView {
             return owner.update(cx, |v, cx| v.reload_from_disk(cx));
         }
         self.reload_wanted = true;
+        self.idle_refused = false;
         self.pump(cx);
     }
 
@@ -2315,7 +2337,7 @@ impl DocView {
         }
         decor::edited(self, cx);
         self.recovery_touch(cx);
-        if typed_here {
+        if typed_here && !std::mem::take(&mut self.idle_skip) {
             self.schedule_idle_save(cx);
         }
         self.pump(cx);
@@ -3041,6 +3063,7 @@ impl DocView {
             }
             BackendEvent::Saved { doc, result } if *doc == self.doc && self.owner.is_none() => {
                 self.saving = false;
+                self.save_idle = false;
                 match result {
                     Ok(()) => {
                         (self.conflict, self.gone) = (None, false);
@@ -3065,6 +3088,7 @@ impl DocView {
             BackendEvent::SaveRefused { doc } if *doc == self.doc && self.owner.is_none() => {
                 self.saving = false;
                 self.save_base = None;
+                self.idle_refused |= std::mem::take(&mut self.save_idle);
                 // The host reports whether the file was deleted; until then, it changed.
                 self.conflict.get_or_insert(false);
                 cx.emit(DocEvent::SaveRefused);
@@ -5399,6 +5423,7 @@ impl EditorArea {
         if !view.read(cx).is_dirty() {
             return self.remove(view, window, cx);
         }
+        view.update(cx, |v, cx| v.drop_idle_save(cx));
         // A diff viewer that shows the document stays in front: the prompt names the file.
         if let Some(gi) = self.groups.iter().position(|g| g.tabs.contains(view)).filter(|_| !self.claimed(view)) {
             let (id, at) = (self.groups[gi].id, self.groups[gi].tabs.iter().position(|t| t == view).unwrap_or(0));
