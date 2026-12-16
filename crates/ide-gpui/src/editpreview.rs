@@ -38,12 +38,16 @@ pub struct Spec {
     pub rows: Vec<Row>,
 }
 
+pub type Toggled = Box<dyn Fn(&mut Vec<Row>, usize)>;
+pub type Apply = Box<dyn Fn(Vec<usize>, &mut Window, &mut App) -> Task<Result<(), String>>>;
+pub type Extra = Box<dyn Fn(&mut Window, &mut App)>;
+
 pub struct Handlers {
     /// After a checkbox changed: the caller may adjust the rows (conflicts).
-    pub toggled: Option<Box<dyn Fn(&mut Vec<Row>, usize)>>,
+    pub toggled: Option<Toggled>,
     /// The confirming button, with the indexes of the checked rows. Ok closes the dialog, Err shows the message in it.
-    pub apply: Box<dyn Fn(Vec<usize>, &mut Window, &mut App) -> Task<Result<(), String>>>,
-    pub extra: Option<Box<dyn Fn(&mut Window, &mut App)>>,
+    pub apply: Apply,
+    pub extra: Option<Extra>,
 }
 
 /// Opens the modal over the workspace window; Esc or Cancel closes it and gives focus back to what had it.
