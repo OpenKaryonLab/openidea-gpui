@@ -6,10 +6,12 @@ use crate::lsp::cells::CellProvider;
 use crate::lsp::{self, Intel, IntelEvent};
 use crate::theme::{self, metrics};
 use base64::Engine as _;
-use futures::StreamExt as _;
 use futures::channel::mpsc::unbounded;
+use futures::channel::oneshot;
+use futures::future::Shared;
+use futures::{FutureExt as _, StreamExt as _};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Editor, EditorState, InputEditsEvent, InputEvent, Position};
+use gpui_kit::component::input::{Editor, EditorState, IndentInline, InputEditsEvent, InputEvent, TabSize};
 use gpui_kit::component::{Disableable as _, Sizable as _, Size};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -42,14 +44,14 @@ pub fn cell_target(path: &Path) -> Option<(PathBuf, String)> {
     ide_lsp::parse_cell_uri(path.to_str()?)
 }
 
-/// Whether the host holds a cell's text, for a request about it.
-pub(crate) enum Held {
-    /// It does: the id of the notebook.
-    Yes(String),
-    /// Edits are on their way to it.
-    Wait,
-    /// They cannot be sent (a run is in flight) or the text changed since.
-    No,
+/// What a link of the host chain does once it has sent the pending sources.
+enum After {
+    /// Nothing more; skipped while a run is in flight or when nothing is pending.
+    Send,
+    /// Nothing more, even while the run it belongs to starts.
+    Flush,
+    Save,
+    Edit(NotebookEdit),
 }
 
 /// One output of a cell, as it is shown.
@@ -163,8 +165,9 @@ pub struct NotebookView {
     pub snapshot: Option<NotebookSnapshot>,
     editors: HashMap<String, Entity<EditorState>>,
     intel: Entity<Intel>,
-    /// Sends of edits in flight.
-    sending: usize,
+    /// The last change made to the host: the next one waits for it.
+    tail: Option<Shared<Task<()>>>,
+    diags: HashMap<String, Vec<lsp::Diag>>,
     /// The source of each cell the host holds: a cell whose editor differs has edits to send.
     sent: HashMap<String, String>,
     pub selected: Option<String>,
@@ -212,7 +215,8 @@ impl NotebookView {
                 }
             }),
             intel,
-            sending: 0,
+            tail: None,
+            diags: HashMap::new(),
             sent: HashMap::new(),
             selected: None,
             running: false,
@@ -271,6 +275,9 @@ impl NotebookView {
 
     /// Takes the host's notebook: new cells get an editor, and an editor without local edits follows its source.
     fn apply(&mut self, snapshot: NotebookSnapshot, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_older(&snapshot) {
+            return;
+        }
         for cell in &snapshot.cells {
             match self.editors.get(&cell.id) {
                 Some(editor) => {
@@ -289,6 +296,7 @@ impl NotebookView {
             self.sent.insert(cell.id.clone(), cell.source.clone());
         }
         self.editors.retain(|id, _| snapshot.cells.iter().any(|c| c.id == *id));
+        self.diags.retain(|id, _| snapshot.cells.iter().any(|c| c.id == *id));
         self.sent.retain(|id, _| snapshot.cells.iter().any(|c| c.id == *id));
         if self.selected.as_ref().is_none_or(|s| !snapshot.cells.iter().any(|c| c.id == *s)) {
             self.selected = snapshot.cells.iter().find(|c| c.cell_type == "code").map(|c| c.id.clone());
@@ -333,10 +341,19 @@ impl NotebookView {
         .detach();
         cx.observe(&editor, |_, _, cx| cx.notify()).detach();
         if code {
+            let settings = ops::project::settings_get(&self.backend.host, &self.backend.window);
+            let known = crate::indent::convention(&self.backend.host, "python");
+            let indent =
+                crate::indent::effective(&settings, "python", known, None, crate::indent::detect(&cell.source));
+            editor.update(cx, |state, cx| {
+                state.set_tab_size(TabSize { tab_size: indent.width(), hard_tabs: !indent.insert_spaces }, cx);
+            });
             let provider =
                 CellProvider::new(cx.weak_entity(), cell.id.clone(), self.backend.clone(), self.intel.clone());
             editor.update(cx, |state, _| provider.install(state));
-            cx.subscribe_in(&editor, window, move |_, editor, event: &InputEditsEvent, window, cx| {
+            let id = cell.id.clone();
+            cx.subscribe_in(&editor, window, move |this, editor, event: &InputEditsEvent, window, cx| {
+                this.shift_diags(&id, event, cx);
                 provider.accepted(editor, event, window, cx)
             })
             .detach();
@@ -345,33 +362,57 @@ impl NotebookView {
     }
 
     /// Shows what the servers report about `cell` in its editor.
-    fn show_diags(&self, cell: &str, cx: &mut Context<Self>) {
+    fn show_diags(&mut self, cell: &str, cx: &mut Context<Self>) {
         let (Some(editor), Some(snapshot)) = (self.editors.get(cell), &self.snapshot) else { return };
-        let uri = ide_lsp::cell_uri(&snapshot.path.to_path_buf(), cell);
+        let uri = ide_lsp::cell_uri(&snapshot.path, cell);
         let items = self.intel.read(cx).diagnostics_for(Path::new(&uri));
         let diags = lsp::diags_in(editor.read(cx).text(), &items);
-        crate::editor::show_diags(editor, diags, cx);
+        crate::editor::show_diags(editor, diags.clone(), cx);
+        self.diags.insert(cell.to_owned(), diags);
     }
 
-    /// Whether the host holds the text of `cell`, which was `len` bytes when the request was made: sends its edits when not.
-    pub(crate) fn hold(&mut self, cell: &str, len: usize, cx: &mut Context<Self>) -> Held {
-        let (Some(id), Some(editor)) = (self.id(), self.editors.get(cell)) else { return Held::No };
-        if editor.read(cx).text().len() != len {
-            return Held::No;
-        }
-        if self.sending > 0 {
-            return Held::Wait;
-        }
-        if self.pending_edits(cx).is_empty() {
-            return Held::Yes(id);
-        }
-        match self.send(cx) {
-            Some(task) => {
-                task.detach();
-                Held::Wait
+    /// The squiggles of `cell` follow its edits until the servers report again.
+    fn shift_diags(&mut self, cell: &str, event: &InputEditsEvent, cx: &mut Context<Self>) {
+        let (Some(editor), Some(diags)) = (self.editors.get(cell), self.diags.get_mut(cell)) else { return };
+        for (edit, _) in event.edits() {
+            for d in diags.iter_mut() {
+                d.range = lsp::shift(d.range.clone(), edit.start_byte, edit.old_end_byte, edit.new_end_byte);
             }
-            None => Held::No,
         }
+        crate::editor::show_diags(editor, diags.clone(), cx);
+    }
+
+    /// Whether `snapshot` is older than the one held.
+    fn is_older(&self, snapshot: &NotebookSnapshot) -> bool {
+        self.snapshot.as_ref().is_some_and(|s| s.id == snapshot.id && snapshot.version < s.version)
+    }
+
+    /// The id of the notebook when the host holds the text of `cell` (`len` bytes, when asked): the editor is not
+    /// ahead of it and no run holds the edits back.
+    fn holds(&self, cell: &str, len: Option<usize>, cx: &App) -> Option<String> {
+        let editor = self.editors.get(cell)?.read(cx);
+        let text = editor.value().to_string();
+        let fits = len.is_none_or(|n| editor.text().len() == n);
+        (fits && !self.running && self.sent.get(cell) == Some(&text)).then(|| self.id()).flatten()
+    }
+
+    /// Resolves to the notebook's id once the host holds the text of `cell`, which was `len` bytes when the request
+    /// was made (any, for `None`): sends the edits when they are not there yet. `None` when it cannot.
+    pub fn hold(&mut self, cell: &str, len: Option<usize>, cx: &mut Context<Self>) -> Task<Option<String>> {
+        let Some(editor) = self.editors.get(cell) else { return Task::ready(None) };
+        if self.running || len.is_some_and(|n| editor.read(cx).text().len() != n) {
+            return Task::ready(None);
+        }
+        if !self.pending_edits(cx).is_empty() {
+            drop(self.enqueue(After::Send, cx));
+        }
+        let (tail, cell) = (self.tail.clone(), cell.to_owned());
+        cx.spawn(async move |this, cx| {
+            if let Some(tail) = tail {
+                tail.await;
+            }
+            this.update(cx, |this, cx| this.holds(&cell, len, cx)).ok().flatten()
+        })
     }
 
     /// Selects `cell`, puts the caret at `at` and focuses it, scrolled into view.
@@ -383,7 +424,7 @@ impl NotebookView {
         }
         editor.update(cx, |e, cx| {
             if let Some(at) = at {
-                e.set_cursor_position(Position::new(at.line, at.col), window, cx);
+                e.set_cursor_position(lsp::char_pos(e.text(), at), window, cx);
             }
             e.focus(window, cx);
         });
@@ -404,60 +445,85 @@ impl NotebookView {
             .collect()
     }
 
-    /// Edits the host did not take stay pending: the editors keep their text and the next send repeats them.
-    fn unsend(&mut self, edits: &[(String, String)]) {
-        for (cell, text) in edits {
-            if self.sent.get(cell) == Some(text) {
-                self.sent.remove(cell);
-            }
-        }
-    }
-
     /// A cell was typed in: its source goes to the host once typing pauses.
     fn edited(&mut self, cx: &mut Context<Self>) {
         cx.emit(NotebookEvent::Changed);
         self.flush = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(400)).await;
-            let Ok(task) = this.update(cx, |this, cx| this.send(cx)) else { return };
-            if let Some(task) = task {
-                task.await;
-            }
+            this.update(cx, |this, cx| drop(this.enqueue(After::Send, cx))).ok();
         }));
     }
 
-    /// Sends the pending edits; `None` when there are none (or a run sends them).
-    fn send(&mut self, cx: &mut Context<Self>) -> Option<Task<()>> {
-        let edits = self.pending_edits(cx);
-        let id = self.id()?;
-        if edits.is_empty() || self.running {
-            return None;
-        }
-        for (cell, text) in &edits {
-            self.sent.insert(cell.clone(), text.clone());
-        }
-        let sent = edits.clone();
-        let task = self.backend.call(cx, move |host, w| async move { send_edits(&host, &w, &id, edits).await });
-        self.sending += 1;
-        Some(cx.spawn(async move |this, cx| {
+    /// Appends a change of the host to the chain: it waits for the one before, then sends the sources the editors
+    /// hold at that moment (a source counts as sent once the host confirmed it) and does what `after` says. The
+    /// answer is `None` when there was nothing to do. The chain is not cut by typing: only a send's timer is.
+    fn enqueue(
+        &mut self,
+        after: After,
+        cx: &mut Context<Self>,
+    ) -> oneshot::Receiver<Option<IdeResult<NotebookSnapshot>>> {
+        let (done, answer) = oneshot::channel();
+        let previous = self.tail.clone();
+        let link = cx.spawn(async move |this, cx| {
+            if let Some(previous) = previous {
+                previous.await;
+            }
+            let source_only = matches!(after, After::Send | After::Flush | After::Save);
+            let started = this
+                .update(cx, |this, cx| {
+                    let id = this.id()?;
+                    let edits = this.pending_edits(cx);
+                    let idle = match &after {
+                        After::Send => edits.is_empty() || this.running,
+                        After::Flush => edits.is_empty(),
+                        After::Save | After::Edit(_) => false,
+                    };
+                    if idle {
+                        return None;
+                    }
+                    let sent = edits.clone();
+                    let task = this.backend.call(cx, move |host, w| async move {
+                        let snapshot = send_edits(&host, &w, &id, edits).await?;
+                        match after {
+                            After::Save => ops::notebook::notebook_save(&host, &w, id).await,
+                            After::Edit(edit) => {
+                                ops::notebook::notebook_edit(&host, &w, id, snapshot.version, edit).await
+                            }
+                            After::Send | After::Flush => Ok(snapshot),
+                        }
+                    });
+                    Some((task, sent))
+                })
+                .ok()
+                .flatten();
+            let Some((task, sent)) = started else {
+                done.send(None).ok();
+                return;
+            };
             let result = task.await;
             this.update(cx, |this, cx| {
-                this.sending -= 1;
-                match result {
+                match &result {
                     Ok(snapshot) => {
-                        // Outputs or a version may have changed meanwhile; the sources are the ones just sent.
-                        this.snapshot = Some(snapshot);
+                        for (cell, text) in sent {
+                            if this.editors.contains_key(&cell) {
+                                this.sent.insert(cell, text);
+                            }
+                        }
+                        if source_only && !this.is_older(snapshot) {
+                            this.snapshot = Some(snapshot.clone());
+                        }
                         this.error = None;
                     }
-                    Err(e) => {
-                        this.unsend(&sent);
-                        this.error = Some(e.message);
-                    }
+                    Err(e) => this.error = Some(e.message.clone()),
                 }
                 cx.emit(NotebookEvent::Changed);
                 cx.notify();
             })
             .ok();
-        }))
+            done.send(Some(result)).ok();
+        });
+        self.tail = Some(link.shared());
+        answer
     }
 
     pub fn select(&mut self, cell: String, cx: &mut Context<Self>) {
@@ -495,11 +561,6 @@ impl NotebookView {
         if self.running || cells.is_empty() {
             return;
         }
-        let edits = self.pending_edits(cx);
-        for (cell, text) in &edits {
-            self.sent.insert(cell.clone(), text.clone());
-        }
-        let sent = edits.clone();
         self.flush = None;
         self.running = true;
         self.error = None;
@@ -508,13 +569,7 @@ impl NotebookView {
         self.request = Some(request);
         let python = self.python.clone();
         let (tx, mut rx) = unbounded();
-        let task = self.backend.call_trusted(cx, move |host, w| async move {
-            send_edits(&host, &w, &id, edits).await?;
-            let channel = ops::Channel::new(move |event: ops::notebook::NotebookOutputEvent| {
-                tx.unbounded_send(event.cell).ok();
-            });
-            ops::notebook::notebook_execute(&host, &w, id, cells, python, request, channel).await
-        });
+        let flushed = self.enqueue(After::Flush, cx);
         // Outputs stream in: the notebook is read again after each burst of them.
         self._events = Some(cx.spawn_in(window, async move |this, cx| {
             while let Some(cell) = rx.next().await {
@@ -546,15 +601,27 @@ impl NotebookView {
         }));
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
-            let result = task.await;
+            let result = match flushed.await {
+                Ok(Some(Err(e))) => Err(e),
+                _ => {
+                    let Ok(task) = this.update(cx, |this, cx| {
+                        this.backend.call_trusted(cx, move |host, w| async move {
+                            let channel = ops::Channel::new(move |event: ops::notebook::NotebookOutputEvent| {
+                                tx.unbounded_send(event.cell).ok();
+                            });
+                            ops::notebook::notebook_execute(&host, &w, id, cells, python, request, channel).await
+                        })
+                    }) else {
+                        return;
+                    };
+                    task.await
+                }
+            };
             this.update_in(cx, |this, window, cx| {
                 this.running = false;
                 this.request = None;
                 this.queued.clear();
                 this._events = None;
-                if result.is_err() {
-                    this.unsend(&sent);
-                }
                 match result {
                     Ok(snapshot) => {
                         let id = snapshot.id.clone();
@@ -647,22 +714,13 @@ impl NotebookView {
 
     /// Applies a structural `edit` after the pending sources; `select_new` selects the cell it adds.
     fn change(&mut self, edit: NotebookEdit, select_new: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.id() else { return };
-        if self.running {
+        if self.id().is_none() || self.running {
             return;
         }
-        let edits = self.pending_edits(cx);
-        for (cell, text) in &edits {
-            self.sent.insert(cell.clone(), text.clone());
-        }
-        let sent = edits.clone();
         let before: Vec<String> = self.snapshot.iter().flat_map(|s| s.cells.iter().map(|c| c.id.clone())).collect();
-        let task = self.backend.call(cx, move |host, w| async move {
-            let snapshot = send_edits(&host, &w, &id, edits).await?;
-            ops::notebook::notebook_edit(&host, &w, id, snapshot.version, edit).await
-        });
+        let done = self.enqueue(After::Edit(edit), cx);
         cx.spawn_in(window, async move |this, cx| {
-            let result = task.await;
+            let Ok(Some(result)) = done.await else { return };
             this.update_in(cx, |this, window, cx| match result {
                 Ok(snapshot) => {
                     let added = snapshot.cells.iter().find(|c| !before.contains(&c.id)).map(|c| c.id.clone());
@@ -674,11 +732,7 @@ impl NotebookView {
                         }
                     }
                 }
-                Err(e) => {
-                    this.unsend(&sent);
-                    this.error = Some(e.message);
-                    cx.notify();
-                }
+                Err(_) => cx.notify(),
             })
             .ok();
         })
@@ -692,26 +746,16 @@ impl NotebookView {
 
     /// `save`, resolving to whether the file was written.
     pub fn save_task(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Task<bool> {
-        let Some(id) = self.id() else { return Task::ready(false) };
-        let edits = self.pending_edits(cx);
-        for (cell, text) in &edits {
-            self.sent.insert(cell.clone(), text.clone());
+        if self.id().is_none() {
+            return Task::ready(false);
         }
-        let sent = edits.clone();
-        let task = self.backend.call(cx, move |host, w| async move {
-            send_edits(&host, &w, &id, edits).await?;
-            ops::notebook::notebook_save(&host, &w, id).await
-        });
+        let done = self.enqueue(After::Save, cx);
         cx.spawn_in(window, async move |this, cx| {
-            let result = task.await;
+            let Ok(Some(result)) = done.await else { return false };
             let ok = result.is_ok();
             this.update_in(cx, |this, window, cx| match result {
                 Ok(snapshot) => this.apply(snapshot, window, cx),
-                Err(e) => {
-                    this.unsend(&sent);
-                    this.error = Some(e.message);
-                    cx.notify();
-                }
+                Err(_) => cx.notify(),
             })
             .ok();
             ok
@@ -984,6 +1028,12 @@ impl Render for NotebookView {
             .on_action(cx.listener(|this, _: &RunAllCells, window, cx| this.run_all(window, cx)))
             .on_action(cx.listener(|this, _: &InterruptKernel, _, cx| this.interrupt(cx)))
             .on_action(cx.listener(|this, _: &RestartKernel, window, cx| this.restart(window, cx)))
+            .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
+                let focused = this.editors.values().find(|e| e.read(cx).focus_handle(cx).is_focused(window)).cloned();
+                if focused.is_some_and(|e| crate::lsp::cells::accept_on_tab(&e, window, cx)) {
+                    cx.stop_propagation();
+                }
+            }))
             .child(toolbar)
             .children(self.error.clone().map(|e| {
                 div()

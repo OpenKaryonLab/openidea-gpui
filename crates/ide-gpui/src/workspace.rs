@@ -931,6 +931,9 @@ impl Workspace {
                 IntelEvent::Show(tool) => this.show_tool(*tool, cx),
                 IntelEvent::QuickFixes(path, pos) => {
                     this.open_file(path.clone(), Some(*pos), window, cx);
+                    if crate::notebook::cell_target(path).is_some() {
+                        return;
+                    }
                     let pos = *pos;
                     this.when_synced(path.clone(), window, cx, move |view, window, cx| {
                         view.update(cx, |v, cx| {
@@ -2717,10 +2720,13 @@ impl Workspace {
                 // The tab opens on the next frame and takes the focus; the caret follows once it has.
                 cx.background_executor().timer(Duration::from_millis(50)).await;
                 let revealed = this.update_in(cx, |this, window, cx| {
-                    this.notebook_pending.is_none()
-                        && this
-                            .notebook_at(&notebook, cx)
-                            .is_some_and(|v| v.update(cx, |v, cx| v.reveal(&cell, pos, window, cx)))
+                    let Some(view) = this.notebook_at(&notebook, cx).filter(|_| this.notebook_pending.is_none()) else {
+                        return false;
+                    };
+                    let key = crate::notebook::tab_key(&view.read(cx).path);
+                    // Another tab came to the front meanwhile: the caret is not wanted any more.
+                    this.editors.read(cx).front_extra().as_ref() != Some(&key)
+                        || view.update(cx, |v, cx| v.reveal(&cell, pos, window, cx))
                 });
                 if revealed.unwrap_or(true) {
                     return;

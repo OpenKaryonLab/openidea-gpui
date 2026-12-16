@@ -3,17 +3,19 @@
 
 Every request and notification is appended to $FAKE_LS_LOG as `method <json params>`.
 Rules: `def NAME(PARAM: int)` in a cell and `NAME("text")` in a later cell is reported at the argument;
-completion offers `add_one` and `total` (resolve adds an import edit on the first line); hover answers
+completion offers `add_one` and `total`, and a second `add_one` when the cell says `twin` (resolve adds an import edit on the first line, from `other` for the twin; with `slow` in the cell it answers late); hover answers
 `hover of WORD`; definition leads to the cell that defines the word. A closed notebook's diagnostics are not cleared.
 """
 import json
 import os
 import re
 import sys
+import time
 
 docs = {}
 order = []
 published = set()
+slow = [False]
 log = open(os.environ["FAKE_LS_LOG"], "a", buffering=1) if os.environ.get("FAKE_LS_LOG") else None
 
 
@@ -109,12 +111,20 @@ def handle(req):
             docs.pop(d["uri"], None)
         order[:] = []
     elif method == "textDocument/completion":
-        reply(req, {"isIncomplete": False, "items": [
+        text = docs[params["textDocument"]["uri"]]
+        slow[0] = "slow" in text
+        items = [
             {"label": "add_one", "kind": 3, "detail": "(n: int) -> int", "sortText": "1", "data": "add_one"},
-            {"label": "total", "kind": 6, "sortText": "2"}]})
+            {"label": "total", "kind": 6, "sortText": "2"}]
+        if "twin" in text:
+            items.append({"label": "add_one", "kind": 3, "detail": "(n: int) -> int", "sortText": "1b", "data": "twin"})
+        reply(req, {"isIncomplete": False, "items": items})
     elif method == "completionItem/resolve":
+        if slow[0]:
+            time.sleep(0.8)
+        module = "other" if params.get("data") == "twin" else "helpers"
         params["documentation"] = {"kind": "markdown", "value": "docs of " + params["label"]}
-        params["additionalTextEdits"] = [{"range": span(0, 0, 0), "newText": "from helpers import " + params["label"] + "\n"}]
+        params["additionalTextEdits"] = [{"range": span(0, 0, 0), "newText": "from " + module + " import " + params["label"] + "\n"}]
         reply(req, params)
     elif method == "textDocument/hover":
         word = word_at(params["textDocument"]["uri"], params["position"])

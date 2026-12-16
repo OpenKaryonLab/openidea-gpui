@@ -489,3 +489,204 @@ fn without_a_server_a_notebook_edits_moves_and_saves_as_before(cx: &mut TestAppC
     assert_eq!(saved["cells"][1]["source"], serde_json::json!(["add_one(2)a"]));
     assert!(view.read_with(&rig.cx, |v, _| v.error.is_none()));
 }
+
+type Cell = Entity<gpui_kit::component::input::EditorState>;
+
+/// Replaces the text of `cell` and puts the caret at its end.
+fn set_text(view: &Entity<NotebookView>, cell: &str, text: &str, rig: &mut Rig) -> Cell {
+    let editor = view.read_with(&rig.cx, |v, _| v.editor(cell).cloned()).unwrap();
+    rig.cx.update(|window, cx| {
+        editor.update(cx, |e, cx| {
+            e.set_value(text.to_owned(), window, cx);
+            let end = e.text().len();
+            e.set_selected_range(end..end, cx);
+            e.focus(window, cx);
+        })
+    });
+    editor
+}
+
+fn show_docs(rig: &Rig) {
+    let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    for (key, value) in [("editor.completion.showDocumentation", "true"), ("editor.completion.documentationDelay", "0")]
+    {
+        let scope = ide_workspace::settings::SettingsScope::Global;
+        ide_host::ops::project::settings_set(&backend.host, &backend.window, scope, key.into(), value.into()).unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn typing_during_a_send_keeps_completion_working_afterwards(cx: &mut TestAppContext) {
+    let (mut rig, _, view) = typed_rig(cx);
+    advance(&mut rig, "the server", |cx| !squiggles(&view, "two", cx).is_empty());
+    let three = set_text(&view, "three", "a", &mut rig);
+    rig.cx.simulate_keystrokes("d");
+    // The send of the first keystroke is in flight when the next one comes.
+    rig.cx.executor().advance_clock(Duration::from_millis(450));
+    rig.cx.simulate_keystrokes("d");
+    advance(&mut rig, "the menu", |cx| three.read_with(cx, |e, _| e.completion_menu_state().items.len() == 1));
+    assert_eq!(three.read_with(&rig.cx, |e, _| e.value()), "add");
+    advance(&mut rig, "the host to hold it", |cx| {
+        view.read_with(cx, |v, _| v.snapshot.as_ref().unwrap().cells[3].source == "add")
+    });
+}
+
+#[gpui_kit::test]
+fn text_typed_right_before_save_reaches_the_host_and_the_file(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("sums.ipynb", NOTEBOOK.as_bytes())]);
+    let (path, view) = open_notebook(&mut rig, "sums.ipynb");
+    set_text(&view, "sum", "x = 1", &mut rig);
+    rig.cx.executor().advance_clock(Duration::from_millis(450));
+    set_text(&view, "sum", "x = 2", &mut rig);
+    rig.cx.update(|window, cx| view.update(cx, |v, cx| v.save(window, cx)));
+    advance(&mut rig, "the save", |cx| view.read_with(cx, |v, cx| !v.is_dirty(cx)));
+    let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(saved["cells"][1]["source"], serde_json::json!(["x = 2"]));
+    assert!(view.read_with(&rig.cx, |v, _| v.error.is_none()), "no version conflict");
+}
+
+#[gpui_kit::test]
+fn a_run_sends_the_text_typed_before_it_even_when_the_kernel_is_refused(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("sums.ipynb", NOTEBOOK.as_bytes())]);
+    let (_, view) = open_notebook(&mut rig, "sums.ipynb");
+    set_text(&view, "sum", "x = 3", &mut rig);
+    rig.cx.update(|window, cx| view.update(cx, |v, cx| v.run(vec!["sum".into()], window, cx)));
+    advance(&mut rig, "the rejection", |cx| view.read_with(cx, |v, _| !v.running && v.error.is_some()));
+    let held = view.read_with(&rig.cx, |v, _| v.snapshot.as_ref().unwrap().cells[1].source.clone());
+    assert_eq!(held, "x = 3", "the host got the text before the run was asked for");
+}
+
+#[gpui_kit::test]
+fn a_failed_send_answers_no_once(cx: &mut TestAppContext) {
+    let (mut rig, _, view) = typed_rig(cx);
+    advance(&mut rig, "the server", |cx| !squiggles(&view, "two", cx).is_empty());
+    // The host loses the cell behind the view's back: sending its text fails.
+    let (id, version) = view.read_with(&rig.cx, |v, _| (v.id().unwrap(), v.snapshot.as_ref().unwrap().version));
+    let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    let edit = ide_notebook::NotebookEdit::DeleteCell { cell: "three".into() };
+    let deleted = std::rc::Rc::new(std::cell::Cell::new(false));
+    rig.cx.update(|_, cx| {
+        let task = backend.call(cx, move |host, w| async move {
+            ide_host::ops::notebook::notebook_edit(&host, &w, id, version, edit).await.map(|_| ())
+        });
+        let deleted = deleted.clone();
+        cx.spawn(async move |_| {
+            task.await.unwrap();
+            deleted.set(true);
+        })
+        .detach();
+    });
+    advance(&mut rig, "the deletion", |_| deleted.get());
+    let three = set_text(&view, "three", "zz", &mut rig);
+    let len = three.read_with(&rig.cx, |e, _| e.text().len());
+    let answer = std::rc::Rc::new(std::cell::RefCell::new(None));
+    rig.cx.update(|_, cx| {
+        let task = view.update(cx, |v, cx| v.hold("three", Some(len), cx));
+        let answer = answer.clone();
+        cx.spawn(async move |_| *answer.borrow_mut() = Some(task.await)).detach();
+    });
+    advance(&mut rig, "the answer", |_| answer.borrow().is_some());
+    assert_eq!(answer.borrow().clone().unwrap(), None);
+    assert!(view.read_with(&rig.cx, |v, _| v.error.is_some()));
+    let asked = rig.asked("notebookDocument/didChange");
+    rig.cx.executor().advance_clock(Duration::from_secs(2));
+    rig.cx.run_until_parked();
+    assert_eq!(rig.asked("notebookDocument/didChange"), asked, "nothing is retried on its own");
+}
+
+#[gpui_kit::test]
+fn an_accepted_call_puts_the_caret_inside_the_parentheses(cx: &mut TestAppContext) {
+    let (mut rig, _, view) = typed_rig(cx);
+    advance(&mut rig, "the server", |cx| !squiggles(&view, "two", cx).is_empty());
+    show_docs(&rig);
+    let three = set_text(&view, "three", "ad", &mut rig);
+    rig.cx.simulate_keystrokes("d");
+    advance(&mut rig, "the resolve", |cx| {
+        three.read_with(cx, |e, _| {
+            e.completion_menu_state()
+                .items
+                .first()
+                .is_some_and(|i| format!("{:?}", i.documentation).contains("docs of"))
+        })
+    });
+    rig.cx.simulate_keystrokes("enter");
+    advance(&mut rig, "the import", |cx| {
+        three.read_with(cx, |e, _| e.value() == "from helpers import add_one\nadd_one()")
+    });
+    let caret = three.read_with(&rig.cx, |e, _| (e.selected_range(), e.value().len()));
+    assert_eq!(caret.0, caret.1 - 1..caret.1 - 1, "between the parentheses");
+}
+
+#[gpui_kit::test]
+fn the_import_of_the_item_accepted_is_applied_when_two_have_one_label(cx: &mut TestAppContext) {
+    let (mut rig, _, view) = typed_rig(cx);
+    advance(&mut rig, "the server", |cx| !squiggles(&view, "two", cx).is_empty());
+    show_docs(&rig);
+    let three = set_text(&view, "three", "twin\nad", &mut rig);
+    rig.cx.simulate_keystrokes("d");
+    advance(&mut rig, "both items", |cx| three.read_with(cx, |e, _| e.completion_menu_state().items.len() == 2));
+    rig.cx.simulate_keystrokes("down");
+    advance(&mut rig, "the resolve of the second", |cx| {
+        three
+            .read_with(cx, |e, _| format!("{:?}", e.completion_menu_state().items[1].documentation).contains("docs of"))
+    });
+    rig.cx.simulate_keystrokes("enter");
+    advance(&mut rig, "the import", |cx| {
+        three.read_with(cx, |e, _| e.value() == "from other import add_one\ntwin\nadd_one()")
+    });
+}
+
+#[gpui_kit::test]
+fn enter_before_the_resolve_answers_still_adds_the_import(cx: &mut TestAppContext) {
+    let (mut rig, _, view) = typed_rig(cx);
+    advance(&mut rig, "the server", |cx| !squiggles(&view, "two", cx).is_empty());
+    let three = set_text(&view, "three", "slow\na", &mut rig);
+    rig.cx.simulate_keystrokes("d");
+    advance(&mut rig, "the menu", |cx| three.read_with(cx, |e, _| e.completion_menu_state().items.len() == 1));
+    rig.cx.simulate_keystrokes("enter");
+    assert_eq!(three.read_with(&rig.cx, |e, _| e.value()), "slow\nadd_one()", "accepted before the resolve");
+    advance(&mut rig, "the late import", |cx| {
+        three.read_with(cx, |e, _| e.value() == "from helpers import add_one\nslow\nadd_one()")
+    });
+}
+
+#[gpui_kit::test]
+fn a_new_line_after_a_colon_indents_by_four_and_squiggles_follow_typing(cx: &mut TestAppContext) {
+    let (mut rig, _, view) = typed_rig(cx);
+    advance(&mut rig, "the diagnostic in cell two", |cx| !squiggles(&view, "two", cx).is_empty());
+    let one = set_text(&view, "one", "def f():", &mut rig);
+    rig.cx.simulate_keystrokes("enter");
+    assert_eq!(one.read_with(&rig.cx, |e, _| e.value()), "def f():\n    ");
+
+    let two = view.read_with(&rig.cx, |v, _| v.editor("two").cloned()).unwrap();
+    rig.cx.update(|window, cx| {
+        two.update(cx, |e, cx| {
+            e.set_selected_range(0..0, cx);
+            e.focus(window, cx);
+        })
+    });
+    rig.cx.simulate_keystrokes("#");
+    assert_eq!(squiggles(&view, "two", &rig.cx), [9..12], "the squiggle moved with the text");
+}
+
+const ASTRAL: &str = r##"{
+ "cells": [
+  {"cell_type": "code", "execution_count": null, "id": "u", "metadata": {}, "outputs": [], "source": ["s = \"😀😀\" + y"]}
+ ],
+ "metadata": {"kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"}},
+ "nbformat": 4,
+ "nbformat_minor": 5
+}
+"##;
+
+#[gpui_kit::test]
+fn a_problem_in_a_cell_opens_at_its_utf16_column(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("astral.ipynb", ASTRAL.as_bytes())]);
+    let (path, view) = open_notebook(&mut rig, "astral.ipynb");
+    let source = "s = \"😀😀\" + y";
+    let col = source[..source.find('y').unwrap()].encode_utf16().count() as u32;
+    let target = PathBuf::from(ide_lsp::cell_uri(&path, "u"));
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(target, Some(Pos::new(0, col)), window, cx)));
+    let editor = view.read_with(&rig.cx, |v, _| v.editor("u").cloned()).unwrap();
+    advance(&mut rig, "the caret", |cx| editor.read_with(cx, |e, _| e.cursor() == source.find('y').unwrap()));
+}
