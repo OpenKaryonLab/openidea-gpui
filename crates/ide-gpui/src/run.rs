@@ -1222,6 +1222,9 @@ impl Run {
         if let Some(why) = runtypes::unavailable(config, debug, cfg!(windows), has_sh) {
             return Err(why.to_owned());
         }
+        if let Some(why) = runtypes::missing_kotlin_compiler(config, &root) {
+            return Err(why);
+        }
         if config.kind == "compound" {
             for id in &config.extras.compound {
                 let member = self.configs.iter().find(|c| &c.id == id);
@@ -2621,7 +2624,7 @@ pub fn config_icon(kind: &str, is_test: bool) -> &'static str {
         "dart" => "file-dart",
         "elixir" => "file-elixir",
         "scala-cli" | "sbt" => "file-scala",
-        "kotlinc" => "file-kotlin",
+        "kotlinc" | "kotlin-file" => "file-kotlin",
         "kotlin" => "file-kotlin-script",
         "zig" | "zig-application" => "file-zig",
         "native" => "file-binary",

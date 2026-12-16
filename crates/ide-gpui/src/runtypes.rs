@@ -1442,15 +1442,19 @@ pub fn android_display(q: &Params) -> String {
     )
 }
 
-/// The binary a C/C++ Single File configuration compiles `file` into, in the run cache (web: `compiled`).
-pub fn cc_output(file: &str) -> String {
+/// A file of the run cache named after `file` and its path's hash, so equal names in two folders do not meet.
+fn compiled(file: &str, ext: &str) -> String {
     use std::hash::{Hash as _, Hasher as _};
     let stem = std::path::Path::new(file).file_stem().map_or("main".into(), |s| s.to_string_lossy());
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     file.hash(&mut hasher);
-    let ext = if cfg!(windows) { ".exe" } else { "" };
     let name = format!("{stem}-{:08x}{ext}", hasher.finish() as u32);
     ide_sdk::locate::compile_dir().join(name).to_string_lossy().into_owned()
+}
+
+/// The binary a C/C++ Single File configuration compiles `file` into, in the run cache (web: `compiled`).
+pub fn cc_output(file: &str) -> String {
+    compiled(file, if cfg!(windows) { ".exe" } else { "" })
 }
 
 /// The shell line that compiles a C/C++ Single File configuration: its before launch step.
@@ -1466,19 +1470,75 @@ fn cc_line(q: &Params, windows: bool) -> String {
         "" => "c++",
         compiler => compiler,
     };
-    let dir = ide_sdk::locate::compile_dir().to_string_lossy().into_owned();
     let words = [
         vec![compiler.to_owned(), "-g".to_owned()],
         words(q, "flags"),
         vec!["-o".to_owned(), cc_output(file), file.to_owned()],
     ]
     .concat();
+    compile_line(&words, windows)
+}
+
+/// `words` as the line that creates the run cache folder and then runs them, for `sh` or for `cmd`.
+fn compile_line(words: &[String], windows: bool) -> String {
+    let dir = ide_sdk::locate::compile_dir().to_string_lossy().into_owned();
     if windows {
         let (compiler, args) = words.split_first().expect("the compiler");
         let words: Vec<String> = std::iter::once(cmd_path(compiler)).chain(args.iter().map(|w| cmd_arg(w))).collect();
         return format!("(if not exist {0} mkdir {0}) && {1}", cmd_path(&dir), words.join(" "));
     }
-    format!("mkdir -p {} && {}", join_args(&[dir]), join_args(&words))
+    format!("mkdir -p {} && {}", join_args(&[dir]), join_args(words))
+}
+
+/// The jar a Kotlin File configuration compiles the `.kt` file `file` into, in the run cache.
+fn kotlin_jar(file: &str) -> String {
+    compiled(file, ".jar")
+}
+
+fn kotlin_compiler(q: &Params) -> &str {
+    Some(p(q, "compiler").trim()).filter(|c| !c.is_empty()).unwrap_or("kotlinc")
+}
+
+/// The compile step of a Kotlin File configuration: none for a `.kts` script, which `kotlinc -script` runs.
+fn kotlin_line(q: &Params, windows: bool) -> Option<String> {
+    let file = p(q, "file").trim();
+    if file.ends_with(".kts") {
+        return None;
+    }
+    let words = [kotlin_compiler(q), file, "-include-runtime", "-d", &kotlin_jar(file)].map(str::to_owned);
+    Some(compile_line(&words, windows))
+}
+
+/// The before launch step of a configuration of type `id` with `q`, as `windows` runs it.
+fn build_step(id: &str, q: &Params, windows: bool) -> Option<String> {
+    match id {
+        "cc" => Some(cc_line(q, windows)),
+        "kotlin-file" => kotlin_line(q, windows),
+        _ => None,
+    }
+}
+
+/// Why a Kotlin File run of `config` cannot start: the compiler is on no path the run searches (a path to it that
+/// exists counts). `root` is the project folder.
+pub fn missing_kotlin_compiler(config: &RunConfig, root: &std::path::Path) -> Option<String> {
+    if config.kind != "kotlin-file" || config.extras.target.is_some() {
+        return None;
+    }
+    let compiler = kotlin_compiler(&config.extras.params);
+    let dir = config.cwd.as_deref().map_or_else(|| root.to_path_buf(), |d| root.join(d));
+    let found = if compiler.contains(['/', '\\']) {
+        dir.join(compiler).is_file()
+    } else {
+        ide_core::process::find_executable(compiler, &ide_run::wrap::search_path_in(config, &dir)).is_some()
+    };
+    let install =
+        if cfg!(windows) { "`scoop install kotlin`" } else { "`brew install kotlin` or `sdk install kotlin`" };
+    (!found).then(|| {
+        format!(
+            "Kotlin File needs the Kotlin compiler: '{compiler}' was not found. Install it (for example {install}) \
+             or set Kotlin compiler in the run configuration."
+        )
+    })
 }
 
 /// The compile step a C/C++ Single File configuration runs for its saved `target`. On Windows a step saved before
@@ -1542,6 +1602,32 @@ static CC: Type = Type {
         f("programArgs", "Program arguments"),
     ],
     line: |q| line(cc_output(p(q, "file").trim()), words(q, "programArgs")),
+    // Only the IDE makes these, always with their params.
+    from: |_| None,
+};
+
+static KOTLIN_FILE: Type = Type {
+    id: "kotlin-file",
+    label: "Kotlin File",
+    owns_cwd: false,
+    defaults: &[],
+    fields: &[
+        req("file", "Source file"),
+        Field { visible: |q| p(q, "file").trim().ends_with(".kt"), ..f("mainClass", "Main class") },
+        f("compiler", "Kotlin compiler"),
+        f("programArgs", "Program arguments"),
+    ],
+    line: |q| {
+        let file = p(q, "file").trim();
+        let args = words(q, "programArgs");
+        if file.ends_with(".kts") {
+            let separator = if args.is_empty() { vec![] } else { vec!["--".to_owned()] };
+            let head = vec!["-script".to_owned(), file.to_owned()];
+            return line(kotlin_compiler(q), [head, separator, args].concat());
+        }
+        let head = vec!["-cp".to_owned(), kotlin_jar(file), p(q, "mainClass").trim().to_owned()];
+        line("java", [head, args].concat())
+    },
     // Only the IDE makes these, always with their params.
     from: |_| None,
 };
@@ -1690,7 +1776,7 @@ static XCODE: Type = Type {
     },
 };
 
-pub static TYPES: [&Type; 25 + cfg!(target_os = "macos") as usize] = [
+pub static TYPES: [&Type; 26 + cfg!(target_os = "macos") as usize] = [
     #[cfg(target_os = "macos")]
     &XCODE,
     &SHELL,
@@ -1712,6 +1798,7 @@ pub static TYPES: [&Type; 25 + cfg!(target_os = "macos") as usize] = [
     &ANDROID,
     &FLUTTER,
     &CC,
+    &KOTLIN_FILE,
     &CMAKE_APPLICATION,
     &MESON_APPLICATION,
     &MAKE,
@@ -1760,16 +1847,16 @@ impl Type {
     /// `config` with `params` and the command line they produce.
     pub fn apply(&self, mut config: RunConfig, params: Params) -> RunConfig {
         let line = (self.line)(&params);
-        if self.id == "cc" {
+        if matches!(self.id, "cc" | "kotlin-file") {
             // The compile step follows the file, compiler and flags.
-            let old = cc_build_line(&config.extras.params);
+            let old = build_step(self.id, &config.extras.params, cfg!(windows));
             // A Windows configuration saved before its line was cmd's has the `sh` one.
-            let saved = cc_line(&config.extras.params, false);
+            let saved = build_step(self.id, &config.extras.params, false);
             let steps = &mut config.extras.before_launch;
-            steps.retain(|t| !(t.kind == "command" && (t.target == old || t.target == saved)));
-            let build =
-                ide_run::BeforeLaunchTask { kind: "command".into(), target: cc_build_line(&params), project_dir: None };
-            steps.insert(0, build);
+            steps.retain(|t| !(t.kind == "command" && [&old, &saved].iter().any(|s| s.as_deref() == Some(&t.target))));
+            if let Some(target) = build_step(self.id, &params, cfg!(windows)) {
+                steps.insert(0, ide_run::BeforeLaunchTask { kind: "command".into(), target, project_dir: None });
+            }
         }
         let new_main = (self.id == "application").then(|| main_class(&line.args).cloned());
         if let Some(main) = new_main {
@@ -1964,6 +2051,55 @@ mod tests {
         assert_eq!(cc.extras.before_launch.len(), 1, "the compile step was replaced");
         assert!(cc.extras.before_launch[0].target.contains("-O2"));
         assert_eq!(CC.apply(saved, faster).extras.before_launch, cc.extras.before_launch, "a step saved as sh's");
+    }
+
+    #[test]
+    fn a_kotlin_file_compiles_a_kt_and_runs_a_kts_with_its_arguments() {
+        let q = |file: &str, args: &str| -> Params {
+            [("file", file), ("mainClass", "app.HelloKt"), ("compiler", "kc"), ("programArgs", args)]
+                .iter()
+                .map(|(k, v)| ((*k).into(), (*v).into()))
+                .collect()
+        };
+        let kt = KOTLIN_FILE.apply(config("kotlin-file", "", &[]), q("/p q/Hello.kt", "a 'b c'"));
+        let jar = kotlin_jar("/p q/Hello.kt");
+        assert_eq!(
+            (kt.command.as_str(), kt.args.clone()),
+            ("java", vec!["-cp".into(), jar.clone(), "app.HelloKt".into(), "a".into(), "b c".into()])
+        );
+        assert!(jar.ends_with(".jar") && jar.contains("Hello-"));
+        let step = &kt.extras.before_launch[0].target;
+        assert!(step.ends_with(&format!("kc \"/p q/Hello.kt\" -include-runtime -d {jar}")) || cfg!(windows), "{step}");
+
+        let kts = KOTLIN_FILE.apply(kt, q("/p q/run.kts", "a 'b c'"));
+        assert_eq!(
+            (kts.command.as_str(), kts.args.as_slice()),
+            ("kc", &["-script", "/p q/run.kts", "--", "a", "b c"].map(String::from)[..])
+        );
+        assert!(kts.extras.before_launch.is_empty(), "the compile step of the .kt file is gone");
+        let bare = KOTLIN_FILE.apply(kts, q("/p/run.kts", ""));
+        assert_eq!(bare.args, ["-script", "/p/run.kts"]);
+    }
+
+    #[test]
+    fn a_missing_kotlin_compiler_is_reported_with_what_to_do() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = config("kotlin-file", "", &[]);
+        c.env.insert("PATH".into(), dir.path().to_string_lossy().into_owned());
+        c.extras.params = [("file".to_owned(), "/p/a.kts".to_owned())].into();
+        let why = missing_kotlin_compiler(&c, dir.path()).unwrap();
+        assert!(
+            why.contains("'kotlinc' was not found") && why.contains("Kotlin compiler in the run configuration"),
+            "{why}"
+        );
+        let tool = dir.path().join(if cfg!(windows) { "kotlinc.exe" } else { "kotlinc" });
+        std::fs::write(&tool, "").unwrap();
+        assert_eq!(missing_kotlin_compiler(&c, dir.path()), None);
+        std::fs::remove_file(&tool).unwrap();
+        c.extras.params.insert("compiler".into(), tool.to_string_lossy().into_owned());
+        assert!(missing_kotlin_compiler(&c, dir.path()).is_some());
+        std::fs::write(&tool, "").unwrap();
+        assert_eq!(missing_kotlin_compiler(&c, dir.path()), None);
     }
 
     #[test]

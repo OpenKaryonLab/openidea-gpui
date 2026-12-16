@@ -2509,7 +2509,7 @@ pub fn apply_to_run_configs_in(configs: &mut [RunConfig], root: &Path, fallback:
                 }
             }
             // JAR Application's default JRE is the project JDK; a chosen JRE is an absolute `java`.
-            "jar-application" => {
+            "jar-application" | "kotlin-file" => {
                 if let Some(jdk) = &jdk
                     && c.command == "java"
                 {

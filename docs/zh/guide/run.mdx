@@ -42,7 +42,8 @@ description: "创建、编辑和启动运行配置，从装订区运行代码，
   <Step title="点击装订区图标">
     Rust、Go、Java、Kotlin、Scala、Groovy、JavaScript / TypeScript、Python、PHP、Ruby、C# 和 C / C++ 中的 `main`
     函数、测试和测试类旁边会出现 ▶ 图标，`package.json` 的 `scripts` 条目旁也有。点击后可以选 **运行 '…'**、**调试
-    '…'**、其他执行器（如覆盖率、性能分析）或 **修改运行配置…**。
+    '…'**、其他执行器（如覆盖率、性能分析）或 **修改运行配置…**。不属于 Gradle 或 Maven 构建的 Kotlin `.kt` / `.kts`
+    文件会用 `PATH` 中的 `kotlinc` 运行：jar 写入运行缓存而不是项目，构建脚本（`*.gradle.kts`）不会被运行。
   </Step>
   <Step title="或者运行上下文">
     **运行 › 运行上下文配置**
