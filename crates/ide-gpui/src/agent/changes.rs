@@ -208,7 +208,11 @@ impl AgentPanel {
             AgentChangesView::SinceStart => "when the task started",
             AgentChangesView::Group => "in the last commit",
         };
-        let files = if count == 1 { "1 file goes".to_owned() } else { format!("{count} files go") };
+        let files = if count == 1 {
+            crate::locale::text("1 file goes").to_string()
+        } else {
+            crate::locale::message("{count} files go", "count", &count.to_string())
+        };
         let panel = cx.entity();
         let run = move |_: Option<String>, _: &mut Window, cx: &mut App| {
             panel.update(cx, |this, cx| {
@@ -220,7 +224,14 @@ impl AgentPanel {
         };
         let prompt = Prompt {
             title: "Roll Back Changes".into(),
-            body: format!("{files} back to how {} {since}.", if count == 1 { "it was" } else { "they were" }),
+            body: crate::locale::messages(
+                if count == 1 {
+                    "{files} back to how it was {since}."
+                } else {
+                    "{files} back to how they were {since}."
+                },
+                &[("files", &files), ("since", &crate::locale::text(since))],
+            ),
             input: None,
             choices: vec![Choice::new("Roll Back", run).danger().primary(), Choice::cancel()],
         };

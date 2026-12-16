@@ -169,10 +169,13 @@ pub fn message_problems(text: &str, c: &ide_core::workflow_settings::CommitSetti
     let Some(subject) = lines.first() else { return found };
     let len = |l: &str| l.encode_utf16().count();
     if c.limit_subject && c.subject_limit > 0 && len(subject) > c.subject_limit as usize {
-        found.push(format!("Subject is {} characters long; the limit is {}", len(subject), c.subject_limit));
+        found.push(crate::locale::messages(
+            "Subject is {length} characters long; the limit is {limit}",
+            &[("length", &len(subject).to_string()), ("limit", &c.subject_limit.to_string())],
+        ));
     }
     if c.blank_line_after_subject && lines.get(1).is_some_and(|l| !l.trim().is_empty()) {
-        found.push("Leave a blank line between the subject and the body".to_owned());
+        found.push(crate::locale::text("Leave a blank line between the subject and the body").to_string());
     }
     if c.limit_body && c.body_limit > 0 {
         let long: Vec<usize> = lines
@@ -184,15 +187,25 @@ pub fn message_problems(text: &str, c: &ide_core::workflow_settings::CommitSetti
             .collect();
         match long.as_slice() {
             [] => {}
-            [one] => found.push(format!("Line {one} is longer than {} characters", c.body_limit)),
-            more => found.push(format!("{} body lines are longer than {} characters", more.len(), c.body_limit)),
+            [one] => found.push(crate::locale::messages(
+                "Line {line} is longer than {limit} characters",
+                &[("line", &one.to_string()), ("limit", &c.body_limit.to_string())],
+            )),
+            more => found.push(crate::locale::messages(
+                "{count} body lines are longer than {limit} characters",
+                &[("count", &more.len().to_string()), ("limit", &c.body_limit.to_string())],
+            )),
         }
     }
     found
 }
 
 fn file_count(n: usize) -> String {
-    if n == 1 { "1 file".into() } else { format!("{n} files") }
+    if n == 1 {
+        crate::locale::text("1 file").to_string()
+    } else {
+        crate::locale::message("{n} files", "n", &n.to_string())
+    }
 }
 
 mod cmd {
@@ -287,8 +300,8 @@ impl CommitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let message = cx.new(|cx| TextareaState::new(window, cx).placeholder("Commit message"));
-        let author = cx.new(|cx| InputState::new(window, cx).placeholder("Author: Name <email>"));
+        let message = cx.new(|cx| TextareaState::new(window, cx).placeholder(crate::locale::text("Commit message")));
+        let author = cx.new(|cx| InputState::new(window, cx).placeholder(crate::locale::text("Author: Name <email>")));
         let backend = git.read(cx).backend().clone();
         let sign_off = Self::sign_off_default(&backend);
         let agent_button = Self::agent_button_shown(&backend);
@@ -409,16 +422,24 @@ impl CommitPanel {
             .items_center()
             .gap_1()
             .px_2()
-            .child(tab("commit-tab-commit", "Commit".into(), CommitTab::Commit, cx))
+            .child(tab("commit-tab-commit", crate::locale::text("Commit").to_string(), CommitTab::Commit, cx))
             .child(tab(
                 "commit-tab-shelf",
-                if shelves > 0 { format!("Shelf {shelves}") } else { "Shelf".into() },
+                if shelves > 0 {
+                    crate::locale::message("Shelf {count}", "count", &shelves.to_string())
+                } else {
+                    crate::locale::text("Shelf").to_string()
+                },
                 CommitTab::Shelf,
                 cx,
             ))
             .child(tab(
                 "commit-tab-stash",
-                if stashes > 0 { format!("Stash {stashes}") } else { "Stash".into() },
+                if stashes > 0 {
+                    crate::locale::message("Stash {count}", "count", &stashes.to_string())
+                } else {
+                    crate::locale::text("Stash").to_string()
+                },
                 CommitTab::Stash,
                 cx,
             ))
@@ -584,12 +605,14 @@ impl CommitPanel {
                     }
                     Ok(_) => (
                         crate::prompt::Level::Info,
-                        "Commit message not replaced: the message was edited meanwhile".to_owned(),
+                        crate::locale::text("Commit message not replaced: the message was edited meanwhile")
+                            .to_string(),
                     ),
                     Err(e) if e.kind == ide_core::error::ErrorKind::Cancelled => return cx.notify(),
-                    Err(e) => {
-                        (crate::prompt::Level::Error, format!("Couldn't generate the commit message: {}", e.message))
-                    }
+                    Err(e) => (
+                        crate::prompt::Level::Error,
+                        crate::locale::message("Couldn't generate the commit message: {error}", "error", &e.message),
+                    ),
                 };
                 if let Some(ws) = this.workspace.upgrade() {
                     ws.update(cx, |w, cx| w.notify(level, text, cx));
@@ -696,7 +719,8 @@ impl CommitPanel {
         }
         if let Some(busy) = self.git.read(cx).busy.clone() {
             if let Ok(overlay) = self.workspace.read_with(cx, |w, _| w.overlay().clone()) {
-                let text = format!("{busy} Try again when it finishes.");
+                let text =
+                    crate::locale::message("{busy} Try again when it finishes.", "busy", &crate::locale::text(&busy));
                 overlay.update(cx, |o, cx| o.notify(crate::prompt::Level::Warning, text, cx));
             }
             return;
@@ -1041,8 +1065,13 @@ impl CommitPanel {
         let git = self.git.read(cx);
         let status = |path: &PathBuf| git.changes.iter().find(|c| c.path.0 == *path);
         let (label, hint, tone, sel) = match &row.item {
-            Item::List { name, active, .. } => {
-                let text = format!("{name}{}", if *active { " (active)" } else { "" });
+            Item::List { id, name, active } => {
+                let shown = if id == UNVERSIONED || id == "staged" || id == "unstaged" {
+                    crate::locale::text(name).to_string()
+                } else {
+                    name.clone()
+                };
+                let text = if *active { crate::locale::message("{name} (active)", "name", &shown) } else { shown };
                 (text, file_count(row.files.len()), p.fg_strong, format!("commit-group-{name}"))
             }
             Item::Dir { name } => (name.clone(), file_count(row.files.len()), p.fg, format!("commit-dir-{name}")),
@@ -1067,7 +1096,11 @@ impl CommitPanel {
                 };
                 let mut hint = dir.map(|d| d.display().to_string()).unwrap_or_default();
                 if git.is_submodule(path) {
-                    hint = if hint.is_empty() { "submodule".into() } else { format!("{hint} \u{b7} submodule") };
+                    hint = if hint.is_empty() {
+                        crate::locale::text("submodule").to_string()
+                    } else {
+                        crate::locale::message("{hint} \u{b7} submodule", "hint", &hint)
+                    };
                 } else if let Some(repo) = git.repository_of(path) {
                     hint = if hint.is_empty() { repo } else { format!("{repo}/{hint}") };
                 }
@@ -1226,13 +1259,16 @@ impl CommitPanel {
         let git = self.git.read(cx);
         let conflicts = git.changes.iter().filter(|c| c.unstaged == Some(ChangeKind::Conflicted)).count();
         let text = match git.branch_name() {
-            Some(b) => format!("Merging into '{b}'"),
-            None => "Merging".to_owned(),
+            Some(b) => crate::locale::message("Merging into '{branch}'", "branch", b),
+            None => crate::locale::text("Merging").to_string(),
         };
         let text = if conflicts > 0 {
-            format!("{text} \u{b7} {conflicts} conflicts")
+            crate::locale::messages(
+                "{text} \u{b7} {count} conflicts",
+                &[("text", &text), ("count", &conflicts.to_string())],
+            )
         } else {
-            format!("{text} \u{b7} commit to conclude")
+            crate::locale::message("{text} \u{b7} commit to conclude", "text", &text)
         };
         div()
             .id("commit-merge-banner")
@@ -1249,7 +1285,7 @@ impl CommitPanel {
             .text_size(metrics::fs_small())
             .child(div().flex_1().min_w_0().truncate().child(text))
             .child(div().debug_selector(|| "commit-abort-merge".to_owned()).child(
-                Button::new("commit-abort-merge").ghost().small().label("Abort Merge").on_click(
+                Button::new("commit-abort-merge").ghost().small().label(crate::locale::text("Abort Merge")).on_click(
                     cx.listener(|this, _, window, cx| this.git.update(cx, |g, cx| g.abort_merge(window, cx))),
                 ),
             ))
@@ -1261,20 +1297,23 @@ impl CommitPanel {
         let git = self.git.read(cx);
         let conflicts = git.changes.iter().filter(|c| c.unstaged == Some(ChangeKind::Conflicted)).count();
         let text = match git.branch_name() {
-            Some(b) => format!("Rebasing '{b}'"),
-            None => "Rebasing".to_owned(),
+            Some(b) => crate::locale::message("Rebasing '{branch}'", "branch", b),
+            None => crate::locale::text("Rebasing").to_string(),
         };
         let text = if conflicts > 0 {
-            format!("{text} \u{b7} {conflicts} conflicts")
+            crate::locale::messages(
+                "{text} \u{b7} {count} conflicts",
+                &[("text", &text), ("count", &conflicts.to_string())],
+            )
         } else {
-            format!("{text} \u{b7} stopped")
+            crate::locale::message("{text} \u{b7} stopped", "text", &text)
         };
         let step = |id: &'static str, label: &'static str, op: fn() -> GitOperation| {
-            div().debug_selector(move || id.to_owned()).child(Button::new(id).ghost().small().label(label).on_click(
-                cx.listener(move |this, _, window, cx| {
-                    this.git.update(cx, |g, cx| g.confirm_rebase_step(op(), window, cx))
-                }),
-            ))
+            div().debug_selector(move || id.to_owned()).child(
+                Button::new(id).ghost().small().label(crate::locale::text(label)).on_click(cx.listener(
+                    move |this, _, window, cx| this.git.update(cx, |g, cx| g.confirm_rebase_step(op(), window, cx)),
+                )),
+            )
         };
         div()
             .id("commit-rebase-banner")
@@ -1330,7 +1369,7 @@ impl CommitPanel {
                 Button::new(id)
                     .small()
                     .when(!push, |b| b.primary())
-                    .label(label)
+                    .label(crate::locale::text(label))
                     .disabled(block.is_some())
                     .on_click(cx.listener(move |this, _, window, cx| this.commit_then(push, window, cx))),
             )
@@ -1362,7 +1401,7 @@ impl CommitPanel {
                     .items_center()
                     .gap_2()
                     .child(div().debug_selector(|| "git-amend".to_owned()).child(
-                        Checkbox::new("git-amend").label("Amend").checked(self.amend).on_click(
+                        Checkbox::new("git-amend").label(crate::locale::text("Amend")).checked(self.amend).on_click(
                             cx.listener(|this, checked: &bool, window, cx| this.set_amend(*checked, window, cx)),
                         ),
                     ))
@@ -1384,7 +1423,7 @@ impl CommitPanel {
                             Button::new("commit-history-toggle")
                                 .ghost()
                                 .small()
-                                .label("History")
+                                .label(crate::locale::text("History"))
                                 .disabled(git.history.is_empty())
                                 .selected(self.history_open)
                                 .on_click(cx.listener(|this, _, _, cx| this.toggle_history(cx))),
@@ -1395,7 +1434,7 @@ impl CommitPanel {
                             Button::new("commit-options-toggle")
                                 .ghost()
                                 .small()
-                                .label("Options")
+                                .label(crate::locale::text("Options"))
                                 .selected(self.options_open)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.options_open = !this.options_open;
@@ -1414,13 +1453,18 @@ impl CommitPanel {
                         .gap_2()
                         .text_sm()
                         .text_color(theme.muted_foreground)
-                        .child(div().flex_1().truncate().child("Generating the commit message with the agent\u{2026}"))
+                        .child(
+                            div()
+                                .flex_1()
+                                .truncate()
+                                .child(crate::locale::text("Generating the commit message with the agent\u{2026}")),
+                        )
                         .child(
                             div().debug_selector(|| "commit-generate-cancel".to_owned()).child(
                                 Button::new("commit-generate-cancel")
                                     .ghost()
                                     .small()
-                                    .label("Cancel")
+                                    .label(crate::locale::text("Cancel"))
                                     .on_click(cx.listener(|this, _, _, cx| this.cancel_generation(cx))),
                             ),
                         ),
@@ -1436,22 +1480,28 @@ impl CommitPanel {
                         .flex_col()
                         .gap_1()
                         .child(Input::new(&self.author))
-                        .child(div().debug_selector(|| "commit-sign-off".to_owned()).child(
-                            Checkbox::new("commit-sign-off").label("Sign-off commit").checked(self.sign_off).on_click(
-                                cx.listener(|this, on: &bool, _, cx| {
-                                    this.sign_off = *on;
-                                    cx.notify();
-                                }),
+                        .child(
+                            div().debug_selector(|| "commit-sign-off".to_owned()).child(
+                                Checkbox::new("commit-sign-off")
+                                    .label(crate::locale::text("Sign-off commit"))
+                                    .checked(self.sign_off)
+                                    .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                        this.sign_off = *on;
+                                        cx.notify();
+                                    })),
                             ),
-                        ))
-                        .child(div().debug_selector(|| "commit-hooks".to_owned()).child(
-                            Checkbox::new("commit-hooks").label("Run Git hooks").checked(self.hooks).on_click(
-                                cx.listener(|this, on: &bool, _, cx| {
-                                    this.hooks = *on;
-                                    cx.notify();
-                                }),
+                        )
+                        .child(
+                            div().debug_selector(|| "commit-hooks".to_owned()).child(
+                                Checkbox::new("commit-hooks")
+                                    .label(crate::locale::text("Run Git hooks"))
+                                    .checked(self.hooks)
+                                    .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                        this.hooks = *on;
+                                        cx.notify();
+                                    })),
                             ),
-                        )),
+                        ),
                 )
             })
             .child(div().flex().flex_row().gap_2().child(button("commit-button", "Commit", false)).child(button(
@@ -1460,7 +1510,11 @@ impl CommitPanel {
                 true,
             )))
             .children(block.map(|reason| div().text_sm().text_color(theme.muted_foreground).child(reason)))
-            .children(git.busy.clone().map(|b| div().text_sm().child(format!("{b} {}", git.progress))))
+            .children(
+                git.busy
+                    .clone()
+                    .map(|b| div().text_sm().child(format!("{} {}", crate::locale::text(&b), git.progress))),
+            )
             .when(!git.output.is_empty(), |d| {
                 d.child(
                     div()
@@ -1494,7 +1548,7 @@ impl Render for CommitPanel {
             return root
                 .p_3()
                 .gap_2()
-                .child("This project is not a git repository.")
+                .child(crate::locale::text("This project is not a git repository."))
                 .child(
                     div()
                         .flex()
@@ -1504,14 +1558,14 @@ impl Render for CommitPanel {
                             Button::new("commit-init")
                                 .primary()
                                 .small()
-                                .label("Initialize repository")
+                                .label(crate::locale::text("Initialize repository"))
                                 .disabled(busy)
                                 .on_click(move |_, _, cx| git.update(cx, |g, cx| g.init_repository(cx))),
                         )
                         .child(
                             Button::new("commit-share")
                                 .small()
-                                .label("Share Project on GitHub\u{2026}")
+                                .label(crate::locale::text("Share Project on GitHub\u{2026}"))
                                 .disabled(busy)
                                 .on_click(|_, window, cx| {
                                     window.dispatch_action(Box::new(crate::menus::GitShareGitHub), cx)
@@ -1620,7 +1674,9 @@ impl Render for CommitPanel {
                     .flex()
                     .flex_col()
                     .child(list)
-                    .when(empty, |d| d.child(div().p_2().text_color(p.fg_muted).child("No changes"))),
+                    .when(empty, |d| {
+                        d.child(div().p_2().text_color(p.fg_muted).child(crate::locale::text("No changes")))
+                    }),
             )
             .children(self.git.read(cx).merging().then(|| self.merge_banner(cx)))
             .children(self.git.read(cx).rebasing().then(|| self.rebase_banner(cx)))

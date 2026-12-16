@@ -195,15 +195,19 @@ pub fn endpoint(server: &McpServer) -> String {
 /// Everything a server would run or send, for the approval prompt.
 pub fn definition_text(server: &McpServer) -> String {
     let pairs = |label: &str, items: &[McpKeyValue]| {
+        let label = crate::locale::text(label);
         items.iter().map(|kv| format!("\n{label} {}={}", kv.name, kv.value)).collect::<String>()
     };
-    let mut text =
-        format!("\u{201c}{}\u{201d} comes from this project's files and has not been approved.\n", server.name);
+    let mut text = crate::locale::message(
+        "\u{201c}{name}\u{201d} comes from this project's files and has not been approved.\n",
+        "name",
+        &server.name,
+    );
     match server.transport {
         McpTransport::Stdio => {
-            text += &format!("\nCommand: {}", server.command.as_deref().unwrap_or_default());
+            text += &format!("\n{} {}", crate::locale::text("Command:"), server.command.as_deref().unwrap_or_default());
             for arg in &server.args {
-                text += &format!("\nArg: {arg}");
+                text += &format!("\n{} {arg}", crate::locale::text("Arg:"));
             }
             text += &pairs("Env:", &server.env);
         }
@@ -562,7 +566,10 @@ impl AgentPanel {
         };
         let prompt = Prompt {
             title: "Delete MCP Server".into(),
-            body: format!("Delete \u{201c}{}\u{201d} from {file}?", self.mcp_name(id)),
+            body: crate::locale::messages(
+                "Delete \u{201c}{name}\u{201d} from {file}?",
+                &[("name", &self.mcp_name(id)), ("file", file)],
+            ),
             input: None,
             choices: vec![Choice::new("Delete", run).danger().primary(), Choice::cancel()],
         };

@@ -302,11 +302,12 @@ impl AgentPanel {
             })
         };
         let prompt = Prompt {
-            title: format!("Approve Plugin Capabilities \u{2014} {}", plugin.display_name),
-            body: format!(
+            title: crate::locale::message("Approve Plugin Capabilities \u{2014} {name}", "name", &plugin.display_name),
+            body: crate::locale::message(
                 "This agent plugin declares local MCP processes or lifecycle hooks that execute commands when \
-                 active. Review its capabilities before enabling:\n\n{}",
-                capability_lines(&plugin.capabilities).join("\n")
+                 active. Review its capabilities before enabling:\n\n{capabilities}",
+                "capabilities",
+                &capability_lines(&plugin.capabilities).join("\n"),
             ),
             input: None,
             choices: vec![Choice::new("Trust & Enable Plugin", run).primary(), Choice::cancel()],

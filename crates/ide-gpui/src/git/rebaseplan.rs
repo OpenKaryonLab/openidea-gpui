@@ -165,7 +165,11 @@ impl Git {
 
     pub(super) fn run_interactive(&mut self, prep: Prepared, plan: Vec<RebaseEntry>, cx: &mut Context<Self>) {
         let count = plan.len();
-        let notice = format!("Rebased {count} {}", if count == 1 { "commit" } else { "commits" });
+        let notice = crate::locale::message(
+            if count == 1 { "Rebased {count} commit" } else { "Rebased {count} commits" },
+            "count",
+            &count.to_string(),
+        );
         self.after_saving(move |this, cx| this.start_plan(prep, plan, "Rebasing\u{2026}", notice, cx), cx);
     }
 
@@ -193,7 +197,11 @@ impl Git {
         let git = cx.entity();
         let prompt = Prompt {
             title: title.into(),
-            body: format!("{body}\nUnsaved edits stay in their editors."),
+            body: crate::locale::message(
+                "{body}\nUnsaved edits stay in their editors.",
+                "body",
+                &crate::locale::text(body),
+            ),
             input: None,
             choices: vec![
                 Choice::new(label, move |_, _, cx| git.update(cx, |g, cx| g.rebase_step(op, cx))).danger(),
@@ -271,7 +279,9 @@ pub(super) fn open_rebase_plan(
     let dialog = cx.new(|cx| RebasePlanDialog::new(git.clone(), prep, window, cx));
     git.update(cx, |g, _| g.rebase_plan = Some(dialog.downgrade()));
     let body = dialog.clone();
-    window.open_dialog(cx, move |d, _, _| d.title("Interactive Rebase").w(px(720.)).child(body.clone()));
+    window.open_dialog(cx, move |d, _, _| {
+        d.title(crate::locale::text("Interactive Rebase")).w(px(720.)).child(body.clone())
+    });
     let focus = dialog.read(cx).focus.clone();
     window.defer(cx, move |window, cx| window.focus(&focus, cx));
     dialog
@@ -432,8 +442,12 @@ impl Render for RebasePlanDialog {
         let p = *theme::palette(cx);
         let problem = self.problem();
         let row = || div().flex().flex_row().items_center().gap_2();
-        let base =
-            self.prep.range.base.as_deref().map_or_else(|| "the root".to_owned(), |b| b.chars().take(8).collect());
+        let base = self
+            .prep
+            .range
+            .base
+            .as_deref()
+            .map_or_else(|| crate::locale::text("the root").to_string(), |b| b.chars().take(8).collect());
         let mut toolbar = row().gap_1();
         for (n, (action, key)) in ACTIONS.into_iter().enumerate() {
             let on = self.rows.get(self.selected).is_some_and(|r| r.action == action);
@@ -442,8 +456,8 @@ impl Render for RebasePlanDialog {
                     .small()
                     .ghost()
                     .selected(on)
-                    .label(action_name(action))
-                    .tooltip(format!("{} ({key})", action_name(action)))
+                    .label(crate::locale::text(action_name(action)))
+                    .tooltip(format!("{} ({key})", crate::locale::text(action_name(action))))
                     .on_click(cx.listener(move |this, _, window, cx| this.set_action(action, window, cx))),
             );
         }
@@ -454,8 +468,8 @@ impl Render for RebasePlanDialog {
                 Button::new("plan-up")
                     .small()
                     .ghost()
-                    .label("Move Up")
-                    .tooltip("Move Up (Alt+\u{2191})")
+                    .label(crate::locale::text("Move Up"))
+                    .tooltip(crate::locale::text("Move Up (Alt+\u{2191})"))
                     .disabled(self.selected == 0)
                     .on_click(cx.listener(|this, _, window, cx| {
                         let i = this.selected;
@@ -466,8 +480,8 @@ impl Render for RebasePlanDialog {
                 Button::new("plan-down")
                     .small()
                     .ghost()
-                    .label("Move Down")
-                    .tooltip("Move Down (Alt+\u{2193})")
+                    .label(crate::locale::text("Move Down"))
+                    .tooltip(crate::locale::text("Move Down (Alt+\u{2193})"))
                     .disabled(self.selected >= last)
                     .on_click(cx.listener(|this, _, window, cx| {
                         let i = this.selected;
@@ -536,25 +550,31 @@ impl Render for RebasePlanDialog {
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child(div().text_color(p.fg_secondary).child("Commit message:"))
+                .child(div().text_color(p.fg_secondary).child(crate::locale::text("Commit message:")))
                 .child(Textarea::new(&self.editor).h(px(96.)))
         });
         div()
             .flex()
             .flex_col()
             .gap_2()
-            .child(div().text_color(p.fg_secondary).child(format!(
-                "Rebasing {} {} of '{}' onto {base}",
-                self.rows.len(),
-                if self.rows.len() == 1 { "commit" } else { "commits" },
-                self.git.read(cx).branch_name().unwrap_or("HEAD")
+            .child(div().text_color(p.fg_secondary).child(crate::locale::messages(
+                if self.rows.len() == 1 {
+                    "Rebasing {count} commit of '{branch}' onto {base}"
+                } else {
+                    "Rebasing {count} commits of '{branch}' onto {base}"
+                },
+                &[
+                    ("count", &self.rows.len().to_string()),
+                    ("branch", self.git.read(cx).branch_name().unwrap_or("HEAD")),
+                    ("base", &base),
+                ],
             )))
             .child(toolbar)
             .child(list)
             .children(editor)
             .child(
                 Checkbox::new("plan-autosquash")
-                    .label("Autosquash: fixup!, squash! and amend! commits go after their targets")
+                    .label(crate::locale::text("Autosquash: fixup!, squash! and amend! commits go after their targets"))
                     .checked(self.autosquash)
                     .on_click(cx.listener(|this, on: &bool, window, cx| this.set_autosquash(*on, window, cx))),
             )
@@ -562,7 +582,7 @@ impl Render for RebasePlanDialog {
                 div()
                     .min_h(px(20.))
                     .text_size(metrics::fs_small())
-                    .children(problem.map(|text| div().text_color(p.danger).child(text))),
+                    .children(problem.map(|text| div().text_color(p.danger).child(crate::locale::text(text)))),
             )
             .child(
                 row()
@@ -570,14 +590,14 @@ impl Render for RebasePlanDialog {
                     .child(
                         Button::new("plan-cancel")
                             .small()
-                            .label("Cancel")
+                            .label(crate::locale::text("Cancel"))
                             .on_click(cx.listener(|_, _, window, cx| window.close_dialog(cx))),
                     )
                     .child(
                         Button::new("plan-start")
                             .small()
                             .primary()
-                            .label("Start Rebasing")
+                            .label(crate::locale::text("Start Rebasing"))
                             .disabled(problem.is_some())
                             .on_click(cx.listener(|this, _, window, cx| this.start(window, cx))),
                     ),

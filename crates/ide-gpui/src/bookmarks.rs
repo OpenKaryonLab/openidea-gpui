@@ -519,7 +519,11 @@ impl BookmarksPanel {
         let store = self.store.clone();
         let prompt = Prompt {
             title: "Bookmark with Mnemonic".into(),
-            body: format!("{}:{}  Type 0-9 or A-Z", path.display(), line + 1),
+            body: crate::locale::message(
+                "{location}  Type 0-9 or A-Z",
+                "location",
+                &format!("{}:{}", path.display(), line + 1),
+            ),
             input: Some(String::new()),
             choices: vec![
                 Choice::new("Set", move |value, _, cx| {
@@ -659,7 +663,14 @@ impl BookmarksPanel {
         }
         let prompt = Prompt {
             title: "Delete Bookmark List".into(),
-            body: format!("Delete the list '{name}' with its {count} bookmark{}?", if count == 1 { "" } else { "s" }),
+            body: crate::locale::messages(
+                if count == 1 {
+                    "Delete the list '{name}' with its {count} bookmark?"
+                } else {
+                    "Delete the list '{name}' with its {count} bookmarks?"
+                },
+                &[("name", &name), ("count", &count.to_string())],
+            ),
             input: None,
             choices: vec![
                 Choice::new("Delete", move |_, _, cx| store.update(cx, |s, cx| s.delete_list(&id, cx))).danger(),

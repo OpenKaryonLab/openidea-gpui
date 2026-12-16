@@ -1831,8 +1831,10 @@ impl Tree {
             let source = from.clone();
             let prompt = Prompt {
                 title: "Import updates incomplete".into(),
-                body: format!("{}\n\nNothing has been renamed. Retry checking references for {} or rename with the available updates?",
-                    found.errors.join("\n"), from.display()),
+                body: crate::locale::messages(
+                    "{errors}\n\nNothing has been renamed. Retry checking references for {path} or rename with the available updates?",
+                    &[("errors", &found.errors.join("\n")), ("path", &from.display().to_string())],
+                ),
                 input: None,
                 choices: vec![
                     Choice::new("Retry", move |_, window, cx| {
@@ -1945,10 +1947,12 @@ impl Tree {
         }
         let this = cx.entity();
         let title = match paths.as_slice() {
-            [one] => {
-                format!("Delete {}?", one.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
-            }
-            many => format!("Delete {} items?", many.len()),
+            [one] => crate::locale::message(
+                "Delete {name}?",
+                "name",
+                &one.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            ),
+            many => crate::locale::message("Delete {count} items?", "count", &many.len().to_string()),
         };
         let prompt = Prompt {
             title,
@@ -2540,15 +2544,15 @@ impl Tree {
         let root = self.root.clone().unwrap_or_default();
         let initial = dir.strip_prefix(&root).unwrap_or(&dir).display().to_string();
         let what = match paths.as_slice() {
-            [one] => format!(
-                "{} '{}'",
-                if self.rows.iter().any(|r| &r.path == one && r.dir) { "directory" } else { "file" },
-                one.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+            [one] => crate::locale::message(
+                if self.rows.iter().any(|r| &r.path == one && r.dir) { "directory '{name}'" } else { "file '{name}'" },
+                "name",
+                &one.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
             ),
-            many => format!("{} items", many.len()),
+            many => crate::locale::message("{count} items", "count", &many.len().to_string()),
         };
         let prompt = Prompt {
-            title: format!("{} {what}", if cut { "Move" } else { "Copy" }),
+            title: crate::locale::message(if cut { "Move {what}" } else { "Copy {what}" }, "what", &what),
             body: "To directory:".into(),
             input: Some(initial),
             choices: vec![

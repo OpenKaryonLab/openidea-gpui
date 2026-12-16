@@ -1561,7 +1561,7 @@ pub fn attach(window: &mut Window, cx: &mut App) {
 pub fn tooltip(
     text: impl Into<gpui_kit::SharedString>,
 ) -> impl Fn(&mut Window, &mut App) -> gpui_kit::AnyView + 'static {
-    let text = text.into();
+    let text = crate::locale::text(&text.into());
     move |window, cx| {
         let p = *palette(cx);
         gpui_kit::component::tooltip::Tooltip::new(text.clone())

@@ -26,12 +26,24 @@ pub fn rows(b: &Branch, current: Option<&str>, favorite: bool) -> Vec<Row> {
     let cur = current.unwrap_or("HEAD");
     let mut rows = vec![
         Row::item(CHECKOUT, "Checkout").when(!b.current),
-        Row::item(NEW_FROM, format!("New Branch from '{}'\u{2026}", b.name)),
-        Row::item(NEW_WORKTREE, format!("New Worktree from '{}'\u{2026}", b.name)),
+        Row::item(NEW_FROM, crate::locale::message("New Branch from '{branch}'\u{2026}", "branch", &b.name)),
+        Row::item(NEW_WORKTREE, crate::locale::message("New Worktree from '{branch}'\u{2026}", "branch", &b.name)),
         Row::Sep,
-        Row::item(COMPARE, format!("Compare with '{cur}'")).when(!b.current && current.is_some()),
-        Row::item(REBASE, format!("Rebase '{cur}' onto '{}'\u{2026}", b.name)).when(!b.current && current.is_some()),
-        Row::item(MERGE, format!("Merge '{}' into '{cur}'", b.name)).when(!b.current && current.is_some()),
+        Row::item(COMPARE, crate::locale::message("Compare with '{current}'", "current", cur))
+            .when(!b.current && current.is_some()),
+        Row::item(
+            REBASE,
+            crate::locale::messages(
+                "Rebase '{current}' onto '{branch}'\u{2026}",
+                &[("current", cur), ("branch", &b.name)],
+            ),
+        )
+        .when(!b.current && current.is_some()),
+        Row::item(
+            MERGE,
+            crate::locale::messages("Merge '{branch}' into '{current}'", &[("branch", &b.name), ("current", cur)]),
+        )
+        .when(!b.current && current.is_some()),
         Row::Sep,
     ];
     if !b.remote {
@@ -117,15 +129,25 @@ impl Git {
         self.exec("Updating the branch\u{2026}", task, cx, move |this, results, cx| {
             let Some(r) = results.into_iter().next() else { return };
             match r.status {
-                BranchUpdateStatus::Updated => this.done(format!("Updated {name}"), cx),
-                BranchUpdateStatus::UpToDate => this.done(format!("{name} is up to date"), cx),
-                BranchUpdateStatus::NotFastForward => {
-                    this.fail(format!("{name} has diverged from its upstream and was left as it is."), cx)
+                BranchUpdateStatus::Updated => this.done(crate::locale::message("Updated {name}", "name", &name), cx),
+                BranchUpdateStatus::UpToDate => {
+                    this.done(crate::locale::message("{name} is up to date", "name", &name), cx)
                 }
-                BranchUpdateStatus::NoUpstream => this.fail(format!("{name} has no upstream."), cx),
-                BranchUpdateStatus::Failed => {
-                    this.fail(r.message.unwrap_or_else(|| format!("Updating {name} failed")), cx)
+                BranchUpdateStatus::NotFastForward => this.fail(
+                    crate::locale::message(
+                        "{name} has diverged from its upstream and was left as it is.",
+                        "name",
+                        &name,
+                    ),
+                    cx,
+                ),
+                BranchUpdateStatus::NoUpstream => {
+                    this.fail(crate::locale::message("{name} has no upstream.", "name", &name), cx)
                 }
+                BranchUpdateStatus::Failed => this.fail(
+                    r.message.unwrap_or_else(|| crate::locale::message("Updating {name} failed", "name", &name)),
+                    cx,
+                ),
             }
         });
     }
@@ -200,7 +222,13 @@ impl Git {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| match result {
-                Ok(files) if files.is_empty() => this.done(format!("No differences between {other} and {current}"), cx),
+                Ok(files) if files.is_empty() => this.done(
+                    crate::locale::messages(
+                        "No differences between {other} and {current}",
+                        &[("other", &other), ("current", &current)],
+                    ),
+                    cx,
+                ),
                 Ok(files) => {
                     let chain = files
                         .into_iter()

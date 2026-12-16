@@ -168,7 +168,11 @@ impl Render for Askpass {
         let Some(p) = self.current().cloned() else { return div().into_any_element() };
         let palette = *theme::palette(cx);
         let button = |id: &'static str, label: &'static str, primary: bool| {
-            Button::new(id).debug_selector(move || id.to_owned()).small().label(label).when(primary, |b| b.primary())
+            Button::new(id)
+                .debug_selector(move || id.to_owned())
+                .small()
+                .label(crate::locale::text(label))
+                .when(primary, |b| b.primary())
         };
         let cancel = button("askpass-cancel", "Cancel", false)
             .on_click(cx.listener(|this, _, window, cx| this.answer(None, window, cx)))
@@ -192,7 +196,7 @@ impl Render for Askpass {
                     d.child(
                         div().debug_selector(|| "askpass-remember".to_owned()).child(
                             Checkbox::new("askpass-remember")
-                                .label("Remember for this host")
+                                .label(crate::locale::text("Remember for this host"))
                                 .checked(self.remember)
                                 .on_click(cx.listener(|this, on: &bool, _, cx| this.set_remember(*on, cx))),
                         ),

@@ -329,7 +329,7 @@ impl Workspace {
         let Some((_, name)) = names(cx).into_iter().find(|(n, _)| *n == id) else { return };
         let prompt = Prompt {
             title: "Delete Macro".into(),
-            body: format!("Delete “{name}” and its shortcut?"),
+            body: crate::locale::message("Delete “{name}” and its shortcut?", "name", &name),
             input: None,
             choices: vec![
                 Choice::new("Delete", move |_, _, cx| {

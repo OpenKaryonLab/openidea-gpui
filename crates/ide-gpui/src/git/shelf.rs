@@ -122,7 +122,7 @@ impl Git {
         let git = cx.entity();
         let prompt = Prompt {
             title: "Delete Shelf?".into(),
-            body: format!("{} will be deleted.", shelf.name),
+            body: crate::locale::message("{name} will be deleted.", "name", &shelf.name),
             input: None,
             choices: vec![
                 Choice::new("Delete", move |_, _, cx| git.update(cx, |g, cx| g.delete_shelf(shelf.id.clone(), cx)))
@@ -189,7 +189,9 @@ impl ShelfPanel {
                     Err(e) => return this.git.update(cx, |g, cx| g.fail(e.message, cx)),
                 };
                 let Some(found) = found.filter(|f| f.before.is_some() || f.after.is_some()) else {
-                    return this.git.update(cx, |g, cx| g.fail(format!("No text diff for {rel}"), cx));
+                    return this.git.update(cx, |g, cx| {
+                        g.fail(crate::locale::message("No text diff for {file}", "file", &rel), cx)
+                    });
                 };
                 let (before, after) = (found.before.unwrap_or_default(), found.after.unwrap_or_default());
                 this.workspace.update(cx, |w, cx| w.open_shelf_diff(root.join(&rel), before, after, cx)).ok();
@@ -250,7 +252,7 @@ impl Render for ShelfPanel {
             )
             .children(self.git.read(cx).shelf_error.clone().map(|e| div().p_2().text_color(p.fg_muted).child(e)))
             .when(shelves.is_empty() && self.git.read(cx).shelf_error.is_none(), |d| {
-                d.child(div().p_2().text_color(p.fg_muted).child("No shelved changes"))
+                d.child(div().p_2().text_color(p.fg_muted).child(crate::locale::text("No shelved changes")))
             })
             .child(div().id("shelf-list").flex_none().max_h(relative(0.5)).overflow_y_scroll().children(
                 shelves.iter().enumerate().map(|(i, s)| {

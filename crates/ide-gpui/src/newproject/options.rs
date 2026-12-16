@@ -87,9 +87,9 @@ impl NewProjectDialog {
         let kind = match sdk {
             "jdk" => SdkKind::Jdk,
             "dotnet" => SdkKind::Dotnet,
-            _ => return div().child("Automatic").into_any_element(),
+            _ => return div().child(crate::locale::text("Automatic")).into_any_element(),
         };
-        let mut choices = vec![("Automatic".to_owned(), String::new())];
+        let mut choices = vec![(crate::locale::text("Automatic").to_string(), String::new())];
         let found = detected(kind, None, cx);
         for sdk in found.iter().flatten() {
             if let Some(value) = sdk_value(sdk, version, min) {
@@ -179,7 +179,9 @@ impl NewProjectDialog {
             }
         }
         if items.is_empty() {
-            items.push(div().text_color(p.fg_muted).child("No matching dependencies").into_any_element());
+            items.push(
+                div().text_color(p.fg_muted).child(crate::locale::text("No matching dependencies")).into_any_element(),
+            );
         }
         div()
             .flex()

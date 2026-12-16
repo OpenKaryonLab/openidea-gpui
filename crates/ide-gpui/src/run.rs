@@ -1425,7 +1425,7 @@ impl Run {
         };
         let run = cx.entity();
         let prompt = Prompt {
-            title: format!("\"{}\" is running", config.name),
+            title: crate::locale::message("\"{name}\" is running", "name", &config.name),
             body: "Stop it and run it again?".into(),
             input: None,
             choices: vec![
@@ -2728,7 +2728,7 @@ impl RunBar {
         let Some(overlay) = self.workspace.read_with(cx, |w, _| w.overlay().clone()).ok() else { return };
         let run = self.run.clone();
         let prompt = Prompt {
-            title: format!("Delete \"{}\"?", config.name),
+            title: crate::locale::message("Delete \"{name}\"?", "name", &config.name),
             body: if config.detected {
                 "It is detected from the project and will be hidden.".into()
             } else {
@@ -2789,18 +2789,28 @@ impl RunBar {
         let _ = (templates, all);
         window.open_dialog(cx, move |dialog, _, _| {
             let (state, save_run) = (dialog_state.clone(), run.clone());
-            dialog.title("Run/Debug Configurations").width(px(860.)).child(dialog_state.clone()).footer(
-                DialogFooter::new()
-                    .child(Button::new("cfg-cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
-                    .child(Button::new("cfg-save").primary().label("Save").on_click(move |_, window, cx| {
-                        let form = state.read(cx).form.clone();
-                        let config = form.read(cx).config(cx);
-                        if form.read(cx).is_complete(cx) {
-                            save_run.update(cx, |run, cx| run.save(config, cx));
-                            window.close_dialog(cx);
-                        }
-                    })),
-            )
+            dialog
+                .title(crate::locale::text("Run/Debug Configurations"))
+                .width(px(860.))
+                .child(dialog_state.clone())
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("cfg-cancel")
+                                .label(crate::locale::text("Cancel"))
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(Button::new("cfg-save").primary().label(crate::locale::text("Save")).on_click(
+                            move |_, window, cx| {
+                                let form = state.read(cx).form.clone();
+                                let config = form.read(cx).config(cx);
+                                if form.read(cx).is_complete(cx) {
+                                    save_run.update(cx, |run, cx| run.save(config, cx));
+                                    window.close_dialog(cx);
+                                }
+                            },
+                        )),
+                )
         });
     }
 }
@@ -2963,14 +2973,20 @@ impl RunBar {
         let run = self.run.clone();
         window.open_dialog(cx, move |dialog, _, _| {
             let (save_form, save_run) = (form.clone(), run.clone());
-            dialog.title("Run configuration templates").child(form.clone()).footer(
+            dialog.title(crate::locale::text("Run configuration templates")).child(form.clone()).footer(
                 DialogFooter::new()
-                    .child(Button::new("cfg-cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
-                    .child(Button::new("cfg-save").primary().label("Save").on_click(move |_, window, cx| {
-                        let config = save_form.read(cx).config(cx);
-                        save_run.update(cx, |run, cx| run.save_template(config, cx));
-                        window.close_dialog(cx);
-                    })),
+                    .child(
+                        Button::new("cfg-cancel")
+                            .label(crate::locale::text("Cancel"))
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(Button::new("cfg-save").primary().label(crate::locale::text("Save")).on_click(
+                        move |_, window, cx| {
+                            let config = save_form.read(cx).config(cx);
+                            save_run.update(cx, |run, cx| run.save_template(config, cx));
+                            window.close_dialog(cx);
+                        },
+                    )),
             )
         });
     }
@@ -3078,7 +3094,11 @@ impl Render for RunBar {
                     }),
                 )
             }))
-            .child(div().truncate().child(name.clone().unwrap_or_else(|| "Select Configuration".into())))
+            .child(
+                div()
+                    .truncate()
+                    .child(name.clone().unwrap_or_else(|| crate::locale::text("Select Configuration").to_string())),
+            )
             .child(icons::icon_tinted("chevron-down", px(14.), Some(p.fg_muted), cx))
             .tooltip(theme::tooltip("Run/Debug Configurations"))
             .on_click(cx.listener(|this, _, _, cx| this.toggle_menu(Menu::Chooser, cx)));
@@ -3086,8 +3106,12 @@ impl Render for RunBar {
         let stopping = selected.as_ref().is_some_and(|c| run.is_stopping(&c.id));
         let paused = self.debugger.read(cx).is_stopped();
         let quoted = name.clone().unwrap_or_default();
-        let run_tip = name.as_ref().map_or("Run (\u{2303}R)".to_string(), |n| format!("Run '{n}' (\u{2303}R)"));
-        let debug_tip = name.as_ref().map_or("Debug (\u{2303}D)".to_string(), |n| format!("Debug '{n}' (\u{2303}D)"));
+        let run_tip = name.as_ref().map_or(crate::locale::text("Run (\u{2303}R)").to_string(), |n| {
+            crate::locale::message("Run '{name}' (\u{2303}R)", "name", n)
+        });
+        let debug_tip = name.as_ref().map_or(crate::locale::text("Debug (\u{2303}D)").to_string(), |n| {
+            crate::locale::message("Debug '{name}' (\u{2303}D)", "name", n)
+        });
         let go = selected.is_some();
         let spinner = |id: &'static str| {
             div()
@@ -3898,7 +3922,7 @@ impl ConfigForm {
         let form = cx.entity();
         window.open_dialog(cx, move |dialog, _, _| {
             let (ok_editor, ok_form) = (editor.clone(), form.clone());
-            dialog.title("Environment Variables").child(editor.clone()).footer(
+            dialog.title(crate::locale::text("Environment Variables")).child(editor.clone()).footer(
                 DialogFooter::new()
                     .child(Button::new("env-cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
                     .child(Button::new("env-ok").primary().label("OK").on_click(move |_, window, cx| {
@@ -4097,7 +4121,7 @@ impl Render for ConfigForm {
                 .flex_row()
                 .items_center()
                 .gap_2()
-                .child(div().w(px(130.)).flex_none().text_color(muted).child(label))
+                .child(div().w(px(130.)).flex_none().text_color(muted).child(crate::locale::text(label)))
                 .child(div().flex_1().child(Input::new(state)))
                 .child(
                     div()
@@ -4118,7 +4142,7 @@ impl Render for ConfigForm {
                 .flex_row()
                 .items_center()
                 .gap_2()
-                .child(div().w(px(130.)).flex_none().text_color(muted).child(label))
+                .child(div().w(px(130.)).flex_none().text_color(muted).child(crate::locale::text(label)))
                 .child(div().flex_1().child(Input::new(state)))
         };
         let error = |key: &'static str| {
@@ -4146,13 +4170,15 @@ impl Render for ConfigForm {
                 .child(label.to_owned())
         };
         let check = |id: &'static str, label: &'static str, on: bool| {
-            div().debug_selector(move || id.to_owned()).child(Checkbox::new(id).label(label).checked(on))
+            div()
+                .debug_selector(move || id.to_owned())
+                .child(Checkbox::new(id).label(crate::locale::text(label)).checked(on))
         };
         let check_dyn = |id: String, label: &'static str, on: bool| {
             let key = id.clone();
             div()
                 .debug_selector(move || key.clone())
-                .child(Checkbox::new(SharedString::from(id)).label(label).checked(on))
+                .child(Checkbox::new(SharedString::from(id)).label(crate::locale::text(label)).checked(on))
         };
         let compound = self.kind == "compound";
         let ty = runtypes::type_for(&self.kind).filter(|_| self.typed);
@@ -4174,7 +4200,7 @@ impl Render for ConfigForm {
                         .flex()
                         .flex_row()
                         .gap_2()
-                        .child(div().w(px(130.)).flex_none().text_color(muted).child(field.label))
+                        .child(div().w(px(130.)).flex_none().text_color(muted).child(crate::locale::text(field.label)))
                         .child(div().flex_1().child(Textarea::new(&self.areas[key]).h(px(96.))))
                         .into_any_element(),
                     Control::Select(options) => div()
@@ -4183,7 +4209,7 @@ impl Render for ConfigForm {
                         .flex_wrap()
                         .items_center()
                         .gap_1()
-                        .child(div().w(px(130.)).flex_none().text_color(muted).child(field.label))
+                        .child(div().w(px(130.)).flex_none().text_color(muted).child(crate::locale::text(field.label)))
                         .children(options.iter().map(|&(value, label)| {
                             let on = params.get(key).map_or(options[0].0 == value, |v| v == value);
                             chip(format!("{id}-{value}"), label, on).on_click(
@@ -4205,7 +4231,9 @@ impl Render for ConfigForm {
                             .flex_wrap()
                             .items_center()
                             .gap_1()
-                            .child(div().w(px(130.)).flex_none().text_color(muted).child(field.label))
+                            .child(
+                                div().w(px(130.)).flex_none().text_color(muted).child(crate::locale::text(field.label)),
+                            )
                             .children(choices.enumerate().map(|(i, (value, label))| {
                                 let on = value == current;
                                 chip(format!("{id}-{i}"), &label, on)
@@ -4233,7 +4261,13 @@ impl Render for ConfigForm {
                                     .flex_wrap()
                                     .items_center()
                                     .gap_1()
-                                    .child(div().w(px(130.)).flex_none().text_color(muted).child(field.label))
+                                    .child(
+                                        div()
+                                            .w(px(130.))
+                                            .flex_none()
+                                            .text_color(muted)
+                                            .child(crate::locale::text(field.label)),
+                                    )
                                     .children(choices.enumerate().map(|(i, (value, label))| {
                                         let on = value == current;
                                         chip(format!("{id}-{i}"), &label, on)
@@ -4290,7 +4324,7 @@ impl Render for ConfigForm {
             .flex_wrap()
             .items_center()
             .gap_1()
-            .child(div().w(px(130.)).flex_none().text_color(muted).child("Configurations"))
+            .child(div().w(px(130.)).flex_none().text_color(muted).child(crate::locale::text("Configurations")))
             .children(
                 candidates
                     .map(|c| (c.id.clone(), c.name.clone()))
@@ -4324,7 +4358,7 @@ impl Render for ConfigForm {
                     .flex_wrap()
                     .items_center()
                     .gap_1()
-                    .child(div().w(px(130.)).text_color(muted).child("Type"))
+                    .child(div().w(px(130.)).text_color(muted).child(crate::locale::text("Type")))
                     .children(kinds),
             )
             .when(!self.template, |d| d.child(row("Name", &self.name)).children(error("name")))
@@ -4335,7 +4369,7 @@ impl Render for ConfigForm {
                         .pl(px(138.))
                         .text_color(muted)
                         .text_size(metrics::fs_small())
-                        .child(format!("Command line: {preview}")),
+                        .child(crate::locale::message("Command line: {command}", "command", &preview)),
                 )
             })
             .when(!compound && !self.typed, |d| {
@@ -4345,7 +4379,7 @@ impl Render for ConfigForm {
                 d.when(ty.is_none_or(|t| !t.owns_cwd), |d| d.child(cwd_row))
                     .child(
                         row("Environment", &self.env).child(
-                            chip("cfg-env-dialog".into(), "Edit\u{2026}", false)
+                            chip("cfg-env-dialog".into(), &crate::locale::text("Edit\u{2026}"), false)
                                 .on_click(cx.listener(|this, _, window, cx| this.open_env(window, cx))),
                         ),
                     )
@@ -4358,7 +4392,13 @@ impl Render for ConfigForm {
                             .flex_row()
                             .items_center()
                             .gap_2()
-                            .child(div().w(px(130.)).flex_none().text_color(muted).child("Debug adapter"))
+                            .child(
+                                div()
+                                    .w(px(130.))
+                                    .flex_none()
+                                    .text_color(muted)
+                                    .child(crate::locale::text("Debug adapter")),
+                            )
                             .child(
                                 div()
                                     .flex_1()
@@ -4405,7 +4445,7 @@ impl Render for ConfigForm {
                     },
                 ),
             ))
-            .child(div().text_color(muted).child("Before launch"))
+            .child(div().text_color(muted).child(crate::locale::text("Before launch")))
             .children(steps)
             .children(error("beforeLaunch"))
             .child(div().flex().flex_row().items_center().gap_1().children(launch_kinds))
@@ -4417,7 +4457,7 @@ impl Render for ConfigForm {
                     .gap_2()
                     .child(div().flex_1().child(Input::new(&self.launch_target)))
                     .child(
-                        chip("cfg-step-add".into(), "Add", false)
+                        chip("cfg-step-add".into(), &crate::locale::text("Add"), false)
                             .on_click(cx.listener(|this, _, _, cx| this.add_step(cx))),
                     ),
             )

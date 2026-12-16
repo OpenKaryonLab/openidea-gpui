@@ -324,8 +324,9 @@ impl Git {
         let git = cx.entity();
         let prompt = Prompt {
             title: what.to_owned(),
-            body: format!(
-                "The commit is already pushed to {upstream}. {what} rewrites published history; pushing afterwards needs a force push."
+            body: crate::locale::messages(
+                "The commit is already pushed to {upstream}. {what} rewrites published history; pushing afterwards needs a force push.",
+                &[("upstream", &upstream), ("what", &crate::locale::text(what))],
             ),
             input: None,
             choices: vec![
@@ -349,12 +350,15 @@ impl Git {
             Verb::Drop => {
                 let count = prep.ids.len();
                 let body = match prep.range.commits.iter().find(|c| prep.ids.contains(&c.id)) {
-                    Some(c) if count == 1 => format!(
-                        "Drop commit {} \u{201c}{}\u{201d} from the current branch? Its changes are removed.",
-                        c.id.chars().take(8).collect::<String>(),
-                        c.summary
+                    Some(c) if count == 1 => crate::locale::messages(
+                        "Drop commit {id} \u{201c}{summary}\u{201d} from the current branch? Its changes are removed.",
+                        &[("id", &c.id.chars().take(8).collect::<String>()), ("summary", &c.summary)],
                     ),
-                    _ => format!("Drop {count} commits from the current branch? Their changes are removed."),
+                    _ => crate::locale::message(
+                        "Drop {count} commits from the current branch? Their changes are removed.",
+                        "count",
+                        &count.to_string(),
+                    ),
                 };
                 let prompt = Prompt {
                     title: if count == 1 { "Drop Commit" } else { "Drop Commits" }.into(),
@@ -407,15 +411,15 @@ impl Git {
                 drop_plan(&prep.range, &prep.ids),
                 "Dropping\u{2026}",
                 if prep.ids.len() == 1 {
-                    "Dropped commit".to_owned()
+                    crate::locale::text("Dropped commit").to_string()
                 } else {
-                    format!("Dropped {} commits", prep.ids.len())
+                    crate::locale::message("Dropped {count} commits", "count", &prep.ids.len().to_string())
                 },
             ),
             Verb::Squash => (
                 squash_plan(&prep.range, &prep.ids, message.as_deref().unwrap_or_default()),
                 "Squashing\u{2026}",
-                format!("Squashed {} commits", prep.ids.len()),
+                crate::locale::message("Squashed {count} commits", "count", &prep.ids.len().to_string()),
             ),
             Verb::Interactive => return,
         };
@@ -484,7 +488,7 @@ impl Git {
         let body = if selected.len() == 1 {
             format!("{} {}", first.short_id, first.summary)
         } else {
-            format!("{} commits", selected.len())
+            crate::locale::message("{count} commits", "count", &selected.len().to_string())
         };
         let make: super::patch::MakePatch = Rc::new(move |g, file, cx| g.create_patch(ids.clone(), file, cx));
         self.ask_patch_target(body, file, make, window, cx);
@@ -511,7 +515,7 @@ impl Git {
         let git = cx.entity();
         let short: String = id.chars().take(8).collect();
         let prompt = Prompt {
-            title: format!("Create New Tag On {short}"),
+            title: crate::locale::message("Create New Tag On {commit}", "commit", &short),
             body: "Enter the name of new tag:".into(),
             input: Some(String::new()),
             choices: vec![
@@ -540,7 +544,10 @@ impl Git {
             vcs::vcs_create_tag(&host, &w, None, name, id, None, false).await
         });
         self.exec("Creating the tag\u{2026}", task, cx, move |this, (), cx| {
-            this.done(format!("Created tag {tag} on {short}"), cx);
+            this.done(
+                crate::locale::messages("Created tag {tag} on {commit}", &[("tag", &tag), ("commit", &short)]),
+                cx,
+            );
             this.reload_log(cx);
         });
     }

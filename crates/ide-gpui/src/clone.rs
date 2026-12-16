@@ -141,7 +141,7 @@ pub fn open_clone(
     let (body, closing) = (dialog.clone(), dialog.clone());
     window.open_dialog(cx, move |d, _, _| {
         let closing = closing.clone();
-        d.title("Get from Version Control")
+        d.title(crate::locale::text("Get from Version Control"))
             .w(px(720.))
             .on_close(move |_, _, cx| closing.update(cx, |c, cx| c.cancel(cx)))
             .child(body.clone())
@@ -153,11 +153,13 @@ pub fn open_clone(
 
 impl CloneDialog {
     pub fn new(backend: Backend, forges: Vec<Arc<dyn Forge>>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let url = cx.new(|cx| InputState::new(window, cx).placeholder("https://github.com/user/repository.git"));
+        let url = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(crate::locale::text("https://github.com/user/repository.git"))
+        });
         let dir = cx.new(|cx| InputState::new(window, cx));
-        let branch = cx.new(|cx| InputState::new(window, cx).placeholder("Default branch"));
+        let branch = cx.new(|cx| InputState::new(window, cx).placeholder(crate::locale::text("Default branch")));
         let depth = cx.new(|cx| InputState::new(window, cx).default_value("1"));
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search repositories"));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder(crate::locale::text("Search repositories")));
         let parent = cx.try_global::<LastParent>().map(|p| p.0.clone()).unwrap_or_else(|| {
             let recent = backend.recent.list_live();
             recent
@@ -357,8 +359,10 @@ impl CloneDialog {
                 match result {
                     Ok((accounts, chosen, repos)) => {
                         if accounts.is_empty() {
-                            source.error =
-                                Some(format!("No {} account. {}", source.forge.name(), source.forge.sign_in_hint()));
+                            source.error = Some(crate::locale::messages(
+                                "No {forge} account. {hint}",
+                                &[("forge", source.forge.name()), ("hint", source.forge.sign_in_hint())],
+                            ));
                         }
                         (source.accounts, source.account, source.repos) = (accounts, chosen, repos);
                     }
@@ -474,7 +478,7 @@ impl CloneDialog {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Choose".into()),
+            prompt: Some(crate::locale::text("Choose").to_string().into()),
         });
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = chosen.await
@@ -519,7 +523,12 @@ impl CloneDialog {
                     .when(!selected && !busy, |d| d.hover(|d| d.bg(p.hover)).cursor_pointer())
                     .child(div().flex_none().text_color(p.fg).child(repo.full_name.clone()))
                     .when(repo.private, |d| {
-                        d.child(div().text_color(p.fg_faint).text_size(metrics::fs_small()).child("private"))
+                        d.child(
+                            div()
+                                .text_color(p.fg_faint)
+                                .text_size(metrics::fs_small())
+                                .child(crate::locale::text("private")),
+                        )
                     })
                     .children(repo.description.clone().map(|text| {
                         div().flex_1().truncate().text_color(p.fg_muted).text_size(metrics::fs_small()).child(text)
@@ -536,11 +545,11 @@ impl CloneDialog {
             })
             .collect();
         let empty = if source.loading {
-            Some(format!("Reading the {} repositories\u{2026}", source.forge.name()))
+            Some(crate::locale::message("Reading the {forge} repositories\u{2026}", "forge", source.forge.name()))
         } else if let Some(e) = &source.error {
-            Some(e.clone())
+            Some(crate::locale::text(e).to_string())
         } else if rows.is_empty() {
-            Some("No repositories".into())
+            Some(crate::locale::text("No repositories").to_string())
         } else {
             None
         };
@@ -572,7 +581,7 @@ impl CloneDialog {
                     .child(
                         Button::new("clone-source-refresh")
                             .small()
-                            .label("Refresh")
+                            .label(crate::locale::text("Refresh"))
                             .disabled(busy || source.loading)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let account = this.sources.get(i).map(|s| s.account);
@@ -607,8 +616,8 @@ impl Render for CloneDialog {
         let p = *theme::palette(cx);
         let busy = self.running();
         let problem = self.problem(cx);
-        let tabs =
-            std::iter::once("Repository URL".to_owned()).chain(self.sources.iter().map(|s| s.forge.name().to_owned()));
+        let tabs = std::iter::once(crate::locale::text("Repository URL").to_string())
+            .chain(self.sources.iter().map(|s| s.forge.name().to_owned()));
         let sidebar =
             div().w(px(150.)).flex_none().flex().flex_col().gap_1().children(tabs.enumerate().map(|(i, label)| {
                 let selected = i == self.tab;
@@ -624,7 +633,9 @@ impl Render for CloneDialog {
                     .child(label)
                     .when(!busy, |d| d.on_click(cx.listener(move |this, _, window, cx| this.select_tab(i, window, cx))))
             }));
-        let label = |text: &'static str| div().w(px(90.)).flex_none().text_color(p.fg_secondary).child(text);
+        let label = |text: &'static str| {
+            div().w(px(90.)).flex_none().text_color(p.fg_secondary).child(crate::locale::text(text))
+        };
         let row = || div().flex().flex_row().items_center().gap_2();
         let source = match self.tab.checked_sub(1) {
             Some(i) if i < self.sources.len() => self.render_source(i, cx),
@@ -647,7 +658,7 @@ impl Render for CloneDialog {
                     .child(
                         Button::new("clone-browse")
                             .small()
-                            .label("Browse\u{2026}")
+                            .label(crate::locale::text("Browse\u{2026}"))
                             .disabled(busy)
                             .on_click(cx.listener(|this, _, window, cx| this.browse(window, cx))),
                     ),
@@ -661,7 +672,7 @@ impl Render for CloneDialog {
                 row()
                     .child(
                         Checkbox::new("clone-shallow")
-                            .label("Shallow clone with a history truncated to")
+                            .label(crate::locale::text("Shallow clone with a history truncated to"))
                             .checked(self.shallow)
                             .disabled(busy)
                             .on_click(cx.listener(|this, on: &bool, _, cx| {
@@ -670,11 +681,11 @@ impl Render for CloneDialog {
                             })),
                     )
                     .child(div().w(px(64.)).child(Input::new(&self.depth).small().disabled(busy || !self.shallow)))
-                    .child("commits"),
+                    .child(crate::locale::text("commits")),
             )
             .child(
                 Checkbox::new("clone-submodules")
-                    .label("Clone submodules")
+                    .label(crate::locale::text("Clone submodules"))
                     .checked(self.submodules)
                     .disabled(busy)
                     .on_click(cx.listener(|this, on: &bool, _, cx| this.set_submodules(*on, cx))),
@@ -683,11 +694,11 @@ impl Render for CloneDialog {
                 div()
                     .min_h(px(20.))
                     .text_size(metrics::fs_small())
-                    .when(busy, |d| d.text_color(p.fg_muted).truncate().child(self.progress.clone()))
+                    .when(busy, |d| d.text_color(p.fg_muted).truncate().child(crate::locale::text(&self.progress)))
                     .when(!busy, |d| match (&self.error, problem) {
-                        (Some(e), _) => d.text_color(p.danger).child(e.clone()),
+                        (Some(e), _) => d.text_color(p.danger).child(crate::locale::text(e)),
                         (None, Some(problem)) if !self.url(cx).trim().is_empty() => {
-                            d.text_color(p.fg_muted).child(problem)
+                            d.text_color(p.fg_muted).child(crate::locale::text(problem))
                         }
                         _ => d,
                     }),
@@ -695,20 +706,20 @@ impl Render for CloneDialog {
             .child(
                 row()
                     .justify_end()
-                    .child(Button::new("clone-cancel").small().label("Cancel").on_click(cx.listener(
-                        |this, _, window, cx| {
+                    .child(Button::new("clone-cancel").small().label(crate::locale::text("Cancel")).on_click(
+                        cx.listener(|this, _, window, cx| {
                             if this.running() {
                                 this.cancel(cx);
                             } else {
                                 window.close_dialog(cx);
                             }
-                        },
-                    )))
+                        }),
+                    ))
                     .child(
                         Button::new("clone-run")
                             .small()
                             .primary()
-                            .label("Clone")
+                            .label(crate::locale::text("Clone"))
                             .disabled(busy || problem.is_some())
                             .on_click(cx.listener(|this, _, _, cx| this.start(cx))),
                     ),

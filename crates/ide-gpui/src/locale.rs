@@ -32,7 +32,29 @@ pub fn text(source: &str) -> SharedString {
 
 /// Substitute only after translation. Braces and non-ASCII characters in the value are literal.
 pub fn message(source: &str, name: &str, value: &str) -> String {
-    text(source).replace(&format!("{{{name}}}"), value)
+    messages(source, &[(name, value)])
+}
+
+/// [`message`] with several values, substituted in one pass so no value is read as a placeholder.
+pub fn messages(source: &str, values: &[(&str, &str)]) -> String {
+    let translated = text(source);
+    let (mut out, mut rest) = (String::new(), translated.as_ref());
+    while let Some(open) = rest.find('{') {
+        let after = &rest[open + 1..];
+        let hit = values.iter().find(|(name, _)| after.strip_prefix(name).is_some_and(|r| r.starts_with('}')));
+        out.push_str(&rest[..open]);
+        match hit {
+            Some((name, value)) => {
+                out.push_str(value);
+                rest = &after[name.len() + 1..];
+            }
+            None => {
+                out.push('{');
+                rest = after;
+            }
+        }
+    }
+    out + rest
 }
 
 pub fn menus(menus: &mut [Menu]) {
@@ -84,11 +106,36 @@ mod tests {
 
     #[test]
     fn catalog_is_complete_for_message_parameters() {
-        for (english, russian) in catalog() {
-            for token in ["{file}", "{count}"] {
-                assert_eq!(english.matches(token).count(), russian.matches(token).count(), "{english}");
+        fn words(text: &str) -> BTreeMap<String, usize> {
+            let mut found = BTreeMap::new();
+            let mut rest = text;
+            while let Some(open) = rest.find('{') {
+                rest = &rest[open + 1..];
+                if let Some(close) = rest.find('}')
+                    && !rest[..close].is_empty()
+                    && rest[..close].chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    *found.entry(rest[..close].to_owned()).or_default() += 1;
+                }
             }
+            found
+        }
+        for (english, russian) in catalog() {
+            assert_eq!(words(english), words(russian), "{english}");
             assert!(!russian.trim().is_empty(), "{english}");
         }
+    }
+
+    #[test]
+    fn message_values_stay_literal() {
+        set("ru");
+        assert_eq!(message("Delete {name}?", "name", "{name}"), "Удалить {name}?");
+        assert_eq!(message("Delete {name}?", "name", "Cancel"), "Удалить Cancel?");
+        assert_eq!(
+            messages("Rebase {branch} onto {target}?", &[("branch", "{target}"), ("target", "{branch}")]),
+            "Перебазировать {target} на {branch}?"
+        );
+        set("en");
+        assert_eq!(message("Delete {name}?", "name", "a"), "Delete a?");
     }
 }
