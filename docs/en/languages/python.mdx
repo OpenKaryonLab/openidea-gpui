@@ -25,7 +25,7 @@ Moving or renaming a module or package in the Project view with **Search for ref
 
 **Refactor › Convert to Python Package** turns a selected `foo.py` into `foo/__init__.py`, and **Convert to Python Module** turns a package that holds only `__init__.py` (and `__pycache__`) back into `foo.py`. The dotted name `foo` stays the same, so importers are not touched; only the relative imports of the moved file gain or lose a dot. A dialog lists them first. In `__init__.py`, `from . import x` and `from .x import y` name the package itself and cannot be rewritten: they are listed and the button reads **Convert Anyway**. A conversion is refused when `foo/`, `foo.py` or a stub `foo.pyi` is in the way, or the package holds other files. Undo (`⌘Z` in the Project view) restores the original tree.
 
-To pick the type checker yourself, open **Settings › Languages & Frameworks › Language Servers**, select any of the four servers and change **Language server for Python**. **Automatic** uses the first installed one in the order above; you can also choose one server or **None**.
+To pick the type checker yourself, turn the others off with `enabled = false` under `[languageServers.<name>]` in `settings.toml`.
 
 ## Setup
 
