@@ -3524,6 +3524,44 @@ fn gopls_template_extensions_are_the_same_for_every_go_language_and_user_values_
 }
 
 #[test]
+fn gopls_leaves_out_the_templates_of_helm_charts() {
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    let filters = |settings: &Settings| {
+        let mut cfg = server("gopls");
+        configure_server(&mut cfg, tmp.path(), tmp.path(), settings);
+        crate::apply::server_protocol_overrides(&mut cfg, settings);
+        cfg.settings.unwrap()["directoryFilters"].clone()
+    };
+    let write = |file: &str| {
+        let path = tmp.path().join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "name: x\n").unwrap();
+    };
+    // Sent without a chart too: gopls keeps what it was last given.
+    assert_eq!(filters(&Settings::default()), json!(["-**/node_modules"]));
+    write("deploy/api/Chart.yaml");
+    write("deploy/jobs/Chart.yml");
+    write("node_modules/dep/Chart.yaml");
+    assert_eq!(
+        filters(&Settings::default()),
+        json!(["-**/node_modules", "-deploy/api/templates", "-deploy/jobs/templates"])
+    );
+    write("Chart.yaml");
+    assert!(filters(&Settings::default()).as_array().unwrap().contains(&json!("-templates")));
+    let mut user = Settings::default();
+    user.language_servers.insert(
+        "gopls".into(),
+        serde_json::from_value(json!({"initializationOptions": {"directoryFilters": ["-vendor"]}})).unwrap(),
+    );
+    assert_eq!(filters(&user), json!(["-vendor"]));
+    let mut user = Settings::default();
+    user.language_servers
+        .insert("gopls".into(), serde_json::from_value(json!({"settings": {"directoryFilters": []}})).unwrap());
+    assert_eq!(filters(&user), json!([]));
+}
+
+#[test]
 fn go_modules_configure_gopls_in_place_and_commands_with_explicit_run_overrides() {
     use serde_json::json;
     let tmp = tempfile::tempdir().unwrap();

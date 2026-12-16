@@ -7,7 +7,7 @@ OpenIDEA 用 gopls 提供 Go 代码智能，用 `go` 命令运行和测试模块
 
 ## 语言服务器
 
-gopls 负责 `.go`、`go.mod` 和 `go.work` 文件。工作区从最近的 `go.work` 开始，没有则从最近的 `go.mod` 开始。gopls 的语义高亮默认开启。
+gopls 负责 `.go`、`go.mod` 和 `go.work` 文件。工作区从最近的 `go.work` 开始，没有则从最近的 `go.mod` 开始。gopls 的语义高亮默认开启。`.gotmpl` 和 `.tmpl` 文件中的命名模板可在未打开的文件中找到；Helm chart 的 `templates` 文件夹交给 Helm 处理，gopls 选项中的 `templateExtensions` 可更改或关闭此行为。
 
 缺少 gopls 时，OpenIDEA 会弹出 **gopls 未安装** 通知，点 **安装** 即可。也可以在 **设置 › 语言和框架 › 语言服务器** 中安装，或在那里指定你自己的 `gopls`。IDE 通过 `go install golang.org/x/tools/gopls@latest` 把它装进自己的工具文件夹，因此 `PATH` 上需要有 Go。`PATH` 上已有的 `gopls` 会直接使用。
 
