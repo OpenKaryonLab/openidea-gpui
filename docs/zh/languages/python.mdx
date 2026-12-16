@@ -23,6 +23,8 @@ Ruff 只为位于 Ruff 配置之下的文件启动：`ruff.toml`、`.ruff.toml`�
 
 移动或重命名模块、包时（项目视图中，勾选 **搜索引用**），引用它的 `import` 和 `from … import` 语句（包括相对导入）会一起更新，和移动操作显示在同一个预览里。basedpyright 不支持文件移动，所以这些导入由 IDE 根据语法树自己查找。如果重命名改变了导入绑定的名字，导入会用别名保留原名：`from pkg import models` 变成 `from pkg import domain as models`。字符串里的模块名（`importlib.import_module("pkg.models")`、`mock.patch("pkg.models.Task")`）不会更新。
 
+**重构 › Convert to Python Package** 把选中的 `foo.py` 变成 `foo/__init__.py`；**Convert to Python Module** 把只含 `__init__.py`（以及 `__pycache__`）的包变回 `foo.py`。点分名称 `foo` 不变，因此引用它的文件不受影响，只有被移动文件自身的相对导入会增加或减少一个点，对话框会先列出它们。`__init__.py` 中的 `from . import x` 和 `from .x import y` 指向包本身，无法改写：它们会被列出，按钮变为 **Convert Anyway**。如果 `foo/`、`foo.py` 或存根 `foo.pyi` 已存在，或包里还有其他文件，转换会被拒绝。撤销（项目视图中 `⌘Z`）可恢复原来的目录结构。
+
 想手动指定类型检查器，打开 **设置 › 语言和框架 › 语言服务器**，选中这四个服务器中的任意一个，修改 **Python 语言服务器**。**自动** 会按上表顺序使用第一个已安装的服务器；也可以固定选一个，或选 **无**。
 
 ## 环境配置
