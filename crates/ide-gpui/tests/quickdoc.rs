@@ -34,10 +34,7 @@ fn open_source(
 
 fn shown(rig: &mut Rig, view: &gpui_kit::Entity<ide_gpui::editor::DocView>) {
     let v = view.clone();
-    rig.until("the window", |cx| {
-        cx.executor().advance_clock(std::time::Duration::from_millis(200));
-        v.read_with(cx, |v, _| v.quick_doc().is_some())
-    });
+    rig.until_clocked("the window", |cx| v.read_with(cx, |v, _| v.quick_doc().is_some()));
 }
 
 #[gpui_kit::test]
@@ -75,8 +72,7 @@ fn a_pinned_window_follows_the_caret_and_colours_its_code(cx: &mut TestAppContex
     assert_eq!(view.read_with(&rig.cx, |v, _| v.quick_doc_coloured()), 0);
     rig.cx.simulate_keystrokes("down");
     let v = view.clone();
-    rig.until("the window of the new caret", |cx| {
-        cx.executor().advance_clock(std::time::Duration::from_millis(200));
+    rig.until_clocked("the window of the new caret", |cx| {
         v.read_with(cx, |v, _| v.quick_doc().is_some_and(|(_, t)| t.contains("fn helper()")))
     });
     let (pinned, text) = view.read_with(&rig.cx, |v, _| v.quick_doc()).unwrap();

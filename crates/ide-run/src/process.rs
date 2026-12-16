@@ -1134,16 +1134,23 @@ pub(crate) fn configure_environment(command: &mut Command, root: &Path, config: 
     Ok(())
 }
 
+/// Variables of the configuration's environment files, in order (later files win): what a run
+/// starts with, and what a debug launch is given.
+pub(crate) fn env_file_vars(root: &Path, config: &RunConfig) -> IdeResult<BTreeMap<String, String>> {
+    let extras = &config.extras;
+    let files = extras.env_files.iter().filter(|f| !f.trim().is_empty());
+    let paths: Vec<PathBuf> = files.map(|f| resolve_cwd(root, Some(Path::new(f)))).collect();
+    if paths.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let base: BTreeMap<String, String> =
+        if extras.include_system_env { crate::system_env_in(root) } else { BTreeMap::new() };
+    crate::envfile::load(&paths, &base).map_err(|e| IdeError::not_found(format!("cannot load environment file: {e}")))
+}
+
 fn launch_env(root: &Path, config: &RunConfig) -> IdeResult<LaunchEnv> {
     let extras = &config.extras;
-    let mut vars = if extras.env_files.is_empty() {
-        BTreeMap::new()
-    } else {
-        let base: BTreeMap<String, String> =
-            if extras.include_system_env { crate::system_env_in(root) } else { BTreeMap::new() };
-        let paths: Vec<PathBuf> = extras.env_files.iter().map(|f| resolve_cwd(root, Some(Path::new(f)))).collect();
-        crate::envfile::load(&paths, &base).map_err(|e| IdeError::not_found(format!("cannot read .env file: {e}")))?
-    };
+    let mut vars = env_file_vars(root, config)?;
     if crate::is_python_kind(&config.kind)
         && !config.env.contains_key("PYTHONUNBUFFERED")
         && !vars.contains_key("PYTHONUNBUFFERED")

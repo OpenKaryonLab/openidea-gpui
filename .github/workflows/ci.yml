@@ -39,8 +39,24 @@ jobs:
           save-cache: ${{ github.ref == 'refs/heads/main' }}
       - name: Build
         run: cargo build --locked -p ide-gpui
-      # The Maven tests of ide-build and ide-host resolve Maven's plugins from Maven Central, which answers a
-      # runner that asks for many at once with HTTP 429. Main keeps the repository for the next runs.
+      # Maven Central answers some runners' addresses with HTTP 429 to every request, however few or slow.
+      # Google's mirror of it serves the tests' plugins and artifacts instead.
+      # The id stays central, so the repository cached on main counts as downloaded from it.
+      - name: Use the Maven Central mirror
+        run: |
+          mkdir -p ~/.m2
+          cat > ~/.m2/settings.xml <<'XML'
+          <settings>
+            <mirrors>
+              <mirror>
+                <id>central</id>
+                <mirrorOf>central</mirrorOf>
+                <url>https://maven-central.storage-download.googleapis.com/maven2/</url>
+              </mirror>
+            </mirrors>
+          </settings>
+          XML
+      # Main keeps the repository for the next runs.
       - name: Restore the Maven repository
         id: maven-cache
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0

@@ -31,6 +31,14 @@ impl Link {
 
 static URL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\bhttps?://[^\s<>"'`]+"#).unwrap());
 static PYTHON: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"File "([^"]+)", line (\d+)"#).unwrap());
+/// rustc's `--> path:line:col` (`:::` for a second file) and a panic's `panicked at path:line:col:`: the path runs
+/// up to the position, spaces included.
+static RUSTC: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"^(?:\s*(?:-->|:::)\s+|.*\bpanicked at (?:'.*', |".*", )?)(.+\.[A-Za-z][A-Za-z0-9_]{0,9}):(\d+):(\d+):?\s*$"#,
+    )
+    .unwrap()
+});
 static JVM: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\(([A-Za-z0-9_$.-]+\.(?:java|kt|kts|scala|groovy|clj)):(\d+)\)").unwrap());
 static NODE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\.[A-Za-z][A-Za-z0-9_]{0,9}):(\d+):(\d+)").unwrap());
@@ -189,6 +197,12 @@ pub fn find_links(text: &str) -> Vec<Link> {
             push(&mut links, Link::File { start: b2c[all.start()], end: b2c[all.end()], target });
         }
     }
+    if colon && let Some(m) = RUSTC.captures(text) {
+        let (path, col) = (m.get(1).unwrap(), m.get(3).unwrap());
+        let target =
+            FileTarget { path: path.as_str().to_owned(), line: num(m.get(2)), col: num(Some(col)), by_name: false };
+        push(&mut links, Link::File { start: b2c[path.start()], end: b2c[col.end()], target });
+    }
     if paren && colon && dot {
         for m in JVM.captures_iter(text) {
             let all = m.get(0).unwrap();
@@ -332,6 +346,27 @@ mod tests {
         assert_eq!((t.path.as_str(), t.line), ("app/run.py", Some(7)));
         let t = file("a/b.cs(14,3): error CS1002");
         assert_eq!((t.path.as_str(), t.line, t.col), ("a/b.cs", Some(14), Some(3)));
+    }
+
+    #[test]
+    fn a_rustc_position_links_its_whole_path_with_spaces() {
+        let text = "  --> /tmp/my dir/hello.rs:3:5";
+        let Some(Link::File { start, end, target }) = find_links(text).into_iter().next() else { panic!("no link") };
+        assert_eq!((target.path.as_str(), target.line, target.col), ("/tmp/my dir/hello.rs", Some(3), Some(5)));
+        assert_eq!((start, end), (6, text.chars().count()));
+        let t = file(r"   --> C:\my src\hello.rs:12:1");
+        assert_eq!((t.path.as_str(), t.line, t.col), (r"C:\my src\hello.rs", Some(12), Some(1)));
+        let t = file("thread 'tests::b' panicked at /tmp/my dir/t.rs:9:5:");
+        assert_eq!((t.path.as_str(), t.line, t.col), ("/tmp/my dir/t.rs", Some(9), Some(5)));
+        let t = file("  ::: /tmp/my dir/other.rs:7:1");
+        assert_eq!(t.path, "/tmp/my dir/other.rs");
+        // The old panic format has the message before the path; a time is no position.
+        let text = "thread 'main' panicked at 'boom: 1:2:3', src/main.rs:3:5";
+        let t = file(text);
+        assert_eq!((t.path.as_str(), t.line), ("src/main.rs", Some(3)));
+        let Some(Link::File { start, .. }) = find_links(text).into_iter().next() else { panic!("no link") };
+        assert_eq!(start, text.find("src/main.rs").unwrap());
+        assert!(find_links("   --> Finished at 12:30:45").is_empty());
     }
 
     #[test]

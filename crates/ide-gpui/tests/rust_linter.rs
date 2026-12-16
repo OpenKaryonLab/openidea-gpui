@@ -18,6 +18,13 @@ fn on_path(tool: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(tool).is_file()))
 }
 
+/// The project under its real path, as the language server sees it: the temporary folder is reached through a
+/// link on macOS (/var -> /private/var).
+fn real(project: &std::path::Path) -> std::path::PathBuf {
+    let real = std::fs::canonicalize(project).unwrap();
+    real.to_str().and_then(|p| p.strip_prefix(r"\\?\")).map(std::path::PathBuf::from).unwrap_or(real)
+}
+
 /// The editor's and the status bar's timers run on the test clock.
 fn settle(cx: &mut VisualTestContext) {
     cx.executor().advance_clock(Duration::from_millis(100));
@@ -52,7 +59,7 @@ fn clippy_chosen_with_extra_arguments_reports_its_lint_on_save_and_alt_enter_app
         rust.check_command == "clippy" && rust.check_args == "-- -D clippy::len_zero"
     });
 
-    let path = rig.project().join("src/main.rs");
+    let path = real(&rig.project()).join("src/main.rs");
     rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(path.clone(), None, window, cx)));
     let ws = rig.ws.clone();
     rig.until("the tab", |cx| ws.read_with(cx, |w, cx| w.editors().read(cx).tabs().len() == 1));
@@ -110,4 +117,57 @@ fn clippy_chosen_with_extra_arguments_reports_its_lint_on_save_and_alt_enter_app
     }
     rig.cx.simulate_keystrokes("enter");
     rig.until("the fixed text", |cx| view.read_with(cx, |v, cx| v.text(cx)).contains("if v.is_empty() {"));
+}
+
+/// Run external linter on the fly: the edit is never saved by the test, only the idle save (a second of the test
+/// clock after the last edit) makes the external tool report on the typed text.
+fn on_the_fly(cx: &mut TestAppContext, command: &str, typed: &str, message: &str) {
+    let clippy = std::process::Command::new("cargo").args(["clippy", "--version"]).output();
+    if !on_path("rust-analyzer") || !clippy.is_ok_and(|o| o.status.success()) {
+        println!("skipped: rust-analyzer or cargo clippy is not installed");
+        return;
+    }
+    let settings = format!("[languages.rust]\ncheckOnTheFly = true\ncheckCommand = \"{command}\"\n");
+    let mut rig = common::rig_prepared(cx, &[("Cargo.toml", MANIFEST), ("src/main.rs", MAIN)], false, move |project| {
+        let config = project.parent().unwrap().join("config");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join("settings.toml"), settings).unwrap();
+    });
+    rig.trust();
+    let path = real(&rig.project()).join("src/main.rs");
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(path.clone(), None, window, cx)));
+    let ws = rig.ws.clone();
+    rig.until("the tab", |cx| ws.read_with(cx, |w, cx| w.editors().read(cx).tabs().len() == 1));
+    let view = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+    let intel = rig.ws.read_with(&rig.cx, |w, _| w.intel().clone());
+    let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+    let edit = |cx: &mut VisualTestContext, text: &str| {
+        state.update_in(cx, |s, window, cx| {
+            s.focus(window, cx);
+            s.set_selected_range(0..0, cx);
+        });
+        cx.simulate_input(text);
+    };
+    edit(&mut rig.cx, typed);
+    let mut edited = std::time::Instant::now();
+    rig.until("the external diagnostic", |cx| {
+        settle(cx);
+        // Until the server is up a save comes too early: a later edit starts the pause again.
+        if edited.elapsed() > Duration::from_secs(15) {
+            edit(cx, "\n");
+            edited = std::time::Instant::now();
+        }
+        intel.read_with(cx, |i, _| i.diagnostics_for(&path)).iter().any(|d| d.message.contains(message))
+    });
+    assert!(std::fs::read_to_string(&path).unwrap().contains(typed.trim()), "the idle save wrote the typed text");
+}
+
+#[gpui_kit::test]
+fn cargo_check_reports_on_the_typed_text_after_a_pause_without_a_save(cx: &mut TestAppContext) {
+    on_the_fly(cx, "check", "const BIG: u8 = 256;\n", "out of range");
+}
+
+#[gpui_kit::test]
+fn clippy_reports_on_the_typed_text_after_a_pause_without_a_save(cx: &mut TestAppContext) {
+    on_the_fly(cx, "clippy", "fn unused() { let v: Vec<i32> = Vec::new(); if v.len() == 0 {} }\n", "length comparison");
 }

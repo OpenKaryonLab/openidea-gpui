@@ -19,6 +19,7 @@ pub mod env;
 pub mod flutter;
 pub mod fs;
 pub mod github;
+pub mod go_modules;
 pub mod heap;
 pub mod history;
 pub mod host_metrics;
@@ -107,6 +108,7 @@ ide_command::domains!(
     flutter: crate::ops::flutter,
     fs: crate::ops::fs,
     github: crate::ops::github,
+    go_modules: crate::ops::go_modules,
     heap: crate::ops::heap,
     history: crate::ops::history,
     host_metrics: crate::ops::host_metrics,

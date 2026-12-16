@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 mod render;
 actions!(
     structural,
-    [SearchStructurally, ReplaceStructurally, LocateDuplicates, PackageCycles, DataFlowTo, DataFlowFrom]
+    [SearchStructurally, ReplaceStructurally, LocateDuplicates, PackageCycles, DataFlowTo, DataFlowFrom, GoVetProject]
 );
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +28,7 @@ pub enum Mode {
     Replace,
     Duplicates,
     Cycles,
+    GoVet,
     Sources,
     Consumers,
 }
@@ -39,6 +40,7 @@ impl Mode {
             Self::Replace => "Replace Structurally",
             Self::Duplicates => "Locate Duplicates",
             Self::Cycles => "Java Package Cycles",
+            Self::GoVet => "Check Project with go vet",
             Self::Sources => "Data Flow to Here",
             Self::Consumers => "Data Flow from Here",
         }
@@ -88,6 +90,54 @@ fn preferred_language(
     Ok(languages.iter().find(|l| l.id.as_str() == "rust").unwrap_or(first).id.clone())
 }
 
+async fn go_vet_results(
+    host: &ide_host::Host,
+    window: &str,
+    request: RequestId,
+    active: Option<PathBuf>,
+) -> Result<Results, IdeError> {
+    let report = analysis::go_vet_project(host, window, request, active.map(Into::into)).await?;
+    let mut results = Results::default();
+    let (mut problems, mut modules, mut failed) = (0, 0, 0);
+    for m in report.modules {
+        let heading = if m.rel_path == "." { m.module } else { format!("{}  ·  {}", m.module, m.rel_path) };
+        let mut rows: Vec<(PathBuf, Range, String)> =
+            m.error.iter().map(|e| (m.dir.join("go.mod"), Range::default(), e.clone())).collect();
+        rows.extend(
+            m.findings.iter().map(|f| (f.path.to_path_buf(), f.range, format!("{}  ·  {}", f.message, f.analyzer))),
+        );
+        problems += m.findings.len();
+        modules += usize::from(!m.findings.is_empty());
+        failed += usize::from(m.error.is_some());
+        for (i, (path, range, label)) in rows.into_iter().enumerate() {
+            results.hits.push(Hit {
+                path,
+                range,
+                content: label.clone(),
+                label,
+                replacement: None,
+                depth: 0,
+                heading: (i == 0).then(|| heading.clone()),
+            });
+        }
+    }
+    let plural = |n: usize, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
+    let mut parts = Vec::new();
+    if problems > 0 {
+        parts.push(format!("{} in {}", plural(problems, "problem"), plural(modules, "module")));
+    }
+    if failed > 0 {
+        parts.push(format!("{} failed", plural(failed, "module")));
+    }
+    let summary = if parts.is_empty() { "No problems found".to_owned() } else { parts.join(" · ") };
+    results.summary = match (report.cancelled, problems + failed) {
+        (false, _) => summary,
+        (true, 0) => "Cancelled".into(),
+        (true, _) => format!("Cancelled · {summary}"),
+    };
+    Ok(results)
+}
+
 pub struct Panel {
     workspace: WeakEntity<Workspace>,
     backend: Backend,
@@ -112,6 +162,7 @@ pub struct Panel {
     request: Option<RequestId>,
     task: Option<Task<()>>,
     saving: bool,
+    awaiting_save: bool,
     applying: bool,
     pub error: Option<String>,
     results: Results,
@@ -144,7 +195,8 @@ pub fn show(ws: &mut Workspace, mode: Mode, window: &mut Window, cx: &mut Contex
     if mode.structural() {
         panel.read(cx).pattern.clone().update(cx, |s, cx| s.focus(window, cx));
     } else if mode != Mode::Duplicates {
-        panel.update(cx, |p, cx| p.run(cx));
+        // The run reads the workspace, which is being updated here.
+        window.defer(cx, move |_, cx| panel.update(cx, |p, cx| p.run(cx)));
     }
 }
 
@@ -213,6 +265,7 @@ impl Panel {
             request: None,
             task: None,
             saving: false,
+            awaiting_save: false,
             applying: false,
             results: Results::default(),
             disabled: HashSet::new(),
@@ -323,6 +376,16 @@ impl Panel {
         if self.applying || self.saving {
             return;
         }
+        // The run ends with the modules it finished, and its result says it was cancelled.
+        if self.mode == Mode::GoVet {
+            if let Some(id) = self.request {
+                self.backend.host.cancel_request(id);
+            }
+            if std::mem::take(&mut self.awaiting_save) {
+                cx.notify();
+            }
+            return;
+        }
         self.clear(cx);
         self.results.summary = "Cancelled".into();
         if self.restrict.is_some() {
@@ -371,6 +434,27 @@ impl Panel {
     }
 
     pub fn run(&mut self, cx: &mut Context<Self>) {
+        if self.mode == Mode::GoVet && !self.applying && !self.saving && self.request.is_none() {
+            let editors = self.workspace.read_with(cx, |w, _| w.editors().clone()).ok();
+            if let Some(editors) = editors.filter(|e| !e.read(cx).to_save(cx).is_empty()) {
+                let me = cx.weak_entity();
+                self.awaiting_save = true;
+                cx.notify();
+                let then = move |_: &mut Window, cx: &mut App| {
+                    me.update(cx, |p, cx| {
+                        if std::mem::take(&mut p.awaiting_save) {
+                            p.start(cx)
+                        }
+                    })
+                    .ok();
+                };
+                return editors.update(cx, |e, cx| e.save_all_then(then, cx));
+            }
+        }
+        self.start(cx)
+    }
+
+    fn start(&mut self, cx: &mut Context<Self>) {
         if self.applying || self.saving || self.wait_for_languages(AfterLanguages::Run, cx) {
             return;
         }
@@ -396,6 +480,9 @@ impl Panel {
         let task = self.backend.call(cx, move |host, w| async move {
             if host.project(&w)?.root != root {
                 return Err(IdeError::invalid("The project changed. Reopen the analysis."));
+            }
+            if mode == Mode::GoVet {
+                return go_vet_results(&host, &w, id, caret.map(|(path, _)| path)).await;
             }
             let scope = if let Some(targets) = &restrict {
                 let paths = targets.iter().map(|(p, _)| p.clone()).collect::<HashSet<_>>();

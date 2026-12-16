@@ -883,7 +883,8 @@ impl Handler for ClientHandler {
             "angular/projectLoadingFinish" => {
                 self.progress(&mgr, json!({ "token": ANGULAR_LOADING, "value": { "kind": "end" } }))
             }
-            "telemetry/event" | "$/logTrace" | "$/cancelRequest" => {}
+            "$/logTrace" => self.server.trace.log_trace(),
+            "telemetry/event" | "$/cancelRequest" => {}
             // vscode-eslint's `Status.error`: the file could not be linted (a configuration that fails to load).
             "eslint/status" if params.get("state").and_then(Value::as_u64) == Some(3) => {
                 self.eslint_failed(&mgr, &params)
