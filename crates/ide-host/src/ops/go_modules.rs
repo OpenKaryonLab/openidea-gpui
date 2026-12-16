@@ -97,14 +97,19 @@ fn matches(glob: &str, text: &str) -> bool {
         .is_ok_and(|glob| glob.compile_matcher().is_match(text))
 }
 
-fn globs(patterns: &str) -> impl Iterator<Item = &str> {
-    patterns.split(',').map(|glob| glob.trim().trim_end_matches('/')).filter(|glob| !glob.is_empty())
+/// The patterns of a list as Go splits it: at commas, without trimming spaces. `trim` also drops them (the lenient
+/// reading the refusals use).
+fn globs(patterns: &str, trim: bool) -> impl Iterator<Item = &str> {
+    patterns
+        .split(',')
+        .map(move |glob| if trim { glob.trim() } else { glob }.trim_end_matches('/'))
+        .filter(|glob| !glob.is_empty())
 }
 
 /// Go's `module.MatchPrefixPatterns`: a pattern matches the same number of leading path elements of `target`.
-fn covered(patterns: &str, target: &str) -> bool {
+fn covered(patterns: &str, target: &str, trim: bool) -> bool {
     let parts: Vec<&str> = target.split('/').collect();
-    globs(patterns).any(|glob| {
+    globs(patterns, trim).any(|glob| {
         let n = glob.matches('/').count() + 1;
         parts.len() >= n && matches(glob, &parts[..n].join("/"))
     })
@@ -113,7 +118,7 @@ fn covered(patterns: &str, target: &str) -> bool {
 /// Whether `target` is the beginning of a path some pattern covers (`github.com` of `github.com/acme/*`).
 fn leads(patterns: &str, target: &str) -> bool {
     let parts: Vec<&str> = target.split('/').collect();
-    globs(patterns).any(|glob| {
+    globs(patterns, true).any(|glob| {
         let elements: Vec<&str> = glob.split('/').collect();
         parts.len() < elements.len() && parts.iter().zip(&elements).all(|(part, glob)| matches(glob, part))
     })
@@ -132,7 +137,6 @@ fn is_version(version: &str) -> bool {
 /// search word: user info (also the scp form), another scheme, other characters than letters, digits and `._~-/`.
 fn normalise(word: &str) -> Option<String> {
     let mut rest = word.trim_matches(['"', '\'', '`']);
-    let mut schemed = false;
     if let Some((scheme, after)) = rest.split_once("://") {
         if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
             return None;
@@ -142,7 +146,6 @@ fn normalise(word: &str) -> Option<String> {
             return None;
         }
         rest = after;
-        schemed = true;
     }
     rest = rest.trim_end_matches('/');
     if let Some((path, version)) = rest.rsplit_once('@') {
@@ -164,21 +167,17 @@ fn normalise(word: &str) -> Option<String> {
             parts.remove(0);
         }
     }
-    let mut path: Vec<String> = parts.iter().map(|p| (*p).to_owned()).collect();
+    let mut path: Vec<String> = parts.iter().map(|p| p.trim_end_matches('.').to_owned()).collect();
     if let Some(last) = path.last_mut()
         && last.len() > 4
         && last.get(last.len() - 4..).is_some_and(|tail| tail.eq_ignore_ascii_case(".git"))
     {
         last.truncate(last.len() - 4);
+        *last = last.trim_end_matches('.').to_owned();
     }
-    if path.len() > 1 || schemed {
-        path[0] = path[0].trim_end_matches('.').to_owned();
-    }
-    if path.len() > 1
-        && let Some(host) = path[0].get(..4).filter(|www| www.eq_ignore_ascii_case("www."))
-    {
-        let host = host.len();
-        path[0].drain(..host);
+    path.retain(|p| !p.is_empty());
+    if path.is_empty() {
+        return None;
     }
     let plain = |c: char| c.is_alphanumeric() || "._~-".contains(c);
     path.iter().all(|p| p.chars().all(plain)).then(|| path.join("/"))
@@ -211,25 +210,28 @@ fn verdict(query: &str, env: &Privacy) -> Verdict {
     let exact = format!("{},{}", env.goprivate, env.gonoproxy);
     let lower = exact.to_lowercase();
     for word in &words {
-        let parts: Vec<&str> = word.split('/').collect();
-        if covered(&exact, word) {
-            if words.len() == 1 && ide_core::go::valid_module_path(word) {
-                return Verdict::Private(word.clone());
+        let bare = word.get(..4).filter(|www| www.eq_ignore_ascii_case("www.")).and_then(|_| word.get(4..));
+        for (i, shape) in std::iter::once(word.as_str()).chain(bare.filter(|b| !b.is_empty())).enumerate() {
+            let parts: Vec<&str> = shape.split('/').collect();
+            if covered(&exact, shape, false) {
+                if i == 0 && words.len() == 1 && ide_core::go::valid_module_path(word) {
+                    return Verdict::Private(word.clone());
+                }
+                return Verdict::Refuse(format!(
+                    "`{word}` is private (GOPRIVATE or GONOPROXY); the query was not sent to pkg.go.dev."
+                ));
             }
-            return Verdict::Refuse(format!(
-                "`{word}` is private (GOPRIVATE or GONOPROXY); the query was not sent to pkg.go.dev."
-            ));
-        }
-        if covered(&lower, &word.to_lowercase()) {
-            return Verdict::Refuse(format!(
-                "`{word}` differs from a GOPRIVATE or GONOPROXY pattern only in case, which Go does not match; nothing was sent to pkg.go.dev and `go list` was not asked."
-            ));
-        }
-        // A copy of a private path inside a longer one: a vendor folder, a module cache path, a proxy URL.
-        if (1..parts.len()).any(|i| covered(&lower, &parts[i..].join("/").to_lowercase())) {
-            return Verdict::Refuse(format!(
-                "`{word}` contains a private module path (GOPRIVATE or GONOPROXY); the query was not sent to pkg.go.dev."
-            ));
+            if covered(&lower, &shape.to_lowercase(), true) {
+                return Verdict::Refuse(format!(
+                    "`{word}` differs from a GOPRIVATE or GONOPROXY pattern only in case or by spaces around the commas of the pattern list, which Go does not match; nothing was sent to pkg.go.dev and `go list` was not asked."
+                ));
+            }
+            // A copy of a private path inside a longer one: a vendor folder, a module cache path, a proxy URL.
+            if (1..parts.len()).any(|i| covered(&lower, &parts[i..].join("/").to_lowercase(), true)) {
+                return Verdict::Refuse(format!(
+                    "`{word}` contains a private module path (GOPRIVATE or GONOPROXY); the query was not sent to pkg.go.dev."
+                ));
+            }
         }
     }
     let patterns = lower;
@@ -386,13 +388,13 @@ mod tests {
 
     #[test]
     fn a_pattern_covers_the_same_number_of_leading_elements() {
-        assert!(covered("github.com/acme/*", "github.com/acme/tool"));
-        assert!(covered("github.com/acme/*", "github.com/acme/tool/v2/sub"));
-        assert!(!covered("github.com/acme/*", "github.com/spf13/cobra"));
-        assert!(!covered("github.com/acme/*", "github.com/acme"));
-        assert!(covered("*.corp.example", "git.corp.example/x"));
-        assert!(!covered("*.corp.example", "a/b.corp.example"));
-        assert!(covered("a.example,b.example/", "b.example/x"));
+        assert!(covered("github.com/acme/*", "github.com/acme/tool", false));
+        assert!(covered("github.com/acme/*", "github.com/acme/tool/v2/sub", false));
+        assert!(!covered("github.com/acme/*", "github.com/spf13/cobra", false));
+        assert!(!covered("github.com/acme/*", "github.com/acme", false));
+        assert!(covered("*.corp.example", "git.corp.example/x", false));
+        assert!(!covered("*.corp.example", "a/b.corp.example", false));
+        assert!(covered("a.example,b.example/", "b.example/x", false));
         assert!(leads("github.com/acme/*", "github.com"));
         assert!(leads("github.com/acme/*", "github.com/acme"));
         assert!(!leads("github.com/acme/*", "github.com/spf13"));
@@ -445,13 +447,16 @@ mod tests {
             "https://ghp_tok@v1.corp.example",
             "https://ghp_tok@github.com",
             "github.com./acme/secret/",
+            "vendor/GitHub.com./acme/s",
+            "www.github.com/acme/secret/",
+            "WWW.github.com./acme/secret",
         ] {
             assert!(!matches!(verdict(query, &acme), Verdict::Send(_)), "{query}");
         }
         for (query, sent) in [
             ("github.com/spf13/cobra", "github.com/spf13/cobra"),
             ("https://GitHub.com/spf13/cobra.git@v1.8.0/", "GitHub.com/spf13/cobra"),
-            ("https://www.github.com./spf13/cobra", "github.com/spf13/cobra"),
+            ("https://www.github.com./spf13/cobra", "www.github.com/spf13/cobra"),
             ("yaml", "yaml"),
             ("http router", "http router"),
             ("\"yaml\"  parser//", "yaml parser"),
@@ -459,6 +464,10 @@ mod tests {
             assert!(matches!(verdict(query, &acme), Verdict::Send(words) if words == sent), "{query}");
         }
         for query in [
+            "https://",
+            "https://pkg.go.dev",
+            "https://pkg.go.dev/mod/",
+            "..",
             "https://ghp_tok@v1.corp.example",
             "https://u@host",
             "~/x",
@@ -475,6 +484,15 @@ mod tests {
         }
         assert!(
             matches!(verdict("github.com/acme/Secret.git", &acme), Verdict::Private(m) if m == "github.com/acme/Secret")
+        );
+        let spaced = env("github.com/a/*, github.com/acme/*", "", "");
+        let dotted = env("*.corp.example", "", "");
+        for (query, patterns) in [("github.com/acme/secret", &spaced), ("git.corp.example.", &dotted)] {
+            assert!(!matches!(verdict(query, patterns), Verdict::Send(_)), "{query}");
+        }
+        assert!(
+            matches!(verdict("github.com/acme/secret", &spaced), Verdict::Refuse(why) if why.contains("spaces")),
+            "a list with spaces is not what Go matches"
         );
         for differs in ["GitHub.com/acme/secret", "github.com/ACME/secret"] {
             let why = match verdict(differs, &acme) {
