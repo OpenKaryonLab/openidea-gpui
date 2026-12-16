@@ -134,6 +134,8 @@ struct Refactor {
     undone: bool,
     /// A file move of the Project tree (a rename that updated imports); it is undone, not redone.
     file_move: bool,
+    /// The refactoring changed this editor's text: only then it left a history step to skip when the host undoes it.
+    touched: bool,
 }
 
 /// Scrolls the caret line to the middle when it is outside the visible rows or near their edge.
@@ -239,6 +241,8 @@ pub struct DocView {
     ),
     pub find: crate::find::Find,
     refactor: Option<Refactor>,
+    /// The host changed the text since the last refactoring event.
+    host_edited: bool,
     host_undo: bool,
     /// F1 or ctrl-J asked for the hover: the diagnostic goes into it (the pointer gets the kit's popover instead).
     pub(crate) key_hover: bool,
@@ -544,6 +548,7 @@ impl DocView {
             format_inputs: (known, info.editorconfig.clone(), detected),
             find,
             refactor: None,
+            host_edited: false,
             host_undo: false,
             key_hover: false,
             plain_tab: false,
@@ -2984,8 +2989,14 @@ impl DocView {
             BackendEvent::Ide(IdeEvent::WorkspaceEditApplied { id, paths, .. })
                 if paths.iter().any(|p| p.0 == self.path) =>
             {
-                self.refactor =
-                    Some(Refactor { id: *id, hash: recovery::hash(&self.text(cx)), undone: false, file_move: false });
+                let touched = std::mem::take(&mut self.host_edited);
+                self.refactor = Some(Refactor {
+                    id: *id,
+                    hash: recovery::hash(&self.text(cx)),
+                    undone: false,
+                    file_move: false,
+                    touched,
+                });
             }
             BackendEvent::Refactored { id, redo, file_move, result }
                 if self.refactor.is_some_and(|r| r.id == *id && r.file_move == *file_move) =>
@@ -2994,7 +3005,9 @@ impl DocView {
                 self.state.update(cx, |s, _| s.set_history_paused(false));
                 match result {
                     Ok(_) => {
-                        self.state.update(cx, |s, _| s.skip_history_step(*redo));
+                        if self.refactor.is_some_and(|r| r.touched) {
+                            self.state.update(cx, |s, _| s.skip_history_step(*redo));
+                        }
                         self.refactor = self.refactor.filter(|r| !r.file_move).map(|r| Refactor {
                             hash: recovery::hash(&self.text(cx)),
                             undone: !*redo,
@@ -3024,7 +3037,7 @@ impl DocView {
     /// The Project tree moved this file, or updated its references, as file move `id`: undo goes to the host while the
     /// text is still what the move left.
     pub fn remember_file_move(&mut self, id: u32, cx: &mut Context<Self>) {
-        self.refactor = Some(Refactor { id, hash: recovery::hash(&self.text(cx)), undone: false, file_move: true });
+        self.refactor = Some(Refactor { id, hash: recovery::hash(&self.text(cx)), undone: false, file_move: true, touched: true });
     }
 
     /// The text is still what a refactoring left, so the next undo goes to the host.
@@ -3080,6 +3093,7 @@ impl DocView {
                 let quiet = self.quiet.iter().position(|v| v == version).map(|i| self.quiet.remove(i)).is_some();
                 let replaces =
                     self.sync.patch(*base_version, *version, ide_core::ChangeSet { changes: changes.clone() });
+                self.host_edited |= !replaces.is_empty();
                 if quiet && !replaces.is_empty() {
                     // The editor cannot map its steps through a foreign edit, so they would undo at the wrong place.
                     self.state.update(cx, |s, _| s.set_history_paused(true));
