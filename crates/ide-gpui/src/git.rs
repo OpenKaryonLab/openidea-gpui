@@ -187,6 +187,8 @@ pub struct Git {
     pub progress: String,
     /// What the last failed or blocked operation said, in full.
     pub output: String,
+    /// The refresh error shown in `output`, if it still is: the next good refresh takes it away.
+    refresh_error: Option<String>,
     refreshing: bool,
     lists_edits: u64,
     again: bool,
@@ -274,6 +276,7 @@ impl Git {
             busy: None,
             progress: String::new(),
             output: String::new(),
+            refresh_error: None,
             refreshing: false,
             lists_edits: 0,
             again: false,
@@ -388,6 +391,9 @@ impl Git {
                 match result {
                     Ok((changes, info, branches, lists, stashes, shelves)) => {
                         this.repo = RepoState::Repo;
+                        if this.refresh_error.take().is_some_and(|e| e == this.output) {
+                            this.output.clear();
+                        }
                         this.refresh_remotes(cx);
                         this.load_roots(cx);
                         this.revision += 1;
@@ -416,7 +422,10 @@ impl Git {
                         this.branches_version += 1;
                         (this.diff, this.shown) = (None, None);
                     }
-                    Err(e) => this.output = e.message,
+                    Err(e) => {
+                        this.refresh_error = Some(e.message.clone());
+                        this.output = e.message;
+                    }
                 }
                 if std::mem::take(&mut this.again) {
                     this.refresh(cx);
