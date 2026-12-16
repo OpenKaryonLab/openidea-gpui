@@ -169,6 +169,11 @@ impl GoAddDialog {
         self.note.as_ref().map(|(text, _)| text.as_str())
     }
 
+    /// The `go.mod` files the Add to list offers; the background search adds to it.
+    pub fn targets(&self) -> &[PathBuf] {
+        &self.targets
+    }
+
     pub fn busy(&self) -> bool {
         self.working.is_some()
     }

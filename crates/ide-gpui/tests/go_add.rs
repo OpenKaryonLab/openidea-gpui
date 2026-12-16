@@ -207,8 +207,10 @@ fn typing_sends_nothing_and_add_changes_only_the_chosen_go_mod(cx: &mut TestAppC
         return common::skipped("go is not installed");
     }
     let mut rig = workspace(cx);
-    let project = rig.project();
+    let project = std::fs::canonicalize(rig.project()).unwrap();
     let d = dialog(&mut rig);
+    let found = d.clone();
+    rig.until("the go.mod files", move |cx| found.read_with(cx, |d, _| d.targets().len() == 2));
     rig.cx.update(|window, cx| d.update(cx, |d, cx| d.set_query("lib-typing", window, cx)));
     rig.cx.run_until_parked();
     assert_eq!(asked("lib-typing"), 0, "typing alone asks nobody");
