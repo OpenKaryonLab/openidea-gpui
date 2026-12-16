@@ -76,6 +76,8 @@ description: "issue 如何分流、PR 需要包含什么、验证说明如何检
 - **Linux（ide-gpui 测试）**：在 `xvfb-run` 下运行 `ide-gpui` 的测试；在 Linux 上失败的测试列在 `.github/linux-test-skips.txt`。
 - **macOS arm64**：`cargo build -p ide-gpui`。
 
+`.github/workflows/platform-tests.yml`（Windows and macOS tests）每晚以及手动在 Windows 和 macOS 上运行完整的测试集。
+
 `.github/workflows/e2e.yml`（Real-server e2e）每晚以及手动运行 `#[ignore]` 的[语言冒烟测试](/zh/contribute/testing/smoke)和其他需要真实服务器的测试。
 
 ## 产品决策
