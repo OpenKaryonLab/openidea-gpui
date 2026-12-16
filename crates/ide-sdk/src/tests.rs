@@ -3429,6 +3429,68 @@ fn go_gofumpt_setting_reaches_gopls_and_turns_off_in_place() {
 }
 
 #[test]
+fn go_inlay_hint_categories_reach_gopls_settings_and_follow_each_precedence_level() {
+    use crate::apply::server_protocol_overrides;
+    use serde_json::{Value, json};
+    let tmp = tempfile::tempdir().unwrap();
+    let all = |on: &[&str]| -> Value {
+        let names = [
+            "assignVariableTypes",
+            "compositeLiteralFields",
+            "compositeLiteralTypes",
+            "constantValues",
+            "functionTypeParameters",
+            "ignoredError",
+            "parameterNames",
+            "rangeVariableTypes",
+        ];
+        names.iter().map(|n| (n.to_string(), json!(on.contains(n)))).collect::<serde_json::Map<_, _>>().into()
+    };
+    let run = |cfg: &mut LanguageServerConfig, s: &Settings| {
+        configure_server(cfg, tmp.path(), tmp.path(), s);
+        server_protocol_overrides(cfg, s);
+        cfg.settings.as_ref().unwrap()["hints"].clone()
+    };
+    let user = |value: Value| {
+        let mut s = Settings::default();
+        s.language_servers.insert("gopls".into(), serde_json::from_value(value).unwrap());
+        s
+    };
+
+    assert_eq!(run(&mut server("gopls"), &Settings::default()), all(&["constantValues"]));
+
+    let mut on = Settings::default();
+    on.languages.go.inlay_hints.range_variable_types = true;
+    on.languages.go.inlay_hints.function_type_parameters = true;
+    let mut cfg = server("gopls");
+    assert_eq!(run(&mut cfg, &on), all(&["constantValues", "functionTypeParameters", "rangeVariableTypes"]));
+    assert_eq!(cfg.initialization_options, server("gopls").initialization_options);
+
+    let before = cfg.clone();
+    on.languages.go.inlay_hints.range_variable_types = false;
+    let mut next = server("gopls");
+    assert_eq!(run(&mut next, &on), all(&["constantValues", "functionTypeParameters"]));
+    let strip = |c: &LanguageServerConfig| LanguageServerConfig { settings: None, ..c.clone() };
+    assert_eq!(strip(&before), strip(&next), "a toggle changes only the settings");
+
+    let mut definition = server("gopls");
+    definition.initialization_options =
+        Some(toml::from_str("hints = { parameterNames = true, constantValues = false }").unwrap());
+    assert_eq!(run(&mut definition, &Settings::default()), all(&["parameterNames"]));
+
+    let init = user(json!({"initializationOptions": {"hints": {"parameterNames": false, "ignoredError": true}}}));
+    let mut definition = server("gopls");
+    definition.initialization_options = Some(toml::from_str("hints = { parameterNames = true }").unwrap());
+    assert_eq!(run(&mut definition, &init), all(&["constantValues", "ignoredError"]));
+
+    let explicit = user(json!({
+        "initializationOptions": {"hints": {"ignoredError": true}},
+        "settings": {"hints": {"ignoredError": false, "assignVariableTypes": true}}
+    }));
+    assert_eq!(run(&mut server("gopls"), &explicit), all(&["assignVariableTypes", "constantValues"]));
+}
+
+#[test]
 fn gopls_template_extensions_are_the_same_for_every_go_language_and_user_values_win() {
     use crate::apply::server_protocol_overrides;
     use serde_json::json;
