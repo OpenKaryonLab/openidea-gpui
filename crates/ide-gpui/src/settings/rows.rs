@@ -3,6 +3,7 @@
 //! whole value through the [`Draft`], so Apply, Cancel and Reset cover it.
 
 use super::{Draft, Opt, PageScope};
+use crate::locale::text as tr;
 use crate::theme::metrics;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -101,7 +102,7 @@ impl RowsView {
         cx: &mut Context<Self>,
     ) -> Self {
         let inputs: Vec<Entity<InputState>> =
-            columns.iter().map(|(_, hint)| cx.new(|cx| InputState::new(window, cx).placeholder(*hint))).collect();
+            columns.iter().map(|(_, hint)| cx.new(|cx| InputState::new(window, cx).placeholder(tr(hint)))).collect();
         let mut subs = vec![cx.observe(&draft, |_, _, cx| cx.notify())];
         for input in &inputs {
             subs.push(cx.subscribe_in(input, window, |this, _, e: &InputEvent, window, cx| match e {
@@ -166,8 +167,8 @@ impl Render for RowsView {
         let key = self.key;
         let mut list = div().flex().flex_col().w_full().border_1().border_color(border).rounded(px(6.));
         if items.is_empty() {
-            list =
-                list.child(div().px_2().py_1().text_color(muted).text_size(metrics::fs_small()).child("Nothing added"));
+            list = list
+                .child(div().px_2().py_1().text_color(muted).text_size(metrics::fs_small()).child(tr("Nothing added")));
         }
         for (i, item) in items.iter().enumerate() {
             let cells = item.iter().map(|text| div().flex_1().min_w_0().truncate().child(text.clone()));
@@ -186,7 +187,7 @@ impl Render for RowsView {
                             .icon(IconName::Close)
                             .xsmall()
                             .ghost()
-                            .tooltip("Remove")
+                            .tooltip(tr("Remove"))
                             .on_click(cx.listener(move |this, _, _, cx| this.remove(i, cx))),
                     ),
             );
@@ -200,7 +201,7 @@ impl Render for RowsView {
                 .children(self.inputs.iter().map(|i| div().flex_1().child(Input::new(i).small())))
                 .child(
                     Button::new(SharedString::from(format!("rows-add-{key}")))
-                        .label("Add")
+                        .label(tr("Add"))
                         .small()
                         .disabled(!filled)
                         .on_click(cx.listener(|this, _, window, cx| this.add(window, cx))),
