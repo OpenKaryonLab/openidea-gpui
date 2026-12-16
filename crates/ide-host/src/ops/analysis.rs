@@ -25,6 +25,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
+mod govet;
+pub use govet::{GoVetFinding, GoVetModule, GoVetReport};
+
 /// Files of `scope`, minus excluded roots and ignored names.
 fn files_in_scope(project: &Project, scope: &SearchScope, cancel: &CancellationToken) -> IdeResult<Vec<SourceFile>> {
     let mask = FileMask::new(&[], &project.search_excludes())?;
@@ -122,6 +125,47 @@ pub async fn java_analysis(
             files.retain(|file| !roots.is_test(&file.rel_path));
         }
         ide_analysis::java::analyse(&syntax, &files, &|p| load(&project, &project.languages, p), kind, &cancel)
+    })
+    .await;
+    host.end_request(request);
+    result
+}
+
+/// Check Project with go vet: `go vet -json ./...` in each Go module of the project, one after another.
+/// The modules are those of its `go.work`, else the module of `active` or of the project. Cancelling
+/// `request` ends the run after the module that is running and keeps the reports of the finished ones.
+#[command(trust = trusted)]
+pub async fn go_vet_project(
+    host: &Host,
+    window: &str,
+    request: RequestId,
+    active: Option<IpcPath>,
+) -> IdeResult<GoVetReport> {
+    let project = host.project(window)?;
+    project.require_trust()?;
+    let cancel = host.begin_project_read_request(window, request);
+    let result = blocking(move || {
+        let (dirs, work) = govet::module_dirs(&project.root, active.as_deref());
+        if dirs.is_empty() {
+            return Err(ide_core::IdeError::invalid("No Go module found: the project has no go.mod or go.work"));
+        }
+        let settings = project.settings.effective();
+        let (mut report, mut seen) = (GoVetReport::default(), govet::Seen::new());
+        for dir in dirs {
+            if cancel.is_cancelled() {
+                report.cancelled = true;
+                break;
+            }
+            match govet::vet(&project.root, &dir, work.as_deref(), &settings, &cancel, &mut seen) {
+                Ok(module) => report.modules.push(module),
+                Err(e) if e.kind == ide_core::error::ErrorKind::Cancelled => {
+                    report.cancelled = true;
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(report)
     })
     .await;
     host.end_request(request);
@@ -426,6 +470,7 @@ pub async fn structural_search(
 ide_command::domain!(
     analysis:
     analysis_locate_duplicates,
+    go_vet_project,
     inspect_code,
     structural_languages,
     structural_search,

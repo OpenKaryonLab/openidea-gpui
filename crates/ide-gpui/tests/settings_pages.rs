@@ -348,6 +348,17 @@ fn the_hard_wrap_guide_follows_the_project_code_style(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_go_inlay_hint_toggle_writes_its_category_and_keeps_the_others(cx: &mut TestAppContext) {
+    let mut rig = common::rig_with(cx, &[("a.go", b"package a\n")]);
+    apply_in(&mut rig, PageScope::Chosen, &[("languages.go.inlayHints.rangeVariableTypes", json!(true))]);
+    let text = std::fs::read_to_string(rig.project().join(".openidea/settings.toml")).unwrap();
+    assert!(text.contains("rangeVariableTypes = true"), "{text}");
+    let saved: ide_core::settings::Settings = toml::from_str(&text).unwrap();
+    let hints = saved.languages.go.inlay_hints;
+    assert!(hints.range_variable_types && hints.constant_values && !hints.parameter_names);
+}
+
+#[gpui_kit::test]
 fn a_file_type_pattern_changes_the_language_of_an_open_editor(cx: &mut TestAppContext) {
     let mut rig = common::rig_with(cx, &[("a.foo", b"fn main() {\n    let x = 1;\n}\n")]);
     let view = open(&mut rig, "a.foo");

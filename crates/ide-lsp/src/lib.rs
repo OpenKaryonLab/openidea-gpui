@@ -4957,6 +4957,9 @@ impl LspManager {
                 if let Err(e) = run.peer.notify("workspace/didChangeConfiguration", params) {
                     tracing::debug!("{}: didChangeConfiguration: {e}", s.name);
                 }
+                // gopls and others do not ask for a refresh themselves; hints follow the new settings.
+                let kind = ide_core::event::LspRefreshKind::InlayHints;
+                self.sink.emit(ide_core::IdeEvent::LspRefresh { server: s.id, kind });
                 continue;
             }
             match s.status() {

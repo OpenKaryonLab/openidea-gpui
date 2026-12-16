@@ -3146,6 +3146,10 @@ async fn settings_changes_reach_servers_without_restarts() {
         json!({ "settings": { "flag": true, "nested": { "deep": 1, "other": 2 } } })
     );
     assert_eq!(s.launches.load(Ordering::SeqCst), 1);
+    eventually(|| {
+        h.events.lock().iter().any(|e| matches!(e, IdeEvent::LspRefresh { kind: LspRefreshKind::InlayHints, .. }))
+    })
+    .await;
     let cfg: Value = s
         .peer()
         .request("workspace/configuration", json!({ "items": [{ "section": "nested.other" }] }), None)

@@ -58,6 +58,7 @@ pub mod gfx;
 pub mod git;
 pub mod github;
 pub mod gitlab;
+pub mod goadd;
 pub mod golang;
 pub mod golint;
 pub mod goroutines;

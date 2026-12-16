@@ -1,6 +1,7 @@
 //! Go build constraints shared by language services and command execution.
 use ide_core::settings::GoBuildTags;
 use serde_json::{Value, json};
+use std::path::Path;
 
 pub fn custom_tags(tags: &str) -> Vec<&str> {
     tags.split(|c: char| c.is_whitespace() || c == ',').filter(|s| !s.is_empty()).collect()
@@ -34,6 +35,35 @@ pub fn build_settings(tags: &GoBuildTags) -> Value {
         out["env"]["GOEXPERIMENT"] = json!(experiments.join(","));
     }
     out
+}
+
+/// gopls `directoryFilters` that keep the `templates` folder of every Helm chart below `root`
+/// out of its template discovery: helm-ls serves those files, and they hold Helm-only syntax.
+pub(crate) fn directory_filters(root: &Path) -> Vec<String> {
+    // Bounded walk: a chart nested deeper is still read as Go templates.
+    const MAX_DEPTH: usize = 6;
+    const MAX_ENTRIES: usize = 50_000;
+    let mut walker = ignore::WalkBuilder::new(root);
+    walker
+        .max_depth(Some(MAX_DEPTH))
+        .require_git(ide_core::ignored::inside_git_repo(root))
+        .follow_links(false)
+        .hidden(false)
+        .filter_entry(|e| e.file_name() != "node_modules" && e.file_name() != ".git");
+    let mut charts: Vec<String> = walker
+        .build()
+        .take(MAX_ENTRIES)
+        .flatten()
+        .filter(|e| e.file_name() == "Chart.yaml" || e.file_name() == "Chart.yml")
+        .filter_map(|e| e.path().parent()?.strip_prefix(root).ok().map(|p| p.to_string_lossy().replace('\\', "/")))
+        // gopls rejects the whole list when a filter holds a glob character.
+        .filter(|dir| !dir.contains(['*', '?']))
+        .map(|dir| if dir.is_empty() { "-templates".to_owned() } else { format!("-{dir}/templates") })
+        .collect();
+    charts.sort();
+    charts.dedup();
+    charts.insert(0, "-**/node_modules".to_owned());
+    charts
 }
 
 #[cfg(test)]
