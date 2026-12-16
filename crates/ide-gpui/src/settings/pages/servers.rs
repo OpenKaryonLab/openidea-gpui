@@ -131,6 +131,10 @@ fn key_of(name: &str) -> String {
     format!("{PREFIX}.{name}")
 }
 
+fn field_key(name: &str, field: &str) -> String {
+    format!("{PREFIX}.{name}.{field}")
+}
+
 /// Whether `name` is a spelling the host accepts as a server name.
 fn name_error(name: &str) -> Option<String> {
     let mut chars = name.chars();
@@ -188,9 +192,8 @@ fn list(text: &str) -> Vec<String> {
     text.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect()
 }
 
-/// The empty message of an `Err` blocks Add without saying anything: the field is only not filled yet.
 fn blank() -> String {
-    String::new()
+    text("Required").to_string()
 }
 
 fn pretty(value: Option<&Json>) -> String {
@@ -251,6 +254,7 @@ impl ServersView {
                 }
             }));
         }
+        subs.push(cx.on_release(|this, cx| this.leave(cx)));
         let this = Self {
             draft,
             known,
@@ -266,7 +270,7 @@ impl ServersView {
             shown: Default::default(),
             current: Map::new(),
             saved_seen: Json::Null,
-            focus: cx.focus_handle(),
+            focus: cx.focus_handle().tab_stop(true),
             _subs: subs,
         };
         remember(cx);
@@ -297,6 +301,11 @@ impl ServersView {
         self.selected.as_deref()
     }
 
+    /// Focuses the list of servers.
+    pub fn focus_list(&self, window: &mut Window, cx: &mut App) {
+        window.focus(&self.focus, cx);
+    }
+
     /// Focuses the field, to type into it.
     pub fn focus(&self, field: Field, window: &mut Window, cx: &mut App) {
         match (self.input(field), self.area(field)) {
@@ -306,18 +315,56 @@ impl ServersView {
         }
     }
 
-    /// Follows a change of the draft not made here (Reset, Apply): the form shows the entry again, or empties
-    /// when the entry is gone.
+    /// Follows a change of the draft not made here: a Reset shows the entry again (an entry that is gone empties
+    /// the form), an Apply only makes what was written the baseline the fields are compared with.
     fn resync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(name) = self.selected.clone() {
             let saved = self.draft.read(cx).saved(&key_of(&name), PAGE);
             match self.entry(&name, cx) {
-                None => self.clear(window, cx),
-                Some(entry) if entry != self.current || saved != self.saved_seen => self.select(&name, window, cx),
+                None => self.empty(window, cx),
+                Some(entry) if entry != self.current => self.select_now(&name, window, cx),
+                Some(entry) if saved != self.saved_seen => {
+                    self.saved_seen = saved;
+                    self.shown = self.texts(cx);
+                    self.base = entry;
+                }
                 Some(_) => {}
             }
         }
         cx.notify();
+    }
+
+    /// Leaving the page with an invalid field: the entry's unapplied field edits go, so nothing half-edited is saved.
+    fn leave(&mut self, cx: &mut App) {
+        if let Some(name) = self.selected.clone().filter(|_| !self.errors(cx).is_empty()) {
+            self.discard_edits(&name, cx);
+        }
+        self.draft.update(cx, |d, cx| d.set_blocking(None, cx));
+    }
+
+    fn discard_edits(&self, name: &str, cx: &mut App) {
+        let fields = self.draft.read(cx).pending_keys(&format!("{PREFIX}.{name}."), PAGE);
+        self.draft.update(cx, |d, cx| {
+            for field in fields {
+                let key = field_key(name, &field);
+                let saved = d.saved(&key, PAGE);
+                d.set(&key, saved, PAGE, cx);
+            }
+        });
+    }
+
+    /// Makes Apply refuse while the selected server holds a field with an error.
+    fn sync_blocking(&self, cx: &mut App) {
+        let message = self
+            .selected
+            .as_ref()
+            .and_then(|_| self.errors(cx).into_iter().next())
+            .map(|(field, e)| format!("{}: {}: {e}", text("Language Servers"), text(field.label())));
+        self.draft.update(cx, |d, cx| d.set_blocking(message, cx));
+    }
+
+    fn invalid(&self, cx: &App) -> bool {
+        self.selected.is_some() && !self.errors(cx).is_empty()
     }
 
     pub fn text_of(&self, field: Field, cx: &App) -> String {
@@ -347,11 +394,17 @@ impl ServersView {
         cx.notify();
     }
 
+    /// The entry with the unapplied edits: a whole new entry, or the fields edited one by one.
     fn entry(&self, name: &str, cx: &App) -> Option<Map<String, Json>> {
-        match self.draft.read(cx).get(&key_of(name), PAGE) {
-            Json::Object(map) => Some(map),
-            _ => None,
+        let d = self.draft.read(cx);
+        let Json::Object(mut map) = d.get(&key_of(name), PAGE) else { return None };
+        for field in d.pending_keys(&format!("{PREFIX}.{name}."), PAGE) {
+            match d.get(&field_key(name, &field), PAGE) {
+                Json::Null => map.remove(&field),
+                value => map.insert(field, value),
+            };
         }
+        Some(map)
     }
 
     /// The names of the saved entries and of the unapplied ones.
@@ -359,7 +412,8 @@ impl ServersView {
         let d = self.draft.read(cx);
         let mut names: BTreeSet<String> =
             d.saved(PREFIX, PAGE).as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default();
-        names.extend(d.pending_keys(&format!("{PREFIX}."), PAGE));
+        let pending = d.pending_keys(&format!("{PREFIX}."), PAGE);
+        names.extend(pending.iter().filter_map(|k| k.split('.').next()).map(str::to_owned));
         names.retain(|n| !d.get(&key_of(n), PAGE).is_null());
         names
     }
@@ -456,36 +510,58 @@ impl ServersView {
         self.selected.is_none() && self.errors(cx).is_empty()
     }
 
-    /// Stages the selected server with the fields changed since it was shown (the valid ones: an invalid
-    /// field keeps the last value staged), and puts the unchanged ones back to what was shown.
+    /// Stages the fields changed since the server was shown, one draft key each (the valid ones), and puts the
+    /// unchanged ones back to what was shown.
     fn stage_selected(&mut self, cx: &mut Context<Self>) {
         let Some(name) = self.selected.clone() else { return };
-        let Some(mut entry) = self.entry(&name, cx) else { return };
+        if self.entry(&name, cx).is_none() {
+            return;
+        }
         let texts = self.texts(cx);
         for (i, field) in FIELDS.into_iter().enumerate().skip(1) {
             let key = field.key();
-            if texts[i] == self.shown[i] {
-                match self.base.get(key) {
-                    Some(v) => entry.insert(key.to_owned(), v.clone()),
-                    None => entry.remove(key),
-                };
-            } else if let Ok(value) = self.parse(field, &texts[i]) {
-                match value {
-                    Some(v) => entry.insert(key.to_owned(), v),
-                    None => entry.remove(key),
-                };
+            let want = if texts[i] == self.shown[i] {
+                Some(self.base.get(key).cloned().unwrap_or(Json::Null))
+            } else {
+                self.parse(field, &texts[i]).ok().map(|v| v.unwrap_or(Json::Null))
+            };
+            if let Some(value) = want {
+                self.stage_field(&name, key, value, cx);
             }
         }
-        self.current = entry.clone();
-        self.stage(&name, Json::Object(entry), cx);
+        self.current = self.entry(&name, cx).unwrap_or_default();
+        self.sync_blocking(cx);
+    }
+
+    /// Edits one field of `name` (`Null` removes it): a server not saved yet is staged whole, a saved one by key,
+    /// so what the file holds besides the field stays as it is.
+    fn stage_field(&self, name: &str, field: &str, value: Json, cx: &mut App) {
+        let unsaved = self.draft.read(cx).saved(&key_of(name), PAGE).is_null();
+        if unsaved {
+            let Some(mut entry) = self.entry(name, cx) else { return };
+            match value {
+                Json::Null => entry.remove(field),
+                v => entry.insert(field.to_owned(), v),
+            };
+            self.stage(name, Json::Object(entry), cx);
+        } else {
+            self.draft.update(cx, |d, cx| d.set(&field_key(name, field), value, PAGE, cx));
+        }
     }
 
     fn stage(&self, name: &str, value: Json, cx: &mut App) {
         self.draft.update(cx, |d, cx| d.set(&key_of(name), value, PAGE, cx));
     }
 
-    /// Shows the server `name` in the fields, for editing.
+    /// Shows the server `name` in the fields, for editing; not while the server shown has an error to fix.
     pub fn select(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.invalid(cx) && self.selected.as_deref() != Some(name) {
+            return;
+        }
+        self.select_now(name, window, cx);
+    }
+
+    fn select_now(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(entry) = self.entry(name, cx) else { return };
         self.selected = Some(name.to_owned());
         for (field, value) in FIELDS.into_iter().zip(field_texts(&entry, name)) {
@@ -495,11 +571,18 @@ impl ServersView {
         self.saved_seen = self.draft.read(cx).saved(&key_of(name), PAGE);
         self.current = entry.clone();
         self.base = entry;
+        self.sync_blocking(cx);
         cx.notify();
     }
 
-    /// Empties the fields for a new server.
+    /// Empties the fields for a new server; not while the server shown has an error to fix.
     pub fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.invalid(cx) {
+            self.empty(window, cx);
+        }
+    }
+
+    fn empty(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.selected = None;
         self.base = Map::new();
         self.current = Map::new();
@@ -507,6 +590,7 @@ impl ServersView {
             self.put(field, String::new(), window, cx);
         }
         self.shown = self.texts(cx);
+        self.sync_blocking(cx);
         cx.notify();
     }
 
@@ -529,22 +613,24 @@ impl ServersView {
             }
         }
         self.stage(&name, Json::Object(entry), cx);
-        self.select(&name, window, cx);
+        self.select_now(&name, window, cx);
     }
 
     pub fn remove(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(name) = self.selected.clone() else { return };
+        self.discard_edits(&name, cx);
         self.stage(&name, Json::Null, cx);
-        self.clear(window, cx);
+        self.empty(window, cx);
     }
 
     pub fn set_enabled(&mut self, name: &str, enabled: bool, cx: &mut Context<Self>) {
-        let Some(mut entry) = self.entry(name, cx) else { return };
-        entry.insert("enabled".to_owned(), Json::Bool(enabled));
-        if self.selected.as_deref() == Some(name) {
-            self.current = entry.clone();
+        if self.entry(name, cx).is_none() {
+            return;
         }
-        self.stage(name, Json::Object(entry), cx);
+        self.stage_field(name, "enabled", Json::Bool(enabled), cx);
+        if self.selected.as_deref() == Some(name) {
+            self.current = self.entry(name, cx).unwrap_or_default();
+        }
     }
 
     fn labelled(&self, field: Field, body: impl IntoElement, cx: &App) -> Div {
@@ -582,7 +668,7 @@ impl Render for ServersView {
                     ("down", None) => servers.first(),
                     ("down", Some(i)) => servers.get(i + 1),
                     ("up", Some(i)) if i > 0 => servers.get(i - 1),
-                    ("space", Some(i)) => {
+                    ("space", Some(i)) if this.focus.is_focused(window) => {
                         let server = &servers[i];
                         this.set_enabled(&server.name, !server.enabled, cx);
                         cx.stop_propagation();
@@ -613,12 +699,14 @@ impl Render for ServersView {
                     .py_0p5()
                     .when(chosen, |d| d.bg(selected_bg))
                     .when(!chosen, |d| d.hover(|d| d.bg(hover)))
-                    .child(Checkbox::new(("language-server-on", i)).checked(server.enabled).on_click(cx.listener(
-                        move |this, on: &bool, _, cx| {
-                            this.set_enabled(&toggle, *on, cx);
-                            cx.stop_propagation();
-                        },
-                    )))
+                    .child(div().debug_selector(move || format!("language-server-on-{i}")).child(
+                        Checkbox::new(("language-server-on", i)).checked(server.enabled).on_click(cx.listener(
+                            move |this, on: &bool, _, cx| {
+                                this.set_enabled(&toggle, *on, cx);
+                                cx.stop_propagation();
+                            },
+                        )),
+                    ))
                     .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child(server.name.clone()))
                     .child(div().flex_none().text_color(muted).child(server.languages.join(", ")))
                     .child(div().flex_1().min_w_0().truncate().text_color(muted).child(server.command.clone()))

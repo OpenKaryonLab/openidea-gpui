@@ -79,7 +79,12 @@ fn table(file: &str, name: &str) -> String {
     let header = format!("[languageServers.{name}]");
     let mut lines = file.lines().skip_while(|l| l.trim() != header);
     let first = lines.next().unwrap_or_default();
-    std::iter::once(first).chain(lines.take_while(|l| !l.starts_with('['))).collect::<Vec<_>>().join("\n")
+    std::iter::once(first)
+        .chain(lines.take_while(|l| !l.starts_with('[')))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim_end()
+        .to_owned()
 }
 
 fn effective(rig: &common::Rig, name: &str) -> ide_core::settings::LanguageServerSettings {
@@ -184,12 +189,138 @@ fn bad_input_shows_its_error_and_stages_nothing(cx: &mut TestAppContext) {
     type_in(&mut rig, &v, Field::Init, "{\"a\": ");
     assert!(error(&rig, &v, Field::Init).is_some());
     assert!(!modified(&mut rig, &d), "an invalid edit stages nothing");
+    assert_blocked(&mut rig, &d);
     type_in(&mut rig, &v, Field::Init, "{\"a\": 1}");
     assert!(modified(&mut rig, &d));
     type_in(&mut rig, &v, Field::Init, "{\"a\": ");
-    assert!(modified(&mut rig, &d), "the last valid value stays staged");
+    assert_blocked(&mut rig, &d);
     type_in(&mut rig, &v, Field::Init, "");
     assert!(!modified(&mut rig, &d), "putting everything back drops the edit");
+    apply(&mut rig, &d);
+}
+
+/// Apply (and so OK) does nothing while a field holds an error, and says why.
+fn assert_blocked(rig: &mut common::Rig, d: &Entity<Draft>) {
+    let done = std::rc::Rc::new(std::cell::Cell::new(None));
+    let flag = done.clone();
+    let draft = d.clone();
+    rig.cx.update(|window, cx| {
+        let task = Draft::apply(&draft, window, cx);
+        window.spawn(cx, async move |_| flag.set(Some(task.await))).detach();
+    });
+    rig.until("the answer", |_| done.get().is_some());
+    assert_eq!(done.get(), Some(false));
+    let error = rig.cx.update(|_, cx| d.read(cx).error().map(str::to_owned));
+    assert!(error.is_some_and(|e| e.contains("Language Servers")));
+}
+
+#[gpui_kit::test]
+fn an_emptied_command_blocks_apply_and_keeps_the_row(cx: &mut TestAppContext) {
+    let mut rig = common::rig(cx);
+    seed(
+        &mut rig,
+        &[
+            ("keep", json!({"command": "x", "languages": ["python"]})),
+            ("other", json!({"command": "o", "languages": ["go"]})),
+        ],
+    );
+    let d = draft(&mut rig);
+    let v = view(&mut rig, &d);
+    act(&mut rig, &v, |v, w, cx| v.select("keep", w, cx));
+    type_in(&mut rig, &v, Field::Command, "p");
+    type_in(&mut rig, &v, Field::Command, "");
+    assert_eq!(error(&rig, &v, Field::Command).as_deref(), Some("Required"));
+    assert_blocked(&mut rig, &d);
+    act(&mut rig, &v, |v, w, cx| v.select("other", w, cx));
+    assert_eq!(v.read_with(&rig.cx, |v, _| v.selected().map(str::to_owned)).as_deref(), Some("keep"));
+    assert_eq!(text(&rig, &v, Field::Command), "", "the typed text stays");
+    type_in(&mut rig, &v, Field::Command, "z");
+    apply(&mut rig, &d);
+    assert_eq!(effective(&rig, "keep").command, "z");
+}
+
+#[gpui_kit::test]
+fn a_field_edit_leaves_what_the_file_gained_meanwhile(cx: &mut TestAppContext) {
+    let mut rig = common::rig(cx);
+    seed(&mut rig, &[("keep", json!({"command": "x", "languages": ["python"], "env": {"A": "1"}}))]);
+    let d = draft(&mut rig);
+    let v = view(&mut rig, &d);
+    act(&mut rig, &v, |v, w, cx| v.select("keep", w, cx));
+    let host = rig.ws.read_with(&rig.cx, |w, _| w.backend().host.clone());
+    host.global_settings
+        .set(ide_workspace::SettingsScope::Global, "languageServers.keep.env", json!({"A": "2"}))
+        .unwrap();
+    let file = rig.dir.path().join("config/settings.toml");
+    std::fs::write(&file, format!("# mine\n{}", std::fs::read_to_string(&file).unwrap())).unwrap();
+    type_in(&mut rig, &v, Field::Command, "y");
+    apply(&mut rig, &d);
+    assert_eq!(effective(&rig, "keep").command, "y");
+    assert_eq!(effective(&rig, "keep").env["A"], "2", "the env changed meanwhile is not reverted");
+    assert!(user_file(&rig).starts_with("# mine"));
+    type_in(&mut rig, &v, Field::Command, "yz");
+    type_in(&mut rig, &v, Field::Command, "y");
+    assert!(!modified(&mut rig, &d), "setting a field back drops its edit");
+}
+
+fn press(rig: &mut common::Rig, keys: &str) {
+    rig.cx.simulate_keystrokes(keys);
+    rig.cx.run_until_parked();
+}
+
+fn click(rig: &mut common::Rig, selector: &'static str) {
+    rig.cx.update(|window, _| window.refresh());
+    rig.cx.run_until_parked();
+    let at = rig.cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} is on screen")).center();
+    rig.cx.simulate_click(at, gpui_kit::Modifiers::default());
+    rig.cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn the_list_takes_the_checkbox_and_the_keyboard_without_mixing_them_up(cx: &mut TestAppContext) {
+    use ide_gpui::settings::pages::cmake::current;
+    let mut rig = common::rig(cx);
+    seed(
+        &mut rig,
+        &[
+            ("alpha", json!({"command": "a", "languages": ["python"]})),
+            ("beta", json!({"command": "b", "languages": ["go"]})),
+        ],
+    );
+    let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    rig.cx.update(|window, cx| ide_gpui::settings::open(backend, Some("languages.languageServers"), window, cx));
+    rig.until("the page", |cx| {
+        cx.update(|window, cx| {
+            window.refresh();
+            current::<ServersView>(cx).is_some()
+        })
+    });
+    let v = rig.cx.update(|_, cx| current::<ServersView>(cx)).unwrap();
+    let settings = rig.cx.update(|_, cx| ide_gpui::settings::dialog_view(cx)).expect("Settings is open");
+    let d = settings.read_with(&rig.cx, |s, _| s.draft.clone());
+    let enabled = |rig: &mut common::Rig, name: &str| {
+        rig.cx.update(|_, cx| d.read(cx).get(&format!("languageServers.{name}.enabled"), PageScope::Global))
+    };
+    let selected = |rig: &common::Rig| v.read_with(&rig.cx, |v, _| v.selected().map(str::to_owned));
+
+    click(&mut rig, "language-server-on-1");
+    assert_eq!(enabled(&mut rig, "beta"), json!(false), "the checkbox turns the server off");
+    assert_eq!(selected(&rig), None, "and does not select its row");
+    click(&mut rig, "language-server-on-1");
+    assert_eq!(enabled(&mut rig, "beta"), json!(true));
+
+    click(&mut rig, "language-server-1");
+    assert_eq!(selected(&rig).as_deref(), Some("beta"));
+    let focus_list = |rig: &mut common::Rig| rig.cx.update(|window, cx| v.update(cx, |v, cx| v.focus_list(window, cx)));
+    focus_list(&mut rig);
+    press(&mut rig, "tab");
+    press(&mut rig, "space");
+    assert_eq!(enabled(&mut rig, "beta"), json!(true), "Space on a checkbox does not toggle the selected server");
+
+    focus_list(&mut rig);
+    press(&mut rig, "space");
+    assert_eq!(enabled(&mut rig, "beta"), json!(false), "Space on the list toggles the selected server");
+    press(&mut rig, "up");
+    assert_eq!(selected(&rig).as_deref(), Some("alpha"));
 }
 
 #[gpui_kit::test]
@@ -218,8 +349,10 @@ fn reset_and_remove_keep_every_other_entry(cx: &mut TestAppContext) {
 
     // The form follows a Reset: the discarded value does not come back with the next edit.
     type_in(&mut rig, &v, Field::Args, "--x");
-    let staged = rig.cx.update(|_, cx| d.read(cx).get("languageServers.keep", PageScope::Global));
-    assert_eq!((staged["command"].as_str(), staged["args"][0].as_str()), (Some("x"), Some("--x")), "{staged}");
+    let field = |rig: &mut common::Rig, key: &str| {
+        rig.cx.update(|_, cx| d.read(cx).get(&format!("languageServers.keep.{key}"), PageScope::Global))
+    };
+    assert_eq!((field(&mut rig, "command"), field(&mut rig, "args")), (json!("x"), json!(["--x"])));
     assert_eq!(text(&rig, &v, Field::Command), "x");
     rig.cx.update(|_, cx| d.update(cx, |d, cx| d.reset(cx)));
     rig.cx.run_until_parked();
@@ -353,8 +486,8 @@ fn the_registered_page_takes_typing_and_stages_each_edit(cx: &mut TestAppContext
     rig.cx.update(|window, cx| view.update(cx, |v, cx| v.focus(Field::Command, window, cx)));
     rig.cx.simulate_input("2");
     rig.cx.run_until_parked();
-    let staged = rig.cx.update(|_, cx| d.read(cx).get("languageServers.typed-ls", PageScope::Global));
-    assert_eq!(staged["command"], "typed-bin2", "typing in the field stages the edit");
+    let staged = rig.cx.update(|_, cx| d.read(cx).get("languageServers.typed-ls.command", PageScope::Global));
+    assert_eq!(staged, "typed-bin2", "typing in the field stages the edit");
 }
 
 fn open_file(rig: &mut common::Rig, name: &str) {

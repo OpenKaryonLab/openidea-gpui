@@ -92,6 +92,8 @@ pub struct Draft {
     /// Whole files of the config directory a page edits (Live Templates): name → new text.
     files: BTreeMap<String, String>,
     error: Option<String>,
+    /// Why Apply and OK do nothing while a page holds input it cannot stage.
+    blocking: Option<String>,
     applying: bool,
 }
 
@@ -108,6 +110,7 @@ impl Draft {
             pending: Default::default(),
             files: BTreeMap::new(),
             error: None,
+            blocking: None,
             applying: false,
         };
         draft.reload();
@@ -285,7 +288,16 @@ impl Draft {
         self.pending = Default::default();
         self.files.clear();
         self.error = None;
+        self.blocking = None;
         cx.notify();
+    }
+
+    /// A page that holds invalid input sets the message Apply answers with (and does nothing); `None` clears it.
+    pub fn set_blocking(&mut self, message: Option<String>, cx: &mut Context<Self>) {
+        if self.blocking != message {
+            self.blocking = message;
+            cx.notify();
+        }
     }
 
     pub fn error(&self) -> Option<&str> {
@@ -299,6 +311,13 @@ impl Draft {
     /// Writes the edits; resolves to whether all of them were stored. The edits that were stored
     /// leave the draft (unless they were edited again meanwhile), a failed one stays with the error shown.
     pub fn apply(draft: &Entity<Self>, window: &mut Window, cx: &mut App) -> Task<bool> {
+        if let Some(message) = draft.read(cx).blocking.clone() {
+            draft.update(cx, |d, cx| {
+                d.error = Some(message);
+                cx.notify();
+            });
+            return Task::ready(false);
+        }
         let changes = draft.read(cx).changes();
         let files: Vec<(String, String)> = draft.read(cx).files.clone().into_iter().collect();
         if changes.is_empty() && files.is_empty() {
