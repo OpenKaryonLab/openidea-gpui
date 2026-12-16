@@ -48,6 +48,11 @@ fn one_usage_is_unchecked_the_rest_are_replaced_with_their_imports_and_one_undo_
     let ws = rig.ws.clone();
     rig.until("the tab", |cx| ws.read_with(cx, |w, cx| w.editors().read(cx).tabs().len() == 1));
 
+    // As a user has it: the editor has the focus when the preview opens.
+    let view = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).expect("the open editor");
+    let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+    state.update_in(&mut rig.cx, |s, window, cx| s.focus(window, cx));
+
     let scan = ReplaceScan {
         name: "old".into(),
         expression: "fresh(n)".into(),
