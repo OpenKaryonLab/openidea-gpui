@@ -2,7 +2,7 @@
 //! program under Delve there (`ide_remote::delve`), the output announces the project folder and Delve's port, and the
 //! debugger attaches as Go Remote does, with the local checkout mapped to that folder.
 use crate::prompt::{Choice, Prompt};
-use futures::channel::mpsc::UnboundedSender;
+use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use ide_core::remote_settings::{RunTarget, RunTargetKind};
 use ide_remote::delve::{DELVE_MISSING, DELVE_MODULE, GO_DEBUG_FOLDER, INSTALL_PARAM};
 use ide_remote::target::DEBUG_PARAM;
@@ -10,9 +10,12 @@ use ide_run::{OutputChunk, RunConfig};
 use serde_json::json;
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-/// How long Delve has to listen before the start is given up.
-pub const READY_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+/// How long Delve has to listen once the target reports the project folder: it builds the program first, and a
+/// `--rm` container has no build cache.
+pub const READY_LIMIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 /// What the run of a debug start tells the one that waits for it.
 pub enum Event {
@@ -29,15 +32,31 @@ pub enum Event {
     Timeout,
 }
 
-/// Reads the announcements out of the run's output, a line at a time.
+/// Reads the announcements out of the run's output, a line at a time, and carries what the run starts: the debug
+/// run, which only the launch has (never the tab or a rerun), and whether the start was given up before it began.
 pub struct Watch {
     events: UnboundedSender<Event>,
     lines: [String; 3],
+    launch: RunConfig,
+    cancelled: Arc<AtomicBool>,
 }
 
 impl Watch {
-    pub fn new(events: UnboundedSender<Event>) -> Self {
-        Self { events, lines: Default::default() }
+    pub fn new(events: UnboundedSender<Event>, launch: RunConfig, cancelled: Arc<AtomicBool>) -> Self {
+        Self { events, lines: Default::default(), launch, cancelled }
+    }
+
+    pub fn events(&self) -> UnboundedSender<Event> {
+        self.events.clone()
+    }
+
+    pub fn launch(&self) -> &RunConfig {
+        &self.launch
+    }
+
+    /// Stop, Cancel or the end of the start came before the run began: it must not begin.
+    pub fn cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
     }
 
     pub fn push(&mut self, chunk: &OutputChunk) {
@@ -73,12 +92,11 @@ fn announced(line: &str) -> Option<Event> {
     address.rsplit(':').next()?.trim().parse().ok().map(Event::Port)
 }
 
-/// The window's answers to the first-run question, per configuration and target.
+/// The window's answers to the first-run question, per configuration and target, and the start under way.
 #[derive(Default)]
 pub struct State {
     approved: HashSet<(String, String)>,
-    /// Ends the start under way: Stop in Debug.
-    cancel: Option<UnboundedSender<Event>>,
+    waiting: Option<(UnboundedSender<Event>, Arc<AtomicBool>)>,
 }
 
 impl State {
@@ -90,14 +108,30 @@ impl State {
         self.approved.insert((config.id.clone(), target.id.clone()));
     }
 
-    pub fn waiting(&mut self, events: Option<UnboundedSender<Event>>) {
-        self.cancel = events;
+    /// A start begins: what it listens to, what it tells the run, and the state Stop and the end share.
+    pub fn begin(&mut self) -> (UnboundedSender<Event>, UnboundedReceiver<Event>, Arc<AtomicBool>) {
+        let (events, announced) = unbounded();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.waiting = Some((events.clone(), cancelled.clone()));
+        (events, announced, cancelled)
     }
 
+    /// A start is under way: Stop in Debug can end it.
+    pub fn is_waiting(&self) -> bool {
+        self.waiting.is_some()
+    }
+
+    /// Stop in Debug: the start under way ends, and the run it has not begun yet never does.
     pub fn cancel(&mut self) {
-        if let Some(events) = self.cancel.take() {
+        if let Some((events, cancelled)) = &self.waiting {
+            cancelled.store(true, Ordering::Release);
             events.unbounded_send(Event::Cancelled).ok();
         }
+    }
+
+    /// The start is over; whether Stop came before. A run that has not begun by now never does.
+    pub fn finish(&mut self) -> bool {
+        self.waiting.take().is_some_and(|(_, cancelled)| cancelled.swap(true, Ordering::AcqRel))
     }
 }
 
@@ -109,7 +143,8 @@ pub fn target_of(config: &RunConfig) -> Option<&str> {
     (config.kind == "go" && ide_remote::delve::go_debug(config) && own).then_some(id)
 }
 
-/// The run that starts `config` under Delve on its target, or why that cannot be done.
+/// The run that starts `config` under Delve on its target, or why that cannot be done. The debug parameters are
+/// only in this one: the Run tab, a saved configuration and a rerun there never have them.
 pub fn run_config(config: &RunConfig, root: &str, install: bool) -> Result<RunConfig, String> {
     if config.extras.params.get("workDir").is_some_and(|d| !d.trim().is_empty()) {
         return Err(format!(
@@ -121,7 +156,17 @@ pub fn run_config(config: &RunConfig, root: &str, install: bool) -> Result<RunCo
         true => crate::launch::go_form_plain(config, root),
         false => config.clone(),
     };
+    if matches!(config.extras.params.get("goKind").map(String::as_str), Some("build" | "run")) {
+        // `go run` hands a `--` to the program: only the one the form inserted before its program arguments goes.
+        let program: Vec<String> =
+            config.extras.params.get("programArgv").and_then(|a| serde_json::from_str(a).ok()).unwrap_or_default();
+        if !program.is_empty() {
+            run.args.remove(run.args.len() - program.len() - 1);
+        }
+    }
     ide_remote::delve::delve_command(&run.command, &run.args, "127.0.0.1", 0, false).map_err(|e| e.message)?;
+    // The before launch steps ran before Debug started.
+    run.extras.before_launch.clear();
     run.extras.params.insert(DEBUG_PARAM.into(), "true".into());
     if install {
         run.extras.params.insert(INSTALL_PARAM.into(), "true".into());
@@ -194,7 +239,6 @@ pub fn install_delve(target: &RunTarget, install: Choice) -> Prompt {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures::channel::mpsc::{UnboundedReceiver, unbounded};
 
     fn go(args: &[&str]) -> RunConfig {
         RunConfig {
@@ -214,7 +258,7 @@ mod tests {
     }
 
     fn drain(rx: &mut UnboundedReceiver<Event>) -> Vec<String> {
-        std::iter::from_fn(|| rx.try_next().ok().flatten())
+        std::iter::from_fn(|| rx.try_recv().ok())
             .map(|e| match e {
                 Event::Folder(f) => format!("folder {f}"),
                 Event::Port(p) => format!("port {p}"),
@@ -227,7 +271,7 @@ mod tests {
     #[test]
     fn the_output_announces_the_folder_the_port_and_a_missing_delve() {
         let (tx, mut rx) = unbounded();
-        let mut w = Watch::new(tx);
+        let mut w = Watch::new(tx, go(&[]), Default::default());
         let out = |text: &str| OutputChunk::Stdout { text: text.into() };
         w.push(&OutputChunk::System { text: format!("{GO_DEBUG_FOLDER}/work spaces/app\n") });
         w.push(&out("API server listening at: [::]:"));
@@ -266,7 +310,7 @@ mod tests {
     }
 
     #[test]
-    fn a_go_form_keeps_its_program_arguments_after_one_separator() {
+    fn the_separator_of_a_go_form_is_dropped_and_a_typed_one_is_kept() {
         let mut c = go(&["build", "-tags=dbg", "."]);
         c.extras.params =
             [("goKind", "build"), ("scope", "package"), ("target", "."), ("programArgv", r#"["-port","1"]"#)]
@@ -274,7 +318,34 @@ mod tests {
                 .map(|(k, v)| (k.to_owned(), v.to_owned()))
                 .collect();
         let run = run_config(&c, "/p", false).unwrap();
-        assert_eq!(run.args, ["run", "-tags=dbg", ".", "--", "-port", "1"]);
+        assert_eq!(run.args, ["run", "-tags=dbg", ".", "-port", "1"]);
+        assert_eq!(run_config(&go(&["run", ".", "--", "-x"]), "/p", false).unwrap().args, ["run", ".", "--", "-x"]);
+    }
+
+    #[test]
+    fn the_before_launch_steps_do_not_run_a_second_time() {
+        let mut c = go(&["run", "."]);
+        c.extras.before_launch = vec![ide_run::BeforeLaunchTask { kind: "command".into(), ..Default::default() }];
+        assert!(run_config(&c, "/p", false).unwrap().extras.before_launch.is_empty());
+        assert_eq!(c.extras.before_launch.len(), 1, "the configuration of the tab keeps them");
+    }
+
+    #[test]
+    fn stop_and_the_end_of_the_start_share_one_state() {
+        let mut state = State::default();
+        assert!(!state.is_waiting() && !state.finish());
+        let (events, mut announced, cancelled) = state.begin();
+        assert!(state.is_waiting());
+        let watch = Watch::new(events, go(&[]), cancelled);
+        assert!(!watch.cancelled());
+        state.cancel();
+        assert!(watch.cancelled(), "the run that has not begun sees Stop");
+        assert!(matches!(announced.try_recv(), Ok(Event::Cancelled)));
+        assert!(state.finish() && !state.is_waiting());
+
+        let (_events, _announced, cancelled) = state.begin();
+        assert!(!state.finish(), "no Stop came");
+        assert!(cancelled.load(Ordering::Acquire), "a run that has not begun by the end never does");
     }
 
     #[test]

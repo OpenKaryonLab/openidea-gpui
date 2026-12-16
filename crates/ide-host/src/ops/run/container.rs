@@ -256,7 +256,7 @@ pub(crate) fn endpoint(data_dir: &Path, target: &RunTarget) -> IdeResult<DockerE
 }
 
 /// The configuration's `.env` files, read here: the container gets their variables.
-fn env_files(root: &Path, config: &RunConfig) -> IdeResult<BTreeMap<String, String>> {
+pub(super) fn env_files(root: &Path, config: &RunConfig) -> IdeResult<BTreeMap<String, String>> {
     let extras = &config.extras;
     if extras.env_files.is_empty() {
         return Ok(BTreeMap::new());

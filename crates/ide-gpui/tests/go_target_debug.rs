@@ -9,7 +9,9 @@ use gpui_kit::{Entity, TestAppContext};
 use ide_gpui::debug::Debugger;
 use ide_gpui::prompt::Overlay;
 use ide_run::RunConfig;
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 const MAIN: &str = "package main
@@ -281,7 +283,16 @@ fn a_target_without_delve_asks_before_installing_and_only_that_answer_lets_the_s
         "{:?}",
         dbg.read_with(&rig.cx, |d, _| d.message().map(str::to_owned))
     );
+    let params = running_run(&rig)
+        .read_with(&rig.cx, |r, _| r.tab_config(0).map(|c| c.extras.params.clone()).unwrap_or_default());
+    assert!(!params.contains_key("targetDebug") && !params.contains_key("targetDebugInstall"), "{params:?}");
     stop_and_wait(&mut rig, &dbg);
+
+    // The install answer is not remembered: the next start asks again.
+    debug(&mut rig, &dbg, &config);
+    asked(&mut rig, "Delve is not installed on Go box");
+    assert!(!fake.calls()[2].contains("go install"), "{}", fake.calls()[2]);
+    choose(&mut rig, "Cancel");
 }
 
 #[gpui_kit::test]
@@ -307,10 +318,16 @@ fn stop_in_debug_while_waiting_ends_the_run_and_nothing_else(cx: &mut TestAppCon
     choose(&mut rig, "Debug");
     rig.until("the run", |_| fake.calls().len() == 1);
     let run = running_run(&rig);
-    rig.cx.update(|_, cx| dbg.update(cx, |d, cx| d.stop(cx)));
+    assert!(dbg.read_with(&rig.cx, |d, _| d.can_stop() && !d.is_live()), "Stop is enabled while waiting");
+    rig.cx.run_until_parked();
+    rig.cx.dispatch_action(ide_gpui::debug::StopDebug);
     let r = run.clone();
     rig.until("the end of the run", |cx| r.read_with(cx, |r, _| r.exit_code(0).is_some()));
     assert!(dbg.read_with(&rig.cx, |d, _| d.message().is_none()), "a stop is not an error");
+    let params = run.read_with(&rig.cx, |r, _| r.tab_config(0).map(|c| c.extras.params.clone()).unwrap_or_default());
+    assert!(!params.contains_key("targetDebug") && !params.contains_key("targetDebugInstall"), "{params:?}");
+    let d = dbg.clone();
+    rig.until("nothing waiting", |cx| d.read_with(cx, |d, _| !d.can_stop()));
 
     // Debug works again, and does not ask again.
     fake.mode("ended");
@@ -331,5 +348,94 @@ fn a_go_remote_configuration_is_not_started_on_its_target(cx: &mut TestAppContex
     debug(&mut rig, &dbg, &config);
     rig.cx.run_until_parked();
     assert!(overlay(&rig).read_with(&rig.cx, |o, _| o.title().is_none()), "no question: it attaches");
+    assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+}
+
+#[gpui_kit::test]
+fn debugging_again_does_not_ask_to_stop_the_run_of_the_session_it_replaces(cx: &mut TestAppContext) {
+    let (_guard, fake) = fake();
+    if on_path("dlv").is_none() || on_path("go").is_none() {
+        common::skipped("needs delve and go");
+        return;
+    }
+    fake.mode("ready");
+    let (mut rig, dbg, config, _root) = project(cx);
+    debug(&mut rig, &dbg, &config);
+    asked(&mut rig, "Debug on Go box");
+    choose(&mut rig, "Debug");
+    let d = dbg.clone();
+    rig.until("the first session", |cx| d.read_with(cx, |d, _| d.is_live()));
+
+    debug(&mut rig, &dbg, &config);
+    rig.until("the second run", |_| fake.calls().len() == 2);
+    assert!(overlay(&rig).read_with(&rig.cx, |o, _| o.title().is_none()), "no question about the run");
+    let d = dbg.clone();
+    rig.until("the second session", |cx| d.read_with(cx, |d, _| d.is_live() || d.message().is_some()));
+    assert!(dbg.read_with(&rig.cx, |d, _| d.message().is_none()));
+    assert!(overlay(&rig).read_with(&rig.cx, |o, _| o.title().is_none()));
+    stop_and_wait(&mut rig, &dbg);
+}
+
+#[gpui_kit::test]
+fn stop_right_after_debug_is_chosen_starts_nothing(cx: &mut TestAppContext) {
+    let (_guard, fake) = fake();
+    fake.mode("ready");
+    let (mut rig, dbg, config, _root) = project(cx);
+    debug(&mut rig, &dbg, &config);
+    asked(&mut rig, "Debug on Go box");
+    choose(&mut rig, "Debug");
+    assert!(dbg.read_with(&rig.cx, |d, _| d.can_stop()), "the start is waiting");
+    rig.cx.update(|_, cx| dbg.update(cx, |d, cx| d.stop(cx)));
+    let d = dbg.clone();
+    rig.until("the end of the start", |cx| d.read_with(cx, |d, _| !d.can_stop()));
+    rig.cx.run_until_parked();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    rig.cx.run_until_parked();
+    assert!(fake.calls().is_empty(), "the run was not started: {:?}", fake.calls());
+    assert_eq!(running_run(&rig).read_with(&rig.cx, |r, _| r.tab_count()), 0);
+    assert!(dbg.read_with(&rig.cx, |d, _| d.message().is_none()), "a stop is not an error");
+}
+
+#[gpui_kit::test]
+fn the_before_launch_steps_run_once(cx: &mut TestAppContext) {
+    let (_guard, fake) = fake();
+    if on_path("dlv").is_none() || on_path("go").is_none() {
+        common::skipped("needs delve and go");
+        return;
+    }
+    fake.mode("ready");
+    let (mut rig, dbg, mut config, root) = project(cx);
+    let log = root.join("steps.log");
+    config.extras.before_launch = vec![ide_run::BeforeLaunchTask {
+        kind: "command".into(),
+        target: format!("echo step >> '{}'", log.to_string_lossy()),
+        project_dir: None,
+    }];
+    debug(&mut rig, &dbg, &config);
+    asked(&mut rig, "Debug on Go box");
+    choose(&mut rig, "Debug");
+    let d = dbg.clone();
+    rig.until("a session", |cx| d.read_with(cx, |d, _| d.is_live() || d.message().is_some()));
+    assert!(dbg.read_with(&rig.cx, |d, _| d.is_live()));
+    assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1, "the steps ran once");
+    stop_and_wait(&mut rig, &dbg);
+}
+
+#[gpui_kit::test]
+fn a_cancelled_question_answers_the_agent_that_waits(cx: &mut TestAppContext) {
+    let (_guard, fake) = fake();
+    fake.mode("ready");
+    let (mut rig, dbg, config, _root) = project(cx);
+    let answer = Rc::new(RefCell::new(None));
+    let sink = answer.clone();
+    rig.cx.update(|_, cx| {
+        dbg.update(cx, |d, cx| {
+            d.start_reporting(config.clone(), Box::new(move |result, _| *sink.borrow_mut() = Some(result)), cx)
+        })
+    });
+    asked(&mut rig, "Debug on Go box");
+    choose(&mut rig, "Cancel");
+    rig.until("the answer", |_| answer.borrow().is_some());
+    assert!(answer.borrow().as_ref().unwrap().is_err());
     assert!(fake.calls().is_empty(), "{:?}", fake.calls());
 }

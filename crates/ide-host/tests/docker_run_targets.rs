@@ -149,7 +149,7 @@ async fn docker_targets_run_through_the_docker_cli() {
     let mut go = config("py", &root);
     go.kind = "go".into();
     go.command = "go".into();
-    go.args = ["run", "-tags", "dbg", "./cmd/app", "--", "-port", "1"].map(String::from).to_vec();
+    go.args = ["run", "-tags", "dbg", "./cmd/app", "-port", "1"].map(String::from).to_vec();
     go.env.clear();
     go.debug_adapter = Some("delve".into());
     go.extras.params.insert("targetDebug".into(), "true".into());
@@ -163,6 +163,7 @@ async fn docker_targets_run_through_the_docker_cli() {
     let dlv = args.iter().position(|a| *a == "dlv").unwrap();
     let script = args[dlv - 1];
     assert!(script.contains("OPENIDEA-DELVE-MISSING") && !script.contains("go install"), "{script}");
+    assert!(script.contains("mktemp -d") && script.contains("rm -rf"), "a private build folder: {script}");
     let want = [
         "dlv".to_owned(),
         "debug".into(),
@@ -170,7 +171,6 @@ async fn docker_targets_run_through_the_docker_cli() {
         "--headless".into(),
         format!("--listen=0.0.0.0:{port}"),
         "--api-version=2".into(),
-        format!("--output=/tmp/openidea-dlv-{port}"),
         "--build-flags=-tags=dbg".into(),
         "--".into(),
         "-port".into(),

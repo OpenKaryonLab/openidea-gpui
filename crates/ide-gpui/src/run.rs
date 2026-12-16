@@ -1130,20 +1130,21 @@ impl Run {
         Some(self.stop_launch(android_serial?, cx))
     }
 
-    /// Starts `config`, a Go debug run on a run target, and tells `events` what its output and end announce. The
-    /// returned action stops exactly this launch.
+    /// Starts `config`, a Go configuration Debug runs under Delve on its run target as `watch` says, and tells
+    /// the watch's listener what its output and end announce. The tab keeps `config`. The returned action stops
+    /// exactly this launch.
     pub fn start_delve(
         &mut self,
         config: RunConfig,
-        events: futures::channel::mpsc::UnboundedSender<crate::godebugtarget::Event>,
+        watch: crate::godebugtarget::Watch,
         cx: &mut Context<Self>,
     ) -> StopAndroidRun {
-        let ended = events.clone();
+        let ended = watch.events();
         let done: Done = Box::new(move |run, _, _| {
             ended.unbounded_send(crate::godebugtarget::Event::Ended(run.last_exit.take())).ok();
         });
-        let watch = Some(OutputWatch::Delve(crate::godebugtarget::Watch::new(events)));
         let owner = Rc::new(Cell::new(None));
+        let watch = Some(OutputWatch::Delve(watch));
         self.start_job(
             config,
             Job { watch, done: Some(done), android_serial: Some(owner.clone()), ..Job::default() },
@@ -1281,7 +1282,9 @@ impl Run {
                 cx,
             );
         }
-        let Some(task) = config.extras.before_launch.get(at).cloned() else {
+        // A Go debug run on a target starts after Debug ran the steps.
+        let debugger_ran_them = matches!(job.watch, Some(OutputWatch::Delve(_)));
+        let Some(task) = config.extras.before_launch.get(at).filter(|_| !debugger_ran_them).cloned() else {
             return self.proceed(config, job, cx);
         };
         let root = self.key.as_ref().map(|k| k.0.clone()).unwrap_or_default();
@@ -1422,10 +1425,12 @@ impl Run {
             members.into_iter().for_each(|m| self.start(m, cx));
             return job.finish(self, true, cx);
         }
-        if job.started.is_some() && !config.allow_parallel && self.is_running(&config.id) {
+        // The debugger replaced its own session of a Go target run: no question about the run it ended.
+        let parallel = config.allow_parallel || matches!(job.watch, Some(OutputWatch::Delve(_)));
+        if job.started.is_some() && !parallel && self.is_running(&config.id) {
             return job.fail(self, format!("{} is still running", config.name), cx);
         }
-        if !job.step && !config.allow_parallel && self.is_running(&config.id) {
+        if !job.step && !parallel && self.is_running(&config.id) {
             let confirm = self
                 .backend
                 .call(cx, |host, _| async move { Ok(ops::project::settings_get_global(&host).run.confirm_rerun) });
@@ -1511,6 +1516,11 @@ impl Run {
     fn launch_on(&mut self, config: RunConfig, mut job: Job, cx: &mut Context<Self>) {
         if let Some(state) = &job.automatic
             && self.scheduled_tab(state).is_none_or(|i| self.tabs[i].exit.is_none())
+        {
+            return job.finish(self, false, cx);
+        }
+        if let Some(OutputWatch::Delve(w)) = &job.watch
+            && w.cancelled()
         {
             return job.finish(self, false, cx);
         }
@@ -1638,6 +1648,10 @@ impl Run {
         self.ios.apply(&mut config);
         if job.update_snapshots {
             config.args.push("-u".into());
+        }
+        // Only what is launched is the debug run; the tab keeps the configuration as it is.
+        if let Some(OutputWatch::Delve(w)) = &job.watch {
+            config = w.launch().clone();
         }
         if matches!(job.watch, Some(OutputWatch::Xcode(_))) {
             config.extras.params.insert(ide_run::xcode::WAIT_FOR_DEBUGGER_PARAM.into(), "true".into());

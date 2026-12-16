@@ -132,8 +132,8 @@ fn split(test: bool, args: &[String]) -> IdeResult<Split> {
             break;
         }
         if !test && !out.targets.is_empty() {
-            // The `--` the IDE's Go forms write before the program's arguments.
-            out.program.extend(args[i - usize::from(arg != "--")..].iter().cloned());
+            // As `go run` does, a `--` here is the program's own first argument.
+            out.program.extend(args[i - 1..].iter().cloned());
             break;
         }
         let name = flag_name(arg);
@@ -171,8 +171,10 @@ fn split(test: bool, args: &[String]) -> IdeResult<Split> {
 
 /// The `sh -c` script that starts Delve with its own arguments (`$@`): Delve from `PATH` or Go's
 /// bin folder; without it, [`DELVE_MISSING`] and [`EXIT_DELVE_MISSING`], or with `install` a
-/// `go install` first. `debug` and `test` build with Go, so a missing Go is reported first. As the first
-/// process of a container (`compose run` has no `--init`) it forwards `docker stop`'s signal, which PID 1 ignores.
+/// `go install` first. `debug` and `test` build with Go, so a missing Go is reported first, and the
+/// program is built into a private folder that goes away when Delve ends. Delve runs as a child, so
+/// the script forwards `docker stop`'s signal (PID 1 ignores it otherwise) and keeps the program's
+/// stdin, which a background job of a non-interactive shell would lose.
 fn start_script(install: bool) -> String {
     let go = "command -v go >/dev/null 2>&1";
     let bin = "b=$(go env GOBIN); p=$(go env GOPATH); d=\"${b:-${p%%:*}/bin}/dlv\"";
@@ -190,8 +192,12 @@ fn start_script(install: bool) -> String {
          d=$(command -v dlv) || d=; \
          if [ -z \"$d\" ] && {go}; then {bin}; fi; \
          if [ ! -x \"$d\" ]; then {missing}; fi; \
-         if [ $$ = 1 ]; then \"$d\" \"$@\" & p=$!; trap 'kill $p' TERM INT; wait $p; wait $p; exit $?; fi; \
-         exec \"$d\" \"$@\""
+         if [ \"$1\" != exec ]; then t=$(mktemp -d \"${{TMPDIR:-/tmp}}/openidea-dlv.XXXXXX\") || exit 1; m=$1; g=$2; shift 2; set -- \"$m\" \"$g\" \"--output=$t/dlv\" \"$@\"; fi; \
+         (exec 3<&0) 2>/dev/null && exec 3<&0 || exec 3</dev/null; \
+         \"$d\" \"$@\" <&3 & p=$!; trap 'kill $p 2>/dev/null' TERM INT HUP; \
+         wait $p; c=$?; \
+         while [ $c -gt 128 ] && kill -0 $p 2>/dev/null; do wait $p; c=$?; done; \
+         [ -z \"$t\" ] || rm -rf \"$t\"; exit $c"
     )
 }
 
@@ -243,10 +249,6 @@ pub fn delve_command(program: &str, args: &[String], host: &str, port: u16, inst
         // One client: Delve ends with the debug session, and the run with it.
         "--api-version=2".to_owned(),
     ];
-    if mode != "exec" {
-        // Built outside the project folder, which may be the project itself (a bind mount).
-        line.push(format!("--output=/tmp/openidea-dlv-{port}"));
-    }
     if !build.is_empty() {
         let flags = build.iter().map(|f| quoted(f)).collect::<IdeResult<Vec<_>>>()?;
         line.push(format!("--build-flags={}", flags.join(" ")));
@@ -274,14 +276,13 @@ mod tests {
     }
 
     const SERVER: [&str; 3] = ["--headless", "--listen=0.0.0.0:40000", "--api-version=2"];
-    const OUTPUT: &str = "--output=/tmp/openidea-dlv-40000";
 
     #[test]
     fn go_run_debugs_the_package_with_its_build_flags_and_arguments() {
         let line = delve("go", &["run", "-tags", "integration", "-race", "./cmd/server", "--port", "8080"]).unwrap();
         let mut want = vec!["debug", "./cmd/server"];
         want.extend(SERVER);
-        want.extend([OUTPUT, "--build-flags=-tags integration -race", "--", "--port", "8080"]);
+        want.extend(["--build-flags=-tags integration -race", "--", "--port", "8080"]);
         assert_eq!(dlv(&line), want);
         let line = delve("/usr/local/go/bin/go", &["run", "."]).unwrap();
         assert_eq!(dlv(&line)[..2], ["debug", "."]);
@@ -297,8 +298,7 @@ mod tests {
         assert!(delve("go", &["run", "main.go", "util.go"]).unwrap_err().message.contains("one package or one file"));
         let line = delve("go", &["run", "-tags=a", ".", "--", "-tags", "x"]).unwrap();
         let d = dlv(&line);
-        assert_eq!(d[d.len() - 3..], ["--", "-tags", "x"]);
-        assert_eq!(d.iter().filter(|a| **a == "--").count(), 1);
+        assert_eq!(d[d.len() - 4..], ["--", "--", "-tags", "x"], "go run hands its own `--` to the program");
         assert!(delve("go", &["test", "calc_test.go"]).unwrap_err().message.contains("one package"));
     }
 
@@ -309,15 +309,7 @@ mod tests {
                 .unwrap();
         let mut want = vec!["test", "./orders"];
         want.extend(SERVER);
-        want.extend([
-            OUTPUT,
-            "--build-flags=-tags=it",
-            "--",
-            "-test.v",
-            "-test.run=^TestOrders$",
-            "-test.count=1",
-            "-x",
-        ]);
+        want.extend(["--build-flags=-tags=it", "--", "-test.v", "-test.run=^TestOrders$", "-test.count=1", "-x"]);
         assert_eq!(dlv(&line), want);
         assert!(delve("go", &["test", "./..."]).unwrap_err().message.contains("one package"));
         assert!(delve("go", &["test", "./a", "./b"]).unwrap_err().message.contains("one package"));
@@ -355,6 +347,17 @@ mod tests {
         assert!(allowed[2].contains("go install github.com/go-delve/delve/cmd/dlv@latest"), "{}", allowed[2]);
         assert!(!allowed[2].contains(DELVE_MISSING), "{}", allowed[2]);
         assert_eq!(plain[3..], allowed[3..]);
+    }
+
+    #[test]
+    fn the_script_builds_in_a_private_folder_keeps_stdin_and_cleans_up() {
+        let line = delve("go", &["run", "."]).unwrap();
+        assert!(!line.iter().any(|a| a.starts_with("--output")), "{line:?}");
+        let script = &line[2];
+        for part in ["mktemp -d", "--output=$t/dlv", "exec 3<&0", "<&3 &", "rm -rf \"$t\"", "trap"] {
+            assert!(script.contains(part), "{part}: {script}");
+        }
+        assert!(!script.contains("exec \"$d\""), "Delve is a child, so the folder can be removed: {script}");
     }
 
     #[test]

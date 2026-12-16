@@ -448,9 +448,10 @@ async fn start_inner(
             );
         }
         let target = ide_remote::service::run_target(&settings, id)?;
+        let go_debug = config.kind == "go"
+            && config.extras.params.get(ide_remote::target::DEBUG_PARAM).is_some_and(|v| v == "true");
         // Delve builds with the project's build constraints as a local run does (Settings › Go).
-        if config.kind == "go" && config.extras.params.get(ide_remote::target::DEBUG_PARAM).is_some_and(|v| v == "true")
-        {
+        if go_debug {
             ide_sdk::go::apply_to_run(&mut config, &settings.languages.go.build_tags);
         }
         if target.kind != RunTargetKind::Ssh {
@@ -488,6 +489,7 @@ async fn start_inner(
                 Box::new(move |c| on_output(c)),
             );
         }
+        let config = if go_debug { ssh_go_debug_config(host, &project, config)? } else { config };
         let out = on_output.clone();
         let debugpy = container::ide_debugpy(&host.data_dir);
         return host
@@ -1379,6 +1381,20 @@ fn remote_config(config: &RunConfig, derived: Derived<'_>, root: &Path, python_r
         container_python_path(&mut out.env, python_roots, root);
     }
     out
+}
+
+/// A Go debug run on an SSH host: like a container run it gets none of this machine's toolchain paths, and the
+/// configuration's `.env` files are read here, since the host does not have them.
+fn ssh_go_debug_config(host: &Host, project: &crate::project::Project, config: RunConfig) -> IdeResult<RunConfig> {
+    let mut member = config.clone();
+    let (member_root, member_settings, fallback) = settings_for(host, project, &mut member)?;
+    let derived = Derived { root: &member_root, fallback: fallback.as_deref(), settings: &member_settings };
+    let mut out = remote_config(&config, derived, &project.root, &[]);
+    let mut env = container::env_files(&project.root, &config)?;
+    env.extend(std::mem::take(&mut out.env));
+    out.env = env;
+    out.extras.env_files.clear();
+    Ok(out)
 }
 
 /// The settings a configuration's derived values come from (see [`settings_for`]).

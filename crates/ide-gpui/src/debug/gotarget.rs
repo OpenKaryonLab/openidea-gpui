@@ -23,6 +23,11 @@ enum End {
 }
 
 impl Debugger {
+    /// Stop in Debug can end this: a session is live, or a start on a run target is waiting.
+    pub fn can_stop(&self) -> bool {
+        self.is_live() || self.go_target.is_waiting()
+    }
+
     pub(super) fn start_go_target(
         &mut self,
         config: ide_run::RunConfig,
@@ -42,34 +47,46 @@ impl Debugger {
             Ok(plain) => plain,
             Err(why) => return self.fail(why, cx),
         };
-        let approved = self.go_target.approved(&config, &target);
+        if self.go_target.approved(&config, &target) {
+            return self.launch_go_target(Go { config, root, run, target }, false, cx);
+        }
+        let (answered, declined) = futures::channel::oneshot::channel();
+        let debugger = cx.entity();
         let prompt = target::first_run(&config, &plain, &target, {
-            let debugger = cx.entity();
             let (config, root, run, target) = (config.clone(), root.clone(), run.clone(), target.clone());
             Choice::new("Debug", move |_, _, cx| {
+                answered.send(()).ok();
                 debugger.update(cx, |d, cx| {
                     d.go_target.approve(&config, &target);
                     d.launch_go_target(Go { config, root, run, target }, false, cx)
                 })
             })
         });
-        match approved {
-            true => self.launch_go_target(Go { config, root, run, target }, false, cx),
-            false => self.ask_go_target(prompt, cx),
-        }
+        self.ask_go_target(prompt, declined, cx);
     }
 
-    fn ask_go_target(&self, prompt: Prompt, cx: &mut Context<Self>) {
+    /// Asks `prompt`; `declined` ends without a value when the answer that goes on was not chosen (Cancel, Escape).
+    fn ask_go_target(&self, prompt: Prompt, declined: futures::channel::oneshot::Receiver<()>, cx: &mut Context<Self>) {
         let Some(workspace) = self.workspace.clone() else { return };
         let (Some(handle), Ok(overlay)) =
             (Workspace::window_of(&workspace, cx), workspace.read_with(cx, |w, _| w.overlay().clone()))
         else {
             return;
         };
-        cx.spawn(async move |_, cx| {
+        cx.spawn(async move |this, cx| {
             handle.update(cx, |_, window, cx| overlay.update(cx, |o, cx| o.ask(prompt, window, cx))).ok();
+            if declined.await.is_err() {
+                this.update(cx, |d, cx| d.go_target_answer(Err("Debugging was cancelled".into()), cx)).ok();
+            }
         })
         .detach();
+    }
+
+    /// Tells the agent that waits for this debug start (MCP), if one does, how it ended.
+    fn go_target_answer(&mut self, result: Result<Option<DebugSessionId>, String>, cx: &mut Context<Self>) {
+        if let Some(report) = self.report.take() {
+            report(result, cx);
+        }
     }
 
     /// Starts the run under Delve, waits for its port and attaches. `install`: the user allowed installing Delve.
@@ -77,8 +94,8 @@ impl Debugger {
         if self.starting {
             return;
         }
-        let plain = match target::run_config(&go.config, &go.root.to_string_lossy(), install) {
-            Ok(plain) => plain,
+        let launch = match target::run_config(&go.config, &go.root.to_string_lossy(), install) {
+            Ok(launch) => launch,
             Err(why) => return self.fail(why, cx),
         };
         self.starting = true;
@@ -93,28 +110,35 @@ impl Debugger {
             .collect();
         let stopped =
             self.backend.call_trusted(cx, move |host, w| async move { stop_and_wait(&host, &w, &stale).await });
-        let (events, mut announced) = futures::channel::mpsc::unbounded();
-        self.go_target.waiting(Some(events.clone()));
-        let limit = {
-            let events = events.clone();
-            cx.spawn(async move |_, cx| {
-                cx.background_executor().timer(target::READY_LIMIT).await;
-                events.unbounded_send(Event::Timeout).ok();
-            })
-        };
+        let (events, mut announced, cancelled) = self.go_target.begin();
+        let watch = target::Watch::new(events.clone(), launch, cancelled);
         cx.spawn(async move |this, cx| {
-            let _limit = limit;
+            // Started when the target names the project folder: Delve is about to build the program.
+            let mut limit = None;
             if let Err(e) = stopped.await {
                 this.update(cx, |d, cx| d.go_target_over(Err(End::Failed(e)), go, None, cx)).ok();
                 return;
             }
-            let Ok(stop) = this.update(cx, |_, cx| go.run.update(cx, |r, cx| r.start_delve(plain, events, cx))) else {
+            let Ok(stop) = this.update(cx, |d, cx| {
+                d.intel.update(cx, |i, cx| i.show(ToolId::Run, cx));
+                go.run.update(cx, |r, cx| r.start_delve(go.config.clone(), watch, cx))
+            }) else {
                 return;
             };
             let mut folder = None;
             let ready = loop {
                 match announced.next().await {
-                    Some(Event::Folder(f)) => folder = Some(f),
+                    Some(Event::Folder(f)) => {
+                        folder = Some(f);
+                        limit.get_or_insert_with(|| {
+                            let timer = cx.background_executor().timer(target::READY_LIMIT);
+                            let events = events.clone();
+                            cx.background_executor().spawn(async move {
+                                timer.await;
+                                events.unbounded_send(Event::Timeout).ok();
+                            })
+                        });
+                    }
                     Some(Event::Port(port)) => break Ok(port),
                     Some(Event::Missing) => break Err(End::Missing),
                     Some(Event::Ended(Some(exit))) if !exit.stopped => {
@@ -122,14 +146,15 @@ impl Debugger {
                         let why = format!("the run ended before Delve was ready{code}; see its output in Run");
                         break Err(End::Failed(IdeError::unavailable(why)));
                     }
-                    Some(Event::Ended(_)) | Some(Event::Cancelled) => break Err(End::Silent),
-                    Some(Event::Timeout) | None => {
-                        let limit = target::READY_LIMIT.as_secs();
-                        let why = format!("Delve was not ready within {limit} seconds");
+                    Some(Event::Ended(_)) | Some(Event::Cancelled) | None => break Err(End::Silent),
+                    Some(Event::Timeout) => {
+                        let minutes = target::READY_LIMIT.as_secs() / 60;
+                        let why = format!("Delve was not ready within {minutes} minutes; see its output in Run");
                         break Err(End::Failed(IdeError::unavailable(why)));
                     }
                 }
             };
+            drop(limit);
             let end = match (ready, folder) {
                 (Ok(port), Some(folder)) => {
                     let launch = target::attach(&go.config, go.root.clone(), &folder, port);
@@ -159,13 +184,7 @@ impl Debugger {
                 &crate::backend::effective_settings(&host, &w).debugger,
             );
             ops::debug::debug_replace_breakpoints(&host, &w, files).await?;
-            match ops::debug::debug_start(&host, &w, launch).await {
-                Ok(id) => Ok(Started::Session(id, None, None)),
-                Err(e) => match missing_tool(&host, &w, "delve").await {
-                    Some(info) => Ok(Started::Missing(Box::new(info))),
-                    None => Err(e),
-                },
-            }
+            ops::debug::debug_start(&host, &w, launch).await.map(|id| Started::Session(id, None, None))
         })
     }
 
@@ -177,10 +196,19 @@ impl Debugger {
         stop: Option<crate::run::StopAndroidRun>,
         cx: &mut Context<Self>,
     ) {
-        self.go_target.waiting(None);
+        // Stop may have come while the attach was under way: that session is not wanted.
+        let cancelled = self.go_target.finish();
+        let end = match end {
+            Ok(Started::Session(id, ..)) if cancelled => {
+                self.stop_session(id, cx);
+                Err(End::Silent)
+            }
+            end => end,
+        };
         let end = match (end, stop) {
             (Ok(Started::Session(id, ..)), Some(stop)) if !self.ended.contains(&id) => {
                 self.session_mut(id).stop_run = Some(stop);
+                self.show(cx);
                 return self.started(Ok(Started::Session(id, None, None)), Some(go.config), cx);
             }
             (end, Some(stop)) => {
@@ -194,22 +222,26 @@ impl Debugger {
             Err(End::Failed(e)) => self.started(Err(e), Some(go.config), cx),
             Err(End::Silent) => {
                 self.starting = false;
+                self.go_target_answer(Err("Debugging was stopped before it started".into()), cx);
                 cx.notify();
             }
             Err(End::Missing) => {
                 self.starting = false;
+                self.go_target_answer(Err(format!("Delve is not installed on {}", go.target.name)), cx);
                 cx.notify();
+                let (answered, declined) = futures::channel::oneshot::channel();
                 let debugger = cx.entity();
                 let prompt = {
                     let target = go.target.clone();
                     target::install_delve(
                         &target,
                         Choice::new("Install and Debug", move |_, _, cx| {
+                            answered.send(()).ok();
                             debugger.update(cx, |d, cx| d.launch_go_target(go, true, cx))
                         }),
                     )
                 };
-                self.ask_go_target(prompt, cx);
+                self.ask_go_target(prompt, declined, cx);
             }
         }
     }
