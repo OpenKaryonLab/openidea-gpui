@@ -274,8 +274,8 @@ fn a_target_without_delve_asks_before_installing_and_only_that_answer_lets_the_s
     debug(&mut rig, &dbg, &config);
     asked(&mut rig, "Delve is not installed on Go box");
     choose(&mut rig, "Install and Debug");
-    rig.until("the second run", |_| fake.calls().len() == 2);
-    assert!(fake.calls()[1].contains("go install github.com/go-delve/delve/cmd/dlv@latest"), "{}", fake.calls()[1]);
+    rig.until("the install run", |_| fake.calls().len() == 3);
+    assert!(fake.calls()[2].contains("go install github.com/go-delve/delve/cmd/dlv@latest"), "{}", fake.calls()[2]);
     let d = dbg.clone();
     rig.until("a session", |cx| d.read_with(cx, |d, _| d.is_live() || d.message().is_some()));
     assert!(
@@ -291,7 +291,7 @@ fn a_target_without_delve_asks_before_installing_and_only_that_answer_lets_the_s
     // The install answer is not remembered: the next start asks again.
     debug(&mut rig, &dbg, &config);
     asked(&mut rig, "Delve is not installed on Go box");
-    assert!(!fake.calls()[2].contains("go install"), "{}", fake.calls()[2]);
+    assert!(!fake.calls()[3].contains("go install"), "{}", fake.calls()[3]);
     choose(&mut rig, "Cancel");
 }
 
@@ -366,8 +366,16 @@ fn debugging_again_does_not_ask_to_stop_the_run_of_the_session_it_replaces(cx: &
     let d = dbg.clone();
     rig.until("the first session", |cx| d.read_with(cx, |d, _| d.is_live()));
 
-    debug(&mut rig, &dbg, &config);
-    rig.until("the second run", |_| fake.calls().len() == 2);
+    // A press while the first start still attaches does nothing: press again until the second run begins.
+    let d = dbg.clone();
+    rig.until("the second run", |cx| {
+        if fake.calls().len() == 1 {
+            cx.update(|_, cx| dbg.update(cx, |d, cx| d.start_with(Some(config.clone()), cx)));
+        }
+        fake.calls().len() == 2 || d.read_with(cx, |d, _| d.message().is_some())
+    });
+    let message = dbg.read_with(&rig.cx, |d, _| d.message().map(str::to_owned));
+    assert!(message.is_none(), "{message:?}");
     assert!(overlay(&rig).read_with(&rig.cx, |o, _| o.title().is_none()), "no question about the run");
     let d = dbg.clone();
     rig.until("the second session", |cx| d.read_with(cx, |d, _| d.is_live() || d.message().is_some()));
