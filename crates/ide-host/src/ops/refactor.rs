@@ -283,6 +283,7 @@ async fn move_with(
     }
     let p = project.clone();
     let moved = moves.clone();
+    let tidy = cleanup.clone();
     let id = blocking(move || {
         let apply = |e: &WorkspaceEdit| p.documents.apply_file_move_edits(e);
         p.moves.perform_with(&p.documents, Some(&p.history), &moved, &edit, &label, &apply, &cleanup)
@@ -292,6 +293,8 @@ async fn move_with(
     let done = pairs(&moves);
     blocking(move || {
         record_moves(&p, &done);
+        // A version control backend may have recreated the folder the move emptied.
+        tidy.finish();
         Ok(())
     })
     .await?;
@@ -305,7 +308,7 @@ async fn move_with(
 pub async fn refactor_check_python_conversion(host: &Host, window: &str, path: PathBuf) -> IdeResult<PythonConversion> {
     let project = host.project(window)?;
     let syntax = host.syntax();
-    blocking(move || convert::plan(&project.root, &project.roots(), &project.documents, &syntax, &path)).await
+    blocking(move || convert::plan(&project.root, &project.documents, &syntax, &path)).await
 }
 
 /// Converts `path` as [`refactor_check_python_conversion`] describes, as one step that
@@ -316,7 +319,7 @@ pub async fn refactor_convert_python(host: &Host, window: &str, path: PathBuf) -
     let syntax = host.syntax();
     let p = project.clone();
     let (plan, edit) = blocking(move || {
-        let plan = convert::plan_or_error(&p.root, &p.roots(), &p.documents, &syntax, &path)?;
+        let plan = convert::plan_or_error(&p.root, &p.documents, &syntax, &path)?;
         let mut edit = plan.edit.clone();
         p.documents.prepare_workspace_edit(&mut edit)?;
         Ok((plan, edit))

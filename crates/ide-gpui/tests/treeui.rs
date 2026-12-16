@@ -1000,7 +1000,9 @@ fn a_python_module_converts_to_a_package_after_the_prompt_and_undo_restores_the_
 
     rig.focus_tree();
     rig.cx.dispatch_action(gpui_kit::base::input::Undo);
-    rig.until("the module back", |_| job.is_file() && !package.exists());
+    rig.until("the module back", |_| {
+        !package.exists() && std::fs::read_to_string(&job).is_ok_and(|text| text == PY_MODULE)
+    });
     assert_eq!(std::fs::read_to_string(&job).unwrap(), PY_MODULE);
 }
 

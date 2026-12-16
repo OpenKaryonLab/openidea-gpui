@@ -47,18 +47,32 @@ pub struct FolderCleanup {
 
 const CACHE_DIRS: &[&str] = &["__pycache__"];
 
+impl FolderCleanup {
+    /// Removes the emptied folders again (a version control backend may have recreated them).
+    pub fn finish(&self) {
+        self.remove_after.iter().for_each(|d| remove_emptied(d));
+    }
+}
+
+/// Removes `dir` when it is empty or holds only real cache folders; a file that appears meanwhile is never deleted.
 fn remove_emptied(dir: &Path) {
     let result = (|| -> std::io::Result<()> {
         if !std::fs::symlink_metadata(dir)?.is_dir() {
             return Ok(());
         }
         for entry in std::fs::read_dir(dir)? {
-            let name = entry?.file_name();
-            if !CACHE_DIRS.iter().any(|c| name == *c) {
+            let entry = entry?;
+            if !CACHE_DIRS.iter().any(|c| entry.file_name() == *c) || !entry.file_type()?.is_dir() {
                 return Ok(());
             }
         }
-        std::fs::remove_dir_all(dir)
+        for cache in CACHE_DIRS {
+            match std::fs::remove_dir_all(dir.join(cache)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        }
+        std::fs::remove_dir(dir)
     })();
     if let Err(e) = result
         && e.kind() != std::io::ErrorKind::NotFound
@@ -194,7 +208,7 @@ impl FileMoves {
             restore(documents, &paths, &before);
             return Err(e);
         }
-        cleanup.remove_after.iter().for_each(|d| remove_emptied(d));
+        cleanup.finish();
         let mut edited = Vec::with_capacity(paths.len());
         for (p, before) in paths.iter().zip(before) {
             let path = moved_path(p, moves);
@@ -207,7 +221,7 @@ impl FileMoves {
             *next
         };
         let mut records = self.records.lock();
-        records.push(MoveRecord { id, moves: moves.to_vec(), edited, remove_on_undo: cleanup.remove_on_undo.clone() });
+        records.push(MoveRecord { id, moves: moves.to_vec(), edited, remove_on_undo: created });
         if records.len() > MAX_RECORDS {
             records.remove(0);
         }
@@ -447,6 +461,34 @@ mod tests {
         moves.undo(&docs, id).unwrap();
         assert_eq!(fs::read_to_string(root.join("foo/__init__.py")).unwrap(), "y = 2\n");
         assert!(!root.join("foo.py").exists());
+    }
+
+    #[test]
+    fn undo_keeps_a_folder_that_was_there_before_the_conversion() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(root.join("foo.py"), "x = 1\n").unwrap();
+        fs::create_dir(root.join("foo")).unwrap();
+        let docs = documents();
+        let moves = FileMoves::new();
+        let mv = vec![FileMove { from: root.join("foo.py").into(), to: root.join("foo/__init__.py").into() }];
+        let cleanup = FolderCleanup { remove_on_undo: vec![root.join("foo")], ..Default::default() };
+        let none = WorkspaceEdit::default();
+        let id = moves.perform_with(&docs, None, &mv, &none, "Convert", &apply(&docs), &cleanup).unwrap();
+        moves.undo(&docs, id).unwrap();
+        assert!(root.join("foo").is_dir() && root.join("foo.py").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cache_that_is_a_link_keeps_its_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("foo")).unwrap();
+        fs::create_dir(root.join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(root.join("elsewhere"), root.join("foo/__pycache__")).unwrap();
+        remove_emptied(&root.join("foo"));
+        assert!(root.join("foo/__pycache__").exists() && root.join("elsewhere").is_dir());
     }
 
     #[test]

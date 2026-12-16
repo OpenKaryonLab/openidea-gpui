@@ -27,6 +27,8 @@ actions!(
         Rename,
         MoveTo,
         CopyTo,
+        ConvertToPackage,
+        ConvertToModule,
         Delete,
         Up,
         Down,
@@ -1946,7 +1948,7 @@ impl Tree {
     /// What the context menu offers for `path`: `Some(true)` converts a Python module to a package, `Some(false)` a
     /// package to a module.
     fn python_conversion(&self, path: &Path) -> Option<bool> {
-        if self.is_fixed(path) || self.library_roots.iter().any(|r| path.starts_with(r)) {
+        if self.is_fixed(path) {
             return None;
         }
         let row = self.rows.iter().find(|r| r.path.as_path() == path)?;
@@ -2006,6 +2008,10 @@ impl Tree {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The prompt may have been open while the user typed.
+        if self.blocked_by_unsaved(&path, cx) {
+            return;
+        }
         let Some(m) = plan.moves.first() else { return };
         let (from, to) = (m.from.to_path_buf(), m.to.to_path_buf());
         let Some(reload) = path.parent().map(Path::to_path_buf) else { return };
@@ -3119,6 +3125,14 @@ impl Render for Tree {
             }))
             .on_action(cx.listener(|this, _: &MoveTo, window, cx| this.run_command(cmd::MOVE, window, cx)))
             .on_action(cx.listener(|this, _: &CopyTo, window, cx| this.run_command(cmd::COPY_TO, window, cx)))
+            .on_action(cx.listener(|this, _: &ConvertToPackage, window, cx| {
+                this.run_command(cmd::CONVERT_PY_PACKAGE, window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &ConvertToModule, window, cx| {
+                    this.run_command(cmd::CONVERT_PY_MODULE, window, cx)
+                }),
+            )
             .on_action(cx.listener(|this, _: &Delete, window, cx| {
                 if this.query.pop().is_some() {
                     this.jump(cx);

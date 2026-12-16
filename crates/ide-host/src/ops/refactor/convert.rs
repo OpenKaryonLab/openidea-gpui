@@ -1,11 +1,10 @@
 //! Convert a Python module to a package (`foo.py` → `foo/__init__.py`) and back. The dotted name stays the same,
 //! so importers need no edit; only the relative imports of the moved file change.
 
-use super::{python_package, rel_path};
+use super::rel_path;
 use ide_core::{FileEdit, FileMove, IdeError, IdeResult, TextEdit, WorkspaceEdit};
 use ide_language::Syntax;
 use ide_workspace::file_moves::read_text;
-use ide_workspace::roots::ProjectRoots;
 use ide_workspace::{Documents, FolderCleanup};
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -61,20 +60,8 @@ fn is_identifier(name: &str) -> bool {
     name.chars().next().is_some_and(|c| !c.is_ascii_digit()) && name.chars().all(|c| c == '_' || c.is_alphanumeric())
 }
 
-/// `from .x import y` or `from . import x`: one dot, so the package of an `__init__.py` itself.
-fn imports_own_package(line: &str) -> bool {
-    let rest = line.trim_start().strip_prefix("from").filter(|r| r.starts_with(char::is_whitespace));
-    rest.is_some_and(|r| r.trim_start().strip_prefix('.').is_some_and(|after| !after.starts_with('.')))
-}
-
 /// The conversion of `path`: a `.py` file (to a package) or a folder with `__init__.py` (to a module).
-pub fn plan(
-    root: &Path,
-    roots: &ProjectRoots,
-    documents: &Documents,
-    syntax: &Syntax,
-    path: &Path,
-) -> IdeResult<PythonConversion> {
+pub fn plan(root: &Path, documents: &Documents, syntax: &Syntax, path: &Path) -> IdeResult<PythonConversion> {
     let meta = std::fs::symlink_metadata(path)?;
     let to_package = meta.is_file();
     let refuse = |why: String| Ok(PythonConversion::refuse(to_package, why));
@@ -111,7 +98,7 @@ pub fn plan(
         (path.to_path_buf(), dir.join("__init__.py"))
     } else {
         let init = path.join("__init__.py");
-        if !init.is_file() {
+        if !std::fs::symlink_metadata(&init).is_ok_and(|m| m.is_file()) {
             return refuse(format!("{name} is not a package: it has no __init__.py"));
         }
         if !is_identifier(&name) {
@@ -137,29 +124,23 @@ pub fn plan(
     };
 
     let text = read_text(documents, &from)?;
-    let edits = syntax.python_import_edits(
-        &text,
-        &python_package(root, roots, &from),
-        &python_package(root, roots, &to),
-        &[],
-    );
     let lines: Vec<&str> = text.lines().collect();
-    let line_of = |e: &TextEdit| ImportLine {
-        line: e.range.start.line,
-        text: lines.get(e.range.start.line as usize).map(|l| l.trim().to_owned()).unwrap_or_default(),
-    };
     let (mut unsafe_imports, mut rewritten) = (Vec::new(), Vec::new());
     let mut kept: Vec<TextEdit> = Vec::new();
-    for edit in edits {
-        let at = line_of(&edit);
-        let own = !to_package && imports_own_package(&at.text);
-        let list = if own { &mut unsafe_imports } else { &mut rewritten };
-        if !list.contains(&at) {
-            list.push(at);
+    for (line, dots, count) in syntax.python_relative_imports(&text) {
+        let at = ImportLine { line, text: lines.get(line as usize).map(|l| l.trim().to_owned()).unwrap_or_default() };
+        // `from . import x` in an `__init__.py` names the package itself, which the module no longer is.
+        if !to_package && count == 1 {
+            unsafe_imports.push(at);
+            continue;
         }
-        if !own {
-            kept.push(edit);
-        }
+        let range = if to_package {
+            ide_core::Range { start: dots.start, end: dots.start }
+        } else {
+            ide_core::Range { start: dots.start, end: ide_core::Pos { line: dots.start.line, col: dots.start.col + 1 } }
+        };
+        kept.push(TextEdit { range, new_text: if to_package { ".".into() } else { String::new() } });
+        rewritten.push(at);
     }
     let files = if kept.is_empty() {
         Vec::new()
@@ -177,14 +158,8 @@ pub fn plan(
 }
 
 /// [`plan`] that fails for a refused conversion, for the op that writes.
-pub fn plan_or_error(
-    root: &Path,
-    roots: &ProjectRoots,
-    documents: &Documents,
-    syntax: &Syntax,
-    path: &Path,
-) -> IdeResult<PythonConversion> {
-    let plan = plan(root, roots, documents, syntax, path)?;
+pub fn plan_or_error(root: &Path, documents: &Documents, syntax: &Syntax, path: &Path) -> IdeResult<PythonConversion> {
+    let plan = plan(root, documents, syntax, path)?;
     match &plan.refusal {
         Some(why) => Err(IdeError::invalid(why.clone())),
         None => Ok(plan),
@@ -202,7 +177,6 @@ mod tests {
     struct Fixture {
         _dir: tempfile::TempDir,
         root: PathBuf,
-        roots: ProjectRoots,
         documents: Documents,
         moves: FileMoves,
     }
@@ -215,17 +189,14 @@ mod tests {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, text).unwrap();
         }
-        let roots = ProjectRoots::compute(ide_workspace::roots::detect(&root), &Default::default());
-        let documents = Documents::new(
-            Arc::new(|_| {}),
-            Box::new(|_: &Path, _: Option<&str>| ide_core::LanguageId::new("python")),
-        );
-        Fixture { _dir: dir, root, roots, documents, moves: FileMoves::new() }
+        let documents =
+            Documents::new(Arc::new(|_| {}), Box::new(|_: &Path, _: Option<&str>| ide_core::LanguageId::new("python")));
+        Fixture { _dir: dir, root, documents, moves: FileMoves::new() }
     }
 
     impl Fixture {
         fn plan(&self, path: &str) -> PythonConversion {
-            plan(&self.root, &self.roots, &self.documents, &Syntax::new(), &self.root.join(path)).unwrap()
+            plan(&self.root, &self.documents, &Syntax::new(), &self.root.join(path)).unwrap()
         }
 
         fn convert(&self, path: &str) -> u32 {
@@ -389,7 +360,8 @@ mod tests {
         }
         let f = fixture(&[("foo.py", "name = 42\n")]);
         let imports = |f: &Fixture| {
-            let code = "import sys; sys.path.insert(0, sys.argv[1])\nimport foo\nfrom foo import name\nassert name == 42";
+            let code =
+                "import sys; sys.path.insert(0, sys.argv[1])\nimport foo\nfrom foo import name\nassert name == 42";
             std::process::Command::new("python3")
                 .args(["-I", "-B", "-c", code])
                 .arg(&f.root)
@@ -415,12 +387,35 @@ mod tests {
     }
 
     #[test]
-    fn own_package_imports_are_told_from_others() {
-        assert!(imports_own_package("from . import x"));
-        assert!(imports_own_package("    from .y import z"));
-        assert!(!imports_own_package("from .. import x"));
-        assert!(!imports_own_package("from ..y import z"));
-        assert!(!imports_own_package("import x"));
-        assert!(!imports_own_package("fromage = 1"));
+    fn relative_imports_change_by_syntax_wherever_the_module_sits() {
+        let body = "import os\nif TYPE_CHECKING:\n    from .x import y\nimport os; from . import y\nfrom .a import b; from ..c import d\nfrom .q import \\\n    r\nfrom .z import (\n    a,\n    b,\n)\n";
+        let deeper = "import os\nif TYPE_CHECKING:\n    from ..x import y\nimport os; from .. import y\nfrom ..a import b; from ...c import d\nfrom ..q import \\\n    r\nfrom ..z import (\n    a,\n    b,\n)\n";
+        let f = fixture(&[("src/foo.py", "from .models import T\n"), ("my-lib/a/foo.py", body)]);
+        let id = f.convert("src/foo.py");
+        assert_eq!(f.read("src/foo/__init__.py"), "from ..models import T\n");
+        f.moves.undo(&f.documents, id).unwrap();
+        f.convert("my-lib/a/foo.py");
+        assert_eq!(f.read("my-lib/a/foo/__init__.py"), deeper);
+        f.convert("my-lib/a/foo");
+        assert_eq!(f.read("my-lib/a/foo.py"), body);
+    }
+
+    #[test]
+    fn one_dot_imports_of_an_init_are_unsafe_and_untouched() {
+        let f = fixture(&[("p/foo/__init__.py", "from .a import b; from ..c import d\nif T:\n    from . import e\n")]);
+        let plan = f.plan("p/foo");
+        assert_eq!(plan.unsafe_imports.iter().map(|l| l.line).collect::<Vec<_>>(), [0, 2]);
+        assert_eq!(plan.rewritten.iter().map(|l| l.line).collect::<Vec<_>>(), [0]);
+        f.convert("p/foo");
+        assert_eq!(f.read("p/foo.py"), "from .a import b; from .c import d\nif T:\n    from . import e\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_init_that_is_a_link_is_refused() {
+        let f = fixture(&[("real.py", ""), ("p/other.txt", "")]);
+        fs::remove_file(f.root.join("p/other.txt")).unwrap();
+        std::os::unix::fs::symlink(f.root.join("real.py"), f.root.join("p/__init__.py")).unwrap();
+        assert!(refusal(&f, "p").contains("no __init__.py"));
     }
 }
