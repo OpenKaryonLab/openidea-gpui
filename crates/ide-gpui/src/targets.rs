@@ -1505,26 +1505,34 @@ fn node_versions() -> std::sync::MutexGuard<'static, NodeVersions> {
 
 /// `node --version` of the Node.js a script started in `dir` runs with: the one the launcher finds on that folder's
 /// search path.
-fn ask_node_version(dir: &Path, interpreter: Option<&Path>) -> Option<String> {
+/// `None` when `node` did not answer in time: that is not an answer to remember.
+fn ask_node_version(dir: &Path, interpreter: Option<&Path>) -> Option<Option<String>> {
     // Run prepends the project SDK to PATH. In particular .nvmrc can select a Node
     // that still needs --experimental-strip-types even when the global Node does not.
     let mut settings = ide_core::settings::Settings::default();
     if let Some(path) = interpreter {
         settings.languages.node.interpreter = path.to_string_lossy().into_owned();
     }
-    let node = ide_sdk::apply::node_dir(dir, &settings)
+    let Some(node) = ide_sdk::apply::node_dir(dir, &settings)
         .and_then(|bin| ide_core::process::find_executable("node", bin.as_os_str()))
-        .or_else(|| ide_core::process::find_executable("node", &ide_core::tool_path::search_path_in(dir)))?;
+        .or_else(|| ide_core::process::find_executable("node", &ide_core::tool_path::search_path_in(dir)))
+    else {
+        return Some(None);
+    };
     probe_version(std::process::Command::new(node), dir, NODE_PROBE_TIMEOUT)
 }
 
-/// What `command --version` prints, or `None` when it fails or outlives `timeout`.
-fn probe_version(mut command: std::process::Command, dir: &Path, timeout: std::time::Duration) -> Option<String> {
+/// What `command --version` prints (`Some(None)` when it exits with an error), or `None` when it outlives `timeout`.
+fn probe_version(
+    mut command: std::process::Command,
+    dir: &Path,
+    timeout: std::time::Duration,
+) -> Option<Option<String>> {
     const NODE: ide_core::cli_process::CliTool =
         ide_core::cli_process::CliTool::new("node", ide_core::cli_process::Decoding::Utf8Lossy);
     command.arg("--version").current_dir(dir);
     let out = NODE.run(command, timeout, None).ok()?;
-    out.success.then(|| out.stdout.trim().to_owned())
+    Some(out.success.then(|| out.stdout.trim().to_owned()))
 }
 
 /// The Node.js version [`warm_node_version`] found for scripts started in `dir`: `None` until it answered,
@@ -1550,16 +1558,19 @@ fn record_node_version(dir: &Path, interpreter: Option<&Path>, version: Option<S
     }
 }
 
-/// Resolve a project-relative SDK against the project, even when the script is in a nested package.
-/// An untrusted project's configured executable must not be run, even to ask for its version.
+/// The project's configured Node.js, resolved against the project, once it is trusted; `None` while it is not: an
+/// untrusted project's configured executable must not be run, even to ask for its version.
+pub(crate) fn trusted_node_interpreter(backend: &crate::backend::Backend) -> Option<Option<PathBuf>> {
+    let project = backend.host.project(&backend.window).ok()?;
+    project.is_trusted().then(|| {
+        project.settings.read_effective(|s| ide_sdk::apply::setting_path(&project.root, &s.languages.node.interpreter))
+    })
+}
+
 pub(crate) fn warm_project_node_version(dir: &Path, backend: &crate::backend::Backend) {
-    let Ok(project) = backend.host.project(&backend.window) else { return };
-    if !project.is_trusted() {
-        return;
+    if let Some(interpreter) = trusted_node_interpreter(backend) {
+        warm_node_version_with(dir, interpreter);
     }
-    let interpreter =
-        project.settings.read_effective(|s| ide_sdk::apply::setting_path(&project.root, &s.languages.node.interpreter));
-    warm_node_version_with(dir, interpreter);
 }
 
 /// Probes a folder outside an open editor using its version manager or PATH.
@@ -1574,9 +1585,40 @@ fn warm_node_version_with(dir: &Path, interpreter: Option<PathBuf>) {
     }
     let dir = dir.to_path_buf();
     std::thread::spawn(move || {
-        let version = ask_node_version(&dir, interpreter.as_deref());
-        record_node_version(&dir, interpreter.as_deref(), version);
+        if let Some(version) = ask_node_version(&dir, interpreter.as_deref()) {
+            record_node_version(&dir, interpreter.as_deref(), version);
+        }
     });
+}
+
+/// Whether `config` is a generated TypeScript script that runs through `npx tsx`, which it may only have been given
+/// because the Node.js version of its folder was not known when it was built. Decided by the configuration alone: the
+/// version may arrive at any moment between building it and starting it.
+pub fn awaits_node_version(config: &RunConfig) -> bool {
+    config.id.starts_with("gutter:")
+        && config.kind == "node"
+        && config.command == "npx"
+        && config.args.first().is_some_and(|a| a == "tsx")
+}
+
+/// [`script_config`] again with the Node.js version of the folder of `config` (see [`awaits_node_version`]), asked for
+/// when it is not known yet. Blocks for the probe: call it off the UI thread. A probe that times out leaves `config`.
+pub fn with_node_version(config: RunConfig, interpreter: Option<PathBuf>) -> RunConfig {
+    let rebuilt = || {
+        let package = config.cwd.as_ref()?.to_path_buf();
+        let rel = config.id.strip_prefix("gutter:")?.strip_suffix(&format!(":{}", config.name))?;
+        let version = match node_version_of(&package) {
+            Some(version) => version,
+            None => {
+                claim_node_version(&package, interpreter.as_deref());
+                let version = ask_node_version(&package, interpreter.as_deref())?;
+                record_node_version(&package, interpreter.as_deref(), version.clone());
+                version
+            }
+        };
+        script_config_with(&script(rel)?, &package.join(config.args.last()?), rel, None, version)
+    };
+    if awaits_node_version(&config) { rebuilt().unwrap_or(config) } else { config }
 }
 
 /// The folder a TypeScript file at `rel` runs from: that of its nearest `package.json` in the project, else its own.
@@ -1590,6 +1632,17 @@ pub fn script_dir<'a>(file: &'a Path, rel: &str) -> Option<&'a Path> {
 /// folder (it never waits for [`warm_node_version`]), whether `text` (else the file's) needs more than stripping types,
 /// and the project's tsx or ts-node (`node_modules/.bin`, as the platform names them).
 pub fn script_config(target: &Target, file: &Path, rel: &str, text: Option<&str>) -> Option<RunConfig> {
+    let node = node_version_of(script_dir(file, rel)?).flatten();
+    script_config_with(target, file, rel, text, node)
+}
+
+fn script_config_with(
+    target: &Target,
+    file: &Path,
+    rel: &str,
+    text: Option<&str>,
+    node: Option<String>,
+) -> Option<RunConfig> {
     let package = script_dir(file, rel)?;
     let root = file.ancestors().nth(Path::new(rel).components().count())?;
     let mut arg = file.strip_prefix(package).ok()?.to_string_lossy().into_owned();
@@ -1607,7 +1660,7 @@ pub fn script_config(target: &Target, file: &Path, rel: &str, text: Option<&str>
     };
     let bin = |name: &str| ide_run::wrap::node_bin(name, package, root);
     // Node's type stripping does not take `.tsx` files.
-    let node = node_version_of(package).flatten().filter(|_| !rel.ends_with(".tsx"));
+    let node = node.filter(|_| !rel.ends_with(".tsx"));
     let runtime = if is_js(rel) {
         TsRuntime::Node
     } else {
@@ -2439,7 +2492,7 @@ mod tests {
         let node = dir.path().join("node");
         std::fs::write(&node, "#!/bin/sh\ntest \"$1\" = --version && echo v22.17.1\n").unwrap();
         std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let version = ask_node_version(dir.path(), Some(&node)).unwrap();
+        let version = ask_node_version(dir.path(), Some(&node)).unwrap().unwrap();
         assert_eq!(version, "v22.17.1");
         assert_eq!(node_type_stripping(&version), Some(TsRuntime::NodeFlag));
     }
@@ -2563,6 +2616,34 @@ mod tests {
         let c = script_config(&script("src/a.ts").unwrap(), &file, "src/a.ts", None).unwrap();
         assert_eq!((c.command.as_str(), c.args.first().map(String::as_str)), ("npx", Some("tsx")));
         assert!(node_versions().get(&dir.path().join("src")).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_script_built_before_the_node_version_was_known_is_rebuilt_once_it_is() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        let file = dir.path().join("src/a.ts");
+        std::fs::write(&file, "").unwrap();
+        let node = dir.path().join("node");
+        std::fs::write(&node, "#!/bin/sh\ntest \"$1\" = --version && echo v22.17.1\n").unwrap();
+        std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let early = config(&script("src/a.ts").unwrap(), &file, "src/a.ts").unwrap();
+        assert!(awaits_node_version(&early));
+        // The warm-up answers after the configuration was built, before it starts.
+        let package = dir.path().join("src");
+        claim_node_version(&package, None);
+        record_node_version(&package, None, Some("v24.1.0".into()));
+        assert!(awaits_node_version(&early));
+        let c = with_node_version(early.clone(), None);
+        assert_eq!((c.command.as_str(), c.args.as_slice()), ("node", &["a.ts".to_owned()][..]));
+        claim_node_version(&package, Some(&node));
+        let c = with_node_version(early, Some(node));
+        assert_eq!(c.command, "node");
+        assert_eq!(c.args, ["--experimental-strip-types", "a.ts"]);
+        assert!(!awaits_node_version(&c));
     }
 
     #[test]
