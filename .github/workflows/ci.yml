@@ -46,7 +46,7 @@ jobs:
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: ~/.m2/repository
-          key: maven-${{ runner.os }}-${{ hashFiles('crates/ide-build/src/jbuild/tests.rs', 'crates/ide-host/tests/java_build.rs') }}
+          key: maven-${{ runner.os }}-${{ hashFiles('crates/ide-build/src/jbuild/tests.rs', 'crates/ide-host/tests/java_build.rs', 'crates/ide-build/tests/fixtures/jbuild-maven/**', 'crates/ide-build/src/maven.rs', 'crates/ide-build/src/sync.rs', '.github/workflows/ci.yml') }}
           restore-keys: maven-${{ runner.os }}-
       # One request at a time with retries and growing pauses, for what the tests below would ask for in parallel:
       # the goals and plugin versions of their fixture projects (ide-build's jbuild-maven, ide-host's java_build.rs)
@@ -55,7 +55,7 @@ jobs:
         id: maven-fill
         if: steps.maven-cache.outputs.cache-hit != 'true'
         run: |
-          retry="-Daether.connector.http.retryHandler.count=6 -Daether.connector.http.retryHandler.interval=10000 -Daether.connector.http.retryHandler.intervalMax=120000 -Daether.connector.http.retryHandler.serviceUnavailable=429,503"
+          retry="-Daether.connector.basic.downstreamThreads=1 -Daether.transport.http.retryHandler.count=6 -Daether.transport.http.retryHandler.interval=10000"
           p=org.apache.maven.plugins
           fixture=$(mktemp -d "$RUNNER_TEMP/jbuild-maven.XXXXXX")
           cp -R crates/ide-build/tests/fixtures/jbuild-maven/. "$fixture"
@@ -69,9 +69,9 @@ jobs:
             fill && exit 0
             [ ! -d ~/.m2/repository ] ||
               find ~/.m2/repository \( -name '*.lastUpdated' -o -name resolver-status.properties \) -delete
+            [ $n -lt 4 ] || exit 1
             sleep $((n * 30))
           done
-          exit 1
       # Straight after the fill, so that main saves it whether or not the tests pass; a failed fill never reaches
       # this step, because a key is saved once and a repository saved part-filled would stay so.
       - name: Save the Maven repository
