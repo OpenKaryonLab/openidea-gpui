@@ -881,13 +881,13 @@ if sys.version_info < (3, 9):
     sys.exit(77)
 for name in ["rope", "rope.base", "rope.base.change", "rope.base.exceptions", "rope.base.project",
              "rope.base.resources", "rope.refactor", "rope.refactor.change_signature", "rope.refactor.rename",
-             "rope.base.evaluate", "rope.base.libutils", "rope.base.pyobjects", "rope.refactor.occurrences"]:
+             "rope.base.builtins", "rope.base.evaluate", "rope.base.libutils", "rope.base.pyobjects", "rope.refactor.occurrences"]:
     sys.modules[name] = types.ModuleType(name)
 for mod, attr in [("rope.base.change", "ChangeContents"), ("rope.base.exceptions", "RopeError"),
                   ("rope.base.project", "Project"), ("rope.base.resources", "File"),
                   ("rope.refactor.change_signature", "ChangeSignature"), ("rope.refactor.rename", "Rename")]:
     setattr(sys.modules[mod], attr, type(attr, (Exception,), {}))
-for mod in ["evaluate", "libutils", "pyobjects"]:
+for mod in ["builtins", "evaluate", "libutils", "pyobjects"]:
     setattr(sys.modules["rope.base"], mod, sys.modules["rope.base." + mod])
 sys.modules["rope.refactor"].occurrences = sys.modules["rope.refactor.occurrences"]
 ns = {"__name__": "helper"}
@@ -1844,4 +1844,106 @@ fn oracle_shadowed_names_forwarding_and_decorators() {
         change("m.py", "def f(", "f(", "f", SWAP_AB.to_vec()),
         true,
     ));
+}
+
+#[test]
+#[ignore = "needs rope"]
+fn oracle_overrides_are_chosen_by_class_not_by_name() {
+    let m = "class Base:\n    def run(self, a, b):\n        return ('base', a, b)\n";
+    let a = "from m import Base\n\n\nclass A(Base):\n    def run(self, a, b):\n        return ('a', a, b)\n";
+    let b = "from a import A\n\n\nclass B(A):\n    def run(self, a, b):\n        return ('b', a, b)\n";
+    let other = "class Base:\n    def run(self, a, b):\n        return ('other', a, b)\n\n    def twice(self):\n        return self.run(1, 2)\n\n\nclass Task(Base):\n    def run(self, a, b):\n        return ('task', a, b)\n";
+    let main = "from _probe import probe\nfrom a import A\nfrom b import B\nfrom m import Base\nimport other\n\nprobe('base', lambda: Base().run(1, 2))  #P base\nprobe('a', lambda: A().run(3, 4))  #P a\nprobe('b', lambda: B().run(5, 6))  #P b\nprobe('twice', lambda: other.Base().twice())  #P twice\nprobe('task', lambda: other.Task().twice())  #P task\nprobe('task run', lambda: other.Task().run(7, 8))  #P task run\n";
+    let files = [("m.py", m), ("a.py", a), ("b.py", b), ("other.py", other), ("main.py", main)];
+    let rows = vec![("self", "", 0), ("b", "", 2), ("a", "", 1)];
+    oracle(program("swap", &files, change("m.py", "def run(", "run(", "run", rows.clone()), true));
+    let done = Project::new(&files).change_all(&change("m.py", "def run(", "run(", "run", rows)).unwrap();
+    assert!(
+        done.files["a.py"].contains("def run(self, b, a)") && !done.files.contains_key("other.py"),
+        "{:?}",
+        done.files
+    );
+    oracle(program(
+        "rename",
+        &files,
+        change("m.py", "def run(", "run(", "go", vec![("self", "", 0), ("a", "", 1), ("b", "", 2)]),
+        true,
+    ));
+    let done = Project::new(&files)
+        .change_all(&change("m.py", "def run(", "run(", "go", vec![("self", "", 0), ("a", "", 1), ("b", "", 2)]))
+        .unwrap();
+    assert!(done.files["a.py"].contains("def go(") && done.files["b.py"].contains("def go("), "{:?}", done.files);
+    assert!(!done.files.contains_key("other.py"), "{:?}", done.files);
+}
+
+#[test]
+#[ignore = "needs rope"]
+fn oracle_an_alias_of_the_class_does_not_pull_in_a_same_named_class() {
+    let m = "class Store:\n    def put(self, a, b):\n        return ('store', a, b)\n";
+    let third =
+        "from m import Store as Base\n\n\nclass Disk(Base):\n    def put(self, a, b):\n        return ('disk', a, b)\n";
+    let other = "class Base:\n    def put(self, a, b):\n        return ('base', a, b)\n\n\nclass Mem(Base):\n    def put(self, a, b):\n        return ('mem', a, b)\n";
+    let main = "from _probe import probe\nfrom m import Store\nfrom third import Disk\nimport other\n\nprobe('store', lambda: Store().put(1, 2))  #P store\nprobe('disk', lambda: Disk().put(3, 4))  #P disk\nprobe('mem', lambda: other.Mem().put(5, 6))  #P mem\nprobe('base', lambda: other.Base().put(7, 8))  #P base\n";
+    let files = [("m.py", m), ("third.py", third), ("other.py", other), ("main.py", main)];
+    let rows = vec![("self", "", 0), ("b", "", 2), ("a", "", 1)];
+    oracle(program("swap", &files, change("m.py", "def put(", "put(", "put", rows.clone()), true));
+    let done = Project::new(&files).change_all(&change("m.py", "def put(", "put(", "put", rows)).unwrap();
+    assert!(
+        done.files["third.py"].contains("def put(self, b, a)") && !done.files.contains_key("other.py"),
+        "{:?}",
+        done.files
+    );
+    let rows = vec![("self", "", 0), ("a", "", 1), ("b", "", 2)];
+    oracle(program("rename", &files, change("m.py", "def put(", "put(", "save", rows.clone()), true));
+    let files = [
+        ("m.py", m),
+        (
+            "third.py",
+            "from m import Store\n\nmodel = Store\n\n\nclass Disk(model):\n    def put(self, a, b):\n        return ('disk', a, b)\n",
+        ),
+        ("other.py", other),
+        ("main.py", main),
+    ];
+    let done = Project::new(&files).change_all(&change("m.py", "def put(", "put(", "save", rows)).unwrap();
+    assert!(done.files["third.py"].contains("def save("), "{:?}", done.files);
+    assert!(!done.files.contains_key("other.py"), "{:?}", done.files);
+}
+
+#[test]
+#[ignore = "needs rope"]
+fn oracle_a_subscripted_base_through_an_alias_is_still_an_override() {
+    let base = "from typing import Generic, TypeVar\n\nT = TypeVar('T')\n\n\nclass Repo(Generic[T]):\n    def get(self, a, b):\n        return ('repo', a, b)\n";
+    let user =
+        "from base import Repo as R\n\n\nclass U(R[int]):\n    def get(self, a, b):\n        return ('u', a, b)\n";
+    let main = "from _probe import probe\nfrom base import Repo\nfrom user import U\n\nprobe('repo', lambda: Repo().get(1, 2))  #P repo\nprobe('u', lambda: U().get(3, 4))  #P u\n";
+    let files = [("base.py", base), ("user.py", user), ("main.py", main)];
+    let rows = vec![("self", "", 0), ("b", "", 2), ("a", "", 1)];
+    oracle(program("swap", &files, change("base.py", "def get(", "get(", "get", rows), true));
+    let rows = vec![("self", "", 0), ("a", "", 1), ("b", "", 2)];
+    let done = Project::new(&files).change_all(&change("base.py", "def get(", "get(", "fetch", rows)).unwrap();
+    assert!(done.files["user.py"].contains("def fetch("), "{:?}", done.files);
+}
+
+#[test]
+#[ignore = "needs rope"]
+fn a_class_with_an_unresolvable_base_is_warned_about_and_not_edited() {
+    let files = [
+        ("m.py", "class Base:\n    def run(self, a, b):\n        return a\n"),
+        ("other.py", "from nowhere import Base\n\n\nclass Weird(Base):\n    def run(self, a, b):\n        return b\n"),
+    ];
+    let rows = vec![("self", "", 0), ("b", "", 2), ("a", "", 1)];
+    let done = Project::new(&files).change_all(&change("m.py", "def run(", "run(", "run", rows)).unwrap();
+    assert_eq!(done.files.keys().map(String::as_str).collect::<Vec<_>>(), ["m.py"], "{:?}", done.files);
+    assert!(done.warnings.iter().any(|w| w.starts_with("other.py:4:")), "{:?}", done.warnings);
+}
+
+#[test]
+#[ignore = "needs rope"]
+fn oracle_a_global_declaration_in_a_nested_function_is_not_the_parameter() {
+    let m = "level = 0\n\n\ndef f(level, b=1):\n    def apply():\n        global level\n        level = 9\n\n    apply()\n    return (level, b, globals()['level'])\n\n\ndef g(level, b=1):\n    def bump():\n        global level\n        level += 1\n\n    bump()\n    return (level, b, globals()['level'])\n";
+    let main = "from _probe import probe\nfrom m import f, g\n\nprobe('assign', lambda: f(5))  #P assign\nprobe('augmented', lambda: g(6))  #P augmented\n";
+    let files = [("m.py", m), ("main.py", main)];
+    let rows = vec![("lv", "", 0), ("b", "1", 1)];
+    oracle(program("assign", &files, change("m.py", "def f(", "f(", "f", rows.clone()), true));
+    oracle(program("augmented", &files, change("m.py", "def g(", "g(", "g", rows), true));
 }

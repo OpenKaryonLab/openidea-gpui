@@ -20,7 +20,7 @@ import re
 import sys
 import tokenize
 
-from rope.base import evaluate, libutils, pyobjects
+from rope.base import builtins, evaluate, libutils, pyobjects
 from rope.base.change import ChangeContents
 from rope.base.exceptions import RopeError
 from rope.base.project import Project
@@ -844,6 +844,7 @@ def param_uses(src, fn, old, clash, where):
     function, lambda, comprehension or class that has its own `old` is left alone. rope does not
     know every kind of parameter as a name, so the parameters are renamed here."""
     spans = []
+    WALRUS.clear()
     for n in ast.walk(fn):
         if isinstance(n, ast.NamedExpr):
             WALRUS[id(n.target)] = True
@@ -853,6 +854,8 @@ def param_uses(src, fn, old, clash, where):
 
     def resolves(chain):
         for i in range(len(chain) - 1, 0, -1):
+            if any(isinstance(x, ast.Global) and old in x.names for x in own_nodes(chain[i])):
+                return False
             if (i == len(chain) - 1 or not isinstance(chain[i], ast.ClassDef)) and scope_binds(chain[i], old):
                 return False
         return True
@@ -924,6 +927,33 @@ def unrelated(cls, related):
         if node.name in related or is_abstract_def(node) or len(c.get_superclasses()) != len(node.bases):
             return False
     return True
+
+
+def reaches(project, resource, src, node, root, seen):
+    """Whether the class `node` derives from the class with key `root`: True or False when every
+    base resolves, None when one does not."""
+    module = project.get_pymodule(resource)
+    for base in node.bases:
+        try:
+            py = evaluate.eval_location(module, src.span(base.value if isinstance(base, ast.Subscript) else base)[1] - 1)
+            obj = py.get_object() if py is not None else None
+        except Exception:
+            obj = None
+        if isinstance(obj, builtins.BuiltinClass):
+            continue
+        if not isinstance(obj, pyobjects.PyClass):
+            return None
+        key = key_of(obj)
+        if key == root:
+            return True
+        if key in seen:
+            continue
+        seen.add(key)
+        where = obj.get_module().get_resource()
+        found = reaches(project, where, Src(where.read()), obj.get_ast(), root, seen)
+        if found is not False:
+            return found
+    return False
 
 
 def other_function(project, module, src, parents, node, changing, related):
@@ -1229,6 +1259,7 @@ def change(req):
                         if old_name in sc.text[slice(*sc.span(node))]:
                             raise Refused(f"{rel(req, resource.real_path)}:{node.lineno}: '{old_name}' appears twice in an f-string that Python before 3.12 cannot locate; edit it by hand")
         site_calls, site_values = read_sites(project, req, names, ctor, fam)
+        root_key = key_of(cls) if cls is not None else None
         targets = [(path, def_line)]  # the function and the overrides of the family that take the same parameters
         renames = [(path, def_line)]  # all its overrides follow a new name
         if hierarchy:
@@ -1240,8 +1271,14 @@ def change(req):
                     tree, (file_defs, _) = ast.parse(text), defs_by_name_offset(Src(text))
                 except SyntaxError:
                     continue
+                src = Src(text)
                 for c in ast.walk(tree):
-                    if not (isinstance(c, ast.ClassDef) and c.name in fam.all and c.name != fam.root):
+                    if not (isinstance(c, ast.ClassDef) and c.name in fam.all):
+                        continue
+                    found = reaches(project, resource, src, c, root_key, set())
+                    if found is None:
+                        warnings.append(f"{rel(req, resource.real_path)}:{c.lineno}: a base of '{c.name}' could not be resolved, so its '{old_name}' was not updated.")
+                    if not found:
                         continue
                     for stmt in c.body:
                         entry = next((v[0] for v in file_defs.values() if v[0].node.lineno == stmt.lineno), None)
