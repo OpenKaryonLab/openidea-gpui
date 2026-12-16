@@ -35,7 +35,8 @@ pub fn installable<'a>(tools: &'a [ToolInfo], name: &str, offered: &HashSet<Stri
             && t.status != ToolStatus::Missing
             && t.languages.iter().any(|l| tool.languages.contains(l))
     });
-    (!served || tool.kind == ToolKind::Formatter).then_some(tool)
+    // ESLint adds to the language's server and is reported missing only below an ESLint configuration.
+    (!served || name == "eslint" || tool.kind == ToolKind::Formatter).then_some(tool)
 }
 
 /// The JDK a start error asks for ("jdtls needs JDK 25 or newer"): its version, and whether it is for the language server.
@@ -107,8 +108,9 @@ impl ToolPrompts {
                 let langs =
                     if tool.languages.is_empty() { "these files".to_owned() } else { tool.languages.join(", ") };
                 let how = tool.install_method.clone().unwrap_or_default();
+                let why = if name == "eslint" { "this project has an ESLint configuration, and " } else { "" };
                 let text = format!(
-                    "{} is not installed: code insight for {langs} needs {}. Install it via {how}?",
+                    "{} is not installed: {why}code insight for {langs} needs {}. Install it via {how}?",
                     tool.display_name, tool.command
                 );
                 let this_entity = cx.weak_entity();
@@ -461,6 +463,14 @@ mod tests {
         with_fallback[1].status = ToolStatus::OnPath;
         assert!(installable(&with_fallback, "a", &HashSet::new()).is_none(), "an installed alternative serves go");
         assert!(installable(&tools, "nope", &HashSet::new()).is_none());
+    }
+
+    #[test]
+    fn a_missing_eslint_is_offered_next_to_an_installed_server() {
+        let tools = [tool("eslint", ToolStatus::Missing, &[]), tool("vtsls", ToolStatus::OnPath, &[])];
+        assert!(installable(&tools, "eslint", &HashSet::new()).is_some());
+        let other = [tool("oxlint", ToolStatus::Missing, &[]), tool("vtsls", ToolStatus::OnPath, &[])];
+        assert!(installable(&other, "oxlint", &HashSet::new()).is_none());
     }
 
     #[test]
