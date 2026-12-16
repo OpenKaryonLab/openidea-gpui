@@ -5466,7 +5466,8 @@ impl EditorArea {
 
     /// Edits the host makes while refactoring `id` is undone stay out of the tabs' histories.
     pub fn pause_for(&mut self, id: u32, file_move: bool, cx: &mut Context<Self>) {
-        for tab in self.views() {
+        let diffs = self.diff_views.iter().map(|(v, _)| v.clone());
+        for tab in self.views().into_iter().chain(diffs).collect::<Vec<_>>() {
             tab.update(cx, |v, cx| v.pause_for(id, file_move, cx));
         }
     }
