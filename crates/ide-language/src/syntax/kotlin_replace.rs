@@ -968,7 +968,7 @@ fn render_usage(
     if let Some(p) =
         id.parent().filter(|p| p.kind() == "navigation_expression" && last_named(*p).is_some_and(|l| l.id() == id.id()))
     {
-        let mut recv = p.named_child(0).ok_or("The usage cannot be read")?;
+        let recv = p.named_child(0).ok_or("The usage cannot be read")?;
         let mut recv_start = recv.start_byte();
         let mut cur = recv;
         loop {

@@ -1761,6 +1761,7 @@ pub async fn lsp_kotlin_replace_edit(
     imports: Vec<String>,
     usages: Vec<ide_lsp::ReplaceUsage>,
     unmigrated: Vec<ide_core::IpcPath>,
+    anchor: Option<ide_core::IpcPath>,
 ) -> IdeResult<WorkspaceEdit> {
     // The edit migrating the checked `usages` of a scan and fixing the imports of their files, not applied. The old
     // import stays in the files of `unmigrated`, which keep usages that are not migrated.
@@ -1768,6 +1769,13 @@ pub async fn lsp_kotlin_replace_edit(
     blocking(move || {
         let unmigrated: Vec<_> = unmigrated.into_iter().map(|p| p.0).collect();
         let mut edit = project.lsp.kotlin_replace_edit(&name, &imports, &usages, &unmigrated)?;
+        // The editor of `anchor` takes part with an empty edit, so that it owns the Undo of every file.
+        if let Some(anchor) = anchor
+            && !edit.files.iter().any(|f| matches!(f, ide_core::FileEdit::Edit { path, .. } if *path == anchor))
+        {
+            let nothing = TextEdit { range: Range::point(Pos::new(0, 0)), new_text: String::new() };
+            edit.files.push(ide_core::FileEdit::Edit { path: anchor, edits: vec![nothing], version: None });
+        }
         project.documents.prepare_workspace_edit(&mut edit)?;
         Ok(edit)
     })

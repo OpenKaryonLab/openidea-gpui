@@ -148,7 +148,8 @@ pub fn preview(ws: &mut Workspace, scan: ReplaceScan, window: &mut Window, cx: &
     editpreview::open(spec, handlers, window, cx);
 }
 
-/// Computes the edit of the checked usages against the current text, opens the first file and applies it there.
+/// Applies the checked usages in one workspace edit. The editor that is active takes part with an empty edit, so that it
+/// owns the Undo of every file; with no editor open, the first file is opened once the edit is applied.
 fn apply(
     me: &WeakEntity<Workspace>,
     backend: &Backend,
@@ -161,47 +162,21 @@ fn apply(
     let Some(first) = usages.first().map(|u| u.path.0.clone()) else {
         return Task::ready(Err("Check at least one usage".into()));
     };
+    let anchor = me.update(cx, |ws, cx| ws.active_editor(cx).map(|v| v.read(cx).path.clone())).ok().flatten();
+    let anchored = anchor.is_some();
     let (name, imports) = (scan.name.clone(), scan.imports.clone());
-    let edit = backend.call(cx, move |host, w| async move {
-        ops::lsp::lsp_kotlin_replace_edit(&host, &w, name, imports, usages, unmigrated).await
+    let task = backend.call(cx, move |host, w| async move {
+        let edit =
+            ops::lsp::lsp_kotlin_replace_edit(&host, &w, name, imports, usages, unmigrated, anchor.map(Into::into))
+                .await?;
+        ops::lsp::apply_workspace_edit(&host, &w, edit).await
     });
-    let (me, backend) = (me.clone(), backend.clone());
+    let me = me.clone();
     window.spawn(cx, async move |cx| {
-        let edit = edit.await.map_err(|e| e.message)?;
-        let (tx, rx) = futures::channel::oneshot::channel::<Result<(), String>>();
-        let tx = Rc::new(RefCell::new(Some(tx)));
-        let failed = tx.clone();
-        cx.update(|window, cx| {
-            me.update(cx, |ws, cx| {
-                ws.open_file(first.clone(), None, window, cx);
-                ws.when_synced_or(
-                    first,
-                    window,
-                    cx,
-                    move |_, _, cx| {
-                        let edit = edit.clone();
-                        let task = backend.call(cx, move |host, w| async move {
-                            ops::lsp::apply_workspace_edit(&host, &w, edit).await
-                        });
-                        let tx = tx.clone();
-                        cx.spawn(async move |_| {
-                            let result = task.await.map_err(|e| e.message);
-                            if let Some(tx) = tx.borrow_mut().take() {
-                                tx.send(result).ok();
-                            }
-                        })
-                        .detach();
-                    },
-                    move |_| {
-                        if let Some(tx) = failed.borrow_mut().take() {
-                            tx.send(Err("Could not open the first file. Preview the replacement again".into())).ok();
-                        }
-                    },
-                );
-            })
-            .map_err(|e| e.to_string())
-        })
-        .map_err(|e| e.to_string())??;
-        rx.await.map_err(|_| "The replacement was interrupted".to_owned())?
+        task.await.map_err(|e| e.message)?;
+        if !anchored {
+            cx.update(|window, cx| me.update(cx, |ws, cx| ws.open_file(first, None, window, cx))).ok();
+        }
+        Ok(())
     })
 }

@@ -73,7 +73,15 @@ struct EditPreview {
 
 impl EditPreview {
     fn new(spec: Spec, handlers: Handlers, cx: &mut Context<Self>) -> Self {
-        Self { spec, handlers, selected: 0, busy: false, error: None, focus: cx.focus_handle(), scroll: ScrollHandle::new() }
+        Self {
+            spec,
+            handlers,
+            selected: 0,
+            busy: false,
+            error: None,
+            focus: cx.focus_handle(),
+            scroll: ScrollHandle::new(),
+        }
     }
 
     fn select(&mut self, i: usize, cx: &mut Context<Self>) {
@@ -199,15 +207,13 @@ impl Render for EditPreview {
                     .cursor_pointer()
                     .when(!row.fixed, |r| {
                         r.child(
-                            div()
-                                .debug_selector(move || format!("edit-preview-check-{i}"))
-                                .child(
-                                    Checkbox::new(("edit-preview-box", i))
-                                        .checked(row.checked)
-                                        .disabled(off)
-                                        .tab_stop(false)
-                                        .on_click(cx.listener(move |this, _, _, cx| this.toggle(i, cx))),
-                                ),
+                            div().debug_selector(move || format!("edit-preview-check-{i}")).child(
+                                Checkbox::new(("edit-preview-box", i))
+                                    .checked(row.checked)
+                                    .disabled(off)
+                                    .tab_stop(false)
+                                    .on_click(cx.listener(move |this, _, _, cx| this.toggle(i, cx))),
+                            ),
                         )
                     })
                     .child(
