@@ -2850,35 +2850,59 @@ impl Debugger {
         .detach();
         cx.spawn(async move |this, cx| {
             let result = task.await;
-            this.update(cx, |this, cx| {
-                // The user may have selected another configuration during the install.
-                let Some(missing) = this.missing.as_mut().filter(|m| m.request == Some(request)) else { return };
-                match result {
-                    Ok(()) => {
-                        let retry = missing.retry.take();
-                        let tool = missing.tool.clone();
-                        this.missing = None;
-                        if let Some(retry) = retry
-                            && this.backend.host.project(&this.backend.window).is_ok_and(|p| p.root == retry.0)
-                        {
-                            // Before-launch tasks ran on the first attempt.
-                            this.start_after_steps(retry.1.clone(), None, cx);
-                        } else {
-                            this.tell(Level::Info, format!("{tool} installed. Press Debug to start."), cx);
-                        }
-                    }
-                    Err(e) => {
-                        missing.request = None;
-                        missing.installing = false;
-                        missing.error = Some(e.message);
-                    }
-                }
-                cx.notify();
-            })
-            .ok();
+            this.update(cx, |this, cx| this.install_done(request, result.map_err(|e| e.message), cx)).ok();
         })
         .detach();
         cx.notify();
+    }
+
+    fn install_done(&mut self, request: ide_core::RequestId, result: Result<(), String>, cx: &mut Context<Self>) {
+        // The user may have selected another configuration during the install.
+        let Some(missing) = self.missing.as_mut().filter(|m| m.request == Some(request)) else { return };
+        match result {
+            Ok(()) => {
+                let retry = missing.retry.take();
+                let tool = missing.tool.clone();
+                self.missing = None;
+                if let Some(retry) = retry
+                    && self.backend.host.project(&self.backend.window).is_ok_and(|p| p.root == retry.0)
+                {
+                    // Before-launch tasks ran on the first attempt.
+                    self.start_after_steps(retry.1.clone(), None, cx);
+                } else {
+                    self.tell(Level::Info, format!("{tool} installed. Press Debug to start."), cx);
+                }
+            }
+            Err(e) => {
+                missing.request = None;
+                missing.installing = false;
+                missing.error = Some(e);
+            }
+        }
+        cx.notify();
+    }
+
+    /// An install of js-debug that offered `retry` ends with `result`, without downloading anything.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn finish_install_for_test(
+        &mut self,
+        retry: (PathBuf, ide_run::RunConfig),
+        result: Result<(), String>,
+        cx: &mut Context<Self>,
+    ) {
+        let request = ide_core::RequestId::next();
+        self.missing = Some(Missing {
+            tool: "js-debug".into(),
+            title: String::new(),
+            note: String::new(),
+            can_install: true,
+            installing: true,
+            request: Some(request),
+            retry: Some(Rc::new(retry)),
+            progress: None,
+            error: None,
+        });
+        self.install_done(request, result, cx);
     }
 }
 
