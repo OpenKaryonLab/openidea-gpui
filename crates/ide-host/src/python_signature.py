@@ -33,6 +33,7 @@ OVERLAY = {}  # real path -> text (rope reads these instead of the files)
 IGNORED = [
     "*.pyc", "*~", ".*", "__pycache__", "venv", "node_modules", "site-packages", "*.egg-info",
 ]
+FSTRING = re.compile(r"""\b(?:[fF][rR]?|[rR][fF])["']""")
 LINE_END = re.compile(r"\r\n|\n|\r")
 TRANSPARENT = {"staticmethod", "classmethod", "abstractmethod", "override", "final", "overload"}
 
@@ -264,6 +265,8 @@ def is_expression(text):
 
 
 def validate(rows, old, method_kind):
+    if any(r["originalIndex"] >= len(old.rows) for r in rows):
+        raise Refused("The parameter list changed since the dialog was opened")
     names = set()
     kinds = classify(rows)
     stars = [r["name"] for r in rows if r["name"] in ("*",) or (r["name"].startswith("*") and not r["name"].startswith("**"))]
@@ -500,6 +503,24 @@ def value_uses(src, tree):
     }
 
 
+def class_value_uses(tree, names):
+    """(line, name) of the names of a class that are read without being called, subclassed or used as a receiver."""
+    skip = {id(c.func) for c in calls_of(tree)}
+    for n in ast.walk(tree):
+        if isinstance(n, ast.ClassDef):
+            skip |= {id(b) for b in n.bases}
+        elif isinstance(n, ast.Attribute):
+            skip.add(id(n.value))
+    for n in ast.walk(tree):
+        notes = [n.annotation] if isinstance(n, (ast.arg, ast.AnnAssign)) else [n.returns] if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) else []
+        for note in filter(None, notes):
+            skip |= {id(x) for x in ast.walk(note)}
+    return [
+        (n.lineno, callee_name(n)) for n in ast.walk(tree)
+        if isinstance(n, (ast.Name, ast.Attribute)) and isinstance(n.ctx, ast.Load) and id(n) not in skip and callee_name(n) in names
+    ]
+
+
 def passes_class(func):
     """`type(self).m(self)` and `self.__class__.m(self)` call through the class."""
     value = func.value if isinstance(func, ast.Attribute) else None
@@ -522,7 +543,6 @@ def read_sites(project, req, names, ctor, fam):
             tree = ast.parse(src.text)
         except SyntaxError:
             continue
-        aliases = alias_map(tree)
         every = calls_of(tree)
         by_end = {src.span(c.func)[1]: i for i, c in enumerate(every)}
         uses = value_uses(src, tree)
@@ -531,11 +551,13 @@ def read_sites(project, req, names, ctor, fam):
             begin = src.pos(site["line"], site["col"])
             end = begin + site["len"]
             word = src.text[begin:end]
-            target = aliases.get(word, word)
+            reals = {word} | (set() if word in ASSIGNED else ALIASES.get(word, set()))  # `m = obj.run` is bound
             holder = enclosing(every[by_end[end]], parents, ast.ClassDef) if word == "cls" and end in by_end else None
-            if ctor and (target in fam.ctor or (holder is not None and holder.name in fam.all)):
+            if ctor and (reals & fam.ctor or (holder is not None and holder.name in fam.all)):
                 target = ctor  # constructs through the class's `__init__`
-            if target not in names:
+            elif reals & names:
+                target = next(iter(reals & names))
+            else:
                 continue
             if end in by_end:
                 calls.setdefault(path, {})[by_end[end]] = target == ctor
@@ -560,11 +582,44 @@ def base_name(base):
     return callee_name(base.value if isinstance(base, ast.Subscript) else base)
 
 
-def alias_map(tree):
-    """`from m import Base as B` -> {"B": "Base"}."""
-    return {
-        a.asname: a.name.split(".")[-1] for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom))
-        for a in n.names if a.asname
+ASSIGNED = set()  # the aliases that are made by an assignment
+ALIASES = {}  # name -> the names it stands for anywhere in the project: `import x as y`, `y = x`, re-exports
+
+
+def alias_table(trees):
+    table = {}
+    for tree in trees:
+        for n in ast.walk(tree):
+            if isinstance(n, (ast.Import, ast.ImportFrom)):
+                for a in n.names:
+                    if a.asname:
+                        table.setdefault(a.asname, set()).add(a.name.split(".")[-1])
+            elif isinstance(n, ast.Assign) and isinstance(n.value, (ast.Name, ast.Attribute)):
+                for t in n.targets:
+                    if isinstance(t, ast.Name):
+                        table.setdefault(t.id, set()).add(callee_name(n.value))
+                        ASSIGNED.add(t.id)
+    grown = True
+    while grown:
+        grown = False
+        for reals in table.values():
+            more = set().union(*(table.get(r, set()) for r in reals)) - reals
+            if more:
+                reals |= more
+                grown = True
+    return table
+
+
+def ambiguous_aliases(tree):
+    """Names that may stand for two different things: imported from two places in this file
+    (`try: from a import f as g` / `except: from b import h as g`), or aliased to two in the project."""
+    sources = {}
+    for n in ast.walk(tree):
+        if isinstance(n, (ast.Import, ast.ImportFrom)):
+            for a in n.names:
+                sources.setdefault(a.asname or a.name.split(".")[0], set()).add((getattr(n, "module", None), a.name))
+    return {name for name, found in sources.items() if len(found) > 1} | {
+        name for name, reals in ALIASES.items() if len({r for r in reals if r not in ALIASES}) > 1
     }
 
 
@@ -573,14 +628,13 @@ def has_init(cls):
 
 
 def class_table(trees):
-    """(name, base names, has its own `__init__`) of every class of the parsed files, import aliases resolved."""
+    """(name, base names, has its own `__init__`) of every class of the parsed files, aliases resolved."""
     table = []
     for tree in trees:
-        aliases = alias_map(tree)
         for c in ast.walk(tree):
             if isinstance(c, ast.ClassDef):
                 bases = [base_name(b) for b in c.bases]
-                table.append((c.name, [aliases.get(b, b) for b in bases], has_init(c)))
+                table.append((c.name, [x for b in bases for x in {b} | ALIASES.get(b, set())], has_init(c)))
     return table
 
 
@@ -622,26 +676,26 @@ def candidate_calls(tree, names, init, fam):
     constructor change: the class and the subclasses that inherit its `__init__`, `cls(...)`,
     `self.__class__(...)` and `type(self)(...)` inside the family, `Base.__init__(...)`, and
     `super().__init__(...)` in the subclasses."""
-    out, parents, aliases = [], parent_map(tree), alias_map(tree)
+    out, parents = [], parent_map(tree)
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
         func = node.func
         callee = callee_name(func)
-        real = aliases.get(callee, callee)
+        reals = {callee} | ALIASES.get(callee, set())
         if init:
             holder = enclosing(node, parents, ast.ClassDef)
             inside = holder is not None and holder.name in fam.all
-            hit = isinstance(func, (ast.Name, ast.Attribute)) and real in fam.ctor
+            hit = isinstance(func, (ast.Name, ast.Attribute)) and bool(reals & fam.ctor)
             hit = hit or (isinstance(func, ast.Name) and func.id == "cls" and inside)
             hit = hit or (isinstance(func, ast.Attribute) and func.attr == "__class__" and inside)
             hit = hit or (isinstance(func, ast.Call) and callee_name(func.func) == "type" and inside)
             if isinstance(func, ast.Attribute) and func.attr == "__init__":
                 owner = func.value
                 hit = hit or (is_super_call(owner) and inside and holder.name != fam.root)
-                hit = hit or aliases.get(callee_name(owner), callee_name(owner)) in fam.ctor
+                hit = hit or bool(({callee_name(owner)} | ALIASES.get(callee_name(owner), set())) & fam.ctor)
         else:
-            hit = real in names
+            hit = bool(reals & names)
         if hit:
             out.append(node)
     return sorted(out, key=lambda n: (n.func.end_lineno, n.func.end_col_offset))
@@ -703,43 +757,121 @@ def is_abstract_def(cls):
     return any(n in ABSTRACT for n in names)
 
 
-SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+NESTED = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+COMPREHENSIONS = NESTED[4:]
 
 
-def param_uses(src, fn, old):
-    """Spans of the parameter `old` in the body of `fn`. rope does not know positional-only and
-    keyword-only parameters as names, so those are renamed here. A nested scope that binds the name
-    itself is skipped (its decorators, defaults and first iterable still belong to `fn`)."""
+def fn_params(node):
+    a = node.args
+    return a.posonlyargs + a.args + a.kwonlyargs + [x for x in (a.vararg, a.kwarg) if x]
+
+
+def outer_parts(node):
+    """What a nested scope evaluates in the scope around it."""
+    if isinstance(node, ast.ClassDef):
+        return node.decorator_list + node.bases + [k.value for k in node.keywords]
+    if isinstance(node, ast.Lambda) or isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        a = node.args
+        notes = [x.annotation for x in fn_params(node) if x.annotation] + ([node.returns] if getattr(node, "returns", None) else [])
+        return list(getattr(node, "decorator_list", [])) + a.defaults + [x for x in a.kw_defaults if x] + notes
+    return [node.generators[0].iter]
+
+
+def own_nodes(scope):
+    """The nodes of one scope: a nested scope only as a node, with what it evaluates around it."""
+    if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        stack = list(scope.body)
+    elif isinstance(scope, ast.Lambda):
+        stack = [scope.body]
+    else:
+        stack = [scope.elt] if hasattr(scope, "elt") else [scope.key, scope.value]
+        for i, g in enumerate(scope.generators):
+            stack += [g.target, *g.ifs] + ([g.iter] if i else [])
+    while stack:
+        n = stack.pop()
+        yield n
+        stack.extend(outer_parts(n) if isinstance(n, NESTED) else ast.iter_child_nodes(n))
+
+
+def binds_name(n, name):
+    """Whether a node binds `name` other than through a plain name (those are `Name` nodes)."""
+    if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return n.name == name
+    if isinstance(n, (ast.Import, ast.ImportFrom)):
+        return any((a.asname or a.name.split(".")[0]) == name for a in n.names)
+    return name in (getattr(n, "name", None), getattr(n, "rest", None)) and not isinstance(n, ast.alias)
+
+
+def scope_binds(scope, name):
+    """Whether `name` is a local of the scope (and not declared global or nonlocal in it)."""
+    comp = isinstance(scope, COMPREHENSIONS)
+    local = not comp and isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)) and any(x.arg == name for x in fn_params(scope))
+    for n in own_nodes(scope):
+        if isinstance(n, (ast.Global, ast.Nonlocal)) and name in n.names:
+            return False
+        if isinstance(n, ast.Name):
+            local = local or n.id == name and isinstance(n.ctx, (ast.Store, ast.Del)) and not (comp and isinstance(n.ctx, ast.Store) and WALRUS.get(id(n)))
+        elif isinstance(n, COMPREHENSIONS) and not comp:  # `:=` in a comprehension binds in the scope around it
+            local = local or any(isinstance(w, ast.NamedExpr) and w.target.id == name for w in ast.walk(n))
+        else:
+            local = local or binds_name(n, name)
+    return local
+
+
+WALRUS = {}  # id of a `:=` target -> True
+
+
+def fstring_clashes(tree):
+    """Nodes of an f-string that share kind and position with another of the same f-string. Before
+    Python 3.12 the position of an expression inside an f-string is that of its first equal text."""
+    seen, clash = {}, {}
+    for js in ast.walk(tree):
+        if isinstance(js, ast.JoinedStr):
+            for n in ast.walk(js):
+                if hasattr(n, "end_col_offset") and not isinstance(n, (ast.JoinedStr, ast.FormattedValue, ast.Constant)):
+                    key = (type(n), n.lineno, n.col_offset, n.end_lineno, n.end_col_offset)
+                    if seen.setdefault(key, n) is not n:
+                        clash[key] = n
+    return clash
+
+
+def node_key(n):
+    return (type(n), n.lineno, n.col_offset, n.end_lineno, n.end_col_offset)
+
+
+def param_uses(src, fn, old, clash, where):
+    """Spans of the parameter `old` in the body of `fn`, with the scoping Python gives it: a nested
+    function, lambda, comprehension or class that has its own `old` is left alone. rope does not
+    know every kind of parameter as a name, so the parameters are renamed here."""
     spans = []
+    for n in ast.walk(fn):
+        if isinstance(n, ast.NamedExpr):
+            WALRUS[id(n.target)] = True
 
-    def outer(node):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-            a = node.args
-            return list(getattr(node, "decorator_list", [])) + a.defaults + [d for d in a.kw_defaults if d]
-        return [node.generators[0].iter] if hasattr(node, "generators") else []
+    def refuse(why, node):
+        raise Refused(f"{where}:{node.lineno}: {why}; edit it by hand")
 
-    def visit(node):
-        if isinstance(node, SCOPES) and bindings(node, old):
-            for part in outer(node):
-                visit(part)
-            return
-        if isinstance(node, ast.Name) and node.id == old:
-            start, end = src.span(node)
-            if src.text[start:end] != old:  # f-string positions are unreliable before Python 3.12
-                raise Refused(f"Cannot rename '{old}' inside an f-string (line {node.lineno}); edit it by hand")
-            spans.append((start, end))
-        elif (
-            isinstance(node, ast.ExceptHandler) and node.name == old
-            or type(node).__name__ in ("MatchAs", "MatchStar") and getattr(node, "name", None) == old
-            or isinstance(node, (ast.Import, ast.ImportFrom)) and any((a.asname or a.name) == old for a in node.names)
-            or isinstance(node, (ast.Global, ast.Nonlocal)) and old in node.names
-        ):
-            raise Refused(f"'{old}' is bound in the body (line {getattr(node, 'lineno', fn.lineno)}) in a way that cannot be renamed here; edit it by hand")
-        for child in ast.iter_child_nodes(node):
-            visit(child)
+    def resolves(chain):
+        for i in range(len(chain) - 1, 0, -1):
+            if (i == len(chain) - 1 or not isinstance(chain[i], ast.ClassDef)) and scope_binds(chain[i], old):
+                return False
+        return True
 
-    for stmt in fn.body:
-        visit(stmt)
+    def visit(scope, chain):
+        for n in own_nodes(scope):
+            if len(chain) == 1 and binds_name(n, old):
+                refuse(f"'{old}' is bound in the body in a way that cannot be renamed here", n)
+            if isinstance(n, NESTED):
+                visit(n, chain + [n])
+            elif isinstance(n, ast.Nonlocal) and old in n.names:
+                refuse(f"'{old}' is declared nonlocal", n)
+            elif isinstance(n, ast.Name) and n.id == old and resolves(chain):
+                start, end = src.span(n)
+                if src.text[start:end] != old or node_key(n) in clash:
+                    refuse(f"'{old}' appears in an f-string that Python before 3.12 cannot locate", n)
+                spans.append((start, end))
+
+    visit(fn, [fn])
     return spans
 
 
@@ -841,7 +973,7 @@ def calls_changing(project, resource, src, node, changing):
         return False
 
 
-def unresolved_calls(project, resource, src, tree, found, names, init, changing, fam):
+def unresolved_calls(project, resource, src, tree, found, names, init, changing, fam, ambiguous=()):
     """(in the family, line of the callee's name, source line) of the calls nobody resolved and rope
     can't tie to another function."""
     out, module, parents = [], None, parent_map(tree)
@@ -852,7 +984,7 @@ def unresolved_calls(project, resource, src, tree, found, names, init, changing,
             module = module or project.get_pymodule(resource)
         except Exception:
             module = None
-        if module is None or not other_function(project, module, src, parents, node, changing, fam.related):
+        if module is None or callee_name(node.func) in ambiguous or not other_function(project, module, src, parents, node, changing, fam.related):
             holder = enclosing(node, parents, ast.ClassDef)
             line = node.func.end_lineno
             out.append((holder is not None and holder.name in fam.all, line, src.lines[line - 1].strip()))
@@ -934,6 +1066,7 @@ def locate(cs):
     func = cs.pyname.get_object()
     res = func.get_module().get_resource()
     src = Src(res.read())
+    src.path = res.real_path
     lineno = func.get_ast().lineno
     tree = ast.parse(src.text)
     in_class = isinstance(func.parent, pyobjects.PyClass)
@@ -943,12 +1076,27 @@ def locate(cs):
     raise Refused("The function is defined outside a Python source file")
 
 
+def at_caret(d, caret, req_file):
+    """The definition whose header holds the caret, when the scope defines the name more than once
+    (rope answers with the last one)."""
+    if d.src.text and os.path.realpath(req_file) == os.path.realpath(d.src.path):
+        line = d.src.line_of(caret)
+        for node in ast.walk(ast.parse(d.src.text)):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == d.node.name and node.lineno != d.node.lineno:
+                header_end = node.body[0].lineno - 1 if node.body[0].lineno > node.lineno else node.lineno
+                if node.lineno <= line <= header_end:
+                    return Def(node, d.src)
+    return d
+
+
 def check_collision(res, d, new_name):
     """Refuses a function name that another definition or variable of the same scope has."""
     for parent in ast.walk(ast.parse(d.src.text)):
         body = getattr(parent, "body", None)
-        mine = [n for n in body or [] if getattr(n, "lineno", 0) == d.node.lineno and getattr(n, "name", None) == d.node.name]
-        if not isinstance(body, list) or not mine:
+        if not isinstance(body, list):
+            continue
+        mine = [n for n in body if getattr(n, "lineno", 0) == d.node.lineno and getattr(n, "name", None) == d.node.name]
+        if not mine:
             continue
         for node in body:
             if node is mine[0]:
@@ -968,6 +1116,7 @@ def info(req):
     try:
         cs = function_at(project, req["file"], caret_offset(project, req))
         res, d, in_class = locate(cs)
+        d = at_caret(d, caret_offset(project, req), req["file"])
         kind = d.kind(in_class)
         decorators = d.decorators()
         check_not_property(d)
@@ -1011,6 +1160,7 @@ def change(req):
     try:
         cs = function_at(project, req["file"], caret_offset(project, req))
         res, d, in_class = locate(cs)
+        d = at_caret(d, caret_offset(project, req), req["file"])
         kind = d.kind(in_class)
         check_not_property(d)
         old_name = d.node.name
@@ -1038,6 +1188,12 @@ def change(req):
         ]
         olds = {r.base() for r in d.rows if r.kind != "marker"}
         in_body = used | {a.arg for stmt in d.node.body for a in ast.walk(stmt) if isinstance(a, ast.arg)}
+        for stmt in d.node.body:
+            for n in ast.walk(stmt):
+                if isinstance(n, (ast.Import, ast.ImportFrom)):
+                    in_body |= {a.asname or a.name.split(".")[0] for a in n.names}
+                elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.ExceptHandler)) and n.name:
+                    in_body.add(n.name)
         for i, name in renamed:
             if name in olds - {d.rows[i].base()}:
                 raise Refused(f"Cannot rename '{d.rows[i].base()}' to '{name}': another parameter has that name")
@@ -1048,7 +1204,30 @@ def change(req):
         names = {old_name, ctor} - {None}
         cls = cs.pyname.get_object().parent if in_class else None
         ancestors = {c.get_ast().name for c in lineage(cls) if hasattr(c, "get_ast")} if cls is not None else ()
-        fam = Family(class_table(project_trees(project)), cls.get_ast().name if cls is not None else None, ancestors)
+        trees = project_trees(project)
+        ALIASES.clear()
+        ASSIGNED.clear()
+        ALIASES.update(alias_table(trees))
+        fam = Family(class_table(trees), cls.get_ast().name if cls is not None else None, ancestors)
+        if cls is not None and old_name != "__init__":
+            for base in lineage(cls)[1:]:
+                if hasattr(base, "get_ast") and old_name in base.get_attributes():
+                    warnings.append(f"'{old_name}' overrides {base.get_ast().name}.{old_name}: the base method and the calls through it were not changed.")
+                    break
+        clashes = {}
+        for resource in project.get_python_files():
+            text = resource.read()
+            if FSTRING.search(text):
+                try:
+                    tree = ast.parse(text)
+                except SyntaxError:
+                    continue
+                clashes[resource.real_path] = fstring_clashes(tree)
+                if new_name != old_name and old_name in text:
+                    sc = Src(text)
+                    for node in clashes[resource.real_path].values():
+                        if old_name in sc.text[slice(*sc.span(node))]:
+                            raise Refused(f"{rel(req, resource.real_path)}:{node.lineno}: '{old_name}' appears twice in an f-string that Python before 3.12 cannot locate; edit it by hand")
         site_calls, site_values = read_sites(project, req, names, ctor, fam)
         targets = [(path, def_line)]  # the function and the overrides of the family that take the same parameters
         renames = [(path, def_line)]  # all its overrides follow a new name
@@ -1074,7 +1253,20 @@ def change(req):
                             targets.append(key)
                         else:
                             warnings.append(f"{rel(req, key[0])}:{key[1]}: the override has a different parameter list and was not updated.")
-        changing = set(targets) | class_keys(project, targets)
+        tree0 = ast.parse(d.src.text)
+        parents0 = parent_map(tree0)
+        kinds0 = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Module)
+        mine = next(n for n in ast.walk(tree0) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.lineno == d.node.lineno)
+        siblings = []  # other definitions of the name in the same scope: `if`/`else`, `try`/`except`, `@overload`
+        for n in ast.walk(tree0):
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == old_name and n is not mine and enclosing(n, parents0, kinds0) is enclosing(mine, parents0, kinds0):
+                key = (path, n.lineno)
+                siblings.append(key)
+                if shape(Def(n, d.src)) == shape(d):
+                    targets.append(key)
+                else:
+                    warnings.append(f"{rel(req, path)}:{n.lineno}: another definition of '{old_name}' has a different parameter list and was not updated.")
+        changing = set(targets) | set(siblings) | class_keys(project, targets)
         project.close()
 
         def find_def(project, file, line):
@@ -1082,24 +1274,11 @@ def change(req):
             defs, _ = defs_by_name_offset(Src(r.read()))
             return r, next(v for v in defs.values() if v[0].node.lineno == line)[0]
 
-        steps = [(file, line, None) for file, line in renames] if new_name != old_name else []
-        by_hand = {i for i, _ in renamed if d.rows[i].kind in ("posonly", "kwonly")}
-        steps += [(file, line, one) for file, line in targets for one in renamed if one[0] not in by_hand]
-        for file, line, step in steps:
+        for file, line in renames if new_name != old_name else []:
             project = open_project(req["root"])
             try:
                 r, target = find_def(project, file, line)
-                if step is None:
-                    rename = Rename(project, r, target.name_offset)
-                    apply_changes(rename.get_changes(new_name, in_hierarchy=False, docs=True))
-                else:
-                    i, name = step
-                    row = target.rows[i]
-                    if row.base() == name:
-                        continue
-                    offset = row.span[0] + (len(row.name) - len(row.base()))
-                    rename = Rename(project, r, offset)
-                    apply_changes(rename.get_changes(name, in_hierarchy=False, docs=False))
+                apply_changes(Rename(project, r, target.name_offset).get_changes(new_name, in_hierarchy=False, docs=True))
             finally:
                 project.close()
 
@@ -1129,19 +1308,21 @@ def change(req):
             # appending parameters leaves a call through a stored reference valid; anything else may not
             reshaped = [(r["originalIndex"], k) for r, k in zip(rows, kinds)][: len(target.rows)] != [
                 (r.index, r.kind) for r in target.rows
-            ]
+            ] or any(not d.rows[i].name.startswith("*") for i, _ in renamed)
+            taken = {r["name"].lstrip("*") for r in rows if r["originalIndex"] < 0} | {n for _, n in renamed}
 
-            def used_as_value(file, line):
+            def used_as_value(file, line, label=new_name):
                 if reshaped:
-                    message = f"{rel(req, file)}:{line}: '{new_name}' is used as a value; calls through it were not updated."
+                    message = f"{rel(req, file)}:{line}: '{label}' is used as a value; calls through it were not updated."
                     if message not in warnings:
                         warnings.append(message)
 
             for file, line in site_values:
                 used_as_value(file, line)
+            words = {cs.name, ctor or cs.name, old_name, new_name, *fam.all}
+            words |= {alias for alias, reals in ALIASES.items() if reals & words}
             for resource in project.get_python_files():
                 text = resource.read()
-                words = (cs.name, ctor or cs.name, old_name, new_name, *fam.all)
                 if not any(w in text for w in words) and resource.real_path not in site_calls:
                     continue
                 s = Src(text)
@@ -1155,31 +1336,34 @@ def change(req):
                 uses = value_uses(s, tree)
                 file_defs, _ = defs_by_name_offset(s)
                 found_calls = {}  # end of the callee -> (node, is_ctor, receiver_is_class)
-                definitions, defined = [], set()
+                definitions = []
 
+                clash = clashes.get(resource.real_path, {})
                 for file, line in targets:
-                    if file == resource.real_path:
-                        node = next(v[1] for v in file_defs.values() if v[1].lineno == line)
-                        for i, name in renamed:
-                            if i in by_hand:
-                                for a, b in param_uses(s, node, d.rows[i].base()):
-                                    add(file, a, b, name)
+                    if file != resource.real_path:
+                        continue
+                    od = next(v[0] for v in file_defs.values() if v[0].node.lineno == line)
+                    own = file == path and line == target.node.lineno
+                    own_found = own_found or own
+                    for i, name in renamed:
+                        for a, b in param_uses(s, od.node, d.rows[i].base(), clash, rel(req, file)):
+                            add(file, a, b, name)
+                    es, ee, et = definition_edit(od, rows if own else override_rows(rows, target, od))
+                    if et != s.text[es:ee]:
+                        definitions.append((es, ee, et))
+                for file, line in siblings:
+                    if file == resource.real_path and new_name != old_name:
+                        od = next(v[0] for v in file_defs.values() if v[0].node.lineno == line)
+                        at = od.name_offset
+                        if s.text[at : at + len(old_name)] == old_name:
+                            add(file, at, at + len(old_name), new_name)
 
                 for f, is_ctor in finders:
                     for occ in f.find_occurrences(resource):
                         start, end = occ.get_word_range()
-                        if occ.is_defined() and not is_ctor:
-                            entry = file_defs.get(start)
-                            if entry is None:
-                                continue
-                            od = entry[0]
-                            own = resource.real_path == path and od.node.lineno == target.node.lineno
-                            own_found = own_found or own
-                            defined.add(od.node.lineno)
-                            es, ee, et = definition_edit(od, rows if own else override_rows(rows, target, od))
-                            if et != s.text[es:ee]:
-                                definitions.append((es, ee, et))
-                        elif occ.is_called():
+                        if occ.is_defined():
+                            continue
+                        if occ.is_called():
                             node = calls.get(end)
                             if node is None:
                                 continue
@@ -1188,14 +1372,9 @@ def change(req):
                             found_calls.setdefault(end, (node, is_ctor, is_class))
                         elif not is_ctor and end in uses:
                             used_as_value(resource.real_path, s.line_of(start))
-                for file, line in targets:  # rope before 1.16 does not report an `async def` as defined
-                    if file == resource.real_path and line not in defined:
-                        od = next(v[0] for v in file_defs.values() if v[0].node.lineno == line)
-                        own = file == path and line == target.node.lineno
-                        own_found = own_found or own
-                        es, ee, et = definition_edit(od, rows if own else override_rows(rows, target, od))
-                        if et != s.text[es:ee]:
-                            definitions.append((es, ee, et))
+                if old_name == "__init__":
+                    for line, name in class_value_uses(tree, fam.ctor | {a for a, reals in ALIASES.items() if reals & fam.ctor}):
+                        used_as_value(resource.real_path, line, name)
                 for index, is_ctor in site_calls.get(resource.real_path, {}).items():
                     node = every[index]
                     end = s.span(node.func)[1]
@@ -1212,15 +1391,15 @@ def change(req):
                     if new_name != old_name and callee == old_name and not is_ctor:
                         add(resource.real_path, end - len(old_name), end, new_name)
 
-                if old_name != "__init__":  # rope's finder matches words, not the alias an import gives a function
-                    aliases = alias_map(tree)
+                ambiguous = ambiguous_aliases(tree)
+                if old_name != "__init__" and kind in ("function", "static"):  # rope's finder matches words, not the name an alias gives a function
                     for node in candidate_calls(tree, {old_name, new_name}, False, fam):
-                        end = s.span(node.func)[1]
-                        if end not in found_calls and callee_name(node.func) in aliases and calls_changing(project, resource, s, node, changing):
+                        end, callee = s.span(node.func)[1], callee_name(node.func)
+                        if end not in found_calls and callee in ALIASES and callee not in ambiguous and calls_changing(project, resource, s, node, changing):
                             found_calls[end] = (node, False, False)
 
                 for inside, line, text_ in unresolved_calls(
-                    project, resource, s, tree, found_calls, {old_name, new_name}, old_name == "__init__", changing, fam
+                    project, resource, s, tree, found_calls, {old_name, new_name}, old_name == "__init__", changing, fam, ambiguous
                 ):
                     message = f"{rel(req, resource.real_path)}:{line}: {text_}"
                     if all(message != m for _, m in unresolved):
@@ -1232,6 +1411,8 @@ def change(req):
                 def rewrite(node, is_ctor, receiver_is_class):
                     where = f"{rel(req, resource.real_path)}:{node.lineno}"
                     try:
+                        if node_key(node) in clash or not s.text[: s.span(node.func)[1]].endswith(callee_name(node.func) or "\0"):
+                            raise Skip("sits in an f-string that Python before 3.12 cannot locate")
                         implicit = implicit_default
                         through_class = receiver_is_class or passes_class(node.func)
                         if kind == "method" and not is_ctor and (isinstance(node.func, ast.Name) or through_class):
@@ -1239,6 +1420,9 @@ def change(req):
                         parts = call_parts(s, node)
                         bound, extras, kwextra, old_items = read_call(node, s, parts, render, implicit, target)
                         check_kinds(rows, kinds, target.rows, bound, extras, kwextra)
+                        passed = [a.keyword for a in kwextra if a.keyword in taken]
+                        if passed:
+                            raise Skip(f"passes '{passed[0]}' as an extra keyword, which would now bind the parameter of that name")
                         items = emit_call(rows, kinds, implicit, bound, extras, kwextra)
                         if items == old_items:
                             return
@@ -1283,9 +1467,14 @@ def change(req):
                     del files[p]
                     continue
                 try:
-                    ast.parse(files[p])
-                except SyntaxError as e:
-                    raise Refused(f"The new signature would make {rel(req, p)} invalid: {e.msg} (line {e.lineno})")
+                    compile(files[p], p, "exec", dont_inherit=True)
+                except (SyntaxError, ValueError) as e:
+                    try:
+                        compile(old, p, "exec", dont_inherit=True)
+                    except (SyntaxError, ValueError):
+                        pass  # it did not compile before either
+                    else:
+                        raise Refused(f"The new signature would make {rel(req, p)} invalid: {getattr(e, 'msg', e)} (line {getattr(e, 'lineno', '?')})")
                 before[p] = old
             return {"files": files, "before": before, "warnings": warnings, "unresolved": [m for _, m in sorted(unresolved, key=lambda u: not u[0])][:UNRESOLVED_CAP], "unresolved_total": len(unresolved)}
         finally:

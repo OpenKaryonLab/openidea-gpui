@@ -909,6 +909,8 @@ class C(B):
         print(B)
 """
 def family(*trees, root=None):
+    ns["ALIASES"].clear()
+    ns["ALIASES"].update(ns["alias_table"](trees))
     return ns["Family"](ns["class_table"](trees), root)
 def found(tree, name, root=None, *more):
     fam = family(tree, *more, root=root)
@@ -1178,4 +1180,668 @@ fn calls_through_an_import_alias_are_rewritten_with_a_rename_and_a_reorder_in_on
     assert_eq!(done.files["lib.py"], "def h(bb, a, *, k=3):\n    return a\n");
     assert_eq!(done.files["use.py"], "from lib import h as g\n\ng(2, 1, k=4)\ng(bb=2, a=1)\n");
     assert!(done.unresolved.is_empty(), "{:?}", done.unresolved);
+}
+
+// The oracle: small programs print `name = value` for probes (`probe(...)  #P name`). A program runs
+// before the change and after the edit is written; every probe whose output differs must sit on a
+// line the answer lists ("Not updated" warnings or unresolved calls), or the change was refused.
+
+const PROBE: &str = r##"import os
+import sys
+
+
+def probe(name, fn):
+    sites = set()
+
+    def watch(frame, event, arg):
+        if event == "call" and frame.f_back is not None and not frame.f_back.f_code.co_filename.endswith("_probe.py"):
+            sites.add((os.path.relpath(frame.f_back.f_code.co_filename), frame.f_back.f_lineno))
+
+    sys.setprofile(watch)
+    try:
+        result = "= " + repr(fn())
+    except BaseException as e:
+        result = "= ERR " + type(e).__name__
+    sys.setprofile(None)
+    print(name, result)
+    for file, line in sorted(sites):
+        print("@", name, file.replace(os.sep, "/"), line, file=sys.stderr)
+"##;
+
+struct Program {
+    name: &'static str,
+    files: Vec<(&'static str, &'static str)>,
+    change: Change,
+    /// The change is within what the helper does: a refusal fails the program.
+    edits: bool,
+}
+
+fn program(name: &'static str, files: &[(&'static str, &'static str)], change: Change, edits: bool) -> Program {
+    Program { name, files: files.to_vec(), change, edits }
+}
+
+/// What each probe printed, and the lines that called a function while it ran.
+fn outputs(root: &Path) -> (BTreeMap<String, String>, BTreeMap<String, Vec<String>>) {
+    let out = Command::new(python()).args(["-B", "main.py"]).current_dir(root).output().unwrap();
+    let results = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.split_once(" = "))
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+    let mut calls: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for line in String::from_utf8_lossy(&out.stderr).lines() {
+        if let Some(rest) = line.strip_prefix("@ ") {
+            let mut words = rest.rsplitn(3, ' ');
+            let (n, file) = (words.next().unwrap(), words.next().unwrap());
+            let name = words.next().unwrap();
+            calls.entry(name.to_owned()).or_default().push(format!("{file}:{n}:"));
+        }
+    }
+    (results, calls)
+}
+
+#[track_caller]
+fn oracle(p: Program) {
+    let mut files = p.files.clone();
+    files.push(("_probe.py", PROBE));
+    let project = Project::new(&files);
+    let root = project.root();
+    let (before, calls) = outputs(&root);
+    assert!(!before.is_empty() && before.values().all(|v| !v.starts_with("ERR")), "{}: {before:?}", p.name);
+    let done = match project.change_all(&p.change) {
+        Ok(done) => done,
+        Err(e) => {
+            assert!(!p.edits, "{}: refused: {e}", p.name);
+            return;
+        }
+    };
+    for (file, text) in &done.files {
+        std::fs::write(root.join(file), text).unwrap();
+    }
+    let (after, _) = outputs(&root);
+    for (probe, was) in &before {
+        if after.get(probe) == Some(was) {
+            continue;
+        }
+        let listed = |site: &String| done.warnings.iter().chain(&done.unresolved).any(|m| m.starts_with(site));
+        assert!(
+            calls[probe].iter().any(listed),
+            "{}: `{probe}` changed from {was} to {:?} and none of its calls is listed: {:?}\nwarnings {:?}\nunresolved {:?}\n{:#?}",
+            p.name,
+            after.get(probe),
+            calls[probe],
+            done.warnings,
+            done.unresolved,
+            done.files
+        );
+    }
+}
+
+const SWAP_AB: [Row; 2] = [("b", "", 1), ("a", "", 0)];
+
+#[test]
+#[ignore = "needs rope"]
+fn oracle_f_strings_with_equal_expressions() {
+    let f = [
+        ("m.py", "def f(*, key=None):\n    return f\"{key!r} {key}\"\n"),
+        ("main.py", "from _probe import probe\nfrom m import f\n\nprobe('a', lambda: f(key=3))  #P a\n"),
+    ];
+    let rows = || vec![("*", "", 0), ("limit", "None", 1)];
+    oracle(program("kwonly in an f-string", &f, change("m.py", "def f(", "f(", "f", rows()), false));
+    let f = [
+        ("m.py", "def f(key, b=1):\n    return f\"{key} {key}\" + str(b)\n"),
+        ("main.py", "from _probe import probe\nfrom m import f\n\nprobe('a', lambda: f(3, 2))  #P a\n"),
+    ];
+    let rows = vec![("limit", "", 0), ("b", "1", 1)];
+    oracle(program("normal parameter in an f-string", &f, change("m.py", "def f(", "f(", "f", rows), false));
+    let f = [
+        ("m.py", "def f(a, b):\n    return a - b\n"),
+        (
+            "main.py",
+            "from _probe import probe\nfrom m import f\n\nprobe('a', lambda: f\"{f(1, 2)} {f(1, 2)}\")  #P a\nprobe('b', lambda: f\"{f(3, 4)} {f(5, 6)} {f(1, 2)}\")  #P b\n",
+        ),
+    ];
+    oracle(program("equal calls in an f-string", &f, change("m.py", "def f(", "f(", "f", SWAP_AB.to_vec()), true));
+    let f = [
+        ("m.py", "def f(a, b):\n    return a - b\n"),
+        (
+            "main.py",
+            "from _probe import probe\nfrom m import f\n\nprobe('a', lambda: f\"{f(1, 2)} {f(1, 2)}\")  #P a\n",
+        ),
+    ];
+    let c = change("m.py", "def f(", "f(", "g", SWAP_AB.to_vec());
+    oracle(program("rename with equal calls in an f-string", &f, c, false));
+}
+
+#[test]
+#[ignore = "needs rope"]
+fn oracle_nested_scopes_keep_their_own_names() {
+    let m = r##"def f(rows, *, key="id", scale=1):
+    def ordered(group):
+        return sorted(group, key=lambda r: r[key])
+
+    def index(items):
+        return {key: 1 for key in range(2)}, key
+
+    def wrap(fn):
+        def inner(key):
+            return fn(key), key
+
+        return inner
+
+    class K:
+        key = "class"
+
+        def get(self):
+            return key
+
+    both = [key for key in rows], key, [i for i in range(len(key))]
+    return ordered(rows), index(rows), wrap(len)("zz"), K().get(), both
+"##;
+    let main = "from _probe import probe\nfrom m import f\n\nprobe('a', lambda: f([{'id': 2}, {'id': 1}], key='id'))  #P a\nprobe('b', lambda: f([{'id': 2}, {'id': 1}]))  #P b\nprobe('c', lambda: f([{'x': 2}], key='x', scale=2))  #P c\n";
+    let rows = vec![("rows", "", 0), ("*", "", 1), ("column", "\"id\"", 2), ("scale", "1", 3)];
+    oracle(program(
+        "nested scopes",
+        &[("m.py", m), ("main.py", main)],
+        change("m.py", "def f(", "f(", "f", rows),
+        true,
+    ));
+
+    let m = "def f(xs, *, n=2):\n    ys = [(n := n + i) for i in xs]\n    return ys, n, [n for n in xs], (lambda n=n: n)()\n";
+    let main = "from _probe import probe\nfrom m import f\n\nprobe('a', lambda: f([1, 2], n=5))  #P a\nprobe('b', lambda: f([3]))  #P b\n";
+    let rows = vec![("xs", "", 0), ("*", "", 1), ("start", "2", 2)];
+    oracle(program(
+        "walrus and a default",
+        &[("m.py", m), ("main.py", main)],
+        change("m.py", "def f(", "f(", "f", rows),
+        true,
+    ));
+
+    let m = "def f(*, key=1):\n    def bump():\n        nonlocal key\n        key += 1\n\n    bump()\n    return key\n";
+    let main = "from _probe import probe\nfrom m import f\n\nprobe('a', lambda: f(key=5))  #P a\n";
+    let rows = vec![("*", "", 0), ("limit", "1", 1)];
+    oracle(program("nonlocal", &[("m.py", m), ("main.py", main)], change("m.py", "def f(", "f(", "f", rows), false));
+
+    let m = "def f(name, /):\n    def wrap(fn):\n        def inner(name):\n            return fn(name)\n\n        inner.tag = name\n        return inner\n\n    return wrap\n";
+    let main = "from _probe import probe\nfrom m import f\n\nprobe('a', lambda: f('t')(str.upper)('x'))  #P a\nprobe('b', lambda: f('t')(len).tag)  #P b\n";
+    let rows = vec![("label", "", 0), ("/", "", 1)];
+    oracle(program(
+        "decorator factory",
+        &[("m.py", m), ("main.py", main)],
+        change("m.py", "def f(", "f(", "f", rows),
+        true,
+    ));
+}
+
+#[test]
+#[ignore = "needs rope"]
+fn oracle_a_function_used_as_a_value() {
+    let m = "from functools import partial\n\n\ndef f(a, *, key=None):\n    return (a, key)\n\n\nclass A:\n    def f(self, *, key=None):\n        return ('A', key)\n";
+    let main = "from functools import partial\nfrom _probe import probe\nfrom m import A, f\n\na = A()\nprobe('partial', lambda: partial(f, 1, key=1)())  #P partial\nprobe('map', lambda: list(map(lambda k: k(0, key=2), [f])))  #P map\nprobe('dict', lambda: {'x': f}['x'](1, key=3))  #P dict\ng = a.f\nprobe('bound', lambda: g(key=4))  #P bound\nprobe('bound partial', lambda: partial(a.f, key=5)())  #P bound partial\nprobe('direct', lambda: f(1, key=6))  #P direct\n";
+    let files = [("m.py", m), ("main.py", main)];
+    let rows = vec![("a", "", 0), ("*", "", 1), ("limit", "None", 2)];
+    oracle(program("function", &files, change("m.py", "def f(a", "f(", "f", rows), true));
+    let rows = vec![("self", "", 0), ("*", "", 1), ("limit", "None", 2)];
+    oracle(program("method", &files, change("m.py", "def f(self", "f(", "f", rows), true));
+    let rows = vec![("a", "", 0), ("*", "", 1), ("key", "None", 2), ("z", "0", -1)];
+    oracle(program("a new parameter", &files, change("m.py", "def f(a", "f(", "f", rows), true));
+}
+
+#[test]
+#[ignore = "needs rope"]
+fn oracle_calls_through_re_exports_and_aliases() {
+    let files = [
+        (
+            "m.py",
+            "def f(a, b):\n    return (a, b)\n\n\nclass FileStore:\n    def __init__(self, root, *, timeout=None):\n        self.t = (root, timeout)\n",
+        ),
+        ("api.py", "from m import FileStore as DiskStore\nfrom m import f as fetch\n"),
+        ("use.py", "from api import fetch\n\n\ndef run():\n    return fetch(1, 2)\n"),
+        (
+            "main.py",
+            "from _probe import probe\nimport api\nfrom api import DiskStore, fetch\nfrom api import fetch as ff\nfrom use import run\n\nprobe('imported', lambda: fetch(1, 2))  #P imported\nprobe('attribute', lambda: api.fetch(3, 4))  #P attribute\nprobe('alias', lambda: ff(5, 6))  #P alias\nprobe('other file', lambda: run())  #P other file\nprobe('class', lambda: DiskStore('r', timeout=1).t)  #P class\nprobe('class attribute', lambda: api.DiskStore('r', timeout=2).t)  #P class attribute\n",
+        ),
+    ];
+    oracle(program("swap", &files, change("m.py", "def f(", "f(", "f", SWAP_AB.to_vec()), true));
+    oracle(program("rename and swap", &files, change("m.py", "def f(", "f(", "g", SWAP_AB.to_vec()), true));
+    let rows = vec![("self", "", 0), ("root", "", 1), ("*", "", 2), ("wait", "None", 3)];
+    oracle(program("constructor", &files, change("m.py", "def __init__(", "__init__", "__init__", rows), true));
+    let files = [
+        ("m.py", "def f(a, b):\n    return ('f', a, b)\n"),
+        ("o.py", "def other(a, b):\n    return ('other', a, b)\n"),
+        ("api.py", "try:\n    from m import f as g\nexcept ImportError:\n    from o import other as g\n"),
+        ("main.py", "from _probe import probe\nfrom api import g\n\nprobe('a', lambda: g(1, 2))  #P a\n"),
+    ];
+    oracle(program("two sources", &files, change("m.py", "def f(", "f(", "f", SWAP_AB.to_vec()), true));
+    let files = [
+        ("m.py", "def f(a, b):\n    return (a, b)\n\n\ng = f\n"),
+        (
+            "main.py",
+            "from _probe import probe\nimport m\nfrom m import f, g\n\nprobe('assigned', lambda: g(1, 2))  #P assigned\nprobe('module', lambda: m.g(3, 4))  #P module\nprobe('plain', lambda: m.f(5, 6))  #P plain\n",
+        ),
+    ];
+    oracle(program("assigned alias", &files, change("m.py", "def f(", "f(", "f", SWAP_AB.to_vec()), true));
+}
+
+#[test]
+#[ignore = "needs rope"]
+fn oracle_other_definitions_of_the_same_name() {
+    let main = "from _probe import probe\nfrom m import f\n\nprobe('a', lambda: f(1))  #P a\nprobe('b', lambda: f(1, key=5))  #P b\n";
+    let m = "import sys\n\nif len(sys.argv) > 5:\n    def f(x, *, key=1):\n        return ('win', x, key)\nelse:\n    def f(x, *, key=2):\n        return ('posix', x, key)\n";
+    let rows = vec![("x", "", 0), ("*", "", 1), ("limit", "2", 2)];
+    oracle(program(
+        "if and else",
+        &[("m.py", m), ("main.py", main)],
+        change("m.py", "def f(x, *, key=2)", "f(", "f", rows.clone()),
+        true,
+    ));
+    let rows = vec![("x", "", 0), ("*", "", 1), ("limit", "1", 2)];
+    oracle(program(
+        "first of them",
+        &[("m.py", m), ("main.py", main)],
+        change("m.py", "def f(x, *, key=1)", "f(", "f", rows),
+        true,
+    ));
+    let m = "import sys\n\nif len(sys.argv) > 5:\n    def f(x, y, *, key=1):\n        return ('win', x, key)\nelse:\n    def f(x, *, key=2):\n        return ('posix', x, key)\n";
+    let rows = vec![("x", "", 0), ("*", "", 1), ("limit", "2", 2)];
+    oracle(program(
+        "another parameter list",
+        &[("m.py", m), ("main.py", main)],
+        change("m.py", "def f(x, *, key=2)", "f(", "f", rows),
+        true,
+    ));
+
+    let m = "from typing import overload\n\n\n@overload\ndef f(a: int) -> int: ...\n@overload\ndef f(a: str, b: int) -> str: ...\ndef f(a, b=None):\n    return (a, b)\n";
+    let main = "from _probe import probe\nfrom m import f\n\nprobe('a', lambda: f(1))  #P a\nprobe('b', lambda: f('x', 2))  #P b\nprobe('c', lambda: f(a=3))  #P c\n";
+    let rows = vec![("first", "", 0), ("b", "None", 1)];
+    oracle(program(
+        "overloads",
+        &[("m.py", m), ("main.py", main)],
+        change("m.py", "def f(a, b=None)", "f(", "f", rows),
+        true,
+    ));
+    let rows = vec![("a", "", 0), ("b", "None", 1), ("c", "7", -1)];
+    oracle(program(
+        "overloads and a new parameter",
+        &[("m.py", m), ("main.py", main)],
+        change("m.py", "def f(a, b=None)", "f(", "f", rows),
+        true,
+    ));
+    let m = "from typing import overload\n\n\n@overload\ndef f(*, key: int) -> int: ...\n@overload\ndef f(*, key: str) -> str: ...\ndef f(*, key=None):\n    return key\n";
+    let main = "from _probe import probe\nfrom m import f\n\nprobe('a', lambda: f(key=1))  #P a\nprobe('b', lambda: f())  #P b\n";
+    let rows = vec![("*", "", 0), ("limit", "None", 1)];
+    oracle(program(
+        "overloads of one shape",
+        &[("m.py", m), ("main.py", main)],
+        change("m.py", "def f(*, key=None)", "f(", "f", rows),
+        true,
+    ));
+
+    let m = "try:\n    import _missing_module\n\n    def f(a, b):\n        return ('fast', a, b)\nexcept ImportError:\n    def f(a, b):\n        return ('slow', a, b)\n\n\nz = lambda: 1\nw = 1 if f(1, 2) else 2\n";
+    let main = "from _probe import probe\nfrom m import f\n\nprobe('a', lambda: f(1, 2))  #P a\n";
+    let c = change("m.py", "def f(a, b)", "f(", "run", SWAP_AB.to_vec());
+    oracle(program("renamed with a lambda and a conditional", &[("m.py", m), ("main.py", main)], c, true));
+}
+
+#[test]
+#[ignore = "needs rope"]
+fn oracle_constructors_used_as_values_and_extra_keywords() {
+    let m = "class FileStore:\n    def __init__(self, root, *, timeout=None):\n        self.t = (root, timeout)\n\n\nAlias = FileStore\n";
+    let main = "from functools import partial\nfrom _probe import probe\nfrom m import Alias, FileStore\n\nprobe('call', lambda: FileStore('r', timeout=1).t)  #P call\nprobe('partial', lambda: partial(FileStore, 'r', timeout=2)().t)  #P partial\nprobe('alias', lambda: Alias('r', timeout=3).t)  #P alias\nprobe('registry', lambda: {'a': FileStore}['a']('r', timeout=4).t)  #P registry\n";
+    let rows = vec![("self", "", 0), ("root", "", 1), ("*", "", 2), ("wait", "None", 3)];
+    let files = [("m.py", m), ("main.py", main)];
+    oracle(program("renamed", &files, change("m.py", "def __init__(", "__init__", "__init__", rows), true));
+
+    let m = "def f(*, key=None, **kw):\n    return (key, sorted(kw.items()))\n";
+    let main = "from _probe import probe\nfrom m import f\n\nprobe('a', lambda: f(key=1, limit=2))  #P a\nprobe('b', lambda: f(limit=3))  #P b\nprobe('c', lambda: f(other=4))  #P c\n";
+    let rows = vec![("*", "", 0), ("limit", "None", 1), ("**kw", "", 2)];
+    oracle(program(
+        "renamed to a keyword that was extra",
+        &[("m.py", m), ("main.py", main)],
+        change("m.py", "def f(", "f(", "f", rows),
+        true,
+    ));
+    let rows = vec![("*", "", 0), ("key", "None", 1), ("other", "0", -1), ("**kw", "", 2)];
+    oracle(program(
+        "new parameter named like an extra keyword",
+        &[("m.py", m), ("main.py", main)],
+        change("m.py", "def f(", "f(", "f", rows),
+        true,
+    ));
+}
+
+#[test]
+#[ignore = "needs rope"]
+fn oracle_methods_overridden_in_two_files_called_in_every_way() {
+    let files = [
+        (
+            "base.py",
+            "class Base:\n    def m(self, a, b):\n        return ('base', a, b)\n\n    def go(self):\n        return self.m(1, 2)\n\n    @classmethod\n    def make(cls):\n        return cls()\n\n    @staticmethod\n    def s(a, b):\n        return (a, b)\n",
+        ),
+        (
+            "one.py",
+            "from base import Base\n\n\nclass One(Base):\n    def m(self, a, b):\n        return ('one', a, b)\n\n    def t(self):\n        return self.m(3, 4), super().m(5, 6)\n",
+        ),
+        (
+            "two.py",
+            "from base import Base\n\n\nclass Two(Base):\n    def m(self, a, b):\n        return ('two', a, b)\n",
+        ),
+        (
+            "main.py",
+            "from _probe import probe\nfrom base import Base\nfrom one import One\nfrom two import Two\n\n\ndef run(x: Base, y):\n    return x.m(7, 8), y.m(9, 10), Base.m(x, 11, 12)\n\n\nprobe('base', lambda: Base().go())  #P base\nprobe('one', lambda: One().t())  #P one\nprobe('typed', lambda: run(Two(), One()))  #P typed\nprobe('class call', lambda: One.m(One(), 13, 14))  #P class call\nprobe('make', lambda: Two.make().m(15, 16))  #P make\nprobe('static', lambda: (Base.s(1, 2), One.s(3, 4), Base().s(5, 6)))  #P static\n",
+        ),
+    ];
+    let rows = vec![("self", "", 0), ("b", "", 2), ("a", "", 1)];
+    oracle(program("swap in the base", &files, change("base.py", "def m(self", "m(", "m", rows.clone()), true));
+    oracle(program("swap in an override", &files, change("one.py", "def m(self", "m(", "m", rows), true));
+    let rows = vec![("self", "", 0), ("left", "", 1), ("right", "", 2)];
+    oracle(program("rename both", &files, change("base.py", "def m(self", "m(", "m", rows), true));
+    let rows = vec![("b", "", 1), ("a", "", 0)];
+    oracle(program("static method", &files, change("base.py", "def s(a, b)", "s(", "s", rows), true));
+}
+
+#[test]
+#[ignore = "needs rope"]
+fn oracle_constructors_of_unrelated_classes_with_the_same_shape() {
+    let files = [
+        (
+            "m.py",
+            "class Base:\n    def __init__(self, a, b=1):\n        self.v = ('base', a, b)\n\n\nclass Own(Base):\n    def __init__(self, a, b=1):\n        super().__init__(a, b)\n\n\nclass Sub(Base):\n    pass\n\n\nclass A(object):\n    def __init__(self, a, b=1):\n        self.v = ('a', a, b)\n\n\nclass E(Exception):\n    def __init__(self, a, b=1):\n        self.v = ('e', a, b)\n",
+        ),
+        (
+            "main.py",
+            "from _probe import probe\nfrom m import A, Base, E, Own, Sub\n\nprobe('base', lambda: Base(1, 2).v)  #P base\nprobe('own', lambda: Own(3, 4).v)  #P own\nprobe('sub', lambda: Sub(5, 6).v)  #P sub\nprobe('a', lambda: A(7, 8).v)  #P a\nprobe('e', lambda: E(9, 10).v)  #P e\n",
+        ),
+    ];
+    let rows = vec![("self", "", 0), ("b", "", 2), ("a", "", 1)];
+    let mut c = change("m.py", "def __init__(self, a, b=1):", "__init__", "__init__", rows);
+    c.sites = vec![("m.py", "super().__init__(a, b)", "__init__(")];
+    oracle(program("swap", &files, c, true));
+    let rows = vec![("self", "", 0), ("a", "", 1), ("b", "1", 2), ("c", "0", -1)];
+    oracle(program("add", &files, change("m.py", "def __init__(self, a, b=1):", "__init__", "__init__", rows), true));
+}
+
+#[test]
+#[ignore = "needs rope"]
+fn oracle_async_static_and_class_methods_and_recursion() {
+    let m = "async def f(a, b):\n    return (a, b)\n\n\nasync def g(x):\n    return await f(x, 2)\n";
+    let main = "import asyncio\nfrom _probe import probe\nfrom m import f, g\n\nprobe('f', lambda: asyncio.run(f(1, 2)))  #P f\nprobe('g', lambda: asyncio.run(g(3)))  #P g\n";
+    oracle(program(
+        "async",
+        &[("m.py", m), ("main.py", main)],
+        change("m.py", "async def f(", "f(", "f", SWAP_AB.to_vec()),
+        true,
+    ));
+
+    let m = "class K:\n    @staticmethod\n    def s(a, *, key=1):\n        return (a, key)\n\n    @classmethod\n    def c(cls, a, *, key=2):\n        return (cls.__name__, a, key)\n\n    def i(self, a, *, key=3):\n        return (a, key, self.s(a, key=key), self.c(a, key=key))\n";
+    let main = "from _probe import probe\nfrom m import K\n\nprobe('static', lambda: (K.s(1, key=2), K().s(3)))  #P static\nprobe('class', lambda: (K.c(1, key=2), K().c(3)))  #P class\nprobe('instance', lambda: K().i(5, key=6))  #P instance\n";
+    for (line, word) in [("def s(a", "s("), ("def c(cls", "c("), ("def i(self", "i(")] {
+        let rows = match word {
+            "c(" => vec![("cls", "", 0), ("a", "", 1), ("*", "", 2), ("limit", "2", 3)],
+            "i(" => vec![("self", "", 0), ("a", "", 1), ("*", "", 2), ("limit", "3", 3)],
+            _ => vec![("a", "", 0), ("*", "", 1), ("limit", "1", 2)],
+        };
+        oracle(program(
+            word,
+            &[("m.py", m), ("main.py", main)],
+            change("m.py", line, word, word.trim_end_matches('('), rows),
+            true,
+        ));
+    }
+
+    let m = "def fact(n, acc=1, *, trace=None):\n    if trace is not None:\n        trace.append(n)\n    return acc if n <= 1 else fact(n - 1, acc * n, trace=trace)\n\n\ndef outer(n):\n    def inner(k):\n        return fact(k, trace=[])\n\n    return inner(n), (lambda: fact(n, 2))()\n";
+    let main = "from _probe import probe\nfrom m import fact, outer\n\nprobe('a', lambda: fact(5))  #P a\nprobe('b', lambda: outer(4))  #P b\nprobe('c', lambda: fact(3, 2, trace=[]))  #P c\n";
+    oracle(program(
+        "recursion",
+        &[("m.py", m), ("main.py", main)],
+        change(
+            "m.py",
+            "def fact(",
+            "fact(",
+            "fact",
+            vec![("count", "", 0), ("acc", "1", 1), ("*", "", 2), ("log", "None", 3)],
+        ),
+        true,
+    ));
+}
+
+#[test]
+#[ignore = "needs rope"]
+fn oracle_non_ascii_crlf_text_and_names_in_the_body() {
+    let m = "def f(a, b=\"é\", *, key=\"😀\"):  # é\r\n    s = \"é😀\"\r\n    return (a, b, key, s)\r\n";
+    let main = "from _probe import probe\r\nfrom m import f\r\n\r\nprobe('a', lambda: f('😀', key='é'))  #P a\r\nprobe('b', lambda: f(1, 'x', key=2))  #P b\r\nprobe('c', lambda: f(3))  #P c\r\n";
+    let rows = vec![("first", "", 0), ("b", "\"é\"", 1), ("*", "", 2), ("limit", "\"😀\"", 3)];
+    oracle(program("crlf", &[("m.py", m), ("main.py", main)], change("m.py", "def f(", "f(", "f", rows), true));
+
+    let m = "def f(a, b):\n    return dict(a=a, b=b), g(a=b)\n\n\ndef g(a):\n    return a\n\n\nclass P:\n    def __init__(self, key):\n        self.key = key\n\n    def f(self, key, other=1):\n        self.key = key\n        return (self.key, other, {'key': key})\n";
+    let main = "from _probe import probe\nfrom m import P, f\n\nprobe('a', lambda: f(1, 2))  #P a\nprobe('b', lambda: P(1).f(key=2))  #P b\nprobe('c', lambda: P(1).f(3, 4))  #P c\n";
+    let rows = vec![("x", "", 0), ("y", "", 1)];
+    oracle(program(
+        "keyword names in the body",
+        &[("m.py", m), ("main.py", main)],
+        change("m.py", "def f(a, b)", "f(", "f", rows),
+        true,
+    ));
+    let rows = vec![("self", "", 0), ("limit", "", 1), ("other", "1", 2)];
+    oracle(program(
+        "an attribute of the same name",
+        &[("m.py", m), ("main.py", main)],
+        change("m.py", "def f(self, key", "f(", "f", rows),
+        true,
+    ));
+}
+
+const SHOP: [(&str, &str); 6] = [
+    (
+        "shop/__init__.py",
+        "from .base import Store, save_all\nfrom .impl import FileStore as DiskStore, MemStore\nfrom . import util as u\n__all__ = ['Store', 'DiskStore', 'MemStore', 'save_all', 'u']\n",
+    ),
+    (
+        "shop/base.py",
+        r##"from __future__ import annotations
+from abc import ABC, abstractmethod
+from typing import Any, Optional
+
+
+class Store(ABC):
+    """A store."""
+
+    def __init__(self, root: str, *, timeout: float = 1.5):
+        self.root = root
+        self.timeout = timeout
+
+    @abstractmethod
+    def put(self, key: str, value: Any, /, *, ttl: Optional[int] = None, tag="é") -> str:
+        """Put with ttl."""
+
+    def put_many(self, items, *, ttl=None):
+        return [self.put(k, v, ttl=ttl) for k, v in items]
+
+    @classmethod
+    def open(cls, root, *, timeout=2.0):
+        return cls(root, timeout=timeout)
+
+
+def save_all(store: Store, items, /, *, ttl=None):
+    out = []
+    for k, v in items:
+        out.append(store.put(k, v, ttl=ttl))
+    return out
+"##,
+    ),
+    (
+        "shop/impl.py",
+        r##"from .base import Store
+from . import util
+
+
+class FileStore(Store):
+    def __init__(self, root, *, timeout=3.0, mode="w"):
+        super().__init__(root, timeout=timeout)
+        self.mode = mode
+
+    def put(self, key, value, /, *, ttl=10, tag="é"):
+        ttl = ttl or 0
+        ttl += 1
+        label = f"{key}={value} ttl={ttl}"
+        return util.fmt(label, tag=tag, width=(ttl))
+
+
+class MemStore(Store):
+    data = {}
+
+    def put(self, key, value, /, *, ttl=None, tag="é"):
+        self.data[key] = (value, ttl)
+        return util.fmt(key, tag=tag)
+
+
+class LoudStore(MemStore):
+    def put(self, key, value, /, *, ttl=None, tag="é"):
+        return super().put(key, value, ttl=ttl, tag=tag).upper()
+
+
+class Cache:
+    def put(self, key, *, ttl):
+        return (key, ttl)
+"##,
+    ),
+    (
+        "shop/util.py",
+        r##"def fmt(text, /, *args, tag="é", width: int = 0, **extra):  # formats
+    pad = " " * width
+    return f"[{tag}] {text}{pad}" + "".join(str(a) for a in args) + "".join(extra)
+"##,
+    ),
+    ("shop/broken.py", "from .util import fmt\ndef x(:\n  fmt('a', width=1)\n"),
+    (
+        "main.py",
+        r##"from _probe import probe
+from shop import DiskStore, MemStore, save_all, u
+from shop.impl import Cache, LoudStore
+from shop.util import fmt as format_text
+
+
+def disk():
+    return DiskStore("r", timeout=1, mode="a")
+
+
+probe("ctor", lambda: (disk().timeout, disk().mode, DiskStore.open("z").timeout))  #P ctor
+probe("put", lambda: disk().put("a", 1))  #P put
+probe("put ttl", lambda: disk().put("a", 1, ttl=3))  #P put ttl
+probe("put tag", lambda: disk().put("b", 2, ttl=3, tag="x"))  #P put tag
+probe("mem", lambda: (MemStore.open("x", timeout=3).timeout, MemStore("q", timeout=9).timeout))  #P mem
+probe("loud", lambda: LoudStore("q").put("ab", 2, ttl=1))  #P loud
+probe("cache", lambda: Cache().put("a", ttl=1))  #P cache
+probe("save", lambda: save_all(disk(), [("k", 1)], ttl=4))  #P save
+probe("many", lambda: disk().put_many([("k", 1)], ttl=4))  #P many
+probe("fmt", lambda: (format_text("a", 1, 2, width=2, z=3), u.fmt("b", width=1)))  #P fmt
+"##,
+    ),
+];
+
+#[test]
+#[ignore = "needs rope"]
+fn oracle_a_package_with_a_base_class_overrides_and_re_exports() {
+    let put = |name: &'static str, default: &'static str| {
+        vec![
+            ("self", "", 0),
+            ("key", "", 1),
+            ("value", "", 2),
+            ("/", "", 3),
+            ("*", "", 4),
+            (name, default, 5),
+            ("tag", "\"é\"", 6),
+        ]
+    };
+    oracle(program(
+        "ttl to expiry from the base",
+        &SHOP,
+        change("shop/base.py", "def put(self, key", "put", "put", put("expiry", "None")),
+        true,
+    ));
+    let c = change("shop/impl.py", "def put(self, key, value, /, *, ttl=10", "put", "put", put("expiry", "10"));
+    oracle(program("ttl to expiry from an override", &SHOP, c, true));
+    let rows = vec![
+        ("self", "", 0),
+        ("val", "", 2),
+        ("name", "", 1),
+        ("/", "", 3),
+        ("*", "", 4),
+        ("ttl", "None", 5),
+        ("tag", "\"é\"", 6),
+    ];
+    oracle(program("rename and swap", &SHOP, change("shop/base.py", "def put(self, key", "put", "store", rows), false));
+    let rows = vec![("self", "", 0), ("root", "", 1), ("*", "", 2), ("wait", "1.5", 3)];
+    oracle(program(
+        "constructor",
+        &SHOP,
+        change("shop/base.py", "def __init__(self", "__init__", "__init__", rows),
+        true,
+    ));
+    let rows = vec![("store", "", 0), ("items", "", 1), ("/", "", 2), ("*", "", 3), ("expiry", "None", 4)];
+    oracle(program("function", &SHOP, change("shop/base.py", "def save_all(", "save_all", "save_all", rows), true));
+    let rows = vec![("cls", "", 0), ("root", "", 1), ("*", "", 2), ("wait", "2.0", 3)];
+    oracle(program("class method", &SHOP, change("shop/base.py", "def open(", "open", "open", rows), true));
+    let rows =
+        vec![("text", "", 0), ("/", "", 1), ("*args", "", 2), ("label", "\"é\"", 3), ("w", "0", 4), ("**extra", "", 5)];
+    oracle(program(
+        "function with star parameters",
+        &SHOP,
+        change("shop/util.py", "def fmt(", "fmt", "fmt", rows),
+        true,
+    ));
+}
+
+#[test]
+#[ignore = "needs rope"]
+fn oracle_shadowed_names_forwarding_and_decorators() {
+    let m = "def f(a, b):\n    return ('top', a, b)\n\n\ndef g():\n    def f(x, y):\n        return ('local', x, y)\n\n    return f(1, 2)\n\n\ndef h(f):\n    return f(3, 4)\n";
+    let main = "from _probe import probe\nfrom m import f, g, h\n\nprobe('top', lambda: f(5, 6))  #P top\nprobe('local', lambda: g())  #P local\nprobe('argument', lambda: h(lambda p, q: (p, q)))  #P argument\n";
+    oracle(program(
+        "local function of the same name",
+        &[("m.py", m), ("main.py", main)],
+        change("m.py", "def f(a, b)", "f(", "f", SWAP_AB.to_vec()),
+        true,
+    ));
+
+    let m = "def f(f, b=2):\n    return (f, b)\n";
+    let main = "from _probe import probe\nfrom m import f\n\nprobe('a', lambda: f(1))  #P a\nprobe('b', lambda: f(f=3, b=4))  #P b\n";
+    let rows = vec![("x", "", 0), ("b", "2", 1)];
+    oracle(program(
+        "parameter named like the function",
+        &[("m.py", m), ("main.py", main)],
+        change("m.py", "def f(", "f(", "f", rows),
+        true,
+    ));
+
+    let m = "def f(*, key=1, **kw):\n    return (key, kw)\n\n\ndef wrap(**kw):\n    return f(**kw)\n\n\ndef spread(*args):\n    return f(*args)\n";
+    let main = "from _probe import probe\nfrom m import f, spread, wrap\n\nprobe('a', lambda: wrap(key=2))  #P a\nprobe('b', lambda: wrap(other=3))  #P b\nprobe('c', lambda: f(key=4, z=5))  #P c\nprobe('d', lambda: spread())  #P d\n";
+    let rows = vec![("*", "", 0), ("limit", "1", 1), ("**kw", "", 2)];
+    oracle(program(
+        "forwarded keywords",
+        &[("m.py", m), ("main.py", main)],
+        change("m.py", "def f(", "f(", "f", rows),
+        true,
+    ));
+
+    let m = "import functools\n\n\ndef logged(fn):\n    @functools.wraps(fn)\n    def inner(*args, **kwargs):\n        return ('logged',) + tuple(fn(*args, **kwargs))\n\n    return inner\n\n\ndef unknown(fn):\n    return lambda *a, **k: fn(*a, **k)\n\n\n@logged\ndef f(a, *, key=1):\n    return (a, key)\n\n\n@unknown\ndef g(a, *, key=1):\n    return (a, key)\n";
+    let main = "from _probe import probe\nfrom m import f, g\n\nprobe('a', lambda: f(1, key=2))  #P a\nprobe('b', lambda: g(3, key=4))  #P b\nprobe('c', lambda: f(5))  #P c\n";
+    for word in ["def f(", "def g("] {
+        let rows = vec![("a", "", 0), ("*", "", 1), ("limit", "1", 2)];
+        oracle(program(
+            word,
+            &[("m.py", m), ("main.py", main)],
+            change("m.py", word, &word[4..], &word[4..5], rows),
+            true,
+        ));
+    }
+
+    let m = "def f(a, b):\n    return (a, b)\n\n\nclass C:\n    def run(self):\n        return f(1, 2), f\"{f(3, 4)}\", [f(i, i) for i in range(2)], {f(5, 6): f(7, 8)}\n";
+    let main = "from _probe import probe\nfrom m import C\n\nprobe('a', lambda: C().run())  #P a\n";
+    oracle(program(
+        "calls of every kind",
+        &[("m.py", m), ("main.py", main)],
+        change("m.py", "def f(", "f(", "f", SWAP_AB.to_vec()),
+        true,
+    ));
 }
