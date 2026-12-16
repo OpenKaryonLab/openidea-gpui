@@ -767,6 +767,8 @@ pub struct ActionsOnSaveSettings {
     pub optimize_imports: bool,
     /// Run code cleanup (`source.fixAll`).
     pub cleanup: bool,
+    /// Rearrange class members (Python, TypeScript, JavaScript).
+    pub rearrange: bool,
 }
 
 /// Editor › TODO: the patterns the TODO tool window looks for in comments.
@@ -873,6 +875,14 @@ mod tests {
         let on: CommitSettings = serde_json::from_str(r#"{"fixOnCommit":true}"#).unwrap();
         assert!(on.fix_on_commit);
         assert_eq!(serde_json::to_value(&on).unwrap()["fixOnCommit"], true);
+    }
+
+    #[test]
+    fn rearrange_on_save_defaults_off_for_settings_of_the_previous_version() {
+        let old: ActionsOnSaveSettings = serde_json::from_str(r#"{"optimizeImports":true,"cleanup":true}"#).unwrap();
+        assert!(old.optimize_imports && old.cleanup && !old.rearrange);
+        let on: ActionsOnSaveSettings = serde_json::from_str(r#"{"rearrange":true}"#).unwrap();
+        assert!(on.rearrange);
     }
 
     #[test]

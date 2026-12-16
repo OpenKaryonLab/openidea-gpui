@@ -93,6 +93,21 @@ pub struct TextEdit {
     pub new_text: String,
 }
 
+/// Whole lines Rearrange Code moved: the old lines `from..end` now start at line `to`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct LineMove {
+    pub from: u32,
+    pub end: u32,
+    pub to: u32,
+}
+
+/// The edits Rearrange Code makes, and the line runs they move (for carets inside them).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct Rearrangement {
+    pub edits: Vec<TextEdit>,
+    pub moves: Vec<LineMove>,
+}
+
 /// Edits to many files, applied atomically from the user's point of view.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct WorkspaceEdit {

@@ -2709,6 +2709,7 @@ impl Workspace {
             view.update(cx, |v, cx| match command {
                 FileCommand::Reformat => v.format_document(window, cx),
                 FileCommand::OptimizeImports => crate::actions::optimize_imports(v, window, cx),
+                FileCommand::Rearrange => v.rearrange_code(window, cx),
             })
         })
     }

@@ -453,6 +453,33 @@ fn shell_integration_is_opt_in_for_new_terminal_tabs(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn the_actions_on_save_page_writes_the_options_the_save_reads(cx: &mut TestAppContext) {
+    let mut rig = common::rig_with(cx, &[]);
+    let pages = rig.cx.update(|_, cx| ide_gpui::settings::pages(cx));
+    let page = pages.iter().find(|page| page.id == "tools.actionsOnSave").unwrap();
+    let keys =
+        ["editor.formatOnSave", "actionsOnSave.optimizeImports", "actionsOnSave.rearrange", "actionsOnSave.cleanup"];
+    assert!(keys.iter().all(|key| page.keys().iter().any(|k| k == key)));
+    let config = rig.dir.path().join("config");
+    let root = rig.project();
+    let persisted = || {
+        let s = ide_workspace::SettingsStore::load(&config, Some(&root)).effective();
+        (
+            s.editor.format_on_save,
+            s.actions_on_save.optimize_imports,
+            s.actions_on_save.rearrange,
+            s.actions_on_save.cleanup,
+        )
+    };
+    assert_eq!(persisted(), (false, false, false, false));
+    apply(&mut rig, &[("actionsOnSave.rearrange", json!(true))]);
+    assert_eq!(persisted(), (false, false, true, false));
+    let all: Vec<_> = keys.iter().map(|k| (*k, json!(true))).collect();
+    apply(&mut rig, &all);
+    assert_eq!(persisted(), (true, true, true, true));
+}
+
+#[gpui_kit::test]
 fn choosing_xcode_restarts_sourcekit_and_sets_the_project_developer_dir(cx: &mut TestAppContext) {
     // The same protocol as the real server, without requiring a particular Xcode installation.
     let (mut rig, log) = common::rig_fake_with(cx, &[("main.fk", b"let x = 0\n")], |root| {

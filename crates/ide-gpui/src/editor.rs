@@ -1570,6 +1570,28 @@ impl DocView {
         self.format_with(None, window, cx)
     }
 
+    /// Rearrange Code: the class members in arrangement order, as one undo step with the carets following their lines.
+    pub(crate) fn rearrange_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
+        let edits_at = self.edits;
+        self.ask(
+            |host, w, _, doc, _| async move { ops::doc::doc_rearrange(&host, &w, doc).await },
+            move |this, found, window, cx| {
+                if found.edits.is_empty() {
+                    return this.say(Level::Info, "Nothing to rearrange".into(), cx);
+                }
+                // Typing meanwhile moved the text the edits were computed for.
+                if this.edits == edits_at {
+                    this.state.update(cx, |s, cx| apply_text_edits(s, &found.edits, &found.moves, window, cx));
+                }
+            },
+            window,
+            cx,
+        );
+    }
+
     /// Reformat Code, or with `tool` (Reformat with Prettier) whatever the settings choose: the selection when there
     /// is one, else the file.
     pub(crate) fn format_with(
@@ -3012,15 +3034,15 @@ impl DocView {
             BackendEvent::SaveEdits { doc, result } if *doc == self.doc && self.owner.is_none() => {
                 self.saving = false;
                 // A failed action (no language server) or text typed meanwhile leaves the file as it is.
-                if let Ok(edits) = result
-                    && !edits.is_empty()
+                if let Ok(found) = result
+                    && !found.edits.is_empty()
                     && self.edits == self.step_at
                 {
-                    let edits = edits.clone();
+                    let found = found.clone();
                     let before = self.edits;
                     let changed = self.state.update(cx, |state, cx| {
                         let old = state.text().clone();
-                        apply_text_edits(state, &edits, window, cx);
+                        apply_text_edits(state, &found.edits, &found.moves, window, cx);
                         &old != state.text()
                     });
                     // The next step waits for `on_edits`, which sends this text to the host first.
@@ -3140,9 +3162,11 @@ impl DocView {
                 let settings = ide_host::ops::project::settings_get(host, window);
                 let imports = settings.actions_on_save.optimize_imports;
                 let cleanup = settings.actions_on_save.cleanup;
+                let rearrange = settings.actions_on_save.rearrange;
                 let wanted = [
                     (SaveStep::Source("source.removeUnusedImports", 0), imports && script),
                     (SaveStep::OptimizeImports, imports),
+                    (SaveStep::Rearrange, rearrange),
                     // `source.fixAll` of each server in turn: vtsls, then ESLint.
                     (SaveStep::Source("source.fixAll", 0), cleanup),
                     (SaveStep::Source("source.fixAll", 1), cleanup),
@@ -3665,6 +3689,7 @@ pub fn formatted_lines(edits: &[ide_core::TextEdit]) -> usize {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SaveStep {
     OptimizeImports,
+    Rearrange,
     /// The first source action of this kind (or below it) of the n-th server that offers one.
     Source(&'static str, usize),
     Reformat,
@@ -3736,7 +3761,8 @@ async fn save_step(
     doc: DocId,
     step: SaveStep,
     format: crate::indent::Indent,
-) -> ide_core::IdeResult<Vec<ide_core::TextEdit>> {
+) -> ide_core::IdeResult<ide_core::Rearrangement> {
+    let plain = |edits: Vec<ide_core::TextEdit>| ide_core::Rearrangement { edits, moves: Vec::new() };
     match step {
         SaveStep::OptimizeImports => {
             let path = ops::doc::doc_snapshot(host, window, doc).await?.path;
@@ -3745,14 +3771,15 @@ async fn save_step(
             let found =
                 ide_host::ops::lsp::lsp_code_actions(host, window, doc, ide_core::Range { start: at, end: at }, kinds)
                     .await?;
-            action_edits(host, window, doc, &path, organize_imports_action(found)).await
+            action_edits(host, window, doc, &path, organize_imports_action(found)).await.map(plain)
         }
+        SaveStep::Rearrange => ops::doc::doc_rearrange(host, window, doc).await,
         SaveStep::Source(kind, nth) => {
             let path = ops::doc::doc_snapshot(host, window, doc).await?.path;
             let at = Pos::new(0, 0);
             let range = ide_core::Range { start: at, end: at };
             let found = ide_host::ops::lsp::lsp_code_actions(host, window, doc, range, vec![kind.to_owned()]).await?;
-            action_edits(host, window, doc, &path, nth_server_action(found, kind, nth)).await
+            action_edits(host, window, doc, &path, nth_server_action(found, kind, nth)).await.map(plain)
         }
         SaveStep::Reformat => {
             let options = ide_lsp::types::FormatOptions {
@@ -3761,7 +3788,7 @@ async fn save_step(
                 on_save: true,
                 tool: None,
             };
-            ide_host::ops::lsp::lsp_format(host, window, doc, None, options).await
+            ide_host::ops::lsp::lsp_format(host, window, doc, None, options).await.map(plain)
         }
     }
 }
@@ -3785,10 +3812,12 @@ fn touch(touched: &mut Vec<(usize, usize)>, top: usize, bottom: usize) {
 
 const MAX_TOUCHED_PARTS: usize = 256;
 
-/// `edits` (UTF-16 positions in the current text) as one undo step; the carets keep their place in the text.
+/// `edits` (UTF-16 positions in the current text) as one undo step; the carets keep their place in the text, and
+/// follow the lines of `moves` (Rearrange Code) they sit in.
 fn apply_text_edits(
     state: &mut EditorState,
     edits: &[ide_core::TextEdit],
+    moves: &[ide_core::LineMove],
     window: &mut Window,
     cx: &mut Context<EditorState>,
 ) {
@@ -3799,11 +3828,38 @@ fn apply_text_edits(
         })
         .collect();
     ranges.sort_by_key(|(r, _)| r.start);
+    let moved = (!moves.is_empty()).then(|| {
+        let old = state.text().to_string();
+        let mut new = String::with_capacity(old.len());
+        let mut at = 0;
+        for (r, text) in &ranges {
+            new.push_str(&old[at..r.start]);
+            new.push_str(text);
+            at = r.end;
+        }
+        new.push_str(&old[at..]);
+        (old, new)
+    });
+    let land = |offset: usize| match &moved {
+        Some((old, new)) => through_moves(old, new, moves, offset).unwrap_or_else(|| shift_through(&ranges, offset)),
+        None => shift_through(&ranges, offset),
+    };
     let sels: Vec<crate::actions::Sel> = crate::actions::selections(state)
         .into_iter()
-        .map(|s| crate::actions::Sel { anchor: shift_through(&ranges, s.anchor), head: shift_through(&ranges, s.head) })
+        .map(|s| crate::actions::Sel { anchor: land(s.anchor), head: land(s.head) })
         .collect();
     crate::actions::apply(state, crate::actions::Out { edits: ranges, sels }, window, cx);
+}
+
+/// Where `at` of `old` is in `new` when its line sits in the innermost of `moves`: the same place in the moved line.
+fn through_moves(old: &str, new: &str, moves: &[ide_core::LineMove], at: usize) -> Option<usize> {
+    let line = old[..at].matches('\n').count() as u32;
+    let m = moves.iter().filter(|m| m.from <= line && line < m.end).min_by_key(|m| m.end - m.from)?;
+    let column = at - old[..at].rfind('\n').map_or(0, |i| i + 1);
+    let target = (m.to + line - m.from) as usize;
+    let start = if target == 0 { 0 } else { new.match_indices('\n').nth(target - 1)?.0 + 1 };
+    let end = new[start..].find('\n').map_or(new.len(), |i| start + i);
+    Some((start + column).min(end))
 }
 
 /// Where `at` lands once `ranges` (sorted, in the text before them) are applied: moved by the edits before it,

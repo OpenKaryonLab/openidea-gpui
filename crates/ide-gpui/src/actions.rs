@@ -41,6 +41,7 @@ actions!(
         FindPrevious,
         FileStructure,
         OptimizeImports,
+        RearrangeCode,
         RemoveUnusedImports,
         AddMissingImports,
         FixAllProblems,
@@ -1597,6 +1598,7 @@ pub fn attach(root: Div, cx: &mut Context<DocView>) -> Div {
     .on_action(cx.listener(|this, _: &crate::find::FindInFile, w, cx| crate::find::open(this, false, w, cx)))
     .on_action(cx.listener(|this, _: &crate::find::ReplaceInFile, w, cx| crate::find::open(this, true, w, cx)))
     .on_action(cx.listener(|this, _: &OptimizeImports, w, cx| optimize_imports(this, w, cx)))
+    .on_action(cx.listener(|this, _: &RearrangeCode, w, cx| this.rearrange_code(w, cx)))
     .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, w, cx| {
         if !this.focused(w, cx) {
             return;
