@@ -159,7 +159,8 @@ fn cache_model(rig: &mut Rig) {
             }},
         ],
     });
-    let dir = rig.ws.read_with(&rig.cx, |w, _| w.project().unwrap().build_cache_dir());
+    let (host, window) = rig.ws.read_with(&rig.cx, |w, _| (w.backend().host.clone(), w.backend().window.clone()));
+    let dir = host.project(&window).unwrap().build_cache_dir();
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("gradle.json"), cache.to_string()).unwrap();
     let run = rig.ws.read_with(&rig.cx, |w, cx| w.run_bar().read(cx).run().clone());
