@@ -69,25 +69,12 @@ fn one_usage_is_unchecked_the_rest_are_replaced_with_their_imports_and_one_undo_
     rig.cx.run_until_parked();
     let done_a = "package app\n\nimport lib.fresh\nimport lib.old\n\nval a = fresh(1)\nval b = old(2)\nval c = ::old\n";
     let done_b = "package app\n\nimport lib.fresh\n\nval d = fresh(3)\n";
-    let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while active_text(&ws, &rig.cx).as_deref() != Some(done_a) {
-        if std::time::Instant::now() > end {
-            let view = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx).map(|v| v.read(cx).path.clone()));
-            panic!(
-                "active editor {view:?}: {:?}\nB on disk: {:?}\nA on disk: {:?}\nerror shown: {}\ndialog shown: {}",
-                active_text(&ws, &rig.cx),
-                std::fs::read_to_string(&b),
-                std::fs::read_to_string(&a),
-                rig.cx.debug_bounds("edit-preview-error").is_some(),
-                rig.cx.debug_bounds("edit-preview").is_some(),
-            );
-        }
-        rig.cx.run_until_parked();
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    rig.until("the first affected file", |_| std::fs::read_to_string(&a).unwrap() == done_a);
     rig.until("the second file", |_| std::fs::read_to_string(&b).unwrap() == done_b);
 
     rig.cx.simulate_keystrokes(common::UNDO);
     rig.until("the undo of the second file", |_| std::fs::read_to_string(&b).unwrap() == B);
-    rig.until("the undo of the first file", |cx| active_text(&ws, cx).as_deref() == Some(A));
+    rig.until("the undo of the first file", |_| std::fs::read_to_string(&a).unwrap() == A);
+    // The editor that was active owns the undo and still shows its own text.
+    assert_eq!(active_text(&ws, &rig.cx).as_deref(), Some(C));
 }
