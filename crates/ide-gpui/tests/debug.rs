@@ -316,7 +316,12 @@ fn a_real_session_stops_steps_evaluates_and_ends(cx: &mut TestAppContext) {
     rig.cx.update(|_, cx| dbg.update(cx, |d, cx| d.resume(cx)));
     let d = dbg.clone();
     rig.until("the end", |cx| d.read_with(cx, |d, _| !d.is_live() && d.finished().is_some()));
-    rig.until("the values to clear", |_| shown(&rig).is_empty());
+    let ws = rig.ws.clone();
+    rig.until("the values to clear", |cx| {
+        let view = ws.read_with(cx, |w, cx| w.active_editor(cx)).expect("the editor");
+        let state = view.read_with(cx, |v, _| v.state.clone());
+        state.read_with(cx, |s, _| s.inlay_hints().is_empty())
+    });
     assert!(shown(&rig).is_empty(), "no values once the program runs on");
     dbg.read_with(&rig.cx, |d, _| {
         let finished = d.finished().unwrap();
