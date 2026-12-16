@@ -81,11 +81,22 @@ pub struct KotlinTarget {
     pub platform: String,
     /// Kotlin/Native target (`macos_arm64`) of a native target.
     pub konan: Option<String>,
-    /// Source sets of the main compilation, with the ones they depend on.
+    /// Source sets of the compilations that are no tests (the main one, custom ones, every Android variant), with
+    /// the ones they depend on.
     pub sets: Vec<String>,
-    /// Source sets of the test compilation, with the ones they depend on.
+    /// Source sets of the test compilations, with the ones they depend on.
     pub test_sets: Vec<String>,
+    /// Every compilation with its source sets.
+    pub compilations: Vec<KotlinCompilation>,
     pub binaries: Vec<NativeBinary>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase", default)]
+pub struct KotlinCompilation {
+    pub name: String,
+    /// The compilation's source sets with the ones they depend on.
+    pub sets: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, Type)]
@@ -93,6 +104,8 @@ pub struct KotlinTarget {
 pub struct NativeBinary {
     pub name: String,
     pub build_type: String,
+    /// The compilation the binary is linked from.
+    pub compilation: String,
     /// The Gradle task running it; null where the plugin makes none.
     pub task: Option<String>,
     pub entry_point: Option<String>,

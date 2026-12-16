@@ -12,6 +12,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 const MAIN: &str = "app/src/commonMain/kotlin/Main.kt";
+const NATIVE: &str = "app/src/nativeMain/kotlin/Native.kt";
+const JVM: &str = "app/src/jvmMain/kotlin/Jvm.kt";
 
 fn layout(project: &Path) {
     let write = |name: &str, text: &str| {
@@ -27,9 +29,11 @@ fn layout(project: &Path) {
         "gradle/wrapper/gradle-wrapper.properties",
         "distributionUrl=https\\://services.gradle.org/distributions/gradle-8.10-bin.zip\n",
     );
-    write("gradlew", "#!/bin/sh\necho \"GRADLEW $*\"\n");
+    write("gradlew", "#!/bin/sh\necho \"GRADLEW $*\"\necho \"$*\" >> \"$(dirname \"$0\")/args.log\"\n");
     std::fs::set_permissions(project.join("gradlew"), std::fs::Permissions::from_mode(0o755)).unwrap();
     write(MAIN, "fun main() {\n}\n");
+    write(NATIVE, "fun main() {\n}\n");
+    write(JVM, "fun main() {\n}\n");
 }
 
 /// `macos_arm64` as in Gradle task names: `MacosArm64`.
@@ -48,6 +52,7 @@ fn binary(konan: &str, kind: &str) -> serde_json::Value {
     json!({
         "name": format!("{}Executable", kind.to_lowercase()),
         "buildType": kind,
+        "compilation": "main",
         "task": format!("run{}Executable{}", suffix_kind(kind), suffix(konan)),
     })
 }
@@ -62,14 +67,18 @@ fn cache_sync(rig: &mut Rig, native: Vec<serde_json::Value>, jvm: bool) {
     let src = |set: &str| root.join("app/src").join(set).join("kotlin").to_string_lossy().into_owned();
     let mut targets = native;
     if jvm {
-        targets.push(json!({"name": "jvm", "platform": "jvm", "sets": ["commonMain"]}));
+        let sets = ["commonMain", "jvmMain"];
+        targets.push(json!({
+            "name": "jvm", "platform": "jvm", "sets": sets, "compilations": [{"name": "main", "sets": sets}],
+        }));
     }
     let cache = json!({
         "hash": "", "at_ms": 1.0, "error": null, "tasks": [], "resources": true,
         "projects": [
             {"path": ":", "dir": root},
             {"path": ":app", "dir": root.join("app"), "kotlin": {
-                "sets": [{"name": "commonMain", "src": [src("commonMain")], "dependsOn": []}],
+                "sets": ["commonMain", "nativeMain", "jvmMain"]
+                    .map(|set| json!({"name": set, "src": [src(set)], "dependsOn": []})),
                 "targets": targets,
             }},
         ],
@@ -83,14 +92,20 @@ fn cache_sync(rig: &mut Rig, native: Vec<serde_json::Value>, jvm: bool) {
 }
 
 fn native_target(konan: &str) -> serde_json::Value {
+    let sets = ["commonMain", "nativeMain"];
     json!({
-        "name": konan, "platform": "native", "konan": konan, "sets": ["commonMain"],
+        "name": konan, "platform": "native", "konan": konan, "sets": sets,
+        "compilations": [{"name": "main", "sets": sets}],
         "binaries": [binary(konan, "DEBUG"), binary(konan, "RELEASE")],
     })
 }
 
 fn open_menu(rig: &mut Rig) {
-    let file = rig.project().join(MAIN);
+    open_menu_of(rig, MAIN);
+}
+
+fn open_menu_of(rig: &mut Rig, rel: &str) {
+    let file = rig.project().join(rel);
     rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(file, None, window, cx)));
     let ws = rig.ws.clone();
     rig.until("the tab", |cx| ws.read_with(cx, |w, cx| w.editors().read(cx).tabs().len() == 1));
@@ -115,6 +130,16 @@ fn open_menu(rig: &mut Rig) {
     rig.cx.run_until_parked();
 }
 
+fn fake_jdk(rig: &mut Rig) {
+    let data = rig.cx.update(|_, cx| ide_gpui::backend::Backend::data_dir(cx));
+    let home = ide_tools::jdk::jdks_dir(&data).join("jdk-21");
+    std::fs::create_dir_all(home.join("bin")).unwrap();
+    std::fs::write(home.join("release"), "JAVA_VERSION=\"21.0.1\"\n").unwrap();
+    std::fs::write(home.join("bin/java"), "#!/bin/sh\necho 'openjdk version \"21.0.1\"' >&2\n").unwrap();
+    std::fs::set_permissions(home.join("bin/java"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_sdk::java::rescan_jdks();
+}
+
 fn click(rig: &mut Rig, selector: &'static str) {
     let bounds = rig.cx.debug_bounds(selector).unwrap_or_else(|| panic!("no {selector}"));
     rig.cx.simulate_click(bounds.center(), Modifiers::none());
@@ -123,13 +148,7 @@ fn click(rig: &mut Rig, selector: &'static str) {
 #[gpui_kit::test]
 fn the_gutter_runs_the_chosen_native_binary_through_gradle_and_rerun_keeps_it(cx: &mut TestAppContext) {
     let mut rig = rig_fake_with(cx, &[], layout).0;
-    let data = rig.cx.update(|_, cx| ide_gpui::backend::Backend::data_dir(cx));
-    let home = ide_tools::jdk::jdks_dir(&data).join("jdk-21");
-    std::fs::create_dir_all(home.join("bin")).unwrap();
-    std::fs::write(home.join("release"), "JAVA_VERSION=\"21.0.1\"\n").unwrap();
-    std::fs::write(home.join("bin/java"), "#!/bin/sh\necho 'openjdk version \"21.0.1\"' >&2\n").unwrap();
-    std::fs::set_permissions(home.join("bin/java"), std::fs::Permissions::from_mode(0o755)).unwrap();
-    ide_sdk::java::rescan_jdks();
+    fake_jdk(&mut rig);
     cache_sync(&mut rig, vec![native_target(host()), native_target(other_host())], true);
     open_menu(&mut rig);
 
@@ -155,15 +174,46 @@ fn the_gutter_runs_the_chosen_native_binary_through_gradle_and_rerun_keeps_it(cx
     rig.cx.update(|window, _| window.refresh());
     rig.cx.run_until_parked();
     click(&mut rig, "run-rerun");
-    let r = run.clone();
-    rig.until("the second launch", |cx| r.read_with(cx, |r, _| r.launches() >= 2));
-    let r = run.clone();
-    rig.until("both runs", |cx| {
-        r.read_with(cx, |r, cx| {
-            (0..r.tab_count()).filter(|t| r.view(*t).is_some_and(|v| v.read(cx).text().contains(&task))).count() >= 1
-                && (0..r.tab_count()).all(|t| r.view(t).is_none_or(|v| !v.read(cx).text().contains("runDebug")))
-        })
-    });
+    let log = rig.project().join("args.log");
+    let lines = |log: &Path| std::fs::read_to_string(log).unwrap_or_default().lines().map(str::to_owned).collect::<Vec<_>>();
+    rig.until("the second launch", |_| lines(&log).len() >= 2);
+    assert_eq!(lines(&log), [task.clone(), task]);
+}
+
+#[gpui_kit::test]
+fn run_context_with_several_choices_asks_in_a_list_the_keyboard_answers(cx: &mut TestAppContext) {
+    let mut rig = rig_fake_with(cx, &[], layout).0;
+    fake_jdk(&mut rig);
+    cache_sync(&mut rig, vec![native_target(host())], true);
+    let file = rig.project().join(MAIN);
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(file, None, window, cx)));
+    let ws = rig.ws.clone();
+    rig.until("the tab", |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some()));
+    rig.cx.dispatch_action(ide_gpui::menus::RunContext);
+    let chooser = rig.ws.read_with(&rig.cx, |w, _| w.chooser().clone());
+    rig.until("the list", |cx| chooser.read_with(cx, |c, _| c.is_open()));
+    rig.cx.simulate_keystrokes("enter");
+    let run = rig.ws.read_with(&rig.cx, |w, cx| w.run_bar().read(cx).run().clone());
+    rig.until("the launch", |cx| run.read_with(cx, |r, _| r.launches() >= 1));
+}
+
+#[gpui_kit::test]
+fn a_native_main_and_a_jvm_main_of_one_module_run_their_own_way(cx: &mut TestAppContext) {
+    let mut rig = rig_fake_with(cx, &[], layout).0;
+    cache_sync(&mut rig, vec![native_target(host())], true);
+    open_menu_of(&mut rig, NATIVE);
+    let native = format!("run-native-kotlin-native::app:runReleaseExecutable{}", suffix(host()));
+    assert!(rig.cx.debug_bounds(Box::leak(native.into_boxed_str())).is_some());
+    assert!(rig.cx.debug_bounds("run-item").is_none());
+}
+
+#[gpui_kit::test]
+fn the_jvm_main_of_a_multiplatform_module_keeps_its_jvm_run(cx: &mut TestAppContext) {
+    let mut rig = rig_fake_with(cx, &[], layout).0;
+    cache_sync(&mut rig, vec![native_target(host())], true);
+    open_menu_of(&mut rig, JVM);
+    assert!(rig.cx.debug_bounds("run-item").is_some());
+    assert!(rig.cx.debug_bounds("run-blocked-0").is_none());
 }
 
 #[gpui_kit::test]

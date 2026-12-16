@@ -287,6 +287,7 @@
   "Reformat Code": "Переформатировать код",
   "Reformat with Prettier": "Форматировать с помощью Prettier",
   "Refresh": "Обновить",
+  "Reload the Gradle project to find its native executables.": "Перезагрузите проект Gradle, чтобы найти его нативные исполняемые файлы.",
   "Regenerate Xcode Project": "Пересоздать проект Xcode",
   "Related Symbol": "Связанный символ",
   "Reload .ideavimrc": "Перезагрузить .ideavimrc",

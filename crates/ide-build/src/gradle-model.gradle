@@ -37,7 +37,9 @@ def kotlinModel = { Project p ->
         try {
             ext.sourceSets.each { s ->
                 try {
-                    sets << [name: s.name, src: s.kotlin.srcDirs.collect(canon), dependsOn: s.dependsOn.collect { it.name }]
+                    def src = []
+                    try { src = s.kotlin.srcDirs.collect(canon) } catch (ignored) {}
+                    sets << [name: s.name, src: src, dependsOn: s.dependsOn.collect { it.name }]
                 } catch (ignored) {}
             }
         } catch (ignored) {}
@@ -46,11 +48,17 @@ def kotlinModel = { Project p ->
             try {
                 def m = [name: t.name, platform: t.platformType.name]
                 try { if (m.platform == 'native') m.konan = t.konanTarget.name } catch (ignored) {}
-                def names = { comp ->
-                    try { t.compilations.findByName(comp)?.allKotlinSourceSets?.collect { it.name } ?: [] } catch (ignored) { [] }
-                }
-                m.sets = names('main')
-                m.testSets = names('test')
+                // Every compilation (Android has debug, release, debugUnitTest, ... and no main), not only main and test.
+                def compilations = []
+                try {
+                    t.compilations.each { c ->
+                        try { compilations << [name: c.name, sets: c.allKotlinSourceSets.collect { it.name }.unique()] } catch (ignored) {}
+                    }
+                } catch (ignored) {}
+                def test = { c -> c.name.toLowerCase().contains('test') }
+                m.compilations = compilations
+                m.sets = compilations.findAll { !test(it) }.collectMany { it.sets }.unique()
+                m.testSets = compilations.findAll { test(it) }.collectMany { it.sets }.unique()
                 m.binaries = []
                 if (m.platform == 'native') {
                     try {
@@ -61,7 +69,9 @@ def kotlinModel = { Project p ->
                                 try { task = b.runTaskName } catch (ignored) {}
                                 def entry = null
                                 try { entry = b.entryPoint } catch (ignored) {}
-                                m.binaries << [name: b.name, buildType: b.buildType.name(), task: task, entryPoint: entry]
+                                def compilation = ''
+                                try { compilation = b.compilation.name } catch (ignored) {}
+                                m.binaries << [name: b.name, buildType: b.buildType.name(), compilation: compilation, task: task, entryPoint: entry]
                             } catch (ignored) {}
                         }
                     } catch (ignored) {}
