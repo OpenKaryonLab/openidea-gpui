@@ -207,6 +207,8 @@ pub struct DocView {
     pub(crate) provider: Option<Rc<Provider>>,
     /// Newer versions of the dependencies of a Gradle script or version catalog.
     pub updates: crate::depupdates::Updates,
+    /// The check of the names a pydantic `field_validator` lists.
+    pub pydantic: crate::pydantic::Check,
     /// The tab stops of the snippet just inserted, while the user walks them.
     snippet: Option<Session>,
     /// Whether the completion list was open at the last frame: the kit closes it before the Escape key reaches us.
@@ -405,6 +407,9 @@ impl DocView {
             cx.on_release(move |_, cx| crate::manifest::forget(path, &intel, cx)).detach();
             crate::manifest::Check::default()
         });
+        if provider.is_some() && crate::pydantic::applies(&info.path) {
+            crate::pydantic::track(info.path.to_path_buf(), intel.clone(), cx);
+        }
         let find = crate::find::Find::new(&state, window, cx);
         let rename_marks = crate::rename::new_marks(&state, cx);
         let path = info.path.to_path_buf();
@@ -520,6 +525,7 @@ impl DocView {
             sync: DocSync::new(&info.text, info.version),
             provider,
             updates: Default::default(),
+            pydantic: Default::default(),
             snippet: None,
             list_open: false,
             mirrored: 0,
@@ -591,6 +597,7 @@ impl DocView {
         this.refresh_diags(cx);
         decor::open(&mut this, cx);
         crate::depupdates::schedule(&mut this, true, cx);
+        crate::pydantic::schedule(&mut this, true, cx);
         this.ktlint_check(cx);
         this.check_requirements(cx);
         this
@@ -2213,6 +2220,7 @@ impl DocView {
         }
         crate::importpaste::edited(self, cx);
         crate::depupdates::schedule(self, false, cx);
+        crate::pydantic::schedule(self, false, cx);
         let mut last = None;
         let mut typed_here = false;
         let mut pasted_cr = false;
@@ -2845,6 +2853,7 @@ impl DocView {
 
     fn on_backend(&mut self, event: &BackendEvent, window: &mut Window, cx: &mut Context<Self>) {
         decor::backend_event(self, event, cx);
+        crate::pydantic::on_event(self, event, cx);
         if let BackendEvent::Ide(IdeEvent::LspRefresh { server, kind: ide_core::event::LspRefreshKind::InlayHints }) =
             event
             && (self.path.extension().is_some_and(|e| e == "dart")
@@ -4685,6 +4694,10 @@ impl EditorArea {
     }
 
     fn changed(&mut self, cx: &mut Context<Self>) {
+        // What is shown or open changed: a model's file may be one of them.
+        for view in self.shown() {
+            cx.defer(move |cx| view.update(cx, |v, cx| crate::pydantic::schedule(v, false, cx)));
+        }
         cx.emit(AreaEvent::Changed);
         cx.notify();
     }
