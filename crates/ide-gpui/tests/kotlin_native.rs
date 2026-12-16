@@ -72,8 +72,8 @@ fn cache_sync(rig: &mut Rig, native: Vec<serde_json::Value>, jvm: bool) {
             "name": "jvm", "platform": "jvm", "sets": sets, "compilations": [{"name": "main", "sets": sets}],
         }));
     }
-    let sets = ["commonMain", "nativeMain", "jvmMain"]
-        .map(|set| json!({"name": set, "src": [src(set)], "dependsOn": []}));
+    let sets =
+        ["commonMain", "nativeMain", "jvmMain"].map(|set| json!({"name": set, "src": [src(set)], "dependsOn": []}));
     let cache = json!({
         "hash": "", "at_ms": 1.0, "error": null, "tasks": [], "resources": true, "kotlin": true,
         "projects": [

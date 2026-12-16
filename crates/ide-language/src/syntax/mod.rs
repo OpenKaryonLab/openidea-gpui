@@ -48,12 +48,12 @@ pub use kotlin_refactor::{
     kotlin_extract_superclass, kotlin_fill_arguments, kotlin_introduce_parameter, kotlin_introduce_property,
     kotlin_literal_type,
 };
+pub use kotlin_replace::{
+    DeprecatedKind, KotlinDeprecated, KotlinReplacement, ReceiverKind, ReplaceOutcome, ReplaceParam,
+};
 pub use kotlin_ts::{
     KotlinHandler, KotlinUnit, TsClient, TsDeclared, TsItemKind, TsItemState, TsPlanItem, insertion_text,
     kotlin_ts_client, plan_insertion,
-};
-pub use kotlin_replace::{
-    DeprecatedKind, KotlinDeprecated, KotlinReplacement, ReceiverKind, ReplaceOutcome, ReplaceParam,
 };
 pub use lines::{shift_pos, shift_range};
 pub use literals::{Literal, LiteralKind, SpellingKind, SpellingRegion};
