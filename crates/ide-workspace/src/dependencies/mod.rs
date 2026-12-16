@@ -7,6 +7,7 @@ pub mod maven;
 pub mod npm;
 pub mod pypi;
 pub mod python;
+pub mod python_sync;
 
 pub use cache::VersionCache;
 use ide_core::{CancellationToken, IdeResult};
@@ -84,4 +85,48 @@ pub struct PythonRequirements {
     /// The interpreter checked, which installs go to.
     pub python: ide_core::IpcPath,
     pub unsatisfied: Vec<UnsatisfiedRequirement>,
+}
+
+/// One distribution a sync adds, with the imports that need it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncAddition {
+    pub package: String,
+    pub imports: Vec<String>,
+    /// Another requirements file of the folder that declares it (not included by this one).
+    #[specta(optional)]
+    pub declared_in: Option<String>,
+}
+
+/// An import several installed distributions provide: the user picks one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncChoice {
+    /// The module that several distributions ship.
+    pub import: String,
+    pub candidates: Vec<String>,
+    /// Another requirements file of the folder that declares one of the candidates.
+    #[specta(optional)]
+    pub declared_in: Option<String>,
+}
+
+/// What a requirements file lacks for the imports of its folder's Python files.
+#[derive(Clone, Debug, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct RequirementsSync {
+    /// The interpreter that mapped imports to distributions.
+    pub python: ide_core::IpcPath,
+    pub file: ide_core::IpcPath,
+    pub additions: Vec<SyncAddition>,
+    pub choices: Vec<SyncChoice>,
+    /// Distributions installed from a local path or URL: listed to add by hand, never as a bare name.
+    pub manual: Vec<SyncAddition>,
+    /// The Python files scanned.
+    pub scanned: u32,
+    /// The file (or one it includes) pins hashes: it must be changed with the tool that generates it.
+    pub pins_hashes: bool,
+    /// Imports no installed distribution provides: listed, never added.
+    pub unresolved: Vec<String>,
+    /// The file's content when scanned: the edit built from this is refused once the file changes.
+    pub preconditions: Vec<ide_core::WorkspaceEditPrecondition>,
 }

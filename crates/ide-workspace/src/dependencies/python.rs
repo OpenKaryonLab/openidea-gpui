@@ -68,9 +68,11 @@ fn requirements_txt(text: &str) -> Vec<ManifestDependency> {
     out
 }
 
-/// The previous physical line ends with `\`: this one continues it (its options).
+/// The previous physical line ends with `\`: this one continues it (its options). A blank line ends it, as in pip.
 fn is_continuation(text: &str, line_start: usize) -> bool {
-    text[..line_start].trim_end_matches(['\n', '\r']).ends_with('\\')
+    let before = &text[..line_start];
+    let before = before.strip_suffix('\n').unwrap_or(before);
+    before.strip_suffix('\r').unwrap_or(before).ends_with('\\')
 }
 
 fn pyproject(text: &str) -> Vec<ManifestDependency> {

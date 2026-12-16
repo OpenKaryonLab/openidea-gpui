@@ -152,6 +152,7 @@ pub mod recorder;
 pub mod recovery;
 pub mod remote;
 pub mod rename;
+pub mod reqsync;
 pub mod requirements;
 pub mod rubies;
 pub mod run;

@@ -231,6 +231,9 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
     on!(project.is_some(), crate::npmscripts::ShowNpmScripts, |this, window, cx| {
         this.open_tool(ToolId::NpmScripts, window, cx)
     });
+    on!(project == Some(true), crate::reqsync::SyncRequirements, |this, window, cx| {
+        crate::reqsync::start(this, None, window, cx)
+    });
     on!(project.is_some(), crate::pyconsole::ShowPythonConsole, |this, window, cx| {
         this.open_tool(ToolId::PythonConsole, window, cx)
     });
@@ -1039,6 +1042,7 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action("Inspect Current File", crate::inspect::InspectCurrentFile),
                 MenuItem::action("Run Inspection by Name\u{2026}", crate::inspect::RunInspectionByName),
                 MenuItem::action("Rust External Linter\u{2026}", RustExternalLinter),
+                MenuItem::action("Sync Requirements from Imports\u{2026}", crate::reqsync::SyncRequirements),
             ],
         ),
         menu("Run", run),

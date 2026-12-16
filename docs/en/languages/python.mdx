@@ -101,6 +101,8 @@ When it has a package's details from PyPI, the pane also lists the project's lin
 
 The **+** button in its toolbar installs a package from elsewhere: **Install from Version Control…** takes a repository URL (`git+https://…`; a plain `https://`, `ssh://` or `git@host:path` URL is installed with Git), **Install from Disk…** a project directory or a wheel or source archive; a relative path is relative to the project, and a name alone is a folder, never a PyPI package. With **Install as editable (-e)**, a project directory is installed in editable mode, so changes to its sources apply without reinstalling. Only a local directory can be editable: to edit a repository's code, clone it and install the clone from disk.
 
+**Sync Requirements from Imports…** (the context menu of a `requirements*.txt`, Code menu, or the download button of the Python Packages toolbar) scans the Python files of the file's folder (not virtualenvs, hidden folders, or a subfolder with its own manifest) for imports and asks the project's interpreter, in a trusted project, which installed distribution provides each one. Standard library modules, the project's own modules, and requirements the file or the files it includes with `-r` already declare are skipped. A dialog lists the distributions to add; an import that several distributions provide needs a choice (or unticking) before **Apply**, and imports no installed distribution provides are only listed. Apply appends bare names at the end of the file as one undoable edit and refuses it if the file changed since the scan; nothing is ever removed or rewritten.
+
 Other options on the page:
 
 - **Activate virtualenv** (section **Terminal**): new terminal sessions run the virtualenv's activate script.
