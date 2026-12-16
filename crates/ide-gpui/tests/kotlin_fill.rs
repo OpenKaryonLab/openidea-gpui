@@ -147,27 +147,36 @@ fn the_action_does_nothing_in_other_languages(cx: &mut TestAppContext) {
     assert_eq!((notes(&rig), text(&rig, &state).0.as_str()), (before, SRC));
 }
 
-#[gpui_kit::test]
-fn the_context_menu_has_the_fills_in_a_kotlin_file_only(cx: &mut TestAppContext) {
-    let mut rig = rig_with(cx, &[("a.kt", SRC.as_bytes())]);
-    let (view, _) = open(&mut rig, "a.kt");
-    let before = notes(&rig);
-    right_click_in_the_text(&mut rig, &view);
-    rig.cx.simulate_keystrokes("f i l l enter");
+fn menu_rows(rig: &mut Rig, name: &str, tabs: usize) -> usize {
+    let file = rig.project().join(name);
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(file, None, window, cx)));
     let ws = rig.ws.clone();
-    rig.until("the answer", |cx| ws.read_with(cx, |w, cx| w.overlay().read(cx).log().len() > before));
+    rig.until("the tab", |cx| ws.read_with(cx, |w, cx| w.editors().read(cx).tabs().len() == tabs));
+    rig.cx.run_until_parked();
+    let view = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+    right_click_in_the_text(rig, &view);
+    rig.cx.update(|window, _| window.refresh());
+    rig.cx.run_until_parked();
+    let shown = |rig: &mut Rig, i: usize| {
+        let selector: &'static str = Box::leak(format!("editor-menu-{i}").into_boxed_str());
+        rig.cx.debug_bounds(selector).is_some()
+    };
+    let mut rows = 0;
+    while shown(rig, rows) {
+        rows += 1;
+    }
+    rig.cx.simulate_keystrokes("escape");
+    rig.cx.run_until_parked();
+    rows
 }
 
 #[gpui_kit::test]
-fn the_context_menu_of_another_language_has_no_fills(cx: &mut TestAppContext) {
-    let mut rig = rig_with(cx, &[("a.rs", SRC.as_bytes())]);
-    let (view, _) = open(&mut rig, "a.rs");
-    let before = notes(&rig);
-    right_click_in_the_text(&mut rig, &view);
-    rig.cx.simulate_keystrokes("f i l l enter");
-    rig.cx.run_until_parked();
-    rig.cx.executor().advance_clock(std::time::Duration::from_secs(1));
-    assert_eq!(notes(&rig), before);
+fn the_context_menu_has_the_two_fills_in_a_kotlin_file_only(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("a.json", SRC.as_bytes()), ("a.kt", SRC.as_bytes())]);
+    let other = menu_rows(&mut rig, "a.json", 1);
+    let kotlin = menu_rows(&mut rig, "a.kt", 2);
+    assert!(other > 0, "the menu of the other file is drawn");
+    assert_eq!(kotlin, other + 2, "Fill Missing Arguments and Fill All Arguments");
 }
 
 #[gpui_kit::test]

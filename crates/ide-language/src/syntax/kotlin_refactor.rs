@@ -2420,7 +2420,7 @@ class Cart(val owner: String, private val discount: Int) {
         let inner =
             "fun g(size: Int) {}\nclass A {\n    inner class B {\n        fun f() = g(|)\n    }\n    val size = 1\n}\n";
         assert!(filled(inner, "g").contains("g(size = size)"));
-        let local = "fun g(size: Int) {}\nclass A { val size = 1\n fun h() { class L { fun f() = g(|) } } }\n";
+        let local = "fun g(size: Int) {}\nclass A {\n    val size = 1\n    fun h() {\n        class L {\n            fun f() = g(|)\n        }\n    }\n}\n";
         assert!(filled(local, "g").contains("g(size = size)"));
     }
 
