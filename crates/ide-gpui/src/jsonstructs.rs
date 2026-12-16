@@ -57,7 +57,7 @@ pub struct JsonStructsDialog {
     /// The fields the language wants a type for, and those it would make a pointer.
     open: Vec<(usize, usize, &'static [&'static str])>,
     pointers: Vec<(usize, usize)>,
-    notes: Vec<String>,
+    notes: Vec<(String, &'static str)>,
     code: String,
     styles: Vec<LineStyles>,
     generation: u64,
@@ -264,18 +264,6 @@ impl JsonStructsDialog {
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
         let names = self.names(cx);
-        let mut count: HashMap<&str, usize> = HashMap::new();
-        for n in &names {
-            *count.entry(n.as_str()).or_default() += 1;
-        }
-        self.errors = names
-            .iter()
-            .map(|n| {
-                self.lang
-                    .name_error(n, &self.defined)
-                    .or_else(|| (count[n.as_str()] > 1).then_some("Used by another type here"))
-            })
-            .collect();
         self.open.clear();
         self.pointers.clear();
         self.picks = Picks::default();
@@ -307,6 +295,24 @@ impl JsonStructsDialog {
         }
         self.chosen.retain(|k, (made, _)| shapes.get(k).is_none_or(|now| inner(now) == made.as_str()));
         self.plain.retain(|k, made| shapes.get(k).is_none_or(|now| *now == *made));
+        let declared = |i: usize| self.tree.as_ref().is_none_or(|t| self.lang.declares(t, &self.picks, i));
+        let mut count: HashMap<&str, usize> = HashMap::new();
+        for (i, n) in names.iter().enumerate().filter(|(i, _)| declared(*i)) {
+            *count.entry(n.as_str()).or_default() += 1;
+        }
+        self.errors = names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                declared(i)
+                    .then(|| {
+                        self.lang
+                            .name_error(n, &self.defined)
+                            .or_else(|| (count[n.as_str()] > 1).then_some("Used by another type here"))
+                    })
+                    .flatten()
+            })
+            .collect();
         self.notes = self.tree.as_ref().map(|t| self.lang.notes(t, &names)).unwrap_or_default();
         self.code = match &self.tree {
             Some(tree) => self.lang.render_with(tree, &names, self.option_on(), &self.picks),
@@ -361,7 +367,7 @@ impl Render for JsonStructsDialog {
             .iter()
             .flat_map(|t| &t.flags)
             .map(|f| format!("{}: {}", f.path, locale::text(why_text(f.why))))
-            .chain(self.notes.iter().cloned())
+            .chain(self.notes.iter().map(|(path, why)| format!("{path}: {}", locale::text(why))))
             .enumerate()
             .map(|(n, text)| {
                 dialog::list_row(("json-structs-flag", n), text, Vec::new(), cx).flex_none().into_any_element()

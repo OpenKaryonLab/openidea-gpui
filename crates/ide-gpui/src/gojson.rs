@@ -273,17 +273,37 @@ impl Go {
     }
 }
 
+/// The line without its comment (`//`, or `/*` to the end) that is not inside a string.
+fn code_part(line: &str) -> &str {
+    let (mut quote, mut escaped) = (None, false);
+    for (i, c) in line.char_indices() {
+        match (quote, c) {
+            (Some(_), _) if escaped => escaped = false,
+            (Some('"' | '\''), '\\') => escaped = true,
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'' | '`') => quote = Some(c),
+            (None, '/') if line[i..].starts_with("//") || line[i..].starts_with("/*") => return &line[..i],
+            _ => {}
+        }
+    }
+    line
+}
+
 /// The name `encoding/json` has in the file and whether the file imports it; else the name it should be imported
 /// as, which is `json` unless the file uses that name for something else.
 fn json_import(text: &str) -> (String, bool) {
     let lines = lines(text);
     let header = Header::of(text, &lines);
     for &(k, end) in &header.imports {
-        for c in JSON_IMPORT.captures_iter(&text[lines[k].start..end]) {
-            match c.get(1).map(|m| m.as_str()) {
-                None => return ("json".to_owned(), true),
-                Some("_" | ".") => {}
-                Some(alias) => return (alias.to_owned(), true),
+        let code = (k..lines.len()).take_while(|&j| lines[j].start < end).filter(|&j| !lines[j].inside);
+        for j in code {
+            for c in JSON_IMPORT.captures_iter(code_part(&text[lines[j].start..lines[j].end])) {
+                match c.get(1).map(|m| m.as_str()) {
+                    None => return ("json".to_owned(), true),
+                    Some("_" | ".") => {}
+                    Some(alias) => return (alias.to_owned(), true),
+                }
             }
         }
     }
@@ -419,23 +439,28 @@ impl Lang for Go {
         (f.optional || f.node.nullable) && !holds_absent(tree, &f.node.ty, choice)
     }
 
-    fn notes(&self, tree: &Tree, names: &[String]) -> Vec<String> {
+    fn notes(&self, tree: &Tree, names: &[String]) -> Vec<(String, &'static str)> {
         let mut out = Vec::new();
         for i in order(tree) {
             let fields = &tree.objects[i].fields;
             let idents = field_names(fields.iter().map(|f| f.key.as_str()));
             for (n, f) in fields.iter().enumerate() {
                 let base = field_name(&f.key);
-                if idents[n] != base {
-                    let first = fields.iter().position(|g| field_name(&g.key) == base).unwrap_or(n);
-                    out.push(format!(
-                        "{}: {} and {} give the same name ({base}, {})",
-                        names[i], fields[first].key, f.key, idents[n]
+                if idents[n] != base
+                    && let Some(m) = idents.iter().position(|id| *id == base)
+                {
+                    out.push((
+                        format!("{}: {} = {}, {} = {}", names[i], fields[m].key, idents[m], f.key, idents[n]),
+                        "Keys with the same field name: the later one is numbered",
                     ));
                 }
             }
         }
         out
+    }
+
+    fn declares(&self, tree: &Tree, picks: &Picks, object: usize) -> bool {
+        !dropped(tree, picks).contains(&object)
     }
 
     fn render(&self, tree: &Tree, names: &[String], _option: bool) -> String {
@@ -446,18 +471,7 @@ impl Lang for Go {
         if tree.objects[tree.root].fields.is_empty() {
             return String::new();
         }
-        // An empty object is declared only where the user kept it as an empty struct.
-        let mut dropped: HashSet<usize> =
-            (0..tree.objects.len()).filter(|&i| i != tree.root && tree.objects[i].fields.is_empty()).collect();
-        for (i, o) in tree.objects.iter().enumerate() {
-            for (n, f) in o.fields.iter().enumerate() {
-                if let Ty::Object(j) = jsontypes::innermost(&f.node.ty)
-                    && picks.choice.get(&(i, n)).is_some_and(|p| p == "struct{}")
-                {
-                    dropped.remove(j);
-                }
-            }
-        }
+        let dropped = dropped(tree, picks);
         let mut structs = Vec::new();
         for i in order(tree).into_iter().filter(|i| !dropped.contains(i)) {
             let fields = &tree.objects[i].fields;
@@ -508,6 +522,22 @@ impl Lang for Go {
             None => vec![(at..at, jsontypes::spaced(text, at, block))],
         }
     }
+}
+
+/// The types that are not declared: an empty object is declared only where the user kept it as an empty struct.
+fn dropped(tree: &Tree, picks: &Picks) -> HashSet<usize> {
+    let mut dropped: HashSet<usize> =
+        (0..tree.objects.len()).filter(|&i| i != tree.root && tree.objects[i].fields.is_empty()).collect();
+    for (i, o) in tree.objects.iter().enumerate() {
+        for (n, f) in o.fields.iter().enumerate() {
+            if let Ty::Object(j) = jsontypes::innermost(&f.node.ty)
+                && picks.choice.get(&(i, n)).is_some_and(|p| p == "struct{}")
+            {
+                dropped.remove(j);
+            }
+        }
+    }
+    dropped
 }
 
 /// `block` with the name `encoding/json` has in the file in place of the one it was rendered with.
@@ -642,7 +672,7 @@ fn starts_item(text: &str, l: &Line) -> bool {
     l.depth == 0
         && !l.inside
         && l.code
-        && ["type", "func", "var", "const", "import"].iter().any(|k| keyword(text[l.start..l.end].trim_start(), k))
+        && ["type", "func", "var", "const", "import"].iter().any(|k| keyword(&text[l.start..l.end], k))
 }
 
 /// The offset after the declaration that line `from` is in, or for a comment or blank line the one that follows:
@@ -707,10 +737,10 @@ impl Header {
                 if !lines[j].code {
                     return None;
                 }
-                IMPORT_PATH.captures(spec(j)).map(|c| c[1].to_owned())
+                IMPORT_PATH.captures(code_part(spec(j))).map(|c| c[1].to_owned())
             };
             let std = groups.iter().find(|g| {
-                !g.is_empty()
+                g.iter().any(|&j| path(j).is_some())
                     && g.iter().all(|&j| path(j).is_none_or(|p| !p.split('/').next().unwrap_or("").contains('.')))
             });
             let line = format!("\t{quote}\n");
@@ -1248,7 +1278,11 @@ func main() {
         let tree = parse(r#"{"user_id": 1, "userId": 2, "UserID": 3}"#).unwrap();
         let notes = Go::new("").notes(&tree, &["Root".to_owned()]);
         assert_eq!(notes.len(), 2, "{notes:?}");
-        assert!(notes[0].contains("user_id and userId") && notes[0].contains("UserID, UserID2"), "{notes:?}");
+        assert_eq!(notes[0].0, "Root: user_id = UserID, userId = UserID2");
+        let tree = parse(r#"{"a":1,"A":2,"A2":3}"#).unwrap();
+        let notes = Go::new("").notes(&tree, &["Root".to_owned()]);
+        let said: Vec<&str> = notes.iter().map(|n| n.0.as_str()).collect();
+        assert_eq!(said, ["Root: a = A, A = A2", "Root: A = A2, A2 = A22"]);
         let go = Go::new("");
         for name in ["error", "int", "init", "nil", "true", "len", "byte", "any", "string"] {
             assert_eq!(go.name_error(name, &HashSet::new()), Some("Clashes with a predeclared Go name"), "{name}");
@@ -1263,5 +1297,38 @@ func main() {
             let name = field_name(key);
             assert!(UPPER.is_match(&name) && TYPE_NAME.is_match(&name), "{key} gives {name}");
         }
+    }
+
+    #[test]
+    fn comments_and_indented_keywords_are_not_code() {
+        if !have("go") || !have("gofmt") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let at = |src: &str, caret: &str| go_edit(src, src.find(caret).unwrap(), RAW);
+        let commented = "package p\n\nimport (\n\t// \"encoding/json\"\n\t\"fmt\" // faster than \"encoding/json\"\n)\n\nvar _ = fmt.Sprint\n";
+        let out = at(commented, "var _");
+        assert_eq!(out.matches("\n\t\"encoding/json\"\n").count(), 1, "{out}");
+        builds(d, &out);
+        let only_comment = "package p\n\nimport (\n\t// Standard library.\n\n\t\"fmt\"\n)\n\nvar _ = fmt.Sprint\n";
+        let out = at(only_comment, "var _");
+        assert!(out.contains("\t\"encoding/json\"\n\t\"fmt\"\n)"), "{out}");
+        builds(d, &out);
+        let cont = "package p\n\nvar f =\n\tfunc() {}\n\nvar _ = f\n";
+        let out = at(cont, "var f");
+        assert!(out.contains("func() {}\n\ntype T struct"), "{out}");
+    }
+
+    #[test]
+    fn an_empty_type_that_is_not_written_is_not_declared() {
+        let tree = parse(r#"{"meta": {}}"#).unwrap();
+        let go = Go::new("");
+        let mut picks = Picks::default();
+        let (root, meta) = (tree.root, 1 - tree.root);
+        picks.choice.insert((root, 0), "map[string]any".to_owned());
+        assert!(go.declares(&tree, &picks, root) && !go.declares(&tree, &picks, meta));
+        picks.choice.insert((root, 0), "struct{}".to_owned());
+        assert!(go.declares(&tree, &picks, meta));
     }
 }

@@ -211,6 +211,7 @@
   "Keep local history for (days)": "Хранить локальную историю (дней)",
   "Keymap": "Сочетания клавиш",
   "Keymaps": "Сочетания клавиш",
+  "Keys with the same field name: the later one is numbered": "Одинаковое имя поля: у следующего ключа добавляется номер",
   "Language and Region": "Язык и регион",
   "Languages & Frameworks": "Языки и фреймворки",
   "Leave": "Оставить",

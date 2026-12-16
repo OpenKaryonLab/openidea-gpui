@@ -130,9 +130,13 @@ pub trait Lang {
         let (at, add) = insertion(text, caret, block);
         vec![(at..at, add)]
     }
-    /// Remarks about the tree that are not a type (names that collide), one line each.
-    fn notes(&self, _tree: &Tree, _names: &[String]) -> Vec<String> {
+    /// Remarks about the tree that are not a type (names that collide): what they are about, and the message.
+    fn notes(&self, _tree: &Tree, _names: &[String]) -> Vec<(String, &'static str)> {
         Vec::new()
+    }
+    /// Whether `render_with` writes a declaration for the type `object`.
+    fn declares(&self, _tree: &Tree, _picks: &Picks, _object: usize) -> bool {
+        true
     }
 }
 
