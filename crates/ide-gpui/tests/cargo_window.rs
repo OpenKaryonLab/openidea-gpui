@@ -302,7 +302,6 @@ fn the_action_without_a_selected_package_shows_the_cargo_window_and_says_what_to
     rig.until("the Cargo window", |cx| cx.debug_bounds("cargo-publish-order").is_some());
     rig.until("the packages", |cx| cx.debug_bounds("cargo-package-a").is_some());
     assert!(rig.cx.debug_bounds("publish-step-0").is_none());
-    rig.cx.dispatch_action(ide_gpui::cargo::ShowPublishOrder);
     rig.cx.run_until_parked();
     let said = rig.ws.read_with(&rig.cx, |w, cx| {
         w.overlay().read(cx).log().iter().any(|e| e.text.contains("Select a workspace member"))
@@ -325,6 +324,64 @@ fn the_action_takes_the_only_package(cx: &mut TestAppContext) {
 fn the_action_before_the_window_was_opened_opens_the_dialog_for_the_only_package(cx: &mut TestAppContext) {
     let mut rig = rig_with(cx, &[("Cargo.toml", MANIFEST), ("src/main.rs", MAIN)]);
     rig.trust();
+    rig.cx.dispatch_action(ide_gpui::cargo::ShowPublishOrder);
+    rig.until("the dialog", |cx| cx.debug_bounds("publish-step-0").is_some());
+}
+
+#[gpui_kit::test]
+fn shift_tab_comes_back_to_the_list_and_enter_opens_the_manifest(cx: &mut TestAppContext) {
+    let mut rig = three_crates_rig(cx);
+    open_publish_order(&mut rig);
+    rig.cx.simulate_keystrokes("tab shift-tab enter");
+    let ws = rig.ws.clone();
+    rig.until("c's manifest", |cx| {
+        ws.read_with(cx, |w, cx| w.active_editor(cx).is_some_and(|v| v.read(cx).path.ends_with("c/Cargo.toml")))
+    });
+}
+
+#[gpui_kit::test]
+fn a_request_before_a_failed_load_does_not_open_the_dialog_on_a_later_reload(cx: &mut TestAppContext) {
+    let mut rig = rig_with(
+        cx,
+        &[
+            (
+                "Cargo.toml",
+                b"[package
+",
+            ),
+            ("src/main.rs", MAIN),
+        ],
+    );
+    rig.trust();
+    rig.cx.dispatch_action(ide_gpui::cargo::ShowPublishOrder);
+    rig.until("the error", |cx| cx.debug_bounds("cargo-error").is_some());
+    rig.cx.run_until_parked();
+    std::fs::write(rig.project().join("Cargo.toml"), MANIFEST).unwrap();
+    let button = rig.cx.debug_bounds("cargo-reload").unwrap().center();
+    rig.cx.simulate_click(button, Modifiers::none());
+    rig.until("the package", |cx| cx.debug_bounds("cargo-package-app").is_some());
+    rig.cx.run_until_parked();
+    assert!(rig.cx.debug_bounds("publish-step-0").is_none());
+}
+
+#[gpui_kit::test]
+fn the_action_after_a_failed_load_reads_the_project_again(cx: &mut TestAppContext) {
+    let mut rig = rig_with(
+        cx,
+        &[
+            (
+                "Cargo.toml",
+                b"[package
+",
+            ),
+            ("src/main.rs", MAIN),
+        ],
+    );
+    rig.trust();
+    rig.cx.dispatch_action(ide_gpui::cargo::ShowPublishOrder);
+    rig.until("the error", |cx| cx.debug_bounds("cargo-error").is_some());
+    rig.cx.run_until_parked();
+    std::fs::write(rig.project().join("Cargo.toml"), MANIFEST).unwrap();
     rig.cx.dispatch_action(ide_gpui::cargo::ShowPublishOrder);
     rig.until("the dialog", |cx| cx.debug_bounds("publish-step-0").is_some());
 }

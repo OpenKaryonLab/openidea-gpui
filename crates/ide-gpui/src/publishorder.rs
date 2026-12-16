@@ -32,7 +32,7 @@ pub struct PublishOrder {
 
 impl PublishOrder {
     pub fn new(package: String, plan: PublishPlan, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let (focus, list_focus) = (cx.focus_handle(), cx.focus_handle());
+        let (focus, list_focus) = (cx.focus_handle(), cx.focus_handle().tab_stop(true));
         window.focus(&list_focus, cx);
         Self { package, plan, selected: 0, focus, list_focus, scroll: ScrollHandle::new() }
     }

@@ -236,24 +236,32 @@ impl Walk<'_> {
         self.state[i] = 1;
         let crates_io_only = matches!(&w.packages[i].publish, Some(l) if l.len() == 1 && l[0] == "crates-io");
         let mut edges = Vec::new();
-        for d in w.packages[i].dependencies.iter().filter(|d| d.kind.as_deref() != Some("dev")) {
-            if let (Some(url), true) = (&d.registry, crates_io_only) {
+        for d in &w.packages[i].dependencies {
+            let dev = d.kind.as_deref() == Some("dev");
+            if let (Some(url), true, false) = (&d.registry, crates_io_only, dev && d.path.is_some()) {
                 let text = format!("publishes only to crates.io but '{}' comes from another registry ({url})", d.name);
                 self.add(i, FindingLevel::Blocker, text);
             }
+            if dev {
+                continue;
+            }
             let git = d.source.as_deref().is_some_and(|s| s.starts_with("git+"));
-            if (d.path.is_some() || git) && d.req == "*" {
+            if d.req == "*" {
                 match &d.registry {
                     None => {
                         let text =
                             format!("'{}' has no version requirement (or \"*\"), which crates.io rejects", d.name);
                         self.add(i, FindingLevel::Blocker, text);
                     }
-                    Some(url) => {
+                    Some(url) if d.path.is_some() || git => {
                         let text = format!(
-                            "'{}' has no version requirement (or \"*\"); cannot tell offline whether {url} accepts it",
+                            "'{}' has no version requirement or \"*\": cargo always refuses a missing version, a written \"*\" depends on {url}, and the metadata cannot tell them apart",
                             d.name
                         );
+                        self.add(i, FindingLevel::Unknown, text);
+                    }
+                    Some(url) => {
+                        let text = format!("'{}' requires \"*\"; cannot tell offline whether {url} accepts it", d.name);
                         self.add(i, FindingLevel::Unknown, text);
                     }
                 }
@@ -653,7 +661,9 @@ mod tests {
             texts(&plan.steps[0], FindingLevel::Blocker),
             [format!("publishes only to crates.io but 'x' comes from another registry ({url})")]
         );
-        assert!(texts(&only(&["crates-io"], vec![dev]).steps[0], FindingLevel::Blocker).is_empty());
+        assert_eq!(texts(&only(&["crates-io"], vec![dev]).steps[0], FindingLevel::Blocker).len(), 1);
+        let dev_path = CargoDependency { kind: Some("dev".into()), path: Some("/w/b".into()), ..from_reg.clone() };
+        assert!(texts(&only(&["crates-io"], vec![dev_path]).steps[0], FindingLevel::Blocker).is_empty());
         assert!(texts(&only(&["crates-io", "r"], vec![from_reg]).steps[0], FindingLevel::Blocker).is_empty());
     }
 
@@ -671,5 +681,12 @@ mod tests {
         let registries: Vec<_> = deps.iter().map(|d| d.registry.as_deref()).collect();
         assert_eq!(registries, [None, None, None, Some("sparse+https://r.example/index/")]);
         assert_eq!(deps[2].source.as_deref(), Some("git+https://example.com/g.git"));
+    }
+
+    #[test]
+    fn a_wildcard_from_crates_io_is_a_blocker() {
+        let star = CargoDependency { name: "x".into(), req: "*".into(), ..Default::default() };
+        let plan = plan_of(vec![member("a", None, vec![star])]);
+        assert_eq!(texts(&plan.steps[0], FindingLevel::Blocker).len(), 1);
     }
 }

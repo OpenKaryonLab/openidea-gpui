@@ -783,6 +783,9 @@ impl Workspace {
                     let path = path.clone();
                     this.intel.update(cx, |i, cx| i.open(path, None, cx));
                 }
+                crate::cargo::CargoEvent::SelectMember => {
+                    this.notify(Level::Info, "Select a workspace member in the Cargo window", cx)
+                }
                 crate::cargo::CargoEvent::PublishOrder(package, plan) => {
                     this.show_publish_order(package.clone(), (**plan).clone(), window, cx)
                 }

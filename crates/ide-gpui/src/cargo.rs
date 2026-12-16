@@ -31,6 +31,8 @@ pub enum CargoEvent {
     Open(PathBuf),
     /// The publish order of the named package, to show.
     PublishOrder(String, Box<PublishPlan>),
+    /// Show Publish Order was asked for with several packages and none selected.
+    SelectMember,
 }
 
 impl EventEmitter<CargoEvent> for CargoPanel {}
@@ -333,7 +335,9 @@ impl CargoPanel {
                     Err(e) => Load::Failed(e.message),
                 };
                 if std::mem::take(&mut this.publish_when_loaded) && matches!(this.load, Load::Loaded(_)) {
-                    this.show_publish_order(cx);
+                    if !this.show_publish_order(cx) {
+                        cx.emit(CargoEvent::SelectMember);
+                    }
                 }
                 cx.notify();
             })
@@ -490,6 +494,9 @@ impl CargoPanel {
     pub fn show_publish_order(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(w) = self.workspace() else {
             self.publish_when_loaded = true;
+            if matches!(self.load, Load::Failed(_)) {
+                self.reload(cx);
+            }
             return false;
         };
         let only = (w.packages.len() == 1).then_some(0);
@@ -809,6 +816,7 @@ impl Render for CargoPanel {
             }
             Load::Failed(message) => div()
                 .id("cargo-error")
+                .debug_selector(|| "cargo-error".to_owned())
                 .p(px(12.))
                 .text_color(p.fg_muted)
                 .child(format!("Cannot read the Cargo project: {message}"))
