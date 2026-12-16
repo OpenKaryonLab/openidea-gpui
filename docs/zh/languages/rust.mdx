@@ -67,6 +67,10 @@ OpenIDEA 读取 `Cargo.toml`（以及 `[workspace]` 的成员），自动识别�
 
 **使用覆盖率运行** 对 `cargo test`、`cargo run` 和 `cargo nextest` 配置使用 `cargo llvm-cov`。缺少时 IDE 会给出 `cargo install cargo-llvm-cov` 命令（还需要 rustup 组件 `llvm-tools-preview`）。见[覆盖率](/zh/guide/coverage)。
 
+### Cargo 之外的文件
+
+如果某个 `.rs` 文件上层的任何文件夹里都没有带 `[package]` 的 `Cargo.toml`，它会单独运行：不会生成 Cargo 项目，源文件旁也不会写入任何内容。`fn main` 左侧栏有图标，项目树的右键菜单也可以运行；只含测试的文件用 `rustc --test` 整体运行，单个测试和 `mod tests` 按名称运行。配置类型为 **Rust Single File**：源文件、编译器、编译参数（默认 `--edition 2024`）、程序参数，以及是否构建测试。编译器取自 **设置 › 语言 › Rust** 中选择的工具链的 `rustc`，否则取 `PATH` 中的；都没有时不会启动，也不会下载任何内容。二进制带调试信息，生成在运行缓存中各次启动独有的文件夹里，运行或调试会话结束后即删除。编译信息可点击跳转到文件和行。属于 Cargo 包的文件，以及示例、集成测试、基准测试和文档测试，仍由 Cargo 运行。
+
 ## 调试
 
 Rust 调试使用 CodeLLDB。开始调试时如果缺少 CodeLLDB，OpenIDEA 会提示安装，从 GitHub 下载 CodeLLDB 发行版到工具文件夹。cargo 运行 / 测试配置和左侧栏图标都可以调试：CodeLLDB 先用 cargo 构建目标，再启动生成的二进制文件。

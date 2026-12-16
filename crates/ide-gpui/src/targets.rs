@@ -143,15 +143,19 @@ static GROUP: LazyLock<Regex> =
 static BENCH_FUNCTION: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?:(\w+)\s*)?\.\s*bench_function\(\s*"([^"]*)""#).unwrap());
 
-fn rust(text: &str, rel: &str) -> Vec<Target> {
+/// `loose`: no Cargo package owns the file, so it is its own crate root: its `main` runs it and its tests have no
+/// module prefix of a `src/` folder.
+fn rust(text: &str, rel: &str, loose: bool) -> Vec<Target> {
     let mut out = Vec::new();
-    let binary = rel.ends_with("src/main.rs")
+    let binary = loose
+        || rel.ends_with("src/main.rs")
         || rel.contains("src/bin/")
         || rel.starts_with("examples/")
         || rel.contains("/examples/");
     let prefix: Vec<String> = rel
         .strip_prefix("src/")
         .or_else(|| rel.split_once("/src/").map(|(_, r)| r))
+        .filter(|_| !loose)
         .and_then(|r| r.strip_suffix(".rs"))
         .map(|r| r.split('/').map(str::to_owned).collect::<Vec<_>>())
         .filter(|p| !(p.len() == 1 && (p[0] == "lib" || p[0] == "main")) && p[0] != "bin")
@@ -1190,6 +1194,46 @@ pub fn single_file_config(file: &Path, rel: &str) -> Option<RunConfig> {
     Some(ty.apply(config, params.iter().map(|(k, v)| ((*k).to_owned(), v.clone())).collect()))
 }
 
+/// The configuration that runs a Rust file no Cargo package owns: `rustc` compiles it into the run cache by a before
+/// launch step (with the test harness for `test`), then the binary runs with `args`; Debug launches the same binary.
+pub fn rustc_config(file: &Path, id: String, name: String, test: bool, args: &[String]) -> Option<RunConfig> {
+    let ty = crate::runtypes::type_for("rustc")?;
+    let mut params = ty.new_params();
+    params.insert("file".into(), file.to_string_lossy().into_owned());
+    params.insert("programArgs".into(), crate::run::join_args(args));
+    if test {
+        params.insert("test".into(), "true".into());
+    }
+    let config = RunConfig {
+        id,
+        name,
+        kind: "rustc".into(),
+        command: String::new(),
+        args: Vec::new(),
+        cwd: Some(file.parent()?.to_path_buf().into()),
+        env: Default::default(),
+        detected: false,
+        is_test: test,
+        debug_adapter: Some("codelldb".into()),
+        allow_parallel: false,
+        extras: Default::default(),
+    };
+    Some(ty.apply(config, params))
+}
+
+/// What a play icon of a loose Rust file runs; nothing for a doctest or benchmark, which only Cargo runs.
+fn loose_config(target: &Target, file: &Path, rel: &str) -> Option<RunConfig> {
+    let (test, args) = match target.kind {
+        Kind::Main => (false, Vec::new()),
+        Kind::Test => (true, vec![target.path.join("::"), "--exact".to_owned()]),
+        Kind::Suite if target.path.is_empty() => (true, Vec::new()),
+        Kind::Suite => (true, vec![target.path.join("::") + "::"]),
+        _ => return None,
+    };
+    let id = format!("gutter:{rel}:{}", target.name);
+    rustc_config(file, id, format!("{} {}", if test { "Test" } else { "Run" }, target.name), test, &args)
+}
+
 fn is_package_json(rel: &str) -> bool {
     rel.rsplit(['/', '\\']).next() == Some("package.json")
 }
@@ -1315,6 +1359,41 @@ fn slashes(rel: &str) -> std::borrow::Cow<'_, str> {
     if rel.contains('\\') { rel.replace('\\', "/").into() } else { rel.into() }
 }
 
+/// [`find`] for the file at `file`: a Rust file no Cargo package owns runs on its own, so it has a `main` target and
+/// tests without a module prefix, and no doctests or benchmarks (only Cargo runs those).
+pub fn find_at(file: &Path, rel: &str, text: &str) -> Vec<Target> {
+    find_as(rel, text, file.extension().is_some_and(|e| e == "rs") && is_loose(file))
+}
+
+/// [`find_at`] where `loose` (from [`is_loose`], which reads the disk) is already known.
+pub fn find_as(rel: &str, text: &str, loose: bool) -> Vec<Target> {
+    if loose && text.len() <= MAX_SCAN {
+        let mut found = rust(text, &slashes(rel), true);
+        found.retain(|t| !matches!(t.kind, Kind::Bench | Kind::Doctest));
+        return found;
+    }
+    find(rel, text)
+}
+
+/// Whether `file` is an existing Rust file that no Cargo package owns: none of the folders above it, up to the root
+/// of the disk, has a `Cargo.toml` with a `[package]`. A manifest that cannot be read or parsed counts as a package
+/// (Cargo keeps the file), a virtual workspace's does not.
+pub fn is_loose(file: &Path) -> bool {
+    file.is_file()
+        && file.ancestors().skip(1).all(|dir| match std::fs::read_to_string(dir.join("Cargo.toml")) {
+            Ok(text) => toml::from_str::<toml::Value>(&text).is_ok_and(|m| m.get("package").is_none()),
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        })
+}
+
+/// The target that runs a loose file's tests as a whole (a Suite with no path), for a file with tests and no `main`.
+pub fn loose_whole(found: &[Target], file: &Path, loose: bool) -> Option<Target> {
+    let tests = found.iter().any(|t| t.kind == Kind::Test);
+    let main = found.iter().any(|t| t.kind == Kind::Main);
+    let name = file.file_name()?.to_string_lossy().into_owned();
+    (tests && !main && loose).then_some(Target { row: 0, kind: Kind::Suite, name, path: Vec::new() })
+}
+
 /// The targets of `text`, a file at `rel` (relative to the project); empty for languages without any.
 pub fn find(rel: &str, text: &str) -> Vec<Target> {
     if text.len() > MAX_SCAN {
@@ -1334,7 +1413,7 @@ pub fn find(rel: &str, text: &str) -> Vec<Target> {
         return compose(rel, text);
     }
     match Path::new(rel).extension().and_then(|e| e.to_str()) {
-        Some("rs") => rust(text, rel),
+        Some("rs") => rust(text, rel, false),
         Some("go") => go(text, rel),
         Some("py") => crate::python::targets(text),
         Some("js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts")
@@ -2133,6 +2212,7 @@ pub fn config_in(target: &Target, file: &Path, rel: &str, text: Option<&str>) ->
     let mut ruby_root = None::<PathBuf>;
     let (kind, command, args, test, cwd): (&str, &str, Vec<String>, bool, Option<&Path>) =
         match Path::new(rel).extension().map_or(Some(""), |e| e.to_str())? {
+            "rs" if is_loose(file) => return loose_config(target, file, rel),
             "rs" => match target.kind {
                 Kind::Main => {
                     let mut args = vec!["run".to_owned()];
@@ -2746,6 +2826,114 @@ criterion_main!(benches);
         let args = config(&found[0], file, "benches\\speed.rs").unwrap().args;
         assert!(args[0] == "bench" && args.ends_with(&["--bench".to_owned(), "speed".to_owned()]), "{args:?}");
         assert!(find("src\\main.rs", doc).is_empty());
+    }
+
+    fn write(root: &Path, rel: &str, text: &str) -> PathBuf {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    const LOOSE: &str = "fn main() {}\n#[test]\nfn a() {}\nmod tests {\n    #[test]\n    fn b() {}\n}\n\
+        /// ```\n/// f();\n/// ```\npub fn f() {}\ncriterion_main!(benches);\n";
+
+    #[test]
+    fn only_a_file_no_cargo_package_owns_is_loose() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let loose = write(root, "my dir/a.rs", "fn main() {}\n");
+        write(root, "member/Cargo.toml", "[package]\nname = \"m\"\n");
+        let member = write(root, "member/src/lib.rs", "");
+        write(root, "virtual/Cargo.toml", "[workspace]\nmembers = []\n");
+        let under_virtual = write(root, "virtual/b.rs", "");
+        write(root, "broken/Cargo.toml", "[package\nname =");
+        let under_broken = write(root, "broken/c.rs", "");
+        assert!(is_loose(&loose) && is_loose(&under_virtual));
+        assert!(!is_loose(&member) && !is_loose(&under_broken));
+        assert!(!is_loose(&root.join("missing.rs")), "nothing to compile");
+        write(root, "Cargo.toml", "[package]\nname = \"top\"\n");
+        assert!(!is_loose(&loose), "a package above the project owns it too");
+        assert!(!is_loose(&under_virtual));
+    }
+
+    #[test]
+    fn a_loose_rust_file_is_its_own_crate_and_runs_with_rustc() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = write(dir.path(), "my dir/src/x.rs", LOOSE);
+        let rel = "my dir/src/x.rs";
+        let found = find_at(&file, rel, LOOSE);
+        let list = |found: &[Target]| found.iter().map(|t| (t.kind, t.path.join("::"))).collect::<Vec<_>>();
+        assert_eq!(
+            list(&found),
+            [
+                (Kind::Main, String::new()),
+                (Kind::Test, "a".into()),
+                (Kind::Suite, "tests".into()),
+                (Kind::Test, "tests::b".into())
+            ]
+        );
+        assert!(list(&find(rel, LOOSE)).contains(&(Kind::Test, "x::a".into())), "Cargo's paths carry the file");
+
+        let main = config(&found[0], &file, rel).unwrap();
+        let output = crate::runtypes::rustc_output(&file.to_string_lossy(), false);
+        assert_eq!((main.kind.as_str(), main.command.as_str(), main.is_test), ("rustc", output.as_str(), false));
+        assert_eq!(main.cwd.as_ref().map(|c| c.to_path_buf()), file.parent().map(Path::to_path_buf));
+        assert_eq!(main.debug_adapter.as_deref(), Some("codelldb"));
+        let step = &main.extras.before_launch[0];
+        assert_eq!(step.kind, "command");
+        assert!(step.target.contains(" -g --crate-name x --edition 2024 -o "), "{}", step.target);
+        assert!(step.target.contains("my dir/src/x.rs"), "the absolute path: {}", step.target);
+
+        let test = config(&found[3], &file, rel).unwrap();
+        assert_eq!(
+            (test.args.as_slice(), test.is_test),
+            (["tests::b".to_owned(), "--exact".to_owned()].as_slice(), true)
+        );
+        assert_eq!(test.command, crate::runtypes::rustc_output(&file.to_string_lossy(), true));
+        assert!(test.extras.before_launch[0].target.contains(" -g --test "));
+        assert_eq!(config(&found[2], &file, rel).unwrap().args, ["tests::"]);
+
+        let doctest = Target { row: 0, kind: Kind::Doctest, name: "f (line 9)".into(), path: vec!["f".into()] };
+        let bench = Target { row: 0, kind: Kind::Bench, name: "benches".into(), path: Vec::new() };
+        assert!(config(&doctest, &file, rel).is_none() && config(&bench, &file, rel).is_none());
+    }
+
+    #[test]
+    fn a_loose_file_with_only_tests_runs_them_as_a_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = "#[test]\nfn a() {}\n#[test]\nfn b() { panic!(); }\n";
+        let file = write(dir.path(), "t.rs", text);
+        let found = find_at(&file, "t.rs", text);
+        assert!(found.iter().all(|t| t.kind == Kind::Test));
+        let whole = loose_whole(&found, &file, true).unwrap();
+        let c = config(&whole, &file, "t.rs").unwrap();
+        assert_eq!((c.kind.as_str(), c.is_test, c.args.len()), ("rustc", true, 0));
+        assert_eq!(loose_whole(&find_at(&file, "t.rs", "fn main() {}\n#[test]\nfn a() {}\n"), &file, true), None);
+    }
+
+    #[test]
+    fn rust_files_of_a_package_keep_cargo() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(root, "app/Cargo.toml", "[package]\nname = \"app\"\n");
+        write(root, "broken/Cargo.toml", "[package\n");
+        let text = "fn main() {}\n#[test]\nfn a() {}\n/// ```\n/// f();\n/// ```\npub fn f() {}\n";
+        for (rel, kinds) in [
+            ("app/src/main.rs", vec![Kind::Main, Kind::Test]),
+            ("app/src/lib.rs", vec![Kind::Test, Kind::Doctest]),
+            ("app/examples/demo.rs", vec![Kind::Main, Kind::Test]),
+            ("app/tests/it.rs", vec![Kind::Test]),
+            ("broken/src/lib.rs", vec![Kind::Test, Kind::Doctest]),
+        ] {
+            let file = write(root, rel, text);
+            let found = find_at(&file, rel, text);
+            assert_eq!(found.iter().map(|t| t.kind).collect::<Vec<_>>(), kinds, "{rel}");
+            assert_eq!(found, find(rel, text), "{rel}");
+            for t in &found {
+                assert_eq!(config(t, &file, rel).map(|c| c.kind), Some("cargo".to_owned()), "{rel}");
+            }
+        }
     }
 
     #[test]

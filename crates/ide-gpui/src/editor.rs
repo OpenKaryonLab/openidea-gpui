@@ -1536,7 +1536,8 @@ impl DocView {
         let rel = self.rel_path().to_string_lossy().into_owned();
         let state = self.state.read(cx);
         let text = state.text().to_string();
-        let found = crate::targets::find(&rel, &text);
+        let loose = self.decor.marks.is_loose();
+        let found = crate::targets::find_as(&rel, &text, loose);
         let row = state.cursor_position().line;
         let kinds = [crate::targets::Kind::Test, crate::targets::Kind::Suite, crate::targets::Kind::Script];
         let found_at = |kind| found.iter().find(|t| t.kind == kind);
@@ -1544,8 +1545,9 @@ impl DocView {
             .iter()
             .find(|t| t.row == row && kinds.contains(&t.kind))
             .or_else(|| found_at(crate::targets::Kind::Main))
-            .or_else(|| found_at(crate::targets::Kind::Suite))
             .cloned()
+            .or_else(|| crate::targets::loose_whole(&found, &self.path, loose))
+            .or_else(|| found_at(crate::targets::Kind::Suite).cloned())
             .or_else(|| crate::targets::script_in(&rel, &text));
         if target.as_ref().is_some_and(|t| crate::targets::script(&t.name).is_some())
             && let Some(dir) = crate::targets::script_dir(&self.path, &rel)

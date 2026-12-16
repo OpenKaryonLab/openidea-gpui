@@ -67,6 +67,10 @@ A single test runs as `cargo test -- <path> --exact`. Results appear in the test
 
 **Run with Coverage** uses `cargo llvm-cov` for `cargo test`, `cargo run` and `cargo nextest` configurations. If it is missing, the IDE offers `cargo install cargo-llvm-cov` (the `llvm-tools-preview` rustup component is needed too). See [Coverage](/en/guide/coverage).
 
+### Files outside Cargo
+
+A `.rs` file with no `Cargo.toml` that has a `[package]` in any folder above it runs on its own, with no Cargo project and nothing written beside it. Its `fn main` gets a gutter icon, and so does the file's context menu in the project tree; a file with only tests runs as a whole with `rustc --test`, and its single tests and `mod tests` run by name. The configuration is **Rust Single File**: source file, compiler, compiler flags (`--edition 2024` by default), program arguments and whether to build the tests. The compiler is the `rustc` of the toolchain chosen in **Settings › Languages › Rust**, else the one on `PATH`; with none, nothing starts and nothing is downloaded. The binary is built with debug information into a folder of its own in the run cache, which is deleted when the run or the debug session ends. Compiler messages link to the file and line. Files of a Cargo package, its examples, integration tests, benchmarks and doctests keep running with Cargo.
+
 ## Debugging
 
 Rust debugging uses CodeLLDB. If it is missing when you start a debug session, OpenIDEA offers to install it; it downloads the CodeLLDB release from GitHub into its tools folder. The cargo run and test configurations and the gutter icons can be debugged: CodeLLDB builds the target with cargo and starts the resulting binary.
