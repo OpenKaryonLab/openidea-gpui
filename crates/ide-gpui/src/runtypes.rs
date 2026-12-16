@@ -1734,13 +1734,8 @@ fn cmd_path(w: &str) -> String {
 
 /// An argument of a program cmd starts: quoted as the program's C runtime reads it back (the backslashes before a
 /// quote and at the end of the word doubled), then with cmd's own characters escaped, so that cmd hands it on as it
-/// is and no `&`, `|` or `>` in it starts another command.
-fn cmd_arg(w: &str) -> String {
-    cmd_word(w, true)
-}
-
-/// [`cmd_arg`]; `strict` also quotes a word with a character of cmd's own and no blank: a batch file (`kotlinc.bat`)
-/// reads its arguments again.
+/// is and no `&`, `|` or `>` in it starts another command. `strict` also quotes a word with a character of cmd's own
+/// and no blank: a batch file (`kotlinc.bat`) reads its arguments again.
 fn cmd_word(w: &str, strict: bool) -> String {
     let special = |c: char| c.is_whitespace() || (if strict { "\"&|<>^()%!,;" } else { "\"" }).contains(c);
     let quoted = if !w.is_empty() && !w.contains(special) {
@@ -2341,7 +2336,7 @@ mod tests {
         }
         assert_eq!(sh_arg("-O2", true), "-O2");
         assert_eq!(sh_arg("~/bin/kotlinc", true), "~/bin/kotlinc");
-        assert!(cmd_arg("R&D").starts_with("^\""));
+        assert!(cmd_word("R&D", true).starts_with("^\""));
     }
 
     #[test]
@@ -2534,7 +2529,7 @@ mod tests {
         assert!(!kept.exists());
     }
 
-    /// What cmd and then the program's C runtime make of the arguments of a line: the words cmd_arg quoted come
+    /// What cmd and then the program's C runtime make of the arguments of a line: the words cmd_word quoted come
     /// back as they were, and nothing in them ends the command.
     #[test]
     fn cmd_arguments_reach_the_program_as_they_were() {
@@ -2601,9 +2596,9 @@ mod tests {
             "",
             "plain",
         ];
-        let line = words.iter().map(|w| cmd_arg(w)).collect::<Vec<_>>().join(" ");
+        let line = words.iter().map(|w| cmd_word(w, true)).collect::<Vec<_>>().join(" ");
         assert_eq!(crt_words(&after_cmd(&line)), words, "{line}");
-        assert_eq!(cmd_arg(r"-IC:\my inc\"), r#"^"-IC:\my inc\\^""#);
+        assert_eq!(cmd_word(r"-IC:\my inc\", true), r#"^"-IC:\my inc\\^""#);
     }
 
     #[test]
