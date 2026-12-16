@@ -50,6 +50,9 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+/// Pause in typing after which a Rust file is saved for the external linter (Run external linter on the fly).
+const IDLE_SAVE: Duration = Duration::from_millis(1000);
+
 pub enum DocEvent {
     ShowDiff(PathBuf),
     /// The sources of a library class were found: open them at `Pos` and close the class tab (`from`).
@@ -275,6 +278,10 @@ pub struct DocView {
     save_wanted: bool,
     /// The wanted save is automatic: it does not overwrite a file that changed on disk.
     save_auto: bool,
+    /// The wanted automatic save is the idle one: it skips the actions on save so the text stays as typed.
+    save_idle: bool,
+    /// Runs the idle save of a Rust file; a new edit or an explicit save drops it.
+    idle_task: Option<Task<()>>,
     saving: bool,
     reload_wanted: bool,
     /// Backend events that arrived while an input method was composing, in order.
@@ -558,6 +565,8 @@ impl DocView {
             siblings: Vec::new(),
             save_wanted: false,
             save_auto: false,
+            save_idle: false,
+            idle_task: None,
             saving: false,
             reload_wanted: false,
             held: Vec::new(),
@@ -1919,11 +1928,13 @@ impl DocView {
     }
 
     pub fn save(&mut self, cx: &mut Context<Self>) {
+        self.idle_task = None;
         if let Some(owner) = self.owner.as_ref().and_then(|o| o.upgrade()) {
             return owner.update(cx, |v, cx| v.save(cx));
         }
         self.save_wanted = true;
         self.save_auto = false;
+        self.save_idle = false;
         self.sync.retry();
         self.pump(cx);
     }
@@ -1935,6 +1946,50 @@ impl DocView {
             return owner.update(cx, |v, cx| v.autosave(cx));
         }
         self.save_auto = !self.save_wanted || self.save_auto;
+        self.save_wanted = true;
+        self.save_idle = false;
+        self.sync.retry();
+        self.pump(cx);
+    }
+
+    /// Run external linter on the fly: (re)starts the pause after which a Rust file is saved, when the project
+    /// asks for it. Nothing runs with the option off.
+    fn schedule_idle_save(&mut self, cx: &mut Context<Self>) {
+        let on = self.path.extension().is_some_and(|e| e == "rs") && self.idle_save_wanted();
+        self.idle_task = on.then(|| {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(IDLE_SAVE).await;
+                this.update(cx, |this, cx| this.idle_save(cx)).ok();
+            })
+        });
+    }
+
+    fn idle_save_wanted(&self) -> bool {
+        self.backend.host.project(&self.backend.window).is_ok_and(|p| {
+            p.settings.read_effective(|s| s.languages.rust.check_on_save && s.languages.rust.check_on_the_fly)
+        })
+    }
+
+    /// Saves this document alone, as an automatic save without the actions on save, when nothing else has
+    /// already written or is about to write this text.
+    fn idle_save(&mut self, cx: &mut Context<Self>) {
+        if let Some(owner) = self.owner.as_ref().and_then(|o| o.upgrade()) {
+            return owner.update(cx, |v, cx| v.idle_save(cx));
+        }
+        let trusted = self.backend.host.project(&self.backend.window).is_ok_and(|p| p.is_trusted());
+        if !trusted
+            || self.read_only
+            || self.gone
+            || self.conflict.is_some()
+            || self.save_wanted
+            || self.saving
+            || !self.idle_save_wanted()
+            || !self.is_dirty()
+        {
+            return;
+        }
+        self.save_auto = true;
+        self.save_idle = true;
         self.save_wanted = true;
         self.sync.retry();
         self.pump(cx);
@@ -2113,6 +2168,7 @@ impl DocView {
         crate::importpaste::edited(self, cx);
         crate::depupdates::schedule(self, false, cx);
         let mut last = None;
+        let mut typed_here = false;
         let mut pasted_cr = false;
         let breakpoints = self.breakpoints.clone();
         let bookmarks = self.bookmarks.clone();
@@ -2194,6 +2250,7 @@ impl DocView {
                 typed = Some((edit.start_byte, deleted, insert.to_string()));
             }
             if self.sync.local_edit(edit.start_byte, edit.old_end_byte, &insert) {
+                typed_here = true;
                 if self.host_undo {
                     self.state.update(cx, |s, _| s.clear_history());
                 } else {
@@ -2258,6 +2315,9 @@ impl DocView {
         }
         decor::edited(self, cx);
         self.recovery_touch(cx);
+        if typed_here {
+            self.schedule_idle_save(cx);
+        }
         self.pump(cx);
         self.release_held(window, cx);
         cx.notify();
@@ -3148,7 +3208,11 @@ impl DocView {
                     (SaveStep::Source("source.fixAll", 1), cleanup),
                     (SaveStep::Reformat, settings.editor.format_on_save),
                 ];
-                wanted.into_iter().filter(|(_, on)| *on && !self.read_only).map(|(step, _)| step).collect()
+                wanted
+                    .into_iter()
+                    .filter(|(_, on)| *on && !self.read_only && !self.save_idle)
+                    .map(|(step, _)| step)
+                    .collect()
             });
             if !steps.is_empty() {
                 let step = steps.remove(0);

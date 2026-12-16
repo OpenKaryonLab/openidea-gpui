@@ -40,6 +40,9 @@ pub(super) fn pages() -> Vec<PageSpec> {
                     ),
                     Opt::toggle("languages.rust.checkOnSave", "Run external linter on save")
                         .hint("rust-analyzer runs the tool after each save and reports its diagnostics."),
+                    Opt::toggle("languages.rust.checkOnTheFly", "Run external linter on the fly").hint(
+                        "Saves the edited Rust file a moment after you stop typing, without formatting it, so the tool checks the code as you edit it. Needs \"Run external linter on save\".",
+                    ),
                 ],
             ))
             .section(Section::new(

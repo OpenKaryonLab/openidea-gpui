@@ -1983,6 +1983,9 @@ pub struct RustSettings {
     pub stdlib: String,
     /// Run the external linter on save (rust-analyzer `checkOnSave`).
     pub check_on_save: bool,
+    /// Save the open Rust file a moment after typing stops, without the actions on save, so the external linter
+    /// runs on the edited text; needs `check_on_save`.
+    pub check_on_the_fly: bool,
     /// `check` | `clippy` (rust-analyzer `check.command`).
     pub check_command: String,
     /// Extra arguments for the external linter (rust-analyzer `check.extraArgs`), space-separated.
@@ -2007,6 +2010,7 @@ impl Default for RustSettings {
             toolchain: String::new(),
             stdlib: String::new(),
             check_on_save: true,
+            check_on_the_fly: false,
             check_command: "check".into(),
             check_args: String::new(),
             rustfmt_args: String::new(),
