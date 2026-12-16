@@ -161,10 +161,7 @@ fn menu_rows(rig: &mut Rig, name: &str, tabs: usize) -> usize {
         let selector: &'static str = Box::leak(format!("editor-menu-{i}").into_boxed_str());
         rig.cx.debug_bounds(selector).is_some()
     };
-    let mut rows = 0;
-    while shown(rig, rows) {
-        rows += 1;
-    }
+    let rows = (0..80).filter(|i| shown(rig, *i)).count();
     rig.cx.simulate_keystrokes("escape");
     rig.cx.run_until_parked();
     rows
