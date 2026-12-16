@@ -338,10 +338,11 @@ impl CargoPanel {
                         Load::Failed(e.message)
                     }
                 };
-                if std::mem::take(&mut this.publish_when_loaded) && matches!(this.load, Load::Loaded(_)) {
-                    if !this.show_publish_order(cx) {
-                        cx.emit(CargoEvent::SelectMember);
-                    }
+                if std::mem::take(&mut this.publish_when_loaded)
+                    && matches!(this.load, Load::Loaded(_))
+                    && !this.show_publish_order(cx)
+                {
+                    cx.emit(CargoEvent::SelectMember);
                 }
                 cx.notify();
             })
