@@ -189,8 +189,10 @@ pub struct Git {
     pub output: String,
     refreshing: bool,
     lists_edits: u64,
-    /// A failed Cherry-pick or Revert waits for the refresh that brings its changes: the list name and the paths changed before it.
-    pending_list: Option<(String, Vec<String>)>,
+    /// The newest edit of `lists` that is written to disk; a refresh that read the file before that must not replace them.
+    lists_saved: u64,
+    /// The list (id, name) a stopped Cherry-pick or Revert created; it goes away with the operation's changes.
+    auto_list: Option<(String, String)>,
     again: bool,
     /// The refresh that waits for files changed outside the editor to settle.
     files_changed: Option<Task<()>>,
@@ -234,7 +236,8 @@ impl Git {
         });
         Self {
             files_changed: None,
-            pending_list: None,
+            lists_saved: 0,
+            auto_list: None,
             workspace,
             backend,
             key: None,
@@ -294,7 +297,7 @@ impl Git {
             return;
         }
         self.key = key;
-        self.pending_list = None;
+        self.auto_list = None;
         self.repo = RepoState::Unknown;
         self.changes.clear();
         self.lists = ChangelistState::initial();
@@ -376,7 +379,8 @@ impl Git {
         }
         self.refreshing = true;
         let edits = self.lists_edits;
-        let listing = self.pending_list.take();
+        let saved = self.lists_saved == edits;
+        let auto = self.auto_list.clone();
         let task = self.backend.call(cx, |host, w| async move {
             let status = ops::vcs::vcs_status(&host, &w).await?;
             let info = vcs::vcs_branch_info(&host, &w, None).await?;
@@ -403,11 +407,11 @@ impl Git {
                             Err(e) => this.shelf_error = Some(e.message),
                         }
                         this.branches_version += 1;
-                        if edits == this.lists_edits {
+                        if saved && edits == this.lists_edits {
                             this.lists = lists;
                         }
-                        if let Some((name, before)) = listing {
-                            this.list_new_changes(&name, &before, cx);
+                        if let Some(auto) = auto {
+                            this.drop_auto_list(&auto, cx);
                         }
                         this.reload_diff(cx);
                         this.sync_merge(cx);
@@ -822,38 +826,62 @@ impl Git {
         }
         edit(&mut self.lists);
         self.lists_edits += 1;
+        let edit_no = self.lists_edits;
         let state = self.lists.clone();
         let task =
             self.backend.call_trusted(cx, move |host, w| async move { vcs::vcs_changelists_save(&host, &w, state) });
         cx.spawn(async move |this, cx| {
-            if let Err(e) = task.await {
-                this.update(cx, |this, cx| this.fail(e.message, cx)).ok();
-            }
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                this.lists_saved = this.lists_saved.max(edit_no);
+                if let Err(e) = result {
+                    this.fail(e.message, cx);
+                }
+            })
+            .ok();
         })
         .detach();
         cx.notify();
     }
 
-    /// After an operation that stopped on the way, moves the changes that are not in `before` into the list `name`, which is added unless it exists.
-    fn list_new_changes(&mut self, name: &str, before: &[String], cx: &mut Context<Self>) {
-        if !matches!(self.info.as_ref().and_then(|i| i.operation.as_deref()), Some("cherry-pick" | "revert")) {
-            return;
-        }
-        let new: Vec<String> =
-            self.changes.iter().map(|c| c.rel_path.clone()).filter(|rel| !before.contains(rel)).collect();
-        if new.is_empty() {
-            return;
-        }
+    /// Puts `paths` into the list `name`, adding it unless it exists; only a list added here is remembered for removal.
+    fn list_paths(&mut self, name: &str, paths: &[String], cx: &mut Context<Self>) {
+        let mut created = None;
         self.edit_lists(
             |state| {
                 let id = match state.lists.iter().find(|l| l.name == name) {
                     Some(list) => list.id.clone(),
-                    None => add_list(state, name),
+                    None => {
+                        let id = add_list(state, name);
+                        created = Some(id.clone());
+                        id
+                    }
                 };
-                move_files(state, &new, &id);
+                move_files(state, paths, &id);
             },
             cx,
         );
+        if let Some(id) = created {
+            self.auto_list = Some((id, name.to_owned()));
+        }
+    }
+
+    /// Removes the automatic list once no Cherry-pick or Revert is in progress and none of its files is changed;
+    /// a list the user made active, renamed or filled with files that are still changed stays.
+    fn drop_auto_list(&mut self, auto: &(String, String), cx: &mut Context<Self>) {
+        if self.auto_list.as_ref() != Some(auto) || stopped_operation(self.info.as_ref()) {
+            return;
+        }
+        let (id, name) = auto;
+        let kept =
+            self.lists.lists.iter().find(|l| &l.id == id).is_some_and(|l| &l.name == name) && self.lists.active != *id;
+        if kept && self.changes.iter().any(|c| list_of(&self.lists, &c.rel_path) == id) {
+            return;
+        }
+        self.auto_list = None;
+        if kept {
+            self.edit_lists(|state| _ = remove_list(state, id), cx);
+        }
     }
 
     /// Keep unsaved buffers in memory for a context switch. Other Git operations retain
@@ -1783,6 +1811,11 @@ pub struct CommitRequest {
     pub include: Option<Vec<PathBuf>>,
     /// Push once the commit is made.
     pub push: bool,
+}
+
+/// A Cherry-pick or Revert is waiting for its conflicts or its commit.
+fn stopped_operation(info: Option<&BranchInfo>) -> bool {
+    info.is_some_and(|i| matches!(i.operation.as_deref(), Some("cherry-pick" | "revert")))
 }
 
 /// The change list a file belongs to: its own, or the active one.

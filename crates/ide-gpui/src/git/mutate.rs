@@ -114,7 +114,7 @@ impl Git {
         self.run_listing(label, op, notice, None, cx);
     }
 
-    /// Runs `op`; with `list` and Create changelists automatically on, a failure puts the changes it left into that list.
+    /// Runs `op`; with `list` and Create changelists automatically on, an operation that stops on conflicts puts the changes it left into that list.
     fn run_listing(
         &mut self,
         label: &str,
@@ -128,21 +128,42 @@ impl Git {
         }
         let list = list.filter(|_| self.backend.effective().vcs.create_changelists_automatically);
         let listing = list.is_some();
+        let key = self.key.clone();
         let task = self.backend.call_trusted(cx, move |host, w| async move {
-            let before = if listing {
-                let status = ide_host::ops::vcs::vcs_status(&host, &w).await?;
-                status.into_iter().map(|c| c.rel_path).collect::<Vec<_>>()
+            let paths =
+                |status: Vec<ide_vcs::FileStatus>| status.into_iter().map(|c| (c.rel_path, c.staged, c.unstaged));
+            let before: Vec<String> = if listing {
+                ide_host::ops::vcs::vcs_status(&host, &w).await?.into_iter().map(|c| c.rel_path).collect()
             } else {
                 Vec::new()
             };
             let sink = Channel::new(|_: String| {});
             let done = vcs::vcs_operation(&host, &w, None, RequestId::next(), op, sink).await.map(|_| ());
-            Ok((done, before))
+            let mut new = Vec::new();
+            if listing && done.is_err() {
+                let info = vcs::vcs_branch_info(&host, &w, None).await?;
+                if super::stopped_operation(Some(&info)) {
+                    let now = paths(ide_host::ops::vcs::vcs_status(&host, &w).await?);
+                    // shortcut: paths are relative to their repository, as in the changelist model, so equal
+                    // paths in two repositories of one project count as one; upgrade with per-root lists
+                    let fresh: Vec<_> = now.filter(|(rel, ..)| !before.contains(rel)).collect();
+                    let conflicted = |k: &Option<ide_vcs::ChangeKind>| *k == Some(ide_vcs::ChangeKind::Conflicted);
+                    if fresh.iter().any(|(_, s, u)| conflicted(s) || conflicted(u)) {
+                        new = fresh.into_iter().map(|(rel, ..)| rel).collect();
+                    }
+                }
+            }
+            Ok((done, new))
         });
         let task = cx.spawn(async move |this, cx| {
-            let (done, before) = task.await?;
-            if let (Err(_), Some(name)) = (&done, list) {
-                this.update(cx, |this, _| this.pending_list = Some((name, before))).ok();
+            let (done, new) = task.await?;
+            if let (Some(name), false) = (list, new.is_empty()) {
+                this.update(cx, |this, cx| {
+                    if this.key == key {
+                        this.list_paths(&name, &new, cx);
+                    }
+                })
+                .ok();
             }
             done
         });

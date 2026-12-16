@@ -1,4 +1,5 @@
 {
+  "A Cherry-pick or Revert from the Git log that stops on conflicts puts the changes it leaves into a changelist named after the commit (the operation's name for several commits). A list of that name is reused; a new one goes away once its changes are committed or reverted.": "Cherry-pick или Revert из журнала Git, остановленные конфликтами, помещают оставшиеся изменения в список с названием коммита (для нескольких коммитов — с названием операции). Список с таким названием используется повторно; новый удаляется, когда его изменения закоммичены или отменены.",
   "Add": "Добавить",
   "Add Missing Imports": "Добавить недостающие импорты",
   "Add Selection for Next Occurrence": "Выделить следующее совпадение",
@@ -42,7 +43,6 @@
   "Checking for updates": "Проверка обновлений",
   "Checks GitHub only on request. Updates are installed manually.": "Проверка на GitHub только по запросу. Обновления устанавливаются вручную.",
   "Changelists": "Списки изменений",
-  "Cherry-pick and Revert from the Git log put the changes they leave in conflict into a new changelist named after the commit.": "Cherry-pick и Revert из журнала Git помещают изменения, оставшиеся после конфликта, в новый список с названием коммита.",
   "Choose Flutter Device": "Выбрать устройство Flutter",
   "Choose a new file name. The existing file was left unchanged.": "Выберите новое имя. Существующий файл не изменён.",
   "Choose a valid OpenIDEA settings file up to 8 MiB.": "Выберите файл настроек OpenIDEA объёмом до 8 МиБ.",
