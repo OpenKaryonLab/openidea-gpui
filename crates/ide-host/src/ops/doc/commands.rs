@@ -2,7 +2,7 @@ use crate::Host;
 use crate::ops::blocking;
 use crate::project::Project;
 use ide_command::command;
-use ide_core::{DocId, IdeEvent, IdeResult, OutlineItem, Range, TextEdit};
+use ide_core::{DocId, IdeEvent, IdeResult, OutlineItem, Range, Rearrangement, TextEdit};
 use ide_language::{FoldRange, SyntaxHighlights};
 use ide_text::LineEnding;
 use ide_workspace::settings::SettingsScope;
@@ -245,17 +245,20 @@ pub async fn doc_python_facts(host: &Host, window: &str, doc: DocId) -> IdeResul
     blocking(move || Ok(syntax.python_facts(&snap.language, &snap.text))).await
 }
 
-/// Rearrange Code: the edits that put the document's class members in arrangement order (Python
-/// for now); none when they already are or the language has no arrangement.
+/// Rearrange Code: the edits that put the document's class members in arrangement order (Python,
+/// TypeScript and JavaScript); none when they already are or the language has no arrangement. `moves` are
+/// the line runs the edits move, so carets inside them can follow.
 #[command(trust = always)]
-pub async fn doc_rearrange(host: &Host, window: &str, doc: DocId) -> IdeResult<Vec<TextEdit>> {
+pub async fn doc_rearrange(host: &Host, window: &str, doc: DocId) -> IdeResult<Rearrangement> {
     let project = host.project(window)?;
     let syntax = host.syntax();
     let snap = project.documents.text_snapshot(doc)?;
     blocking(move || {
-        let Some(rearranged) = syntax.rearranged(&snap.language, &snap.text) else { return Ok(Vec::new()) };
+        let Some((rearranged, moves)) = syntax.rearranged_with_moves(&snap.language, &snap.text) else {
+            return Ok(Rearrangement::default());
+        };
         let text = ide_text::Document::new(&snap.text);
-        Ok(text
+        let edits = text
             .diff(&rearranged)
             .changes
             .into_iter()
@@ -263,7 +266,8 @@ pub async fn doc_rearrange(host: &Host, window: &str, doc: DocId) -> IdeResult<V
                 range: Range::new(text.offset_to_pos(c.from), text.offset_to_pos(c.to)),
                 new_text: c.insert,
             })
-            .collect())
+            .collect();
+        Ok(Rearrangement { edits, moves })
     })
     .await
 }

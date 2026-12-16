@@ -550,6 +550,7 @@ pub fn keymap_actions() -> Vec<KeymapAction> {
         a::<CompareWithClipboard>("Edit", "compare.withClipboard", "Compare with Clipboard"),
         a::<ReformatWithPrettier>("Code", "code.reformatWithPrettier", "Reformat with Prettier"),
         a::<OptimizeImports>("Code", "code.optimizeImports", "Optimize Imports"),
+        a::<RearrangeCode>("Code", "code.rearrange", "Rearrange Code"),
         a::<GenerateCode>("Code", "code.generate", "Generate\u{2026}"),
         a::<ConvertJavaToKotlin>("Code", "code.convertJavaToKotlin", "Convert Java File to Kotlin File"),
         a::<crate::templates::InsertLiveTemplate>("Code", "code.insertLiveTemplate", "Insert Live Template\u{2026}"),

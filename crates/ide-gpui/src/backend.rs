@@ -101,7 +101,7 @@ pub enum BackendEvent {
     /// The edits an action on save (Optimize Imports, Reformat Code) makes before the file is written.
     SaveEdits {
         doc: DocId,
-        result: IdeResult<Vec<ide_core::TextEdit>>,
+        result: IdeResult<ide_core::Rearrangement>,
     },
     /// The host undid (or redid) the refactoring `id` over all its files.
     Refactored {

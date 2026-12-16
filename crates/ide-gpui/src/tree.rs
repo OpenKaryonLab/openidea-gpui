@@ -90,6 +90,7 @@ pub mod cmd {
     pub const FILE_DETAILS: usize = 32;
     pub const REFORMAT: usize = 33;
     pub const OPTIMIZE_IMPORTS: usize = 34;
+    pub const REARRANGE: usize = 60;
     pub const SAFE_DELETE: usize = 35;
     pub const ASSOCIATED_APP: usize = 36;
     pub const GIT_HISTORY: usize = 37;
@@ -239,7 +240,7 @@ pub enum TreeEvent {
     Peek(PathBuf),
     /// A single click opened the file: it shows in the preview tab.
     Preview(PathBuf),
-    /// Reformat Code or Optimize Imports on a file: it opens, then the editor command runs on it.
+    /// Reformat Code, Optimize Imports or Rearrange Code on a file: it opens, then the editor command runs on it.
     InFile(PathBuf, FileCommand),
     /// Where other files use a file: shown in the Find window.
     Usages(String, Vec<(PathBuf, ide_core::Range)>),
@@ -264,6 +265,13 @@ pub enum TreeEvent {
 pub enum FileCommand {
     Reformat,
     OptimizeImports,
+    Rearrange,
+}
+
+/// Files whose language has a Rearrange Code arrangement.
+fn rearrangeable(path: &Path) -> bool {
+    let ext = path.extension().and_then(|e| e.to_str());
+    matches!(ext, Some("py" | "pyi" | "pyw" | "ts" | "mts" | "cts" | "tsx" | "js" | "mjs" | "cjs" | "jsx"))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2046,6 +2054,7 @@ impl Tree {
             MenuRow::Sep,
             MenuRow::item(REFORMAT, "Reformat Code").hint("\u{2325}\u{2318}L").when(file),
             MenuRow::item(OPTIMIZE_IMPORTS, "Optimize Imports").hint("\u{2303}\u{2325}O").when(file),
+            MenuRow::item(REARRANGE, "Rearrange Code").when(file && sel.first().is_some_and(|p| rearrangeable(p))),
             MenuRow::Sep,
             MenuRow::item(BOOKMARK, if bookmarked { "Remove Bookmark" } else { "Add Bookmark" })
                 .when(!sel.is_empty() && self.bookmarks.is_some()),
@@ -2292,9 +2301,13 @@ impl Tree {
             }
             RENAME => self.rename_selected(window, cx),
             DELETE | SAFE_DELETE => self.delete_selected(window, cx),
-            REFORMAT | OPTIMIZE_IMPORTS => {
+            REFORMAT | OPTIMIZE_IMPORTS | REARRANGE => {
                 if let Some(path) = paths.into_iter().next() {
-                    let which = if command == REFORMAT { FileCommand::Reformat } else { FileCommand::OptimizeImports };
+                    let which = match command {
+                        REFORMAT => FileCommand::Reformat,
+                        REARRANGE => FileCommand::Rearrange,
+                        _ => FileCommand::OptimizeImports,
+                    };
                     cx.emit(TreeEvent::InFile(path, which));
                 }
             }
