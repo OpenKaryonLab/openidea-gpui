@@ -5,7 +5,7 @@
 mod common;
 
 use common::{Rig, rig_fake};
-use gpui_kit::{Entity, Modifiers, TestAppContext};
+use gpui_kit::{Entity, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, TestAppContext};
 use ide_gpui::editor::DocView;
 use ide_gpui::javadlg::{InterfaceCard, IntroduceCard, SignatureCard};
 use ide_lsp::types::{ExtractInterfaceInfo, InterfaceMember, KotlinIntroduceInfo, MethodSignature, SignatureParameter};
@@ -155,6 +155,66 @@ fn the_kotlin_signature_card_reorders_parameters_and_shows_the_declaration(cx: &
     assert_eq!(preview(&mut rig), "fun total(price: Int, qty: Int = 1): Int");
     let order = view.read_with(&rig.cx, |v, cx| v.sig.as_ref().unwrap().signature(cx).unwrap().parameters);
     assert_eq!(order.iter().map(|p| p.original_index).collect::<Vec<_>>(), [0, 1]);
+}
+
+#[gpui_kit::test]
+fn the_reorder_arrows_work_from_the_keyboard_and_keep_the_focus(cx: &mut TestAppContext) {
+    let (mut rig, view) = view(cx);
+    let param = |name: &str, index| SignatureParameter {
+        type_name: "Int".into(),
+        name: name.into(),
+        default_value: String::new(),
+        original_index: index,
+    };
+    let info = MethodSignature {
+        method_identifier: "kotlin".into(),
+        modifier: String::new(),
+        return_type: "Int".into(),
+        method_name: "total".into(),
+        parameters: vec![param("a", 0), param("b", 1), param("c", 2)],
+        exceptions: Vec::new(),
+    };
+    rig.cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.sig = Some(SignatureCard::new(info, 0, window, cx));
+            cx.notify();
+        })
+    });
+    rig.cx.update(|window, _| window.refresh());
+    rig.cx.run_until_parked();
+    let focused = |rig: &mut Rig, row: usize, down: bool| {
+        let handle = view.read_with(&rig.cx, |v, _| {
+            let r = &v.sig.as_ref().unwrap().params[row];
+            if down { r.down.clone() } else { r.up.clone() }
+        });
+        rig.cx.update(|window, _| handle.is_focused(window))
+    };
+    let preview = |rig: &mut Rig| view.read_with(&rig.cx, |v, cx| v.sig.as_ref().unwrap().preview(cx));
+    let press = |rig: &mut Rig, key: &'static str| {
+        let keystroke = Keystroke::parse(key).unwrap();
+        rig.cx.simulate_event(KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        rig.cx.simulate_event(KeyUpEvent { keystroke });
+    };
+    for _ in 0..20 {
+        if focused(&mut rig, 2, false) {
+            break;
+        }
+        rig.cx.simulate_keystrokes("tab");
+    }
+    assert!(focused(&mut rig, 2, false), "Tab from the card's opening focus reaches the last row's Move Up arrow");
+    press(&mut rig, "enter");
+    assert_eq!(preview(&mut rig), "fun total(a: Int, c: Int, b: Int): Int");
+    assert!(focused(&mut rig, 1, false), "the focus follows the parameter");
+    press(&mut rig, "space");
+    assert_eq!(preview(&mut rig), "fun total(c: Int, a: Int, b: Int): Int");
+    assert!(focused(&mut rig, 0, true), "at the top the focus moves to the other arrow");
+    press(&mut rig, "enter");
+    assert_eq!(preview(&mut rig), "fun total(a: Int, c: Int, b: Int): Int");
+    assert!(focused(&mut rig, 1, true));
 }
 
 #[gpui_kit::test]

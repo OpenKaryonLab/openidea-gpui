@@ -40,6 +40,20 @@ fn typing_fills_sections_and_a_command_picks_a_tab(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn find_action_lists_extract_interface_and_extract_superclass(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("a.txt", b"x\n")]);
+    let e = show(&mut rig);
+    rig.cx.simulate_input("/actions extract");
+    rig.cx.run_until_parked();
+    e.read_with(&rig.cx, |e, _| {
+        let labels: Vec<_> = e.entries(Sec::Actions).iter().map(|a| a.label.as_str()).collect();
+        for name in ["Extract Interface", "Extract Superclass"] {
+            assert!(labels.contains(&name), "{labels:?}");
+        }
+    });
+}
+
+#[gpui_kit::test]
 fn a_slash_lists_commands_and_choosing_one_switches_the_tab(cx: &mut TestAppContext) {
     let mut rig = rig_with(cx, &[("needle.txt", b"x\n")]);
     let e = show(&mut rig);
