@@ -3008,7 +3008,7 @@ impl DocView {
             BackendEvent::Ide(IdeEvent::DocDirty { doc, dirty, .. }) if *doc == self.doc => {
                 self.backend_dirty = *dirty;
                 if !dirty {
-                    self.conflict = None;
+                    (self.conflict, self.idle_refused) = (None, false);
                     if !self.saving {
                         self.base = Some(recovery::hash(&self.text(cx)));
                     }
@@ -3063,10 +3063,10 @@ impl DocView {
             }
             BackendEvent::Saved { doc, result } if *doc == self.doc && self.owner.is_none() => {
                 self.saving = false;
-                self.save_idle = false;
+                let idle = std::mem::take(&mut self.save_idle);
                 match result {
                     Ok(()) => {
-                        (self.conflict, self.gone) = (None, false);
+                        (self.conflict, self.gone, self.idle_refused) = (None, false, false);
                         self.base = self.save_base.take().or(self.base);
                         self.ktlint_check(cx);
                         self.check_requirements(cx);
@@ -3081,6 +3081,7 @@ impl DocView {
                     }
                     Err(e) => {
                         self.save_base = None;
+                        self.idle_refused |= idle;
                         cx.emit(DocEvent::SaveFailed(e.message.clone()))
                     }
                 }
@@ -4584,6 +4585,13 @@ impl EditorArea {
     /// Per tab of the active group: the VCS status of its file and whether the file has errors.
     pub fn tab_marks(&self, cx: &App) -> Vec<(Option<ide_vcs::ChangeKind>, bool)> {
         self.cur().tabs.iter().map(|view| self.mark(view, cx)).collect()
+    }
+
+    /// A prompt about unsaved text is about to open: no pause may write it meanwhile.
+    pub fn drop_idle_saves(&mut self, cx: &mut Context<Self>) {
+        for view in self.dirty(cx) {
+            view.update(cx, |v, cx| v.drop_idle_save(cx));
+        }
     }
 
     pub fn dirty(&self, cx: &App) -> Vec<Entity<DocView>> {

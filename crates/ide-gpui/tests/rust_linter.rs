@@ -18,6 +18,13 @@ fn on_path(tool: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(tool).is_file()))
 }
 
+/// The project under its real path, as the language server sees it: the temporary folder is reached through a
+/// link on macOS (/var -> /private/var).
+fn real(project: &std::path::Path) -> std::path::PathBuf {
+    let real = std::fs::canonicalize(project).unwrap();
+    real.to_str().and_then(|p| p.strip_prefix(r"\\?\")).map(std::path::PathBuf::from).unwrap_or(real)
+}
+
 /// The editor's and the status bar's timers run on the test clock.
 fn settle(cx: &mut VisualTestContext) {
     cx.executor().advance_clock(Duration::from_millis(100));
@@ -52,7 +59,7 @@ fn clippy_chosen_with_extra_arguments_reports_its_lint_on_save_and_alt_enter_app
         rust.check_command == "clippy" && rust.check_args == "-- -D clippy::len_zero"
     });
 
-    let path = rig.project().join("src/main.rs");
+    let path = real(&rig.project()).join("src/main.rs");
     rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(path.clone(), None, window, cx)));
     let ws = rig.ws.clone();
     rig.until("the tab", |cx| ws.read_with(cx, |w, cx| w.editors().read(cx).tabs().len() == 1));
@@ -127,7 +134,7 @@ fn on_the_fly(cx: &mut TestAppContext, command: &str, typed: &str, message: &str
         std::fs::write(config.join("settings.toml"), settings).unwrap();
     });
     rig.trust();
-    let path = rig.project().join("src/main.rs");
+    let path = real(&rig.project()).join("src/main.rs");
     rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(path.clone(), None, window, cx)));
     let ws = rig.ws.clone();
     rig.until("the tab", |cx| ws.read_with(cx, |w, cx| w.editors().read(cx).tabs().len() == 1));

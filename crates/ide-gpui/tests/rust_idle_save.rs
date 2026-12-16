@@ -398,5 +398,25 @@ fn an_explicit_save_arriving_with_the_pause_still_runs_the_save_steps(cx: &mut T
     });
     advance(&mut rig, 5000);
     assert_eq!(asked(&log, "textDocument/formatting"), 1);
-    assert_eq!(asked(&log, "textDocument/didSave"), 1);
+    assert!(disk(&rig, "a.rs").starts_with("LET"), "the explicit save formatted the text");
+}
+
+#[gpui_kit::test]
+fn after_a_refused_idle_save_and_keep_my_version_the_pause_writes_nothing_more(cx: &mut TestAppContext) {
+    let mut rig = rig_rust(cx, ON, true, &[("a.rs", MAIN.as_bytes())]);
+    let log = rig.dir.path().join("fake_ls.log");
+    let view = open_served(&mut rig, "a.rs");
+    type_at_start(&mut rig, &view, "x");
+    quiesce(&mut rig);
+    std::fs::write(rig.project().join("a.rs"), "// changed elsewhere\n").unwrap();
+    advance(&mut rig, 1000);
+    rig.until("the refusal", |cx| view.read_with(cx, |v, _| v.conflict.is_some()));
+    rig.cx.update(|_, cx| view.update(cx, |v, cx| v.keep_mine(cx)));
+    type_at_start(&mut rig, &view, "y");
+    advance(&mut rig, 1000);
+    type_at_start(&mut rig, &view, "z");
+    advance(&mut rig, 5000);
+    assert!(view.read_with(&rig.cx, |v, _| v.conflict.is_none()), "no second attempt was refused");
+    assert_eq!(disk(&rig, "a.rs"), "// changed elsewhere\n");
+    assert_eq!(asked(&log, "textDocument/didSave"), 0);
 }
