@@ -3547,6 +3547,7 @@ impl Workspace {
         if dirty == 0 {
             return window.defer(cx, then);
         }
+        self.editors.update(cx, |a, cx| a.drop_idle_saves(cx));
         let (save_editors, discard_editors, then) =
             (self.editors.clone(), self.editors.clone(), std::rc::Rc::new(std::cell::RefCell::new(Some(then))));
         let (skip, run) = (then.clone(), then);
@@ -3596,6 +3597,9 @@ impl Workspace {
             return;
         }
         state.quitting = true;
+        for (_, ws) in &windows {
+            ws.update(cx, |w, cx| w.editors.update(cx, |a, cx| a.drop_idle_saves(cx))).ok();
+        }
         Workspace::ask_next(windows.into_iter().collect(), cx);
     }
 

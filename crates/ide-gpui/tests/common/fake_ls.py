@@ -117,7 +117,7 @@ def handle(req):
         if log:
             open(log.name + ".pid", "w").write(str(os.getpid()))
         reply(req, {"capabilities": {
-            "textDocumentSync": 1,
+            "textDocumentSync": {"openClose": True, "change": 1, "save": True} if os.environ.get("FAKE_LS_SAVE") else 1,
             "inlayHintProvider": True,
             "codeLensProvider": {"resolveProvider": True},
             "completionProvider": {"resolveProvider": True, "triggerCharacters": ["."]},

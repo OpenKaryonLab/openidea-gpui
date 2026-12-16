@@ -2617,6 +2617,45 @@ async fn a_malformed_diagnostic_does_not_drop_the_others() {
     .await;
 }
 
+/// A check that started on text older than the open version (a save, then more typing) answers late: its
+/// diagnostics show, but are not the answer for the current text, so closing the document still drops them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_publication_for_an_older_version_is_not_the_answer_for_the_current_text() {
+    let h = harness(&[("mock", incremental_caps())]);
+    let diag = json!({ "range": {"start":{"line":0,"character":0},"end":{"line":0,"character":1}}, "message": "late" });
+    let mut closed = Vec::new();
+    let docs = [("a.mk", 1), ("b.mk", 2)].map(|(name, published)| (h.open(name, "one"), published));
+    h.wait_status("mock", ServerStatus::Ready).await;
+    for ((doc, path), published) in docs {
+        h.mgr.did_change(doc, 2, &[change(rng(0, 0, 0, 0), " ")], &|| unreachable!());
+        h.launcher
+            .state("mock")
+            .peer()
+            .notify(
+                "textDocument/publishDiagnostics",
+                json!({ "uri": uri_of(&path), "version": published, "diagnostics": [diag] }),
+            )
+            .unwrap();
+        eventually(|| {
+            h.events
+                .lock()
+                .iter()
+                .any(|e| matches!(e, IdeEvent::Diagnostics { path: p, items, .. } if p == &path && items.len() == 1))
+        })
+        .await;
+        h.events.lock().clear();
+        h.mgr.did_close(doc);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let dropped = h
+            .events
+            .lock()
+            .iter()
+            .any(|e| matches!(e, IdeEvent::Diagnostics { path: p, items, .. } if p == &path && items.is_empty()));
+        closed.push(dropped);
+    }
+    assert_eq!(closed, [true, false], "only the older version's answer is dropped with the document");
+}
+
 /// The `initialize` error is the crash report's reason, not "terminated unexpectedly", and
 /// a server that never gets past `initialize` gives up like any other crash loop.
 #[tokio::test(flavor = "multi_thread")]
