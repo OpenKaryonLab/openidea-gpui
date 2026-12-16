@@ -241,8 +241,6 @@ pub struct DocView {
     ),
     pub find: crate::find::Find,
     refactor: Option<Refactor>,
-    /// The host changed the text since the last refactoring event.
-    host_edited: bool,
     host_undo: bool,
     /// F1 or ctrl-J asked for the hover: the diagnostic goes into it (the pointer gets the kit's popover instead).
     pub(crate) key_hover: bool,
@@ -548,7 +546,6 @@ impl DocView {
             format_inputs: (known, info.editorconfig.clone(), detected),
             find,
             refactor: None,
-            host_edited: false,
             host_undo: false,
             key_hover: false,
             plain_tab: false,
@@ -2986,10 +2983,10 @@ impl DocView {
     /// Remembers the refactoring that just changed this file, and follows the host when it undoes or redoes it.
     fn refactoring_event(&mut self, event: &BackendEvent, cx: &mut Context<Self>) {
         match event {
-            BackendEvent::Ide(IdeEvent::WorkspaceEditApplied { id, paths, .. })
+            BackendEvent::Ide(IdeEvent::WorkspaceEditApplied { id, paths, changed, .. })
                 if paths.iter().any(|p| p.0 == self.path) =>
             {
-                let touched = std::mem::take(&mut self.host_edited);
+                let touched = changed.as_ref().is_none_or(|c| c.contains(&self.doc));
                 self.refactor = Some(Refactor {
                     id: *id,
                     hash: recovery::hash(&self.text(cx)),
@@ -3094,7 +3091,6 @@ impl DocView {
                 let quiet = self.quiet.iter().position(|v| v == version).map(|i| self.quiet.remove(i)).is_some();
                 let replaces =
                     self.sync.patch(*base_version, *version, ide_core::ChangeSet { changes: changes.clone() });
-                self.host_edited |= !replaces.is_empty();
                 if quiet && !replaces.is_empty() {
                     // The editor cannot map its steps through a foreign edit, so they would undo at the wrong place.
                     self.state.update(cx, |s, _| s.set_history_paused(true));
@@ -5716,7 +5712,7 @@ impl EditorArea {
 
     /// Edits the host makes while refactoring `id` is undone stay out of the tabs' histories.
     pub fn pause_for(&mut self, id: u32, file_move: bool, cx: &mut Context<Self>) {
-        for tab in self.tabs.clone() {
+        for tab in self.views() {
             tab.update(cx, |v, cx| v.pause_for(id, file_move, cx));
         }
     }
