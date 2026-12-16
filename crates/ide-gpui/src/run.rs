@@ -116,7 +116,7 @@ pub type StopAndroidRun = Box<dyn FnOnce(&mut App)>;
 enum OutputWatch {
     Jvm(futures::channel::mpsc::UnboundedSender<u16>, crate::jvmagent::PortWatch),
     Xcode(xcode_debug::Watch),
-    Delve(crate::godebugtarget::Watch),
+    Delve(Box<crate::godebugtarget::Watch>),
 }
 
 /// What a start carries along: the configurations already launching (a cycle is refused) and who waits for the exit.
@@ -1144,7 +1144,7 @@ impl Run {
             ended.unbounded_send(crate::godebugtarget::Event::Ended(run.last_exit.take())).ok();
         });
         let owner = Rc::new(Cell::new(None));
-        let watch = Some(OutputWatch::Delve(watch));
+        let watch = Some(OutputWatch::Delve(Box::new(watch)));
         self.start_job(
             config,
             Job { watch, done: Some(done), android_serial: Some(owner.clone()), ..Job::default() },
