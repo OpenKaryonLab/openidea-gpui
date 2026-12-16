@@ -53,6 +53,12 @@ fn one_usage_is_unchecked_the_rest_are_replaced_with_their_imports_and_one_undo_
     let state = view.read_with(&rig.cx, |v, _| v.state.clone());
     state.update_in(&mut rig.cx, |s, window, cx| s.focus(window, cx));
 
+    // Text typed before the migration stays undoable after it.
+    rig.cx.simulate_keystrokes("x");
+    rig.cx.run_until_parked();
+    let typed = format!("x{C}");
+    rig.until("the typed text", |cx| active_text(&ws, cx).as_deref() == Some(typed.as_str()));
+
     let scan = ReplaceScan {
         name: "old".into(),
         expression: "fresh(n)".into(),
@@ -76,10 +82,18 @@ fn one_usage_is_unchecked_the_rest_are_replaced_with_their_imports_and_one_undo_
     let done_b = "package app\n\nimport lib.fresh\n\nval d = fresh(3)\n";
     rig.until("the first affected file", |_| std::fs::read_to_string(&a).unwrap() == done_a);
     rig.until("the second file", |_| std::fs::read_to_string(&b).unwrap() == done_b);
+    // The editor has heard of the refactoring and the dialog is gone: now Undo goes to the host.
+    let view = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).expect("the editor");
+    rig.until("the refactoring and the closed dialog", |cx| {
+        cx.debug_bounds("edit-preview").is_none() && view.read_with(cx, |v, _| v.refactoring())
+    });
 
     rig.cx.simulate_keystrokes(common::UNDO);
     rig.until("the undo of the second file", |_| std::fs::read_to_string(&b).unwrap() == B);
     rig.until("the undo of the first file", |_| std::fs::read_to_string(&a).unwrap() == A);
-    // The editor that was active owns the undo and still shows its own text.
-    assert_eq!(active_text(&ws, &rig.cx).as_deref(), Some(C));
+    // The typing is still there, and a second Undo takes it away.
+    rig.until("the host undo to finish", |cx| view.read_with(cx, |v, _| !v.refactoring()));
+    assert_eq!(active_text(&ws, &rig.cx).as_deref(), Some(typed.as_str()));
+    rig.cx.simulate_keystrokes(common::UNDO);
+    rig.until("the typing undone", |cx| active_text(&ws, cx).as_deref() == Some(C));
 }

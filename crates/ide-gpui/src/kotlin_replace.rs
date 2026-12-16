@@ -162,7 +162,16 @@ fn apply(
     let Some(first) = usages.first().map(|u| u.path.0.clone()) else {
         return Task::ready(Err("Check at least one usage".into()));
     };
-    let anchor = me.update(cx, |ws, cx| ws.active_editor(cx).map(|v| v.read(cx).path.clone())).ok().flatten();
+    // Only a writable file of the disk can take part in the edit.
+    let anchor = me
+        .update(cx, |ws, cx| {
+            ws.active_editor(cx).and_then(|v| {
+                let v = v.read(cx);
+                (!v.read_only && v.path.is_file()).then(|| v.path.clone())
+            })
+        })
+        .ok()
+        .flatten();
     let anchored = anchor.is_some();
     let (name, imports) = (scan.name.clone(), scan.imports.clone());
     let task = backend.call(cx, move |host, w| async move {

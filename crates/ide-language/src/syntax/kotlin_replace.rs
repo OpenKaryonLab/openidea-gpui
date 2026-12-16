@@ -57,6 +57,8 @@ pub struct KotlinDeprecated {
     pub kind: DeprecatedKind,
     pub receiver: ReceiverKind,
     pub params: Vec<ReplaceParam>,
+    /// Type parameters of the declaration: they mean nothing at a usage.
+    pub type_params: Vec<String>,
     pub expression: String,
     pub imports: Vec<String>,
 }
@@ -407,6 +409,15 @@ fn read_deprecated(tree: &Tree, text: &str, at: usize) -> Result<KotlinDeprecate
         kind,
         receiver,
         params,
+        type_params: child_kind(decl, "type_parameters")
+            .map(|t| {
+                named_children(t)
+                    .into_iter()
+                    .filter_map(|p| named_children(p).into_iter().find(|i| i.kind() == "identifier"))
+                    .map(|i| text_of(i, text).to_owned())
+                    .collect()
+            })
+            .unwrap_or_default(),
         expression,
         imports,
     })
@@ -608,6 +619,13 @@ fn collect(
     }
 }
 
+fn named_type_param(n: Node, src: &str, params: &[String]) -> Option<String> {
+    if n.kind() == "identifier" && params.iter().any(|p| p == text_of(n, src)) {
+        return Some(text_of(n, src).to_owned());
+    }
+    named_children(n).into_iter().find_map(|c| named_type_param(c, src, params))
+}
+
 fn declared_names(n: Node, src: &str, out: &mut Vec<String>) {
     for c in named_children(n) {
         if c.kind() == "identifier" {
@@ -706,6 +724,9 @@ fn expand(g: &Grammar, dep: &KotlinDeprecated, site: &Site) -> Result<String, St
     if explicit && scan.labeled_this {
         return Err("The expression names a labeled this".into());
     }
+    if let Some(t) = named_type_param(e, src, &dep.type_params) {
+        return Err(format!("The expression names the type parameter '{t}' of the declaration"));
+    }
     let head_node = head(e);
     if let Some(h) = head_node {
         let name = text_of(h, src);
@@ -764,9 +785,15 @@ fn expand(g: &Grammar, dep: &KotlinDeprecated, site: &Site) -> Result<String, St
         let qualified = at.parent().is_some_and(|p| {
             p.kind() == "navigation_expression" && p.named_child(0).is_some_and(|f| f.id() == at.id())
         });
-        let imported = dep.imports.iter().any(|i| i.rsplit('.').next() == Some(name));
+        let imported =
+            dep.receiver == ReceiverKind::Member && dep.imports.iter().any(|i| i.rsplit('.').next() == Some(name));
         if qualified || imported || name.starts_with(|c: char| c.is_uppercase()) {
             return Err("The receiver cannot go before a qualified, imported or capitalised name".into());
+        }
+        let plain = e.kind() == "identifier"
+            || (e.kind() == "call_expression" && e.named_child(0).is_some_and(|f| f.kind() == "identifier"));
+        if *safe && !plain {
+            return Err("A safe call whose expression goes on after the call".into());
         }
         let mut lambda_names = Vec::new();
         collect_lambda_names(e, src, &mut lambda_names);
@@ -887,6 +914,9 @@ fn bind<'t>(g: &Grammar, call: Node<'t>, text: &str, dep: &KotlinDeprecated) -> 
             return Err("A spread argument".into());
         }
         let v = value(g, text_of(a.node, text), false);
+        if v.text.contains(&format!("@{}", dep.name)) {
+            return Err(format!("A lambda argument returns to the label @{}", dep.name));
+        }
         match &a.label {
             Some(l) => {
                 named = true;
@@ -913,7 +943,11 @@ fn bind<'t>(g: &Grammar, call: Node<'t>, text: &str, dep: &KotlinDeprecated) -> 
             return Err("An annotated or labeled lambda".into());
         }
         let last = params.len().checked_sub(1).ok_or("More arguments than parameters")?;
-        put(last, value(g, text_of(*literal, text), true), &mut bound)?;
+        let lambda = value(g, text_of(*literal, text), true);
+        if lambda.text.contains(&format!("@{}", dep.name)) {
+            return Err(format!("A lambda argument returns to the label @{}", dep.name));
+        }
+        put(last, lambda, &mut bound)?;
     }
     let values = params
         .iter()
@@ -1014,7 +1048,7 @@ fn render_usage(
     let up = holder.parent();
     refuse(up, holder)?;
     let call = up.filter(|c| c.kind() == "call_expression" && c.named_child(0).is_some_and(|f| f.id() == holder.id()));
-    let own_declared = declared_names_of(id, root, text);
+    let own_declared = declared_names_of(id, root, text, qualifier.is_none());
     let head_name = dep.expression.trim().split('.').next().unwrap_or_default();
     let own = |why: &str| {
         own_declared.iter().any(|d| d == head_name).then(|| format!("The file declares '{head_name}' itself{why}"))
@@ -1056,7 +1090,11 @@ fn render_usage(
         (DeprecatedKind::Class, None) => {
             let user_type =
                 up.filter(|u| u.kind() == "user_type").ok_or("A use of the class that is not a type or a call")?;
-            if !type_name_ok(g, dep) || (dep.expression.contains('.') && user_type.named_child_count() > 1) {
+            let segments = named_children(user_type).iter().filter(|c| c.kind() == "identifier").count();
+            if !dep.imports.is_empty() && segments > 1 {
+                return Err("A package-qualified type: the import would not apply".into());
+            }
+            if !type_name_ok(g, dep) || (dep.expression.contains('.') && segments > 1) {
                 return Err("The ReplaceWith expression is not a type name".into());
             }
             if let Some(why) = own(", which would win over the replacement") {
@@ -1091,8 +1129,8 @@ fn type_name_ok(g: &Grammar, dep: &KotlinDeprecated) -> bool {
 }
 
 /// Names that would win over the replacement's at the usage: the declarations around it, and the local names, parameters
-/// and properties of the file.
-fn declared_names_of(usage: Node, root: Node, text: &str) -> Vec<String> {
+/// and properties of the file. After a receiver those cannot win.
+fn declared_names_of(usage: Node, root: Node, text: &str, locals: bool) -> Vec<String> {
     let mut out = Vec::new();
     let mut up = usage.parent();
     while let Some(p) = up {
@@ -1103,7 +1141,7 @@ fn declared_names_of(usage: Node, root: Node, text: &str) -> Vec<String> {
         }
         up = p.parent();
     }
-    let mut stack = vec![root];
+    let mut stack = if locals { vec![root] } else { Vec::new() };
     while let Some(n) = stack.pop() {
         if matches!(n.kind(), "variable_declaration" | "parameter" | "class_parameter")
             && let Some(name) = named_children(n).into_iter().find(|c| c.kind() == "identifier")
@@ -1588,6 +1626,26 @@ mod tests {
         assert!(migrate(&template, "fun f() { old(5) }").unwrap_err().contains("template"));
         let sup = member("fresh(n)", "fun old(n: Int) {}");
         assert!(migrate(&sup, "fun f() { super.old(1) }").unwrap_err().contains("super"));
+    }
+
+    #[test]
+    fn plain_member_and_extension_migrations_work_and_risky_ones_are_reviewed() {
+        let title = member("title", "val old: Int\n        get() = 1");
+        assert_eq!(
+            migrate(&title, "fun f() { val title = page.old }").unwrap(),
+            "fun f() { val title = page.title }"
+        );
+        let ext = "@Deprecated(\"m\", ReplaceWith(\"fresh(n)\", \"lib.fresh\"))\nfun String.old(n: Int) {}\n";
+        assert_eq!(migrate(ext, "fun f() { \"a\".old(1) }").unwrap(), "fun f() { \"a\".fresh(1) }");
+        let generic = "@Deprecated(\"m\", ReplaceWith(\"fresh<T>(s)\"))\nfun <T> old(s: T) {}\n";
+        assert!(migrate(generic, "val v: Foo = old(s)").unwrap_err().contains("type parameter"));
+        let label = with("fresh(a, block)", "fun old(a: Int, block: () -> Unit) {}");
+        assert!(migrate(&label, "fun f() { old(1) { if (x) return@old } }").unwrap_err().contains("label"));
+        let value = member("fresh(n).value", "fun old(n: Int) {}");
+        assert!(migrate(&value, "fun f() { x?.old(1) }").unwrap_err().contains("safe call"));
+        assert_eq!(migrate(&value, "fun f() { x.old(1) }").unwrap(), "fun f() { x.fresh(1).value }");
+        let moved = "@Deprecated(\"m\", ReplaceWith(\"Fresh\", \"new.pkg.Fresh\"))\nclass Old\n";
+        assert!(migrate(moved, "val v: old.pkg.Old = make()").unwrap_err().contains("package-qualified"));
     }
 
     #[test]
