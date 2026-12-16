@@ -464,7 +464,10 @@ async fn remove_dir(host: &Host, dir: PathBuf) {
 /// What became of the private copy of an opened dump.
 enum Copied {
     Done(PathBuf),
-    NoSpace { needed: u64, available: u64 },
+    NoSpace {
+        needed: u64,
+        available: u64,
+    },
     #[cfg(not(target_os = "macos"))]
     Cancelled,
 }
