@@ -15,6 +15,7 @@ import bisect
 import io
 import json
 import keyword
+import os
 import re
 import sys
 import tokenize
@@ -543,32 +544,146 @@ def read_sites(project, req, names, ctor):
     return calls, values
 
 
-def proven_other(py):
-    """Whether rope evaluated a callee to a function or class (so not a call we could have missed)."""
-    kinds = tuple(getattr(pyobjects, n) for n in ("PyFunction", "PyClass", "AbstractFunction", "AbstractClass") if hasattr(pyobjects, n))
+UNRESOLVED_CAP = 200
+
+
+def parent_map(tree):
+    return {id(child): node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+
+
+def callee_name(func):
+    return getattr(func, "attr", getattr(func, "id", None))
+
+
+def candidate_calls(tree, name, ctor):
+    """Calls that may be calls of the function: named like it; for a constructor change (`name` is
+    `__init__`) only `Class(...)` and `X.__init__(...)`, so `super().__init__` and the class name."""
+    out = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        callee = callee_name(node.func)
+        if name == "__init__":
+            if callee == ctor or (callee == "__init__" and isinstance(node.func, ast.Attribute)):
+                out.append(node)
+        elif callee == name:
+            out.append(node)
+    return sorted(out, key=lambda n: (n.func.end_lineno, n.func.end_col_offset))
+
+
+def is_super_call(node):
+    return isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "super"
+
+
+def enclosing(node, parents, kinds):
+    while node is not None:
+        node = parents.get(id(node))
+        if isinstance(node, kinds):
+            return node
+    return None
+
+
+def receiver_annotation(name, node, parents):
+    """The annotation of the parameter or variable `name` visible at `node`, or None."""
+    scope = enclosing(node, parents, (ast.FunctionDef, ast.AsyncFunctionDef))
+    while scope is not None:
+        a = scope.args
+        for arg in a.posonlyargs + a.args + a.kwonlyargs + [x for x in (a.vararg, a.kwarg) if x]:
+            if arg.arg == name and arg.annotation is not None:
+                return arg.annotation
+        for sub in ast.walk(scope):
+            if isinstance(sub, ast.AnnAssign) and isinstance(sub.target, ast.Name) and sub.target.id == name:
+                return sub.annotation
+        scope = enclosing(scope, parents, (ast.FunctionDef, ast.AsyncFunctionDef))
+    return None
+
+
+def key_of(obj):
     try:
-        return py is not None and isinstance(py.get_object(), kinds)
-    except RopeError:
+        return (obj.get_module().get_resource().real_path, obj.get_ast().lineno)
+    except Exception:
+        return None
+
+
+def class_attribute(cls, name, seen=None):
+    """The object `name` of a rope class, looked up through its bases."""
+    seen = seen or set()
+    if id(cls) in seen:
+        return None
+    seen.add(id(cls))
+    found = cls.get_attributes().get(name)
+    if found is not None:
+        return found.get_object()
+    for base in cls.get_superclasses():
+        found = class_attribute(base, name, seen)
+        if found is not None:
+            return found
+    return None
+
+
+def as_class(project, module, src, expr):
+    py = evaluate.eval_location(module, src.span(expr)[1] - 1)
+    obj = py.get_object() if py is not None else None
+    return obj if isinstance(obj, pyobjects.PyClass) else None
+
+
+def other_function(project, module, src, parents, node, changing):
+    """Whether rope can tie the call to a function or class that is not being changed."""
+    kinds = tuple(getattr(pyobjects, n) for n in ("PyFunction", "PyClass", "AbstractFunction", "AbstractClass") if hasattr(pyobjects, n))
+    func = node.func
+    try:
+        py = evaluate.eval_location(module, src.span(func)[1] - 1)
+        obj = py.get_object() if py is not None else None
+        if isinstance(obj, kinds):
+            return key_of(obj) not in changing
+        if not isinstance(func, ast.Attribute):
+            return False
+        receiver, found = func.value, None
+        if is_super_call(receiver):
+            cls = enclosing(node, parents, ast.ClassDef)
+            for base in cls.bases if cls else []:
+                owner = as_class(project, module, src, base)
+                found = owner and class_attribute(owner, func.attr)
+                if found is not None:
+                    break
+        elif isinstance(receiver, ast.Name):
+            annotation = receiver_annotation(receiver.id, node, parents)
+            owner = as_class(project, module, src, annotation) if isinstance(annotation, (ast.Name, ast.Attribute)) else None
+            found = owner and class_attribute(owner, func.attr)
+        return isinstance(found, kinds) and key_of(found) not in changing
+    except Exception:
         return False
 
 
-def unresolved_calls(project, resource, src, every, found, names):
-    """Calls named like the function that nobody resolved and rope can't tie to another function."""
-    lines, module = [], None
-    for node in every:
-        callee = getattr(node.func, "attr", getattr(node.func, "id", None))
-        end = src.span(node.func)[1]
-        if callee not in names or end in found:
+def unresolved_calls(project, resource, src, tree, found, name, ctor, changing):
+    """(line of the callee's name, source line) of the calls nobody resolved and rope can't tie to
+    another function."""
+    out, module, parents = [], None, None
+    for node in candidate_calls(tree, name, ctor):
+        if src.span(node.func)[1] in found:
             continue
-        py = None
         try:
             module = module or project.get_pymodule(resource)
-            py = evaluate.eval_location(module, end - 1)
         except Exception:
-            py = None
-        if not proven_other(py):
-            lines.append((node.lineno, src.lines[node.lineno - 1].strip()))
-    return lines
+            module = None
+        parents = parents or parent_map(tree)
+        if module is None or not other_function(project, module, src, parents, node, changing):
+            line = node.func.end_lineno
+            out.append((line, src.lines[line - 1].strip()))
+    return out
+
+
+def class_keys(project, targets):
+    """(path, line) of the classes that hold the functions being changed."""
+    keys = set()
+    for file, line in targets:
+        try:
+            for node in ast.walk(ast.parse(to_resource(project, file).read())):
+                if isinstance(node, ast.ClassDef) and any(getattr(n, "lineno", 0) == line for n in node.body):
+                    keys.add((file, node.lineno))
+        except (SyntaxError, RopeError):
+            pass
+    return keys
 
 
 def open_project(root):
@@ -757,6 +872,8 @@ def change(req):
                     key = entry and (resource.real_path, entry[1].lineno)
                     if entry and key not in targets and shape(entry[0]) == shape(d):
                         targets.append(key)
+        # shortcut: overrides are known only when a rename made rope look for them
+        changing = set(targets) | class_keys(project, targets)
         project.close()
 
         def find_def(project, file, line):
@@ -826,6 +943,7 @@ def change(req):
                 try:
                     tree = ast.parse(text)
                 except SyntaxError:
+                    warnings.append(f"{rel(req, resource.real_path)}: has a syntax error; its calls were not checked.")
                     continue
                 every = calls_of(tree)
                 calls = {s.span(node.func)[1]: node for node in every}
@@ -874,7 +992,7 @@ def change(req):
                     if new_name != old_name and callee == old_name and not is_ctor:
                         add(resource.real_path, end - len(old_name), end, new_name)
 
-                for line, text_ in unresolved_calls(project, resource, s, every, found_calls, names):
+                for line, text_ in unresolved_calls(project, resource, s, tree, found_calls, old_name, ctor, changing):
                     message = f"{rel(req, resource.real_path)}:{line}: {text_}"
                     if message not in unresolved:
                         unresolved.append(message)
@@ -938,7 +1056,7 @@ def change(req):
                 except SyntaxError as e:
                     raise Refused(f"The new signature would make {rel(req, p)} invalid: {e.msg} (line {e.lineno})")
                 before[p] = old
-            return {"files": files, "before": before, "warnings": warnings, "unresolved": unresolved}
+            return {"files": files, "before": before, "warnings": warnings, "unresolved": unresolved[:UNRESOLVED_CAP], "unresolved_total": len(unresolved)}
         finally:
             project.close()
     finally:
@@ -946,8 +1064,11 @@ def change(req):
 
 
 def rel(req, path):
-    root = req["root"].rstrip("/")
-    return path[len(root) + 1 :] if path.startswith(root + "/") else path
+    try:
+        out = os.path.relpath(path, req["root"])
+    except ValueError:
+        out = path
+    return (path if out.startswith("..") else out).replace(os.sep, "/")
 
 
 def main():

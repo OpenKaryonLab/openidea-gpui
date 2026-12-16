@@ -6,9 +6,9 @@ mod common;
 
 use common::{Rig, rig_fake};
 use gpui_kit::{Entity, Modifiers, TestAppContext};
+use ide_core::{FileEdit, IpcPath, Pos, Range, TextEdit, WorkspaceEdit};
 use ide_gpui::editor::DocView;
 use ide_gpui::javadlg::{InterfaceCard, IntroduceCard, SignatureCard};
-use ide_core::{FileEdit, IpcPath, Pos, Range, TextEdit, WorkspaceEdit};
 use ide_lsp::types::{
     ExtractInterfaceInfo, InterfaceMember, KotlinIntroduceInfo, MethodSignature, ProblemSeverity, RefactoringProblem,
     ServerRefactored, SignatureParameter,
@@ -369,16 +369,13 @@ fn show_preview(rig: &mut Rig, view: &Entity<DocView>, edit: WorkspaceEdit, note
     let (host, window) = rig.ws.read_with(&rig.cx, |w, _| (w.backend().host.clone(), w.backend().window.clone()));
     let mut edit = edit;
     host.project(&window).unwrap().documents.prepare_workspace_edit(&mut edit).unwrap();
-    let answer = ServerRefactored {
-        problems: notes.iter().map(|n| warning(n)).collect(),
-        edit: Some(edit),
-        confirmation: None,
-    };
+    let answer =
+        ServerRefactored { problems: notes.iter().map(|n| warning(n)).collect(), edit: Some(edit), confirmation: None };
     rig.cx.update(|window, cx| {
         view.update(cx, |v, cx| {
             v.sig = Some(SignatureCard::new(python_info(), 0, window, cx));
             v.sig.as_mut().unwrap().busy = true;
-            v.python_preview(answer, window, cx);
+            v.signature_answer(Ok(answer), window, cx);
         })
     });
     let v = view.clone();
@@ -466,4 +463,41 @@ fn a_python_preview_of_a_changed_file_is_refused_then_apply_and_one_undo_restore
     let end = std::time::Instant::now() + std::time::Duration::from_millis(300);
     rig.until("the time to pass", |_| std::time::Instant::now() >= end);
     assert_eq!(std::fs::read_to_string(&b).unwrap(), "let value = 3;\n", "one undo restores every file");
+}
+
+#[gpui_kit::test]
+fn enter_applies_the_python_preview_and_escape_closes_it_and_a_late_answer_is_ignored(cx: &mut TestAppContext) {
+    let (mut rig, _) = rig_fake(cx, &[("a.fk", b"let value = 1;\n"), ("b.fk", b"let value = 2;\n")]);
+    rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
+    let (a, b) = (rig.project().join("a.fk"), rig.project().join("b.fk"));
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(a.clone(), None, window, cx)));
+    let ws = rig.ws.clone();
+    rig.until("the tab", |cx| ws.read_with(cx, |w, cx| w.editors().read(cx).tabs().len() == 1));
+    rig.cx.run_until_parked();
+    let view = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+    let edit = || rename_edit(&[(a.as_path(), "total"), (b.as_path(), "total")]);
+    let focused = |rig: &mut Rig| {
+        rig.cx.update(|window, cx| view.read(cx).sig.as_ref().is_some_and(|c| c.focus.is_focused(window)))
+    };
+
+    show_preview(&mut rig, &view, edit(), &[]);
+    rig.cx.run_until_parked();
+    assert!(focused(&mut rig), "the preview has the keyboard");
+    rig.cx.simulate_keystrokes("escape");
+    assert!(view.read_with(&rig.cx, |v, _| v.sig.is_none()), "escape closes it");
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "let value = 2;\n");
+    assert_eq!(view.read_with(&rig.cx, |v, cx| v.text(cx)), "let value = 1;\n");
+
+    // An answer that arrives after Cancel opens nothing.
+    let late = ServerRefactored { problems: Vec::new(), edit: Some(edit()), confirmation: None };
+    rig.cx.update(|window, cx| view.update(cx, |v, cx| v.signature_answer(Ok(late), window, cx)));
+    rig.cx.run_until_parked();
+    assert!(view.read_with(&rig.cx, |v, _| v.sig.is_none()));
+
+    show_preview(&mut rig, &view, edit(), &[]);
+    rig.cx.run_until_parked();
+    rig.cx.simulate_keystrokes("enter");
+    let v = view.clone();
+    rig.until("the rename", move |cx| v.read_with(cx, |v, cx| v.text(cx)) == "let total = 1;\n");
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "let total = 2;\n");
 }

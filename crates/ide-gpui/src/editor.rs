@@ -3563,7 +3563,7 @@ impl Render for DocView {
                     cx.stop_propagation();
                 }
             }))
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, w, cx| {
                 if event.keystroke.key == "escape" {
                     if !this.list_open {
                         this.snippet = None;
@@ -3573,9 +3573,8 @@ impl Render for DocView {
                         cx.notify();
                     }
                     if this.sig.as_ref().is_some_and(|c| c.python) {
-                        this.sig = None;
+                        this.close_python_card(w, cx);
                         cx.stop_propagation();
-                        cx.notify();
                     }
                     if this.hints.close_signature() | this.quick.close_unpinned() | this.macros.close() {
                         cx.notify();

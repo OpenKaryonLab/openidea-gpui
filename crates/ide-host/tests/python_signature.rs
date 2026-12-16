@@ -93,10 +93,10 @@ impl Project {
     }
 
     fn change(&self, c: &Change) -> Result<(BTreeMap<String, String>, Vec<String>), String> {
-        self.change_all(c).map(|(files, warnings, _)| (files, warnings))
+        self.change_all(c).map(|done| (done.files, done.warnings))
     }
 
-    fn change_all(&self, c: &Change) -> Result<(BTreeMap<String, String>, Vec<String>, Vec<String>), String> {
+    fn change_all(&self, c: &Change) -> Result<Done, String> {
         let at = self.at(c.file, c.line, c.word);
         let mut request = self.request("change", c.file, at, &c.overlay());
         let rows: Vec<Value> = c
@@ -132,8 +132,15 @@ impl Project {
         let strings = |key: &str| -> Vec<String> {
             answer["result"][key].as_array().unwrap().iter().map(|w| w.as_str().unwrap().to_owned()).collect()
         };
-        Ok((files, strings("warnings"), strings("unresolved")))
+        Ok(Done { files, warnings: strings("warnings"), unresolved: strings("unresolved") })
     }
+}
+
+/// What the helper answered for a change.
+struct Done {
+    files: BTreeMap<String, String>,
+    warnings: Vec<String>,
+    unresolved: Vec<String>,
 }
 
 struct Change {
@@ -828,7 +835,10 @@ fn renames_a_keyword_only_parameter_with_a_default_and_an_annotation_and_keeps_t
             "m",
             vec![("self", "", 0), ("a", "", 1), ("/", "", 2), ("b", "", 3), ("*", "", 4), ("limit", "3", 5)],
         ),
-        &[("m.py", &text.replace("key: int", "limit: int").replace("return key", "return limit").replace("key=4", "limit=4"))],
+        &[(
+            "m.py",
+            &text.replace("key: int", "limit: int").replace("return key", "return limit").replace("key=4", "limit=4"),
+        )],
     );
 }
 
@@ -846,7 +856,67 @@ fn lists_calls_nobody_resolved_and_leaves_calls_of_other_functions_alone() {
         ),
     ];
     let c = change("lib.py", "def run(self, a", "run", "run", vec![("self", "", 0), ("b", "", 2), ("a", "", 1)]);
-    let (changed, _, unresolved) = Project::new(&files).change_all(&c).unwrap();
-    assert_eq!(changed["use.py"], "from lib import Job, Other\n\nJob().run(2, 1)\nOther().run(5)\n\n\ndef go(thing):\n    thing.run(3, 4)\n");
+    let done = Project::new(&files).change_all(&c).unwrap();
+    let (changed, unresolved) = (done.files, done.unresolved);
+    assert_eq!(
+        changed["use.py"],
+        "from lib import Job, Other\n\nJob().run(2, 1)\nOther().run(5)\n\n\ndef go(thing):\n    thing.run(3, 4)\n"
+    );
     assert_eq!(unresolved, ["use.py:8: thing.run(3, 4)"]);
 }
+
+/// The ast half of the unresolved-call search, run with python3 alone: rope is replaced by empty modules.
+#[test]
+fn candidate_calls_of_the_unresolved_search_need_no_rope() {
+    let Ok(out) = Command::new("python3").arg("-c").arg(AST_CHECK).arg(HELPER).output() else { return };
+    if out.status.code() == Some(77) {
+        return;
+    }
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+const AST_CHECK: &str = r#"
+import ast, sys, types
+if sys.version_info < (3, 9):
+    sys.exit(77)
+for name in ["rope", "rope.base", "rope.base.change", "rope.base.exceptions", "rope.base.project",
+             "rope.base.resources", "rope.refactor", "rope.refactor.change_signature", "rope.refactor.rename",
+             "rope.base.evaluate", "rope.base.libutils", "rope.base.pyobjects", "rope.refactor.occurrences"]:
+    sys.modules[name] = types.ModuleType(name)
+for mod, attr in [("rope.base.change", "ChangeContents"), ("rope.base.exceptions", "RopeError"),
+                  ("rope.base.project", "Project"), ("rope.base.resources", "File"),
+                  ("rope.refactor.change_signature", "ChangeSignature"), ("rope.refactor.rename", "Rename")]:
+    setattr(sys.modules[mod], attr, type(attr, (Exception,), {}))
+for mod in ["evaluate", "libutils", "pyobjects"]:
+    setattr(sys.modules["rope.base"], mod, sys.modules["rope.base." + mod])
+sys.modules["rope.refactor"].occurrences = sys.modules["rope.refactor.occurrences"]
+ns = {"__name__": "helper"}
+exec(compile(open(sys.argv[1]).read(), "helper", "exec"), ns)
+src = """
+class B:
+    def __init__(self, a): pass
+    def run(self, a): pass
+class C(B):
+    def __init__(self, a):
+        super().__init__(a)
+    def go(self, o: B, p):
+        super().run(1)
+        o.run(1)
+        p.run(2)
+        B.__init__(self, 1)
+        self.run(3)
+        B(1)
+        print(B)
+"""
+tree = ast.parse(src)
+def lines(name, ctor=None):
+    return [n.func.end_lineno for n in ns["candidate_calls"](tree, name, ctor)]
+assert lines("run") == [9, 10, 11, 13], lines("run")
+assert lines("__init__", "B") == [7, 12, 14], lines("__init__", "B")
+parents = ns["parent_map"](tree)
+calls = {n.func.end_lineno: n for n in ns["candidate_calls"](tree, "run", None)}
+assert ns["is_super_call"](calls[9].func.value) and not ns["is_super_call"](calls[10].func.value)
+assert ns["enclosing"](calls[9], parents, ast.ClassDef).name == "C"
+assert ast.unparse(ns["receiver_annotation"]("o", calls[10], parents)) == "B"
+assert ns["receiver_annotation"]("p", calls[11], parents) is None
+"#;

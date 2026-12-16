@@ -60,6 +60,9 @@ struct Changed {
     warnings: Vec<String>,
     #[serde(default)]
     unresolved: Vec<String>,
+    /// How many there were before the helper cut the list.
+    #[serde(default)]
+    unresolved_total: usize,
 }
 
 struct Context {
@@ -120,30 +123,52 @@ async fn run(host: &Host, mut request: Value, cx: &Context, cancel: &Cancellatio
     if let Ok(command) = tools.rope_command() {
         commands.push(command);
     }
-    for command in commands {
-        if let Some(answer) = run_with(command, &payload, cancel).await? {
-            return match (answer.ok, answer.result) {
-                (true, Some(result)) => Ok(result),
-                _ => Err(IdeError::invalid(answer.error.unwrap_or_else(|| "rope refused the change".into()))),
-            };
-        }
-    }
-    Err(IdeError::missing_tool("pylsp"))
+    first_answer(commands, |command| run_with(command, &payload, cancel)).await
 }
 
-/// One run of the helper; `None` when the interpreter has no rope.
+/// How one interpreter failed: `Stop` ends the search (cancelled, too slow), `Next` tries the next one.
+enum Attempt {
+    Stop(IdeError),
+    Next(IdeError),
+}
+
+/// The first interpreter that answers wins; a refusal in its answer is final. When all fail, the last
+/// reason is the error.
+async fn first_answer<C, F, Fut>(candidates: Vec<C>, mut attempt: F) -> IdeResult<Value>
+where
+    F: FnMut(C) -> Fut,
+    Fut: std::future::Future<Output = Result<Answer, Attempt>>,
+{
+    let mut last = IdeError::missing_tool("pylsp");
+    for candidate in candidates {
+        match attempt(candidate).await {
+            Ok(answer) => {
+                return match (answer.ok, answer.result) {
+                    (true, Some(result)) => Ok(result),
+                    _ => Err(IdeError::invalid(answer.error.unwrap_or_else(|| "rope refused the change".into()))),
+                };
+            }
+            Err(Attempt::Stop(error)) => return Err(error),
+            Err(Attempt::Next(error)) => last = error,
+        }
+    }
+    Err(last)
+}
+
+/// One run of the helper.
 async fn run_with(
     mut command: std::process::Command,
     payload: &str,
     cancel: &CancellationToken,
-) -> IdeResult<Option<Answer>> {
+) -> Result<Answer, Attempt> {
     command.arg("-c").arg(BOOTSTRAP);
     ide_core::process::prepare(&mut command);
     ide_core::process::own_group(&mut command);
     command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut command = tokio::process::Command::from(command);
     command.kill_on_drop(true);
-    let mut child = command.spawn().map_err(|e| IdeError::unavailable(format!("cannot start Python: {e}")))?;
+    let mut child =
+        command.spawn().map_err(|e| Attempt::Next(IdeError::unavailable(format!("cannot start Python: {e}"))))?;
     let pid = child.id();
     let mut stdin = child.stdin.take().expect("piped");
     let payload = payload.to_owned();
@@ -158,20 +183,19 @@ async fn run_with(
     };
     let output = tokio::select! {
         output = tokio::time::timeout(TIMEOUT, child.wait_with_output()) => match output {
-            Ok(output) => output.map_err(|e| IdeError::internal(e.to_string()))?,
-            Err(_) => return Err(IdeError::unavailable("rope took too long to analyse the project")),
+            Ok(output) => output.map_err(|e| Attempt::Stop(IdeError::internal(e.to_string())))?,
+            Err(_) => return Err(Attempt::Stop(IdeError::unavailable("rope took too long to analyse the project"))),
         },
-        () = cancelled => return Err(IdeError::cancelled()),
+        () = cancelled => return Err(Attempt::Stop(IdeError::cancelled())),
     };
     let stderr = String::from_utf8_lossy(&output.stderr);
-    match serde_json::from_slice(&output.stdout) {
-        Ok(answer) => Ok(Some(answer)),
-        Err(_) if stderr.contains("No module named 'rope'") => Ok(None),
-        Err(_) => {
-            let last = stderr.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("no answer");
-            Err(IdeError::new(ErrorKind::Protocol, format!("rope failed: {last}")))
+    serde_json::from_slice(&output.stdout).map_err(|_| {
+        if stderr.contains("No module named 'rope'") {
+            return Attempt::Next(IdeError::missing_tool("pylsp"));
         }
-    }
+        let last = stderr.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("no answer");
+        Attempt::Next(IdeError::new(ErrorKind::Protocol, format!("rope failed: {last}")))
+    })
 }
 
 /// The signature of the Python function at `pos`, for the dialog: parameters are rows of the
@@ -249,7 +273,13 @@ pub async fn change_signature(
     });
     let changed: Changed = serde_json::from_value(run(host, request, &cx, &cancel).await?)
         .map_err(|e| IdeError::new(ErrorKind::Protocol, e.to_string()))?;
-    let problems = problems(&changed.warnings, &changed.unresolved);
+    let mut problems = problems(&changed.warnings, &changed.unresolved);
+    if let Some(more) = changed.unresolved_total.checked_sub(changed.unresolved.len()).filter(|m| *m > 0) {
+        problems.push(RefactoringProblem {
+            severity: ProblemSeverity::Warning,
+            message: format!("and {more} more calls were not resolved"),
+        });
+    }
     let edit = to_edit(&project, changed.files, &changed.before)?;
     Ok(ServerRefactored { problems, edit: Some(edit), confirmation: None })
 }
@@ -322,6 +352,25 @@ mod tests {
     fn adjacent_changed_lines_stay_separate_edits() {
         let edits = line_edits("f(1, 2)\nf(3, 4)\n", "f(2, 1)\nf(4, 3)\n");
         assert_eq!(edits.iter().map(|e| e.range.start.line).collect::<Vec<_>>(), [0, 1]);
+    }
+
+    fn answer(ok: bool) -> Answer {
+        Answer { ok, error: (!ok).then(|| "refused".into()), result: ok.then(|| json!(1)) }
+    }
+
+    #[tokio::test]
+    async fn a_broken_interpreter_hands_over_to_the_next_one() {
+        let broken = || Attempt::Next(IdeError::new(ErrorKind::Protocol, "rope failed: boom"));
+        let run = |tries: Vec<Result<Answer, Attempt>>| {
+            let mut tries = tries.into_iter();
+            first_answer(vec![(); 2], move |()| std::future::ready(tries.next().unwrap()))
+        };
+        assert_eq!(run(vec![Err(broken()), Ok(answer(true))]).await.unwrap(), json!(1));
+        let all = run(vec![Err(Attempt::Next(IdeError::missing_tool("pylsp"))), Err(broken())]).await;
+        assert!(all.unwrap_err().message.contains("boom"), "the last reason");
+        assert_eq!(run(vec![Err(broken()), Ok(answer(false))]).await.unwrap_err().kind, ErrorKind::InvalidInput);
+        let stop = Attempt::Stop(IdeError::cancelled());
+        assert_eq!(run(vec![Err(stop)]).await.unwrap_err().kind, ErrorKind::Cancelled);
     }
 
     #[test]
