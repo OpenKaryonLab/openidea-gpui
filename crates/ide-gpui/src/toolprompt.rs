@@ -361,12 +361,14 @@ pub type Handler = Rc<dyn Fn(&mut Window, &mut App)>;
 /// What a tool prompt does once the tool is installed.
 type Then = Rc<dyn Fn(&mut crate::workspace::Workspace, &mut Context<crate::workspace::Workspace>)>;
 
-/// The Run configuration of an install command a coverage or profiler plan names.
+/// The Run configuration of an install command a coverage or profiler plan names. `bundle` and `gem` run as a Ruby
+/// configuration, so that launching puts the project's Ruby first (see `apply_to_run_configs`).
 pub fn install_config(tool: &str, command: String, args: Vec<String>, cwd: Option<ide_core::IpcPath>) -> RunConfig {
+    let ruby = matches!(command.as_str(), "bundle" | "gem");
     RunConfig {
         id: format!("install-{tool}"),
         name: format!("Install {tool}"),
-        kind: "shell".into(),
+        kind: if ruby { "ruby" } else { "shell" }.into(),
         command,
         args,
         cwd,
@@ -488,5 +490,25 @@ mod tests {
         assert_eq!(jdk_need("jdtls needs JDK 25 or newer to run (found JDK 8, 17)"), Some((25, true)));
         assert_eq!(jdk_need("This project targets Java 21: it needs JDK 21 or newer (found 17)."), Some((21, false)));
         assert_eq!(jdk_need("gopls was not found on PATH"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_bundle_install_runs_with_the_project_ruby() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("ruby-4.0/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for name in ["ruby", "bundle"] {
+            std::fs::write(bin.join(name), "#!/bin/sh\n").unwrap();
+        }
+        let mut settings = ide_core::settings::Settings::default();
+        settings.languages.ruby.interpreter = bin.join("ruby").to_string_lossy().into_owned();
+        let args = ["add", "simplecov"].map(String::from).to_vec();
+        let mut config = install_config("simplecov", "bundle".into(), args, None);
+        ide_sdk::apply::apply_to_run_configs(std::slice::from_mut(&mut config), tmp.path(), &settings);
+        assert_eq!(config.command, bin.join("bundle").to_string_lossy());
+        assert!(config.env["PATH"].starts_with(&*bin.to_string_lossy()), "{:?}", config.env);
+        let pip = install_config("coverage", "python3".into(), vec![], None);
+        assert_eq!(pip.kind, "shell");
     }
 }
