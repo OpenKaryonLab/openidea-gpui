@@ -647,6 +647,11 @@ impl Debugger {
         cx.notify();
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn started_for_test(&mut self, id: DebugSessionId, config: ide_run::RunConfig, cx: &mut Context<Self>) {
+        self.started(Ok(Started::Session(id, None, None)), Some(config), cx);
+    }
+
     pub fn finished(&self) -> Option<&Finished> {
         self.finished.as_ref()
     }
@@ -2601,6 +2606,14 @@ impl Debugger {
                 }
                 if let Some(info) = codelldb {
                     self.missing = Some(Missing::lldb_dap_instead(&info));
+                }
+                if self.ended.contains(&id) {
+                    // A program that exits at once ends its session before the start is reported;
+                    // Rerun still needs its configuration.
+                    if let Some(finished) = self.finished.as_mut().filter(|_| self.ended.last() == Some(&id)) {
+                        finished.config = config;
+                    }
+                    return cx.notify();
                 }
                 let session = self.session_mut(id);
                 session.config = config;

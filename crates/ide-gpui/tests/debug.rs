@@ -991,6 +991,22 @@ fn a_late_output_of_an_ended_session_does_not_bring_it_back(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
+fn a_session_that_ended_before_its_start_was_reported_can_be_rerun(cx: &mut TestAppContext) {
+    use ide_core::event::DebugEvent as E;
+    let mut rig = rig(cx);
+    let dbg = debugger(&mut rig);
+    let id = ide_core::DebugSessionId(8);
+    let started = E::Started { name: "t".into(), adapter: "lldb-dap".into(), parent: None };
+    for event in [started, E::Exited { code: 7 }, E::Terminated] {
+        rig.cx.update(|_, cx| dbg.update(cx, |d, cx| d.deliver(id, &event, cx)));
+    }
+    rig.cx.update(|_, cx| dbg.update(cx, |d, cx| d.started_for_test(id, config(&["run"]), cx)));
+    let (live, rerun, active, code) =
+        dbg.read_with(&rig.cx, |d, _| (d.is_live(), d.can_rerun(), d.active(), d.finished().and_then(|f| f.code)));
+    assert_eq!((live, rerun, active, code), (false, true, None, Some(7)));
+}
+
+#[gpui_kit::test]
 fn a_click_in_the_debug_window_moves_the_key_focus_into_it(cx: &mut TestAppContext) {
     let mut rig = rig(cx);
     rig.trust();
