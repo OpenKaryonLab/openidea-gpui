@@ -72,6 +72,8 @@ pub struct PipelinesPanel {
     /// The checked-out branch, for the Branch scope.
     branch: Option<String>,
     pipelines: Vec<Pipeline>,
+    /// The project and git ref `pipelines` was listed for.
+    listed: Option<(ide_host::gitlab::ProjectKey, Option<String>)>,
     selected: Option<u64>,
     jobs: Vec<Job>,
     job: Option<u64>,
@@ -108,6 +110,7 @@ impl PipelinesPanel {
             scope,
             branch: None,
             pipelines: Vec::new(),
+            listed: None,
             selected: None,
             jobs: Vec::new(),
             job: None,
@@ -133,6 +136,10 @@ impl PipelinesPanel {
 
     pub fn pipelines(&self) -> &[Pipeline] {
         &self.pipelines
+    }
+
+    pub fn selected(&self) -> Option<u64> {
+        self.selected
     }
 
     pub fn jobs(&self) -> &[Job] {
@@ -196,9 +203,24 @@ impl PipelinesPanel {
             return;
         }
         let git_ref = self.scope_ref(cx);
+        let key = self.gitlab.read(cx).link.as_ref().map(|l| l.key());
         self.loading = true;
+        // The same list again: a selected pipeline that fell off it (newer ones, or opened unlisted) stays.
+        let same = self.listed.as_ref().is_some_and(|(k, r)| Some(k) == key.as_ref() && *r == git_ref);
+        let wanted = self.selected.filter(|_| same);
+        let old_row = wanted.and_then(|id| self.pipelines.iter().find(|p| p.id == id).cloned());
+        let listed = key.map(|k| (k, git_ref.clone()));
         let task = self.gitlab.read(cx).with_project(cx, move |client, link| async move {
-            client.pipelines(&link.project, git_ref.as_deref(), 50).await
+            let list = client.pipelines(&link.project, git_ref.as_deref(), 50).await?;
+            let row = match wanted.filter(|id| !list.iter().any(|p| p.id == *id)) {
+                Some(id) => match client.pipeline(&link.project, id).await {
+                    Ok(row) => Some(row),
+                    Err(e) if e.kind == ide_core::error::ErrorKind::NotFound => None,
+                    Err(_) => old_row,
+                },
+                None => None,
+            };
+            Ok((list, row))
         });
         self.load = Some(cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -208,8 +230,21 @@ impl PipelinesPanel {
                 }
                 this.loading = false;
                 match result {
-                    Ok(list) => {
+                    Ok((mut list, row)) => {
+                        // Picked meanwhile and not in this list: ask again with that one as the wanted.
+                        if same
+                            && this.selected != wanted
+                            && this.selected.is_some_and(|id| !list.iter().any(|p| p.id == id))
+                        {
+                            this.reload(cx);
+                            return;
+                        }
                         this.error = None;
+                        this.listed = listed;
+                        // A pipeline the user picked meanwhile wins over the one the row is for.
+                        if let Some(row) = row.filter(|r| this.selected == Some(r.id)) {
+                            list.push(row);
+                        }
                         this.pipelines = list;
                         let keep = this.selected.filter(|id| this.pipelines.iter().any(|p| p.id == *id));
                         match keep.or_else(|| this.pipelines.first().map(|p| p.id)) {
