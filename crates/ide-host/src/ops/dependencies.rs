@@ -169,9 +169,47 @@ impl DependencyVersionSource for NpmRegistry {
     }
 }
 
-struct GoModules {
+pub(super) struct GoModules {
     root: PathBuf,
     env: BTreeMap<String, String>,
+}
+
+impl GoModules {
+    /// `go` of the project's SDK, with its proxy and private module configuration, run in `dir`.
+    pub(super) fn command(&self, dir: &Path) -> IdeResult<Command> {
+        let search = self
+            .env
+            .get("PATH")
+            .map(std::ffi::OsString::from)
+            .unwrap_or_else(|| ide_core::tool_path::search_path_in(&self.root));
+        let go = ide_core::tool_path::find_command("go", &search, &self.root)
+            .ok_or_else(|| IdeError::unavailable("Go SDK is unavailable"))?;
+        let mut cmd = Command::new(go);
+        cmd.current_dir(dir)
+            .env("PATH", search)
+            .envs(&self.env)
+            .env("GO111MODULE", "on")
+            .env("GOFLAGS", "")
+            .env("GOWORK", "off")
+            .env("GIT_TERMINAL_PROMPT", "0");
+        Ok(cmd)
+    }
+
+    /// The output of `cmd`, which is cancelled after 10 seconds.
+    pub(super) fn run(&self, cmd: Command, cancel: &CancellationToken) -> IdeResult<String> {
+        let query = cancel.child_token();
+        // Fetches run on Host::blocking's Tokio pool, which keeps a runtime current.
+        let deadline = tokio::spawn({
+            let query = query.clone();
+            async move {
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                query.cancel();
+            }
+        });
+        let output = ide_tools::run_streamed(cmd, &query, &|_| {});
+        deadline.abort();
+        output
+    }
 }
 
 impl DependencyVersionSource for GoModules {
@@ -186,37 +224,12 @@ impl DependencyVersionSource for GoModules {
     }
 
     fn fetch(&self, package: &str, cancel: &CancellationToken) -> IdeResult<Vec<String>> {
-        let search = self
-            .env
-            .get("PATH")
-            .map(std::ffi::OsString::from)
-            .unwrap_or_else(|| ide_core::tool_path::search_path_in(&self.root));
-        let go = ide_core::tool_path::find_command("go", &search, &self.root)
-            .ok_or_else(|| IdeError::unavailable("Go SDK is unavailable"))?;
         // A partially edited go.mod is often invalid. Query outside it while
         // keeping the SDK and proxy/private module configuration.
         let dir = tempfile::tempdir()?;
-        let mut cmd = Command::new(go);
-        cmd.current_dir(dir.path())
-            .env("PATH", search)
-            .envs(&self.env)
-            .env("GO111MODULE", "on")
-            .env("GOFLAGS", "")
-            .env("GOWORK", "off")
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .args(["list", "-m", "-versions", "-f", "{{range .Versions}}{{println .}}{{end}}", "--", package]);
-        let query = cancel.child_token();
-        // Fetches run on Host::blocking's Tokio pool, which keeps a runtime current.
-        let deadline = tokio::spawn({
-            let query = query.clone();
-            async move {
-                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-                query.cancel();
-            }
-        });
-        let output = ide_tools::run_streamed(cmd, &query, &|_| {});
-        deadline.abort();
-        Ok(go::listed_versions(&output?))
+        let mut cmd = self.command(dir.path())?;
+        cmd.args(["list", "-m", "-versions", "-f", "{{range .Versions}}{{println .}}{{end}}", "--", package]);
+        Ok(go::listed_versions(&self.run(cmd, cancel)?))
     }
 }
 
@@ -224,7 +237,7 @@ impl DependencyVersionSource for GoModules {
 #[path = "dependencies/go_tests.rs"]
 mod go_tests;
 
-fn go_source(project: &crate::Project, config_dir: &Path, path: &Path) -> IdeResult<GoModules> {
+pub(super) fn go_source(project: &crate::Project, config_dir: &Path, path: &Path) -> IdeResult<GoModules> {
     let member = ide_workspace::workspace::Workspace::load(&project.root)?.and_then(|workspace| {
         workspace
             .projects

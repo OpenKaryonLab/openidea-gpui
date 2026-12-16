@@ -1,0 +1,320 @@
+//! Add Go Module: the public modules pkg.go.dev knows for a query, and the versions of one module as `go list`
+//! sees them. A query that Go's own settings call private is never sent to pkg.go.dev.
+use super::dependencies::{GoModules, go_source};
+use crate::Host;
+use ide_command::command;
+use ide_core::{CancellationToken, IdeError, IdeResult, RequestId};
+use ide_workspace::dependencies::go::listed_versions;
+use serde::{Deserialize, Serialize};
+use specta::Type;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+const SEARCH_URL: &str = "https://pkg.go.dev";
+/// Replaces the pkg.go.dev address, over plain HTTP too: a test serves the answers itself.
+pub const SEARCH_URL_VARIABLE: &str = "OPENIDEA_GO_SEARCH_URL";
+const MAX_HITS: usize = 20;
+const MAX_QUERY: usize = 200;
+
+/// A module found for a query.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct GoModuleHit {
+    pub module: String,
+    pub version: String,
+    pub synopsis: String,
+    /// A module path Go's settings call private, typed in full: nothing was looked up for it.
+    pub private: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct GoModuleSearch {
+    pub hits: Vec<GoModuleHit>,
+    /// Why nothing was sent to pkg.go.dev.
+    pub refused: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct GoModuleVersions {
+    /// Newest first, pre-releases included.
+    pub versions: Vec<String>,
+    /// The newest release.
+    pub preselected: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "UPPERCASE")]
+struct Privacy {
+    goprivate: String,
+    gonoproxy: String,
+    goproxy: String,
+}
+
+enum Verdict {
+    Send,
+    Refuse(String),
+    /// The one module path of the query is private: it goes straight to `go list`.
+    Private(String),
+}
+
+#[derive(Deserialize)]
+struct Found {
+    #[serde(default)]
+    items: Vec<Item>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Item {
+    module_path: String,
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    synopsis: String,
+}
+
+/// One row per module, in the order pkg.go.dev ranks them.
+fn hits(text: &str) -> IdeResult<Vec<GoModuleHit>> {
+    let found: Found = serde_json::from_str(text).map_err(|_| IdeError::internal("invalid pkg.go.dev response"))?;
+    let mut seen = HashSet::new();
+    Ok(found
+        .items
+        .into_iter()
+        .filter(|item| ide_core::go::valid_module_path(&item.module_path) && seen.insert(item.module_path.clone()))
+        .take(MAX_HITS)
+        .map(|i| GoModuleHit { module: i.module_path, version: i.version, synopsis: i.synopsis, private: false })
+        .collect())
+}
+
+fn matches(glob: &str, text: &str) -> bool {
+    globset::GlobBuilder::new(glob)
+        .literal_separator(true)
+        .backslash_escape(true)
+        .build()
+        .is_ok_and(|glob| glob.compile_matcher().is_match(text))
+}
+
+fn globs(patterns: &str) -> impl Iterator<Item = &str> {
+    patterns.split(',').map(|glob| glob.trim().trim_end_matches('/')).filter(|glob| !glob.is_empty())
+}
+
+/// Go's `module.MatchPrefixPatterns`: a pattern matches the same number of leading path elements of `target`.
+fn covered(patterns: &str, target: &str) -> bool {
+    let parts: Vec<&str> = target.split('/').collect();
+    globs(patterns).any(|glob| {
+        let n = glob.matches('/').count() + 1;
+        parts.len() >= n && matches(glob, &parts[..n].join("/"))
+    })
+}
+
+/// Whether `target` is the beginning of a path some pattern covers (`github.com` of `github.com/acme/*`).
+fn leads(patterns: &str, target: &str) -> bool {
+    let parts: Vec<&str> = target.split('/').collect();
+    globs(patterns).any(|glob| {
+        let elements: Vec<&str> = glob.split('/').collect();
+        parts.len() < elements.len() && parts.iter().zip(&elements).all(|(part, glob)| matches(glob, part))
+    })
+}
+
+/// A word of the query as a module path: no scheme, version or trailing slash.
+fn module_of(word: &str) -> &str {
+    let word = word.split_once("://").map_or(word, |(_, rest)| rest);
+    word.split('@').next().unwrap_or(word).trim_end_matches('/')
+}
+
+fn verdict(query: &str, env: &Privacy) -> Verdict {
+    if env.goproxy.trim() == "off" {
+        return Verdict::Refuse("GOPROXY is off, so Go cannot look modules up; nothing was sent to pkg.go.dev.".into());
+    }
+    let patterns = format!("{},{}", env.goprivate, env.gonoproxy);
+    let words: Vec<&str> = query.split_whitespace().map(module_of).filter(|w| !w.is_empty()).collect();
+    if let Some(word) = words.iter().find(|w| covered(&patterns, w)) {
+        if words.len() == 1 && ide_core::go::valid_module_path(word) {
+            return Verdict::Private((*word).to_owned());
+        }
+        return Verdict::Refuse(format!(
+            "`{word}` is private (GOPRIVATE or GONOPROXY); the query was not sent to pkg.go.dev."
+        ));
+    }
+    if let Some(word) = words.iter().find(|w| leads(&patterns, w)) {
+        return Verdict::Refuse(format!(
+            "`{word}` is the beginning of a private module path (GOPRIVATE or GONOPROXY); the query was not sent to pkg.go.dev."
+        ));
+    }
+    Verdict::Send
+}
+
+fn go_environment(source: &GoModules, cancel: &CancellationToken) -> IdeResult<Privacy> {
+    let dir = tempfile::tempdir()?;
+    let mut cmd = source.command(dir.path())?;
+    cmd.args(["env", "-json", "GOPRIVATE", "GONOPROXY", "GOPROXY"]);
+    serde_json::from_str(&source.run(cmd, cancel)?).map_err(|e| IdeError::internal(e.to_string()))
+}
+
+fn refused(why: impl Into<String>) -> IdeResult<GoModuleSearch> {
+    Ok(GoModuleSearch { hits: Vec::new(), refused: Some(why.into()) })
+}
+
+fn search(
+    project: &crate::Project,
+    config_dir: &Path,
+    query: &str,
+    registries_only: bool,
+    cancel: &CancellationToken,
+) -> IdeResult<GoModuleSearch> {
+    let query = query.trim();
+    if query.is_empty() || query.len() > MAX_QUERY || query.chars().any(char::is_control) {
+        return Err(IdeError::invalid("not a search"));
+    }
+    if registries_only {
+        return refused(
+            "Settings > Tools > Download Mirrors allows only the configured package registries; pkg.go.dev was not asked.",
+        );
+    }
+    let source = go_source(project, config_dir, &project.root)?;
+    let env = match go_environment(&source, cancel) {
+        Ok(env) => env,
+        Err(_) if cancel.is_cancelled() => return Err(IdeError::cancelled()),
+        Err(e) => {
+            return refused(format!("Cannot read the Go environment ({}); nothing was sent to pkg.go.dev.", e.message));
+        }
+    };
+    match verdict(query, &env) {
+        Verdict::Refuse(why) => return refused(why),
+        Verdict::Private(module) => {
+            let hit = GoModuleHit { module, version: String::new(), synopsis: String::new(), private: true };
+            return Ok(GoModuleSearch { hits: vec![hit], refused: None });
+        }
+        Verdict::Send => {}
+    }
+    let base = std::env::var(SEARCH_URL_VARIABLE).ok().filter(|base| !base.is_empty());
+    let q: String = url::form_urlencoded::byte_serialize(query.as_bytes()).collect();
+    let url = format!("{}/v1/search?q={q}&limit=30", base.as_deref().unwrap_or(SEARCH_URL));
+    let mut http = ide_tools::Http::new(&std::env::var_os("PATH").unwrap_or_default())?;
+    if base.is_none() {
+        http = http.https_only();
+    }
+    let text = http.get_text_limited(&url, Some(4 * 1024 * 1024), cancel)?;
+    Ok(GoModuleSearch { hits: hits(&text)?, refused: None })
+}
+
+/// The public modules pkg.go.dev lists for `query`. Only the query is sent, and only when Go's settings allow it;
+/// otherwise `refused` says why.
+#[command(trust = trusted)]
+pub async fn go_module_search(
+    host: &Host,
+    window: &str,
+    query: String,
+    request: RequestId,
+) -> IdeResult<GoModuleSearch> {
+    host.require_trust(window)?;
+    let project = host.project(window)?;
+    let config_dir = host.config_dir.clone();
+    let registries_only = host.configured_registries_only();
+    let cancel = host.begin_project_request(window, request);
+    let result = host.blocking(move || search(&project, &config_dir, &query, registries_only, &cancel)).await;
+    host.end_request(request);
+    result
+}
+
+fn is_prerelease(version: &str) -> bool {
+    version.split('+').next().is_some_and(|v| v.contains('-'))
+}
+
+/// The versions of `module` that `go list -m -versions` finds with the settings of the module at `go_mod`.
+#[command(trust = trusted)]
+pub async fn go_module_versions(
+    host: &Host,
+    window: &str,
+    module: String,
+    go_mod: PathBuf,
+    request: RequestId,
+) -> IdeResult<GoModuleVersions> {
+    host.require_trust(window)?;
+    if !ide_core::go::valid_module_path(&module) || go_mod.file_name().is_none_or(|name| name != "go.mod") {
+        return Err(IdeError::invalid("not a module"));
+    }
+    let project = host.project(window)?;
+    let config_dir = host.config_dir.clone();
+    let cancel = host.begin_project_request(window, request);
+    let result = host
+        .blocking(move || {
+            let source = go_source(&project, &config_dir, &go_mod)?;
+            let dir = tempfile::tempdir()?;
+            let mut cmd = source.command(dir.path())?;
+            cmd.args(["list", "-m", "-versions", "-f", "{{range .Versions}}{{println .}}{{end}}", "--", &module]);
+            let versions = listed_versions(&source.run(cmd, &cancel)?);
+            let preselected = versions.iter().find(|v| !is_prerelease(v)).cloned();
+            Ok(GoModuleVersions { versions, preselected })
+        })
+        .await;
+    host.end_request(request);
+    result
+}
+
+ide_command::domain!(go_modules: go_module_search, go_module_versions);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env(private: &str, noproxy: &str, proxy: &str) -> Privacy {
+        Privacy { goprivate: private.into(), gonoproxy: noproxy.into(), goproxy: proxy.into() }
+    }
+
+    fn refuses(query: &str, env: &Privacy) -> bool {
+        matches!(verdict(query, env), Verdict::Refuse(_))
+    }
+
+    #[test]
+    fn a_pattern_covers_the_same_number_of_leading_elements() {
+        assert!(covered("github.com/acme/*", "github.com/acme/tool"));
+        assert!(covered("github.com/acme/*", "github.com/acme/tool/v2/sub"));
+        assert!(!covered("github.com/acme/*", "github.com/spf13/cobra"));
+        assert!(!covered("github.com/acme/*", "github.com/acme"));
+        assert!(covered("*.corp.example", "git.corp.example/x"));
+        assert!(!covered("*.corp.example", "a/b.corp.example"));
+        assert!(covered("a.example,b.example/", "b.example/x"));
+        assert!(leads("github.com/acme/*", "github.com"));
+        assert!(leads("github.com/acme/*", "github.com/acme"));
+        assert!(!leads("github.com/acme/*", "github.com/spf13"));
+        assert!(!leads("github.com/acme/*", "yaml"));
+    }
+
+    #[test]
+    fn private_words_are_never_sent() {
+        let acme = env("github.com/acme/*", "", "https://proxy.golang.org,direct");
+        assert!(!refuses("github.com/spf13/cobra", &acme));
+        assert!(!refuses("yaml parser", &acme));
+        assert!(refuses("github.com/acme/tool extra", &acme));
+        assert!(refuses("yaml github.com/acme", &acme));
+        assert!(refuses("https://github.com/acme/tool@v1.2.3/ x", &acme));
+        assert!(refuses("corp.example/x y", &env("", "corp.example/*", "")));
+        assert!(refuses("yaml", &env("", "", "off")));
+        assert!(
+            matches!(verdict("github.com/acme/tool@v1.0.0", &acme), Verdict::Private(m) if m == "github.com/acme/tool")
+        );
+    }
+
+    #[test]
+    fn one_row_per_module_in_ranking_order() {
+        let text = r#"{"items":[
+            {"packagePath":"gopkg.in/yaml.v3","modulePath":"gopkg.in/yaml.v3","version":"v3.0.1","synopsis":"Package yaml"},
+            {"packagePath":"gopkg.in/yaml.v3/internal","modulePath":"gopkg.in/yaml.v3","version":"v3.0.1"},
+            {"packagePath":"x","modulePath":"-bad","version":"v1.0.0"},
+            {"packagePath":"github.com/goccy/go-yaml","modulePath":"github.com/goccy/go-yaml","version":"v1.9.0"}],"total":3}"#;
+        let found = hits(text).unwrap();
+        let modules: Vec<_> = found.iter().map(|h| (h.module.as_str(), h.version.as_str())).collect();
+        assert_eq!(modules, [("gopkg.in/yaml.v3", "v3.0.1"), ("github.com/goccy/go-yaml", "v1.9.0")]);
+        assert_eq!(found[0].synopsis, "Package yaml");
+        assert!(hits("not json").is_err());
+    }
+
+    #[test]
+    fn pre_releases_are_not_preselected() {
+        assert!(is_prerelease("v2.0.0-rc.1") && is_prerelease("v1.0.0-20240101000000-abcdef"));
+        assert!(!is_prerelease("v2.0.0") && !is_prerelease("v2.0.0+incompatible"));
+    }
+}
