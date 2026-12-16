@@ -950,31 +950,39 @@ mod js_debug {
             value
         }
 
-        /// The program ends on its own after the last resume: it ran to its end (js-debug sends no `exited`, so the
-        /// line it prints last, `last_line`, shows that), the session terminates, none is left, no exit code is non-zero.
+        /// The program ends on its own after the last resume: the session terminates, none is left, and the program's own
+        /// last line, `last_line`, was printed (js-debug sends no `exited`, so a non-zero exit code after that line is not
+        /// noticed). Output may arrive after `Terminated`, so it is read for up to 5 s more; the line may span two chunks.
         async fn ends_with_the_program(mut self, last_line: &str) {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
-            let mut finished = false;
+            let mut printed = String::new();
+            let mut terminated = false;
+            let mut grace = None;
             loop {
-                match tokio::time::timeout_at(deadline, self.ends.recv()).await {
-                    Ok(Some((_, DebugEvent::Exited { code }))) => {
-                        assert_eq!(code, 0, "the program's exit code");
-                        finished = true;
+                let until = grace.unwrap_or(deadline);
+                match tokio::time::timeout_at(until, self.ends.recv()).await {
+                    Ok(Some((_, DebugEvent::Exited { code }))) => assert_eq!(code, 0, "the program's exit code"),
+                    Ok(Some((_, DebugEvent::Output { category, output }))) if category == "stdout" => {
+                        printed.push_str(&output);
                     }
-                    Ok(Some((_, DebugEvent::Output { category, output }))) => {
-                        finished |= category == "stdout" && output.contains(last_line);
+                    Ok(Some((session, DebugEvent::Terminated))) if session == self.session => {
+                        terminated = true;
+                        grace = Some(tokio::time::Instant::now() + Duration::from_secs(5));
                     }
-                    Ok(Some((session, DebugEvent::Terminated))) if session == self.session => break,
                     Ok(Some(_)) => {}
+                    _ if terminated => break,
                     _ => {
                         let _ = self.manager.stop(self.session).await;
                         panic!("the session did not end with the program");
                     }
                 }
+                if terminated && printed.contains(last_line) {
+                    break;
+                }
             }
             assert!(
-                finished,
-                "Terminated before the program ended (no exit, no `{last_line}` printed): the adapter died?"
+                printed.contains(last_line),
+                "the program did not print `{last_line}` before the session ended; output: {printed:?}"
             );
             while !self.manager.sessions(None).is_empty() {
                 assert!(tokio::time::Instant::now() < deadline, "sessions left: {:?}", self.manager.sessions(None));
@@ -992,7 +1000,8 @@ mod js_debug {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         std::fs::write(root.join("package.json"), r#"{"private":true,"scripts":{"start":"node index.mjs"}}"#).unwrap();
-        std::fs::write(root.join("index.mjs"), "import sum from './sum.mjs';\nconsole.log(sum(3));\n").unwrap();
+        std::fs::write(root.join("index.mjs"), "import sum from './sum.mjs';\nconsole.log(`sum is ${sum(3)}`);\n")
+            .unwrap();
         std::fs::write(
             root.join("sum.mjs"),
             "import inc from './inc.cjs';\nexport default function sum(n) {\n  return inc(n + 2);\n}\n",
@@ -1010,7 +1019,7 @@ mod js_debug {
             Debug::start(&root, gutter(&root, "package.json", "start"), &[("sum.mjs", 3), ("inc.cjs", 2)]).await;
         assert_eq!(d.hit_local(&root.join("sum.mjs"), 3, "n", true).await, "3");
         assert_eq!(d.hit_local(&root.join("inc.cjs"), 2, "n", true).await, "5");
-        d.ends_with_the_program("6").await;
+        d.ends_with_the_program("sum is 6").await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1020,7 +1029,7 @@ mod js_debug {
         let mut d = Debug::start(&root, script(&root, "index.mjs"), &[("sum.mjs", 3), ("inc.cjs", 2)]).await;
         assert_eq!(d.hit_local(&root.join("sum.mjs"), 3, "n", true).await, "3");
         assert_eq!(d.hit_local(&root.join("inc.cjs"), 2, "n", true).await, "5");
-        d.ends_with_the_program("6").await;
+        d.ends_with_the_program("sum is 6").await;
     }
 
     /// fixtures/js-app's ESM report imports its CommonJS modules; no `npm install` is needed.
