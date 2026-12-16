@@ -1900,22 +1900,20 @@ fn memory_is_listed_set_off_added_promoted_and_deleted(cx: &mut TestAppContext) 
     use ide_core::settings::{AgentMemoryMode, AutoMemoryMode};
     use ide_gpui::agent::memory::entry_key;
     let mut a = agent_rig(cx, &[("AGENTS.md", b"Use tabs.\n")], false);
-    // Claude Code keeps this project's learned notes under the home folder; the test's project has its own folder.
-    let home = dirs::home_dir().expect("a home folder");
+    // Claude Code keeps this project's learned notes under the home folder; the rig's home is its own.
+    let home = a.rig.dir.path().join("home");
     let project = a.rig.project().to_path_buf();
-    let escaped: String =
-        project.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    // The folder the host knows the project by (macOS puts the temp folder behind a symlink).
+    let escaped: String = dunce::canonicalize(&project)
+        .unwrap()
+        .to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
     let store = home.join(".claude/projects").join(escaped);
     std::fs::create_dir_all(store.join("memory")).unwrap();
     std::fs::write(store.join("memory/build.md"), "Run the build with make.\n").unwrap();
     std::fs::write(store.join("memory/stale.md"), "An old note.\n").unwrap();
-    struct Cleanup(std::path::PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            std::fs::remove_dir_all(&self.0).ok();
-        }
-    }
-    let _cleanup = Cleanup(store.clone());
     let entries = |a: &AgentRig| -> Vec<AgentMemoryState> {
         a.read(|p, _| {
             p.memory_page

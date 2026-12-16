@@ -246,6 +246,14 @@ impl Host {
         self
     }
 
+    /// Uses `home` as the user's home folder (when given) instead of the system's.
+    pub fn with_home_dir(mut self, home: Option<PathBuf>) -> Self {
+        if home.is_some() {
+            self.home_dir = home;
+        }
+        self
+    }
+
     /// User home directory used by agent memory discovery.
     pub fn home_dir(&self) -> Option<PathBuf> {
         self.home_dir.clone()
