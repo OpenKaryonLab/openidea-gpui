@@ -56,13 +56,6 @@ pub const BUILTINS: &[Builtin] = &[
         "C/C++",
         Some(InspectionLevel::WeakWarning),
     ),
-    builtin(
-        "builtin:pydantic-fields",
-        crate::pydantic::PRODUCER,
-        "Undeclared field in a Pydantic validator",
-        "Python",
-        Some(InspectionLevel::Warning),
-    ),
 ];
 
 fn by_producer(producer: &str) -> Option<&'static Builtin> {

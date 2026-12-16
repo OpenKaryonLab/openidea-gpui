@@ -1,5 +1,4 @@
 use super::blocking;
-use super::pydantic_fields::{PydanticFieldAt, check as pydantic_check, field_at as pydantic_field_at};
 use super::pytest_fixtures::{
     PytestFixtureAt, PytestFixtureRename, PytestFixtureTarget, PytestFixtureUsages, fixture_at, fixture_target,
     fixture_usages, rename_fixture,
@@ -11,7 +10,7 @@ use super::python_stubs::{
 use crate::Host;
 use crate::Project;
 use ide_command::command;
-use ide_core::{Diagnostic, DocId, IdeResult, IpcPath, LanguageId, Location, Pos, RequestId};
+use ide_core::{DocId, IdeResult, IpcPath, LanguageId, Location, Pos, RequestId};
 use ide_index::python_library::{PythonImportCandidate, PythonLibraries};
 use ide_index::{ExtensionCount, FileMatch, IndexStatus, SymbolFilter, SymbolMatch};
 use ide_language::{CSS_VARIABLE, FileReference, WebReference};
@@ -508,37 +507,6 @@ pub async fn nav_pytest_fixtures(host: &Host, window: &str, doc: DocId, pos: Pos
     .await
 }
 
-/// The fields of the pydantic model at `pos` of a Python document, inside the string of a
-/// `field_validator`: the declaration of the field named there, and the fields to complete.
-#[command(trust = always)]
-pub async fn nav_pydantic_fields(host: &Host, window: &str, doc: DocId, pos: Pos) -> IdeResult<PydanticFieldAt> {
-    let project = host.project(window)?;
-    let syntax = host.syntax();
-    blocking(move || {
-        let snap = project.documents.snapshot(doc)?;
-        if snap.large || snap.language.as_str() != "python" {
-            return Ok(Default::default());
-        }
-        Ok(pydantic_field_at(&project, &syntax, &snap.path, &snap.text, pos))
-    })
-    .await
-}
-
-/// The names a `field_validator` of a Python document lists that no field of its pydantic model declares.
-#[command(trust = always)]
-pub async fn nav_pydantic_check(host: &Host, window: &str, doc: DocId) -> IdeResult<Vec<Diagnostic>> {
-    let project = host.project(window)?;
-    let syntax = host.syntax();
-    blocking(move || {
-        let snap = project.documents.snapshot(doc)?;
-        if snap.large || snap.language.as_str() != "python" {
-            return Ok(Vec::new());
-        }
-        Ok(pydantic_check(&project, &syntax, &snap.path, &snap.text))
-    })
-    .await
-}
-
 static PYTHON_LIBRARIES: std::sync::LazyLock<PythonLibraries> = std::sync::LazyLock::new(Default::default);
 
 /// Imports that bind `name` from the packages installed in the interpreter of the Python document
@@ -673,8 +641,6 @@ ide_command::domain!(
     mark_recent,
     nav_index_definitions,
     nav_inheritance,
-    nav_pydantic_check,
-    nav_pydantic_fields,
     nav_pytest_fixture_rename,
     nav_pytest_fixture_target,
     nav_pytest_fixture_usages,
