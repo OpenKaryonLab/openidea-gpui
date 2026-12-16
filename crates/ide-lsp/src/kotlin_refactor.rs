@@ -6,13 +6,13 @@
 use crate::jdtls::configuration::syntax;
 use crate::text::DocText;
 use crate::types::{
-    ExtractInterfaceInfo, InterfaceMember, KotlinIntroduceInfo, MethodSignature, ProblemSeverity, RefactoringProblem,
-    ServerRefactored, SignatureParameter,
+    ExtractInterfaceInfo, GotoKind, InterfaceMember, KotlinFill, KotlinIntroduceInfo, MethodSignature, ProblemSeverity,
+    RefactoringProblem, ServerRefactored, SignatureParameter,
 };
 use crate::{DocSnap, LspManager};
 use ide_core::{CancellationToken, DocId, FileEdit, IdeError, IdeResult, Pos, Range, TextEdit, WorkspaceEdit};
-use ide_language::{KotlinFunction, NewParam};
-use std::collections::BTreeMap;
+use ide_language::{KotlinDecl, KotlinFunction, NewParam};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -23,18 +23,18 @@ const BY_NAME: &str = "kotlin-calls-by-name";
 /// Kotlin files a search by name reads at most.
 const NAME_SCAN_LIMIT: usize = 2000;
 
-fn pos_of(text: &str, byte: usize) -> Pos {
+pub(crate) fn pos_of(text: &str, byte: usize) -> Pos {
     let byte = byte.min(text.len());
     let line_start = text[..byte].rfind('\n').map_or(0, |i| i + 1);
     let line = text[..line_start].matches('\n').count() as u32;
     Pos::new(line, text[line_start..byte].encode_utf16().count() as u32)
 }
 
-fn range_of(text: &str, r: &std::ops::Range<usize>) -> Range {
+pub(crate) fn range_of(text: &str, r: &std::ops::Range<usize>) -> Range {
     Range { start: pos_of(text, r.start), end: pos_of(text, r.end) }
 }
 
-fn text_edits(text: &str, edits: Vec<(std::ops::Range<usize>, String)>) -> Vec<TextEdit> {
+pub(crate) fn text_edits(text: &str, edits: Vec<(std::ops::Range<usize>, String)>) -> Vec<TextEdit> {
     edits.into_iter().map(|(r, new_text)| TextEdit { range: range_of(text, &r), new_text }).collect()
 }
 
@@ -46,7 +46,7 @@ fn fatal(message: impl Into<String>) -> ServerRefactored {
     ServerRefactored { problems: vec![problem(ProblemSeverity::Fatal, message)], edit: None, confirmation: None }
 }
 
-fn overlaps(edits: &[(std::ops::Range<usize>, String)]) -> bool {
+pub(crate) fn overlaps(edits: &[(std::ops::Range<usize>, String)]) -> bool {
     let mut sorted: Vec<_> = edits.iter().map(|(r, _)| r.clone()).collect();
     sorted.sort_by_key(|r| (r.start, r.end));
     sorted.windows(2).any(|w| w[0].end > w[1].start || (w[0] == w[1] && w[0].is_empty()))
@@ -104,10 +104,15 @@ fn suggested_name(expression: &str) -> String {
     }
 }
 
+/// Whether a Kotlin text may declare `name`: the cheap check before parsing it.
+fn mentions(text: &str, name: &str) -> bool {
+    text.contains(name) && ["fun ", "class ", "constructor"].iter().any(|k| text.contains(k))
+}
+
 /// A Kotlin file the refactoring reads: its text and the version an open editor has.
-struct Source {
-    text: Arc<DocText>,
-    version: Option<i32>,
+pub(crate) struct Source {
+    pub(crate) text: Arc<DocText>,
+    pub(crate) version: Option<i32>,
 }
 
 impl LspManager {
@@ -115,7 +120,7 @@ impl LspManager {
         self.snapshot(doc).ok().filter(|s| s.language.as_str() == "kotlin")
     }
 
-    fn kotlin_source(&self, path: &Path) -> Option<Source> {
+    pub(crate) fn kotlin_source(&self, path: &Path) -> Option<Source> {
         let open = self.open_kotlin();
         if let Some((text, version)) = open.get(path) {
             return Some(Source { text: text.clone(), version: Some(*version) });
@@ -434,6 +439,119 @@ impl LspManager {
             ..Default::default()
         };
         ServerRefactored { problems: Vec::new(), edit: Some(edit), confirmation: None }
+    }
+
+    /// The ways to fill the missing arguments of the Kotlin call around `pos`, one per overload it fits that lacks some.
+    /// The callee is resolved by the language server; the overloads are the declarations of the same name, package,
+    /// container and receiver in the project.
+    pub async fn kotlin_fill_arguments(
+        &self,
+        doc: DocId,
+        pos: Pos,
+        include_defaults: bool,
+    ) -> IdeResult<Vec<KotlinFill>> {
+        let snap = self.kotlin_snapshot(doc).ok_or_else(|| IdeError::invalid("Not a Kotlin file"))?;
+        let text = snap.text.as_str();
+        let call = syntax()
+            .kotlin_call_around(&snap.language, text, snap.text.byte_offset(pos))
+            .ok_or_else(|| IdeError::invalid("Put the caret in a call of a Kotlin function or constructor"))?;
+        let name = text[call.callee.clone()].to_owned();
+        let unresolved = || IdeError::invalid(format!("The Kotlin language server did not resolve '{name}'."));
+        let places =
+            self.goto(doc, pos_of(text, call.callee.start), GotoKind::Definition).await.map_err(|_| unresolved())?;
+        let target = |l: &ide_core::Location| {
+            l.uri.as_deref().map_or_else(|| l.path.to_string_lossy().into_owned(), str::to_owned)
+        };
+        if places.iter().any(|l| target(l).ends_with(".java")) {
+            return Err(IdeError::invalid("Java parameters cannot be passed by name."));
+        }
+        if places.iter().any(|l| target(l).ends_with(".class")) {
+            return Err(IdeError::invalid("The callee is in a compiled library: its parameters cannot be read."));
+        }
+        let open = self.open_kotlin();
+        let (path, language, file) = (snap.path.clone(), snap.language.clone(), snap.text.clone());
+        tokio::task::spawn_blocking(move || {
+            let unresolved = || IdeError::invalid(format!("The Kotlin language server did not resolve '{name}'."));
+            let read = |p: &Path| -> Option<Arc<DocText>> {
+                if p == path {
+                    return Some(file.clone());
+                }
+                if let Some((text, _)) = open.get(p) {
+                    return Some(text.clone());
+                }
+                Some(Arc::new(DocText::new(&std::fs::read_to_string(p).ok()?)))
+            };
+            let text = file.as_str();
+            let mut resolved = Vec::<(PathBuf, KotlinDecl)>::new();
+            for place in places.iter().filter(|l| l.uri.is_none()) {
+                let at_path = place.path.to_path_buf();
+                let Some(source) = read(&at_path) else { continue };
+                let at = source.byte_offset(place.range.start);
+                let found = syntax().kotlin_declarations(&language, source.as_str(), &name);
+                resolved.extend(
+                    found
+                        .into_iter()
+                        .find(|d| d.name_at.iter().any(|r| r.start <= at && at <= r.end))
+                        .map(|d| (at_path, d)),
+                );
+            }
+            if resolved.is_empty() {
+                return Err(unresolved());
+            }
+            let mut files: BTreeSet<PathBuf> = resolved.iter().map(|(p, _)| p.clone()).collect();
+            files.insert(path.clone());
+            files.extend(open.keys().cloned());
+            if let Some(root) = project_root(&path) {
+                files.extend(files_naming(&root, &name));
+            }
+            let mut overloads = Vec::<(PathBuf, KotlinDecl)>::new();
+            for at_path in files {
+                let Some(source) = read(&at_path).filter(|s| mentions(s.as_str(), &name)) else { continue };
+                for d in syntax().kotlin_declarations(&language, source.as_str(), &name) {
+                    let same = |r: &KotlinDecl| {
+                        (&r.package, &r.container, &r.receiver, r.constructor)
+                            == (&d.package, &d.container, &d.receiver, d.constructor)
+                    };
+                    let used = call.callee.start;
+                    let in_reach = |r: &std::ops::Range<usize>| r.start <= used && used <= r.end;
+                    let seen = !d.private || (at_path == path && d.visible_in.as_ref().is_none_or(in_reach));
+                    if seen && resolved.iter().any(|(_, r)| same(r)) {
+                        overloads.push((at_path.clone(), d));
+                    }
+                }
+            }
+            overloads.sort_by_key(|o| !resolved.contains(o));
+            let variables = syntax().kotlin_variables_at(&language, text, call.callee.start);
+            let types = syntax().kotlin_types(&language, text);
+            let (mut fills, mut reasons, mut complete, mut elsewhere) =
+                (Vec::<KotlinFill>::new(), Vec::new(), false, false);
+            for o in &overloads {
+                let d = &o.1;
+                match ide_language::kotlin_fill_arguments(text, &call, d, include_defaults, &variables, &types) {
+                    Ok(Some((range, snippet))) => {
+                        let params: Vec<String> =
+                            d.params.iter().map(|p| format!("{}: {}", p.name, p.type_name)).collect();
+                        let label = format!("{name}({})", params.join(", "));
+                        if !fills.iter().any(|f| f.label == label) {
+                            fills.push(KotlinFill { label, range: range_of(text, &range), snippet });
+                        }
+                    }
+                    Ok(None) if resolved.contains(o) => complete = true,
+                    Ok(None) => elsewhere = true,
+                    Err(e) => reasons.push(e),
+                }
+            }
+            if complete || (fills.is_empty() && elsewhere) {
+                return Err(IdeError::invalid("Nothing to fill: the call passes every required argument."));
+            }
+            match (fills.is_empty(), reasons.as_slice()) {
+                (false, _) => Ok(fills),
+                (true, [only]) => Err(IdeError::invalid(format!("The arguments do not fit '{name}': {only}."))),
+                _ => Err(IdeError::invalid(format!("The arguments fit no signature of '{name}'."))),
+            }
+        })
+        .await
+        .map_err(|e| IdeError::invalid(e.to_string()))?
     }
 
     /// The expression `range` selects in the Kotlin file `doc`, for Introduce Parameter or Property.

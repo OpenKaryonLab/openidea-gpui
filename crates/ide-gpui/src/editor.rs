@@ -134,6 +134,8 @@ struct Refactor {
     undone: bool,
     /// A file move of the Project tree (a rename that updated imports); it is undone, not redone.
     file_move: bool,
+    /// The refactoring changed this editor's text: only then it left a history step to skip when the host undoes it.
+    touched: bool,
 }
 
 /// Scrolls the caret line to the middle when it is outside the visible rows or near their edge.
@@ -1572,7 +1574,8 @@ impl DocView {
         let state = self.state.read(cx);
         let text = state.text().to_string();
         let loose = self.decor.marks.is_loose();
-        let found = crate::targets::find_as(&rel, &text, loose);
+        let mut found = crate::targets::find_as(&rel, &text, loose);
+        found.retain(|t| !crate::targets::kotlin_main_runs_nothing(t, &self.path));
         let row = state.cursor_position().line;
         let kinds = [crate::targets::Kind::Test, crate::targets::Kind::Suite, crate::targets::Kind::Script];
         let found_at = |kind| found.iter().find(|t| t.kind == kind);
@@ -1593,8 +1596,47 @@ impl DocView {
     }
 
     /// Run or Debug [`Self::context_target`] as its play icon would.
-    pub fn run_context(&mut self, debug: bool, cx: &mut Context<Self>) {
+    pub fn run_context(&mut self, debug: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(target) = self.context_target(cx) else { return };
+        if let Some(native) = crate::decor::native_kotlin(self, &target, cx) {
+            let jvm = crate::decor::target_config(self, target.row, &target, cx).filter(|_| native.jvm);
+            let mut choices = if debug { Vec::new() } else { native.native };
+            choices.extend(jvm.filter(|c| !debug || crate::targets::can_debug(&target, c)));
+            let trusted = self.backend.host.project(&self.backend.window).is_ok_and(|p| p.is_trusted());
+            match choices.len() {
+                0 if debug => self.say(Level::Info, "Debugging Kotlin/Native is not supported".into(), cx),
+                0 if !trusted => self.say(Level::Info, "Trust the project to find its native executables".into(), cx),
+                0 => self.say(Level::Info, native.blocked.join("\n"), cx),
+                1 => {
+                    let config = Box::new(choices.remove(0));
+                    cx.emit(if debug { DocEvent::Debug(config) } else { DocEvent::Run(config) });
+                }
+                _ => {
+                    use crate::chooser::{Item, Picked};
+                    let items: Vec<Item> = choices
+                        .iter()
+                        .map(|c| {
+                            let how = if c.id.starts_with(crate::kotlinnative::ID) { "Kotlin/Native" } else { "JVM" };
+                            Item::new(c.name.clone()).detail(how)
+                        })
+                        .collect();
+                    let view = cx.entity();
+                    window.defer(cx, move |window, cx| {
+                        let Some(ws) = crate::workspace::Workspace::of_window(window, cx) else { return };
+                        let chooser = ws.read(cx).chooser().clone();
+                        chooser.update(cx, |c, cx| {
+                            let pick = move |picked: Picked, _: &mut Window, cx: &mut App| {
+                                let Picked::Item(i) = picked else { return };
+                                let config = Box::new(choices[i].clone());
+                                view.update(cx, |_, cx| cx.emit(DocEvent::Run(config)));
+                            };
+                            c.show("Run", "Choose what to run", items, false, pick, window, cx)
+                        });
+                    });
+                }
+            }
+            return;
+        }
         let Some(config) = crate::decor::target_config(self, target.row, &target, cx) else { return };
         if debug && !crate::targets::can_debug(&target, &config) {
             return;
@@ -2693,6 +2735,7 @@ impl DocView {
             selection,
             indent,
             postfix: Vec::new(),
+            rev: None,
         });
         cx.notify();
     }
@@ -2701,6 +2744,9 @@ impl DocView {
         use crate::templates as t;
         let Some(pop) = self.surround.take() else { return };
         cx.notify();
+        if pop.rev.is_some_and(|rev| rev != self.decor.rev) {
+            return;
+        }
         if let Some(row) = pop.postfix.get(id) {
             self.apply_row(row, pop.range.start, window, cx);
             self.state.update(cx, |s, cx| s.focus(window, cx));
@@ -2806,6 +2852,7 @@ impl DocView {
                         selection: String::new(),
                         indent: String::new(),
                         postfix: rows.drain(..).map(|r| r.1).collect(),
+                        rev: None,
                     });
                     cx.notify();
                 }
@@ -2828,7 +2875,13 @@ impl DocView {
         }
     }
 
-    fn apply_row(&mut self, row: &crate::templates::Row, caret: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn apply_row(
+        &mut self,
+        row: &crate::templates::Row,
+        caret: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         use crate::templates as t;
         let Some(provider) = self.provider.clone() else { return };
         let text = self.state.read(cx).text().clone();
@@ -3034,11 +3087,17 @@ impl DocView {
     /// Remembers the refactoring that just changed this file, and follows the host when it undoes or redoes it.
     fn refactoring_event(&mut self, event: &BackendEvent, cx: &mut Context<Self>) {
         match event {
-            BackendEvent::Ide(IdeEvent::WorkspaceEditApplied { id, paths, .. })
+            BackendEvent::Ide(IdeEvent::WorkspaceEditApplied { id, paths, changed, .. })
                 if paths.iter().any(|p| p.0 == self.path) =>
             {
-                self.refactor =
-                    Some(Refactor { id: *id, hash: recovery::hash(&self.text(cx)), undone: false, file_move: false });
+                let touched = changed.as_ref().is_none_or(|c| c.contains(&self.doc));
+                self.refactor = Some(Refactor {
+                    id: *id,
+                    hash: recovery::hash(&self.text(cx)),
+                    undone: false,
+                    file_move: false,
+                    touched,
+                });
             }
             BackendEvent::Refactored { id, redo, file_move, result }
                 if self.refactor.is_some_and(|r| r.id == *id && r.file_move == *file_move) =>
@@ -3047,7 +3106,9 @@ impl DocView {
                 self.state.update(cx, |s, _| s.set_history_paused(false));
                 match result {
                     Ok(_) => {
-                        self.state.update(cx, |s, _| s.skip_history_step(*redo));
+                        if self.refactor.is_some_and(|r| r.touched) {
+                            self.state.update(cx, |s, _| s.skip_history_step(*redo));
+                        }
                         self.refactor = self.refactor.filter(|r| !r.file_move).map(|r| Refactor {
                             hash: recovery::hash(&self.text(cx)),
                             undone: !*redo,
@@ -3077,7 +3138,8 @@ impl DocView {
     /// The Project tree moved this file, or updated its references, as file move `id`: undo goes to the host while the
     /// text is still what the move left.
     pub fn remember_file_move(&mut self, id: u32, cx: &mut Context<Self>) {
-        self.refactor = Some(Refactor { id, hash: recovery::hash(&self.text(cx)), undone: false, file_move: true });
+        self.refactor =
+            Some(Refactor { id, hash: recovery::hash(&self.text(cx)), undone: false, file_move: true, touched: true });
     }
 
     /// The text is still what a refactoring left, so the next undo goes to the host.
@@ -3209,6 +3271,7 @@ impl DocView {
                         (self.conflict, self.gone, self.idle_refused) = (None, false, false);
                         self.base = self.save_base.take().or(self.base);
                         self.ktlint_check(cx);
+                        self.detekt_check(cx);
                         self.check_requirements(cx);
                         if self.path.file_name().is_some_and(|n| n == "go.mod") && self.edits != self.edits_at_save {
                             self.tidy_due = true;
@@ -3620,8 +3683,8 @@ impl Render for DocView {
             .on_action(cx.listener(|this, _: &crate::actions::ReformatChangedText, window, cx| {
                 this.format_scope(None, true, window, cx)
             }))
-            .on_action(cx.listener(|this, _: &crate::menus::RunContext, _, cx| this.run_context(false, cx)))
-            .on_action(cx.listener(|this, _: &crate::menus::DebugContext, _, cx| this.run_context(true, cx)))
+            .on_action(cx.listener(|this, _: &crate::menus::RunContext, w, cx| this.run_context(false, w, cx)))
+            .on_action(cx.listener(|this, _: &crate::menus::DebugContext, w, cx| this.run_context(true, w, cx)))
             .on_action(
                 cx.listener(|this, _: &crate::templates::InsertLiveTemplate, w, cx| this.insert_live_template(w, cx)),
             )
@@ -3632,6 +3695,9 @@ impl Render for DocView {
             .on_action(
                 cx.listener(|this, _: &ExpandMacroRecursively, window, cx| crate::macroexp::expand(this, window, cx)),
             )
+            .on_action(cx.listener(|this, _: &crate::kmpactuals::GenerateMissingActuals, window, cx| {
+                crate::kmpactuals::run(this, window, cx)
+            }))
             .on_action(cx.listener(|this, _: &GotoImplementation, window, cx| {
                 this.goto_kind(ide_lsp::types::GotoKind::Implementation, "Implementations", window, cx)
             }))
@@ -3719,6 +3785,21 @@ impl Render for DocView {
             }))
             .when(self.language == "java" && !self.read_only, |d| {
                 d.on_action(cx.listener(|this, _: &ConvertJavaToKotlin, w, cx| this.convert_to_kotlin(w, cx)))
+            })
+            .when(self.language == "kotlin", |d| {
+                d.on_action(cx.listener(|this, _: &crate::tsclient::GenerateTypeScriptClient, w, cx| {
+                    this.generate_ts_client(w, cx)
+                }))
+            })
+            .when(self.language == "kotlin" && !self.read_only, |d| {
+                d.on_action(cx.listener(|this, _: &crate::kotlinfill::FillMissingArguments, w, cx| {
+                    this.fill_arguments(false, w, cx)
+                }))
+                .on_action(
+                    cx.listener(|this, _: &crate::kotlinfill::FillAllArguments, w, cx| {
+                        this.fill_arguments(true, w, cx)
+                    }),
+                )
             })
             .on_action(cx.listener(|this, _: &ParameterInfo, _, cx| {
                 if let Some(provider) = this.provider.clone() {
@@ -5749,7 +5830,8 @@ impl EditorArea {
 
     /// Edits the host makes while refactoring `id` is undone stay out of the tabs' histories.
     pub fn pause_for(&mut self, id: u32, file_move: bool, cx: &mut Context<Self>) {
-        for tab in self.tabs.clone() {
+        let diffs = self.diff_views.iter().map(|(v, _)| v.clone());
+        for tab in self.views().into_iter().chain(diffs).collect::<Vec<_>>() {
             tab.update(cx, |v, cx| v.pause_for(id, file_move, cx));
         }
     }

@@ -2529,6 +2529,16 @@ pub fn apply_to_run_configs_in(configs: &mut [RunConfig], root: &Path, fallback:
                 }
             }
             // JAR Application's default JRE is the project JDK; a chosen JRE is an absolute `java`.
+            "kotlin-file" => {
+                // kotlinc finds its JVM through JAVA_HOME; a value the configuration sets stays.
+                if let Some(jdk) = &jdk {
+                    c.env.entry("JAVA_HOME".into()).or_insert_with(|| jdk.home.to_string_lossy().into_owned());
+                    let java = crate::java::java_executable(&jdk.home);
+                    if c.command == "java" && java.is_file() {
+                        c.command = java.to_string_lossy().into_owned();
+                    }
+                }
+            }
             "jar-application" => {
                 if let Some(jdk) = &jdk
                     && c.command == "java"
@@ -3377,6 +3387,45 @@ mod maven_linkage_tests {
         configure_gradle_runtime(&mut cfg, root, root, &settings);
         let gradle = &cfg.settings.as_ref().unwrap()["java"]["import"]["gradle"];
         assert_eq!(gradle["java"]["home"], json!(setting_path(root, "/gradle-jdk").unwrap().to_string_lossy()));
+    }
+
+    #[test]
+    fn a_kotlin_file_run_gets_the_project_jdk_and_saving_drops_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let jdk = root.join("jdk21");
+        std::fs::create_dir_all(jdk.join("bin")).unwrap();
+        std::fs::write(jdk.join("bin").join(crate::exe("java")), "").unwrap();
+        std::fs::write(jdk.join("release"), "JAVA_VERSION=\"21.0.1\"\n").unwrap();
+        let mut settings = Settings::default();
+        settings.languages.java.jdk = jdk.to_string_lossy().into_owned();
+        let config = RunConfig {
+            id: "context:file:A.kt:AKt".into(),
+            name: "A.kt".into(),
+            kind: "kotlin-file".into(),
+            command: "java".into(),
+            args: vec!["-cp".into(), "a.jar".into(), "AKt".into()],
+            cwd: None,
+            env: Default::default(),
+            detected: false,
+            is_test: false,
+            debug_adapter: None,
+            allow_parallel: false,
+            extras: Default::default(),
+        };
+        let mut applied = config.clone();
+        apply_to_run_configs(std::slice::from_mut(&mut applied), root, &settings);
+        assert!(applied.env["JAVA_HOME"].ends_with("jdk21"), "{:?}", applied.env);
+        assert!(applied.command.contains("jdk21"), "{}", applied.command);
+
+        let saved = without_derived(&applied, root, &settings);
+        assert!(!saved.env.contains_key("JAVA_HOME"), "{:?}", saved.env);
+        assert_eq!(saved.command, "java");
+
+        let mut own = config;
+        own.env.insert("JAVA_HOME".into(), "/mine".into());
+        apply_to_run_configs(std::slice::from_mut(&mut own), root, &settings);
+        assert_eq!(own.env["JAVA_HOME"], "/mine");
     }
 
     #[test]

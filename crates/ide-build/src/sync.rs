@@ -76,6 +76,9 @@ struct GradleCache {
     /// The projects report how their resources are processed; older caches are stale.
     #[serde(default)]
     resources: bool,
+    /// The projects report their Kotlin Multiplatform model; older caches are stale.
+    #[serde(default)]
+    kotlin: bool,
 }
 
 /// Init script printing every project, its source sets and Java version once configured.
@@ -289,7 +292,7 @@ pub fn apply_gradle_cache(root: &Path, cache_dir: &Path, model: &mut GradleModel
     }
     // A successful sync from before projects were cached has not seen computed includes,
     // nor, before resources were read, which launches need Gradle to process them.
-    let outdated = cache.error.is_none() && (cache.projects.is_empty() || !cache.resources);
+    let outdated = cache.error.is_none() && (cache.projects.is_empty() || !cache.resources || !cache.kotlin);
     model.synced_at = Some(cache.at_ms);
     model.sync_error = cache.error;
     model.stale = outdated || cache.hash != hash_gradle_files(&gradle::build_files(root, model));
@@ -530,6 +533,7 @@ pub fn sync_gradle_model(
         tasks: if out.success { gradle::parse_tasks(&out.text) } else { Vec::new() },
         projects,
         resources: true,
+        kotlin: true,
     };
     write_cache(&cache_dir, GRADLE_CACHE, &cache)
 }
@@ -886,6 +890,7 @@ mod tests {
                 })
                 .collect(),
             resources: true,
+            kotlin: true,
         };
         write_cache(&cache_dir, GRADLE_CACHE, &cache).unwrap();
         apply_gradle_cache(&root, &cache_dir, &mut model);
@@ -896,6 +901,10 @@ mod tests {
         let mut m = gradle::load(&root).unwrap();
         apply_gradle_cache(&root, &cache_dir, &mut m);
         assert!(m.stale, "synced before resource processing was read");
+        write_cache(&cache_dir, GRADLE_CACHE, &GradleCache { kotlin: false, ..cache.clone() }).unwrap();
+        let mut m = gradle::load(&root).unwrap();
+        apply_gradle_cache(&root, &cache_dir, &mut m);
+        assert!(m.stale, "synced before the Kotlin model was read");
         write_cache(&cache_dir, GRADLE_CACHE, &cache).unwrap();
 
         let stale_after = |script: &str| {
@@ -931,6 +940,7 @@ mod tests {
                 ..Default::default()
             }],
             resources: true,
+            kotlin: true,
             ..Default::default()
         };
         write_cache(&cache_dir, GRADLE_CACHE, &cache).unwrap();

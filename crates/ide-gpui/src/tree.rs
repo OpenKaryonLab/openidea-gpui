@@ -2340,6 +2340,9 @@ impl Tree {
                     MenuRow::Sep,
                 ],
             );
+            if self.native.as_ref().is_some_and(|c| c.id.starts_with(crate::kotlinnative::ID)) {
+                rows.remove(at + 1);
+            }
         }
         rows
     }
@@ -2387,11 +2390,17 @@ impl Tree {
                 let whole = crate::targets::loose_whole(&found, path, crate::targets::is_loose(path));
                 let pick = found
                     .iter()
-                    .find(|t| t.kind == crate::targets::Kind::Main)
+                    .find(|t| {
+                        t.kind == crate::targets::Kind::Main && !crate::targets::kotlin_main_runs_nothing(t, path)
+                    })
                     .or(whole.as_ref())
                     .or_else(|| found.iter().find(|t| t.kind == crate::targets::Kind::Suite))
                     .or_else(|| found.iter().find(|t| t.kind == crate::targets::Kind::Bench && t.path.is_empty()));
                 self.native = None;
+                let kotlin = pick.and_then(|t| {
+                    let run = self.runs.as_ref()?.upgrade()?;
+                    crate::kotlinnative::resolve_in(run.read(cx), path, t)
+                });
                 let script = pick.is_none().then(|| crate::targets::script_in(&rel, &text)).flatten();
                 if script.is_some()
                     && let Some(dir) = crate::targets::script_dir(path, &rel)
@@ -2399,6 +2408,11 @@ impl Tree {
                     crate::targets::warm_project_node_version(dir, &self.backend);
                 }
                 match pick {
+                    // A native-only source set has no JVM class to run: its one executable, else no Run item.
+                    Some(t) if kotlin.as_ref().is_some_and(|k| !k.jvm) => {
+                        self.native = kotlin.and_then(|mut k| (k.native.len() == 1).then(|| k.native.remove(0)));
+                        self.native.as_ref().map(|_| t.clone())
+                    }
                     Some(t) if crate::targets::is_native(path) => {
                         let run = self.runs.as_ref().and_then(|r| r.upgrade());
                         let configs = run.as_ref().map(|r| r.read(cx).configs()).unwrap_or_default();

@@ -27,6 +27,62 @@ def processedResources = { Project p, s ->
     } catch (ignored) { null }
 }
 
+// Kotlin Multiplatform: source sets and targets, read through dynamic Groovy (no KGP classes), so
+// that any plugin version reports what it has. Native executables carry the task that runs them.
+def kotlinModel = { Project p ->
+    try {
+        def ext = p.extensions.findByName('kotlin')
+        if (ext == null || !ext.hasProperty('targets')) return null
+        def sets = []
+        try {
+            ext.sourceSets.each { s ->
+                try {
+                    def src = []
+                    try { src = s.kotlin.srcDirs.collect(canon) } catch (ignored) {}
+                    sets << [name: s.name, src: src, dependsOn: s.dependsOn.collect { it.name }]
+                } catch (ignored) {}
+            }
+        } catch (ignored) {}
+        def targets = []
+        ext.targets.each { t ->
+            try {
+                def m = [name: t.name, platform: t.platformType.name]
+                try { if (m.platform == 'native') m.konan = t.konanTarget.name } catch (ignored) {}
+                // Every compilation (Android has debug, release, debugUnitTest, ... and no main), not only main and test.
+                def compilations = []
+                try {
+                    t.compilations.each { c ->
+                        try { compilations << [name: c.name, sets: c.allKotlinSourceSets.collect { it.name }.unique()] } catch (ignored) {}
+                    }
+                } catch (ignored) {}
+                def test = { c -> c.name.toLowerCase().contains('test') }
+                m.compilations = compilations
+                m.sets = compilations.findAll { !test(it) }.collectMany { it.sets }.unique()
+                m.testSets = compilations.findAll { test(it) }.collectMany { it.sets }.unique()
+                m.binaries = []
+                if (m.platform == 'native') {
+                    try {
+                        t.binaries.each { b ->
+                            try {
+                                if (b.outputKind.name() != 'EXECUTABLE') return
+                                def task = null
+                                try { task = b.runTaskName } catch (ignored) {}
+                                def entry = null
+                                try { entry = b.entryPoint } catch (ignored) {}
+                                def compilation = ''
+                                try { compilation = b.compilation.name } catch (ignored) {}
+                                m.binaries << [name: b.name, buildType: b.buildType.name(), compilation: compilation, task: task, entryPoint: entry]
+                            } catch (ignored) {}
+                        }
+                    } catch (ignored) {}
+                }
+                targets << m
+            } catch (ignored) {}
+        }
+        [sets: sets, targets: targets]
+    } catch (ignored) { null }
+}
+
 def describe = { Project p ->
     def m = [path: identity(p), dir: canon(p.projectDir), buildDir: canon(p.layout.buildDirectory.get().asFile)]
     if (p.gradle.parent != null) m.build = identity(p.rootProject)
@@ -60,6 +116,8 @@ def describe = { Project p ->
         def target = java != null ? java.targetCompatibility : p.findProperty('targetCompatibility')
         m.java = lv != null ? lv.asInt() : (target?.majorVersion as Integer)
     } catch (ignored) {}
+    def kotlin = kotlinModel(p)
+    if (kotlin != null) m.kotlin = kotlin
     println '@openidea-model\t' + JsonOutput.toJson(m)
 }
 

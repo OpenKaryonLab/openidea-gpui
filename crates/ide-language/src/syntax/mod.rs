@@ -9,7 +9,10 @@ mod grammars;
 mod highlight;
 mod inheritance;
 mod java_to_kotlin;
+mod kotlin_actual;
 mod kotlin_refactor;
+mod kotlin_replace;
+mod kotlin_ts;
 pub(crate) mod lines;
 mod literals;
 mod outline;
@@ -39,10 +42,19 @@ pub use highlight::{SyntaxHighlightKind, SyntaxHighlights};
 use ide_core::{LanguageId, OutlineItem, Pos, Range};
 pub use inheritance::ClassBases;
 pub use java_to_kotlin::JavaToKotlin;
+pub use kotlin_actual::{ActualStub, DeclShape};
 pub use kotlin_refactor::{
-    KotlinArg, KotlinCall, KotlinClass, KotlinEdits, KotlinFunction, KotlinIntroduce, KotlinMember, KotlinParam,
-    NewParam, kotlin_call_edits, kotlin_extract_interface, kotlin_extract_superclass, kotlin_introduce_parameter,
-    kotlin_introduce_property, kotlin_literal_type,
+    KotlinArg, KotlinCall, KotlinClass, KotlinDecl, KotlinEdits, KotlinFunction, KotlinIntroduce, KotlinMember,
+    KotlinParam, KotlinTypes, KotlinVariable, NewParam, kotlin_call_edits, kotlin_extract_interface,
+    kotlin_extract_superclass, kotlin_fill_arguments, kotlin_introduce_parameter, kotlin_introduce_property,
+    kotlin_literal_type,
+};
+pub use kotlin_replace::{
+    DeprecatedKind, KotlinDeprecated, KotlinReplacement, ReceiverKind, ReplaceOutcome, ReplaceParam,
+};
+pub use kotlin_ts::{
+    KotlinHandler, KotlinUnit, TsClient, TsDeclared, TsItemKind, TsItemState, TsPlanItem, insertion_text,
+    kotlin_ts_client, plan_insertion,
 };
 pub use lines::{shift_pos, shift_range};
 pub use literals::{Literal, LiteralKind, SpellingKind, SpellingRegion};

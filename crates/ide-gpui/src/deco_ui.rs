@@ -344,7 +344,11 @@ fn run_menu(view: &DocView, cx: &mut Context<DocView>) -> Option<AnyElement> {
         let s = view.state.read(cx);
         (s.row_bounds(row as usize)?, s.input_bounds())
     };
-    let config = crate::decor::target_config(view, row, &target, cx)?;
+    let native = decor::native_kotlin(view, &target, cx);
+    let config = crate::decor::target_config(view, row, &target, cx).filter(|_| native.as_ref().is_none_or(|n| n.jvm));
+    if config.is_none() && native.is_none() {
+        return None;
+    }
     let p = *theme::palette(cx);
     #[derive(Clone, Copy)]
     enum How {
@@ -353,10 +357,10 @@ fn run_menu(view: &DocView, cx: &mut Context<DocView>) -> Option<AnyElement> {
         Coverage,
         Profile,
     }
-    let item = |id: &'static str, label: String, how: How, config: ide_run::RunConfig, cx: &mut Context<DocView>| {
+    let item = |id: SharedString, label: String, how: How, config: ide_run::RunConfig, cx: &mut Context<DocView>| {
         div()
-            .id(id)
-            .debug_selector(move || id.to_owned())
+            .id(id.clone())
+            .debug_selector(move || id.to_string())
             .px_2()
             .py_1()
             .rounded(metrics::control_radius())
@@ -377,47 +381,69 @@ fn run_menu(view: &DocView, cx: &mut Context<DocView>) -> Option<AnyElement> {
     };
     let name = crate::targets::label(&target);
     let at = point(ib.left() + px(8.), rb.top() + crate::viewopts::code_line_height());
-    let menu = div()
-        .id("run-menu")
-        .debug_selector(|| "run-menu".to_owned())
-        .occlude()
-        .flex()
-        .flex_col()
-        .p_1()
-        .rounded(metrics::POPUP_RADIUS)
-        .border_1()
-        .border_color(p.border_popup)
-        .bg(p.popup)
-        .text_color(p.fg)
-        .text_size(metrics::fs_ui())
-        .shadow_md()
-        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-            this.decor.run_menu = None;
-            cx.notify();
-        }))
-        .child(item(
-            "run-item",
-            match target.kind {
-                crate::targets::Kind::Compose => crate::targets::title(&target),
-                _ => format!("Run '{name}'"),
-            },
-            How::Run,
-            config.clone(),
-            cx,
-        ))
-        .when(crate::targets::can_debug(&target, &config), |m| {
-            m.child(item("debug-item", format!("Debug '{name}'"), How::Debug, config.clone(), cx))
-        })
-        .when(crate::coverage::supports(&config), |d| {
-            d.child(item("coverage-item", format!("Run '{name}' with Coverage"), How::Coverage, config.clone(), cx))
-        })
-        .when(crate::profiler::supports(&config), |d| {
-            d.child(item("profile-item", format!("Profile '{name}'"), How::Profile, config.clone(), cx))
-        })
-        .children(
-            crate::gotargets::with_fuzzing(&target, config)
-                .map(|fuzz| item("fuzz-item", format!("Run '{name}' with Fuzzing"), How::Run, fuzz, cx)),
-        );
+    let menu =
+        div()
+            .id("run-menu")
+            .debug_selector(|| "run-menu".to_owned())
+            .occlude()
+            .flex()
+            .flex_col()
+            .p_1()
+            .rounded(metrics::POPUP_RADIUS)
+            .border_1()
+            .border_color(p.border_popup)
+            .bg(p.popup)
+            .text_color(p.fg)
+            .text_size(metrics::fs_ui())
+            .shadow_md()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.decor.run_menu = None;
+                cx.notify();
+            }))
+            .children(native.iter().flat_map(|n| n.native.iter()).map(|c| {
+                item(format!("run-native-{}", c.id).into(), format!("Run '{}'", c.name), How::Run, c.clone(), cx)
+            }))
+            .when_some(config, |m, config| {
+                m.child(item(
+                    "run-item".into(),
+                    match target.kind {
+                        crate::targets::Kind::Compose => crate::targets::title(&target),
+                        _ => format!("Run '{name}'"),
+                    },
+                    How::Run,
+                    config.clone(),
+                    cx,
+                ))
+                .when(crate::targets::can_debug(&target, &config), |m| {
+                    m.child(item("debug-item".into(), format!("Debug '{name}'"), How::Debug, config.clone(), cx))
+                })
+                .when(crate::coverage::supports(&config), |d| {
+                    d.child(item(
+                        "coverage-item".into(),
+                        format!("Run '{name}' with Coverage"),
+                        How::Coverage,
+                        config.clone(),
+                        cx,
+                    ))
+                })
+                .when(crate::profiler::supports(&config), |d| {
+                    d.child(item("profile-item".into(), format!("Profile '{name}'"), How::Profile, config.clone(), cx))
+                })
+                .children(
+                    crate::gotargets::with_fuzzing(&target, config)
+                        .map(|fuzz| item("fuzz-item".into(), format!("Run '{name}' with Fuzzing"), How::Run, fuzz, cx)),
+                )
+            })
+            .children(native.iter().flat_map(|n| n.blocked.iter().enumerate()).map(|(i, why)| {
+                div()
+                    .id(SharedString::from(format!("run-blocked-{i}")))
+                    .debug_selector(move || format!("run-blocked-{i}"))
+                    .px_2()
+                    .py_1()
+                    .max_w(px(360.))
+                    .text_color(p.fg_muted)
+                    .child(why.clone())
+            }));
     Some(
         deferred(anchored().position(at).snap_to_window_with_margin(px(8.)).child(menu))
             .with_priority(2)

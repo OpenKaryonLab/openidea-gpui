@@ -28,6 +28,7 @@ pub mod java_project;
 pub mod jdtls;
 mod kotlin_lsp;
 mod kotlin_refactor;
+mod kotlin_replace;
 mod launch;
 mod library_source;
 mod loading;
@@ -64,6 +65,7 @@ pub use jdtls::exception_breakpoints::JdtExceptionBreakpoints;
 pub use jdtls::jvm_inspect::JdtJvmInspector;
 pub use jdtls::stream_trace::JdtStreamTracer;
 pub use kotlin_lsp::{KotlinDebugServer, KotlinDebugUnavailable};
+pub use kotlin_replace::{ReplaceScan, ReplaceUsage};
 pub use launch::{LaunchError, Launcher, ProcessLauncher};
 pub use message_requests::answer as answer_message_request;
 pub use notebook::{NotebookCell, NotebookCellDoc, NotebookCellText, cell_uri};
@@ -1817,7 +1819,7 @@ impl LspManager {
         self.docs
             .lock()
             .values()
-            .filter(|d| d.path.extension().is_some_and(|e| e == "kt"))
+            .filter(|d| d.path.extension().is_some_and(|e| e == "kt" || e == "kts"))
             .map(|d| (d.path.clone(), (d.text.clone(), d.version)))
             .collect()
     }

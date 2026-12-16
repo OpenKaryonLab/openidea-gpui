@@ -580,6 +580,10 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
         this.go_generate(crate::golang::Scope::File, cx)
     });
     on!(project == Some(true), crate::golint::RunGolangciLint, |this, _, cx| this.golangci_lint(cx));
+    on!(project == Some(true), crate::detekt::RunDetekt, |this, _, cx| this.run_detekt(cx));
+    on!(project == Some(true), crate::detekt::AddToDetektBaseline, |this, window, cx| {
+        this.add_to_detekt_baseline(window, cx)
+    });
     on!(project == Some(true), crate::structural::GoVetProject, |this, window, cx| {
         crate::structural::show(this, crate::structural::Mode::GoVet, window, cx)
     });
@@ -975,8 +979,13 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action("Override Methods\u{2026}", crate::memberchooser::OverrideMethods),
                 MenuItem::action("Implement Methods\u{2026}", crate::memberchooser::ImplementMethods),
                 MenuItem::action("Generate\u{2026}", crate::lsp::GenerateCode),
+                MenuItem::action("Generate Missing Actuals\u{2026}", crate::kmpactuals::GenerateMissingActuals),
+                MenuItem::action("Fill Missing Arguments", crate::kotlinfill::FillMissingArguments),
+                MenuItem::action("Fill All Arguments", crate::kotlinfill::FillAllArguments),
                 MenuItem::separator(),
                 MenuItem::action("Convert Java File to Kotlin File", crate::lsp::ConvertJavaToKotlin),
+                MenuItem::action("Generate TypeScript Client\u{2026}", crate::tsclient::GenerateTypeScriptClient),
+                MenuItem::action("Replace Deprecated Usages\u{2026}", crate::kotlin_replace::ReplaceDeprecatedUsages),
                 MenuItem::separator(),
                 MenuItem::action("Comment with Line Comment", CommentLine),
                 MenuItem::action("Comment with Block Comment", CommentBlock),
@@ -993,6 +1002,7 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action("Select All Occurrences", SelectAllOccurrences),
                 MenuItem::separator(),
                 MenuItem::action("Inspect Code\u{2026}", crate::inspect::InspectCode),
+                MenuItem::action("Run Detekt", crate::detekt::RunDetekt),
                 MenuItem::action("Locate Duplicates\u{2026}", crate::structural::LocateDuplicates),
                 MenuItem::action("Analyze Java Package Cycles\u{2026}", crate::structural::PackageCycles),
                 MenuItem::action("Data Flow to Here\u{2026}", crate::structural::DataFlowTo),

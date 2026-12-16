@@ -15,6 +15,8 @@ pub struct Surround {
     pub indent: String,
     /// The expansions of the "Expressions" chooser, one per entry; empty for Surround With.
     pub postfix: Vec<crate::templates::Row>,
+    /// The document revision the entries were made for; a pick after an edit does nothing.
+    pub rev: Option<u64>,
 }
 
 pub fn view(popup: &Surround, me: &Entity<DocView>, cx: &App) -> AnyElement {
