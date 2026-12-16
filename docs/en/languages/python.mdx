@@ -208,6 +208,10 @@ The **Celery** configuration type (**Run › Edit Configurations…**) runs a wo
 - On Windows the default prefork pool doesn't work: add `-P solo` to **Parameters**. Celery also refuses `-B` there, so run Beat as its own process (`celery -A proj beat`) instead of **Run Beat scheduler**.
 - Each pool process the debugger attaches to shows up as its own debug session. With `-P solo` tasks run in the worker process itself, so there is only one.
 
+### Pydantic
+
+In the strings of a Pydantic `@field_validator("a", "b")`, the field names of the model complete (its own fields first, then the inherited ones), and **Go to Declaration** opens the field's declaration, also in a base class from another module. A name that no field of the model declares gets a warning, `Field 'emial' is not declared in 'User'`, which you can turn off as the inspection **Undeclared field in a Pydantic validator**. The IDE reads the classes and their imports from the source without importing or running your code. It warns only when every base of the model leads to `pydantic.BaseModel` (or `BaseSettings`); with an unresolved or dynamic base, a metaclass or a decorated class it stays silent. `"*"`, `check_fields=False` and names that are not plain string literals are skipped. Only models defined at the top level of a module are read, and Pydantic v1 `validator` is not covered. The warnings update when you edit or save a model's base class in another file.
+
 ## Limitations
 
 - Only one type checker runs at a time. Ruff runs only in projects with a Ruff configuration.

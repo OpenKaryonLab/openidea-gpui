@@ -40,6 +40,9 @@ pub use syntax::{
 };
 pub use syntax::{ScriptTest, merge_script_tests};
 pub use syntax::{
+    PydanticArg, PydanticBinding, PydanticClass, PydanticField, PydanticLookup, PydanticModule, PydanticValidator,
+};
+pub use syntax::{
     YamlAnchor, YamlDialect, YamlKeyStep, YamlName, YamlNameKind, YamlNames, decode_uri_component, shape_yaml_outline,
 };
 

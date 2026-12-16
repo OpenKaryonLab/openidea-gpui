@@ -32,6 +32,7 @@ pub mod nav;
 pub mod notebook;
 pub mod plots;
 pub mod project;
+pub mod pydantic_fields;
 pub mod pytest_fixtures;
 mod python;
 pub mod python_stubs;
