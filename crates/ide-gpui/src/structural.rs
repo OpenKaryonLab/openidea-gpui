@@ -331,7 +331,7 @@ impl Panel {
         &self.results.hits
     }
     pub fn running(&self) -> bool {
-        self.loading_languages || self.request.is_some() || self.applying || self.saving || self.awaiting_save
+        self.loading_languages || self.request.is_some() || self.applying || self.saving
     }
     pub fn summary(&self) -> &str {
         &self.results.summary
