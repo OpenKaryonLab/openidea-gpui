@@ -268,7 +268,7 @@ fn from_template_in_the_new_menu_offers_every_template_even_without_its_build_fi
     }
     rig.cx.simulate_input("made");
     rig.cx.simulate_keystrokes("enter");
-    rig.until("the new file", |r| r.project.join("sub/made.rs").is_file());
+    rig.until("the new file", |r| std::fs::metadata(r.project.join("sub/made.rs")).is_ok_and(|m| m.len() > 0));
     assert!(std::fs::read_to_string(rig.project.join("sub/made.rs")).unwrap().contains("pub struct"));
 }
 
@@ -299,7 +299,7 @@ fn clicking_a_submenu_row_opens_it_and_kotlin_class_creates_a_file(cx: &mut Test
     }
     rig.cx.simulate_input("Thing");
     rig.cx.simulate_keystrokes("enter");
-    rig.until("the new file", |r| r.project.join("sub/Thing.kt").is_file());
+    rig.until("the new file", |r| std::fs::metadata(r.project.join("sub/Thing.kt")).is_ok_and(|m| m.len() > 0));
     let text = std::fs::read_to_string(rig.project.join("sub/Thing.kt")).unwrap();
     assert!(text.contains("/** Thing of project */\nclass Thing"), "{text}");
 }
