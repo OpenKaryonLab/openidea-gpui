@@ -141,6 +141,7 @@ pub mod prompt;
 pub mod publishorder;
 pub mod pullup;
 pub mod pyconsole;
+pub mod pydantic;
 pub mod pyintent;
 pub mod pypackages;
 pub mod python;

@@ -1051,10 +1051,12 @@ impl CompletionProvider for Provider {
                 ide_host::ops::lsp::lsp_completion(&host, &w, id, doc, pos, character).await.map(|list| (list, false))
             })
         });
-        let at_fixture = self.python && crate::python::maybe_fixture_slot(&text_before(&text, offset));
+        let before = text_before(&text, offset);
+        let pydantic = self.python && crate::python::maybe_pydantic_slot(&before);
+        let at_fixture = pydantic || self.python && crate::python::maybe_fixture_slot(&before);
         let fixtures = (at_fixture && !only_templates).then(|| {
             self.ask(&Slot::default(), text.len(), cx, move |host, w, _, doc| async move {
-                Ok(crate::python::fixture_completions(&host, &w, doc, pos).await)
+                Ok(crate::python::fixture_completions(&host, &w, doc, pos, pydantic).await)
             })
         });
         let parens = self.parens();
@@ -1450,12 +1452,14 @@ impl Provider {
     ) -> Task<Result<Vec<lsp_types::LocationLink>>> {
         let (text, pos) = (text.clone(), pos_at(text, offset));
         let python = self.python;
+        let pydantic = python && crate::python::maybe_pydantic_slot(&text_before(&text, offset));
         if let Some(link) = self.go_mod_folder(&text, offset, cx) {
             return Task::ready(Ok(vec![link]));
         }
         let ask = self.ask(&self.definition, text.len(), cx, move |host, w, _, doc| async move {
             // A pytest fixture's name leads to the fixture pytest uses; the server sees a parameter.
-            if python && let Some((_, fixture)) = crate::python::fixture_definition(&host, &w, doc, pos).await {
+            if python && let Some((_, fixture)) = crate::python::fixture_definition(&host, &w, doc, pos, pydantic).await
+            {
                 return Ok(vec![fixture]);
             }
             ide_host::ops::lsp::lsp_goto(&host, &w, doc, pos, GotoKind::Definition).await
