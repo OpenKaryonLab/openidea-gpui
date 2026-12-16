@@ -1869,8 +1869,11 @@ pub fn can_debug(t: &Target, config: &RunConfig) -> bool {
 
 /// The project's wrapper script when it has one, as the detected build configurations do (`ide-run` `wrapper`).
 fn wrapper(root: &Path, file: &str, wrapped: &'static str, plain: &'static str) -> &'static str {
-    if !cfg!(windows) && root.join(file).is_file() { wrapped } else { plain }
+    if root.join(file).is_file() { wrapped } else { plain }
 }
+
+const GRADLEW: &str = if cfg!(windows) { "gradlew.bat" } else { "gradlew" };
+const MVNW: &str = if cfg!(windows) { "mvnw.cmd" } else { "mvnw" };
 
 /// An Application configuration for the class of a `main`: the module's classpath is resolved at launch.
 fn main_config(target: &Target, file: &Path, project: &Path, module_dir: &Path) -> Option<RunConfig> {
@@ -2240,7 +2243,7 @@ pub fn config_in(target: &Target, file: &Path, rel: &str, text: Option<&str>) ->
                 if root.join("pom.xml").exists() {
                     (
                         "maven",
-                        wrapper(root, "mvnw", "./mvnw", "mvn"),
+                        wrapper(root, MVNW, if cfg!(windows) { MVNW } else { "./mvnw" }, "mvn"),
                         vec!["test".into(), format!("-Dtest={selector}")],
                         true,
                         Some(root),
@@ -2256,9 +2259,8 @@ pub fn config_in(target: &Target, file: &Path, rel: &str, text: Option<&str>) ->
                     let gradlew = file
                         .ancestors()
                         .take_while(|d| d.starts_with(project))
-                        .map(|d| d.join("gradlew"))
-                        .find(|g| g.is_file())
-                        .filter(|_| !cfg!(windows));
+                        .map(|d| d.join(GRADLEW))
+                        .find(|g| g.is_file());
                     if let Some(g) = gradlew.as_ref().filter(|g| g.parent() != Some(build)) {
                         command_override = Some(g.to_string_lossy().into_owned());
                     }
@@ -2269,7 +2271,13 @@ pub fn config_in(target: &Target, file: &Path, rel: &str, text: Option<&str>) ->
                     let task = if module.is_empty() { "test".to_owned() } else { format!("{module}:test") };
                     (
                         "gradle",
-                        if gradlew.is_some() { "./gradlew" } else { "gradle" },
+                        if gradlew.is_none() {
+                            "gradle"
+                        } else if cfg!(windows) {
+                            GRADLEW
+                        } else {
+                            "./gradlew"
+                        },
                         vec![task, "--tests".into(), selector.replace('#', ".")],
                         true,
                         Some(build),
@@ -3136,8 +3144,8 @@ class OrderSpec : BehaviorSpec({
         let test = found.iter().find(|t| t.kind == Kind::Test).unwrap();
         let command = |file: &Path| config(test, file, "src/test/kotlin/MoneyTest.kt").unwrap().command;
         assert_eq!(command(&kt), "gradle");
-        std::fs::write(dir.path().join("gradlew"), "").unwrap();
-        assert_eq!(command(&kt), if cfg!(windows) { "gradle" } else { "./gradlew" });
+        std::fs::write(dir.path().join(GRADLEW), "").unwrap();
+        assert_eq!(command(&kt), if cfg!(windows) { GRADLEW } else { "./gradlew" });
 
         let module = dir.path().join("feature/billing");
         std::fs::create_dir_all(module.join("src/test/kotlin")).unwrap();
@@ -3163,8 +3171,8 @@ class OrderSpec : BehaviorSpec({
         let c = config(test, &file, rel).unwrap();
         assert_eq!(c.cwd.as_ref().unwrap().0, module);
         assert_eq!(c.args[0], "test");
-        let wrapper = dir.path().join("gradlew");
-        assert_eq!(c.command, if cfg!(windows) { "gradle" } else { wrapper.to_str().unwrap() });
+        let wrapper = dir.path().join(GRADLEW);
+        assert_eq!(c.command, wrapper.to_str().unwrap());
         let go = find("a_test.go", "package main\n\nfunc TestAdd(t *testing.T) {\n}\n");
         let go = config(&go[0], Path::new("/p/a_test.go"), "a_test.go").unwrap();
         assert_eq!(go.debug_adapter.as_deref(), Some("delve"));
