@@ -72,11 +72,16 @@ impl Trace {
     }
 
     /// Turning it off drops the rows still running; finished ones stay.
-    pub fn set_enabled(&self, enabled: bool) {
+    /// Returns whether the setting changed; asking for what is already set changes nothing.
+    pub fn set_enabled(&self, enabled: bool) -> bool {
         let mut inner = self.inner.lock();
+        if self.enabled() == enabled {
+            return false;
+        }
         inner.epoch += 1;
         inner.rows.retain(|r| r.outcome != Outcome::Running);
         self.on.store(enabled, Ordering::Release);
+        true
     }
 
     pub fn clear(&self) {
@@ -140,6 +145,21 @@ impl Trace {
         timeout: Duration,
         fut: impl Future<Output = Result<T, RpcError>>,
     ) -> Result<Result<T, RpcError>, tokio::time::error::Elapsed> {
+        self.timed_if(true, method, timeout, fut).await
+    }
+
+    /// [`Self::timed`] that leaves no row when `traced` is false: a request whose token was cancelled
+    /// before it was sent never reached the server.
+    pub async fn timed_if<T>(
+        &self,
+        traced: bool,
+        method: &str,
+        timeout: Duration,
+        fut: impl Future<Output = Result<T, RpcError>>,
+    ) -> Result<Result<T, RpcError>, tokio::time::error::Elapsed> {
+        if !traced {
+            return tokio::time::timeout(timeout, fut).await;
+        }
         let mut guard = self.begin(method);
         let result = tokio::time::timeout(timeout, fut).await;
         match &result {
@@ -237,7 +257,7 @@ mod tests {
 
     fn on() -> Trace {
         let t = Trace::default();
-        t.set_enabled(true);
+        assert!(t.set_enabled(true));
         t
     }
 
@@ -320,11 +340,28 @@ mod tests {
 
         t.begin("finished").finish(&Ok::<_, RpcError>(()));
         let held = t.begin("held");
-        t.set_enabled(false);
+        assert!(t.set_enabled(false));
+        assert!(!t.set_enabled(false), "no change, no epoch bump");
         drop(held);
         let s = t.snapshot();
         assert_eq!(s.rows.len(), 1);
         assert_eq!((s.counts.ok, s.counts.cancelled), (1, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_cancelled_before_it_was_sent_leaves_no_row() {
+        let t = on();
+        let r = t.timed_if(false, "m", Duration::from_secs(1), async { Ok::<_, RpcError>(()) }).await;
+        assert!(r.is_ok());
+        assert!(t.snapshot().rows.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_cancelled_before_it_was_sent_leaves_no_row() {
+        let t = on();
+        let r = t.timed_if(false, "m", Duration::from_secs(1), async { Ok::<_, RpcError>(()) }).await;
+        assert!(r.is_ok());
+        assert!(t.snapshot().rows.is_empty());
     }
 
     #[tokio::test(start_paused = true)]

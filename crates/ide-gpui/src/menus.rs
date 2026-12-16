@@ -221,6 +221,13 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
         crate::irb::execute_selection(this, cx)
     });
     on!(true, crate::lspconsole::ViewLspConsole, |this, window, cx| this.open_tool(ToolId::LspConsole, window, cx));
+    on!(true, crate::lspconsole::ToggleTrace, |this, _, cx| {
+        this.lsp_console().update(cx, |p, cx| {
+            let on = !p.tracing();
+            p.set_tracing(on, cx)
+        })
+    });
+    on!(true, crate::lspconsole::ClearTrace, |this, _, cx| this.lsp_console().update(cx, |p, cx| p.clear(cx)));
     on!(true, ViewLogcat, |this, window, cx| this.open_tool(ToolId::Logcat, window, cx));
     on!(true, ViewBookmarks, |this, window, cx| this.open_tool(ToolId::Bookmarks, window, cx));
     let editing = ws.active_editor(cx).is_some();

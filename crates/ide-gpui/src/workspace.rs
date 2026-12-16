@@ -3376,6 +3376,9 @@ impl Workspace {
         *slot = if *slot == Some(tool) { None } else { Some(tool) };
         if *slot == Some(tool) {
             self.pinned.insert(tool);
+            if tool == ToolId::LspConsole {
+                self.lsp_console().update(cx, |p, cx| p.reload(cx));
+            }
         } else if self.maximized == Some(tool) {
             self.maximized = None;
         }
@@ -4026,6 +4029,7 @@ impl Workspace {
                         this.tree.update(cx, |t, cx| t.set_root(Some(root.clone()), window, cx));
                         this.bookmarks.update(cx, |b, cx| b.set_root(Some(root.clone()), cx));
                         this.logcat().update(cx, |l, cx| l.set_root(Some(root.clone()), cx));
+                        this.lsp_console().update(cx, |p, cx| p.reset(cx));
                         this.editors.update(cx, |a, cx| a.set_root(Some(root.clone()), cx));
                         this.reset_database(window, cx);
                         let servers = this.deployment_settings();

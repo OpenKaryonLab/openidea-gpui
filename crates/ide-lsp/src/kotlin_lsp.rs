@@ -108,7 +108,7 @@ impl LspManager {
         let params =
             json!({ "command": "start_debug_server", "arguments": [crate::uri::path_to_uri_string(&server.root)] });
         let request = run.peer.request::<Value, Value>("workspace/executeCommand", params, Some(cancel.clone()));
-        let port = match run.trace.timed("workspace/executeCommand", COMMAND_TIMEOUT, request).await {
+        let port = match run.trace.timed_if(!cancel.is_cancelled(), "workspace/executeCommand", COMMAND_TIMEOUT, request).await {
             Ok(Ok(port)) => port,
             Ok(Err(e)) => return Err(KotlinDebugUnavailable::Failed(e.to_string())),
             Err(_) => {

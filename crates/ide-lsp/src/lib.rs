@@ -1236,9 +1236,7 @@ impl LspManager {
         if let Err(e) = peer.notify("initialized", json!({})) {
             tracing::warn!("{}: {e}", server.name);
         }
-        if run.trace.enabled() {
-            server.send_set_trace(&run);
-        }
+        server.trace_started(&run);
         // Sent even without settings: servers that don't ask with `workspace/configuration`
         // only learn settings this way, and Pyright, given workspace folders, waits for it
         // before asking and loading the workspace.
@@ -2050,12 +2048,7 @@ impl LspManager {
             virtual_doc::normalize_uris(&mut value);
             serde_json::from_value(value).map_err(|e| RpcError::Protocol(format!("{method}: {e}")))
         };
-        let timed = if traced {
-            t.run.trace.timed(label, timeout, fut).await
-        } else {
-            tokio::time::timeout(timeout, fut).await
-        };
-        let result = match timed {
+        let result = match t.run.trace.timed_if(traced, label, timeout, fut).await {
             Ok(r) => r.map_err(|e| rpc_err(&t.server.name, method, e)),
             Err(_) => Err(rpc_err(&t.server.name, method, RpcError::Timeout)),
         };

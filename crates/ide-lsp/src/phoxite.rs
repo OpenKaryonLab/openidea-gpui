@@ -53,7 +53,7 @@ impl LspManager {
             params.extend(extra);
         }
         let request = t.run.peer.request::<Value, Value>(method, params, Some(cancel.clone()));
-        let answer = match t.run.trace.timed(method, TIMEOUT, request).await {
+        let answer = match t.run.trace.timed_if(!cancel.is_cancelled(), method, TIMEOUT, request).await {
             Ok(Ok(value)) => value,
             Ok(Err(RpcError::Server { code, message, .. })) if code == ide_jsonrpc::codes::REQUEST_FAILED => {
                 return Err(IdeError::invalid(message));

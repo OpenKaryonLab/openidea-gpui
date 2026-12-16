@@ -157,6 +157,8 @@ pub struct Server {
     /// Configuration from the language definition.
     pub config: LanguageServerConfig,
     pub trace: Arc<crate::trace::Trace>,
+    /// Whether the current instance was told `initialized`; held while the trace level is sent.
+    trace_ready: Mutex<bool>,
     /// `config` with the settings hook applied, as the current instance was launched.
     effective: Mutex<Option<LanguageServerConfig>>,
     pub resolved_binary: RwLock<Option<PathBuf>>,
@@ -227,6 +229,7 @@ impl Server {
             root,
             config,
             trace: Default::default(),
+            trace_ready: Mutex::new(false),
             effective: Mutex::new(None),
             resolved_binary: RwLock::new(None),
             languages: Mutex::new(vec![language]),
@@ -325,6 +328,7 @@ impl Server {
         st.generation += 1;
         st.conn = Conn::Starting;
         st.restarting = false;
+        *self.trace_ready.lock() = false;
         *self.start_cancel.lock() = CancellationToken::new();
         *self.started.lock() = None;
         *self.start_error.lock() = None;
@@ -400,7 +404,8 @@ impl Server {
     }
 
     /// Tells a running instance how much to trace (`messages` while the console records it).
-    pub(crate) fn send_set_trace(&self, run: &Running) {
+    /// Called with `trace_ready` held, so the level read and the notification are one step.
+    fn send_set_trace(&self, run: &Running) {
         let value = if self.trace.enabled() { "messages" } else { "off" };
         if let Err(e) = run.peer.notify("$/setTrace", serde_json::json!({ "value": value })) {
             tracing::debug!("{}: setTrace: {e}", self.name);
@@ -408,9 +413,22 @@ impl Server {
     }
 
     pub fn set_trace(&self, enabled: bool) {
-        self.trace.set_enabled(enabled);
-        if let Some(run) = self.instance() {
+        let ready = self.trace_ready.lock();
+        if self.trace.set_enabled(enabled)
+            && *ready
+            && let Some(run) = self.instance()
+        {
             self.send_set_trace(&run);
+        }
+    }
+
+    /// The instance was told `initialized`: from now on `$/setTrace` may be sent, and a console that is
+    /// already tracing gets its level.
+    pub(crate) fn trace_started(&self, run: &Running) {
+        let mut ready = self.trace_ready.lock();
+        *ready = true;
+        if self.trace.enabled() {
+            self.send_set_trace(run);
         }
     }
 

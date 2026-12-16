@@ -389,8 +389,6 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("cmd-a", crate::logcat::SelectAllLines, Some("Logcat")),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-a", crate::logcat::SelectAllLines, Some("Logcat")),
-        KeyBinding::new("t", crate::lspconsole::ToggleTrace, Some("LspConsole")),
-        KeyBinding::new("delete", crate::lspconsole::ClearTrace, Some("LspConsole")),
         KeyBinding::new("up", crate::lspconsole::LineUp, Some("LspConsole")),
         KeyBinding::new("down", crate::lspconsole::LineDown, Some("LspConsole")),
         KeyBinding::new("pageup", crate::lspconsole::PageUp, Some("LspConsole")),
@@ -512,6 +510,9 @@ pub fn keymap_actions() -> Vec<KeymapAction> {
         a::<ViewRun>("Tool Windows", "toolwindow.run", "Run"),
         a::<ViewDebug>("Tool Windows", "toolwindow.debug", "Debug"),
         a::<ViewProblems>("Tool Windows", "toolwindow.problems", "Problems"),
+        a::<crate::lspconsole::ViewLspConsole>("Tool Windows", "toolwindow.lspConsole", "LSP Console"),
+        a::<crate::lspconsole::ToggleTrace>("Tool Windows", "lspConsole.toggleTrace", "Toggle LSP Trace"),
+        a::<crate::lspconsole::ClearTrace>("Tool Windows", "lspConsole.clear", "Clear LSP Trace"),
         a::<ViewStructure>("Tool Windows", "toolwindow.structure", "Structure"),
         a::<ViewGit>("Tool Windows", "toolwindow.git", "Git"),
         a::<ViewCommit>("Tool Windows", "toolwindow.commit", "Commit"),

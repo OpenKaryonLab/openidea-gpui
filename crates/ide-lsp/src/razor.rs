@@ -374,7 +374,9 @@ impl LspManager {
             self.send_razor_html(&projection, &host, &run, &virtual_uri, roslyn, checksum)?;
             // The first poll writes the request, right behind the update it needs; the answer
             // is awaited below, which polls it again.
-            let traced = run.trace.begin(label);
+            let mut traced = run.trace.begin(label);
+            // The caller's own time budget drops this guard: that is a timeout, not a cancel.
+            traced.end(crate::trace::Outcome::Failed, Some("timeout".into()));
             (sent.as_mut().poll(&mut Context::from_waker(Waker::noop())), traced)
         };
         let answer = match first {

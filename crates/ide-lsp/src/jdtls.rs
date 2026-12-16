@@ -898,7 +898,7 @@ impl LspManager {
         let ready_ms = started.elapsed().as_millis();
         let phase = params.get("command").and_then(Value::as_str).unwrap_or(method).to_owned();
         let fut = run.peer.request::<Value, Value>(method, params, Some(cancel.clone()));
-        let result = match run.trace.timed(method, timeout, fut).await {
+        let result = match run.trace.timed_if(!cancel.is_cancelled(), method, timeout, fut).await {
             Ok(r) => r.map_err(|e| crate::rpc_err(&server.name, method, e)),
             Err(_) => Err(IdeError::new(
                 ErrorKind::Protocol,

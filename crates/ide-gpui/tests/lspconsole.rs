@@ -53,9 +53,16 @@ fn the_console_opens_from_the_servers_popup_and_traces_when_asked(cx: &mut TestA
     });
     rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_tool(ToolId::LspConsole, window, cx)));
 
+    let old: Vec<u64> = panel.read_with(&rig.cx, |p, _| {
+        let rows = &p.trace.as_ref().unwrap().rows;
+        rows.iter().filter(|r| r.method == "textDocument/inlayHint").map(|r| r.started.to_bits()).collect()
+    });
+    assert!(!old.is_empty());
     click(&mut rig, "lspconsole-clear");
-    rig.until("the trace cleared", |cx| {
-        panel.read_with(cx, |p, _| p.trace.as_ref().is_some_and(|t| t.rows.is_empty()))
+    rig.until("the old rows gone", |cx| {
+        panel.read_with(cx, |p, _| {
+            p.trace.as_ref().is_some_and(|t| t.rows.iter().all(|r| !old.contains(&r.started.to_bits())))
+        })
     });
     assert!(rig.ws.read_with(&rig.cx, |w, _| w.lsp_console()).read_with(&rig.cx, |p, _| p.tracing()));
 }
@@ -66,6 +73,7 @@ fn a_console_opened_before_any_server_fills_in_when_one_starts(cx: &mut TestAppC
     rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_tool(ToolId::LspConsole, window, cx)));
     rig.cx.run_until_parked();
     let panel = rig.ws.read_with(&rig.cx, |w, _| w.lsp_console());
+    rig.until("the first read", |cx| panel.read_with(cx, |p, _| p.loaded()));
     assert!(panel.read_with(&rig.cx, |p, _| p.servers.is_empty()));
     let file = rig.project().join("a.fk");
     rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(file, None, window, cx)));

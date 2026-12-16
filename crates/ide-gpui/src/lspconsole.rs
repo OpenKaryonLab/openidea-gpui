@@ -28,6 +28,10 @@ pub struct LspConsolePanel {
     pub trace: Option<LspTrace>,
     picker: Option<Point<Pixels>>,
     started: bool,
+    /// Whether a read of the host has been applied.
+    loaded: bool,
+    /// Counts what is asked of the host; only the answer to the latest ask is applied.
+    generation: u64,
     /// Set by each render: the poll stops when the window was not drawn since the last read.
     seen: bool,
     poll: Option<Task<()>>,
@@ -53,6 +57,8 @@ impl LspConsolePanel {
             trace: None,
             picker: None,
             started: false,
+            loaded: false,
+            generation: 0,
             seen: false,
             poll: None,
             focus: cx.focus_handle(),
@@ -66,8 +72,36 @@ impl LspConsolePanel {
         self.poll.is_some()
     }
 
+    pub fn loaded(&self) -> bool {
+        self.loaded
+    }
+
+    /// The first row in view: the wheel moves it as well as the keys.
+    fn visible_top(&self) -> usize {
+        let state = self.scroll.0.borrow();
+        match state.last_item_size {
+            Some(size) if size.item.height > px(0.) => {
+                ((-state.base_handle.offset().y) / size.item.height).floor().max(0.) as usize
+            }
+            _ => self.top,
+        }
+    }
+
+    /// A project was opened: nothing of the last one stays.
+    pub fn reset(&mut self, cx: &mut Context<Self>) {
+        self.servers.clear();
+        self.chosen = None;
+        self.trace = None;
+        self.picker = None;
+        self.poll = None;
+        self.top = 0;
+        self.loaded = false;
+        self.reload(cx);
+    }
+
     fn scroll_by(&mut self, up: bool, step: usize, cx: &mut Context<Self>) {
         let rows = self.trace.as_ref().map_or(0, |t| t.rows.len());
+        self.top = self.visible_top();
         self.top = if up { self.top.saturating_sub(step) } else { (self.top + step).min(rows.saturating_sub(1)) };
         self.scroll.scroll_to_item(self.top, ScrollStrategy::Top);
         cx.notify();
@@ -84,6 +118,8 @@ impl LspConsolePanel {
     /// Reads the servers and the chosen one's trace.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         let want = self.chosen;
+        self.generation += 1;
+        let issued = self.generation;
         let task = self.backend.call(cx, move |host, window| async move {
             let servers = ops::lsp::lsp_servers(&host, &window)?;
             let id = want.filter(|id| servers.iter().any(|s| s.id == *id)).or(servers.first().map(|s| s.id));
@@ -93,14 +129,15 @@ impl LspConsolePanel {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
-                // Another server was chosen while this was read: its answer is not for the list now.
-                if this.chosen != want && want.is_some() {
+                // Something was asked after this: its answer is the one that counts.
+                if this.generation != issued {
                     return;
                 }
                 if let Ok((servers, id, trace)) = result {
                     this.servers = servers;
                     this.chosen = id;
                     this.trace = trace;
+                    this.loaded = true;
                 }
                 this.poll_while_tracing(cx);
                 cx.notify();
@@ -137,11 +174,19 @@ impl LspConsolePanel {
     pub fn choose(&mut self, id: ServerId, cx: &mut Context<Self>) {
         self.chosen = Some(id);
         self.trace = None;
+        self.top = 0;
         self.reload(cx);
     }
 
     pub fn set_tracing(&mut self, enabled: bool, cx: &mut Context<Self>) {
         let Some(id) = self.chosen else { return };
+        if self.tracing() == enabled {
+            return;
+        }
+        self.generation += 1;
+        if let Some(trace) = &mut self.trace {
+            trace.enabled = enabled;
+        }
         let task = self
             .backend
             .call_trusted(cx, move |host, window| async move { ops::lsp::lsp_set_trace(&host, &window, id, enabled) });
@@ -150,6 +195,9 @@ impl LspConsolePanel {
 
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.chosen else { return };
+        self.generation += 1;
+        self.top = 0;
+        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
         let task = self
             .backend
             .call_trusted(cx, move |host, window| async move { ops::lsp::lsp_clear_trace(&host, &window, id) });
@@ -390,11 +438,6 @@ impl Render for LspConsolePanel {
             .id("lspconsole")
             .key_context("LspConsole")
             .track_focus(&self.focus)
-            .on_action(cx.listener(|this, _: &ToggleTrace, _, cx| {
-                let on = !this.tracing();
-                this.set_tracing(on, cx)
-            }))
-            .on_action(cx.listener(|this, _: &ClearTrace, _, cx| this.clear(cx)))
             .on_action(cx.listener(|this, _: &LineUp, _, cx| this.scroll_by(true, 1, cx)))
             .on_action(cx.listener(|this, _: &LineDown, _, cx| this.scroll_by(false, 1, cx)))
             .on_action(cx.listener(|this, _: &PageUp, _, cx| this.scroll_by(true, PAGE, cx)))
