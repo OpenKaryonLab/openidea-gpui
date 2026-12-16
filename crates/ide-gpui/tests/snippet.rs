@@ -21,8 +21,7 @@ fn open(rig: &mut Rig) -> Entity<EditorState> {
 fn accept(rig: &mut Rig, state: &Entity<EditorState>, typed: &str, items: usize) {
     rig.cx.simulate_keystrokes(typed);
     let s = state.clone();
-    rig.until("the menu", move |cx| {
-        cx.executor().advance_clock(Duration::from_millis(30));
+    rig.until_clocked("the menu", move |cx| {
         s.read_with(cx, |s, _| s.completion_menu_state().open && s.completion_menu_state().items.len() == items)
     });
 }
@@ -79,8 +78,7 @@ fn calls_get_parentheses(cx: &mut TestAppContext) {
 
     rig.cx.simulate_keystrokes("space c");
     let s = state.clone();
-    rig.until("the menu", move |cx| {
-        cx.executor().advance_clock(Duration::from_millis(30));
+    rig.until_clocked("the menu", move |cx| {
         s.read_with(cx, |s, _| s.completion_menu_state().open && s.completion_menu_state().items.len() == 2)
     });
     rig.cx.simulate_keystrokes("down enter");
@@ -191,8 +189,7 @@ fn the_import_of_the_accepted_item_is_added_not_of_its_namesake(cx: &mut TestApp
     rig.cx.run_until_parked();
     rig.cx.simulate_keystrokes("enter");
     // The server logs a reply before the editor receives it. Enter may take the late-import path.
-    rig.until("the accepted item's import", |cx| {
-        cx.executor().advance_clock(Duration::from_millis(30));
+    rig.until_clocked("the accepted item's import", |cx| {
         state.read_with(cx, |s, _| s.text().to_string().starts_with("use "))
     });
     assert_eq!(text(&rig, &state).0, "use mod_two::Button;\nButton");
@@ -304,10 +301,7 @@ fn the_import_of_an_accepted_item_is_dropped_when_the_accept_is_undone(cx: &mut 
     accept(&mut rig, &state, "b", 2);
     rig.cx.simulate_keystrokes("enter");
     let asked = || std::fs::read_to_string(&log).unwrap_or_default().matches("completionItem/resolve ").count();
-    rig.until("the resolve of the accepted item", |cx| {
-        cx.executor().advance_clock(Duration::from_millis(10));
-        asked() >= 2
-    });
+    rig.until_clocked("the resolve of the accepted item", |_| asked() >= 2);
     rig.cx.simulate_keystrokes("secondary-z");
     let undone = text(&rig, &state).0;
     assert_eq!(undone, "b");
