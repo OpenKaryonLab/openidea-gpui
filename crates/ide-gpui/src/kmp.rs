@@ -201,10 +201,30 @@ pub fn target_info(name: &str, platform: &str, sets: &[String], test_sets: &[Str
     Some(TargetInfo { name: name.to_owned(), sets: if test { test_sets } else { sets }.to_vec(), own })
 }
 
-/// The Gradle model of the module, as the planning below reads it. Until the Gradle Kotlin model of `ide-build` is in
-/// this branch there is none, and the set folders stand in for it ([`folder_input`]).
-pub fn gradle_input(_module: &Path, _expect_set: &str) -> Option<GradleInput> {
-    None
+/// The Gradle model of the module (the project whose source set `expect_set` lives in `module`) as the planning below
+/// reads it; None before a sync brought one, and the set folders stand in for it ([`folder_input`]).
+pub fn gradle_input(models: &[ide_build::GradleModel], module: &Path, expect_set: &str) -> Option<GradleInput> {
+    let canonical = |p: &Path| dunce::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let module = canonical(module);
+    let test = expect_set.ends_with("Test");
+    let kotlin = models.iter().flat_map(|m| &m.projects).filter_map(|p| p.kotlin.as_ref()).find(|k| {
+        k.sets.iter().any(|s| s.name == expect_set && s.src.iter().any(|d| canonical(Path::new(d)).starts_with(&module)))
+    })?;
+    let sets = kotlin
+        .sets
+        .iter()
+        .map(|s| SetInfo {
+            name: s.name.clone(),
+            src: s.src.iter().map(PathBuf::from).collect(),
+            depends_on: s.depends_on.clone(),
+        })
+        .collect();
+    let targets = kotlin
+        .targets
+        .iter()
+        .filter_map(|t| target_info(&t.name, &t.platform, &t.sets, &t.test_sets, test))
+        .collect();
+    Some(GradleInput { sets, targets, unrecognised: Vec::new() })
 }
 
 /// The set a set of the default hierarchy template builds on (`iosArm64Main` > `iosMain` > `appleMain` > `nativeMain` >
@@ -625,6 +645,41 @@ mod tests {
         let on: Vec<String> =
             offered(own.path(), &covered(&["jvmMain"])).into_iter().filter(|(_, on)| *on).map(|(s, _)| s).collect();
         assert_eq!(on, ["iosArm64Main", "iosX64Main"]);
+    }
+
+    #[test]
+    fn the_gradle_model_offers_a_target_without_a_folder_and_skips_the_metadata_target() {
+        use ide_build::{GradleModel, GradleProject, KotlinProject, KotlinSourceSet, KotlinTarget};
+        let dir = module_with(&["commonMain", "jvmMain"]);
+        let module = dir.path();
+        let set = |name: &str, on: &[&str]| KotlinSourceSet {
+            name: name.into(),
+            src: vec![module.join("src").join(name).join("kotlin").to_string_lossy().into_owned()],
+            depends_on: on.iter().map(|s| s.to_string()).collect(),
+        };
+        let target = |name: &str, platform: &str, sets: &[&str]| KotlinTarget {
+            name: name.into(),
+            platform: platform.into(),
+            sets: sets.iter().map(|s| s.to_string()).collect(),
+            ..KotlinTarget::default()
+        };
+        let kotlin = KotlinProject {
+            sets: vec![set("commonMain", &[]), set("jvmMain", &["commonMain"]), set("desktopMain", &["commonMain"])],
+            targets: vec![
+                target("metadata", "common", &["commonMain"]),
+                target("jvm", "jvm", &["jvmMain", "commonMain"]),
+                target("desktop", "jvm", &["desktopMain", "commonMain"]),
+            ],
+        };
+        let models = [GradleModel {
+            projects: vec![GradleProject { kotlin: Some(kotlin), ..GradleProject::default() }],
+            ..GradleModel::default()
+        }];
+        let input = gradle_input(&models, module, "commonMain").unwrap();
+        assert_eq!(input.targets.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["jvm", "desktop"]);
+        let found = needs(module, "commonMain", &covered(&["jvmMain"]), &input);
+        assert_eq!(found.iter().map(|d| (d.set.as_str(), d.exists, d.checked)).collect::<Vec<_>>(), [("desktopMain", false, true)]);
+        assert_eq!(gradle_input(&models, module, "iosMain"), None);
     }
 
     #[test]

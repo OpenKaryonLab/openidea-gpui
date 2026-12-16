@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{Rig, rig_with};
+use common::{Rig, rig_fake_with, rig_with};
 use gpui_kit::component::input::Position;
 use gpui_kit::{Entity, TestAppContext};
 use ide_gpui::editor::DocView;
@@ -138,4 +138,57 @@ fn one_undo_in_the_expect_editor_takes_back_a_new_and_an_extended_file(cx: &mut 
     rig.cx.simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-z" } else { "ctrl-z" });
     wait_for(&mut rig, "the undo", |_| !created.exists());
     assert_eq!(std::fs::read_to_string(&extended).unwrap(), IOS);
+}
+
+/// The Gradle sync of the project as it would be cached: `:shared` with a JVM and a `desktop` target.
+fn cache_model(rig: &mut Rig) {
+    let root = dunce::canonicalize(rig.project()).unwrap();
+    let src = |set: &str| root.join("shared/src").join(set).join("kotlin").to_string_lossy().into_owned();
+    let set = |name: &str, on: &[&str]| serde_json::json!({"name": name, "src": [src(name)], "dependsOn": on});
+    let cache = serde_json::json!({
+        "hash": "", "at_ms": 1.0, "error": null, "tasks": [], "resources": true,
+        "projects": [
+            {"path": ":", "dir": root},
+            {"path": ":shared", "dir": root.join("shared"), "kotlin": {
+                "sets": [set("commonMain", &[]), set("jvmMain", &["commonMain"]), set("desktopMain", &["commonMain"])],
+                "targets": [
+                    {"name": "metadata", "platform": "common", "sets": ["commonMain"]},
+                    {"name": "jvm", "platform": "jvm", "sets": ["jvmMain", "commonMain"]},
+                    {"name": "desktop", "platform": "jvm", "sets": ["desktopMain", "commonMain"]},
+                ],
+            }},
+        ],
+    });
+    let dir = rig.ws.read_with(&rig.cx, |w, _| w.project().unwrap().build_cache_dir());
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("gradle.json"), cache.to_string()).unwrap();
+    let run = rig.ws.read_with(&rig.cx, |w, cx| w.run_bar().read(cx).run().clone());
+    rig.cx.update(|_, cx| run.update(cx, |r, cx| r.reload(cx)));
+    rig.until("the Kotlin model", |cx| run.read_with(cx, |r, _| !r.kotlin().is_empty()));
+}
+
+#[gpui_kit::test]
+fn the_gradle_model_offers_a_target_that_has_no_folder_yet(cx: &mut TestAppContext) {
+    let layout = |project: &Path| {
+        let write = |name: &str, text: &str| {
+            let file = project.join(name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        };
+        write("settings.gradle.kts", "rootProject.name = \"kn\"\ninclude(\":shared\")\n");
+        write("build.gradle.kts", "");
+        write("shared/build.gradle.kts", "");
+        write("shared/src/commonMain/kotlin/a/Platform.kt", EXPECT);
+        write("shared/src/jvmMain/kotlin/a/Platform.jvm.kt", JVM);
+    };
+    let mut rig = rig_fake_with(cx, &[], layout).0;
+    cache_model(&mut rig);
+    let file = rig.project().canonicalize().unwrap().join("shared/src/commonMain/kotlin/a/Platform.kt");
+    let view = open(&mut rig, &file);
+    generate(&mut rig, &view);
+    wait_for(&mut rig, "the preview", |r| r.cx.debug_bounds("edit-preview-row-0").is_some());
+    assert!(rig.cx.debug_bounds("edit-preview-row-1").is_none(), "only desktopMain, which has no folder");
+    rig.cx.simulate_keystrokes("enter");
+    let desktop = file.ancestors().nth(4).unwrap().join("desktopMain/kotlin/a/Platform.desktop.kt");
+    wait_for(&mut rig, "the new file", |_| desktop.exists());
 }

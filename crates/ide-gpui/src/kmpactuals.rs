@@ -38,6 +38,7 @@ struct Ctx {
     module: PathBuf,
     set: String,
     caret: usize,
+    models: Vec<ide_build::GradleModel>,
 }
 
 fn read_with(overlay: &HashMap<PathBuf, String>, path: &Path) -> Option<String> {
@@ -65,7 +66,7 @@ fn plan(ctx: &Ctx, overlay: &HashMap<PathBuf, String>) -> Result<Plan, String> {
         Err(why) => return Err(format!("Cannot generate actuals: {why}")),
     };
     let covered = kmp::covered_sets(&ctx.module, &ctx.set, &stub, &read, &SYNTAX)?;
-    let modelled = kmp::gradle_input(&ctx.module, &ctx.set);
+    let modelled = kmp::gradle_input(&ctx.models, &ctx.module, &ctx.set);
     let from_folders = modelled.is_none();
     let input = modelled.unwrap_or_else(|| kmp::folder_input(&ctx.module, &ctx.set));
     let mut dests = kmp::needs(&ctx.module, &ctx.set, &covered, &input);
@@ -189,7 +190,8 @@ fn start(ws: Entity<Workspace>, path: PathBuf, caret: usize, kotlin: bool, windo
     let Some((module, set)) = kmp::source_set(&path).filter(|_| kotlin) else {
         return tell(&ws, Level::Info, NOT_EXPECT, cx);
     };
-    let ctx = Ctx { path, module, set, caret };
+    let models = ws.read(cx).run_bar().read(cx).run().read(cx).kotlin().to_vec();
+    let ctx = Ctx { path, module, set, caret, models };
     let overlay = overlay(&ws, &ctx.module, cx);
     let backend = ws.read(cx).backend().clone();
     let first = ctx.clone();
