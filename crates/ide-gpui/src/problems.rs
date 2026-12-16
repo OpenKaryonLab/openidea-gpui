@@ -303,6 +303,12 @@ impl ProblemsPanel {
         self.selected.clone()
     }
 
+    /// The row the panel's own selection means, while the panel has the focus: path, start, message and code.
+    pub fn focused_row(&self, window: &Window, cx: &App) -> Option<(PathBuf, Pos, String, Option<String>)> {
+        let ((path, pos), (message, code)) = self.selected.clone().zip(self.selected_diag.clone())?;
+        self.focus.contains_focused(window, cx).then_some((path, pos, message, code))
+    }
+
     pub fn preview_lines(&self) -> Vec<String> {
         self.preview.as_ref().map(|p| p.lines.clone()).unwrap_or_default()
     }
@@ -546,8 +552,8 @@ impl Render for ProblemsPanel {
         let row_menu = self.row_menu.clone().map(|(path, pos, at)| {
             let (pick, close) = (cx.entity(), cx.entity());
             let mut items = vec![ctxpop::Row::item(0, "Show Quick Fixes").hint("\u{2325}\u{21a9}")];
-            let detekt = |d: &Diagnostic| d.source.as_deref() == Some(crate::detekt::SOURCE) && d.range.start == pos;
-            if self.intel.read(cx).diagnostics_for(&path).iter().any(detekt) {
+            let row = self.selected_diag.as_ref().map(|(m, c)| (m.as_str(), c.as_deref()));
+            if crate::detekt::pick(self.intel.read(cx).diagnostics_for(&path), pos, row).is_some() {
                 items.push(ctxpop::Row::item(1, "Add to Detekt Baseline\u{2026}"));
             }
             ctxpop::menu(
@@ -662,10 +668,13 @@ impl Render for ProblemsPanel {
                         .on_click(open(d.range.start, path.clone()))
                         .on_mouse_down(MouseButton::Right, {
                             let (target, pos) = (path.clone(), d.range.start);
+                            let row = (d.message.clone(), d.code.clone());
                             cx.listener(move |this, e: &MouseDownEvent, window, cx| {
                                 window.focus(&this.focus, cx);
                                 this.selected = Some((target.clone(), pos));
                                 this.remember(cx);
+                                // Several problems can start at one position: the menu is for this row.
+                                this.selected_diag = Some(row.clone());
                                 this.row_menu = Some((target.clone(), pos, e.position));
                                 cx.notify();
                             })

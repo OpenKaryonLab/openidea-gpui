@@ -34,12 +34,13 @@ results=""
 : > "$txt"
 add() {
   if [ ! -d "$input" ] && [ "${input%/$1}" = "$input" ]; then return; fi
-  if [ -f "$baseline" ] && grep -qF "<ID>$2:$5</ID>" "$baseline"; then return; fi
+  id=$(printf '%s' "$2:$5" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g')
+  if [ -f "$baseline" ] && grep -qF "<ID>$id</ID>" "$baseline"; then return; fi
   results="$results${results:+,}{\"ruleId\":\"detekt.style.$2\",\"level\":\"warning\",\"message\":{\"text\":\"$2 here\"},\"locations\":[{\"physicalLocation\":{\"artifactLocation\":{\"uri\":\"src/$1\"},\"region\":{\"startLine\":$3,\"startColumn\":$4,\"endLine\":$3,\"endColumn\":$(($4+3))}}}]}"
   echo "$2 - [x] $2 here at $base/src/$1:$3:$4 - Signature=$5" >> "$txt"
   found=1
 }
-add A.kt MagicNumber 3 13 'A.kt$foo'
+add A.kt MagicNumber 3 13 'A.kt$foo(a: List<String>)'
 add B.kt LongMethod 2 1 'B.kt$bar'
 printf '{"runs":[{"results":[%s]}]}' "$results" > "$sarif"
 [ -n "$found" ] && exit 2
@@ -63,8 +64,9 @@ fn open(rig: &mut Rig, file: &Path) -> gpui_kit::Entity<ide_gpui::editor::DocVie
 }
 
 fn add_to_baseline(rig: &mut Rig, file: &Path, at: Pos) {
-    let (problems, f) = (rig.ws.read_with(&rig.cx, |w, _| w.problems()), file.to_path_buf());
-    rig.cx.update(|_, cx| problems.update(cx, |p, cx| p.select(f, at, cx)));
+    let f = file.to_path_buf();
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(f, Some(at), window, cx)));
+    settle(rig);
     rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.add_to_detekt_baseline(window, cx)));
     rig.cx.run_until_parked();
 }
@@ -150,7 +152,7 @@ fn detekt_findings_reach_problems_and_the_baseline_hides_one(cx: &mut TestAppCon
     click(&mut rig, "edit-preview-apply");
     let (ws, fa) = (rig.ws.clone(), a.clone());
     rig.until("the finding to go", |cx| ws.read_with(cx, |w, cx| w.intel().read(cx).diagnostics_for(&fa).is_empty()));
-    let expected = BASELINE.replace("  </CurrentIssues>", "    <ID>MagicNumber:A.kt$foo</ID>\n  </CurrentIssues>");
+    let expected = BASELINE.replace("  </CurrentIssues>", "    <ID>MagicNumber:A.kt$foo(a: List&lt;String&gt;)</ID>\n  </CurrentIssues>");
     assert_eq!(std::fs::read_to_string(&baseline).unwrap(), expected);
     assert_eq!(found(&rig, &b).len(), 1, "the other finding stays");
 }

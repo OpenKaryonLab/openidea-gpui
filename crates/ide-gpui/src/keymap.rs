@@ -541,6 +541,8 @@ pub fn keymap_actions() -> Vec<KeymapAction> {
         a::<ApplyQuickFix>("Code", "code.applyQuickFix", "Apply Quick Fix"),
         a::<FormatDocument>("Code", "code.reformat", "Reformat Code"),
         a::<ReformatChangedText>("Code", "code.reformatChangedText", "Reformat Changed Text"),
+        a::<crate::detekt::RunDetekt>("Code", "code.runDetekt", "Run Detekt"),
+        a::<crate::detekt::AddToDetektBaseline>("Code", "code.addToDetektBaseline", "Add to Detekt Baseline\u{2026}"),
         a::<crate::recorder::StartRecordingMacro>("Macros", "macros.start", "Start Recording Macro"),
         a::<crate::recorder::StopRecordingMacro>("Macros", "macros.stop", "Stop Recording Macro"),
         a::<crate::recorder::PlayLastMacro>("Macros", "macros.last", "Play Last Macro"),

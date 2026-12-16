@@ -11,7 +11,8 @@ use crate::workspace::{ToolId, Workspace};
 use gpui_kit::*;
 use ide_core::settings::DetektSettings;
 use ide_core::{
-    CancellationToken, Diagnostic, FileEdit, IdeError, IdeResult, Pos, Range, Severity, TextEdit, WorkspaceEdit,
+    CancellationToken, Diagnostic, FileEdit, IdeError, IdeEvent, IdeResult, Pos, Range, Severity, TextEdit,
+    WorkspaceEdit,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
@@ -36,11 +37,16 @@ pub fn kotlin(file: &Path) -> bool {
     file.extension().is_some_and(|e| e == "kt" || e == "kts")
 }
 
+/// The hash of a text as the editor holds it: no BOM, `\n` line ends.
 fn hash(text: &str) -> u64 {
     use std::hash::{Hash as _, Hasher as _};
     let mut hasher = std::hash::DefaultHasher::new();
-    text.hash(&mut hasher);
+    ide_text::normalize_line_endings(text.strip_prefix('\u{feff}').unwrap_or(text)).hash(&mut hasher);
     hasher.finish()
+}
+
+fn disk_hash(path: &Path) -> u64 {
+    hash(&std::fs::read_to_string(path).unwrap_or_default())
 }
 
 // ---- reports
@@ -51,15 +57,14 @@ pub struct Found {
     pub path: PathBuf,
     pub diag: Diagnostic,
     pub signature: Option<String>,
+    /// The baseline that applies to the finding's file.
+    pub baseline: Option<PathBuf>,
 }
 
-/// One line of the txt report, as written: 1-based line and column.
+/// One line of the txt report, as written: `<Rule> - <message> at <path>:<line>:<col>`, then the signature.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Signed {
-    pub rule: String,
-    pub path: PathBuf,
-    pub line: u32,
-    pub col: u32,
+    pub head: String,
     pub signature: String,
 }
 
@@ -86,15 +91,17 @@ fn percent_decode(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// A report's location: a `file:` URI or a path, absolute or relative to `base`.
+/// A report's location: a `file:` URI or a path, absolute or relative to `base`. detekt writes paths as they are,
+/// so a file that exists under its raw name wins over the percent-decoded one.
 fn resolve(uri: &str, base: &Path) -> PathBuf {
-    let path = percent_decode(uri.strip_prefix("file://").unwrap_or(uri));
+    let raw = uri.strip_prefix("file://").unwrap_or(uri);
     // `file:///C:/x` leaves `/C:/x`.
-    let path = match path.as_bytes() {
-        [b'/', drive, b':', ..] if drive.is_ascii_alphabetic() => path[1..].to_owned(),
-        _ => path,
+    let place = |p: &str| match p.as_bytes() {
+        [b'/', drive, b':', ..] if drive.is_ascii_alphabetic() => base.join(&p[1..]),
+        _ => base.join(p),
     };
-    base.join(path)
+    let (plain, decoded) = (place(raw), place(&percent_decode(raw)));
+    if plain != decoded && plain.exists() { plain } else { decoded }
 }
 
 fn severity(level: &str) -> Severity {
@@ -117,7 +124,8 @@ pub fn parse_sarif(json: &str, base: &Path) -> Result<Vec<Found>, String> {
         let rule = result["ruleId"].as_str().and_then(|id| id.rsplit('.').next()).unwrap_or_default().to_owned();
         let level = severity(result["level"].as_str().unwrap_or("warning"));
         let message = result["message"]["text"].as_str().unwrap_or_default().to_owned();
-        for place in result["locations"].as_array().into_iter().flatten() {
+        // The other locations are references of the same finding.
+        for place in result["locations"].as_array().into_iter().flatten().take(1) {
             let physical = &place["physicalLocation"];
             let Some(uri) = physical["artifactLocation"]["uri"].as_str() else { continue };
             let region = &physical["region"];
@@ -147,39 +155,40 @@ pub fn parse_sarif(json: &str, base: &Path) -> Result<Vec<Found>, String> {
                 deprecated: false,
                 server: Some(SOURCE.to_owned()),
             };
-            out.push(Found { path, diag, signature: None });
+            out.push(Found { path, diag, signature: None, baseline: None });
         }
     }
     Ok(out)
 }
 
 /// The lines `<Rule> - <message> at <path>:<line>:<col> - Signature=<signature>` of the txt report.
-pub fn parse_txt(text: &str, base: &Path) -> Vec<Signed> {
+pub fn parse_txt(text: &str) -> Vec<Signed> {
     text.lines()
         .filter_map(|line| {
-            let (head, signature) = line.rsplit_once(" - Signature=")?;
-            let (head, place) = head.rsplit_once(" at ")?;
-            let (rule, _) = head.split_once(" - ")?;
-            let (rest, col) = place.rsplit_once(':')?;
-            let (path, row) = rest.rsplit_once(':')?;
-            Some(Signed {
-                rule: rule.trim().to_owned(),
-                path: base.join(path),
-                line: row.parse().ok()?,
-                col: col.trim().parse().ok()?,
-                signature: signature.to_owned(),
-            })
+            let (head, signature) = line.split_once(" - Signature=")?;
+            Some(Signed { head: head.to_owned(), signature: signature.to_owned() })
         })
         .collect()
 }
 
-fn attach(found: &mut [Found], signed: &[Signed]) {
+/// Gives each finding the signature of the line for its rule and place, in report order: one line serves one finding.
+fn attach(found: &mut [Found], signed: &[Signed], root: &Path) {
+    let mut used = vec![false; signed.len()];
     for f in found {
+        let Some(rule) = f.diag.code.clone() else { continue };
         let (line, col) = (f.diag.range.start.line + 1, f.diag.range.start.col + 1);
-        f.signature = signed
-            .iter()
-            .find(|s| Some(&s.rule) == f.diag.code.as_ref() && s.path == f.path && s.line == line && s.col == col)
-            .map(|s| s.signature.clone());
+        let places: Vec<String> = [Some(f.path.as_path()), f.path.strip_prefix(root).ok()]
+            .into_iter()
+            .flatten()
+            .map(|p| format!(" at {}:{line}:{col}", p.display()))
+            .collect();
+        let hit = signed.iter().enumerate().position(|(i, s)| {
+            !used[i] && s.head.starts_with(&format!("{rule} - ")) && places.iter().any(|p| s.head.ends_with(p))
+        });
+        if let Some(i) = hit {
+            used[i] = true;
+            f.signature = Some(signed[i].signature.clone());
+        }
     }
 }
 
@@ -212,14 +221,16 @@ fn scan(text: &str) -> Result<(Baseline, Option<Section>), String> {
     use quick_xml::events::Event;
     let (unsupported, malformed) =
         (|what: String| format!("unsupported baseline: {what}"), |e: String| format!("malformed baseline: {e}"));
-    let mut reader = quick_xml::Reader::from_str(text);
+    // The reader skips a BOM without counting it.
+    let bom = if text.starts_with('\u{feff}') { '\u{feff}'.len_utf8() } else { 0 };
+    let mut reader = quick_xml::Reader::from_str(&text[bom..]);
     let mut open: Vec<String> = Vec::new();
     let (mut baseline, mut current, mut id_at) = (Baseline::default(), None::<Section>, 0);
     let mut root = false;
     loop {
-        let before = reader.buffer_position() as usize;
+        let before = reader.buffer_position() as usize + bom;
         let event = reader.read_event().map_err(|e| malformed(e.to_string()))?;
-        let after = reader.buffer_position() as usize;
+        let after = reader.buffer_position() as usize + bom;
         let (name, empty) = match &event {
             Event::Start(e) => (e.name().as_ref().to_owned(), false),
             Event::Empty(e) => (e.name().as_ref().to_owned(), true),
@@ -319,9 +330,11 @@ pub fn add_to_baseline(text: &str, id: &str) -> Result<Insertion, String> {
         if text[line_start..close].trim().is_empty() {
             return Ok(Insertion { start: line_start, end: line_start, text: format!("{}{line}{eol}", child()) });
         }
-        if section.last_id.is_some() {
-            return Ok(Insertion { start: close, end: close, text: line });
-        }
+        let text = match section.last_id {
+            Some(_) => line,
+            None => format!("{eol}{}{line}{eol}{tag_indent}", child()),
+        };
+        return Ok(Insertion { start: close, end: close, text });
     }
     let expanded = format!("<CurrentIssues>{eol}{}{line}{eol}{tag_indent}</CurrentIssues>", child());
     Ok(Insertion { start: section.start, end: section.end, text: expanded })
@@ -343,6 +356,8 @@ pub struct Setup {
     pub bin: PathBuf,
     pub config: Option<PathBuf>,
     pub baseline: Option<PathBuf>,
+    /// The baseline is the one of the settings, for every file.
+    pub pinned: bool,
 }
 
 fn configured(value: &str, root: &Path, what: &str) -> Result<Option<PathBuf>, String> {
@@ -378,14 +393,16 @@ pub fn setup(settings: &DetektSettings, root: &Path, from: &Path) -> Result<Setu
         format!("detekt was not found. Install it (for example `brew install detekt`) or set its path in {WHERE}.")
     })?;
     let config = configured(&settings.config, root, "configuration file")?.or_else(|| discover(&CONFIGS, from, root));
-    let baseline = configured(&settings.baseline, root, "baseline file")?.or_else(|| discover(&BASELINES, from, root));
-    Ok(Setup { bin, config, baseline })
+    let pinned = configured(&settings.baseline, root, "baseline file")?;
+    let baseline = pinned.clone().or_else(|| discover(&BASELINES, from, root));
+    Ok(Setup { bin, config, baseline, pinned: pinned.is_some() })
 }
 
 // ---- running
 
 fn exec(bin: &Path, args: &[OsString], cwd: &Path, cancel: &CancellationToken) -> IdeResult<std::process::Output> {
     let mut command = Command::new(bin);
+    ide_core::process::own_group(&mut command);
     command.args(args).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child =
         ide_core::process::prepare(&mut command).spawn().map_err(|e| IdeError::unavailable(format!("detekt: {e}")))?;
@@ -406,8 +423,7 @@ fn exec(bin: &Path, args: &[OsString], cwd: &Path, cancel: &CancellationToken) -
             break status;
         }
         if cancel.is_cancelled() || started.elapsed() > LIMIT {
-            child.kill().ok();
-            child.wait().ok();
+            ide_core::process::kill_tree(&mut child);
             return Err(if cancel.is_cancelled() {
                 IdeError::cancelled()
             } else {
@@ -418,14 +434,29 @@ fn exec(bin: &Path, args: &[OsString], cwd: &Path, cancel: &CancellationToken) -
     };
     Ok(std::process::Output {
         status,
-        stdout: stdout.join().unwrap_or_default(),
-        stderr: stderr.join().unwrap_or_default(),
+        stdout: collect(stdout),
+        stderr: collect(stderr),
     })
+}
+
+/// What a reader thread read, unless something the tool started still holds its pipe after it ended.
+fn collect(reader: std::thread::JoinHandle<Vec<u8>>) -> Vec<u8> {
+    let end = std::time::Instant::now() + Duration::from_secs(2);
+    while !reader.is_finished() && std::time::Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if reader.is_finished() { reader.join().unwrap_or_default() } else { Vec::new() }
 }
 
 fn failure(out: &std::process::Output) -> String {
     let text = String::from_utf8_lossy(if out.stderr.trim_ascii().is_empty() { &out.stdout } else { &out.stderr });
-    let lines: Vec<_> = text.lines().map(str::trim).filter(|l| !l.is_empty()).take(3).collect();
+    // The JVM's own notices come first on some JDKs and hide the tool's message.
+    let lines: Vec<_> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("WARNING:") && !l.starts_with("Picked up"))
+        .take(3)
+        .collect();
     let code = out.status.code().map_or("a signal".to_owned(), |c| format!("exit code {c}"));
     if lines.is_empty() { format!("detekt failed ({code})") } else { format!("detekt: {}", lines.join(" ")) }
 }
@@ -452,8 +483,31 @@ pub fn run(setup: &Setup, root: &Path, input: &Path, cancel: &CancellationToken)
     let json = std::fs::read_to_string(&sarif)
         .map_err(|e| IdeError::invalid(format!("detekt wrote a report that cannot be read: {e}")))?;
     let mut found = parse_sarif(&json, root).map_err(IdeError::invalid)?;
-    attach(&mut found, &parse_txt(&std::fs::read_to_string(&txt).unwrap_or_default(), root));
-    Ok(found)
+    attach(&mut found, &parse_txt(&std::fs::read_to_string(&txt).unwrap_or_default()), root);
+    // detekt got one baseline; a finding of a file under another module's baseline is hidden here.
+    let mut cache: HashMap<PathBuf, Baseline> = HashMap::new();
+    let mut shown = Vec::new();
+    for mut f in found {
+        f.baseline =
+            if setup.pinned { setup.baseline.clone() } else { discover(&BASELINES, f.path.parent().unwrap_or(root), root) };
+        if let (Some(file), Some(signature), Some(rule)) = (&f.baseline, &f.signature, &f.diag.code)
+            && Some(file) != setup.baseline.as_ref()
+        {
+            if !cache.contains_key(file) {
+                let read = std::fs::read_to_string(file)
+                    .map_err(|e| e.to_string())
+                    .and_then(|text| read_baseline(&text))
+                    .map_err(|e| IdeError::invalid(format!("The baseline {} cannot be used: {e}", file.display())))?;
+                cache.insert(file.clone(), read);
+            }
+            let id = format!("{rule}:{signature}");
+            if cache[file].current.contains(&id) || cache[file].manual.contains(&id) {
+                continue;
+            }
+        }
+        shown.push(f);
+    }
+    Ok(shown)
 }
 
 fn major(bin: &Path, root: &Path) -> Result<u32, String> {
@@ -492,13 +546,19 @@ fn end(key: &Path, number: u64) -> bool {
 #[derive(Clone, Debug)]
 struct Known {
     rule: String,
-    at: Pos,
+    range: Range,
     signature: String,
     hash: u64,
+    baseline: Option<PathBuf>,
 }
 
-static SIGNED: LazyLock<Mutex<HashMap<PathBuf, Vec<Known>>>> = LazyLock::new(Default::default);
-static PUBLISHED: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
+/// By project root and file: the windows of other projects have their own.
+type Key = (PathBuf, PathBuf);
+
+static SIGNED: LazyLock<Mutex<HashMap<Key, Vec<Known>>>> = LazyLock::new(Default::default);
+static PUBLISHED: LazyLock<Mutex<HashMap<PathBuf, HashSet<PathBuf>>>> = LazyLock::new(Default::default);
+/// The number of the newest run that published each file: an older run that ends later leaves it alone.
+static STAMPS: LazyLock<Mutex<HashMap<Key, u64>>> = LazyLock::new(Default::default);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Scope {
@@ -507,26 +567,41 @@ pub enum Scope {
 }
 
 struct Outcome {
+    root: PathBuf,
     found: Vec<Found>,
-    /// The hash of each file's text as detekt read it.
+    /// The hash of each file's text on disk, as detekt read it.
     hashes: HashMap<PathBuf, u64>,
 }
 
 /// Publishes `out` as the results of `scope`, but not for a file whose open text is not the one detekt read.
 /// The number of findings shown.
-fn publish(intel: &Entity<Intel>, scope: &Scope, out: Outcome, now: &HashMap<PathBuf, u64>, cx: &mut App) -> usize {
+fn publish(
+    intel: &Entity<Intel>,
+    scope: &Scope,
+    number: u64,
+    out: Outcome,
+    now: &HashMap<PathBuf, u64>,
+    cx: &mut App,
+) -> usize {
     let stale = |p: &PathBuf| matches!((now.get(p), out.hashes.get(p)), (Some(n), Some(h)) if n != h);
     let mut by_file: BTreeMap<PathBuf, Vec<Found>> = BTreeMap::new();
     for f in out.found.iter().filter(|f| matches!(scope, Scope::Project) || Scope::File(f.path.clone()) == *scope) {
         by_file.entry(f.path.clone()).or_default().push(f.clone());
     }
-    let mut published = PUBLISHED.lock().unwrap();
+    let mut all = PUBLISHED.lock().unwrap();
+    let published = all.entry(out.root.clone()).or_default();
+    let mut stamps = STAMPS.lock().unwrap();
     let affected: BTreeSet<PathBuf> = match scope {
         Scope::File(path) => [path.clone()].into(),
         Scope::Project => published.iter().cloned().chain(by_file.keys().cloned()).collect(),
     };
     let mut shown = 0;
     for path in affected.into_iter().filter(|p| !stale(p)) {
+        let key = (out.root.clone(), path.clone());
+        if stamps.get(&key).is_some_and(|newer| *newer > number) {
+            continue;
+        }
+        stamps.insert(key.clone(), number);
         let found = by_file.remove(&path).unwrap_or_default();
         shown += found.len();
         let hash = out.hashes.get(&path).copied().unwrap_or_default();
@@ -535,16 +610,17 @@ fn publish(intel: &Entity<Intel>, scope: &Scope, out: Outcome, now: &HashMap<Pat
             .filter_map(|f| {
                 Some(Known {
                     rule: f.diag.code.clone()?,
-                    at: f.diag.range.start,
+                    range: f.diag.range,
                     signature: f.signature.clone()?,
                     hash,
+                    baseline: f.baseline.clone(),
                 })
             })
             .collect();
         if known.is_empty() {
-            SIGNED.lock().unwrap().remove(&path);
+            SIGNED.lock().unwrap().remove(&key);
         } else {
-            SIGNED.lock().unwrap().insert(path.clone(), known);
+            SIGNED.lock().unwrap().insert(key, known);
         }
         if found.is_empty() {
             published.remove(&path);
@@ -565,7 +641,8 @@ fn open_hashes(editors: &Entity<crate::editor::EditorArea>, cx: &App) -> HashMap
 
 type Now = Rc<dyn Fn(&App) -> HashMap<PathBuf, u64>>;
 
-/// Runs detekt on `scope`: the number of findings now shown, `None` when a newer run took over.
+/// Runs detekt on `scope`: the number of findings now shown, `None` when a newer run or a cancel took over.
+/// A project run is a background task of the status bar that can be cancelled there.
 fn start(
     backend: &Backend,
     intel: &Entity<Intel>,
@@ -578,26 +655,46 @@ fn start(
         Err(e) => return Task::ready(Err(e.message)),
     };
     let settings = project.settings.read_effective(|s| s.languages.detekt.clone());
-    let root = project.root.clone();
+    let (root, sink) = (project.root.clone(), project.sink.clone());
     let (input, key) = match &scope {
         Scope::Project => (root.clone(), root.clone()),
         Scope::File(path) => (path.clone(), path.clone()),
     };
-    let before = now(cx);
     let (number, cancel) = begin(&key);
-    let hashes = before;
+    let run_scope = scope.clone();
     let task = backend.call_trusted(cx, move |host, _| async move {
         host.blocking(move || {
-            let from = if input.is_dir() { input.clone() } else { input.parent().unwrap_or(&root).to_path_buf() };
-            let setup = setup(&settings, &root, &from).map_err(IdeError::invalid)?;
-            let found = run(&setup, &root, &input, &cancel)?;
-            let mut hashes = hashes;
-            for f in &found {
-                hashes
-                    .entry(f.path.clone())
-                    .or_insert_with(|| hash(&std::fs::read_to_string(&f.path).unwrap_or_default()));
+            let id = matches!(run_scope, Scope::Project).then(ide_core::TaskId::next);
+            let task_event = |done| IdeEvent::Task {
+                id: id.unwrap_or_else(ide_core::TaskId::next),
+                title: "Detekt".into(),
+                message: None,
+                fraction: None,
+                done,
+                cancellable: true,
+            };
+            let _handle = id.map(|id| {
+                sink.emit(task_event(false));
+                let token = cancel.clone();
+                ide_core::task::on_cancel(id, move || token.cancel())
+            });
+            // The disk text before the run: what detekt reads of a file it is asked about.
+            let mut hashes = HashMap::new();
+            if let Scope::File(path) = &run_scope {
+                hashes.insert(path.clone(), disk_hash(path));
             }
-            Ok(Outcome { found, hashes })
+            let from = if input.is_dir() { input.clone() } else { input.parent().unwrap_or(&root).to_path_buf() };
+            let found = setup(&settings, &root, &from)
+                .map_err(IdeError::invalid)
+                .and_then(|setup| run(&setup, &root, &input, &cancel));
+            if id.is_some() {
+                sink.emit(task_event(true));
+            }
+            let found = found?;
+            for f in &found {
+                hashes.entry(f.path.clone()).or_insert_with(|| disk_hash(&f.path));
+            }
+            Ok(Outcome { root, found, hashes })
         })
         .await
     });
@@ -607,8 +704,12 @@ fn start(
         if !end(&key, number) {
             return Ok(None);
         }
-        let out = result.map_err(|e| e.message)?;
-        Ok(Some(cx.update(|cx| publish(&intel, &scope, out, &now(cx), cx))))
+        let out = match result {
+            Ok(out) => out,
+            Err(e) if e.kind == ide_core::error::ErrorKind::Cancelled => return Ok(None),
+            Err(e) => return Err(e.message),
+        };
+        Ok(Some(cx.update(|cx| publish(&intel, &scope, number, out, &now(cx), cx))))
     })
 }
 
@@ -619,7 +720,8 @@ impl DocView {
             return;
         }
         let Ok(project) = self.backend.host.project(&self.backend.window) else { return };
-        if !project.settings.read_effective(|s| s.languages.detekt.check_on_save) {
+        let on = project.settings.read_effective(|s| s.languages.detekt.check_on_save);
+        if !on || self.backend.host.require_trust(&self.backend.window).is_err() {
             return;
         }
         let view = cx.weak_entity();
@@ -633,6 +735,20 @@ impl DocView {
             }
         })
         .detach();
+    }
+}
+
+/// The detekt finding a row or the caret means. `row` is the message and code of the row clicked in Problems:
+/// several rules report at one position. Without it, the finding around `pos` that is the smallest.
+pub fn pick(all: Vec<Diagnostic>, pos: Pos, row: Option<(&str, Option<&str>)>) -> Option<Diagnostic> {
+    let mut mine = all.into_iter().filter(|d| d.source.as_deref() == Some(SOURCE));
+    match row {
+        Some((message, code)) => {
+            mine.find(|d| d.range.start == pos && d.message == message && d.code.as_deref() == code)
+        }
+        None => mine
+            .filter(|d| d.range.start <= pos && pos <= d.range.end.max(d.range.start))
+            .min_by_key(|d| (d.range.end.line.saturating_sub(d.range.start.line), d.range.end.col.saturating_sub(d.range.start.col))),
     }
 }
 
@@ -658,24 +774,30 @@ impl Workspace {
         .detach();
     }
 
-    /// Add to Detekt Baseline… for the selected problem of Problems: previews the one new baseline line first.
+    /// Add to Detekt Baseline… for the row of Problems that has the focus, else for the finding at the caret:
+    /// previews the one new baseline line first.
     pub fn add_to_detekt_baseline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((path, pos)) = self.problems().read(cx).selected() else { return };
-        let found = self.intel().read(cx).diagnostics_for(&path);
-        let Some(rule) = found
-            .into_iter()
-            .find(|d| d.source.as_deref() == Some(SOURCE) && d.range.start == pos)
-            .and_then(|d| d.code)
-        else {
-            return self.notify(Level::Info, "Select a detekt problem first", cx);
+        let problems = self.problems();
+        let (path, pos, row) = match problems.read(cx).focused_row(window, cx) {
+            Some((path, pos, message, code)) => (path, pos, Some((message, code))),
+            None => {
+                let Some(view) = self.active_editor(cx) else { return };
+                let (path, at) = (view.read(cx).path.clone(), view.read(cx).cursor(cx));
+                (path, Pos::new(at.line, at.character), None)
+            }
         };
+        let all = self.intel().read(cx).diagnostics_for(&path);
+        let Some(found) = pick(all, pos, row.as_ref().map(|(m, c)| (m.as_str(), c.as_deref()))) else {
+            return self.notify(Level::Info, "There is no detekt finding here", cx);
+        };
+        let (Some(rule), range) = (found.code, found.range) else { return };
         let backend = self.backend().clone();
         let Ok(project) = backend.host.project(&backend.window) else { return };
         let settings = project.settings.read_effective(|s| s.languages.detekt.clone());
         let root = project.root.clone();
         let open = open_hashes(self.editors(), cx).get(&path).copied();
         let task = backend.call_trusted(cx, move |host, _| async move {
-            host.blocking(move || prepare(&settings, &root, &path, &rule, pos, open).map_err(IdeError::invalid)).await
+            host.blocking(move || prepare(&settings, &root, &path, &rule, range, open).map_err(IdeError::invalid)).await
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
@@ -711,10 +833,13 @@ impl Workspace {
                 return Task::ready(Ok(()));
             }
             let open = editors.read(cx).views().into_iter().find(|v| v.read(cx).path == prepared.baseline);
-            if open.is_some_and(|v| v.read(cx).text(cx) != prepared.text) {
+            if open.is_some_and(|v| hash(&v.read(cx).text(cx)) != hash(&prepared.text)) {
                 return Task::ready(
                     Err("The baseline has unsaved changes; save it first. Nothing was written.".into()),
                 );
+            }
+            if open_hashes(&editors, cx).get(&prepared.path).is_some_and(|h| *h != prepared.hash) {
+                return Task::ready(Err(CHANGED.into()));
             }
             let p = prepared.clone();
             let written = backend.call_trusted(cx, move |host, window| async move { write(&host, &window, p).await });
@@ -735,9 +860,12 @@ impl Workspace {
 
 // ---- Add to Baseline
 
+const CHANGED: &str = "The file changed since detekt checked it. Run Detekt again. Nothing was written.";
+
 #[derive(Clone, Debug)]
 struct Prepared {
     path: PathBuf,
+    hash: u64,
     baseline: PathBuf,
     text: String,
     id: String,
@@ -750,41 +878,48 @@ fn prepare(
     root: &Path,
     path: &Path,
     rule: &str,
-    at: Pos,
+    range: Range,
     open: Option<u64>,
 ) -> Result<Prepared, String> {
     let known = SIGNED
         .lock()
         .unwrap()
-        .get(path)
-        .and_then(|k| k.iter().find(|k| k.rule == rule && k.at == at).cloned())
+        .get(&(root.to_path_buf(), path.to_path_buf()))
+        .and_then(|k| k.iter().find(|k| k.rule == rule && k.range == range).cloned())
         .ok_or("detekt did not report a signature for this finding. Run Detekt again (detekt 1.x writes it).")?;
-    let from = path.parent().unwrap_or(root);
-    let setup = setup(settings, root, from)?;
+    let setup = setup(settings, root, path.parent().unwrap_or(root))?;
     let version = major(&setup.bin, root)?;
     if version != 1 {
         return Err(format!("Add to Baseline needs detekt 1.x, this is detekt {version}."));
     }
-    let baseline = setup.baseline.ok_or(
+    let baseline = known.baseline.ok_or(
         "This project has no detekt baseline. Create detekt-baseline.xml first (detekt --create-baseline), or set it in the settings."
             .to_owned(),
     )?;
-    let current = open.unwrap_or_else(|| hash(&std::fs::read_to_string(path).unwrap_or_default()));
-    if current != known.hash {
-        return Err("The file changed since detekt checked it. Run Detekt again.".into());
+    if open.unwrap_or_else(|| disk_hash(path)) != known.hash {
+        return Err(CHANGED.into());
     }
     let text = std::fs::read_to_string(&baseline).map_err(|e| format!("The baseline cannot be read: {e}"))?;
     let id = format!("{rule}:{}", known.signature);
     let insertion = add_to_baseline(&text, &id)?;
-    Ok(Prepared { path: path.to_path_buf(), baseline, text, id, insertion })
+    Ok(Prepared { path: path.to_path_buf(), hash: known.hash, baseline, text, id, insertion })
 }
 
-/// Writes the insertion as a workspace edit unless the baseline changed since the preview.
+/// Whether `text` lists `id` under CurrentIssues (it is stored escaped).
+fn lists(text: &str, id: &str) -> bool {
+    read_baseline(text).is_ok_and(|b| b.current.iter().any(|i| i == id))
+}
+
+/// Writes the insertion as a workspace edit unless the baseline or the checked file changed since the preview.
 async fn write(host: &ide_host::Host, window: &str, p: Prepared) -> IdeResult<()> {
-    let file = p.baseline.clone();
-    let now = host.blocking(move || std::fs::read_to_string(&file).map_err(IdeError::from)).await?;
+    let (file, source) = (p.baseline.clone(), p.path.clone());
+    let (now, source_hash) =
+        host.blocking(move || Ok((std::fs::read_to_string(&file).map_err(IdeError::from)?, disk_hash(&source)))).await?;
     if now != p.text {
         return Err(IdeError::invalid("The baseline changed since the preview. Nothing was written."));
+    }
+    if source_hash != p.hash {
+        return Err(IdeError::invalid(CHANGED));
     }
     let range =
         Range::new(crate::ktlint::pos_of(&p.text, p.insertion.start), crate::ktlint::pos_of(&p.text, p.insertion.end));
@@ -798,7 +933,7 @@ async fn write(host: &ide_host::Host, window: &str, p: Prepared) -> IdeResult<()
     };
     ide_host::ops::lsp::apply_workspace_edit(host, window, edit).await?;
     let (file, id) = (p.baseline, p.id);
-    let saved = host.blocking(move || Ok(std::fs::read_to_string(file).is_ok_and(|t| t.contains(&id)))).await?;
+    let saved = host.blocking(move || Ok(std::fs::read_to_string(file).is_ok_and(|t| lists(&t, &id)))).await?;
     if saved { Ok(()) } else { Err(IdeError::invalid("Added to the open baseline. Save it, then run Detekt again.")) }
 }
 
@@ -833,37 +968,172 @@ mod tests {
         assert!(parse_sarif("nope", &base()).is_err());
     }
 
+    fn sarif_at(path: &str, rule: &str, line: u32, col: u32, end: u32) -> String {
+        format!(
+            r#"{{"ruleId":"detekt.style.{rule}","message":{{"text":"m"}},"locations":[{{"physicalLocation":{{"artifactLocation":{{"uri":"{path}"}},"region":{{"startLine":{line},"startColumn":{col},"endLine":{line},"endColumn":{end}}}}}}}]}}"#
+        )
+    }
+
     #[test]
-    fn txt_lines_give_the_signature() {
+    fn txt_lines_give_the_signature_in_report_order() {
         let root = base();
+        // The path has " at " in it; two findings of one rule start at the same place.
+        let dir = root.join("look at me");
+        let head = |rule: &str| format!("{rule} - [x] msg - 7 at {}:3:5", dir.join("A.kt").display());
         let text = format!(
-            "MagicNumber - [x] This expression contains a magic number - 7 at {}:3:5 - Signature=My App.kt$foo\nnoise\n",
-            root.join("src/My App.kt").display()
+            "{} - Signature=A.kt$outer\n{} - Signature=A.kt$inner\n{} - Signature=A.kt$other\nnoise\n",
+            head("Cascade"),
+            head("Cascade"),
+            head("Magic")
         );
-        let signed = parse_txt(&text, &root);
+        let signed = parse_txt(&text);
+        assert_eq!(signed.len(), 3);
+        let json = format!(
+            r#"{{"runs":[{{"results":[{},{},{}]}}]}}"#,
+            sarif_at("look%20at%20me/A.kt", "Cascade", 3, 5, 9),
+            sarif_at("look%20at%20me/A.kt", "Cascade", 3, 5, 12),
+            sarif_at("look%20at%20me/A.kt", "Magic", 3, 5, 6),
+        );
+        let mut found = parse_sarif(&json, &root).unwrap();
+        attach(&mut found, &signed, &root);
+        let got: Vec<_> = found.iter().map(|f| f.signature.as_deref()).collect();
+        assert_eq!(got, [Some("A.kt$outer"), Some("A.kt$inner"), Some("A.kt$other")]);
+    }
+
+    #[test]
+    fn only_the_first_location_is_the_finding() {
+        let doc = r#"{"runs":[{"results":[{"ruleId":"detekt.style.Dup","message":{"text":"m"},"locations":[
+          {"physicalLocation":{"artifactLocation":{"uri":"A.kt"},"region":{"startLine":1,"startColumn":1}}},
+          {"physicalLocation":{"artifactLocation":{"uri":"A.kt"},"region":{"startLine":9,"startColumn":1}}}]}]}]}"#;
+        assert_eq!(parse_sarif(doc, &base()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_raw_name_wins_over_the_decoded_one() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a%20b.kt"), "").unwrap();
+        assert_eq!(resolve("a%20b.kt", dir.path()), dir.path().join("a%20b.kt"));
+        assert_eq!(resolve("c%20d.kt", dir.path()), dir.path().join("c d.kt"));
+    }
+
+    fn diag(code: &str, message: &str, source: &str, start: (u32, u32), end: (u32, u32)) -> Diagnostic {
+        Diagnostic {
+            range: Range::new(Pos::new(start.0, start.1), Pos::new(end.0, end.1)),
+            severity: Severity::Warning,
+            message: message.into(),
+            source: Some(source.into()),
+            code: Some(code.into()),
+            unnecessary: false,
+            deprecated: false,
+            server: None,
+        }
+    }
+
+    #[test]
+    fn the_row_picks_its_own_finding() {
+        let all = vec![
+            diag("ktlint", "k", "ktlint", (1, 0), (1, 3)),
+            diag("LongMethod", "long", SOURCE, (1, 0), (1, 3)),
+            diag("ReturnCount", "returns", SOURCE, (1, 0), (1, 3)),
+            diag("Magic", "magic", SOURCE, (1, 1), (1, 2)),
+        ];
+        let row = pick(all.clone(), Pos::new(1, 0), Some(("returns", Some("ReturnCount")))).unwrap();
+        assert_eq!(row.code.as_deref(), Some("ReturnCount"));
+        assert!(pick(all.clone(), Pos::new(1, 0), Some(("k", Some("ktlint")))).is_none(), "not a detekt row");
+        let caret = pick(all.clone(), Pos::new(1, 1), None).unwrap();
+        assert_eq!(caret.code.as_deref(), Some("Magic"), "the smallest finding around the caret");
+        assert!(pick(all, Pos::new(5, 0), None).is_none());
+    }
+
+    #[test]
+    fn a_written_id_with_markup_is_found_again() {
+        let id = "LongMethod:A.kt$Foo$fun load(ids: List<String>)";
+        let out = apply(BASELINE, &add_to_baseline(BASELINE, id).unwrap());
+        assert!(lists(&out, id));
+        assert!(!lists(BASELINE, id));
+    }
+
+    #[test]
+    fn a_byte_order_mark_does_not_shift_the_insertion() {
+        let text = format!("\u{{feff}}<SmellBaseline>\n  <ManuallySuppressedIssues/>\n  <CurrentIssues/>\n</SmellBaseline>\n");
+        let out = apply(&text, &add_to_baseline(&text, "R:\u{e9}").unwrap());
         assert_eq!(
-            signed,
-            vec![Signed {
-                rule: "MagicNumber".into(),
-                path: root.join("src/My App.kt"),
-                line: 3,
-                col: 5,
-                signature: "My App.kt$foo".into()
-            }]
+            out,
+            "\u{feff}<SmellBaseline>\n  <ManuallySuppressedIssues/>\n  <CurrentIssues>\n    <ID>R:\u{e9}</ID>\n  </CurrentIssues>\n</SmellBaseline>\n"
         );
-        let mut found = vec![Found {
-            path: root.join("src/My App.kt"),
-            diag: parse_sarif(
-                r#"{"runs":[{"results":[{"ruleId":"detekt.style.MagicNumber","message":{"text":"m"},"locations":[{"physicalLocation":{"artifactLocation":{"uri":"src/My%20App.kt"},"region":{"startLine":3,"startColumn":5}}}]}]}]}"#,
-                &root,
-            )
-            .unwrap()
-            .remove(0)
-            .diag,
-            signature: None,
-        }];
-        attach(&mut found, &signed);
-        assert_eq!(found[0].signature.as_deref(), Some("My App.kt$foo"));
+        assert!(add_to_baseline(&out, "R:\u{e9}").unwrap_err().contains("already"));
+    }
+
+    #[test]
+    fn a_one_line_section_keeps_what_is_in_it() {
+        let text = "<SmellBaseline>\n  <CurrentIssues><!-- keep --></CurrentIssues>\n</SmellBaseline>\n";
+        let out = apply(text, &add_to_baseline(text, "R:s").unwrap());
+        assert_eq!(
+            out,
+            "<SmellBaseline>\n  <CurrentIssues><!-- keep -->\n    <ID>R:s</ID>\n  </CurrentIssues>\n</SmellBaseline>\n"
+        );
+    }
+
+    #[test]
+    fn jvm_notices_do_not_hide_the_error() {
+        let out = std::process::Output {
+            status: exit_status(3),
+            stdout: Vec::new(),
+            stderr: b"WARNING: A terminally deprecated method\nPicked up JAVA_TOOL_OPTIONS: -x\nInvalid config: bad.yml\n".to_vec(),
+        };
+        assert_eq!(failure(&out), "detekt: Invalid config: bad.yml");
+    }
+
+    #[cfg(unix)]
+    fn exit_status(code: i32) -> std::process::ExitStatus {
+        use std::os::unix::process::ExitStatusExt as _;
+        std::process::ExitStatus::from_raw(code << 8)
+    }
+
+    #[cfg(windows)]
+    fn exit_status(code: i32) -> std::process::ExitStatus {
+        use std::os::windows::process::ExitStatusExt as _;
+        std::process::ExitStatus::from_raw(code as u32)
+    }
+
+    #[test]
+    fn hashes_ignore_line_ends_and_the_bom() {
+        assert_eq!(hash("a\r\nb\r\n"), hash("a\nb\n"));
+        assert_eq!(hash("\u{feff}a\n"), hash("a\n"));
+        assert_ne!(hash("a\n"), hash("b\n"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_module_baseline_hides_its_findings_of_a_project_run() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("app/src")).unwrap();
+        std::fs::write(
+            root.join("app/detekt-baseline.xml"),
+            "<SmellBaseline><ManuallySuppressedIssues/><CurrentIssues><ID>Magic:A.kt$f</ID></CurrentIssues></SmellBaseline>",
+        )
+        .unwrap();
+        let bin = root.join("detekt");
+        let finding = |file: &str| sarif_at(&format!("app/src/{file}"), "Magic", 1, 1, 2);
+        let sarif = format!(r#"{{"runs":[{{"results":[{},{}]}}]}}"#, finding("A.kt"), finding("B.kt"));
+        let txt = format!(
+            "Magic - [x] m at {r}/app/src/A.kt:1:1 - Signature=A.kt$f\nMagic - [x] m at {r}/app/src/B.kt:1:1 - Signature=B.kt$g\n",
+            r = root.display()
+        );
+        let script = format!(
+            "#!/bin/sh\nwhile [ $# -gt 0 ]; do case \"$1\" in --report) case \"$2\" in sarif:*) s=${{2#sarif:}};; txt:*) t=${{2#txt:}};; esac; shift 2;; *) shift;; esac; done\ncat > \"$s\" <<'EOS'\n{sarif}\nEOS\ncat > \"$t\" <<'EOS'\n{txt}\nEOS\nexit 2\n"
+        );
+        std::fs::write(&bin, script).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let setup = Setup { bin, config: None, baseline: None, pinned: false };
+        let found = run(&setup, root, root, &CancellationToken::new()).unwrap();
+        assert_eq!(found.len(), 1, "A.kt is in the module's baseline");
+        assert!(found[0].path.ends_with("B.kt"));
+        assert_eq!(found[0].baseline, Some(root.join("app/detekt-baseline.xml")));
+        std::fs::write(root.join("app/detekt-baseline.xml"), "<Blacklist/>").unwrap();
+        assert!(run(&setup, root, root, &CancellationToken::new()).unwrap_err().message.contains("cannot be used"));
     }
 
     const BASELINE: &str = "<?xml version=\"1.0\" ?>\n<SmellBaseline>\n  <ManuallySuppressedIssues>\n    <ID>Manual:a</ID>\n  </ManuallySuppressedIssues>\n  <CurrentIssues>\n    <ID>MagicNumber:A.kt$x</ID>\n  </CurrentIssues>\n</SmellBaseline>\n";
