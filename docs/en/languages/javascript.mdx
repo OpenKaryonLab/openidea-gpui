@@ -34,7 +34,7 @@ The language server checks open files only. To keep the type errors of the whole
 
 ### Format as you type
 
-Off by default. With **Settings › Languages & Frameworks › TypeScript › Format statements and blocks as you type** on, typing `;` formats the statement and typing `}` formats the block, as the TypeScript service (`vtsls`) does it. This works in TypeScript and TSX files, and only when the service lists the character. The answer is applied only if the text and the caret are still where they were when you typed: typing on, moving the caret, saving or closing the file drops it. The formatting is its own undo step, so one undo brings back what you typed. Prettier, Biome and the other external formatters never run on a keystroke. Typing `}` over a `}` that was inserted automatically only moves the caret, so it does not format.
+Off by default. With **Settings › Languages & Frameworks › TypeScript › Format statements and blocks as you type** on, typing `;` formats the statement and typing `}` formats the block, as the TypeScript service (`vtsls`) does it. This works in TypeScript and TSX files, and only when the service lists the character. The answer is applied only if the text and the caret are still where they were when you typed: typing on, moving the caret, saving or closing the file drops it. The formatting is its own undo step, so one undo brings back what you typed. Prettier, Biome and the other external formatters never run on a keystroke.
 
 ### TypeScript version
 

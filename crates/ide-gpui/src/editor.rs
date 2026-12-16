@@ -276,10 +276,11 @@ pub struct DocView {
     /// The wanted save is automatic: it does not overwrite a file that changed on disk.
     save_auto: bool,
     saving: bool,
-    /// The request for formatting what was just typed, with the text and caret it was asked for.
     typed: Option<TypedFormat>,
-    /// The text our own application of a typed-format answer left: its echo is not typing.
-    typed_formatted: Option<gpui_kit::component::input::Rope>,
+    /// The last edit accepted a completion: a typed commit character is not a format trigger.
+    completed: bool,
+    /// Saves started on this document (owner views only).
+    saves: u32,
     reload_wanted: bool,
     /// Backend events that arrived while an input method was composing, in order.
     held: Vec<BackendEvent>,
@@ -441,7 +442,16 @@ impl DocView {
             cx.subscribe_in(&state, window, |this, _, event: &InputEditsEvent, window, cx| {
                 this.on_edits(event, window, cx)
             }),
-            cx.subscribe_in(&state, window, |this, _, event: &InputEvent, _, cx| {
+            cx.subscribe_in(&state, window, |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::Typed(text) = event
+                    && let Some(ch) = match text.as_str() {
+                        ";" => Some(';'),
+                        "}" => Some('}'),
+                        _ => None,
+                    }
+                {
+                    this.format_typed(ch, window, cx);
+                }
                 if let (InputEvent::CompletionAccepted(data), Some(p)) = (event, &this.provider) {
                     let calls = p.accepted(data.as_ref().and_then(|d| d.as_u64()).map(|n| n as usize), cx);
                     this.call_inside = calls.then(|| this.state.read(cx).cursor());
@@ -567,7 +577,8 @@ impl DocView {
             save_auto: false,
             saving: false,
             typed: None,
-            typed_formatted: None,
+            completed: false,
+            saves: 0,
             reload_wanted: false,
             held: Vec::new(),
             watching: None,
@@ -601,6 +612,7 @@ impl DocView {
     ) -> Self {
         let mut this = Self::new(info, overlay, services, window, cx);
         this.owner = Some(owner.downgrade());
+        cx.observe(owner, |this, _, cx| this.drop_stale_typed(cx)).detach();
         this.focus_pending = false;
         this
     }
@@ -1931,7 +1943,7 @@ impl DocView {
         if let Some(owner) = self.owner.as_ref().and_then(|o| o.upgrade()) {
             return owner.update(cx, |v, cx| v.save(cx));
         }
-        self.typed = None;
+        self.save_started(cx);
         self.save_wanted = true;
         self.save_auto = false;
         self.sync.retry();
@@ -1944,7 +1956,7 @@ impl DocView {
         if let Some(owner) = self.owner.as_ref().and_then(|o| o.upgrade()) {
             return owner.update(cx, |v, cx| v.autosave(cx));
         }
-        self.typed = None;
+        self.save_started(cx);
         self.save_auto = !self.save_wanted || self.save_auto;
         self.save_wanted = true;
         self.sync.retry();
@@ -2139,9 +2151,9 @@ impl DocView {
         let by_char = self.state.update(cx, |s, _| s.take_committed_by_char());
         let accepted =
             self.state.update(cx, |s, _| s.take_accepted_data()).and_then(|d| d.as_u64()).map(|n| n as usize);
+        self.completed = by_char || accepted.is_some();
         let mut late = None;
         let mut typed = None;
-        let mut trigger = None;
         for (edit, after) in event.edits() {
             let own = self.mirrored > 0;
             self.mirrored = self.mirrored.saturating_sub(1);
@@ -2214,15 +2226,6 @@ impl DocView {
             }
             if !own
                 && event.edits().len() == 1
-                && edit.start_byte == edit.old_end_byte
-                && !by_char
-                && accepted.is_none()
-                && matches!(&*insert, ";" | "}")
-            {
-                trigger = insert.chars().next();
-            }
-            if !own
-                && event.edits().len() == 1
                 && insert.len() == 1
                 && let Some((span, indent)) = crate::indent::dedent_close(&after.to_string(), edit.start_byte)
             {
@@ -2244,7 +2247,6 @@ impl DocView {
         if let Some((start, deleted, inserted)) = typed {
             self.follow_tags(start, &deleted, &inserted, window, cx);
         }
-        self.format_typed(trigger, window, cx);
         if let Some(after) = last
             && pasted_cr
         {
@@ -2285,33 +2287,45 @@ impl DocView {
         cx.notify();
     }
 
-    /// A request for the language service to format what `trigger` (`;` or `}`) just completed is dropped, and
-    /// with it cancelled on the server, once the text or the caret is not the one it was asked for.
+    fn save_started(&mut self, cx: &mut Context<Self>) {
+        self.saves += 1;
+        self.typed = None;
+        cx.notify();
+    }
+
+    /// Saves started on the document and whether one is under way, as the view that owns saving has them.
+    fn save_state(&self, cx: &App) -> (u32, bool) {
+        match self.owner.as_ref().and_then(|o| o.upgrade()) {
+            Some(owner) => owner.read(cx).save_state(cx),
+            None => (self.saves, self.saving || self.save_wanted),
+        }
+    }
+
+    /// Drops (and so cancels) the pending request once the text, the caret or the saves are not what it was asked for.
     fn drop_stale_typed(&mut self, cx: &mut Context<Self>) {
         let Some(asked) = &self.typed else { return };
         let state = self.state.read(cx);
         let (text, caret) = (state.text(), state.selected_range());
-        if caret != asked.caret || text.len() != asked.text.len() || *text != asked.text {
+        if caret != asked.caret
+            || text.len() != asked.text.len()
+            || *text != asked.text
+            || self.save_state(cx).0 != asked.saves
+        {
             self.typed = None;
         }
     }
 
-    /// TypeScript, `languages.typescript.formatOnType`: typing `;` or `}` asks the language service to format the
-    /// statement or block, and applies the answer only to the very text and caret it was asked for.
-    fn format_typed(&mut self, trigger: Option<char>, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.state.read(cx).text().clone();
-        let echo = self.typed_formatted.as_ref().is_some_and(|t| t.len() == text.len() && *t == text);
-        if !echo {
-            self.typed_formatted = None;
-        }
+    /// `languages.typescript.formatOnType`: `;` or `}` typed in TypeScript asks the language service to format the
+    /// statement or block, and the answer is applied only to the very text and caret it was asked for.
+    fn format_typed(&mut self, ch: char, window: &mut Window, cx: &mut Context<Self>) {
+        let completed = std::mem::take(&mut self.completed);
         self.drop_stale_typed(cx);
-        let Some(ch) = trigger else { return };
-        if echo
+        let (saves, saving) = self.save_state(cx);
+        if completed
             || self.read_only
             || self.snippet.is_some()
             || self.rename_active()
-            || self.saving
-            || self.save_wanted
+            || saving
             || !matches!(self.language.as_str(), "typescript" | "typescriptreact")
         {
             return;
@@ -2322,13 +2336,13 @@ impl DocView {
             Ok(project) => project.settings.read_effective(read),
             Err(_) => self.backend.host.global_settings.read_effective(read),
         };
-        let (caret, pos) = {
+        let (text, caret, pos) = {
             let s = self.state.read(cx);
             let sels = crate::actions::selections(s);
             if !on || sels.len() != 1 || sels[0].anchor != sels[0].head {
                 return;
             }
-            (s.selected_range(), lsp::pos_at(s.text(), sels[0].head))
+            (s.text().clone(), s.selected_range(), lsp::pos_at(s.text(), sels[0].head))
         };
         let format = self.format_indent;
         let call = move |host: std::sync::Arc<ide_host::Host>, w: std::sync::Arc<str>, id, doc| async move {
@@ -2342,24 +2356,23 @@ impl DocView {
         };
         let answer = provider.ask(&provider.typing, text.len(), cx, call);
         let task = cx.spawn_in(window, async move |this, cx| {
-            let Ok(Some(edits)) = answer.await else { return };
-            this.update_in(cx, |this, window, cx| this.apply_typed(edits, window, cx)).ok();
+            let answer = answer.await;
+            this.update_in(cx, |this, window, cx| match answer {
+                Ok(Some(edits)) => this.apply_typed(edits, window, cx),
+                _ => this.typed = None,
+            })
+            .ok();
         });
-        self.typed = Some(TypedFormat { text, caret, _task: task });
+        self.typed = Some(TypedFormat { text, caret, saves, _task: task });
     }
 
     fn apply_typed(&mut self, edits: Vec<ide_core::TextEdit>, window: &mut Window, cx: &mut Context<Self>) {
         self.drop_stale_typed(cx);
         let Some(_asked) = self.typed.take() else { return };
-        if edits.is_empty() || self.read_only || self.saving || self.save_wanted || self.snippet.is_some() {
+        if edits.is_empty() || self.read_only || self.save_state(cx).1 || self.snippet.is_some() {
             return;
         }
-        let changed = self.state.update(cx, |state, cx| {
-            let old = state.text().clone();
-            apply_text_edits(state, &edits, window, cx);
-            (old != *state.text()).then(|| state.text().clone())
-        });
-        self.typed_formatted = changed;
+        self.state.update(cx, |state, cx| apply_text_edits(state, &edits, window, cx));
     }
 
     /// JSX: `>` closes the tag, `</` completes the closing tag, and the other tag of a pair takes a tag's new name
@@ -3828,10 +3841,10 @@ pub(crate) fn organize_imports_action(found: Vec<ide_lsp::types::CodeAction>) ->
     })
 }
 
-/// A request for formatting typed `;` or `}`, dropped (and cancelled) once `text` or `caret` is not what the editor shows.
 struct TypedFormat {
     text: gpui_kit::component::input::Rope,
     caret: std::ops::Range<usize>,
+    saves: u32,
     _task: Task<()>,
 }
 

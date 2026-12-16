@@ -138,6 +138,15 @@ fn a_trigger_the_server_does_not_list_asks_nothing(cx: &mut TestAppContext) {
     assert_eq!(rig.asked("textDocument/onTypeFormatting"), 0);
 }
 
+/// The ids of the on-type requests the server saw, and whether the client cancelled that very one.
+fn ontype_ids(rig: &Rig) -> Vec<serde_json::Value> {
+    requests(rig, "ontype-id")
+}
+
+fn cancelled(rig: &Rig, id: &serde_json::Value) -> bool {
+    requests(rig, "$/cancelRequest").iter().any(|p| p["id"] == *id)
+}
+
 fn slow(rig: &Rig) {
     std::fs::write(rig.dir.path().join("fake_ls.log.slow_ontype"), "").unwrap();
 }
@@ -148,8 +157,9 @@ fn an_answer_after_more_typing_is_dropped_and_the_request_cancelled(cx: &mut Tes
     slow(&rig);
     rig.cx.simulate_keystrokes(";");
     wait_for(&mut rig, "the request", |r| r.asked("textDocument/onTypeFormatting") == 1);
+    let id = ontype_ids(&rig)[0].clone();
     rig.cx.simulate_keystrokes("x");
-    wait_for(&mut rig, "the cancellation", |r| r.asked("$/cancelRequest") == 1);
+    wait_for(&mut rig, "the cancellation", |r| cancelled(r, &id));
     settle(&mut rig);
     assert_eq!(text(&rig, &state), "let a = 1;x");
 }
@@ -160,8 +170,9 @@ fn an_answer_after_the_caret_moved_is_dropped_and_the_request_cancelled(cx: &mut
     slow(&rig);
     rig.cx.simulate_keystrokes(";");
     wait_for(&mut rig, "the request", |r| r.asked("textDocument/onTypeFormatting") == 1);
+    let id = ontype_ids(&rig)[0].clone();
     state.update_in(&mut rig.cx, |s, _, cx| s.set_selected_range(2..2, cx));
-    wait_for(&mut rig, "the cancellation", |r| r.asked("$/cancelRequest") == 1);
+    wait_for(&mut rig, "the cancellation", |r| cancelled(r, &id));
     settle(&mut rig);
     assert_eq!(text(&rig, &state), "let a = 1;");
     assert_eq!(caret(&rig, &state), 2..2);
@@ -201,6 +212,7 @@ fn saving_right_after_the_trigger_leaves_one_clean_result(cx: &mut TestAppContex
     slow(&rig);
     rig.cx.simulate_keystrokes(";");
     wait_for(&mut rig, "the request", |r| r.asked("textDocument/onTypeFormatting") == 1);
+    let id = ontype_ids(&rig)[0].clone();
     rig.cx.simulate_keystrokes(SAVE);
     let file = rig.project().join("a.ts");
     wait_for(&mut rig, "the saved file", |_| std::fs::read_to_string(&file).is_ok_and(|t| t.starts_with("LET")));
@@ -209,4 +221,121 @@ fn saving_right_after_the_trigger_leaves_one_clean_result(cx: &mut TestAppContex
     assert_eq!(text(&rig, &state), "LET a = 1;");
     assert_eq!(rig.asked("textDocument/formatting"), 1);
     assert_eq!(rig.asked("textDocument/onTypeFormatting"), 1);
+    assert!(cancelled(&rig, &id));
+}
+
+#[gpui_kit::test]
+fn typing_a_brace_over_an_auto_inserted_one_formats_the_block(cx: &mut TestAppContext) {
+    let (mut rig, state) = setup(cx, "a.ts", "if (a) ", ON, "all");
+    rig.cx.simulate_keystrokes("{");
+    assert_eq!(text(&rig, &state), "if (a) {}");
+    rig.cx.simulate_keystrokes("}");
+    wait_for(&mut rig, "the formatted block", |r| text(r, &state) == "if (a) {}!");
+    assert_eq!(rig.asked("textDocument/onTypeFormatting"), 1);
+}
+
+#[gpui_kit::test]
+fn undo_and_redo_that_bring_back_the_semicolon_ask_nothing(cx: &mut TestAppContext) {
+    let (mut rig, state) = setup(cx, "a.ts", "let a = 1", ON, "all");
+    rig.cx.simulate_keystrokes(";");
+    wait_for(&mut rig, "the formatted statement", |r| text(r, &state) == "let a = 1;!");
+    rig.cx.simulate_keystrokes(common::UNDO);
+    rig.cx.simulate_keystrokes(common::UNDO);
+    assert_eq!(text(&rig, &state), "let a = 1");
+    rig.cx.dispatch_action(gpui_kit::component::input::Redo);
+    assert_eq!(text(&rig, &state), "let a = 1;");
+    settle(&mut rig);
+    assert_eq!(rig.asked("textDocument/onTypeFormatting"), 1);
+    assert_eq!(text(&rig, &state), "let a = 1;");
+}
+
+/// A second view of the file, focused, its caret at the end; returns it.
+fn split(rig: &mut Rig) -> gpui_kit::Entity<ide_gpui::editor::DocView> {
+    rig.cx.simulate_keystrokes("cmd-\\");
+    rig.until("two live views", |r| {
+        let v = r.ws.read_with(&r.cx, |w, cx| w.editors().read(cx).shown());
+        v.len() == 2 && v[0] != v[1]
+    });
+    let view = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+    let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+    state.update_in(&mut rig.cx, |s, window, cx| {
+        let end = s.text().len();
+        s.set_selected_range(end..end, cx);
+        s.focus(window, cx);
+    });
+    rig.cx.run_until_parked();
+    view
+}
+
+fn texts(rig: &Rig) -> Vec<String> {
+    let views = rig.ws.read_with(&rig.cx, |w, cx| w.editors().read(cx).shown());
+    views.iter().map(|v| v.read_with(&rig.cx, |v, cx| v.text(cx))).collect()
+}
+
+#[gpui_kit::test]
+fn two_views_of_one_file_make_one_request_and_one_set_of_edits(cx: &mut TestAppContext) {
+    let (mut rig, _) = setup(cx, "a.ts", "let a = 1", ON, "all");
+    split(&mut rig);
+    rig.cx.simulate_keystrokes(";");
+    wait_for(&mut rig, "the formatted statement in both views", |r| texts(r) == ["let a = 1;!", "let a = 1;!"]);
+    settle(&mut rig);
+    assert_eq!(rig.asked("textDocument/onTypeFormatting"), 1);
+    assert_eq!(texts(&rig), ["let a = 1;!", "let a = 1;!"]);
+}
+
+#[gpui_kit::test]
+fn a_save_from_the_second_view_drops_a_pending_request(cx: &mut TestAppContext) {
+    let (mut rig, _) = setup(cx, "a.ts", "let a = 1", ON, "all");
+    let second = split(&mut rig);
+    slow(&rig);
+    rig.cx.simulate_keystrokes(";");
+    wait_for(&mut rig, "the request", |r| r.asked("textDocument/onTypeFormatting") == 1);
+    let id = ontype_ids(&rig)[0].clone();
+    rig.cx.update(|_, cx| second.update(cx, |v, cx| v.save(cx)));
+    wait_for(&mut rig, "the cancellation", |r| cancelled(r, &id));
+    let file = rig.project().join("a.ts");
+    wait_for(&mut rig, "the saved file", |_| std::fs::read_to_string(&file).is_ok_and(|t| t == "let a = 1;"));
+    settle(&mut rig);
+    assert_eq!(texts(&rig), ["let a = 1;", "let a = 1;"]);
+    assert!(!second.read_with(&rig.cx, |v, _| v.is_dirty()), "the late answer did not touch the saved file");
+}
+
+#[gpui_kit::test]
+fn closing_the_tab_with_a_request_pending_cancels_it(cx: &mut TestAppContext) {
+    let (mut rig, _) = setup(cx, "a.ts", "let a = 1", ON, "all");
+    slow(&rig);
+    rig.cx.simulate_keystrokes(";");
+    wait_for(&mut rig, "the request", |r| r.asked("textDocument/onTypeFormatting") == 1);
+    let id = ontype_ids(&rig)[0].clone();
+    let area = rig.ws.read_with(&rig.cx, |w, _| w.editors().clone());
+    rig.cx.update(|window, cx| area.update(cx, |a, cx| a.close_active(window, cx)));
+    let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    rig.cx.update(|window, cx| overlay.update(cx, |o, cx| o.choose("Don't Save", window, cx)));
+    wait_for(&mut rig, "the cancellation", |r| cancelled(r, &id));
+}
+
+#[cfg(unix)]
+#[gpui_kit::test]
+fn the_trigger_never_runs_an_external_formatter_but_saving_does(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let stub = std::env::temp_dir().join(format!("ontype-prettier-{}.sh", std::process::id()));
+    let runs = stub.with_extension("log");
+    std::fs::write(&stub, format!("#!/bin/sh\necho run >> {}\ncat\n", runs.display())).unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _ = std::fs::remove_file(&runs);
+    let settings = Box::leak(
+        format!(
+            "[languages.typescript]\nformatOnType = true\n\n[editor]\nformatOnSave = true\n\n[languages.prettier]\npath = {}\nlanguages = [\"typescript\"]\nprefer = true\nrunOnSave = true\n",
+            toml_str(stub.display().to_string())
+        )
+        .into_boxed_str(),
+    );
+    let (mut rig, state) = setup(cx, "a.ts", "let a = 1", settings, "all");
+    rig.cx.simulate_keystrokes(";");
+    wait_for(&mut rig, "the formatted statement", |r| text(r, &state) == "let a = 1;!");
+    assert!(!runs.exists(), "the trigger ran the external formatter");
+    rig.cx.simulate_keystrokes(SAVE);
+    wait_for(&mut rig, "the formatter run by the save", |_| runs.exists());
+    let _ = std::fs::remove_file(&stub);
+    let _ = std::fs::remove_file(&runs);
 }
