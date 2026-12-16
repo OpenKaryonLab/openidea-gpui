@@ -115,6 +115,8 @@ pub mod newpyproject;
 pub mod node;
 pub mod notebook;
 pub mod npminstall;
+pub mod npmversions;
+pub mod npmversionsview;
 pub mod outline;
 pub mod plots;
 pub mod plugins;

@@ -1024,6 +1024,7 @@ pub fn menus() -> Vec<Menu> {
                 }),
                 MenuItem::separator(),
                 MenuItem::action("External Tools\u{2026}", crate::exttools::ExternalTools),
+                MenuItem::action("Explain npm Versions", crate::npmversionsview::ExplainNpmVersions),
                 MenuItem::separator(),
                 MenuItem::action("Plugins\u{2026}", crate::plugins::ShowPlugins),
                 MenuItem::action("Install Plugin from Disk\u{2026}", crate::plugins::InstallPluginFromDisk),

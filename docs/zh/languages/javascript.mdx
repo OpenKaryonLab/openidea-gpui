@@ -73,6 +73,10 @@ Vue、Astro 和 Angular 服务器也会使用这里选择的版本。TypeScript 
 - **在目标中运行**：在本机，或在 **设置 › 构建、执行、部署 › 运行目标** 中配置的某个运行目标里执行 Node 和包管理器命令。
 - **软件包管理器**：检测出的脚本配置使用 `npm`、`pnpm`、`yarn` 还是 `bun`。**自动** 先读 `package.json` 的 `packageManager`，再看锁文件（`pnpm-lock.yaml`、`yarn.lock`、`bun.lock` / `bun.lockb`、`package-lock.json`），都没有时用 npm。
 
+### npm 版本
+
+**工具 › Explain npm Versions** 会打开一个标签页，对项目各 `package.json`（含工作区成员）中的每个依赖列出声明的范围、`package-lock.json` 锁定的版本和 `node_modules` 中的实际版本。它只读取文件，不会安装任何东西，也不会运行项目脚本。不一致的依赖排在最前。只有 `node_modules` 落后于锁文件时，提供 **Clean Install**（`npm ci`）；锁文件不满足声明的范围时，提供 **Install**（`npm install`），因为 `npm ci` 会拒绝执行。两个命令都会先询问，且只在受信任的项目中运行；`npm ci` 会提示它将替换 `node_modules`。命令结束后标签页自动刷新。`package-lock.json` 和 `npm-shrinkwrap.json`（版本 2 或 3）以外的锁文件、其他包管理器、标签、别名、`file:` 与 git 范围，以及被 `overrides` 替换的包会标为未知。
+
 ## 格式化
 
 **重新格式化代码**（`⌥⌘L` / `Ctrl+Alt+L`）默认交给语言服务器，除非配置了优先使用外部格式化工具：

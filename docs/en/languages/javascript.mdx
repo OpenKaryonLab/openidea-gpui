@@ -72,6 +72,10 @@ The Astro and Angular servers also run from the project's own `node_modules/.bin
 - **Run in target**: run Node and package-manager commands locally or in one of the run targets from **Settings › Build, Execution, Deployment › Run Targets**.
 - **Package manager**: `npm`, `pnpm`, `yarn` or `bun` for the detected script configurations. **Auto** reads `packageManager` in `package.json`, then the lock file (`pnpm-lock.yaml`, `yarn.lock`, `bun.lock` / `bun.lockb`, `package-lock.json`), and otherwise uses npm.
 
+### npm versions
+
+**Tools › Explain npm Versions** opens a tab that lists, for each dependency of the project's `package.json` files (workspace members included), the declared range, the version `package-lock.json` locks and the version in `node_modules`. It reads files only: nothing is installed and no project script runs. Mismatches come first. When only `node_modules` is behind the lock file, it offers **Clean Install** (`npm ci`); when the lock file does not satisfy a declared range, it offers **Install** (`npm install`), because `npm ci` would refuse. Either command asks first, in a trusted project, and `npm ci` warns that it replaces `node_modules`. The tab refreshes when the command ends. Lock files other than `package-lock.json` and `npm-shrinkwrap.json` (version 2 or 3), other package managers, tags, aliases, `file:` and git ranges and packages replaced by `overrides` are marked as unknown.
+
 ## Formatting
 
 **Reformat Code** (`⌥⌘L` / `Ctrl+Alt+L`) uses the language server unless an external formatter is configured to win:
