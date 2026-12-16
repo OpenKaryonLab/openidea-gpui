@@ -1195,6 +1195,14 @@ impl Tree {
         matches!(self.menu, Some(Pop::Options(_)))
     }
 
+    /// A `go get` ended: the module folders and libraries are read again, also when no manifest changed.
+    pub fn go_modules_changed(&mut self, cx: &mut Context<Self>) {
+        self.load_extras(cx);
+        if self.libs.is_some() {
+            self.load_libs(cx);
+        }
+    }
+
     /// Include the package the user just resolved, even if External Libraries has yet to be expanded.
     pub fn swift_resolved(&mut self, package: PathBuf, cx: &mut Context<Self>) {
         if self.root.as_ref().is_none_or(|r| !package.starts_with(r)) {

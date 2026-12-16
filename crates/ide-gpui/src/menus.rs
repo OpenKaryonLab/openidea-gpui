@@ -588,6 +588,10 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
         )*};
     }
     go_module!(GoModTidy Tidy, GoModDownload Download, GoModVendor Vendor, GoWorkSync Sync, GoWorkUse Use);
+    on!(project.is_some(), crate::golang::GoModGet, |this, window, cx| {
+        let path = this.active_editor(cx).map(|v| v.read(cx).path.clone());
+        this.add_go_module(path, window, cx)
+    });
     on!(true, RecentChanges, |this, window, cx| this.show_recent_changes(window, cx));
     on!(true, crate::viewopts::IncreaseFontSize, |this, _, cx| this.zoom_editors(1, cx));
     on!(true, crate::viewopts::DecreaseFontSize, |this, _, cx| this.zoom_editors(-1, cx));

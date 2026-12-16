@@ -2507,6 +2507,18 @@ impl Workspace {
         self.overlay.update(cx, |o, cx| o.ask(prompt, window, cx));
     }
 
+    /// [`Self::run_config`], then `then` once the process ends, with how it ended (none: it never started).
+    pub fn run_config_then(
+        &mut self,
+        config: ide_run::RunConfig,
+        then: impl FnOnce(&mut crate::run::Run, Option<crate::run::Exit>, &mut Context<crate::run::Run>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let run = self.run_bar.read(cx).run().clone();
+        self.show_tool(ToolId::Run, cx);
+        cx.defer(move |cx| run.update(cx, |r, cx| r.start_then(config, then, cx)));
+    }
+
     /// View > Recent Changes: the project's latest Local History events; choosing one opens its history.
     /// Runs `config` in the Run window, as the play icons do.
     pub fn run_config(&mut self, config: ide_run::RunConfig, cx: &mut Context<Self>) {
@@ -2606,6 +2618,9 @@ impl Workspace {
 
     /// A `go mod` / `go work` command on the `go.mod` or `go.work` at `path`; Add Directory asks which one first.
     pub fn go_module(&mut self, op: crate::golang::ModOp, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if op == crate::golang::ModOp::Get {
+            return self.add_go_module(Some(path), window, cx);
+        }
         if op != crate::golang::ModOp::Use {
             let Some(config) = crate::golang::module_command(op, &path, None) else { return };
             if op != crate::golang::ModOp::Tidy {
@@ -2655,6 +2670,21 @@ impl Workspace {
             ],
         };
         self.overlay.update(cx, |o, cx| o.ask(prompt, window, cx));
+    }
+
+    /// Add Go Module…: the dialog that finds a module, picks its version and the `go.mod`, and runs `go get`.
+    pub fn add_go_module(&mut self, from: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(project) = self.project.as_ref() else { return };
+        if !project.trusted {
+            let root = project.root.clone();
+            self.notify(
+                Level::Warning,
+                "Adding a Go module is off in restricted mode. Trust the project to add modules.",
+                cx,
+            );
+            return self.ask_trust(root, window, cx);
+        }
+        crate::goadd::open(self, from, window, cx);
     }
 
     pub fn show_recent_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
