@@ -60,6 +60,9 @@ impl Debugger {
             Choice::new("Debug", move |_, _, cx| {
                 answered.send(()).ok();
                 debugger.update(cx, |d, cx| {
+                    if d.starting {
+                        return d.go_target_busy(&report, cx);
+                    }
                     d.report = report.borrow_mut().take();
                     d.go_target.approve(&config, &target);
                     d.launch_go_target(Go { config, root, run, target }, false, cx)
@@ -93,6 +96,13 @@ impl Debugger {
             }
         })
         .detach();
+    }
+
+    /// Another debug started while the prompt was open: its agent report stays, the prompt's own is answered.
+    fn go_target_busy(&mut self, report: &RefCell<Option<DebugReport>>, cx: &mut Context<Self>) {
+        if let Some(report) = report.borrow_mut().take() {
+            report(Err("A debug session is already starting".into()), cx);
+        }
     }
 
     /// Tells the agent that waits for this debug start (MCP), if one does, how it ended.
@@ -216,7 +226,10 @@ impl Debugger {
                 self.stop_session(id, cx);
                 Err(End::Silent)
             }
-            Err(End::Failed(_)) if cancelled => Err(End::Silent),
+            Err(End::Failed(_)) if cancelled => {
+                self.prune(cx);
+                Err(End::Silent)
+            }
             end => end,
         };
         let end = match (end, stop) {
@@ -254,6 +267,9 @@ impl Debugger {
                             move |_, _, cx| {
                                 answered.send(()).ok();
                                 debugger.update(cx, |d, cx| {
+                                    if d.starting {
+                                        return d.go_target_busy(&report, cx);
+                                    }
                                     d.report = report.borrow_mut().take();
                                     d.launch_go_target(go, true, cx)
                                 })

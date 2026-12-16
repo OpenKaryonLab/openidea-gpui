@@ -305,6 +305,8 @@ const GO_TEST: &str = "package main\n\nimport \"testing\"\n\nfunc TestOrders(t *
     func TestOther(t *testing.T) { t.Fatal(\"must not run\") }\n";
 /// The line of `GO_MAIN` that returns `msg`.
 const GO_BREAK: u32 = 10;
+/// The line of `GO_TEST` that calls `work`.
+const GO_TEST_BREAK: u32 = 6;
 
 /// A Go module one folder below the project root, whose name has a space; `mode` depends on the `dbg` tag.
 fn write_go_project(root: &Path) {
@@ -357,9 +359,9 @@ async fn delve_address(out: &Output) -> (String, u16) {
 /// Attaches as the IDE does (`mode: remote`, the local root mapped to the project folder on the target), sets a
 /// breakpoint on the local `main.go` and waits for it. The top frame and the arguments the program got are returned
 /// with the connection, which stays open.
-async fn debug_stop(out: &Output, root: &Path) -> (Dap, serde_json::Value, String) {
+async fn debug_stop(out: &Output, root: &Path, file: &str, line: u32) -> (Dap, serde_json::Value, String) {
     let (folder, port) = delve_address(out).await;
-    let main = root.join("svc/main.go").to_string_lossy().into_owned();
+    let main = root.join(file).to_string_lossy().into_owned();
     let local = root.to_string_lossy().into_owned();
     tokio::task::spawn_blocking(move || {
         let mut dap = Dap::connect(&format!("127.0.0.1:{port}"));
@@ -367,7 +369,7 @@ async fn debug_stop(out: &Output, root: &Path) -> (Dap, serde_json::Value, Strin
         dap.wait("response", "initialize");
         dap.send("attach", serde_json::json!({"mode": "remote", "substitutePath": [{"from": local, "to": folder}]}));
         dap.wait("event", "initialized");
-        dap.send("setBreakpoints", serde_json::json!({"source": {"path": main}, "breakpoints": [{"line": GO_BREAK}]}));
+        dap.send("setBreakpoints", serde_json::json!({"source": {"path": main}, "breakpoints": [{"line": line}]}));
         let set = dap.wait("response", "setBreakpoints");
         assert_eq!(set["body"]["breakpoints"][0]["verified"], true, "{set}");
         dap.send("configurationDone", serde_json::json!({}));
@@ -457,7 +459,7 @@ async fn debugs_go_in_docker_and_compose_containers() {
 
         // The package, built with a tag, with a program argument.
         let (run, out) = start(&host, go_config(id, target, &root, &["run", "-tags", "dbg", ".", "--", "-x"])).await;
-        let (dap, frames, variables) = debug_stop(&out, &root).await;
+        let (dap, frames, variables) = debug_stop(&out, &root, "svc/main.go", GO_BREAK).await;
         assert_eq!(frames[0]["source"]["path"], root.join("svc/main.go").to_string_lossy().as_ref(), "{frames}");
         assert_eq!(frames[0]["line"], GO_BREAK);
         assert!(variables.contains("\"-x\""), "{variables}");
@@ -470,13 +472,16 @@ async fn debugs_go_in_docker_and_compose_containers() {
         // One named test of the package.
         let (run, out) =
             start(&host, go_config(id, target, &root, &["test", "-tags", "dbg", "-run", "^TestOrders$", "."])).await;
-        let (dap, frames, variables) = debug_stop(&out, &root).await;
-        assert!(frames[1]["name"].as_str().unwrap().contains("TestOrders"), "{frames}");
-        assert!(variables.contains("\"x\""), "{variables}");
+        let (dap, frames, variables) = debug_stop(&out, &root, "svc/main_test.go", GO_TEST_BREAK).await;
+        assert_eq!(frames[0]["source"]["path"], root.join("svc/main_test.go").to_string_lossy().as_ref(), "{frames}");
+        assert_eq!(frames[0]["line"], GO_TEST_BREAK);
+        assert!(frames[0]["name"].as_str().unwrap().contains("TestOrders"), "{frames}");
+        assert!(variables.contains("testing.T"), "{variables}");
         ops::run::run_stop(&host, "main", run).unwrap();
         finished(&out, 60).await;
         gone(&label, &out).await;
         drop(dap);
+        assert_eq!(keeper, running(sibling), "the other container of the project keeps running");
         if keeper {
             assert!(running(sibling));
             Command::new("docker").args(["rm", "--force", sibling]).status().unwrap();
@@ -537,7 +542,7 @@ async fn debugs_go_over_ssh() {
     for args in [&["run", "-tags", "dbg", ".", "--", "-x"][..], &["test", "-tags", "dbg", "-run", "^TestOrders$", "."]]
     {
         let (run, out) = start(&host, go_config("go-ssh", "box", &root, args)).await;
-        let (dap, frames, variables) = debug_stop(&out, &root).await;
+        let (dap, frames, variables) = debug_stop(&out, &root, "svc/main.go", GO_BREAK).await;
         assert_eq!(frames[0]["source"]["path"], root.join("svc/main.go").to_string_lossy().as_ref(), "{frames}");
         assert_eq!(frames[0]["line"], GO_BREAK);
         assert!(variables.contains("\"-x\"") || variables.contains("\"x\""), "{variables}");

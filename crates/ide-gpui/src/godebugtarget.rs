@@ -199,8 +199,11 @@ fn describe(target: &RunTarget) -> String {
 
 /// What the first debug run of `config` on `target` asks the user to allow; `debug` is the answer that goes on.
 pub fn first_run(config: &RunConfig, run: &RunConfig, target: &RunTarget, debug: Choice) -> Prompt {
-    let go = std::path::Path::new(&run.command).file_stem().is_some_and(|n| n == "go");
-    let command: Vec<&str> = std::iter::once(run.command.as_str()).chain(run.args.iter().map(String::as_str)).collect();
+    // A typed command is shown as written, without the separator the run adds; a form's is what it turns into.
+    let shown = if config.extras.params.contains_key("goKind") { run } else { config };
+    let go = std::path::Path::new(&shown.command).file_stem().is_some_and(|n| n == "go");
+    let command: Vec<&str> =
+        std::iter::once(shown.command.as_str()).chain(shown.args.iter().map(String::as_str)).collect();
     Prompt {
         title: format!("Debug on {}", target.name),
         body: format!(
