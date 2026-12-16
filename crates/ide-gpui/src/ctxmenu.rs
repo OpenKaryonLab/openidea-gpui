@@ -294,6 +294,14 @@ pub fn menu_view(view: &DocView, window: &Window, cx: &mut Context<DocView>) -> 
                     false,
                 ));
             }
+            if view.language == "kotlin" {
+                list.push(Entry::Sep);
+                list.push(Entry::Item(
+                    "Generate TypeScript Client\u{2026}".into(),
+                    Box::new(crate::tsclient::GenerateTypeScriptClient),
+                    view.read_only,
+                ));
+            }
             (at, rows(list, window, &focus, &mut actions), "editor-menu")
         }
         Menu::Imports(at) => {

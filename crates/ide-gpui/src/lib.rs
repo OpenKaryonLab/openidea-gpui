@@ -172,6 +172,7 @@ pub mod toolprompt;
 pub mod tplui;
 pub mod tree;
 pub mod trust;
+pub mod tsclient;
 pub mod tsmove;
 pub mod valgrind;
 pub mod venv;

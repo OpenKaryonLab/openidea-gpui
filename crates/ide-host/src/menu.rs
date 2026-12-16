@@ -558,6 +558,7 @@ pub fn spec(os: Os) -> Vec<Entry> {
             act("code.unwrap", "Unwrap/Remove…"),
             SEP,
             act("code.convertJavaToKotlin", "Convert Java File to Kotlin File"),
+            act("code.generateTypeScriptClient", "Generate TypeScript Client…"),
             SEP,
             act("code.reformat", "Reformat Code"),
             act("code.autoIndentLines", "Auto-Indent Lines"),

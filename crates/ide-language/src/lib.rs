@@ -34,6 +34,10 @@ pub use syntax::{
     kotlin_introduce_parameter, kotlin_introduce_property, kotlin_literal_type,
 };
 pub use syntax::{
+    KotlinHandler, KotlinUnit, TsClient, TsDeclared, TsItemKind, TsItemState, TsPlanItem, insertion_text,
+    kotlin_ts_client, plan_insertion,
+};
+pub use syntax::{
     MethodBody, PhpAlignment, PytestFixture, PytestFixtureSlot, PytestFixtureUse, PytestFixtureUseKind, PytestImport,
     PytestModule, PythonClassFacts, PythonFacts, PythonIntention, PythonMethodFacts, PythonSuppression,
     UNDEFINED_NAME_CODES, bundler_aliases, resolve_fixture, visible_fixtures,
