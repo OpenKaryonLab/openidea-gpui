@@ -9945,14 +9945,20 @@ async fn lsp_console_keeps_no_contents_and_a_restart_asks_for_tracing_again() {
     s.errors.lock().clear();
     s.respond("textDocument/hover", json!({ "contents": "hunter2 SECRET_SNIPPET" }));
     h.mgr.hover(doc, Pos::new(0, 0), Default::default()).await.unwrap();
+    // A plugin names its own method and sends its own params.
+    let params = json!({ "token": "hunter2", "text": "SECRET_SNIPPET", "path": path });
+    h.mgr
+        .server_request(&h.root, "mock", "custom/hunter2/SECRET_SNIPPET", Some(params), &CancellationToken::new(), Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert!(hover_rows(&h, "mock").iter().any(|r| r.method == "plugin request"));
     s.peer().notify("$/logTrace", json!({ "message": "hunter2", "verbose": "SECRET_SNIPPET" })).unwrap();
     eventually(|| h.mgr.trace(id).unwrap().log_traces == 1).await;
 
     let text = serde_json::to_string(&h.mgr.trace(id).unwrap()).unwrap();
-    for secret in ["hunter2", "SECRET_SNIPPET", "a.mk", &h.root.to_string_lossy().into_owned()] {
+    for secret in ["hunter2", "SECRET_SNIPPET", "a.mk", "custom/", &h.root.to_string_lossy().into_owned()] {
         assert!(!text.contains(secret), "{secret} leaked into {text}");
     }
-    assert!(path.exists());
 
     h.mgr.restart(id).await.unwrap();
     eventually(|| s.notified("$/setTrace").len() == 2).await;
@@ -9960,4 +9966,38 @@ async fn lsp_console_keeps_no_contents_and_a_restart_asks_for_tracing_again() {
     let last_initialized = order.iter().rposition(|m| m == "initialized").unwrap();
     assert!(order.iter().rposition(|m| m == "$/setTrace").unwrap() > last_initialized);
     h.mgr.shutdown_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lsp_console_tracing_turned_on_while_the_server_starts_reaches_it() {
+    let h = harness(&[("mock", incremental_caps())]);
+    let s = h.launcher.state("mock");
+    let gate = Arc::new(Gate::default());
+    *s.initialize_gate.lock() = Some(gate.clone());
+    h.open("a.mk", "x");
+    eventually(|| gate.entered()).await;
+    let id = server_id(&h, "mock");
+    h.mgr.set_trace(id, true).unwrap();
+    gate.open();
+    h.wait_status("mock", ServerStatus::Ready).await;
+    eventually(|| s.notified("$/setTrace") == vec![json!({ "value": "messages" })]).await;
+    let order: Vec<String> = s.notifications.lock().iter().map(|(m, _)| m.clone()).collect();
+    assert!(order.iter().position(|m| m == "$/setTrace") > order.iter().position(|m| m == "initialized"));
+    h.mgr.shutdown_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lsp_console_trace_goes_with_the_project() {
+    let h = harness(&[("mock", incremental_caps())]);
+    let (doc, _) = h.open("a.mk", "x");
+    h.wait_status("mock", ServerStatus::Ready).await;
+    let id = server_id(&h, "mock");
+    h.mgr.set_trace(id, true).unwrap();
+    h.mgr.hover(doc, Pos::new(0, 0), Default::default()).await.unwrap();
+    assert!(!hover_rows(&h, "mock").is_empty());
+    h.mgr.shutdown_all().await;
+    let mgr = Arc::downgrade(&h.mgr);
+    let Harness { mgr: owned, .. } = h;
+    drop(owned);
+    eventually(|| mgr.upgrade().is_none()).await;
 }

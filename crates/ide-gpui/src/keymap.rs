@@ -389,6 +389,12 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("cmd-a", crate::logcat::SelectAllLines, Some("Logcat")),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-a", crate::logcat::SelectAllLines, Some("Logcat")),
+        KeyBinding::new("t", crate::lspconsole::ToggleTrace, Some("LspConsole")),
+        KeyBinding::new("delete", crate::lspconsole::ClearTrace, Some("LspConsole")),
+        KeyBinding::new("up", crate::lspconsole::LineUp, Some("LspConsole")),
+        KeyBinding::new("down", crate::lspconsole::LineDown, Some("LspConsole")),
+        KeyBinding::new("pageup", crate::lspconsole::PageUp, Some("LspConsole")),
+        KeyBinding::new("pagedown", crate::lspconsole::PageDown, Some("LspConsole")),
         KeyBinding::new("up", QuickUp, Some("QuickOpen > Input")),
         KeyBinding::new("down", QuickDown, Some("QuickOpen > Input")),
         KeyBinding::new("left", QuickLeft, Some("QuickOpen > Input")),

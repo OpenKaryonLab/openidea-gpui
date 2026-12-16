@@ -1156,7 +1156,7 @@ impl StatusBar {
                                 this.intel.update(cx, |i, cx| i.show(ToolId::Problems, cx));
                             })),
                     )
-                    .child(row("servers-console".into(), "LSP Console".into(), false, cx).on_click(cx.listener(
+                    .child(row("servers-console".into(), crate::locale::text("LSP Console").to_string(), false, cx).on_click(cx.listener(
                         |this, _, _, cx| {
                             this.close(cx);
                             this.intel.update(cx, |i, cx| i.show(ToolId::LspConsole, cx));

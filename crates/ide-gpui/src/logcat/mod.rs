@@ -1087,13 +1087,7 @@ impl LogcatPanel {
     }
 }
 
-pub(crate) fn tool_button(
-    id: &'static str,
-    icon: &'static str,
-    tip: &'static str,
-    pressed: bool,
-    cx: &App,
-) -> Stateful<Div> {
+fn tool_button(id: &'static str, icon: &'static str, tip: &'static str, pressed: bool, cx: &App) -> Stateful<Div> {
     let p = theme::palette(cx);
     div()
         .id(id)

@@ -5,6 +5,7 @@
 use crate::backend::Backend;
 use crate::icons;
 use crate::locale::text;
+use crate::lsp::{Intel, IntelEvent};
 use crate::theme::{self, metrics};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -14,7 +15,9 @@ use ide_lsp::trace::{LspTrace, Outcome};
 use ide_lsp::types::ServerInfo;
 use std::time::Duration;
 
-actions!(lspconsole, [ViewLspConsole]);
+actions!(lspconsole, [ViewLspConsole, ToggleTrace, ClearTrace, LineUp, LineDown, PageUp, PageDown]);
+
+const PAGE: usize = 10;
 
 const POLL: Duration = Duration::from_millis(500);
 
@@ -29,10 +32,20 @@ pub struct LspConsolePanel {
     seen: bool,
     poll: Option<Task<()>>,
     focus: FocusHandle,
+    scroll: UniformListScrollHandle,
+    /// The row at the top of the list, for the keyboard.
+    top: usize,
+    _intel: Subscription,
 }
 
 impl LspConsolePanel {
-    pub fn new(backend: Backend, cx: &mut Context<Self>) -> Self {
+    pub fn new(backend: Backend, intel: &Entity<Intel>, cx: &mut Context<Self>) -> Self {
+        // A server that starts or goes away after the window opened.
+        let subscription = cx.subscribe(intel, |this, _, event, cx| {
+            if matches!(event, IntelEvent::Changed) {
+                this.reload(cx);
+            }
+        });
         Self {
             backend,
             servers: Vec::new(),
@@ -43,7 +56,21 @@ impl LspConsolePanel {
             seen: false,
             poll: None,
             focus: cx.focus_handle(),
+            scroll: UniformListScrollHandle::new(),
+            top: 0,
+            _intel: subscription,
         }
+    }
+
+    pub fn polling(&self) -> bool {
+        self.poll.is_some()
+    }
+
+    fn scroll_by(&mut self, up: bool, step: usize, cx: &mut Context<Self>) {
+        let rows = self.trace.as_ref().map_or(0, |t| t.rows.len());
+        self.top = if up { self.top.saturating_sub(step) } else { (self.top + step).min(rows.saturating_sub(1)) };
+        self.scroll.scroll_to_item(self.top, ScrollStrategy::Top);
+        cx.notify();
     }
 
     pub fn focus_handle(&self) -> &FocusHandle {
@@ -66,6 +93,10 @@ impl LspConsolePanel {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
+                // Another server was chosen while this was read: its answer is not for the list now.
+                if this.chosen != want && want.is_some() {
+                    return;
+                }
                 if let Ok((servers, id, trace)) = result {
                     this.servers = servers;
                     this.chosen = id;
@@ -225,7 +256,8 @@ impl Render for LspConsolePanel {
                     }),
             )
             .child(
-                crate::logcat::tool_button("lspconsole-clear", "trash", "Clear", false, cx)
+                crate::find::icon_button("lspconsole-clear", "trash", text("Clear").to_string(), false, cx)
+                    .debug_selector(|| "lspconsole-clear".to_owned())
                     .when(self.chosen.is_some(), |d| d.on_click(cx.listener(|this, _, _, cx| this.clear(cx)))),
             )
             .child(div().flex_1())
@@ -269,48 +301,57 @@ impl Render for LspConsolePanel {
         } else if rows.is_empty() {
             empty(text("Waiting for requests\u{2026}").to_string(), String::new())
         } else {
-            div()
-                .id("lspconsole-rows")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .font_family(theme::CODE_FONT)
-                .text_size(metrics::fs_code())
-                .children(rows.iter().rev().map(|r| {
-                    let color = match r.outcome {
-                        Outcome::Failed => p.danger,
-                        Outcome::Cancelled | Outcome::Running => p.fg_muted,
-                        Outcome::Ok => p.fg,
-                    };
-                    let outcome = match (r.outcome, &r.detail) {
-                        (Outcome::Running, _) => text("running").to_string(),
-                        (Outcome::Ok, _) => text("ok").to_string(),
-                        (Outcome::Cancelled, _) => text("cancelled").to_string(),
-                        (Outcome::Failed, Some(code)) => format!("{} {code}", text("failed")),
-                        (Outcome::Failed, None) => text("failed").to_string(),
-                    };
-                    div()
-                        .id(("lspconsole-row", r.seq as usize))
-                        .w_full()
-                        .px_2()
-                        .flex()
-                        .flex_row()
-                        .gap_2()
-                        .text_color(color)
-                        .hover(|d| d.bg(p.hover))
-                        .child(div().flex_none().w(px(92.)).text_color(p.fg_subtle).child(clock(r.started)))
-                        .child(div().flex_1().min_w_0().truncate().child(r.method.clone()))
-                        .child(
-                            div()
-                                .flex_none()
-                                .w(px(64.))
-                                .flex()
-                                .justify_end()
-                                .child(r.duration_ms.map(duration).unwrap_or_default()),
-                        )
-                        .child(div().flex_none().w(px(110.)).truncate().child(outcome))
-                }))
-                .into_any_element()
+            let this = cx.entity();
+            uniform_list("lspconsole-rows", rows.len(), move |range, _, cx| {
+                let p = *theme::palette(cx);
+                let panel = this.read(cx);
+                let rows = panel.trace.as_ref().map(|t| t.rows.as_slice()).unwrap_or_default();
+                range
+                    .filter_map(|i| rows.len().checked_sub(i + 1).and_then(|at| rows.get(at)))
+                    .map(|r| {
+                        let color = match r.outcome {
+                            Outcome::Failed => p.danger,
+                            Outcome::Cancelled | Outcome::Running => p.fg_muted,
+                            Outcome::Ok => p.fg,
+                        };
+                        let outcome = match (r.outcome, &r.detail) {
+                            (Outcome::Running, _) => text("running").to_string(),
+                            (Outcome::Ok, _) => text("ok").to_string(),
+                            (Outcome::Cancelled, _) => text("cancelled").to_string(),
+                            (Outcome::Failed, Some(code)) => format!("{} {code}", text("failed")),
+                            (Outcome::Failed, None) => text("failed").to_string(),
+                        };
+                        div()
+                            .id(("lspconsole-row", r.seq as usize))
+                            .w_full()
+                            .h(metrics::row())
+                            .px_2()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .text_color(color)
+                            .hover(|d| d.bg(p.hover))
+                            .child(div().flex_none().w(px(92.)).text_color(p.fg_subtle).child(clock(r.started)))
+                            .child(div().flex_1().min_w_0().truncate().child(r.method.clone()))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .w(px(64.))
+                                    .flex()
+                                    .justify_end()
+                                    .child(r.duration_ms.map(duration).unwrap_or_default()),
+                            )
+                            .child(div().flex_none().w(px(110.)).truncate().child(outcome))
+                    })
+                    .collect()
+            })
+            .track_scroll(&self.scroll)
+            .flex_1()
+            .min_h_0()
+            .font_family(theme::CODE_FONT)
+            .text_size(metrics::fs_code())
+            .into_any_element()
         };
         let menu = self.picker.map(|at| {
             let items: Vec<crate::ctxpop::Row> = self
@@ -343,11 +384,21 @@ impl Render for LspConsolePanel {
                 },
                 cx,
             )
+            .into_any_element()
         });
         div()
             .id("lspconsole")
             .key_context("LspConsole")
             .track_focus(&self.focus)
+            .on_action(cx.listener(|this, _: &ToggleTrace, _, cx| {
+                let on = !this.tracing();
+                this.set_tracing(on, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ClearTrace, _, cx| this.clear(cx)))
+            .on_action(cx.listener(|this, _: &LineUp, _, cx| this.scroll_by(true, 1, cx)))
+            .on_action(cx.listener(|this, _: &LineDown, _, cx| this.scroll_by(false, 1, cx)))
+            .on_action(cx.listener(|this, _: &PageUp, _, cx| this.scroll_by(true, PAGE, cx)))
+            .on_action(cx.listener(|this, _: &PageDown, _, cx| this.scroll_by(false, PAGE, cx)))
             .size_full()
             .flex()
             .flex_col()

@@ -409,7 +409,7 @@ impl Server {
 
     pub fn set_trace(&self, enabled: bool) {
         self.trace.set_enabled(enabled);
-        if let Some(run) = self.running() {
+        if let Some(run) = self.instance() {
             self.send_set_trace(&run);
         }
     }

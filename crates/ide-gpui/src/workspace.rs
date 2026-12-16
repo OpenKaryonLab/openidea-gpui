@@ -647,7 +647,7 @@ impl Workspace {
                 cx.new(|cx| crate::flutter::properties::Properties::new(editors.clone(), cx)).into(),
             ),
             (ToolId::Logcat, cx.new(|cx| crate::logcat::LogcatPanel::new(window, cx)).into()),
-            (ToolId::LspConsole, cx.new(|cx| crate::lspconsole::LspConsolePanel::new(backend.clone(), cx)).into()),
+            (ToolId::LspConsole, cx.new(|cx| crate::lspconsole::LspConsolePanel::new(backend.clone(), &intel, cx)).into()),
             (ToolId::Search, search_panel.clone().into()),
             (ToolId::Database, database.clone().into()),
             (ToolId::RemoteHost, remote_host.clone().into()),
@@ -3089,6 +3089,9 @@ impl Workspace {
         }
         *self.slot(tool) = Some(tool);
         self.pinned.insert(tool);
+        if tool == ToolId::LspConsole {
+            self.lsp_console().update(cx, |p, cx| p.reload(cx));
+        }
         self.schedule_session_save(cx);
         cx.notify();
     }

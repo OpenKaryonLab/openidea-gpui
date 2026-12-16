@@ -2017,6 +2017,20 @@ impl LspManager {
         cancel: Option<&CancellationToken>,
         timeout: Duration,
     ) -> IdeResult<R> {
+        self.call_as(t, method, method, params, cancel, timeout).await
+    }
+
+    /// [`Self::call`] with the method named `label` in the LSP Console: a plugin picks its own method
+    /// string, which must not reach the trace.
+    async fn call_as<P: Serialize, R: DeserializeOwned>(
+        &self,
+        t: &Target,
+        method: &str,
+        label: &str,
+        params: P,
+        cancel: Option<&CancellationToken>,
+        timeout: Duration,
+    ) -> IdeResult<R> {
         let mut params = serde_json::to_value(params).map_err(|e| IdeError::internal(e.to_string()))?;
         // ImplementationParams accepts an optional client work-done token. Servers
         // may report on it even when implementationProvider is advertised as `true`.
@@ -2029,12 +2043,19 @@ impl LspManager {
             cancel.cloned()
         };
         let stamp = self.injected_request_stamp(&params);
+        // A request cancelled before it is sent never reaches the server: no row.
+        let traced = !cancel.as_ref().is_some_and(|c| c.is_cancelled());
         let fut = async {
             let mut value = t.run.peer.request::<Value, Value>(method, params, cancel).await?;
             virtual_doc::normalize_uris(&mut value);
             serde_json::from_value(value).map_err(|e| RpcError::Protocol(format!("{method}: {e}")))
         };
-        let result = match t.run.trace.timed(method, timeout, fut).await {
+        let timed = if traced {
+            t.run.trace.timed(label, timeout, fut).await
+        } else {
+            tokio::time::timeout(timeout, fut).await
+        };
+        let result = match timed {
             Ok(r) => r.map_err(|e| rpc_err(&t.server.name, method, e)),
             Err(_) => Err(rpc_err(&t.server.name, method, RpcError::Timeout)),
         };
@@ -5258,7 +5279,7 @@ impl LspManager {
         }
         let graceful = async {
             self.close_external_project(server, &run).await;
-            server.trace.run("shutdown", peer.request::<_, Value>("shutdown", (), None)).await.ok();
+            server.trace.run_or_timeout("shutdown", peer.request::<_, Value>("shutdown", (), None)).await.ok();
             peer.notify("exit", ()).ok();
             peer.closed().await;
         };

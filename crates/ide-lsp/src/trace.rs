@@ -115,7 +115,9 @@ impl Trace {
         inner.seq = inner.seq.wrapping_add(1);
         let seq = inner.seq;
         if inner.rows.len() >= MAX_ROWS {
-            inner.rows.pop_front();
+            // A stalled request stays visible: the oldest finished row goes first.
+            let at = inner.rows.iter().position(|r| r.outcome != Outcome::Running).unwrap_or(0);
+            inner.rows.remove(at);
         }
         let started = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0., |d| d.as_millis() as f64);
         inner.rows.push_back(TraceRow {
@@ -144,6 +146,19 @@ impl Trace {
             Ok(r) => guard.finish(r),
             Err(_) => guard.end(Outcome::Failed, Some("timeout".into())),
         }
+        result
+    }
+
+    /// `fut`, recorded; abandoned by the caller's own timeout, it counts as a timeout.
+    pub async fn run_or_timeout<T>(
+        &self,
+        method: &str,
+        fut: impl Future<Output = Result<T, RpcError>>,
+    ) -> Result<T, RpcError> {
+        let mut guard = self.begin(method);
+        guard.end(Outcome::Failed, Some("timeout".into()));
+        let result = fut.await;
+        guard.finish(&result);
         result
     }
 
@@ -187,7 +202,7 @@ impl Guard<'_> {
         self.end(outcome, detail);
     }
 
-    fn end(&mut self, outcome: Outcome, detail: Option<String>) {
+    pub(crate) fn end(&mut self, outcome: Outcome, detail: Option<String>) {
         if let Some(live) = &mut self.live {
             live.end = (outcome, detail);
         }
@@ -219,6 +234,7 @@ impl Drop for Guard<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::future::Future as _;
 
     fn on() -> Trace {
         let t = Trace::default();
@@ -265,16 +281,28 @@ mod tests {
     }
 
     #[test]
-    fn the_row_bound_holds() {
+    fn the_row_bound_holds_and_keeps_a_running_request() {
         let t = on();
         let held = t.begin("first");
         for _ in 0..MAX_ROWS + 20 {
             t.begin("m").finish(&Ok::<_, RpcError>(()));
         }
-        drop(held);
         let s = t.snapshot();
         assert_eq!(s.rows.len(), MAX_ROWS);
-        assert_eq!(s.counts.ok + s.counts.cancelled, (MAX_ROWS + 21) as u32);
+        assert_eq!((s.rows[0].method.as_str(), s.rows[0].outcome), ("first", Outcome::Running));
+        drop(held);
+        assert_eq!(t.snapshot().counts.ok + t.snapshot().counts.cancelled, (MAX_ROWS + 21) as u32);
+    }
+
+    #[test]
+    fn a_hung_shutdown_is_a_timeout() {
+        let t = on();
+        let fut = std::pin::pin!(t.run_or_timeout("shutdown", std::future::pending::<Result<(), RpcError>>()));
+        let mut fut = fut;
+        assert!(fut.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())).is_pending());
+        drop(fut);
+        let s = t.snapshot();
+        assert_eq!((s.counts.failed, s.rows[0].detail.as_deref()), (1, Some("timeout")));
     }
 
     #[test]
