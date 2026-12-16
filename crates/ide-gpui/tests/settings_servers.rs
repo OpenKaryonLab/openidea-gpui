@@ -518,3 +518,95 @@ fn leaving_the_page_with_an_invalid_field_drops_only_that_edit(cx: &mut TestAppC
     assert_eq!(keep.command, "y", "the valid edit is written");
     assert_eq!(keep.initialization_options, None, "the invalid field is as before");
 }
+
+fn try_apply(rig: &mut common::Rig, d: &Entity<Draft>) -> bool {
+    let done = std::rc::Rc::new(std::cell::Cell::new(None));
+    let flag = done.clone();
+    let draft = d.clone();
+    rig.cx.update(|window, cx| {
+        let task = Draft::apply(&draft, window, cx);
+        window.spawn(cx, async move |_| flag.set(Some(task.await))).detach();
+    });
+    rig.until("the answer", |_| done.get().is_some());
+    rig.cx.run_until_parked();
+    done.get().unwrap()
+}
+
+#[gpui_kit::test]
+fn a_removed_and_added_again_server_is_edited_whole(cx: &mut TestAppContext) {
+    let mut rig = common::rig(cx);
+    seed(&mut rig, &[("keep", json!({"command": "old", "languages": ["python"], "enabled": false}))]);
+    let d = draft(&mut rig);
+    let v = view(&mut rig, &d);
+    act(&mut rig, &v, |v, w, cx| v.select("keep", w, cx));
+    act(&mut rig, &v, |v, w, cx| v.remove(w, cx));
+    fill(&mut rig, &v, &[(Field::Name, "keep"), (Field::Command, "new"), (Field::Languages, "python")]);
+    act(&mut rig, &v, |v, w, cx| v.add(w, cx));
+    type_in(&mut rig, &v, Field::Command, "old");
+    apply(&mut rig, &d);
+    assert_eq!(effective(&rig, "keep").command, "old", "the edit is not compared with the removed entry");
+    assert!(effective(&rig, "keep").enabled);
+
+    act(&mut rig, &v, |v, w, cx| v.remove(w, cx));
+    fill(&mut rig, &v, &[(Field::Name, "keep"), (Field::Command, "old"), (Field::Languages, "python")]);
+    act(&mut rig, &v, |v, w, cx| v.add(w, cx));
+    act(&mut rig, &v, |v, _, cx| v.set_enabled("keep", false, cx));
+    apply(&mut rig, &d);
+    assert!(!effective(&rig, "keep").enabled);
+}
+
+#[gpui_kit::test]
+fn an_edit_of_a_server_removed_elsewhere_is_dropped_with_a_message(cx: &mut TestAppContext) {
+    let mut rig = common::rig(cx);
+    seed(&mut rig, &[("keep", json!({"command": "x", "languages": ["python"]}))]);
+    let d = draft(&mut rig);
+    let v = view(&mut rig, &d);
+    act(&mut rig, &v, |v, w, cx| v.select("keep", w, cx));
+    let host = rig.ws.read_with(&rig.cx, |w, _| w.backend().host.clone());
+    host.global_settings.set(ide_workspace::SettingsScope::Global, "languageServers.keep", Json::Null).unwrap();
+    type_in(&mut rig, &v, Field::Command, "y");
+    assert!(!try_apply(&mut rig, &d));
+    let error = rig.cx.update(|_, cx| d.read(cx).error().map(str::to_owned)).unwrap_or_default();
+    assert!(error.contains("`keep` no longer exists"), "{error}");
+    assert!(!user_file(&rig).contains("keep"), "no half entry is written");
+    assert!(!modified(&mut rig, &d), "the edit is dropped");
+}
+
+#[gpui_kit::test]
+fn a_hand_written_server_with_an_unknown_language_blocks_nothing_until_edited(cx: &mut TestAppContext) {
+    let mut rig = common::rig(cx);
+    seed(
+        &mut rig,
+        &[
+            ("odd", json!({"command": "x", "languages": ["klingon"]})),
+            ("other", json!({"command": "o", "languages": ["go"]})),
+        ],
+    );
+    let d = draft(&mut rig);
+    let v = view(&mut rig, &d);
+    act(&mut rig, &v, |v, w, cx| v.select("odd", w, cx));
+    assert!(v.read_with(&rig.cx, |v, cx| v.errors(cx)).is_empty());
+    act(&mut rig, &v, |v, w, cx| v.select("other", w, cx));
+    assert_eq!(v.read_with(&rig.cx, |v, _| v.selected().map(str::to_owned)).as_deref(), Some("other"));
+    act(&mut rig, &v, |v, w, cx| v.select("odd", w, cx));
+    type_in(&mut rig, &v, Field::Command, "y");
+    apply(&mut rig, &d);
+    assert_eq!(effective(&rig, "odd").languages, ["klingon"]);
+    type_in(&mut rig, &v, Field::Languages, "klingon, vulcan");
+    assert!(error(&rig, &v, Field::Languages).is_some());
+}
+
+#[gpui_kit::test]
+fn reset_restores_a_field_that_was_invalid(cx: &mut TestAppContext) {
+    let mut rig = common::rig(cx);
+    seed(&mut rig, &[("keep", json!({"command": "x", "languages": ["python"]}))]);
+    let d = draft(&mut rig);
+    let v = view(&mut rig, &d);
+    act(&mut rig, &v, |v, w, cx| v.select("keep", w, cx));
+    type_in(&mut rig, &v, Field::Command, "");
+    assert_blocked(&mut rig, &d);
+    rig.cx.update(|_, cx| d.update(cx, |d, cx| d.reset(cx)));
+    rig.cx.run_until_parked();
+    assert_eq!(text(&rig, &v, Field::Command), "x");
+    apply(&mut rig, &d);
+}

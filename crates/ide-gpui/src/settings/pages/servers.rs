@@ -123,6 +123,7 @@ pub struct ServersView {
     /// The entry and its saved value as the form last knew them: a draft change that differs is a Reset or an Apply.
     current: Map<String, Json>,
     saved_seen: Json,
+    resets: u64,
     focus: FocusHandle,
     _subs: Vec<Subscription>,
 }
@@ -270,6 +271,7 @@ impl ServersView {
             shown: Default::default(),
             current: Map::new(),
             saved_seen: Json::Null,
+            resets: 0,
             focus: cx.focus_handle().tab_stop(true),
             _subs: subs,
         };
@@ -318,11 +320,13 @@ impl ServersView {
     /// Follows a change of the draft not made here: a Reset shows the entry again (an entry that is gone empties
     /// the form), an Apply only makes what was written the baseline the fields are compared with.
     fn resync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let resets = self.draft.read(cx).resets();
+        let reset = std::mem::replace(&mut self.resets, resets) != resets;
         if let Some(name) = self.selected.clone() {
             let saved = self.draft.read(cx).saved(&key_of(&name), PAGE);
             match self.entry(&name, cx) {
                 None => self.empty(window, cx),
-                Some(entry) if entry != self.current => self.select_now(&name, window, cx),
+                Some(entry) if reset || entry != self.current => self.select_now(&name, window, cx),
                 Some(entry) if saved != self.saved_seen => {
                     self.saved_seen = saved;
                     self.shown = self.texts(cx);
@@ -491,7 +495,11 @@ impl ServersView {
         FIELDS
             .into_iter()
             .zip(texts)
-            .filter_map(|(field, text)| {
+            .enumerate()
+            .filter_map(|(i, (field, text))| {
+                if self.selected.is_some() && text == self.shown[i] {
+                    return None;
+                }
                 let result = match field {
                     Field::Name if self.selected.is_some() => return None,
                     Field::Name => self.name_check(&text, cx),
@@ -539,7 +547,8 @@ impl ServersView {
     /// Edits one field of `name` (`Null` removes it): a server not saved yet is staged whole, a saved one by key,
     /// so what the file holds besides the field stays as it is.
     fn stage_field(&self, name: &str, field: &str, value: Json, cx: &mut App) {
-        let unsaved = self.draft.read(cx).saved(&key_of(name), PAGE).is_null();
+        let d = self.draft.read(cx);
+        let unsaved = d.saved(&key_of(name), PAGE).is_null() || d.is_modified(&key_of(name), PAGE);
         if unsaved {
             let Some(mut entry) = self.entry(name, cx) else { return };
             match value {

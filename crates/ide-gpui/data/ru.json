@@ -488,6 +488,7 @@
   "Zoom IDE In": "Увеличить масштаб IDE",
   "Zoom IDE Out": "Уменьшить масштаб IDE",
   "`{name}` already exists": "`{name}` уже существует",
+  "`{name}` no longer exists": "`{name}` больше не существует",
   "e.g. --stdio \"--log file.txt\"": "например, --stdio \"--log file.txt\"",
   "e.g. my-pyright": "например, my-pyright",
   "null is not allowed: leave the key out": "null недопустим: уберите ключ",
