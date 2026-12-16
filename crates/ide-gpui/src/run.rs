@@ -479,10 +479,6 @@ impl Run {
 
     fn load_kotlin(&mut self, cx: &mut Context<Self>) {
         self.kotlin_serial += 1;
-        if !self.root().is_some_and(crate::backend::is_gradle) {
-            self.kotlin.clear();
-            return;
-        }
         let serial = self.kotlin_serial;
         let task = self.backend.call_trusted(cx, |host, w| async move { ops::build::build_model(&host, &w).await });
         let asked = self.key.clone();
