@@ -3400,6 +3400,9 @@ impl Render for DocView {
             .on_action(
                 cx.listener(|this, _: &ExpandMacroRecursively, window, cx| crate::macroexp::expand(this, window, cx)),
             )
+            .on_action(cx.listener(|this, _: &crate::kmpactuals::GenerateMissingActuals, window, cx| {
+                crate::kmpactuals::run(this, window, cx)
+            }))
             .on_action(cx.listener(|this, _: &GotoImplementation, window, cx| {
                 this.goto_kind(ide_lsp::types::GotoKind::Implementation, "Implementations", window, cx)
             }))

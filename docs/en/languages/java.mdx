@@ -111,6 +111,12 @@ The converter works from the file's own text, without the language server, and f
 
 What it cannot convert, such as a `case` that falls through or a chained assignment, stays as commented Java under a `// TODO: not converted from Java` line, and a notification lists it. Getters and setters stay functions: they do not become properties. Check the result and build the project. Java code that calls the converted class may need small changes, for example where a getter is now a property.
 
+### Missing actuals in Kotlin Multiplatform
+
+**Code › Generate Missing Actuals…** (also in the editor's context menu, next to **Generate…**) works on the `expect` declaration at the caret, or on the top-level `expect` class that holds it. It lists the source sets the stubs would go to, one row for each target that has no `actual` yet, and the shared sets (such as `nativeMain`) that serve only those targets. The default is the fewest sets that cover every target, preferring a shared set that already exists. Choosing a shared set and one below it together disables the lower one ("covered by nativeMain"). An `actual` in a shared set, or an `actual typealias`, counts, and unsaved editor text is read in place of the disk.
+
+Each stub keeps the declaration's modifiers, visibility, annotations, type parameters with bounds, receiver, parameter names and types and return type. Default values and KDoc are left out, and bodies are `TODO("Not yet implemented")`. A stub goes to `<Name>.<set>.kt` in the same package folder of the set, or is added to `<Name>.kt` or that file when it is already there. Existing text is never replaced, and a file with another package is shown as disabled. **Generate** applies all files as one change, so a single **Undo** in the `expect` file's editor restores every file and removes the new ones. When the Gradle project is not loaded, the list comes from the folders under `src/` and the default source set hierarchy.
+
 ## Run and test
 
 | What                              | How it runs                                                                                                                      |

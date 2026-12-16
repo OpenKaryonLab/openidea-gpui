@@ -943,6 +943,7 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action("Override Methods\u{2026}", crate::memberchooser::OverrideMethods),
                 MenuItem::action("Implement Methods\u{2026}", crate::memberchooser::ImplementMethods),
                 MenuItem::action("Generate\u{2026}", crate::lsp::GenerateCode),
+                MenuItem::action("Generate Missing Actuals\u{2026}", crate::kmpactuals::GenerateMissingActuals),
                 MenuItem::separator(),
                 MenuItem::action("Convert Java File to Kotlin File", crate::lsp::ConvertJavaToKotlin),
                 MenuItem::separator(),

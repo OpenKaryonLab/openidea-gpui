@@ -1,0 +1,104 @@
+//! Code › Generate Missing Actuals… on a module with a JVM actual and no native one: only the native source set is
+//! offered, Enter writes the stub, and a second run finds nothing to add. An actual in `nativeMain` serves
+//! `iosArm64Main`.
+
+mod common;
+
+use common::{Rig, rig_with};
+use gpui_kit::component::input::Position;
+use gpui_kit::{Entity, TestAppContext};
+use ide_gpui::editor::DocView;
+use ide_gpui::kmpactuals::GenerateMissingActuals;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+const EXPECT: &str = "package a\n\nexpect fun platform(): String\n";
+const JVM: &str = "package a\n\nactual fun platform(): String = \"JVM\"\n";
+const OTHER: &str = "package a\n\nval ios = 1\n";
+
+fn wait_for(rig: &mut Rig, what: &str, done: impl Fn(&mut Rig) -> bool) {
+    let end = Instant::now() + Duration::from_secs(30);
+    while !done(rig) {
+        assert!(Instant::now() < end, "timed out waiting for {what}");
+        rig.cx.executor().advance_clock(Duration::from_millis(100));
+        rig.cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn open(rig: &mut Rig, file: &Path) -> Entity<DocView> {
+    let f = file.to_path_buf();
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(f.clone(), None, window, cx)));
+    let (ws, f) = (rig.ws.clone(), file.to_path_buf());
+    wait_for(rig, "the editor", |r| {
+        ws.read_with(&r.cx, |w, cx| w.active_editor(cx).is_some_and(|v| v.read(cx).path == f))
+    });
+    rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap()
+}
+
+fn generate(rig: &mut Rig, view: &Entity<DocView>) {
+    let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+    state.update_in(&mut rig.cx, |s, window, cx| {
+        s.set_cursor_position(Position::new(2, 0), window, cx);
+        s.focus(window, cx);
+    });
+    rig.cx.dispatch_action(GenerateMissingActuals);
+    rig.cx.run_until_parked();
+}
+
+fn module(files: &[(&str, &str)]) -> Vec<(String, Vec<u8>)> {
+    files.iter().map(|(p, t)| (format!("shared/src/{p}"), t.as_bytes().to_vec())).collect()
+}
+
+fn start(cx: &mut TestAppContext, files: &[(&str, &str)]) -> (Rig, Entity<DocView>) {
+    let owned = module(files);
+    let refs: Vec<(&str, &[u8])> = owned.iter().map(|(p, t)| (p.as_str(), t.as_slice())).collect();
+    let mut rig = rig_with(cx, &refs);
+    let file = rig.project().canonicalize().unwrap().join("shared/src/commonMain/kotlin/a/Platform.kt");
+    let view = open(&mut rig, &file);
+    (rig, view)
+}
+
+#[gpui_kit::test]
+fn only_the_missing_target_is_offered_and_the_stub_is_written_once(cx: &mut TestAppContext) {
+    let (mut rig, view) = start(
+        cx,
+        &[
+            ("commonMain/kotlin/a/Platform.kt", EXPECT),
+            ("jvmMain/kotlin/a/Platform.jvm.kt", JVM),
+            ("iosArm64Main/kotlin/a/Other.kt", OTHER),
+        ],
+    );
+    generate(&mut rig, &view);
+    wait_for(&mut rig, "the preview", |r| r.cx.debug_bounds("edit-preview").is_some());
+    assert!(rig.cx.debug_bounds("edit-preview-row-0").is_some());
+    assert!(rig.cx.debug_bounds("edit-preview-row-1").is_none(), "only the target without an actual");
+    rig.cx.simulate_keystrokes("enter");
+    let ios = rig.project().canonicalize().unwrap().join("shared/src/iosArm64Main/kotlin/a/Platform.iosArm64.kt");
+    wait_for(&mut rig, "the new file", |_| ios.exists());
+    assert_eq!(
+        std::fs::read_to_string(&ios).unwrap(),
+        "package a\n\nactual fun platform(): String = TODO(\"Not yet implemented\")\n"
+    );
+    wait_for(&mut rig, "the dialog to close", |r| r.cx.debug_bounds("edit-preview").is_none());
+    let jvm = rig.project().canonicalize().unwrap().join("shared/src/jvmMain/kotlin/a/Platform.jvm.kt");
+    assert_eq!(std::fs::read_to_string(jvm).unwrap(), JVM);
+
+    generate(&mut rig, &view);
+    assert!(rig.cx.debug_bounds("edit-preview").is_none(), "a second run offers nothing");
+}
+
+#[gpui_kit::test]
+fn an_actual_in_a_shared_set_suppresses_the_stubs_below_it(cx: &mut TestAppContext) {
+    let (mut rig, view) = start(
+        cx,
+        &[
+            ("commonMain/kotlin/a/Platform.kt", EXPECT),
+            ("jvmMain/kotlin/a/Platform.jvm.kt", JVM),
+            ("nativeMain/kotlin/a/Platform.native.kt", "package a\n\nactual fun platform(): String = \"native\"\n"),
+            ("iosArm64Main/kotlin/a/Other.kt", OTHER),
+        ],
+    );
+    generate(&mut rig, &view);
+    assert!(rig.cx.debug_bounds("edit-preview").is_none());
+}

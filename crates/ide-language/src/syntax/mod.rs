@@ -9,6 +9,7 @@ mod grammars;
 mod highlight;
 mod inheritance;
 mod java_to_kotlin;
+mod kotlin_actual;
 mod kotlin_refactor;
 pub(crate) mod lines;
 mod literals;
@@ -38,6 +39,7 @@ pub use highlight::{SyntaxHighlightKind, SyntaxHighlights};
 use ide_core::{LanguageId, OutlineItem, Pos, Range};
 pub use inheritance::ClassBases;
 pub use java_to_kotlin::JavaToKotlin;
+pub use kotlin_actual::ActualStub;
 pub use kotlin_refactor::{
     KotlinArg, KotlinCall, KotlinClass, KotlinEdits, KotlinFunction, KotlinIntroduce, KotlinMember, KotlinParam,
     NewParam, kotlin_call_edits, kotlin_extract_interface, kotlin_extract_superclass, kotlin_introduce_parameter,
