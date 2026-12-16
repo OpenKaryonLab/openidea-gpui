@@ -234,6 +234,12 @@ impl Draft {
         self.pending[index(self.scope_of(key, page))].contains_key(key)
     }
 
+    /// The keys with an unapplied edit that start with `prefix`, without it, in the page's scope.
+    pub fn pending_keys(&self, prefix: &str, page: PageScope) -> Vec<String> {
+        let pending = &self.pending[index(self.scope_of(prefix, page))];
+        pending.keys().filter_map(|k| k.strip_prefix(prefix).map(str::to_owned)).collect()
+    }
+
     /// The unapplied edits: scope, key, value.
     pub fn changes(&self) -> Vec<(SettingsScope, String, Json)> {
         let mut changes: Vec<_> = [SettingsScope::Global, SettingsScope::Project]

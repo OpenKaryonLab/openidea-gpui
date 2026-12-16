@@ -48,9 +48,9 @@ The native TypeScript 7 server and the tsserver-based servers use the same **Jav
 
 ### Installing the servers
 
-When you open a file whose server is missing, a notification names it (for example "vtsls (TypeScript) is not installed") with **Install** and **Language Servers…** buttons. **Install** runs npm (or pnpm) and puts the package in the IDE's own tools folder, so nothing is installed globally and no `sudo` is needed. This needs `npm` or `pnpm` on `PATH`.
+When you open a file whose server is missing, a notification names it (for example "vtsls (TypeScript) is not installed") with an **Install** button. **Install** runs npm (or pnpm) and puts the package in the IDE's own tools folder, so nothing is installed globally and no `sudo` is needed. This needs `npm` or `pnpm` on `PATH`.
 
-All servers, debuggers and formatters are listed in **Settings › Languages & Frameworks › Language Servers**, where you can install, reinstall, point a server at your own executable, or change its arguments, environment and initialization options. A server already on your `PATH` is used as well.
+To point a server at your own executable, or change its arguments, environment and initialization options, set them under `[languageServers.<name>]` in `settings.toml`. A server already on your `PATH` is used as well.
 
 | Tool                                                                                   | Installed with                                                                |
 | -------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
