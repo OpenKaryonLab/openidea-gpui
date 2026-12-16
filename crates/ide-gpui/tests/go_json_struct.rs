@@ -124,7 +124,7 @@ fn the_selected_json_becomes_structs_after_every_open_field_has_a_type_and_one_u
     let (head, tail) = after.split_once(&code).unwrap();
     assert!(head.ends_with("\n\n") && tail.starts_with("\nfunc main() {}\n"), "{after}");
     let selection = view(&rig).read_with(&rig.cx, |v, cx| v.state.read(cx).selected_range());
-    assert_eq!(selection, head.len() + code.len()..head.len() + code.len(), "the caret follows the inserted code");
+    assert_eq!(&after[selection], JSON, "the selection stays on the sample, none of the new code is selected");
     rig.cx.simulate_keystrokes(common::UNDO);
     rig.cx.run_until_parked();
     assert_eq!(text(&rig), original, "one undo removes the import and the types");

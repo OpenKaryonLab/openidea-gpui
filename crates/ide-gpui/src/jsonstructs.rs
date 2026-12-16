@@ -297,7 +297,7 @@ impl JsonStructsDialog {
         self.plain.retain(|k, made| shapes.get(k).is_none_or(|now| *now == *made));
         let declared = |i: usize| self.tree.as_ref().is_none_or(|t| self.lang.declares(t, &self.picks, i));
         let mut count: HashMap<&str, usize> = HashMap::new();
-        for (i, n) in names.iter().enumerate().filter(|(i, _)| declared(*i)) {
+        for n in names.iter().enumerate().filter(|(i, _)| declared(*i)).map(|(_, n)| n) {
             *count.entry(n.as_str()).or_default() += 1;
         }
         self.errors = names
