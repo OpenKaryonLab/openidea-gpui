@@ -1023,6 +1023,8 @@ mod tests {
         assert!(script.contains("it.name == 'run' || it.name == 'bootRun'"));
     }
 
+    // async-profiler has no Windows build: `ide_profiler` refuses JVM profiling there.
+    #[cfg(unix)]
     #[test]
     fn the_gradle_jvms_get_the_agent_alone() {
         let dir = tempfile::tempdir().unwrap();

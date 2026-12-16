@@ -2,23 +2,11 @@
 
 mod common;
 
-use common::{Rig, rig};
+use common::{Rig, git_cli, rig};
 use gpui_kit::{Entity, Focusable as _, Modifiers, MouseButton, TestAppContext};
 use ide_gpui::git::{Git, RepoState};
 use std::path::Path;
 use std::process::Command;
-
-fn git_cli(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-    String::from_utf8_lossy(&out.stdout).into_owned()
-}
 
 fn model(rig: &Rig) -> Entity<Git> {
     rig.ws.read_with(&rig.cx, |w, cx| w.git_bar().read(cx).git().clone())
@@ -612,7 +600,7 @@ fn a_tree_rollback_names_untracked_files_and_spares_ignored_ones(cx: &mut TestAp
     std::fs::write(dir.join(".env"), "secret\n").unwrap();
     refresh(&mut rig, &git);
     wait(&mut rig, &git, "the draft", |g| g.untracked().len() == 1);
-    let dir = dir.canonicalize().unwrap();
+    let dir = dunce::canonicalize(&dir).unwrap();
     let tree = rig.ws.read_with(&rig.cx, |w, _| w.tree().clone());
     let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
 
@@ -949,6 +937,8 @@ fn asked(rig: &mut Rig) -> (bool, Vec<&'static str>) {
     std::thread::sleep(std::time::Duration::from_millis(300));
     rig.cx.run_until_parked();
     let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    // The git work before the question can take longer than that (on Windows): every caller expects one.
+    rig.until("the question", |cx| overlay.read_with(cx, |o, _| o.is_open()));
     overlay.read_with(&rig.cx, |o, _| (o.is_open(), o.labels()))
 }
 

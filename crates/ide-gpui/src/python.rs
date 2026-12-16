@@ -1233,7 +1233,8 @@ mod tests {
         };
         assert_eq!(interpreter_choice(&params(&[("command", "python3")])), "");
         assert_eq!(interpreter_choice(&params(&[])), "");
-        assert_eq!(interpreter_choice(&params(&[("command", "/p/.venv/bin/python3.12")])), "/p/.venv/bin/python3.12");
+        let venv = if cfg!(windows) { r"C:\p\.venv\Scripts\python.exe" } else { "/p/.venv/bin/python3.12" };
+        assert_eq!(interpreter_choice(&params(&[("command", venv)])), venv);
         assert_eq!(interpreter_choice(&params(&[("command", ".venv/bin/python")])), CUSTOM_INTERPRETER);
         assert_eq!(interpreter_choice(&params(&[("command", "uv")])), CUSTOM_INTERPRETER);
         assert_eq!(interpreter_choice(&params(&[("command", "/opt/py"), ("interpreter", "/opt/py")])), "/opt/py");
@@ -1278,7 +1279,8 @@ mod tests {
         let found = targets(pytest);
         let file = Path::new("/p/tests/test_x.py");
         let method = target_config(&found[1], file, "tests/test_x.py", pytest).unwrap();
-        assert_eq!((method.kind.as_str(), method.command.as_str()), ("pytest", "python3"));
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        assert_eq!((method.kind.as_str(), method.command.as_str()), ("pytest", python));
         assert_eq!(method.args, ["-m", "pytest", "tests/test_x.py::TestX::test_add"]);
         assert_eq!(method.cwd.unwrap().0, Path::new("/p"));
         assert_eq!(method.extras.module.as_deref(), Some("/p/tests"), "the interpreter is looked up from the file");
@@ -1312,10 +1314,11 @@ mod tests {
         let unittest =
             "import unittest\n\nclass StockTest(unittest.TestCase):\n    def test_take(self):\n        pass\n";
         let found = targets(unittest);
-        let file = Path::new("/elsewhere/checks/test_stock.py");
-        let c = target_config(&found[1], file, "/elsewhere/checks/test_stock.py", unittest).unwrap();
+        let folder = if cfg!(windows) { r"C:\elsewhere\checks" } else { "/elsewhere/checks" };
+        let file = Path::new(folder).join("test_stock.py");
+        let c = target_config(&found[1], &file, &file.to_string_lossy(), unittest).unwrap();
         assert_eq!(c.args, ["-m", "unittest", "test_stock.StockTest.test_take"]);
-        assert_eq!(c.cwd.as_ref().unwrap().0, Path::new("/elsewhere/checks"));
+        assert_eq!(c.cwd.as_ref().unwrap().0, Path::new(folder));
         let pytest = with_test_runner(c, "pytest");
         let back = with_test_runner(pytest, "unittest");
         assert_eq!(back.args, ["-m", "unittest", "test_stock.StockTest.test_take"]);
@@ -1480,7 +1483,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cancelling_find_usages_cancels_its_fixture_scan() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap().join("proj");
+        let root = dunce::canonicalize(dir.path()).unwrap().join("proj");
         std::fs::create_dir_all(root.join("tests")).unwrap();
         let conftest = "import pytest\n\n\n@pytest.fixture\ndef tasks():\n    return []\n";
         std::fs::write(root.join("tests/conftest.py"), conftest).unwrap();
@@ -1594,7 +1597,7 @@ mod tests {
         let args = rerun_args(&["-m".to_owned(), "unittest".to_owned()], &[&failed.to_vec()]).unwrap();
         let out = std::process::Command::new("python3").args(&args).current_dir(dir.path()).output().unwrap();
         let out = String::from_utf8_lossy(&out.stdout);
-        assert!(out.contains("ran test_api\n") && !out.contains("test_other_test_api"), "{args:?}: {out}");
+        assert!(out.lines().any(|l| l == "ran test_api") && !out.contains("test_other_test_api"), "{args:?}: {out}");
     }
 
     fn debugpy(module: Option<&str>, args: &[&str]) -> LaunchConfig {

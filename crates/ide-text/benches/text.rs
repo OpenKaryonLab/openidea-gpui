@@ -101,6 +101,21 @@ fn bench(c: &mut Criterion) {
         doc.set_line_ending(ide_text::LineEnding::CrLf);
         b.iter(|| black_box(doc.text_for_save().len()))
     });
+    let crlf = text.replace('\n', "\r\n");
+    c.bench_function("text/open_crlf_1mb", |b| b.iter(|| Document::new(black_box(&crlf))));
+    // A CRLF file with a bare LF in every hundredth line, edited in two places.
+    let mixed: String = text
+        .split_inclusive('\n')
+        .enumerate()
+        .map(|(i, l)| if i % 100 == 0 { l.to_owned() } else { l.replace('\n', "\r\n") })
+        .collect();
+    c.bench_function("text/open_mixed_1mb", |b| b.iter(|| Document::new(black_box(&mixed))));
+    c.bench_function("text/text_for_save_mixed_edited_1mb", |b| {
+        let mut doc = Document::new(&mixed);
+        let edited = doc.text().replacen("value_100 ", "renamed_100 ", 1).replacen("value_9000 ", "renamed_9000 ", 1);
+        doc.apply(0, &doc.diff(&edited)).unwrap();
+        b.iter(|| black_box(doc.text_for_save().len()))
+    });
 }
 
 criterion_group! {

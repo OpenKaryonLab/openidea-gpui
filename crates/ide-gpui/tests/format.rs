@@ -101,7 +101,8 @@ fn reformat_with_settings(cx: &mut TestAppContext, name: &str, bytes: &[u8], set
         std::fs::write(root.join(".openidea/settings.toml"), settings).unwrap();
     });
     rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
-    let file = rig.project().canonicalize().unwrap().join(name);
+    // As the host spells the project: `std` gives a `\\?\` path on Windows, outside the code style's globs.
+    let file = dunce::canonicalize(rig.project()).unwrap().join(name);
     rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(file, None, window, cx)));
     let ws = rig.ws.clone();
     rig.until("the tab", move |cx| ws.read_with(cx, |w, cx| w.editors().read(cx).tabs().len() == 1));

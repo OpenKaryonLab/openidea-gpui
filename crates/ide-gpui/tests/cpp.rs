@@ -171,7 +171,7 @@ fn fixture_project(cx: &mut TestAppContext) -> (Rig, PathBuf) {
     let mut rig = rig_prepared(cx, &[], false, |project| copy_dir(&fixture, project));
     rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
     rig.trust();
-    let root = rig.project().canonicalize().unwrap();
+    let root = dunce::canonicalize(rig.project()).unwrap();
     (rig, root)
 }
 
@@ -520,7 +520,7 @@ fn without_clangd_switch_header_source_and_related_symbol_find_files_of_the_same
     let mut rig = rig_prepared(cx, files, false, |_| {});
     rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
     rig.trust();
-    let root = rig.project().canonicalize().unwrap();
+    let root = dunce::canonicalize(rig.project()).unwrap();
     let (source, header) = (root.join("src/lib.cpp"), root.join("include/lib.h"));
     open_focused(&mut rig, &source);
     switch_to(&mut rig, &header);
@@ -637,7 +637,7 @@ fn path(names: &[&str]) -> Vec<String> {
 fn googletest_catch2_and_ctest_runs_fill_the_test_tree_and_rerun_the_failed_test(cx: &mut TestAppContext) {
     use ide_gpui::testtree::Status::{Failed, Passed};
     let mut rig = cmake_project(cx, &[("CMakeLists.txt", TESTS_CMAKE), ("gt.cpp", GT), ("ct.cpp", CT)]);
-    let root = rig.project().canonicalize().unwrap();
+    let root = dunce::canonicalize(rig.project()).unwrap();
     rig.cx.update(|_, cx| rig.ws.update(cx, |w, cx| w.show_tool(ide_gpui::workspace::ToolId::Run, cx)));
     let gt = wait_config(&mut rig, "cmake-application", "gt");
     assert_eq!(gt.extras.test_runner.as_deref(), Some("gtest"));
@@ -735,7 +735,7 @@ fn the_play_icon_of_one_test_runs_only_it_through_its_cmake_target_and_turns_gre
     let files: &[(&str, &[u8])] =
         &[("CMakeLists.txt", &cmake), ("gt.cpp", GT), ("ct.cpp", CT), ("main.cpp", MAIN), ("other.cpp", OTHER)];
     let mut rig = cmake_project(cx, files);
-    let root = rig.project().canonicalize().unwrap();
+    let root = dunce::canonicalize(rig.project()).unwrap();
     let app = wait_config(&mut rig, "cmake-application", "app");
     wait_config(&mut rig, "cmake-application", "gt");
 
@@ -841,7 +841,7 @@ fn debug_a_cmake_target(cx: &mut TestAppContext, gdb: Option<&str>) {
     let files: &[(&str, &[u8])] =
         &[("CMakeLists.txt", DEBUG_CMAKE), ("geo.h", GEO_H), ("geo.cpp", GEO_CPP), ("main.cpp", DEBUG_MAIN)];
     let mut rig = cmake_project(cx, files);
-    let root = rig.project().canonicalize().unwrap();
+    let root = dunce::canonicalize(rig.project()).unwrap();
     let mut app = wait_config(&mut rig, "cmake-application", "app");
     assert!(!Path::new(&app.command).exists(), "not built yet");
     if let Some(gdb) = gdb {
@@ -987,7 +987,7 @@ fn the_cmake_profile_switcher_moves_the_build_directory_and_clangd_follows_it(cx
     let files: &[(&str, &[u8])] =
         &[(".openidea/settings.toml", PROFILES), ("CMakeLists.txt", PROFILES_CMAKE), ("main.cpp", PROFILES_MAIN)];
     let mut rig = cmake_project(cx, files);
-    let root = rig.project().canonicalize().unwrap();
+    let root = dunce::canonicalize(rig.project()).unwrap();
     let main = root.join("main.cpp");
     // clangd starts before the first configure has written a compilation database.
     open_focused(&mut rig, &main);
@@ -1054,7 +1054,7 @@ fn proc_state(pid: u32) -> (String, String) {
 fn attach_to_process_pauses_a_running_program_in_its_source_and_stop_detaches(cx: &mut TestAppContext) {
     let mut rig = cmake_project(cx, &[("loop.c", LOOP_C.as_bytes())]);
     rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
-    let dir = rig.project().canonicalize().unwrap();
+    let dir = dunce::canonicalize(rig.project()).unwrap();
     let exe = dir.join("spinner");
     let built = std::process::Command::new("cc").args(["-g", "-O0", "-o"]).arg(&exe).arg(dir.join("loop.c")).status();
     assert!(built.unwrap().success());
@@ -1144,7 +1144,7 @@ int main() {
 fn a_use_after_free_shows_one_address_sanitizer_report_whose_frames_open_their_lines(cx: &mut TestAppContext) {
     let mut rig = cmake_project(cx, &[("CMakeLists.txt", SANITIZED_CMAKE), ("main.cpp", USE_AFTER_FREE)]);
     rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
-    let main = rig.project().canonicalize().unwrap().join("main.cpp");
+    let main = dunce::canonicalize(rig.project()).unwrap().join("main.cpp");
     let app = wait_config(&mut rig, "cmake-application", "app");
     let tab = run_to_end(&mut rig, app);
     let run = run(&rig);
@@ -1218,7 +1218,7 @@ int main(void) {
 #[ignore = "needs a C compiler and lldb-dap (or gdb)"]
 fn a_lone_c_file_runs_from_its_play_icon_and_debugs_with_a_breakpoint(cx: &mut TestAppContext) {
     let mut rig = cmake_project(cx, &[("hello.c", HELLO_C)]);
-    let file = rig.project().canonicalize().unwrap().join("hello.c");
+    let file = dunce::canonicalize(rig.project()).unwrap().join("hello.c");
     let view = open_focused(&mut rig, &file);
     wait_icon(&mut rig, &view, 2);
     let config = rig.cx.read(|cx| {
@@ -1273,7 +1273,7 @@ fn an_include_opens_on_click_a_macro_shows_its_expansion_and_inactive_code_is_gr
     use gpui_kit::{Modifiers, MouseButton};
     let mut rig = cmake_project(cx, &[("CMakeLists.txt", MACROS_CMAKE), ("main.cpp", MACROS_MAIN), ("lib.h", LIB_H)]);
     rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
-    let root = rig.project().canonicalize().unwrap();
+    let root = dunce::canonicalize(rig.project()).unwrap();
     let (main, lib) = (root.join("main.cpp"), root.join("lib.h"));
     wait_config(&mut rig, "cmake-application", "app");
 
@@ -1363,7 +1363,7 @@ fn create_definition_writes_the_missing_function_into_the_source_file_and_genera
         &[("CMakeLists.txt", GEO_CMAKE), ("geo.h", BOX_H), ("geo.cpp", BOX_CPP), ("main.cpp", BOX_MAIN)],
     );
     rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
-    let root = rig.project().canonicalize().unwrap();
+    let root = dunce::canonicalize(rig.project()).unwrap();
     let (header, source) = (root.join("geo.h"), root.join("geo.cpp"));
     wait_config(&mut rig, "cmake-application", "app");
 
@@ -1761,7 +1761,7 @@ int main() {
 fn low_level_debugging(cx: &mut TestAppContext, gdb: Option<&str>) {
     use ide_gpui::debug::{DebugTab, Debugger};
     let mut rig = cmake_project(cx, &[("CMakeLists.txt", LOW_CMAKE), ("main.cpp", LOW_MAIN)]);
-    let main = rig.project().canonicalize().unwrap().join("main.cpp");
+    let main = dunce::canonicalize(rig.project()).unwrap().join("main.cpp");
     let mut app = wait_config(&mut rig, "cmake-application", "app");
     if let Some(gdb) = gdb {
         app.extras.params.insert("debugger".into(), gdb.into());
@@ -1887,7 +1887,7 @@ fn run_with_valgrind_memcheck_lists_a_definite_leak_whose_frame_opens_the_malloc
     use ide_gpui::sanitizers::Sanitizer;
     let mut rig = cmake_project(cx, &[("CMakeLists.txt", LOW_CMAKE), ("main.cpp", LEAK_MAIN)]);
     rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
-    let main = rig.project().canonicalize().unwrap().join("main.cpp");
+    let main = dunce::canonicalize(rig.project()).unwrap().join("main.cpp");
     let app = wait_config(&mut rig, "cmake-application", "app");
     let run = run(&rig);
     rig.cx.update(|_, cx| {
@@ -1966,7 +1966,7 @@ fn typed(kind: &str, params: &[(&str, &str)]) -> RunConfig {
 fn a_core_dump_opens_stopped_at_the_crash_with_its_locals(cx: &mut TestAppContext) {
     use ide_gpui::debug::Debugger;
     let mut rig = cmake_project(cx, &[("crash.c", CRASH_C.as_bytes())]);
-    let dir = rig.project().canonicalize().unwrap();
+    let dir = dunce::canonicalize(rig.project()).unwrap();
     let built =
         std::process::Command::new("cc").args(["-g", "-O0", "-o", "crash", "crash.c"]).current_dir(&dir).status();
     assert!(built.unwrap().success());
@@ -2014,7 +2014,7 @@ int main(void) {
 fn remote_debug(cx: &mut TestAppContext, server: &[&str], debugger: &str) {
     use ide_gpui::debug::Debugger;
     let mut rig = cmake_project(cx, &[("remote.c", REMOTE_C.as_bytes())]);
-    let dir = rig.project().canonicalize().unwrap();
+    let dir = dunce::canonicalize(rig.project()).unwrap();
     let built =
         std::process::Command::new("cc").args(["-g", "-O0", "-o", "remote", "remote.c"]).current_dir(&dir).status();
     assert!(built.unwrap().success());

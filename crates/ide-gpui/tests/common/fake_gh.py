@@ -20,11 +20,25 @@ import json
 import os
 import subprocess
 import sys
+import time
+
+
+def shared(action):
+    # The IDE runs some calls side by side (one per account). On Windows a file that another call has open
+    # cannot be replaced, and one being replaced cannot be opened: wait for that call instead of failing.
+    for _ in range(250):
+        try:
+            return action()
+        except PermissionError:
+            time.sleep(0.02)
+    return action()
 
 
 def load():
-    with open(os.environ["FAKE_GH_STATE"]) as f:
-        return json.load(f)
+    def read():
+        with open(os.environ["FAKE_GH_STATE"]) as f:
+            return json.load(f)
+    return shared(read)
 
 
 def save(state):
@@ -32,7 +46,7 @@ def save(state):
     path = os.environ["FAKE_GH_STATE"]
     with open(f"{path}.{os.getpid()}", "w") as f:
         json.dump(state, f)
-    os.replace(f"{path}.{os.getpid()}", path)
+    shared(lambda: os.replace(f"{path}.{os.getpid()}", path))
 
 
 def fail(message, code=1):

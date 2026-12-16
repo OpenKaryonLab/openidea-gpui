@@ -835,10 +835,13 @@ pub fn node_libraries(root: &Path, node: Option<&Path>) -> Vec<LibraryGroup> {
             .collect(),
     );
     let mut core: Vec<_> = resolve("@types/node").into_iter().collect();
-    // `<prefix>/bin/node` → `<prefix>/lib/node_modules`.
-    if let Some(prefix) =
-        node.and_then(|n| dunce::canonicalize(n).ok()).and_then(|n| Some(n.parent()?.parent()?.to_path_buf()))
-    {
+    // npm's global folder: `<prefix>/bin/node` → `<prefix>/lib/node_modules`. On Windows `<prefix>\node.exe` →
+    // `<prefix>\node_modules`, and the prefix the Node.js installer sets, `%APPDATA%\npm`.
+    let runtime = node.and_then(|n| dunce::canonicalize(n).ok());
+    if cfg!(windows) {
+        core.extend(runtime.as_deref().and_then(Path::parent).map(|prefix| prefix.join("node_modules/@types/node")));
+        core.extend(std::env::var_os("APPDATA").map(|data| Path::new(&data).join("npm/node_modules/@types/node")));
+    } else if let Some(prefix) = runtime.as_deref().and_then(|n| n.parent()?.parent()) {
         core.push(prefix.join("lib/node_modules/@types/node"));
     }
     let mut core = named_roots(core.into_iter().map(|p| ("@types/node".to_owned(), p)).collect());

@@ -1619,6 +1619,13 @@ impl Project {
     }
 
     pub fn refresh_repositories(&self) {
+        self.refresh_git_repositories();
+        self.refresh_backends();
+    }
+
+    /// Looks for the Git repositories again, now: the open's scan runs in the background, and a
+    /// repository made above the project later is seen by no watcher.
+    pub fn refresh_git_repositories(&self) {
         scan_repositories(
             &self.root,
             &self.repos,
@@ -1628,7 +1635,6 @@ impl Project {
             &self.build_cache_dir(),
             self.is_trusted(),
         );
-        self.refresh_backends();
     }
 
     /// Looks for the non-Git working copies again: they are found in a trusted project only,

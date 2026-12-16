@@ -1,5 +1,6 @@
 use crate::editorconfig::{EditorConfig, EditorConfigProps};
 use crate::file_defaults::{EncodingSource, FileDefaults};
+use crate::libraries::LibraryRoots;
 use ide_core::error::ErrorKind;
 use ide_core::{ChangeSet, DocId, IdeError, IdeEvent, IdeResult, LanguageId, SharedSink, TextEdit};
 use ide_text::{AppliedChange, ByteEdit, Document, LineEnding};
@@ -109,6 +110,8 @@ pub struct Documents {
     detect_ui_mode: Box<DetectUiMode>,
     editorconfig: EditorConfig,
     defaults: RwLock<FileDefaults>,
+    /// The project's external libraries: their files open read-only.
+    libraries: RwLock<LibraryRoots>,
 }
 
 /// Hook so other subsystems (LSP sync, local history) observe document life-cycle
@@ -163,6 +166,8 @@ struct DocState {
     has_bom: bool,
     native_to_ascii: bool,
     read_only: bool,
+    /// The file is in one of the project's external libraries (and so opened read-only).
+    library: bool,
     /// Analysis observers register when the document opens, so this stays fixed until close.
     large: bool,
     too_large: bool,
@@ -203,6 +208,20 @@ impl DocState {
         self.disk_len = source_bytes;
         self.disk_conflict = false;
         self.clean_text = clean_snapshot(&self.doc, source_bytes);
+    }
+
+    /// The buffer holds `text` again, its file as just read: a save writes back the line breaks of `text` where their
+    /// lines are unchanged. `detect`: the line ending becomes the most common one of `text`, or `.editorconfig`'s
+    /// `end_of_line`, which applies to every line.
+    fn reread(&mut self, text: &str, detect: bool) {
+        match self.editorconfig.as_ref().and_then(|ec| ec.end_of_line) {
+            Some(le) if detect => self.doc.set_line_ending(le),
+            Some(_) => {}
+            None => {
+                let le = if detect { LineEnding::detect(text) } else { self.doc.line_ending() };
+                self.doc.reread(text, le);
+            }
+        }
     }
 
     /// The bytes saving `doc` with this document's encoding, BOM and conversion would write.
@@ -336,6 +355,7 @@ impl Documents {
             detect_ui_mode: Box::new(|_, _| None),
             editorconfig: EditorConfig::new(),
             defaults: RwLock::default(),
+            libraries: RwLock::default(),
         }
     }
 
@@ -376,6 +396,7 @@ impl Documents {
                 }
                 let loaded = Self::load_as(&st.path, &st.encoding, enabled)?;
                 self.replace_locked(id, st, &loaded.text)?;
+                st.reread(&loaded.text, false);
                 st.native_to_ascii = enabled;
                 st.synced(loaded.mtime_ms, loaded.source_bytes);
                 Ok(())
@@ -590,6 +611,7 @@ impl Documents {
         let in_archive = ide_vfs::is_archive_path(path);
         let meta = if in_archive { None } else { std::fs::metadata(path).ok() };
         let writable = !in_archive && meta.as_ref().map(|m| !m.permissions().readonly()).unwrap_or(true);
+        let library = !in_archive && self.libraries.read().contains(path);
         let empty_file = meta.as_ref().is_some_and(|m| m.len() == 0);
         let observed = !(loaded.binary || loaded.too_large || in_archive);
         let mut doc = Document::new(&loaded.text);
@@ -629,7 +651,8 @@ impl Documents {
             encoding,
             has_bom,
             native_to_ascii: !loaded.binary && defaults.native_to_ascii_for(path),
-            read_only: !observed || !writable,
+            read_only: !observed || !writable || library,
+            library,
             large: loaded.large,
             too_large: loaded.too_large,
             editorconfig,
@@ -721,6 +744,7 @@ impl Documents {
             has_bom,
             native_to_ascii: defaults.native_to_ascii_for(path),
             read_only: false,
+            library: false,
             large: false,
             too_large: false,
             editorconfig,
@@ -793,6 +817,7 @@ impl Documents {
             has_bom,
             native_to_ascii: false,
             read_only: true,
+            library: false,
             large: text.len() as u64 > max_code_insight_bytes,
             too_large: false,
             editorconfig: None,
@@ -857,6 +882,7 @@ impl Documents {
             has_bom: defaults.encoding == "utf-8" && defaults.utf8_bom,
             native_to_ascii: false,
             read_only: false,
+            library: false,
             large: false,
             too_large: false,
             editorconfig: None,
@@ -1208,6 +1234,7 @@ impl Documents {
             } else {
                 ide_vfs::save_text(&st.path, &text, &st.encoding, st.has_bom)?
             };
+            st.doc.saved(&text);
             st.synced(mtime, disk_len(&st.path));
             self.set_dirty(doc, st, false);
             if st.observed {
@@ -1251,8 +1278,9 @@ impl Documents {
             if let Some(parent) = target.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            let mut copy = Document::new(text);
-            copy.set_line_ending(st.doc.line_ending());
+            // From the document: the copy keeps the line breaks a save writes for the lines `text` shares with it.
+            let mut copy = st.doc.clone();
+            copy.replace_all(text);
             Self::write_text(st, &target, &copy.text_for_save()).map(drop)
         })
     }
@@ -1441,6 +1469,30 @@ impl Documents {
         }
     }
 
+    /// Sets the project's external libraries: their files open read-only from now on, and so do the
+    /// open documents of them without unsaved changes. Returns those documents. A document the user
+    /// made writable (`set_writable`) stays so.
+    pub fn set_libraries(&self, libraries: LibraryRoots) -> Vec<DocId> {
+        let _operation = self.operations.lock();
+        *self.libraries.write() = libraries.clone();
+        let slots: Vec<(DocId, Slot)> = self.registry.lock().docs.iter().map(|(id, e)| (*id, e.slot.clone())).collect();
+        let mut locked = Vec::new();
+        for (id, slot) in slots {
+            let mut st = slot.lock();
+            if st.closed || st.uri.is_some() || st.library || st.dirty || ide_vfs::is_archive_path(&st.path) {
+                continue;
+            }
+            if libraries.contains(&st.path) {
+                st.library = true;
+                if !st.read_only {
+                    st.read_only = true;
+                    locked.push(id);
+                }
+            }
+        }
+        locked
+    }
+
     /// Whether the document has unsaved changes.
     pub fn is_dirty(&self, doc: DocId) -> IdeResult<bool> {
         self.with_doc(doc, |st| Ok(st.dirty))
@@ -1502,7 +1554,8 @@ impl Documents {
     /// Changes the line ending used on save; marks the document dirty.
     pub fn set_line_ending(&self, doc: DocId, le: LineEnding) -> IdeResult<()> {
         self.with_doc(doc, |st| {
-            if st.doc.line_ending() == le {
+            // Choosing the most common ending of a file with several converts its other line breaks.
+            if st.doc.line_ending() == le && !st.doc.has_mixed_line_endings() {
                 return Ok(());
             }
             if st.read_only {
@@ -1539,6 +1592,7 @@ impl Documents {
                 st.encoding_chosen = true;
                 st.has_bom = loaded.has_bom;
                 self.replace_locked(doc, st, &loaded.text)?;
+                st.reread(&loaded.text, false);
                 st.synced(loaded.mtime_ms, loaded.source_bytes);
                 // Reloading is not an edit: the buffer matches the file again.
                 self.set_dirty(doc, st, false);
@@ -1605,7 +1659,8 @@ impl Documents {
     }
 
     /// Load Changes from Disk: drops the buffer's unsaved changes and reads its file again in
-    /// the buffer's encoding, after the file changed on disk (`IdeEvent::DocDiskConflict`).
+    /// the buffer's encoding, with the file's line endings, after the file changed on disk
+    /// (`IdeEvent::DocDiskConflict`).
     pub fn discard_and_reload(&self, doc: DocId) -> IdeResult<()> {
         self.with_doc(doc, |st| {
             if st.uri.is_some() || st.binary {
@@ -1616,6 +1671,7 @@ impl Documents {
             st.has_bom = loaded.has_bom;
             st.encoding_unsaved = false;
             self.replace_locked(doc, st, &loaded.text)?;
+            st.reread(&loaded.text, true);
             st.synced(loaded.mtime_ms, loaded.source_bytes);
             self.set_dirty(doc, st, false);
             self.announce_encoding(doc, st, before);
@@ -1805,9 +1861,8 @@ impl Documents {
                 let before = Self::encoding_state(st);
                 st.encoding = loaded.encoding;
                 st.has_bom = loaded.has_bom;
-                let ec_eol = st.editorconfig.as_ref().and_then(|ec| ec.end_of_line);
-                st.doc.set_line_ending(ec_eol.unwrap_or_else(|| LineEnding::detect(&loaded.text)));
                 self.replace_locked(id, st, &loaded.text)?;
+                st.reread(&loaded.text, true);
                 st.synced(loaded.mtime_ms, loaded.source_bytes);
                 self.announce_encoding(id, st, before);
                 Ok(())

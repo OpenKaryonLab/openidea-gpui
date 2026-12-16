@@ -665,9 +665,12 @@ mod tests {
     fn the_console_shows_the_readable_output_only() {
         let mut filter = ConsoleFilter::default();
         let mut shown = String::new();
-        // Chunks split anywhere, records included.
-        for chunk in LINUX.as_bytes().chunks(37) {
-            shown.push_str(&filter.filter(std::str::from_utf8(chunk).unwrap_or_default()));
+        // Chunks split anywhere but inside a character, records included.
+        let mut at = 0;
+        while at < LINUX.len() {
+            let end = ((at + 37).min(LINUX.len())..=LINUX.len()).find(|&i| LINUX.is_char_boundary(i)).unwrap();
+            shown.push_str(&filter.filter(&LINUX[at..end]));
+            at = end;
         }
         let shown = shown + &filter.flush();
         assert!(!shown.contains("{\"kind\":"), "{shown}");

@@ -153,6 +153,9 @@ fn reveal_caret(state: &mut EditorState, cx: &mut Context<EditorState>) {
 /// The language servers that run tsserver for TypeScript and JavaScript files.
 pub const TYPESCRIPT_SERVERS: [&str; 2] = ["vtsls", "typescript-language-server"];
 
+/// The notice of a read-only file (its permissions, an external library, outside the project).
+const READ_ONLY: &str = "The file is read-only.";
+
 pub struct DocView {
     delimited: delimited::State,
     pub blame: Entity<crate::blame::Blame>,
@@ -494,7 +497,7 @@ impl DocView {
                 Some(if info.text.is_empty() {
                     "This file appears to be binary and is shown read-only."
                 } else {
-                    "The file is read-only."
+                    READ_ONLY
                 })
             } else if info.large {
                 Some("The file is large: code insight is disabled.")
@@ -1859,6 +1862,12 @@ impl DocView {
 
     pub fn set_read_only(&mut self, read_only: bool, cx: &mut Context<Self>) {
         self.read_only = read_only;
+        // The notice a read-only file opens with follows the change.
+        if read_only && self.note.is_none() {
+            self.note = Some(READ_ONLY);
+        } else if !read_only && self.note == Some(READ_ONLY) {
+            self.note = None;
+        }
         self.state.update(cx, |state, cx| state.set_readonly(read_only, cx));
         cx.notify();
     }
@@ -2032,8 +2041,28 @@ impl DocView {
         let current = self.text(cx);
         // A missing file opens as empty text: recovered empty text is still a file to write, not the same text.
         let missing = !self.path.exists();
-        if self.read_only || (current == text && !missing) {
+        if current == text && !missing {
             return self.recovery.delete(&self.path);
+        }
+        if self.read_only {
+            // It was typed into, so it was writable then (unlocked, or a library file opened before the libraries
+            // were known): the recovered text is the only copy of those edits. Unlocked as Make Writable does; if
+            // that fails the entry stays for the next start.
+            let path = self.path.clone();
+            let task = self
+                .backend
+                .call(cx, move |host, w| async move { ops::fs::fs_set_writable(&host, &w, path, true).await });
+            cx.spawn_in(window, async move |this, cx| {
+                if let Ok(false) = task.await {
+                    this.update_in(cx, |v, window, cx| {
+                        v.set_read_only(false, cx);
+                        v.restore(text, base, window, cx);
+                    })
+                    .ok();
+                }
+            })
+            .detach();
+            return;
         }
         if missing {
             (self.gone, self.conflict) = (true, Some(true));
@@ -2931,6 +2960,7 @@ impl DocView {
                         if let Some((base_version, version, changes)) = self.sync.take_acked() {
                             cx.emit(DocEvent::Acked { base_version, version, changes });
                         }
+                        crate::importpaste::synced(self, cx);
                         replaces
                     }
                     Err(e) => {
@@ -6670,7 +6700,7 @@ mod cmd_ids {
     fn are_unique() {
         let src = include_str!("editor.rs");
         let body = &src[src.find("mod cmd {").unwrap()..];
-        let body = &body[..body.find("\n}\n").unwrap()];
+        let body = &body[..body.find("\n}").unwrap()];
         let mut seen = std::collections::HashMap::new();
         for line in body.lines().filter_map(|l| l.trim().strip_prefix("pub const ")) {
             let (name, value) = line.split_once(": usize = ").unwrap();

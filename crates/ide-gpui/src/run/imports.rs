@@ -209,7 +209,7 @@ mod tests {
             allow_parallel: false,
             extras: Default::default(),
         };
-        let first = saved_install(detected.clone(), &[detected.clone()]);
+        let first = saved_install(detected.clone(), std::slice::from_ref(&detected));
         let second = saved_install(detected.clone(), &[detected.clone(), first.clone()]);
         assert_ne!(first.id, second.id);
         assert!(!first.detected && first.id.starts_with("user:") && first.name == "CMake Install (saved)");

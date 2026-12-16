@@ -307,6 +307,18 @@ fn a_file_created_after_a_reply_named_it_becomes_a_link(cx: &mut TestAppContext)
     assert!(markdown.contains("[README.md:1](openidea-file:README.md:1)"), "{markdown}");
 }
 
+/// A reply that names a file outside the task folder gets no link to it, in the conversation nor in its Markdown.
+#[gpui_kit::test]
+fn a_file_outside_the_task_folder_is_no_link(cx: &mut TestAppContext) {
+    let mut a = agent_rig(cx, &[("src/main.rs", b"fn main() {}\n")], false);
+    std::fs::write(a.rig.project().parent().unwrap().join("outside.txt"), "x\n").unwrap();
+    a.turn("echo see ../outside.txt:1 and src/main.rs:1");
+    let reply = index_of(&a, |e| matches!(e, AgentEntry::Agent { .. }));
+    let markdown = a.update(|p, _, _| p.reply_markdown(reply)).unwrap();
+    assert!(markdown.contains("[src/main.rs:1](openidea-file:src/main.rs:1)"), "{markdown}");
+    assert!(!markdown.contains("openidea-file:../outside.txt"), "{markdown}");
+}
+
 fn listed(a: &mut AgentRig, task: &str) -> bool {
     rig::shown(a.cx(), &format!("agent-task-{task}"))
 }
@@ -1311,7 +1323,8 @@ fn claude_transcript(
 fn sessions_from_other_apps_are_imported_and_forked(cx: &mut TestAppContext) {
     let mut a = agent_rig(cx, &[("README.md", b"# demo\n")], false);
     let config = a.rig.dir.path().join("claude-config");
-    let root = std::fs::canonicalize(a.rig.project()).unwrap();
+    // As the host spells the project: `std` gives a `\\?\` path on Windows, which names another transcript folder.
+    let root = dunce::canonicalize(a.rig.project()).unwrap();
     let (older, newer) = ("0b7f6a52-3c1e-4d8a-9f21-6c5e2a1d4b01", "6d2e9c41-8a7b-4f3e-b2d1-9e8f7a6b5c02");
     claude_transcript(&config, &root, older, "Fix the parser", "Fix the parser please", "The parser is fixed.");
     claude_transcript(&config, &root, newer, "Write the docs", "Write the docs", "The docs are written.");
@@ -1665,14 +1678,18 @@ fn registry_agents_are_installed_and_removed(cx: &mut TestAppContext) {
     std::fs::create_dir_all(&package).unwrap();
     std::fs::write(
         package.join("package.json"),
-        r#"{ "name": "fake-registry-agent", "version": "0.1.0", "bin": { "fake-registry-agent": "agent.sh" } }"#,
+        r#"{ "name": "fake-registry-agent", "version": "0.1.0", "bin": { "fake-registry-agent": "agent.js" } }"#,
     )
     .unwrap();
     let log = dir.join("registry.log");
-    let script =
-        format!("#!/bin/sh\nexec python3 {:?} {:?} \"$@\"\n", rig::script("fake_acp.py"), log.display().to_string());
-    std::fs::write(package.join("agent.sh"), script).unwrap();
-    common::make_executable(&package.join("agent.sh"));
+    // A Node bin, as registry agents ship: npm's Windows shim would run a `#!/bin/sh` one with `/bin/sh`.
+    let script = format!(
+        "#!/usr/bin/env node\nconst run = require(\"child_process\").spawnSync(\"python3\", [{}, {}, ...process.argv.slice(2)], {{ stdio: \"inherit\" }});\nprocess.exit(run.status ?? 1);\n",
+        serde_json::Value::from(rig::script("fake_acp.py")),
+        serde_json::Value::from(log.display().to_string()),
+    );
+    std::fs::write(package.join("agent.js"), script).unwrap();
+    common::make_executable(&package.join("agent.js"));
     let index = dir.join("registry-index.json");
     let entry = serde_json::json!({ "agents": [{
         "id": "fake-registry-agent",

@@ -1314,10 +1314,8 @@ mod tests {
         assert_eq!((&extra(&module)["module"], &extra(&module)["python"]), (&json!("app"), &json!("python3")));
 
         let pytest = launch(&rc("pytest", ".venv/bin/pytest", &["-x"], Some("debugpy")));
-        assert_eq!(
-            (&extra(&pytest)["module"], &extra(&pytest)["python"]),
-            (&json!("pytest"), &json!("/p/.venv/bin/python"))
-        );
+        let python = if cfg!(windows) { "/p/.venv/bin/python.exe" } else { "/p/.venv/bin/python" };
+        assert_eq!((&extra(&pytest)["module"], &extra(&pytest)["python"]), (&json!("pytest"), &json!(python)));
         assert_eq!(pytest.args, ["-x"]);
 
         let global = launch(&rc("pytest", "pytest", &[], Some("debugpy")));

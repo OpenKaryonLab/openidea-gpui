@@ -96,7 +96,8 @@ fn rig_with(cx: &mut TestAppContext, layout: impl FnOnce(&std::path::Path)) -> R
     }
     std::fs::write(project.join("sub/job.py"), "if __name__ == \"__main__\":\n    pass\n").unwrap();
     layout(&project);
-    let project = project.canonicalize().unwrap();
+    // As the host spells it: `std` gives `\\?\` paths on Windows.
+    let project = dunce::canonicalize(&project).unwrap();
     let (start, base) = (project.clone(), dir.path().to_path_buf());
     ide_gpui::trust::record_restricted(&Dirs::under(&base).data, &project);
     let (handle, ws) = cx.update(|cx| {
@@ -699,7 +700,8 @@ fn a_workspace_member_outside_the_project_and_the_scratches_are_extra_roots(cx: 
     });
     let extras = rig.tree().read_with(&rig.cx, |t, _| t.extra_roots());
     assert_eq!(extras[0].0, "shared");
-    assert!(extras[0].1.as_deref().is_some_and(|p| p.ends_with("/shared")), "the path hint: {:?}", extras[0]);
+    let tail = format!("{}shared", std::path::MAIN_SEPARATOR);
+    assert!(extras[0].1.as_deref().is_some_and(|p| p.ends_with(&tail)), "the path hint: {:?}", extras[0]);
     assert_eq!(extras[1], ("External Libraries".to_owned(), None));
     assert_eq!(extras[2], ("Scratches and Consoles".to_owned(), None));
     rig.click(Box::leak(format!("tree-row-{}", rig.visible().len()).into_boxed_str()));
@@ -884,4 +886,79 @@ fn rename_can_retry_incomplete_import_updates_before_moving(cx: &mut TestAppCont
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "value\n");
     assert_eq!(std::fs::read_to_string(main).unwrap(), "use price\n");
     assert_eq!(rig.asked("workspace/willRenameFiles"), 3);
+}
+
+/// A file of the project's external libraries opens read-only, with the notice of a read-only file, however it is
+/// opened: from External Libraries, from a navigation (Go to Definition, Search Everywhere and Recent Files open a
+/// file as `open_file` does), or in a tab opened before the package was installed. A workspace package that
+/// `node_modules` links to is the project's own source and stays editable.
+#[cfg(unix)]
+#[gpui_kit::test]
+fn library_files_open_read_only_and_a_linked_workspace_package_stays_editable(cx: &mut TestAppContext) {
+    let manifest = |deps: &str| format!(r#"{{"workspaces":["packages/*"],"dependencies":{{{deps}}}}}"#);
+    let mut rig = rig_with(cx, |project| {
+        std::fs::write(project.join("package.json"), manifest(r#""lib":"1.0.0","@mono/a":"*""#)).unwrap();
+        for lib in ["lib", "late"] {
+            std::fs::create_dir_all(project.join("node_modules").join(lib)).unwrap();
+            for name in ["index.d.ts", "other.d.ts"] {
+                std::fs::write(project.join("node_modules").join(lib).join(name), "export {};\n").unwrap();
+            }
+        }
+        std::fs::create_dir_all(project.join("packages/a/src")).unwrap();
+        std::fs::write(project.join("packages/a/src/index.ts"), "export const a = 1;\n").unwrap();
+        std::fs::create_dir_all(project.join("node_modules/@mono")).unwrap();
+        std::os::unix::fs::symlink("../../packages/a", project.join("node_modules/@mono/a")).unwrap();
+    });
+    let view = |r: &Rig, path: &std::path::Path| {
+        r.ws.read_with(&r.cx, |w, cx| {
+            let real = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+            w.editors().read(cx).views().into_iter().find(|v| real(&v.read(cx).path) == real(path)).map(|v| {
+                let v = v.read(cx);
+                (v.read_only, v.note())
+            })
+        })
+    };
+    let open = |r: &mut Rig, path: &std::path::Path| {
+        let (ws, path) = (r.ws.clone(), path.to_path_buf());
+        r.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_file(path, None, window, cx)));
+    };
+    const LOCKED: (bool, Option<&str>) = (true, Some("The file is read-only."));
+    const EDITABLE: (bool, Option<&str>) = (false, None);
+    // From External Libraries in the Project view: its rows come after the project's (`visible` leaves the node out).
+    rig.until("the libraries node", |r| r.tree().read_with(&r.cx, |t, _| !t.extra_roots().is_empty()));
+    let row = |at: usize| -> &'static str { Box::leak(format!("tree-row-{at}").into_boxed_str()) };
+    let at = rig.visible().len();
+    rig.click(row(at));
+    rig.until("the library", |r| r.visible().contains(&"lib".to_owned()));
+    let lib = rig.visible().iter().position(|n| n == "lib").unwrap();
+    rig.click(row(lib + 1));
+    rig.until("the library's files", |r| r.visible().contains(&"index.d.ts".to_owned()));
+    rig.focus_tree();
+    rig.cx.simulate_keystrokes("down enter");
+    let index = rig.project.join("node_modules/lib/index.d.ts");
+    rig.until("the library file", |r| view(r, &index).is_some());
+    assert_eq!(view(&rig, &index), Some(LOCKED));
+
+    // From a navigation.
+    let other = rig.project.join("node_modules/lib/other.d.ts");
+    open(&mut rig, &other);
+    rig.until("the navigated file", |r| view(r, &other).is_some());
+    assert_eq!(view(&rig, &other), Some(LOCKED));
+
+    // The workspace package, through the link and at its place.
+    for path in ["node_modules/@mono/a/src/index.ts", "packages/a/src/index.ts"] {
+        let path = rig.project.join(path);
+        open(&mut rig, &path);
+        rig.until("the package's file", |r| view(r, &path).is_some());
+        assert_eq!(view(&rig, &path), Some(EDITABLE), "{}", path.display());
+    }
+
+    // A tab opened before the package was a dependency turns read-only once it is one.
+    let late = rig.project.join("node_modules/late/index.d.ts");
+    open(&mut rig, &late);
+    rig.until("the file of the package to come", |r| view(r, &late).is_some());
+    assert_eq!(view(&rig, &late), Some(EDITABLE));
+    std::fs::write(rig.project.join("package.json"), manifest(r#""lib":"1.0.0","late":"1.0.0","@mono/a":"*""#))
+        .unwrap();
+    rig.until("the installed library's tab to turn read-only", |r| view(r, &late) == Some(LOCKED));
 }

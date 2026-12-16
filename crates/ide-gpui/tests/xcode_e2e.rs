@@ -182,6 +182,8 @@ fn an_ios_app_on_a_simulator_stops_at_its_breakpoint_and_stop_ends_the_run(cx: &
     let tab = last_tab(&rig);
     let message = dbg.read_with(&rig.cx, |d, _| d.message().map(str::to_owned));
     assert_eq!(message, None, "{}", console(&rig, tab));
+    // The stop's stack trace is requested once the stop arrives and comes back later.
+    rig.until("the stop's location", |cx| d.read_with(cx, |d, _| d.location().is_some()));
     assert_eq!(dbg.read_with(&rig.cx, |d, _| d.location()), Some((file.clone(), line)));
     assert_eq!(run(&rig).read_with(&rig.cx, |r, _| r.exit_code(tab)), None, "the app's run is still going");
 

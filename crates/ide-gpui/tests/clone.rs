@@ -94,7 +94,7 @@ fn the_github_source_lists_searches_and_clones(cx: &mut TestAppContext) {
         serde_json::json!({"full_name": full, "description": format!("{full} repo"), "private": private,
             "fork": false, "archived": false, "clone_url": url, "ssh_url": url, "html_url": format!("https://github.com/{full}")})
     };
-    let _gh = fake_gh(
+    let gh = fake_gh(
         rig.dir.path(),
         serde_json::json!({
             "accounts": [{"login": "alice", "active": true}, {"login": "bob", "active": false}],
@@ -134,7 +134,7 @@ fn the_github_source_lists_searches_and_clones(cx: &mut TestAppContext) {
     assert_eq!(account.login, "bob");
     let env = forge.git_env(&account);
     let helper = env.iter().find(|(_, v)| v.contains("auth token")).map(|(_, v)| v.as_str()).unwrap_or_default();
-    assert!(helper.contains("--user bob") && helper.contains("fake_gh.py"), "{env:?}");
+    assert!(helper.contains("--user bob") && helper.contains(&*gh.program.to_string_lossy()), "{env:?}");
     rig.cx.update(|window, cx| dialog.update(cx, |d, cx| d.select_tab(0, window, cx)));
     assert!(dialog.read_with(&rig.cx, |d, cx| d.clone_account(cx)).is_none(), "the URL tab uses git's own helper");
     rig.cx.update(|window, cx| dialog.update(cx, |d, cx| d.select_tab(1, window, cx)));

@@ -2,6 +2,7 @@
 
 use crate::repo::{gx, to_string};
 use crate::{ChangeKind, FileStatus, Repo};
+use gix::lock::acquire::Fail;
 use gix::status::index_worktree::Item as WtItem;
 use gix::status::plumbing::index_as_worktree::{Change as WtChange, EntryStatus};
 use ide_core::IdeResult;
@@ -198,9 +199,11 @@ fn gix_status(r: &Repo, ignored: &IgnoredNames) -> IdeResult<Entries> {
     // one stat refresh, which is safe.
     let index_path = repo.index_path();
     let opened = crate::index_writes::stamp(&index_path);
-    let platform = repo
-        .status(gix::progress::Discard)
-        .map_err(gx)?
+    let mut platform = repo.status(gix::progress::Discard).map_err(gx)?;
+    if let Some(index) = current_index(&repo, &index_path)? {
+        platform = platform.index(index);
+    }
+    let platform = platform
         .untracked_files(gix::status::UntrackedFiles::Files)
         .index_worktree_rewrites(None)
         .index_worktree_submodules(gix::status::Submodule::AsConfigured { check_dirty: true })
@@ -283,18 +286,75 @@ fn gix_status(r: &Repo, ignored: &IgnoredNames) -> IdeResult<Entries> {
         // so drop the refresh and let the next status re-read the current index.
         #[cfg(test)]
         run_between_read_and_write();
-        if opened.still_holds(&index_path) {
-            match outcome.write_changes() {
-                Some(Ok(_)) => writes.record(&index_path),
-                Some(Err(e)) => tracing::debug!("could not write refreshed index: {e}"),
-                None => {}
+        // The identity alone misses a rewrite within the same clock tick that kept the length. The
+        // check is made again once `index.lock` is held until the write, so that no `git add` can end
+        // in between. An index without a checksum (`index.skipHash`) cannot be compared: no write-back.
+        let read = outcome.worktree_index.checksum();
+        let unchanged =
+            || read.is_some() && opened.still_holds(&index_path) && checksum_on_disk(&index_path, &repo) == read;
+        let lock = unchanged()
+            .then(|| gix::lock::File::acquire_to_update_resource(&index_path, Fail::Immediately, None, 0).ok())
+            .flatten();
+        match lock {
+            Some(lock) if unchanged() => {
+                #[cfg(test)]
+                run_between_check_and_write();
+                // Gitoxide takes the lock to write the index itself: it writes a copy, published under ours.
+                let scratch = crate::cli::TempIndex::new(r);
+                let mut copy = gix::index::File::clone(&outcome.worktree_index);
+                copy.set_path(scratch.path());
+                outcome.worktree_index = copy.into();
+                let written = outcome.write_changes().map(|written| {
+                    written.map_err(gx).and_then(|()| publish_refreshed_index(lock, &index_path, &scratch))
+                });
+                match written {
+                    Some(Ok(())) => writes.record(&index_path),
+                    Some(Err(e)) => tracing::debug!("could not write refreshed index: {e}"),
+                    None => {}
+                }
             }
-        } else {
-            tracing::debug!("index changed during status; skipping the stat refresh write-back");
+            _ => tracing::debug!("index locked or changed during status; skipping the stat refresh write-back"),
         }
     }
 
     Ok((map, conflicts))
+}
+
+/// The index as it is on disk now. Gitoxide reuses its loaded index until the file's modification
+/// time is newer, but Linux stamps files from a coarse clock: an index rewritten within the same
+/// tick (`git add` right after another git command) would be taken for the old one. `None` leaves
+/// the choice to gitoxide, which also covers a missing index.
+fn current_index(repo: &gix::Repository, path: &Path) -> IdeResult<Option<gix::worktree::IndexPersistedOrInMemory>> {
+    let Some(loaded) = repo.try_index().map_err(gx)? else { return Ok(None) };
+    match loaded.checksum() {
+        Some(read) if checksum_on_disk(path, repo) == Some(read) => Ok(None),
+        // An index without a checksum (`index.skipHash`) can't be compared: read it again.
+        _ => Ok(Some(repo.open_index().map_err(gx)?.into())),
+    }
+}
+
+/// Puts the refreshed copy in `scratch` in place of the index under `lock`. Not synced to disk, as git writes
+/// the index by default (`core.fsync`): `index.lock` is held meanwhile, and a git command started then fails.
+fn publish_refreshed_index(mut lock: gix::lock::File, path: &Path, scratch: &crate::cli::TempIndex) -> IdeResult<()> {
+    let permissions = std::fs::metadata(path)?.permissions();
+    let mut copy = std::fs::File::open(scratch.path())?;
+    lock.with_mut(|out| {
+        std::io::copy(&mut copy, out)?;
+        out.set_permissions(permissions)
+    })?;
+    lock.commit().map_err(gx)?;
+    Ok(())
+}
+
+/// The hash git writes at the end of the index over everything before it.
+fn checksum_on_disk(path: &Path, repo: &gix::Repository) -> Option<gix::ObjectId> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let len = repo.object_hash().len_in_bytes();
+    let mut file = std::fs::File::open(path).ok()?;
+    file.seek(SeekFrom::End(-(len as i64))).ok()?;
+    let mut hash = vec![0; len];
+    file.read_exact(&mut hash).ok()?;
+    gix::ObjectId::try_from(hash.as_slice()).ok()
 }
 
 /// Keeps `git status` from rewriting the index with refreshed stat data. Such a write is not
@@ -417,9 +477,19 @@ fn run_between_read_and_write() {
     }
 }
 
+/// Lets a test land an external index write after the status run found the index unchanged.
+#[cfg(test)]
+fn run_between_check_and_write() {
+    if let Some(hook) = BETWEEN_CHECK_AND_WRITE.with(|h| h.borrow_mut().take()) {
+        hook();
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     static BETWEEN_READ_AND_WRITE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+    static BETWEEN_CHECK_AND_WRITE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         std::cell::RefCell::new(None);
 }
 
@@ -491,6 +561,103 @@ mod tests {
         // Nothing staged: HEAD and index agree.
         let staged = Command::new("git").current_dir(dir).args(["diff", "--cached", "--stat"]).output().unwrap();
         assert!(staged.stdout.is_empty(), "{}", String::from_utf8_lossy(&staged.stdout));
+    }
+
+    /// Two index writes within one tick of the file system's clock leave the index with the same
+    /// modification time (Linux stamps files from a coarse clock). Status must still read the newer
+    /// index, and must not write the older one back over it.
+    #[test]
+    fn an_index_rewritten_with_the_same_modification_time_is_read_again_and_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        git(dir, &["init", "-q"]);
+        git(dir, &["config", "user.name", "Test User"]);
+        git(dir, &["config", "user.email", "test@example.com"]);
+        git(dir, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+        commit_all(dir, "base");
+        std::fs::write(dir.join("b.txt"), "b\n").unwrap();
+
+        let index = dir.join(".git/index");
+        let tick = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        let set_tick = || std::fs::File::options().write(true).open(&index).unwrap().set_modified(tick).unwrap();
+        let repo = Repo::discover(dir).unwrap().expect("repository found");
+        // A trusted repository keeps its gitoxide handle, and with it the loaded index, between runs.
+        repo.set_execution_allowed(true);
+        set_tick();
+        let (before, _) = gix_status(&repo, &IgnoredNames::default()).unwrap();
+        assert_eq!(before.get("b.txt").and_then(|e| e.unstaged), Some(ChangeKind::Untracked));
+
+        git(dir, &["add", "b.txt"]);
+        set_tick();
+        // New stat data for an unchanged file: the status run has a refresh to write back.
+        let a = std::fs::File::options().write(true).open(dir.join("a.txt")).unwrap();
+        a.set_modified(tick - std::time::Duration::from_secs(1)).unwrap();
+        let (after, _) = gix_status(&repo, &IgnoredNames::default()).unwrap();
+        assert_eq!(after.get("b.txt").and_then(|e| e.staged), Some(ChangeKind::Added), "{:?}", after.keys());
+        let staged = Command::new("git").current_dir(dir).args(["diff", "--cached", "--name-only"]).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&staged.stdout), "b.txt\n");
+    }
+
+    /// A `git add` that ends between the check that the index is still the one read and the
+    /// write-back is not undone: it cannot take `index.lock` while the status run holds it.
+    #[test]
+    fn a_git_add_after_the_check_is_not_undone_by_the_write_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        git(dir, &["init", "-q"]);
+        git(dir, &["config", "user.name", "Test User"]);
+        git(dir, &["config", "user.email", "test@example.com"]);
+        git(dir, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+        commit_all(dir, "base");
+        std::fs::write(dir.join("b.txt"), "b\n").unwrap();
+        // New stat data for an unchanged file: the status run has a refresh to write back.
+        let a = std::fs::File::options().write(true).open(dir.join("a.txt")).unwrap();
+        a.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(10)).unwrap();
+
+        let repo = Repo::discover(dir).unwrap().expect("repository found");
+        let added = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let result = added.clone();
+        let root = dir.to_path_buf();
+        BETWEEN_CHECK_AND_WRITE.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                let out = Command::new("git").current_dir(&root).args(["add", "b.txt"]).output().unwrap();
+                *result.lock().unwrap() = Some(out.status.success());
+            }));
+        });
+        gix_status(&repo, &IgnoredNames::default()).unwrap();
+        let added = added.lock().unwrap().expect("the status run had a refresh to write back");
+        let staged = Command::new("git").current_dir(dir).args(["diff", "--cached", "--name-only"]).output().unwrap();
+        let staged = String::from_utf8_lossy(&staged.stdout);
+        assert!(!added || staged == "b.txt\n", "git add succeeded, but the index has staged {staged:?}");
+        assert!(!added, "git add took index.lock while the status run was writing the index");
+        // The refresh was written: git finds no stale stat data without refreshing itself.
+        let dirty = Command::new("git").current_dir(dir).args(["diff-files", "--name-only"]).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&dirty.stdout), "");
+    }
+
+    /// With `index.skipHash` the index has no checksum to show that it is still the one read.
+    #[test]
+    fn an_index_without_a_checksum_is_not_written_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        git(dir, &["init", "-q"]);
+        git(dir, &["config", "user.name", "Test User"]);
+        git(dir, &["config", "user.email", "test@example.com"]);
+        git(dir, &["config", "commit.gpgsign", "false"]);
+        git(dir, &["config", "index.skipHash", "true"]);
+        std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+        commit_all(dir, "base");
+        let a = std::fs::File::options().write(true).open(dir.join("a.txt")).unwrap();
+        a.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(10)).unwrap();
+        let index = dir.join(".git/index");
+        let before = std::fs::read(&index).unwrap();
+
+        let repo = Repo::discover(dir).unwrap().expect("repository found");
+        let (entries, _) = gix_status(&repo, &IgnoredNames::default()).unwrap();
+        assert!(entries.is_empty(), "{:?}", entries.keys());
+        assert_eq!(std::fs::read(&index).unwrap(), before, "the index was written back");
     }
 
     /// #4792: the dirty-scope `git status` must not rewrite the index after refreshing stale

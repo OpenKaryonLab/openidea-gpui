@@ -1186,13 +1186,14 @@ echo "$started"
 # Older devices end adb shell with 0 whatever the command did: their diagnostics start a line.
 if printf '%s\n' "$started" | grep -q -e '^Error' -e '^\*\* No activities found'; then exit 1; fi
 touch "$state.launched"
-# The process the activity runs in: `android:process` can name another one than the package.
+# The process the activity runs in: `android:process` can name another one than the package, private to it
+# (`<package>:name`) or global (`com.example.remote`). Without a process name from the device, the package's.
 process=
 case $component in */*)
   process=$("$adb" shell cmd package resolve-activity -n "$(quote "$component")" 2>/dev/null | tr -d '\r' \
     | sed -n 's/^ *processName=\([^ ]*\).*/\1/p' | head -n 1) ;;
 esac
-case $process in "$package"|"$package":*) ;; *) process=$package ;; esac
+case $process in ""|[!A-Za-z]*|*[!A-Za-z0-9_.:]*|*:*:*|*:|*.) process=$package ;; esac
 if [ "$debug" = true ]; then
   # pidof can return several PIDs, including ones that have not yet registered with JDWP.
   debug_pid() {
@@ -1318,13 +1319,18 @@ pub fn finds_sh(config: &RunConfig, root: &std::path::Path) -> bool {
 
 /// The Stop of an Android run as one command line for the platform shell; none for an invalid application ID.
 fn android_stop(package: &str) -> Option<String> {
+    android_stop_with(&adb(), package, cfg!(windows))
+}
+
+fn android_stop_with(adb: &str, package: &str, windows: bool) -> Option<String> {
     if !valid_application_id(package) {
         return None;
     }
-    if cfg!(windows) {
-        return Some(join_args(&[adb(), "shell".into(), "am".into(), "force-stop".into(), package.to_owned()]));
+    if windows {
+        // cmd takes `\` as it is: only the path is quoted (an application ID has nothing to quote).
+        return Some(format!("\"{adb}\" shell am force-stop {package}"));
     }
-    let words = ["sh", "-c", ANDROID_STOP_SCRIPT, "android-stop", &adb(), package];
+    let words = ["sh", "-c", ANDROID_STOP_SCRIPT, "android-stop", adb, package];
     Some(words.iter().map(|w| sh_quote(w)).collect::<Vec<_>>().join(" "))
 }
 
@@ -1449,6 +1455,11 @@ pub fn cc_output(file: &str) -> String {
 
 /// The shell line that compiles a C/C++ Single File configuration: its before launch step.
 pub fn cc_build_line(q: &Params) -> String {
+    cc_line(q, cfg!(windows))
+}
+
+/// `sh` runs the line, or `cmd` on Windows, whose `mkdir` has no `-p` and fails on a folder that exists.
+fn cc_line(q: &Params, windows: bool) -> String {
     let file = p(q, "file").trim();
     let compiler = match p(q, "compiler").trim() {
         "" if file.ends_with(".c") => "cc",
@@ -1462,7 +1473,61 @@ pub fn cc_build_line(q: &Params) -> String {
         vec!["-o".to_owned(), cc_output(file), file.to_owned()],
     ]
     .concat();
+    if windows {
+        let (compiler, args) = words.split_first().expect("the compiler");
+        let words: Vec<String> = std::iter::once(cmd_path(compiler)).chain(args.iter().map(|w| cmd_arg(w))).collect();
+        return format!("(if not exist {0} mkdir {0}) && {1}", cmd_path(&dir), words.join(" "));
+    }
     format!("mkdir -p {} && {}", join_args(&[dir]), join_args(&words))
+}
+
+/// The compile step a C/C++ Single File configuration runs for its saved `target`. On Windows a step saved before
+/// the step was a cmd line is the `sh` one, whose `mkdir -p` cmd cannot run: the current line runs in its place.
+pub fn cc_step(q: &Params, target: &str) -> String {
+    cc_step_for(q, target, cfg!(windows))
+}
+
+fn cc_step_for(q: &Params, target: &str, windows: bool) -> String {
+    if windows && target == cc_line(q, false) { cc_line(q, true) } else { target.to_owned() }
+}
+
+/// A path as cmd reads a command name or a builtin's argument: quoted when it has a blank or a character of cmd's own.
+/// A Windows path has no quote in it.
+fn cmd_path(w: &str) -> String {
+    let plain = !w.is_empty() && !w.contains(|c: char| c.is_whitespace() || "\"&|<>^()%!,;=".contains(c));
+    if plain { w.to_owned() } else { format!("\"{w}\"") }
+}
+
+/// An argument of a program cmd starts: quoted as the program's C runtime reads it back (the backslashes before a
+/// quote and at the end of the word doubled), then with cmd's own characters escaped, so that cmd hands it on as it
+/// is and no `&`, `|` or `>` in it starts another command.
+fn cmd_arg(w: &str) -> String {
+    let quoted = if !w.is_empty() && !w.contains(|c: char| c.is_whitespace() || c == '"') {
+        w.to_owned()
+    } else {
+        let mut out = String::from('"');
+        let mut slashes = 0;
+        for c in w.chars() {
+            if c == '\\' {
+                slashes += 1;
+                continue;
+            }
+            out.extend(std::iter::repeat_n('\\', if c == '"' { 2 * slashes + 1 } else { slashes }));
+            out.push(c);
+            slashes = 0;
+        }
+        out.extend(std::iter::repeat_n('\\', 2 * slashes));
+        out.push('"');
+        out
+    };
+    let mut out = String::with_capacity(quoted.len());
+    for c in quoted.chars() {
+        if "()%!^\"<>&|".contains(c) {
+            out.push('^');
+        }
+        out.push(c);
+    }
+    out
 }
 
 static CC: Type = Type {
@@ -1698,8 +1763,10 @@ impl Type {
         if self.id == "cc" {
             // The compile step follows the file, compiler and flags.
             let old = cc_build_line(&config.extras.params);
+            // A Windows configuration saved before its line was cmd's has the `sh` one.
+            let saved = cc_line(&config.extras.params, false);
             let steps = &mut config.extras.before_launch;
-            steps.retain(|t| !(t.kind == "command" && t.target == old));
+            steps.retain(|t| !(t.kind == "command" && (t.target == old || t.target == saved)));
             let build =
                 ide_run::BeforeLaunchTask { kind: "command".into(), target: cc_build_line(&params), project_dir: None };
             steps.insert(0, build);
@@ -1881,8 +1948,9 @@ mod tests {
         assert!(cc.command.ends_with(&format!("hello-{}", cc.command.rsplit('-').next().unwrap())));
         let step = &cc.extras.before_launch[0];
         assert_eq!(step.kind, "command");
+        let mkdir = if cfg!(windows) { "(if not exist " } else { "mkdir -p " };
         assert!(
-            step.target.starts_with("mkdir -p ")
+            step.target.starts_with(mkdir)
                 && step.target.ends_with(&format!("gcc -g -O1 -o {} /p/hello.c", cc.command)),
             "{}",
             step.target
@@ -1890,9 +1958,100 @@ mod tests {
         assert_eq!(CC.form_params(&cc).unwrap(), q);
         let mut faster = q;
         faster.insert("flags".into(), "-O2".into());
-        let cc = CC.apply(cc, faster);
+        let mut saved = cc.clone();
+        saved.extras.before_launch[0].target = cc_line(&saved.extras.params, false);
+        let cc = CC.apply(cc, faster.clone());
         assert_eq!(cc.extras.before_launch.len(), 1, "the compile step was replaced");
         assert!(cc.extras.before_launch[0].target.contains("-O2"));
+        assert_eq!(CC.apply(saved, faster).extras.before_launch, cc.extras.before_launch, "a step saved as sh's");
+    }
+
+    #[test]
+    fn the_cc_compile_step_is_a_cmd_line_on_windows() {
+        let file = r"C:\my src\hello.c";
+        let q: Params = [("file", file), ("compiler", "gcc"), ("flags", "-O1")]
+            .iter()
+            .map(|(k, v)| ((*k).into(), (*v).into()))
+            .collect();
+        let line = cc_line(&q, true);
+        assert!(line.starts_with("(if not exist ") && !line.contains("mkdir -p"), "{line}");
+        assert!(line.contains(") && gcc -g -O1 -o ") && line.ends_with(&format!(" ^\"{file}^\"")), "{line}");
+        // A configuration saved with the sh line runs the cmd one, on Windows only; another command stays as it is.
+        assert_eq!(cc_step_for(&q, &cc_line(&q, false), true), line);
+        assert_eq!(cc_step_for(&q, &cc_line(&q, false), false), cc_line(&q, false));
+        assert_eq!(cc_step_for(&q, "make hello", true), "make hello");
+    }
+
+    /// What cmd and then the program's C runtime make of the arguments of a line: the words cmd_arg quoted come
+    /// back as they were, and nothing in them ends the command.
+    #[test]
+    fn cmd_arguments_reach_the_program_as_they_were() {
+        fn after_cmd(line: &str) -> String {
+            let mut out = String::new();
+            let mut chars = line.chars();
+            while let Some(c) = chars.next() {
+                match c {
+                    '^' => out.extend(chars.next()),
+                    '&' | '|' | '<' | '>' | '"' => panic!("cmd reads {c:?} as its own in {line}"),
+                    c => out.push(c),
+                }
+            }
+            out
+        }
+        fn crt_words(line: &str) -> Vec<String> {
+            let (mut words, mut word, mut quoted, mut started, mut slashes) =
+                (Vec::new(), String::new(), false, false, 0);
+            for c in line.chars() {
+                match c {
+                    '\\' => {
+                        slashes += 1;
+                        started = true;
+                        continue;
+                    }
+                    '"' => {
+                        word.extend(std::iter::repeat_n('\\', slashes / 2));
+                        if slashes % 2 == 1 {
+                            word.push('"');
+                        } else {
+                            quoted = !quoted;
+                        }
+                        started = true;
+                    }
+                    c if c.is_whitespace() && !quoted => {
+                        word.extend(std::iter::repeat_n('\\', slashes));
+                        if started {
+                            words.push(std::mem::take(&mut word));
+                        }
+                        started = false;
+                    }
+                    c => {
+                        word.extend(std::iter::repeat_n('\\', slashes));
+                        word.push(c);
+                        started = true;
+                    }
+                }
+                slashes = 0;
+            }
+            word.extend(std::iter::repeat_n('\\', slashes));
+            if started {
+                words.push(word);
+            }
+            words
+        }
+        let words = [
+            r"-IC:\my inc\",
+            r"-IC:\inc\",
+            r#"-DNAME="a&b""#,
+            r#"-DQ=\"x\" & echo hacked"#,
+            "a|b>c<d",
+            "50%",
+            "(x)^",
+            "",
+            "plain",
+        ];
+        let line = words.iter().map(|w| cmd_arg(w)).collect::<Vec<_>>().join(" ");
+        assert_eq!(crt_words(&after_cmd(&line)), words, "{line}");
+        assert_eq!(cmd_arg(r"-IC:\my inc\"), r#"^"-IC:\my inc\\^""#);
     }
 
     #[test]
@@ -2295,7 +2454,18 @@ esac
         q.insert("activity".into(), ".Outer$Inner".into());
         assert_eq!(android_errors(&q), [("package", "Not a valid application ID")]);
         assert_eq!(android_stop("com.example;reboot"), None);
+        assert_eq!(android_stop_with("adb", "com.example;reboot", true), None);
         assert!(valid_application_id("com.example.app_2") && !valid_application_id("app") && !valid_activity("a b"));
+    }
+
+    /// cmd runs the Stop on Windows: `\` stays single, as the path is written there.
+    #[test]
+    fn the_windows_android_stop_is_a_cmd_line_with_the_path_as_written() {
+        let adb = r"C:\Users\me\AppData\Local\Android\Sdk\platform-tools\adb.exe";
+        assert_eq!(
+            android_stop_with(adb, "com.example.app", true).unwrap(),
+            format!("\"{adb}\" shell am force-stop com.example.app")
+        );
     }
 
     #[test]
@@ -2378,6 +2548,56 @@ esac
         let calls = device.calls();
         assert!(calls.contains(&"shell am force-stop 'com.example.app'".to_owned()), "{calls:#?}");
         assert!(calls.contains(&"forward --remove tcp:45123".to_owned()), "{calls:#?}");
+    }
+
+    #[test]
+    fn debug_forwards_an_activity_in_a_process_with_a_global_name() {
+        let device = Device::new();
+        device.apk("app-debug.apk", 0);
+        device.write("resolved", "  name=.MainActivity\n  processName=com.example.remote\n");
+        device.write("process", "com.example.remote");
+        device.write("running", "");
+        let mut child = device.run("default", "", "true").stdout(Stdio::piped()).spawn().unwrap();
+        let mut out = BufReader::new(child.stdout.take().unwrap()).lines();
+        let announced =
+            out.by_ref().map_while(Result::ok).any(|l| l == "Listening for transport dt_socket at address: 45123");
+        assert!(announced, "{:#?}", device.calls());
+        std::fs::remove_file(device.path("running")).unwrap();
+        assert!(child.wait().unwrap().success());
+        let calls = device.calls();
+        assert!(calls.contains(&"shell pidof 'com.example.remote'".to_owned()), "{calls:#?}");
+        assert!(calls.contains(&"forward tcp:0 jdwp:4242".to_owned()), "{calls:#?}");
+    }
+
+    #[test]
+    fn a_process_name_the_device_cannot_give_falls_back_to_the_package() {
+        let answers = [
+            None,
+            Some("/system/bin/sh: cmd: not found\n"),
+            Some("  processName=\n"),
+            Some("  processName=:ui\n"),
+            Some("  processName=com.example.app:\n"),
+            Some("  processName=1st.process\n"),
+            Some("  processName=com.example;reboot\n"),
+            Some("  processName=$(reboot)\n"),
+        ];
+        let runs: Vec<_> = answers
+            .iter()
+            .map(|answer| {
+                let device = Device::new();
+                device.apk("app-debug.apk", 0);
+                if let Some(answer) = answer {
+                    device.write("resolved", answer);
+                }
+                let child = device.run("default", "", "false").stdout(Stdio::null()).spawn().unwrap();
+                (device, child)
+            })
+            .collect();
+        for ((device, mut child), answer) in runs.into_iter().zip(answers) {
+            assert!(child.wait().unwrap().success(), "{answer:?}");
+            let watched: Vec<_> = device.calls().into_iter().filter(|c| c.starts_with("shell pidof ")).collect();
+            assert_eq!(watched, ["shell pidof 'com.example.app'"], "{answer:?}");
+        }
     }
 
     #[test]

@@ -171,6 +171,7 @@ fn private_dir() -> std::io::Result<PathBuf> {
     loop {
         let id = std::collections::hash_map::RandomState::new().build_hasher().finish();
         let dir = std::env::temp_dir().join(format!("golangci-lint-{id:016x}"));
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);

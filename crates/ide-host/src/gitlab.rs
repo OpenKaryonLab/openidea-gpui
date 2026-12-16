@@ -623,6 +623,7 @@ pub async fn share(
     let prepared = project.clone();
     let check = remote.clone();
     let existing = crate::ops::blocking(move || {
+        prepared.refresh_git_repositories();
         let existing = prepared.repos().primary().cloned();
         if let Some(repo) = &existing {
             let (repo_root, project_root) =
@@ -1320,7 +1321,8 @@ B/IH5NMS4kiErbD5AiEA4Wk0F+vxMVJd7sengAP1g8tF/qxaLfK1xNwN8AVElc8=
         assert!(err.message.contains("outside the server"), "{}", err.message);
         assert!(!dest.exists());
         clone_from(&host, "a", &url, dest.clone(), CancellationToken::new(), |_| {}).await.unwrap();
-        assert_eq!(std::fs::read_to_string(dest.join("README.md")).unwrap(), "hello\n");
+        // As checked out: Git for Windows converts line endings by default.
+        assert_eq!(std::fs::read_to_string(dest.join("README.md")).unwrap().replace("\r\n", "\n"), "hello\n");
         let config = std::fs::read_to_string(dest.join(".git/config")).unwrap();
         assert!(!config.contains("glpat-clone-secret") && !config.contains("extraHeader"), "{config}");
 
@@ -1777,6 +1779,76 @@ print(answer)
         host.open_project("main", &parent).unwrap();
         let err = share(&host, "main", request, CancellationToken::new(), |_| {}).await.unwrap_err();
         assert!(err.message.contains("contains the repository"), "{}", err.message);
+    }
+
+    /// Asked by the open's background scan right after it has looked for the Git repositories.
+    struct ScanDone(std::sync::Arc<tokio::sync::Notify>);
+
+    impl ide_vcs::BackendProvider for ScanDone {
+        fn discover(&self, _: &Path) -> IdeResult<Option<std::sync::Arc<dyn ide_vcs::Backend>>> {
+            self.0.notify_one();
+            Ok(None)
+        }
+    }
+
+    #[tokio::test]
+    async fn share_refuses_a_folder_inside_a_repository_made_after_the_open() {
+        use_memory_store();
+        let dir = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(dir.path()).unwrap();
+        let scanned = std::sync::Arc::new(tokio::sync::Notify::new());
+        let host = Host::new(crate::HostConfig::for_test(&base))
+            .with_vcs_provider(std::sync::Arc::new(ScanDone(scanned.clone())));
+        let git = |cwd: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git").args(args).current_dir(cwd).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        };
+        let parent = base.join("parent");
+        let sub = parent.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("a.txt"), "a\n").unwrap();
+        host.trust.inherit(&sub).unwrap();
+        host.open_project("main", &sub).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(60), scanned.notified()).await.expect("the open's scan");
+        // Above the project, where no watcher looks.
+        git(&parent, &["init", "-q", "-b", "main"]);
+        git(&parent, &["config", "user.name", "T"]);
+        git(&parent, &["config", "user.email", "t@example.com"]);
+
+        let s = MockServer::start().await;
+        let created = format!(
+            r#"{{"id":9,"name":"demo","path_with_namespace":"alice/demo","web_url":"{0}/alice/demo","http_url_to_repo":"{0}/alice/demo.git","default_branch":"main"}}"#,
+            s.url
+        );
+        s.on("POST", "/api/v4/projects", 201, &created);
+        let account = Account {
+            id: "a".into(),
+            server: s.url.clone(),
+            username: "alice".into(),
+            name: String::new(),
+            avatar_url: None,
+            auth: AuthMethod::Token,
+            scopes: vec!["api".into()],
+            ca_pem: None,
+            oauth_app_id: None,
+        };
+        host.gitlab.save(account, &Credential::Token { token: "t".into() }).unwrap();
+        let request = ShareRequest {
+            account: "a".into(),
+            name: "demo".into(),
+            visibility: "private".into(),
+            remote: "origin".into(),
+            ..Default::default()
+        };
+        let shared =
+            share(&host, "main", request, CancellationToken::new(), |_| {}).await.map(|p| p.path_with_namespace);
+        let created = s.requests_to("POST", "/api/v4/projects").len();
+        let initialized = sub.join(".git").exists();
+        assert!(
+            matches!(&shared, Err(e) if e.message.contains("inside the repository")),
+            "{shared:?}, projects created: {created}, the folder made a repository: {initialized}"
+        );
+        assert_eq!((created, initialized), (0, false));
     }
 
     #[test]

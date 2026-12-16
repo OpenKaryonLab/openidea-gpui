@@ -826,7 +826,7 @@ impl Documents {
                 state.encoding = before.encoding.clone();
                 state.encoding_chosen = before.encoding_chosen;
                 state.has_bom = before.has_bom;
-                state.doc.set_line_ending(before.doc.line_ending());
+                state.doc.take_line_breaks(&before.doc);
                 let (mtime, len) =
                     fs::metadata(&state.path).map(|m| (ide_vfs::mtime_ms(&m), m.len())).unwrap_or_default();
                 let disk_failed =
@@ -882,6 +882,7 @@ impl Documents {
                 };
                 state.native_to_ascii = native_to_ascii;
                 self.replace_locked(id, state, &loaded.text)?;
+                state.reread(&loaded.text, false);
                 state.encoding = loaded.encoding;
                 state.has_bom = loaded.has_bom;
                 state.synced(loaded.mtime_ms, loaded.source_bytes);

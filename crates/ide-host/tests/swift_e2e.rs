@@ -13,6 +13,36 @@ fn has_swift() -> bool {
     ide_core::process::find_executable("swift", &ide_core::tool_path::search_path()).is_some()
 }
 
+/// What `swift --version` prints for the `swift` the tests find.
+fn swift_version() -> String {
+    let swift = ide_core::process::find_executable("swift", &ide_core::tool_path::search_path()).unwrap();
+    let out = std::process::Command::new(swift).arg("--version").output().unwrap();
+    format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)).trim().to_owned()
+}
+
+/// Whether the toolchain `swift --version` describes is one whose sourcekit-lsp never offers Expand Macro on
+/// `#expect`, because its sourcekitd cannot inline that macro: Xcode 16.4's, Apple Swift 6.1.2. Other toolchains,
+/// the open-source one of the same version included, are not known to lack it.
+fn lacks_expand_macro_on_expect(version: &str) -> bool {
+    version.split_once("Apple Swift version ").and_then(|(_, rest)| rest.split_whitespace().next()) == Some("6.1.2")
+}
+
+#[test]
+fn only_xcode_16_4s_toolchain_is_known_to_lack_expand_macro() {
+    assert!(lacks_expand_macro_on_expect(
+        "swift-driver version: 1.120.5 Apple Swift version 6.1.2 (swiftlang-6.1.2.1.2 clang-1700.0.13.5)\n\
+         Target: arm64-apple-macosx15.0"
+    ));
+    for other in [
+        "swift-driver version: 1.120.5 Apple Swift version 6.1 (swiftlang-6.1.0.110.21 clang-1700.0.13.3)",
+        "swift-driver version: 1.127.14.1 Apple Swift version 6.2 (swiftlang-6.2.0.19.9 clang-1700.3.19.1)",
+        "Apple Swift version 6.1.20 (swiftlang-6.1.20.0.1)",
+        "Swift version 6.1.2 (swift-6.1.2-RELEASE)\nTarget: x86_64-unknown-linux-gnu",
+    ] {
+        assert!(!lacks_expand_macro_on_expect(other), "{other}");
+    }
+}
+
 fn copy_dir(from: &Path, to: &Path) {
     fs::create_dir_all(to).unwrap();
     for entry in fs::read_dir(from).unwrap() {
@@ -125,14 +155,53 @@ async fn expand_macro_shows_the_expansion() {
     let at = ide_core::Pos::new(line, col);
     let range = ide_core::Range { start: at, end: at };
 
-    // The first answers come before the package is loaded and the macro plugin is known.
+    // The first answers come before the package is loaded and the macro plugin is known. sourcekit-lsp offers
+    // Expand Macro where sourcekitd can inline the macro, which Xcode 16.4's cannot for `#expect`: there, once a
+    // hover on `total` shows the package loaded, a minute of answers without the action skips the test, and so
+    // does the end of the wait (the hover, inside `#expect` too, may never answer there). Every other toolchain
+    // has to offer it.
+    let version = swift_version();
+    let known_without = lacks_expand_macro_on_expect(&version);
+    let total_at = ide_core::Pos::new(line, col + "expect(".len() as u32);
     let end = std::time::Instant::now() + std::time::Duration::from_secs(300);
+    let mut loaded: Option<std::time::Instant> = None;
+    // Whether code actions were answered once the package was loaded, not only refused.
+    let mut answered = false;
+    let mut offered = std::collections::BTreeSet::new();
+    let mut last_error: Option<String> = None;
     let action = loop {
-        let actions = ops::lsp::lsp_code_actions(&host, "main", doc, range, Vec::new()).await.unwrap_or_default();
-        if let Some(a) = actions.into_iter().find(|a| a.title == "Expand Macro") {
-            break a;
+        match ops::lsp::lsp_code_actions(&host, "main", doc, range, Vec::new()).await {
+            Ok(actions) => {
+                answered |= loaded.is_some();
+                offered.extend(actions.iter().map(|a| a.title.clone()));
+                if let Some(a) = actions.into_iter().find(|a| a.title == "Expand Macro") {
+                    break a;
+                }
+            }
+            Err(e) => last_error = Some(e.message),
         }
-        assert!(std::time::Instant::now() < end, "no Expand Macro action");
+        if loaded.is_none()
+            && let Ok(Some(hover)) = ops::lsp::lsp_hover(&host, "main", RequestId::next(), doc, total_at).await
+            && hover.contents.value.contains("func total")
+        {
+            loaded = Some(std::time::Instant::now());
+        }
+        let waited = answered && loaded.is_some_and(|at| at.elapsed() > std::time::Duration::from_secs(60));
+        if known_without && (waited || std::time::Instant::now() >= end) {
+            eprintln!(
+                "skipped: {version:?}: sourcekit-lsp offers no Expand Macro on #expect, package loaded: {}, \
+                 actions: {offered:?}, last code-action error: {last_error:?}",
+                loaded.is_some()
+            );
+            host.shutdown().await;
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < end,
+            "{version:?}: no Expand Macro action, package loaded: {}, actions: {offered:?}, last code-action error: \
+             {last_error:?}",
+            loaded.is_some()
+        );
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     };
     ops::lsp::lsp_execute_code_action(&host, "main", RequestId::next(), doc, action, Vec::new()).await.unwrap();

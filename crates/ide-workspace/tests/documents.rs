@@ -2298,6 +2298,9 @@ fn save_copy_writes_like_save_and_refuses_a_target_open_elsewhere() {
 #[test]
 fn a_missing_file_opens_empty_in_conflict_and_only_an_explicit_save_writes_it() {
     let f = fixture();
+    let mut defaults = f.docs.file_defaults();
+    defaults.line_ending = LineEnding::Lf;
+    f.docs.set_file_defaults(defaults);
     let path = f.root.join("gone/lib.rs");
     let info = f.docs.open_missing(&path, None).unwrap();
     assert_eq!((info.text.as_str(), info.language.as_str(), info.dirty), ("", "rust", false));
@@ -2341,4 +2344,250 @@ fn a_recovered_file_comes_back_with_its_permissions_or_owner_only() {
         assert_eq!(fs::read_to_string(&path).unwrap(), "TOKEN=x\n");
         assert_eq!(mode(&path), want, "{name}");
     }
+}
+
+/// Excel's CSV: CRLF between records, a bare LF inside a quoted cell.
+const EXCEL_CSV: &str = "id,note\r\n1,\"first\nsecond\"\r\n2,plain\r\n";
+
+/// Opens `text` as `name`, applies each `(find, replace)` as one edit of the first match, saves and
+/// returns the bytes on disk.
+fn edit_and_save(name: &str, text: &str, edits: &[(&str, &str)]) -> String {
+    let f = fixture();
+    let path = f.root.join(name);
+    fs::write(&path, text).unwrap();
+    let id = f.docs.open(&path).unwrap().id;
+    for (find, replace) in edits {
+        let now = f.docs.snapshot(id).unwrap();
+        let at = now.text.find(find).unwrap_or_else(|| panic!("{find:?} in {:?}", now.text));
+        let (from, to) = (now.text[..at].encode_utf16().count(), now.text[..at + find.len()].encode_utf16().count());
+        f.docs.edit(id, now.version, change(from as u32, to as u32, replace)).unwrap();
+    }
+    f.docs.save(id).unwrap();
+    fs::read_to_string(&path).unwrap()
+}
+
+/// Replaces the whole text as the Data view of a CSV file does: one change from the start to the end.
+fn replace_whole_and_save(name: &str, text: &str, edit: impl Fn(&str) -> String) -> String {
+    let f = fixture();
+    let path = f.root.join(name);
+    fs::write(&path, text).unwrap();
+    let info = f.docs.open(&path).unwrap();
+    let len = info.text.encode_utf16().count() as u32;
+    f.docs.edit(info.id, info.version, change(0, len, &edit(&info.text))).unwrap();
+    f.docs.save(info.id).unwrap();
+    fs::read_to_string(&path).unwrap()
+}
+
+#[test]
+fn saving_a_csv_keeps_the_line_break_inside_a_cell() {
+    assert_eq!(
+        edit_and_save("text.csv", EXCEL_CSV, &[("2,plain", "3,plain")]),
+        "id,note\r\n1,\"first\nsecond\"\r\n3,plain\r\n",
+        "an edit in another record"
+    );
+    assert_eq!(
+        edit_and_save("same-line.csv", EXCEL_CSV, &[("1,\"first", "7,\"first")]),
+        "id,note\r\n7,\"first\nsecond\"\r\n2,plain\r\n",
+        "an edit on the line the cell's break ends"
+    );
+    assert_eq!(
+        edit_and_save("in-cell.csv", EXCEL_CSV, &[("second", "2nd")]),
+        "id,note\r\n1,\"first\n2nd\"\r\n2,plain\r\n",
+        "an edit in the cell after its break"
+    );
+    assert_eq!(
+        edit_and_save("new-record.csv", EXCEL_CSV, &[("2,plain\n", "2,plain\n3,new\n")]),
+        "id,note\r\n1,\"first\nsecond\"\r\n2,plain\r\n3,new\r\n",
+        "a new record ends like the others"
+    );
+    assert_eq!(
+        replace_whole_and_save("data.csv", EXCEL_CSV, |t| t.replace("plain", "edited")),
+        "id,note\r\n1,\"first\nsecond\"\r\n2,edited\r\n",
+        "a cell edited in the Data view, which replaces the whole text"
+    );
+    assert_eq!(
+        replace_whole_and_save("moved.csv", EXCEL_CSV, |_| "note,id\n\"first\nsecond\",1\nplain,2\n".into()),
+        "note,id\r\n\"first\nsecond\",1\r\nplain,2\r\n",
+        "a column moved in the Data view"
+    );
+}
+
+#[test]
+fn saving_a_mostly_lf_file_keeps_its_crlf_lines() {
+    let text = "a\nb\r\nc\nd\n";
+    assert_eq!(edit_and_save("mostly-lf.txt", text, &[("c", "C"), ("d\n", "d\ne\n")]), "a\nb\r\nC\nd\ne\n");
+    assert_eq!(edit_and_save("crlf-line.txt", text, &[("b", "B")]), "a\nB\r\nc\nd\n");
+}
+
+#[test]
+fn saving_a_tsv_keeps_its_line_breaks() {
+    let text = "id\tnote\r\n1\t\"first\nsecond\"\r\n2\t\r\n";
+    assert_eq!(edit_and_save("a.tsv", text, &[("2\t", "2\tx")]), "id\tnote\r\n1\t\"first\nsecond\"\r\n2\tx\r\n");
+    assert_eq!(
+        replace_whole_and_save("b.tsv", text, |t| t.replace("2\t", "3\t")),
+        "id\tnote\r\n1\t\"first\nsecond\"\r\n3\t\r\n"
+    );
+}
+
+#[test]
+fn undoing_an_edit_brings_back_the_line_breaks_it_removed() {
+    let f = fixture();
+    let path = f.root.join("undo.csv");
+    fs::write(&path, EXCEL_CSV).unwrap();
+    let info = f.docs.open(&path).unwrap();
+    let record = "1,\"first\nsecond\"\n";
+    let at = info.text.find(record).unwrap() as u32;
+    let v = f.docs.edit(info.id, 0, change(at, at + record.len() as u32, "")).unwrap();
+    // The editor's undo inserts the text again, with `\n` as every break.
+    let v = f.docs.edit(info.id, v, change(at, at, record)).unwrap();
+    let end = f.docs.snapshot(info.id).unwrap().text.len() as u32;
+    f.docs.edit(info.id, v, change(end, end, "3,x\n")).unwrap();
+    f.docs.save(info.id).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), format!("{EXCEL_CSV}3,x\r\n"));
+}
+
+#[test]
+fn a_reloaded_file_keeps_its_new_line_breaks() {
+    let f = fixture();
+    let path = f.root.join("reload.csv");
+    fs::write(&path, EXCEL_CSV).unwrap();
+    let id = f.docs.open(&path).unwrap().id;
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    let external = "id,note\r\n1,\"first\r\nsecond\"\r\n2,\"plain\nagain\"\r\n";
+    fs::write(&path, external).unwrap();
+    f.docs.on_disk_changed(std::slice::from_ref(&path));
+    let now = f.docs.snapshot(id).unwrap();
+    assert_eq!(now.text, normalized(external));
+    let at = now.text.find("again").unwrap() as u32;
+    f.docs.edit(id, now.version, change(at, at + 5, "AGAIN")).unwrap();
+    f.docs.save(id).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "id,note\r\n1,\"first\r\nsecond\"\r\n2,\"plain\nAGAIN\"\r\n");
+}
+
+#[test]
+fn a_chosen_line_ending_applies_to_every_line() {
+    let f = fixture();
+    let path = f.root.join("chosen.csv");
+    fs::write(&path, EXCEL_CSV).unwrap();
+    let id = f.docs.open(&path).unwrap().id;
+    // The status bar shows CRLF, the most common ending; choosing it there converts the cell's LF too.
+    f.docs.set_line_ending(id, LineEnding::CrLf).unwrap();
+    f.docs.save(id).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), EXCEL_CSV.replace("first\n", "first\r\n"));
+
+    fs::write(f.root.join(".editorconfig"), "root = true\n[*.csv]\nend_of_line = lf\n").unwrap();
+    let path = f.root.join("configured.csv");
+    fs::write(&path, EXCEL_CSV).unwrap();
+    let id = f.docs.open(&path).unwrap().id;
+    f.docs.edit(id, 0, change(0, 2, "ID")).unwrap();
+    f.docs.save(id).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), normalized(&EXCEL_CSV.replace("id", "ID")));
+}
+
+#[test]
+fn rewriting_a_file_with_mixed_line_breaks_unchanged_is_no_disk_conflict() {
+    let f = fixture();
+    let path = f.root.join("touched.csv");
+    fs::write(&path, EXCEL_CSV).unwrap();
+    let id = f.docs.open(&path).unwrap().id;
+    f.docs.edit(id, 0, change(0, 0, "#")).unwrap();
+    rewrite_later(&path, EXCEL_CSV.as_bytes());
+    assert!(f.docs.autosave(id).unwrap(), "the same bytes again are no change by another program");
+    assert_eq!(fs::read_to_string(&path).unwrap(), format!("#{EXCEL_CSV}"));
+}
+
+#[test]
+fn loading_changes_from_disk_takes_the_files_line_ending() {
+    let f = fixture();
+    let path = f.root.join("converted.txt");
+    fs::write(&path, "a\nb\n").unwrap();
+    let id = f.docs.open(&path).unwrap().id;
+    f.docs.edit(id, 0, change(0, 0, "#")).unwrap();
+    // Another program converts the file to CRLF while the buffer has unsaved changes.
+    rewrite_later(&path, b"a\r\nb\r\n");
+    f.docs.on_disk_changed(std::slice::from_ref(&path));
+    f.docs.discard_and_reload(id).unwrap();
+    let now = f.docs.snapshot(id).unwrap();
+    f.docs.edit(id, now.version, change(4, 4, "c\n")).unwrap();
+    f.docs.save(id).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "a\r\nb\r\nc\r\n");
+}
+
+#[test]
+fn save_as_keeps_the_line_breaks_of_a_file_with_mixed_endings() {
+    let f = fixture();
+    let path = f.root.join("excel.csv");
+    fs::write(&path, EXCEL_CSV).unwrap();
+    let info = f.docs.open(&path).unwrap();
+    let copy = f.root.join("copy.csv");
+    f.docs.save_copy(info.id, &copy, &info.text).unwrap();
+    assert_eq!(fs::read_to_string(&copy).unwrap(), EXCEL_CSV);
+    // The editor's text may be ahead of the document's.
+    let edited = f.root.join("edited.csv");
+    f.docs.save_copy(info.id, &edited, &info.text.replace("2,plain", "3,plain")).unwrap();
+    assert_eq!(fs::read_to_string(&edited).unwrap(), EXCEL_CSV.replace("2,plain", "3,plain"));
+}
+
+fn normalized(text: &str) -> String {
+    text.replace("\r\n", "\n")
+}
+
+/// A project with `node_modules/lib` installed and the workspace package `packages/a` linked into `node_modules`.
+#[cfg(unix)]
+fn with_libraries(f: &Fixture) -> ide_workspace::LibraryRoots {
+    for dir in ["node_modules/lib", "node_modules/@mono", "packages/a"] {
+        fs::create_dir_all(f.root.join(dir)).unwrap();
+    }
+    fs::write(f.root.join("node_modules/lib/index.d.ts"), "export {};\n").unwrap();
+    fs::write(f.root.join("packages/a/index.ts"), "export const a = 1;\n").unwrap();
+    std::os::unix::fs::symlink("../../packages/a", f.root.join("node_modules/@mono/a")).unwrap();
+    ide_workspace::LibraryRoots::new(
+        std::slice::from_ref(&f.root),
+        [f.root.join("node_modules/lib"), f.root.join("node_modules/@mono/a")],
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn a_library_file_opens_read_only_and_a_linked_workspace_package_does_not() {
+    let f = fixture();
+    let libraries = with_libraries(&f);
+    assert!(f.docs.set_libraries(libraries).is_empty());
+
+    let lib = f.docs.open(&f.root.join("node_modules/lib/index.d.ts")).unwrap();
+    assert!(lib.read_only);
+    let refused = f.docs.edit(lib.id, lib.version, change(0, 0, "x")).unwrap_err();
+    assert_eq!(refused.kind, ErrorKind::PermissionDenied, "{refused:?}");
+
+    for path in ["node_modules/@mono/a/index.ts", "packages/a/index.ts"] {
+        let info = f.docs.open(&f.root.join(path)).unwrap();
+        assert!(!info.read_only, "{path}");
+        f.docs.edit(info.id, info.version, change(0, 0, "// ")).unwrap();
+        f.docs.save(info.id).unwrap();
+    }
+    assert_eq!(fs::read_to_string(f.root.join("packages/a/index.ts")).unwrap(), "// // export const a = 1;\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn open_documents_of_a_library_turn_read_only_unless_they_have_unsaved_changes() {
+    let f = fixture();
+    let libraries = with_libraries(&f);
+    fs::write(f.root.join("node_modules/lib/edited.d.ts"), "export {};\n").unwrap();
+    let clean = f.docs.open(&f.root.join("node_modules/lib/index.d.ts")).unwrap();
+    let edited = f.docs.open(&f.root.join("node_modules/lib/edited.d.ts")).unwrap();
+    let own = f.docs.open(&f.root.join("packages/a/index.ts")).unwrap();
+    assert!(!clean.read_only);
+    let version = f.docs.edit(edited.id, edited.version, change(0, 0, "x")).unwrap();
+
+    assert_eq!(f.docs.set_libraries(libraries.clone()), [clean.id]);
+    assert!(f.docs.edit(clean.id, clean.version, change(0, 0, "x")).is_err());
+    f.docs.edit(edited.id, version, change(0, 0, "y")).unwrap();
+    f.docs.edit(own.id, own.version, change(0, 0, "z")).unwrap();
+
+    // Made writable on purpose (the status bar's lock), it stays so when the libraries are read again.
+    let path = f.root.join("node_modules/lib/index.d.ts");
+    assert!(!f.docs.set_writable(&path, true).unwrap());
+    assert!(f.docs.set_libraries(libraries).is_empty());
+    f.docs.edit(clean.id, clean.version, change(0, 0, "x")).unwrap();
 }

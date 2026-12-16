@@ -153,6 +153,48 @@ fn typed_text_survives_the_end_of_the_process(first: &mut TestAppContext, second
     b.until("the recovery file to go", |r| r.files().is_empty());
 }
 
+/// A file that is one of the project's external libraries by the next start (installed meanwhile, or unlocked and
+/// typed into before): the recovered text is the only copy of those edits, so Restore opens it writable with them.
+#[gpui_kit::test]
+fn recovered_text_of_a_library_file_is_restored_into_a_writable_tab(
+    first: &mut TestAppContext,
+    second: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("project/node_modules/lib")).unwrap();
+    let files = [
+        ("package.json", "{}\n"),
+        ("node_modules/lib/index.d.ts", "export {};\n"),
+        ("node_modules/lib/other.d.ts", "export {};\n"),
+    ];
+    let mut a = rig(first, dir.path(), &files);
+    a.open("node_modules/lib/index.d.ts");
+    a.type_text("X");
+    a.until("the recovery file", |r| !r.files().is_empty());
+    a.crash();
+
+    std::fs::write(dir.path().join("project/package.json"), "{\"dependencies\":{\"lib\":\"1.0.0\"}}\n").unwrap();
+    let mut b = rig(second, dir.path(), &files);
+    let view = |r: &Rig, name: &str| {
+        let path = r.project.join(name);
+        r.ws.read_with(&r.cx, |w, cx| w.editors().read(cx).views().into_iter().find(|v| v.read(cx).path == path))
+    };
+    b.until("the question", |r| r.prompt().is_some());
+    // Another file of the package opens read-only once the libraries are known.
+    b.open("node_modules/lib/other.d.ts");
+    b.until("the libraries", |r| {
+        view(r, "node_modules/lib/other.d.ts").is_some_and(|v| v.read_with(&r.cx, |v, _| v.read_only))
+    });
+    b.answer("Restore");
+    b.until("the recovered text", |r| {
+        view(r, "node_modules/lib/index.d.ts")
+            .is_some_and(|v| v.read_with(&r.cx, |v, cx| v.text(cx) == "Xexport {};\n"))
+    });
+    let restored = view(&b, "node_modules/lib/index.d.ts").unwrap();
+    assert!(restored.read_with(&b.cx, |v, _| !v.read_only && v.is_dirty()));
+    assert_eq!(b.files().len(), 1, "the recovered text is kept until it is saved");
+}
+
 #[gpui_kit::test]
 fn saving_deletes_the_file(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -223,6 +265,9 @@ fn a_changed_disk_shows_the_conflict_bar(first: &mut TestAppContext, second: &mu
     assert_eq!(std::fs::read(b.project.join("a.txt")).unwrap(), b"changed\n");
 }
 
+/// A gone file's text as a save writes it: as a new file, with the system line separator.
+const WRITTEN_BACK: &[u8] = if cfg!(windows) { b"Xhello\r\n" } else { b"Xhello\n" };
+
 fn gone(first: &mut TestAppContext, second: &mut TestAppContext, dir: &Path) -> Rig {
     let mut a = typed(first, dir);
     a.crash();
@@ -257,7 +302,7 @@ fn a_gone_file_is_restored_into_a_tab_that_says_it_no_longer_exists(
     assert!(!b.project.join("a.txt").exists(), "nor does an automatic save");
     assert_eq!(b.files().len(), 1, "the text stays recoverable");
     b.cx.dispatch_action(Save);
-    b.until("the file", |r| std::fs::read(r.project.join("a.txt")).is_ok_and(|t| t == b"Xhello\n"));
+    b.until("the file", |r| std::fs::read(r.project.join("a.txt")).is_ok_and(|t| t == WRITTEN_BACK));
     b.until("the bar to go", |r| gone_view(r).read_with(&r.cx, |v, _| !v.gone));
     b.until("the recovery file to go", |r| r.files().is_empty());
 }
@@ -291,7 +336,7 @@ fn save_as_on_a_gone_file_writes_the_text_and_moves_the_tab(first: &mut TestAppC
     b.until("the new tab", |r| {
         r.ws.read_with(&r.cx, |w, cx| w.active_editor(cx)).is_some_and(|v| v.read_with(&r.cx, |v, _| v.path == target))
     });
-    assert_eq!(std::fs::read(&target).unwrap(), b"Xhello\n");
+    assert_eq!(std::fs::read(&target).unwrap(), WRITTEN_BACK);
     assert_eq!(b.tabs(), 1);
     assert!(!b.dirty());
     assert!(!b.project.join("a.txt").exists());

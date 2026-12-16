@@ -217,7 +217,7 @@ fn backspace_after_escape_or_a_caret_move_stays_closed(cx: &mut TestAppContext) 
 
 #[gpui_kit::test]
 fn documentation_stays_hidden_while_the_setting_is_off(cx: &mut TestAppContext) {
-    let (mut rig, _) = rig_fake(cx, &[("a.fk", b"")]);
+    let (mut rig, log) = rig_fake(cx, &[("a.fk", b"")]);
     let file = rig.project().join("a.fk");
     rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(file, None, window, cx)));
     let ws = rig.ws.clone();
@@ -232,11 +232,18 @@ fn documentation_stays_hidden_while_the_setting_is_off(cx: &mut TestAppContext) 
         s.read_with(cx, |s, _| s.completion_menu_state().items.len() == 2)
     });
     rig.cx.simulate_keystrokes("down");
+    // The server is another process: wait in real time for it to be asked, as the other tests wait for the docs.
+    let resolved = move || {
+        std::fs::read_to_string(&log).unwrap_or_default().lines().any(|l| l.starts_with("completionItem/resolve "))
+    };
+    rig.until("the resolve", move |cx| {
+        cx.executor().advance_clock(Duration::from_millis(30));
+        resolved()
+    });
     for _ in 0..20 {
         rig.cx.executor().advance_clock(Duration::from_millis(30));
         rig.cx.run_until_parked();
     }
-    assert!(rig.asked("completionItem/resolve") >= 1);
     assert!(!state.read_with(&rig.cx, |s, _| docs(s, 1)));
 }
 

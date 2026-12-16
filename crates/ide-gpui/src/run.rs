@@ -1274,7 +1274,10 @@ impl Run {
                 None => Err(format!("Configuration '{target}' no longer exists")),
             },
             "command" if target.trim().is_empty() => Err("No command".to_owned()),
-            "command" => Ok(step_config(&config, &target, &target, Vec::new(), config.cwd.clone())),
+            "command" => {
+                let line = if config.kind == "cc" { runtypes::cc_step(&config.extras.params, &target) } else { target };
+                Ok(step_config(&config, &line, &line, Vec::new(), config.cwd.clone()))
+            }
             kind @ ("maven" | "gradle") => {
                 let dir = task.project_dir.as_deref().filter(|d| !d.is_empty()).map(|d| root.join(d));
                 let dir = dir.unwrap_or(root.clone());

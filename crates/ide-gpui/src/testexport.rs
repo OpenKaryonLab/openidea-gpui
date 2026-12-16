@@ -296,7 +296,8 @@ mod tests {
         ]);
         let cwd = dir.path().to_string_lossy().into_owned();
         let x = xml(&r, &Info { name: "n", cwd: &cwd, date: "d".into() });
-        assert!(x.contains(&format!("locationUrl=\"file://{}:9\"", file.display())), "{x}");
+        let url = file.display().to_string().replace('\\', "/");
+        assert!(x.contains(&format!("locationUrl=\"file://{url}:9\"")), "{x}");
     }
 
     #[test]

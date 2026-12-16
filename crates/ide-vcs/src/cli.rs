@@ -381,7 +381,7 @@ pub(crate) fn run_raw_env(
     if !retryable_index_conflict(args, &first) {
         return Ok(first);
     }
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + INDEX_LOCK_WAIT;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -397,6 +397,9 @@ pub(crate) fn run_raw_env(
         }
     }
 }
+
+/// How long a write to the index waits for another process to release `index.lock`.
+pub(crate) const INDEX_LOCK_WAIT: Duration = Duration::from_secs(2);
 
 /// git reporting that it could not replace `.git/index`: on Windows the file cannot be
 /// renamed over while another process still has it open, which is no `index.lock` conflict.
@@ -1345,6 +1348,34 @@ mod index_lock_tests {
     }
 
     #[test]
+    fn staging_a_hunk_waits_until_index_lock_is_released() {
+        let dir = repo();
+        std::fs::write(dir.path().join("file"), "main\nmore\n").unwrap();
+        let patch = "diff --git a/file b/file\n--- a/file\n+++ b/file\n@@ -1,0 +2 @@\n+more\n";
+        let holder = hold_index_lock(dir.path(), Duration::from_millis(300), None);
+        let result = trusted(dir.path()).stage_patch(patch, &|_| Ok(encoding_rs::UTF_8));
+        holder.join().unwrap();
+        result.unwrap();
+        assert_eq!(run(dir.path(), &["show", ":file"], None).unwrap().stdout_str(), "main\nmore\n");
+        // `git apply --cached` itself does not run again after a lock conflict: the patch has no context to
+        // tell that the same change was staged meanwhile.
+        let args = ["apply", "--cached", "--unidiff-zero", "--whitespace=nowarn", "--recount", "-"];
+        let holder = hold_index_lock(dir.path(), Duration::from_millis(300), None);
+        let result = run(dir.path(), &args, Some(patch.as_bytes()));
+        holder.join().unwrap();
+        assert!(result.is_err());
+        let out = Output {
+            stdout: Vec::new(),
+            stderr: b"fatal: Unable to create '/repo/.git/index.lock': File exists.".to_vec(),
+            code: Some(128),
+        };
+        // Applying to the worktree may have changed files before the index lock failed.
+        for args in [&["apply", "--index", "-"][..], &["apply", "-"], &["apply", "--", "--cached"]] {
+            assert!(!retryable_index_conflict(args, &out), "{args:?}");
+        }
+    }
+
+    #[test]
     fn persistent_index_lock_returns_original_error_without_removing_lock() {
         let dir = repo();
         let lock = dir.path().join(".git/index.lock");
@@ -1437,6 +1468,111 @@ mod index_lock_tests {
         out.stdout.clear();
         out.code = Some(1);
         assert!(!retryable_index_conflict(&["reset"], &out));
+    }
+
+    fn trusted(dir: &Path) -> crate::Repo {
+        let repo = crate::Repo::discover(dir).unwrap().unwrap();
+        repo.set_execution_allowed(true);
+        repo
+    }
+
+    /// Holds `.git/index.lock` like a writer would, and after `after` releases it, having staged
+    /// `staged` as `file` meanwhile when given (a `git add` that ran while the IDE waited).
+    fn hold_index_lock(dir: &Path, after: Duration, staged: Option<&str>) -> std::thread::JoinHandle<()> {
+        let git_dir = dir.join(".git");
+        let next = git_dir.join("next-index");
+        if let Some(staged) = staged {
+            let blob = run(dir, &["hash-object", "-w", "--stdin"], Some(staged.as_bytes())).unwrap().stdout_str();
+            std::fs::copy(git_dir.join("index"), &next).unwrap();
+            let env = [("GIT_INDEX_FILE", next.as_os_str())];
+            run_env(dir, &["update-index", "--cacheinfo", "100644", blob.trim(), "file"], None, &env).unwrap();
+        }
+        let lock = git_dir.join("index.lock");
+        std::fs::write(&lock, "held").unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(after);
+            if next.exists() {
+                std::fs::rename(&next, &lock).unwrap();
+                std::fs::rename(&lock, git_dir.join("index")).unwrap();
+            } else {
+                std::fs::remove_file(lock).unwrap();
+            }
+        })
+    }
+
+    /// A `git` that takes `delay` seconds to start `apply`, as on a busy machine.
+    #[cfg(unix)]
+    fn slow_apply_git(dir: &Path, delay: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let git = dir.join("slow-git");
+        std::fs::write(
+            &git,
+            format!("#!/bin/sh\ncase \" $* \" in *\" apply \"*) sleep {delay};; esac\nexec git \"$@\"\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        git
+    }
+
+    #[test]
+    fn a_patch_staged_meanwhile_by_the_lock_holder_is_not_applied_again() {
+        let dir = repo();
+        std::fs::write(dir.path().join("file"), "main\nmore\n").unwrap();
+        let repo = trusted(dir.path());
+        // A slow start of git leaves time to release the lock, with the same change staged, between a check of the
+        // index and `git apply`.
+        #[cfg(unix)]
+        let bin = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        repo.set_git_executable(Some(&slow_apply_git(bin.path(), "0.15")));
+        let holder = hold_index_lock(dir.path(), Duration::from_millis(300), Some("main\nmore\n"));
+        let patch = "diff --git a/file b/file\n--- a/file\n+++ b/file\n@@ -1,0 +2 @@\n+more\n";
+        let result = repo.stage_patch(patch, &|_| Ok(encoding_rs::UTF_8));
+        holder.join().unwrap();
+        assert_eq!(run(dir.path(), &["show", ":file"], None).unwrap().stdout_str(), "main\nmore\n");
+        assert_eq!(result.unwrap_err().kind, ide_core::error::ErrorKind::OutOfSync);
+    }
+
+    #[test]
+    fn staging_hunks_and_staged_text_wait_for_the_index_lock() {
+        let dir = repo();
+        let path = dir.path().join("file");
+        std::fs::write(&path, "main\nmore\n").unwrap();
+        let repo = trusted(dir.path());
+        let holder = hold_index_lock(dir.path(), Duration::from_millis(300), None);
+        let start = Instant::now();
+        let result = repo.stage_hunks(&path, "main\nmore\n", &[0], encoding_rs::UTF_8);
+        holder.join().unwrap();
+        result.unwrap();
+        assert!(start.elapsed() >= Duration::from_millis(300));
+        assert_eq!(run(dir.path(), &["show", ":file"], None).unwrap().stdout_str(), "main\nmore\n");
+
+        let staged = repo.staged_text(&path, 1024, |_| encoding_rs::UTF_8.into()).unwrap().unwrap();
+        let holder = hold_index_lock(dir.path(), Duration::from_millis(300), None);
+        let result = repo.save_staged_text(&path, &staged.version, "main\n", |_| encoding_rs::UTF_8.into());
+        holder.join().unwrap();
+        result.unwrap();
+        assert_eq!(run(dir.path(), &["show", ":file"], None).unwrap().stdout_str(), "main\n");
+    }
+
+    #[test]
+    fn staging_hunks_refuses_an_index_entry_changed_while_waiting_for_the_lock() {
+        let dir = repo();
+        let path = dir.path().join("file");
+        std::fs::write(&path, "main\nmore\n").unwrap();
+        let repo = trusted(dir.path());
+        let holder = hold_index_lock(dir.path(), Duration::from_millis(300), Some("other\n"));
+        let result = repo.stage_hunks(&path, "main\nmore\n", &[0], encoding_rs::UTF_8);
+        holder.join().unwrap();
+        assert_eq!(run(dir.path(), &["show", ":file"], None).unwrap().stdout_str(), "other\n");
+        assert_eq!(result.unwrap_err().kind, ide_core::error::ErrorKind::OutOfSync);
+
+        let staged = repo.staged_text(&path, 1024, |_| encoding_rs::UTF_8.into()).unwrap().unwrap();
+        let holder = hold_index_lock(dir.path(), Duration::from_millis(300), Some("main\nmore\n"));
+        let result = repo.save_staged_text(&path, &staged.version, "edited\n", |_| encoding_rs::UTF_8.into());
+        holder.join().unwrap();
+        assert_eq!(run(dir.path(), &["show", ":file"], None).unwrap().stdout_str(), "main\nmore\n");
+        assert_eq!(result.unwrap_err().kind, ide_core::error::ErrorKind::OutOfSync);
     }
 }
 

@@ -30,7 +30,7 @@ fn write_project(rig: &Rig) -> PathBuf {
     std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"dbgtest\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
         .unwrap();
     std::fs::write(dir.join("src/main.rs"), PROGRAM).unwrap();
-    dir.canonicalize().unwrap().join("src/main.rs")
+    dunce::canonicalize(&dir).unwrap().join("src/main.rs")
 }
 
 fn open(rig: &mut Rig, file: &Path) {
@@ -188,6 +188,9 @@ fn has_var(d: &Debugger, name: &str) -> bool {
 
 /// A killed program can linger as a zombie until its parent is reaped; that is dead.
 fn alive(pid: &str) -> bool {
+    if cfg!(windows) {
+        return ide_core::process::process_alive(pid.trim().parse().unwrap());
+    }
     let out = std::process::Command::new("ps").args(["-o", "stat=", "-p", pid]).output().unwrap();
     let stat = String::from_utf8_lossy(&out.stdout);
     !stat.trim().is_empty() && !stat.trim().starts_with('Z')
@@ -1044,7 +1047,7 @@ fn a_gutter_test_session_that_ended_is_rerun_from_the_kept_configuration(cx: &mu
     }
     let mut rig = rig(cx);
     rig.trust();
-    let dir = rig.project().canonicalize().unwrap();
+    let dir = dunce::canonicalize(rig.project()).unwrap();
     std::fs::write(dir.join("go.mod"), "module sumtest\n\ngo 1.21\n").unwrap();
     std::fs::write(dir.join("sum.go"), "package sumtest\n\nfunc Sum(a, b int) int {\n\treturn a + b\n}\n").unwrap();
     let test = dir.join("sum_test.go");
@@ -1486,7 +1489,7 @@ fn a_function_breakpoint_and_a_watchpoint_from_variables_stop_where_they_should_
     assert!(!dbg.read_with(&rig.cx, |d, _| d.is_live()), "no stop after the watchpoint was removed: {stop:?}");
 
     // The function breakpoint is kept for the project.
-    let root = rig.project().canonicalize().unwrap();
+    let root = dunce::canonicalize(rig.project()).unwrap();
     rig.cx.update(|_, cx| bps.update(cx, |b, cx| b.set_project(None, true, cx)));
     assert!(bps.read_with(&rig.cx, |b, _| b.functions().is_empty()));
     rig.cx.update(|_, cx| bps.update(cx, |b, cx| b.set_project(Some(root), true, cx)));
@@ -1512,7 +1515,7 @@ fn the_gutter_of_a_java_field_toggles_a_field_watchpoint_the_host_keeps(cx: &mut
     rig.trust();
     let dir = rig.project().join("src/com/acme");
     std::fs::create_dir_all(&dir).unwrap();
-    let file = dir.canonicalize().unwrap().join("Req.java");
+    let file = dunce::canonicalize(&dir).unwrap().join("Req.java");
     std::fs::write(&file, REQ).unwrap();
     open(&mut rig, &file);
     let bps = breakpoints(&mut rig);
@@ -1725,7 +1728,9 @@ fn attach_and_stop(rig: &mut Rig, pid: u32, name: &str, file: &Path, line: u32, 
     println!("attached to {name} ({pid}): {:?} {message:?}", frames.first());
     assert!(message.is_none(), "{message:?}");
     assert!(frames.iter().any(|f| f.0.contains(function) && f.2 == line), "{frames:?}");
-    assert_eq!(dbg.read_with(&rig.cx, |d, _| d.attach_history().to_vec()), [name.to_owned()]);
+    // The process list names a Windows program with its `.exe`.
+    let process = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    assert_eq!(dbg.read_with(&rig.cx, |d, _| d.attach_history().to_vec()), [process]);
     rig.cx.update(|_, cx| dbg.update(cx, |d, cx| d.stop(cx)));
     rig.until("the end of the session", |cx| d.read_with(cx, |d, _| !d.is_live()));
 }
@@ -1748,7 +1753,7 @@ fn attach_to_process_lists_filters_and_stops_a_running_rust_program_and_drops_on
     rig.trust();
     let file = write_project(&rig);
     std::fs::write(&file, SERVE).unwrap();
-    let dir = rig.project().canonicalize().unwrap();
+    let dir = dunce::canonicalize(rig.project()).unwrap();
     let built = std::process::Command::new("cargo").args(["build", "--quiet"]).current_dir(&dir).status().unwrap();
     assert!(built.success());
     let child = Killed(std::process::Command::new(dir.join("target/debug/dbgtest")).spawn().unwrap());
@@ -1794,7 +1799,7 @@ fn attach_to_process_tags_a_go_program_and_stops_it_with_delve(cx: &mut TestAppC
     };
     let mut rig = rig(cx);
     rig.trust();
-    let dir = rig.project().canonicalize().unwrap();
+    let dir = dunce::canonicalize(rig.project()).unwrap();
     std::fs::write(dir.join("go.mod"), "module goserve\n\ngo 1.21\n").unwrap();
     let file = dir.join("main.go");
     std::fs::write(&file, GO_SERVE).unwrap();
@@ -1860,7 +1865,7 @@ fn goroutines_are_listed_filtered_and_switch_the_frames(cx: &mut TestAppContext)
     }
     let mut rig = rig(cx);
     rig.trust();
-    let dir = rig.project().canonicalize().unwrap();
+    let dir = dunce::canonicalize(rig.project()).unwrap();
     std::fs::write(dir.join("go.mod"), "module workers\n\ngo 1.21\n").unwrap();
     let main = dir.join("main.go");
     std::fs::write(&main, WORKERS).unwrap();
@@ -1976,7 +1981,7 @@ fn a_go_remote_configuration_attaches_to_a_delve_server_and_stops_at_a_breakpoin
     }
     let mut rig = rig(cx);
     rig.trust();
-    let dir = rig.project().canonicalize().unwrap();
+    let dir = dunce::canonicalize(rig.project()).unwrap();
     std::fs::write(dir.join("go.mod"), "module ticker\n\ngo 1.21\n").unwrap();
     let main = dir.join("main.go");
     std::fs::write(&main, LOOP).unwrap();
@@ -2061,7 +2066,7 @@ fn a_go_core_dump_configuration_opens_the_dump_at_the_crash(cx: &mut TestAppCont
     }
     let mut rig = rig(cx);
     rig.trust();
-    let dir = rig.project().canonicalize().unwrap();
+    let dir = dunce::canonicalize(rig.project()).unwrap();
     std::fs::write(dir.join("go.mod"), "module crash\n\ngo 1.21\n").unwrap();
     let main = dir.join("main.go");
     std::fs::write(&main, CRASH).unwrap();
@@ -2117,10 +2122,16 @@ fn a_rerun_runs_the_before_launch_steps_again(cx: &mut TestAppContext) {
     let mut rig = rig(cx);
     rig.trust();
     write_project(&rig);
-    let dir = rig.project().canonicalize().unwrap();
+    let dir = dunce::canonicalize(rig.project()).unwrap();
     let marker = dir.join("steps.log");
-    let script = dir.join("step.sh");
-    std::fs::write(&script, format!("#!/bin/sh\necho step >> '{}'\n", marker.display())).unwrap();
+    // A step that names a file runs it as a program: on Windows a batch file, as Windows runs no `#!` script.
+    let script = dir.join(if cfg!(windows) { "step.cmd" } else { "step.sh" });
+    let body = if cfg!(windows) {
+        format!("@echo step>> \"{}\"\r\n", marker.display())
+    } else {
+        format!("#!/bin/sh\necho step >> '{}'\n", marker.display())
+    };
+    std::fs::write(&script, body).unwrap();
     #[cfg(unix)]
     std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     let mut config = config(&["run", "--target-dir", "target"]);
@@ -2178,7 +2189,7 @@ fn the_coroutines_tab_lists_a_kotlin_stops_coroutines_and_opens_where_one_is_sus
     std::fs::create_dir_all(&source).unwrap();
     let orders = include_str!("../../../fixtures/kotlin-coroutines/src/main/kotlin/com/example/orders/Orders.kt");
     std::fs::write(source.join("Orders.kt"), orders).unwrap();
-    let file = dir.canonicalize().unwrap().join("src/main/kotlin/com/example/orders/Orders.kt");
+    let file = dunce::canonicalize(&dir).unwrap().join("src/main/kotlin/com/example/orders/Orders.kt");
     let line = |text: &str| orders.lines().position(|l| l.contains(text)).unwrap() as u32;
 
     let mut pricing = coroutine(
@@ -2347,7 +2358,13 @@ fn debug_pressed_again_while_its_steps_run_does_not_run_them_twice(cx: &mut Test
     // The step fails, so no session starts; it only counts how often it ran.
     slow.extras.before_launch = vec![ide_run::BeforeLaunchTask {
         kind: "command".into(),
-        target: "echo x >> steps.count; sleep 1; exit 1".into(),
+        // A shell line, cmd's on Windows: it counts, waits a second and fails.
+        target: if cfg!(windows) {
+            "echo x>>steps.count& ping -n 2 127.0.0.1 >nul& exit 1"
+        } else {
+            "echo x >> steps.count; sleep 1; exit 1"
+        }
+        .into(),
         project_dir: None,
     }];
     let dbg = debugger(&mut rig);

@@ -319,7 +319,8 @@ impl DiffTab {
                 (l(h.old.start), l(h.old.end), r(h.new.start), r(h.new.end))
             })
             .collect();
-        let unstage = self.index_change(cx).filter(|_| !self.loading);
+        let unstage = self.index_change(cx).filter(|_| self.hunks_current());
+        let version = self.version;
         let me = cx.entity().downgrade();
         let mut bands = Vec::new();
         let mut buttons = Vec::new();
@@ -351,7 +352,7 @@ impl DiffTab {
                             )
                             .debug_selector(move || format!("diff-stage-{k}"))
                             .on_click(move |_, _, cx| {
-                                me.update(cx, |t, cx| t.stage_change(k, cx)).ok();
+                                me.update(cx, |t, cx| t.stage_change(k, version, cx)).ok();
                             }),
                         ),
                 );
