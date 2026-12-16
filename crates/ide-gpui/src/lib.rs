@@ -95,6 +95,7 @@ pub mod kmp;
 pub mod kmpactuals;
 pub mod kotlinnative;
 pub mod kotlin_replace;
+pub mod kotlinfill;
 pub mod ktlint;
 pub mod lane;
 pub mod launch;

@@ -388,6 +388,31 @@ impl Smoke {
             .unwrap_or_else(|e| self.fail(check, format_args!("resolving {title:?}: {e}")))
     }
 
+    /// Fill Missing Arguments: the server resolves a call that lacks arguments to a constructor and to a top-level
+    /// function of another file, and the fill names what is missing.
+    async fn kotlin_fill(&self) {
+        const APP: &str = "src/main/kotlin/com/example/library/App.kt";
+        let calls = [
+            ("    val spare = Book(\"978\", \"Title\")", ", author = ${1:TODO()}, year = ${2:TODO()}"),
+            ("    val summary = describe(\"978\")", ", copies = ${1:TODO()}"),
+        ];
+        for (line, expected) in calls {
+            let (doc, end, original) = self.type_line(typed(APP, "val library = Library()", line)).await;
+            let caret = Pos::new(end.line, end.col - 1);
+            let check = "kotlin fill arguments: kotlin-lsp must resolve a call that lacks arguments";
+            let fills = self
+                .retry(check, self.warm_up, || {
+                    ops::lsp::lsp_kotlin_fill_arguments(&self.host, WINDOW, doc, caret, false)
+                })
+                .await;
+            let snippets: Vec<&str> = fills.iter().map(|f| f.snippet.as_str()).collect();
+            if snippets != [expected] {
+                self.fail(check, format_args!("{line:?} filled as {snippets:?}, expected {expected:?}"));
+            }
+            self.restore(doc, &original).await;
+        }
+    }
+
     async fn quick_fix(&self, q: QuickFix) {
         let (doc, _, before) = self.type_line(q.typed).await;
         let range = self.diagnostic(q.typed.file, q.diagnostic).await;
@@ -1284,7 +1309,10 @@ async fn java() {
 
 const KOTLIN: Checks = Checks {
     fixture: "kotlin-gradle",
-    files: &[],
+    files: &[(
+        "src/main/kotlin/com/example/library/Describe.kt",
+        "package com.example.library\n\nfun describe(isbn: String, copies: Int, note: String = \"\"): String = \"$isbn x$copies $note\"\n",
+    )],
     warm_up: Duration::from_secs(420),
     definition: (
         at("src/main/kotlin/com/example/library/App.kt", "val library = Library()", "Library"),
@@ -1350,7 +1378,9 @@ const KOTLIN: Checks = Checks {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "language smoke: needs kotlin-lsp, a JDK and Gradle"]
 async fn kotlin() {
-    smoke("kotlin", KOTLIN).await;
+    let smoke = Smoke::start("kotlin", &KOTLIN).await;
+    smoke.kotlin_fill().await;
+    smoke.run(&KOTLIN).await;
 }
 
 const PHP: Checks = Checks {

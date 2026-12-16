@@ -1718,6 +1718,19 @@ pub async fn lsp_kotlin_introduce_info(
 }
 
 #[command(trust = trusted)]
+pub async fn lsp_kotlin_fill_arguments(
+    host: &Host,
+    window: &str,
+    doc: DocId,
+    pos: Pos,
+    include_defaults: bool,
+) -> IdeResult<Vec<KotlinFill>> {
+    // The ways to add the missing named arguments to the Kotlin call around `pos`, one per overload it fits.
+    let project = host.project(window)?;
+    project.lsp.kotlin_fill_arguments(doc, pos, include_defaults).await
+}
+
+#[command(trust = trusted)]
 pub async fn lsp_kotlin_introduce(
     host: &Host,
     window: &str,
@@ -3668,6 +3681,7 @@ ide_command::domain!(
     lsp_hierarchy_refactor,
     lsp_hover,
     lsp_implementation_locations,
+    lsp_kotlin_fill_arguments,
     lsp_kotlin_introduce,
     lsp_kotlin_introduce_info,
     lsp_kotlin_replace_edit,

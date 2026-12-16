@@ -2514,6 +2514,7 @@ impl DocView {
             selection,
             indent,
             postfix: Vec::new(),
+            rev: None,
         });
         cx.notify();
     }
@@ -2522,6 +2523,9 @@ impl DocView {
         use crate::templates as t;
         let Some(pop) = self.surround.take() else { return };
         cx.notify();
+        if pop.rev.is_some_and(|rev| rev != self.decor.rev) {
+            return;
+        }
         if let Some(row) = pop.postfix.get(id) {
             self.apply_row(row, pop.range.start, window, cx);
             self.state.update(cx, |s, cx| s.focus(window, cx));
@@ -2627,6 +2631,7 @@ impl DocView {
                         selection: String::new(),
                         indent: String::new(),
                         postfix: rows.drain(..).map(|r| r.1).collect(),
+                        rev: None,
                     });
                     cx.notify();
                 }
@@ -2649,7 +2654,13 @@ impl DocView {
         }
     }
 
-    fn apply_row(&mut self, row: &crate::templates::Row, caret: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn apply_row(
+        &mut self,
+        row: &crate::templates::Row,
+        caret: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         use crate::templates as t;
         let Some(provider) = self.provider.clone() else { return };
         let text = self.state.read(cx).text().clone();
@@ -3536,6 +3547,16 @@ impl Render for DocView {
                 d.on_action(cx.listener(|this, _: &crate::tsclient::GenerateTypeScriptClient, w, cx| {
                     this.generate_ts_client(w, cx)
                 }))
+            })
+            .when(self.language == "kotlin" && !self.read_only, |d| {
+                d.on_action(cx.listener(|this, _: &crate::kotlinfill::FillMissingArguments, w, cx| {
+                    this.fill_arguments(false, w, cx)
+                }))
+                .on_action(
+                    cx.listener(|this, _: &crate::kotlinfill::FillAllArguments, w, cx| {
+                        this.fill_arguments(true, w, cx)
+                    }),
+                )
             })
             .on_action(cx.listener(|this, _: &ParameterInfo, _, cx| {
                 if let Some(provider) = this.provider.clone() {

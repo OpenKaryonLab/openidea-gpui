@@ -563,6 +563,8 @@ pub fn keymap_actions() -> Vec<KeymapAction> {
             "code.generateTypeScriptClient",
             "Generate TypeScript Client\u{2026}",
         ),
+        a::<crate::kotlinfill::FillMissingArguments>("Code", "code.fillMissingArguments", "Fill Missing Arguments"),
+        a::<crate::kotlinfill::FillAllArguments>("Code", "code.fillAllArguments", "Fill All Arguments"),
         a::<crate::templates::InsertLiveTemplate>("Code", "code.insertLiveTemplate", "Insert Live Template\u{2026}"),
         a::<crate::templates::SurroundWith>("Code", "code.surroundWith", "Surround With\u{2026}"),
         a::<crate::templates::SurroundWithLiveTemplate>(

@@ -117,20 +117,6 @@ pub fn entries(selection: bool, read_only: bool, python: bool) -> Vec<Entry> {
     v
 }
 
-/// A Kotlin file's menu also has Generate Missing Actuals, after Generate.
-pub fn with_kotlin_items(mut v: Vec<Entry>) -> Vec<Entry> {
-    let at = v.iter().position(|e| e.label() == Some("Generate\u{2026}")).map_or(v.len(), |i| i + 1);
-    v.insert(
-        at,
-        Entry::Item(
-            "Generate Missing Actuals\u{2026}".into(),
-            Box::new(crate::kmpactuals::GenerateMissingActuals),
-            false,
-        ),
-    );
-    v
-}
-
 /// A Rust file's menu also has Expand Macro Recursively, after Go To.
 pub fn with_rust_items(mut v: Vec<Entry>) -> Vec<Entry> {
     let at = v.iter().position(|e| e.label() == Some("Go To")).map_or(v.len(), |i| i + 1);
@@ -138,20 +124,30 @@ pub fn with_rust_items(mut v: Vec<Entry>) -> Vec<Entry> {
     v
 }
 
-/// A Kotlin file's Refactor menu also has Replace Deprecated Usages, after Change Signature.
-pub fn with_kotlin_items(mut v: Vec<Entry>) -> Vec<Entry> {
-    if let Some(Entry::Sub(_, items)) = v.iter_mut().find(|e| e.label() == Some("Refactor")) {
-        let at =
-            items.iter().position(|e| e.label() == Some("Change Signature\u{2026}")).map_or(items.len(), |i| i + 1);
-        items.insert(
-            at,
+/// A Kotlin file's menu also has the argument fills, Replace Deprecated Usages and Generate Missing Actuals
+/// after Generate, and the TypeScript client and Detekt items at the end.
+pub fn with_kotlin_items(mut v: Vec<Entry>, read_only: bool) -> Vec<Entry> {
+    let at = v.iter().position(|e| e.label() == Some("Generate\u{2026}")).map_or(v.len(), |i| i + 1);
+    let item = |label: &'static str, action: Box<dyn Action>| Entry::Item(label.into(), action, read_only);
+    v.splice(
+        at..at,
+        [
+            item("Fill Missing Arguments", Box::new(crate::kotlinfill::FillMissingArguments)),
+            item("Fill All Arguments", Box::new(crate::kotlinfill::FillAllArguments)),
+            item("Replace Deprecated Usages\u{2026}", Box::new(crate::kotlin_replace::ReplaceDeprecatedUsages)),
             Entry::Item(
-                "Replace Deprecated Usages\u{2026}".into(),
-                Box::new(crate::kotlin_replace::ReplaceDeprecatedUsages),
+                "Generate Missing Actuals\u{2026}".into(),
+                Box::new(crate::kmpactuals::GenerateMissingActuals),
                 false,
             ),
-        );
-    }
+        ],
+    );
+    v.extend([
+        Entry::Sep,
+        item("Generate TypeScript Client\u{2026}", Box::new(crate::tsclient::GenerateTypeScriptClient)),
+        Entry::Item("Run Detekt".into(), Box::new(crate::detekt::RunDetekt), false),
+        Entry::Item("Add to Detekt Baseline\u{2026}".into(), Box::new(crate::detekt::AddToDetektBaseline), false),
+    ]);
     v
 }
 
@@ -175,11 +171,6 @@ pub fn file_entries(path: &std::path::Path) -> Vec<Entry> {
             Entry::Sep,
             item("Go Generate File", Box::new(crate::golang::GoGenerateFile)),
             item("Go Generate Package", Box::new(crate::golang::GoGeneratePackage)),
-        ],
-        Some("kt" | "kts") => vec![
-            Entry::Sep,
-            item("Run Detekt", Box::new(crate::detekt::RunDetekt)),
-            item("Add to Detekt Baseline\u{2026}", Box::new(crate::detekt::AddToDetektBaseline)),
         ],
         _ => {
             let ops = crate::golang::ModOp::for_file(path);
@@ -319,7 +310,7 @@ pub fn menu_view(view: &DocView, window: &Window, cx: &mut Context<DocView>) -> 
                 list = with_rust_items(list);
             }
             if view.language == "kotlin" {
-                list = with_kotlin_items(list);
+                list = with_kotlin_items(list, view.read_only);
             }
             if let Some(target) = view.context_target(cx) {
                 let debug = crate::decor::native_kotlin(view, &target, cx).is_none_or(|n| n.jvm);
@@ -332,14 +323,6 @@ pub fn menu_view(view: &DocView, window: &Window, cx: &mut Context<DocView>) -> 
                     "Execute Selection in IRB Console".into(),
                     Box::new(crate::irb::ExecuteSelectionInIrbConsole),
                     false,
-                ));
-            }
-            if view.language == "kotlin" {
-                list.push(Entry::Sep);
-                list.push(Entry::Item(
-                    "Generate TypeScript Client\u{2026}".into(),
-                    Box::new(crate::tsclient::GenerateTypeScriptClient),
-                    view.read_only,
                 ));
             }
             (at, rows(list, window, &focus, &mut actions), "editor-menu")

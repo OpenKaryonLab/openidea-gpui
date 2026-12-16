@@ -549,6 +549,8 @@ pub fn spec(os: Os) -> Vec<Entry> {
             act("editor.contextInfo", "Context Info"),
             act("code.showIntentions", "Show Context Actions"),
             act("code.generate", "Generate…"),
+            act("code.fillMissingArguments", "Fill Missing Arguments"),
+            act("code.fillAllArguments", "Fill All Arguments"),
             act("code.overrideMethods", "Override Methods…"),
             act("code.implementMethods", "Implement Methods…"),
             SEP,
