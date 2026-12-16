@@ -194,4 +194,13 @@ fn a_refactoring_of_a_file_in_two_groups_is_undone_in_both_views(cx: &mut TestAp
     focus_editor(&mut rig, &first);
     rig.cx.simulate_keystrokes(common::UNDO);
     rig.until("both views restored", |cx| shown(cx).iter().all(|v| v.read_with(cx, |v, cx| v.text(cx) == "hello\n")));
+    // The host's answer ends the pause of every view's history; a letter typed before it would not be recorded.
+    rig.until("the pause to end", |cx| shown(cx).iter().all(|v| v.read_with(cx, |v, _| !v.refactoring())));
+    rig.cx.simulate_keystrokes("x");
+    rig.until("the typing in both", |cx| shown(cx).iter().all(|v| v.read_with(cx, |v, cx| v.text(cx) == "xhello\n")));
+    rig.until("the typing synced", |cx| {
+        shown(cx).iter().all(|v| v.read_with(cx, |v, cx| v.sync_state(v.state.read(cx).text().len()) == Some(true)))
+    });
+    rig.cx.simulate_keystrokes(common::UNDO);
+    rig.until("only the typing undone", |cx| shown(cx).iter().all(|v| v.read_with(cx, |v, cx| v.text(cx) == "hello\n")));
 }
