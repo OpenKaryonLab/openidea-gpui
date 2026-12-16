@@ -17,7 +17,7 @@ use std::sync::{LazyLock, Mutex};
 use std::time::SystemTime;
 
 /// `config` rewritten to run in a new container of `target`'s image or service, and for a
-/// Node.js debug run the line telling the debugger the project folder in the container.
+/// Node.js or Go debug run the line telling the debugger the project folder in the container.
 pub(super) async fn prepare(
     host: &Host,
     root: &Path,
@@ -28,9 +28,10 @@ pub(super) async fn prepare(
         return Err(IdeError::invalid(".NET Project requires the local machine"));
     }
     let debug = config.extras.params.get(DEBUG_PARAM).is_some_and(|v| v == "true");
-    if debug && config.debug_adapter.as_deref() != Some("debugpy") && !node_debug(&config) {
+    let go = ide_remote::delve::go_debug(&config);
+    if debug && config.debug_adapter.as_deref() != Some("debugpy") && !node_debug(&config) && !go {
         return Err(IdeError::invalid(format!(
-            "'{}' can't be debugged in a container: only Python and Node.js run configurations can",
+            "'{}' can't be debugged in a container: only Python, Node.js and Go run configurations can",
             config.name
         )));
     }
@@ -47,7 +48,13 @@ pub(super) async fn prepare(
         let (service_env, service_ports) = server_context(&data_dir, &root, &target, &config);
         let name = container_name(&config.id, &unique());
         let debugging = if debug { Some(Debugging::prepare(&data_dir)?) } else { None };
-        let note = (debug && node_debug(&config)).then(|| format!("{NODE_DEBUG_FOLDER}{container_root}"));
+        let note = if debug && node_debug(&config) {
+            Some(format!("{NODE_DEBUG_FOLDER}{container_root}"))
+        } else if debug && go {
+            Some(format!("{}{container_root}", ide_remote::delve::GO_DEBUG_FOLDER))
+        } else {
+            None
+        };
         let config = container_config(
             &config,
             &ContainerRun {
@@ -249,7 +256,7 @@ pub(crate) fn endpoint(data_dir: &Path, target: &RunTarget) -> IdeResult<DockerE
 }
 
 /// The configuration's `.env` files, read here: the container gets their variables.
-fn env_files(root: &Path, config: &RunConfig) -> IdeResult<BTreeMap<String, String>> {
+pub(super) fn env_files(root: &Path, config: &RunConfig) -> IdeResult<BTreeMap<String, String>> {
     let extras = &config.extras;
     if extras.env_files.is_empty() {
         return Ok(BTreeMap::new());
@@ -260,7 +267,7 @@ fn env_files(root: &Path, config: &RunConfig) -> IdeResult<BTreeMap<String, Stri
         .map(|f| if Path::new(f).is_absolute() { PathBuf::from(f) } else { root.join(f) })
         .collect();
     let base = if extras.include_system_env { ide_run::system_env() } else { BTreeMap::new() };
-    ide_run::envfile::load(&paths, &base).map_err(|e| IdeError::not_found(format!("cannot read .env file: {e}")))
+    ide_run::envfile::load(&paths, &base).map_err(|e| IdeError::not_found(format!("cannot load environment file: {e}")))
 }
 
 /// On Linux the container writes files as the project folder's owner, unless the

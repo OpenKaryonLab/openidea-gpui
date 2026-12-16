@@ -140,9 +140,54 @@ async fn docker_targets_run_through_the_docker_cli() {
         ]),
         "{out}"
     );
-    debug.debug_adapter = Some("delve".into());
+    debug.debug_adapter = Some("codelldb".into());
     let err = ops::run::run_start(&host, "main", debug, ops::Channel::new(|_| {}), None).await.unwrap_err();
     assert!(err.message.contains("only Python"), "{}", err.message);
+
+    // Go: Delve builds and runs the package in the container and waits on the published port. The
+    // run says where the project is there, and may install Delve only when the run asks for it.
+    let mut go = config("py", &root);
+    go.kind = "go".into();
+    go.command = "go".into();
+    go.args = ["run", "-tags", "dbg", "./cmd/app", "-port", "1"].map(String::from).to_vec();
+    go.env.clear();
+    go.debug_adapter = Some("delve".into());
+    go.extras.params.insert("targetDebug".into(), "true".into());
+    let out = output_of(&host, go.clone()).await;
+    let args: Vec<&str> = out.lines().filter_map(|l| l.strip_prefix("arg:")).collect();
+    let publish = args[args.iter().position(|a| *a == "--publish").unwrap() + 1];
+    let (port, again) = publish.strip_prefix("127.0.0.1:").and_then(|p| p.split_once(':')).unwrap();
+    assert_eq!(port, again, "{out}");
+    assert!(out.contains("Starting Delve for the debugger, project folder /workspaces/proj"), "{out}");
+    assert!(!out.contains("openidea/debug"), "no bootstrap for Go: {out}");
+    let dlv = args.iter().position(|a| *a == "dlv").unwrap();
+    let script = args[dlv - 1];
+    assert!(script.contains("OPENIDEA-DELVE-MISSING") && !script.contains("go install"), "{script}");
+    assert!(script.contains("mktemp -d") && script.contains("rm -rf"), "a private build folder: {script}");
+    let want = [
+        "dlv".to_owned(),
+        "debug".into(),
+        "./cmd/app".into(),
+        "--headless".into(),
+        format!("--listen=0.0.0.0:{port}"),
+        "--api-version=2".into(),
+        "--build-flags=-tags=dbg".into(),
+        "--".into(),
+        "-port".into(),
+        "1".into(),
+    ];
+    assert_eq!(args[dlv..], want.iter().map(String::as_str).collect::<Vec<_>>());
+    go.extras.params.insert("targetDebugInstall".into(), "true".into());
+    let out = output_of(&host, go.clone()).await;
+    assert!(out.contains("go install github.com/go-delve/delve/cmd/dlv@latest"), "{out}");
+    assert!(!out.contains("OPENIDEA-DELVE-MISSING"), "{out}");
+
+    go.args = ["test", "-run", "^TestA$", "./a", "./b"].map(String::from).to_vec();
+    let err = ops::run::run_start(&host, "main", go.clone(), ops::Channel::new(|_| {}), None).await.unwrap_err();
+    assert!(err.message.contains("one package"), "{}", err.message);
+    go.args = ["run", "-exec", "strace", "."].map(String::from).to_vec();
+    let err = ops::run::run_start(&host, "main", go, ops::Channel::new(|_| {}), None).await.unwrap_err();
+    assert!(err.message.contains("-exec"), "{}", err.message);
 
     let err =
         ops::run::run_start(&host, "main", config("far", &root), ops::Channel::new(|_| {}), None).await.unwrap_err();

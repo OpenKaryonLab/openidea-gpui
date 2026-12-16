@@ -115,7 +115,16 @@ pub fn brackets(
 pub fn method_rows(outline: &Outline) -> Vec<u32> {
     let mut rows: Vec<u32> = (0..outline.len())
         .map(|i| outline.node(i))
-        .filter(|n| matches!(n.kind, SymbolKind::Function | SymbolKind::Method | SymbolKind::Constructor))
+        .filter(|n| {
+            matches!(
+                n.kind,
+                SymbolKind::Function
+                    | SymbolKind::Method
+                    | SymbolKind::Constructor
+                    | SymbolKind::TestSuite
+                    | SymbolKind::Test
+            )
+        })
         .map(|n| n.start)
         .filter(|r| *r > 0)
         .collect();

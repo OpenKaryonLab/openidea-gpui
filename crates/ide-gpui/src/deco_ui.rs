@@ -39,6 +39,8 @@ pub fn symbol_icon(kind: SymbolKind) -> &'static str {
         Module | File => "symbol-module",
         Namespace => "symbol-namespace",
         Package => "symbol-package",
+        TestSuite => "folder-test",
+        Test => "jvm-test",
         TypeParameter | TypeAlias => "symbol-type",
         _ => "symbol-variable",
     }

@@ -5,7 +5,6 @@ mod common;
 use common::rig_fake;
 use gpui_kit::TestAppContext;
 use gpui_kit::component::input::Position;
-use std::time::Duration;
 
 #[gpui_kit::test]
 fn semantic_colours_move_with_the_keys(cx: &mut TestAppContext) {
@@ -26,10 +25,7 @@ fn semantic_colours_move_with_the_keys(cx: &mut TestAppContext) {
         })
     };
     let s = state.clone();
-    rig.until("the tokens", move |cx| {
-        cx.executor().advance_clock(Duration::from_millis(700));
-        s.read_with(cx, |s, _| s.lsp().semantic_tokens_cache().len() == 2)
-    });
+    rig.until_clocked("the tokens", move |cx| s.read_with(cx, |s, _| s.lsp().semantic_tokens_cache().len() == 2));
     assert_eq!(columns(&rig), vec![(0, 0, 3), (1, 0, 3)]);
 
     state.update_in(&mut rig.cx, |s, window, cx| {

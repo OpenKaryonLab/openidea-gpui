@@ -111,7 +111,7 @@ description: "创建、编辑和启动运行配置，从装订区运行代码，
 
 ### 通用字段
 
-- **运行于**：本地计算机，或在 **设置 › 构建、执行、部署 › 运行目标** 中添加的 SSH 主机。运行目标上可以调试 Python 和 Node.js 配置（用 tsx 运行的 Node.js 暂不支持），见 [Python 调试](/zh/languages/python#调试) 与 [JavaScript 调试](/zh/languages/javascript#调试)。参见 [SSH](/zh/guide/remote/ssh)。
+- **运行于**：本地计算机，或在 **设置 › 构建、执行、部署 › 运行目标** 中添加的 SSH 主机。运行目标上可以调试 Python、Node.js 和 Go 配置（用 tsx 运行的 Node.js 暂不支持），见 [Python 调试](/zh/languages/python#调试)、[JavaScript 调试](/zh/languages/javascript#调试) 与 [Go 调试](/zh/languages/go#调试)。参见 [SSH](/zh/guide/remote/ssh)。
 - **工作目录**：相对于项目根目录，留空即项目根目录。可以使用路径宏 `$PROJECT_DIR$`、`$ContentRoot$`、`$MODULE_DIR$`、`$MODULE_WORKING_DIR$` 和 `$USER_HOME$`，在配置启动时展开，因此共享的配置在每台机器上都能用。
 - **环境变量**：`VAR=value` 形式，用 `;` 分隔。点旁边的列表按钮打开“环境变量”对话框，可以关闭 **包括系统环境变量**。
 - **调试适配器**：按“调试”时这个配置使用哪个调试器（如 `debugpy`、`js-debug`、`codelldb`、`delve`）。
@@ -119,6 +119,8 @@ description: "创建、编辑和启动运行配置，从装订区运行代码，
 ### 环境变量与 `.env` 文件
 
 打开 **修改选项 › ".env" 文件路径** 后，可以加载一个或多个 `.env` 文件（相对项目根目录，用 `;` 分隔）。支持 `KEY=value`、`export` 前缀、`#` 注释、带引号的值以及 `${VAR}` 引用。配置里直接写的变量优先级高于 `.env` 文件。
+
+以 `.yaml`、`.yml` 或 `.json` 结尾的文件按对应格式读取，不再当作 dotenv：它会按扁平的 `KEY: value` 列表读取（字符串、数字和布尔值），不会执行或展开任何内容：不支持标签、锚点、嵌套值、空值和 `${VAR}` 引用，出错时提示会给出文件、行和键，但不含值。运行和调试以相同方式按顺序加载这些文件，后面的文件覆盖前面的。
 
 开启 **包括系统环境变量** 时，进程还会继承 IDE 的环境变量和登录 shell 里的变量。
 

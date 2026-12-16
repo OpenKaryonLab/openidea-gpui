@@ -4,7 +4,7 @@
 
 use super::lines::LineIndex;
 use crate::{LanguageId, Syntax};
-use ide_core::TextEdit;
+use ide_core::{Range, TextEdit};
 use tree_sitter::{Node, Tree};
 
 impl Syntax {
@@ -21,6 +21,30 @@ impl Syntax {
     ) -> Vec<TextEdit> {
         self.analyze(&LanguageId::new("python"), text, |_, tree, text| {
             Some(Rewrite { text, idx: LineIndex::new(text), package, new_package, moves, edits: Vec::new() }.run(tree))
+        })
+        .unwrap_or_default()
+    }
+}
+
+impl Syntax {
+    /// Every relative `from` import of a Python `text`, wherever it sits (blocks, `;` lines, continuations,
+    /// parentheses): the statement's first line, the range of its leading dots and how many there are.
+    pub fn python_relative_imports(&self, text: &str) -> Vec<(u32, Range, usize)> {
+        self.analyze(&LanguageId::new("python"), text, |_, tree, text| {
+            let idx = LineIndex::new(text);
+            let mut out = Vec::new();
+            collect(tree.root_node(), &mut |n| {
+                let Some(module) = n.child_by_field_name("module_name").filter(|m| m.kind() == "relative_import")
+                else {
+                    return;
+                };
+                let mut cursor = module.walk();
+                if let Some(prefix) = module.children(&mut cursor).find(|c| c.kind() == "import_prefix") {
+                    let dots = text.get(prefix.byte_range()).unwrap_or_default().matches('.').count();
+                    out.push((idx.pos(n.start_byte()).line, idx.range(prefix.start_byte(), prefix.end_byte()), dots));
+                }
+            });
+            Some(out)
         })
         .unwrap_or_default()
     }
@@ -531,6 +555,17 @@ mod tests {
             apply("from pkg import (\n    cli,  # used below\n    models,\n)\n", "", "", moves),
             "from pkg import (\n    cli,  # used below\n)\nfrom core import models\n"
         );
+    }
+
+    #[test]
+    fn relative_imports_are_found_wherever_they_sit() {
+        let src = "from .a import b; from ..c import d\nimport os; from . import y\nif T:\n    from .x import (\n        z,\n    )\nfrom \\\n    .q import r\nfrom os import path\nfrom ... import w\n";
+        let found: Vec<(u32, u32, usize)> = Syntax::new()
+            .python_relative_imports(src)
+            .into_iter()
+            .map(|(line, range, n)| (line, range.start.col, n))
+            .collect();
+        assert_eq!(found, [(0, 5, 1), (0, 23, 2), (1, 16, 1), (3, 9, 1), (6, 4, 1), (9, 5, 3)]);
     }
 
     #[test]

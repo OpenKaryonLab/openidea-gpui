@@ -34,26 +34,7 @@ pub fn args(report: &Path) -> Vec<String> {
     .to_vec()
 }
 
-/// The folders golangci-lint runs in for `root`: its Go module, the modules of its `go.work`, the modules
-/// right below it, else the project folder.
-pub fn run_dirs(root: &Path) -> Vec<PathBuf> {
-    let is_module = |d: &PathBuf| d.join("go.mod").is_file();
-    let used = std::fs::read_to_string(root.join("go.work")).map(|t| ide_core::go::work_modules(&t));
-    let mut dirs: Vec<PathBuf> = used
-        .unwrap_or_default()
-        .into_iter()
-        .map(|d| root.join(d).components().collect::<PathBuf>())
-        .filter(is_module)
-        .collect();
-    if dirs.is_empty() && is_module(&root.to_path_buf()) {
-        return vec![root.to_path_buf()];
-    }
-    if dirs.is_empty() {
-        dirs = std::fs::read_dir(root).into_iter().flatten().flatten().map(|e| e.path()).filter(is_module).collect();
-        dirs.sort();
-    }
-    if dirs.is_empty() { vec![root.to_path_buf()] } else { dirs }
-}
+pub use ide_core::go::run_dirs;
 
 fn word(c: char) -> bool {
     c.is_alphanumeric() || c == '_' || c == '.'
