@@ -200,8 +200,8 @@ pub struct Git {
     /// The repositories of the project, the primary first (submodules and nested repositories after it).
     pub roots: Vec<vcs::VcsRoot>,
     _events: Subscription,
-    /// Created or deleted files waiting for their question or staging: (created, ask, files).
-    pending: Vec<(bool, bool, Vec<PathBuf>)>,
+    /// Created or deleted files waiting for their question or staging.
+    pending: Vec<track::Request>,
     wakers: Vec<Subscription>,
 }
 

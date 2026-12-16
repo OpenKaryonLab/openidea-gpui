@@ -2228,6 +2228,74 @@ fn a_new_file_adds_only_itself_and_not_the_untracked_files_around_it(cx: &mut Te
     assert!(!staged(&dir).contains("other.txt"), "{}", staged(&dir));
 }
 
+fn set_busy(rig: &mut Rig, git: &Entity<Git>, busy: Option<&str>) {
+    rig.cx.update(|_, cx| {
+        git.update(cx, |g, cx| {
+            g.busy = busy.map(str::to_owned);
+            cx.notify();
+        })
+    });
+}
+
+fn idle_for_a_while(rig: &mut Rig) {
+    rig.cx.run_until_parked();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    rig.cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn a_request_made_while_git_is_busy_is_done_after_it(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir) = repo(&mut rig);
+    confirmation(&rig, "onCreate", "silently");
+    std::fs::write(dir.join("new.txt"), "n\n").unwrap();
+    set_busy(&mut rig, &git, Some("Pushing"));
+    made(&mut rig, &git, &[dir.join("new.txt")]);
+    idle_for_a_while(&mut rig);
+    assert!(!staged(&dir).contains("new.txt"), "{}", staged(&dir));
+    assert_eq!(git.read_with(&rig.cx, |g, _| g.busy.clone()).as_deref(), Some("Pushing"));
+    set_busy(&mut rig, &git, None);
+    wait(&mut rig, &git, "the file added", |_| staged(&dir).contains("new.txt"));
+}
+
+#[gpui_kit::test]
+fn a_request_of_the_project_left_is_dropped(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir) = repo(&mut rig);
+    confirmation(&rig, "onCreate", "silently");
+    std::fs::write(dir.join("new.txt"), "n\n").unwrap();
+    set_busy(&mut rig, &git, Some("Pushing"));
+    made(&mut rig, &git, &[dir.join("new.txt")]);
+    idle_for_a_while(&mut rig);
+    let other = rig.dir.path().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_project(other, None, window, cx)));
+    let ws = rig.ws.clone();
+    rig.until("the other project", |cx| {
+        cx.update(|window, _| window.refresh());
+        ws.read_with(cx, |w, _| w.project().is_some_and(|p| p.root.ends_with("other")))
+    });
+    set_busy(&mut rig, &git, None);
+    idle_for_a_while(&mut rig);
+    assert!(!staged(&dir).contains("new.txt"), "{}", staged(&dir));
+}
+
+#[gpui_kit::test]
+fn a_file_that_is_no_longer_new_is_not_staged_later(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir) = repo(&mut rig);
+    confirmation(&rig, "onCreate", "silently");
+    std::fs::write(dir.join("new.txt"), "n\n").unwrap();
+    std::fs::write(dir.join("kept.txt"), "k\n").unwrap();
+    set_busy(&mut rig, &git, Some("Pushing"));
+    made(&mut rig, &git, &[dir.join("new.txt"), dir.join("kept.txt")]);
+    idle_for_a_while(&mut rig);
+    std::fs::remove_file(dir.join("new.txt")).unwrap();
+    set_busy(&mut rig, &git, None);
+    wait(&mut rig, &git, "the other file added", |_| staged(&dir).contains("kept.txt"));
+    assert!(git.read_with(&rig.cx, |g, _| g.output.is_empty()));
+}
+
 #[gpui_kit::test]
 fn a_file_in_a_new_folder_is_added_alone(cx: &mut TestAppContext) {
     let mut rig = rig(cx);

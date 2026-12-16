@@ -251,7 +251,7 @@ impl Repos {
             // The deepest existing ancestor is canonical: the file itself may be deleted.
             let mut canon = path.to_path_buf();
             let mut tail = Vec::new();
-            while let Err(_) = dunce::canonicalize(&canon) {
+            while dunce::canonicalize(&canon).is_err() {
                 tail.push(canon.file_name()?.to_os_string());
                 canon.pop();
             }
@@ -412,6 +412,23 @@ mod tests {
             assert_eq!(Repos::searched(&root, &dir, &skip), found.contains(&dir), "{}", dir.display());
         }
         assert!(!Repos::searched(&root, &root, &skip), "the project root itself is no nested repository");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_deleted_file_is_found_under_another_spelling_of_the_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = dunce::canonicalize(tmp.path()).unwrap().join("real");
+        git_init(&real);
+        std::fs::write(real.join("a.txt"), "a\n").unwrap();
+        git(&real, &["add", "a.txt"]);
+        git(&real, &["commit", "-qm", "a"]);
+        let link = real.parent().unwrap().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let repos = Repos::discover(&link, &|_| false).unwrap();
+        std::fs::remove_file(real.join("a.txt")).unwrap();
+        assert!(repos.for_path(&real.join("a.txt")).is_some());
+        assert!(repos.for_path(&real.join("sub/gone/b.txt")).is_some());
     }
 
     #[test]
