@@ -98,7 +98,7 @@ struct Current(Vec<AnyWeakEntity>);
 
 impl Global for Current {}
 
-fn remember<V: 'static>(cx: &mut Context<V>) {
+pub(super) fn remember<V: 'static>(cx: &mut Context<V>) {
     let me = cx.weak_entity().into();
     let list = &mut cx.default_global::<Current>().0;
     list.retain(|v| v.upgrade().is_some());
