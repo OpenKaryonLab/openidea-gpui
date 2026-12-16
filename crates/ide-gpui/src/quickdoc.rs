@@ -203,6 +203,7 @@ impl QuickDoc {
                     };
                     blocks = vec![Block::Code(String::new(), code)];
                 }
+                wrap_signature(&mut blocks, &this.language);
                 let styles = blocks
                     .iter()
                     .map(|b| match b {
@@ -327,6 +328,73 @@ fn contents(hover: lsp_types::Hover) -> Vec<Block> {
     }
 }
 
+/// Wraps the signature block (the first block, or the one after the diagnostics and their `---`) of a Kotlin answer.
+fn wrap_signature(blocks: &mut [Block], document_language: &str) {
+    let at = usize::from(matches!(blocks.first(), Some(Block::Prose(t)) if t.lines().last() == Some("---")));
+    if let Some(Block::Code(lang, text)) = blocks.get_mut(at) {
+        let lang = if lang.is_empty() { document_language } else { lang };
+        if lang.eq_ignore_ascii_case("kotlin")
+            && let Some(wrapped) = wrap_constructor(text)
+        {
+            *text = wrapped;
+        }
+    }
+}
+
+/// A long one-line Kotlin data class declaration with one constructor parameter per line; `None` leaves it as it is.
+fn wrap_constructor(text: &str) -> Option<String> {
+    static HEADER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^(?:\w+ )*data class [\p{L}\p{N}_]+(?:<[^()]+>)?(?: (?:\w+ )*constructor)? *\(").unwrap()
+    });
+    let text = text.trim_end();
+    if text.chars().count() <= 80 || text.contains('\n') {
+        return None;
+    }
+    let head = HEADER.find(text)?.end();
+    let b = text.as_bytes();
+    let (mut stack, mut fields, mut quote, mut start, mut i) = (Vec::new(), Vec::new(), None, head, head);
+    let close = loop {
+        let c = *b.get(i)?;
+        if let Some(q) = quote {
+            if c == b'$' && b.get(i + 1) == Some(&b'{') {
+                return None;
+            } else if c == b'\\' && q != b'`' {
+                i += 1;
+            } else if c == q {
+                quote = None;
+            }
+        } else {
+            match c {
+                b'"' | b'\'' | b'`' => quote = Some(c),
+                b'/' if matches!(b.get(i + 1), Some(b'/' | b'*')) => return None,
+                b'(' | b'[' | b'{' | b'<' => stack.push(c),
+                b'>' if b[i - 1] == b'-' => {}
+                b')' | b']' | b'}' | b'>' => match stack.pop() {
+                    Some(open) if matches!((open, c), (b'(', b')') | (b'[', b']') | (b'{', b'}') | (b'<', b'>')) => {}
+                    None if c == b')' => {
+                        let last = text[start..i].trim();
+                        if !last.is_empty() {
+                            fields.push(last);
+                        }
+                        break i;
+                    }
+                    _ => return None,
+                },
+                b',' if stack.is_empty() => {
+                    if text[start..i].trim().is_empty() {
+                        return None;
+                    }
+                    fields.push(text[start..=i].trim());
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    };
+    (fields.len() >= 2).then(|| format!("{}\n    {}\n{}", &text[..head], fields.join("\n    "), &text[close..]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -360,5 +428,70 @@ mod tests {
             blocks("text\n```rust\nfn a()"),
             [Block::Prose("text".into()), Block::Code("rust".into(), "fn a()".into())]
         );
+    }
+
+    #[test]
+    fn a_long_data_class_constructor_gets_a_line_per_parameter() {
+        let wrapped = |t: &str| wrap_constructor(t).unwrap();
+        assert_eq!(
+            wrapped(
+                "data class Opts(val region: String, val tags: Map<String, List<Pair<Int, String>>> = emptyMap(), val note: String = \"a, b\")"
+            ),
+            "data class Opts(\n    val region: String,\n    val tags: Map<String, List<Pair<Int, String>>> = emptyMap(),\n    val note: String = \"a, b\"\n)"
+        );
+        assert_eq!(
+            wrapped(
+                "data class Opts(val on: (Int, String) -> Unit, val joined: String = join(\"a, b\", \"c\"), val last: Int = 1,)"
+            ),
+            "data class Opts(\n    val on: (Int, String) -> Unit,\n    val joined: String = join(\"a, b\", \"c\"),\n    val last: Int = 1,\n)"
+        );
+        assert_eq!(
+            wrapped(
+                "internal data class Box<T>(val first: T, val second: T, val third: List<T> = emptyList()) : Container<T>"
+            ),
+            "internal data class Box<T>(\n    val first: T,\n    val second: T,\n    val third: List<T> = emptyList()\n) : Container<T>"
+        );
+    }
+
+    #[test]
+    fn other_declarations_stay_as_they_are() {
+        for t in [
+            "data class Point(val x: Int, val y: Int)",
+            "data class Opts(\n    val region: String,\n    val service: String = \"standard\",\n    val postalCode: String\n)",
+            "data class Opts(val region: String, val service: String = \"standard\", val postalCode: String, val",
+            "data class Record @Inject(a, b) constructor(val region: String, val service: String = \"standard\", val x: Int)",
+            "class Opts(val region: String, val service: String = \"standard\", val postalCode: String, val x: Int)",
+        ] {
+            assert_eq!(wrap_constructor(t), None, "{t}");
+        }
+    }
+
+    #[test]
+    fn a_string_template_in_a_quoted_value_leaves_the_signature_alone() {
+        let t =
+            "data class Opts(val region: String, val greeting: String = \"hi ${name(\"x\")}\", val postalCode: String)";
+        assert_eq!(wrap_constructor(t), None);
+    }
+
+    #[test]
+    fn only_the_signature_block_of_a_kotlin_answer_is_wrapped() {
+        let long = "data class Opts(val region: String, val service: String = \"standard\", val postalCode: String, val x: Int)";
+        let wrapped = wrap_constructor(long).unwrap();
+        let code = |lang: &str| Block::Code(lang.into(), long.into());
+        let run = |mut blocks: Vec<Block>, doc: &str| {
+            wrap_signature(&mut blocks, doc);
+            blocks
+        };
+        let diagnostics = Block::Prose("unresolved reference\n\n---".into());
+        assert_eq!(run(vec![code("kotlin"), code("kotlin")], "fake")[1], code("kotlin"));
+        assert_eq!(run(vec![code("kotlin")], "fake"), [Block::Code("kotlin".into(), wrapped.clone())]);
+        assert_eq!(run(vec![code("Kotlin")], "fake"), [Block::Code("Kotlin".into(), wrapped.clone())]);
+        assert_eq!(run(vec![code("")], "kotlin"), [Block::Code(String::new(), wrapped.clone())]);
+        assert_eq!(run(vec![code("")], "scala"), [code("")]);
+        assert_eq!(run(vec![code("scala")], "kotlin"), [code("scala")]);
+        let after = run(vec![diagnostics.clone(), code("kotlin"), code("kotlin")], "fake");
+        assert_eq!(after, [diagnostics.clone(), Block::Code("kotlin".into(), wrapped), code("kotlin")]);
+        let prose = Block::Prose("some docs".into());
+        assert_eq!(run(vec![prose.clone(), code("kotlin")], "fake"), [prose, code("kotlin")]);
     }
 }
