@@ -152,7 +152,8 @@ fn detekt_findings_reach_problems_and_the_baseline_hides_one(cx: &mut TestAppCon
     click(&mut rig, "edit-preview-apply");
     let (ws, fa) = (rig.ws.clone(), a.clone());
     rig.until("the finding to go", |cx| ws.read_with(cx, |w, cx| w.intel().read(cx).diagnostics_for(&fa).is_empty()));
-    let expected = BASELINE.replace("  </CurrentIssues>", "    <ID>MagicNumber:A.kt$foo(a: List&lt;String&gt;)</ID>\n  </CurrentIssues>");
+    let expected = BASELINE
+        .replace("  </CurrentIssues>", "    <ID>MagicNumber:A.kt$foo(a: List&lt;String&gt;)</ID>\n  </CurrentIssues>");
     assert_eq!(std::fs::read_to_string(&baseline).unwrap(), expected);
     assert_eq!(found(&rig, &b).len(), 1, "the other finding stays");
 }

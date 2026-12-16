@@ -1055,7 +1055,7 @@ mod tests {
 
     #[test]
     fn a_byte_order_mark_does_not_shift_the_insertion() {
-        let text = format!("\u{{feff}}<SmellBaseline>\n  <ManuallySuppressedIssues/>\n  <CurrentIssues/>\n</SmellBaseline>\n");
+        let text = "\u{feff}<SmellBaseline>\n  <ManuallySuppressedIssues/>\n  <CurrentIssues/>\n</SmellBaseline>\n".to_owned();
         let out = apply(&text, &add_to_baseline(&text, "R:\u{e9}").unwrap());
         assert_eq!(
             out,
