@@ -1558,6 +1558,23 @@ impl DocView {
     /// Run or Debug [`Self::context_target`] as its play icon would.
     pub fn run_context(&mut self, debug: bool, cx: &mut Context<Self>) {
         let Some(target) = self.context_target(cx) else { return };
+        if let Some(native) = crate::decor::native_kotlin(self, &target, cx) {
+            let jvm = crate::decor::target_config(self, target.row, &target, cx).filter(|_| native.jvm);
+            let mut choices = if debug { Vec::new() } else { native.native };
+            choices.extend(jvm.filter(|c| !debug || crate::targets::can_debug(&target, c)));
+            match choices.len() {
+                0 => self.say(Level::Info, native.blocked.join("\n"), cx),
+                1 => {
+                    let config = Box::new(choices.remove(0));
+                    cx.emit(if debug { DocEvent::Debug(config) } else { DocEvent::Run(config) });
+                }
+                _ => {
+                    self.decor.run_menu = Some((target.row, target));
+                    cx.notify();
+                }
+            }
+            return;
+        }
         let Some(config) = crate::decor::target_config(self, target.row, &target, cx) else { return };
         if debug && !crate::targets::can_debug(&target, &config) {
             return;

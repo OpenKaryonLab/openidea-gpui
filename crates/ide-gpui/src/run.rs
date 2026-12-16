@@ -185,6 +185,8 @@ pub struct Run {
     workspace: WeakEntity<Workspace>,
     backend: Backend,
     configs: Vec<RunConfig>,
+    /// The Gradle projects with a Kotlin Multiplatform model (see `kotlinnative`).
+    kotlin: Vec<ide_build::GradleModel>,
     selected: Option<String>,
     message: Option<String>,
     tabs: Vec<RunTab>,
@@ -304,6 +306,7 @@ impl Run {
             workspace,
             backend,
             configs: Vec::new(),
+            kotlin: Vec::new(),
             flutter: Default::default(),
             ios: Default::default(),
             selected: None,
@@ -454,6 +457,35 @@ impl Run {
 
     pub fn configs(&self) -> &[RunConfig] {
         &self.configs
+    }
+
+    pub fn kotlin(&self) -> &[ide_build::GradleModel] {
+        &self.kotlin
+    }
+
+    pub fn root(&self) -> Option<&Path> {
+        self.key.as_ref().map(|k| k.0.as_path())
+    }
+
+    /// Takes the Kotlin Multiplatform projects of a Gradle model (a finished sync brings new executables).
+    pub fn set_kotlin(&mut self, models: &[ide_build::GradleModel], cx: &mut Context<Self>) {
+        self.kotlin = crate::kotlinnative::only_kotlin(models);
+        cx.notify();
+    }
+
+    fn load_kotlin(&mut self, cx: &mut Context<Self>) {
+        let task = self.backend.call_trusted(cx, |host, w| async move { ops::build::build_model(&host, &w).await });
+        let asked = self.key.clone();
+        cx.spawn(async move |this, cx| {
+            let Ok(model) = task.await else { return };
+            this.update(cx, |this, cx| {
+                if this.key == asked {
+                    this.set_kotlin(&model.gradle, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// The configuration of the list that runs the same thing as `config` (a gutter or context run of a detected
@@ -683,6 +715,7 @@ impl Run {
             return;
         }
         self.message = None;
+        self.load_kotlin(cx);
         self.cmake_settings = self.cmake_settings();
         let task = self.backend.call_trusted(cx, |host, w| async move { ops::run::run_configs(&host, &w).await });
         let root = self.key.as_ref().map(|k| k.0.clone());

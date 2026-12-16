@@ -1758,7 +1758,10 @@ Pattern: clean<TaskName>: Cleans the output files of a task.
         let kotlin = model.projects.iter().find(|p| p.path == ":app").unwrap().kotlin.clone().unwrap();
         assert_eq!(kotlin.sets[0].depends_on, ["commonMain"]);
         let target = &kotlin.targets[0];
-        assert_eq!((target.konan.as_deref(), target.sets.as_slice()), (Some("macos_arm64"), &["nativeMain".to_owned()][..]));
+        assert_eq!(
+            (target.konan.as_deref(), target.sets.as_slice()),
+            (Some("macos_arm64"), &["nativeMain".to_owned()][..])
+        );
         assert!(target.test_sets.is_empty());
         assert_eq!(target.binaries[0].task.as_deref(), Some("runDebugExecutableMacosArm64"));
         assert!(model.projects.iter().find(|p| p.path == ":").unwrap().kotlin.is_none());

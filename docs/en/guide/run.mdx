@@ -59,6 +59,11 @@ If you edit a detected configuration, the change is saved as a user configuratio
 
 After a test run, the gutter icon turns green or red to show the last result of that test.
 
+In a Kotlin Multiplatform module, a top-level `main` of a native source set runs through the Gradle run task of the
+native executable that starts at it, one **Run '…'** item per executable (reload the Gradle project after changing
+`binaries`). Executables for another platform or without a run task are listed greyed out with the reason, and a
+native-only source set is never started as a JVM class.
+
 ## Launch a configuration
 
 | Action                                           | macOS     | Windows / Linux  |
