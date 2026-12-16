@@ -96,7 +96,7 @@ pub async fn agent_providers(host: &Host, window: &str) -> IdeResult<Vec<AgentPr
 #[command(trust = trusted)]
 pub async fn agent_hermes_profiles(host: &Host, window: &str) -> IdeResult<Vec<ide_agent::hermes::HermesProfile>> {
     host.require_trust(window)?;
-    let root = ide_agent::hermes::root(dirs::home_dir().as_deref());
+    let root = ide_agent::hermes::root(host.home_dir().as_deref());
     blocking_value(move || root.map(|r| ide_agent::hermes::labeled_profiles(&r)).unwrap_or_default()).await
 }
 
@@ -1228,7 +1228,7 @@ pub fn agent_mcp_import(host: &Host, window: &str) -> IdeResult<Vec<McpServer>> 
 #[command(trust = always)]
 pub async fn agent_mcp_discover_sources(host: &Host, window: &str) -> IdeResult<Vec<McpExternalSource>> {
     let project_root = host.project(window).ok().filter(|p| !p.light).map(|p| p.root.clone());
-    let home = dirs::home_dir();
+    let home = host.home_dir();
     blocking_value(move || ide_agent::mcp::discover_external_sources(home.as_deref(), project_root.as_deref())).await
 }
 
@@ -1242,7 +1242,7 @@ pub async fn agent_mcp_import_selected(
     overwrite: bool,
 ) -> IdeResult<Vec<McpServer>> {
     // Imported Workspace entries remain unapproved (disabled) until the user explicitly enables them.
-    let home = dirs::home_dir();
+    let home = host.home_dir();
     update_mcp_maps(host, window, &[], move |user, workspace, project_root| {
         ide_agent::mcp::apply_import_selected(
             user,
@@ -1596,7 +1596,7 @@ pub async fn agent_skills_preview(
 ) -> IdeResult<RemoteSkillPreview> {
     let cancel = host.begin_request(request);
     let ws_root = host.project(window).ok().filter(|p| !p.light).map(|p| p.root.clone());
-    let home = dirs::home_dir();
+    let home = host.home_dir();
     let search_path = ide_core::tool_path::search_path();
     let res = blocking(move || {
         let fetcher = ide_agent::skill_installer::source_fetcher(&search_path)?;
@@ -1627,7 +1627,7 @@ pub async fn agent_skills_install(
         host.require_trust(window)?;
     }
     let ws_root = project.as_ref().map(|p| p.root.clone());
-    let home = dirs::home_dir();
+    let home = host.home_dir();
     let cancel = host.begin_request(request);
     let search_path = ide_core::tool_path::search_path();
     let install_home = home.clone();

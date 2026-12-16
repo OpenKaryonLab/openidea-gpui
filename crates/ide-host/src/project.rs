@@ -1041,7 +1041,7 @@ impl Host {
                 store_dir: self.data_dir.join("agents").join(project_key),
                 worktrees_dir: agent_worktrees_dir(root, || {
                     // Outside the app data dir: its path has spaces on macOS, which trips up build scripts.
-                    dirs::home_dir()
+                    self.home_dir()
                         .unwrap_or_else(|| self.data_dir.clone())
                         .join(".openidea")
                         .join("worktrees")
@@ -1050,7 +1050,7 @@ impl Host {
                 models_file: self.data_dir.join("agents").join("models.json"),
                 catalogs: self.agent_catalogs.clone(),
                 custom_agents_dir: Some(self.config_dir.join("agents")),
-                home_dir: dirs::home_dir(),
+                home_dir: self.home_dir(),
                 env_secrets: Some(Arc::new(AgentEnvSecrets {
                     secrets: self.agent_secrets.clone(),
                     sink: sink.clone(),
