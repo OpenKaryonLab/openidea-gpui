@@ -1071,7 +1071,7 @@ fn picked_commits_are_squashed_with_the_message_that_was_edited(cx: &mut TestApp
     assert_eq!(area.read_with(&rig.cx, |a, _| a.value().to_string()), "c\n\n\nd");
     rig.cx.update(|window, cx| area.update(cx, |a, cx| a.set_value("c and d", window, cx)));
     choose(&mut rig, "Squash");
-    wait(&mut rig, &git, "the squash", |_| subjects(&dir).len() == 3);
+    wait(&mut rig, &git, "the squash", |_| subjects(&dir) == ["c and d", "b", "first"]);
     assert_eq!(subjects(&dir), ["c and d", "b", "first"]);
     assert!(dir.join("c.txt").exists() && dir.join("d.txt").exists());
 }
