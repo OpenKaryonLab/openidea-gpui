@@ -153,7 +153,8 @@ pub fn rig_opened(
 }
 
 /// The Logcat panel asks `adb devices` when it first renders, which starts the machine's adb server: a process that
-/// outlives the test and holds the pipe of whoever runs it. Unless a test chose its own, `OPENIDEA_ADB` is a fake.
+/// outlives the test and holds the pipe of whoever runs it. Unless a test chose its own, `OPENIDEA_ADB` is a copy of
+/// the fake alone in a folder of its own: no devices, and nothing is written into the source tree.
 fn stand_in_for_adb() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -161,7 +162,8 @@ fn stand_in_for_adb() {
             return;
         }
         let dir = tempfile::Builder::new().prefix("no-adb-").tempdir_in(temp_dir()).unwrap().keep();
-        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/adb/fake-adb");
+        let script = dir.join("fake-adb");
+        std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/adb/fake-adb"), &script).unwrap();
         let adb = python_program(&script, &dir, "fake-adb");
         // SAFETY: before the first window of the process opens and any adb lookup.
         unsafe { std::env::set_var("OPENIDEA_ADB", adb) };
