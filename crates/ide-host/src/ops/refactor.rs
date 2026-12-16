@@ -9,11 +9,14 @@ use ide_lsp::types::FileRenameEdits;
 use ide_workspace::Documents;
 use ide_workspace::file_moves::{moved_path, read_text};
 use ide_workspace::roots::{PYTHON_FILES, ProjectRoots, RootKind, SourceFolder};
-use ide_workspace::{FileMove, UndoOutcome};
+use ide_workspace::{FileMove, FolderCleanup, UndoOutcome};
 use parking_lot::Mutex;
 use std::path::{Path, PathBuf};
 
 use super::blocking;
+
+mod convert;
+pub use convert::{ImportLine, PythonConversion};
 
 fn pairs(moves: &[FileMove]) -> Vec<(PathBuf, PathBuf)> {
     moves.iter().map(|m| (m.from.to_path_buf(), m.to.to_path_buf())).collect()
@@ -265,7 +268,16 @@ pub async fn refactor_move_files(
     edit: WorkspaceEdit,
     label: String,
 ) -> IdeResult<u32> {
-    let project = host.project(window)?;
+    move_with(host.project(window)?, moves, edit, label, FolderCleanup::default()).await
+}
+
+async fn move_with(
+    project: std::sync::Arc<crate::Project>,
+    moves: Vec<FileMove>,
+    edit: WorkspaceEdit,
+    label: String,
+    cleanup: FolderCleanup,
+) -> IdeResult<u32> {
     if let Some(path) = keep_inside(&mut edit.clone(), &project_roots(&project)).first() {
         return Err(ide_core::IdeError::invalid(format!("{} is outside the project", path.display())));
     }
@@ -273,7 +285,7 @@ pub async fn refactor_move_files(
     let moved = moves.clone();
     let id = blocking(move || {
         let apply = |e: &WorkspaceEdit| p.documents.apply_file_move_edits(e);
-        p.moves.perform(&p.documents, Some(&p.history), &moved, &edit, &label, &apply)
+        p.moves.perform_with(&p.documents, Some(&p.history), &moved, &edit, &label, &apply, &cleanup)
     })
     .await?;
     let p = project.clone();
@@ -285,6 +297,33 @@ pub async fn refactor_move_files(
     .await?;
     project.lsp.did_rename_files(&pairs(&moves));
     Ok(id)
+}
+
+/// What converting a Python module to a package, or a package to a module, would do (nothing is written):
+/// the move, the relative-import rewrites of the moved file and why it is refused, if it is.
+#[command(trust = always)]
+pub async fn refactor_check_python_conversion(host: &Host, window: &str, path: PathBuf) -> IdeResult<PythonConversion> {
+    let project = host.project(window)?;
+    let syntax = host.syntax();
+    blocking(move || convert::plan(&project.root, &project.roots(), &project.documents, &syntax, &path)).await
+}
+
+/// Converts `path` as [`refactor_check_python_conversion`] describes, as one step that
+/// [`refactor_undo_file_move`] takes back (the folder the conversion made or emptied included).
+#[command(trust = always)]
+pub async fn refactor_convert_python(host: &Host, window: &str, path: PathBuf) -> IdeResult<u32> {
+    let project = host.project(window)?;
+    let syntax = host.syntax();
+    let p = project.clone();
+    let (plan, edit) = blocking(move || {
+        let plan = convert::plan_or_error(&p.root, &p.roots(), &p.documents, &syntax, &path)?;
+        let mut edit = plan.edit.clone();
+        p.documents.prepare_workspace_edit(&mut edit)?;
+        Ok((plan, edit))
+    })
+    .await?;
+    let label = if plan.to_package { "Convert to Python Package" } else { "Convert to Python Module" };
+    move_with(project, plan.moves.clone(), edit, label.into(), plan.cleanup()).await
 }
 
 /// Undoes a file move: moves back and reverts the reference updates.
@@ -343,6 +382,8 @@ pub async fn refactor_file_move_text_edits(
 ide_command::domain!(
     refactor:
     refactor_can_undo_file_move,
+    refactor_check_python_conversion,
+    refactor_convert_python,
     refactor_file_move_edits,
     refactor_file_move_text_edits,
     refactor_move_files,

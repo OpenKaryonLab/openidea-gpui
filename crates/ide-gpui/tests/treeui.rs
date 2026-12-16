@@ -962,3 +962,77 @@ fn library_files_open_read_only_and_a_linked_workspace_package_stays_editable(cx
         .unwrap();
     rig.until("the installed library's tab to turn read-only", |r| view(r, &late) == Some(LOCKED));
 }
+
+const PY_MODULE: &str = "from .models import Task\nfrom . import cli\nimport os\n";
+
+fn python_module_rig(cx: &mut TestAppContext) -> Rig {
+    let mut rig = rig_with(cx, |project| std::fs::write(project.join("sub/job.py"), PY_MODULE).unwrap());
+    rig.click("tree-row-0");
+    rig.until("sub open", |r| r.visible().contains(&"job.py".to_owned()));
+    right_click(&mut rig, "tree-row-2");
+    assert_eq!(rig.selection(), ["job.py"]);
+    rig
+}
+
+#[gpui_kit::test]
+fn a_python_module_converts_to_a_package_after_the_prompt_and_undo_restores_the_tree(cx: &mut TestAppContext) {
+    use ide_gpui::tree::cmd::CONVERT_PY_PACKAGE;
+    let mut rig = python_module_rig(cx);
+    let (job, package) = (rig.project.join("sub/job.py"), rig.project.join("sub/job"));
+    run_command(&mut rig, CONVERT_PY_PACKAGE);
+    rig.until("the prompt", |r| r.prompt().as_deref() == Some("Convert to Python Package"));
+    let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    let body = overlay.read_with(&rig.cx, |o, _| o.body().unwrap_or_default().to_owned());
+    assert!(body.contains("__init__.py") && body.contains("line 1: from .models import Task"), "{body}");
+    assert_eq!(overlay.read_with(&rig.cx, |o, _| o.labels()), ["Convert", "Cancel"]);
+    rig.answer("Cancel");
+    assert_eq!(std::fs::read_to_string(&job).unwrap(), PY_MODULE);
+    assert!(!package.exists(), "Cancel writes nothing");
+
+    run_command(&mut rig, CONVERT_PY_PACKAGE);
+    rig.until("the prompt", |r| r.prompt().as_deref() == Some("Convert to Python Package"));
+    rig.answer("Convert");
+    rig.until("the package", |_| package.join("__init__.py").is_file() && !job.exists());
+    assert_eq!(
+        std::fs::read_to_string(package.join("__init__.py")).unwrap(),
+        "from ..models import Task\nfrom .. import cli\nimport os\n"
+    );
+
+    rig.focus_tree();
+    rig.cx.dispatch_action(gpui_kit::base::input::Undo);
+    rig.until("the module back", |_| job.is_file() && !package.exists());
+    assert_eq!(std::fs::read_to_string(&job).unwrap(), PY_MODULE);
+}
+
+#[gpui_kit::test]
+fn converting_a_python_module_leaves_unsaved_edits_alone(cx: &mut TestAppContext) {
+    use ide_gpui::tree::cmd::CONVERT_PY_PACKAGE;
+    let mut rig = python_module_rig(cx);
+    let job = rig.project.join("sub/job.py");
+    rig.cx.update(|window, cx| {
+        let file = job.clone();
+        rig.ws.update(cx, |w, cx| w.open_file(file, None, window, cx))
+    });
+    let ws = rig.ws.clone();
+    rig.until("the tab", |r| ws.read_with(&r.cx, |w, cx| w.editors().read(cx).tabs().len() == 1));
+    let view = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+    let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+    let type_in = |rig: &mut Rig| {
+        rig.cx.update(|window, cx| state.update(cx, |s, cx| s.insert("x".to_owned(), window, cx)));
+        rig.until("the edit", |r| view.read_with(&r.cx, |v, _| v.is_dirty()));
+    };
+
+    run_command(&mut rig, CONVERT_PY_PACKAGE);
+    rig.until("the prompt", |r| r.prompt().as_deref() == Some("Convert to Python Package"));
+    type_in(&mut rig);
+    let typed = view.read_with(&rig.cx, |v, cx| v.text(cx));
+    rig.answer("Cancel");
+    assert_eq!(view.read_with(&rig.cx, |v, cx| v.text(cx)), typed);
+    assert!(view.read_with(&rig.cx, |v, _| v.is_dirty()));
+    assert_eq!(std::fs::read_to_string(&job).unwrap(), PY_MODULE);
+
+    run_command(&mut rig, CONVERT_PY_PACKAGE);
+    rig.cx.run_until_parked();
+    assert_eq!(rig.prompt(), None, "unsaved text blocks the conversion, as it does a rename");
+    assert!(job.is_file() && !rig.project.join("sub/job").exists());
+}
