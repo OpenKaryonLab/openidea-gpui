@@ -35,7 +35,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use ide_core::{IdeEvent, Pos};
 use ide_host::ops;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
@@ -132,6 +132,7 @@ pub enum ToolId {
     JupyterVariables,
     Agent,
     Cargo,
+    NpmScripts,
     PythonPackages,
     PythonConsole,
     Plots,
@@ -140,12 +141,13 @@ pub enum ToolId {
     Actions,
     PullRequests,
     Logcat,
+    LspConsole,
     FlutterProperties,
 }
 
 impl ToolId {
     /// In stripe order: the upper group, then the bottom tools as the web orders them.
-    pub const ALL: [ToolId; 31] = [
+    pub const ALL: [ToolId; 33] = [
         ToolId::Project,
         ToolId::Commit,
         ToolId::Structure,
@@ -165,6 +167,7 @@ impl ToolId {
         ToolId::MergeRequests,
         ToolId::Pipelines,
         ToolId::Logcat,
+        ToolId::LspConsole,
         ToolId::FlutterProperties,
         ToolId::Hierarchy,
         ToolId::Gradle,
@@ -174,6 +177,7 @@ impl ToolId {
         ToolId::JupyterVariables,
         ToolId::Agent,
         ToolId::Cargo,
+        ToolId::NpmScripts,
         ToolId::Plots,
         ToolId::Actions,
         ToolId::PullRequests,
@@ -210,7 +214,9 @@ impl ToolId {
             ToolId::JupyterVariables => "Jupyter Variables",
             ToolId::Agent => "Agent",
             ToolId::Cargo => "Cargo",
+            ToolId::NpmScripts => "npm Scripts",
             ToolId::Logcat => "Logcat",
+            ToolId::LspConsole => "LSP Console",
             ToolId::FlutterProperties => "Flutter Property Editor",
         }
     }
@@ -234,6 +240,7 @@ impl ToolId {
                 | ToolId::RemoteHost
                 | ToolId::Agent
                 | ToolId::Cargo
+                | ToolId::NpmScripts
                 | ToolId::FlutterProperties
                 | ToolId::Plots
         )
@@ -271,7 +278,9 @@ impl ToolId {
             ToolId::JupyterVariables => "toolwindow-jupyter",
             ToolId::Agent => "toolwindow-agents",
             ToolId::Cargo => "file-cargo",
+            ToolId::NpmScripts => "file-npm",
             ToolId::Logcat => "toolwindow-logcat",
+            ToolId::LspConsole => "toolwindow-logcat",
             ToolId::FlutterProperties => "file-dart",
         }
     }
@@ -304,6 +313,7 @@ impl ToolId {
             | ToolId::Actions
             | ToolId::PullRequests
             | ToolId::Cargo
+            | ToolId::NpmScripts
             | ToolId::Database
             | ToolId::RemoteHost
             | ToolId::JupyterVariables
@@ -312,7 +322,8 @@ impl ToolId {
             | ToolId::Inspection
             | ToolId::Coverage
             | ToolId::FlutterProperties
-            | ToolId::Logcat => None,
+            | ToolId::Logcat
+            | ToolId::LspConsole => None,
         }
     }
 }
@@ -374,6 +385,8 @@ pub struct Workspace {
     http_pending: Option<crate::httpclient::Source>,
     /// A notebook the editor area was asked to open; it opens in the next frame, which has a window.
     notebook_pending: Option<PathBuf>,
+    /// Ids of the script configurations whose start waits for their Node.js version.
+    scripts_waiting: HashSet<String>,
     http_choose_pending: bool,
     /// The pick list of New Scratch File, Run Anything and New from Template.
     chooser: Entity<crate::chooser::Chooser>,
@@ -417,6 +430,7 @@ pub struct Workspace {
     session_root: Option<PathBuf>,
     contexts: contexts::Tracker,
     python_project: Option<Entity<crate::newpyproject::NewPythonProjectDialog>>,
+    new_crate: Option<Entity<crate::newcrate::NewCrateDialog>>,
     session_task: Option<Task<()>>,
     /// Settings › Trusted Locations, while open.
     trust_dialog: Option<Entity<crate::trust::TrustedLocations>>,
@@ -553,10 +567,12 @@ impl Workspace {
         let database = cx.new(|cx| crate::db::DatabasePanel::new(backend.clone(), cx));
         let remote_host = cx.new(|cx| crate::deploy::RemoteHostPanel::new(backend.clone(), cx));
         let cargo = cx.new(|cx| crate::cargo::CargoPanel::new(backend.clone(), window, cx));
+        let npm_scripts = cx.new(|cx| crate::npmscripts::NpmPanel::new(run.clone(), weak.clone(), cx));
         let agent = cx.new(|cx| crate::agent::AgentPanel::new(backend.clone(), overlay.clone(), window, cx));
         let askpass = cx.new(|cx| crate::askpass::Askpass::new(backend.clone(), window, cx));
         let panels: Vec<(ToolId, AnyView)> = vec![
             (ToolId::Cargo, cargo.clone().into()),
+            (ToolId::NpmScripts, npm_scripts.clone().into()),
             (ToolId::Project, tree.clone().into()),
             (ToolId::Structure, cx.new(|cx| crate::structure::StructurePanel::new(editors.clone(), window, cx)).into()),
             (
@@ -645,6 +661,10 @@ impl Workspace {
                 cx.new(|cx| crate::flutter::properties::Properties::new(editors.clone(), cx)).into(),
             ),
             (ToolId::Logcat, cx.new(|cx| crate::logcat::LogcatPanel::new(window, cx)).into()),
+            (
+                ToolId::LspConsole,
+                cx.new(|cx| crate::lspconsole::LspConsolePanel::new(backend.clone(), &intel, cx)).into(),
+            ),
             (ToolId::Search, search_panel.clone().into()),
             (ToolId::Database, database.clone().into()),
             (ToolId::RemoteHost, remote_host.clone().into()),
@@ -750,13 +770,15 @@ impl Workspace {
                 }
                 TreeEvent::Run(config) => {
                     let config = this.listed(config, cx);
-                    this.run_config(config, cx)
+                    this.when_node_known(config, ToolId::Run, cx, |this, config, cx| this.run_config(config, cx))
                 }
                 TreeEvent::GoModule(op, path) => this.go_module(*op, path.clone(), window, cx),
                 TreeEvent::Debug(config) => {
-                    let debugger = this.debugger.clone();
                     let config = this.listed(config, cx);
-                    cx.defer(move |cx| debugger.update(cx, |d, cx| d.start_with(Some(config), cx)));
+                    this.when_node_known(config, ToolId::Debug, cx, Self::debug_config)
+                }
+                TreeEvent::NewCrate { workspace, folder } => {
+                    this.new_cargo_crate(workspace.clone(), folder.clone(), window, cx)
                 }
                 TreeEvent::SwiftPackage(operation, path) => this.swift_package(*operation, Some(path.clone()), cx),
                 TreeEvent::XcodeContainer { path, delete_derived_data } => {
@@ -788,6 +810,23 @@ impl Workspace {
                 }
                 crate::cargo::CargoEvent::PublishOrder(package, plan) => {
                     this.show_publish_order(package.clone(), (**plan).clone(), window, cx)
+                }
+            }),
+            cx.subscribe(&npm_scripts, |this, _, event: &crate::npmscripts::NpmEvent, cx| match event {
+                crate::npmscripts::NpmEvent::Run(config) => {
+                    let run = this.run_bar.read(cx).run().clone();
+                    this.show_tool(ToolId::Run, cx);
+                    let config = (**config).clone();
+                    cx.defer(move |cx| run.update(cx, |r, cx| r.start(config, cx)));
+                }
+                crate::npmscripts::NpmEvent::Debug(config) => {
+                    let debugger = this.debugger.clone();
+                    let config = (**config).clone();
+                    cx.defer(move |cx| debugger.update(cx, |d, cx| d.start_with(Some(config), cx)));
+                }
+                crate::npmscripts::NpmEvent::Open(path, at) => {
+                    let (path, at) = (path.clone(), *at);
+                    this.intel.update(cx, |i, cx| i.open(path, at, cx));
                 }
             }),
             cx.subscribe(&gitlab_share, |this, _, event: &crate::gitlab::share::Shared, cx| {
@@ -987,10 +1026,8 @@ impl Workspace {
                     }
                     AreaEvent::Notebook(path) => this.notebook_pending = Some(path.clone()),
                     AreaEvent::Run(config) => {
-                        let run = this.run_bar.read(cx).run().clone();
-                        this.show_tool(ToolId::Run, cx);
                         let config = this.listed(config, cx);
-                        cx.defer(move |cx| run.update(cx, |r, cx| r.start(config, cx)));
+                        this.when_node_known(config, ToolId::Run, cx, |this, config, cx| this.run_config(config, cx))
                     }
                     AreaEvent::Coverage(config) => {
                         let config = (**config).clone();
@@ -1001,9 +1038,8 @@ impl Workspace {
                         crate::profiler::run(this, config, ide_profiler::ProfileMode::Cpu, cx);
                     }
                     AreaEvent::Debug(config) => {
-                        let debugger = this.debugger.clone();
                         let config = this.listed(config, cx);
-                        cx.defer(move |cx| debugger.update(cx, |d, cx| d.start_with(Some(config), cx)));
+                        this.when_node_known(config, ToolId::Debug, cx, Self::debug_config)
                     }
                     AreaEvent::DartSaved(path) => {
                         if this.backend.effective().debugger.flutter_hot_reload_on_save
@@ -1068,6 +1104,7 @@ impl Workspace {
             http_subscribed: None,
             http_pending: None,
             notebook_pending: None,
+            scripts_waiting: HashSet::new(),
             http_choose_pending: false,
             search_panel: search_panel.clone(),
             double_shift: Default::default(),
@@ -1105,6 +1142,7 @@ impl Workspace {
             mcp_confirm: None,
             mcp_queue: Vec::new(),
             python_project: None,
+            new_crate: None,
             mcp_reported: None,
             mcp_report: None,
             mcp_watch: None,
@@ -2503,6 +2541,45 @@ impl Workspace {
         cx.defer(move |cx| run.update(cx, |r, cx| r.start(config, cx)));
     }
 
+    fn debug_config(&mut self, config: ide_run::RunConfig, cx: &mut Context<Self>) {
+        let debugger = self.debugger.clone();
+        cx.defer(move |cx| debugger.update(cx, |d, cx| d.start_with(Some(config), cx)));
+    }
+
+    /// Continues with `config`, a TypeScript script that was built before the Node.js of its folder answered (the
+    /// project was only just trusted) rebuilt once it has: `npx tsx` would ask to install a package nobody sees.
+    /// `tool` shows meanwhile; a second start of the same configuration is ignored until the first one goes on.
+    fn when_node_known(
+        &mut self,
+        config: ide_run::RunConfig,
+        tool: ToolId,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, ide_run::RunConfig, &mut Context<Self>) + 'static,
+    ) {
+        let interpreter = crate::targets::trusted_node_interpreter(&self.backend);
+        let Some(interpreter) = interpreter.filter(|_| crate::targets::awaits_node_version(&config)) else {
+            return then(self, config, cx);
+        };
+        if !self.scripts_waiting.insert(config.id.clone()) {
+            return;
+        }
+        self.show_tool(tool, cx);
+        let root = self.project.as_ref().map(|p| p.root.clone());
+        let id = config.id.clone();
+        cx.spawn(async move |this, cx| {
+            let config =
+                cx.background_spawn(async move { crate::targets::with_node_version(config, interpreter) }).await;
+            this.update(cx, |this, cx| {
+                this.scripts_waiting.remove(&id);
+                if this.project.as_ref().map(|p| &p.root) == root.as_ref() {
+                    then(this, config, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// Go Generate File / Package on the active editor's file.
     pub fn go_generate(&mut self, scope: crate::golang::Scope, cx: &mut Context<Self>) {
         let path = self.active_editor(cx).map(|v| v.read(cx).path.clone());
@@ -2750,6 +2827,7 @@ impl Workspace {
             view.update(cx, |v, cx| match command {
                 FileCommand::Reformat => v.format_document(window, cx),
                 FileCommand::OptimizeImports => crate::actions::optimize_imports(v, window, cx),
+                FileCommand::Rearrange => v.rearrange_code(window, cx),
             })
         })
     }
@@ -3124,6 +3202,9 @@ impl Workspace {
         }
         *self.slot(tool) = Some(tool);
         self.pinned.insert(tool);
+        if tool == ToolId::LspConsole {
+            self.lsp_console().update(cx, |p, cx| p.reload(cx));
+        }
         self.schedule_session_save(cx);
         cx.notify();
     }
@@ -3360,6 +3441,14 @@ impl Workspace {
             ToolId::Inspection => self.inspection().read(cx).focus_handle().clone(),
             ToolId::Coverage => self.coverage().read(cx).focus_handle().clone(),
             ToolId::Logcat => self.logcat().read(cx).focus_handle().clone(),
+            ToolId::NpmScripts => {
+                let panel = self.npm_scripts();
+                // The panel reads the workspace, which is being updated here.
+                let later = panel.clone();
+                cx.defer(move |cx| later.update(cx, |p, cx| p.select_first(cx)));
+                panel.read(cx).focus_handle(cx)
+            }
+            ToolId::LspConsole => self.lsp_console().read(cx).focus_handle().clone(),
             _ => self.focus.clone(),
         };
         window.focus(&focus, cx);
@@ -3404,6 +3493,9 @@ impl Workspace {
         *slot = if *slot == Some(tool) { None } else { Some(tool) };
         if *slot == Some(tool) {
             self.pinned.insert(tool);
+            if tool == ToolId::LspConsole {
+                self.lsp_console().update(cx, |p, cx| p.reload(cx));
+            }
         } else if self.maximized == Some(tool) {
             self.maximized = None;
         }
@@ -3455,6 +3547,38 @@ impl Workspace {
         self.tool_prompts.update(cx, |t, cx| t.notify(level, text, cx));
     }
 
+    /// Applies the re-read settings; while an appearance write runs, again once it has ended.
+    fn apply_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(all) = Backend::settings(cx) else { return };
+        if crate::locale::set(&all.appearance.locale) {
+            cx.set_menus(crate::menus::menus());
+        }
+        let setting = theme::Setting::from_settings(&all);
+        // Not while the windows show values still being stored: the files have the ones before
+        // (Restore Defaults right after a change), the next re-read the new ones.
+        if theme::storing() {
+            let stored = theme::stored();
+            cx.spawn_in(window, async move |this, cx| {
+                if stored.await.is_ok() {
+                    this.update_in(cx, |this, window, cx| this.apply_settings(window, cx)).ok();
+                }
+            })
+            .detach();
+        } else if setting != *cx.global::<theme::Setting>() {
+            let compact = setting.compact_mode != theme::compact();
+            theme::set_setting(setting, cx.window_appearance() == WindowAppearance::Dark, cx);
+            theme::apply_zoom(window);
+            if compact {
+                cx.set_menus(crate::menus::menus());
+                for view in self.editors.read(cx).tabs().to_vec() {
+                    let state = view.read(cx).state.clone();
+                    state.update(cx, |s, _| crate::hints::Hints::set_density(s));
+                }
+            }
+            cx.refresh_windows();
+        }
+    }
+
     fn on_backend(&mut self, event: &BackendEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             BackendEvent::Ide(IdeEvent::ProjectRootsChanged { .. }) => {
@@ -3467,27 +3591,7 @@ impl Workspace {
                 crate::settingsync::changed(&self.backend, cx);
                 cx.refresh_windows();
                 crate::settings::keymap::sync(cx);
-                if let Some(all) = Backend::settings(cx) {
-                    if crate::locale::set(&all.appearance.locale) {
-                        cx.set_menus(crate::menus::menus());
-                    }
-                    let setting = theme::Setting::from_settings(&all);
-                    // Not while the windows show values still being stored: the files have the ones before
-                    // (Restore Defaults right after a change), the next re-read the new ones.
-                    if !theme::storing() && setting != *cx.global::<theme::Setting>() {
-                        let compact = setting.compact_mode != theme::compact();
-                        theme::set_setting(setting, cx.window_appearance() == WindowAppearance::Dark, cx);
-                        theme::apply_zoom(window);
-                        if compact {
-                            cx.set_menus(crate::menus::menus());
-                            for view in self.editors.read(cx).tabs().to_vec() {
-                                let state = view.read(cx).state.clone();
-                                state.update(cx, |s, _| crate::hints::Hints::set_density(s));
-                            }
-                        }
-                        cx.refresh_windows();
-                    }
-                }
+                self.apply_settings(window, cx);
             }
             BackendEvent::Ide(IdeEvent::Askpass { id, prompt, kind, remember }) => {
                 let prompt =
@@ -3588,6 +3692,7 @@ impl Workspace {
         if dirty == 0 {
             return window.defer(cx, then);
         }
+        self.editors.update(cx, |a, cx| a.drop_idle_saves(cx));
         let (save_editors, discard_editors, then) =
             (self.editors.clone(), self.editors.clone(), std::rc::Rc::new(std::cell::RefCell::new(Some(then))));
         let (skip, run) = (then.clone(), then);
@@ -3637,6 +3742,9 @@ impl Workspace {
             return;
         }
         state.quitting = true;
+        for (_, ws) in &windows {
+            ws.update(cx, |w, cx| w.editors.update(cx, |a, cx| a.drop_idle_saves(cx))).ok();
+        }
         Workspace::ask_next(windows.into_iter().collect(), cx);
     }
 
@@ -3948,6 +4056,108 @@ impl Workspace {
         });
     }
 
+    /// The New Cargo Crate dialog while it is open.
+    pub fn new_crate_dialog(&self) -> Option<&Entity<crate::newcrate::NewCrateDialog>> {
+        self.new_crate.as_ref()
+    }
+
+    /// New Cargo Crate in the workspace at `workspace`; the crate it makes is shown in the tree and opened, and the
+    /// Cargo window reloads. Run configurations follow the new manifest through the file watch.
+    pub fn new_cargo_crate(
+        &mut self,
+        workspace: PathBuf,
+        folder: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::newcrate::{NewCrateDialog, NewCrateEvent};
+        use gpui_kit::component::Disableable as _;
+        use gpui_kit::component::dialog::DialogFooter;
+        if self.new_crate.is_some() {
+            return;
+        }
+        let backend = self.backend.clone();
+        let dialog = cx.new(|cx| NewCrateDialog::new(backend, workspace, folder, window, cx));
+        cx.observe(&dialog, |_, _, cx| cx.notify()).detach();
+        cx.subscribe_in(&dialog, window, |this, origin, event: &NewCrateEvent, window, cx| {
+            let NewCrateEvent::Create(request) = event;
+            let (request, origin) = (request.clone(), origin.clone());
+            let call = this
+                .backend
+                .call(cx, move |host, w| async move { ops::build::cargo_crate_create(&host, &w, request).await });
+            cx.spawn_in(window, async move |this, cx| {
+                let result = call.await;
+                this.update_in(cx, |this, window, cx| this.crate_made(result, &origin, window, cx)).ok();
+            })
+            .detach();
+        })
+        .detach();
+        self.new_crate = Some(dialog.clone());
+        let this = cx.entity().downgrade();
+        let name = dialog.read(cx).name.clone();
+        window.open_dialog(cx, move |d, _, cx| {
+            let (create, close, cancel) = (dialog.clone(), this.clone(), this.clone());
+            let (busy, ready) = (dialog.read(cx).busy(), dialog.read(cx).can_create());
+            // Enter in a field creates the crate; it must not confirm and close the dialog.
+            d.title(crate::locale::text("New Cargo Crate"))
+                .on_ok(|_, _, _| false)
+                .child(dialog.clone())
+                .on_close(move |_, _, cx| {
+                    close.update(cx, |w, _| w.new_crate = None).ok();
+                })
+                .footer(
+                    DialogFooter::new()
+                        .child(div().debug_selector(|| "newcrate-cancel".into()).child(
+                            Button::new("newcrate-cancel").label(crate::locale::text("Cancel")).on_click(
+                                move |_, window, cx| {
+                                    cancel.update(cx, |w, _| w.new_crate = None).ok();
+                                    window.close_dialog(cx);
+                                },
+                            ),
+                        ))
+                        .child(
+                            Button::new("newcrate-create")
+                                .primary()
+                                .disabled(!ready)
+                                .label(crate::locale::text(if busy { "Creating\u{2026}" } else { "Create" }))
+                                .on_click(move |_, _, cx| create.update(cx, |d, cx| d.create(cx))),
+                        ),
+                )
+        });
+        // After open_dialog has noted where the focus was, so that it returns there when the dialog closes.
+        window.defer(cx, move |window, cx| name.update(cx, |n, cx| n.focus(window, cx)));
+    }
+
+    /// The answer to Create: shows the crate and opens it, or puts the message in the dialog that asked if it is still
+    /// open (a closed dialog does not lose the result).
+    fn crate_made(
+        &mut self,
+        result: ide_core::IdeResult<ide_sdk::cargo_crate::CrateCreated>,
+        origin: &Entity<crate::newcrate::NewCrateDialog>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let asked_from_open = self.new_crate.as_ref().is_some_and(|d| d.entity_id() == origin.entity_id());
+        match result {
+            Ok(made) => {
+                if asked_from_open {
+                    self.new_crate = None;
+                    window.close_dialog(cx);
+                }
+                self.tree.update(cx, |t, cx| t.show_new(&made.folder, window, cx));
+                self.open_file(made.entry, None, window, cx);
+                if let Ok(cargo) = self.panel(ToolId::Cargo).downcast::<crate::cargo::CargoPanel>() {
+                    cargo.update(cx, |c, cx| c.reload_if_shown(cx));
+                }
+                if let Some(warning) = made.warning {
+                    self.notify(Level::Warning, warning, cx);
+                }
+            }
+            Err(e) if asked_from_open => origin.update(cx, |d, cx| d.failed(e.message, cx)),
+            Err(e) => self.notify(Level::Error, e.message, cx),
+        }
+    }
+
     /// File › Get from Version Control…: clones a repository and opens it here.
     pub fn get_from_vcs(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<crate::clone::CloneDialog> {
         let dialog = crate::clone::open_clone(self.backend.clone(), crate::forge::all(), window, cx);
@@ -4054,6 +4264,7 @@ impl Workspace {
                         this.tree.update(cx, |t, cx| t.set_root(Some(root.clone()), window, cx));
                         this.bookmarks.update(cx, |b, cx| b.set_root(Some(root.clone()), cx));
                         this.logcat().update(cx, |l, cx| l.set_root(Some(root.clone()), cx));
+                        this.lsp_console().update(cx, |p, cx| p.reset(cx));
                         this.editors.update(cx, |a, cx| a.set_root(Some(root.clone()), cx));
                         this.reset_database(window, cx);
                         let servers = this.deployment_settings();
@@ -5130,6 +5341,10 @@ impl Workspace {
         self.panel(ToolId::Inspection).downcast().expect("the inspection panel")
     }
 
+    pub fn npm_scripts(&self) -> Entity<crate::npmscripts::NpmPanel> {
+        self.panel(ToolId::NpmScripts).downcast().expect("the npm Scripts panel")
+    }
+
     pub fn python_packages(&self) -> Entity<crate::pypackages::PackagesPanel> {
         self.panel(ToolId::PythonPackages).downcast().expect("the Python packages panel")
     }
@@ -5152,6 +5367,10 @@ impl Workspace {
 
     pub fn logcat(&self) -> Entity<crate::logcat::LogcatPanel> {
         self.panel(ToolId::Logcat).downcast().expect("the logcat panel")
+    }
+
+    pub fn lsp_console(&self) -> Entity<crate::lspconsole::LspConsolePanel> {
+        self.panel(ToolId::LspConsole).downcast().expect("the LSP console panel")
     }
 
     pub fn problems(&self) -> Entity<ProblemsPanel> {
@@ -5339,6 +5558,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ReplaceInFiles, window, cx| this.find_in_files(true, window, cx)))
             .on_action(cx.listener(|this, _: &OpenFolder, window, cx| this.browse(window, cx)))
             .on_action(cx.listener(|this, _: &OpenInNewWindow, window, cx| this.browse_new_window(window, cx)))
+            .on_action(cx.listener(|this, _: &crate::newcrate::NewCargoCrate, _, cx| {
+                this.tree.update(cx, |t, cx| t.new_crate(cx))
+            }))
             .on_action(cx.listener(|this, _: &crate::newpyproject::NewPythonProject, window, cx| {
                 this.new_python_project(window, cx)
             }))
@@ -5350,6 +5572,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &Quit, window, cx| this.request_quit(window, cx)))
             .on_action(cx.listener(|this, _: &crate::whatsnew::WhatsNew, window, cx| this.open_whats_new(window, cx)))
             .on_action(cx.listener(|this, _: &crate::exttools::ExternalTools, _, cx| this.choose_external_tool(cx)))
+            .on_action(cx.listener(|this, _: &crate::npmversionsview::ExplainNpmVersions, _, cx| {
+                crate::npmversionsview::open(this, cx)
+            }))
             .on_action(cx.listener(|this, _: &crate::plugins::ShowPlugins, window, cx| {
                 this.open_plugins(window, cx);
             }))

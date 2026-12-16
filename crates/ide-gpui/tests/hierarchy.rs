@@ -9,9 +9,7 @@ use gpui_kit::{Modifiers, TestAppContext};
 const SOURCE: &[u8] = b"class Base\nclass Child < Base\nfn helper()\nfn caller()\n  helper()\n";
 
 fn wait(rig: &mut Rig, what: &str, mut done: impl FnMut(&mut gpui_kit::VisualTestContext) -> bool) {
-    let executor = rig.cx.executor();
-    rig.until(what, |cx| {
-        executor.advance_clock(std::time::Duration::from_millis(100));
+    rig.until_clocked(what, |cx| {
         cx.update(|window, _| window.refresh());
         done(cx)
     });

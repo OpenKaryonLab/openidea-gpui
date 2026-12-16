@@ -365,19 +365,25 @@ impl LspManager {
         if encoding != html_encoding {
             convert_positions(&mut request, &text, encoding, html_encoding);
         }
+        // `method` is on the allowed list, so the label is one of ours and never the server's text.
+        let label = FORWARDED.iter().find(|m| **m == method).copied().unwrap_or("forwarded request");
         let mut sent = std::pin::pin!(run.peer.request::<_, Value>(method, request, None));
-        let first = {
+        let (first, mut traced) = {
             let _dispatch = self.razor.dispatch.lock();
             // Checked again: the HTML may have changed, or the document closed, meanwhile.
             self.send_razor_html(&projection, &host, &run, &virtual_uri, roslyn, checksum)?;
             // The first poll writes the request, right behind the update it needs; the answer
             // is awaited below, which polls it again.
-            sent.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+            let mut traced = run.trace.begin(label);
+            // The caller's own time budget drops this guard: that is a timeout, not a cancel.
+            traced.end(crate::trace::Outcome::Failed, Some("timeout".into()));
+            (sent.as_mut().poll(&mut Context::from_waker(Waker::noop())), traced)
         };
         let answer = match first {
             Poll::Ready(answer) => answer,
             Poll::Pending => sent.await,
         };
+        traced.finish(&answer);
         let mut answer = match answer {
             Ok(answer) => answer,
             Err(e) => {
@@ -489,7 +495,8 @@ impl LspManager {
                 let uri = uri.to_owned();
                 let mut close: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
                     let params = json!({ "uri": uri });
-                    if let Err(e) = run.peer.request::<_, Value>("razor/documentClosed", params, None).await {
+                    let sent = run.peer.request::<_, Value>("razor/documentClosed", params, None);
+                    if let Err(e) = run.trace.run("razor/documentClosed", sent).await {
                         tracing::debug!("{ROSLYN}: razor/documentClosed: {e}");
                     }
                 });

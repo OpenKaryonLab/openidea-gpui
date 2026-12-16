@@ -32,13 +32,15 @@ fn every_area_has_a_menu() {
         ["Undo", "Redo", "Cut", "Copy", "Paste", "Select All"].iter().all(|n| items("Edit").contains(&n.to_string()))
     );
     let view = items("View");
-    assert_eq!(view.len(), 44);
+    assert_eq!(view.len(), 46);
     for name in [
         "Project",
         "Problems",
         "Agent",
         "IRB Console",
         "Logcat",
+        "npm Scripts",
+        "LSP Console",
         "Terminal",
         "Detach Terminal",
         "Dock Terminal",

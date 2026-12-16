@@ -66,6 +66,7 @@ Go debugging uses Delve (`dlv dap`). If it is missing when you start a debug ses
 
 - **Attach to Process…** (`⌥⇧F5` / `Ctrl+Alt+F5`) lists local Go processes under **Go (Delve)**.
 - The **Go Remote** configuration attaches to a Delve server (`dlv --headless`, Delve 1.7.3 or later) on this or another machine, with local and remote root mapping. The form shows the command to start the remote side.
+- A Go configuration with a run target (an SSH host, a Docker image or a Compose service) debugs there: **Debug** starts the package or the selected test under Delve on the target and attaches to it, with your local files mapped to the project folder there. The target needs Go (unless the command is a built program) and Delve; if Delve is missing, OpenIDEA shows the install command and installs it only if you agree, for this run only on Docker and Compose. The first time, a prompt names the target and the command. The debugger port is open on this computer's loopback only. Stop ends that run and nothing else.
 
 <Tip>On macOS, Delve may need Developer Mode before it can debug: run `sudo DevToolsSecurity -enable` once.</Tip>
 

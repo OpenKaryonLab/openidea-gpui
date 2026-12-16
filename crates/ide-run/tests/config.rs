@@ -139,7 +139,7 @@ fn extras_round_trip_and_local_file() {
     shared.extras.folder = Some("Servers".into());
     shared.extras.params = BTreeMap::from([("mode".into(), "command".into())]);
     shared.extras.include_system_env = false;
-    shared.extras.env_files = vec![".env".into(), "local.env".into()];
+    shared.extras.env_files = vec![".env".into(), "local.env".into(), "vars.yaml".into(), "config/vars.json".into()];
     shared.extras.stdin_file = Some("in.txt".into());
     shared.extras.output_file = Some("out.log".into());
     shared.extras.before_launch = vec![
