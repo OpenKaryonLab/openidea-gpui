@@ -72,19 +72,23 @@ const RESERVED: &[&str] = &[
 pub struct Rust {
     serde: bool,
     serde_json: bool,
+    /// serde is only an optional dependency: the checkbox starts unticked.
+    serde_optional: bool,
     unavailable: Option<&'static str>,
 }
 
 impl Rust {
     pub fn new(serde: bool, serde_json: bool) -> Self {
-        Self { serde, serde_json, unavailable: (!serde).then_some(NO_SERDE) }
+        Self { serde, serde_json, serde_optional: false, unavailable: (!serde).then_some(NO_SERDE) }
     }
 
     /// What the crate owning `file` (the nearest Cargo.toml with a `[package]`) depends on.
     pub fn for_file(file: &Path) -> Self {
         match crate_support(file) {
-            Some((serde, serde_json)) => Self { serde_json, ..Self::new(serde, serde_json) },
-            None => Self { serde: false, serde_json: false, unavailable: Some(NO_CRATE) },
+            Some((serde, serde_json, serde_optional)) => {
+                Self { serde_json, serde_optional, ..Self::new(serde, serde_json) }
+            }
+            None => Self { serde: false, serde_json: false, serde_optional: false, unavailable: Some(NO_CRATE) },
         }
     }
 
@@ -120,6 +124,10 @@ impl Lang for Rust {
 
     fn option(&self) -> Option<Choice> {
         Some(Choice { label: "Derive Serialize and Deserialize (serde)", disabled: self.unavailable })
+    }
+
+    fn option_default(&self) -> bool {
+        !self.serde_optional
     }
 
     fn defined(&self, existing: &str) -> HashSet<String> {
@@ -253,22 +261,41 @@ fn derives(dep: &toml::Value) -> bool {
     dep.get("features").and_then(|f| f.as_array()).is_some_and(|f| f.iter().any(|f| f.as_str() == Some("derive")))
 }
 
-/// `(serde with derive, serde_json)` among the dependencies of the crate that owns `file`.
-fn crate_support(file: &Path) -> Option<(bool, bool)> {
+/// `(serde with derive, serde_json, serde only as an optional dependency)` among the dependencies of the crate that
+/// owns `file`; the dev-dependencies count for a test, an example or a benchmark.
+fn crate_support(file: &Path) -> Option<(bool, bool, bool)> {
     let (dir, doc) = file.ancestors().skip(1).find_map(|dir| {
         let doc = read_manifest(dir)?;
         doc.contains_key("package").then_some((dir, doc))
     })?;
-    let deps = doc.get("dependencies").and_then(|d| d.as_table());
-    let serde = deps.and_then(|d| d.get("serde")).is_some_and(|dep| {
-        derives(dep)
-            || (dep.get("workspace").and_then(|w| w.as_bool()) == Some(true)
-                && dir
-                    .ancestors()
-                    .find_map(|d| read_manifest(d)?.get("workspace")?.get("dependencies")?.get("serde").cloned())
-                    .is_some_and(|w| derives(&w)))
-    });
-    Some((serde, deps.is_some_and(|d| d.contains_key("serde_json"))))
+    let dev = file
+        .strip_prefix(dir)
+        .ok()
+        .and_then(|p| p.components().next())
+        .is_some_and(|c| ["tests", "examples", "benches"].iter().any(|d| c.as_os_str() == *d));
+    let tables: Vec<&toml::Table> = ["dependencies", "dev-dependencies"]
+        .iter()
+        .take(if dev { 2 } else { 1 })
+        .filter_map(|t| doc.get(*t)?.as_table())
+        .collect();
+    let serde: Vec<&toml::Value> = tables
+        .iter()
+        .filter_map(|t| t.get("serde"))
+        .filter(|dep| {
+            derives(dep)
+                || (dep.get("workspace").and_then(|w| w.as_bool()) == Some(true)
+                    && dir
+                        .ancestors()
+                        .find_map(|d| read_manifest(d)?.get("workspace")?.get("dependencies")?.get("serde").cloned())
+                        .is_some_and(|w| derives(&w)))
+        })
+        .collect();
+    let optional = |dep: &&toml::Value| dep.get("optional").and_then(|o| o.as_bool()) == Some(true);
+    Some((
+        !serde.is_empty(),
+        tables.iter().any(|t| t.contains_key("serde_json")),
+        !serde.is_empty() && serde.iter().all(optional),
+    ))
 }
 
 #[cfg(test)]
@@ -393,6 +420,13 @@ mod tests {
     }
 
     #[test]
+    fn names_defined_after_a_byte_or_c_raw_string_are_found() {
+        let text = "const A: &[u8] = br\"\\\";\nstruct One;\nconst B: &CStr = cr#\"}\"#;\nstruct Two;\n";
+        let names = Rust::new(true, true).defined(text);
+        assert!(names.contains("One") && names.contains("Two"), "{names:?}");
+    }
+
+    #[test]
     fn the_crate_decides_what_serde_offers() {
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path();
@@ -400,7 +434,7 @@ mod tests {
         write(
             d,
             "Cargo.toml",
-            "[workspace]\nmembers = [\"a\", \"b\", \"c\", \"d\", \"e\"]\n[workspace.dependencies]\nserde = { version = \"1\", features = [\"derive\"] }\nserde_json = \"1\"\n",
+            "[workspace]\nmembers = [\"a\", \"b\", \"c\", \"d\", \"e\", \"f\", \"g\"]\n[workspace.dependencies]\nserde = { version = \"1\", features = [\"derive\"] }\nserde_json = \"1\"\n",
         );
         write(
             d,
@@ -415,11 +449,28 @@ mod tests {
             "e/Cargo.toml",
             "[package]\nname = \"e\"\n[dependencies.serde]\nversion = \"1\"\nfeatures = [\"derive\"]\n",
         );
-        assert_eq!(crate_support(&lib("a")), Some((true, true)));
-        assert_eq!(crate_support(&lib("b")), Some((true, false)));
-        assert_eq!(crate_support(&lib("c")), Some((false, false)));
-        assert_eq!(crate_support(&lib("d")), Some((false, false)));
-        assert_eq!(crate_support(&lib("e")), Some((true, false)));
+        assert_eq!(crate_support(&lib("a")), Some((true, true, false)));
+        assert_eq!(crate_support(&lib("b")), Some((true, false, false)));
+        assert_eq!(crate_support(&lib("c")), Some((false, false, false)));
+        assert_eq!(crate_support(&lib("d")), Some((false, false, false)));
+        assert_eq!(crate_support(&lib("e")), Some((true, false, false)));
+        write(
+            d,
+            "f/Cargo.toml",
+            "[package]\nname = \"f\"\n[dependencies]\nserde = { version = \"1\", features = [\"derive\"], optional = true }\n",
+        );
+        write(
+            d,
+            "g/Cargo.toml",
+            "[package]\nname = \"g\"\n[dev-dependencies]\nserde = { version = \"1\", features = [\"derive\"] }\nserde_json = \"1\"\n",
+        );
+        assert_eq!(crate_support(&lib("f")), Some((true, false, true)));
+        assert!(!Rust::for_file(&lib("f")).option_default() && Rust::for_file(&lib("a")).option_default());
+        assert_eq!(Rust::for_file(&lib("f")).option().unwrap().disabled, None);
+        assert_eq!(crate_support(&lib("g")), Some((false, false, false)), "dev-dependencies are not for src");
+        for dir in ["tests", "examples", "benches"] {
+            assert_eq!(crate_support(&d.join("g").join(dir).join("t.rs")), Some((true, true, false)), "{dir}");
+        }
         assert_eq!(crate_support(&d.join("x/y.rs")), None, "the workspace manifest has no [package]");
         assert_eq!(Rust::for_file(&lib("c")).option().unwrap().disabled, Some(NO_SERDE));
         assert_eq!(Rust::for_file(&d.join("x/y.rs")).option().unwrap().disabled, Some(NO_CRATE));

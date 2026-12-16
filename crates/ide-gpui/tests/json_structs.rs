@@ -154,3 +154,10 @@ fn ordinary_paste_still_pastes_the_text_as_it_is(cx: &mut TestAppContext) {
     assert!(dialog(&rig).is_none());
     assert_eq!(text(&rig), format!("use std::fmt;\n{JSON}\nfn main() {{}}\n"));
 }
+
+#[gpui_kit::test]
+fn a_key_named_self_opens_with_insert_enabled(cx: &mut TestAppContext) {
+    let mut rig = open(cx, SERDE, r#"{"self": 1, "id": 2}"#);
+    let dialog = start(&mut rig);
+    assert!(dialog.read_with(&rig.cx, |d, _| d.ready()), "{}", dialog.read_with(&rig.cx, |d, _| d.code().to_owned()));
+}

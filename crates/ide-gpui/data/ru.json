@@ -474,6 +474,8 @@
   "Undo Context Switch": "Отменить смену контекста",
   "Unexpected character": "Неожиданный символ",
   "Unexpected data after the JSON value": "Лишние данные после значения JSON",
+  "{count} more": "Ещё: {count}",
+  "{count} more lines": "Ещё строк: {count}",
   "Unexpected end of the text": "Неожиданный конец текста",
   "Unpaired surrogate": "Непарный суррогат",
   "Unterminated string": "Строка не закрыта",

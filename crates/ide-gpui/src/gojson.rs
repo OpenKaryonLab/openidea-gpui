@@ -1363,4 +1363,22 @@ func main() {
         let commented = "package p\n\nimport (\n\t/* x */ \"encoding/json\"\n)\n";
         assert_eq!(json_import(commented), ("json".to_owned(), true));
     }
+
+    #[test]
+    fn negative_zero_and_huge_integers_are_floats_and_round_trip() {
+        let sample = r#"{"z": -0, "h": 123456789012345678901234567890123456789012345678901, "b": -170141183460469231731687303715884105727, "u": 18446744073709551616}"#;
+        let tree = parse(sample).unwrap();
+        let kinds: Vec<&Ty> = tree.objects[tree.root].fields.iter().map(|f| &f.node.ty).collect();
+        assert!(matches!(kinds[0], Ty::Float) && matches!(kinds[1], Ty::Float), "{kinds:?}");
+        round_trip(sample, "Root", &[("Root", "b", "json.Number"), ("Root", "u", "json.Number")]);
+    }
+
+    #[test]
+    fn names_that_fit_the_file_are_found_for_go() {
+        let defined: HashSet<String> = ["Root".to_owned(), "Item".to_owned()].into();
+        let tree = parse(r#"{"item": {"a": 1}, "items": [{"b": 1}]}"#).unwrap();
+        let go = Go::new("");
+        let names = jsontypes::fit_names(&go, &defined, tree.objects.iter().map(|o| &o.name));
+        assert!(names.iter().all(|n| go.name_error(n, &defined).is_none()), "{names:?}");
+    }
 }
