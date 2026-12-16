@@ -38,6 +38,7 @@ pub use syntax::{
     PytestModule, PythonClassFacts, PythonFacts, PythonIntention, PythonMethodFacts, PythonSuppression,
     UNDEFINED_NAME_CODES, bundler_aliases, resolve_fixture, visible_fixtures,
 };
+pub use syntax::{ScriptTest, merge_script_tests};
 pub use syntax::{
     YamlAnchor, YamlDialect, YamlKeyStep, YamlName, YamlNameKind, YamlNames, decode_uri_component, shape_yaml_outline,
 };

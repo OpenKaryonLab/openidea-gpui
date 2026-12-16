@@ -155,16 +155,17 @@ pub fn run_system_env() -> std::collections::BTreeMap<String, String> {
     ide_run::system_env()
 }
 
-/// Variables of the `.env` files a debug launch names, for the debugger to start with.
+/// Variables of the environment files (`.env`, `.yaml`, `.json`) a debug launch names, for the
+/// debugger to start with.
 #[command(trust = trusted)]
-pub async fn run_env_files(files: Vec<std::path::PathBuf>) -> IdeResult<std::collections::BTreeMap<String, String>> {
-    // In order (later files win): the same files a run loads, over the system environment
-    // debug adapters inherit.
-    crate::ops::blocking(move || {
-        ide_run::envfile::load(&files, &ide_run::system_env())
-            .map_err(|e| IdeError::not_found(format!("cannot read .env file: {e}")))
-    })
-    .await
+pub async fn run_env_files(
+    host: &Host,
+    window: &str,
+    config: RunConfig,
+) -> IdeResult<std::collections::BTreeMap<String, String>> {
+    // The files a run of `config` loads, the same way (`ide_run::env_file_vars`).
+    let root = host.project(window)?.root.clone();
+    crate::ops::blocking(move || ide_run::env_file_vars(&root, &config)).await
 }
 
 /// Writes the Gradle init script adding `jvm_args` to the JVMs the build forks; returns its path.

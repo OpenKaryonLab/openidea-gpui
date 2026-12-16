@@ -13,10 +13,12 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use ide_host::ops;
 use ide_run::RunConfig;
-use ide_sdk::cargo::{CargoPackage, CargoTarget, CargoWorkspace};
+use ide_sdk::cargo::{CargoPackage, CargoTarget, CargoWorkspace, PublishPlan};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+
+actions!(cargo, [ShowPublishOrder]);
 
 /// The id prefix of the configurations the window makes for targets.
 pub const TARGET_ID: &str = "cargo-window:";
@@ -27,6 +29,10 @@ pub enum CargoEvent {
     Debug(Box<RunConfig>),
     /// A crate's source file to open.
     Open(PathBuf),
+    /// The publish order of the named package, to show.
+    PublishOrder(String, Box<PublishPlan>),
+    /// Show Publish Order was asked for with several packages and none selected.
+    SelectMember,
 }
 
 impl EventEmitter<CargoEvent> for CargoPanel {}
@@ -228,6 +234,8 @@ pub struct CargoPanel {
     load: Load,
     /// The workspace last loaded, while a reload runs: the selection is restored against it.
     previous: Option<CargoWorkspace>,
+    /// Show Publish Order was asked for before the project was read: it opens when the load ends.
+    publish_when_loaded: bool,
     /// The project's chosen `package/feature`s and profile (Rust settings), as last read or set here.
     features: Vec<String>,
     profile: String,
@@ -238,8 +246,8 @@ pub struct CargoPanel {
     /// The `Cargo.lock` packages from a member to each listed crate, as `rows` last listed them.
     chains: RefCell<Vec<Vec<usize>>>,
     selected: Option<Row>,
-    /// Counts the project changes, so a reload that a previous project asked for is dropped.
-    project: u64,
+    /// Counts the loads asked for (a reload, a project change), so only the latest one's result is shown.
+    generation: u64,
     command: Entity<InputState>,
     history: Vec<String>,
     /// Where Up/Down stand in the history; `None` while typing a new line.
@@ -260,6 +268,7 @@ impl CargoPanel {
             focus: cx.focus_handle(),
             load: Load::Idle,
             previous: None,
+            publish_when_loaded: false,
             features: Vec::new(),
             profile: "dev".into(),
             collapsed: HashSet::new(),
@@ -267,7 +276,7 @@ impl CargoPanel {
             lock: Vec::new(),
             chains: RefCell::default(),
             selected: None,
-            project: 0,
+            generation: 0,
             command,
             history: Vec::new(),
             recalled: None,
@@ -277,12 +286,20 @@ impl CargoPanel {
 
     /// The window opened another project: forgets the old one's metadata and loads the new one's when shown.
     pub fn project_changed(&mut self, cx: &mut Context<Self>) {
-        self.project += 1;
+        self.generation += 1;
         self.load = Load::Idle;
         self.previous = None;
+        self.publish_when_loaded = false;
         self.lock.clear();
         self.selected = None;
         cx.notify();
+    }
+
+    /// Reloads when the window has been loaded or is loading (an unloaded one reads when it is shown).
+    pub fn reload_if_shown(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.load, Load::Idle) {
+            self.reload(cx);
+        }
     }
 
     /// Reload Project: reads `cargo metadata` and the Rust settings again.
@@ -294,7 +311,8 @@ impl CargoPanel {
             self.previous = Some(w);
         }
         cx.notify();
-        let project = self.project;
+        self.generation += 1;
+        let generation = self.generation;
         let call = self.backend.call(cx, |host, w| async move { ops::build::cargo_workspace(&host, &w).await });
         cx.spawn(async move |this, cx| {
             let result = call.await;
@@ -309,7 +327,7 @@ impl CargoPanel {
                 Err(_) => Vec::new(),
             };
             this.update(cx, |this, cx| {
-                if this.project != project {
+                if this.generation != generation {
                     return;
                 }
                 this.lock = lock;
@@ -322,8 +340,17 @@ impl CargoPanel {
                         this.selected = this.selected.and_then(|row| restore(old.as_ref()?, &w, row));
                         Load::Loaded(w)
                     }
-                    Err(e) => Load::Failed(e.message),
+                    Err(e) => {
+                        this.previous = old;
+                        Load::Failed(e.message)
+                    }
                 };
+                if std::mem::take(&mut this.publish_when_loaded)
+                    && matches!(this.load, Load::Loaded(_))
+                    && !this.show_publish_order(cx)
+                {
+                    cx.emit(CargoEvent::SelectMember);
+                }
                 cx.notify();
             })
             .ok();
@@ -457,6 +484,38 @@ impl CargoPanel {
             Row::Target(p, t) => Some((&w.packages[p], &w.packages[p].targets[t])),
             _ => None,
         }
+    }
+
+    fn selected_package(&self) -> Option<usize> {
+        match self.selected? {
+            Row::Package(p)
+            | Row::Targets(p)
+            | Row::Target(p, _)
+            | Row::Features(p)
+            | Row::Feature(p, _)
+            | Row::Dependencies(p)
+            | Row::Dependency(p, _) => Some(p),
+        }
+    }
+
+    pub fn publish_pending(&self) -> bool {
+        self.publish_when_loaded
+    }
+
+    /// Show Publish Order for the package of the selected row, or the only package; false when there is none to take.
+    pub fn show_publish_order(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(w) = self.workspace() else {
+            self.publish_when_loaded = true;
+            if matches!(self.load, Load::Failed(_)) {
+                self.reload(cx);
+            }
+            return false;
+        };
+        let only = (w.packages.len() == 1).then_some(0);
+        let Some(p) = self.selected_package().or(only) else { return false };
+        let plan = ide_sdk::cargo::publish_plan(w, p);
+        cx.emit(CargoEvent::PublishOrder(w.packages[p].name.clone(), Box::new(plan)));
+        true
     }
 
     fn run_selected(&mut self, debug: bool, cx: &mut Context<Self>) {
@@ -719,6 +778,7 @@ impl Render for CargoPanel {
         let target = self.selected_target().map(|(_, t)| t.kind.clone());
         let runnable = target.is_some();
         let debuggable = target.as_deref().is_some_and(|k| matches!(k, "bin" | "example" | "test" | "bench"));
+        let packaged = self.selected_package().is_some();
         let release = self.profile == "release";
         let toolbar = div()
             .h(px(28.))
@@ -740,6 +800,11 @@ impl Render for CargoPanel {
                 button("cargo-debug", "debug", "Debug Target", debuggable)
                     .on_click(cx.listener(|this, _, _, cx| this.run_selected(true, cx))),
             )
+            .child(button("cargo-publish-order", "build-dependencies", "Show Publish Order", packaged).on_click(
+                cx.listener(|this, _, _, cx| {
+                    this.show_publish_order(cx);
+                }),
+            ))
             .child(div().flex_1())
             .child(
                 div()
@@ -763,6 +828,7 @@ impl Render for CargoPanel {
             }
             Load::Failed(message) => div()
                 .id("cargo-error")
+                .debug_selector(|| "cargo-error".to_owned())
                 .p(px(12.))
                 .text_color(p.fg_muted)
                 .child(format!("Cannot read the Cargo project: {message}"))
@@ -820,6 +886,8 @@ mod tests {
             targets: vec![target("tool", "bin", &["tls"]), target("app", "lib", &[]), target("it", "test", &[])],
             features: vec![CargoFeature { name: "tls".into(), enables: vec![] }],
             default_features: vec![],
+            publish: None,
+            dependencies: vec![],
         }
     }
 

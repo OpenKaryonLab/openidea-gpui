@@ -50,6 +50,9 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+/// Pause in typing after which a Rust file is saved for the external linter (Run external linter on the fly).
+const IDLE_SAVE: Duration = Duration::from_millis(1000);
+
 pub enum DocEvent {
     ShowDiff(PathBuf),
     /// The sources of a library class were found: open them at `Pos` and close the class tab (`from`).
@@ -275,6 +278,14 @@ pub struct DocView {
     save_wanted: bool,
     /// The wanted save is automatic: it does not overwrite a file that changed on disk.
     save_auto: bool,
+    /// The wanted automatic save is the idle one: it skips the actions on save so the text stays as typed.
+    save_idle: bool,
+    /// Runs the idle save of a Rust file; a new edit or an explicit save drops it.
+    idle_task: Option<Task<()>>,
+    /// The next edit event is the editor's own (restored text): it does not start the pause.
+    idle_skip: bool,
+    /// The host refused an idle save (the file changed on disk): no more until an explicit save or a reload.
+    idle_refused: bool,
     saving: bool,
     reload_wanted: bool,
     /// Backend events that arrived while an input method was composing, in order.
@@ -558,6 +569,10 @@ impl DocView {
             siblings: Vec::new(),
             save_wanted: false,
             save_auto: false,
+            save_idle: false,
+            idle_task: None,
+            idle_skip: false,
+            idle_refused: false,
             saving: false,
             reload_wanted: false,
             held: Vec::new(),
@@ -1536,7 +1551,8 @@ impl DocView {
         let rel = self.rel_path().to_string_lossy().into_owned();
         let state = self.state.read(cx);
         let text = state.text().to_string();
-        let found = crate::targets::find(&rel, &text);
+        let loose = self.decor.marks.is_loose();
+        let found = crate::targets::find_as(&rel, &text, loose);
         let row = state.cursor_position().line;
         let kinds = [crate::targets::Kind::Test, crate::targets::Kind::Suite, crate::targets::Kind::Script];
         let found_at = |kind| found.iter().find(|t| t.kind == kind);
@@ -1544,8 +1560,9 @@ impl DocView {
             .iter()
             .find(|t| t.row == row && kinds.contains(&t.kind))
             .or_else(|| found_at(crate::targets::Kind::Main))
-            .or_else(|| found_at(crate::targets::Kind::Suite))
             .cloned()
+            .or_else(|| crate::targets::loose_whole(&found, &self.path, loose))
+            .or_else(|| found_at(crate::targets::Kind::Suite).cloned())
             .or_else(|| crate::targets::script_in(&rel, &text));
         if target.as_ref().is_some_and(|t| crate::targets::script(&t.name).is_some())
             && let Some(dir) = crate::targets::script_dir(&self.path, &rel)
@@ -1568,6 +1585,28 @@ impl DocView {
 
     pub(crate) fn format_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.format_with(None, window, cx)
+    }
+
+    /// Rearrange Code: the class members in arrangement order, as one undo step with the carets following their lines.
+    pub(crate) fn rearrange_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
+        let edits_at = self.edits;
+        self.ask(
+            |host, w, _, doc, _| async move { ops::doc::doc_rearrange(&host, &w, doc).await },
+            move |this, found, window, cx| {
+                if found.edits.is_empty() {
+                    return this.say(Level::Info, "Nothing to rearrange".into(), cx);
+                }
+                // Typing meanwhile moved the text the edits were computed for.
+                if this.edits == edits_at {
+                    this.state.update(cx, |s, cx| apply_text_edits(s, &found.edits, &found.moves, window, cx));
+                }
+            },
+            window,
+            cx,
+        );
     }
 
     /// Reformat Code, or with `tool` (Reformat with Prettier) whatever the settings choose: the selection when there
@@ -1922,8 +1961,10 @@ impl DocView {
         if let Some(owner) = self.owner.as_ref().and_then(|o| o.upgrade()) {
             return owner.update(cx, |v, cx| v.save(cx));
         }
+        (self.idle_task, self.idle_refused) = (None, false);
         self.save_wanted = true;
         self.save_auto = false;
+        self.save_idle = false;
         self.sync.retry();
         self.pump(cx);
     }
@@ -1935,6 +1976,64 @@ impl DocView {
             return owner.update(cx, |v, cx| v.autosave(cx));
         }
         self.save_auto = !self.save_wanted || self.save_auto;
+        self.save_wanted = true;
+        self.save_idle = false;
+        self.sync.retry();
+        self.pump(cx);
+    }
+
+    /// Run external linter on the fly: (re)starts the pause after which a Rust file is saved, when the project
+    /// asks for it. Nothing runs with the option off.
+    fn schedule_idle_save(&mut self, cx: &mut Context<Self>) {
+        // One pause per document, on the view that owns saving.
+        if let Some(owner) = self.owner.as_ref().and_then(|o| o.upgrade()) {
+            return owner.update(cx, |v, cx| v.schedule_idle_save(cx));
+        }
+        let on = self.path.extension().is_some_and(|e| e == "rs") && !self.idle_refused && self.idle_save_wanted();
+        self.idle_task = on.then(|| {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(IDLE_SAVE).await;
+                this.update(cx, |this, cx| this.idle_save(cx)).ok();
+            })
+        });
+    }
+
+    /// A prompt about the unsaved text is open: nothing may write it meanwhile.
+    pub fn drop_idle_save(&mut self, cx: &mut Context<Self>) {
+        if let Some(owner) = self.owner.as_ref().and_then(|o| o.upgrade()) {
+            return owner.update(cx, |v, cx| v.drop_idle_save(cx));
+        }
+        self.idle_task = None;
+    }
+
+    fn idle_save_wanted(&self) -> bool {
+        self.backend.host.project(&self.backend.window).is_ok_and(|p| {
+            p.settings.read_effective(|s| s.languages.rust.check_on_save && s.languages.rust.check_on_the_fly)
+        })
+    }
+
+    /// Saves this document alone, as an automatic save without the actions on save, when nothing else has
+    /// already written or is about to write this text.
+    fn idle_save(&mut self, cx: &mut Context<Self>) {
+        if let Some(owner) = self.owner.as_ref().and_then(|o| o.upgrade()) {
+            return owner.update(cx, |v, cx| v.idle_save(cx));
+        }
+        let trusted = self.backend.host.project(&self.backend.window).is_ok_and(|p| p.is_trusted());
+        if !trusted
+            || self.read_only
+            || self.gone
+            || self.conflict.is_some()
+            || self.idle_refused
+            || !self.idle_save_wanted()
+            || !self.is_dirty()
+        {
+            return;
+        }
+        if self.save_wanted || self.saving {
+            return self.schedule_idle_save(cx);
+        }
+        self.save_auto = true;
+        self.save_idle = true;
         self.save_wanted = true;
         self.sync.retry();
         self.pump(cx);
@@ -2071,6 +2170,7 @@ impl DocView {
         }
         self.base = base;
         if current != text {
+            self.idle_skip = true;
             self.state.update(cx, |state, cx| {
                 state.set_selected_range(0..state.text().len(), cx);
                 state.replace(text, window, cx);
@@ -2085,6 +2185,7 @@ impl DocView {
             return owner.update(cx, |v, cx| v.reload_from_disk(cx));
         }
         self.reload_wanted = true;
+        self.idle_refused = false;
         self.pump(cx);
     }
 
@@ -2113,6 +2214,7 @@ impl DocView {
         crate::importpaste::edited(self, cx);
         crate::depupdates::schedule(self, false, cx);
         let mut last = None;
+        let mut typed_here = false;
         let mut pasted_cr = false;
         let breakpoints = self.breakpoints.clone();
         let bookmarks = self.bookmarks.clone();
@@ -2194,6 +2296,7 @@ impl DocView {
                 typed = Some((edit.start_byte, deleted, insert.to_string()));
             }
             if self.sync.local_edit(edit.start_byte, edit.old_end_byte, &insert) {
+                typed_here = true;
                 if self.host_undo {
                     self.state.update(cx, |s, _| s.clear_history());
                 } else {
@@ -2258,6 +2361,9 @@ impl DocView {
         }
         decor::edited(self, cx);
         self.recovery_touch(cx);
+        if typed_here && !std::mem::take(&mut self.idle_skip) {
+            self.schedule_idle_save(cx);
+        }
         self.pump(cx);
         self.release_held(window, cx);
         cx.notify();
@@ -2739,8 +2845,11 @@ impl DocView {
 
     fn on_backend(&mut self, event: &BackendEvent, window: &mut Window, cx: &mut Context<Self>) {
         decor::backend_event(self, event, cx);
-        if let BackendEvent::Ide(IdeEvent::LspRefresh { kind: ide_core::event::LspRefreshKind::InlayHints, .. }) = event
-            && self.path.extension().is_some_and(|e| e == "dart")
+        if let BackendEvent::Ide(IdeEvent::LspRefresh { server, kind: ide_core::event::LspRefreshKind::InlayHints }) =
+            event
+            && (self.path.extension().is_some_and(|e| e == "dart")
+                || ide_host::ops::lsp::lsp_document_servers(&self.backend.host, &self.backend.window, self.doc)
+                    .is_ok_and(|servers| servers.contains(server)))
             && let Some(provider) = self.provider.clone()
         {
             self.hints.lookup_inlay(&provider, &self.state, std::time::Duration::ZERO, 0, cx);
@@ -2926,7 +3035,7 @@ impl DocView {
             BackendEvent::Ide(IdeEvent::DocDirty { doc, dirty, .. }) if *doc == self.doc => {
                 self.backend_dirty = *dirty;
                 if !dirty {
-                    self.conflict = None;
+                    (self.conflict, self.idle_refused) = (None, false);
                     if !self.saving {
                         self.base = Some(recovery::hash(&self.text(cx)));
                     }
@@ -2981,9 +3090,10 @@ impl DocView {
             }
             BackendEvent::Saved { doc, result } if *doc == self.doc && self.owner.is_none() => {
                 self.saving = false;
+                let idle = std::mem::take(&mut self.save_idle);
                 match result {
                     Ok(()) => {
-                        (self.conflict, self.gone) = (None, false);
+                        (self.conflict, self.gone, self.idle_refused) = (None, false, false);
                         self.base = self.save_base.take().or(self.base);
                         self.ktlint_check(cx);
                         self.check_requirements(cx);
@@ -2998,6 +3108,7 @@ impl DocView {
                     }
                     Err(e) => {
                         self.save_base = None;
+                        self.idle_refused |= idle;
                         cx.emit(DocEvent::SaveFailed(e.message.clone()))
                     }
                 }
@@ -3005,6 +3116,7 @@ impl DocView {
             BackendEvent::SaveRefused { doc } if *doc == self.doc && self.owner.is_none() => {
                 self.saving = false;
                 self.save_base = None;
+                self.idle_refused |= std::mem::take(&mut self.save_idle);
                 // The host reports whether the file was deleted; until then, it changed.
                 self.conflict.get_or_insert(false);
                 cx.emit(DocEvent::SaveRefused);
@@ -3012,15 +3124,15 @@ impl DocView {
             BackendEvent::SaveEdits { doc, result } if *doc == self.doc && self.owner.is_none() => {
                 self.saving = false;
                 // A failed action (no language server) or text typed meanwhile leaves the file as it is.
-                if let Ok(edits) = result
-                    && !edits.is_empty()
+                if let Ok(found) = result
+                    && !found.edits.is_empty()
                     && self.edits == self.step_at
                 {
-                    let edits = edits.clone();
+                    let found = found.clone();
                     let before = self.edits;
                     let changed = self.state.update(cx, |state, cx| {
                         let old = state.text().clone();
-                        apply_text_edits(state, &edits, window, cx);
+                        apply_text_edits(state, &found.edits, &found.moves, window, cx);
                         &old != state.text()
                     });
                     // The next step waits for `on_edits`, which sends this text to the host first.
@@ -3140,15 +3252,21 @@ impl DocView {
                 let settings = ide_host::ops::project::settings_get(host, window);
                 let imports = settings.actions_on_save.optimize_imports;
                 let cleanup = settings.actions_on_save.cleanup;
+                let rearrange = settings.actions_on_save.rearrange;
                 let wanted = [
                     (SaveStep::Source("source.removeUnusedImports", 0), imports && script),
                     (SaveStep::OptimizeImports, imports),
+                    (SaveStep::Rearrange, rearrange),
                     // `source.fixAll` of each server in turn: vtsls, then ESLint.
                     (SaveStep::Source("source.fixAll", 0), cleanup),
                     (SaveStep::Source("source.fixAll", 1), cleanup),
                     (SaveStep::Reformat, settings.editor.format_on_save),
                 ];
-                wanted.into_iter().filter(|(_, on)| *on && !self.read_only).map(|(step, _)| step).collect()
+                wanted
+                    .into_iter()
+                    .filter(|(_, on)| *on && !self.read_only && !self.save_idle)
+                    .map(|(step, _)| step)
+                    .collect()
             });
             if !steps.is_empty() {
                 let step = steps.remove(0);
@@ -3665,6 +3783,7 @@ pub fn formatted_lines(edits: &[ide_core::TextEdit]) -> usize {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SaveStep {
     OptimizeImports,
+    Rearrange,
     /// The first source action of this kind (or below it) of the n-th server that offers one.
     Source(&'static str, usize),
     Reformat,
@@ -3736,7 +3855,8 @@ async fn save_step(
     doc: DocId,
     step: SaveStep,
     format: crate::indent::Indent,
-) -> ide_core::IdeResult<Vec<ide_core::TextEdit>> {
+) -> ide_core::IdeResult<ide_core::Rearrangement> {
+    let plain = |edits: Vec<ide_core::TextEdit>| ide_core::Rearrangement { edits, moves: Vec::new() };
     match step {
         SaveStep::OptimizeImports => {
             let path = ops::doc::doc_snapshot(host, window, doc).await?.path;
@@ -3745,14 +3865,15 @@ async fn save_step(
             let found =
                 ide_host::ops::lsp::lsp_code_actions(host, window, doc, ide_core::Range { start: at, end: at }, kinds)
                     .await?;
-            action_edits(host, window, doc, &path, organize_imports_action(found)).await
+            action_edits(host, window, doc, &path, organize_imports_action(found)).await.map(plain)
         }
+        SaveStep::Rearrange => ops::doc::doc_rearrange(host, window, doc).await,
         SaveStep::Source(kind, nth) => {
             let path = ops::doc::doc_snapshot(host, window, doc).await?.path;
             let at = Pos::new(0, 0);
             let range = ide_core::Range { start: at, end: at };
             let found = ide_host::ops::lsp::lsp_code_actions(host, window, doc, range, vec![kind.to_owned()]).await?;
-            action_edits(host, window, doc, &path, nth_server_action(found, kind, nth)).await
+            action_edits(host, window, doc, &path, nth_server_action(found, kind, nth)).await.map(plain)
         }
         SaveStep::Reformat => {
             let options = ide_lsp::types::FormatOptions {
@@ -3761,7 +3882,7 @@ async fn save_step(
                 on_save: true,
                 tool: None,
             };
-            ide_host::ops::lsp::lsp_format(host, window, doc, None, options).await
+            ide_host::ops::lsp::lsp_format(host, window, doc, None, options).await.map(plain)
         }
     }
 }
@@ -3785,10 +3906,12 @@ fn touch(touched: &mut Vec<(usize, usize)>, top: usize, bottom: usize) {
 
 const MAX_TOUCHED_PARTS: usize = 256;
 
-/// `edits` (UTF-16 positions in the current text) as one undo step; the carets keep their place in the text.
+/// `edits` (UTF-16 positions in the current text) as one undo step; the carets keep their place in the text, and
+/// follow the lines of `moves` (Rearrange Code) they sit in.
 fn apply_text_edits(
     state: &mut EditorState,
     edits: &[ide_core::TextEdit],
+    moves: &[ide_core::LineMove],
     window: &mut Window,
     cx: &mut Context<EditorState>,
 ) {
@@ -3799,11 +3922,38 @@ fn apply_text_edits(
         })
         .collect();
     ranges.sort_by_key(|(r, _)| r.start);
+    let moved = (!moves.is_empty()).then(|| {
+        let old = state.text().to_string();
+        let mut new = String::with_capacity(old.len());
+        let mut at = 0;
+        for (r, text) in &ranges {
+            new.push_str(&old[at..r.start]);
+            new.push_str(text);
+            at = r.end;
+        }
+        new.push_str(&old[at..]);
+        (old, new)
+    });
+    let land = |offset: usize| match &moved {
+        Some((old, new)) => through_moves(old, new, moves, offset).unwrap_or_else(|| shift_through(&ranges, offset)),
+        None => shift_through(&ranges, offset),
+    };
     let sels: Vec<crate::actions::Sel> = crate::actions::selections(state)
         .into_iter()
-        .map(|s| crate::actions::Sel { anchor: shift_through(&ranges, s.anchor), head: shift_through(&ranges, s.head) })
+        .map(|s| crate::actions::Sel { anchor: land(s.anchor), head: land(s.head) })
         .collect();
     crate::actions::apply(state, crate::actions::Out { edits: ranges, sels }, window, cx);
+}
+
+/// Where `at` of `old` is in `new` when its line sits in the innermost of `moves`: the same place in the moved line.
+fn through_moves(old: &str, new: &str, moves: &[ide_core::LineMove], at: usize) -> Option<usize> {
+    let line = old[..at].matches('\n').count() as u32;
+    let m = moves.iter().filter(|m| m.from <= line && line < m.end).min_by_key(|m| m.end - m.from)?;
+    let column = at - old[..at].rfind('\n').map_or(0, |i| i + 1);
+    let target = (m.to + line - m.from) as usize;
+    let start = if target == 0 { 0 } else { new.match_indices('\n').nth(target - 1)?.0 + 1 };
+    let end = new[start..].find('\n').map_or(new.len(), |i| start + i);
+    Some((start + column).min(end))
 }
 
 /// Where `at` lands once `ranges` (sorted, in the text before them) are applied: moved by the edits before it,
@@ -4313,6 +4463,11 @@ impl EditorArea {
         self.tabs.iter().chain(self.mirrors.values()).cloned().collect()
     }
 
+    /// The editable diff views, which `views` leaves out.
+    pub fn diff_views(&self) -> Vec<Entity<DocView>> {
+        self.diff_views.iter().map(|(v, _)| v.clone()).collect()
+    }
+
     fn at(&self, id: usize) -> Option<usize> {
         self.groups.iter().position(|g| g.id == id)
     }
@@ -4499,6 +4654,13 @@ impl EditorArea {
     /// Per tab of the active group: the VCS status of its file and whether the file has errors.
     pub fn tab_marks(&self, cx: &App) -> Vec<(Option<ide_vcs::ChangeKind>, bool)> {
         self.cur().tabs.iter().map(|view| self.mark(view, cx)).collect()
+    }
+
+    /// A prompt about unsaved text is about to open: no pause may write it meanwhile.
+    pub fn drop_idle_saves(&mut self, cx: &mut Context<Self>) {
+        for view in self.dirty(cx) {
+            view.update(cx, |v, cx| v.drop_idle_save(cx));
+        }
     }
 
     pub fn dirty(&self, cx: &App) -> Vec<Entity<DocView>> {
@@ -5338,6 +5500,7 @@ impl EditorArea {
         if !view.read(cx).is_dirty() {
             return self.remove(view, window, cx);
         }
+        view.update(cx, |v, cx| v.drop_idle_save(cx));
         // A diff viewer that shows the document stays in front: the prompt names the file.
         if let Some(gi) = self.groups.iter().position(|g| g.tabs.contains(view)).filter(|_| !self.claimed(view)) {
             let (id, at) = (self.groups[gi].id, self.groups[gi].tabs.iter().position(|t| t == view).unwrap_or(0));

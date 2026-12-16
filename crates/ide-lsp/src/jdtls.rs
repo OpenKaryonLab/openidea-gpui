@@ -633,14 +633,17 @@ impl LspManager {
         let command = |name: &str, arguments: Value| {
             let params = json!({"command": name, "arguments": arguments});
             let peer = run.peer.clone();
+            let trace = run.trace.clone();
             async move {
-                tokio::time::timeout(
-                    COMMAND_TIMEOUT,
-                    peer.request::<_, Value>("workspace/executeCommand", params, None),
-                )
-                .await
-                .unwrap_or(Err(ide_jsonrpc::RpcError::Timeout))
-                .map_err(|e| crate::rpc_err(SERVER, "workspace/executeCommand", e))
+                trace
+                    .timed(
+                        "workspace/executeCommand",
+                        COMMAND_TIMEOUT,
+                        peer.request::<_, Value>("workspace/executeCommand", params, None),
+                    )
+                    .await
+                    .unwrap_or(Err(ide_jsonrpc::RpcError::Timeout))
+                    .map_err(|e| crate::rpc_err(SERVER, "workspace/executeCommand", e))
             }
         };
         let projects = command("java.project.getAll", json!([])).await?;
@@ -713,15 +716,18 @@ impl LspManager {
                     .filter(|doc| matches!(doc.language.as_str(), "yaml" | "properties"))
                     .map(|doc| doc.uri.to_string())
                     .collect();
-                let result = tokio::time::timeout(
-                    Duration::from_secs(5),
-                    run.peer.request::<_, Value>(
+                let result = run
+                    .trace
+                    .timed(
                         "workspace/executeCommand",
-                        json!({"command": WARMUP, "arguments": ["start", preferred]}),
-                        None,
-                    ),
-                )
-                .await;
+                        Duration::from_secs(5),
+                        run.peer.request::<_, Value>(
+                            "workspace/executeCommand",
+                            json!({"command": WARMUP, "arguments": ["start", preferred]}),
+                            None,
+                        ),
+                    )
+                    .await;
                 if !matches!(result, Ok(Ok(_))) {
                     tracing::debug!("jdtls: configuration warmup unavailable; retaining on-demand navigation");
                 }
@@ -757,8 +763,11 @@ impl LspManager {
                 let params =
                     json!({ "command": "java.project.refreshDiagnostics", "arguments": [uri, "thisFile", false] });
                 let request = run.peer.request::<_, Value>("workspace/executeCommand", params, None);
-                if let Ok(Err(e)) | Err(e) =
-                    tokio::time::timeout(COMMAND_TIMEOUT, request).await.map_err(|_| ide_jsonrpc::RpcError::Timeout)
+                if let Ok(Err(e)) | Err(e) = run
+                    .trace
+                    .timed("workspace/executeCommand", COMMAND_TIMEOUT, request)
+                    .await
+                    .map_err(|_| ide_jsonrpc::RpcError::Timeout)
                 {
                     tracing::debug!("jdtls: java.project.refreshDiagnostics {uri}: {e}");
                 }
@@ -802,8 +811,11 @@ impl LspManager {
             .collect();
         let params = json!({ "command": GENERATED_SOURCES, "arguments": arguments });
         let request = run.peer.request::<_, Value>("workspace/executeCommand", params, None);
-        if let Ok(Err(e)) | Err(e) =
-            tokio::time::timeout(COMMAND_TIMEOUT, request).await.map_err(|_| ide_jsonrpc::RpcError::Timeout)
+        if let Ok(Err(e)) | Err(e) = run
+            .trace
+            .timed("workspace/executeCommand", COMMAND_TIMEOUT, request)
+            .await
+            .map_err(|_| ide_jsonrpc::RpcError::Timeout)
         {
             tracing::debug!("jdtls: {GENERATED_SOURCES}: {e}");
         }
@@ -886,7 +898,7 @@ impl LspManager {
         let ready_ms = started.elapsed().as_millis();
         let phase = params.get("command").and_then(Value::as_str).unwrap_or(method).to_owned();
         let fut = run.peer.request::<Value, Value>(method, params, Some(cancel.clone()));
-        let result = match tokio::time::timeout(timeout, fut).await {
+        let result = match run.trace.timed_if(!cancel.is_cancelled(), method, timeout, fut).await {
             Ok(r) => r.map_err(|e| crate::rpc_err(&server.name, method, e)),
             Err(_) => Err(IdeError::new(
                 ErrorKind::Protocol,

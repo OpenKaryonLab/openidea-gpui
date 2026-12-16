@@ -703,6 +703,153 @@ fn pipelines_show_their_jobs_and_coloured_logs_and_ask_before_a_retry_or_cancel(
     rig.until("the cancel", |_| !m.server.requests_to("POST", &cancel).is_empty());
 }
 
+type Panel = Entity<ide_gpui::gitlab::pipelines::PipelinesPanel>;
+
+fn pipelines_path(suffix: &str) -> String {
+    format!("/api/v4/projects/{}/pipelines{suffix}", ide_gitlab::mock::FIXTURE_PROJECT_ID)
+}
+
+/// How often pipeline `id` itself was read (not its jobs).
+fn pipeline_reads(m: &Mock, id: u64) -> usize {
+    let path = pipelines_path(&format!("/{id}"));
+    m.server.requests_to("GET", &path).iter().filter(|r| r.target == path).count()
+}
+
+/// The recorded list does not have FIXTURE_PIPELINE (it is newer pipelines only); its jobs and log are recorded.
+/// Selects it once the list of the current branch is shown, so no late reload of the list follows.
+fn open_unlisted_pipeline(rig: &mut Rig, m: &Mock, panel: &Panel, branch: &str) {
+    use ide_gitlab::mock::FIXTURE_PIPELINE;
+    rig.cx.update(|window, cx| {
+        rig.ws.update(cx, |w, cx| w.open_tool(ide_gpui::workspace::ToolId::Pipelines, window, cx))
+    });
+    let asked = format!("ref={branch}");
+    rig.until("the list of the branch", |cx| {
+        panel.read_with(cx, |p, _| !p.is_loading() && !p.pipelines().is_empty())
+            && m.server.requests_to("GET", &pipelines_path("?")).iter().any(|r| r.target.contains(&asked))
+    });
+    rig.cx.update(|_, cx| panel.update(cx, |p, cx| p.select(FIXTURE_PIPELINE, cx)));
+    rig.until("the jobs", |cx| {
+        panel.read_with(cx, |p, _| p.selected() == Some(FIXTURE_PIPELINE) && !p.jobs().is_empty())
+    });
+}
+
+fn reload_pipelines(rig: &mut Rig, panel: &Panel) {
+    rig.cx.update(|_, cx| panel.update(cx, |p, cx| p.reload(cx)));
+    rig.until("the reload", |cx| panel.read_with(cx, |p, _| !p.is_loading()));
+    rig.cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn a_reload_keeps_the_selected_pipeline_that_fell_off_the_list_and_its_open_job(cx: &mut gpui_kit::TestAppContext) {
+    use ide_gitlab::mock::FIXTURE_PIPELINE;
+    let m = mock(|_| {});
+    let mut rig = linked_rig(cx, &m);
+    let panel = rig.ws.read_with(&rig.cx, |w, _| w.pipelines());
+    open_unlisted_pipeline(&mut rig, &m, &panel, "main");
+    let job = 18712775489u64;
+    rig.cx.update(|_, cx| panel.update(cx, |p, cx| p.open_job(job, cx)));
+    rig.until("the log", |cx| panel.read_with(cx, |p, _| !p.trace().is_empty()));
+
+    let before = pipeline_reads(&m, FIXTURE_PIPELINE);
+    reload_pipelines(&mut rig, &panel);
+    panel.read_with(&rig.cx, |p, _| {
+        assert_eq!(p.selected(), Some(FIXTURE_PIPELINE));
+        assert!(p.pipelines().iter().any(|l| l.id == FIXTURE_PIPELINE), "its row stays");
+        assert!(!p.jobs().is_empty());
+        assert!(!p.trace().is_empty(), "the open job stays");
+    });
+    assert!(pipeline_reads(&m, FIXTURE_PIPELINE) > before, "the pipeline was read by its id");
+
+    // Another failure of that read keeps the row.
+    m.server.on(
+        "GET",
+        &pipelines_path(&format!("/{FIXTURE_PIPELINE}")),
+        500,
+        r#"{"message":"500 Internal Server Error"}"#,
+    );
+    reload_pipelines(&mut rig, &panel);
+    panel.read_with(&rig.cx, |p, _| {
+        assert_eq!(p.selected(), Some(FIXTURE_PIPELINE));
+        assert!(p.pipelines().iter().any(|l| l.id == FIXTURE_PIPELINE), "the old row stays");
+        assert!(!p.trace().is_empty());
+    });
+
+    // Gone from GitLab: the first pipeline.
+    m.server.on("GET", &pipelines_path(&format!("/{FIXTURE_PIPELINE}")), 404, r#"{"message":"404 Not found"}"#);
+    reload_pipelines(&mut rig, &panel);
+    panel.read_with(&rig.cx, |p, _| {
+        assert_eq!(p.selected(), p.pipelines().first().map(|l| l.id));
+        assert!(p.pipelines().iter().all(|l| l.id != FIXTURE_PIPELINE));
+    });
+}
+
+#[gpui_kit::test]
+fn a_selection_made_while_the_list_loads_is_kept_though_the_new_list_lacks_it(cx: &mut gpui_kit::TestAppContext) {
+    use ide_gitlab::mock::{FIXTURE_PIPELINE, fixture};
+    let m = mock(|_| {});
+    let mut rig = linked_rig(cx, &m);
+    let panel = rig.ws.read_with(&rig.cx, |w, _| w.pipelines());
+    rig.cx.update(|window, cx| {
+        rig.ws.update(cx, |w, cx| w.open_tool(ide_gpui::workspace::ToolId::Pipelines, window, cx))
+    });
+    rig.until("the list", |cx| panel.read_with(cx, |p, _| !p.is_loading() && p.pipelines().len() > 1));
+    let ids: Vec<u64> = panel.read_with(&rig.cx, |p, _| p.pipelines().iter().map(|l| l.id).collect());
+    let (shown, picked) = (ids[0], ids[1]);
+    rig.cx.update(|_, cx| panel.update(cx, |p, cx| p.select(shown, cx)));
+    rig.cx.run_until_parked();
+
+    // Newer pipelines push both off the list; GitLab still has the picked one.
+    m.server.on("GET", &pipelines_path(""), 200, &format!("[{}]", fixture::PIPELINE));
+    let row = fixture::PIPELINE.replace(&FIXTURE_PIPELINE.to_string(), &picked.to_string());
+    m.server.on("GET", &pipelines_path(&format!("/{picked}")), 200, &row);
+    rig.cx.update(|_, cx| {
+        panel.update(cx, |p, cx| {
+            p.reload(cx);
+            p.select(picked, cx);
+        })
+    });
+    rig.until("the reload", |cx| panel.read_with(cx, |p, _| !p.is_loading()));
+    rig.cx.run_until_parked();
+    panel.read_with(&rig.cx, |p, _| {
+        assert_eq!(p.selected(), Some(picked));
+        assert!(p.pipelines().iter().any(|l| l.id == picked), "its row is read");
+    });
+}
+
+#[gpui_kit::test]
+fn a_reload_for_another_branch_or_scope_selects_the_first_pipeline(cx: &mut gpui_kit::TestAppContext) {
+    use ide_gitlab::mock::FIXTURE_PIPELINE;
+    use ide_gpui::gitlab::pipelines::Scope;
+    let m = mock(|_| {});
+    let mut rig = linked_rig(cx, &m);
+    let panel = rig.ws.read_with(&rig.cx, |w, _| w.pipelines());
+    open_unlisted_pipeline(&mut rig, &m, &panel, "main");
+    let first = |rig: &Rig| panel.read_with(&rig.cx, |p, _| p.pipelines().first().map(|l| l.id));
+    let before = pipeline_reads(&m, FIXTURE_PIPELINE);
+
+    git(&rig.project(), &["checkout", "-q", "-b", "topic"]);
+    let git_entity = rig.ws.read_with(&rig.cx, |w, cx| w.git(cx));
+    rig.cx.update(|_, cx| git_entity.update(cx, |g, cx| g.refresh(cx)));
+    rig.until("the other branch", |cx| {
+        git_entity.read_with(cx, |g, _| g.branch_name() == Some("topic"))
+            && panel.read_with(cx, |p, _| !p.is_loading())
+            && m.server.requests_to("GET", &pipelines_path("?")).iter().any(|r| r.target.contains("ref=topic"))
+    });
+    rig.cx.run_until_parked();
+    assert_eq!(panel.read_with(&rig.cx, |p, _| p.selected()), first(&rig));
+    assert_ne!(first(&rig), Some(FIXTURE_PIPELINE));
+
+    rig.cx.update(|_, cx| panel.update(cx, |p, cx| p.select(FIXTURE_PIPELINE, cx)));
+    rig.until("the jobs", |cx| panel.read_with(cx, |p, _| !p.jobs().is_empty()));
+    reload_pipelines(&mut rig, &panel);
+    assert_eq!(panel.read_with(&rig.cx, |p, _| p.selected()), Some(FIXTURE_PIPELINE), "the same list keeps it");
+    rig.cx.update(|window, cx| panel.update(cx, |p, cx| p.set_scope(Scope::All, window, cx)));
+    rig.until("the other scope", |cx| panel.read_with(cx, |p, _| !p.is_loading()));
+    rig.cx.run_until_parked();
+    assert_eq!(panel.read_with(&rig.cx, |p, _| p.selected()), first(&rig));
+    assert!(pipeline_reads(&m, FIXTURE_PIPELINE) > before);
+}
+
 #[gpui_kit::test]
 fn references_in_messages_link_to_gitlab_and_show_their_title_on_hover(cx: &mut gpui_kit::TestAppContext) {
     use ide_gitlab::mock::FIXTURE_PROJECT_ID;

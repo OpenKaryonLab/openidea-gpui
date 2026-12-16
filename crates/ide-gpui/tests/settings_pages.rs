@@ -348,6 +348,17 @@ fn the_hard_wrap_guide_follows_the_project_code_style(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_go_inlay_hint_toggle_writes_its_category_and_keeps_the_others(cx: &mut TestAppContext) {
+    let mut rig = common::rig_with(cx, &[("a.go", b"package a\n")]);
+    apply_in(&mut rig, PageScope::Chosen, &[("languages.go.inlayHints.rangeVariableTypes", json!(true))]);
+    let text = std::fs::read_to_string(rig.project().join(".openidea/settings.toml")).unwrap();
+    assert!(text.contains("rangeVariableTypes = true"), "{text}");
+    let saved: ide_core::settings::Settings = toml::from_str(&text).unwrap();
+    let hints = saved.languages.go.inlay_hints;
+    assert!(hints.range_variable_types && hints.constant_values && !hints.parameter_names);
+}
+
+#[gpui_kit::test]
 fn a_file_type_pattern_changes_the_language_of_an_open_editor(cx: &mut TestAppContext) {
     let mut rig = common::rig_with(cx, &[("a.foo", b"fn main() {\n    let x = 1;\n}\n")]);
     let view = open(&mut rig, "a.foo");
@@ -450,6 +461,33 @@ fn shell_integration_is_opt_in_for_new_terminal_tabs(cx: &mut TestAppContext) {
     assert!(!first.shell_integration);
     apply(&mut rig, &[("terminal.shellIntegration", json!(false))]);
     assert!(!tab().shell_integration && !persisted());
+}
+
+#[gpui_kit::test]
+fn the_actions_on_save_page_writes_the_options_the_save_reads(cx: &mut TestAppContext) {
+    let mut rig = common::rig_with(cx, &[]);
+    let pages = rig.cx.update(|_, cx| ide_gpui::settings::pages(cx));
+    let page = pages.iter().find(|page| page.id == "tools.actionsOnSave").unwrap();
+    let keys =
+        ["editor.formatOnSave", "actionsOnSave.optimizeImports", "actionsOnSave.rearrange", "actionsOnSave.cleanup"];
+    assert!(keys.iter().all(|key| page.keys().iter().any(|k| k == key)));
+    let config = rig.dir.path().join("config");
+    let root = rig.project();
+    let persisted = || {
+        let s = ide_workspace::SettingsStore::load(&config, Some(&root)).effective();
+        (
+            s.editor.format_on_save,
+            s.actions_on_save.optimize_imports,
+            s.actions_on_save.rearrange,
+            s.actions_on_save.cleanup,
+        )
+    };
+    assert_eq!(persisted(), (false, false, false, false));
+    apply(&mut rig, &[("actionsOnSave.rearrange", json!(true))]);
+    assert_eq!(persisted(), (false, false, true, false));
+    let all: Vec<_> = keys.iter().map(|k| (*k, json!(true))).collect();
+    apply(&mut rig, &all);
+    assert_eq!(persisted(), (true, true, true, true));
 }
 
 #[gpui_kit::test]
