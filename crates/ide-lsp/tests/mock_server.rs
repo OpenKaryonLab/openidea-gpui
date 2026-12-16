@@ -9913,3 +9913,33 @@ async fn fill_arguments_refuses_what_it_cannot_resolve_or_pass_by_name() {
     let message = fail(h.mgr.kotlin_fill_arguments(doc, Pos::new(0, 0), false).await);
     assert!(message.contains("caret"), "{message}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fill_arguments_sees_only_what_the_call_can_use() {
+    let h = harness_for("kotlin", "kt", &[("mock", incremental_caps())], &[]);
+    std::fs::write(h.root.join("Hidden.kt"), "package p\n\nprivate fun row(id: Int, other: Int) {}\n").unwrap();
+    std::fs::write(h.root.join("Plain.kt"), "package p\n\nfun row(x: Int) {}\n").unwrap();
+    let main = "package p\n\nprivate fun row(id: Int, name: String) {}\nfun action(action: (Int) -> Unit) { action(1) }\nval s = \"\u{e9}\u{1f600}\"; fun f(uid: Int) = row(uid)\n";
+    let (doc, path) = h.open("Main.kt", main);
+    h.wait_status("mock", ServerStatus::Ready).await;
+    let s = h.launcher.state("mock");
+    s.respond("textDocument/definition", kotlin_location(&path, main, "row"));
+    let line = main.lines().nth(4).unwrap();
+    let units = |upto: &str| line[..line.find(upto).unwrap()].encode_utf16().count() as u32;
+    let fills = h.mgr.kotlin_fill_arguments(doc, Pos::new(4, units("row(uid") + 1), false).await.unwrap();
+    let labels: Vec<_> = fills.iter().map(|f| f.label.as_str()).collect();
+    assert_eq!(labels, ["row(id: Int, name: String)"], "another file's private overload is not offered");
+    let end = units("row(uid") + "row(uid".encode_utf16().count() as u32;
+    assert_eq!(fills[0].range, rng(4, end, 4, end));
+    assert_eq!(fills[0].snippet, ", name = ${1:TODO()}");
+
+    s.respond("textDocument/definition", kotlin_location(&path, main, "action: (Int)"));
+    let at = Pos::new(3, main.lines().nth(3).unwrap().find("action(1)").unwrap() as u32 + 1);
+    let message = h.mgr.kotlin_fill_arguments(doc, at, false).await.unwrap_err().message;
+    assert_eq!(message, "The Kotlin language server did not resolve 'action'.", "a parameter is not the function");
+
+    let class = h.root.join("Lib.class");
+    s.respond("textDocument/definition", kotlin_location(&class, "class Lib {}", "Lib"));
+    let message = h.mgr.kotlin_fill_arguments(doc, Pos::new(4, units("row(uid") + 1), false).await.unwrap_err().message;
+    assert!(message.contains("compiled library"), "{message}");
+}

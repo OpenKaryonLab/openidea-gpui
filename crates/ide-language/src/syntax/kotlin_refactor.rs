@@ -447,6 +447,16 @@ fn call_of(name: Node, text: &str) -> Option<KotlinCall> {
     })
 }
 
+/// The name a call's callee ends in: `f` of `f(..)` and `a.b.f(..)`.
+fn callee_name(call: Node) -> Option<Node> {
+    let callee = call.named_child(0)?;
+    match callee.kind() {
+        "identifier" => Some(callee),
+        "navigation_expression" => named_children(callee).pop().filter(|l| l.kind() == "identifier"),
+        _ => None,
+    }
+}
+
 impl Syntax {
     /// The function whose declaration holds `at` in a Kotlin `text`.
     pub fn kotlin_function_at(&self, lang: &LanguageId, text: &str, at: usize) -> Option<KotlinFunction> {
@@ -475,13 +485,16 @@ impl Syntax {
         self.analyze(lang, text, |_, tree, text| {
             let mut n = tree.root_node().descendant_for_byte_range(at, at)?;
             loop {
+                // A call the fill cannot name (`a[0](|)`, `Base(|)` in a supertype, `this(|)`) is not its caller's.
+                if n.kind() == "value_arguments"
+                    && n.start_byte() < at
+                    && at < n.end_byte()
+                    && !n.parent().is_some_and(|p| p.kind() == "call_expression" && callee_name(p).is_some())
+                {
+                    return None;
+                }
                 if n.kind() == "call_expression" {
-                    let callee = n.named_child(0)?;
-                    let name = match callee.kind() {
-                        "identifier" => Some(callee),
-                        "navigation_expression" => named_children(callee).pop().filter(|l| l.kind() == "identifier"),
-                        _ => None,
-                    };
+                    let name = callee_name(n);
                     let in_args =
                         child_kind(n, "value_arguments").is_some_and(|a| a.start_byte() < at && at < a.end_byte());
                     if let Some(name) = name.filter(|m| in_args || (m.start_byte() <= at && at <= m.end_byte())) {
@@ -503,7 +516,8 @@ impl Syntax {
             let package = child_kind(root, "package_header").and_then(|p| child_kind(p, "qualified_identifier"));
             let package = package.map(|p| text_of(p, text).to_owned()).unwrap_or_default();
             let mut out = Vec::new();
-            declarations(root, text, name, &package, &mut Vec::new(), &mut out);
+            let mut scope = Scope { name, package: &package, container: Vec::new(), generics: Vec::new() };
+            declarations(root, text, &mut scope, &mut out);
             Some(out)
         })
         .unwrap_or_default()
@@ -1299,8 +1313,12 @@ pub struct KotlinDecl {
     /// A primary or secondary constructor of the class `name`.
     pub constructor: bool,
     pub params: Vec<KotlinParam>,
-    /// From the start of the declaration to the end of its parameter list (of a class, its name).
-    pub header: Range<usize>,
+    /// What a definition lookup of a call points at: the name, or the `constructor` keyword of a secondary constructor.
+    pub name_at: Range<usize>,
+    pub private: bool,
+    pub is_override: bool,
+    /// The type parameters of the function and the classes around it.
+    pub generics: Vec<String>,
 }
 
 /// A variable, parameter or property a name can read at some place, with its type when the text tells it.
@@ -1329,22 +1347,47 @@ fn class_parameters(list: Node, text: &str) -> Vec<KotlinParam> {
         .collect()
 }
 
-fn declarations(
-    node: Node,
-    text: &str,
-    name: &str,
-    package: &str,
-    container: &mut Vec<String>,
-    out: &mut Vec<KotlinDecl>,
-) {
-    let decl = |container: &[String], receiver, constructor, params, header| KotlinDecl {
-        name: name.to_owned(),
-        package: package.to_owned(),
-        container: container.to_vec(),
-        receiver,
-        constructor,
-        params,
-        header,
+fn type_parameter_names(decl: Node, text: &str) -> Vec<String> {
+    let list = child_kind(decl, "type_parameters").map(named_children).unwrap_or_default();
+    list.into_iter().filter_map(|p| child_kind(p, "identifier")).map(|i| text_of(i, text).to_owned()).collect()
+}
+
+fn keyword<'t>(n: Node<'t>, kind: &str) -> Option<Node<'t>> {
+    let mut c = n.walk();
+    n.children(&mut c).find(|x| x.kind() == kind)
+}
+
+struct Scope<'a> {
+    name: &'a str,
+    package: &'a str,
+    container: Vec<String>,
+    generics: Vec<String>,
+}
+
+fn declarations(node: Node, text: &str, scope: &mut Scope, out: &mut Vec<KotlinDecl>) {
+    let name = scope.name;
+    let decl = |scope: &Scope,
+                container: &[String],
+                receiver,
+                constructor,
+                params,
+                name_at,
+                owner: Node,
+                extra: Vec<String>| {
+        let mut generics = scope.generics.clone();
+        generics.extend(extra);
+        KotlinDecl {
+            name: name.to_owned(),
+            package: scope.package.to_owned(),
+            container: container.to_vec(),
+            receiver,
+            constructor,
+            params,
+            name_at,
+            private: has_modifier(owner, text, "private"),
+            is_override: has_modifier(owner, text, "override"),
+            generics,
+        }
     };
     for c in named_children(node) {
         match c.kind() {
@@ -1356,28 +1399,41 @@ fn declarations(
                     .take_while(|n| n.id() != id.id())
                     .find(|n| is_type(n.kind()))
                     .map(|n| text_of(n, text).to_owned());
-                out.push(decl(container, receiver, false, parameters(list, text), c.start_byte()..list.end_byte()));
+                let own = type_parameter_names(c, text);
+                let params = parameters(list, text);
+                out.push(decl(scope, &scope.container, receiver, false, params, id.byte_range(), c, own));
             }
-            "secondary_constructor" if container.last().is_some_and(|n| n == name) => {
+            "secondary_constructor" if scope.container.last().is_some_and(|n| n == name) => {
                 let Some(list) = child_kind(c, "function_value_parameters") else { continue };
-                let outer = &container[..container.len() - 1];
-                out.push(decl(outer, None, true, parameters(list, text), c.start_byte()..list.end_byte()));
+                let outer = &scope.container[..scope.container.len() - 1];
+                let at = keyword(c, "constructor").map_or(list.start_byte()..list.start_byte(), |k| k.byte_range());
+                out.push(decl(scope, outer, None, true, parameters(list, text), at, c, Vec::new()));
             }
             "class_declaration" | "object_declaration" | "companion_object" => {
                 let id = c.child_by_field_name("name");
                 let class = id.map_or("Companion", |n| text_of(n, text));
-                if c.kind() == "class_declaration" && class == name {
-                    let primary = child_kind(c, "primary_constructor");
+                let own = type_parameter_names(c, text);
+                let body = child_kind(c, "class_body").or_else(|| child_kind(c, "enum_class_body"));
+                let secondary = body.is_some_and(|b| child_kind(b, "secondary_constructor").is_some());
+                let primary = child_kind(c, "primary_constructor");
+                if c.kind() == "class_declaration" && class == name && (primary.is_some() || !secondary) {
                     let list = primary.and_then(|p| child_kind(p, "class_parameters"));
-                    let end = primary.or(id).map_or(c.end_byte(), |n| n.end_byte());
                     let params = list.map(|l| class_parameters(l, text)).unwrap_or_default();
-                    out.push(decl(container, None, true, params, c.start_byte()..end));
+                    let id = id.map(|n| n.byte_range()).unwrap_or(c.start_byte()..c.start_byte());
+                    let end = primary.and_then(|p| keyword(p, "constructor")).map_or(id.end, |k| k.end_byte());
+                    let owner = primary.filter(|p| has_modifier(*p, text, "private")).unwrap_or(c);
+                    let mut d = decl(scope, &scope.container, None, true, params, id.start..end, owner, own.clone());
+                    d.is_override = false;
+                    out.push(d);
                 }
-                container.push(class.to_owned());
-                if let Some(body) = child_kind(c, "class_body") {
-                    declarations(body, text, name, package, container, out);
+                scope.container.push(class.to_owned());
+                let before = scope.generics.len();
+                scope.generics.extend(own);
+                if let Some(body) = body {
+                    declarations(body, text, scope, out);
                 }
-                container.pop();
+                scope.generics.truncate(before);
+                scope.container.pop();
             }
             _ => {}
         }
@@ -1386,6 +1442,12 @@ fn declarations(
 
 /// What a property declaration declares: its name and its type, written or told by its initializer.
 fn property_variables(p: Node, text: &str) -> Vec<KotlinVariable> {
+    let mut before = named_children(p)
+        .into_iter()
+        .take_while(|c| !matches!(c.kind(), "variable_declaration" | "multi_variable_declaration"));
+    if before.any(|c| is_type(c.kind())) {
+        return Vec::new();
+    }
     if let Some(many) = child_kind(p, "multi_variable_declaration") {
         let ids = named_children(many).into_iter().filter_map(|v| child_kind(v, "identifier"));
         return ids.map(|id| KotlinVariable { name: text_of(id, text).to_owned(), type_name: None }).collect();
@@ -1417,9 +1479,28 @@ fn typed(name: String, type_name: String) -> KotlinVariable {
     KotlinVariable { name, type_name: Some(type_name).filter(|t| !t.is_empty()) }
 }
 
+/// A binder whose type the text does not tell: it hides an outer variable of its name without being offered.
+fn untyped(v: Node, text: &str) -> Option<KotlinVariable> {
+    child_kind(v, "identifier").map(|id| KotlinVariable { name: text_of(id, text).to_owned(), type_name: None })
+}
+
+fn binders(list: Node, text: &str) -> Vec<KotlinVariable> {
+    let mut out = Vec::new();
+    for v in named_children(list) {
+        match v.kind() {
+            "variable_declaration" => out.extend(variable_of(v, text, None)),
+            "multi_variable_declaration" => out.extend(named_children(v).into_iter().filter_map(|d| untyped(d, text))),
+            _ => {}
+        }
+    }
+    out
+}
+
 fn variables(tree: &Tree, text: &str, at: usize) -> Vec<KotlinVariable> {
     let mut out = Vec::new();
     let mut n = tree.root_node().descendant_for_byte_range(at, at);
+    // Past a companion, object or nested class, the members of the classes around are not in scope.
+    let mut outer_hidden = false;
     while let Some(node) = n {
         match node.kind() {
             "function_declaration" | "secondary_constructor" | "anonymous_function" => {
@@ -1433,31 +1514,55 @@ fn variables(tree: &Tree, text: &str, at: usize) -> Vec<KotlinVariable> {
             }
             "class_declaration" => {
                 let list = child_kind(node, "primary_constructor").and_then(|p| child_kind(p, "class_parameters"));
-                let props = list.map(|l| class_parameters(l, text)).unwrap_or_default().into_iter();
-                out.extend(
-                    props
-                        .filter(|p| p.prefix.split_whitespace().any(|w| w == "val" || w == "var"))
-                        .map(|p| typed(p.name, p.type_name)),
-                );
+                if !outer_hidden {
+                    for p in list.map(|l| class_parameters(l, text)).unwrap_or_default() {
+                        let property = p.prefix.split_whitespace().any(|w| w == "val" || w == "var");
+                        out.push(if property {
+                            typed(p.name, p.type_name)
+                        } else {
+                            KotlinVariable { name: p.name, type_name: None }
+                        });
+                    }
+                }
+                outer_hidden |= member_of_type(node) && !has_modifier(node, text, "inner");
             }
+            "object_declaration" | "companion_object" => outer_hidden |= member_of_type(node),
             "lambda_literal" => {
-                let list = child_kind(node, "lambda_parameters");
-                out.extend(
-                    list.map(named_children).unwrap_or_default().into_iter().filter_map(|v| variable_of(v, text, None)),
-                );
+                out.extend(child_kind(node, "lambda_parameters").map(|l| binders(l, text)).unwrap_or_default())
             }
             "for_statement" => {
-                let before = named_children(node).into_iter().take_while(|c| c.end_byte() <= at);
-                out.extend(
-                    before.filter(|c| c.kind() == "variable_declaration").filter_map(|v| variable_of(v, text, None)),
-                );
+                if keyword(node, ")").is_some_and(|close| close.end_byte() <= at) {
+                    let heads = named_children(node).into_iter().take_while(|c| c.end_byte() <= at);
+                    for h in heads.filter(|c| matches!(c.kind(), "variable_declaration" | "multi_variable_declaration"))
+                    {
+                        match h.kind() {
+                            "variable_declaration" => out.extend(variable_of(h, text, None)),
+                            _ => out.extend(named_children(h).into_iter().filter_map(|d| untyped(d, text))),
+                        }
+                    }
+                }
+            }
+            "catch_block" => {
+                if child_kind(node, "block").is_some_and(|b| b.start_byte() <= at) {
+                    out.extend(
+                        child_kind(node, "identifier")
+                            .map(|id| KotlinVariable { name: text_of(id, text).to_owned(), type_name: None }),
+                    );
+                }
+            }
+            "when_expression" => {
+                let subject = child_kind(node, "when_subject").filter(|s| s.end_byte() <= at);
+                out.extend(subject.and_then(|s| child_kind(s, "variable_declaration")).and_then(|v| untyped(v, text)));
             }
             _ => {}
         }
-        if matches!(node.kind(), "source_file" | "class_body" | "block" | "lambda_literal") {
-            let everywhere = matches!(node.kind(), "source_file" | "class_body");
+        if matches!(node.kind(), "source_file" | "class_body" | "enum_class_body" | "block" | "lambda_literal") {
+            let everywhere = matches!(node.kind(), "source_file" | "class_body" | "enum_class_body");
+            let members = matches!(node.kind(), "class_body" | "enum_class_body");
             for p in named_children(node).into_iter().filter(|p| p.kind() == "property_declaration") {
-                if everywhere || p.end_byte() <= at {
+                let inside = p.start_byte() <= at && at < p.end_byte();
+                let reachable = if everywhere { !inside } else { p.end_byte() <= at };
+                if reachable && !(members && outer_hidden) {
                     out.extend(property_variables(p, text));
                 }
             }
@@ -1465,6 +1570,11 @@ fn variables(tree: &Tree, text: &str, at: usize) -> Vec<KotlinVariable> {
         n = node.parent();
     }
     out
+}
+
+/// Whether a class, object or companion is declared in a type or file, not inside a function.
+fn member_of_type(node: Node) -> bool {
+    node.parent().is_some_and(|p| matches!(p.kind(), "class_body" | "enum_class_body" | "source_file"))
 }
 
 /// The type a scalar literal tells, but not an expression that only starts like one (`"a".length`).
@@ -1487,8 +1597,14 @@ fn no_space(t: &str) -> String {
     t.split_whitespace().collect()
 }
 
-/// Whether a value of type `have` goes where `want` is declared: `T` fits `T?`.
-fn fits(have: &str, want: &str) -> bool {
+/// Whether a value of type `have` goes where `want` is declared: `T` fits `T?`. A type that names one of the type
+/// `generics` fits nothing: the `T` of the call site is not the `T` of the declaration.
+fn fits(have: &str, want: &str, generics: &[String]) -> bool {
+    let named =
+        |t: &str| t.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| generics.iter().any(|g| g == w));
+    if named(want) || named(have) {
+        return false;
+    }
     let (have, want) = (no_space(have), no_space(want));
     have == want || want.strip_suffix('?') == Some(have.as_str())
 }
@@ -1513,10 +1629,11 @@ fn snippet_text(text: &str) -> String {
 pub fn kotlin_fill_arguments(
     text: &str,
     call: &KotlinCall,
-    params: &[KotlinParam],
+    decl: &KotlinDecl,
     include_defaults: bool,
     variables: &[KotlinVariable],
 ) -> Result<Option<(Range<usize>, String)>, String> {
+    let params = &decl.params[..];
     let mut given = vec![false; params.len()];
     let mut position = 0;
     for arg in &call.args {
@@ -1557,7 +1674,9 @@ pub fn kotlin_fill_arguments(
     {
         let same: Vec<_> = variables.iter().filter(|v| bare(&v.name) == bare(&p.name)).collect();
         let value = match same.as_slice() {
-            [v] if v.type_name.as_deref().is_some_and(|t| fits(t, &p.type_name)) => snippet_text(&v.name),
+            [v] if v.type_name.as_deref().is_some_and(|t| fits(t, &p.type_name, &decl.generics)) => {
+                snippet_text(&v.name)
+            }
             _ => {
                 stops += 1;
                 format!("${{{stops}:TODO()}}")
@@ -1567,6 +1686,9 @@ pub fn kotlin_fill_arguments(
     }
     if items.is_empty() {
         return Ok(None);
+    }
+    if decl.is_override {
+        return Err("an override takes the default values of the declaration it overrides".into());
     }
     let line_start = |at: usize| text[..at].rfind('\n').map_or(0, |i| i + 1);
     let own_line = |a: &&Range<usize>| text[line_start(a.start)..a.start].trim().is_empty();
@@ -1596,7 +1718,7 @@ pub fn kotlin_fill_arguments(
     let joined = items.join(&format!(",\n{indent}"));
     Ok(Some(match comma {
         Some(_) => (to..to, format!("\n{indent}{joined},")),
-        None => (last.end..to, format!(",{}\n{indent}{joined}", &text[last.end..to])),
+        None => (last.end..to, format!(",{}\n{indent}{joined}", snippet_text(&text[last.end..to]))),
     }))
 }
 
@@ -2037,8 +2159,8 @@ class Cart(val owner: String, private val discount: Int) {
         let text = src.replacen('|', "", 1);
         let call = s.kotlin_call_around(&lang(), &text, at).expect("a call");
         let decls = s.kotlin_declarations(&lang(), &text, name);
-        let vars = s.kotlin_variables_at(&lang(), &text, at);
-        Ok(kotlin_fill_arguments(&text, &call, &decls[0].params, defaults, &vars)?.map(|(r, snippet)| {
+        let vars = s.kotlin_variables_at(&lang(), &text, call.callee.start);
+        Ok(kotlin_fill_arguments(&text, &call, &decls[0], defaults, &vars)?.map(|(r, snippet)| {
             let mut out = text.clone();
             out.replace_range(r, &snippet);
             out
@@ -2159,11 +2281,139 @@ class Cart(val owner: String, private val discount: Int) {
         assert_eq!(call(at(", 2", 2)).as_deref(), Some("outer"));
         assert_eq!(call(at("fun k", 0)), None);
         let k = s.kotlin_declarations(&lang(), text, "K");
-        assert_eq!(k.len(), 3);
+        assert_eq!(k.len(), 2, "a class with a secondary constructor has no implicit one");
         assert!(k.iter().all(|d| d.constructor && d.package == "a.b" && d.container.is_empty()));
         assert_eq!(k.iter().filter(|d| d.params.len() == 1).count(), 1);
         let ext = s.kotlin_declarations(&lang(), text, "ext");
         assert_eq!(ext[0].receiver.as_deref(), Some("String"));
+    }
+
+    #[test]
+    fn the_members_of_the_classes_around_are_visible_only_where_they_are_in_scope() {
+        let head = "class User(val name: String, val age: Int) {\n";
+        let member = format!("{head} fun copy() = User(|)\n}}\n");
+        assert!(filled(&member, "User").contains("User(name = name, age = age)"));
+        let companion = format!("{head} companion object {{ fun create() = User(|) }}\n}}\n");
+        assert!(filled(&companion, "User").contains("User(name = ${1:TODO()}, age = ${2:TODO()})"));
+        let nested = "fun g(size: Int) {}\nclass A { val size = 1\n class B { fun f() = g(|) } }\n";
+        assert!(filled(nested, "g").contains("g(size = ${1:TODO()})"));
+        let inner = "fun g(size: Int) {}\nclass A { val size = 1\n inner class B { fun f() = g(|) } }\n";
+        assert!(filled(inner, "g").contains("g(size = size)"));
+        let local = "fun g(size: Int) {}\nclass A { val size = 1\n fun h() { class L { fun f() = g(|) } } }\n";
+        assert!(filled(local, "g").contains("g(size = size)"));
+    }
+
+    #[test]
+    fn a_class_with_only_secondary_constructors_fills_the_one_the_server_chose() {
+        let src = "class V { constructor(ctx: Int, id: Int) }\nfun f() = V(|)\n";
+        assert!(filled(src, "V").contains("V(ctx = ${1:TODO()}, id = ${2:TODO()})"));
+        let s = Syntax::new();
+        assert_eq!(s.kotlin_declarations(&lang(), "class W\nclass X()\n", "W").len(), 1);
+        let text = "class V { private constructor(a: Int); constructor() }\n";
+        let all = s.kotlin_declarations(&lang(), text, "V");
+        assert_eq!(
+            all.iter().map(|d| (d.private, &text[d.name_at.clone()])).collect::<Vec<_>>(),
+            [(true, "constructor"), (false, "constructor")]
+        );
+    }
+
+    #[test]
+    fn a_comment_with_dollars_is_kept_as_written() {
+        let src = "fun g(a: Int, b: Int) {}\nfun f() = g(\n    a = 1 // from $HOME ${BASE} $1\n|)\n";
+        let out = filled(src, "g");
+        assert!(out.contains("a = 1, // from \\$HOME \\${BASE\\} \\$1\n    b = ${1:TODO()}"), "{out}");
+        let wide = "fun g(a: Int, b: Int) {}\nfun f() = g(\n    a = 1 // привет\n|)\n";
+        assert!(filled(wide, "g").contains("a = 1, // привет\n    b = ${1:TODO()}"));
+    }
+
+    #[test]
+    fn variables_come_from_the_call_not_the_caret() {
+        let src = "fun order(n: Int, note: String) {}\nfun f() { order(run { val note = \"x\"; note.length }) }\n";
+        let s = Syntax::new();
+        let at = src.find("note.length").unwrap();
+        let call = s.kotlin_call_around(&lang(), src, at).expect("the call around the caret");
+        assert_eq!(&src[call.callee.clone()], "order");
+        let vars = s.kotlin_variables_at(&lang(), src, call.callee.start);
+        assert!(vars.iter().all(|v| v.name != "note"), "{vars:?}");
+    }
+
+    #[test]
+    fn what_hides_a_name_blocks_the_guess() {
+        let g = "fun g(name: String) {}\n";
+        let plain = |body: &str| filled(&format!("{g}{body}"), "g");
+        let destructured = plain("fun r(name: String, rows: List<Pair<Int, Int>>) { for ((name, n) in rows) g(|) }\n");
+        assert!(destructured.contains("g(name = ${1:TODO()})"), "{destructured}");
+        assert!(
+            plain("fun r(name: String, m: Map<Int, Int>) { m.forEach { (name, n) -> g(|) } }\n")
+                .contains("g(name = ${1:TODO()})")
+        );
+        assert!(
+            plain("fun r(name: String) { try { } catch (name: Exception) { g(|) } }\n")
+                .contains("g(name = ${1:TODO()})")
+        );
+        assert!(
+            plain("fun r(name: String, x: Int) { when (val name = x) { else -> g(|) } }\n")
+                .contains("g(name = ${1:TODO()})")
+        );
+        assert!(plain("fun r(name: String) { val (name, n) = Pair(1, 2)\n g(|) }\n").contains("g(name = ${1:TODO()})"));
+        let ctor = plain("val name: String = \"a\"\nclass K(name: String) { val x = g(|) }\n");
+        assert!(ctor.contains("g(name = ${1:TODO()})"), "{ctor}");
+        assert!(plain("fun r(name: String, rows: List<String>) { for (n in g(|)) {} }\n").contains("g(name = name)"));
+        let extension = format!("{g}class User\nval User.name: String get() = \"\"\nfun f() = g(|)\n");
+        assert!(filled(&extension, "g").contains("g(name = ${1:TODO()})"));
+        let own = format!("{g}class User\nclass K {{ val name: String = g(|) }}\n");
+        assert!(filled(&own, "g").contains("g(name = ${1:TODO()})"));
+        let top = format!("{g}val name: String = g(|)\n");
+        assert!(filled(&top, "g").contains("g(name = ${1:TODO()})"));
+    }
+
+    #[test]
+    fn a_call_the_fill_cannot_name_is_not_its_callers() {
+        let s = Syntax::new();
+        let around = |src: &str| {
+            let at = src.find('|').unwrap();
+            s.kotlin_call_around(&lang(), &src.replacen('|', "", 1), at).is_some()
+        };
+        assert!(!around("fun f(h: List<() -> Unit>) = configure(h[0](|))\n"));
+        assert!(!around("fun f() = register(object : Base(|) {})\n"));
+        assert!(!around("class K : Base { constructor() : super(|) }\n"));
+        assert!(!around("@Anno(|) fun f() {}\n"));
+        assert!(around("fun f() = outer(inner(|))\n"));
+    }
+
+    #[test]
+    fn a_declaration_is_found_by_its_name_not_by_its_parameters() {
+        let s = Syntax::new();
+        let text = "fun action(action: (Int) -> Unit) { action(1) }\n";
+        let found = s.kotlin_declarations(&lang(), text, "action");
+        let d = &found[0];
+        assert_eq!(&text[d.name_at.clone()], "action");
+        assert_eq!(d.name_at.start, 4);
+        let class = "class Box private constructor(val v: Int)\n";
+        let found = s.kotlin_declarations(&lang(), class, "Box");
+        let d = &found[0];
+        assert!(d.private);
+        assert_eq!(&class[d.name_at.clone()], "Box private constructor");
+    }
+
+    #[test]
+    fn a_type_parameter_never_fits_and_enum_companions_are_found() {
+        let src = "class Repo<T> { fun save(item: T) {} }\nfun <T> f(repo: Repo<String>, item: T) { repo.save(|) }\n";
+        assert!(filled(src, "save").contains("save(item = ${1:TODO()})"));
+        let s = Syntax::new();
+        let text = "enum class Mode { A; companion object { fun of(id: Int) = A } }\n";
+        let of = s.kotlin_declarations(&lang(), text, "of");
+        assert_eq!(of.len(), 1);
+        assert_eq!(of[0].container, ["Mode", "Companion"]);
+    }
+
+    #[test]
+    fn an_override_does_not_know_the_defaults_it_inherits() {
+        let src = "class R : S { override fun save(id: Int, force: Boolean) {} }\ninterface S { fun save(id: Int, force: Boolean = false) }\nfun f(r: R) = r.save(|)\n";
+        assert!(fill(src, "save", false).is_err());
+        let complete =
+            "class R : S { override fun save(id: Int, force: Boolean) {} }\nfun f(r: R) = r.save(1, true|)\n";
+        assert_eq!(fill(complete, "save", false), Ok(None));
     }
 
     #[test]

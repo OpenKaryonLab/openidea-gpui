@@ -2474,6 +2474,7 @@ impl DocView {
             selection,
             indent,
             postfix: Vec::new(),
+            rev: None,
         });
         cx.notify();
     }
@@ -2482,6 +2483,9 @@ impl DocView {
         use crate::templates as t;
         let Some(pop) = self.surround.take() else { return };
         cx.notify();
+        if pop.rev.is_some_and(|rev| rev != self.decor.rev) {
+            return;
+        }
         if let Some(row) = pop.postfix.get(id) {
             self.apply_row(row, pop.range.start, window, cx);
             self.state.update(cx, |s, cx| s.focus(window, cx));
@@ -2587,6 +2591,7 @@ impl DocView {
                         selection: String::new(),
                         indent: String::new(),
                         postfix: rows.drain(..).map(|r| r.1).collect(),
+                        rev: None,
                     });
                     cx.notify();
                 }

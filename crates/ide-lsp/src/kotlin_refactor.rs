@@ -104,6 +104,11 @@ fn suggested_name(expression: &str) -> String {
     }
 }
 
+/// Whether a Kotlin text may declare `name`: the cheap check before parsing it.
+fn mentions(text: &str, name: &str) -> bool {
+    text.contains(name) && ["fun ", "class ", "constructor"].iter().any(|k| text.contains(k))
+}
+
 /// A Kotlin file the refactoring reads: its text and the version an open editor has.
 struct Source {
     text: Arc<DocText>,
@@ -454,67 +459,93 @@ impl LspManager {
         let unresolved = || IdeError::invalid(format!("The Kotlin language server did not resolve '{name}'."));
         let places =
             self.goto(doc, pos_of(text, call.callee.start), GotoKind::Definition).await.map_err(|_| unresolved())?;
-        let java = |l: &ide_core::Location| {
-            let target = l.uri.as_deref().map_or_else(|| l.path.to_string_lossy().into_owned(), str::to_owned);
-            target.ends_with(".java") || target.ends_with(".class")
+        let target = |l: &ide_core::Location| {
+            l.uri.as_deref().map_or_else(|| l.path.to_string_lossy().into_owned(), str::to_owned)
         };
-        if places.iter().any(java) {
+        if places.iter().any(|l| target(l).ends_with(".java")) {
             return Err(IdeError::invalid("Java parameters cannot be passed by name."));
         }
-        let mut resolved = Vec::<(PathBuf, KotlinDecl)>::new();
-        for place in places.iter().filter(|l| l.uri.is_none()) {
-            let path = place.path.to_path_buf();
-            let Some(source) = self.kotlin_source(&path) else { continue };
-            let at = source.text.byte_offset(place.range.start);
-            let found = syntax().kotlin_declarations(&snap.language, source.text.as_str(), &name);
-            resolved.extend(found.into_iter().find(|d| d.header.start <= at && at <= d.header.end).map(|d| (path, d)));
+        if places.iter().any(|l| target(l).ends_with(".class")) {
+            return Err(IdeError::invalid("The callee is in a compiled library: its parameters cannot be read."));
         }
-        if resolved.is_empty() {
-            return Err(unresolved());
-        }
-        let mut files: BTreeSet<PathBuf> = resolved.iter().map(|(p, _)| p.clone()).collect();
-        files.extend(self.open_kotlin().into_keys());
-        if let Some(root) = project_root(&snap.path) {
-            let word = name.clone();
-            files.extend(tokio::task::spawn_blocking(move || files_naming(&root, &word)).await.unwrap_or_default());
-        }
-        let mut overloads = Vec::<(PathBuf, KotlinDecl)>::new();
-        for path in files {
-            let Some(source) = self.kotlin_source(&path).filter(|s| s.text.as_str().contains(&name)) else { continue };
-            for d in syntax().kotlin_declarations(&snap.language, source.text.as_str(), &name) {
-                let same = |r: &KotlinDecl| {
-                    (&r.package, &r.container, &r.receiver, r.constructor)
-                        == (&d.package, &d.container, &d.receiver, d.constructor)
-                };
-                if resolved.iter().any(|(_, r)| same(r)) {
-                    overloads.push((path.clone(), d));
+        let open = self.open_kotlin();
+        let (path, language, file) = (snap.path.clone(), snap.language.clone(), snap.text.clone());
+        tokio::task::spawn_blocking(move || {
+            let unresolved = || IdeError::invalid(format!("The Kotlin language server did not resolve '{name}'."));
+            let read = |p: &Path| -> Option<Arc<DocText>> {
+                if p == path {
+                    return Some(file.clone());
                 }
+                if let Some((text, _)) = open.get(p) {
+                    return Some(text.clone());
+                }
+                Some(Arc::new(DocText::new(&std::fs::read_to_string(p).ok()?)))
+            };
+            let text = file.as_str();
+            let mut resolved = Vec::<(PathBuf, KotlinDecl)>::new();
+            for place in places.iter().filter(|l| l.uri.is_none()) {
+                let at_path = place.path.to_path_buf();
+                let Some(source) = read(&at_path) else { continue };
+                let at = source.byte_offset(place.range.start);
+                let found = syntax().kotlin_declarations(&language, source.as_str(), &name);
+                resolved.extend(
+                    found.into_iter().find(|d| d.name_at.start <= at && at <= d.name_at.end).map(|d| (at_path, d)),
+                );
             }
-        }
-        overloads.sort_by_key(|o| !resolved.contains(o));
-        let variables = syntax().kotlin_variables_at(&snap.language, text, snap.text.byte_offset(pos));
-        let (mut fills, mut reasons, mut complete) = (Vec::<KotlinFill>::new(), Vec::new(), false);
-        for (_, d) in &overloads {
-            match ide_language::kotlin_fill_arguments(text, &call, &d.params, include_defaults, &variables) {
-                Ok(Some((range, snippet))) => {
-                    let params: Vec<String> = d.params.iter().map(|p| format!("{}: {}", p.name, p.type_name)).collect();
-                    let label = format!("{name}({})", params.join(", "));
-                    if !fills.iter().any(|f| f.label == label) {
-                        fills.push(KotlinFill { label, range: range_of(text, &range), snippet });
+            if resolved.is_empty() {
+                return Err(unresolved());
+            }
+            let mut files: BTreeSet<PathBuf> = resolved.iter().map(|(p, _)| p.clone()).collect();
+            files.insert(path.clone());
+            files.extend(open.keys().cloned());
+            if let Some(root) = project_root(&path) {
+                files.extend(files_naming(&root, &name));
+            }
+            let mut overloads = Vec::<(PathBuf, KotlinDecl)>::new();
+            for at_path in files {
+                let Some(source) = read(&at_path).filter(|s| mentions(s.as_str(), &name)) else { continue };
+                for d in syntax().kotlin_declarations(&language, source.as_str(), &name) {
+                    let same = |r: &KotlinDecl| {
+                        (&r.package, &r.container, &r.receiver, r.constructor)
+                            == (&d.package, &d.container, &d.receiver, d.constructor)
+                    };
+                    let seen = !d.private || at_path == path || resolved.contains(&(at_path.clone(), d.clone()));
+                    if seen && resolved.iter().any(|(_, r)| same(r)) {
+                        overloads.push((at_path.clone(), d));
                     }
                 }
-                Ok(None) => complete = true,
-                Err(e) => reasons.push(e),
             }
-        }
-        if complete {
-            return Err(IdeError::invalid("Nothing to fill: the call passes every required argument."));
-        }
-        match (fills.is_empty(), reasons.as_slice()) {
-            (false, _) => Ok(fills),
-            (true, [only]) => Err(IdeError::invalid(format!("The arguments do not fit '{name}': {only}."))),
-            _ => Err(IdeError::invalid(format!("The arguments fit no signature of '{name}'."))),
-        }
+            overloads.sort_by_key(|o| !resolved.contains(o));
+            let variables = syntax().kotlin_variables_at(&language, text, call.callee.start);
+            let (mut fills, mut reasons, mut complete, mut elsewhere) =
+                (Vec::<KotlinFill>::new(), Vec::new(), false, false);
+            for o in &overloads {
+                let d = &o.1;
+                match ide_language::kotlin_fill_arguments(text, &call, d, include_defaults, &variables) {
+                    Ok(Some((range, snippet))) => {
+                        let params: Vec<String> =
+                            d.params.iter().map(|p| format!("{}: {}", p.name, p.type_name)).collect();
+                        let label = format!("{name}({})", params.join(", "));
+                        if !fills.iter().any(|f| f.label == label) {
+                            fills.push(KotlinFill { label, range: range_of(text, &range), snippet });
+                        }
+                    }
+                    Ok(None) if resolved.contains(o) => complete = true,
+                    Ok(None) => elsewhere = true,
+                    Err(e) => reasons.push(e),
+                }
+            }
+            if complete || (fills.is_empty() && elsewhere) {
+                return Err(IdeError::invalid("Nothing to fill: the call passes every required argument."));
+            }
+            match (fills.is_empty(), reasons.as_slice()) {
+                (false, _) => Ok(fills),
+                (true, [only]) => Err(IdeError::invalid(format!("The arguments do not fit '{name}': {only}."))),
+                _ => Err(IdeError::invalid(format!("The arguments fit no signature of '{name}'."))),
+            }
+        })
+        .await
+        .map_err(|e| IdeError::invalid(e.to_string()))?
     }
 
     /// The expression `range` selects in the Kotlin file `doc`, for Introduce Parameter or Property.
