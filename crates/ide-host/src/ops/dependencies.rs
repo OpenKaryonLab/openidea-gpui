@@ -444,10 +444,22 @@ pub async fn python_requirements(
 
 /// Python files bigger than this are not scanned for imports.
 const MAX_SCANNED_BYTES: u64 = 2 * 1024 * 1024;
+/// Requirements files included with `-r` and bigger than this are not read.
+const MAX_INCLUDED_BYTES: u64 = 1024 * 1024;
 
 /// The text of a file as the editor sees it: an open buffer's, else the disk's.
 fn file_text(documents: &ide_workspace::Documents, path: &Path) -> Option<String> {
     documents.text_of(path).or_else(|| std::fs::read(path).ok().map(|b| String::from_utf8_lossy(&b).into_owned()))
+}
+
+/// A file included from a requirements file, decoded as a document is (BOM, UTF-16); regular files only.
+fn included_text(documents: &ide_workspace::Documents, path: &Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    (meta.is_file() && meta.len() <= MAX_INCLUDED_BYTES).then(|| read_text(documents, path).ok()).flatten()
+}
+
+fn top(name: &str) -> &str {
+    name.split('.').next().unwrap_or(name)
 }
 
 /// A folder the files of a requirements file's module do not include: hidden, a virtualenv, vendored
@@ -457,61 +469,66 @@ fn is_other_module(dir: &Path) -> bool {
     name.starts_with('.')
         || matches!(name, "node_modules" | "__pycache__" | "site-packages")
         || dir.join("pyvenv.cfg").is_file()
+        || dir.join("conda-meta").is_dir()
         || dir.join("pyproject.toml").is_file()
         || std::fs::read_dir(dir).is_ok_and(|entries| {
             entries.flatten().any(|e| e.file_name().to_str().is_some_and(python::is_requirements_file))
         })
 }
 
-/// The top-level modules the Python files under `folder` import.
-fn scanned_imports(
-    project: &crate::Project,
-    folder: &Path,
-    syntax: &ide_language::Syntax,
-    cancel: &CancellationToken,
-) -> IdeResult<BTreeSet<String>> {
-    let found = Mutex::new(BTreeSet::new());
-    let skipped: Mutex<HashMap<PathBuf, bool>> = Mutex::default();
-    ide_vfs::walk_files(folder, &project.exclude_globs(), |path| {
-        if cancel.is_cancelled() || path.extension().is_none_or(|e| e != "py") {
-            return;
-        }
-        let mut dir = path.parent();
-        while let Some(d) = dir.filter(|d| *d != folder) {
-            if *skipped.lock().entry(d.to_path_buf()).or_insert_with(|| is_other_module(d)) {
-                return;
-            }
-            dir = d.parent();
-        }
-        if std::fs::metadata(path).is_ok_and(|m| m.len() > MAX_SCANNED_BYTES) {
-            return;
-        }
-        if let Some(text) = file_text(&project.documents, path) {
-            found.lock().extend(syntax.python_top_level_imports(&text));
-        }
-    });
-    if cancel.is_cancelled() {
-        return Err(IdeError::cancelled());
-    }
-    Ok(found.into_inner())
-}
-
 /// Whether `dir` holds Python modules, at any depth up to a few levels.
-fn holds_python(dir: &Path, depth: u32) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir) else { return false };
-    entries.flatten().any(|e| {
-        let path = e.path();
-        if e.file_type().is_ok_and(|t| t.is_dir()) {
-            depth > 0 && !e.file_name().to_string_lossy().starts_with('.') && holds_python(&path, depth - 1)
-        } else {
-            path.extension().is_some_and(|x| x == "py" || x == "pyi")
+fn holds_python(dir: &Path) -> bool {
+    let mut pending = vec![(dir.to_path_buf(), 3)];
+    while let Some((dir, depth)) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for e in entries.flatten() {
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                if depth > 0 && !e.file_name().to_string_lossy().starts_with('.') {
+                    pending.push((e.path(), depth - 1));
+                }
+            } else if e.path().extension().is_some_and(|x| x == "py" || x == "pyi") {
+                return true;
+            }
         }
-    })
+    }
+    false
 }
 
-/// The names `import` resolves to the project's own modules and packages: what the module's folder, its
-/// `src`, the project folder and the project's Python source roots hold.
-fn local_modules(project: &crate::Project, folder: &Path) -> BTreeSet<String> {
+/// Local modules and packages, and folders that may be namespace packages.
+type Locals = (BTreeSet<String>, BTreeSet<String>);
+
+/// What `import` finds in `dirs`: the modules and regular packages (always local), and the folders of Python
+/// files without an `__init__.py` (local unless an installed distribution provides the name: `alembic/env.py`
+/// importing `alembic`).
+fn local_names(dirs: &[PathBuf]) -> Locals {
+    let (mut certain, mut namespace) = (BTreeSet::new(), BTreeSet::new());
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                if name.starts_with('.') {
+                    continue;
+                }
+                if path.join("__init__.py").is_file() || path.join("__init__.pyi").is_file() {
+                    certain.insert(name);
+                } else if holds_python(&path) {
+                    namespace.insert(name);
+                }
+            } else if path.extension().is_some_and(|x| x == "py" || x == "pyi")
+                && let Some(stem) = path.file_stem()
+            {
+                certain.insert(stem.to_string_lossy().into_owned());
+            }
+        }
+    }
+    (certain, namespace)
+}
+
+/// The folders `import` resolves in besides the importing file's own: the module's folder, its `src`, the
+/// project folder and the project's Python source roots.
+fn local_modules(project: &crate::Project, folder: &Path) -> Locals {
     let mut dirs = vec![folder.to_path_buf(), folder.join("src"), project.root.to_path_buf(), project.root.join("src")];
     dirs.extend(
         project
@@ -521,24 +538,72 @@ fn local_modules(project: &crate::Project, folder: &Path) -> BTreeSet<String> {
             .filter(|r| matches!(r.kind, ide_workspace::roots::RootKind::Source | ide_workspace::roots::RootKind::Test))
             .map(|r| project.root.join(&r.path)),
     );
-    let mut names = BTreeSet::new();
-    for dir in dirs {
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if entry.file_type().is_ok_and(|t| t.is_dir()) {
-                if !name.starts_with('.') && holds_python(&path, 3) {
-                    names.insert(name);
-                }
-            } else if path.extension().is_some_and(|x| x == "py" || x == "pyi")
-                && let Some(stem) = path.file_stem()
-            {
-                names.insert(stem.to_string_lossy().into_owned());
-            }
+    local_names(&dirs)
+}
+
+#[derive(Default)]
+struct Scan {
+    /// Dotted names the Python files import, but for the modules beside each file.
+    imports: BTreeSet<String>,
+    /// Top names of folders beside an importing file that may be namespace packages.
+    namespaced: BTreeSet<String>,
+    files: u32,
+}
+
+/// The imports of the Python files under `folder`.
+fn scanned_imports(
+    project: &crate::Project,
+    folder: &Path,
+    syntax: &ide_language::Syntax,
+    cancel: &CancellationToken,
+) -> IdeResult<Scan> {
+    let found = Mutex::new(Scan::default());
+    let skipped: Mutex<HashMap<PathBuf, bool>> = Mutex::default();
+    let beside: Mutex<HashMap<PathBuf, Locals>> = Mutex::default();
+    let excludes = ide_vfs::ExcludeMatcher::new(&project.exclude_globs());
+    let excluded = |dir: &Path| dir.strip_prefix(&project.root).is_ok_and(|rel| excludes.is_match(rel));
+    ide_vfs::walk_files(folder, &[], |path| {
+        if cancel.is_cancelled() || path.extension().is_none_or(|e| e != "py") || excluded(path) {
+            return;
         }
+        let mut dir = path.parent();
+        while let Some(d) = dir.filter(|d| *d != folder) {
+            if *skipped.lock().entry(d.to_path_buf()).or_insert_with(|| is_other_module(d) || excluded(d)) {
+                return;
+            }
+            dir = d.parent();
+        }
+        if std::fs::metadata(path).is_ok_and(|m| m.len() > MAX_SCANNED_BYTES) {
+            return;
+        }
+        let Some(text) = file_text(&project.documents, path) else { return };
+        let imports = syntax.python_imports(&text);
+        let near = path.parent().map(|d| {
+            let known = beside.lock().get(d).cloned();
+            known.unwrap_or_else(|| {
+                let names = local_names(&[d.to_path_buf()]);
+                beside.lock().insert(d.to_path_buf(), names.clone());
+                names
+            })
+        });
+        let (certain, namespace) = near.unwrap_or_default();
+        let mut found = found.lock();
+        found.files += 1;
+        for import in imports {
+            let name = top(&import);
+            if certain.contains(name) {
+                continue;
+            }
+            if namespace.contains(name) {
+                found.namespaced.insert(name.to_owned());
+            }
+            found.imports.insert(import);
+        }
+    });
+    if cancel.is_cancelled() {
+        return Err(IdeError::cancelled());
     }
-    names
+    Ok(found.into_inner())
 }
 
 /// A requirements file of the project, as the sync ops need it.
@@ -560,8 +625,8 @@ fn sync_target(project: &crate::Project, path: &Path) -> IdeResult<()> {
 
 /// What the requirements file `path` lacks for the imports of the Python files of its folder (a folder
 /// with a manifest of its own belongs to itself): distributions to add, imports with several candidates,
-/// and imports no installed distribution provides. Asks the project's interpreter, so only in a trusted project.
-/// Declared requirements are never reported for removal.
+/// distributions installed from a path or URL, and imports no installed distribution provides. Asks the project's
+/// interpreter, so only in a trusted project. Declared requirements are never reported for removal.
 #[command(trust = trusted)]
 pub async fn python_requirements_sync(
     host: &Host,
@@ -588,24 +653,67 @@ pub async fn python_requirements_sync(
             };
             project.documents.prepare_workspace_edit(&mut guard)?;
             let text = read_text(&project.documents, &path)?;
-            let declared = python_sync::declared(&path, &text, &|p| file_text(&project.documents, p));
-            let mut imports = scanned_imports(&project, folder, &syntax, &cancel)?;
-            let local = local_modules(&project, folder);
-            imports.retain(|name| !local.contains(name));
-            let names: Vec<String> = imports.into_iter().collect();
-            let (additions, choices, unresolved) = if names.is_empty() {
-                Default::default()
-            } else {
-                let found = ide_sdk::python::import_metadata(&python, &names, &cancel)?;
-                let rest: Vec<String> = names.into_iter().filter(|n| !found.stdlib.contains(n)).collect();
-                python_sync::classify(&rest, &found.distributions, &declared)
-            };
+            let mut declared = python_sync::declared(&path, &text, &|p| included_text(&project.documents, p));
+            let scan = scanned_imports(&project, folder, &syntax, &cancel)?;
+            let (certain, namespace) = local_modules(&project, folder);
+            let names: Vec<String> = scan.imports.into_iter().filter(|n| !certain.contains(top(n))).collect();
+            let mut found = ide_sdk::python::ImportMetadata::default();
+            if !names.is_empty() {
+                found = ide_sdk::python::import_metadata(&python, &names, &cancel)?;
+            }
+            let rest: Vec<String> = names
+                .into_iter()
+                .filter(|n| !found.stdlib.contains(n))
+                .filter(|n| {
+                    let maybe_local = namespace.contains(top(n)) || scan.namespaced.contains(top(n));
+                    !maybe_local || found.distributions.contains_key(n)
+                })
+                .collect();
+            // Installed from a path or URL: the project's own editable install is not listed; the others are
+            // covered by a requirement that names their source.
+            let mut direct = BTreeSet::new();
+            let own = [
+                python_sync::direct_key(&folder.to_string_lossy()),
+                python_sync::direct_key(&project.root.to_string_lossy()),
+            ];
+            for (dist, url) in &found.direct {
+                let key = python_sync::direct_key(url);
+                if own.contains(&key) || declared.refs.contains(&key) {
+                    declared.names.insert(python_sync::normalize(dist));
+                } else {
+                    direct.insert(python_sync::normalize(dist));
+                }
+            }
+            let mut found_sync = python_sync::classify(&rest, &found.distributions, &declared.names, &direct);
+            let this = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            let siblings: Vec<(String, BTreeSet<String>)> = std::fs::read_dir(folder)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|e| {
+                    let name = e.file_name().to_str()?.to_owned();
+                    let other = e.path();
+                    if name == this || !python::is_requirements_file(&name) || !other.is_file() {
+                        return None;
+                    }
+                    let text = included_text(&project.documents, &other)?;
+                    Some((name, python_sync::declared(&other, &text, &|p| included_text(&project.documents, p)).names))
+                })
+                .collect();
+            for addition in &mut found_sync.additions {
+                let package = python_sync::normalize(&addition.package);
+                addition.declared_in =
+                    siblings.iter().find(|(_, names)| names.contains(&package)).map(|(n, _)| n.clone());
+            }
             Ok(RequirementsSync {
                 python: python.into(),
                 file: path.into(),
-                additions,
-                choices,
-                unresolved,
+                additions: found_sync.additions,
+                choices: found_sync.choices,
+                manual: found_sync.manual,
+                scanned: scan.files,
+                pins_hashes: declared.hashes,
+                unresolved: found_sync.unresolved,
                 preconditions: guard.preconditions,
             })
         })
@@ -617,7 +725,7 @@ pub async fn python_requirements_sync(
 /// The edit that appends `packages` (bare distribution names the user accepted) to the requirements file
 /// `path`, skipping any it declares by now. Applied with [`crate::ops::lsp::apply_workspace_edit`], it is
 /// refused when the file differs from what `preconditions` (from the scan) fingerprinted. Empty when
-/// nothing is left to add.
+/// nothing is left to add; a file that pins hashes gets no edit.
 #[command(trust = always)]
 pub async fn python_requirements_sync_edit(
     host: &Host,
@@ -633,8 +741,12 @@ pub async fn python_requirements_sync_edit(
             return Err(IdeError::invalid(format!("{bad} is not a package name")));
         }
         let text = read_text(&project.documents, &path)?;
-        let mut taken = python_sync::declared(&path, &text, &|p| file_text(&project.documents, p));
-        let wanted: Vec<String> = packages.into_iter().filter(|p| taken.insert(python_sync::normalize(p))).collect();
+        let mut declared = python_sync::declared(&path, &text, &|p| included_text(&project.documents, p));
+        if declared.hashes {
+            return Err(IdeError::invalid("The file pins hashes: change it with the tool that generates it"));
+        }
+        let wanted: Vec<String> =
+            packages.into_iter().filter(|p| declared.names.insert(python_sync::normalize(p))).collect();
         let Some(edit) = python_sync::append_edit(&text, &wanted) else { return Ok(WorkspaceEdit::default()) };
         let mut edit = WorkspaceEdit {
             files: vec![FileEdit::Edit { path: path.into(), edits: vec![edit], version: None }],
@@ -816,6 +928,8 @@ mod tests {
         let root = base_dir.join("project");
         std::fs::create_dir_all(root.join("pkg")).unwrap();
         std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::create_dir_all(root.join("alembic")).unwrap();
+        std::fs::create_dir_all(root.join("scripts")).unwrap();
         let venv = root.join(".venv");
         let made = std::process::Command::new(&base).args(["-I", "-m", "venv", "--without-pip"]).arg(&venv).status();
         assert!(made.unwrap().success());
@@ -829,6 +943,13 @@ mod tests {
         write_dist(&site, "PyYAML-6.dist-info", "PyYAML", &["yaml/__init__.py"]);
         write_dist(&site, "google_x-1.dist-info", "google-x", &["google/x.py"]);
         write_dist(&site, "google_y-1.dist-info", "google-y", &["google/y.py"]);
+        write_dist(&site, "Alembic-1.dist-info", "Alembic", &["alembic/__init__.py"]);
+        write_dist(&site, "localdist-1.dist-info", "localdist", &["localmod.py"]);
+        std::fs::write(
+            site.join("localdist-1.dist-info/direct_url.json"),
+            "{\"url\": \"file:///elsewhere/localdist\", \"dir_info\": {\"editable\": true}}",
+        )
+        .unwrap();
         let original = "# 中文 pins\nflask==2.0 ; python_version >= \"3\"\n-r base.txt\n";
         let path = root.join("requirements.txt");
         std::fs::write(&path, original).unwrap();
@@ -838,6 +959,9 @@ mod tests {
         std::fs::write(root.join("app.py"), app).unwrap();
         std::fs::write(root.join("helper.py"), "import json\n").unwrap();
         std::fs::write(root.join("pkg/__init__.py"), "import pkgdep\n").unwrap();
+        std::fs::write(root.join("alembic/env.py"), "from alembic import context\n").unwrap();
+        std::fs::write(root.join("scripts/run.py"), "import util\nimport localmod\n").unwrap();
+        std::fs::write(root.join("scripts/util.py"), "").unwrap();
         std::fs::write(root.join("sub/requirements.txt"), "x\n").unwrap();
         std::fs::write(root.join("sub/own.py"), "import belongs_to_sub\n").unwrap();
         let host = Host::new(HostConfig { local_data_dir: base_dir.join("local"), ..HostConfig::for_test(&base_dir) });
@@ -852,14 +976,20 @@ mod tests {
             .iter()
             .map(|a| (a.package.as_str(), a.imports.iter().map(String::as_str).collect()))
             .collect();
-        assert_eq!(added, [("PyYAML", vec!["yaml"]), ("Requests", vec!["requests"])]);
+        assert_eq!(
+            added,
+            [("Alembic", vec!["alembic.context"]), ("PyYAML", vec!["yaml"]), ("Requests", vec!["requests"])]
+        );
         assert_eq!(found.choices.len(), 1);
-        assert_eq!(found.choices[0].import, "google");
+        assert_eq!(found.choices[0].import, "google.protobuf");
+        assert_eq!(found.manual.len(), 1);
+        assert_eq!(found.manual[0].package, "localdist");
+        assert!(!found.pins_hashes && found.scanned >= 5);
         assert_eq!(found.choices[0].candidates, ["google-x", "google-y"]);
         assert_eq!(found.unresolved, ["pkgdep", "vanished"]);
         assert_eq!(found.preconditions.len(), 1);
 
-        let packages = ["PyYAML", "Requests", "google-x"].map(String::from).to_vec();
+        let packages = ["Alembic", "PyYAML", "Requests", "google-x"].map(String::from).to_vec();
         let edit = python_requirements_sync_edit(&host, "main", path.clone(), packages.clone(), found.preconditions)
             .await
             .unwrap();
@@ -868,7 +998,7 @@ mod tests {
         let bad = vec!["-e .".to_owned()];
         assert!(python_requirements_sync_edit(&host, "main", path.clone(), bad, Vec::new()).await.is_err());
         crate::ops::lsp::apply_workspace_edit(&host, "main", edit).await.unwrap();
-        let synced = format!("{original}PyYAML\nRequests\ngoogle-x\n");
+        let synced = format!("{original}Alembic\nPyYAML\nRequests\ngoogle-x\n");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), synced);
 
         let again = python_requirements_sync(&host, "main", path.clone(), RequestId(442)).await.unwrap();
@@ -883,6 +1013,15 @@ mod tests {
         let refused = crate::ops::lsp::apply_workspace_edit(&host, "main", edit).await.unwrap_err();
         assert_eq!(refused.kind, ErrorKind::OutOfSync);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{synced}other\n"));
+
+        // A file that pins hashes is scanned but gets no edit.
+        std::fs::write(&path, "flask==2.0 --hash=sha256:ab\n").unwrap();
+        let pinned = python_requirements_sync(&host, "main", path.clone(), RequestId(443)).await.unwrap();
+        assert!(pinned.pins_hashes && !pinned.additions.is_empty());
+        let packages = vec!["Requests".to_owned()];
+        assert!(
+            python_requirements_sync_edit(&host, "main", path.clone(), packages, pinned.preconditions).await.is_err()
+        );
         host.close_project("main");
     }
 

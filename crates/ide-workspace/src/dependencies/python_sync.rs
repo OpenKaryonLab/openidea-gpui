@@ -38,60 +38,164 @@ fn includes(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// The normalised names `text` (the content of `file`) declares, with those of the files it includes.
-/// `read` gives the content of an included file; one it cannot read declares nothing.
-pub fn declared(file: &Path, text: &str, read: &dyn Fn(&Path) -> Option<String>) -> BTreeSet<String> {
+/// What a requirements file declares, with the files it includes.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Declared {
+    /// Normalised distribution names: named requirements, `#egg=` names and wheel or sdist file names.
+    pub names: BTreeSet<String>,
+    /// [`direct_key`]s of the URLs and paths it installs from, to match installed `direct_url.json`s.
+    pub refs: BTreeSet<String>,
+    /// A file pins hashes (`--hash`, `--require-hashes`): pip then accepts nothing that is not pinned.
+    pub hashes: bool,
+}
+
+/// A URL or path reduced to what two spellings of the same source share: no `file://`, VCS prefix, revision,
+/// fragment, trailing slash or `.git`.
+pub fn direct_key(target: &str) -> String {
+    let t = target.trim().split('#').next().unwrap_or_default();
+    let t = t.strip_prefix("file://").map_or(t, |p| p.strip_prefix("localhost").unwrap_or(p));
+    let t = match t.split_once('+') {
+        Some(("git" | "hg" | "svn" | "bzr", rest)) => rest,
+        _ => t,
+    };
+    let mut t = t;
+    if t.contains("://")
+        && let Some(at) = t.rfind('@')
+        && t.rfind('/').is_some_and(|slash| at > slash)
+    {
+        t = &t[..at];
+    }
+    t.trim_end_matches('/').trim_end_matches(".git").to_owned()
+}
+
+/// The distribution a wheel or sdist file name belongs to.
+fn archive_name(file: &str) -> Option<&str> {
+    if let Some(stem) = file.strip_suffix(".whl") {
+        return stem.split('-').next();
+    }
+    let stem = [".tar.gz", ".tgz", ".zip", ".tar.bz2"].iter().find_map(|ext| file.strip_suffix(ext))?;
+    stem.rsplit_once('-').map(|(name, _)| name)
+}
+
+/// The URLs, paths and archives a requirements text installs from rather than names (`-e ./pkg`, `./a.whl`,
+/// `git+https://…#egg=x`, and the URL of `name @ url`).
+fn targets(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut previous = "";
+    for line in text.lines() {
+        let continued = previous.trim_end().ends_with('\\');
+        previous = line;
+        if continued {
+            continue;
+        }
+        let cut = [" #", "\t#", " --", "\t--", " ;", " \\"].iter().filter_map(|m| line.find(m)).min();
+        let line = line[..cut.unwrap_or(line.len())].trim();
+        let rest =
+            ["--editable", "-e"].iter().find_map(|f| line.strip_prefix(f)).map(|r| r.trim_start_matches('=').trim());
+        let target = match rest {
+            Some(rest) => rest,
+            None if line.starts_with(['-', '#']) => continue,
+            None => line.split_once(" @ ").map_or(line, |(_, url)| url.trim()),
+        };
+        let archive = target.rsplit('/').next().is_some_and(|f| archive_name(f).is_some());
+        if !target.is_empty() && (rest.is_some() || target.contains("://") || target.contains('/') || archive) {
+            out.push(target.to_owned());
+        }
+    }
+    out
+}
+
+/// What `text` (the content of `file`) declares, with the files it includes through `-r`. `read` gives the
+/// content of an included file; one it cannot read declares nothing.
+pub fn declared(file: &Path, text: &str, read: &dyn Fn(&Path) -> Option<String>) -> Declared {
     fn collect(
         file: &Path,
         text: &str,
         read: &dyn Fn(&Path) -> Option<String>,
         seen: &mut HashSet<PathBuf>,
-        out: &mut BTreeSet<String>,
+        out: &mut Declared,
     ) {
         let key = dunce::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
         if seen.len() >= MAX_INCLUDES || !seen.insert(key) {
             return;
         }
-        out.extend(python::requirements("requirements.txt", text).iter().map(|d| normalize(&d.package)));
+        let dir = file.parent().unwrap_or(Path::new(""));
+        out.names.extend(python::requirements("requirements.txt", text).iter().map(|d| normalize(&d.package)));
+        out.hashes |= text
+            .lines()
+            .any(|l| !l.trim_start().starts_with('#') && (l.contains("--hash") || l.contains("--require-hashes")));
+        for target in targets(text) {
+            let (base, fragment) = target.split_once('#').unwrap_or((&target, ""));
+            for part in fragment.split('&') {
+                if let Some(egg) = part.strip_prefix("egg=") {
+                    out.names.insert(normalize(egg.split('[').next().unwrap_or(egg)));
+                }
+            }
+            if let Some(name) = base.rsplit('/').next().and_then(archive_name) {
+                out.names.insert(normalize(name));
+            }
+            if base.contains("://") {
+                out.refs.insert(direct_key(base));
+            } else {
+                let path: PathBuf = dir.join(base).components().collect();
+                out.refs.insert(direct_key(&dunce::canonicalize(&path).unwrap_or(path).to_string_lossy()));
+            }
+        }
         for include in includes(text) {
-            let path = file.parent().unwrap_or(Path::new("")).join(include);
+            let path = dir.join(include);
             if let Some(inner) = read(&path) {
                 collect(&path, &inner, read, seen, out);
             }
         }
     }
-    let mut out = BTreeSet::new();
+    let mut out = Declared::default();
     collect(file, text, read, &mut HashSet::new(), &mut out);
     out
 }
 
-/// What the imports need, given `dists` (import name → installed distributions providing it) and the names
-/// `declared`: a distribution to add, an import several distributions could provide, and an import nothing
-/// installed provides. Imports whose requirement is declared are covered.
+/// What the imports need, as [`classify`] sorts them.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Classified {
+    pub additions: Vec<SyncAddition>,
+    pub choices: Vec<SyncChoice>,
+    /// Imports of distributions installed from a local path or URL: not added as a bare name.
+    pub manual: Vec<SyncAddition>,
+    pub unresolved: Vec<String>,
+}
+
+/// What the imports need, given `dists` (import name → installed distributions providing it), the names
+/// `declared` and the normalised names of the distributions installed `direct`ly. Imports whose requirement is
+/// declared are covered.
 pub fn classify(
     imports: &[String],
     dists: &BTreeMap<String, Vec<String>>,
     declared: &BTreeSet<String>,
-) -> (Vec<SyncAddition>, Vec<SyncChoice>, Vec<String>) {
+    direct: &BTreeSet<String>,
+) -> Classified {
+    let mut found = Classified::default();
     let mut additions: BTreeMap<String, SyncAddition> = BTreeMap::new();
-    let mut choices = Vec::new();
-    let mut unresolved = Vec::new();
+    let mut manual: BTreeMap<String, SyncAddition> = BTreeMap::new();
     for import in imports {
         let candidates = dists.get(import).map(Vec::as_slice).unwrap_or_default();
         if declared.contains(&normalize(import)) || candidates.iter().any(|c| declared.contains(&normalize(c))) {
             continue;
         }
-        match candidates {
-            [] => unresolved.push(import.clone()),
-            [one] => additions
-                .entry(normalize(one))
-                .or_insert_with(|| SyncAddition { package: one.clone(), imports: Vec::new() })
+        let add = |map: &mut BTreeMap<String, SyncAddition>, one: &String| {
+            map.entry(normalize(one))
+                .or_insert_with(|| SyncAddition { package: one.clone(), imports: Vec::new(), declared_in: None })
                 .imports
-                .push(import.clone()),
-            many => choices.push(SyncChoice { import: import.clone(), candidates: many.to_vec() }),
+                .push(import.clone())
+        };
+        match candidates {
+            [] => found.unresolved.push(import.clone()),
+            [one] if direct.contains(&normalize(one)) => add(&mut manual, one),
+            [one] => add(&mut additions, one),
+            many => found.choices.push(SyncChoice { import: import.clone(), candidates: many.to_vec() }),
         }
     }
-    (additions.into_values().collect(), choices, unresolved)
+    found.additions = additions.into_values().collect();
+    found.manual = manual.into_values().collect();
+    found
 }
 
 /// Whether `name` is a plain distribution name that is safe to write as a requirement line.
@@ -112,6 +216,12 @@ pub fn append_edit(text: &str, names: &[String]) -> Option<TextEdit> {
     let end = Pos { line, col: last_line.encode_utf16().count() as u32 };
     let mut new_text = String::new();
     if !text.is_empty() && !text.ends_with('\n') {
+        new_text.push_str(eol);
+    }
+    // A name right after a `\` would continue that line: a blank line ends it.
+    let body = text.strip_suffix('\n').unwrap_or(text);
+    let body = body.strip_suffix('\r').unwrap_or(body);
+    if body.rsplit('\n').next().is_some_and(|l| l.trim_end_matches('\r').ends_with('\\')) {
         new_text.push_str(eol);
     }
     new_text.push_str(&names.join(eol));
@@ -145,21 +255,44 @@ mod tests {
     #[test]
     fn declared_covers_pins_markers_extras_and_included_files() {
         let read = files(&[
-            ("/p/requirements/base.txt", "Django>=4  # web\n-c constraints.txt\nrequests[socks]==2 ; python_version>'3'\n"),
+            (
+                "/p/requirements/base.txt",
+                "Django>=4  # web\n-c constraints.txt\nrequests[socks]==2 ; python_version>'3'\n",
+            ),
             ("/p/requirements/constraints.txt", "urllib3<2\n"),
             ("/p/more.txt", "-r requirements.txt\nPyYAML\n"),
         ]);
         let text = "# deps\n-r requirements/base.txt\n--requirement=more.txt\n-c requirements/constraints.txt\nnumpy==1.26 \\\n  --hash=sha256:ab\nFlask_Login\n";
         let found = declared(Path::new("/p/requirements.txt"), text, &read);
-        assert_eq!(found, set(&["django", "flask-login", "numpy", "pyyaml", "requests"]));
+        assert_eq!(found.names, set(&["django", "flask-login", "numpy", "pyyaml", "requests"]));
+        assert!(found.hashes);
+        assert!(!declared(Path::new("/p/r.txt"), "flask # --hash=x\n", &files(&[])).hashes);
+        assert!(declared(Path::new("/p/r.txt"), "--require-hashes\n", &files(&[])).hashes);
     }
 
     #[test]
     fn included_files_may_include_each_other_in_a_cycle() {
         let read = files(&[("/p/a.txt", "-r b.txt\nalpha\n"), ("/p/b.txt", "-r a.txt\nbeta\n")]);
-        assert_eq!(declared(Path::new("/p/a.txt"), "-r b.txt\nalpha\n", &read), set(&["alpha", "beta"]));
+        assert_eq!(declared(Path::new("/p/a.txt"), "-r b.txt\nalpha\n", &read).names, set(&["alpha", "beta"]));
         let none = files(&[]);
-        assert_eq!(declared(Path::new("/p/a.txt"), "-r missing.txt\ngamma\n", &none), set(&["gamma"]));
+        assert_eq!(declared(Path::new("/p/a.txt"), "-r missing.txt\ngamma\n", &none).names, set(&["gamma"]));
+    }
+
+    #[test]
+    fn urls_paths_and_archives_count_as_declared() {
+        let text = "git+https://github.com/org/Tool.git@v1#egg=Tool_X\n\
+            -e git+ssh://git@host/org/lib.git#egg=lib\n\
+            ./wheels/foo_bar-1.0-py3-none-any.whl\n\
+            dist/baz-qux-2.1.tar.gz\n\
+            -e ./local/pkg\n\
+            named @ https://example.com/x/named.zip\n";
+        let found = declared(Path::new("/p/requirements.txt"), text, &files(&[]));
+        assert_eq!(found.names, set(&["tool-x", "lib", "foo-bar", "baz-qux", "named"]));
+        assert!(found.refs.contains("https://github.com/org/Tool"), "{:?}", found.refs);
+        assert!(found.refs.contains("ssh://git@host/org/lib"));
+        assert!(found.refs.contains("/p/local/pkg"));
+        assert_eq!(direct_key("file:///p/local/pkg/"), "/p/local/pkg");
+        assert_eq!(direct_key("git+https://github.com/org/Tool.git@v1#egg=x"), "https://github.com/org/Tool");
     }
 
     fn dists(list: &[(&str, &[&str])]) -> BTreeMap<String, Vec<String>> {
@@ -167,23 +300,39 @@ mod tests {
     }
 
     #[test]
-    fn classify_splits_additions_choices_and_unresolved() {
-        let imports: Vec<String> =
-            ["_yaml", "google", "missing", "requests", "yaml", "covered", "declared"].map(String::from).to_vec();
+    fn classify_splits_additions_choices_manual_and_unresolved() {
+        let imports: Vec<String> = ["_yaml", "google", "missing", "requests", "yaml", "covered", "declared", "mine"]
+            .map(String::from)
+            .to_vec();
         let map = dists(&[
             ("requests", &["Requests"]),
             ("yaml", &["PyYAML"]),
             ("_yaml", &["PyYAML"]),
             ("google", &["google-x", "google-y"]),
             ("covered", &["Already_There"]),
+            ("mine", &["Local_Dist"]),
         ]);
-        let (additions, choices, unresolved) = classify(&imports, &map, &set(&["already-there", "declared"]));
-        let added: Vec<(&str, Vec<&str>)> =
-            additions.iter().map(|a| (a.package.as_str(), a.imports.iter().map(String::as_str).collect())).collect();
+        let found = classify(&imports, &map, &set(&["already-there", "declared"]), &set(&["local-dist"]));
+        let added: Vec<(&str, Vec<&str>)> = found
+            .additions
+            .iter()
+            .map(|a| (a.package.as_str(), a.imports.iter().map(String::as_str).collect()))
+            .collect();
         assert_eq!(added, [("PyYAML", vec!["_yaml", "yaml"]), ("Requests", vec!["requests"])]);
-        assert_eq!(choices.len(), 1);
-        assert_eq!((choices[0].import.as_str(), choices[0].candidates.len()), ("google", 2));
-        assert_eq!(unresolved, ["missing"]);
+        assert_eq!(found.choices.len(), 1);
+        assert_eq!((found.choices[0].import.as_str(), found.choices[0].candidates.len()), ("google", 2));
+        assert_eq!(found.manual.len(), 1);
+        assert_eq!(found.manual[0].package, "Local_Dist");
+        assert_eq!(found.unresolved, ["missing"]);
+    }
+
+    #[test]
+    fn a_declared_distribution_covers_only_the_imports_it_provides() {
+        let map = dists(&[("google.cloud.storage", &["google-cloud-storage"]), ("google.protobuf", &["protobuf"])]);
+        let imports = ["google.cloud.storage".to_owned(), "google.protobuf".to_owned()];
+        let found = classify(&imports, &map, &set(&["protobuf"]), &BTreeSet::new());
+        let added: Vec<&str> = found.additions.iter().map(|a| a.package.as_str()).collect();
+        assert_eq!(added, ["google-cloud-storage"]);
     }
 
     #[test]
@@ -204,6 +353,19 @@ mod tests {
         assert_eq!(apply(""), "requests\nyaml\n");
         assert_eq!(apply("flask # 😀"), "flask # 😀\nrequests\nyaml");
         assert!(append_edit("x\n", &[]).is_none());
+    }
+
+    #[test]
+    fn a_trailing_continuation_gets_a_blank_line_and_a_rescan_sees_the_name() {
+        let names = ["requests".to_owned()];
+        for text in ["numpy==1 \\\n", "numpy==1 \\"] {
+            let edit = append_edit(text, &names).unwrap();
+            let after = format!("{text}{}", edit.new_text);
+            assert!(after.contains("\\\n\nrequests") || after.contains("\\\n\n\nrequests"), "{after:?}");
+            let found: Vec<String> =
+                python::requirements("requirements.txt", &after).into_iter().map(|d| d.package).collect();
+            assert_eq!(found, ["numpy", "requests"], "{after:?}");
+        }
     }
 
     #[test]

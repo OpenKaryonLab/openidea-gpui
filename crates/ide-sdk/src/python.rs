@@ -905,8 +905,9 @@ pub fn unsatisfied_requirements(
     Ok(result)
 }
 
-/// Run by the interpreter with `-I`: of the import names in `argv[1]` (a JSON list) it prints which are
-/// standard library and, for the others, the installed distributions that provide them.
+/// Run by the interpreter with `-I`: of the dotted import names in `argv[1]` (a JSON list) it prints which are
+/// standard library, for the others the installed distributions that provide them (a namespace package such as
+/// `google` is narrowed by the files of each distribution), and the URL of those installed from a path or URL.
 const IMPORT_METADATA: &str = r#"
 import json, os, re, sys
 names = json.loads(sys.argv[1])
@@ -926,6 +927,7 @@ if not stdlib:
                 stdlib.add(entry.split(".")[0])
 from importlib import metadata
 found = {}
+objects = {}
 def add(top, dist):
     if top and dist:
         found.setdefault(top, {}).setdefault(norm(dist), dist)
@@ -935,9 +937,17 @@ try:
             add(top, dist)
 except Exception:
     pass
-for d in metadata.distributions():
+found_dists = list(metadata.distributions())
+if sys.prefix == getattr(sys, "base_prefix", sys.prefix):
+    try:
+        import site
+        found_dists += list(metadata.distributions(path=[site.getusersitepackages()]))
+    except Exception:
+        pass
+for d in found_dists:
     try:
         name = d.metadata["Name"]
+        objects.setdefault(norm(name), d)
         tops = [t.split("/")[0] for t in (d.read_text("top_level.txt") or "").split()]
         if not tops:
             for f in d.files or ():
@@ -949,10 +959,41 @@ for d in metadata.distributions():
             add(top, name)
     except Exception:
         continue
-print(json.dumps({
-    "stdlib": sorted(n for n in names if n in stdlib),
-    "dists": {n: sorted(found[n].values()) for n in names if n in found and n not in stdlib},
-}))
+def provides(dist, prefix):
+    try:
+        for f in objects[norm(dist)].files or ():
+            p = f.as_posix()
+            if p.startswith(prefix + "/") or p.startswith(prefix + "."):
+                return True
+    except Exception:
+        pass
+    return False
+def resolve(name):
+    parts = name.split(".")
+    cands = found.get(parts[0], {})
+    if len(cands) < 2:
+        return sorted(cands.values())
+    for n in range(len(parts), 0, -1):
+        hit = [v for v in cands.values() if provides(v, "/".join(parts[:n]))]
+        if hit:
+            return sorted(hit)
+    return sorted(cands.values())
+out = {"stdlib": [], "dists": {}, "direct": {}}
+for n in names:
+    if n.split(".")[0] in stdlib:
+        out["stdlib"].append(n)
+        continue
+    dists = resolve(n)
+    if dists:
+        out["dists"][n] = dists
+    for dist in dists:
+        try:
+            raw = objects[norm(dist)].read_text("direct_url.json")
+            if raw:
+                out["direct"][dist] = json.loads(raw).get("url", "")
+        except Exception:
+            pass
+print(json.dumps(out))
 "#;
 
 #[derive(Debug, Default, Deserialize, PartialEq)]
@@ -962,9 +1003,12 @@ pub struct ImportMetadata {
     /// For the others that an installed distribution provides, the distributions.
     #[serde(rename = "dists")]
     pub distributions: std::collections::BTreeMap<String, Vec<String>>,
+    /// The distributions among those installed from a local path or a URL (`direct_url.json`), with that URL.
+    #[serde(default)]
+    pub direct: std::collections::BTreeMap<String, String>,
 }
 
-/// Which of the import names `python` has in its standard library, and which installed distributions
+/// Which of the dotted import names `python` has in its standard library, and which installed distributions
 /// provide the others. Runs the interpreter (isolated mode), so only for a trusted project.
 pub fn import_metadata(python: &Path, names: &[String], cancel: &CancellationToken) -> IdeResult<ImportMetadata> {
     let list = serde_json::to_string(names).map_err(|e| IdeError::internal(e.to_string()))?;

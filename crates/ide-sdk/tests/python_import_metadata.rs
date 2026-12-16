@@ -35,14 +35,27 @@ fn names_map_to_installed_distributions() {
     dist(&site, "google_x-1.dist-info", "google-x", &["google/x.py"]);
     dist(&site, "google_y-1.dist-info", "google-y", &["google/y.py"]);
     dist(&site, "single-1.dist-info", "single_file", &["onefile.py", "../../bin/tool"]);
+    dist(&site, "gcs-1.dist-info", "google-cloud-storage", &["google/cloud/storage/__init__.py"]);
+    dist(&site, "pb-1.dist-info", "protobuf", &["google/protobuf/message.py"]);
+    dist(&site, "loc-1.dist-info", "localdist", &["localmod.py"]);
+    std::fs::write(site.join("loc-1.dist-info/direct_url.json"), "{\"url\": \"file:///src/localdist\"}").unwrap();
     let names: Vec<String> =
-        ["os", "json", "requests", "yaml", "google", "onefile", "missing"].map(String::from).to_vec();
+        ["os.path", "json", "requests.adapters", "yaml", "google", "onefile", "missing", "localmod"]
+            .map(String::from)
+            .to_vec();
+    let namespaced = ["google.cloud.storage", "google.protobuf.message"].map(String::from).to_vec();
     let found = import_metadata(&python, &names, &CancellationToken::new()).unwrap();
-    assert_eq!(found.stdlib, ["json", "os"]);
+    assert_eq!(found.stdlib, ["json", "os.path"]);
     let dists = |name: &str| found.distributions.get(name).cloned();
-    assert_eq!(dists("requests"), Some(vec!["Requests".to_owned()]));
+    assert_eq!(dists("requests.adapters"), Some(vec!["Requests".to_owned()]));
     assert_eq!(dists("yaml"), Some(vec!["PyYAML".to_owned()]));
-    assert_eq!(dists("google"), Some(vec!["google-x".to_owned(), "google-y".to_owned()]));
+    assert_eq!(dists("google").map(|d| d.len()), Some(4));
+    assert_eq!(dists("localmod"), Some(vec!["localdist".to_owned()]));
+    assert_eq!(found.direct.get("localdist").map(String::as_str), Some("file:///src/localdist"));
+    let found = import_metadata(&python, &namespaced, &CancellationToken::new()).unwrap();
+    let alone = |name: &str| found.distributions.get(name).cloned();
+    assert_eq!(alone("google.cloud.storage"), Some(vec!["google-cloud-storage".to_owned()]));
+    assert_eq!(alone("google.protobuf.message"), Some(vec!["protobuf".to_owned()]));
     assert_eq!(dists("onefile"), Some(vec!["single_file".to_owned()]));
     assert_eq!(dists("missing"), None);
     let cancel = CancellationToken::new();

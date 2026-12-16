@@ -28,6 +28,8 @@ pub struct Addition {
     pub package: String,
     pub imports: Vec<String>,
     pub on: bool,
+    /// Another requirements file that declares it: the row starts unticked.
+    pub declared_in: Option<String>,
 }
 
 /// An import several installed distributions provide: ticked, it needs one of them chosen.
@@ -44,29 +46,37 @@ pub struct Pick {
 pub struct Plan {
     pub additions: Vec<Addition>,
     pub picks: Vec<Pick>,
+    /// Installed from a local path or URL: to add by hand.
+    pub manual: Vec<Addition>,
     pub unresolved: Vec<String>,
+    /// The file pins hashes: it is not edited here.
+    pub pins_hashes: bool,
 }
 
 impl Plan {
     pub fn new(found: &RequirementsSync) -> Self {
+        let addition = |a: &ide_workspace::dependencies::SyncAddition| Addition {
+            package: a.package.clone(),
+            imports: a.imports.clone(),
+            on: a.declared_in.is_none(),
+            declared_in: a.declared_in.clone(),
+        };
         Self {
-            additions: found
-                .additions
-                .iter()
-                .map(|a| Addition { package: a.package.clone(), imports: a.imports.clone(), on: true })
-                .collect(),
+            additions: found.additions.iter().map(addition).collect(),
             picks: found
                 .choices
                 .iter()
                 .map(|c| Pick { import: c.import.clone(), candidates: c.candidates.clone(), chosen: None, on: true })
                 .collect(),
+            manual: found.manual.iter().map(addition).collect(),
             unresolved: found.unresolved.clone(),
+            pins_hashes: found.pins_hashes,
         }
     }
 
-    /// Nothing to add: everything the project imports is declared (or not installed).
+    /// Nothing to add and nothing to tell: everything the project imports is declared.
     pub fn is_empty(&self) -> bool {
-        self.additions.is_empty() && self.picks.is_empty()
+        self.additions.is_empty() && self.picks.is_empty() && self.manual.is_empty()
     }
 
     /// The distributions to append: the ticked additions, then the chosen candidates of the ticked picks.
@@ -77,9 +87,10 @@ impl Plan {
         ticked.chain(chosen).filter(|p| seen.insert(normalize(p))).collect()
     }
 
-    /// Apply is possible: something is ticked and every ticked ambiguous import has its distribution chosen.
+    /// Apply is possible: something is ticked, every ticked ambiguous import has its distribution chosen, and the
+    /// file is one this edits.
     pub fn ready(&self) -> bool {
-        self.picks.iter().all(|p| !p.on || p.chosen.is_some()) && !self.packages().is_empty()
+        !self.pins_hashes && self.picks.iter().all(|p| !p.on || p.chosen.is_some()) && !self.packages().is_empty()
     }
 }
 
@@ -100,12 +111,14 @@ pub struct SyncDialog {
     file: String,
     python: Option<String>,
     phase: Phase,
+    /// The host request of the scan, which closing the dialog cancels.
+    pub request: RequestId,
     focus: FocusHandle,
 }
 
 impl SyncDialog {
-    pub fn new(file: String, cx: &mut Context<Self>) -> Self {
-        Self { file, python: None, phase: Phase::Scanning, focus: cx.focus_handle() }
+    pub fn new(file: String, request: RequestId, cx: &mut Context<Self>) -> Self {
+        Self { file, python: None, phase: Phase::Scanning, request, focus: cx.focus_handle() }
     }
 
     pub fn focus_handle(&self) -> FocusHandle {
@@ -172,8 +185,9 @@ impl SyncDialog {
         }
     }
 
-    fn on_key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if e.keystroke.key == "enter" {
+    /// Enter applies from the dialog itself; a focused button or checkbox keeps its own Enter.
+    fn on_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if e.keystroke.key == "enter" && self.focus.is_focused(window) {
             cx.stop_propagation();
             self.apply(cx);
         }
@@ -183,6 +197,7 @@ impl SyncDialog {
 impl Render for SyncDialog {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = *theme::palette(cx);
+        let weak = cx.entity().downgrade();
         let mut body = div().flex().flex_col().gap_2().child(dialog::hint(self.file.clone(), cx));
         if let Some(python) = &self.python {
             body = body.child(dialog::hint(format!("Interpreter: {python}"), cx));
@@ -195,6 +210,7 @@ impl Render for SyncDialog {
                 ready = plan.ready();
                 let mut rows = Vec::new();
                 for (i, a) in plan.additions.iter().enumerate() {
+                    let on = weak.clone();
                     rows.push(
                         div()
                             .id(("req-sync-add", i))
@@ -205,16 +221,23 @@ impl Render for SyncDialog {
                             .gap_2()
                             .px_2()
                             .py_1()
-                            .rounded(metrics::control_radius())
-                            .cursor_pointer()
-                            .child(Checkbox::new(("req-sync-add-box", i)).checked(a.on))
-                            .child(div().text_color(p.success).child(format!("+ {}", a.package)))
-                            .child(div().min_w_0().truncate().text_color(p.fg_secondary).child(a.imports.join(", ")))
-                            .on_click(cx.listener(move |this, _, _, cx| this.toggle_addition(i, cx)))
+                            .child(
+                                Checkbox::new(("req-sync-add-box", i))
+                                    .label(format!("+ {}", a.package))
+                                    .checked(a.on)
+                                    .on_click(move |_, _, cx| {
+                                        on.update(cx, |d, cx| d.toggle_addition(i, cx)).ok();
+                                    }),
+                            )
+                            .child(div().min_w_0().truncate().text_color(p.fg_secondary).child(match &a.declared_in {
+                                Some(file) => format!("{} (declared in {file})", a.imports.join(", ")),
+                                None => a.imports.join(", "),
+                            }))
                             .into_any_element(),
                     );
                 }
                 for (i, pick) in plan.picks.iter().enumerate() {
+                    let on = weak.clone();
                     let chips = pick.candidates.iter().enumerate().map(|(j, name)| {
                         Button::new(SharedString::from(format!("req-sync-pick-{i}-{j}")))
                             .ghost()
@@ -235,22 +258,23 @@ impl Render for SyncDialog {
                             .px_2()
                             .py_1()
                             .child(
-                                div()
-                                    .id(("req-sync-pick-on", i))
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_2()
-                                    .cursor_pointer()
-                                    .child(Checkbox::new(("req-sync-pick-box", i)).checked(pick.on))
-                                    .child(format!("{} \u{2192}", pick.import))
-                                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_pick(i, cx))),
+                                Checkbox::new(("req-sync-pick-box", i))
+                                    .label(format!("{} \u{2192}", pick.import))
+                                    .checked(pick.on)
+                                    .on_click(move |_, _, cx| {
+                                        on.update(cx, |d, cx| d.toggle_pick(i, cx)).ok();
+                                    }),
                             )
                             .children(chips)
                             .into_any_element(),
                     );
                 }
                 body = body
+                    .when(plan.pins_hashes, |d| {
+                        d.child(div().text_color(p.danger).child(
+                            "This file pins hashes. Change it with the tool that generates it; the missing packages are listed below.",
+                        ))
+                    })
                     .child(
                         div()
                             .id("req-sync-list")
@@ -264,6 +288,11 @@ impl Render for SyncDialog {
                     )
                     .when(plan.picks.iter().any(|x| x.on && x.chosen.is_none()), |d| {
                         d.child(dialog::hint("Choose the package for each import, or untick it.", cx))
+                    })
+                    .when(!plan.manual.is_empty(), |d| {
+                        let list: Vec<String> = plan.manual.iter().map(|m| m.package.clone()).collect();
+                        d.child(dialog::heading("Installed from a local path or URL, add it by hand", cx))
+                            .child(dialog::hint(list.join(", "), cx))
                     })
                     .when(!plan.unresolved.is_empty(), |d| {
                         d.child(dialog::heading("Not installed in this interpreter", cx))
@@ -285,19 +314,19 @@ impl Render for SyncDialog {
                 .on_click(cx.listener(|this, _, _, cx| this.apply(cx)))
                 .into_any_element(),
         ];
-        let weak = cx.entity().downgrade();
         dialog::modal(
             "req-sync",
             "Sync Requirements from Imports",
             px(460.),
             &self.focus,
-            div().on_key_down(cx.listener(Self::on_key)).child(body),
+            body,
             buttons,
             move |_, cx| {
                 weak.update(cx, |_, cx| cx.emit(SyncEvent::Close)).ok();
             },
             cx,
         )
+        .on_key_down(cx.listener(Self::on_key))
     }
 }
 
@@ -308,7 +337,8 @@ fn target(ws: &Workspace, path: Option<PathBuf>, root: &Path, cx: &App) -> PathB
     path.or(editing.filter(is_file)).unwrap_or_else(|| root.join("requirements.txt"))
 }
 
-/// Opens the dialog for `path` (see [`target`]) and scans in the background; Cancel stops the scan.
+/// Opens the dialog for `path` (see [`target`]) and scans in the background; Cancel stops the scan, and so does
+/// asking again.
 pub fn start(ws: &mut Workspace, path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Workspace>) {
     let Some(root) = ws.project().map(|p| p.root.clone()) else { return };
     let path = target(ws, path, &root, cx);
@@ -317,6 +347,9 @@ pub fn start(ws: &mut Workspace, path: Option<PathBuf>, window: &mut Window, cx:
         return ws.notify(Level::Info, "Open a requirements file, or add requirements.txt to the project folder", cx);
     }
     let host = ws.backend().host.clone();
+    if let Some(open) = ws.deploy_dialog::<SyncDialog>() {
+        host.cancel_request(open.read(cx).request);
+    }
     let request = RequestId::next();
     let scan = {
         let path = path.clone();
@@ -325,8 +358,13 @@ pub fn start(ws: &mut Workspace, path: Option<PathBuf>, window: &mut Window, cx:
         })
     };
     let shown = path.strip_prefix(&root).unwrap_or(&path).display().to_string();
-    let dialog = cx.new(|cx| SyncDialog::new(shown, cx));
+    let dialog = cx.new(|cx| SyncDialog::new(shown.clone(), request, cx));
+    let id = dialog.entity_id();
+    let current = move |ws: &Workspace| ws.deploy_dialog::<SyncDialog>().is_some_and(|d| d.entity_id() == id);
     cx.subscribe_in(&dialog, window, move |ws, _, event: &SyncEvent, window, cx| {
+        if !current(ws) {
+            return;
+        }
         ws.close_dialog(window, cx);
         match event {
             SyncEvent::Close => host.cancel_request(request),
@@ -340,22 +378,32 @@ pub fn start(ws: &mut Workspace, path: Option<PathBuf>, window: &mut Window, cx:
     ws.show_dialog(dialog.clone().into(), Some(focus), window, cx);
     cx.spawn_in(window, async move |ws, cx| {
         let found = scan.await;
-        ws.update_in(cx, |ws, window, cx| match found {
-            Ok(found) if found.additions.is_empty() && found.choices.is_empty() => {
-                ws.close_dialog(window, cx);
-                let rest = match found.unresolved.len() {
-                    0 => String::new(),
-                    _ => format!(" Not installed in the interpreter: {}.", found.unresolved.join(", ")),
-                };
-                let text = format!("Nothing to add: the requirements cover the project's imports.{rest}");
-                ws.notify(Level::Info, text, cx);
+        ws.update_in(cx, |ws, window, cx| {
+            // The answer of a dialog that was closed or replaced is dropped.
+            if !current(ws) {
+                return;
             }
-            Ok(found) => {
-                dialog.update(cx, |d, cx| d.finish(&found, &root, cx));
-            }
-            Err(e) if e.kind == ErrorKind::Cancelled => {}
-            Err(e) => {
-                dialog.update(cx, |d, cx| d.fail(e.message, cx));
+            match found {
+                Ok(found) if found.scanned == 0 => {
+                    ws.close_dialog(window, cx);
+                    ws.notify(Level::Info, format!("No Python files found next to {shown}"), cx);
+                }
+                Ok(found) if found.additions.is_empty() && found.choices.is_empty() && found.manual.is_empty() => {
+                    ws.close_dialog(window, cx);
+                    let rest = match found.unresolved.len() {
+                        0 => String::new(),
+                        _ => format!(" Not installed in the interpreter: {}.", found.unresolved.join(", ")),
+                    };
+                    let text = format!("Nothing to add: the requirements cover the project's imports.{rest}");
+                    ws.notify(Level::Info, text, cx);
+                }
+                Ok(found) => {
+                    dialog.update(cx, |d, cx| d.finish(&found, &root, cx));
+                }
+                Err(e) if e.kind == ErrorKind::Cancelled => {}
+                Err(e) => {
+                    dialog.update(cx, |d, cx| d.fail(e.message, cx));
+                }
             }
         })
         .ok();
@@ -373,8 +421,7 @@ fn apply(
 ) {
     let count = packages.len();
     let task = ws.backend().call(cx, move |host, w| async move {
-        let edit =
-            ops::dependencies::python_requirements_sync_edit(&host, &w, path, packages, preconditions).await?;
+        let edit = ops::dependencies::python_requirements_sync_edit(&host, &w, path, packages, preconditions).await?;
         if edit.files.is_empty() {
             return Ok(false);
         }
@@ -410,13 +457,16 @@ mod tests {
             python: PathBuf::from("/p/.venv/bin/python").into(),
             file: PathBuf::from("/p/requirements.txt").into(),
             additions: vec![
-                SyncAddition { package: "Requests".into(), imports: vec!["requests".into()] },
-                SyncAddition { package: "PyYAML".into(), imports: vec!["yaml".into()] },
+                SyncAddition { package: "Requests".into(), imports: vec!["requests".into()], declared_in: None },
+                SyncAddition { package: "PyYAML".into(), imports: vec!["yaml".into()], declared_in: None },
             ],
             choices: vec![SyncChoice {
                 import: "google".into(),
                 candidates: vec!["google-x".into(), "google-y".into()],
             }],
+            manual: Vec::new(),
+            scanned: 3,
+            pins_hashes: false,
             unresolved: vec!["vanished".into()],
             preconditions: Vec::new(),
         }
@@ -453,5 +503,24 @@ mod tests {
         plan.picks[0].chosen = Some(0);
         assert_eq!(plan.packages(), ["Requests", "PyYAML"]);
         assert!(!Plan::new(&found()).is_empty() && Plan::default().is_empty());
+    }
+
+    #[test]
+    fn a_package_another_file_declares_starts_unticked() {
+        let mut data = found();
+        data.additions[0].declared_in = Some("requirements-dev.txt".into());
+        let plan = Plan::new(&data);
+        assert!(!plan.additions[0].on && plan.additions[1].on);
+        assert_eq!(plan.additions[0].declared_in.as_deref(), Some("requirements-dev.txt"));
+    }
+
+    #[test]
+    fn a_file_that_pins_hashes_is_never_ready() {
+        let mut data = found();
+        data.choices.clear();
+        assert!(Plan::new(&data).ready());
+        data.pins_hashes = true;
+        let plan = Plan::new(&data);
+        assert!(!plan.ready() && !plan.additions.is_empty());
     }
 }
