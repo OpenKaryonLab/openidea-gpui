@@ -183,7 +183,7 @@ impl Cx<'_> {
     }
 
     /// `env` (a variable set to itself is inherited anyway) and `envFile`.
-    fn environment(&self, obj: &Map<String, Value>, c: &mut RunConfig) -> Res<()> {
+    fn environment(&self, obj: &Map<String, Value>, c: &mut RunConfig, ignored: &mut Vec<String>) -> Res<()> {
         if let Some(Value::Object(env)) = obj.get("env") {
             for (k, v) in env {
                 let Some(v) = scalar(v) else { continue };
@@ -195,7 +195,12 @@ impl Cx<'_> {
             }
         }
         if let Some(file) = self.string(obj, "envFile")? {
-            c.extras.env_files.push(self.path_from(file, self.root));
+            // Only dotenv syntax: the loader reads `.yaml`/`.json` files in their own formats.
+            if crate::envfile::format_of(Path::new(&file)) == crate::envfile::Format::Dotenv {
+                c.extras.env_files.push(self.path_from(file, self.root));
+            } else {
+                ignored.push("envFile".into());
+            }
         }
         Ok(())
     }
@@ -237,11 +242,8 @@ impl Cx<'_> {
             }
             (other, _) => return Err(SkipReason::UnsupportedType { type_: other.to_owned() }),
         };
-        if request == "launch" {
-            if config.cwd.is_none() {
-                config.cwd = self.cwd(obj)?.1.map(Into::into);
-            }
-            self.environment(obj, &mut config)?;
+        if request == "launch" && config.cwd.is_none() {
+            config.cwd = self.cwd(obj)?.1.map(Into::into);
         }
         let mut ignored: Vec<String> = obj
             .keys()
@@ -251,6 +253,9 @@ impl Cx<'_> {
             })
             .cloned()
             .collect();
+        if request == "launch" {
+            self.environment(obj, &mut config, &mut ignored)?;
+        }
         if obj.get("pathMappings").and_then(Value::as_array).is_some_and(|m| m.len() > 1) {
             ignored.push("pathMappings".into());
         }

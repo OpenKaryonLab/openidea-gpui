@@ -4092,7 +4092,8 @@ impl Render for ConfigForm {
         let danger = cx.theme().danger;
         let browse_row = |label: &'static str, state: &Entity<InputState>, field: Browse, cx: &mut Context<Self>| {
             let id = format!("cfg-browse-{field:?}");
-            let tip = if field == Browse::EnvFiles { "Browse\u{2026} (.env, .yaml or .json)" } else { "Browse\u{2026}" };
+            let tip =
+                if field == Browse::EnvFiles { "Browse\u{2026} (.env, .yaml or .json)" } else { "Browse\u{2026}" };
             div()
                 .flex()
                 .flex_row()

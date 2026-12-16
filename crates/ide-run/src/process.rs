@@ -1145,7 +1145,7 @@ pub(crate) fn env_file_vars(root: &Path, config: &RunConfig) -> IdeResult<BTreeM
     }
     let base: BTreeMap<String, String> =
         if extras.include_system_env { crate::system_env_in(root) } else { BTreeMap::new() };
-    crate::envfile::load(&paths, &base).map_err(|e| IdeError::not_found(format!("cannot read .env file: {e}")))
+    crate::envfile::load(&paths, &base).map_err(|e| IdeError::not_found(format!("cannot load environment file: {e}")))
 }
 
 fn launch_env(root: &Path, config: &RunConfig) -> IdeResult<LaunchEnv> {

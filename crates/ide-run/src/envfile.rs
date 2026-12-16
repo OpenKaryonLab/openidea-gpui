@@ -4,6 +4,9 @@
 //! `.yaml`/`.yml` and `.json` files are flat `KEY: value` data: read strictly, never expanded
 //! or evaluated, and their errors name the file, line and key but never a value.
 
+use serde::Deserializer as _;
+use serde::de::{Error as _, MapAccess, Visitor};
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -132,15 +135,18 @@ fn expand(value: &str, earlier: &[(String, String)], lookup: &dyn Fn(&str) -> Op
     out
 }
 
-fn check_entry(key: &str, value: &str) -> Result<(), &'static str> {
+const BAD_NAME: &str = "not a valid variable name";
+const NUMBER: &str = "number with a fraction, an exponent or out of range (quote this number)";
+const BAD_NUL: &str = "the value contains a NUL character";
+
+fn check_key(key: &str) -> Result<(), &'static str> {
     if key.is_empty() || key.contains(['=', '\0']) {
-        return Err("not a valid variable name");
-    }
-    if value.contains('\0') {
-        return Err("the value contains a NUL character");
+        return Err(BAD_NAME);
     }
     Ok(())
 }
+
+const BLANK: [char; 2] = [' ', '\t'];
 
 fn at(line: usize, key: Option<&str>, reason: &str) -> String {
     match key {
@@ -150,29 +156,69 @@ fn at(line: usize, key: Option<&str>, reason: &str) -> String {
     }
 }
 
-/// A flat JSON object; strings, numbers and booleans become text.
-pub fn parse_json(text: &str) -> Result<Vec<(String, String)>, String> {
-    let value: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))
-        .map_err(|e| format!("line {} column {}: invalid JSON", e.line(), e.column()))?;
-    let serde_json::Value::Object(map) = value else {
-        return Err("line 1: expected an object of KEY: value pairs".to_owned());
-    };
-    let mut out = Vec::with_capacity(map.len());
-    for (key, value) in map {
-        let text = match value {
-            serde_json::Value::String(s) => s,
-            serde_json::Value::Number(n) => n.to_string(),
-            serde_json::Value::Bool(b) => b.to_string(),
-            serde_json::Value::Null => {
-                return Err(format!("{key}: null is not supported (use \"\" for an empty value)"));
-            }
-            serde_json::Value::Array(_) => return Err(format!("{key}: lists are not supported")),
-            serde_json::Value::Object(_) => return Err(format!("{key}: nested objects are not supported")),
-        };
-        check_entry(&key, &text).map_err(|r| format!("{key}: {r}"))?;
-        out.push((key, text));
+type Failure = (Option<String>, &'static str);
+
+/// Reads the entries of a JSON object; why it refused one goes to the cell (never serde_json's text).
+struct Flat<'a>(&'a Cell<Option<Failure>>);
+
+impl<'de> Visitor<'de> for Flat<'_> {
+    type Value = Vec<(String, String)>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("an object")
     }
-    Ok(out)
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let fail = |key: Option<String>, why: &'static str| {
+            self.0.set(Some((key, why)));
+            A::Error::custom("rejected")
+        };
+        let mut out: Vec<(String, String)> = Vec::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if let Err(why) = check_key(&key) {
+                return Err(fail(None, why));
+            }
+            let text = match map.next_value::<serde_json::Value>()? {
+                serde_json::Value::String(s) => s,
+                serde_json::Value::Number(n) if n.is_f64() => {
+                    return Err(fail(Some(key), NUMBER));
+                }
+                serde_json::Value::Number(n) => n.to_string(),
+                serde_json::Value::Bool(b) => b.to_string(),
+                serde_json::Value::Null => {
+                    return Err(fail(Some(key), "null is not supported (use \"\" for an empty value)"));
+                }
+                serde_json::Value::Array(_) => return Err(fail(Some(key), "lists are not supported")),
+                serde_json::Value::Object(_) => return Err(fail(Some(key), "nested objects are not supported")),
+            };
+            if text.contains('\0') {
+                return Err(fail(Some(key), BAD_NUL));
+            }
+            if out.iter().any(|(k, _)| *k == key) {
+                return Err(fail(Some(key), "duplicate key"));
+            }
+            out.push((key, text));
+        }
+        Ok(out)
+    }
+}
+
+/// A flat JSON object; strings, integers and booleans become text.
+pub fn parse_json(text: &str) -> Result<Vec<(String, String)>, String> {
+    let failure = Cell::new(None);
+    let mut de = serde_json::Deserializer::from_str(text.trim_start_matches('\u{feff}'));
+    let parsed = (&mut de).deserialize_map(Flat(&failure)).and_then(|v| de.end().map(|()| v));
+    parsed.map_err(|e| {
+        let line = e.line();
+        match failure.take() {
+            Some((Some(key), why)) => format!("line {line}: {key}: {why}"),
+            Some((None, why)) => format!("line {line}: {why}"),
+            None if e.classify() == serde_json::error::Category::Data => {
+                format!("line {line}: expected an object of KEY: value pairs")
+            }
+            None => format!("line {line}: invalid JSON"),
+        }
+    })
 }
 
 /// A flat YAML mapping of scalars. Anything else (tags, anchors, nesting, block scalars,
@@ -183,7 +229,10 @@ pub fn parse_yaml(text: &str) -> Result<Vec<(String, String)>, String> {
     let mut last_key: Option<String> = None;
     for (i, raw) in text.trim_start_matches('\u{feff}').lines().enumerate() {
         let n = i + 1;
-        let trimmed = raw.trim();
+        if raw.contains('\r') {
+            return Err(at(n, None, "carriage returns inside a line are not supported"));
+        }
+        let trimmed = raw.trim_matches(BLANK);
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
@@ -209,13 +258,16 @@ pub fn parse_yaml(text: &str) -> Result<Vec<(String, String)>, String> {
         }
         started = true;
         let (key, rest) = yaml_key(raw).map_err(|r| at(n, None, r))?;
+        check_key(&key).map_err(|r| at(n, None, r))?;
         let key_name = Some(key.as_str());
-        let rest = rest.trim_start();
+        let rest = rest.trim_start_matches(BLANK);
         if key == "<<" {
             return Err(at(n, key_name, "merge keys are not supported"));
         }
         let value = yaml_value(rest).map_err(|r| at(n, key_name, r))?;
-        check_entry(&key, &value).map_err(|r| at(n, key_name, r))?;
+        if value.contains('\0') {
+            return Err(at(n, key_name, BAD_NUL));
+        }
         if out.iter().any(|(k, _)| *k == key) {
             return Err(at(n, key_name, "duplicate key"));
         }
@@ -234,9 +286,9 @@ fn yaml_key(line: &str) -> Result<(String, &str), &'static str> {
             let after = rest.strip_prefix(':').filter(|a| a.is_empty() || a.starts_with([' ', '\t']));
             Ok((key, after.ok_or("expected a colon after the key")?))
         }
-        Some('-') if line == "-" || line.starts_with("- ") => Err("lists are not supported"),
+        Some('-') if line == "-" || line[1..].starts_with(BLANK) => Err("lists are not supported"),
         Some('[' | '{') => Err("flow mappings and lists are not supported"),
-        Some('?') if line == "?" || line.starts_with("? ") => Err("complex keys are not supported"),
+        Some('?') if line == "?" || line[1..].starts_with(BLANK) => Err("complex keys are not supported"),
         Some('!') => Err("tags are not supported"),
         Some('&') => Err("anchors are not supported"),
         Some('*') => Err("aliases are not supported"),
@@ -248,7 +300,12 @@ fn yaml_key(line: &str) -> Result<(String, &str), &'static str> {
                 let pos = from + i;
                 let after = &line[pos + 1..];
                 if after.is_empty() || after.starts_with([' ', '\t']) {
-                    return Ok((line[..pos].trim_end().to_owned(), after));
+                    let key = line[..pos].trim_end_matches(BLANK);
+                    let bad_start = key.starts_with([':', ',', ']', '}', '@', '`', '#']);
+                    if bad_start || key.contains(|c: char| c.is_whitespace() || c == '#') {
+                        return Err(BAD_NAME);
+                    }
+                    return Ok((key.to_owned(), after));
                 }
                 from = pos + 1;
             }
@@ -286,7 +343,7 @@ fn yaml_value(rest: &str) -> Result<String, &'static str> {
                 Some(i) => &rest[..i],
                 None => rest,
             }
-            .trim_end();
+            .trim_end_matches(BLANK);
             if plain.ends_with(':') || plain.contains(": ") || plain.contains(":\t") {
                 return Err("nested mappings are not supported");
             }
@@ -485,8 +542,19 @@ mod tests {
             ("A: \"\\0\"\n", "line 1: A: the value contains a NUL character"),
             ("A: 'x' y\n", "line 1: A: unexpected text after the quoted value"),
             ("A: @x\n", "line 1: A: a plain value cannot start with this character (quote it)"),
-            ("\"\": 1\n", "line 1: \"\": not a valid variable name"),
-            ("\"A=B\": 1\n", "line 1: A=B: not a valid variable name"),
+            ("\"\": 1\n", "line 1: not a valid variable name"),
+            ("\"A=B\": 1\n", "line 1: not a valid variable name"),
+            ("TOKEN:hunter2 # note: rotate\n", "line 1: not a valid variable name"),
+            ("A # x: 1\n", "line 1: not a valid variable name"),
+            ("A=b: 1\n", "line 1: not a valid variable name"),
+            ("@a: 1\n", "line 1: not a valid variable name"),
+            (",a: 1\n", "line 1: not a valid variable name"),
+            (":a: 1\n", "line 1: not a valid variable name"),
+            ("-\ta: 1\n", "line 1: lists are not supported"),
+            ("?\ta: 1\n", "line 1: complex keys are not supported"),
+            ("DATABASE_URL=postgres://u:pw@h/db # note: x\n", "line 1: not a valid variable name"),
+            ("\"u:pw@h\\u0000\": 1\n", "line 1: not a valid variable name"),
+            ("A: 1\rB: 2\n", "line 1: carriage returns inside a line are not supported"),
         ];
         for (text, message) in cases {
             assert_eq!(parse_yaml(text).unwrap_err(), message, "{text:?}");
@@ -502,14 +570,15 @@ mod tests {
     #[test]
     fn json_rejects_what_is_not_text() {
         let cases = [
-            ("{\"A\": null}", "A: null is not supported (use \"\" for an empty value)"),
-            ("{\"A\": [1]}", "A: lists are not supported"),
-            ("{\"A\": {\"b\": 1}}", "A: nested objects are not supported"),
-            ("{\"\": \"x\"}", ": not a valid variable name"),
-            ("{\"A=B\": \"x\"}", "A=B: not a valid variable name"),
+            ("{\"A\": null}", "line 1: A: null is not supported (use \"\" for an empty value)"),
+            ("{\"A\": [1]}", "line 1: A: lists are not supported"),
+            ("{\"A\": {\"b\": 1}}", "line 1: A: nested objects are not supported"),
+            ("{\"\": \"x\"}", "line 1: not a valid variable name"),
+            ("{\"pw=secret\": \"x\"}", "line 1: not a valid variable name"),
+            ("{\"A\": \"1\", \"A\": \"2\"}", "line 1: A: duplicate key"),
             ("[\"x\"]", "line 1: expected an object of KEY: value pairs"),
             ("\"secret\"", "line 1: expected an object of KEY: value pairs"),
-            ("{\"A\": \"\\u0000\"}", "A: the value contains a NUL character"),
+            ("{\"A\": \"\\u0000\"}", "line 1: A: the value contains a NUL character"),
         ];
         for (text, message) in cases {
             assert_eq!(parse_json(text).unwrap_err(), message, "{text:?}");
@@ -517,9 +586,28 @@ mod tests {
     }
 
     #[test]
+    fn json_numbers_are_exact_or_refused() {
+        for text in ["{\"V\": 3.10}", "{\"V\": 1e3}", "{\"V\": 18446744073709551616}"] {
+            assert_eq!(parse_json(text).unwrap_err(), format!("line 1: V: {NUMBER}"), "{text}");
+        }
+        let v = parse_json("{\"V\": -9223372036854775808, \"W\": 18446744073709551615}").unwrap();
+        assert_eq!(pairs(&v), [("V", "-9223372036854775808"), ("W", "18446744073709551615")]);
+    }
+
+    #[test]
+    fn rejected_keys_are_never_echoed() {
+        let secret = "DATABASE_URL=postgres://u:pw@h/db # note: x";
+        let yaml = parse_yaml(&format!("{secret}\n")).unwrap_err();
+        let json = parse_json(&format!("{{\"{secret}\": \"v\"}}")).unwrap_err();
+        for err in [yaml, json] {
+            assert!(!err.contains("pw") && !err.contains("postgres"), "{err}");
+        }
+    }
+
+    #[test]
     fn json_syntax_errors_give_the_position_only() {
         let err = parse_json("{\"A\": \"secret\" \"B\": 1}").unwrap_err();
-        assert!(err.starts_with("line 1 column ") && err.ends_with(": invalid JSON"), "{err}");
+        assert_eq!(err, "line 1: invalid JSON");
         assert!(!err.contains("secret"), "{err}");
     }
 
