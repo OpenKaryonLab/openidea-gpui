@@ -2371,6 +2371,22 @@ fn a_second_send_before_the_first_settles_starts_no_second_task(cx: &mut TestApp
     assert_eq!(panel.read_with(a.cx(), |p, _| p.tasks.len()), 1);
 }
 
+/// A provider list asked for before an agent was added can be answered after the one asked for since; it must not
+/// reset the agent picked for new tasks.
+#[gpui_kit::test]
+fn an_older_provider_list_does_not_reset_the_picked_agent(cx: &mut TestAppContext) {
+    let mut a = agent_rig(cx, &[], false);
+    let picked = a.read(|p, _| p.provider.clone());
+    assert!(picked.is_some());
+    let stale = a.read(|p, _| p.providers_asked);
+    a.update(|p, _, cx| {
+        p.load_providers(cx);
+        p.providers_answered(stale, Vec::new(), cx);
+    });
+    assert_eq!(a.read(|p, _| p.provider.clone()), picked);
+    assert!(a.read(|p, _| !p.providers.is_empty()));
+}
+
 /// Generate Commit Message with Agent: the scripted agent reads the changes in a throwaway task, its reply fills
 /// the commit message box without the code fence, and the task is deleted.
 #[gpui_kit::test]

@@ -278,6 +278,8 @@ pub struct AgentPanel {
     utf16_len: HashMap<(String, u32), usize>,
     /// Tasks whose conversation is being read, with the events that arrived meanwhile (replayed on top of it).
     loading: HashMap<String, Vec<AgentEvent>>,
+    /// How many times the provider list was asked for: an answer to an earlier ask is stale.
+    pub providers_asked: u64,
     /// Whether a path a reply mentions is a file, so it reads as a link.
     files_seen: HashMap<PathBuf, bool>,
     /// Links clicked in replies (the Markdown view's handler must be `Send`).
@@ -478,6 +480,7 @@ impl AgentPanel {
             files_seen: HashMap::new(),
             utf16_len: HashMap::new(),
             loading: HashMap::new(),
+            providers_asked: 0,
             links,
             find: None,
             overlay,
@@ -670,20 +673,28 @@ impl AgentPanel {
     }
 
     pub fn load_providers(&mut self, cx: &mut Context<Self>) {
+        self.providers_asked += 1;
+        let asked = self.providers_asked;
         let task = self.backend.call(cx, |host, w| async move { ops::agent::agent_providers(&host, &w).await });
         cx.spawn(async move |this, cx| {
             if let Ok(providers) = task.await {
-                this.update(cx, |this, cx| {
-                    if this.provider.as_ref().is_none_or(|p| !providers.iter().any(|q| q.id == *p)) {
-                        this.provider = providers.iter().find(|p| p.installed).map(|p| p.id.clone());
-                    }
-                    this.providers = providers;
-                    cx.notify();
-                })
-                .ok();
+                this.update(cx, |this, cx| this.providers_answered(asked, providers, cx)).ok();
             }
         })
         .detach();
+    }
+
+    /// The answer to ask number `asked`; one that a later ask has overtaken is dropped, as it can lack an agent added
+    /// since and would reset the agent picked for new tasks.
+    pub fn providers_answered(&mut self, asked: u64, providers: Vec<AgentProvider>, cx: &mut Context<Self>) {
+        if asked != self.providers_asked {
+            return;
+        }
+        if self.provider.as_ref().is_none_or(|p| !providers.iter().any(|q| q.id == *p)) {
+            self.provider = providers.iter().find(|p| p.installed).map(|p| p.id.clone());
+        }
+        self.providers = providers;
+        cx.notify();
     }
 
     fn apply(&mut self, event: AgentEvent, cx: &mut Context<Self>) {
