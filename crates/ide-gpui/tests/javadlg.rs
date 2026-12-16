@@ -5,7 +5,7 @@
 mod common;
 
 use common::{Rig, rig_fake};
-use gpui_kit::{Entity, Modifiers, TestAppContext};
+use gpui_kit::{Entity, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, TestAppContext};
 use ide_gpui::editor::DocView;
 use ide_gpui::javadlg::{InterfaceCard, IntroduceCard, SignatureCard};
 use ide_lsp::types::{ExtractInterfaceInfo, InterfaceMember, KotlinIntroduceInfo, MethodSignature, SignatureParameter};
@@ -190,17 +190,25 @@ fn the_reorder_arrows_work_from_the_keyboard_and_keep_the_focus(cx: &mut TestApp
         rig.cx.update(|window, _| handle.is_focused(window))
     };
     let preview = |rig: &mut Rig| view.read_with(&rig.cx, |v, cx| v.sig.as_ref().unwrap().preview(cx));
-    let last_default = view.read_with(&rig.cx, |v, cx| v.sig.as_ref().unwrap().params[2].default.focus_handle(cx));
-    rig.cx.update(|window, cx| window.focus(&last_default, cx));
-    rig.cx.simulate_keystrokes("tab");
-    assert!(focused(&mut rig, 2, false), "Tab from the last row's default value reaches its Move Up arrow");
-    rig.cx.simulate_keystrokes("enter");
+    let press = |rig: &mut Rig, key: &str| {
+        let keystroke = Keystroke::parse(key).unwrap();
+        rig.cx.simulate_event(KeyDownEvent { keystroke: keystroke.clone(), is_held: false, prefer_character_input: false });
+        rig.cx.simulate_event(KeyUpEvent { keystroke });
+    };
+    for _ in 0..20 {
+        if focused(&mut rig, 2, false) {
+            break;
+        }
+        rig.cx.simulate_keystrokes("tab");
+    }
+    assert!(focused(&mut rig, 2, false), "Tab from the card's opening focus reaches the last row's Move Up arrow");
+    press(&mut rig, "enter");
     assert_eq!(preview(&mut rig), "fun total(a: Int, c: Int, b: Int): Int");
     assert!(focused(&mut rig, 1, false), "the focus follows the parameter");
-    rig.cx.simulate_keystrokes("space");
+    press(&mut rig, "space");
     assert_eq!(preview(&mut rig), "fun total(c: Int, a: Int, b: Int): Int");
     assert!(focused(&mut rig, 0, true), "at the top the focus moves to the other arrow");
-    rig.cx.simulate_keystrokes("enter");
+    press(&mut rig, "enter");
     assert_eq!(preview(&mut rig), "fun total(a: Int, c: Int, b: Int): Int");
     assert!(focused(&mut rig, 1, true));
 }

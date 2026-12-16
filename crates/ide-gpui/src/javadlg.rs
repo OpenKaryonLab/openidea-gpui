@@ -99,8 +99,10 @@ impl SignatureCard {
                 down: cx.focus_handle(),
             })
             .collect();
+        let name = input(&info.method_name, window, cx);
+        name.update(cx, |s, cx| s.focus(window, cx));
         Self {
-            name: input(&info.method_name, window, cx),
+            name,
             returns: input(&info.return_type, window, cx),
             params,
             kotlin: info.method_identifier == "kotlin",
@@ -228,8 +230,10 @@ impl IntroduceCard {
 impl InterfaceCard {
     pub fn new(info: ExtractInterfaceInfo, at: usize, superclass: bool, window: &mut Window, cx: &mut App) -> Self {
         let name = if superclass { format!("Abstract{}", info.class_name) } else { format!("I{}", info.class_name) };
+        let name = input(&name, window, cx);
+        name.update(cx, |s, cx| s.focus(window, cx));
         Self {
-            name: input(&name, window, cx),
+            name,
             superclass,
             checked: vec![false; info.members.len()],
             package: 0,
@@ -313,16 +317,19 @@ impl DocView {
     }
 
     /// Moves row `i` and keeps the keyboard focus on that parameter's arrow, so the key can be pressed again.
-    fn move_param(&mut self, i: usize, up: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn move_param(&mut self, i: usize, up: bool, keyboard: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(c) = self.sig.as_mut().filter(|c| !c.busy) else { return };
         if !c.move_param(i, up) {
+            return;
+        }
+        cx.notify();
+        if !keyboard {
             return;
         }
         let j = if up { i - 1 } else { i + 1 };
         let row = &c.params[j];
         let (same, other, more) = if up { (&row.up, &row.down, j > 0) } else { (&row.down, &row.up, j + 1 < c.params.len()) };
         window.focus(if more { same } else { other }, cx);
-        cx.notify();
     }
 
     fn card_failed(&mut self, text: String, cx: &mut Context<Self>) {
@@ -621,8 +628,8 @@ impl DocView {
         if let Some(c) = self.sig.as_ref() {
             let count = c.params.len();
             let rows = c.params.iter().enumerate().map(|(i, r)| {
-                let up = cx.listener(move |this, _: &ClickEvent, window, cx| this.move_param(i, true, window, cx));
-                let down = cx.listener(move |this, _: &ClickEvent, window, cx| this.move_param(i, false, window, cx));
+                let up = cx.listener(move |this, e: &ClickEvent, window, cx| this.move_param(i, true, e.is_keyboard(), window, cx));
+                let down = cx.listener(move |this, e: &ClickEvent, window, cx| this.move_param(i, false, e.is_keyboard(), window, cx));
                 div()
                     .flex()
                     .flex_row()
@@ -813,6 +820,7 @@ fn row_button(
             .small()
             .disabled(!enabled)
             .tooltip(tip)
+            .accessibility_label(tip)
             .track_focus(focus)
             .child(crate::icons::icon(icon, metrics::ICON, cx))
             .on_click(on_click),
