@@ -465,6 +465,7 @@
   "Zoom": "Масштаб",
   "Zoom IDE In": "Увеличить масштаб IDE",
   "Zoom IDE Out": "Уменьшить масштаб IDE",
+  "npm Scripts": "Скрипты npm",
   "{count} file with unsaved changes": "Файлов с изменениями — {count}",
   "{count} files with unsaved changes": "Файлов с изменениями — {count}"
 }
