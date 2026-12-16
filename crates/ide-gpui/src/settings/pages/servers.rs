@@ -334,10 +334,13 @@ impl ServersView {
         cx.notify();
     }
 
-    /// Leaving the page with an invalid field: the entry's unapplied field edits go, so nothing half-edited is saved.
+    /// Leaving the page with an invalid field: that field goes back to what was shown, the valid edits stay.
     fn leave(&mut self, cx: &mut App) {
-        if let Some(name) = self.selected.clone().filter(|_| !self.errors(cx).is_empty()) {
-            self.discard_edits(&name, cx);
+        if let Some(name) = self.selected.clone() {
+            for (field, _) in self.errors(cx) {
+                let value = self.base.get(field.key()).cloned().unwrap_or(Json::Null);
+                self.stage_field(&name, field.key(), value, cx);
+            }
         }
         self.draft.update(cx, |d, cx| d.set_blocking(None, cx));
     }

@@ -498,3 +498,23 @@ fn open_file(rig: &mut common::Rig, name: &str) {
         ws.read_with(cx, |w, cx| w.active_editor(cx).is_some_and(|v| v.read(cx).path == file))
     });
 }
+
+#[gpui_kit::test]
+fn leaving_the_page_with_an_invalid_field_drops_only_that_edit(cx: &mut TestAppContext) {
+    let mut rig = common::rig(cx);
+    seed(&mut rig, &[("keep", json!({"command": "x", "languages": ["python"]}))]);
+    let d = draft(&mut rig);
+    let v = view(&mut rig, &d);
+    act(&mut rig, &v, |v, w, cx| v.select("keep", w, cx));
+    type_in(&mut rig, &v, Field::Command, "y");
+    type_in(&mut rig, &v, Field::Init, "{\"a\": 1}");
+    type_in(&mut rig, &v, Field::Init, "{\"a\": ");
+    assert_blocked(&mut rig, &d);
+    drop(v);
+    rig.cx.update(|_, _| {});
+    rig.cx.run_until_parked();
+    apply(&mut rig, &d);
+    let keep = effective(&rig, "keep");
+    assert_eq!(keep.command, "y", "the valid edit is written");
+    assert_eq!(keep.initialization_options, None, "the invalid field is as before");
+}
