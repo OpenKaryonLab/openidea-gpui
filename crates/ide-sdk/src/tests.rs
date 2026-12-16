@@ -3481,9 +3481,14 @@ fn gopls_leaves_out_the_templates_of_helm_charts() {
     write("deploy/api/Chart.yaml");
     write("deploy/jobs/Chart.yml");
     write("node_modules/dep/Chart.yaml");
+    write(".git/Chart.yaml");
+    // Hidden folders count; a glob character would make gopls reject the whole list.
+    write(".helm/Chart.yaml");
+    #[cfg(unix)]
+    write("odd*dir/Chart.yaml");
     assert_eq!(
         filters(&Settings::default()),
-        json!(["-**/node_modules", "-deploy/api/templates", "-deploy/jobs/templates"])
+        json!(["-**/node_modules", "-.helm/templates", "-deploy/api/templates", "-deploy/jobs/templates"])
     );
     write("Chart.yaml");
     assert!(filters(&Settings::default()).as_array().unwrap().contains(&json!("-templates")));

@@ -48,13 +48,16 @@ pub(crate) fn directory_filters(root: &Path) -> Vec<String> {
         .max_depth(Some(MAX_DEPTH))
         .require_git(ide_core::ignored::inside_git_repo(root))
         .follow_links(false)
-        .filter_entry(|e| e.file_name() != "node_modules");
+        .hidden(false)
+        .filter_entry(|e| e.file_name() != "node_modules" && e.file_name() != ".git");
     let mut charts: Vec<String> = walker
         .build()
         .take(MAX_ENTRIES)
         .flatten()
         .filter(|e| e.file_name() == "Chart.yaml" || e.file_name() == "Chart.yml")
         .filter_map(|e| e.path().parent()?.strip_prefix(root).ok().map(|p| p.to_string_lossy().replace('\\', "/")))
+        // gopls rejects the whole list when a filter holds a glob character.
+        .filter(|dir| !dir.contains(['*', '?']))
         .map(|dir| if dir.is_empty() { "-templates".to_owned() } else { format!("-{dir}/templates") })
         .collect();
     charts.sort();
