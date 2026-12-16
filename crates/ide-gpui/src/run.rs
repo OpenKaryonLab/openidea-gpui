@@ -1284,7 +1284,10 @@ impl Run {
                 if target.trim().is_empty() {
                     Err("The build tool project is unavailable or the command line is empty".to_owned())
                 } else {
-                    let wrapper = dir.join(if kind == "maven" { "mvnw" } else { "gradlew" });
+                    let wrapper = dir.join(ide_core::process::wrapper_file(
+                        if kind == "maven" { "mvnw" } else { "gradlew" },
+                        cfg!(windows),
+                    ));
                     let program =
                         if wrapper.exists() { wrapper.display().to_string() } else { kind.replace("maven", "mvn") };
                     Ok(step_config(&config, &label, &program, split_args(&target), Some(dir.into())))

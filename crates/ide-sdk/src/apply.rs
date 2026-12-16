@@ -666,7 +666,8 @@ fn gradle_distribution_version(build_dir: &Path, command: &str) -> Option<(u32, 
         Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
     };
     if Path::new(command).file_stem().is_some_and(|name| name == "gradlew") {
-        let properties = std::fs::read_to_string(build_dir.join("gradle/wrapper/gradle-wrapper.properties")).ok()?;
+        let wrapper_dir = build_dir.join(command).parent()?.to_path_buf();
+        let properties = std::fs::read_to_string(wrapper_dir.join("gradle/wrapper/gradle-wrapper.properties")).ok()?;
         let url = properties.lines().find_map(|line| line.trim().strip_prefix("distributionUrl="))?;
         return version(url.rsplit_once("gradle-")?.1.split('-').next()?);
     }
@@ -2548,6 +2549,7 @@ pub fn apply_to_run_configs_in(configs: &mut [RunConfig], root: &Path, fallback:
                 if let Some(mvn) = &mvn
                     && (c.detected
                         || generated_maven_goal(c)
+                        || c.id.starts_with("gutter:")
                         || matches!(c.command.as_str(), "mvn" | "mvn.cmd" | "mvn.bat"))
                 {
                     c.command = mvn.to_string_lossy().into_owned();
@@ -3019,6 +3021,17 @@ mod gradle_runtime_tests {
         for command in ["./gradlew", "gradlew.bat"] {
             assert_eq!(gradle_distribution_version(root, command), Some((8, 4)));
         }
+        let nested = root.join("module");
+        std::fs::create_dir_all(nested.join("gradle/wrapper")).unwrap();
+        std::fs::write(
+            nested.join("gradle/wrapper/gradle-wrapper.properties"),
+            "distributionUrl=https\\://services.gradle.org/distributions/gradle-9.0.0-bin.zip\n",
+        )
+        .unwrap();
+        assert_eq!(gradle_distribution_version(&nested, "./gradlew"), Some((9, 0)));
+        std::fs::create_dir_all(nested.join("sub")).unwrap();
+        assert_eq!(gradle_distribution_version(&nested.join("sub"), "../gradlew"), Some((9, 0)));
+        assert_eq!(gradle_distribution_version(&nested, "../gradlew"), Some((8, 4)));
         for layout in ["lib", "libexec/lib"] {
             let home = root.join(layout.replace('/', "-"));
             std::fs::create_dir_all(home.join("bin")).unwrap();
@@ -3784,5 +3797,36 @@ mod gradle_jdk_tests {
         };
         apply_to_run_configs_in(std::slice::from_mut(&mut config), p.path(), None, &s);
         assert_eq!(config.command, hash.join("gradle-8.10/bin/gradle").to_string_lossy());
+    }
+
+    #[test]
+    fn a_gutter_maven_run_takes_the_configured_maven_else_keeps_its_wrapper() {
+        let p = tempfile::tempdir().unwrap();
+        let name = if cfg!(windows) { "mvn.cmd" } else { "mvn" };
+        let mvn = p.path().join("maven/bin").join(name);
+        std::fs::create_dir_all(mvn.parent().unwrap()).unwrap();
+        std::fs::write(&mvn, "").unwrap();
+        let config = || RunConfig {
+            id: "gutter:m/src/test/java/ATest.java:adds".into(),
+            name: "Test adds".into(),
+            kind: "maven".into(),
+            command: "../mvnw".into(),
+            args: vec!["test".into()],
+            cwd: Some("m".into()),
+            env: Default::default(),
+            detected: false,
+            is_test: true,
+            debug_adapter: None,
+            allow_parallel: false,
+            extras: Default::default(),
+        };
+        let mut s = Settings::default();
+        let mut plain = config();
+        apply_to_run_configs(std::slice::from_mut(&mut plain), p.path(), &s);
+        assert_eq!(plain.command, "../mvnw");
+        s.languages.java.maven.home = p.path().join("maven").to_string_lossy().into_owned();
+        let mut configured = config();
+        apply_to_run_configs(std::slice::from_mut(&mut configured), p.path(), &s);
+        assert_eq!(configured.command, mvn.to_string_lossy());
     }
 }

@@ -1867,13 +1867,18 @@ pub fn can_debug(t: &Target, config: &RunConfig) -> bool {
             || crate::javarun::needs_resolve(config))
 }
 
-/// The project's wrapper script when it has one, as the detected build configurations do (`ide-run` `wrapper`).
-fn wrapper(root: &Path, file: &str, wrapped: &'static str, plain: &'static str) -> &'static str {
-    if root.join(file).is_file() { wrapped } else { plain }
+/// The command line that starts the nearest wrapper script (`gradlew`, `mvnw`) at or above `file` inside
+/// `project`, from the run directory `cwd`: a POSIX relative path, so a run on another system and a saved
+/// `run.toml` stay portable (`ide-run` maps it to `gradlew.bat` on Windows).
+fn nearest_wrapper(file: &Path, project: &Path, cwd: &Path, name: &'static str) -> Option<String> {
+    let script = ide_core::process::wrapper_file(name, cfg!(windows));
+    let dir = file.ancestors().take_while(|d| d.starts_with(project)).find(|d| d.join(script).is_file())?;
+    Some(match cwd.strip_prefix(dir) {
+        Ok(up) if up.as_os_str().is_empty() => format!("./{name}"),
+        Ok(up) => format!("{}{name}", "../".repeat(up.components().count())),
+        Err(_) => format!("{}/{name}", dir.strip_prefix(cwd).ok()?.to_string_lossy().replace('\\', "/")),
+    })
 }
-
-const GRADLEW: &str = if cfg!(windows) { "gradlew.bat" } else { "gradlew" };
-const MVNW: &str = if cfg!(windows) { "mvnw.cmd" } else { "mvnw" };
 
 /// An Application configuration for the class of a `main`: the module's classpath is resolved at launch.
 fn main_config(target: &Target, file: &Path, project: &Path, module_dir: &Path) -> Option<RunConfig> {
@@ -2241,13 +2246,9 @@ pub fn config_in(target: &Target, file: &Path, rel: &str, text: Option<&str>) ->
                     return main_config(target, file, project, root);
                 }
                 if root.join("pom.xml").exists() {
-                    (
-                        "maven",
-                        wrapper(root, MVNW, if cfg!(windows) { MVNW } else { "./mvnw" }, "mvn"),
-                        vec!["test".into(), format!("-Dtest={selector}")],
-                        true,
-                        Some(root),
-                    )
+                    // The nearest mvnw inside the project; the host swaps in the configured Maven (`apply.rs`).
+                    command_override = nearest_wrapper(file, project, root, "mvnw");
+                    ("maven", "mvn", vec!["test".into(), format!("-Dtest={selector}")], true, Some(root))
                 } else {
                     // The build is the nearest settings.gradle* above the file, the wrapper the nearest
                     // gradlew at or above it inside the project; the module's own task runs from the build.
@@ -2256,32 +2257,13 @@ pub fn config_in(target: &Target, file: &Path, rel: &str, text: Option<&str>) ->
                         .take_while(|d| d.starts_with(project))
                         .find(|d| d.join("settings.gradle").exists() || d.join("settings.gradle.kts").exists())
                         .unwrap_or(root);
-                    let gradlew = file
-                        .ancestors()
-                        .take_while(|d| d.starts_with(project))
-                        .map(|d| d.join(GRADLEW))
-                        .find(|g| g.is_file());
-                    if let Some(g) = gradlew.as_ref().filter(|g| g.parent() != Some(build)) {
-                        command_override = Some(g.to_string_lossy().into_owned());
-                    }
+                    command_override = nearest_wrapper(file, project, build, "gradlew");
                     let module: String = root
                         .strip_prefix(build)
                         .map(|m| m.components().map(|c| format!(":{}", c.as_os_str().to_string_lossy())).collect())
                         .unwrap_or_default();
                     let task = if module.is_empty() { "test".to_owned() } else { format!("{module}:test") };
-                    (
-                        "gradle",
-                        if gradlew.is_none() {
-                            "gradle"
-                        } else if cfg!(windows) {
-                            GRADLEW
-                        } else {
-                            "./gradlew"
-                        },
-                        vec![task, "--tests".into(), selector.replace('#', ".")],
-                        true,
-                        Some(build),
-                    )
+                    ("gradle", "gradle", vec![task, "--tests".into(), selector.replace('#', ".")], true, Some(build))
                 }
             }
             "cs" => {
@@ -3144,8 +3126,8 @@ class OrderSpec : BehaviorSpec({
         let test = found.iter().find(|t| t.kind == Kind::Test).unwrap();
         let command = |file: &Path| config(test, file, "src/test/kotlin/MoneyTest.kt").unwrap().command;
         assert_eq!(command(&kt), "gradle");
-        std::fs::write(dir.path().join(GRADLEW), "").unwrap();
-        assert_eq!(command(&kt), if cfg!(windows) { GRADLEW } else { "./gradlew" });
+        std::fs::write(dir.path().join(ide_core::process::wrapper_file("gradlew", cfg!(windows))), "").unwrap();
+        assert_eq!(command(&kt), "./gradlew");
 
         let module = dir.path().join("feature/billing");
         std::fs::create_dir_all(module.join("src/test/kotlin")).unwrap();
@@ -3171,11 +3153,30 @@ class OrderSpec : BehaviorSpec({
         let c = config(test, &file, rel).unwrap();
         assert_eq!(c.cwd.as_ref().unwrap().0, module);
         assert_eq!(c.args[0], "test");
-        let wrapper = dir.path().join(GRADLEW);
-        assert_eq!(c.command, wrapper.to_str().unwrap());
+        assert_eq!(c.command, "../../gradlew");
         let go = find("a_test.go", "package main\n\nfunc TestAdd(t *testing.T) {\n}\n");
         let go = config(&go[0], Path::new("/p/a_test.go"), "a_test.go").unwrap();
         assert_eq!(go.debug_adapter.as_deref(), Some("delve"));
+    }
+
+    #[test]
+    fn a_maven_module_uses_the_wrapper_of_the_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let module = dir.path().join("billing");
+        let rel = "billing/src/test/java/MoneyTest.java";
+        std::fs::create_dir_all(module.join("src/test/java")).unwrap();
+        std::fs::write(dir.path().join("pom.xml"), "").unwrap();
+        std::fs::write(module.join("pom.xml"), "").unwrap();
+        let found = find(rel, "public class MoneyTest {\n  @Test void adds() {}\n}\n");
+        let test = found.iter().find(|t| t.kind == Kind::Test).unwrap();
+        let file = module.join("src/test/java/MoneyTest.java");
+        let command = || config(test, &file, rel).unwrap().command;
+        assert_eq!(command(), "mvn");
+        let script = ide_core::process::wrapper_file("mvnw", cfg!(windows));
+        std::fs::write(dir.path().join(script), "").unwrap();
+        assert_eq!(command(), "../mvnw");
+        std::fs::write(module.join(script), "").unwrap();
+        assert_eq!(command(), "./mvnw");
     }
 
     #[test]
