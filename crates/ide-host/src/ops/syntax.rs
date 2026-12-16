@@ -314,6 +314,22 @@ fn declared_in(project: &Project, syntax: &Syntax, path: &std::path::Path) -> Id
     syntax.typescript_declared(&text, tsx).map_err(|why| IdeError::invalid(format!("the destination {why}")))
 }
 
+/// The route (`POST /api/orders`) of the Spring handler at `pos` of the Kotlin file `path`, or why there is none.
+/// Reads the file only, so the action can answer at once before it asks where the client goes.
+#[command(trust = always)]
+pub async fn syntax_kotlin_ts_handler(host: &Host, window: &str, path: PathBuf, pos: Pos) -> IdeResult<String> {
+    let project = host.project(window)?;
+    let syntax = host.syntax();
+    blocking(move || {
+        let text = project.text_of(&path)?;
+        let handler = syntax
+            .kotlin_handler_at(&LanguageId::new("kotlin"), &text, byte_at(&text, pos))
+            .map_err(IdeError::invalid)?;
+        Ok(format!("{} {}", handler.method, handler.path))
+    })
+    .await
+}
+
 /// Code › Generate TypeScript Client: reads the Spring handler at `pos` of the Kotlin file `path` and its DTOs from
 /// the project's Kotlin files, and checks `destination` (a project `.ts` file, new or existing) for names the client
 /// would collide with. Refuses with the reason when the caret is not in a handler that can be typed.
@@ -409,6 +425,7 @@ ide_command::domain!(
     syntax_identifiers,
     syntax_identifiers_in_files,
     syntax_kotlin_ts_client,
+    syntax_kotlin_ts_handler,
     syntax_kotlin_ts_insert,
     syntax_locals,
     syntax_node_at,

@@ -82,7 +82,8 @@ pub enum DeclKind {
         props: Vec<KotlinProp>,
         note: Option<String>,
     },
-    Enum(Vec<String>),
+    /// The JSON values; `renamed` when an entry has another JSON name than its constant name.
+    Enum { values: Vec<String>, renamed: bool },
     /// A declaration that cannot be typed, and what it is.
     Unsupported(String),
 }
@@ -540,14 +541,13 @@ fn read_handler(func: Node, text: &str) -> Result<KotlinHandler, String> {
             }
             kind if kind.contains("comment") => {}
             _ => {
-                if last_bound {
-                    if let Some(HandlerParam {
+                if last_bound
+                    && let Some(HandlerParam {
                         kind: ParamKind::Query { optional, .. } | ParamKind::Header { optional, .. },
                         ..
                     }) = h.params.last_mut()
-                    {
-                        *optional = true;
-                    }
+                {
+                    *optional = true;
                 }
                 last_bound = false;
             }
@@ -656,7 +656,6 @@ fn nested_names(class: Node, text: &str, out: &mut Vec<String>) {
 /// Jackson annotations that change the JSON in ways the interface does not follow.
 const JACKSON_UNSUPPORTED: &[&str] = &[
     "JsonNaming",
-    "JsonIgnoreProperties",
     "JsonValue",
     "JsonUnwrapped",
     "JsonAnyGetter",
@@ -690,10 +689,17 @@ fn read_decl(class: Node, text: &str) -> Option<KotlinDecl> {
     if first_of(class, "type_parameters").is_some() {
         return unsupported("a generic class");
     }
-    if let Some(specs) = first_of(class, "delegation_specifiers") {
-        if named(specs).iter().any(|d| first_of(*d, "constructor_invocation").is_some()) {
-            return unsupported("a class with a superclass, whose properties are not listed");
-        }
+    if let Some(specs) = first_of(class, "delegation_specifiers")
+        && named(specs).iter().any(|d| first_of(*d, "constructor_invocation").is_some())
+    {
+        return unsupported("a class with a superclass, whose properties are not listed");
+    }
+    let ignores = annotations(&named(class), text);
+    if ignores.iter().any(|a| {
+        a.name == "JsonIgnoreProperties"
+            && a.args.iter().any(|(n, _)| !matches!(n.as_deref(), Some("ignoreUnknown" | "allowGetters" | "allowSetters")))
+    }) {
+        return unsupported("a class with @JsonIgnoreProperties naming properties, which changes its JSON");
     }
     if let Some(a) = JACKSON_UNSUPPORTED.iter().find(|a| text_of(class, text).contains(*a)) {
         return unsupported(&format!("a class with @{a}, which changes its JSON"));
@@ -716,15 +722,19 @@ fn read_decl(class: Node, text: &str) -> Option<KotlinDecl> {
                     .map(|e| {
                         let id = first_of(e, "identifier").map(|i| text_of(i, text).to_owned())?;
                         match annotations(&named(e), text).iter().find(|a| a.name == "JsonProperty") {
-                            None => Some(id),
-                            Some(a) => a.arg("value").and_then(|v| plain_string(v, text)).or(Some(id)),
+                            None => Some((id.clone(), id)),
+                            Some(a) => match a.arg("value") {
+                                None => Some((id.clone(), id)),
+                                Some(v) => plain_string(v, text).map(|json| (json, id)),
+                            },
                         }
                     })
-                    .collect::<Option<Vec<_>>>()
+                    .collect::<Option<Vec<(String, String)>>>()
             })
             .unwrap_or_default();
-        let Some(values) = values else { return unsupported("an enum with an unreadable entry") };
-        return Some(KotlinDecl { name, kind: DeclKind::Enum(values) });
+        let Some(pairs) = values else { return unsupported("an enum with a @JsonProperty name that is not a string literal") };
+        let renamed = pairs.iter().any(|(json, id)| json != id);
+        return Some(KotlinDecl { name, kind: DeclKind::Enum { values: pairs.into_iter().map(|p| p.0).collect(), renamed } });
     }
     let params = first_of(class, "primary_constructor").and_then(|p| first_of(p, "class_parameters"));
     let mut props = Vec::new();
@@ -952,6 +962,8 @@ struct Dto {
     shape: Shape,
     usage: u8,
     refs: Vec<usize>,
+    /// An enum whose JSON values differ from its constant names.
+    renamed: bool,
 }
 
 enum Shape {
@@ -1007,9 +1019,13 @@ impl Generator<'_> {
     fn base(&mut self, ty: &KotlinType, from: &KotlinUnit, place: &str) -> String {
         let (package, name) = simple_name(&ty.name);
         // A class of the project (imported, or of the same package) hides a built-in of the same name.
-        let shadowed = package.is_empty()
-            && (TEMPORAL.contains(&name) || matches!(name, "BigDecimal" | "BigInteger"))
-            && !self.candidates(ty, from).is_empty();
+        let hidden_name = package.is_empty() && (TEMPORAL.contains(&name) || matches!(name, "BigDecimal" | "BigInteger"));
+        let imported_elsewhere = from.imports.iter().any(|i| {
+            let (qualifier, last) = simple_name(&i.path);
+            !i.star && i.alias.is_none() && last == name && !JAVA_PACKAGES.contains(&qualifier)
+        });
+        let shadowed = hidden_name
+            && (imported_elsewhere || from.nested.iter().any(|n| n == name) || !self.candidates(ty, from).is_empty());
         if !shadowed && (package.is_empty() || JAVA_PACKAGES.contains(&package)) {
             match (name, ty.args.len()) {
                 ("String" | "Char" | "CharSequence", 0) => return "string".into(),
@@ -1154,6 +1170,7 @@ impl Generator<'_> {
             shape: Shape::Union(Vec::new()),
             usage: 0,
             refs: Vec::new(),
+            renamed: false,
         });
         self.index.insert(fqn, i);
         match parent {
@@ -1162,7 +1179,10 @@ impl Generator<'_> {
         }
         self.stack.push(i);
         let shape = match &decl.kind {
-            DeclKind::Enum(values) => Shape::Union(values.clone()),
+            DeclKind::Enum { values, renamed } => {
+                self.dtos[i].renamed = *renamed;
+                Shape::Union(values.clone())
+            }
             DeclKind::Class { props, note } => {
                 if let Some(note) = note {
                     self.note(format!("{name}: {note}"));
@@ -1301,6 +1321,11 @@ pub fn kotlin_ts_client(
             }
             kind => {
                 let classes = touched.iter().any(|i| matches!(g.dtos[*i].shape, Shape::Interface(_)));
+                if touched.iter().any(|i| g.dtos[*i].renamed) {
+                    g.problem(format!(
+                        "{place}: the enum has JSON names that differ from its constants, which Spring does not use here"
+                    ));
+                }
                 if classes || ty.contains("Record<") || ty.contains("unknown") || ty.contains("| null)") {
                     g.problem(format!(
                         "{place}: only strings, numbers, booleans, enums and lists of them fit in a path, query or header"
@@ -1443,7 +1468,7 @@ fn declared_in(node: Node, text: &str, out: &mut Vec<TsDeclared>) {
                 let local = spec.child_by_field_name("alias").or_else(|| spec.child_by_field_name("name"));
                 out.extend(local.map(|n| TsDeclared {
                     name: text[n.byte_range()].to_owned(),
-                    text: String::new(),
+                    text: REEXPORT.to_owned(),
                     imported: true,
                 }));
             }
@@ -1525,6 +1550,9 @@ fn squash(text: &str) -> String {
     t.chars().filter(|c| !c.is_whitespace() && *c != ';' && *c != ',').collect()
 }
 
+/// The text of a [`TsDeclared`] that only exports a name: it makes no name in the file.
+const REEXPORT: &str = "export {}";
+
 /// What `client` makes of a file that declares `existing`, in the order they are written: `Transport`, the
 /// interfaces, the function. An identical declaration is reused, one of the same name that differs is a conflict.
 pub fn plan_insertion(client: &TsClient, existing: &[TsDeclared]) -> Vec<TsPlanItem> {
@@ -1535,7 +1563,13 @@ pub fn plan_insertion(client: &TsClient, existing: &[TsDeclared]) -> Vec<TsPlanI
         Some(_) if is_type => TsItemState::Conflict(format!("{name} exists in the file and differs")),
         Some(_) => TsItemState::Conflict(format!("{name} already exists in the file")),
     };
-    let transport = if existing.iter().any(|d| d.name == "Transport") { TsItemState::Reused } else { TsItemState::New };
+    let transport = match existing.iter().find(|d| d.name == "Transport") {
+        None => TsItemState::New,
+        Some(d) if d.text == REEXPORT => {
+            TsItemState::Conflict("Transport is only re-exported in the file, not declared".to_owned())
+        }
+        Some(_) => TsItemState::Reused,
+    };
     let mut items = vec![TsPlanItem {
         name: "Transport".into(),
         kind: TsItemKind::Transport,
@@ -1906,6 +1940,17 @@ class ItemController {
 }
 "#;
 
+    const WIDE_TS: &str = r#"export async function update(transport: Transport, id: number, kind: Kind, userId: number, tags: string[], ids: number[], body: Payload, note?: string, page?: number): Promise<Answer> {
+  return transport.request<Answer>({
+    method: "POST",
+    path: `/api/items/${encodeURIComponent(String(id))}/${encodeURIComponent(String(kind))}`,
+    query: { ids, note, page },
+    headers: { "X-User-Id": userId, "X-Tags": tags },
+    body,
+  });
+}
+"#;
+
     const WIDE_MODEL: &str = "package a.model\n\nenum class Kind { A, B }\n\ndata class Payload(val labels: Map<String, Int>, val tags: List<String>?, val kind: Kind)\n\ndata class Answer(val ok: Boolean, val ids: List<Long?>)\n";
 
     fn tsc_check(what: &str, c: &TsClient, calls: &str) {
@@ -1953,6 +1998,17 @@ class ItemController {
             "  const order: Order = await addItem(transport, 7, \"t-1\", { sku: \"a\", qty: 1, \"unit-price\": null }, true);\n  const status: Status = order.status;\n  console.log(status);\n",
         );
         let wide = client_with(WIDE_CONTROLLER, "fun update", &[WIDE_MODEL]);
+        assert!(wide.problems.is_empty(), "{:?}", wide.problems);
+        assert_eq!(wide.function, WIDE_TS);
+        let types: Vec<&str> = wide.interfaces.iter().map(|d| d.text.as_str()).collect();
+        assert_eq!(
+            types,
+            [
+                "export type Kind = \"A\" | \"B\";\n",
+                "export interface Payload {\n  labels: Record<string, number>;\n  tags: string[] | null;\n  kind: Kind;\n}\n",
+                "export interface Answer {\n  ok: boolean;\n  ids: (number | null)[];\n}\n",
+            ]
+        );
         tsc_check(
             "wide",
             &wide,
@@ -2066,6 +2122,43 @@ class ItemController {
         let record = "package b\ndata class Record(val a: Int)\n";
         let c = client_of(&ret("Record"), record);
         assert!(c.problems.iter().any(|p| p.contains("named like")), "{:?}", c.problems);
+    }
+
+    #[test]
+    fn second_round_findings_are_flagged_or_typed_right() {
+        let ret = |ty: &str| format!("package a\nimport b.*\n@RestController\nclass C {{\n @GetMapping(\"/p\") fun f(): {ty} = x()\n}}\n");
+        // A renamed enum is right in a body or response, wrong in a query, path or header.
+        let renamed = "package b\nenum class Status { @JsonProperty(\"open\") OPEN }\n";
+        let q = kt("@GetMapping(\"/x\") fun f(@RequestParam status: Status) {}");
+        let c = client_of(&q, renamed);
+        assert!(c.problems.iter().any(|p| p.contains("JSON names that differ")), "{:?}", c.problems);
+        let c = client_of(&ret("Status"), renamed);
+        assert!(c.problems.is_empty(), "{:?}", c.problems);
+        let constant = "package b\nenum class Status { @JsonProperty(Codes.OPEN) OPEN }\n";
+        let c = client_of(&ret("Status"), constant);
+        assert!(c.problems.iter().any(|p| p.contains("not a string literal")), "{:?}", c.problems);
+        // A nested class or an import the project does not declare hides the built-in of its name.
+        let nested = "package b\nimport java.time.LocalDate\ndata class Booking(val period: Period) { data class Period(val from: LocalDate) }\n";
+        let c = client_of(&ret("Booking"), nested);
+        assert!(c.problems.iter().any(|p| p.contains("declared inside a class")), "{:?}", c.problems);
+        let src = "package a\nimport legacy.Period\n@RestController\nclass C {\n @GetMapping(\"/p\") fun f(): Period = x()\n}\n";
+        let c = client_of(src, "package b\n");
+        assert!(c.problems.iter().any(|p| p.contains("not declared")), "{:?}", c.problems);
+        // @JsonIgnoreProperties(ignoreUnknown) changes nothing, naming properties does.
+        let ignore = "package b\n@JsonIgnoreProperties(ignoreUnknown = true)\ndata class Req(val a: Int)\n";
+        let c = client_of(&ret("Req"), ignore);
+        assert!(c.problems.is_empty(), "{:?}", c.problems);
+        let named = "package b\n@JsonIgnoreProperties(\"a\")\ndata class Req(val a: Int)\n";
+        let c = client_of(&ret("Req"), named);
+        assert!(c.problems.iter().any(|p| p.contains("JsonIgnoreProperties")), "{:?}", c.problems);
+    }
+
+    #[test]
+    fn a_reexported_transport_is_no_declaration() {
+        let c = client_with(ORDERS, "fun addItem", &[MODEL]);
+        let s = Syntax::new();
+        let plan = plan_insertion(&c, &s.typescript_declared("export type { Transport } from \"./transport\";\n", false).unwrap());
+        assert!(matches!(&plan[0].state, TsItemState::Conflict(m) if m.contains("re-exported")), "{:?}", plan[0].state);
     }
 
     #[test]

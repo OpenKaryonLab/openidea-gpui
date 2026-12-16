@@ -186,3 +186,22 @@ async fn a_file_without_a_final_newline_gets_a_blank_line_and_a_client_with_prob
     let error = ops::syntax::syntax_kotlin_ts_insert(&host, WINDOW, broken, file, include).await.unwrap_err();
     assert!(error.message.contains("problems"), "{}", error.message);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_destination_with_crlf_line_endings_keeps_them() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = dunce::canonicalize(tmp.path()).unwrap();
+    let (host, root, controller) = open(&base).await;
+    let file = write(&root, "src/api/orders.ts", "export const base = \"/api\";\r\nexport const v = 1;\r\n");
+
+    let at = Pos::new(line_of(CONTROLLER, "fun addItem"), 8);
+    let preview = ops::syntax::syntax_kotlin_ts_client(&host, WINDOW, controller, at, Some(file.clone())).await.unwrap();
+    ops::doc::doc_open(&host, WINDOW, file.clone()).await.unwrap();
+    let include: Vec<String> = preview.items.iter().map(|i| i.name.clone()).collect();
+    let edit = ops::syntax::syntax_kotlin_ts_insert(&host, WINDOW, preview.client, file.clone(), include).await.unwrap();
+    ops::lsp::apply_workspace_edit(&host, WINDOW, edit).await.unwrap();
+    ops::doc::doc_save_all(&host, WINDOW).await.unwrap();
+    let after = std::fs::read_to_string(&file).unwrap();
+    assert!(after.starts_with("export const base = \"/api\";\r\nexport const v = 1;\r\n\r\nexport interface Transport {"), "{after:?}");
+    assert!(!after.replace("\r\n", "").contains('\n'), "every line ending is CRLF: {after:?}");
+}

@@ -106,7 +106,7 @@ impl DocView {
         };
         let path = self.path.clone();
         let task = self.backend.call(cx, move |host, w| async move {
-            ide_host::ops::syntax::syntax_kotlin_ts_client(&host, &w, path, at, None).await
+            ide_host::ops::syntax::syntax_kotlin_ts_handler(&host, &w, path, at).await
         });
         cx.spawn_in(window, async move |this, cx| {
             let done = task.await;
