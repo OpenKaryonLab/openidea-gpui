@@ -1983,6 +1983,9 @@ pub struct RustSettings {
     pub stdlib: String,
     /// Run the external linter on save (rust-analyzer `checkOnSave`).
     pub check_on_save: bool,
+    /// Save the open Rust file a moment after typing stops, without the actions on save, so the external linter
+    /// runs on the edited text; needs `check_on_save`.
+    pub check_on_the_fly: bool,
     /// `check` | `clippy` (rust-analyzer `check.command`).
     pub check_command: String,
     /// Extra arguments for the external linter (rust-analyzer `check.extraArgs`), space-separated.
@@ -2007,6 +2010,7 @@ impl Default for RustSettings {
             toolchain: String::new(),
             stdlib: String::new(),
             check_on_save: true,
+            check_on_the_fly: false,
             check_command: "check".into(),
             check_args: String::new(),
             rustfmt_args: String::new(),
@@ -2067,8 +2071,53 @@ pub struct GoSettings {
     pub staticcheck: bool,
     /// gopls analyzers turned on or off by name, e.g. `unusedresult = false`; the others keep gopls' default.
     pub analyses: BTreeMap<String, bool>,
+    pub inlay_hints: GoInlayHints,
     pub build_tags: GoBuildTags,
     pub modules: GoModules,
+}
+
+/// The inlay hint categories gopls produces, named as gopls names them (`hints` setting).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
+#[serde(default, rename_all = "camelCase")]
+pub struct GoInlayHints {
+    pub assign_variable_types: bool,
+    pub composite_literal_fields: bool,
+    pub composite_literal_types: bool,
+    pub constant_values: bool,
+    pub function_type_parameters: bool,
+    pub ignored_error: bool,
+    pub parameter_names: bool,
+    pub range_variable_types: bool,
+}
+
+impl Default for GoInlayHints {
+    fn default() -> Self {
+        Self {
+            assign_variable_types: false,
+            composite_literal_fields: false,
+            composite_literal_types: false,
+            constant_values: true,
+            function_type_parameters: false,
+            ignored_error: false,
+            parameter_names: false,
+            range_variable_types: false,
+        }
+    }
+}
+
+impl GoInlayHints {
+    pub fn categories(&self) -> [(&'static str, bool); 8] {
+        [
+            ("assignVariableTypes", self.assign_variable_types),
+            ("compositeLiteralFields", self.composite_literal_fields),
+            ("compositeLiteralTypes", self.composite_literal_types),
+            ("constantValues", self.constant_values),
+            ("functionTypeParameters", self.function_type_parameters),
+            ("ignoredError", self.ignored_error),
+            ("parameterNames", self.parameter_names),
+            ("rangeVariableTypes", self.range_variable_types),
+        ]
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
@@ -2530,6 +2579,23 @@ mod tests {
         );
         let s: Settings = serde_json::from_str(r#"{"languages":{"swift":{"xcode":"/X.app"}}}"#).unwrap();
         assert_eq!(s.languages.swift.xcode, "/X.app");
+    }
+
+    #[test]
+    fn go_inlay_hints_default_to_constant_values_and_keep_that_when_partly_saved() {
+        let on = |s: &Settings| {
+            s.languages.go.inlay_hints.categories().into_iter().filter(|c| c.1).map(|c| c.0).collect::<Vec<_>>()
+        };
+        let old: Settings = serde_json::from_str(r#"{"languages":{"go":{"gofumpt":true}}}"#).unwrap();
+        assert_eq!(on(&old), ["constantValues"]);
+        let partial: Settings =
+            serde_json::from_str(r#"{"languages":{"go":{"inlayHints":{"rangeVariableTypes":true}}}}"#).unwrap();
+        assert_eq!(on(&partial), ["constantValues", "rangeVariableTypes"]);
+        let off: Settings =
+            serde_json::from_str(r#"{"languages":{"go":{"inlayHints":{"constantValues":false}}}}"#).unwrap();
+        assert!(on(&off).is_empty());
+        let saved = serde_json::to_value(&partial).unwrap();
+        assert_eq!(saved["languages"]["go"]["inlayHints"]["rangeVariableTypes"], true);
     }
 
     #[test]

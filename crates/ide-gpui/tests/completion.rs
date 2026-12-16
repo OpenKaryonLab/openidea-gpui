@@ -39,22 +39,13 @@ fn selected_item_is_resolved_and_a_commit_character_accepts_it(cx: &mut TestAppC
 
     rig.cx.simulate_keystrokes(".");
     let s = state.clone();
-    rig.until("the menu", move |cx| {
-        cx.executor().advance_clock(Duration::from_millis(30));
-        s.read_with(cx, |s, _| s.completion_menu_state().items.len() == 2)
-    });
+    rig.until_clocked("the menu", move |cx| s.read_with(cx, |s, _| s.completion_menu_state().items.len() == 2));
     rig.cx.simulate_keystrokes("down");
     let s = state.clone();
-    rig.until("the resolve of beta", move |cx| {
-        cx.executor().advance_clock(Duration::from_millis(30));
-        s.read_with(cx, |s, _| docs(s, 1))
-    });
+    rig.until_clocked("the resolve of beta", move |cx| s.read_with(cx, |s, _| docs(s, 1)));
     rig.cx.simulate_keystrokes("up");
     let s = state.clone();
-    rig.until("the resolve of alpha", move |cx| {
-        cx.executor().advance_clock(Duration::from_millis(30));
-        s.read_with(cx, |s, _| docs(s, 0))
-    });
+    rig.until_clocked("the resolve of alpha", move |cx| s.read_with(cx, |s, _| docs(s, 0)));
     assert!(rig.asked("completionItem/resolve") >= 2);
 
     // The user moved the selection, so `.` (an item commit character) accepts alpha and is typed after it.
@@ -117,16 +108,10 @@ fn an_item_its_server_inserts_runs_its_command_and_the_edit_arrives(cx: &mut Tes
 
     rig.cx.simulate_keystrokes("k");
     let s = state.clone();
-    rig.until("the menu", move |cx| {
-        cx.executor().advance_clock(Duration::from_millis(30));
-        s.read_with(cx, |s, _| s.completion_menu_state().items.len() == 1)
-    });
+    rig.until_clocked("the menu", move |cx| s.read_with(cx, |s, _| s.completion_menu_state().items.len() == 1));
     rig.cx.simulate_keystrokes("enter");
     let s = state.clone();
-    rig.until("the server's edit", move |cx| {
-        cx.executor().advance_clock(Duration::from_millis(30));
-        s.read_with(cx, |s, _| s.text() == "kot()")
-    });
+    rig.until_clocked("the server's edit", move |cx| s.read_with(cx, |s, _| s.text() == "kot()"));
     assert_eq!(rig.asked("workspace/executeCommand"), 1);
     assert_eq!(
         state.read_with(&rig.cx, |s, _| s.cursor()),
@@ -153,17 +138,13 @@ fn menu_for(
     query: &'static str,
 ) {
     let s = state.clone();
-    rig.until(query, move |cx| {
-        cx.executor().advance_clock(Duration::from_millis(30));
+    rig.until_clocked(query, move |cx| {
         s.read_with(cx, |s, _| s.completion_menu_state().open && s.completion_menu_state().query == query)
     });
 }
 
 fn stays_closed(rig: &mut common::Rig, state: &gpui_kit::Entity<gpui_kit::component::input::EditorState>) {
-    for _ in 0..5 {
-        rig.cx.executor().advance_clock(Duration::from_millis(30));
-        rig.cx.run_until_parked();
-    }
+    rig.settle(Duration::from_millis(300));
     assert!(!state.read_with(&rig.cx, |s, _| s.completion_menu_state().open));
 }
 
@@ -227,23 +208,14 @@ fn documentation_stays_hidden_while_the_setting_is_off(cx: &mut TestAppContext) 
     state.update_in(&mut rig.cx, |s, window, cx| s.focus(window, cx));
     rig.cx.simulate_keystrokes(".");
     let s = state.clone();
-    rig.until("the menu", move |cx| {
-        cx.executor().advance_clock(Duration::from_millis(30));
-        s.read_with(cx, |s, _| s.completion_menu_state().items.len() == 2)
-    });
+    rig.until_clocked("the menu", move |cx| s.read_with(cx, |s, _| s.completion_menu_state().items.len() == 2));
     rig.cx.simulate_keystrokes("down");
     // The server is another process: wait in real time for it to be asked, as the other tests wait for the docs.
     let resolved = move || {
         std::fs::read_to_string(&log).unwrap_or_default().lines().any(|l| l.starts_with("completionItem/resolve "))
     };
-    rig.until("the resolve", move |cx| {
-        cx.executor().advance_clock(Duration::from_millis(30));
-        resolved()
-    });
-    for _ in 0..20 {
-        rig.cx.executor().advance_clock(Duration::from_millis(30));
-        rig.cx.run_until_parked();
-    }
+    rig.until_clocked("the resolve", move |_| resolved());
+    rig.settle(Duration::from_millis(500));
     assert!(!state.read_with(&rig.cx, |s, _| docs(s, 1)));
 }
 
@@ -278,8 +250,7 @@ fn docs_a_server_sends_inline_show_when_the_setting_is_on(cx: &mut TestAppContex
     state.update_in(&mut rig.cx, |s, window, cx| s.focus(window, cx));
     rig.cx.simulate_keystrokes("q");
     let s = state.clone();
-    rig.until("the inline docs", move |cx| {
-        cx.executor().advance_clock(Duration::from_millis(30));
+    rig.until_clocked("the inline docs", move |cx| {
         s.read_with(cx, |s, _| {
             let items = &s.completion_menu_state().items;
             items.len() == 1 && format!("{:?}", items[0].documentation).contains("inline docs")

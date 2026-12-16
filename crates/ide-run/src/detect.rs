@@ -363,6 +363,13 @@ fn push_scripts(
             Some(p) => (format!("npm:{p}:{script}"), format!("{p}: {pm} run {script}")),
             None => (format!("npm:{script}"), format!("{pm} run {script}")),
         };
+        // A package named like a sibling, or like a root script's prefix, would take its id: its folder tells them apart.
+        let (id, name) = match cwd.as_deref().map(ide_core::ipc_path::to_ipc) {
+            Some(folder) if out.iter().any(|c| c.id == id) => {
+                (format!("npm:{folder}:{script}"), format!("{folder}: {pm} run {script}"))
+            }
+            _ => (id, name),
+        };
         let mut c = config(id, name, "npm", pm, &["run", script]).in_dir(cwd.clone()).debug("js-debug");
         c.extras.module = cwd.as_deref().map(ide_core::ipc_path::to_ipc);
         let runner = scripts[script].as_str().and_then(script_test_runner);
@@ -1945,6 +1952,39 @@ fn detect_just(root: &Path, out: &mut Vec<RunConfig>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn node_ids(files: &[(&str, &str)]) -> Vec<(String, Option<String>)> {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, text) in files {
+            let path = dir.path().join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        let mut out = Vec::new();
+        detect_node(dir.path(), &mut out);
+        out.into_iter().map(|c| (c.id, c.cwd.map(|d| d.0.to_string_lossy().into_owned()))).collect()
+    }
+
+    #[test]
+    fn a_member_whose_id_is_taken_by_a_root_script_is_named_by_its_folder() {
+        let ids = node_ids(&[
+            ("package.json", r#"{"workspaces": ["apps/*"], "scripts": {"web:build": "x"}}"#),
+            ("apps/web/package.json", r#"{"name": "web", "scripts": {"build": "x", "lint": "x"}}"#),
+        ]);
+        let ids: Vec<&str> = ids.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, ["npm:web:build", "npm:apps/web:build", "npm:web:lint"]);
+    }
+
+    #[test]
+    fn members_with_the_same_package_name_keep_both_scripts() {
+        let ids = node_ids(&[
+            ("package.json", r#"{"workspaces": ["apps/*", "libs/*"]}"#),
+            ("apps/a/package.json", r#"{"name": "same", "scripts": {"build": "x"}}"#),
+            ("libs/b/package.json", r#"{"name": "same", "scripts": {"build": "x"}}"#),
+        ]);
+        let ids: Vec<&str> = ids.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, ["npm:same:build", "npm:libs/b:build"]);
+    }
 
     #[cfg(unix)]
     #[test]

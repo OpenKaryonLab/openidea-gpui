@@ -126,6 +126,75 @@ fn the_settings_poll_keeps_a_layout_whose_write_has_not_ended(cx: &mut TestAppCo
     }
 }
 
+/// A hand edit that the poll read while an appearance write ran is applied once that write has ended; the file
+/// does not change again after it (the write was done before the edit's reload), so no later poll finds it.
+#[gpui_kit::test]
+fn a_hand_edit_read_during_an_appearance_write_is_applied_after_it(cx: &mut TestAppContext) {
+    use ide_gpui::{theme, toolbar};
+    let mut rig = common::rig(cx);
+    let right = |rig: &mut common::Rig| {
+        rig.cx.update(|_, cx| toolbar::layout(cx.global::<theme::Setting>().main_toolbar.as_ref()).right)
+    };
+    let mut moved = toolbar::layout(None);
+    moved.right.rotate_left(1);
+    let layout = moved.clone();
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.set_main_toolbar(Some(layout), window, cx)));
+    let ws = rig.ws.clone();
+    let global = |cx: &gpui_kit::VisualTestContext| {
+        ws.read_with(cx, |w, _| ide_host::ops::project::settings_get_global(&w.backend().host).appearance)
+    };
+    rig.until("the stored layout", |cx| global(cx).main_toolbar.is_some());
+
+    let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    rig.cx.update(|window, cx| {
+        let mut setting = cx.global::<theme::Setting>().clone();
+        setting.main_toolbar = None;
+        theme::set_setting(setting, window.appearance() == gpui_kit::WindowAppearance::Dark, cx);
+        theme::store(&backend, cx, |host, w| async move {
+            tokio::time::sleep(Duration::from_millis(2500)).await;
+            let scope = ide_workspace::SettingsScope::Global;
+            ide_host::ops::project::settings_set(&host, &w, scope, "appearance.mainToolbar".into(), "null".into())
+                .map(drop)?;
+            tokio::time::sleep(Duration::from_millis(2500)).await;
+            Ok(())
+        });
+    });
+    let file = rig.dir.path().join("config/settings.toml");
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.contains("[appearance]\n"), "{text}");
+    std::fs::write(&file, text.replacen("[appearance]\n", "[appearance]\ncompactMode = true\n", 1)).unwrap();
+
+    let default = toolbar::layout(None).right;
+    let seen = |rig: &mut common::Rig| {
+        rig.ws.read_with(&rig.cx, |w, _| {
+            ide_host::ops::project::settings_get_global(&w.backend().host).appearance.compact_mode
+        })
+    };
+    let end = std::time::Instant::now() + Duration::from_secs(30);
+    while !seen(&mut rig) {
+        assert!(std::time::Instant::now() < end, "the poll did not read the edit");
+        rig.cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    while rig.cx.update(|_, _| theme::storing()) {
+        assert!(std::time::Instant::now() < end, "the write did not end");
+        rig.cx.run_until_parked();
+        if !rig.cx.update(|_, _| theme::storing()) {
+            break;
+        }
+        assert_eq!(right(&mut rig), default, "the poll put back the layout stored before");
+        assert!(!rig.cx.update(|_, _| theme::compact()), "the edit was applied while the write ran");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let end = std::time::Instant::now() + Duration::from_secs(5);
+    while !rig.cx.update(|_, _| theme::compact()) {
+        assert!(std::time::Instant::now() < end, "the edit was not applied after the write");
+        rig.cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(right(&mut rig), default);
+}
+
 #[test]
 fn schema_mappings_and_server_settings_reconfigure_the_servers_other_keys_do_not() {
     use ide_core::settings::{ComposeFileOverride, JsonSchemaMapping, LanguageServerSettings, Settings};

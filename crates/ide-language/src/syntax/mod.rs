@@ -21,6 +21,7 @@ mod python_imports;
 mod python_intentions;
 mod rearrange;
 mod rst;
+mod script_tests;
 mod selection;
 mod sfc;
 mod vue;
@@ -53,6 +54,7 @@ pub use python_fixtures::{
     resolve_fixture, visible_fixtures,
 };
 pub use python_intentions::{PythonIntention, UNDEFINED_NAME_CODES};
+pub use script_tests::{ScriptTest, merge_script_tests};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::OnceLock;

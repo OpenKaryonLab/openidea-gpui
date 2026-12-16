@@ -127,6 +127,8 @@ Maven 和 Gradle 使用设置里配置的 wrapper 或本地安装（见下文）
 - **Cargo**：每个二进制一个运行配置，另有 `cargo test`、`cargo build`，也可以用“构建”菜单。在 `Cargo.toml` 中，版本补全会列出已发布的 crate 版本；**有更新的依赖版本可用** 检查会提供快速修复，一键更新版本要求。
 - **Go**：按模块生成运行和测试配置（包括 `go.work` 工作区），也可以用“构建”菜单。在 `go.mod` 中，版本补全会列出模块版本。
 - **npm、pnpm、yarn、bun、Deno**：每个 `package.json` 脚本或 Deno task 一个运行配置，`package.json` 的 `scripts` 条目旁有 ▶ 图标。包管理器根据锁文件确定。
+
+  **npm Scripts** 工具窗口（**View | Tool Windows**）按包列出这些脚本及各包的包管理器。对所选脚本可使用 **Run**、**Debug** 和 **Jump to Source**（F4），脚本在其所在包的目录中运行；打开窗口或选择脚本不会运行任何内容。它与“运行”窗口列出的是同一批配置，因此会随 `package.json`、锁文件和 `pnpm-workspace.yaml` 的修改而更新，并忽略 `node_modules`。
 - **Make** 和 **just**：每个目标或 recipe 一个运行配置。
 - **Composer**：`vendor/` 不存在或与 `composer.lock` 不一致时，会出现横幅提示，可以直接运行 `composer install`。
 
