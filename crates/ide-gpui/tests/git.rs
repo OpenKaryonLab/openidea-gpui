@@ -599,7 +599,7 @@ fn a_tree_rollback_names_untracked_files_and_spares_ignored_ones(cx: &mut TestAp
     std::fs::write(dir.join("src/draft.rs"), "draft\n").unwrap();
     std::fs::write(dir.join(".env"), "secret\n").unwrap();
     refresh(&mut rig, &git);
-    wait(&mut rig, &git, "the draft", |g| g.untracked().len() == 1);
+    wait(&mut rig, &git, "the draft", |g| g.untracked().iter().any(|c| c.rel_path.starts_with("src")));
     let dir = dunce::canonicalize(&dir).unwrap();
     let tree = rig.ws.read_with(&rig.cx, |w, _| w.tree().clone());
     let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
