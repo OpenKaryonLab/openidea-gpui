@@ -548,6 +548,7 @@ fn outline_later(view: &mut DocView, delay: Duration, cx: &mut Context<DocView>)
             let Some(items) = items else { return };
             v.decor.outline = Outline::new(&items);
             v.decor.outline_rev += 1;
+            crate::lens::outlined(v, cx);
             let head = {
                 let text = v.state.read(cx).text();
                 text.slice(0..text.len().min(16_384)).to_string()
