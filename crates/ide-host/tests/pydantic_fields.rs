@@ -127,6 +127,30 @@ class B(A):
     pass
 ";
 
+const DIAMOND: &str = "\
+from pydantic import BaseModel, field_validator
+
+
+class Root(BaseModel):
+    x: int
+
+
+class A(Root):
+    pass
+
+
+class B(Root):
+    x: str
+
+
+class C(A, B):
+    y: int
+
+    @field_validator(\"x\", \"y\", \"z\")
+    def f(cls, v):
+        return v
+";
+
 const SETTINGS: &str = "\
 from pydantic import field_validator
 from pydantic_settings import BaseSettings
@@ -153,6 +177,7 @@ async fn open() -> Opened {
         ("unknown.py", UNKNOWN_BASE),
         ("cycle.py", CYCLE),
         ("settings.py", SETTINGS),
+        ("diamond.py", DIAMOND),
     ] {
         std::fs::write(app.join(name), text).unwrap();
     }
@@ -262,4 +287,18 @@ async fn completion_lists_the_fields_of_the_model_and_its_bases() {
     let items: Vec<(String, String)> = found.completions.unwrap().into_iter().map(|i| (i.name, i.class)).collect();
     let expected = [("name", "User"), ("age", "User"), ("by", "Audited"), ("id", "Base"), ("created", "Base")];
     assert_eq!(items, expected.map(|(n, c)| (n.to_owned(), c.to_owned())));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_nearest_declaration_follows_the_method_resolution_order() {
+    let p = open().await;
+    // C(A, B): B's `x` wins over Root's, which a depth-first walk would reach through A first.
+    let diamond = doc(&p, "app/diamond.py").await;
+    let at = pos_of(DIAMOND, "\"x\", \"y\"", 2);
+    let found = ops::nav::nav_pydantic_fields(&p.host, WINDOW, diamond, at).await.unwrap();
+    assert_eq!(short(&p.root, &found.reference.unwrap().definition.unwrap()), "app/diamond.py:13");
+    let items = found.completions.unwrap().into_iter().map(|i| format!("{}.{}", i.class, i.name));
+    let items: Vec<String> = items.collect();
+    assert_eq!(items, ["C.y", "B.x"]);
+    assert_eq!(warnings(&p, "app/diamond.py").await, [("Field 'z' is not declared in 'C'".to_owned(), 19)]);
 }

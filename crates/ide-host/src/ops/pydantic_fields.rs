@@ -6,7 +6,7 @@
 use super::pytest_fixtures::{import_file, import_search};
 use crate::Project;
 use ide_core::{Diagnostic, IpcPath, LanguageId, Location, Pos, Range, Severity};
-use ide_language::{PydanticClass, PydanticLookup, PydanticModule, Syntax};
+use ide_language::{PydanticLookup, PydanticModule, Syntax};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::collections::HashMap;
@@ -75,11 +75,19 @@ impl Fields {
     }
 }
 
+/// A class: the file it is in, what was read of the file, and its place there.
+type Entry = (PathBuf, Arc<PydanticModule>, usize);
+
+fn key(entry: &Entry) -> (&Path, &str) {
+    (&entry.0, &entry.1.classes[entry.2].name)
+}
+
 struct Resolver<'a> {
     project: &'a Project,
     syntax: &'a Syntax,
     search: Vec<PathBuf>,
-    seen: Vec<(PathBuf, String)>,
+    /// The classes being linearized, to break cycles.
+    stack: Vec<(PathBuf, String)>,
     out: Fields,
 }
 
@@ -88,61 +96,73 @@ enum Located {
     Root,
     /// A base that adds no fields (`Generic`, `ABC`).
     Neutral,
-    Class(PathBuf, Arc<PydanticModule>, usize),
+    Class(Entry),
 }
 
 impl<'a> Resolver<'a> {
     fn new(project: &'a Project, syntax: &'a Syntax, search: Vec<PathBuf>) -> Self {
         let out = Fields { complete: true, ..Default::default() };
-        Self { project, syntax, search, seen: Vec::new(), out }
+        Self { project, syntax, search, stack: Vec::new(), out }
     }
 
-    /// The fields of `class`, defined in the file `path` that `module` was read from.
-    fn resolve(mut self, path: &Path, module: &PydanticModule, class: &PydanticClass) -> Fields {
-        self.collect(path, module, class, 0);
+    /// The fields of `class` of `module`, read from the file `path`: its own, then those of its bases in
+    /// Python's method resolution order.
+    fn resolve(mut self, path: &Path, module: &Arc<PydanticModule>, class: usize) -> Fields {
+        for (file, found, at) in self.linearize((path.to_path_buf(), module.clone(), class), 0) {
+            let class = &found.classes[at];
+            for f in &class.fields {
+                if !self.out.has(&f.name) {
+                    let (name, selection) = (f.name.clone(), f.selection);
+                    self.out.list.push(Field { name, path: file.clone(), selection, class: class.name.clone() });
+                }
+            }
+        }
         self.out
     }
 
-    fn collect(&mut self, path: &Path, module: &PydanticModule, class: &PydanticClass, depth: usize) {
-        let key = (path.to_path_buf(), class.name.clone());
-        if self.seen.contains(&key) {
-            return;
-        }
-        if depth > MAX_DEPTH {
+    /// `entry` and its bases, nearest first (C3); where Python would refuse the bases, depth first.
+    fn linearize(&mut self, entry: Entry, depth: usize) -> Vec<Entry> {
+        let class = &entry.1.classes[entry.2];
+        let id = (entry.0.clone(), class.name.clone());
+        if depth > MAX_DEPTH || self.stack.contains(&id) {
             self.out.complete = false;
-            return;
+            return Vec::new();
         }
-        self.seen.push(key);
         self.out.complete &= !class.opaque;
-        for f in &class.fields {
-            if !self.out.has(&f.name) {
-                self.out.list.push(Field {
-                    name: f.name.clone(),
-                    path: path.to_path_buf(),
-                    selection: f.selection,
-                    class: class.name.clone(),
-                });
-            }
-        }
+        self.stack.push(id);
+        let mut parents: Vec<Vec<Entry>> = Vec::new();
         for base in &class.bases {
-            self.follow(path, module, base, depth);
-        }
-    }
-
-    fn follow(&mut self, path: &Path, module: &PydanticModule, base: &str, depth: usize) {
-        match module.lookup(base) {
-            PydanticLookup::Ambiguous => self.out.complete = false,
-            PydanticLookup::Unbound => match module.class_named(base).filter(|_| !base.contains('.')) {
-                Some(class) => self.collect(path, module, class, depth + 1),
-                None if base == "object" => {}
-                None => self.out.complete = false,
-            },
-            PydanticLookup::Found { module: from, name } => match self.locate(path, &from, &name, 0) {
+            match self.base(&entry.0, &entry.1, base) {
                 Some(Located::Root) => self.out.model = true,
                 Some(Located::Neutral) => {}
-                Some(Located::Class(file, found, at)) => self.collect(&file, &found, &found.classes[at], depth + 1),
+                Some(Located::Class(found)) => parents.push(self.linearize(found, depth + 1)),
                 None => self.out.complete = false,
+            }
+        }
+        self.stack.pop();
+        let direct: Vec<Entry> = parents.iter().filter_map(|p| p.first().cloned()).collect();
+        let mut lists = parents.clone();
+        lists.push(direct);
+        let rest = merge(lists).unwrap_or_else(|| {
+            let mut all: Vec<Entry> = Vec::new();
+            for e in parents.into_iter().flatten() {
+                if !all.iter().any(|a| key(a) == key(&e)) {
+                    all.push(e);
+                }
+            }
+            all
+        });
+        std::iter::once(entry).chain(rest).collect()
+    }
+
+    fn base(&self, path: &Path, module: &Arc<PydanticModule>, base: &str) -> Option<Located> {
+        match module.lookup(base) {
+            PydanticLookup::Ambiguous => None,
+            PydanticLookup::Unbound => match module.class_index(base).filter(|_| !base.contains('.')) {
+                Some(at) => Some(Located::Class((path.to_path_buf(), module.clone(), at))),
+                None => (base == "object").then_some(Located::Neutral),
             },
+            PydanticLookup::Found { module: from, name } => self.locate(path, &from, &name, 0),
         }
     }
 
@@ -155,14 +175,14 @@ impl<'a> Resolver<'a> {
         if is_neutral(module, name) {
             return Some(Located::Neutral);
         }
-        let file = import_file(module, from, &self.search)?;
+        let file = import_target(module, from, &self.search)?;
         let found = models_of(self.project, self.syntax, &file)?;
-        if let Some(at) = found.classes.iter().position(|c| c.name == name) {
-            found.class_named(name)?;
+        if found.classes.iter().any(|c| c.name == name) {
+            let at = found.class_index(name)?;
             if is_root_file(&file, name) {
                 return Some(Located::Root);
             }
-            return Some(Located::Class(file, found, at));
+            return Some(Located::Class((file, found, at)));
         }
         match found.lookup(name) {
             PydanticLookup::Found { module, name } if hops < MAX_REEXPORTS => {
@@ -171,6 +191,44 @@ impl<'a> Resolver<'a> {
             _ => None,
         }
     }
+}
+
+/// C3 merge of the linearizations of the bases and the list of the bases themselves.
+fn merge(mut lists: Vec<Vec<Entry>>) -> Option<Vec<Entry>> {
+    let mut out = Vec::new();
+    loop {
+        lists.retain(|l| !l.is_empty());
+        if lists.is_empty() {
+            return Some(out);
+        }
+        let head = lists
+            .iter()
+            .map(|l| &l[0])
+            .find(|h| !lists.iter().any(|l| l[1..].iter().any(|e| key(e) == key(h))))?
+            .clone();
+        for l in &mut lists {
+            if key(&l[0]) == key(&head) {
+                l.remove(0);
+            }
+        }
+        out.push(head);
+    }
+}
+
+/// The file of `module` as imported from the file `from`. A relative import counts from the folder; an absolute
+/// one from the import root holding `from`, else from the only root that has it.
+fn import_target(module: &str, from: &Path, search: &[PathBuf]) -> Option<PathBuf> {
+    if module.starts_with('.') {
+        return import_file(module, from, search);
+    }
+    let own = search.iter().filter(|r| from.starts_with(r)).max_by_key(|r| r.components().count());
+    if let Some(file) = own.and_then(|root| import_file(module, from, std::slice::from_ref(root))) {
+        return Some(file);
+    }
+    let in_root = |r: &PathBuf| import_file(module, from, std::slice::from_ref(r));
+    let mut found: Vec<PathBuf> = search.iter().filter_map(in_root).collect();
+    found.dedup();
+    (found.len() == 1).then(|| found.remove(0))
 }
 
 fn is_root(module: &str, name: &str) -> bool {
@@ -217,9 +275,10 @@ fn models_of(project: &Project, syntax: &Syntax, path: &Path) -> Option<Arc<Pyda
 /// The field named at `pos` of the Python document `path` / `text`, and the fields to complete, when `pos` is in
 /// the string of a `field_validator`.
 pub(crate) fn field_at(project: &Project, syntax: &Syntax, path: &Path, text: &str, pos: Pos) -> PydanticFieldAt {
-    let own = syntax.pydantic_module(&python(), text);
+    let own = Arc::new(syntax.pydantic_module(&python(), text));
     let Some((class, arg)) = own.slot_at(pos) else { return PydanticFieldAt::default() };
-    let fields = Resolver::new(project, syntax, import_search(project)).resolve(path, &own, class);
+    let Some(at) = own.class_index(&class.name) else { return PydanticFieldAt::default() };
+    let fields = Resolver::new(project, syntax, import_search(project)).resolve(path, &own, at);
     let name = arg.name.clone().unwrap_or_default();
     let reference = (!name.is_empty() && name != "*").then(|| PydanticFieldReference {
         definition: fields.list.iter().find(|f| f.name == name).map(|f| Location {
@@ -242,21 +301,23 @@ pub(crate) fn field_at(project: &Project, syntax: &Syntax, path: &Path, text: &s
 /// A warning for each name a `field_validator` of the document lists that no field of its model
 /// declares, where the whole chain of the model is known.
 pub(crate) fn check(project: &Project, syntax: &Syntax, path: &Path, text: &str) -> Vec<Diagnostic> {
-    let own = syntax.pydantic_module(&python(), text);
+    if !text.contains("field_validator") {
+        return Vec::new();
+    }
+    let own = Arc::new(syntax.pydantic_module(&python(), text));
     let mut out = Vec::new();
-    let search = import_search(project);
+    let mut search = None;
     for class in &own.classes {
         let checked = || class.validators.iter().filter(|v| !v.unchecked);
-        if own.class_named(&class.name).is_none() || checked().next().is_none() {
-            continue;
-        }
-        let fields = Resolver::new(project, syntax, search.clone()).resolve(path, &own, class);
+        let Some(at) = own.class_index(&class.name).filter(|_| checked().next().is_some()) else { continue };
+        let search = search.get_or_insert_with(|| import_search(project)).clone();
+        let fields = Resolver::new(project, syntax, search).resolve(path, &own, at);
         if !fields.complete || !fields.model {
             continue;
         }
         let missing = checked().flat_map(|v| &v.args).filter_map(|arg| {
             let name = arg.name.as_deref().filter(|n| !n.is_empty() && *n != "*")?;
-            (!fields.has(name)).then(|| (name, arg.range))
+            (!fields.has(name)).then_some((name, arg.range))
         });
         out.extend(missing.map(|(name, range)| Diagnostic {
             range,
@@ -270,4 +331,26 @@ pub(crate) fn check(project: &Project, syntax: &Syntax, path: &Path, text: &str)
         }));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_absolute_import_prefers_the_root_of_the_importing_file_and_needs_one_other_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b, c) = (dir.path().join("a"), dir.path().join("b"), dir.path().join("c"));
+        for root in [&a, &b] {
+            std::fs::create_dir_all(root).unwrap();
+            std::fs::write(root.join("m.py"), "").unwrap();
+        }
+        std::fs::create_dir_all(&c).unwrap();
+        std::fs::write(c.join("only.py"), "").unwrap();
+        let search = [a.clone(), b.clone(), c.clone()];
+        assert_eq!(import_target("m", &a.join("x.py"), &search), Some(a.join("m.py")));
+        assert_eq!(import_target("m", &b.join("x.py"), &search), Some(b.join("m.py")));
+        assert_eq!(import_target("m", &c.join("x.py"), &search), None, "two other roots have it");
+        assert_eq!(import_target("only", &a.join("x.py"), &search), Some(c.join("only.py")));
+    }
 }

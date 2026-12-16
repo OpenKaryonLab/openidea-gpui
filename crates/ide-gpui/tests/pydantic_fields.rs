@@ -1,8 +1,7 @@
 //! Pydantic `field_validator` names in the editor: completion of the model's fields, Go to Declaration
 //! on a name, and one warning for a name no field declares. The model's base lives in another module.
 //!
-//! The python files open with the Python language server configured; the tests are ignored by default:
-//! `cargo test -p ide-gpui --test pydantic_fields -- --ignored`.
+//! The feature needs no language server: the test's Python has none.
 
 mod common;
 
@@ -111,9 +110,13 @@ fn warnings(rig: &mut Rig, file: &Path) -> Vec<(u32, String)> {
 }
 
 #[gpui_kit::test]
-#[ignore = "needs basedpyright-langserver"]
 fn a_validator_name_completes_leads_to_its_field_and_a_misspelled_one_is_flagged_once(cx: &mut TestAppContext) {
     let mut rig = rig_prepared(cx, &[], false, |project| {
+        let languages = project.parent().unwrap().join("config/languages");
+        std::fs::create_dir_all(&languages).unwrap();
+        let python = "id = \"python\"\nname = \"Python\"\nextensions = [\"py\"]\nline-comment = \"#\"\n";
+        let python = format!("{python}ui-mode = \"Python\"\ntree-sitter = \"python\"\n");
+        std::fs::write(languages.join("python.toml"), python).unwrap();
         std::fs::write(project.join("models.py"), BASE).unwrap();
         std::fs::write(project.join("user.py"), USER).unwrap();
     });
@@ -169,4 +172,62 @@ fn a_validator_name_completes_leads_to_its_field_and_a_misspelled_one_is_flagged
         state.read_with(&rig.cx, |s, _| s.completion_menu_state().items.iter().map(|i| i.label.clone()).collect());
     let at = |name: &str| labels.iter().position(|l| l == name).unwrap_or_else(|| panic!("{name} in {labels:?}"));
     assert!(at("name") < at("id"), "the model's own fields come first: {labels:?}");
+    state.update_in(&mut rig.cx, |s, window, cx| {
+        s.set_selected_range(end..end + added.len(), cx);
+        s.insert("", window, cx);
+    });
+
+    // A second view of the file: closing it leaves the warning, the first view still shows the file.
+    rig.cx.update(|_, cx| {
+        rig.ws.update(cx, |w, cx| w.editors().update(cx, |a, cx| a.split(ide_gpui::groups::Dir::Row, false, cx)))
+    });
+    let ws = rig.ws.clone();
+    rig.until("the second view", move |cx| ws.read_with(cx, |w, cx| w.editors().read(cx).shown().len() == 2));
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.editors().update(cx, |a, cx| a.close_active(window, cx))));
+    let ws = rig.ws.clone();
+    rig.until("the view closed", move |cx| ws.read_with(cx, |w, cx| w.editors().read(cx).shown().len() == 1));
+    rig.cx.run_until_parked();
+    assert_eq!(warnings(&mut rig, &user).len(), 1, "the other view keeps the warning");
+
+    // Fixing the name clears it; a new misspelling is flagged again, and the inspection can be turned off.
+    let misspell = |rig: &mut Rig, from: &str, to: &str| {
+        let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+        let text = state.read_with(&rig.cx, |s, _| s.text().to_string());
+        let at = text.find(from).unwrap();
+        state.update_in(&mut rig.cx, |s, window, cx| {
+            s.set_selected_range(at..at + from.len(), cx);
+            s.insert(to, window, cx);
+        });
+    };
+    misspell(&mut rig, "emial", "name");
+    let (ws, file) = (rig.ws.clone(), user.clone());
+    rig.until("the warning goes", move |cx| {
+        ws.read_with(cx, |w, cx| {
+            !w.intel().read(cx).diagnostics_for(&file).iter().any(|d| d.source.as_deref() == Some("pydantic"))
+        })
+    });
+    misspell(&mut rig, "\"name\", \"name\"", "\"name\", \"ghost\"");
+    let (ws, file) = (rig.ws.clone(), user.clone());
+    rig.until("the warning is back", move |cx| {
+        ws.read_with(cx, |w, cx| {
+            w.intel().read(cx).diagnostics_for(&file).iter().any(|d| d.source.as_deref() == Some("pydantic"))
+        })
+    });
+    let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    rig.cx.update(|_, cx| {
+        backend
+            .call(cx, |host, w| async move {
+                let off = r#"{"builtin:pydantic-fields":{"enabled":false}}"#;
+                let global = ide_workspace::SettingsScope::Global;
+                ide_host::ops::project::settings_set(&host, &w, global, "inspections.default".into(), off.into())
+                    .map(drop)
+            })
+            .detach()
+    });
+    let (ws, file) = (rig.ws.clone(), user.clone());
+    rig.until("the inspection is off", move |cx| {
+        ws.read_with(cx, |w, cx| {
+            !w.intel().read(cx).diagnostics_for(&file).iter().any(|d| d.source.as_deref() == Some("pydantic"))
+        })
+    });
 }

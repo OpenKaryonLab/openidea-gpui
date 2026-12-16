@@ -1044,14 +1044,14 @@ pub async fn missing_debugpy(host: &ide_host::Host, window: &str, error: &str) -
 // there, and Find Usages / Rename on a fixture cover every place that gets it. The host resolves
 // them (conftest.py files, plugins, pytest's own fixtures); the language servers know none of it.
 
-/// Text before the caret that may be inside a parameter list or a `usefixtures` / `getfixturevalue` / pydantic
-/// `field_validator` string.
+/// Text before the caret that may be inside a parameter list or a `usefixtures` / `getfixturevalue` string.
 static FIXTURE_SLOT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-    regex::Regex::new(
-        r#"\bdef\s+\w+\s*\([^)]*$|\b(?:usefixtures|getfixturevalue|field_validator)\s*\([^)]*["']\w*$"#,
-    )
-    .unwrap()
+    regex::Regex::new(r#"\bdef\s+\w+\s*\([^)]*$|\b(?:usefixtures|getfixturevalue)\s*\([^)]*["']\w*$"#).unwrap()
 });
+
+/// Text before the caret that may be inside a string of a pydantic `field_validator(…)`.
+static PYDANTIC_SLOT: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r#"\bfield_validator\s*\([^)]*["']\w*$"#).unwrap());
 
 /// Whether a fixture name may go at the end of `before` (the text before the caret).
 pub fn maybe_fixture_slot(before: &str) -> bool {
@@ -1060,6 +1060,15 @@ pub fn maybe_fixture_slot(before: &str) -> bool {
         start += 1;
     }
     FIXTURE_SLOT.is_match(&before[start..])
+}
+
+/// Whether a pydantic field name may go at the end of `before` (the text before the caret), or be under it.
+pub fn maybe_pydantic_slot(before: &str) -> bool {
+    let mut start = before.len().saturating_sub(2000);
+    while !before.is_char_boundary(start) {
+        start += 1;
+    }
+    PYDANTIC_SLOT.is_match(&before[start..])
 }
 
 /// A fixture's file as completion shows it: below `site-packages/` for installed ones, else project-relative.
@@ -1077,11 +1086,13 @@ pub async fn fixture_completions(
     window: &str,
     doc: ide_core::DocId,
     pos: ide_core::Pos,
+    pydantic: bool,
 ) -> Vec<(String, String)> {
     let root = host.project(window).ok().map(|p| p.root.clone());
-    let at = ops::nav::nav_pytest_fixtures(host, window, doc, pos).await.unwrap_or_default();
-    if let Some(fixtures) = at.completions {
-        return fixtures.into_iter().map(|i| (i.name, fixture_where(&i.path, root.as_deref()))).collect();
+    if !pydantic {
+        let at = ops::nav::nav_pytest_fixtures(host, window, doc, pos).await.unwrap_or_default();
+        let items = at.completions.unwrap_or_default().into_iter();
+        return items.map(|i| (i.name, fixture_where(&i.path, root.as_deref()))).collect();
     }
     // The fields of a pydantic model, in the strings of its `field_validator`s.
     let at = ops::nav::nav_pydantic_fields(host, window, doc, pos).await.unwrap_or_default();
@@ -1090,20 +1101,24 @@ pub async fn fixture_completions(
 }
 
 /// The fixture pytest uses for the name at `pos`: the name's range and the fixture's definition. In the string of a
-/// pydantic `field_validator`: the field's declaration, the server's answer first when it has one.
+/// pydantic `field_validator` (`pydantic`): the field's declaration, else the server's answer.
 pub async fn fixture_definition(
     host: &ide_host::Host,
     window: &str,
     doc: ide_core::DocId,
     pos: ide_core::Pos,
+    pydantic: bool,
 ) -> Option<(ide_core::Range, ide_core::Location)> {
-    if let Some(reference) = ops::nav::nav_pytest_fixtures(host, window, doc, pos).await.ok()?.reference {
-        return Some((reference.range, reference.definition?));
+    if pydantic {
+        let reference = ops::nav::nav_pydantic_fields(host, window, doc, pos).await.ok()?.reference?;
+        if let Some(found) = reference.definition {
+            return Some((reference.range, found));
+        }
+        let served = ops::lsp::lsp_goto(host, window, doc, pos, ide_lsp::types::GotoKind::Definition).await;
+        return Some((reference.range, served.ok()?.into_iter().next()?));
     }
-    let reference = ops::nav::nav_pydantic_fields(host, window, doc, pos).await.ok()?.reference?;
-    let served = ops::lsp::lsp_goto(host, window, doc, pos, ide_lsp::types::GotoKind::Definition).await;
-    let found = served.ok().and_then(|found| found.into_iter().next()).or(reference.definition)?;
-    Some((reference.range, found))
+    let reference = ops::nav::nav_pytest_fixtures(host, window, doc, pos).await.ok()?.reference?;
+    Some((reference.range, reference.definition?))
 }
 
 /// The usages of the symbol at `pos` of a Python document: every place that gets the pytest

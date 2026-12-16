@@ -397,8 +397,7 @@ impl DocView {
             crate::manifest::Check::default()
         });
         if provider.is_some() && crate::pydantic::applies(&info.path) {
-            let (path, intel) = (info.path.to_path_buf(), intel.clone());
-            cx.on_release(move |_, cx| crate::pydantic::forget(path, &intel, cx)).detach();
+            crate::pydantic::track(info.path.to_path_buf(), intel.clone(), cx);
         }
         let find = crate::find::Find::new(&state, window, cx);
         let rename_marks = crate::rename::new_marks(&state, cx);
@@ -2748,6 +2747,7 @@ impl DocView {
 
     fn on_backend(&mut self, event: &BackendEvent, window: &mut Window, cx: &mut Context<Self>) {
         decor::backend_event(self, event, cx);
+        crate::pydantic::on_event(self, event, cx);
         if let BackendEvent::Ide(IdeEvent::LspRefresh { kind: ide_core::event::LspRefreshKind::InlayHints, .. }) = event
             && self.path.extension().is_some_and(|e| e == "dart")
             && let Some(provider) = self.provider.clone()
@@ -4791,7 +4791,10 @@ impl EditorArea {
             self.cur_mut().active = index;
             self.cur_mut().show_files();
             self.reveal = true;
-            self.cur().tabs[index].clone().update(cx, |v, cx| v.request_focus(cx));
+            self.cur().tabs[index].clone().update(cx, |v, cx| {
+                v.request_focus(cx);
+                crate::pydantic::schedule(v, true, cx);
+            });
             self.changed(cx);
         }
     }

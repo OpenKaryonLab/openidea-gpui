@@ -2,9 +2,13 @@
 //! declares. The host reads the model and its bases (`nav_pydantic_check`); the warnings go to the problems
 //! of the file under their own inspection.
 
+use crate::backend::BackendEvent;
 use crate::editor::DocView;
 use crate::lsp::{Intel, Slot};
 use gpui_kit::*;
+use ide_core::IdeEvent;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -19,6 +23,11 @@ pub struct Check {
     task: Option<Task<()>>,
     /// Warnings of the last check are in the problems of the file.
     published: bool,
+}
+
+thread_local! {
+    /// The tabs open on each file: split views share the warnings.
+    static OPEN: RefCell<HashMap<PathBuf, usize>> = RefCell::default();
 }
 
 pub fn applies(path: &Path) -> bool {
@@ -59,7 +68,36 @@ pub fn schedule(view: &mut DocView, now: bool, cx: &mut Context<DocView>) {
     }));
 }
 
-/// The tab closed: its warnings go.
-pub fn forget(path: PathBuf, intel: &Entity<Intel>, cx: &mut App) {
-    intel.update(cx, |i, cx| i.publish(path, PRODUCER, Vec::new(), cx));
+/// Counts the tab; the warnings go when the last tab of the file closes.
+pub fn track(path: PathBuf, intel: Entity<Intel>, cx: &mut Context<DocView>) {
+    OPEN.with(|open| *open.borrow_mut().entry(path.clone()).or_default() += 1);
+    cx.on_release(move |_, cx| {
+        let last = OPEN.with(|open| {
+            let mut open = open.borrow_mut();
+            let left = open.get_mut(&path).map_or(0, |n| {
+                *n -= 1;
+                *n
+            });
+            if left == 0 {
+                open.remove(&path);
+            }
+            left == 0
+        });
+        if last {
+            intel.update(cx, |i, cx| i.publish(path, PRODUCER, Vec::new(), cx));
+        }
+    })
+    .detach();
+}
+
+/// Another document changed or was saved, or the project became trusted: the models this file reads may differ.
+pub fn on_event(view: &mut DocView, event: &BackendEvent, cx: &mut Context<DocView>) {
+    let stale = match event {
+        BackendEvent::Edited { doc, .. } | BackendEvent::Saved { doc, .. } => *doc != view.doc,
+        BackendEvent::Ide(IdeEvent::ProjectTrustChanged { trusted: true, .. }) => true,
+        _ => false,
+    };
+    if stale {
+        schedule(view, false, cx);
+    }
 }

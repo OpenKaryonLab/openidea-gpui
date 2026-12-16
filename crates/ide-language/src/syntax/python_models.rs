@@ -13,8 +13,10 @@ pub struct PydanticModule {
     pub classes: Vec<PydanticClass>,
     /// Every `import` and `from … import …` of the file, wherever it is.
     pub bindings: Vec<PydanticBinding>,
-    /// Modules named by `from … import *`.
-    pub stars: Vec<String>,
+    /// Modules named by `from … import *`, and where.
+    pub stars: Vec<(String, usize)>,
+    /// Names the file also binds by assignment, `def`, or a class in a nested block.
+    pub rebound: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,11 +27,15 @@ pub struct PydanticBinding {
     pub module: String,
     /// The imported name; none when the module itself is bound.
     pub name: Option<String>,
+    /// Byte offset of the statement.
+    pub at: usize,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PydanticClass {
     pub name: String,
+    /// Byte offset of the class.
+    pub at: usize,
     pub selection: Range,
     /// The bases as written (`Base`, `models.Base`); `Model[int]` is `Model`.
     pub bases: Vec<String>,
@@ -75,10 +81,16 @@ pub enum PydanticLookup {
 }
 
 impl PydanticModule {
-    /// The class called `name`, when the file has exactly one.
+    /// The index of the class called `name`, when the file has exactly one and nothing else binds the name.
+    pub fn class_index(&self, name: &str) -> Option<usize> {
+        let mut found = self.classes.iter().enumerate().filter(|(_, c)| c.name == name);
+        let (at, class) = found.next().filter(|_| found.next().is_none())?;
+        let shadowed = self.rebound.iter().any(|n| n == name) || self.stars.iter().any(|(_, s)| *s > class.at);
+        (!shadowed).then_some(at)
+    }
+
     pub fn class_named(&self, name: &str) -> Option<&PydanticClass> {
-        let mut found = self.classes.iter().filter(|c| c.name == name);
-        found.next().filter(|_| found.next().is_none())
+        self.class_index(name).map(|i| &self.classes[i])
     }
 
     /// The class and the string argument of a `field_validator` whose content covers `pos`.
@@ -97,17 +109,24 @@ impl PydanticModule {
     pub fn lookup(&self, written: &str) -> PydanticLookup {
         let segments: Vec<&str> = written.split('.').collect();
         let (first, rest) = (segments[0], &segments[1..]);
+        if self.rebound.iter().any(|n| n == first) {
+            return PydanticLookup::Ambiguous;
+        }
         let mut targets = self.bindings.iter().filter(|b| b.local == first);
         let Some(binding) = targets.next() else {
             if self.stars.is_empty() || self.classes.iter().any(|c| c.name == first) {
                 return PydanticLookup::Unbound;
             }
             return match (self.stars.as_slice(), rest) {
-                ([module], []) => PydanticLookup::Found { module: module.clone(), name: first.to_owned() },
+                ([(module, _)], []) => PydanticLookup::Found { module: module.clone(), name: first.to_owned() },
                 _ => PydanticLookup::Ambiguous,
             };
         };
-        if targets.any(|b| b != binding) || self.classes.iter().any(|c| c.name == first) {
+        let star_after = self.stars.iter().any(|(_, at)| *at > binding.at);
+        if star_after || targets.any(|b| b.module != binding.module || b.name != binding.name) {
+            return PydanticLookup::Ambiguous;
+        }
+        if self.classes.iter().any(|c| c.name == first) {
             return PydanticLookup::Ambiguous;
         }
         let Some((last, between)) = rest.split_last() else {
@@ -169,7 +188,38 @@ fn extract(tree: &Tree, text: &str) -> PydanticModule {
         }
     }
     out.classes = classes;
+    let mut c = root.walk();
+    for node in root.named_children(&mut c) {
+        rebinds(node, true, text, &mut out.rebound);
+    }
     out
+}
+
+/// The names `node` binds other than as a top-level class, imports aside.
+fn rebinds(node: Node, top: bool, text: &str, out: &mut Vec<String>) {
+    match node.kind() {
+        "decorated_definition" => {
+            if let Some(def) = node.child_by_field_name("definition") {
+                rebinds(def, top, text, out)
+            }
+        }
+        "class_definition" if top => {}
+        "class_definition" | "function_definition" => {
+            out.extend(node.child_by_field_name("name").map(|n| text_of(n, text)));
+        }
+        "expression_statement" => {
+            let assignment = node.named_child(0).filter(|a| a.kind() == "assignment");
+            let target = assignment.and_then(|a| a.child_by_field_name("left")).filter(|l| l.kind() == "identifier");
+            out.extend(target.map(|l| text_of(l, text)));
+        }
+        "import_statement" | "import_from_statement" => {}
+        _ => {
+            let mut c = node.walk();
+            for child in node.named_children(&mut c) {
+                rebinds(child, false, text, out);
+            }
+        }
+    }
 }
 
 /// `import a.b`, `import a.b as c`.
@@ -182,11 +232,12 @@ fn import(statement: Node, text: &str, out: &mut PydanticModule) {
                 _ => continue,
             },
             _ => {
-                let module = text_of(name, text);
-                (module.split('.').next().unwrap_or_default().to_owned(), module)
+                let first = text_of(name, text).split('.').next().unwrap_or_default().to_owned();
+                (first.clone(), first)
             }
         };
-        out.bindings.push(PydanticBinding { local: binding.0, module: binding.1, name: None });
+        let at = statement.start_byte();
+        out.bindings.push(PydanticBinding { local: binding.0, module: binding.1, name: None, at });
     }
 }
 
@@ -195,7 +246,7 @@ fn import_from(statement: Node, text: &str, out: &mut PydanticModule) {
     let Some(module) = statement.child_by_field_name("module_name").map(|m| text_of(m, text)) else { return };
     let mut c = statement.walk();
     if statement.named_children(&mut c).any(|n| n.kind() == "wildcard_import") {
-        out.stars.push(module.clone());
+        out.stars.push((module.clone(), statement.start_byte()));
     }
     let mut c = statement.walk();
     for name in statement.children_by_field_name("name", &mut c) {
@@ -206,7 +257,8 @@ fn import_from(statement: Node, text: &str, out: &mut PydanticModule) {
             },
             _ => (text_of(name, text), text_of(name, text)),
         };
-        out.bindings.push(PydanticBinding { local, module: module.clone(), name: Some(imported) });
+        let at = statement.start_byte();
+        out.bindings.push(PydanticBinding { local, module: module.clone(), name: Some(imported), at });
     }
 }
 
@@ -214,6 +266,7 @@ fn class(def: Node, decorated: bool, text: &str, idx: &LineIndex, module: &Pydan
     let name = def.child_by_field_name("name")?;
     let mut out = PydanticClass {
         name: text_of(name, text),
+        at: def.start_byte(),
         selection: idx.range(name.start_byte(), name.end_byte()),
         opaque: decorated || def.has_error(),
         ..Default::default()
@@ -445,6 +498,38 @@ class N: ...
         );
         assert_eq!(m.lookup("M"), PydanticLookup::Ambiguous);
         assert_eq!(m.lookup("N"), PydanticLookup::Ambiguous);
+    }
+
+    #[test]
+    fn a_plain_dotted_import_binds_its_first_segment() {
+        let m = module("import app.base\n\nclass A(app.base.Base): ...\n");
+        let found = PydanticLookup::Found { module: "app.base".into(), name: "Base".into() };
+        assert_eq!(m.lookup("app.base.Base"), found);
+    }
+
+    #[test]
+    fn a_name_bound_by_other_statements_or_a_later_star_is_ambiguous() {
+        let m = module(
+            r#"from a import P, Q, R, S
+
+P = make()
+
+def Q(): ...
+
+if FLAG:
+    class R: ...
+
+class Own: ...
+
+from b import *
+"#,
+        );
+        for name in ["P", "Q", "R"] {
+            assert_eq!(m.lookup(name), PydanticLookup::Ambiguous, "{name}");
+        }
+        assert_eq!(m.lookup("S"), PydanticLookup::Ambiguous, "a star import after the binding may rebind it");
+        assert!(m.class_named("Own").is_none(), "so may it a class defined before it");
+        assert!(module("class Own: ...\n").class_named("Own").is_some());
     }
 
     #[test]

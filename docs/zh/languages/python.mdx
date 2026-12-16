@@ -210,7 +210,7 @@ Django 项目（上层目录有 `manage.py`）中 `templates` 目录里的 HTML 
 
 ### Pydantic
 
-在 Pydantic 的 `@field_validator("a", "b")` 的字符串里，可以补全模型的字段名（先是自身字段，再是继承的字段），**转到声明** 会打开该字段的声明，基类在另一个模块中也可以。模型的任何字段都没有声明的名称会得到警告：`Field 'emial' is not declared in 'User'`，可以在检查项 **Undeclared field in a Pydantic validator** 中关闭。IDE 直接从源码读取类和导入，不会导入或运行你的代码。只有模型的所有基类都能追溯到 `pydantic.BaseModel`（或 `BaseSettings`）时才会警告；基类无法解析或是动态的、使用元类、或类被装饰时不会警告。`"*"`、`check_fields=False` 以及不是普通字符串字面量的名称会被跳过。Pydantic v1 的 `validator` 不在支持范围内。
+在 Pydantic 的 `@field_validator("a", "b")` 的字符串里，可以补全模型的字段名（先是自身字段，再是继承的字段），**转到声明** 会打开该字段的声明，基类在另一个模块中也可以。模型的任何字段都没有声明的名称会得到警告：`Field 'emial' is not declared in 'User'`，可以在检查项 **Undeclared field in a Pydantic validator** 中关闭。IDE 直接从源码读取类和导入，不会导入或运行你的代码。只有模型的所有基类都能追溯到 `pydantic.BaseModel`（或 `BaseSettings`）时才会警告；基类无法解析或是动态的、使用元类、或类被装饰时不会警告。`"*"`、`check_fields=False` 以及不是普通字符串字面量的名称会被跳过。只读取定义在模块顶层的模型，Pydantic v1 的 `validator` 不在支持范围内。在其他文件中编辑或保存模型的基类后，警告会随之更新。
 
 ## 限制
 
