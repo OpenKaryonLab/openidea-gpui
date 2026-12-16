@@ -4,7 +4,7 @@
 mod common;
 
 use common::rig_with;
-use gpui_kit::{Modifiers, TestAppContext};
+use gpui_kit::{KeyUpEvent, Keystroke, Modifiers, TestAppContext};
 use ide_gpui::workspace::ToolId;
 
 const MANIFEST: &[u8] = b"[package]\nname = \"app\"\nversion = \"0.3.0\"\nedition = \"2021\"\n\n[features]\ndefault = [\"fast\"]\nfast = []\nloud = []\n";
@@ -349,6 +349,7 @@ fn tab_leaves_the_list_and_enter_then_closes_without_opening_a_manifest(cx: &mut
     let mut rig = three_crates_rig(cx);
     open_publish_order(&mut rig);
     rig.cx.simulate_keystrokes("tab enter");
+    rig.cx.simulate_event(KeyUpEvent { keystroke: Keystroke::parse("enter").unwrap() });
     rig.until("the dialog closed", |cx| cx.debug_bounds("publish-step-0").is_none());
     rig.cx.run_until_parked();
     let opened = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx).map(|v| v.read(cx).path.clone()));
