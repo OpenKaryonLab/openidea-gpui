@@ -293,7 +293,7 @@ fn crate_support(file: &Path) -> Option<(bool, bool, bool)> {
     let optional = |dep: &&toml::Value| dep.get("optional").and_then(|o| o.as_bool()) == Some(true);
     Some((
         !serde.is_empty(),
-        tables.iter().any(|t| t.contains_key("serde_json")),
+        tables.iter().any(|t| t.get("serde_json").is_some_and(|dep| !optional(&dep))),
         !serde.is_empty() && serde.iter().all(optional),
     ))
 }
@@ -464,6 +464,12 @@ mod tests {
             "g/Cargo.toml",
             "[package]\nname = \"g\"\n[dev-dependencies]\nserde = { version = \"1\", features = [\"derive\"] }\nserde_json = \"1\"\n",
         );
+        write(
+            d,
+            "h/Cargo.toml",
+            "[package]\nname = \"h\"\n[dependencies]\nserde = { version = \"1\", features = [\"derive\"] }\nserde_json = { version = \"1\", optional = true }\n",
+        );
+        assert_eq!(crate_support(&lib("h")), Some((true, false, false)), "an optional serde_json is not there");
         assert_eq!(crate_support(&lib("f")), Some((true, false, true)));
         assert!(!Rust::for_file(&lib("f")).option_default() && Rust::for_file(&lib("a")).option_default());
         assert_eq!(Rust::for_file(&lib("f")).option().unwrap().disabled, None);
