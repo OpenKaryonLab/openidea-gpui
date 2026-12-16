@@ -2235,8 +2235,13 @@ class ItemController {
 
     #[test]
     fn property_level_json_annotations_are_respected() {
-        let ret = |ty: &str| format!("package a\nimport b.*\n@RestController\nclass C {{\n @GetMapping(\"/p\") fun f(): {ty} = x()\n}}\n");
-        let body = "package a\nimport b.*\n@RestController\nclass C {\n @PostMapping(\"/p\") fun f(@RequestBody r: P) {}\n}\n";
+        let ret = |ty: &str| {
+            format!(
+                "package a\nimport b.*\n@RestController\nclass C {{\n @GetMapping(\"/p\") fun f(): {ty} = x()\n}}\n"
+            )
+        };
+        let body =
+            "package a\nimport b.*\n@RestController\nclass C {\n @PostMapping(\"/p\") fun f(@RequestBody r: P) {}\n}\n";
         let ignores = "package b\ndata class P(@JsonIgnoreProperties(\"passwordHash\") val owner: Int)\n";
         let c = client_of(&ret("P"), ignores);
         assert!(c.problems.iter().any(|p| p.contains("JsonIgnoreProperties")), "{:?}", c.problems);
@@ -2250,10 +2255,14 @@ class ItemController {
         assert!(c.problems.iter().any(|p| p.contains("not a string literal")), "{:?}", c.problems);
         let include = "package b\n@JsonInclude(JsonInclude.Include.NON_NULL)\ndata class P(val a: String?, val b: String, @JsonInclude(value = JsonInclude.Include.ALWAYS) val c: Int?)\ndata class Q(val a: String?, @JsonInclude(JsonInclude.Include.NON_EMPTY) val b: String?)\n";
         let c = client_of(&ret("P"), include);
-        assert_eq!(c.interfaces[0].text, "export interface P {\n  a?: string | null;\n  b: string;\n  c: number | null;\n}\n");
+        assert_eq!(
+            c.interfaces[0].text,
+            "export interface P {\n  a?: string | null;\n  b: string;\n  c: number | null;\n}\n"
+        );
         let c = client_of(&ret("Q"), include);
         assert_eq!(c.interfaces[0].text, "export interface Q {\n  a: string | null;\n  b?: string | null;\n}\n");
-        let write = "package b\ndata class P(@JsonProperty(access = JsonProperty.Access.WRITE_ONLY) val password: String)\n";
+        let write =
+            "package b\ndata class P(@JsonProperty(access = JsonProperty.Access.WRITE_ONLY) val password: String)\n";
         let c = client_of(&ret("P"), write);
         assert!(c.problems.iter().any(|p| p.contains("WRITE_ONLY")), "{:?}", c.problems);
         let c = client_of(body, write);
