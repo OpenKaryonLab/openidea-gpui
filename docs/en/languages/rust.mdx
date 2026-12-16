@@ -32,6 +32,7 @@ If rust-analyzer is missing, OpenIDEA shows a **rust-analyzer is not installed**
 | **Standard library**                 | Sources of `std` for navigation and completion (`RUST_SRC_PATH`). Detected from the toolchain when empty.                                                                                                                                                                    |
 | **External tool** (External Linters) | **Cargo Check** or **Clippy**.                                                                                                                                                                                                                                               |
 | **Run external linter on save**      | rust-analyzer runs the external tool after each save and reports its diagnostics. On by default.                                                                                                                                                                             |
+| **Run external linter on the fly**   | Saves the edited Rust file a second after you stop typing, so the external tool checks the code as you edit it. This save skips formatting and the other actions on save; they run with your next explicit save. Needs **Run external linter on save**. Off by default.                                               |
 | **Additional arguments** (Rustfmt)   | Passed to rustfmt when reformatting, for example `--edition 2024`.                                                                                                                                                                                                           |
 
 **Reformat Code** (`⌘⌥L` / `Ctrl+Alt+L`) formats with rustfmt through rust-analyzer.
@@ -70,6 +71,18 @@ A single test runs as `cargo test -- <path> --exact`. Results appear in the test
 **Build Project** runs `cargo build --all-targets`, **Rebuild Project** runs `cargo clean` first, and **Build Artifacts** runs `cargo build --release`. Compiler messages go to the Build tool window and the editor.
 
 **Run with Coverage** uses `cargo llvm-cov` for `cargo test`, `cargo run` and `cargo nextest` configurations. If it is missing, the IDE offers `cargo install cargo-llvm-cov` (the `llvm-tools-preview` rustup component is needed too). See [Coverage](/en/guide/coverage).
+
+### Files outside Cargo
+
+A `.rs` file with no `Cargo.toml` that has a `[package]` in any folder above it runs on its own, with no Cargo project and nothing written beside it. Its `fn main` gets a gutter icon, and so does the file's context menu in the project tree; a file with only tests runs as a whole with `rustc --test`, and its single tests and `mod tests` run by name. The configuration is **Rust Single File**: source file, compiler, compiler flags (`--edition 2024` by default), program arguments and whether to build the tests. The compiler is the `rustc` of the toolchain chosen in **Settings › Languages › Rust**, else the one on `PATH`; with none, nothing starts and nothing is downloaded. The binary is built with debug information into a folder of its own in the run cache, which is deleted when the run or the debug session ends. Compiler messages link to the file and line. Files of a Cargo package, its examples, integration tests, benchmarks and doctests keep running with Cargo.
+
+## Publish order
+
+Select a workspace member in the **Cargo** tool window and click **Show Publish Order** (also in **Tools**) to preview what publishing it takes. The dialog lists the local crates it needs, dependencies first and the member last, each once; dev-only dependencies are left out. Each step shows why it is there and what blocks it: `publish = false`, a path dependency without a version, a dependency cycle, or a crate that is expected on crates.io but publishes only to other registries are blockers; an unreachable path dependency outside the workspace or an alternate registry that cannot be matched offline is marked unknown. Whether a version is already on the registry is never checked. Enter opens a step's `Cargo.toml`. It is a preview only: nothing is published and no manifest changes.
+
+## New Cargo Crate
+
+In a project tree folder inside a Cargo workspace, **New › Cargo Crate** (also in **File** and Find Action) makes a library or binary member with the project's `cargo new`, offline. The dialog shows the crate folder and how the workspace `Cargo.toml` changes: a folder covered by a `members` glob such as `crates/*` leaves the manifest as it is, otherwise one entry is added and comments and formatting stay. Names that `cargo new` refuses, folders that already exist, paths under `workspace.exclude`, `target` or a nested workspace, and folders outside the workspace are refused in the dialog before anything is written. If the workspace `Cargo.toml` has unsaved changes, save it first. A single package without `[workspace]` does not offer the action. If cargo fails, the message lists what exists now; nothing is deleted.
 
 ## Debugging
 

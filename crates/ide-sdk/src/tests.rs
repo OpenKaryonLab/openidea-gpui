@@ -3327,7 +3327,8 @@ fn go_constraints_change_only_protocol_settings() {
     configure_server(&mut defaults, tmp.path(), tmp.path(), &settings);
     assert_eq!(
         defaults.settings,
-        Some(json!({"analyses":{"unusedparams":true}, "buildFlags":[], "env":{}, "gofumpt":false}))
+        Some(json!({"analyses":{"unusedparams":true}, "buildFlags":[], "env":{}, "gofumpt":false,
+            "directoryFilters":["-**/node_modules"], "hints":{"assignVariableTypes":false,"compositeLiteralFields":false,"compositeLiteralTypes":false,"constantValues":true,"functionTypeParameters":false,"ignoredError":false,"parameterNames":false,"rangeVariableTypes":false}}))
     );
     defaults.settings = original.settings.clone();
     assert_eq!(defaults, original);
@@ -3339,7 +3340,7 @@ fn go_constraints_change_only_protocol_settings() {
         configured.settings.take(),
         Some(json!({
             "analyses":{"unusedparams":true}, "buildFlags":["-tags=integration"], "env":{"GOOS":"linux"},
-            "gofumpt":false
+            "gofumpt":false, "directoryFilters":["-**/node_modules"], "hints":{"assignVariableTypes":false,"compositeLiteralFields":false,"compositeLiteralTypes":false,"constantValues":true,"functionTypeParameters":false,"ignoredError":false,"parameterNames":false,"rangeVariableTypes":false}
         }))
     );
     configured.settings = original.settings.clone();
@@ -3355,11 +3356,16 @@ fn go_empty_constraints_preserve_explicit_server_defaults() {
     let tmp = tempfile::tempdir().unwrap();
     let mut cfg = server("gopls");
     cfg.initialization_options = Some(
-        toml::Value::try_from(json!({"buildFlags":["-tags=legacy"], "env":{"GOPROXY":"direct"}, "gofumpt":true}))
+        toml::Value::try_from(json!({"buildFlags":["-tags=legacy"], "env":{"GOPROXY":"direct"}, "gofumpt":true, "directoryFilters":["-vendor"]}))
             .unwrap(),
     );
     configure_server(&mut cfg, tmp.path(), tmp.path(), &Settings::default());
-    assert_eq!(cfg.settings, Some(json!({"buildFlags":["-tags=legacy"], "env":{"GOPROXY":"direct"}, "gofumpt":true})));
+    assert_eq!(
+        cfg.settings,
+        Some(json!({
+            "buildFlags":["-tags=legacy"], "env":{"GOPROXY":"direct"}, "gofumpt":true, "directoryFilters":["-vendor"], "hints":{"assignVariableTypes":false,"compositeLiteralFields":false,"compositeLiteralTypes":false,"constantValues":true,"functionTypeParameters":false,"ignoredError":false,"parameterNames":false,"rangeVariableTypes":false}
+        }))
+    );
 }
 
 #[test]
@@ -3426,6 +3432,144 @@ fn go_gofumpt_setting_reaches_gopls_and_turns_off_in_place() {
     let mut other = server("rust-analyzer");
     configure_server(&mut other, tmp.path(), tmp.path(), &settings);
     assert_eq!(other.settings, None);
+}
+
+#[test]
+fn go_inlay_hint_categories_reach_gopls_settings_and_follow_each_precedence_level() {
+    use crate::apply::server_protocol_overrides;
+    use serde_json::{Value, json};
+    let tmp = tempfile::tempdir().unwrap();
+    let all = |on: &[&str]| -> Value {
+        let names = [
+            "assignVariableTypes",
+            "compositeLiteralFields",
+            "compositeLiteralTypes",
+            "constantValues",
+            "functionTypeParameters",
+            "ignoredError",
+            "parameterNames",
+            "rangeVariableTypes",
+        ];
+        names.iter().map(|n| (n.to_string(), json!(on.contains(n)))).collect::<serde_json::Map<_, _>>().into()
+    };
+    let run = |cfg: &mut LanguageServerConfig, s: &Settings| {
+        configure_server(cfg, tmp.path(), tmp.path(), s);
+        server_protocol_overrides(cfg, s);
+        cfg.settings.as_ref().unwrap()["hints"].clone()
+    };
+    let user = |value: Value| {
+        let mut s = Settings::default();
+        s.language_servers.insert("gopls".into(), serde_json::from_value(value).unwrap());
+        s
+    };
+
+    assert_eq!(run(&mut server("gopls"), &Settings::default()), all(&["constantValues"]));
+
+    let mut on = Settings::default();
+    on.languages.go.inlay_hints.range_variable_types = true;
+    on.languages.go.inlay_hints.function_type_parameters = true;
+    let mut cfg = server("gopls");
+    assert_eq!(run(&mut cfg, &on), all(&["constantValues", "functionTypeParameters", "rangeVariableTypes"]));
+    assert_eq!(cfg.initialization_options, server("gopls").initialization_options);
+
+    let before = cfg.clone();
+    on.languages.go.inlay_hints.range_variable_types = false;
+    let mut next = server("gopls");
+    assert_eq!(run(&mut next, &on), all(&["constantValues", "functionTypeParameters"]));
+    let strip = |c: &LanguageServerConfig| LanguageServerConfig { settings: None, ..c.clone() };
+    assert_eq!(strip(&before), strip(&next), "a toggle changes only the settings");
+
+    let mut definition = server("gopls");
+    definition.initialization_options =
+        Some(toml::from_str("hints = { parameterNames = true, constantValues = false }").unwrap());
+    assert_eq!(run(&mut definition, &Settings::default()), all(&["parameterNames"]));
+
+    let init = user(json!({"initializationOptions": {"hints": {"parameterNames": false, "ignoredError": true}}}));
+    let mut definition = server("gopls");
+    definition.initialization_options = Some(toml::from_str("hints = { parameterNames = true }").unwrap());
+    assert_eq!(run(&mut definition, &init), all(&["constantValues", "ignoredError"]));
+
+    let explicit = user(json!({
+        "initializationOptions": {"hints": {"ignoredError": true}},
+        "settings": {"hints": {"ignoredError": false, "assignVariableTypes": true}}
+    }));
+    assert_eq!(run(&mut server("gopls"), &explicit), all(&["assignVariableTypes", "constantValues"]));
+}
+
+#[test]
+fn gopls_template_extensions_are_the_same_for_every_go_language_and_user_values_win() {
+    use crate::apply::server_protocol_overrides;
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    let langs = ide_language::LanguageRegistry::load(None).unwrap().all();
+    let user = |value: serde_json::Value| {
+        let mut s = Settings::default();
+        s.language_servers.insert("gopls".into(), serde_json::from_value(value).unwrap());
+        s
+    };
+    let extensions = |cfg: &LanguageServerConfig| {
+        let init = cfg.initialization_options.as_ref().map(|v| serde_json::to_value(v).unwrap());
+        (init.map(|v| v["templateExtensions"].clone()), cfg.settings.as_ref().map(|v| v["templateExtensions"].clone()))
+    };
+    for id in ["go", "gotmpl", "go.mod", "go.work"] {
+        let gopls = langs.iter().find(|l| l.id.as_str() == id).unwrap().language_servers[0].clone();
+        let run = |s: &Settings| {
+            let mut cfg = gopls.clone();
+            configure_server(&mut cfg, tmp.path(), tmp.path(), s);
+            server_protocol_overrides(&mut cfg, s);
+            extensions(&cfg)
+        };
+        assert_eq!(run(&Settings::default()).0, Some(json!(["gotmpl", "tmpl"])), "{id}");
+        let custom = run(&user(json!({"initializationOptions": {"templateExtensions": ["tpl2"]}})));
+        assert_eq!(custom.0, Some(json!(["tpl2"])), "{id}");
+        let off = run(&user(json!({"initializationOptions": {"templateExtensions": []}})));
+        assert_eq!(off.0, Some(json!([])), "{id}");
+        let off = run(&user(json!({"settings": {"templateExtensions": []}})));
+        assert_eq!(off.1, Some(json!([])), "{id}");
+    }
+}
+
+#[test]
+fn gopls_leaves_out_the_templates_of_helm_charts() {
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    let filters = |settings: &Settings| {
+        let mut cfg = server("gopls");
+        configure_server(&mut cfg, tmp.path(), tmp.path(), settings);
+        crate::apply::server_protocol_overrides(&mut cfg, settings);
+        cfg.settings.unwrap()["directoryFilters"].clone()
+    };
+    let write = |file: &str| {
+        let path = tmp.path().join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "name: x\n").unwrap();
+    };
+    // Sent without a chart too: gopls keeps what it was last given.
+    assert_eq!(filters(&Settings::default()), json!(["-**/node_modules"]));
+    write("deploy/api/Chart.yaml");
+    write("deploy/jobs/Chart.yml");
+    write("node_modules/dep/Chart.yaml");
+    write(".git/Chart.yaml");
+    // Hidden folders count; a glob character would make gopls reject the whole list.
+    write(".helm/Chart.yaml");
+    #[cfg(unix)]
+    write("odd*dir/Chart.yaml");
+    assert_eq!(
+        filters(&Settings::default()),
+        json!(["-**/node_modules", "-.helm/templates", "-deploy/api/templates", "-deploy/jobs/templates"])
+    );
+    write("Chart.yaml");
+    assert!(filters(&Settings::default()).as_array().unwrap().contains(&json!("-templates")));
+    let mut user = Settings::default();
+    user.language_servers.insert(
+        "gopls".into(),
+        serde_json::from_value(json!({"initializationOptions": {"directoryFilters": ["-vendor"]}})).unwrap(),
+    );
+    assert_eq!(filters(&user), json!(["-vendor"]));
+    let mut user = Settings::default();
+    user.language_servers
+        .insert("gopls".into(), serde_json::from_value(json!({"settings": {"directoryFilters": []}})).unwrap());
+    assert_eq!(filters(&user), json!([]));
 }
 
 #[test]

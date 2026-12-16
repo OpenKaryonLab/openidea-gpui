@@ -244,6 +244,50 @@ fn a_project_with_an_eslint_configuration_but_no_eslint_shows_the_install_hint(c
     assert!(!problems(&rig, &file).iter().any(|m| m.starts_with("eslint")));
 }
 
+/// A project with an ESLint configuration whose ESLint server is missing and vtsls installed: the install is offered
+/// and Fix ESLint Problems says that ESLint is not running. Needs no ESLint server, and does not use one if present.
+#[cfg(unix)]
+#[gpui_kit::test]
+fn a_missing_eslint_server_is_offered_and_fix_eslint_problems_says_it_is_not_running(cx: &mut TestAppContext) {
+    if !std::process::Command::new("npm").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        return eprintln!("skipped: no npm on PATH, so the install is not offered");
+    }
+    let config = std::fs::read(fixture_dir().join("eslint.config.js")).unwrap();
+    let files: [(&str, &[u8]); 3] = [
+        ("eslint.config.js", &config),
+        ("package.json", br#"{"name": "no-server", "private": true}"#),
+        ("src/legacy.js", LEGACY.as_bytes()),
+    ];
+    let mut rig = rig_prepared(cx, &files, false, |project| {
+        let vtsls = project.parent().unwrap().join("vtsls");
+        std::fs::write(&vtsls, "#!/bin/sh\nexit 0\n").unwrap();
+        common::make_executable(&vtsls);
+        let settings = format!(
+            "[languageServers.vtsls]\ncommand = {:?}\n\n[languageServers.eslint]\ncommand = \"/nonexistent/vscode-eslint-language-server\"\n",
+            vtsls.to_string_lossy()
+        );
+        std::fs::create_dir_all(project.join(".openidea")).unwrap();
+        std::fs::write(project.join(".openidea/settings.toml"), settings).unwrap();
+    });
+    rig.trust();
+    open(&mut rig, "src/legacy.js");
+    let ws = rig.ws.clone();
+    rig.until("the install offer", move |cx| {
+        ws.read_with(cx, |w, cx| {
+            let overlay = w.overlay().read(cx);
+            overlay.balloons().iter().any(|e| {
+                e.text.starts_with("ESLint Language Server is not installed")
+                    && e.actions.iter().any(|a| a.0 == "Install")
+            })
+        })
+    });
+
+    rig.cx.dispatch_action(ide_gpui::actions::FixEslintProblems);
+    let said =
+        settled(&mut rig, 30, eslint_notifications, |n| n.iter().any(|t| t.starts_with("ESLint is not running")));
+    assert!(said.iter().any(|t| t == "ESLint is not running: its language server is not installed"), "{said:?}");
+}
+
 #[gpui_kit::test]
 #[ignore = "needs vscode-eslint-language-server"]
 fn a_configuration_that_fails_to_load_shows_eslints_error(cx: &mut TestAppContext) {

@@ -19,6 +19,9 @@ pub struct UndoOutcome {
     pub moves: Vec<FileMove>,
     /// Edited files changed since the refactoring, so their edits were kept.
     pub conflicts: Vec<ide_core::IpcPath>,
+    /// Folders a conversion created that undo removed.
+    #[serde(skip)]
+    pub removed_folders: Vec<PathBuf>,
 }
 
 struct EditedFile {
@@ -32,6 +35,53 @@ struct MoveRecord {
     id: u32,
     moves: Vec<FileMove>,
     edited: Vec<EditedFile>,
+    remove_on_undo: Vec<PathBuf>,
+}
+
+/// Folders a conversion (module to package and back) leaves empty or creates; an ordinary move needs none.
+/// A folder is removed only when it is empty or holds nothing but a bytecode cache.
+#[derive(Clone, Debug, Default)]
+pub struct FolderCleanup {
+    /// Folders the moves empty, removed once they are done.
+    pub remove_after: Vec<PathBuf>,
+    /// Folders the moves create, removed again by undo (and when the moves fail).
+    pub remove_on_undo: Vec<PathBuf>,
+}
+
+const CACHE_DIRS: &[&str] = &["__pycache__"];
+
+impl FolderCleanup {
+    /// Removes the emptied folders again (a version control backend may have recreated them).
+    pub fn finish(&self) {
+        self.remove_after.iter().for_each(|d| remove_emptied(d));
+    }
+}
+
+/// Removes `dir` when it is empty or holds only real cache folders; a file that appears meanwhile is never deleted.
+fn remove_emptied(dir: &Path) {
+    let result = (|| -> std::io::Result<()> {
+        if !std::fs::symlink_metadata(dir)?.is_dir() {
+            return Ok(());
+        }
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            if !CACHE_DIRS.iter().any(|c| entry.file_name() == *c) || !entry.file_type()?.is_dir() {
+                return Ok(());
+            }
+        }
+        for cache in CACHE_DIRS {
+            match std::fs::remove_dir_all(dir.join(cache)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        }
+        std::fs::remove_dir(dir)
+    })();
+    if let Err(e) = result
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!("remove {}: {e}", dir.display());
+    }
 }
 
 /// Undo stack of file refactorings for one project.
@@ -112,6 +162,21 @@ impl FileMoves {
         label: &str,
         apply_edit: &dyn Fn(&WorkspaceEdit) -> IdeResult<()>,
     ) -> IdeResult<u32> {
+        self.perform_with(documents, history, moves, edit, label, apply_edit, &FolderCleanup::default())
+    }
+
+    /// [`perform`](Self::perform) that also tidies the folders of a conversion.
+    #[allow(clippy::too_many_arguments)]
+    pub fn perform_with(
+        &self,
+        documents: &Documents,
+        history: Option<&LocalHistory>,
+        moves: &[FileMove],
+        edit: &WorkspaceEdit,
+        label: &str,
+        apply_edit: &dyn Fn(&WorkspaceEdit) -> IdeResult<()>,
+        cleanup: &FolderCleanup,
+    ) -> IdeResult<u32> {
         if moves.is_empty() {
             return Err(IdeError::invalid("nothing to move"));
         }
@@ -140,10 +205,13 @@ impl FileMoves {
         if !paths.is_empty() {
             apply_edit(edit)?;
         }
+        let created: Vec<PathBuf> = cleanup.remove_on_undo.iter().filter(|d| !d.exists()).cloned().collect();
         if let Err(e) = crate::file_ops::move_files(moves) {
+            created.iter().for_each(|d| remove_emptied(d));
             restore(documents, &paths, &before);
             return Err(e);
         }
+        cleanup.finish();
         let mut edited = Vec::with_capacity(paths.len());
         for (p, before) in paths.iter().zip(before) {
             let path = moved_path(p, moves);
@@ -156,7 +224,7 @@ impl FileMoves {
             *next
         };
         let mut records = self.records.lock();
-        records.push(MoveRecord { id, moves: moves.to_vec(), edited });
+        records.push(MoveRecord { id, moves: moves.to_vec(), edited, remove_on_undo: created });
         if records.len() > MAX_RECORDS {
             records.remove(0);
         }
@@ -190,7 +258,9 @@ impl FileMoves {
             self.records.lock().push(record);
             return Err(e);
         }
-        let mut outcome = UndoOutcome { moves: back.clone(), conflicts: Vec::new() };
+        record.remove_on_undo.iter().for_each(|d| remove_emptied(d));
+        let mut outcome =
+            UndoOutcome { moves: back.clone(), removed_folders: record.remove_on_undo.clone(), ..Default::default() };
         for f in &record.edited {
             let path = moved_path(&f.path, &back);
             match read_text(documents, &path) {
@@ -354,6 +424,92 @@ mod tests {
         let mv = vec![FileMove { from: root.join("none.txt").into(), to: root.join("other.txt").into() }];
         let err = moves.perform(&docs, None, &mv, &WorkspaceEdit::default(), "Rename", &apply(&docs)).unwrap_err();
         assert_eq!(err.kind, ide_core::error::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn a_conversion_creates_and_removes_the_folder_and_undo_puts_it_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(root.join("foo.py"), "x = 1\n").unwrap();
+        let docs = documents();
+        let moves = FileMoves::new();
+        let to_package = vec![FileMove { from: root.join("foo.py").into(), to: root.join("foo/__init__.py").into() }];
+        let cleanup = FolderCleanup { remove_on_undo: vec![root.join("foo")], ..Default::default() };
+        let none = WorkspaceEdit::default();
+        let id = moves.perform_with(&docs, None, &to_package, &none, "Convert", &apply(&docs), &cleanup).unwrap();
+        assert_eq!(fs::read_to_string(root.join("foo/__init__.py")).unwrap(), "x = 1\n");
+        assert!(!root.join("foo.py").exists());
+        fs::create_dir(root.join("foo/__pycache__")).unwrap();
+        fs::write(root.join("foo/__pycache__/__init__.pyc"), "").unwrap();
+
+        // The cache goes with the emptied folder; the original tree is back.
+        moves.undo(&docs, id).unwrap();
+        assert_eq!(fs::read_to_string(root.join("foo.py")).unwrap(), "x = 1\n");
+        assert!(!root.join("foo").exists());
+
+        // A folder with anything else in it stays.
+        let id = moves.perform_with(&docs, None, &to_package, &none, "Convert", &apply(&docs), &cleanup).unwrap();
+        fs::write(root.join("foo/data.txt"), "").unwrap();
+        moves.undo(&docs, id).unwrap();
+        assert!(root.join("foo/data.txt").exists() && root.join("foo.py").exists());
+        fs::remove_dir_all(root.join("foo")).unwrap();
+
+        let to_module = vec![FileMove { from: root.join("foo/__init__.py").into(), to: root.join("foo.py").into() }];
+        fs::remove_file(root.join("foo.py")).unwrap();
+        fs::create_dir_all(root.join("foo/__pycache__")).unwrap();
+        fs::write(root.join("foo/__init__.py"), "y = 2\n").unwrap();
+        let cleanup = FolderCleanup { remove_after: vec![root.join("foo")], ..Default::default() };
+        let id = moves.perform_with(&docs, None, &to_module, &none, "Convert", &apply(&docs), &cleanup).unwrap();
+        assert_eq!(fs::read_to_string(root.join("foo.py")).unwrap(), "y = 2\n");
+        assert!(!root.join("foo").exists());
+        moves.undo(&docs, id).unwrap();
+        assert_eq!(fs::read_to_string(root.join("foo/__init__.py")).unwrap(), "y = 2\n");
+        assert!(!root.join("foo.py").exists());
+    }
+
+    #[test]
+    fn undo_keeps_a_folder_that_was_there_before_the_conversion() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(root.join("foo.py"), "x = 1\n").unwrap();
+        fs::create_dir(root.join("foo")).unwrap();
+        let docs = documents();
+        let moves = FileMoves::new();
+        let mv = vec![FileMove { from: root.join("foo.py").into(), to: root.join("foo/__init__.py").into() }];
+        let cleanup = FolderCleanup { remove_on_undo: vec![root.join("foo")], ..Default::default() };
+        let none = WorkspaceEdit::default();
+        let id = moves.perform_with(&docs, None, &mv, &none, "Convert", &apply(&docs), &cleanup).unwrap();
+        moves.undo(&docs, id).unwrap();
+        assert!(root.join("foo").is_dir() && root.join("foo.py").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cache_that_is_a_link_keeps_its_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("foo")).unwrap();
+        fs::create_dir(root.join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(root.join("elsewhere"), root.join("foo/__pycache__")).unwrap();
+        remove_emptied(&root.join("foo"));
+        assert!(root.join("foo/__pycache__").exists() && root.join("elsewhere").is_dir());
+    }
+
+    #[test]
+    fn a_failed_conversion_leaves_the_file_and_what_was_in_the_way() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(root.join("foo.py"), "x = 1\n").unwrap();
+        fs::write(root.join("foo"), "in the way").unwrap();
+        let docs = documents();
+        let moves = FileMoves::new();
+        let mv = vec![FileMove { from: root.join("foo.py").into(), to: root.join("foo/__init__.py").into() }];
+        let cleanup = FolderCleanup { remove_on_undo: vec![root.join("foo")], ..Default::default() };
+        let none = WorkspaceEdit::default();
+        assert!(moves.perform_with(&docs, None, &mv, &none, "Convert", &apply(&docs), &cleanup).is_err());
+        assert_eq!(fs::read_to_string(root.join("foo.py")).unwrap(), "x = 1\n");
+        assert_eq!(fs::read_to_string(root.join("foo")).unwrap(), "in the way");
+        assert_eq!(moves.last(), None);
     }
 
     #[test]

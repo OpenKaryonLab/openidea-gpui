@@ -32,6 +32,7 @@ rust-analyzer 加载项目期间暂时无法回答跳转请求。OpenIDEA 会等
 | **标准库**                  | 用于跳转和补全的 `std` 源码（`RUST_SRC_PATH`）。留空时从工具链自动识别。                                                                                                                                                                 |
 | **外部工具**（外部 Linter） | **Cargo Check** 或 **Clippy**。                                                                                                                                                                                                          |
 | **保存时运行外部 Linter**   | 每次保存后由 rust-analyzer 运行外部工具并报告其诊断，默认开启。                                                                                                                                                                          |
+| **即时运行外部 Linter**    | 停止输入一秒后保存正在编辑的 Rust 文件，让外部工具检查当前编辑的代码。这次保存不会格式化，也不执行其他保存时操作；它们在下一次手动保存时运行。需要开启 **保存时运行外部 Linter**，默认关闭。                                                                                                                            |
 | **附加实参**（Rustfmt）     | 格式化时传给 rustfmt 的参数，例如 `--edition 2024`。                                                                                                                                                                                     |
 
 **重新格式化代码**（`⌘⌥L` / `Ctrl+Alt+L`）通过 rust-analyzer 调用 rustfmt。
@@ -70,6 +71,18 @@ OpenIDEA 读取 `Cargo.toml`（以及 `[workspace]` 的成员），自动识别�
 **构建项目** 执行 `cargo build --all-targets`，**重新构建项目** 会先执行 `cargo clean`，**构建工件** 执行 `cargo build --release`。编译信息显示在构建工具窗口和编辑器中。
 
 **使用覆盖率运行** 对 `cargo test`、`cargo run` 和 `cargo nextest` 配置使用 `cargo llvm-cov`。缺少时 IDE 会给出 `cargo install cargo-llvm-cov` 命令（还需要 rustup 组件 `llvm-tools-preview`）。见[覆盖率](/zh/guide/coverage)。
+
+### Cargo 之外的文件
+
+如果某个 `.rs` 文件上层的任何文件夹里都没有带 `[package]` 的 `Cargo.toml`，它会单独运行：不会生成 Cargo 项目，源文件旁也不会写入任何内容。`fn main` 左侧栏有图标，项目树的右键菜单也可以运行；只含测试的文件用 `rustc --test` 整体运行，单个测试和 `mod tests` 按名称运行。配置类型为 **Rust Single File**：源文件、编译器、编译参数（默认 `--edition 2024`）、程序参数，以及是否构建测试。编译器取自 **设置 › 语言 › Rust** 中选择的工具链的 `rustc`，否则取 `PATH` 中的；都没有时不会启动，也不会下载任何内容。二进制带调试信息，生成在运行缓存中各次启动独有的文件夹里，运行或调试会话结束后即删除。编译信息可点击跳转到文件和行。属于 Cargo 包的文件，以及示例、集成测试、基准测试和文档测试，仍由 Cargo 运行。
+
+## 发布顺序
+
+在 **Cargo** 工具窗口选中一个工作区成员，点击 **Show Publish Order**（也在 **Tools** 菜单中），预览发布它需要做什么。对话框按依赖在前、该成员在最后的顺序列出所需的本地 crate，每个只列一次，仅用于开发的依赖不计入。每一步说明它为何出现以及有何阻碍：`publish = false`、没有版本号的路径依赖、依赖环，或期望来自 crates.io 却只发布到其他注册表的 crate 是阻碍项；工作区之外的路径依赖，或无法离线匹配的备用注册表则标为未知。某个版本是否已在注册表上不会被检查。按 Enter 打开该步骤的 `Cargo.toml`。这只是预览：不会发布任何内容，也不会修改清单。
+
+## 新建 Cargo crate
+
+在项目树中位于 Cargo 工作区内的文件夹上选择 **New › Cargo Crate**（也可在 **File** 菜单和 Find Action 中使用），即可用项目所选工具链的 `cargo new`（离线）创建库或可执行成员 crate。对话框会显示 crate 文件夹以及工作区 `Cargo.toml` 的变化：若文件夹已被 `members` 中的通配符（如 `crates/*`）覆盖，清单保持不变；否则只添加一个条目，并保留注释和格式。`cargo new` 不接受的名称、已存在的文件夹、`workspace.exclude`、`target` 或嵌套工作区内的路径，以及工作区之外的文件夹，都会在写入任何内容之前在对话框中被拒绝。如果工作区 `Cargo.toml` 有未保存的修改，请先保存。没有 `[workspace]` 的单个包不会提供该操作。cargo 失败时，消息会列出当前存在的内容，不会删除任何文件。
 
 ## 调试
 

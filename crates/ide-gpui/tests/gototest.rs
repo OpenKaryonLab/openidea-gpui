@@ -3,9 +3,9 @@
 
 mod common;
 
-use common::{Rig, rig_with};
+use common::{Rig, rig_prepared, rig_with};
 use gpui_kit::TestAppContext;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn active(rig: &Rig) -> Option<PathBuf> {
     rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx).map(|v| v.read(cx).path.clone()))
@@ -23,6 +23,13 @@ fn wait_active(rig: &mut Rig, file: &PathBuf) {
     let ws = rig.ws.clone();
     let what = format!("{} in front", file.display());
     rig.until(&what, |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some_and(|v| v.read(cx).path == *file)));
+}
+
+fn wait_indexed(rig: &mut Rig, name: &str) {
+    let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    rig.until(&format!("{name} in the file index"), |_| {
+        backend.host.project(&backend.window).is_ok_and(|p| !p.index.files_named(name).is_empty())
+    });
 }
 
 fn quick_items(rig: &Rig) -> Vec<String> {
@@ -251,4 +258,39 @@ fn ruby_goes_between_classes_and_tests_and_create_test_writes_a_minitest_test(cx
     let text = std::fs::read_to_string(&made).unwrap();
     assert!(text.contains("require \"test_helper\"\n"), "{text}");
     assert!(text.contains("class CartTest < Minitest::Test"), "{text}");
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// `fixtures/ruby-app`: the flat `spec/book_spec.rb` (its mirrored `spec/shelf/book_spec.rb` does not exist) is the one
+/// test of `book.rb` and opens at once; the Minitest test goes straight back to its class.
+#[gpui_kit::test]
+fn ruby_fixture_opens_its_only_spec_and_goes_back_from_its_minitest_test(cx: &mut TestAppContext) {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/ruby-app");
+    let mut rig = rig_prepared(cx, &[], false, |project| copy_dir(&fixture, project));
+    rig.trust();
+    rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
+
+    wait_indexed(&mut rig, "book_spec.rb");
+    wait_indexed(&mut rig, "library.rb");
+    open(&mut rig, "lib/shelf/book.rb");
+    rig.cx.simulate_keystrokes("cmd-shift-t");
+    let spec = rig.project().join("spec/book_spec.rb");
+    wait_active(&mut rig, &spec);
+
+    open(&mut rig, "test/library_test.rb");
+    rig.cx.simulate_keystrokes("cmd-shift-t");
+    let library = rig.project().join("lib/shelf/library.rb");
+    wait_active(&mut rig, &library);
 }

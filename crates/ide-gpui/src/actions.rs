@@ -41,6 +41,7 @@ actions!(
         FindPrevious,
         FileStructure,
         OptimizeImports,
+        RearrangeCode,
         RemoveUnusedImports,
         AddMissingImports,
         FixAllProblems,
@@ -1336,6 +1337,45 @@ pub(crate) fn source_actions(
     );
 }
 
+/// Fix ESLint Problems; without a running ESLint server for the file, an empty answer says so instead of "clean".
+fn fix_eslint_problems(view: &mut DocView, window: &mut Window, cx: &mut Context<DocView>) {
+    view.ask(
+        move |host, w, _, doc, _| async move {
+            match apply_source_actions(&host, &w, doc, &["source.fixAll.eslint"], false).await {
+                Ok(0) => {}
+                Ok(_) => return Ok(None),
+                Err(e) if e.kind == ide_core::error::ErrorKind::Unavailable => {}
+                Err(e) => return Err(e),
+            }
+            let project = host.project(&w)?;
+            let attached = project.lsp.document_servers(doc);
+            let status = project
+                .lsp
+                .servers()
+                .into_iter()
+                .find(|s| s.name == "eslint" && attached.contains(&s.id))
+                .map(|s| s.status);
+            Ok(Some(match status {
+                Some(ide_core::event::ServerStatus::Ready | ide_core::event::ServerStatus::Busy) => {
+                    "No ESLint problems to fix"
+                }
+                Some(ide_core::event::ServerStatus::Missing) => {
+                    "ESLint is not running: its language server is not installed"
+                }
+                Some(ide_core::event::ServerStatus::Starting) => "ESLint is still starting",
+                _ => "ESLint is not running for this file",
+            }))
+        },
+        |this, text, _, cx| {
+            if let Some(text) = text {
+                this.say(Level::Info, text.into(), cx);
+            }
+        },
+        window,
+        cx,
+    );
+}
+
 /// The number of actions applied; see [`source_actions`].
 pub async fn apply_source_actions(
     host: &ide_host::Host,
@@ -1420,9 +1460,7 @@ fn attach_source_actions(root: Div, cx: &mut Context<DocView>) -> Div {
     .on_action(cx.listener(|this, _: &FixAllProblems, w, cx| {
         source_actions(this, &["source.fixAll"], true, "Nothing to fix", w, cx)
     }))
-    .on_action(cx.listener(|this, _: &FixEslintProblems, w, cx| {
-        source_actions(this, &["source.fixAll.eslint"], false, "No ESLint problems to fix", w, cx)
-    }))
+    .on_action(cx.listener(|this, _: &FixEslintProblems, w, cx| fix_eslint_problems(this, w, cx)))
     .on_action(cx.listener(|this, _: &ReformatWithPrettier, w, cx| {
         this.format_with(Some(ide_core::settings::ExternalFormatter::Prettier), w, cx)
     }))
@@ -1597,6 +1635,7 @@ pub fn attach(root: Div, cx: &mut Context<DocView>) -> Div {
     .on_action(cx.listener(|this, _: &crate::find::FindInFile, w, cx| crate::find::open(this, false, w, cx)))
     .on_action(cx.listener(|this, _: &crate::find::ReplaceInFile, w, cx| crate::find::open(this, true, w, cx)))
     .on_action(cx.listener(|this, _: &OptimizeImports, w, cx| optimize_imports(this, w, cx)))
+    .on_action(cx.listener(|this, _: &RearrangeCode, w, cx| this.rearrange_code(w, cx)))
     .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, w, cx| {
         if !this.focused(w, cx) {
             return;

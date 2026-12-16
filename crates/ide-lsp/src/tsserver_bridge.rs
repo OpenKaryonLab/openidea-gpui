@@ -63,7 +63,7 @@ impl LspManager {
             "arguments": [command, args, { "isAsync": true, "lowPriority": true }],
         });
         let request = run.peer.request::<_, Value>("workspace/executeCommand", params, None);
-        match tokio::time::timeout(REQUEST_TIMEOUT, request).await {
+        match run.trace.timed("workspace/executeCommand", REQUEST_TIMEOUT, request).await {
             Ok(Ok(result)) => result.get("body").cloned(),
             Ok(Err(e)) => {
                 tracing::debug!("{TSSERVER_HOST}: {command}: {e}");

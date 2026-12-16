@@ -27,6 +27,8 @@ actions!(
         Rename,
         MoveTo,
         CopyTo,
+        ConvertToPackage,
+        ConvertToModule,
         Delete,
         Up,
         Down,
@@ -90,6 +92,7 @@ pub mod cmd {
     pub const FILE_DETAILS: usize = 32;
     pub const REFORMAT: usize = 33;
     pub const OPTIMIZE_IMPORTS: usize = 34;
+    pub const REARRANGE: usize = 62;
     pub const SAFE_DELETE: usize = 35;
     pub const ASSOCIATED_APP: usize = 36;
     pub const GIT_HISTORY: usize = 37;
@@ -110,10 +113,13 @@ pub mod cmd {
     pub const FILE_NESTING: usize = 57;
     pub const NESTING_RULES: usize = 58;
     pub const COMPARE_FILES: usize = 59;
+    pub const CONVERT_PY_PACKAGE: usize = 60;
+    pub const CONVERT_PY_MODULE: usize = 61;
     pub const LOCAL_HISTORY: usize = 38;
     pub const PUT_LABEL: usize = 39;
     pub const NEW_PACKAGE: usize = 100;
     pub const NEW_PY_PACKAGE: usize = 101;
+    pub const NEW_CRATE: usize = 102;
     /// `NEW_TEMPLATE + template * KINDS + kind`: an entry of `newfile::TEMPLATES`.
     pub const NEW_TEMPLATE: usize = 1000;
     pub const KINDS: usize = 16;
@@ -239,7 +245,7 @@ pub enum TreeEvent {
     Peek(PathBuf),
     /// A single click opened the file: it shows in the preview tab.
     Preview(PathBuf),
-    /// Reformat Code or Optimize Imports on a file: it opens, then the editor command runs on it.
+    /// Reformat Code, Optimize Imports or Rearrange Code on a file: it opens, then the editor command runs on it.
     InFile(PathBuf, FileCommand),
     /// Where other files use a file: shown in the Find window.
     Usages(String, Vec<(PathBuf, ide_core::Range)>),
@@ -258,12 +264,24 @@ pub enum TreeEvent {
         path: PathBuf,
         delete_derived_data: bool,
     },
+    /// New › Cargo Crate: in the workspace at `workspace`, from the clicked `folder`.
+    NewCrate {
+        workspace: PathBuf,
+        folder: PathBuf,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileCommand {
     Reformat,
     OptimizeImports,
+    Rearrange,
+}
+
+/// Files whose language has a Rearrange Code arrangement.
+fn rearrangeable(path: &Path) -> bool {
+    let ext = path.extension().and_then(|e| e.to_str());
+    matches!(ext, Some("py" | "pyi" | "pyw" | "ts" | "mts" | "cts" | "tsx" | "js" | "mjs" | "cjs" | "jsx"))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -542,6 +560,8 @@ pub struct Tree {
     query: String,
     inline: Option<Inline>,
     menu: Option<Pop>,
+    /// The Cargo workspace of the folder the open menu acts on.
+    crate_workspace: Option<PathBuf>,
     /// What the file under the open context menu can run: its `main` or its tests.
     runnable: Option<crate::targets::Target>,
     /// The CMake target that runs `runnable` of a C / C++ file.
@@ -597,6 +617,9 @@ struct Renamed {
     id: u32,
     from: PathBuf,
     to: PathBuf,
+    /// The folder whose listing the move (and its undo) changes, and the item Undo selects.
+    reload: PathBuf,
+    restored: PathBuf,
 }
 
 impl Tree {
@@ -635,7 +658,7 @@ impl Tree {
                 if go {
                     this.load_extras(cx);
                 }
-                if (go || installed) && this.libs.is_some() {
+                if go || installed {
                     this.load_libs(cx);
                 }
                 let changed: HashSet<PathBuf> = created
@@ -666,6 +689,7 @@ impl Tree {
             query: String::new(),
             inline: None,
             menu: None,
+            crate_workspace: None,
             runnable: None,
             native: None,
             runs: None,
@@ -1180,6 +1204,14 @@ impl Tree {
         matches!(self.menu, Some(Pop::Options(_)))
     }
 
+    /// A `go get` ended: the module folders and libraries are read again, also when no manifest changed.
+    pub fn go_modules_changed(&mut self, cx: &mut Context<Self>) {
+        self.load_extras(cx);
+        if self.libs.is_some() {
+            self.load_libs(cx);
+        }
+    }
+
     /// Include the package the user just resolved, even if External Libraries has yet to be expanded.
     pub fn swift_resolved(&mut self, package: PathBuf, cx: &mut Context<Self>) {
         if self.root.as_ref().is_none_or(|r| !package.starts_with(r)) {
@@ -1200,18 +1232,24 @@ impl Tree {
         self.libs_request += 1;
         let request = self.libs_request;
         let packages = self.swift_packages.clone();
+        let known = self.libs.is_some();
         let caches = self.caches.clone();
         let task = self.backend.call(cx, move |host, w| async move {
             let build = ops::build::build_model(&host, &w).await.ok();
             let project = host.project(&w).ok();
             Ok(tokio::task::spawn_blocking(move || {
+                // The last good roots stay while a manifest is half-typed or has merge markers.
+                if known && crate::modules::manifests_unreadable(&root) {
+                    return None;
+                }
                 let (libs, names, local) = crate::modules::libraries(&root, build.as_ref(), &caches, &packages);
                 let own: Vec<PathBuf> = std::iter::once(root.clone())
                     .chain(project.iter().flat_map(|p| p.content_roots()))
                     .chain(local)
                     .collect();
                 let roots = LibraryRoots::new(&own, libs.iter().cloned());
-                let locked = project.map(|p| p.documents.set_libraries(roots.clone())).unwrap_or_default();
+                let locked =
+                    project.map(|p| p.documents.set_libraries(request as u64, roots.clone())).unwrap_or_default();
                 let libs = libs
                     .into_iter()
                     .map(|l| {
@@ -1219,17 +1257,23 @@ impl Tree {
                         (l, dir)
                     })
                     .collect::<Vec<_>>();
-                (libs, names, roots, locked)
+                Some((libs, names, roots, locked))
             })
             .await
             .unwrap_or_default())
         });
         cx.spawn(async move |this, cx| {
-            let (libs, names, roots, locked) = task.await.unwrap_or_default();
+            let Some((libs, names, roots, locked)) = task.await.ok().flatten() else { return };
             this.update(cx, |this, cx| {
-                for view in this.editors.read(cx).views() {
-                    if locked.contains(&view.read(cx).doc) {
-                        view.update(cx, |v, cx| v.set_read_only(true, cx));
+                // The state of the document now, not the one the scan saw: scans may finish in any order.
+                let project = this.backend.host.project(&this.backend.window).ok();
+                let editors = this.editors.read(cx);
+                for view in editors.views().into_iter().chain(editors.diff_views()) {
+                    let doc = view.read(cx).doc;
+                    if locked.contains(&doc)
+                        && let Some(read_only) = project.as_ref().and_then(|p| p.documents.is_read_only(doc).ok())
+                    {
+                        view.update(cx, |v, cx| v.set_read_only(read_only, cx));
                     }
                 }
                 if this.libs_request != request {
@@ -1483,6 +1527,9 @@ impl Tree {
     /// Where a new item goes: the selected folder, the selected file's folder, or the project root.
     fn target_dir(&self) -> Option<PathBuf> {
         let selected = self.selected.as_ref()?;
+        if self.root.as_ref() == Some(selected) {
+            return self.root.clone();
+        }
         let row = self.rows.iter().find(|r| &r.path == selected);
         match row {
             Some(r) if r.dir => Some(r.path.clone()),
@@ -1505,7 +1552,37 @@ impl Tree {
             }
             _ => Vec::new(),
         };
-        new_rows(kind, &templates, &crate::python::test_runner(&self.backend))
+        let mut rows = new_rows(kind, &templates, &crate::python::test_runner(&self.backend));
+        if self.crate_workspace.is_some() {
+            rows.insert(2, MenuRow::item(cmd::NEW_CRATE, "Cargo Crate\u{2026}"));
+        }
+        rows
+    }
+
+    fn cargo_workspace_here(&self) -> Option<PathBuf> {
+        ide_sdk::cargo_crate::workspace_root(self.root.as_deref()?, &self.target_dir().or_else(|| self.root.clone())?)
+    }
+
+    /// New Cargo Crate: asks the window for the dialog, unless the workspace manifest has unsaved changes.
+    pub fn new_crate(&mut self, cx: &mut Context<Self>) {
+        let (Some(workspace), Some(folder)) =
+            (self.cargo_workspace_here(), self.target_dir().or_else(|| self.root.clone()))
+        else {
+            return self.overlay.update(cx, |o, cx| o.notify(Level::Info, "Not inside a Cargo workspace", cx));
+        };
+        if !self.deny_write(&folder, cx) && !self.blocked_by_unsaved(&workspace.join("Cargo.toml"), cx) {
+            cx.emit(TreeEvent::NewCrate { workspace, folder });
+        }
+    }
+
+    /// A crate was just made at `folder`: lists it, selected.
+    pub fn show_new(&mut self, folder: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let stale: Vec<PathBuf> =
+            folder.ancestors().skip(1).filter(|d| self.children.contains_key(*d)).map(Path::to_path_buf).collect();
+        for dir in stale {
+            self.load(dir, window, cx);
+        }
+        self.open_folder(folder, window, cx);
     }
 
     pub fn new_item(&mut self, folder: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -1889,7 +1966,7 @@ impl Tree {
                 editors.update(cx, |a, cx| a.open(to.clone(), None, window, cx));
             }
             editors.update(cx, |a, cx| a.file_moved(id, &edited, reopen.then(|| to.clone()), cx));
-            this.renamed = Some(Renamed { id, from, to: to.clone() });
+            this.renamed = Some(Renamed { id, restored: from.clone(), from, to: to.clone(), reload: parent.clone() });
             this.selected = Some(to);
             this.load(parent, window, cx);
         });
@@ -1898,8 +1975,11 @@ impl Tree {
     /// Undo of the last rename (`id`, when it comes from a tab the rename left): the file gets its name back and the
     /// references it updated their text, through the host's file move undo; its tab follows it.
     fn undo_rename(&mut self, id: Option<u32>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(Renamed { id, from, to }) = self.renamed.take_if(|r| id.is_none_or(|id| r.id == id)) else { return };
-        let Some(parent) = from.parent().map(Path::to_path_buf) else { return };
+        let Some(Renamed { id, from, to, reload: parent, restored }) =
+            self.renamed.take_if(|r| id.is_none_or(|id| r.id == id))
+        else {
+            return;
+        };
         self.editors.update(cx, |a, cx| a.pause_for(id, true, cx));
         let task = self
             .backend
@@ -1921,7 +2001,7 @@ impl Tree {
                             let text = format!("Changed since the rename, so kept as they are:\n{}", files.join("\n"));
                             this.overlay.update(cx, |o, cx| o.notify(Level::Warning, text, cx));
                         }
-                        this.selected = Some(from.clone());
+                        this.selected = Some(restored);
                     }
                     Err(e) => this.overlay.update(cx, |o, cx| o.notify(Level::Error, e.message.clone(), cx)),
                 }
@@ -1933,6 +2013,107 @@ impl Tree {
             .ok();
         })
         .detach();
+    }
+
+    /// What the context menu offers for `path`: `Some(true)` converts a Python module to a package, `Some(false)` a
+    /// package to a module.
+    fn python_conversion(&self, path: &Path) -> Option<bool> {
+        if self.is_fixed(path) {
+            return None;
+        }
+        let row = self.rows.iter().find(|r| r.path.as_path() == path)?;
+        if row.dir {
+            return path.join("__init__.py").is_file().then_some(false);
+        }
+        let stem = path.file_name()?.to_str()?.strip_suffix(".py")?;
+        let name = !stem.is_empty() && !stem.starts_with(|c: char| c.is_ascii_digit());
+        let name = name && stem.chars().all(|c| c == '_' || c.is_alphanumeric());
+        (name && !matches!(stem, "__init__" | "__main__" | "conftest")).then_some(true)
+    }
+
+    /// The conversion actions act on a single selected item the menu would offer that conversion for.
+    fn convert_action(&mut self, to_package: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let [path] = self.selection().as_slice()
+            && self.python_conversion(path) == Some(to_package)
+        {
+            self.convert_python(path.clone(), window, cx);
+        }
+    }
+
+    /// Converts a Python module to a package or back: asks the host what it would do, shows that, and moves the file
+    /// as one step that Undo takes back like a rename.
+    fn convert_python(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if self.blocked_by_unsaved(&path, cx) {
+            return;
+        }
+        let Some(parent) = path.parent().map(Path::to_path_buf) else { return };
+        let task = self.backend.call(cx, {
+            let path = path.clone();
+            move |host, w| async move { ops::refactor::refactor_check_python_conversion(&host, &w, path).await }
+        });
+        self.after_with(task, parent, window, cx, move |this, plan, window, cx| {
+            if let Some(why) = &plan.refusal {
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let text = format!("Cannot convert {name}: {why}");
+                return this.overlay.update(cx, |o, cx| o.notify(Level::Warning, text, cx));
+            }
+            let body = conversion_body(&plan, this.root.as_deref());
+            let (title, go) = match (plan.to_package, plan.unsafe_imports.is_empty()) {
+                (true, _) => ("Convert to Python Package", "Convert"),
+                (false, true) => ("Convert to Python Module", "Convert"),
+                (false, false) => ("Convert to Python Module", "Convert Anyway"),
+            };
+            let this_entity = cx.entity();
+            let prompt = Prompt {
+                title: title.into(),
+                body,
+                input: None,
+                choices: vec![
+                    Choice::new(go, move |_, window, cx| {
+                        this_entity.update(cx, |t, cx| t.finish_convert(path, plan, window, cx));
+                    })
+                    .primary(),
+                    Choice::cancel(),
+                ],
+            };
+            this.overlay.update(cx, |o, cx| o.ask(prompt, window, cx));
+        });
+    }
+
+    fn finish_convert(
+        &mut self,
+        path: PathBuf,
+        plan: ops::refactor::PythonConversion,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // The prompt may have been open while the user typed.
+        if self.blocked_by_unsaved(&path, cx) {
+            return;
+        }
+        let Some(m) = plan.moves.first() else { return };
+        let (from, to) = (m.from.to_path_buf(), m.to.to_path_buf());
+        let Some(reload) = path.parent().map(Path::to_path_buf) else { return };
+        let was_open = self.editors.read(cx).tabs().iter().any(|v| v.read(cx).path == from);
+        let edited = if plan.edit.files.is_empty() { Vec::new() } else { vec![to.clone()] };
+        let task = self.backend.call(cx, {
+            let path = path.clone();
+            move |host, w| async move { ops::refactor::refactor_convert_python(&host, &w, path).await }
+        });
+        let editors = self.editors.clone();
+        let shown = to.parent().filter(|_| plan.to_package).unwrap_or(&to).to_path_buf();
+        self.after_with(task, reload.clone(), window, cx, move |this, id, window, cx| {
+            let open = |cx: &mut Context<Self>| editors.read(cx).tabs().iter().any(|v| v.read(cx).path == from);
+            editors.update(cx, |a, cx| a.forget_under(&from, window, cx));
+            let reopen = was_open && !open(cx) && to.is_file();
+            if reopen {
+                editors.update(cx, |a, cx| a.open(to.clone(), None, window, cx));
+            }
+            editors.update(cx, |a, cx| a.file_moved(id, &edited, reopen.then(|| to.clone()), cx));
+            this.renamed = Some(Renamed { id, from, to, reload: reload.clone(), restored: path });
+            this.selected = Some(shown);
+            this.load(reload, window, cx);
+        });
     }
 
     pub fn delete_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1988,6 +2169,10 @@ impl Tree {
         let file = single && self.rows.iter().any(|r| Some(&r.path) == sel.first() && !r.dir);
         let dirs = sel.iter().filter(|p| self.rows.iter().any(|r| r.path == **p && r.dir)).count();
         let inside = self.root.is_some();
+        let convert = match sel.as_slice() {
+            [one] => self.python_conversion(one),
+            _ => None,
+        };
         let bookmarked = self.bookmarks.as_ref().is_some_and(|b| {
             let b = b.read(cx);
             !sel.is_empty() && sel.iter().all(|p| b.has_path(p))
@@ -2039,13 +2224,23 @@ impl Tree {
                     )
                     .hint("F5")
                     .when(!sel.is_empty()),
-                ],
+                ]
+                .into_iter()
+                .chain(convert.map(|to_package| {
+                    if to_package {
+                        MenuRow::item(CONVERT_PY_PACKAGE, "Convert to Python Package")
+                    } else {
+                        MenuRow::item(CONVERT_PY_MODULE, "Convert to Python Module")
+                    }
+                }))
+                .collect(),
             },
             MenuRow::item(SAFE_DELETE, "Safe Delete\u{2026}").hint("\u{2318}\u{232B}").when(!sel.is_empty()),
             MenuRow::item(DELETE, "Delete\u{2026}").hint("\u{232B}").when(!sel.is_empty()),
             MenuRow::Sep,
             MenuRow::item(REFORMAT, "Reformat Code").hint("\u{2325}\u{2318}L").when(file),
             MenuRow::item(OPTIMIZE_IMPORTS, "Optimize Imports").hint("\u{2303}\u{2325}O").when(file),
+            MenuRow::item(REARRANGE, "Rearrange Code").when(file && sel.first().is_some_and(|p| rearrangeable(p))),
             MenuRow::Sep,
             MenuRow::item(BOOKMARK, if bookmarked { "Remove Bookmark" } else { "Add Bookmark" })
                 .when(!sel.is_empty() && self.bookmarks.is_some()),
@@ -2182,15 +2377,18 @@ impl Tree {
     }
 
     fn open_menu(&mut self, menu: Pop, cx: &mut Context<Self>) {
+        self.crate_workspace = self.cargo_workspace_here();
         self.runnable = match (&menu, self.selection().as_slice(), &self.root) {
             (Pop::Item(_), [path], Some(root)) if self.rows.iter().any(|r| &r.path == path && !r.dir) => {
                 let rel = path.strip_prefix(root).unwrap_or(path).to_string_lossy().into_owned();
                 let big = std::fs::metadata(path).map_or(true, |m| m.len() as usize > crate::targets::MAX_SCAN);
                 let text = if big { String::new() } else { std::fs::read_to_string(path).unwrap_or_default() };
-                let found = crate::targets::find(&rel, &text);
+                let found = crate::targets::find_at(path, &rel, &text);
+                let whole = crate::targets::loose_whole(&found, path, crate::targets::is_loose(path));
                 let pick = found
                     .iter()
                     .find(|t| t.kind == crate::targets::Kind::Main)
+                    .or(whole.as_ref())
                     .or_else(|| found.iter().find(|t| t.kind == crate::targets::Kind::Suite))
                     .or_else(|| found.iter().find(|t| t.kind == crate::targets::Kind::Bench && t.path.is_empty()));
                 self.native = None;
@@ -2264,6 +2462,7 @@ impl Tree {
             }
             NEW_PACKAGE => self.new_package(PackageKind::Jvm, window, cx),
             NEW_PY_PACKAGE => self.new_package(PackageKind::Python, window, cx),
+            NEW_CRATE => self.new_crate(cx),
             CUT | COPY => {
                 let cut = command == CUT;
                 let paths: Vec<PathBuf> =
@@ -2289,10 +2488,19 @@ impl Tree {
                 }
             }
             RENAME => self.rename_selected(window, cx),
-            DELETE | SAFE_DELETE => self.delete_selected(window, cx),
-            REFORMAT | OPTIMIZE_IMPORTS => {
+            CONVERT_PY_PACKAGE | CONVERT_PY_MODULE => {
                 if let Some(path) = paths.into_iter().next() {
-                    let which = if command == REFORMAT { FileCommand::Reformat } else { FileCommand::OptimizeImports };
+                    self.convert_python(path, window, cx);
+                }
+            }
+            DELETE | SAFE_DELETE => self.delete_selected(window, cx),
+            REFORMAT | OPTIMIZE_IMPORTS | REARRANGE => {
+                if let Some(path) = paths.into_iter().next() {
+                    let which = match command {
+                        REFORMAT => FileCommand::Reformat,
+                        REARRANGE => FileCommand::Rearrange,
+                        _ => FileCommand::OptimizeImports,
+                    };
                     cx.emit(TreeEvent::InFile(path, which));
                 }
             }
@@ -2703,6 +2911,29 @@ pub fn drop_dir(path: &Path, is_dir: bool) -> Option<PathBuf> {
     if is_dir { Some(path.to_path_buf()) } else { path.parent().map(Path::to_path_buf) }
 }
 
+/// The prompt text of a Python conversion: what moves where, which relative imports change and which cannot.
+fn conversion_body(plan: &ops::refactor::PythonConversion, root: Option<&Path>) -> String {
+    const SHOWN: usize = 8;
+    let show = |p: &Path| root.and_then(|r| p.strip_prefix(r).ok()).unwrap_or(p).display().to_string();
+    let lines = |list: &[ops::refactor::ImportLine]| {
+        let mut out: String = list.iter().take(SHOWN).map(|l| format!("\n  line {}: {}", l.line + 1, l.text)).collect();
+        if list.len() > SHOWN {
+            out += &format!("\n  and {} more", list.len() - SHOWN);
+        }
+        out
+    };
+    let moves = plan.moves.iter().map(|m| format!("{} \u{2192} {}", show(&m.from), show(&m.to)));
+    let mut out: Vec<String> = moves.collect();
+    if !plan.rewritten.is_empty() {
+        out.push(format!("\nRelative imports that are rewritten:{}", lines(&plan.rewritten)));
+    }
+    if !plan.unsafe_imports.is_empty() {
+        let head = "\nImports of the package itself cannot be rewritten and may stop working:";
+        out.push(format!("{head}{}", lines(&plan.unsafe_imports)));
+    }
+    out.join("\n")
+}
+
 fn valid_name(name: &str) -> Result<(), String> {
     if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
         return Err("Enter a name without slashes".into());
@@ -2982,6 +3213,8 @@ impl Render for Tree {
             }))
             .on_action(cx.listener(|this, _: &MoveTo, window, cx| this.run_command(cmd::MOVE, window, cx)))
             .on_action(cx.listener(|this, _: &CopyTo, window, cx| this.run_command(cmd::COPY_TO, window, cx)))
+            .on_action(cx.listener(|this, _: &ConvertToPackage, window, cx| this.convert_action(true, window, cx)))
+            .on_action(cx.listener(|this, _: &ConvertToModule, window, cx| this.convert_action(false, window, cx)))
             .on_action(cx.listener(|this, _: &Delete, window, cx| {
                 if this.query.pop().is_some() {
                     this.jump(cx);

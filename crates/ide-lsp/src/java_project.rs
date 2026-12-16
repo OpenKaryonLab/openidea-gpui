@@ -109,7 +109,7 @@ impl LspManager {
             "scope": if test { "test" } else { "runtime" },
         });
         let request = run.peer.request::<Value, Value>(CLASSPATH, params, Some(cancel.clone()));
-        match tokio::time::timeout(REQUEST_TIMEOUT, request).await {
+        match run.trace.timed_if(!cancel.is_cancelled(), CLASSPATH, REQUEST_TIMEOUT, request).await {
             Ok(Ok(v)) => Ok(parse(&v)),
             Ok(Err(ide_jsonrpc::RpcError::Server { code: ide_jsonrpc::codes::METHOD_NOT_FOUND, .. })) => Ok(None),
             Ok(Err(e)) if cancel.is_cancelled() => {

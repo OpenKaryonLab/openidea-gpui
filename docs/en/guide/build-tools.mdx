@@ -127,6 +127,8 @@ These build systems have no tool window of their own:
 - **Cargo**: run configurations for each binary, `cargo test` and `cargo build`, plus the Build menu. In `Cargo.toml`, version completion lists published crate versions, and the **Newer dependency version available** inspection offers a quick fix to update a requirement.
 - **Go**: run and test configurations per module (`go.work` workspaces included) and the Build menu. In `go.mod`, version completion lists module versions.
 - **npm, pnpm, yarn, bun, Deno**: one run configuration per `package.json` script or Deno task, and ▶ icons on the `scripts` entries in `package.json`. The package manager follows the lock file.
+
+  The **npm Scripts** tool window (**View | Tool Windows**) lists them by package with each package's manager. **Run**, **Debug** and **Jump to Source** (F4) work on the selected script, in the package's own folder; opening the window or selecting a script never runs anything. It lists the same configurations as the Run window, so it follows edits of `package.json`, the lock file and `pnpm-workspace.yaml`, and ignores `node_modules`.
 - **Make** and **just**: one run configuration per target or recipe.
 - **Composer**: when `vendor/` is missing or out of date with `composer.lock`, a banner offers to run `composer install`.
 
