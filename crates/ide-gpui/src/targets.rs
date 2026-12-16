@@ -1952,15 +1952,14 @@ pub fn kotlin_main_runs_nothing(target: &Target, file: &Path) -> bool {
         && (ext == Some("kts") || build_root(file).is_none())
 }
 
-/// `config` for a Kotlin File run with the project JDK: its `JAVA_HOME` (kotlinc needs it), and `java` for a `.kt`.
-pub fn with_project_jdk(mut config: RunConfig, host: &ide_host::Host, window: &str) -> RunConfig {
-    if config.kind == "kotlin-file"
-        && let Ok(project) = host.project(window)
-    {
-        let settings = ide_host::ops::project::settings_get(host, window);
-        ide_sdk::apply::apply_to_run_configs_in(std::slice::from_mut(&mut config), &project.root, None, &settings);
+/// A Kotlin File `config` as a local start gets it from Settings: its run target, `JAVA_HOME` (kotlinc needs it)
+/// and `java`. Only for checks and the compile step: the configuration itself stays as it was, so a Rerun after a JDK
+/// change uses the new one.
+pub fn with_project_jdk(config: RunConfig, host: &ide_host::Host, window: &str) -> RunConfig {
+    if config.kind != "kotlin-file" {
+        return config;
     }
-    config
+    ide_host::ops::run::with_project_settings(host, window, config.clone()).unwrap_or(config)
 }
 
 /// An Application configuration for the class of a `main`: the module's classpath is resolved at launch.
