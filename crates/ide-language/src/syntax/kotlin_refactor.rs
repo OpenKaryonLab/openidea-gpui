@@ -1368,10 +1368,48 @@ impl KotlinTypes {
                 (Some(a), Some(b)) => a == b,
                 (Some(a), None) => package_of(a) == other.package,
                 (None, Some(b)) => package_of(b) == self.package,
-                (None, None) => true,
+                (None, None) => self.package == other.package || is_default_type(w),
             }
         })
     }
+}
+
+/// Names every Kotlin file sees without importing them (the common ones of `kotlin` and `kotlin.collections`).
+fn is_default_type(name: &str) -> bool {
+    matches!(
+        name,
+        "String"
+            | "Int"
+            | "Long"
+            | "Short"
+            | "Byte"
+            | "Double"
+            | "Float"
+            | "Boolean"
+            | "Char"
+            | "Any"
+            | "Unit"
+            | "Nothing"
+            | "Number"
+            | "Array"
+            | "List"
+            | "MutableList"
+            | "Map"
+            | "MutableMap"
+            | "Set"
+            | "MutableSet"
+            | "Collection"
+            | "Iterable"
+            | "Sequence"
+            | "Pair"
+            | "Triple"
+            | "Throwable"
+            | "Exception"
+            | "Comparable"
+            | "in"
+            | "out"
+            | "vararg"
+    )
 }
 
 fn file_types(root: Node, text: &str, package: &str) -> KotlinTypes {
@@ -1520,7 +1558,10 @@ fn declarations(node: Node, text: &str, scope: &mut Scope, out: &mut Vec<KotlinD
                     let inside = if owner.id() == c.id() { scope.class_range.clone() } else { Some(c.byte_range()) };
                     out.push(decl(scope, &scope.container, None, true, params, at, owner, (own.clone(), inside)));
                 }
-                let outer = (scope.class_range.replace(c.byte_range()), scope.alias.take());
+                // A companion's private members are the class's own: its range stays the class around.
+                let range =
+                    if c.kind() == "companion_object" { scope.class_range.clone() } else { Some(c.byte_range()) };
+                let outer = (std::mem::replace(&mut scope.class_range, range), scope.alias.take());
                 if primary.is_none() && secondary {
                     scope.alias = Some(c.start_byte()..name_end);
                 }
@@ -1634,6 +1675,7 @@ fn variables(tree: &Tree, text: &str, at: usize) -> Vec<KotlinVariable> {
                 outer_hidden |= member_of_type(node) && !has_modifier(node, text, "inner");
             }
             "object_declaration" | "companion_object" => outer_hidden |= member_of_type(node),
+            "object_literal" => in_member = false,
             "getter" => in_member = true,
             "setter" => {
                 in_member = true;
@@ -2570,6 +2612,40 @@ class Cart(val owner: String, private val discount: Int) {
         assert!(member.contains("greet(name = name)"), "{member}");
         let accessor = src("class S(name: String) { val x: String get() = greet(|) }\n");
         assert!(accessor.contains("greet(name = name)"), "{accessor}");
+    }
+
+    #[test]
+    fn a_private_companion_function_is_visible_in_its_class() {
+        let src = "class A {\n    companion object {\n        private fun make(a: Int, b: Int) = a\n    }\n    fun f() = make(1)\n}\n";
+        let found = Syntax::new().kotlin_declarations(&lang(), src, "make");
+        let range = found[0].visible_in.clone().expect("private");
+        assert!(found[0].private && range.contains(&src.find("make(1").unwrap()));
+        assert_eq!(&src[range], &src[..src.len() - 1]);
+    }
+
+    #[test]
+    fn a_type_of_the_same_name_in_another_package_is_not_the_same_type() {
+        let s = Syntax::new();
+        let decl = "package domain\nfun save(user: User, name: String) {}\n";
+        let fill_in = |call: &str| {
+            let at = call.find('|').unwrap();
+            let call = call.replacen('|', "", 1);
+            let c = s.kotlin_call_around(&lang(), &call, at).unwrap();
+            let found = s.kotlin_declarations(&lang(), decl, "save");
+            let vars = s.kotlin_variables_at(&lang(), &call, c.callee.start);
+            let types = s.kotlin_types(&lang(), &call);
+            kotlin_fill_arguments(&call, &c, &found[0], false, &vars, &types).unwrap().unwrap().1
+        };
+        let head = "fun f(user: User, name: String) { save(|) }\n";
+        assert_eq!(fill_in(&format!("package web\n{head}")), "user = ${1:TODO()}, name = name");
+        assert_eq!(fill_in(&format!("package domain\n{head}")), "user = user, name = name");
+    }
+
+    #[test]
+    fn an_object_literal_reads_the_constructor_parameters_of_its_class() {
+        let src = "fun greet(name: String) {}\nclass P(name: String?) {\n    private val name: String = name ?: \"\"\n    val l = object : L {\n        override fun on() { greet(|) }\n    }\n}\n";
+        let out = filled(src, "greet");
+        assert!(out.contains("greet(name = ${1:TODO()})"), "{out}");
     }
 
     #[test]
