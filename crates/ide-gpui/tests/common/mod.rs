@@ -100,6 +100,7 @@ pub fn rig_opened(
     #[cfg(unix)]
     ide_gpui::signals::restore_defaults();
     keep_git_line_endings();
+    stand_in_for_adb();
     cx.executor().allow_parking();
     // Not under a `.tmpXYZ` folder: yaml-language-server's file globs skip dot segments.
     let dir = tempfile::Builder::new().prefix("gpui-test-").tempdir_in(temp_dir()).unwrap();
@@ -149,6 +150,22 @@ pub fn rig_opened(
     let ws = rig.ws.clone();
     rig.until("the project", |cx| ws.read_with(cx, |w, _| w.project().is_some()));
     rig
+}
+
+/// The Logcat panel asks `adb devices` when it first renders, which starts the machine's adb server: a process that
+/// outlives the test and holds the pipe of whoever runs it. Unless a test chose its own, `OPENIDEA_ADB` is a fake.
+fn stand_in_for_adb() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if std::env::var_os("OPENIDEA_ADB").is_some() {
+            return;
+        }
+        let dir = tempfile::Builder::new().prefix("no-adb-").tempdir_in(temp_dir()).unwrap().keep();
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/adb/fake-adb");
+        let adb = python_program(&script, &dir, "fake-adb");
+        // SAFETY: before the first window of the process opens and any adb lookup.
+        unsafe { std::env::set_var("OPENIDEA_ADB", adb) };
+    });
 }
 
 /// Runs git in `dir`, as a user would in a terminal next to the IDE, and returns its output; panics if it fails.
