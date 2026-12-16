@@ -25,9 +25,8 @@ fn dist(site: &Path, folder: &str, name: &str, files: &[&str]) {
     }
 }
 
-#[test]
-fn names_map_to_installed_distributions() {
-    let Some(base) = python3() else { return };
+fn venv_site() -> Option<(tempfile::TempDir, PathBuf, PathBuf)> {
+    let base = python3()?;
     let temp = tempfile::tempdir().unwrap();
     let venv = temp.path().join("venv");
     let made = Command::new(&base).args(["-I", "-m", "venv", "--without-pip"]).arg(&venv).status().unwrap();
@@ -38,6 +37,12 @@ fn names_map_to_installed_distributions() {
         .output()
         .unwrap();
     let site = PathBuf::from(String::from_utf8(site.stdout).unwrap().trim());
+    Some((temp, python, site))
+}
+
+#[test]
+fn names_map_to_installed_distributions() {
+    let Some((_temp, python, site)) = venv_site() else { return };
     dist(&site, "Requests-2.0.dist-info", "Requests", &["requests/__init__.py"]);
     dist(&site, "PyYAML-6.dist-info", "PyYAML", &["yaml/__init__.py", "PyYAML-6.dist-info/METADATA"]);
     dist(&site, "google_x-1.dist-info", "google-x", &["google/shared/__init__.py", "google/x.py"]);
@@ -55,6 +60,8 @@ fn names_map_to_installed_distributions() {
         "yaml",
         "onefile",
         "missing",
+        "winreg",
+        "msvcrt",
         "localmod",
         "cv2.imread",
         "cv2.imshow",
@@ -70,7 +77,7 @@ fn names_map_to_installed_distributions() {
     let found = import_metadata(&python, &names, &CancellationToken::new()).unwrap();
     let mut stdlib = found.stdlib.clone();
     stdlib.sort();
-    assert_eq!(stdlib, ["json", "os.path"]);
+    assert_eq!(stdlib, ["json", "msvcrt", "os.path", "winreg"]);
     let dists = |module: &str| found.distributions.get(module).cloned();
     let owned = |names: &[&str]| Some(names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>());
     assert_eq!(dists("requests"), owned(&["Requests"]));
@@ -97,4 +104,62 @@ fn names_map_to_installed_distributions() {
     let cancel = CancellationToken::new();
     cancel.cancel();
     assert!(import_metadata(&python, &names, &cancel).is_err());
+}
+
+fn write(site: &Path, file: &str, text: &str) {
+    std::fs::write(site.join(file), text).unwrap();
+}
+
+#[test]
+fn a_module_is_what_a_distribution_ships_even_without_its_file() {
+    let Some((_temp, python, site)) = venv_site() else { return };
+    // An editable install and pywin32 name the module in top_level.txt only.
+    dist(&site, "foo-1.dist-info", "foo", &["__editable__.foo-1.pth"]);
+    write(&site, "foo-1.dist-info/top_level.txt", "foo\n");
+    write(&site, "foo-1.dist-info/direct_url.json", "{\"url\": \"file:///src/foo\"}");
+    dist(&site, "pywin32-1.dist-info", "pywin32", &["win32/win32api.pyd"]);
+    write(&site, "pywin32-1.dist-info/top_level.txt", "win32api\n");
+    // A name whose files are data, not a module.
+    dist(&site, "data-1.dist-info", "datadist", &["data/readme.txt"]);
+    write(&site, "data-1.dist-info/top_level.txt", "data\n");
+    // Several distributions share a package; the deepest shipped module tells them apart.
+    dist(&site, "bt-1.dist-info", "backports.tarfile", &["backports/__init__.py", "backports/tarfile/__init__.py"]);
+    dist(&site, "bz-1.dist-info", "backports.zoneinfo", &["backports/__init__.py", "backports/zoneinfo/__init__.py"]);
+    dist(&site, "af-1.dist-info", "apache-airflow", &["airflow/__init__.py", "airflow/providers/__init__.py"]);
+    dist(&site, "ag-1.dist-info", "apache-airflow-providers-google", &["airflow/providers/google/__init__.py"]);
+    // Conda records the build machine's path in direct_url.json.
+    dist(&site, "cp-1.dist-info", "condapkg", &["condamod.py"]);
+    write(&site, "cp-1.dist-info/direct_url.json", "{\"url\": \"file:///build/condapkg\"}");
+    write(&site, "cp-1.dist-info/INSTALLER", "conda\n");
+    dist(&site, "pp-1.dist-info", "pippkg", &["pipmod.py"]);
+    write(&site, "pp-1.dist-info/direct_url.json", "{\"url\": \"file:///src/pippkg\"}");
+    write(&site, "pp-1.dist-info/INSTALLER", "pip\n");
+    let names: Vec<String> = [
+        "foo.core.X",
+        "win32api.GetTickCount",
+        "data.x",
+        "backports.zoneinfo.ZoneInfo",
+        "backports.other.X",
+        "airflow.providers.google.x",
+        "airflow.DAG",
+        "condamod",
+        "pipmod",
+    ]
+    .map(String::from)
+    .to_vec();
+    let found = import_metadata(&python, &names, &CancellationToken::new()).unwrap();
+    let dists = |module: &str| found.distributions.get(module).cloned();
+    let owned = |names: &[&str]| Some(names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>());
+    assert_eq!((found.module("foo.core.X"), dists("foo")), ("foo", owned(&["foo"])));
+    assert_eq!(found.direct.get("foo").map(String::as_str), Some("file:///src/foo"));
+    assert_eq!((found.module("win32api.GetTickCount"), dists("win32api")), ("win32api", owned(&["pywin32"])));
+    assert_eq!(dists("data"), None);
+    assert_eq!(found.module("backports.zoneinfo.ZoneInfo"), "backports.zoneinfo");
+    assert_eq!(dists("backports.zoneinfo"), owned(&["backports.zoneinfo"]));
+    assert_eq!(found.module("backports.other.X"), "backports");
+    assert_eq!(dists("backports"), owned(&["backports.tarfile", "backports.zoneinfo"]));
+    assert_eq!(found.module("airflow.providers.google.x"), "airflow.providers.google");
+    assert_eq!(dists("airflow.providers.google"), owned(&["apache-airflow-providers-google"]));
+    assert_eq!((found.module("airflow.DAG"), dists("airflow")), ("airflow", owned(&["apache-airflow"])));
+    assert!(found.direct.contains_key("pippkg") && !found.direct.contains_key("condapkg"));
 }

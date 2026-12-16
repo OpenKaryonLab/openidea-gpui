@@ -582,8 +582,14 @@ fn scanned_imports(
             let known = beside.lock().get(d).cloned();
             known.unwrap_or_else(|| {
                 // A package imports its siblings by their package name, not by the bare module name.
-                let names =
-                    if d.join("__init__.py").is_file() { Locals::default() } else { local_names(&[d.to_path_buf()]) };
+                // Folders above it without an `__init__.py` are import roots too (`backend/` of a Django project).
+                let dirs: Vec<PathBuf> = d
+                    .ancestors()
+                    .take_while(|a| a.starts_with(folder))
+                    .filter(|a| !a.join("__init__.py").is_file())
+                    .map(Path::to_path_buf)
+                    .collect();
+                let names = local_names(&dirs);
                 beside.lock().insert(d.to_path_buf(), names.clone());
                 names
             })
@@ -973,7 +979,8 @@ mod tests {
         std::fs::write(&path, original).unwrap();
         std::fs::write(root.join("base.txt"), "numpy>=1  # core\n").unwrap();
         let app = "import os\nimport requests\nimport helper\nimport flask\nimport numpy\nfrom google import protobuf\n\
-                   import vanished\nfrom . import sibling\nfrom google.cloud import storage\n\ndef f():\n    import yaml\n";
+                   import vanished\nfrom . import sibling\nfrom google.cloud import storage\n\
+                   from google.genai import types, errors\nfrom google import genai\n\ndef f():\n    import yaml\n";
         std::fs::write(root.join("app.py"), app).unwrap();
         std::fs::write(root.join("helper.py"), "import json\n").unwrap();
         std::fs::write(root.join("pkg/__init__.py"), "import pkgdep\n").unwrap();
@@ -982,6 +989,16 @@ mod tests {
         std::fs::write(root.join("alembic/env.py"), "from alembic import context\n").unwrap();
         std::fs::write(root.join("scripts/run.py"), "import util\nimport localmod\n").unwrap();
         std::fs::write(root.join("scripts/util.py"), "").unwrap();
+        // Source roots below the requirements file: a Django project and a test folder without packages.
+        std::fs::create_dir_all(root.join("backend/config")).unwrap();
+        std::fs::create_dir_all(root.join("backend/shop")).unwrap();
+        std::fs::create_dir_all(root.join("suite/unit")).unwrap();
+        std::fs::write(root.join("backend/manage.py"), "").unwrap();
+        std::fs::write(root.join("backend/config/__init__.py"), "").unwrap();
+        std::fs::write(root.join("backend/config/urls.py"), "from shop import views\nimport nowhere\n").unwrap();
+        std::fs::write(root.join("backend/shop/__init__.py"), "").unwrap();
+        std::fs::write(root.join("suite/helpers.py"), "").unwrap();
+        std::fs::write(root.join("suite/unit/test_a.py"), "import helpers\n").unwrap();
         std::fs::write(root.join("sub/requirements.txt"), "x\n").unwrap();
         std::fs::write(root.join("sub/own.py"), "import belongs_to_sub\n").unwrap();
         let host = Host::new(HostConfig { local_data_dir: base_dir.join("local"), ..HostConfig::for_test(&base_dir) });
@@ -1004,7 +1021,10 @@ mod tests {
         assert!(!found.pins_hashes && found.scanned >= 5);
         assert_eq!(found.choices[0].candidates, ["google-x", "google-y"]);
         assert_eq!(found.choices[0].declared_in.as_deref(), Some("requirements-dev.txt"));
-        assert_eq!(found.unresolved, ["celery", "google.cloud.storage", "pkgdep", "vanished"]);
+        assert_eq!(
+            found.unresolved,
+            ["celery", "google.cloud.storage", "google.genai", "nowhere", "pkgdep", "vanished"]
+        );
         assert_eq!(found.preconditions.len(), 1);
 
         let packages = ["Alembic", "PyYAML", "Requests", "google-x"].map(String::from).to_vec();

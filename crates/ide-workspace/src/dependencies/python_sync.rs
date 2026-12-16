@@ -241,6 +241,11 @@ pub fn classify(
             }),
         }
     }
+    let unresolved = found.unresolved.clone();
+    found.unresolved.retain(|n| {
+        let parts: Vec<&str> = n.split('.').collect();
+        !(1..parts.len()).any(|k| unresolved.contains(&parts[..k].join(".")))
+    });
     found.additions = additions.into_values().collect();
     found.manual = manual.into_values().collect();
     found
@@ -414,6 +419,16 @@ mod tests {
         assert_eq!(found.manual.len(), 1);
         assert_eq!(found.manual[0].package, "Local_Dist");
         assert_eq!(found.unresolved, ["missing"]);
+    }
+
+    #[test]
+    fn an_unresolved_module_is_one_row_with_its_prefix() {
+        let imports: Vec<String> =
+            ["google.cloud.bigquery", "google.genai", "google.genai.errors", "google.genai.types"]
+                .map(String::from)
+                .to_vec();
+        let found = classify(&imports, &dists(&[]), &set(&[]), &set(&[]));
+        assert_eq!(found.unresolved, ["google.cloud.bigquery", "google.genai"]);
     }
 
     #[test]

@@ -919,7 +919,8 @@ if not stdlib:
     import sysconfig
     stdlib.update(sys.builtin_module_names)
     lib = sysconfig.get_paths()["stdlib"]
-    for base in (lib, os.path.join(lib, "lib-dynload")):
+    stdlib.update(("winreg", "msvcrt", "winsound", "_winapi", "fcntl", "termios", "pwd", "grp", "resource", "readline", "curses"))
+    for base in (lib, os.path.join(lib, "lib-dynload"), os.path.join(sys.base_prefix, "DLLs")):
         try:
             entries = os.listdir(base)
         except OSError:
@@ -931,6 +932,7 @@ from importlib import metadata
 found = {}
 objects = {}
 mods = {}
+bare = {}
 def add(top, dist):
     if top and dist:
         found.setdefault(top, {}).setdefault(norm(dist), dist)
@@ -967,6 +969,8 @@ for d in found_dists:
         objects.setdefault(norm(name), d)
         mods.setdefault(norm(name), modules(files) if files else None)
         tops = [t.split("/")[0] for t in (d.read_text("top_level.txt") or "").split()]
+        firsts = set(f.parts[0].split(".")[0] for f in files if f.parts)
+        bare.setdefault(norm(name), set(t for t in tops if t not in firsts))
         if not tops:
             for f in files:
                 parts = f.parts
@@ -979,18 +983,15 @@ for d in found_dists:
         continue
 def ships(dist, module):
     known = mods.get(norm(dist))
-    return known is None or module in known
+    return known is None or module in known or module in bare.get(norm(dist), ())
 def resolve(name):
     parts = name.split(".")
     cands = found.get(parts[0], {})
-    regular = [v for v in cands.values() if ships(v, parts[0])]
-    if regular:
-        return parts[0], sorted(regular)
-    for n in range(2, len(parts) + 1):
-        module = ".".join(parts[:n])
-        hit = [v for v in cands.values() if ships(v, module)]
+    shipped = lambda n: sorted(v for v in cands.values() if ships(v, ".".join(parts[:n])))
+    for n in range(len(parts), 0, -1):
+        hit = shipped(n)
         if hit:
-            return module, sorted(hit)
+            return ".".join(parts[:min(m for m in range(1, n + 1) if shipped(m) == hit)]), hit
     return ".".join(parts[:3 if cands else 1]), []
 out = {"stdlib": [], "modules": {}, "dists": {}, "direct": {}}
 for n in names:
@@ -1005,7 +1006,7 @@ for dists in out["dists"].values():
     for dist in dists:
         try:
             raw = objects[norm(dist)].read_text("direct_url.json")
-            if raw:
+            if raw and (objects[norm(dist)].read_text("INSTALLER") or "").strip() != "conda":
                 out["direct"][dist] = json.loads(raw).get("url", "")
         except Exception:
             pass
