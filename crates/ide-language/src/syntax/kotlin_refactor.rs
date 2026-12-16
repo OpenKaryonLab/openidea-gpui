@@ -135,7 +135,7 @@ pub struct KotlinIntroduce {
     pub member_indent: String,
 }
 
-fn kotlin(lang: &LanguageId) -> bool {
+pub(super) fn kotlin(lang: &LanguageId) -> bool {
     matches!(lang.as_str(), "kotlin")
 }
 
@@ -168,7 +168,7 @@ pub(super) fn is_type(kind: &str) -> bool {
 
 /// The parameters of a `function_value_parameters` node: each `parameter`, the modifiers before
 /// it and the default value after it.
-fn parameters(list: Node, text: &str) -> Vec<KotlinParam> {
+pub(super) fn parameters(list: Node, text: &str) -> Vec<KotlinParam> {
     let mut out: Vec<KotlinParam> = Vec::new();
     let mut prefix_from: Option<usize> = None;
     let mut after_param = false;

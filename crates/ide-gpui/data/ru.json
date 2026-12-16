@@ -233,6 +233,7 @@
   "No": "Нет",
   "No portable settings in this profile.": "В этом профиле нет переносимых настроек.",
   "No public stable release was found.": "Нет опубликованных стабильных версий.",
+  "No usages of {name} found": "Использований {name} не найдено",
   "Number of colors": "Количество цветов",
   "Open": "Открыть",
   "Open Android Module in Android Studio": "Открыть модуль Android в Android Studio",
@@ -241,6 +242,7 @@
   "Open Folder": "Открыть папку",
   "Open Heap Snapshot": "Открыть снимок кучи",
   "Open Module in Xcode": "Открыть модуль в Xcode",
+  "Open Next Review": "Открыть следующее для проверки",
   "Open Profiler Snapshot": "Открыть снимок профилировщика",
   "Open Project": "Открыть проект",
   "Open in New Window": "Открыть в новом окне",
@@ -309,8 +311,10 @@
   "Reopen Closed Tab": "Вернуть закрытую вкладку",
   "Reopen in Container": "Открыть в контейнере",
   "Replace": "Заменить",
+  "Replace Deprecated Usages": "Заменить устаревшие вызовы",
   "Replace Structurally": "Структурная замена",
   "Replace in Files": "Заменить в файлах",
+  "Replace {old} with {new}": "Заменить {old} на {new}",
   "Repository URL": "Адрес репозитория",
   "Rerun Automatically": "Перезапускать автоматически",
   "Reset": "Сбросить",
@@ -428,6 +432,7 @@
   "Templates": "Шаблоны",
   "Terminal": "Терминал",
   "Test": "Тест",
+  "The language server did not report every usage": "Языковой сервер сообщил не обо всех использованиях",
   "Theme": "Тема",
   "This project": "Для проекта",
   "Toggle Breakpoint": "Переключить точку останова",
@@ -476,5 +481,7 @@
   "Zoom IDE In": "Увеличить масштаб IDE",
   "Zoom IDE Out": "Уменьшить масштаб IDE",
   "{count} file with unsaved changes": "Файлов с изменениями — {count}",
-  "{count} files with unsaved changes": "Файлов с изменениями — {count}"
+  "{count} files with unsaved changes": "Файлов с изменениями — {count}",
+  "{n} usages are in library sources and cannot be changed": "Использований в исходниках библиотек, которые нельзя изменить: {n}",
+  "{n} usages need a review: they are not checked and stay as they are": "Требуют проверки: {n}. Они не отмечены и останутся без изменений"
 }

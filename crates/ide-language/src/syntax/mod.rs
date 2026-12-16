@@ -11,6 +11,7 @@ mod inheritance;
 mod java_to_kotlin;
 mod kotlin_actual;
 mod kotlin_refactor;
+mod kotlin_replace;
 mod kotlin_ts;
 pub(crate) mod lines;
 mod literals;
@@ -49,6 +50,9 @@ pub use kotlin_refactor::{
 pub use kotlin_ts::{
     KotlinHandler, KotlinUnit, TsClient, TsDeclared, TsItemKind, TsItemState, TsPlanItem, insertion_text,
     kotlin_ts_client, plan_insertion,
+};
+pub use kotlin_replace::{
+    DeprecatedKind, KotlinDeprecated, KotlinReplacement, ReceiverKind, ReplaceOutcome, ReplaceParam,
 };
 pub use lines::{shift_pos, shift_range};
 pub use literals::{Literal, LiteralKind, SpellingKind, SpellingRegion};

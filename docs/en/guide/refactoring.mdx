@@ -30,6 +30,7 @@ The **Refactor** menu has IntelliJ IDEA's refactorings with their usual shortcut
 | **Inline…**              | `⌥⌘N` | `Ctrl+Alt+N`    | Language server                                        |
 | **Move…**                | `F6`  | `F6`            | Language server (symbols); the IDE (files and folders) |
 | **Safe Delete…**         | `⌘⌦`  | `Alt+Delete`    | The IDE, using the server's references                 |
+| **Replace Deprecated Usages…** | — | —             | Kotlin: the server's references                        |
 | **Pull Members Up…**     | —     | —               | Java; PHP with Phoxite                                 |
 | **Push Members Down…**   | —     | —               | Java; PHP with Phoxite                                 |
 
@@ -104,6 +105,12 @@ In Kotlin, **Refactor › Extract Superclass…** works on the class at the care
 In Java, **Change Signature…** (`⌘F6`) on a method opens a dialog to change its visibility, return type and name, and to add, remove and reorder its parameters. A new parameter needs a default value, which is passed at every existing call; **Delegate via overloading method** keeps the old signature as an overload that calls the new one. The preview line shows the resulting declaration. **Refactor** updates the method, its overrides and all calls in one step; **Preview** lists the changes first. In other languages it appears when the server offers a signature rewrite as a code action.
 
 In Kotlin, the same dialog has no delegate option: the third column holds each parameter's default value, and a new parameter needs one, so existing calls keep compiling without it. Calls are updated with named arguments where a skipped parameter makes that necessary, and a trailing lambda stays outside the parentheses. Calls are found with the Kotlin language server; without it, they are found by name in the project's Kotlin files and the dialog asks to confirm first.
+
+## Replace Deprecated Usages
+
+In Kotlin, **Replace Deprecated Usages…** (**Code** menu, or **Refactor** in the editor's context menu) with the caret on a declaration marked `@Deprecated(…, ReplaceWith(…))`, or on a call of it, migrates the calls to the replacement. The usages are the language server's references of that exact declaration, project wide, so an overload with the same name and the text of a string stay as they are. The preview lists one row per usage with the lines before and after; uncheck the ones to keep and press **Replace**. Parameters in the expression take the argument texts (named arguments in any order, omitted literal defaults filled in), `this` takes the receiver, and parentheses are added where the new text lands as an operand or a receiver. The imports of the `ReplaceWith` are added, and the old import is removed when nothing else in the file uses the name.
+
+A usage that cannot be migrated without guessing is left unchecked with the reason, and **Open Next Review** closes the preview and opens the next one of them: an argument that would be evaluated twice, dropped or in another order, a callable reference, a spread argument, an infix call, explicit type arguments, an assignment to a property, a Java file, an expression that is not written out as a plain string, a replacement that depends on names the receiver would provide, or a name the file declares itself. The whole replacement is one undo step.
 
 ## Undo
 
