@@ -2447,6 +2447,137 @@ fn undoing_an_edit_brings_back_the_line_breaks_it_removed() {
 }
 
 #[test]
+fn undoing_a_saved_deletion_brings_back_the_line_breaks_it_removed() {
+    let f = fixture();
+    let path = f.root.join("undo-saved.csv");
+    fs::write(&path, EXCEL_CSV).unwrap();
+    let info = f.docs.open(&path).unwrap();
+    let record = "1,\"first\nsecond\"\n";
+    let at = info.text.find(record).unwrap() as u32;
+    let v = f.docs.edit(info.id, 0, change(at, at + record.len() as u32, "")).unwrap();
+    f.docs.save(info.id).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "id,note\r\n2,plain\r\n");
+    let v = f.docs.edit(info.id, v, change(at, at, record)).unwrap();
+    f.docs.save(info.id).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), EXCEL_CSV);
+
+    let v = f.docs.edit(info.id, v, change(at, at + record.len() as u32, "")).unwrap();
+    f.docs.save(info.id).unwrap();
+    let v = f.docs.edit(info.id, v, change(at, at, record)).unwrap();
+    let v = f.docs.edit(info.id, v, change(at, at + 1, "7")).unwrap();
+    f.docs.edit(info.id, v, change(at, at + 1, "1")).unwrap();
+    f.docs.save(info.id).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), EXCEL_CSV);
+}
+
+#[test]
+fn an_edit_after_a_saved_deletion_and_its_undo_leaves_the_line_breaks() {
+    let f = fixture();
+    let path = f.root.join("undo-saved-edit.csv");
+    fs::write(&path, EXCEL_CSV).unwrap();
+    let info = f.docs.open(&path).unwrap();
+    let record = "1,\"first\nsecond\"\n";
+    let at = info.text.find(record).unwrap() as u32;
+    let v = f.docs.edit(info.id, 0, change(at, at + record.len() as u32, "")).unwrap();
+    f.docs.save(info.id).unwrap();
+    let v = f.docs.edit(info.id, v, change(at, at, record)).unwrap();
+    let end = f.docs.snapshot(info.id).unwrap().text.len() as u32;
+    f.docs.edit(info.id, v, change(end - 6, end - 5, "9")).unwrap();
+    f.docs.save(info.id).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "id,note\r\n1,\"first\nsecond\"\r\n2,9lain\r\n");
+}
+
+#[test]
+fn undoing_everything_after_two_saves_brings_back_the_line_breaks() {
+    let f = fixture();
+    let path = f.root.join("undo-two-saves.csv");
+    fs::write(&path, EXCEL_CSV).unwrap();
+    let info = f.docs.open(&path).unwrap();
+    let record = "1,\"first\nsecond\"\n";
+    let at = info.text.find(record).unwrap() as u32;
+    let v = f.docs.edit(info.id, 0, change(at, at + record.len() as u32, "")).unwrap();
+    f.docs.save(info.id).unwrap();
+    let end = f.docs.snapshot(info.id).unwrap().text.len() as u32;
+    let v = f.docs.edit(info.id, v, change(end, end, "3,x\n")).unwrap();
+    f.docs.save(info.id).unwrap();
+    let v = f.docs.edit(info.id, v, change(end, end + 4, "")).unwrap();
+    f.docs.edit(info.id, v, change(at, at, record)).unwrap();
+    f.docs.save(info.id).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), EXCEL_CSV);
+}
+
+const RECORD: &str = "1,\"first\nsecond\"\n";
+
+/// Opens EXCEL_CSV, deletes its first record and saves; returns the document and the record's offset.
+fn deleted_and_saved(f: &Fixture, name: &str) -> (PathBuf, DocId, u32, u32) {
+    let path = f.root.join(name);
+    fs::write(&path, EXCEL_CSV).unwrap();
+    let info = f.docs.open(&path).unwrap();
+    let at = info.text.find(RECORD).unwrap() as u32;
+    let v = f.docs.edit(info.id, 0, change(at, at + RECORD.len() as u32, "")).unwrap();
+    f.docs.save(info.id).unwrap();
+    (path, info.id, at, v)
+}
+
+#[test]
+fn a_chain_of_saves_and_undos_brings_back_the_original_bytes() {
+    let f = fixture();
+    let (path, id, at, v) = deleted_and_saved(&f, "chain.csv");
+    let v = f.docs.edit(id, v, change(at, at, "8,p\n")).unwrap();
+    f.docs.save(id).unwrap();
+    let v = f.docs.edit(id, v, change(at + 4, at + 4, "9,q\n")).unwrap();
+    f.docs.save(id).unwrap();
+    f.docs.edit(id, v, change(at, at + 8, RECORD)).unwrap();
+    f.docs.save(id).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), EXCEL_CSV);
+}
+
+#[test]
+fn lines_typed_after_a_saved_deletion_end_with_the_dominant_ending() {
+    let f = fixture();
+    let (path, id, at, v) = deleted_and_saved(&f, "typed.csv");
+    let v = f.docs.edit(id, v, change(at, at, "8,p\n")).unwrap();
+    f.docs.edit(id, v, change(at + 4, at + 4, "9,q\n")).unwrap();
+    f.docs.save(id).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "id,note\r\n8,p\r\n9,q\r\n2,plain\r\n");
+}
+
+#[test]
+fn a_reread_of_the_same_bytes_keeps_the_line_breaks_an_undo_needs() {
+    let f = fixture();
+    let (path, id, at, _) = deleted_and_saved(&f, "reread.csv");
+    f.docs.discard_and_reload(id).unwrap();
+    let v = f.docs.snapshot(id).unwrap().version;
+    f.docs.edit(id, v, change(at, at, RECORD)).unwrap();
+    f.docs.save(id).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), EXCEL_CSV);
+}
+
+#[test]
+fn choosing_the_shown_line_ending_forgets_the_breaks_an_undo_needs() {
+    let f = fixture();
+    let (path, id, at, v) = deleted_and_saved(&f, "chosen-after.csv");
+    f.docs.set_line_ending(id, LineEnding::CrLf).unwrap();
+    assert!(!f.docs.snapshot(id).unwrap().dirty);
+    f.docs.edit(id, v, change(at, at, RECORD)).unwrap();
+    f.docs.save(id).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), EXCEL_CSV.replace("first\n", "first\r\n"));
+}
+
+#[test]
+fn a_line_typed_over_a_saved_deleted_line_does_not_take_its_ending() {
+    let f = fixture();
+    let path = f.root.join("over.txt");
+    fs::write(&path, "a\r\nb\nc\r\nd\r\n").unwrap();
+    let info = f.docs.open(&path).unwrap();
+    let v = f.docs.edit(info.id, 0, change(2, 4, "")).unwrap();
+    f.docs.save(info.id).unwrap();
+    f.docs.edit(info.id, v, change(2, 2, "new\n")).unwrap();
+    f.docs.save(info.id).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "a\r\nnew\r\nc\r\nd\r\n");
+}
+
+#[test]
 fn a_reloaded_file_keeps_its_new_line_breaks() {
     let f = fixture();
     let path = f.root.join("reload.csv");
