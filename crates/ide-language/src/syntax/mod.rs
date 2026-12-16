@@ -10,6 +10,7 @@ mod highlight;
 mod inheritance;
 mod java_to_kotlin;
 mod kotlin_refactor;
+mod kotlin_replace;
 pub(crate) mod lines;
 mod literals;
 mod outline;
@@ -42,6 +43,9 @@ pub use kotlin_refactor::{
     KotlinArg, KotlinCall, KotlinClass, KotlinEdits, KotlinFunction, KotlinIntroduce, KotlinMember, KotlinParam,
     NewParam, kotlin_call_edits, kotlin_extract_interface, kotlin_extract_superclass, kotlin_introduce_parameter,
     kotlin_introduce_property, kotlin_literal_type,
+};
+pub use kotlin_replace::{
+    DeprecatedKind, KotlinDeprecated, KotlinReplacement, ReceiverKind, ReplaceOutcome, ReplaceParam,
 };
 pub use lines::{shift_pos, shift_range};
 pub use literals::{Literal, LiteralKind, SpellingKind, SpellingRegion};

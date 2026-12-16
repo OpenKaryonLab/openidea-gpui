@@ -135,20 +135,20 @@ pub struct KotlinIntroduce {
     pub member_indent: String,
 }
 
-fn kotlin(lang: &LanguageId) -> bool {
+pub(super) fn kotlin(lang: &LanguageId) -> bool {
     matches!(lang.as_str(), "kotlin")
 }
 
-fn text_of<'a>(n: Node, text: &'a str) -> &'a str {
+pub(super) fn text_of<'a>(n: Node, text: &'a str) -> &'a str {
     &text[n.byte_range()]
 }
 
-fn named_children(n: Node) -> Vec<Node> {
+pub(super) fn named_children(n: Node) -> Vec<Node> {
     let mut c = n.walk();
     n.named_children(&mut c).collect()
 }
 
-fn child_kind<'t>(n: Node<'t>, kind: &str) -> Option<Node<'t>> {
+pub(super) fn child_kind<'t>(n: Node<'t>, kind: &str) -> Option<Node<'t>> {
     named_children(n).into_iter().find(|c| c.kind() == kind)
 }
 
@@ -162,13 +162,13 @@ fn innermost<'t>(tree: &'t Tree, at: usize, kind: &str) -> Option<Node<'t>> {
     }
 }
 
-fn is_type(kind: &str) -> bool {
+pub(super) fn is_type(kind: &str) -> bool {
     matches!(kind, "user_type" | "nullable_type" | "function_type" | "parenthesized_type" | "non_nullable_type")
 }
 
 /// The parameters of a `function_value_parameters` node: each `parameter`, the modifiers before
 /// it and the default value after it.
-fn parameters(list: Node, text: &str) -> Vec<KotlinParam> {
+pub(super) fn parameters(list: Node, text: &str) -> Vec<KotlinParam> {
     let mut out: Vec<KotlinParam> = Vec::new();
     let mut prefix_from: Option<usize> = None;
     let mut after_param = false;

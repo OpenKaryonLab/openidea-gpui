@@ -23,18 +23,18 @@ const BY_NAME: &str = "kotlin-calls-by-name";
 /// Kotlin files a search by name reads at most.
 const NAME_SCAN_LIMIT: usize = 2000;
 
-fn pos_of(text: &str, byte: usize) -> Pos {
+pub(crate) fn pos_of(text: &str, byte: usize) -> Pos {
     let byte = byte.min(text.len());
     let line_start = text[..byte].rfind('\n').map_or(0, |i| i + 1);
     let line = text[..line_start].matches('\n').count() as u32;
     Pos::new(line, text[line_start..byte].encode_utf16().count() as u32)
 }
 
-fn range_of(text: &str, r: &std::ops::Range<usize>) -> Range {
+pub(crate) fn range_of(text: &str, r: &std::ops::Range<usize>) -> Range {
     Range { start: pos_of(text, r.start), end: pos_of(text, r.end) }
 }
 
-fn text_edits(text: &str, edits: Vec<(std::ops::Range<usize>, String)>) -> Vec<TextEdit> {
+pub(crate) fn text_edits(text: &str, edits: Vec<(std::ops::Range<usize>, String)>) -> Vec<TextEdit> {
     edits.into_iter().map(|(r, new_text)| TextEdit { range: range_of(text, &r), new_text }).collect()
 }
 
@@ -46,7 +46,7 @@ fn fatal(message: impl Into<String>) -> ServerRefactored {
     ServerRefactored { problems: vec![problem(ProblemSeverity::Fatal, message)], edit: None, confirmation: None }
 }
 
-fn overlaps(edits: &[(std::ops::Range<usize>, String)]) -> bool {
+pub(crate) fn overlaps(edits: &[(std::ops::Range<usize>, String)]) -> bool {
     let mut sorted: Vec<_> = edits.iter().map(|(r, _)| r.clone()).collect();
     sorted.sort_by_key(|r| (r.start, r.end));
     sorted.windows(2).any(|w| w[0].end > w[1].start || (w[0] == w[1] && w[0].is_empty()))
@@ -105,9 +105,9 @@ fn suggested_name(expression: &str) -> String {
 }
 
 /// A Kotlin file the refactoring reads: its text and the version an open editor has.
-struct Source {
-    text: Arc<DocText>,
-    version: Option<i32>,
+pub(crate) struct Source {
+    pub(crate) text: Arc<DocText>,
+    pub(crate) version: Option<i32>,
 }
 
 impl LspManager {
@@ -115,7 +115,7 @@ impl LspManager {
         self.snapshot(doc).ok().filter(|s| s.language.as_str() == "kotlin")
     }
 
-    fn kotlin_source(&self, path: &Path) -> Option<Source> {
+    pub(crate) fn kotlin_source(&self, path: &Path) -> Option<Source> {
         let open = self.open_kotlin();
         if let Some((text, version)) = open.get(path) {
             return Some(Source { text: text.clone(), version: Some(*version) });

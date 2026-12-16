@@ -945,6 +945,7 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action("Generate\u{2026}", crate::lsp::GenerateCode),
                 MenuItem::separator(),
                 MenuItem::action("Convert Java File to Kotlin File", crate::lsp::ConvertJavaToKotlin),
+                MenuItem::action("Replace Deprecated Usages\u{2026}", crate::kotlin_replace::ReplaceDeprecatedUsages),
                 MenuItem::separator(),
                 MenuItem::action("Comment with Line Comment", CommentLine),
                 MenuItem::action("Comment with Block Comment", CommentBlock),

@@ -5184,6 +5184,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &crate::gototest::CreateTest, window, cx| {
                 crate::gototest::run(this, true, window, cx)
             }))
+            .on_action(cx.listener(|this, _: &crate::kotlin_replace::ReplaceDeprecatedUsages, window, cx| {
+                crate::kotlin_replace::run(this, window, cx)
+            }))
             .on_action(cx.listener(|this, _: &ReopenClosedTab, window, cx| {
                 this.editors.update(cx, |a, cx| a.reopen_closed(window, cx))
             }))

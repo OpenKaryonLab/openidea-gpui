@@ -124,6 +124,23 @@ pub fn with_rust_items(mut v: Vec<Entry>) -> Vec<Entry> {
     v
 }
 
+/// A Kotlin file's Refactor menu also has Replace Deprecated Usages, after Change Signature.
+pub fn with_kotlin_items(mut v: Vec<Entry>) -> Vec<Entry> {
+    if let Some(Entry::Sub(_, items)) = v.iter_mut().find(|e| e.label() == Some("Refactor")) {
+        let at =
+            items.iter().position(|e| e.label() == Some("Change Signature\u{2026}")).map_or(items.len(), |i| i + 1);
+        items.insert(
+            at,
+            Entry::Item(
+                "Replace Deprecated Usages\u{2026}".into(),
+                Box::new(crate::kotlin_replace::ReplaceDeprecatedUsages),
+                false,
+            ),
+        );
+    }
+    v
+}
+
 /// Run '<name>' and Debug '<name>' for what Run Context Configuration runs here, before Split Right.
 pub fn with_run_items(mut v: Vec<Entry>, name: &str) -> Vec<Entry> {
     let at = v.iter().position(|e| e.label() == Some("Split Right")).unwrap_or(v.len());
@@ -281,6 +298,9 @@ pub fn menu_view(view: &DocView, window: &Window, cx: &mut Context<DocView>) -> 
             ));
             if view.language == "rust" {
                 list = with_rust_items(list);
+            }
+            if view.language == "kotlin" {
+                list = with_kotlin_items(list);
             }
             if let Some(target) = view.context_target(cx) {
                 list = with_run_items(list, &crate::targets::label(&target));

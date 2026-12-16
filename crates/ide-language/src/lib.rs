@@ -28,6 +28,7 @@ pub use syntax::{
     VueComponentImport, VueRefAccess, VueRefElement, WebReference, WebReferenceKind, merge_impl_traits, merge_kinds,
     merge_visibility, set_external_syntax, shift_pos, shift_range,
 };
+pub use syntax::{DeprecatedKind, KotlinDeprecated, KotlinReplacement, ReceiverKind, ReplaceOutcome, ReplaceParam};
 pub use syntax::{
     JavaToKotlin, KotlinArg, KotlinCall, KotlinClass, KotlinEdits, KotlinFunction, KotlinIntroduce, KotlinMember,
     KotlinParam, NewParam, kotlin_call_edits, kotlin_extract_interface, kotlin_extract_superclass,

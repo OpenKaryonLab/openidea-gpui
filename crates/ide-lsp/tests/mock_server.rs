@@ -9846,3 +9846,97 @@ async fn a_server_is_sent_the_documents_it_registers_a_selector_for() {
     assert!(!fw.docs.lock().contains_key(&uri_of(&unrelated)));
     h.mgr.shutdown_all().await;
 }
+
+fn replaced(text: &str, edit: &WorkspaceEdit, file: &str) -> String {
+    let starts: Vec<usize> = std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).collect();
+    let offset = |p: Pos| starts[p.line as usize] + p.col as usize;
+    let mut edits: Vec<ide_core::TextEdit> = edit
+        .files
+        .iter()
+        .find_map(|f| match f {
+            FileEdit::Edit { path, edits, .. } if path.0.ends_with(file) => Some(edits.clone()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    edits.sort_by_key(|e| std::cmp::Reverse((e.range.start.line, e.range.start.col)));
+    let mut out = text.to_owned();
+    for e in edits {
+        out.replace_range(offset(e.range.start)..offset(e.range.end), &e.new_text);
+    }
+    out
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replace_deprecated_usages_come_from_the_references_of_the_declaration() {
+    let h = harness_for("kotlin", "kt", &[("kotlin-lsp", incremental_caps())], &[]);
+    let old = "package lib\n\n@Deprecated(\"use fresh\", ReplaceWith(\"fresh(b = b, a = a)\", \"lib.fresh\"))\nfun old(a: Int, b: Int) = a - b\n\nfun old(name: String) = name\n\nfun fresh(a: Int, b: Int) = a - b\n";
+    let one = "package app\n\nimport lib.old\n\nfun one() {\n    val s = \"old(1, 2)\"\n    old(b = 2, a = 1)\n    old(\"x\")\n}\n";
+    let two = "package app\n\nimport lib.old\n\nfun two(x: Int) = old(x, 3) + 1\n";
+    let (doc, _) = h.open("Old.kt", old);
+    let (one_path, two_path) = (h.root.join("One.kt"), h.root.join("Two.kt"));
+    std::fs::write(&one_path, one).unwrap();
+    std::fs::write(&two_path, two).unwrap();
+    h.wait_status("kotlin-lsp", ServerStatus::Ready).await;
+    let at = |text: &str, needle: &str| {
+        let i = text.find(needle).unwrap();
+        let line = text[..i].matches('\n').count() as u32;
+        Pos::new(line, (i - text[..i].rfind('\n').map_or(0, |n| n + 1)) as u32)
+    };
+    let location = |path: &Path, text: &str, needle: &str, len: u32| {
+        let s = at(text, needle);
+        json!({ "uri": uri_of(path), "range": {
+            "start": { "line": s.line, "character": s.col },
+            "end": { "line": s.line, "character": s.col + len } } })
+    };
+    // The server reports the import, a call that is not at the old name, and the two calls; the unrelated
+    // overload `old("x")` and the string are not among them.
+    h.launcher.state("kotlin-lsp").respond(
+        "textDocument/references",
+        json!([
+            location(&one_path, one, "old\n", 3),
+            location(&one_path, one, "val s", 3),
+            location(&one_path, one, "old(b = 2", 3),
+            location(&two_path, two, "old(x", 3),
+        ]),
+    );
+
+    let scan = h.mgr.kotlin_replace_scan(doc, at(old, "old(a"), &CancellationToken::new()).await.unwrap();
+    assert_eq!((scan.name.as_str(), scan.imports.as_slice()), ("old", ["lib.fresh".to_owned()].as_slice()));
+    assert_eq!(scan.usages.len(), 3, "{:?}", scan.usages);
+    let news: Vec<&str> = scan.usages.iter().map(|u| u.new.as_str()).collect();
+    assert_eq!(news, ["", "fresh(b = 2, a = 1)", "fresh(b = 3, a = x)"]);
+    assert!(scan.usages[0].review.as_deref().unwrap().starts_with("Not resolved"));
+    assert!(scan.usages[1..].iter().all(|u| u.review.is_none()));
+    assert_eq!(scan.usages[1].after.trim(), "fresh(b = 2, a = 1)");
+
+    let checked: Vec<_> = scan.usages.iter().filter(|u| u.review.is_none()).cloned().collect();
+    let edit = h.mgr.kotlin_replace_edit(&scan.name, &scan.imports, &checked).unwrap();
+    assert_eq!(
+        replaced(one, &edit, "One.kt"),
+        "package app\n\nimport lib.fresh\nimport lib.old\n\nfun one() {\n    val s = \"old(1, 2)\"\n    fresh(b = 2, a = 1)\n    old(\"x\")\n}\n"
+    );
+    assert_eq!(
+        replaced(two, &edit, "Two.kt"),
+        "package app\n\nimport lib.fresh\n\nfun two(x: Int) = fresh(b = 3, a = x) + 1\n"
+    );
+
+    std::fs::write(&two_path, "package app\n").unwrap();
+    let stale = h.mgr.kotlin_replace_edit(&scan.name, &scan.imports, &checked).unwrap_err();
+    assert_eq!(stale.kind, ide_core::error::ErrorKind::OutOfSync);
+    h.mgr.shutdown_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replace_deprecated_usages_need_a_running_server_and_a_deprecated_declaration() {
+    let h = harness_for("kotlin", "kt", &[("kotlin-lsp", incremental_caps())], &[]);
+    let (doc, path) = h.open("Plain.kt", "fun plain() {}\n");
+    h.wait_status("kotlin-lsp", ServerStatus::Ready).await;
+    h.launcher.state("kotlin-lsp").respond(
+        "textDocument/definition",
+        json!([{ "uri": uri_of(&path), "range": {
+            "start": { "line": 0, "character": 4 }, "end": { "line": 0, "character": 9 } } }]),
+    );
+    let err = h.mgr.kotlin_replace_scan(doc, Pos::new(0, 5), &CancellationToken::new()).await.unwrap_err();
+    assert!(err.message.contains("no @Deprecated"), "{}", err.message);
+    h.mgr.shutdown_all().await;
+}

@@ -588,6 +588,11 @@ pub fn keymap_actions() -> Vec<KeymapAction> {
         a::<RefactorInline>("Refactor", "refactor.inline", "Inline\u{2026}"),
         a::<RefactorSignature>("Refactor", "refactor.changeSignature", "Change Signature\u{2026}"),
         a::<RefactorSafeDelete>("Refactor", "refactor.safeDelete", "Safe Delete\u{2026}"),
+        a::<crate::kotlin_replace::ReplaceDeprecatedUsages>(
+            "Refactor",
+            "refactor.replaceDeprecatedUsages",
+            "Replace Deprecated Usages\u{2026}",
+        ),
         a::<crate::viewopts::IncreaseFontSize>("View", "editor.increaseFontSize", "Increase Font Size"),
         a::<crate::viewopts::DecreaseFontSize>("View", "editor.decreaseFontSize", "Decrease Font Size"),
         a::<crate::viewopts::ZoomIdeIn>("View", "view.zoomIn", "Zoom IDE In"),
