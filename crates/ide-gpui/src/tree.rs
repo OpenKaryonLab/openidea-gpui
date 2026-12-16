@@ -1961,6 +1961,15 @@ impl Tree {
         (name && !matches!(stem, "__init__" | "__main__" | "conftest")).then_some(true)
     }
 
+    /// The conversion actions act on a single selected item the menu would offer that conversion for.
+    fn convert_action(&mut self, to_package: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let [path] = self.selection().as_slice()
+            && self.python_conversion(path) == Some(to_package)
+        {
+            self.convert_python(path.clone(), window, cx);
+        }
+    }
+
     /// Converts a Python module to a package or back: asks the host what it would do, shows that, and moves the file
     /// as one step that Undo takes back like a rename.
     fn convert_python(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {

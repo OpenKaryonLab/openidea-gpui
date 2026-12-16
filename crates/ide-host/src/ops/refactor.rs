@@ -338,6 +338,7 @@ pub async fn refactor_undo_file_move(host: &Host, window: &str, id: u32) -> IdeR
         let outcome = p.moves.undo(&p.documents, id)?;
         // The moves made to take them back (`from` is where the refactoring put the file).
         record_moves(&p, &pairs(&outcome.moves));
+        FolderCleanup { remove_after: outcome.removed_folders.clone(), ..Default::default() }.finish();
         Ok(outcome)
     })
     .await?;

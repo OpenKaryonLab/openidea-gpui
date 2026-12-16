@@ -19,6 +19,9 @@ pub struct UndoOutcome {
     pub moves: Vec<FileMove>,
     /// Edited files changed since the refactoring, so their edits were kept.
     pub conflicts: Vec<ide_core::IpcPath>,
+    /// Folders a conversion created that undo removed.
+    #[serde(skip)]
+    pub removed_folders: Vec<PathBuf>,
 }
 
 struct EditedFile {
@@ -256,7 +259,8 @@ impl FileMoves {
             return Err(e);
         }
         record.remove_on_undo.iter().for_each(|d| remove_emptied(d));
-        let mut outcome = UndoOutcome { moves: back.clone(), conflicts: Vec::new() };
+        let mut outcome =
+            UndoOutcome { moves: back.clone(), removed_folders: record.remove_on_undo.clone(), ..Default::default() };
         for f in &record.edited {
             let path = moved_path(&f.path, &back);
             match read_text(documents, &path) {
