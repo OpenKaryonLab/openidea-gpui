@@ -961,4 +961,16 @@ fn library_files_open_read_only_and_a_linked_workspace_package_stays_editable(cx
     std::fs::write(rig.project.join("package.json"), manifest(r#""lib":"1.0.0","late":"1.0.0","@mono/a":"*""#))
         .unwrap();
     rig.until("the installed library's tab to turn read-only", |r| view(r, &late) == Some(LOCKED));
+
+    // A manifest that does not parse says nothing about the dependencies: the tab stays locked.
+    std::fs::write(rig.project.join("package.json"), "<<<<<<< HEAD\n{\"dependencies\":{}}\n=======\n").unwrap();
+    for _ in 0..60 {
+        rig.cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(view(&rig, &late), Some(LOCKED));
+
+    // And editable again once it is no longer one.
+    std::fs::write(rig.project.join("package.json"), manifest(r#""lib":"1.0.0","@mono/a":"*""#)).unwrap();
+    rig.until("the removed library's tab to turn editable", |r| view(r, &late) == Some(EDITABLE));
 }
