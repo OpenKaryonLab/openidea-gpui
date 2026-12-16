@@ -587,6 +587,8 @@ pub fn keymap_actions() -> Vec<KeymapAction> {
         a::<RefactorParameter>("Refactor", "refactor.extractParameter", "Introduce Parameter\u{2026}"),
         a::<RefactorInline>("Refactor", "refactor.inline", "Inline\u{2026}"),
         a::<RefactorSignature>("Refactor", "refactor.changeSignature", "Change Signature\u{2026}"),
+        a::<crate::lsp::RefactorInterface>("Refactor", "refactor.extractInterface", "Extract Interface\u{2026}"),
+        a::<crate::lsp::RefactorSuperclass>("Refactor", "refactor.extractSuperclass", "Extract Superclass\u{2026}"),
         a::<RefactorSafeDelete>("Refactor", "refactor.safeDelete", "Safe Delete\u{2026}"),
         a::<crate::viewopts::IncreaseFontSize>("View", "editor.increaseFontSize", "Increase Font Size"),
         a::<crate::viewopts::DecreaseFontSize>("View", "editor.decreaseFontSize", "Decrease Font Size"),

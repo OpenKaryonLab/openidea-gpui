@@ -23,6 +23,8 @@ pub struct ParamRow {
     pub name: Entity<InputState>,
     pub default: Entity<InputState>,
     pub original: i32,
+    pub up: FocusHandle,
+    pub down: FocusHandle,
 }
 
 pub struct SignatureCard {
@@ -93,6 +95,8 @@ impl SignatureCard {
                 name: input(&p.name, window, cx),
                 default: input(&p.default_value, window, cx),
                 original: p.original_index,
+                up: cx.focus_handle(),
+                down: cx.focus_handle(),
             })
             .collect();
         Self {
@@ -308,10 +312,17 @@ impl DocView {
         );
     }
 
-    fn move_param(&mut self, i: usize, up: bool, cx: &mut Context<Self>) {
-        if self.sig.as_mut().is_some_and(|c| !c.busy && c.move_param(i, up)) {
-            cx.notify();
+    /// Moves row `i` and keeps the keyboard focus on that parameter's arrow, so the key can be pressed again.
+    fn move_param(&mut self, i: usize, up: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(c) = self.sig.as_mut().filter(|c| !c.busy) else { return };
+        if !c.move_param(i, up) {
+            return;
         }
+        let j = if up { i - 1 } else { i + 1 };
+        let row = &c.params[j];
+        let (same, other, more) = if up { (&row.up, &row.down, j > 0) } else { (&row.down, &row.up, j + 1 < c.params.len()) };
+        window.focus(if more { same } else { other }, cx);
+        cx.notify();
     }
 
     fn card_failed(&mut self, text: String, cx: &mut Context<Self>) {
@@ -610,8 +621,8 @@ impl DocView {
         if let Some(c) = self.sig.as_ref() {
             let count = c.params.len();
             let rows = c.params.iter().enumerate().map(|(i, r)| {
-                let up = cx.listener(move |this, _: &ClickEvent, _, cx| this.move_param(i, true, cx));
-                let down = cx.listener(move |this, _: &ClickEvent, _, cx| this.move_param(i, false, cx));
+                let up = cx.listener(move |this, _: &ClickEvent, window, cx| this.move_param(i, true, window, cx));
+                let down = cx.listener(move |this, _: &ClickEvent, window, cx| this.move_param(i, false, window, cx));
                 div()
                     .flex()
                     .flex_row()
@@ -620,20 +631,17 @@ impl DocView {
                     .child(div().w(px(130.)).child(Input::new(&r.kind)))
                     .child(div().w(px(130.)).child(Input::new(&r.name)))
                     .child(div().w(px(110.)).child(Input::new(&r.default)))
-                    .child(
-                        row_button(("sig-up", i), format!("sig-up-{i}"), "arrow-up", "Move Up", i > 0, cx).on_click(up),
-                    )
-                    .child(
-                        row_button(
-                            ("sig-down", i),
-                            format!("sig-down-{i}"),
-                            "arrow-down",
-                            "Move Down",
-                            i + 1 < count,
-                            cx,
-                        )
-                        .on_click(down),
-                    )
+                    .child(row_button(("sig-up", i), format!("sig-up-{i}"), "arrow-up", "Move Up", i > 0, &r.up, up, cx))
+                    .child(row_button(
+                        ("sig-down", i),
+                        format!("sig-down-{i}"),
+                        "arrow-down",
+                        "Move Down",
+                        i + 1 < count,
+                        &r.down,
+                        down,
+                        cx,
+                    ))
                     .child(div().debug_selector(move || format!("sig-remove-{i}")).child(
                         Button::new(("sig-remove", i)).small().label("\u{d7}").on_click(cx.listener(
                             move |this, _, _, cx| {
@@ -676,6 +684,8 @@ impl DocView {
                                         name: input("", window, cx),
                                         default: input("", window, cx),
                                         original: -1,
+                                        up: cx.focus_handle(),
+                                        down: cx.focus_handle(),
                                     });
                                 }
                                 cx.notify();
@@ -784,29 +794,29 @@ impl DocView {
     }
 }
 
-/// A small icon button of a card row, with its tooltip; dimmed and inert when `enabled` is false.
+/// A small icon button of a card row, with its tooltip: a tab stop with a focus ring that Enter and Space press;
+/// dimmed and inert when `enabled` is false.
+#[allow(clippy::too_many_arguments)]
 fn row_button(
     id: (&'static str, usize),
     selector: String,
     icon: &'static str,
     tip: &'static str,
     enabled: bool,
+    focus: &FocusHandle,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     cx: &App,
-) -> Stateful<Div> {
-    let p = theme::palette(cx);
-    div()
-        .id(id)
-        .debug_selector(move || selector.clone())
-        .size(px(22.))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(metrics::control_radius())
-        .tooltip(theme::tooltip(tip.to_owned()))
-        .when(enabled, |b| b.cursor_pointer().hover(|d| d.bg(p.toolbar_hover)))
-        .when(!enabled, |b| b.opacity(0.4))
-        .child(crate::icons::icon(icon, metrics::ICON, cx))
+) -> Div {
+    div().debug_selector(move || selector.clone()).flex_none().child(
+        Button::new(id)
+            .ghost()
+            .small()
+            .disabled(!enabled)
+            .tooltip(tip)
+            .track_focus(focus)
+            .child(crate::icons::icon(icon, metrics::ICON, cx))
+            .on_click(on_click),
+    )
 }
 
 #[cfg(test)]

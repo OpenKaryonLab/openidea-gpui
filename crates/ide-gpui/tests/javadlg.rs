@@ -158,6 +158,54 @@ fn the_kotlin_signature_card_reorders_parameters_and_shows_the_declaration(cx: &
 }
 
 #[gpui_kit::test]
+fn the_reorder_arrows_work_from_the_keyboard_and_keep_the_focus(cx: &mut TestAppContext) {
+    let (mut rig, view) = view(cx);
+    let param = |name: &str, index| SignatureParameter {
+        type_name: "Int".into(),
+        name: name.into(),
+        default_value: String::new(),
+        original_index: index,
+    };
+    let info = MethodSignature {
+        method_identifier: "kotlin".into(),
+        modifier: String::new(),
+        return_type: "Int".into(),
+        method_name: "total".into(),
+        parameters: vec![param("a", 0), param("b", 1), param("c", 2)],
+        exceptions: Vec::new(),
+    };
+    rig.cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.sig = Some(SignatureCard::new(info, 0, window, cx));
+            cx.notify();
+        })
+    });
+    rig.cx.update(|window, _| window.refresh());
+    rig.cx.run_until_parked();
+    let focused = |rig: &mut Rig, row: usize, down: bool| {
+        let handle = view.read_with(&rig.cx, |v, _| {
+            let r = &v.sig.as_ref().unwrap().params[row];
+            if down { r.down.clone() } else { r.up.clone() }
+        });
+        rig.cx.update(|window, _| handle.is_focused(window))
+    };
+    let preview = |rig: &mut Rig| view.read_with(&rig.cx, |v, cx| v.sig.as_ref().unwrap().preview(cx));
+    let last_default = view.read_with(&rig.cx, |v, cx| v.sig.as_ref().unwrap().params[2].default.focus_handle(cx));
+    rig.cx.update(|window, cx| window.focus(&last_default, cx));
+    rig.cx.simulate_keystrokes("tab");
+    assert!(focused(&mut rig, 2, false), "Tab from the last row's default value reaches its Move Up arrow");
+    rig.cx.simulate_keystrokes("enter");
+    assert_eq!(preview(&mut rig), "fun total(a: Int, c: Int, b: Int): Int");
+    assert!(focused(&mut rig, 1, false), "the focus follows the parameter");
+    rig.cx.simulate_keystrokes("space");
+    assert_eq!(preview(&mut rig), "fun total(c: Int, a: Int, b: Int): Int");
+    assert!(focused(&mut rig, 0, true), "at the top the focus moves to the other arrow");
+    rig.cx.simulate_keystrokes("enter");
+    assert_eq!(preview(&mut rig), "fun total(a: Int, c: Int, b: Int): Int");
+    assert!(focused(&mut rig, 1, true));
+}
+
+#[gpui_kit::test]
 fn the_introduce_card_says_why_an_expression_cannot_move(cx: &mut TestAppContext) {
     let (mut rig, view) = view(cx);
     let info = KotlinIntroduceInfo {
