@@ -998,6 +998,7 @@ fn a_python_module_converts_to_a_package_after_the_prompt_and_undo_restores_the_
         "from ..models import Task\nfrom .. import cli\nimport os\n"
     );
 
+    rig.until("the package selected, which is when Undo is armed", |r| r.selection() == ["job"]);
     rig.focus_tree();
     rig.cx.dispatch_action(gpui_kit::base::input::Undo);
     rig.until("the module back", |_| {
