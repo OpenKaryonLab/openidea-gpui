@@ -73,6 +73,8 @@ fn a_task_streams_asks_for_approval_reports_a_denial_and_survives_a_reopened_win
     let AgentRig { rig, panel, .. } = a;
     let common::Rig { dir: _dir, ws: closed, cx: _closed } = rig;
     drop((closed, panel));
+    // The old workspace is released, and its project closed, before the project opens again.
+    cx.run_until_parked();
     let (handle, ws) = cx.update(|cx| {
         gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| Workspace::new(Some(project), window, cx))
@@ -1184,6 +1186,8 @@ fn interrupted_tasks_are_reported_resumed_and_dismissed(cx: &mut TestAppContext)
     let AgentRig { rig, panel, .. } = a;
     let common::Rig { dir: _dir, ws: closed, cx: _closed } = rig;
     drop((closed, panel));
+    // The old workspace is released, and its project closed, before the project opens again.
+    cx.run_until_parked();
     let (handle, ws) = cx.update(|cx| {
         gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| Workspace::new(Some(project), window, cx))
