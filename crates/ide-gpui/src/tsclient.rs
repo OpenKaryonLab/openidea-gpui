@@ -206,8 +206,7 @@ fn open_preview(view: Entity<DocView>, at: Pos, preview: KotlinTsPreview, window
                 let place = destination.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 view.update(cx, |this, cx| {
                     this.say(Level::Info, format!("Added the TypeScript client for {route} to {place}"), cx)
-                })
-                .ok();
+                });
                 Ok::<(), String>(())
             })
         }) as Box<dyn Fn(Vec<usize>, &mut Window, &mut App) -> Task<Result<(), String>>>

@@ -83,7 +83,10 @@ pub enum DeclKind {
         note: Option<String>,
     },
     /// The JSON values; `renamed` when an entry has another JSON name than its constant name.
-    Enum { values: Vec<String>, renamed: bool },
+    Enum {
+        values: Vec<String>,
+        renamed: bool,
+    },
     /// A declaration that cannot be typed, and what it is.
     Unsupported(String),
 }
@@ -654,15 +657,8 @@ fn nested_names(class: Node, text: &str, out: &mut Vec<String>) {
 }
 
 /// Jackson annotations that change the JSON in ways the interface does not follow.
-const JACKSON_UNSUPPORTED: &[&str] = &[
-    "JsonNaming",
-    "JsonValue",
-    "JsonUnwrapped",
-    "JsonAnyGetter",
-    "JsonSerialize",
-    "JsonTypeInfo",
-    "JsonRawValue",
-];
+const JACKSON_UNSUPPORTED: &[&str] =
+    &["JsonNaming", "JsonValue", "JsonUnwrapped", "JsonAnyGetter", "JsonSerialize", "JsonTypeInfo", "JsonRawValue"];
 
 /// The words of a node's modifiers that are no annotations.
 fn modifier_words<'a>(decl: Node, text: &'a str) -> Vec<&'a str> {
@@ -697,7 +693,9 @@ fn read_decl(class: Node, text: &str) -> Option<KotlinDecl> {
     let ignores = annotations(&named(class), text);
     if ignores.iter().any(|a| {
         a.name == "JsonIgnoreProperties"
-            && a.args.iter().any(|(n, _)| !matches!(n.as_deref(), Some("ignoreUnknown" | "allowGetters" | "allowSetters")))
+            && a.args
+                .iter()
+                .any(|(n, _)| !matches!(n.as_deref(), Some("ignoreUnknown" | "allowGetters" | "allowSetters")))
     }) {
         return unsupported("a class with @JsonIgnoreProperties naming properties, which changes its JSON");
     }
@@ -732,9 +730,14 @@ fn read_decl(class: Node, text: &str) -> Option<KotlinDecl> {
                     .collect::<Option<Vec<(String, String)>>>()
             })
             .unwrap_or_default();
-        let Some(pairs) = values else { return unsupported("an enum with a @JsonProperty name that is not a string literal") };
+        let Some(pairs) = values else {
+            return unsupported("an enum with a @JsonProperty name that is not a string literal");
+        };
         let renamed = pairs.iter().any(|(json, id)| json != id);
-        return Some(KotlinDecl { name, kind: DeclKind::Enum { values: pairs.into_iter().map(|p| p.0).collect(), renamed } });
+        return Some(KotlinDecl {
+            name,
+            kind: DeclKind::Enum { values: pairs.into_iter().map(|p| p.0).collect(), renamed },
+        });
     }
     let params = first_of(class, "primary_constructor").and_then(|p| first_of(p, "class_parameters"));
     let mut props = Vec::new();
@@ -1019,7 +1022,8 @@ impl Generator<'_> {
     fn base(&mut self, ty: &KotlinType, from: &KotlinUnit, place: &str) -> String {
         let (package, name) = simple_name(&ty.name);
         // A class of the project (imported, or of the same package) hides a built-in of the same name.
-        let hidden_name = package.is_empty() && (TEMPORAL.contains(&name) || matches!(name, "BigDecimal" | "BigInteger"));
+        let hidden_name =
+            package.is_empty() && (TEMPORAL.contains(&name) || matches!(name, "BigDecimal" | "BigInteger"));
         let imported_elsewhere = from.imports.iter().any(|i| {
             let (qualifier, last) = simple_name(&i.path);
             !i.star && i.alias.is_none() && last == name && !JAVA_PACKAGES.contains(&qualifier)
@@ -1515,7 +1519,9 @@ fn declared_in(node: Node, text: &str, out: &mut Vec<TsDeclared>) {
             while let Some(n) = stack.pop() {
                 for child in named(n) {
                     match child.kind() {
-                        "identifier" if matches!(n.kind(), "import_clause" | "namespace_import" | "import_require_clause") => {
+                        "identifier"
+                            if matches!(n.kind(), "import_clause" | "namespace_import" | "import_require_clause") =>
+                        {
                             out.push(TsDeclared {
                                 name: text[child.byte_range()].to_owned(),
                                 text: String::new(),
@@ -1533,7 +1539,9 @@ fn declared_in(node: Node, text: &str, out: &mut Vec<TsDeclared>) {
                                 });
                             }
                         }
-                        "import_clause" | "named_imports" | "namespace_import" | "import_require_clause" => stack.push(child),
+                        "import_clause" | "named_imports" | "namespace_import" | "import_require_clause" => {
+                            stack.push(child)
+                        }
                         _ => {}
                     }
                 }
@@ -2028,7 +2036,11 @@ class ItemController {
     fn several_positional_paths_and_constant_names_are_refused_or_flagged() {
         let err = handler(&kt("@GetMapping(\"/a\", \"/b\") fun f() {}"), "fun f").unwrap_err();
         assert!(err.contains("several paths"), "{err}");
-        for param in ["@RequestHeader(HttpHeaders.AUTHORIZATION) auth: String", "@RequestParam(Params.PAGE) p: Int", "@PathVariable(IDS.X) id: Int"] {
+        for param in [
+            "@RequestHeader(HttpHeaders.AUTHORIZATION) auth: String",
+            "@RequestParam(Params.PAGE) p: Int",
+            "@PathVariable(IDS.X) id: Int",
+        ] {
             let h = handler(&kt(&format!("@GetMapping(\"/x/{{id}}\") fun f({param}) {{}}")), "fun f").unwrap();
             assert!(h.problems.iter().any(|p| p.contains("not a string literal")), "{param}: {:?}", h.problems);
         }
@@ -2057,7 +2069,9 @@ class ItemController {
 
     #[test]
     fn kotlin_defaults_make_parameters_optional_and_odd_parameters_are_flagged() {
-        let h = handler(&kt("@GetMapping(\"/x\") fun f(@RequestParam page: Int = 0, @RequestParam q: String) {}"), "fun f").unwrap();
+        let h =
+            handler(&kt("@GetMapping(\"/x\") fun f(@RequestParam page: Int = 0, @RequestParam q: String) {}"), "fun f")
+                .unwrap();
         let kinds: Vec<_> = h.params.iter().map(|p| p.kind.clone()).collect();
         assert_eq!(
             kinds,
@@ -2066,7 +2080,8 @@ class ItemController {
                 ParamKind::Query { name: "q".into(), optional: false }
             ]
         );
-        let h = handler(&kt("@GetMapping(\"/x/{id}\") fun f(@PathVariable(required = false) id: Long?) {}"), "fun f").unwrap();
+        let h = handler(&kt("@GetMapping(\"/x/{id}\") fun f(@PathVariable(required = false) id: Long?) {}"), "fun f")
+            .unwrap();
         assert!(h.problems.iter().any(|p| p.contains("cannot be nullable")), "{:?}", h.problems);
         let h = handler(&kt("@PostMapping(\"/x\") fun f(e: HttpEntity<NewItem>) {}"), "fun f").unwrap();
         assert!(h.problems.iter().any(|p| p.contains("HttpEntity")), "{:?}", h.problems);
@@ -2078,7 +2093,8 @@ class ItemController {
 
     #[test]
     fn a_non_string_header_fits_the_transport() {
-        let c = client_of(&kt("@GetMapping(\"/x\") fun f(@RequestHeader(\"X-User-Id\") userId: Long) {}"), "package b\n");
+        let c =
+            client_of(&kt("@GetMapping(\"/x\") fun f(@RequestHeader(\"X-User-Id\") userId: Long) {}"), "package b\n");
         assert!(c.function.contains("headers: { \"X-User-Id\": userId }"), "{}", c.function);
         assert!(c.transport.contains("headers?: Record<string, string | number | boolean"), "{}", c.transport);
     }
@@ -2103,11 +2119,16 @@ class ItemController {
 
     #[test]
     fn nested_classes_inherited_properties_and_json_changes_are_flagged() {
-        let ret = |ty: &str| format!("package a\nimport b.*\n@RestController\nclass C {{\n @GetMapping(\"/p\") fun f(): {ty} = x()\n}}\n");
+        let ret = |ty: &str| {
+            format!(
+                "package a\nimport b.*\n@RestController\nclass C {{\n @GetMapping(\"/p\") fun f(): {ty} = x()\n}}\n"
+            )
+        };
         let nested = "package b\ndata class Order(val item: Item) {\n data class Item(val sku: String)\n}\ndata class Item(val id: Long)\n";
         let c = client_of(&ret("Order"), nested);
         assert!(c.problems.iter().any(|p| p.contains("declared inside a class")), "{:?}", c.problems);
-        let inherited = "package b\nopen class Audited { val createdAt: Long = 0 }\ndata class Order(val id: Long) : Audited()\n";
+        let inherited =
+            "package b\nopen class Audited { val createdAt: Long = 0 }\ndata class Order(val id: Long) : Audited()\n";
         let c = client_of(&ret("Order"), inherited);
         assert!(c.problems.iter().any(|p| p.contains("superclass")), "{:?}", c.problems);
         let naming = "package b\n@JsonNaming(PropertyNamingStrategies.SnakeCaseStrategy::class)\ndata class Order(val fooBar: Int)\n";
@@ -2126,7 +2147,11 @@ class ItemController {
 
     #[test]
     fn second_round_findings_are_flagged_or_typed_right() {
-        let ret = |ty: &str| format!("package a\nimport b.*\n@RestController\nclass C {{\n @GetMapping(\"/p\") fun f(): {ty} = x()\n}}\n");
+        let ret = |ty: &str| {
+            format!(
+                "package a\nimport b.*\n@RestController\nclass C {{\n @GetMapping(\"/p\") fun f(): {ty} = x()\n}}\n"
+            )
+        };
         // A renamed enum is right in a body or response, wrong in a query, path or header.
         let renamed = "package b\nenum class Status { @JsonProperty(\"open\") OPEN }\n";
         let q = kt("@GetMapping(\"/x\") fun f(@RequestParam status: Status) {}");
@@ -2157,7 +2182,10 @@ class ItemController {
     fn a_reexported_transport_is_no_declaration() {
         let c = client_with(ORDERS, "fun addItem", &[MODEL]);
         let s = Syntax::new();
-        let plan = plan_insertion(&c, &s.typescript_declared("export type { Transport } from \"./transport\";\n", false).unwrap());
+        let plan = plan_insertion(
+            &c,
+            &s.typescript_declared("export type { Transport } from \"./transport\";\n", false).unwrap(),
+        );
         assert!(matches!(&plan[0].state, TsItemState::Conflict(m) if m.contains("re-exported")), "{:?}", plan[0].state);
     }
 

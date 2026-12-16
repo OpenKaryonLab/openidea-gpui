@@ -57,7 +57,6 @@ async fn open(base: &Path) -> (Arc<Host>, PathBuf, PathBuf) {
     let root = base.join("shop");
     let controller = write(&root, "src/main/kotlin/shop/web/OrderController.kt", CONTROLLER);
     write(&root, "src/main/kotlin/shop/model/Models.kt", MODEL);
-    write(&root, "build/generated/Ignored.kt", "package shop.model\ndata class NewItem(val other: Int)\n");
     let host = Arc::new(Host::new(common::host_config(&base.join("app"))));
     host.trust.decide(&root, true, false).unwrap();
     host.open_project(WINDOW, &root).unwrap();
@@ -167,9 +166,8 @@ async fn a_file_without_a_final_newline_gets_a_blank_line_and_a_client_with_prob
     let file = write(&root, "src/api/orders.ts", "export const base = \"/api\";");
 
     let at = Pos::new(line_of(CONTROLLER, "fun addItem"), 8);
-    let preview = ops::syntax::syntax_kotlin_ts_client(&host, WINDOW, controller.clone(), at, Some(file.clone()))
-        .await
-        .unwrap();
+    let preview =
+        ops::syntax::syntax_kotlin_ts_client(&host, WINDOW, controller.clone(), at, Some(file.clone())).await.unwrap();
     ops::doc::doc_open(&host, WINDOW, file.clone()).await.unwrap();
     let include: Vec<String> = preview.items.iter().map(|i| i.name.clone()).collect();
     let edit =
@@ -195,13 +193,18 @@ async fn a_destination_with_crlf_line_endings_keeps_them() {
     let file = write(&root, "src/api/orders.ts", "export const base = \"/api\";\r\nexport const v = 1;\r\n");
 
     let at = Pos::new(line_of(CONTROLLER, "fun addItem"), 8);
-    let preview = ops::syntax::syntax_kotlin_ts_client(&host, WINDOW, controller, at, Some(file.clone())).await.unwrap();
+    let preview =
+        ops::syntax::syntax_kotlin_ts_client(&host, WINDOW, controller, at, Some(file.clone())).await.unwrap();
     ops::doc::doc_open(&host, WINDOW, file.clone()).await.unwrap();
     let include: Vec<String> = preview.items.iter().map(|i| i.name.clone()).collect();
-    let edit = ops::syntax::syntax_kotlin_ts_insert(&host, WINDOW, preview.client, file.clone(), include).await.unwrap();
+    let edit =
+        ops::syntax::syntax_kotlin_ts_insert(&host, WINDOW, preview.client, file.clone(), include).await.unwrap();
     ops::lsp::apply_workspace_edit(&host, WINDOW, edit).await.unwrap();
     ops::doc::doc_save_all(&host, WINDOW).await.unwrap();
     let after = std::fs::read_to_string(&file).unwrap();
-    assert!(after.starts_with("export const base = \"/api\";\r\nexport const v = 1;\r\n\r\nexport interface Transport {"), "{after:?}");
+    assert!(
+        after.starts_with("export const base = \"/api\";\r\nexport const v = 1;\r\n\r\nexport interface Transport {"),
+        "{after:?}"
+    );
     assert!(!after.replace("\r\n", "").contains('\n'), "every line ending is CRLF: {after:?}");
 }
