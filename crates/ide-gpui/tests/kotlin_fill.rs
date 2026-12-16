@@ -174,7 +174,11 @@ fn the_context_menu_has_the_two_fills_in_a_kotlin_file_only(cx: &mut TestAppCont
     let kotlin = menu_rows(&mut rig, "a.kt", 2);
     assert!(other > 0, "the menu of the other file is drawn");
     let kotlin_items = 2 + 1 + 1 + 2;
-    assert_eq!(kotlin, other + kotlin_items, "the Kotlin items: fills, actuals, client, Detekt (Replace is in Refactor)");
+    assert_eq!(
+        kotlin,
+        other + kotlin_items,
+        "the Kotlin items: fills, actuals, client, Detekt (Replace is in Refactor)"
+    );
 }
 
 #[gpui_kit::test]
