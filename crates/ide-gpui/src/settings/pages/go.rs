@@ -44,7 +44,7 @@ pub(super) fn pages() -> Vec<PageSpec> {
                 "Inlay Hints",
                 vec![
                     Opt::toggle("languages.go.inlayHints.parameterNames", "Parameter names").hint(
-                        "add(left: 1, right: 2). Editor › Inlay Hints still decides whether hints are shown at all.",
+                        "For all hints below: Editor › Inlay Hints still decides whether hints are shown at all, and options given for gopls under Language Servers win over these switches. Here: add(left: 1, right: 2).",
                     ),
                     Opt::toggle("languages.go.inlayHints.assignVariableTypes", "Types of assigned variables")
                         .hint("x := f() shows the type of x."),

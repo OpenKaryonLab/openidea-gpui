@@ -151,8 +151,8 @@ fn hints_session(cx: &mut TestAppContext, settings: &str) -> Option<(common::Rig
     Some((rig, view))
 }
 
-/// The labels gopls sends for the whole file now, sorted.
-fn hint_labels(rig: &mut common::Rig, view: &Entity<DocView>) -> Vec<String> {
+/// The labels gopls sends for the whole file now, sorted; a failed request is an error.
+fn hint_labels(rig: &mut common::Rig, view: &Entity<DocView>) -> Result<Vec<String>, String> {
     let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
     let doc = view.read_with(&rig.cx, |v, _| v.doc);
     let answer = std::rc::Rc::new(std::cell::RefCell::new(None));
@@ -166,9 +166,35 @@ fn hint_labels(rig: &mut common::Rig, view: &Entity<DocView>) -> Vec<String> {
     });
     rig.until("an inlay hint answer", |_| answer.borrow().is_some());
     let got = answer.borrow_mut().take().unwrap();
-    let mut labels: Vec<String> = got.map(|h| h.into_iter().map(|h| h.label).collect()).unwrap_or_default();
+    let mut labels: Vec<String> = got.map_err(|e| format!("{e:?}"))?.into_iter().map(|h| h.label).collect();
+    labels.sort();
+    Ok(labels)
+}
+
+/// The labels the open view holds, sorted.
+fn view_labels(rig: &mut common::Rig, view: &Entity<DocView>) -> Vec<String> {
+    rig.cx.run_until_parked();
+    let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+    let mut labels: Vec<String> =
+        state.read_with(&rig.cx, |s, _| s.inlay_hints().iter().map(|h| h.label.to_string()).collect());
     labels.sort();
     labels
+}
+
+/// The open view holds `expected` without an edit or a reopen.
+fn view_shows(rig: &mut common::Rig, view: &Entity<DocView>, expected: &[&str]) {
+    let mut expected: Vec<String> = expected.iter().map(|l| l.to_string()).collect();
+    expected.sort();
+    let end = Instant::now() + Duration::from_secs(60);
+    loop {
+        rig.cx.executor().advance_clock(Duration::from_millis(500));
+        let got = view_labels(rig, view);
+        if got == expected {
+            return;
+        }
+        assert!(Instant::now() < end, "the view held {got:?}, wanted {expected:?}");
+        std::thread::sleep(Duration::from_millis(500));
+    }
 }
 
 /// Asks gopls until it answers `expected`; gopls loads the module first.
@@ -178,7 +204,7 @@ fn hints_become(rig: &mut common::Rig, view: &Entity<DocView>, expected: &[&str]
     let end = Instant::now() + Duration::from_secs(120);
     loop {
         let got = hint_labels(rig, view);
-        if got == expected {
+        if got.as_ref() == Ok(&expected) {
             return;
         }
         assert!(Instant::now() < end, "gopls hints stayed {got:?}, wanted {expected:?}");
@@ -229,4 +255,24 @@ fn gopls_hint_categories_are_the_same_after_a_restart_with_the_saved_settings(cx
     let toml = "[languages.go.inlayHints]\nrangeVariableTypes = false\nfunctionTypeParameters = true\n";
     let Some((mut rig, view)) = hints_session(cx, toml) else { return };
     hints_become(&mut rig, &view, &["= 8", "[int, string]"]);
+}
+
+#[gpui_kit::test]
+#[ignore = "needs OPENIDEA_GOPLS_BIN"]
+fn the_open_view_follows_a_hint_toggle_without_an_edit(cx: &mut TestAppContext) {
+    let toml = "[languages.go.inlayHints]\nrangeVariableTypes = true\n";
+    let Some((mut rig, view)) = hints_session(cx, toml) else { return };
+    view_shows(&mut rig, &view, &["= 8", "int", "string"]);
+    apply_go_hints(&mut rig, &[("rangeVariableTypes", false)]);
+    view_shows(&mut rig, &view, &["= 8"]);
+}
+
+#[gpui_kit::test]
+#[ignore = "needs OPENIDEA_GOPLS_BIN"]
+fn the_global_switch_hides_hints_gopls_still_sends(cx: &mut TestAppContext) {
+    let toml = "[editor]\ninlayHints = false\n\n[languages.go.inlayHints]\nrangeVariableTypes = true\n";
+    let Some((mut rig, view)) = hints_session(cx, toml) else { return };
+    hints_become(&mut rig, &view, &["= 8", "int", "string"]);
+    rig.cx.executor().advance_clock(Duration::from_secs(5));
+    assert!(view_labels(&mut rig, &view).is_empty());
 }

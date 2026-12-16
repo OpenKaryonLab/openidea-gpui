@@ -20,7 +20,7 @@ gopls 负责 `.go`、`go.mod` 和 `go.work` 文件。工作区从最近的 `go.w
 - **GOROOT**：gopls 以及 go run / test 运行配置使用的 Go SDK。选 **默认** 时使用 `PATH` 上的 `go`；如果项目通过 mise 或 asdf 固定了 Go 版本，则改用那个安装。
 - **项目 GOPATH**：留空时使用 `go env GOPATH`。
 - **使用 gofumpt 格式化**：重新格式化代码时，gopls 使用更严格的 [gofumpt](https://github.com/mvdan/gofumpt) 代替 gofmt（gopls 的 `gofumpt` 设置）。默认关闭。
-- **内嵌提示**：gopls 生成哪些提示：参数名、赋值变量和 range 变量的类型、推断的类型实参、结构体字段名、复合字面量类型、常量值（默认开启）和被忽略的错误。是否显示提示仍由 **设置 › 编辑器 › 内嵌提示** 决定。
+- **内嵌提示**：gopls 生成哪些提示：参数名、赋值变量和 range 变量的类型、推断的类型实参、结构体字段名、复合字面量类型、常量值（默认开启）和被忽略的错误。是否显示提示仍由 **设置 › 编辑器 › 内嵌提示** 决定；在 **设置 › 语言服务器** 中为 gopls 给出的选项优先于这些开关。
 
 GOROOT 列表会显示 IDE 找到的 SDK：`PATH` 上的 `go`、`/usr/local/go`、Homebrew 和 `/usr/lib/go` 的安装、`~/sdk` 下的 SDK（通过 `golang.org/dl` 安装）、Go 自己下载的工具链（`~/go/pkg/mod/golang.org/toolchain@…`），以及 mise 和 asdf 的安装。
 
