@@ -3453,6 +3453,38 @@ impl Workspace {
         self.tool_prompts.update(cx, |t, cx| t.notify(level, text, cx));
     }
 
+    /// Applies the re-read settings; while an appearance write runs, again once it has ended.
+    fn apply_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(all) = Backend::settings(cx) else { return };
+        if crate::locale::set(&all.appearance.locale) {
+            cx.set_menus(crate::menus::menus());
+        }
+        let setting = theme::Setting::from_settings(&all);
+        // Not while the windows show values still being stored: the files have the ones before
+        // (Restore Defaults right after a change), the next re-read the new ones.
+        if theme::storing() {
+            let stored = theme::stored();
+            cx.spawn_in(window, async move |this, cx| {
+                if stored.await.is_ok() {
+                    this.update_in(cx, |this, window, cx| this.apply_settings(window, cx)).ok();
+                }
+            })
+            .detach();
+        } else if setting != *cx.global::<theme::Setting>() {
+            let compact = setting.compact_mode != theme::compact();
+            theme::set_setting(setting, cx.window_appearance() == WindowAppearance::Dark, cx);
+            theme::apply_zoom(window);
+            if compact {
+                cx.set_menus(crate::menus::menus());
+                for view in self.editors.read(cx).tabs().to_vec() {
+                    let state = view.read(cx).state.clone();
+                    state.update(cx, |s, _| crate::hints::Hints::set_density(s));
+                }
+            }
+            cx.refresh_windows();
+        }
+    }
+
     fn on_backend(&mut self, event: &BackendEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             BackendEvent::Ide(IdeEvent::ProjectRootsChanged { .. }) => {
@@ -3465,27 +3497,7 @@ impl Workspace {
                 crate::settingsync::changed(&self.backend, cx);
                 cx.refresh_windows();
                 crate::settings::keymap::sync(cx);
-                if let Some(all) = Backend::settings(cx) {
-                    if crate::locale::set(&all.appearance.locale) {
-                        cx.set_menus(crate::menus::menus());
-                    }
-                    let setting = theme::Setting::from_settings(&all);
-                    // Not while the windows show values still being stored: the files have the ones before
-                    // (Restore Defaults right after a change), the next re-read the new ones.
-                    if !theme::storing() && setting != *cx.global::<theme::Setting>() {
-                        let compact = setting.compact_mode != theme::compact();
-                        theme::set_setting(setting, cx.window_appearance() == WindowAppearance::Dark, cx);
-                        theme::apply_zoom(window);
-                        if compact {
-                            cx.set_menus(crate::menus::menus());
-                            for view in self.editors.read(cx).tabs().to_vec() {
-                                let state = view.read(cx).state.clone();
-                                state.update(cx, |s, _| crate::hints::Hints::set_density(s));
-                            }
-                        }
-                        cx.refresh_windows();
-                    }
-                }
+                self.apply_settings(window, cx);
             }
             BackendEvent::Ide(IdeEvent::Askpass { id, prompt, kind, remember }) => {
                 let prompt =
