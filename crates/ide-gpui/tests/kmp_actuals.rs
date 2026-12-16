@@ -41,9 +41,13 @@ fn said(rig: &Rig, needle: &str) -> bool {
 }
 
 fn generate(rig: &mut Rig, view: &Entity<DocView>) {
+    generate_at(rig, view, 2);
+}
+
+fn generate_at(rig: &mut Rig, view: &Entity<DocView>, row: u32) {
     let state = view.read_with(&rig.cx, |v, _| v.state.clone());
     state.update_in(&mut rig.cx, |s, window, cx| {
-        s.set_cursor_position(Position::new(2, 0), window, cx);
+        s.set_cursor_position(Position::new(row, 0), window, cx);
         s.focus(window, cx);
     });
     rig.cx.dispatch_action(GenerateMissingActuals);
@@ -122,7 +126,16 @@ fn one_undo_in_the_expect_editor_takes_back_a_new_and_an_extended_file(cx: &mut 
         ],
     );
     rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
-    generate(&mut rig, &view);
+    // Text typed before stays undoable after Generate.
+    let typed = format!("// t\n{EXPECT}");
+    let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+    state.update_in(&mut rig.cx, |s, window, cx| {
+        s.focus(window, cx);
+        s.insert("// t\n".to_owned(), window, cx);
+    });
+    rig.cx.run_until_parked();
+    assert_eq!(view.read_with(&rig.cx, |v, cx| v.text(cx)), typed);
+    generate_at(&mut rig, &view, 3);
     wait_for(&mut rig, "the preview", |r| r.cx.debug_bounds("edit-preview-row-1").is_some());
     rig.cx.simulate_keystrokes("enter");
     let root = rig.project().canonicalize().unwrap().join("shared/src");
@@ -131,13 +144,18 @@ fn one_undo_in_the_expect_editor_takes_back_a_new_and_an_extended_file(cx: &mut 
     wait_for(&mut rig, "both files", |_| created.exists());
     let stub = "actual fun platform(): String = TODO(\"Not yet implemented\")\n";
     assert_eq!(std::fs::read_to_string(&extended).unwrap(), format!("{IOS}\n{stub}"));
-    wait_for(&mut rig, "the dialog to close", |r| r.cx.debug_bounds("edit-preview").is_none());
+    wait_for(&mut rig, "the closed dialog and the refactoring", |r| {
+        r.cx.debug_bounds("edit-preview").is_none() && view.read_with(&r.cx, |v, _| v.refactoring())
+    });
 
-    let state = view.read_with(&rig.cx, |v, _| v.state.clone());
-    state.update_in(&mut rig.cx, |s, window, cx| s.focus(window, cx));
-    rig.cx.simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-z" } else { "ctrl-z" });
+    let undo = if cfg!(target_os = "macos") { "cmd-z" } else { "ctrl-z" };
+    rig.cx.simulate_keystrokes(undo);
     wait_for(&mut rig, "the undo", |_| !created.exists());
     assert_eq!(std::fs::read_to_string(&extended).unwrap(), IOS);
+    wait_for(&mut rig, "the host undo to finish", |r| view.read_with(&r.cx, |v, _| !v.refactoring()));
+    assert_eq!(view.read_with(&rig.cx, |v, cx| v.text(cx)), typed, "the typing is kept");
+    rig.cx.simulate_keystrokes(undo);
+    wait_for(&mut rig, "the typing undone", |r| view.read_with(&r.cx, |v, cx| v.text(cx)) == EXPECT);
 }
 
 /// The Gradle sync of the project as it would be cached: `:shared` with a JVM and a `desktop` target.
