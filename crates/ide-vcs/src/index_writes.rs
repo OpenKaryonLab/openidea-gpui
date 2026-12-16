@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::SystemTime;
 
 #[derive(PartialEq, Eq, Clone)]
@@ -50,6 +50,67 @@ impl IndexWrites {
         if let Some(identity) = identity(&path) {
             self.0.insert(path, identity);
         }
+    }
+}
+
+#[derive(Default)]
+struct Exclusion {
+    writing: bool,
+    commands: usize,
+}
+
+fn exclusion() -> &'static (Mutex<Exclusion>, Condvar) {
+    static EXCLUSION: OnceLock<(Mutex<Exclusion>, Condvar)> = OnceLock::new();
+    EXCLUSION.get_or_init(Default::default)
+}
+
+fn change(update: impl FnOnce(&mut Exclusion)) {
+    let (state, changed) = exclusion();
+    update(&mut state.lock().unwrap_or_else(|p| p.into_inner()));
+    changed.notify_all();
+}
+
+/// Held by status while it writes the refreshed index back under `index.lock`.
+pub(crate) struct WriteBack(());
+
+impl WriteBack {
+    /// `None` while one of our own index-writing commands runs: the write-back is skipped, never waited
+    /// for, so a long hook cannot hold up status.
+    pub(crate) fn begin() -> Option<Self> {
+        let mut state = exclusion().0.lock().unwrap_or_else(|p| p.into_inner());
+        if state.commands > 0 || state.writing {
+            return None;
+        }
+        state.writing = true;
+        Some(Self(()))
+    }
+}
+
+impl Drop for WriteBack {
+    fn drop(&mut self) {
+        change(|state| state.writing = false);
+    }
+}
+
+/// Held for the run of a git command we start that takes `index.lock` and is not retried (commit, merge, ...).
+pub(crate) struct IndexCommand(());
+
+impl IndexCommand {
+    /// Waits for a write-back of ours in progress, which lasts for one index write.
+    pub(crate) fn begin() -> Self {
+        let (state, changed) = exclusion();
+        let mut state = state.lock().unwrap_or_else(|p| p.into_inner());
+        while state.writing {
+            state = changed.wait(state).unwrap_or_else(|p| p.into_inner());
+        }
+        state.commands += 1;
+        Self(())
+    }
+}
+
+impl Drop for IndexCommand {
+    fn drop(&mut self) {
+        change(|state| state.commands -= 1);
     }
 }
 

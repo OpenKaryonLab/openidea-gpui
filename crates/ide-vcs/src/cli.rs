@@ -377,6 +377,7 @@ pub(crate) fn run_raw_env(
     stdin: Option<&[u8]>,
     env: &[(&str, &std::ffi::OsStr)],
 ) -> IdeResult<Output> {
+    let _command = writes_index_unretried(args).then(crate::index_writes::IndexCommand::begin);
     let first = run_raw_env_once(root, args, stdin, env)?;
     if !retryable_index_conflict(args, &first) {
         return Ok(first);
@@ -404,6 +405,14 @@ pub(crate) const INDEX_LOCK_WAIT: Duration = Duration::from_secs(2);
 /// git reporting that it could not replace `.git/index`: on Windows the file cannot be
 /// renamed over while another process still has it open, which is no `index.lock` conflict.
 const INDEX_WRITE_BLOCKED: &str = "fatal: Could not write new index file.";
+
+/// The builtins that `retryable_index_conflict` leaves out because they may have done work when the lock fails.
+fn writes_index_unretried(args: &[&str]) -> bool {
+    matches!(
+        subcommand(args),
+        "commit" | "update-index" | "merge" | "rebase" | "stash" | "cherry-pick" | "revert" | "am" | "pull"
+    )
+}
 
 fn retryable_index_conflict(args: &[&str], out: &Output) -> bool {
     // These builtins take the index lock before changing the index, worktree or refs.

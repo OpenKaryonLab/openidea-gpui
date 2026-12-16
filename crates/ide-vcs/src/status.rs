@@ -292,7 +292,8 @@ fn gix_status(r: &Repo, ignored: &IgnoredNames) -> IdeResult<Entries> {
         let read = outcome.worktree_index.checksum();
         let unchanged =
             || read.is_some() && opened.still_holds(&index_path) && checksum_on_disk(&index_path, &repo) == read;
-        let lock = unchanged()
+        let write_back = crate::index_writes::WriteBack::begin();
+        let lock = (write_back.is_some() && unchanged())
             .then(|| gix::lock::File::acquire_to_update_resource(&index_path, Fail::Immediately, None, 0).ok())
             .flatten();
         match lock {
@@ -635,6 +636,63 @@ mod tests {
         // The refresh was written: git finds no stale stat data without refreshing itself.
         let dirty = Command::new("git").current_dir(dir).args(["diff-files", "--name-only"]).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&dirty.stdout), "");
+    }
+
+    /// A commit started while the status run writes the index back waits for it, instead of
+    /// failing on `index.lock`.
+    #[test]
+    fn a_commit_started_during_the_write_back_waits_for_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        git(dir, &["init", "-q"]);
+        git(dir, &["config", "user.name", "Test User"]);
+        git(dir, &["config", "user.email", "test@example.com"]);
+        git(dir, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+        commit_all(dir, "base");
+        std::fs::write(dir.join("b.txt"), "b\n").unwrap();
+        git(dir, &["add", "b.txt"]);
+        let a = std::fs::File::options().write(true).open(dir.join("a.txt")).unwrap();
+        a.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(10)).unwrap();
+
+        let repo = Repo::discover(dir).unwrap().expect("repository found");
+        let commit = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let started = commit.clone();
+        let root = dir.to_path_buf();
+        BETWEEN_CHECK_AND_WRITE.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                *started.lock().unwrap() = Some(std::thread::spawn(move || {
+                    crate::cli::run_raw(&root, &["commit", "-q", "-m", "second"], None).unwrap()
+                }));
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }));
+        });
+        gix_status(&repo, &IgnoredNames::default()).unwrap();
+        let out = commit.lock().unwrap().take().expect("the status run had a refresh to write back").join().unwrap();
+        assert_eq!(out.code, Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// A status run that finds one of our commands running leaves the index alone.
+    #[test]
+    fn no_write_back_while_a_command_of_ours_runs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        git(dir, &["init", "-q"]);
+        git(dir, &["config", "user.name", "Test User"]);
+        git(dir, &["config", "user.email", "test@example.com"]);
+        git(dir, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+        commit_all(dir, "base");
+        let a = std::fs::File::options().write(true).open(dir.join("a.txt")).unwrap();
+        a.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(10)).unwrap();
+        let repo = Repo::discover(dir).unwrap().expect("repository found");
+        let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = ran.clone();
+        BETWEEN_CHECK_AND_WRITE
+            .with(|h| h.borrow_mut().replace(Box::new(move || flag.store(true, std::sync::atomic::Ordering::SeqCst))));
+        let _command = crate::index_writes::IndexCommand::begin();
+        gix_status(&repo, &IgnoredNames::default()).unwrap();
+        assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     /// With `index.skipHash` the index has no checksum to show that it is still the one read.
