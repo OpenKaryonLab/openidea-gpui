@@ -304,6 +304,10 @@ fn check(request: &CrateRequest, plan: &mut CratePlan) -> Result<(), CrateReject
             return Err(refuse(place, format!("{prefix} would match `{pattern}` and has no Cargo.toml")));
         }
     }
+    let src = format!("{rel}/src");
+    if let Some(pattern) = covering(&members, &src) {
+        return Err(refuse(place, format!("{src} would match `{pattern}` and has no Cargo.toml")));
+    }
     if package_names(root, &doc, &members).iter().chain(taken).any(|n| n == name) {
         return Err(refuse(name_field, format!("The workspace already has a package named {name}")));
     }
@@ -405,19 +409,12 @@ fn add_member(manifest: &Path, member: &str, was_crlf: bool) -> Result<(), Strin
 }
 
 /// A glob like `./crates/*` covers the folder, but `cargo new` does not see it that way and lists the folder too: put
-/// the previewed text back when that entry is the only difference.
+/// the previewed text back when the text now is exactly the previewed one with that entry listed.
 fn restore_previewed(manifest: &Path, previewed: &str, member: &str) -> Result<(), String> {
     let Ok(now) = std::fs::read_to_string(manifest) else { return Ok(()) };
-    let (Ok(mut table), Ok(old)) = (now.parse::<toml::Table>(), previewed.parse::<toml::Table>()) else {
-        return Ok(());
-    };
-    let list = table.get_mut("workspace").and_then(|w| w.get_mut("members")).and_then(toml::Value::as_array_mut);
-    if let Some(list) = list
-        && let Some(at) = list.iter().position(|m| m.as_str() == Some(member))
-    {
-        list.remove(at);
-    }
-    if now == previewed || table != old {
+    let Some(listed) = previewed.parse().ok().and_then(|doc| with_member(doc, member)) else { return Ok(()) };
+    // cargo can leave a CRLF manifest with mixed line ends.
+    if now.replace("\r\n", "\n") != listed.replace("\r\n", "\n") {
         return Ok(());
     }
     let hint = format!("Remove \"{member}\" from workspace.members in {} yourself.", manifest.display());
@@ -544,17 +541,67 @@ mod tests {
     #[test]
     fn a_glob_spelled_differently_leaves_the_manifest_as_previewed() {
         let Some(cargo) = cargo() else { return };
-        for glob in ["./crates/*", "crates/*/"] {
-            let text = format!("[workspace]\nmembers = [\"{glob}\"]\n");
-            let dir = workspace(&text, &[("crates/a", "a")]);
+        let comments = "# top\n[workspace]\nmembers = [\n    \"./crates/*\", # keep\n    # tail\n]\nresolver = \"2\"\n";
+        for text in [
+            "[workspace]\nmembers = [\"./crates/*\"]\n",
+            "[workspace]\nmembers = [\"crates/*/\"]\n",
+            comments,
+            &comments.replace('\n', "\r\n"),
+        ] {
+            let dir = workspace(text, &[("crates/a", "a")]);
             let mut req = request(dir.path(), &dir.path().join("crates/b"), "b", LIB);
             let shown = plan(&req);
-            assert_eq!(shown.covered_by.as_deref(), Some(glob));
+            assert!(shown.covered_by.is_some(), "{text}");
             req.previewed = Some(Previewed { manifest: shown.manifest_text, changes: false });
             create(&cargo, &req).unwrap();
             assert_eq!(manifest(dir.path()), text);
             assert!(dir.path().join("crates/b/src/lib.rs").is_file());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_manifest_edited_while_cargo_ran_is_left_alone() {
+        let text = "[workspace]\nmembers = [\n    \"./crates/*\", # keep\n]\n";
+        let dir = workspace(text, &[("crates/a", "a")]);
+        let edited = with_member(text.parse().unwrap(), "crates/b").unwrap().replace("# keep", "# edit");
+        fs::write(dir.path().join("edited.toml"), &edited).unwrap();
+        let fake = fake_cargo(dir.path(), "cp edited.toml Cargo.toml");
+        create_of(&fake, dir.path(), &dir.path().join("crates/b"), "b", LIB).unwrap();
+        assert_eq!(manifest(dir.path()), edited);
+        let silent = fake_cargo(dir.path(), "");
+        fs::write(dir.path().join("Cargo.toml"), text).unwrap();
+        let ino = std::os::unix::fs::MetadataExt::ino(&fs::metadata(dir.path().join("Cargo.toml")).unwrap());
+        create_of(&silent, dir.path(), &dir.path().join("crates/c"), "c", LIB).unwrap();
+        let now = fs::metadata(dir.path().join("Cargo.toml")).unwrap();
+        assert_eq!(std::os::unix::fs::MetadataExt::ino(&now), ino, "nothing was written");
+    }
+
+    #[test]
+    fn a_crate_whose_src_would_be_a_member_is_refused() {
+        let dir = workspace("[workspace]\nmembers = [\"crates/*/*\"]\n", &[("crates/net/http", "http")]);
+        let root = dir.path();
+        assert_eq!(
+            rejected(root, "crates/foo", "foo"),
+            "crates/foo/src would match `crates/*/*` and has no Cargo.toml"
+        );
+        let deep = workspace("[workspace]\nmembers = [\"crates/**\"]\n", &[]);
+        assert!(rejected(deep.path(), "crates/foo", "foo").contains("crates/foo/src would match `crates/**`"));
+        let Some(cargo) = cargo() else { return };
+        let made = workspace("[workspace]\nmembers = [\"crates/*/*\"]\n", &[("crates/net/http", "http")]);
+        let new = Command::new(&cargo)
+            .args(["new", "--vcs", "none", "--lib", "--name", "foo", "crates/foo"])
+            .current_dir(made.path())
+            .output()
+            .unwrap();
+        assert!(new.status.success());
+        let meta = Command::new(&cargo)
+            .args(["metadata", "--no-deps", "--offline"])
+            .current_dir(made.path())
+            .output()
+            .unwrap();
+        assert!(!meta.status.success(), "the layout the refusal is for really breaks cargo");
+        assert!(String::from_utf8_lossy(&meta.stderr).contains("crates/foo/src"));
     }
 
     #[test]
