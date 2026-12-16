@@ -267,6 +267,8 @@ struct Session {
     /// The run configuration this session was started from, as it was when it started: Rerun starts that again.
     config: Option<ide_run::RunConfig>,
     stop_run: Option<crate::run::StopAndroidRun>,
+    /// The folder a Rust Single File session compiled into: removed with the session.
+    rundir: Option<crate::runtypes::RunDir>,
     /// The Java module whose jdtls built the program: HotSwap compiles it again.
     module: Option<String>,
     /// Answers that arrive for a stop or frame the user has moved on from are dropped.
@@ -299,6 +301,7 @@ impl Session {
             exit: None,
             config: None,
             stop_run: None,
+            rundir: None,
             flutter_ready: false,
             flutter_service: None,
             module: None,
@@ -402,6 +405,8 @@ pub struct Debugger {
     starting: bool,
     /// The before launch steps of a start are running: another press does not run them again.
     steps_running: bool,
+    /// The folder of the Rust Single File start under way, which its session takes.
+    pending_rundir: Option<crate::runtypes::RunDir>,
     /// A tab of the Debug window somebody asked for; the panel takes it on its next frame.
     tab_request: Option<DebugTab>,
     /// The result tree of the Evaluate dialog.
@@ -585,6 +590,7 @@ impl Debugger {
             key: None,
             starting: false,
             steps_running: false,
+            pending_rundir: None,
             report: None,
             tab_request: None,
             eval: None,
@@ -793,6 +799,7 @@ impl Debugger {
     }
 
     fn fail(&mut self, text: String, cx: &mut Context<Self>) {
+        self.pending_rundir = None;
         if let Some(report) = self.report.take() {
             report(Err(text.clone()), cx);
         }
@@ -1966,7 +1973,7 @@ impl Debugger {
     /// `Some(raw)` while the active session debugs a Cargo build: whether Rust values show without the toolchain's
     /// formatters (`languages.rust.debugRawView`).
     pub fn rust_raw_view(&self, _: &App) -> Option<bool> {
-        let rust = self.current()?.config.as_ref()?.kind == "cargo";
+        let rust = matches!(self.current()?.config.as_ref()?.kind.as_str(), "cargo" | "rustc");
         rust.then(|| self.backend.effective().languages.rust.debug_raw_view)
     }
 
@@ -2313,7 +2320,16 @@ impl Debugger {
     }
 
     /// Debugs `config` whose before launch steps have just run; the session keeps them for a rerun.
-    pub fn start_after_steps(&mut self, config: ide_run::RunConfig, cx: &mut Context<Self>) {
+    pub fn start_after_steps(
+        &mut self,
+        config: ide_run::RunConfig,
+        rundir: Option<crate::runtypes::RunDir>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.starting {
+            return;
+        }
+        self.pending_rundir = rundir;
         self.start_checked(Some(config), false, true, cx)
     }
 
@@ -2452,7 +2468,9 @@ impl Debugger {
                     launch = launch::launch_config(&config, &root).map_err(IdeError::unavailable)?;
                 }
             }
-            if config.kind == "cargo" && crate::backend::effective_settings(&host, &w).languages.rust.debug_raw_view {
+            if matches!(config.kind.as_str(), "cargo" | "rustc")
+                && crate::backend::effective_settings(&host, &w).languages.rust.debug_raw_view
+            {
                 launch::raw_rust_values(&mut launch);
             }
             crate::python::apply_debugger_settings(
@@ -2464,7 +2482,7 @@ impl Debugger {
             ops::debug::debug_replace_breakpoints(&host, &w, files).await?;
             match ops::debug::debug_start(&host, &w, launch).await {
                 Ok(id) => {
-                    let rust = config.kind == "cargo";
+                    let rust = matches!(config.kind.as_str(), "cargo" | "rustc");
                     Ok(Started::Session(id, module, codelldb_missing.filter(|_| rust).map(Box::new)))
                 }
                 Err(e) => {
@@ -2602,15 +2620,21 @@ impl Debugger {
                 if let Some(info) = codelldb {
                     self.missing = Some(Missing::lldb_dap_instead(&info));
                 }
+                let rundir = self.pending_rundir.take();
                 let session = self.session_mut(id);
                 session.config = config;
                 session.module = module;
+                session.rundir = rundir;
+                if self.ended.contains(&id) {
+                    self.late = None;
+                }
                 self.activate(Some(id));
                 self.finished = None;
                 cx.notify();
             }
             Ok(Started::Missing(info)) => {
                 self.starting = false;
+                self.pending_rundir = None;
                 if let Some(report) = self.report.take() {
                     report(Err(format!("{} is not installed", info.display_name)), cx);
                 }
@@ -2629,6 +2653,7 @@ impl Debugger {
             }
             Err(e) => {
                 self.starting = false;
+                self.pending_rundir = None;
                 self.prune(cx);
                 self.fail(format!("Cannot debug: {}", e.message), cx)
             }
@@ -2831,7 +2856,7 @@ impl Debugger {
                             && this.backend.host.project(&this.backend.window).is_ok_and(|p| p.root == retry.0)
                         {
                             // Before-launch tasks ran on the first attempt.
-                            this.start_after_steps(retry.1.clone(), cx);
+                            this.start_after_steps(retry.1.clone(), None, cx);
                         } else {
                             this.tell(Level::Info, format!("{tool} installed. Press Debug to start."), cx);
                         }

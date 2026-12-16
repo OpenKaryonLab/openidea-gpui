@@ -234,6 +234,9 @@ fn native_launch(rc: &RunConfig, cwd: &str, adapter: &str) -> LaunchConfig {
     let mut extra = Map::new();
     if adapter == "lldb-dap" {
         extra.insert("env".into(), json!(env_strings(rc)));
+        if rc.kind == "rustc" {
+            extra.insert("rustFormatters".into(), json!(true));
+        }
         let param = |name: &str| rc.extras.params.get(name).filter(|v| !v.is_empty());
         // The debugger of the CMake profile's toolchain: the host runs it.
         if let Some(debugger) = param("debugger") {

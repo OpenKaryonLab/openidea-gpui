@@ -2187,10 +2187,12 @@ impl Tree {
                 let rel = path.strip_prefix(root).unwrap_or(path).to_string_lossy().into_owned();
                 let big = std::fs::metadata(path).map_or(true, |m| m.len() as usize > crate::targets::MAX_SCAN);
                 let text = if big { String::new() } else { std::fs::read_to_string(path).unwrap_or_default() };
-                let found = crate::targets::find(&rel, &text);
+                let found = crate::targets::find_at(path, &rel, &text);
+                let whole = crate::targets::loose_whole(&found, path, crate::targets::is_loose(path));
                 let pick = found
                     .iter()
                     .find(|t| t.kind == crate::targets::Kind::Main)
+                    .or(whole.as_ref())
                     .or_else(|| found.iter().find(|t| t.kind == crate::targets::Kind::Suite))
                     .or_else(|| found.iter().find(|t| t.kind == crate::targets::Kind::Bench && t.path.is_empty()));
                 self.native = None;

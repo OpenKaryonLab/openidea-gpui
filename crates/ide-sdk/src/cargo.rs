@@ -118,8 +118,17 @@ pub fn parse(json: &str) -> IdeResult<CargoWorkspace> {
 
 /// The `cargo` of the project's Rust toolchain (Settings › Rust), else the one on the search path.
 pub fn cargo(root: &Path, settings: &Settings) -> Option<PathBuf> {
+    tool(root, settings, "cargo")
+}
+
+/// The `rustc` of the project's Rust toolchain (Settings › Rust), else the one on the search path.
+pub fn rustc(root: &Path, settings: &Settings) -> Option<PathBuf> {
+    tool(root, settings, "rustc")
+}
+
+fn tool(root: &Path, settings: &Settings, name: &str) -> Option<PathBuf> {
     let bin = crate::apply::rust_bin(root, settings).map(|(b, _)| b);
-    bin.map(|b| b.join(exe("cargo"))).filter(|p| p.is_file()).or_else(|| crate::exec::which("cargo"))
+    bin.map(|b| b.join(exe(name))).filter(|p| p.is_file()).or_else(|| crate::exec::which(name))
 }
 
 /// Reads the workspace of the Cargo project at `root`; cargo's own message when it fails.
@@ -160,6 +169,18 @@ pub fn features_for(selected: &[String], package: Option<&str>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rustc_is_the_project_toolchains_before_the_one_on_the_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("toolchain/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join(exe("rustc")), "").unwrap();
+        let mut settings = Settings::default();
+        settings.languages.rust.toolchain = dir.path().join("toolchain").to_string_lossy().into_owned();
+        assert_eq!(rustc(dir.path(), &settings), Some(bin.join(exe("rustc"))));
+        assert_eq!(cargo(dir.path(), &settings).filter(|c| c.starts_with(&bin)), None, "it has no cargo");
+    }
 
     /// `cargo metadata --format-version 1 --no-deps` (cargo 1.100) of a workspace, trimmed.
     const METADATA: &str = r#"{"packages":[
