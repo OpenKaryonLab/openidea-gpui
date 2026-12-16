@@ -755,6 +755,8 @@ impl Workspace {
                         })
                     })
                 }
+                TreeEvent::Created(paths) => this.git_created(paths.clone(), true, window, cx),
+                TreeEvent::Deleted(paths) => this.git_created(paths.clone(), false, window, cx),
                 TreeEvent::CompareFiles(paths) => this.compare_files(paths.clone(), window, cx),
                 TreeEvent::CompareDirectories(left, right) => {
                     let (left, right) = (left.clone(), right.clone());
@@ -1062,6 +1064,7 @@ impl Workspace {
                         let git = this.git(cx);
                         cx.defer(move |cx| git.update(cx, |g, cx| g.stage_lines(path, start, lines, cx)));
                     }
+                    AreaEvent::Created(path) => this.git_created(vec![path.clone()], true, window, cx),
                     AreaEvent::Changed => this.schedule_session_save(cx),
                     AreaEvent::UndoFileMove(_) => {}
                 }
@@ -1287,7 +1290,7 @@ impl Workspace {
     ) {
         let Some(root) = self.project().map(|p| p.root.clone()) else { return };
         let key = target.key();
-        let title: SharedString = format!("Dependencies: {}", target.name).into();
+        let title: SharedString = crate::locale::message("Dependencies: {name}", "name", &target.name).into();
         let (weak, backend) = (cx.entity().downgrade(), self.backend.clone());
         let view = cx.new(|cx| crate::depanalyzer::DepAnalyzer::new(weak, backend, root, target, window, cx));
         let tab = crate::editor::ViewTab { key, title, icon: "build-dependencies", view: view.into() };
@@ -1326,6 +1329,14 @@ impl Workspace {
 
     pub fn git(&self, cx: &App) -> Entity<Git> {
         self.git_bar.read(cx).git().clone()
+    }
+
+    /// Files the user created or deleted in the IDE: Git adds them or stages the deletion, as the settings say.
+    fn git_created(&self, paths: Vec<PathBuf>, created: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let git = self.git(cx);
+        window.defer(cx, move |window, cx| {
+            git.update(cx, |g, cx| if created { g.created(paths, window, cx) } else { g.deleted(paths, window, cx) })
+        });
     }
 
     /// The side tool window and the bottom one: the split state holds the panel sizes.
@@ -3388,10 +3399,11 @@ impl Workspace {
         };
         let prompt = Prompt {
             title: "Rust Test Runner".into(),
-            body: format!(
-                "Gutter test runs and Rerun Failed use {} in this project. cargo nextest run needs cargo-nextest \
+            body: crate::locale::message(
+                "Gutter test runs and Rerun Failed use {runner} in this project. cargo nextest run needs cargo-nextest \
                  (cargo install cargo-nextest); doctests always run with cargo test.",
-                if nextest { "cargo nextest run" } else { "cargo test" }
+                "runner",
+                if nextest { "cargo nextest run" } else { "cargo test" },
             ),
             input: None,
             choices: vec![
@@ -3430,11 +3442,16 @@ impl Workspace {
         let on_save = !rust.check_on_save;
         let prompt = Prompt {
             title: "Rust External Linter".into(),
-            body: format!(
-                "rust-analyzer shows the warnings of {} in this project{}, and their suggested fixes \
-                 under Show Context Actions. Extra arguments go after the command, for example -- -W clippy::pedantic.",
+            body: crate::locale::message(
+                if rust.check_on_save {
+                    "rust-analyzer shows the warnings of {tool} in this project each time a file is saved, and their suggested fixes \
+                     under Show Context Actions. Extra arguments go after the command, for example -- -W clippy::pedantic."
+                } else {
+                    "rust-analyzer shows the warnings of {tool} in this project; it does not run on save, and their suggested fixes \
+                     under Show Context Actions. Extra arguments go after the command, for example -- -W clippy::pedantic."
+                },
+                "tool",
                 if clippy { "cargo clippy" } else { "cargo check" },
-                if rust.check_on_save { " each time a file is saved" } else { "; it does not run on save" },
             ),
             input: Some(rust.check_args.clone()),
             choices: vec![
@@ -4243,7 +4260,15 @@ impl Workspace {
         }
         // A query console closes with its project and keeps no file: its SQL would go without a word.
         let prompt = Prompt {
-            title: format!("Close {consoles} query console{} with SQL?", if consoles == 1 { "" } else { "s" }),
+            title: crate::locale::message(
+                if consoles == 1 {
+                    "Close {count} query console with SQL?"
+                } else {
+                    "Close {count} query consoles with SQL?"
+                },
+                "count",
+                &consoles.to_string(),
+            ),
             body: "The SQL typed in them is lost when another project opens.".into(),
             input: None,
             choices: vec![
@@ -4426,10 +4451,14 @@ impl Workspace {
         );
         let n = found.len();
         let prompt = Prompt {
-            title: format!(
-                "Unsaved changes of {n} file{} {} recovered",
-                if n == 1 { "" } else { "s" },
-                if n == 1 { "was" } else { "were" }
+            title: crate::locale::message(
+                if n == 1 {
+                    "Unsaved changes of {count} file was recovered"
+                } else {
+                    "Unsaved changes of {count} files were recovered"
+                },
+                "count",
+                &n.to_string(),
             ),
             body: "Restore them as unsaved edits, or discard them. Closing this keeps them for the next start.".into(),
             input: None,
@@ -4724,7 +4753,10 @@ impl Workspace {
                     let me = cx.weak_entity();
                     let consent = crate::plugins::consent_for(&preview);
                     let prompt = Prompt {
-                        title: format!("Install {} {}?", preview.name, preview.version),
+                        title: crate::locale::messages(
+                            "Install {name} {version}?",
+                            &[("name", &preview.name), ("version", &preview.version)],
+                        ),
                         body: crate::plugins::consent_text(&preview),
                         input: None,
                         choices: vec![

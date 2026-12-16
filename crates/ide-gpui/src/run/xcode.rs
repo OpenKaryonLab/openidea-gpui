@@ -576,7 +576,7 @@ impl Run {
             }
             let prompt = Prompt {
                 title: "Delete DerivedData".into(),
-                body: format!("Move these folders to the Trash?\n{}", paths.join("\n")),
+                body: crate::locale::message("Move these folders to the Trash?\n{paths}", "paths", &paths.join("\n")),
                 input: None,
                 choices: vec![
                     Choice::new("Move to Trash", move |_, _, cx| {

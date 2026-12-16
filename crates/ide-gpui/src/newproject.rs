@@ -91,7 +91,8 @@ impl NewProjectDialog {
         let name = cx.new(|cx| InputState::new(window, cx).default_value("untitled"));
         let location = cx.new(|cx| InputState::new(window, cx).default_value(home.display().to_string()));
         let generators = ops::scaffold::scaffold_catalog();
-        let dependency_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Search dependencies"));
+        let dependency_filter =
+            cx.new(|cx| InputState::new(window, cx).placeholder(crate::locale::text("Search dependencies")));
         let filter_subscription = cx.subscribe_in(&dependency_filter, window, |_, _, event: &InputEvent, _, cx| {
             if matches!(event, InputEvent::Change) {
                 cx.notify();
@@ -260,7 +261,11 @@ impl NewProjectDialog {
             return cx.notify();
         }
         if ide_scaffold::target_taken(&location.join(&name)) {
-            self.error = Some(format!("{} already exists and is not empty", location.join(&name).display()));
+            self.error = Some(crate::locale::message(
+                "{path} already exists and is not empty",
+                "path",
+                &location.join(&name).display().to_string(),
+            ));
             return cx.notify();
         }
         let req = CreateRequest {
@@ -424,7 +429,7 @@ impl Render for NewProjectDialog {
                     .when(selected, |d| d.bg(p.selected))
                     .when(!selected, |d| d.hover(|d| d.bg(p.hover)))
                     .child(icons::icon(if icons::known(&g.icon) { &g.icon } else { "folder" }, px(16.), cx))
-                    .child(if template { "Xcode Project".to_owned() } else { g.name.clone() })
+                    .child(if template { crate::locale::text("Xcode Project").to_string() } else { g.name.clone() })
                     .on_click(cx.listener(move |this, _, window, cx| this.select(i, window, cx)))
                     .into_any_element(),
             );
@@ -444,11 +449,14 @@ impl Render for NewProjectDialog {
                 .flex_row()
                 .items_center()
                 .gap_2()
-                .child(div().w(px(150.)).flex_none().text_color(p.fg_secondary).child(label.to_owned()))
+                .child(div().w(px(150.)).flex_none().text_color(p.fg_secondary).child(crate::locale::text(label)))
                 .child(div().flex_1().min_w_0().child(control))
         };
         let requirements = match &self.requirements {
-            None => div().text_color(p.fg_muted).child("Checking the programs it needs\u{2026}").into_any_element(),
+            None => div()
+                .text_color(p.fg_muted)
+                .child(crate::locale::text("Checking the programs it needs\u{2026}"))
+                .into_any_element(),
             Some(list) if list.is_empty() => div().into_any_element(),
             Some(list) => div()
                 .debug_selector(|| "np-requirements".into())
@@ -459,12 +467,15 @@ impl Render for NewProjectDialog {
                     let program = r.program.clone();
                     let text = match (&r.found, r.satisfied) {
                         (Some(v), true) => format!("{} {v}", r.program),
-                        (Some(v), false) => format!(
-                            "{} {v} is too old{}",
-                            r.program,
-                            r.min.as_ref().map(|m| format!(" (needs {m})")).unwrap_or_default()
+                        (Some(v), false) => crate::locale::messages(
+                            if r.min.is_some() {
+                                "{program} {version} is too old (needs {min})"
+                            } else {
+                                "{program} {version} is too old"
+                            },
+                            &[("program", &r.program), ("version", v), ("min", r.min.as_deref().unwrap_or_default())],
                         ),
-                        (None, _) => format!("{} is not installed", r.program),
+                        (None, _) => crate::locale::message("{program} is not installed", "program", &r.program),
                     };
                     div()
                         .debug_selector(move || format!("np-req-{program}"))
@@ -500,7 +511,7 @@ impl Render for NewProjectDialog {
                     d.child(row(
                         "",
                         Checkbox::new("np-git")
-                            .label("Create Git repository")
+                            .label(crate::locale::text("Create Git repository"))
                             .checked(self.git)
                             .on_click(cx.listener(|this, checked: &bool, _, cx| {
                                 this.git = *checked;
@@ -511,13 +522,13 @@ impl Render for NewProjectDialog {
                 })
                 .children(fields)
                 .when(self.options_request.is_some(), |d| {
-                    d.child(div().text_color(p.fg_muted).child("Loading project options…"))
+                    d.child(div().text_color(p.fg_muted).child(crate::locale::text("Loading project options…")))
                 })
                 .when_some(self.options_error.clone(), |d, error| {
                     d.child(div().text_color(p.danger).child(error)).child(
                         Button::new("np-retry")
                             .small()
-                            .label("Retry")
+                            .label(crate::locale::text("Retry"))
                             .on_click(cx.listener(|this, _, _, cx| this.load_options(false, cx))),
                     )
                 })
@@ -556,14 +567,14 @@ impl Render for NewProjectDialog {
         let cancel = Button::new("np-cancel")
             .debug_selector(|| "np-cancel".into())
             .small()
-            .label("Cancel")
+            .label(crate::locale::text("Cancel"))
             .on_click(cx.listener(|_, _, _, cx| cx.emit(NewProjectEvent::Close)))
             .into_any_element();
         let create = Button::new("np-create")
             .debug_selector(|| "np-create".into())
             .small()
             .primary()
-            .label(if self.running { "Creating\u{2026}" } else { "Create" })
+            .label(crate::locale::text(if self.running { "Creating\u{2026}" } else { "Create" }))
             .disabled(self.running || blocked || (xcode && self.requirements.is_none()))
             .on_click(cx.listener(|this, _, _, cx| this.create(cx)))
             .into_any_element();

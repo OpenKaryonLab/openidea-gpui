@@ -1206,7 +1206,7 @@ impl Render for VariablesPanel {
                     .h(px(22.))
                     .items_center()
                     .hover(|d| d.bg(p.hover))
-                    .tooltip(theme::tooltip(v.value.clone()))
+                    .tooltip(theme::tooltip_raw(v.value.clone()))
                     .child(div().w(px(140.)).flex_none().truncate().text_color(p.fg_strong).child(v.name.clone()))
                     .child(div().w(px(90.)).flex_none().truncate().text_color(p.fg_muted).child(v.type_name.clone()))
                     .child(

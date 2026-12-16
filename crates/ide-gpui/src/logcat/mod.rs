@@ -988,7 +988,7 @@ impl LogcatPanel {
             .iter()
             .enumerate()
             .map(|(i, d)| {
-                let row = Item::item(i, device_label(d))
+                let row = Item::data(i, device_label(d))
                     .active(self.serial.as_deref() == Some(d.serial.as_str()))
                     .when(d.is_online());
                 if d.is_online() { row } else { row.hint(&d.state) }
@@ -997,7 +997,7 @@ impl LogcatPanel {
         let first = self.devices.len();
         rows.extend(self.simulators.iter().enumerate().map(|(i, sim)| {
             let value = format!("{IOS_PREFIX}{}", sim.udid);
-            Item::item(first + i, simulator_label(sim))
+            Item::data(first + i, simulator_label(sim))
                 .active(self.serial.as_deref() == Some(value.as_str()))
                 .hint(sim.udid.get(..8).unwrap_or(&sim.udid))
         }));
@@ -1008,7 +1008,7 @@ impl LogcatPanel {
             rows.push(Item::Sep);
             rows.extend(self.avds.iter().enumerate().map(|(i, avd)| {
                 let starting = self.starting.as_deref() == Some(avd.as_str());
-                Item::item(AVD_ROW + i, avd_label(avd)).when(self.starting.is_none()).hint(if starting {
+                Item::data(AVD_ROW + i, avd_label(avd)).when(self.starting.is_none()).hint(if starting {
                     "Starting\u{2026}"
                 } else {
                     "Start"
@@ -1370,7 +1370,7 @@ impl Render for LogcatPanel {
             )
         });
         let mut past: Vec<crate::ctxpop::Row> =
-            self.history.iter().enumerate().map(|(i, q)| crate::ctxpop::Row::item(i, q.clone())).collect();
+            self.history.iter().enumerate().map(|(i, q)| crate::ctxpop::Row::data(i, q.clone())).collect();
         past.push(crate::ctxpop::Row::Sep);
         past.push(crate::ctxpop::Row::item(usize::MAX, "Clear History"));
         let history_menu = self.history_menu.map(|at| {

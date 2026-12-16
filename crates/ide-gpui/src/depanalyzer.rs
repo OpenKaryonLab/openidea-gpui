@@ -554,7 +554,7 @@ impl Render for DepAnalyzer {
                 .configurations()
                 .iter()
                 .enumerate()
-                .map(|(i, c)| crate::ctxpop::Row::item(i, c.clone()).active(*c == self.configuration))
+                .map(|(i, c)| crate::ctxpop::Row::data(i, c.clone()).active(*c == self.configuration))
                 .collect();
             let list = self.configurations();
             let (pick, close) = (cx.entity(), cx.entity());

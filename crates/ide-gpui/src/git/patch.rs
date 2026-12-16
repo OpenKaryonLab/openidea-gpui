@@ -3,7 +3,7 @@
 //! exported as a patch or imported from one.
 
 use super::Git;
-use crate::prompt::{Choice, Prompt};
+use crate::prompt::{Choice, Level, Prompt};
 use crate::theme::{self, metrics};
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::Sizable as _;
@@ -139,21 +139,34 @@ impl Git {
             if let Some(path) = target {
                 vcs::vcs_write_patch(&host, &w, path, patch.clone(), None, Some(!replace)).await?;
             }
-            Ok(patch)
+            let after = crate::backend::effective_settings(&host, &w).vcs.confirmation.on_patch_created;
+            Ok((patch, after))
         });
-        self.exec("Creating the patch\u{2026}", task, cx, move |this, patch, cx| match file {
-            Some(path) => this.done(
-                format!(
-                    "Patch saved to {}",
-                    path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned())
-                ),
-                cx,
-            ),
+        self.exec("Creating the patch\u{2026}", task, cx, move |this, (patch, after), cx| match file {
+            Some(path) => this.patch_saved(path, &after, cx),
             None => {
                 cx.write_to_clipboard(ClipboardItem::new_string(patch));
                 this.done("Patch copied to the clipboard".into(), cx);
             }
         });
+    }
+
+    /// The notice of a patch written to `path`; `after` is the setting that says whether to reveal it.
+    fn patch_saved(&mut self, path: PathBuf, after: &str, cx: &mut Context<Self>) {
+        let name = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        let text = format!("Patch saved to {name}");
+        match after {
+            "ask" => {
+                let Ok(overlay) = self.workspace.read_with(cx, |w, _| w.overlay().clone()) else { return };
+                let reveal = Rc::new(move |_: &mut Window, cx: &mut App| cx.reveal_path(&path));
+                overlay.update(cx, |o, cx| o.notify_with(Level::Info, text, vec![("Finder", reveal)], cx));
+            }
+            "reveal" => {
+                cx.reveal_path(&path);
+                self.done(text, cx);
+            }
+            _ => self.done(text, cx),
+        }
     }
 
     /// Create Patch from Local Changes: `files` (the checked or selected changes, else every change).

@@ -52,11 +52,15 @@ impl BreakpointsDialog {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let class_input = cx
-            .new(|cx| InputState::new(window, cx).placeholder("Exception class, e.g. java.lang.NullPointerException"));
-        let filter_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Thrown in, e.g. com.acme.* -com.acme.test.*"));
-        let function = cx.new(|cx| InputState::new(window, cx).placeholder("Function name, such as main"));
+        let class_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(crate::locale::text("Exception class, e.g. java.lang.NullPointerException"))
+        });
+        let filter_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(crate::locale::text("Thrown in, e.g. com.acme.* -com.acme.test.*"))
+        });
+        let function =
+            cx.new(|cx| InputState::new(window, cx).placeholder(crate::locale::text("Function name, such as main")));
         let add = breakpoints.clone();
         let on_enter = cx.subscribe_in(&function, window, move |_, input, event: &InputEvent, window, cx| {
             if let InputEvent::PressEnter { .. } = event {
@@ -151,7 +155,7 @@ impl Render for BreakpointsDialog {
         let theme = cx.theme().clone();
         let rows: Vec<_> = self.breakpoints.read(cx).all().map(|(p, b)| (p.to_path_buf(), b.clone())).collect();
         let heading = |text: &'static str, id: &'static str| {
-            div().debug_selector(|| id.to_string()).font_weight(FontWeight::SEMIBOLD).child(text)
+            div().debug_selector(|| id.to_string()).font_weight(FontWeight::SEMIBOLD).child(crate::locale::text(text))
         };
         let lines = rows.into_iter().enumerate().map(|(i, (path, bp))| {
             let line = bp.line;
@@ -161,8 +165,14 @@ impl Render for BreakpointsDialog {
                 (path.clone(), path.clone(), path.clone(), path.clone());
             let detail = [
                 bp.condition.as_deref().filter(|c| !c.is_empty()).map(|c| format!("if {c}")),
-                bp.hit_condition.as_deref().filter(|c| !c.is_empty()).map(|c| format!("hits {c}")),
-                bp.log_message.as_deref().filter(|c| !c.is_empty()).map(|c| format!("log {c}")),
+                bp.hit_condition
+                    .as_deref()
+                    .filter(|c| !c.is_empty())
+                    .map(|c| crate::locale::message("hits {condition}", "condition", c)),
+                bp.log_message
+                    .as_deref()
+                    .filter(|c| !c.is_empty())
+                    .map(|c| crate::locale::message("log {message}", "message", c)),
             ]
             .into_iter()
             .flatten()
@@ -187,11 +197,17 @@ impl Render for BreakpointsDialog {
                     ),
                 )
                 .child(div().flex_1().truncate().text_color(theme.muted_foreground).child(detail))
-                .child(div().id(("bpd-edit", i)).cursor_pointer().child("Edit").on_click(move |_, window, cx| {
-                    if let Some(open) = edit.upgrade().map(|this| this.read(cx).edit.clone()) {
-                        open(edit_path.clone(), line, window, cx)
-                    }
-                }))
+                .child(
+                    div()
+                        .id(("bpd-edit", i))
+                        .cursor_pointer()
+                        .child(crate::locale::text_in_context("button", "Edit"))
+                        .on_click(move |_, window, cx| {
+                            if let Some(open) = edit.upgrade().map(|this| this.read(cx).edit.clone()) {
+                                open(edit_path.clone(), line, window, cx)
+                            }
+                        }),
+                )
                 .child(
                     div()
                         .id(("bpd-rm", i))
@@ -203,7 +219,9 @@ impl Render for BreakpointsDialog {
         });
         let empty = self.breakpoints.read(cx).all().next().is_none();
         let state_note = |state: Option<&crate::breakpoints::Verified>| {
-            state.filter(|s| !s.ok).map(|s| s.message.clone().unwrap_or_else(|| "Not verified".into()))
+            state
+                .filter(|s| !s.ok)
+                .map(|s| s.message.clone().unwrap_or_else(|| crate::locale::text("Not verified").to_string()))
         };
         let functions: Vec<AnyElement> = self
             .breakpoints
@@ -262,7 +280,7 @@ impl Render for BreakpointsDialog {
                             .on_click(move |_, _, cx| toggle.update(cx, |b, cx| b.set_watchpoint_enabled(i, !on, cx))),
                     )
                     .child(div().child(w.label.clone()))
-                    .child(div().text_color(theme.muted_foreground).child(when))
+                    .child(div().text_color(theme.muted_foreground).child(crate::locale::text(when)))
                     .child(div().flex_1().truncate().text_color(theme.warning).children(state_note(w.state.as_ref())))
                     .child(
                         div()
@@ -326,15 +344,18 @@ impl Render for BreakpointsDialog {
                         |e| &mut e.enabled,
                     )))
                     .child(div().truncate().child(e.class_name.clone()))
-                    .child(toggle("bpd-class-caught", e.caught, |e| &mut e.caught).label("Caught"))
-                    .child(toggle("bpd-class-uncaught", e.uncaught, |e| &mut e.uncaught).label("Uncaught"))
+                    .child(toggle("bpd-class-caught", e.caught, |e| &mut e.caught).label(crate::locale::text("Caught")))
+                    .child(
+                        toggle("bpd-class-uncaught", e.uncaught, |e| &mut e.uncaught)
+                            .label(crate::locale::text("Uncaught")),
+                    )
                     .child(div().flex_1().truncate().text_color(theme.muted_foreground).child(filters))
                     .child(
                         div()
                             .id(("bpd-class-edit", i))
                             .debug_selector(move || format!("bpd-class-edit-{i}"))
                             .cursor_pointer()
-                            .child("Edit")
+                            .child(crate::locale::text_in_context("button", "Edit"))
                             .on_click(
                                 cx.listener(move |this, _, window, cx| this.edit_exception(&edit_id, window, cx)),
                             ),
@@ -360,7 +381,7 @@ impl Render for BreakpointsDialog {
             .child(
                 div().debug_selector(|| "bpd-class-add".into()).child(
                     Button::new("bpd-class-add")
-                        .label(if self.editing.is_some() { "Save" } else { "Add" })
+                        .label(crate::locale::text(if self.editing.is_some() { "Save" } else { "Add" }))
                         .on_click(cx.listener(|this, _, window, cx| this.submit_exception(window, cx))),
                 ),
             );
@@ -373,7 +394,9 @@ impl Render for BreakpointsDialog {
             .max_h(px(420.))
             .overflow_y_scroll()
             .child(heading("Line breakpoints", "bpd-lines"))
-            .when(empty, |d| d.child(div().text_color(theme.muted_foreground).child("No breakpoints")))
+            .when(empty, |d| {
+                d.child(div().text_color(theme.muted_foreground).child(crate::locale::text("No breakpoints")))
+            })
             .children(lines)
             .child(heading("Java exception breakpoints", "bpd-classes"))
             .children(classes)
@@ -387,7 +410,7 @@ impl Render for BreakpointsDialog {
                     div()
                         .debug_selector(|| "bpd-watch-hint".into())
                         .text_color(theme.muted_foreground)
-                        .child("Right-click a variable in a paused session to add a watchpoint"),
+                        .child(crate::locale::text("Right-click a variable in a paused session to add a watchpoint")),
                 )
             })
             .children(watchpoints)
@@ -397,7 +420,7 @@ impl Render for BreakpointsDialog {
                     div()
                         .debug_selector(|| "bpd-exceptions-hint".into())
                         .text_color(theme.muted_foreground)
-                        .child("Start a debug session to see exception breakpoints"),
+                        .child(crate::locale::text("Start a debug session to see exception breakpoints")),
                 )
             })
             .children(exceptions)

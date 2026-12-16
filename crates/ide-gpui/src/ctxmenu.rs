@@ -366,7 +366,7 @@ pub fn menu_view(view: &DocView, window: &Window, cx: &mut Context<DocView>) -> 
         Menu::History(at) => {
             let clips = cx.try_global::<crate::actions::ClipHistory>().map(|h| h.0.clone()).unwrap_or_default();
             let list =
-                clips.iter().enumerate().map(|(i, c)| Row::item(i, crate::actions::clip_label(&c.text))).collect();
+                clips.iter().enumerate().map(|(i, c)| Row::data(i, crate::actions::clip_label(&c.text))).collect();
             (at, list, "history-menu")
         }
     };

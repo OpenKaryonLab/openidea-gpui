@@ -547,7 +547,7 @@ pub fn menu_rows(menu: &DbgMenu, paused: bool, has_path: bool, caps: &DebugCapab
             if !objects.is_empty() {
                 rows.push(Row::Sep);
                 rows.extend(objects.iter().enumerate().map(|(i, (object, label))| {
-                    Row::item(TARGET + i, label.clone())
+                    Row::data(TARGET + i, label.clone())
                         .hint(&format!("@{:x}", object.id))
                         .active(selected.contains(&object.id))
                 }));
@@ -555,7 +555,7 @@ pub fn menu_rows(menu: &DbgMenu, paused: bool, has_path: bool, caps: &DebugCapab
             rows
         }
         DbgMenu::Targets(list) => {
-            list.iter().enumerate().map(|(i, t)| Row::item(TARGET + i, t.label.clone())).collect()
+            list.iter().enumerate().map(|(i, t)| Row::data(TARGET + i, t.label.clone())).collect()
         }
     }
 }
@@ -2570,11 +2570,10 @@ impl Debugger {
         };
         let pids: Vec<String> = running.iter().map(|d| d.pid.to_string()).collect();
         let prompt = crate::prompt::Prompt {
-            title: format!("\"{}\" is running", file(&running[0])),
-            body: format!(
-                "Debugging builds {} again while it runs (process {}). Stop it and debug?",
-                running[0].exe.display(),
-                pids.join(", ")
+            title: crate::locale::message("\"{name}\" is running", "name", &file(&running[0])),
+            body: crate::locale::messages(
+                "Debugging builds {exe} again while it runs (process {pids}). Stop it and debug?",
+                &[("exe", &running[0].exe.display().to_string()), ("pids", &pids.join(", "))],
             ),
             input: None,
             choices: vec![
@@ -2951,7 +2950,11 @@ impl Missing {
     /// A Rust program debugged with lldb-dap because CodeLLDB is not installed: it works, but evaluates C.
     fn lldb_dap_instead(info: &ide_tools::ToolInfo) -> Self {
         Self {
-            title: format!("Debugging with lldb-dap: {} is not installed", info.display_name),
+            title: crate::locale::message(
+                "Debugging with lldb-dap: {tool} is not installed",
+                "tool",
+                &info.display_name,
+            ),
             note: "lldb-dap evaluates breakpoint conditions and watches as C, so Rust expressions such as \
                    `v.len()` are refused. Install it to use Rust expressions from the next session."
                 .into(),
@@ -2961,7 +2964,7 @@ impl Missing {
 
     fn of(info: &ide_tools::ToolInfo) -> Self {
         let how = match (info.can_install, &info.unavailable_reason, &info.install_hint) {
-            (true, ..) => "It can be installed from here.".to_owned(),
+            (true, ..) => crate::locale::text("It can be installed from here.").to_string(),
             (false, reason, hint) => [reason.clone(), hint.as_ref().map(|h| format!("To get it: {h}"))]
                 .into_iter()
                 .flatten()
@@ -2970,7 +2973,7 @@ impl Missing {
         };
         Self {
             tool: info.name.clone(),
-            title: format!("{} is not installed", info.display_name),
+            title: crate::locale::message("{tool} is not installed", "tool", &info.display_name),
             note: how,
             can_install: info.can_install,
             installing: false,

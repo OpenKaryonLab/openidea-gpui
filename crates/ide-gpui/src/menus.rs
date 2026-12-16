@@ -519,7 +519,7 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
     });
     on!(in_repo, GitRefresh, |this, _, cx| this.git(cx).update(cx, |g, cx| g.refresh(cx)));
     on!(in_repo, GitFetch, |this, _, cx| this.git(cx).update(cx, |g, cx| g.fetch(cx)));
-    on!(in_repo, GitPull, |this, window, cx| this.sync_dialog().update(cx, |d, cx| d.open_update(window, cx)));
+    on!(in_repo, GitPull, |this, window, cx| this.git(cx).update(cx, |g, cx| g.update_project(window, cx)));
     on!(in_repo, GitPush, |this, window, cx| this.sync_dialog().update(cx, |d, cx| d.open_push(window, cx)));
     on!(in_repo, GitManageRemotes, |this, window, cx| {
         let git = this.git(cx);

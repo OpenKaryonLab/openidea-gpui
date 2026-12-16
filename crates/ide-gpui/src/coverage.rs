@@ -789,7 +789,7 @@ impl Render for CoveragePanel {
                     .cursor_pointer()
                     .when(selected, |d| d.bg(p.tab_selected))
                     .when(!selected, |d| d.hover(|d| d.bg(p.hover)))
-                    .tooltip(theme::tooltip(s.data.runner.clone()))
+                    .tooltip(theme::tooltip_raw(s.data.runner.clone()))
                     .child(div().max_w(px(180.)).truncate().child(s.name.clone()))
                     .child(
                         div()

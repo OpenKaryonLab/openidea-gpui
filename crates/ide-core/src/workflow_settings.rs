@@ -355,8 +355,9 @@ impl Default for CommitSettings {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
 #[serde(default, rename_all = "camelCase")]
 pub struct VcsConfirmationSettings {
-    /// `ask` | `silently` | `never`.
+    /// A file the user created in the IDE and Git sees as new: `ask` | `silently` (add it) | `never`.
     pub on_create: String,
+    /// A tracked file the user deleted in the IDE: `ask` | `silently` (stage the deletion) | `never`.
     pub on_delete: String,
     /// Update Project opens its options dialog first.
     pub show_update_options: bool,
@@ -368,11 +369,11 @@ pub struct VcsConfirmationSettings {
 impl Default for VcsConfirmationSettings {
     fn default() -> Self {
         Self {
-            on_create: "ask".into(),
-            on_delete: "ask".into(),
+            on_create: "never".into(),
+            on_delete: "never".into(),
             show_update_options: true,
             confirm_drop_commits: true,
-            on_patch_created: "ask".into(),
+            on_patch_created: "no".into(),
         }
     }
 }
@@ -875,6 +876,13 @@ mod tests {
         let on: CommitSettings = serde_json::from_str(r#"{"fixOnCommit":true}"#).unwrap();
         assert!(on.fix_on_commit);
         assert_eq!(serde_json::to_value(&on).unwrap()["fixOnCommit"], true);
+    }
+
+    #[test]
+    fn confirmation_defaults_keep_what_the_app_did_before_they_were_read() {
+        let c: VcsConfirmationSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!((c.on_create.as_str(), c.on_delete.as_str(), c.on_patch_created.as_str()), ("never", "never", "no"));
+        assert!(c.show_update_options && c.confirm_drop_commits);
     }
 
     #[test]

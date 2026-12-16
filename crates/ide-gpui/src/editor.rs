@@ -1084,7 +1084,10 @@ impl DocView {
         let (view, kind) = (cx.entity(), format!("{kind:?}").to_lowercase());
         let prompt = Prompt {
             title: "Safe Delete".into(),
-            body: format!("Delete {kind} '{name}'?"),
+            body: crate::locale::messages(
+                "Delete {kind} '{name}'?",
+                &[("kind", &crate::locale::text_in_context("safe delete", &kind)), ("name", &name)],
+            ),
             input: None,
             choices: vec![
                 Choice::new("OK", move |_, window, cx| {
@@ -1132,7 +1135,10 @@ impl DocView {
                 let title = format!("Usages of {name}");
                 let prompt = Prompt {
                     title: "Usages Detected".into(),
-                    body: format!("'{name}' has {} usage(s) outside its declaration.", outside.len()),
+                    body: crate::locale::messages(
+                        "'{name}' has {count} usage(s) outside its declaration.",
+                        &[("name", &name), ("count", &outside.len().to_string())],
+                    ),
                     input: None,
                     choices: vec![
                         Choice::new("View Usages", move |_, _, cx| {
@@ -1504,7 +1510,7 @@ impl DocView {
             return;
         }
         let prompt = Prompt {
-            title: format!("Rename {old}"),
+            title: crate::locale::message("Rename {name}", "name", &old),
             body: "Every reference is renamed.".into(),
             input: Some(initial),
             choices: vec![
@@ -4381,6 +4387,8 @@ pub enum AreaEvent {
     SyncRequirements(PathBuf),
     /// Undo in a tab the Project tree's file move `id` left: the tree takes the move back.
     UndoFileMove(u32),
+    /// Save As wrote this file.
+    Created(PathBuf),
 }
 
 impl EventEmitter<AreaEvent> for EditorArea {}
@@ -5621,6 +5629,9 @@ impl EditorArea {
             DocEvent::SavedAs(path) | DocEvent::Converted(path) => {
                 self.remove(view, window, cx);
                 self.open(path.clone(), None, window, cx);
+                if matches!(event, DocEvent::SavedAs(_)) {
+                    cx.emit(AreaEvent::Created(path.clone()));
+                }
             }
             DocEvent::OpenSources { from, to, at } => {
                 self.open(to.clone(), Some(*at), window, cx);
@@ -6492,7 +6503,7 @@ impl EditorArea {
                     .tabs
                     .iter()
                     .enumerate()
-                    .map(|(i, t)| Row::item(cmd::TAB + i, t.read(cx).name()).active(i == g.active))
+                    .map(|(i, t)| Row::data(cmd::TAB + i, t.read(cx).name()).active(i == g.active))
                     .collect();
                 (*at, *gid, None, rows, "tabs-menu")
             }

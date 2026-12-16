@@ -159,7 +159,21 @@ mod tests {
                 names
             };
             assert_eq!(names(english), names(russian), "{english}");
+            assert!(!russian.ends_with('…'), "{english}: text() adds the ellipsis");
             assert!(!russian.trim().is_empty(), "{english}");
         }
+    }
+
+    #[test]
+    fn message_values_stay_literal() {
+        set("ru");
+        assert_eq!(message("Delete {name}?", "name", "{name}"), "Удалить {name}?");
+        assert_eq!(message("Delete {name}?", "name", "Cancel"), "Удалить Cancel?");
+        assert_eq!(
+            messages("Rebase {branch} onto {target}?", &[("branch", "{target}"), ("target", "{branch}")]),
+            "Перебазировать {target} на {branch}?"
+        );
+        set("en");
+        assert_eq!(message("Delete {name}?", "name", "a"), "Delete a?");
     }
 }

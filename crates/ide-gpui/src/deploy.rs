@@ -117,9 +117,18 @@ fn action_text(action: Option<SyncAction>) -> &'static str {
 /// `3 files uploaded to web`, with the errors and skipped files when there are any.
 pub fn report_text(verb: &str, report: &TransferReport, server: &str) -> String {
     let n = report.files;
-    let mut text = format!("{n} file{} {verb} {server}", if n == 1 { "" } else { "s" });
+    let key = match (verb == "uploaded to", n == 1) {
+        (true, true) => "{count} file uploaded to {server}",
+        (true, false) => "{count} files uploaded to {server}",
+        (false, true) => "{count} file synchronized with {server}",
+        (false, false) => "{count} files synchronized with {server}",
+    };
+    let mut text = crate::locale::messages(key, &[("count", &n.to_string()), ("server", server)]);
     if report.skipped > 0 {
-        text.push_str(&format!(", {} skipped", report.skipped));
+        text = crate::locale::messages(
+            "{text}, {count} skipped",
+            &[("text", &text), ("count", &report.skipped.to_string())],
+        );
     }
     for e in report.errors.iter().take(5) {
         text.push_str(&format!("\n{}: {}", e.path, e.message));
@@ -237,25 +246,28 @@ impl Render for PasswordPrompt {
             .when_some(self.error.clone(), |d, e| {
                 d.child(div().debug_selector(|| "deploy-password-error".into()).text_color(p.danger).child(e))
             })
-            .child(div().child("Password:"))
+            .child(div().child(crate::locale::text("Password:")))
             .child(Input::new(&self.input).small())
-            .child(Checkbox::new("deploy-password-save").label("Save password").checked(self.save).on_click(
-                cx.listener(|this, checked: &bool, _, cx| {
-                    this.save = *checked;
-                    cx.notify();
-                }),
-            ));
+            .child(
+                Checkbox::new("deploy-password-save")
+                    .label(crate::locale::text("Save password"))
+                    .checked(self.save)
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        this.save = *checked;
+                        cx.notify();
+                    })),
+            );
         let cancel = Button::new("deploy-password-cancel")
             .debug_selector(|| "deploy-password-cancel".into())
             .small()
-            .label("Cancel")
+            .label(crate::locale::text("Cancel"))
             .on_click(cx.listener(|_, _, _, cx| cx.emit(PasswordEvent::Answer(None))))
             .into_any_element();
         let ok = Button::new("deploy-password-ok")
             .debug_selector(|| "deploy-password-ok".into())
             .small()
             .primary()
-            .label("OK")
+            .label(crate::locale::text("OK"))
             .on_click(cx.listener(|this, _, _, cx| this.ok(cx)))
             .into_any_element();
         let me = cx.weak_entity();
@@ -355,11 +367,14 @@ impl ConfigDialog {
     pub fn form(&self, cx: &App) -> Result<ServerForm, String> {
         let text = |i: &Entity<InputState>| i.read(cx).value().trim().to_owned();
         let port = text(&self.port);
-        let port = if port.is_empty() {
-            None
-        } else {
-            Some(port.parse::<u16>().map_err(|_| format!("\u{201c}{port}\u{201d} is not a port number"))?)
-        };
+        let port =
+            if port.is_empty() {
+                None
+            } else {
+                Some(port.parse::<u16>().map_err(|_| {
+                    crate::locale::message("\u{201c}{port}\u{201d} is not a port number", "port", &port)
+                })?)
+            };
         let form = ServerForm {
             name: text(&self.name),
             host: text(&self.host),
@@ -370,10 +385,10 @@ impl ConfigDialog {
             root: text(&self.root),
         };
         if form.name.is_empty() {
-            return Err("Enter a name for the server".into());
+            return Err(crate::locale::text("Enter a name for the server").to_string());
         }
         if form.host.is_empty() {
-            return Err("Enter the host to connect to".into());
+            return Err(crate::locale::text("Enter the host to connect to").to_string());
         }
         Ok(form)
     }
@@ -402,14 +417,15 @@ impl Render for ConfigDialog {
             .map(|s| {
                 let default = s.id == self.default_server;
                 let (id, set) = (s.id.clone(), s.id.clone());
-                let text = if default { format!("{} (default)", s.name) } else { s.name.clone() };
+                let text =
+                    if default { crate::locale::message("{name} (default)", "name", &s.name) } else { s.name.clone() };
                 let make_default = Button::new(SharedString::from(format!("deploy-default-{}", s.id)))
                     .debug_selector({
                         let id = s.id.clone();
                         move || format!("deploy-default-{id}")
                     })
                     .small()
-                    .label("Use as Default")
+                    .label(crate::locale::text("Use as Default"))
                     .disabled(default)
                     .on_click(cx.listener(move |_, _, _, cx| cx.emit(ConfigEvent::SetDefault(set.clone()))))
                     .into_any_element();
@@ -419,7 +435,7 @@ impl Render for ConfigDialog {
                         move || format!("deploy-remove-{id}")
                     })
                     .small()
-                    .label("Remove")
+                    .label(crate::locale::text("Remove"))
                     .on_click(cx.listener(move |_, _, _, cx| cx.emit(ConfigEvent::Remove(id.clone()))))
                     .into_any_element();
                 dialog::list_row(
@@ -437,7 +453,7 @@ impl Render for ConfigDialog {
                 .flex_row()
                 .items_center()
                 .gap_2()
-                .child(div().w(px(90.)).flex_none().text_color(p.fg_secondary).child(label))
+                .child(div().w(px(90.)).flex_none().text_color(p.fg_secondary).child(crate::locale::text(label)))
                 .child(div().flex_1().child(Input::new(input).small()))
         };
         let body = div()
@@ -454,26 +470,29 @@ impl Render for ConfigDialog {
             .child(row("User name:", &self.user))
             .child(row("Password:", &self.password))
             .child(row("Root path:", &self.root))
-            .child(Checkbox::new("deploy-save-password").label("Save password").checked(self.save_password).on_click(
-                cx.listener(|this, checked: &bool, _, cx| {
-                    this.save_password = *checked;
-                    cx.notify();
-                }),
-            ))
+            .child(
+                Checkbox::new("deploy-save-password")
+                    .label(crate::locale::text("Save password"))
+                    .checked(self.save_password)
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        this.save_password = *checked;
+                        cx.notify();
+                    })),
+            )
             .when_some(self.error.clone(), |d, e| {
                 d.child(div().debug_selector(|| "deploy-config-error".into()).text_color(p.danger).child(e))
             });
         let add = Button::new("deploy-add")
             .debug_selector(|| "deploy-add".into())
             .small()
-            .label("Add Server")
+            .label(crate::locale::text("Add Server"))
             .on_click(cx.listener(|this, _, window, cx| this.add(window, cx)))
             .into_any_element();
         let close = Button::new("deploy-config-close")
             .debug_selector(|| "deploy-config-close".into())
             .small()
             .primary()
-            .label("Close")
+            .label(crate::locale::text("Close"))
             .on_click(cx.listener(|_, _, _, cx| cx.emit(ConfigEvent::Close)))
             .into_any_element();
         let me = cx.weak_entity();
@@ -584,8 +603,8 @@ impl Render for SyncDialog {
                             .on_click(cx.listener(move |this, _, _, cx| this.toggle(&path, cx))),
                     )
                     .child(div().flex_1().min_w_0().truncate().child(e.path.clone()))
-                    .child(div().w(px(120.)).text_color(p.fg_muted).child(status_text(e.status)))
-                    .child(div().w(px(90.)).text_color(p.fg_secondary).child(action_text(action)))
+                    .child(div().w(px(120.)).text_color(p.fg_muted).child(crate::locale::text(status_text(e.status))))
+                    .child(div().w(px(90.)).text_color(p.fg_secondary).child(crate::locale::text(action_text(action))))
                     .into_any_element()
             })
             .collect();
@@ -594,9 +613,13 @@ impl Render for SyncDialog {
             .flex_col()
             .gap_2()
             .child(div().text_color(p.fg_muted).child(if self.entries.is_empty() {
-                "Local and remote files are identical".to_owned()
+                crate::locale::text("Local and remote files are identical").to_string()
             } else {
-                format!("{} file{} differ", self.entries.len(), if self.entries.len() == 1 { "" } else { "s" })
+                crate::locale::message(
+                    if self.entries.len() == 1 { "{count} file differs" } else { "{count} files differ" },
+                    "count",
+                    &self.entries.len().to_string(),
+                )
             }))
             .child(
                 div()
@@ -612,21 +635,21 @@ impl Render for SyncDialog {
         let close = Button::new("sync-cancel")
             .debug_selector(|| "sync-cancel".into())
             .small()
-            .label("Close")
+            .label(crate::locale::text("Close"))
             .on_click(cx.listener(|_, _, _, cx| cx.emit(SyncEvent::Close)))
             .into_any_element();
         let run = Button::new("sync-run")
             .debug_selector(|| "sync-run".into())
             .small()
             .primary()
-            .label("Synchronize")
+            .label(crate::locale::text("Synchronize"))
             .disabled(self.running || self.steps().is_empty())
             .on_click(cx.listener(|this, _, _, cx| this.run(cx)))
             .into_any_element();
         let me = cx.weak_entity();
         dialog::modal(
             "sync-dialog",
-            format!("Sync with Deployed to {}", self.server),
+            crate::locale::message("Sync with Deployed to {server}", "server", &self.server),
             px(620.),
             &self.focus,
             body,
@@ -853,12 +876,12 @@ impl Render for RemoteHostPanel {
                     .items_center()
                     .justify_center()
                     .gap_2()
-                    .child(div().text_color(p.fg_muted).child("No deployment servers"))
+                    .child(div().text_color(p.fg_muted).child(crate::locale::text("No deployment servers")))
                     .child(
                         Button::new("rh-configure")
                             .debug_selector(|| "rh-configure".into())
                             .small()
-                            .label("Configure\u{2026}")
+                            .label(crate::locale::text("Configure\u{2026}"))
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(RemoteHostEvent::Configure))),
                     ),
             );
@@ -963,7 +986,9 @@ impl Render for RemoteHostPanel {
             .when_some(self.root.clone(), |d, root| {
                 d.child(div().px_2().py_1().text_color(p.fg_muted).text_size(metrics::fs_small()).child(root))
             })
-            .when(self.loading, |d| d.child(div().px_2().py_1().text_color(p.fg_muted).child("Connecting\u{2026}")))
+            .when(self.loading, |d| {
+                d.child(div().px_2().py_1().text_color(p.fg_muted).child(crate::locale::text("Connecting\u{2026}")))
+            })
             .when_some(self.error.clone(), |d, e| {
                 d.child(div().debug_selector(|| "rh-error".into()).px_2().py_1().text_color(p.danger).child(e))
             })

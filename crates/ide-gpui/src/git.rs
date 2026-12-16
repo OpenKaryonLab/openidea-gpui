@@ -24,6 +24,7 @@ mod shelf;
 mod stash;
 mod submodules;
 mod sync;
+mod track;
 mod worktrees;
 
 pub use branchmenu::rows as branch_menu_rows;
@@ -202,6 +203,9 @@ pub struct Git {
     /// The repositories of the project, the primary first (submodules and nested repositories after it).
     pub roots: Vec<vcs::VcsRoot>,
     _events: Subscription,
+    /// Created or deleted files waiting for their question or staging.
+    pending: Vec<track::Request>,
+    wakers: Vec<Subscription>,
 }
 
 /// Debounce of the web version's `fsChanged` handler.
@@ -285,6 +289,8 @@ impl Git {
             remotes: Vec::new(),
             roots: Vec::new(),
             _events: events,
+            pending: Vec::new(),
+            wakers: Vec::new(),
         }
     }
 
@@ -526,18 +532,34 @@ impl Git {
             return;
         }
         let untracked = hit.iter().any(|c| c.unstaged == Some(ChangeKind::Untracked));
-        let name = if let [one] = hit.as_slice() { one.rel_path.clone() } else { format!("{} files", hit.len()) };
+        let name = if let [one] = hit.as_slice() {
+            one.rel_path.clone()
+        } else {
+            crate::locale::message("{n} files", "n", &hit.len().to_string())
+        };
         let paths: Vec<PathBuf> = hit.iter().map(|c| c.path.0.clone()).collect();
         let body = if untracked {
-            format!("{name}: untracked files are deleted by a rollback; this cannot be undone.")
+            crate::locale::message(
+                "{name}: untracked files are deleted by a rollback; this cannot be undone.",
+                "name",
+                &name,
+            )
         } else if paths.iter().all(|p| self.is_submodule(p)) {
-            format!("{name} goes back to the commit the project records; the files inside it are kept.")
+            crate::locale::message(
+                "{name} goes back to the commit the project records; the files inside it are kept.",
+                "name",
+                &name,
+            )
         } else {
-            format!("All uncommitted changes to {name} in the working tree are lost; this cannot be undone.")
+            crate::locale::message(
+                "All uncommitted changes to {name} in the working tree are lost; this cannot be undone.",
+                "name",
+                &name,
+            )
         };
         let git = cx.entity();
         let prompt = Prompt {
-            title: format!("Roll back {name}?"),
+            title: crate::locale::message("Roll back {name}?", "name", &name),
             body,
             input: None,
             choices: vec![
@@ -644,16 +666,16 @@ impl Git {
             })
             .collect();
         if found.len() > 5 {
-            items.push(format!("and {} more", found.len() - 5));
+            items.push(crate::locale::message("and {count} more", "count", &(found.len() - 5).to_string()));
         }
         let git = cx.entity();
         let prompt = Prompt {
             title: if found.len() == 1 {
-                "1 TODO item found".into()
+                crate::locale::text("1 TODO item found").to_string()
             } else {
-                format!("{} TODO items found", found.len())
+                crate::locale::message("{count} TODO items found", "count", &found.len().to_string())
             },
-            body: format!("The changes add:\n{}", items.join("\n")),
+            body: crate::locale::message("The changes add:\n{items}", "items", &items.join("\n")),
             input: None,
             choices: vec![
                 Choice::new("Commit Anyway", move |_, window, cx| {
@@ -715,16 +737,19 @@ impl Git {
             })
             .collect();
         if large.len() > 5 {
-            names.push(format!("and {} more", large.len() - 5));
+            names.push(crate::locale::message("and {count} more", "count", &(large.len() - 5).to_string()));
         }
         let git = cx.entity();
         let prompt = Prompt {
             title: if large.len() == 1 {
-                "Commit a large file?".into()
+                crate::locale::text("Commit a large file?").to_string()
             } else {
-                format!("Commit {} large files?", large.len())
+                crate::locale::message("Commit {count} large files?", "count", &large.len().to_string())
             },
-            body: format!("Larger than {limit_mb} MB: {}.", names.join(", ")),
+            body: crate::locale::messages(
+                "Larger than {limit} MB: {files}.",
+                &[("limit", &limit_mb.to_string()), ("files", &names.join(", "))],
+            ),
             input: None,
             choices: vec![
                 Choice::new("Commit Anyway", move |_, _, cx| git.update(cx, |g, cx| g.commit_with(request, cx))),

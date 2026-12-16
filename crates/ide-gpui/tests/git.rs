@@ -2060,6 +2060,334 @@ fn an_automatic_save_after_a_context_checkout_keeps_the_checked_out_file(cx: &mu
     rig.until("the conflict bar", |cx| view.read_with(cx, |v, _| v.is_dirty() && v.conflict.is_some()));
 }
 
+fn confirmation(rig: &Rig, key: &str, value: &str) {
+    let (key, value) = (format!("vcs.confirmation.{key}"), format!("\"{value}\""));
+    set_setting(rig, ide_workspace::settings::SettingsScope::Project, &key, &value);
+}
+
+fn staged(dir: &Path) -> String {
+    git_cli(dir, &["diff", "--cached", "--name-status"])
+}
+
+fn made(rig: &mut Rig, git: &Entity<Git>, paths: &[std::path::PathBuf]) {
+    let paths = paths.to_vec();
+    rig.cx.update(|window, cx| git.update(cx, |g, cx| g.created(paths, window, cx)));
+}
+
+/// The Project view lists a file written after it loaded once its watcher has run.
+fn listed(rig: &mut Rig, tree: &Entity<ide_gpui::tree::Tree>, names: &[&str]) {
+    let tree = tree.clone();
+    rig.until("the Project view listing", |cx| {
+        cx.executor().advance_clock(std::time::Duration::from_millis(300));
+        tree.read_with(cx, |t, _| names.iter().all(|n| t.visible().iter().any(|v| v == n)))
+    });
+}
+
+fn removed(rig: &mut Rig, git: &Entity<Git>, paths: &[std::path::PathBuf]) {
+    let paths = paths.to_vec();
+    rig.cx.update(|window, cx| git.update(cx, |g, cx| g.deleted(paths, window, cx)));
+}
+
+fn question(rig: &Rig) -> (Option<String>, Option<String>) {
+    let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    overlay.read_with(&rig.cx, |o, _| (o.title().map(str::to_owned), o.body().map(str::to_owned)))
+}
+
+/// With one of the two settings changed, the other kind of change must leave the file alone: the changed
+/// one follows the unchanged one, so its staging proves the unchanged one was already over.
+#[gpui_kit::test]
+fn a_new_file_is_left_untracked_by_default(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir) = repo(&mut rig);
+    confirmation(&rig, "onDelete", "silently");
+    std::fs::write(dir.join("new.txt"), "n\n").unwrap();
+    std::fs::remove_file(dir.join("a.txt")).unwrap();
+    made(&mut rig, &git, &[dir.join("new.txt")]);
+    removed(&mut rig, &git, &[dir.join("a.txt")]);
+    wait(&mut rig, &git, "the deletion staged", |_| staged(&dir).contains("a.txt"));
+    assert_eq!(question(&rig).0, None);
+    assert!(git_cli(&dir, &["status", "--porcelain"]).contains("?? new.txt"));
+}
+
+#[gpui_kit::test]
+fn a_deleted_file_is_left_unstaged_by_default(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir) = repo(&mut rig);
+    confirmation(&rig, "onCreate", "silently");
+    std::fs::write(dir.join("new.txt"), "n\n").unwrap();
+    std::fs::remove_file(dir.join("a.txt")).unwrap();
+    removed(&mut rig, &git, &[dir.join("a.txt")]);
+    made(&mut rig, &git, &[dir.join("new.txt")]);
+    wait(&mut rig, &git, "the file added", |_| staged(&dir).contains("new.txt"));
+    assert_eq!(question(&rig).0, None);
+    assert!(!staged(&dir).contains("a.txt"), "{}", staged(&dir));
+}
+
+#[gpui_kit::test]
+fn a_created_file_is_offered_to_git_and_cancel_leaves_it_untracked(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir) = repo(&mut rig);
+    confirmation(&rig, "onCreate", "ask");
+    std::fs::create_dir(dir.join("pkg")).unwrap();
+    std::fs::write(dir.join("pkg/one.txt"), "1\n").unwrap();
+    std::fs::write(dir.join("pkg/two.txt"), "2\n").unwrap();
+    made(&mut rig, &git, &[dir.join("pkg")]);
+    let (_, labels) = asked(&mut rig);
+    assert_eq!(labels, ["Add", "Cancel"]);
+    let (title, body) = question(&rig);
+    assert_eq!(title.as_deref(), Some("Add to Git"));
+    assert!(body.is_some_and(|b| b.contains("2 files")));
+    choose(&mut rig, "Cancel");
+    assert_eq!(staged(&dir), "");
+
+    made(&mut rig, &git, &[dir.join("pkg/one.txt")]);
+    asked(&mut rig);
+    choose(&mut rig, "Add");
+    wait(&mut rig, &git, "the file added", |_| staged(&dir).contains("pkg/one.txt"));
+    assert!(!staged(&dir).contains("two.txt"));
+}
+
+#[gpui_kit::test]
+fn an_ignored_file_is_never_offered_and_a_silent_add_takes_only_the_new_one(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir) = repo(&mut rig);
+    std::fs::write(dir.join(".gitignore"), ".env\n").unwrap();
+    git_cli(&dir, &["add", ".gitignore"]);
+    git_cli(&dir, &["commit", "-m", "ignore"]);
+    std::fs::write(dir.join(".env"), "secret\n").unwrap();
+    std::fs::write(dir.join("new.txt"), "n\n").unwrap();
+    confirmation(&rig, "onCreate", "ask");
+    made(&mut rig, &git, &[dir.join(".env"), dir.join("new.txt")]);
+    asked(&mut rig);
+    assert!(question(&rig).1.is_some_and(|b| b.contains("new.txt") && !b.contains("files")), "{:?}", question(&rig));
+    choose(&mut rig, "Cancel");
+    confirmation(&rig, "onCreate", "silently");
+    made(&mut rig, &git, &[dir.join(".env"), dir.join("new.txt")]);
+    wait(&mut rig, &git, "the new file added", |_| staged(&dir).contains("new.txt"));
+    assert!(!staged(&dir).contains(".env"));
+}
+
+#[gpui_kit::test]
+fn two_quick_creations_are_offered_one_after_the_other(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir) = repo(&mut rig);
+    confirmation(&rig, "onCreate", "ask");
+    std::fs::write(dir.join("one.txt"), "1\n").unwrap();
+    std::fs::write(dir.join("two.txt"), "2\n").unwrap();
+    made(&mut rig, &git, &[dir.join("one.txt")]);
+    made(&mut rig, &git, &[dir.join("two.txt")]);
+    asked(&mut rig);
+    choose(&mut rig, "Add");
+    let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    rig.until("the second question", |cx| overlay.read_with(cx, |o, _| o.is_open()));
+    choose(&mut rig, "Add");
+    wait(&mut rig, &git, "both added", |_| {
+        let added = staged(&dir);
+        added.contains("one.txt") && added.contains("two.txt")
+    });
+}
+
+#[gpui_kit::test]
+fn a_deleted_tracked_file_has_its_deletion_staged_when_asked_or_silently(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir) = repo(&mut rig);
+    std::fs::write(dir.join("b.txt"), "b\n").unwrap();
+    git_cli(&dir, &["add", "b.txt"]);
+    git_cli(&dir, &["commit", "-qm", "b"]);
+    confirmation(&rig, "onDelete", "ask");
+    std::fs::remove_file(dir.join("a.txt")).unwrap();
+    removed(&mut rig, &git, &[dir.join("a.txt")]);
+    let (_, labels) = asked(&mut rig);
+    assert_eq!(labels, ["Stage", "Cancel"]);
+    assert_eq!(question(&rig).0.as_deref(), Some("Stage the Deletion"));
+    choose(&mut rig, "Cancel");
+    assert_eq!(staged(&dir), "");
+
+    confirmation(&rig, "onDelete", "silently");
+    std::fs::remove_file(dir.join("b.txt")).unwrap();
+    removed(&mut rig, &git, &[dir.join("a.txt"), dir.join("b.txt")]);
+    wait(&mut rig, &git, "both deletions staged", |_| staged(&dir).lines().count() == 2);
+    assert!(staged(&dir).lines().all(|l| l.starts_with('D')), "{}", staged(&dir));
+}
+
+#[gpui_kit::test]
+fn the_project_view_stages_what_it_deletes_and_adds_what_it_creates(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir) = repo(&mut rig);
+    std::fs::write(dir.join("b.txt"), "b\n").unwrap();
+    git_cli(&dir, &["add", "b.txt"]);
+    git_cli(&dir, &["commit", "-qm", "b"]);
+    confirmation(&rig, "onDelete", "silently");
+    confirmation(&rig, "onCreate", "silently");
+    let tree = rig.ws.read_with(&rig.cx, |w, _| w.tree().clone());
+    let root = dir.canonicalize().unwrap();
+    listed(&mut rig, &tree, &["a.txt", "b.txt"]);
+    rig.cx.update(|window, cx| {
+        tree.update(cx, |t, cx| {
+            t.select_many(vec![root.join("a.txt"), root.join("b.txt")], cx);
+            t.delete_selected(window, cx);
+        })
+    });
+    asked(&mut rig);
+    choose(&mut rig, "Delete");
+    wait(&mut rig, &git, "both deletions staged", |_| staged(&dir).lines().count() == 2);
+
+    std::fs::create_dir_all(dir.join("a")).unwrap();
+    std::fs::write(dir.join("a/__init__.py"), "").unwrap();
+    rig.cx.update(|window, cx| tree.update(cx, |t, cx| t.new_package(ide_gpui::tree::PackageKind::Python, window, cx)));
+    let input = tree.read_with(&rig.cx, |t, _| t.inline_input()).expect("the name editor");
+    rig.cx.update(|window, cx| input.update(cx, |s, cx| s.set_value("a.b".to_owned(), window, cx)));
+    rig.cx.simulate_keystrokes("enter");
+    wait(&mut rig, &git, "the new init file added", |_| staged(&dir).contains("a/b/__init__.py"));
+    assert!(!staged(&dir).contains("a/__init__.py"), "{}", staged(&dir));
+}
+
+#[gpui_kit::test]
+fn a_new_file_adds_only_itself_and_not_the_untracked_files_around_it(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir) = repo(&mut rig);
+    confirmation(&rig, "onCreate", "silently");
+    std::fs::create_dir(dir.join("folder")).unwrap();
+    std::fs::write(dir.join("folder/other.txt"), "o\n").unwrap();
+    let tree = rig.ws.read_with(&rig.cx, |w, _| w.tree().clone());
+    let root = dir.canonicalize().unwrap();
+    listed(&mut rig, &tree, &["folder"]);
+    rig.cx.update(|window, cx| {
+        tree.update(cx, |t, cx| {
+            t.select(root.join("folder"), cx);
+            t.new_item(false, window, cx);
+        })
+    });
+    let input = tree.read_with(&rig.cx, |t, _| t.inline_input()).expect("the name editor");
+    rig.cx.update(|window, cx| input.update(cx, |s, cx| s.set_value("new.txt".to_owned(), window, cx)));
+    rig.cx.simulate_keystrokes("enter");
+    wait(&mut rig, &git, "the new file added", |_| staged(&dir).contains("folder/new.txt"));
+    assert!(!staged(&dir).contains("other.txt"), "{}", staged(&dir));
+}
+
+fn set_busy(rig: &mut Rig, git: &Entity<Git>, busy: Option<&str>) {
+    rig.cx.update(|_, cx| {
+        git.update(cx, |g, cx| {
+            g.busy = busy.map(str::to_owned);
+            cx.notify();
+        })
+    });
+}
+
+fn idle_for_a_while(rig: &mut Rig) {
+    rig.cx.run_until_parked();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    rig.cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn a_request_made_while_git_is_busy_is_done_after_it(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir) = repo(&mut rig);
+    confirmation(&rig, "onCreate", "silently");
+    std::fs::write(dir.join("new.txt"), "n\n").unwrap();
+    set_busy(&mut rig, &git, Some("Pushing"));
+    made(&mut rig, &git, &[dir.join("new.txt")]);
+    idle_for_a_while(&mut rig);
+    assert!(!staged(&dir).contains("new.txt"), "{}", staged(&dir));
+    assert_eq!(git.read_with(&rig.cx, |g, _| g.busy.clone()).as_deref(), Some("Pushing"));
+    set_busy(&mut rig, &git, None);
+    wait(&mut rig, &git, "the file added", |_| staged(&dir).contains("new.txt"));
+}
+
+#[gpui_kit::test]
+fn a_request_of_the_project_left_is_dropped(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir) = repo(&mut rig);
+    confirmation(&rig, "onCreate", "silently");
+    std::fs::write(dir.join("new.txt"), "n\n").unwrap();
+    set_busy(&mut rig, &git, Some("Pushing"));
+    made(&mut rig, &git, &[dir.join("new.txt")]);
+    idle_for_a_while(&mut rig);
+    let other = rig.dir.path().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_project(other, None, window, cx)));
+    let ws = rig.ws.clone();
+    rig.until("the other project", |cx| {
+        cx.update(|window, _| window.refresh());
+        ws.read_with(cx, |w, _| w.project().is_some_and(|p| p.root.ends_with("other")))
+    });
+    set_busy(&mut rig, &git, None);
+    idle_for_a_while(&mut rig);
+    assert!(!staged(&dir).contains("new.txt"), "{}", staged(&dir));
+}
+
+#[gpui_kit::test]
+fn a_file_that_is_no_longer_new_is_not_staged_later(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir) = repo(&mut rig);
+    confirmation(&rig, "onCreate", "silently");
+    std::fs::write(dir.join("new.txt"), "n\n").unwrap();
+    std::fs::write(dir.join("kept.txt"), "k\n").unwrap();
+    set_busy(&mut rig, &git, Some("Pushing"));
+    made(&mut rig, &git, &[dir.join("new.txt"), dir.join("kept.txt")]);
+    idle_for_a_while(&mut rig);
+    std::fs::remove_file(dir.join("new.txt")).unwrap();
+    set_busy(&mut rig, &git, None);
+    wait(&mut rig, &git, "the other file added", |_| staged(&dir).contains("kept.txt"));
+    assert!(git.read_with(&rig.cx, |g, _| g.output.is_empty()));
+}
+
+#[gpui_kit::test]
+fn a_file_in_a_new_folder_is_added_alone(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir) = repo(&mut rig);
+    confirmation(&rig, "onCreate", "silently");
+    std::fs::create_dir(dir.join("newdir")).unwrap();
+    std::fs::write(dir.join("newdir/a.txt"), "a\n").unwrap();
+    std::fs::write(dir.join("newdir/b.txt"), "b\n").unwrap();
+    made(&mut rig, &git, &[dir.join("newdir/a.txt")]);
+    wait(&mut rig, &git, "the file added", |_| staged(&dir).contains("newdir/a.txt"));
+    assert!(!staged(&dir).contains("b.txt"), "{}", staged(&dir));
+}
+
+#[gpui_kit::test]
+fn save_as_adds_the_new_file_to_git(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir) = repo(&mut rig);
+    confirmation(&rig, "onCreate", "silently");
+    let ws = rig.ws.clone();
+    rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_file(dir.join("a.txt"), None, window, cx)));
+    rig.until("the editor", |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some()));
+    let view = ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+    rig.cx.update(|_, cx| view.update(cx, |v, cx| v.write_as(dir.join("copy.txt"), cx)));
+    wait(&mut rig, &git, "the copy added", |_| staged(&dir).contains("copy.txt"));
+}
+
+/// The actions of the notice a patch saved to a file leaves, with `after` as the project's setting.
+fn patch_notice_actions(cx: &mut TestAppContext, after: Option<&str>) -> Vec<&'static str> {
+    let mut rig = rig(cx);
+    let (git, dir, _panel) = linear(&mut rig);
+    if let Some(after) = after {
+        confirmation(&rig, "onPatchCreated", after);
+    }
+    let c = id_of(&dir, "c");
+    let out = dir.join("out").join("c.patch");
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.create_patch(vec![c.clone()], Some(out.clone()), cx)));
+    wait(&mut rig, &git, "the patch", |_| out.exists());
+    rig.cx.run_until_parked();
+    let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    overlay.read_with(&rig.cx, |o, _| {
+        let saved = o.log().iter().find(|e| e.text == "Patch saved to c.patch").expect("the notice");
+        saved.actions.iter().map(|a| a.0).collect()
+    })
+}
+
+#[gpui_kit::test]
+fn a_saved_patch_only_says_so_by_default(cx: &mut TestAppContext) {
+    assert!(patch_notice_actions(cx, None).is_empty());
+}
+
+#[gpui_kit::test]
+fn a_saved_patch_offers_the_file_manager_when_asked(cx: &mut TestAppContext) {
+    assert_eq!(patch_notice_actions(cx, Some("ask")), ["Finder"]);
+}
+
 fn commit_all(dir: &Path, message: &str) -> String {
     git_cli(dir, &["add", "-A"]);
     git_cli(dir, &["commit", "-qm", message]);

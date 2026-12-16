@@ -19,31 +19,48 @@ impl Git {
 
     /// Delete... of the change menu: asks, then moves the files to the Trash.
     pub fn confirm_delete(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
-        let name = match paths.as_slice() {
-            [one] => format!("'{}'", one.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
-            many => format!("{} items", many.len()),
+        let title = match paths.as_slice() {
+            [one] => crate::locale::message(
+                "Delete '{name}'?",
+                "name",
+                &one.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            ),
+            many => crate::locale::message("Delete {count} items?", "count", &many.len().to_string()),
         };
         let git = cx.entity();
         let prompt = Prompt {
-            title: format!("Delete {name}?"),
+            title,
             body: "Items are moved to the Trash.".into(),
             input: None,
             choices: vec![
-                Choice::new("Delete", move |_, _, cx| git.update(cx, |g, cx| g.delete_files(paths, cx))).danger(),
+                Choice::new("Delete", move |_, window, cx| git.update(cx, |g, cx| g.delete_files(paths, window, cx)))
+                    .danger(),
                 Choice::cancel(),
             ],
         };
         self.ask(prompt, window, cx);
     }
 
-    fn delete_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+    fn delete_files(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         let task = self.backend.call_trusted(cx, move |host, w| async move {
+            let (mut gone, mut failures) = (Vec::new(), Vec::new());
             for path in paths {
-                ide_host::ops::fs::fs_delete(&host, &w, path).await?;
+                match ide_host::ops::fs::fs_delete(&host, &w, path.clone()).await {
+                    Ok(()) => gone.push(path),
+                    Err(e) => failures.push(e.message),
+                }
             }
-            Ok(())
+            Ok((gone, failures))
         });
-        self.exec("Deleting\u{2026}", task, cx, |_, (), _| {});
+        let (window, git) = (window.window_handle(), cx.entity());
+        self.exec("Deleting\u{2026}", task, cx, move |this, (gone, failures), cx| {
+            for failure in failures {
+                this.fail(failure, cx);
+            }
+            cx.defer(move |cx| {
+                window.update(cx, |_, window, cx| git.update(cx, |g, cx| g.deleted(gone, window, cx))).ok();
+            });
+        });
     }
 
     /// Abort Merge: back to the state before the merge started.
@@ -227,7 +244,7 @@ impl Git {
             })
         };
         let prompt = Prompt {
-            title: format!("Reset the current branch to {short}?"),
+            title: crate::locale::message("Reset the current branch to {commit}?", "commit", &short),
             body: "Hard drops the commits after it and every uncommitted change; this cannot be undone. \
                    Mixed keeps the files and unstages them, Soft keeps them staged."
                 .into(),
@@ -247,7 +264,7 @@ impl Git {
         let git = cx.entity();
         let target = onto.clone();
         let prompt = Prompt {
-            title: format!("Rebase {head} onto {onto}?"),
+            title: crate::locale::messages("Rebase {branch} onto {target}?", &[("branch", &head), ("target", &onto)]),
             body: "The commits of the current branch are replayed on top of the target and get new ids.".into(),
             input: None,
             choices: vec![
@@ -278,7 +295,9 @@ impl Git {
     pub fn ask_new_branch(&mut self, start: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         let git = cx.entity();
         let prompt = Prompt {
-            title: start.as_ref().map_or_else(|| "New branch".into(), |s| format!("New branch from {s}")),
+            title: start
+                .as_ref()
+                .map_or_else(|| "New branch".into(), |s| crate::locale::message("New branch from {start}", "start", s)),
             body: "Name of the new branch; it is checked out.".into(),
             input: Some(String::new()),
             choices: vec![
@@ -367,16 +386,22 @@ impl Git {
             .call_trusted(cx, move |host, w| async move { vcs::vcs_merge(&host, &w, None, branch, None, false).await });
         self.exec("Merging\u{2026}", task, cx, move |this, outcome, cx| match outcome {
             MergeOutcome::Done | MergeOutcome::ReadyToCommit | MergeOutcome::Squashed => {
-                this.done(format!("Merged {name}"), cx)
+                this.done(crate::locale::message("Merged {name}", "name", &name), cx)
             }
             MergeOutcome::AlreadyUpToDate => this.done("Already up to date".into(), cx),
-            MergeOutcome::Conflicts => {
-                this.fail(format!("Merging {name} left conflicts. Resolve them in the Conflicts window."), cx)
-            }
+            MergeOutcome::Conflicts => this.fail(
+                crate::locale::message(
+                    "Merging {name} left conflicts. Resolve them in the Conflicts window.",
+                    "name",
+                    &name,
+                ),
+                cx,
+            ),
             MergeOutcome::LocalChanges { files } => this.fail(
-                format!(
-                    "Merge blocked: local changes would be overwritten. Nothing was changed.\n{}",
-                    files.join("\n")
+                crate::locale::message(
+                    "Merge blocked: local changes would be overwritten. Nothing was changed.\n{files}",
+                    "files",
+                    &files.join("\n"),
                 ),
                 cx,
             ),
@@ -387,7 +412,7 @@ impl Git {
         let git = cx.entity();
         let old = from.clone();
         let prompt = Prompt {
-            title: format!("Rename {from}"),
+            title: crate::locale::message("Rename {branch}", "branch", &from),
             body: "New name of the branch.".into(),
             input: Some(from),
             choices: vec![
@@ -416,7 +441,7 @@ impl Git {
         let git = cx.entity();
         let name = branch.clone();
         let prompt = Prompt {
-            title: format!("Delete branch {branch}?"),
+            title: crate::locale::message("Delete branch {branch}?", "branch", &branch),
             body: "Commits only on this branch stay reachable through the reflog for a while.".into(),
             input: None,
             choices: vec![

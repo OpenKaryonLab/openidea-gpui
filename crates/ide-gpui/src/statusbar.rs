@@ -855,8 +855,10 @@ impl StatusBar {
         choices.push(Choice::cancel());
         let prompt = Prompt {
             title: "Change File Encoding".into(),
-            body: format!(
-                "Use {label} for this file?\nReload reads the file again. Convert keeps the current text and changes its encoding on save."
+            body: crate::locale::message(
+                "Use {encoding} for this file?\nReload reads the file again. Convert keeps the current text and changes its encoding on save.",
+                "encoding",
+                label,
             ),
             input: None,
             choices,

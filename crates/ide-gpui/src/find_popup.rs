@@ -142,15 +142,18 @@ impl Render for FindPopup {
                                     .ghost()
                                     .small()
                                     .selected(self.pinned)
-                                    .label("Pin Window")
+                                    .label(crate::locale::text("Pin Window"))
                                     .on_click(cx.listener(|this, _, _, cx| this.set_pinned(!this.pinned, cx))),
                             )
-                            .child(Button::new("open-in-window").small().label("Open in Find Window").on_click(
-                                cx.listener(|this, _, window, cx| {
-                                    this.close(window, cx);
-                                    cx.emit(PopupEvent::OpenInWindow);
-                                }),
-                            )),
+                            .child(
+                                Button::new("open-in-window")
+                                    .small()
+                                    .label(crate::locale::text("Open in Find Window"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close(window, cx);
+                                        cx.emit(PopupEvent::OpenInWindow);
+                                    })),
+                            ),
                     ),
             )
             .into_any_element()

@@ -7,14 +7,19 @@ use gpui_kit::*;
 
 #[derive(Clone)]
 pub enum Row {
-    Item { id: usize, label: String, hint: Option<String>, enabled: bool, active: bool },
+    Item { id: usize, label: String, hint: Option<String>, enabled: bool, active: bool, raw: bool },
     Sub { label: String, rows: Vec<Row> },
     Sep,
 }
 
 impl Row {
     pub fn item(id: usize, label: impl Into<String>) -> Self {
-        Row::Item { id, label: label.into(), hint: None, enabled: true, active: false }
+        Row::Item { id, label: label.into(), hint: None, enabled: true, active: false, raw: false }
+    }
+
+    /// A row that is data (a branch, a file, a device): shown as it is, never translated.
+    pub fn data(id: usize, label: impl Into<String>) -> Self {
+        Row::Item { id, label: label.into(), hint: None, enabled: true, active: false, raw: true }
     }
 
     pub fn hint(mut self, text: &str) -> Self {
@@ -94,10 +99,11 @@ fn selectable(row: &Row) -> bool {
     matches!(row, Row::Item { enabled: true, .. } | Row::Sub { .. })
 }
 
-fn label(row: &Row) -> &str {
+fn label(row: &Row) -> SharedString {
     match row {
-        Row::Item { label, .. } | Row::Sub { label, .. } => label,
-        Row::Sep => "",
+        Row::Item { label, raw: true, .. } => label.clone().into(),
+        Row::Item { label, .. } | Row::Sub { label, .. } => crate::locale::text(label),
+        Row::Sep => "".into(),
     }
 }
 
@@ -217,7 +223,7 @@ fn rows(
         .enumerate()
         .map(|(n, row)| match row {
             Row::Sep => div().h(px(1.)).mx(px(4.)).my(px(4.)).bg(p.border).into_any_element(),
-            Row::Item { id, label, hint, enabled, active } => {
+            Row::Item { id, hint, enabled, active, .. } => {
                 let key = format!("{prefix}-{id}");
                 let check = format!("{key}-check");
                 let base = div()
@@ -231,7 +237,7 @@ fn rows(
                     .items_center()
                     .gap(px(16.))
                     .rounded(metrics::control_radius())
-                    .child(div().flex_1().truncate().child(label.clone()))
+                    .child(div().flex_1().truncate().child(label(row)))
                     .when(*active, |d| d.child(div().debug_selector(move || check.clone()).child("\u{2713}")))
                     .children(
                         hint.clone().map(|h| div().text_color(p.fg_muted).text_size(metrics::fs_small()).child(h)),
@@ -275,7 +281,7 @@ fn rows(
                     .rounded(metrics::control_radius())
                     .when(open || lit, |d| d.bg(p.hover))
                     .hover(|d| d.bg(p.hover))
-                    .child(div().flex_1().child(label.clone()))
+                    .child(div().flex_1().child(crate::locale::text(label)))
                     .child(icons_chevron(cx))
                     .when(open, |d| {
                         d.child(
@@ -505,4 +511,21 @@ fn on_key(event: &KeystrokeEvent, window: &mut Window, cx: &mut App) {
     keys.root = root;
     keys.trail = trail;
     window.refresh();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[core::prelude::v1::test]
+    fn a_data_row_named_like_a_catalog_key_keeps_its_name_in_russian() {
+        crate::locale::set("ru");
+        let rows = [Row::item(1, "Update"), Row::data(2, "Update"), Row::data(3, "Delete")];
+        let shown: Vec<_> = rows.iter().map(|r| label(r).to_string()).collect();
+        let mut trail = Vec::new();
+        let by_letter = step(&rows, &mut trail, "", Some("u"));
+        crate::locale::set("en");
+        assert_eq!(shown, ["Обновить", "Update", "Delete"]);
+        assert!(matches!(by_letter, Some(Move::Stay)) && trail == [1]);
+    }
 }
