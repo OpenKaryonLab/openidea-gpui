@@ -6,7 +6,15 @@ use common::{Rig, rig_fake};
 use gpui_kit::TestAppContext;
 
 fn open(cx: &mut TestAppContext) -> (Rig, gpui_kit::Entity<ide_gpui::editor::DocView>) {
-    let (mut rig, _) = rig_fake(cx, &[("a.fk", b"let value = 1;\nfn helper() {}\n")]);
+    open_source(cx, b"let value = 1;\nfn helper() {}\n", 5)
+}
+
+fn open_source(
+    cx: &mut TestAppContext,
+    source: &[u8],
+    caret: usize,
+) -> (Rig, gpui_kit::Entity<ide_gpui::editor::DocView>) {
+    let (mut rig, _) = rig_fake(cx, &[("a.fk", source)]);
     rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
     let file = rig.project().canonicalize().unwrap().join("a.fk");
     rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(file, None, window, cx)));
@@ -17,7 +25,7 @@ fn open(cx: &mut TestAppContext) -> (Rig, gpui_kit::Entity<ide_gpui::editor::Doc
     let s = state.clone();
     rig.until("the text", |cx| s.read_with(cx, |s, _| s.text().len() > 5));
     state.update_in(&mut rig.cx, |s, window, cx| {
-        s.set_selected_range(5..5, cx);
+        s.set_selected_range(caret..caret, cx);
         s.focus(window, cx);
     });
     rig.cx.run_until_parked();
@@ -74,4 +82,34 @@ fn a_pinned_window_follows_the_caret_and_colours_its_code(cx: &mut TestAppContex
     let (pinned, text) = view.read_with(&rig.cx, |v, _| v.quick_doc()).unwrap();
     assert!(pinned && text.contains("docs of helper"), "{text:?}");
     assert!(view.read_with(&rig.cx, |v, _| v.quick_doc_coloured()) > 0, "the signature has syntax colours");
+}
+
+#[gpui_kit::test]
+fn a_long_kotlin_constructor_is_wrapped_in_the_popup_and_the_pinned_window(cx: &mut TestAppContext) {
+    let declaration = "data class DeliveryOptions(val region: String, val service: String = \"standard\", val postalCode: String, val recipient: String, val phoneNumber: String? = null, val instructions: String? = null, val trackingId: String? = null, val tags: Map<String, String> = emptyMap())";
+    let wrapped = "data class DeliveryOptions(\n    val region: String,\n    val service: String = \"standard\",\n    val postalCode: String,\n    val recipient: String,\n    val phoneNumber: String? = null,\n    val instructions: String? = null,\n    val trackingId: String? = null,\n    val tags: Map<String, String> = emptyMap()\n)";
+    let example = declaration;
+    let (mut rig, view) = open_source(cx, format!("{declaration}\n").as_bytes(), 5);
+    rig.cx.simulate_keystrokes("f1");
+    shown(&mut rig, &view);
+    let expected = format!("{wrapped}\n{example}");
+    assert_eq!(view.read_with(&rig.cx, |v, _| v.quick_doc()), Some((false, expected.clone())));
+    rig.cx.simulate_keystrokes("f1");
+    rig.cx.run_until_parked();
+    assert_eq!(view.read_with(&rig.cx, |v, _| v.quick_doc()), Some((true, expected)));
+    assert!(view.read_with(&rig.cx, |v, _| v.quick_doc_coloured()) > 0);
+}
+
+#[gpui_kit::test]
+fn the_signature_below_a_diagnostic_is_wrapped_too(cx: &mut TestAppContext) {
+    let declaration = "data class UnresolvedOpts(val region: String, val service: String = \"standard\", val postalCode: String, val x: Int)";
+    let wrapped = "data class UnresolvedOpts(\n    val region: String,\n    val service: String = \"standard\",\n    val postalCode: String,\n    val x: Int\n)";
+    let (mut rig, view) = open_source(cx, format!("{declaration}\n").as_bytes(), 14);
+    let v = view.clone();
+    rig.until("the diagnostic", |cx| v.read_with(cx, |v, _| !v.diagnostics_at(14).is_empty()));
+    rig.cx.simulate_keystrokes("f1");
+    shown(&mut rig, &view);
+    let (_, text) = view.read_with(&rig.cx, |v, _| v.quick_doc()).unwrap();
+    assert!(text.starts_with("cannot find value"), "{text:?}");
+    assert!(text.contains(&format!("---\n{wrapped}\n{declaration}")), "{text:?}");
 }
