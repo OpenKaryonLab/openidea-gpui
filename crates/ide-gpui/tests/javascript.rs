@@ -66,9 +66,16 @@ fn a_finished_js_debug_install_retries_the_offered_configuration_only_in_its_pro
         let (debugger, config) = (debugger.clone(), config.clone());
         rig.cx.update(|_, cx| debugger.update(cx, |d, cx| d.finish_install_for_test((root, config), result, cx)));
     };
+    // A retry that ran: a live session, or the offer made again (no error, not installing, the install hint). A
+    // failed start only leaves a message.
     let started = |cx: &mut gpui_kit::VisualTestContext| {
-        debugger.read_with(cx, |d, _| d.missing().is_some() || d.message().is_some() || d.is_live())
+        debugger.read_with(cx, |d, _| {
+            d.is_live()
+                || d.message().is_none()
+                    && d.missing().is_some_and(|m| m.error.is_none() && !m.installing && m.note.contains("retry"))
+        })
     };
+    let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
 
     finish(&mut rig, root.clone(), Err("offline".into()));
     for _ in 0..100 {
@@ -88,6 +95,9 @@ fn a_finished_js_debug_install_retries_the_offered_configuration_only_in_its_pro
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     assert!(!started(&mut rig.cx), "another project's configuration is not started");
+    let told = overlay
+        .read_with(&rig.cx, |o, _| o.log().iter().any(|e| e.text == "js-debug installed. Press Debug to start."));
+    assert!(told, "the install is only announced");
 
     finish(&mut rig, root, Ok(()));
     assert!(debugger.read_with(&rig.cx, |d, _| d.missing().is_none()), "the offer is gone");
@@ -870,7 +880,7 @@ mod js_debug {
                     }
                     IdeEvent::Debug {
                         session,
-                        event: event @ (DebugEvent::Terminated | DebugEvent::Exited { .. }),
+                        event: event @ (DebugEvent::Terminated | DebugEvent::Exited { .. } | DebugEvent::Output { .. }),
                     } => {
                         let _ = end_tx.send((session, event));
                     }
@@ -940,12 +950,20 @@ mod js_debug {
             value
         }
 
-        /// The program ends on its own after the last resume: the session terminates, none is left, no exit code is non-zero.
-        async fn ends_with_the_program(mut self) {
+        /// The program ends on its own after the last resume: it ran to its end (js-debug sends no `exited`, so the
+        /// line it prints last, `last_line`, shows that), the session terminates, none is left, no exit code is non-zero.
+        async fn ends_with_the_program(mut self, last_line: &str) {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+            let mut finished = false;
             loop {
                 match tokio::time::timeout_at(deadline, self.ends.recv()).await {
-                    Ok(Some((_, DebugEvent::Exited { code }))) => assert_eq!(code, 0, "the program's exit code"),
+                    Ok(Some((_, DebugEvent::Exited { code }))) => {
+                        assert_eq!(code, 0, "the program's exit code");
+                        finished = true;
+                    }
+                    Ok(Some((_, DebugEvent::Output { category, output }))) => {
+                        finished |= category == "stdout" && output.contains(last_line);
+                    }
                     Ok(Some((session, DebugEvent::Terminated))) if session == self.session => break,
                     Ok(Some(_)) => {}
                     _ => {
@@ -954,6 +972,10 @@ mod js_debug {
                     }
                 }
             }
+            assert!(
+                finished,
+                "Terminated before the program ended (no exit, no `{last_line}` printed): the adapter died?"
+            );
             while !self.manager.sessions(None).is_empty() {
                 assert!(tokio::time::Instant::now() < deadline, "sessions left: {:?}", self.manager.sessions(None));
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -988,7 +1010,7 @@ mod js_debug {
             Debug::start(&root, gutter(&root, "package.json", "start"), &[("sum.mjs", 3), ("inc.cjs", 2)]).await;
         assert_eq!(d.hit_local(&root.join("sum.mjs"), 3, "n", true).await, "3");
         assert_eq!(d.hit_local(&root.join("inc.cjs"), 2, "n", true).await, "5");
-        d.ends_with_the_program().await;
+        d.ends_with_the_program("6").await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -998,7 +1020,7 @@ mod js_debug {
         let mut d = Debug::start(&root, script(&root, "index.mjs"), &[("sum.mjs", 3), ("inc.cjs", 2)]).await;
         assert_eq!(d.hit_local(&root.join("sum.mjs"), 3, "n", true).await, "3");
         assert_eq!(d.hit_local(&root.join("inc.cjs"), 2, "n", true).await, "5");
-        d.ends_with_the_program().await;
+        d.ends_with_the_program("6").await;
     }
 
     /// fixtures/js-app's ESM report imports its CommonJS modules; no `npm install` is needed.
@@ -1008,7 +1030,7 @@ mod js_debug {
         let root = fixture("js-app");
         let mut d = Debug::start(&root, script(&root, "src/report/summary.mjs"), &[("src/money.js", 26)]).await;
         assert_eq!(d.hit_local(&root.join("src/money.js"), 26, "b", true).await, "120000");
-        d.ends_with_the_program().await;
+        d.ends_with_the_program("Report:").await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
