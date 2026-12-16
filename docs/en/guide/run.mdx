@@ -43,7 +43,8 @@ If you edit a detected configuration, the change is saved as a user configuratio
     A ▶ icon appears next to `main` functions, tests and test classes in Rust, Go, Java, Kotlin, Scala, Groovy,
     JavaScript / TypeScript, Python, PHP, Ruby, C# and C / C++. It also appears on `scripts` entries in `package.json`.
     Click it to choose **Run '…'**, **Debug '…'**, other executors (such as coverage or profiling) or **Modify Run
-    Configuration…**.
+    Configuration…**. A Kotlin `.kt` or `.kts` file outside a Gradle or Maven build runs with `kotlinc` from the `PATH`:
+    the jar goes to the run cache, not the project, and build scripts (`*.gradle.kts`) are not run.
   </Step>
   <Step title="Or run the context">
     **Run › Run Context Configuration** runs the test or program at the caret, or the current file. The same items

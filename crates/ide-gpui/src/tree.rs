@@ -2190,7 +2190,10 @@ impl Tree {
                 let found = crate::targets::find(&rel, &text);
                 let pick = found
                     .iter()
-                    .find(|t| t.kind == crate::targets::Kind::Main)
+                    .find(|t| {
+                        t.kind == crate::targets::Kind::Main
+                            && (!rel.ends_with(".kts") || crate::targets::config(t, path, &rel).is_some())
+                    })
                     .or_else(|| found.iter().find(|t| t.kind == crate::targets::Kind::Suite))
                     .or_else(|| found.iter().find(|t| t.kind == crate::targets::Kind::Bench && t.path.is_empty()));
                 self.native = None;
