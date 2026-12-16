@@ -174,6 +174,16 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
             PasteFromHistory,
             CopyReference
         );
+        let rust = ws.active_editor(cx).is_some_and(|v| {
+            let v = v.read(cx);
+            v.language == "rust" && !v.read_only
+        });
+        on!(rust, crate::jsonstructs::PasteJsonAsStructs, |this, window, cx| {
+            if let Some(view) = this.active_editor(cx) {
+                let lang = crate::jsonrust::Rust::for_file(&view.read(cx).path);
+                crate::jsonstructs::open(this, view, Box::new(lang), window, cx);
+            }
+        });
     }
     let project = ws.project().map(|p| p.trusted);
     let (run, configured, running) = ws.run_state(cx);
@@ -880,6 +890,7 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action("Copy Reference", CopyReference),
                 MenuItem::action("Paste", Paste),
                 MenuItem::action("Paste from History\u{2026}", PasteFromHistory),
+                MenuItem::action("Paste JSON as Structs", crate::jsonstructs::PasteJsonAsStructs),
                 MenuItem::action("Select All", SelectAll),
                 MenuItem::separator(),
                 MenuItem::action("Join Lines", JoinLines),

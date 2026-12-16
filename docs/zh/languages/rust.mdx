@@ -38,6 +38,10 @@ rust-analyzer 加载项目期间暂时无法回答跳转请求。OpenIDEA 会等
 
 依赖的 crate 和 Rust 标准库会出现在项目视图的 **外部库** 下。
 
+## 将 JSON 粘贴为结构体
+
+**编辑 › Paste JSON as Structs**、编辑器右键菜单和 Find Action（`rust.pasteJsonAsStructs`，无默认快捷键）会把剪贴板中的 JSON 转成 Rust 结构体。对话框显示可编辑的 JSON、每个推断类型的名称（重命名会更新所有引用）、样本无法确定的字段（只有 `null`、空数组、混合类型）以及代码预览。部分元素缺失或为 `null` 的字段会变成 `Option<T>`；关键字或非法标识符的键会得到合法的字段名，启用 serde 时再加上 `#[serde(rename = "…")]`。仅当 crate 的 `Cargo.toml` 已有带 `derive` 特性的 `serde` 时才可选择 **Derive Serialize and Deserialize**；`Cargo.toml` 不会被修改。插入会把代码放在光标所在项之后（光标在空行时放在该行之前），是一次编辑，一次撤销即可移除。不会发送任何内容。普通粘贴不受影响。
+
 ## 运行与测试
 
 OpenIDEA 读取 `Cargo.toml`（以及 `[workspace]` 的成员），自动识别以下配置：

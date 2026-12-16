@@ -85,6 +85,7 @@ gpui-kit = { version = "=0.12.0", features = ["tree-sitter-languages", "test-sup
 ide-scaffold.workspace = true
 ide-gitlab = { workspace = true, features = ["mock"] }
 ide-ssh = { workspace = true, features = ["testing"] }
+syn.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

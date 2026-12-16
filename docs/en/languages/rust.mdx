@@ -38,6 +38,10 @@ If rust-analyzer is missing, OpenIDEA shows a **rust-analyzer is not installed**
 
 Crates and the Rust standard library appear under **External Libraries** in the Project view.
 
+## Paste JSON as Structs
+
+**Edit › Paste JSON as Structs**, the editor's context menu and Find Action (`rust.pasteJsonAsStructs`, no default shortcut) turn the JSON on the clipboard into Rust structs. The dialog shows the JSON in an editable field, a name for each inferred type (renaming one renames every use), the fields the sample does not decide (only `null`, an empty list, mixed types) and a preview of the code. A field missing from some items, or `null` in some, becomes `Option<T>`; keys that are keywords or not valid identifiers get a valid field name and, with serde, a `#[serde(rename = "…")]`. **Derive Serialize and Deserialize** is available when the crate's `Cargo.toml` already has `serde` with the `derive` feature; `Cargo.toml` is never changed. Insert adds the code after the item at the caret (or at a blank caret line) as one edit, so one undo removes it. Nothing is sent anywhere. The ordinary paste is unchanged.
+
 ## Run and test
 
 OpenIDEA reads `Cargo.toml` (and the members of a `[workspace]`) and detects:
