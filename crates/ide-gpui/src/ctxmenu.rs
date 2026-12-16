@@ -117,6 +117,20 @@ pub fn entries(selection: bool, read_only: bool, python: bool) -> Vec<Entry> {
     v
 }
 
+/// A Kotlin file's menu also has Generate Missing Actuals, after Generate.
+pub fn with_kotlin_items(mut v: Vec<Entry>) -> Vec<Entry> {
+    let at = v.iter().position(|e| e.label() == Some("Generate\u{2026}")).map_or(v.len(), |i| i + 1);
+    v.insert(
+        at,
+        Entry::Item(
+            "Generate Missing Actuals\u{2026}".into(),
+            Box::new(crate::kmpactuals::GenerateMissingActuals),
+            false,
+        ),
+    );
+    v
+}
+
 /// A Rust file's menu also has Expand Macro Recursively, after Go To.
 pub fn with_rust_items(mut v: Vec<Entry>) -> Vec<Entry> {
     let at = v.iter().position(|e| e.label() == Some("Go To")).map_or(v.len(), |i| i + 1);
@@ -281,6 +295,9 @@ pub fn menu_view(view: &DocView, window: &Window, cx: &mut Context<DocView>) -> 
             ));
             if view.language == "rust" {
                 list = with_rust_items(list);
+            }
+            if view.language == "kotlin" {
+                list = with_kotlin_items(list);
             }
             if let Some(target) = view.context_target(cx) {
                 let debug = crate::decor::native_kotlin(view, &target, cx).is_none_or(|n| n.jvm);

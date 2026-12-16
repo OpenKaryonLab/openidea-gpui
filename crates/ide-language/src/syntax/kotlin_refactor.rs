@@ -139,16 +139,16 @@ fn kotlin(lang: &LanguageId) -> bool {
     matches!(lang.as_str(), "kotlin")
 }
 
-fn text_of<'a>(n: Node, text: &'a str) -> &'a str {
+pub(super) fn text_of<'a>(n: Node, text: &'a str) -> &'a str {
     &text[n.byte_range()]
 }
 
-fn named_children(n: Node) -> Vec<Node> {
+pub(super) fn named_children(n: Node) -> Vec<Node> {
     let mut c = n.walk();
     n.named_children(&mut c).collect()
 }
 
-fn child_kind<'t>(n: Node<'t>, kind: &str) -> Option<Node<'t>> {
+pub(super) fn child_kind<'t>(n: Node<'t>, kind: &str) -> Option<Node<'t>> {
     named_children(n).into_iter().find(|c| c.kind() == kind)
 }
 
@@ -162,7 +162,7 @@ fn innermost<'t>(tree: &'t Tree, at: usize, kind: &str) -> Option<Node<'t>> {
     }
 }
 
-fn is_type(kind: &str) -> bool {
+pub(super) fn is_type(kind: &str) -> bool {
     matches!(kind, "user_type" | "nullable_type" | "function_type" | "parenthesized_type" | "non_nullable_type")
 }
 
@@ -557,7 +557,7 @@ impl Syntax {
     }
 }
 
-fn line_indent(text: &str, at: usize) -> String {
+pub(super) fn line_indent(text: &str, at: usize) -> String {
     let line_start = text[..at].rfind('\n').map_or(0, |i| i + 1);
     text[line_start..].chars().take_while(|c| *c == ' ' || *c == '\t').collect()
 }
@@ -1128,7 +1128,7 @@ fn removals(text: &str, spans: &[Range<usize>]) -> Vec<Range<usize>> {
     edits
 }
 
-fn contains_word(text: &str, word: &str) -> bool {
+pub(super) fn contains_word(text: &str, word: &str) -> bool {
     text.match_indices(word).any(|(at, _)| {
         let ok = |c: Option<char>| c.is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
         ok(text[..at].chars().next_back()) && ok(text[at + word.len()..].chars().next())

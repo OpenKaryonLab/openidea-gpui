@@ -111,6 +111,12 @@ IDE 会把代理设置传给 jdtls，所以在代理环境下也能解析依赖�
 
 无法转换的代码（例如贯穿的 `case` 或连续赋值）会作为注释掉的 Java 留在 `// TODO: not converted from Java` 一行下面，并由通知列出。getter 和 setter 仍是函数，不会变成属性。请检查结果并构建项目；调用这个类的 Java 代码可能需要少量修改，例如 getter 变成属性的地方。
 
+### Kotlin Multiplatform 缺失的 actual
+
+**代码 › Generate Missing Actuals…**（编辑器右键菜单中也有，位于 **Generate…** 旁）针对光标所在的 `expect` 声明，或包含光标的顶层 `expect` 类。它列出生成存根的源集：每个还没有 `actual` 的目标一行，以及只服务这些目标的共享源集（如 `nativeMain`）。默认选择能覆盖所有目标的最少源集，并优先选择已存在的共享源集。同时勾选共享源集和它下面的源集时，下层的会被禁用（"covered by nativeMain"）。共享源集中的 `actual` 或 `actual typealias` 同样算数，未保存的编辑器文本优先于磁盘内容。
+
+存根保留声明的修饰符、可见性、注解、带上界的类型参数、接收者、参数名与类型以及返回类型；默认值和 KDoc 不会复制，函数体为 `TODO("Not yet implemented")`。存根写入该源集同包目录下的 `<Name>.<set>.kt`；若 `<Name>.kt` 或该文件已存在，则追加到其中。已有文本从不被替换，包名不同的文件所在行会被禁用。**Generate** 把所有文件作为一次修改应用，在 `expect` 文件的编辑器中一次 **撤销** 即可还原所有文件并删除新建的文件。Gradle 项目未加载时，列表来自 `src/` 下的文件夹和默认源集层级。
+
 ## 运行与测试
 
 | 对象                          | 运行方式                                                                                                             |

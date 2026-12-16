@@ -900,3 +900,43 @@ fn preview_rejects_a_redirected_parent_even_with_identical_contents() {
     docs.apply_workspace_edit(&through_link).unwrap();
     assert_eq!(std::fs::read_to_string(external.join("b.rs")).unwrap(), "new\n");
 }
+
+#[test]
+fn one_undo_takes_back_new_and_extended_files_and_names_the_untouched_one() {
+    // Generate Missing Actuals: an empty edit of the expect file, a new file and text added to an existing one.
+    let tmp = tempfile::tempdir().unwrap();
+    let expect = tmp.path().join("commonMain/Platform.kt");
+    let appended = tmp.path().join("jvmMain/Platform.jvm.kt");
+    let created = tmp.path().join("nativeMain/a/Platform.native.kt");
+    std::fs::create_dir_all(expect.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(appended.parent().unwrap()).unwrap();
+    std::fs::write(&expect, "expect fun f()\n").unwrap();
+    std::fs::write(&appended, "package a\n").unwrap();
+    let insert = |path: &Path, at: Pos, text: &str| FileEdit::Edit {
+        path: path.to_owned().into(),
+        version: None,
+        edits: vec![TextEdit { range: Range::point(at), new_text: text.into() }],
+    };
+    let (docs, events) = recorded_documents();
+    let change = WorkspaceEdit {
+        files: vec![
+            insert(&expect, Pos::new(0, 0), ""),
+            FileEdit::Create { path: created.clone().into(), overwrite: false },
+            insert(&created, Pos::new(0, 0), "actual fun f() {}\n"),
+            insert(&appended, Pos::new(1, 0), "\nactual fun f() {}\n"),
+        ],
+        ..Default::default()
+    };
+    docs.apply_workspace_edit(&change).unwrap();
+    assert_eq!(std::fs::read_to_string(&created).unwrap(), "actual fun f() {}\n");
+    assert_eq!(std::fs::read_to_string(&appended).unwrap(), "package a\n\nactual fun f() {}\n");
+    let named = events
+        .lock()
+        .iter()
+        .any(|e| matches!(e, IdeEvent::WorkspaceEditApplied { paths, .. } if paths.iter().any(|p| **p == *expect)));
+    assert!(named, "the expect file's editor must hear about the edit to own the Undo");
+    docs.undo_workspace_edit(undo_id(&events)).unwrap();
+    assert!(!tmp.path().join("nativeMain").exists());
+    assert_eq!(std::fs::read_to_string(&appended).unwrap(), "package a\n");
+    assert_eq!(std::fs::read_to_string(&expect).unwrap(), "expect fun f()\n");
+}
