@@ -1,6 +1,7 @@
 //! The SDK registry discovers rustup toolchains and Go's module-cache toolchains.
 //! Let those managers verify their own downloads. Never run a project script or shell.
 use super::{Draft, forget_detected};
+use crate::locale::{message, text as tr};
 use crate::settings::{Opt, PageScope};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
@@ -70,10 +71,16 @@ impl Manager {
     }
     fn confirmation(self, version: &str) -> String {
         match self {
-            Self::Go => format!("Download {version} with Go 1.21+ into the Go toolchain cache and select its GOROOT?"),
-            Self::Rustup => {
-                format!("Install or update Rust {version} with rustup (minimal profile) and select its bin folder?")
-            }
+            Self::Go => message(
+                "Download {version} with Go 1.21+ into the Go toolchain cache and select its GOROOT?",
+                "version",
+                version,
+            ),
+            Self::Rustup => message(
+                "Install or update Rust {version} with rustup (minimal profile) and select its bin folder?",
+                "version",
+                version,
+            ),
         }
     }
     fn program(self) -> IdeResult<PathBuf> {
@@ -162,7 +169,7 @@ pub(super) fn option(manager: Manager) -> Opt {
         window
             .use_keyed_state(manager.label(), cx, |window, cx| {
                 let version = cx.new(|cx| match manager {
-                    Manager::Go => InputState::new(window, cx).placeholder("Version, e.g. 1.24.2"),
+                    Manager::Go => InputState::new(window, cx).placeholder(tr("Version, e.g. 1.24.2")),
                     Manager::Rustup => InputState::new(window, cx).default_value("stable"),
                 });
                 Download { draft, scope, manager, version, confirm: None, running: false, message: None }
@@ -186,7 +193,7 @@ impl Download {
         self.message = None;
         match self.manager.version(&self.version.read(cx).value()) {
             Ok(version) => self.confirm = Some(version),
-            Err(e) => self.message = Some((true, e.message)),
+            Err(e) => self.message = Some((true, tr(&e.message).to_string())),
         }
         cx.notify()
     }
@@ -238,15 +245,15 @@ impl Download {
                         });
                         (
                             false,
-                            if changed {
+                            tr(if changed {
                                 "Downloaded. Click Apply to use the SDK."
                             } else {
                                 "Downloaded. Kept the newer SDK selection."
-                            }
-                            .into(),
+                            })
+                            .to_string(),
                         )
                     }
-                    Err(e) => (true, e.message),
+                    Err(e) => (true, tr(&e.message).to_string()),
                 });
                 cx.notify()
             })
@@ -268,15 +275,15 @@ impl Render for Download {
                         Button::new("confirm-toolchain")
                             .small()
                             .primary()
-                            .label("Download and Select")
+                            .label(tr("Download and Select"))
                             .on_click(cx.listener(|this, _, _, cx| this.install(cx))),
                     )
-                    .child(Button::new("cancel-toolchain").small().outline().label("Cancel").on_click(cx.listener(
-                        |this, _, _, cx| {
+                    .child(Button::new("cancel-toolchain").small().outline().label(tr("Cancel")).on_click(
+                        cx.listener(|this, _, _, cx| {
                             this.confirm = None;
                             cx.notify()
-                        },
-                    ))),
+                        }),
+                    )),
             );
         }
         let label = self.manager.label();
@@ -291,7 +298,7 @@ impl Render for Download {
                         .debug_selector(move || label.to_owned())
                         .small()
                         .outline()
-                        .label(if self.running { "Downloading…" } else { label })
+                        .label(tr(if self.running { "Downloading…" } else { label }))
                         .disabled(self.running)
                         .on_click(cx.listener(|this, _, _, cx| this.ask(cx))),
                 ),

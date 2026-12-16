@@ -238,7 +238,7 @@ impl Profiles {
                 this.busy = false;
                 match result {
                     Some(Ok(p)) => this.preview = Some(p),
-                    Some(Err(e)) => this.status = e.message,
+                    Some(Err(e)) => this.status = text(&e.message).to_string(),
                     None => {}
                 }
                 cx.notify();
@@ -265,10 +265,10 @@ impl Profiles {
                     cx.notify();
                 });
                 backend.emit(IdeEvent::SettingsChanged { key: "settings.toml".into() });
-                "Selected settings imported.".into()
+                text("Selected settings imported.").to_string()
             }
-            Ok(()) => "Selected settings exported.".into(),
-            Err(e) => e.message,
+            Ok(()) => text("Selected settings exported.").to_string(),
+            Err(e) => text(&e.message).to_string(),
         };
         cx.notify();
     }
@@ -351,7 +351,7 @@ impl Render for Profiles {
                     ),
             );
         }
-        panel.child(text(&self.status))
+        panel.child(self.status.clone())
     }
 }
 

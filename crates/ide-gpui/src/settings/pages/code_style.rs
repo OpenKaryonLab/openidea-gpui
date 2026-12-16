@@ -81,7 +81,7 @@ pub(super) fn pages() -> Vec<PageSpec> {
             .section(Section::plain(vec![
                 Opt::select(
                     "inspections.profile",
-                    "Profile",
+                    "Inspection profile",
                     &[("default", "Default"), ("project", "Project Default")],
                 )
                 .hint("Default is kept with the IDE, Project Default with the project."),
@@ -165,8 +165,15 @@ fn render_inspections(draft: &Entity<Draft>, _: PageScope, _: &mut Window, cx: &
     for (i, (id, name, row_group)) in rows.into_iter().enumerate() {
         if row_group != group {
             group = row_group.clone();
-            list = list
-                .child(div().px_2().pt_2().pb_1().text_size(metrics::fs_small()).text_color(muted).child(row_group));
+            list = list.child(
+                div()
+                    .px_2()
+                    .pt_2()
+                    .pb_1()
+                    .text_size(metrics::fs_small())
+                    .text_color(muted)
+                    .child(crate::locale::text(&row_group)),
+            );
         }
         let own = profile.get(&id).cloned().unwrap_or_default();
         let enabled = own.enabled.unwrap_or_else(|| inspections::enabled_by_default(&id));
@@ -186,13 +193,14 @@ fn render_inspections(draft: &Entity<Draft>, _: PageScope, _: &mut Window, cx: &
             move |mut menu: gpui_kit::component::menu::PopupMenu, _: &mut Window, _: &mut Context<_>| {
                 for (value, label) in LEVELS {
                     let (draft, id, value) = (draft.clone(), id.clone(), *value);
-                    menu = menu.item(PopupMenuItem::new(*label).on_click(move |_, _, cx| {
+                    menu = menu.item(PopupMenuItem::new(crate::locale::text(label)).on_click(move |_, _, cx| {
                         edit(&draft, &id, cx, |o| o.severity = Some(value));
                     }));
                 }
                 menu
             }
         };
+        let name = if id.starts_with("builtin:") { crate::locale::text(&name).to_string() } else { name };
         let selector = format!("inspection-{id}");
         list = list.child(
             div()
@@ -207,7 +215,7 @@ fn render_inspections(draft: &Entity<Draft>, _: PageScope, _: &mut Window, cx: &
                 .child(div().flex_1().min_w_0().truncate().child(name))
                 .child(
                     Button::new(("inspection-level", i))
-                        .label(level)
+                        .label(crate::locale::text(level))
                         .small()
                         .ghost()
                         .dropdown_caret(true)
