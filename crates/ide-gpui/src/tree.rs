@@ -1200,13 +1200,14 @@ impl Tree {
         self.libs_request += 1;
         let request = self.libs_request;
         let packages = self.swift_packages.clone();
+        let known = self.libs.is_some();
         let caches = self.caches.clone();
         let task = self.backend.call(cx, move |host, w| async move {
             let build = ops::build::build_model(&host, &w).await.ok();
             let project = host.project(&w).ok();
             Ok(tokio::task::spawn_blocking(move || {
                 // The last good roots stay while a manifest is half-typed or has merge markers.
-                if crate::modules::manifests_unreadable(&root) {
+                if known && crate::modules::manifests_unreadable(&root) {
                     return None;
                 }
                 let (libs, names, local) = crate::modules::libraries(&root, build.as_ref(), &caches, &packages);
