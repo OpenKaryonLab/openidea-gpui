@@ -43,6 +43,7 @@ pub mod dircompare;
 pub mod doccomment;
 pub mod docsync;
 pub mod editor;
+pub mod editpreview;
 pub mod envdialog;
 pub mod everywhere;
 pub mod exprfield;
