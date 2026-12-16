@@ -175,6 +175,16 @@ pub async fn doc_outline(host: &Host, window: &str, doc: DocId) -> IdeResult<Vec
                 .unwrap_or_default();
             return Ok(ide_language::shape_yaml_outline(items, &documents));
         }
+        // JS / TS: the suites and tests of Jest, Vitest, Mocha, Playwright and node:test.
+        if matches!(snap.language.as_str(), "javascript" | "javascriptreact" | "typescript" | "typescriptreact")
+            && !snap.large
+        {
+            let tests = project
+                .syntax
+                .with_parsed(doc, &snap.language, snap.version, &snap.text, &|| false, |t| t.script_tests())
+                .unwrap_or_default();
+            return Ok(ide_language::merge_script_tests(items, &tests));
+        }
         Ok(items)
     })
     .await

@@ -275,6 +275,10 @@ pub enum SymbolKind {
     Key,
     /// A Flutter widget built in the code (Flutter outline only).
     Widget,
+    /// A `describe(..)` group of a JS / TS test file.
+    TestSuite,
+    /// An `it(..)` / `test(..)` case of a JS / TS test file.
+    Test,
     Unknown,
 }
 
