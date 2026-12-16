@@ -499,7 +499,7 @@ async fn start_inner(
     // what makes the setting take effect without reopening the project.
     if config.kind == "maven" {
         ide_sdk::apply::prepare_maven_run(&mut config, root, &settings);
-    } else if matches!(config.kind.as_str(), "gradle" | "tomcat" | "junit") {
+    } else if matches!(config.kind.as_str(), "gradle" | "tomcat" | "junit" | "kotlin-file") {
         ide_sdk::apply::apply_to_run_configs_in(
             std::slice::from_mut(&mut config),
             root,

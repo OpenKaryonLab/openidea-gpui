@@ -2191,8 +2191,7 @@ impl Tree {
                 let pick = found
                     .iter()
                     .find(|t| {
-                        t.kind == crate::targets::Kind::Main
-                            && (!rel.ends_with(".kts") || crate::targets::config(t, path, &rel).is_some())
+                        t.kind == crate::targets::Kind::Main && !crate::targets::kotlin_main_runs_nothing(t, path)
                     })
                     .or_else(|| found.iter().find(|t| t.kind == crate::targets::Kind::Suite))
                     .or_else(|| found.iter().find(|t| t.kind == crate::targets::Kind::Bench && t.path.is_empty()));

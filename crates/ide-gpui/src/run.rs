@@ -1186,6 +1186,7 @@ impl Run {
             cx.notify();
             return job.fail(self, RESTRICTED.into(), cx);
         }
+        let config = crate::targets::with_project_jdk(config, &self.backend.host, &self.backend.window);
         if let Err(why) = self.supported(&config, job.debug, 0) {
             self.tell(why.clone(), cx);
             return job.fail(self, why, cx);
@@ -1222,7 +1223,7 @@ impl Run {
         if let Some(why) = runtypes::unavailable(config, debug, cfg!(windows), has_sh) {
             return Err(why.to_owned());
         }
-        if let Some(why) = runtypes::missing_kotlin_compiler(config, &root) {
+        if let Some(why) = runtypes::kotlin_unavailable(config, &root) {
             return Err(why);
         }
         if config.kind == "compound" {
@@ -1279,7 +1280,12 @@ impl Run {
             "command" if target.trim().is_empty() => Err("No command".to_owned()),
             "command" => {
                 let line = if config.kind == "cc" { runtypes::cc_step(&config.extras.params, &target) } else { target };
-                Ok(step_config(&config, &line, &line, Vec::new(), config.cwd.clone()))
+                let mut step = step_config(&config, &line, &line, Vec::new(), config.cwd.clone());
+                if config.kind == "kotlin-file" {
+                    // kotlinc needs the configuration's PATH and the JAVA_HOME of the project JDK.
+                    step.env = config.env.clone();
+                }
+                Ok(step)
             }
             kind @ ("maven" | "gradle") => {
                 let dir = task.project_dir.as_deref().filter(|d| !d.is_empty()).map(|d| root.join(d));

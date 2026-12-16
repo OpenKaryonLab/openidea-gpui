@@ -448,7 +448,6 @@ fn run_targets(view: &mut DocView, delay: Duration, cx: &mut Context<DocView>) {
 fn show_targets(marks: &Marks, path: &std::path::Path, run: Option<&crate::run::Run>) {
     let configs = run.map(|r| r.configs()).unwrap_or_default();
     let native = targets::is_native(path);
-    let path_text = path.to_string_lossy();
     let test = !native || targets::native_owner(targets::Kind::Test, path, configs).is_some();
     marks.most.take();
     *marks.run.borrow_mut() = marks
@@ -456,20 +455,16 @@ fn show_targets(marks: &Marks, path: &std::path::Path, run: Option<&crate::run::
         .borrow()
         .iter()
         .filter(|t| t.kind != targets::Kind::Test || test)
-        .filter(|t| !is_kts(path) || t.kind != targets::Kind::Main || targets::config(t, path, &path_text).is_some())
+        .filter(|t| !targets::kotlin_main_runs_nothing(t, path))
         .map(|t| Mark { row: t.row, kind: MarkKind::Run(t.clone()) })
         .collect();
-}
-
-fn is_kts(path: &std::path::Path) -> bool {
-    path.extension().is_some_and(|e| e == "kts")
 }
 
 /// The configuration a play icon runs; `None` when nothing runs it (a C / C++ test outside the CMake targets).
 pub fn target_config(view: &DocView, row: u32, target: &Target, cx: &App) -> Option<ide_run::RunConfig> {
     let rel = view.rel_path().to_string_lossy().into_owned();
     if !targets::is_native(&view.path) {
-        let buffer = rel.ends_with(".py").then(|| view.state.read(cx).text().to_string());
+        let buffer = (rel.ends_with(".py") || rel.ends_with(".kt")).then(|| view.state.read(cx).text().to_string());
         return targets::config_in(target, &view.path, &rel, buffer.as_deref());
     }
     let run = view.decor.marks.runs.borrow().as_ref().and_then(|r| r.upgrade())?;
