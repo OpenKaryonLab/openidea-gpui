@@ -1828,6 +1828,9 @@ impl DocView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.read_only {
+            return;
+        }
         self.show(vec![Replace { start: range.start, end: range.end, text }], window, cx);
     }
 
@@ -3066,6 +3069,7 @@ impl DocView {
             return;
         }
         let inside = self.call_inside.take();
+        let locked = self.read_only;
         self.state.update(cx, |state, cx| {
             let selection = state.selected_range();
             let (mut start, mut end) = (selection.start, selection.end);
@@ -3083,7 +3087,13 @@ impl DocView {
             if selection.is_empty() && inside == Some(selection.start) && replaces.iter().any(|r| landed(&r)) {
                 (start, end) = (start - 1, end - 1);
             }
+            if locked {
+                state.set_readonly(false, cx);
+            }
             state.edit_atomic(&edits, &[(start..end, false)], window, cx);
+            if locked {
+                state.set_readonly(true, cx);
+            }
         });
         self.settle_echoes(window, cx);
     }
@@ -3512,18 +3522,41 @@ impl Render for DocView {
                     window.defer(cx, move |_, cx| crate::quickdoc::QuickDoc::open(view, &provider, &state, cx));
                 }
             }))
-            .capture_action(cx.listener(|this, _: &gpui_kit::base::input::Enter, w, cx| {
+            .capture_action(cx.listener(|this, action: &gpui_kit::base::input::Enter, w, cx| {
                 if !this.focused(w, cx) {
                     return;
                 }
                 if this.rename.is_some() {
                     this.rename_key(true, w, cx)
+                } else if this.read_only {
+                    if this.state.update(cx, |s, cx| s.route_overlay_action(Box::new(action.clone()), w, cx)) {
+                        cx.stop_propagation();
+                    }
                 } else if crate::doccomment::enter(this, w, cx) {
                     cx.stop_propagation();
                 }
             }))
-            .capture_action(cx.listener(|this, _: &gpui_kit::base::input::Escape, w, cx| {
+            .capture_action(cx.listener(|this, action: &gpui_kit::base::input::Escape, w, cx| {
                 if !this.focused(w, cx) {
+                    return;
+                }
+                if this.read_only {
+                    let handled = this.state.update(cx, |s, cx| {
+                        if s.route_overlay_action(Box::new(action.clone()), w, cx) {
+                            return true;
+                        }
+                        s.dismiss_completion_overlay(cx);
+                        s.dismiss_code_action_overlay(cx);
+                        if s.selections().len() > 1 {
+                            let range = s.selected_range();
+                            s.set_selected_range(range, cx);
+                            return true;
+                        }
+                        false
+                    });
+                    if handled {
+                        cx.stop_propagation();
+                    }
                     return;
                 }
                 this.rename_key(false, w, cx)
@@ -4309,6 +4342,10 @@ impl EditorArea {
     /// Every editor of the area: the tabs, and the views of a file shown in a second group.
     pub fn views(&self) -> Vec<Entity<DocView>> {
         self.tabs.iter().chain(self.mirrors.values()).cloned().collect()
+    }
+
+    pub fn diff_views(&self) -> Vec<Entity<DocView>> {
+        self.diff_views.iter().map(|(v, _)| v.clone()).collect()
     }
 
     fn at(&self, id: usize) -> Option<usize> {
