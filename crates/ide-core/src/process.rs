@@ -263,7 +263,7 @@ const TREE_EXIT_WAIT: Duration = Duration::from_secs(5);
 #[cfg(windows)]
 pub use windows_job::Job;
 #[cfg(windows)]
-pub use windows_tree::{ProcessInfo, ProcessTree, process_info, terminate_matching};
+pub use windows_tree::{ProcessTree, terminate_matching};
 
 /// `taskkill /T /F` from `pid`, then waits (up to [`TREE_EXIT_WAIT`]) until what the child
 /// started is gone: termination is asynchronous, and until a process is gone the files it
@@ -292,8 +292,10 @@ mod windows_tree {
     use std::collections::HashSet;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::time::{Duration, Instant};
-    use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
-    use windows_sys::Win32::Foundation::{FILETIME, INVALID_HANDLE_VALUE};
+    use windows_sys::Wdk::System::Threading::{
+        NtQueryInformationProcess, ProcessBasicInformation, ProcessCommandLineInformation,
+    };
+    use windows_sys::Win32::Foundation::{FILETIME, INVALID_HANDLE_VALUE, UNICODE_STRING};
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -303,43 +305,79 @@ mod windows_tree {
         PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, PROCESS_VM_READ, TerminateProcess, WaitForSingleObject,
     };
 
-    /// The command line and environment (`NAME=value` entries) a process was started with.
-    pub struct ProcessInfo {
-        pub command_line: String,
-        pub environment: Vec<String>,
-    }
-
     /// Most bytes read for a command line or an environment; a larger one is not read at all.
     const MAX_TEXT: usize = 1 << 20;
     // Offsets in the 64-bit PEB and RTL_USER_PROCESS_PARAMETERS (Windows 7 and later).
     const PEB_PARAMETERS: usize = 0x20;
-    const PARAMS_COMMAND_LINE: usize = 0x70;
     const PARAMS_ENVIRONMENT: usize = 0x80;
     const PARAMS_ENVIRONMENT_SIZE: usize = 0x3F0;
     const PARAMS_READ: usize = PARAMS_ENVIRONMENT_SIZE + 8;
 
-    /// [`ProcessInfo`] of `pid`; `None` when it cannot be opened or read, or has exited.
-    pub fn process_info(pid: u32) -> Option<ProcessInfo> {
-        info(&open_with(pid, PROCESS_VM_READ)?)
-    }
-
-    /// Terminates every process of this user, but this one, that `matches`. The handle that is read is the
-    /// handle that is terminated, so a reused pid is never hit.
-    pub fn terminate_matching(matches: impl Fn(&ProcessInfo) -> bool) {
+    /// Terminates the processes of this user that started after this one, whose command line passes `candidate`
+    /// and whose current environment (`NAME=value` entries) passes `ours`. The command line is read with query
+    /// rights only; memory-read and terminate rights are opened for candidates, and everything is checked again
+    /// on that handle, so a reused pid is never hit. `TerminateProcess` runs no shutdown hooks.
+    pub fn terminate_matching(candidate: impl Fn(&str) -> bool, ours: impl Fn(&[String]) -> bool) {
         let me = std::process::id();
+        let Some(since) = open(me).as_ref().and_then(started) else { return };
         for (pid, _) in processes() {
-            if pid == 0 || pid == me {
+            if pid == 0 || pid == me || !open(pid).and_then(|p| command_line(&p)).is_some_and(|l| candidate(&l)) {
                 continue;
             }
             let Some(process) = open_with(pid, PROCESS_VM_READ | PROCESS_TERMINATE) else { continue };
-            if info(&process).is_some_and(|i| matches(&i)) {
+            if command_line(&process).is_some_and(|l| candidate(&l))
+                && started(&process).is_some_and(|at| at > since)
+                && environment(&process).is_some_and(|e| ours(&e))
+            {
                 // SAFETY: an owned process handle opened with TERMINATE access.
                 unsafe { TerminateProcess(process.as_raw_handle(), 1) };
             }
         }
     }
 
-    fn info(process: &OwnedHandle) -> Option<ProcessInfo> {
+    pub(super) fn command_line(process: &OwnedHandle) -> Option<String> {
+        let mut size = 0u32;
+        // SAFETY: a size query with no buffer; it fails and reports the size it needs.
+        unsafe {
+            NtQueryInformationProcess(
+                process.as_raw_handle(),
+                ProcessCommandLineInformation,
+                std::ptr::null_mut(),
+                0,
+                &mut size,
+            )
+        };
+        if !(size_of::<UNICODE_STRING>()..=MAX_TEXT).contains(&(size as usize)) {
+            return None;
+        }
+        // u64 elements keep the UNICODE_STRING header aligned.
+        let mut buf = vec![0u64; (size as usize).div_ceil(8)];
+        // SAFETY: a buffer of at least `size` bytes.
+        let status = unsafe {
+            NtQueryInformationProcess(
+                process.as_raw_handle(),
+                ProcessCommandLineInformation,
+                buf.as_mut_ptr().cast(),
+                size,
+                &mut size,
+            )
+        };
+        if status < 0 {
+            return None;
+        }
+        // SAFETY: on success the buffer starts with a UNICODE_STRING whose text lies inside it.
+        let text = unsafe {
+            let s = &*buf.as_ptr().cast::<UNICODE_STRING>();
+            if s.Buffer.is_null() {
+                return None;
+            }
+            std::slice::from_raw_parts(s.Buffer, usize::from(s.Length) / 2)
+        };
+        Some(String::from_utf16_lossy(text))
+    }
+
+    /// The environment as it is now: a process may change its own after it started.
+    pub(super) fn environment(process: &OwnedHandle) -> Option<Vec<String>> {
         if cfg!(not(target_pointer_width = "64")) {
             return None;
         }
@@ -360,34 +398,20 @@ mod windows_tree {
         }
         let parameters = word(&read(process, basic.PebBaseAddress as usize + PEB_PARAMETERS, 8)?, 0);
         let block = read(process, parameters, PARAMS_READ)?;
-        let command_line =
-            utf16(&read_text(process, word(&block, PARAMS_COMMAND_LINE + 8), unit(&block, PARAMS_COMMAND_LINE))?);
-        let environment = read_text(process, word(&block, PARAMS_ENVIRONMENT), word(&block, PARAMS_ENVIRONMENT_SIZE))?;
-        let environment = utf16(&environment)
-            .split(|&c| c == 0)
-            .take_while(|e| !e.is_empty())
-            .map(String::from_utf16_lossy)
-            .collect();
-        Some(ProcessInfo { command_line: String::from_utf16_lossy(&command_line), environment })
+        let size = word(&block, PARAMS_ENVIRONMENT_SIZE);
+        if size > MAX_TEXT {
+            return None;
+        }
+        let text = utf16(&read(process, word(&block, PARAMS_ENVIRONMENT), size)?);
+        Some(text.split(|&c| c == 0).take_while(|e| !e.is_empty()).map(String::from_utf16_lossy).collect())
     }
 
     fn word(bytes: &[u8], at: usize) -> usize {
         u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap()) as usize
     }
 
-    fn unit(bytes: &[u8], at: usize) -> usize {
-        u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap()) as usize
-    }
-
     fn utf16(bytes: &[u8]) -> Vec<u16> {
         bytes.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect()
-    }
-
-    fn read_text(process: &OwnedHandle, at: usize, len: usize) -> Option<Vec<u8>> {
-        if len > MAX_TEXT {
-            return None;
-        }
-        read(process, at, len)
     }
 
     /// Exactly `len` bytes at `at` in the process, or nothing.
@@ -492,7 +516,7 @@ mod windows_tree {
         open_with(pid, 0)
     }
 
-    fn open_with(pid: u32, access: u32) -> Option<OwnedHandle> {
+    pub(super) fn open_with(pid: u32, access: u32) -> Option<OwnedHandle> {
         // SAFETY: plain call; a non-null result is a process handle owned by the caller.
         let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | access, 0, pid) };
         // SAFETY: as above.
@@ -1198,7 +1222,10 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn process_info_reads_the_command_line_and_environment_of_a_child() {
+    fn a_child_is_read_and_terminated_by_its_command_line_and_environment() {
+        use super::windows_tree::{command_line, environment, open_with};
+        use windows_sys::Win32::System::Threading::PROCESS_VM_READ;
+
         let mut child = Command::new("cmd")
             .args(["/c", "pause", "marker-argument"])
             .env("Openidea_Test_Marker", "marker-value")
@@ -1206,13 +1233,18 @@ mod tests {
             .stdout(Stdio::null())
             .spawn()
             .unwrap();
-        let info = process_info(child.id());
-        child.kill().ok();
-        child.wait().ok();
-        let info = info.expect("a child of this process can be read");
-        assert!(info.command_line.contains("marker-argument"), "{}", info.command_line);
-        assert!(info.environment.iter().any(|e| e.eq_ignore_ascii_case("OPENIDEA_TEST_MARKER=marker-value")));
-        assert!(process_info(u32::MAX).is_none());
+        let process = open_with(child.id(), PROCESS_VM_READ).expect("a child of this process can be opened");
+        let line = command_line(&process).expect("the command line");
+        assert!(line.contains("marker-argument"), "{line}");
+        let env = environment(&process).expect("the environment");
+        assert!(env.iter().any(|e| e.eq_ignore_ascii_case("OPENIDEA_TEST_MARKER=marker-value")));
+
+        let ours = |env: &[String]| env.iter().any(|e| e.eq_ignore_ascii_case("OPENIDEA_TEST_MARKER=other"));
+        terminate_matching(|line| line.contains("marker-argument"), ours);
+        assert!(child.try_wait().unwrap().is_none(), "a process with another value was terminated");
+        let ours = |env: &[String]| env.iter().any(|e| e.eq_ignore_ascii_case("OPENIDEA_TEST_MARKER=marker-value"));
+        terminate_matching(|line| line.contains("marker-argument"), ours);
+        assert!(child.wait().is_ok());
     }
 
     #[cfg(windows)]
