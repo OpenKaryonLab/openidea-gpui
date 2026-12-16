@@ -101,7 +101,7 @@ pub(crate) fn index_entry(repo: &gix::Repository, rel: &str) -> IdeResult<Option
 
 /// Takes `.git/index.lock`, waiting a moment while another process (the IDE's own status writing
 /// refreshed stat data back, `git diff`) holds it.
-fn lock_index(path: &Path) -> IdeResult<gix::lock::File> {
+pub(crate) fn lock_index(path: &Path) -> IdeResult<gix::lock::File> {
     let wait = gix::lock::acquire::Fail::AfterDurationWithBackoff(crate::cli::INDEX_LOCK_WAIT);
     gix::lock::File::acquire_to_update_resource(path, wait, None, 0).map_err(gx)
 }
@@ -274,9 +274,7 @@ impl Repo {
         let _scope = self.execution_scope();
         let repo = self.gix()?;
         let index_path = repo.index_path();
-        let lock =
-            gix::lock::File::acquire_to_update_resource(&index_path, gix::lock::acquire::Fail::Immediately, None, 0)
-                .map_err(gx)?;
+        let lock = lock_index(&index_path)?;
         let review = self.require_apply_review(checkpoint, cancel)?;
         let mut paths = review.paths.iter().map(|path| self.rel_path(&path.0)).collect::<IdeResult<HashSet<_>>>()?;
         let index = repo.open_index().map_err(gx)?;

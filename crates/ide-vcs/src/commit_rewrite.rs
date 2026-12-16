@@ -98,9 +98,7 @@ impl History {
     ) -> IdeResult<()> {
         let index_path = repo.gix()?.index_path();
         let updated = index_after_amend(repo, index, paths, commit)?;
-        let mut lock =
-            gix::lock::File::acquire_to_update_resource(&index_path, gix::lock::acquire::Fail::Immediately, None, 0)
-                .map_err(gx)?;
+        let mut lock = crate::staged_text::lock_index(&index_path)?;
         if read_index(&index_path)?.as_deref() != index {
             return Err(IdeError::invalid("the index changed while the commit was being amended"));
         }
