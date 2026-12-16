@@ -187,3 +187,52 @@ fn dependencies_list_the_lock_s_crates_and_open_their_source(cx: &mut TestAppCon
     };
     rig.until("serde_core's source", |cx| opened(cx).is_some_and(|p| p.ends_with("serde_core-1.0.229/src/lib.rs")));
 }
+
+fn member(name: &str, dependencies: &str) -> String {
+    format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n{dependencies}")
+}
+
+#[gpui_kit::test]
+fn the_publish_order_lists_dependencies_first_and_opens_a_manifest(cx: &mut TestAppContext) {
+    let root = "[workspace]\nmembers = [\"a\", \"b\", \"c\"]\nresolver = \"2\"\n";
+    let manifests = [
+        ("Cargo.toml", root.to_owned()),
+        (
+            "a/Cargo.toml",
+            member("a", "b = { path = \"../b\", version = \"0.1.0\" }\nc = { path = \"../c\", version = \"0.1.0\" }\n"),
+        ),
+        ("b/Cargo.toml", member("b", "c = { path = \"../c\", version = \"0.1.0\" }\n")),
+        ("c/Cargo.toml", member("c", "")),
+    ];
+    let mut files: Vec<(&str, &[u8])> = manifests.iter().map(|(p, t)| (*p, t.as_bytes())).collect();
+    files.extend([("a/src/lib.rs", &b""[..]), ("b/src/lib.rs", &b""[..]), ("c/src/lib.rs", &b""[..])]);
+    let mut rig = rig_with(cx, &files);
+    rig.trust();
+    rig.cx.update(|_, cx| rig.ws.update(cx, |w, cx| w.show_tool(ToolId::Cargo, cx)));
+    rig.until("the packages", |cx| cx.debug_bounds("cargo-package-a").is_some());
+    let project = rig.project();
+    let read = || manifests.iter().map(|(p, _)| std::fs::read(project.join(p)).unwrap()).collect::<Vec<_>>();
+    let before = read();
+
+    let show = |rig: &mut common::Rig| {
+        let package = rig.cx.debug_bounds("cargo-package-a").unwrap().center();
+        rig.cx.simulate_click(package, Modifiers::none());
+        let button = rig.cx.debug_bounds("cargo-publish-order").unwrap().center();
+        rig.cx.simulate_click(button, Modifiers::none());
+        rig.until("the dialog", |cx| cx.debug_bounds("publish-step-2").is_some());
+    };
+    show(&mut rig);
+    assert!(rig.cx.debug_bounds("publish-step-3").is_none(), "c, b, a: each once");
+    rig.cx.simulate_keystrokes("enter");
+    let ws = rig.ws.clone();
+    let opened = |cx: &mut gpui_kit::VisualTestContext| {
+        ws.read_with(cx, |w, cx| w.active_editor(cx).map(|v| v.read(cx).path.clone()))
+    };
+    rig.until("c's manifest", |cx| opened(cx).is_some_and(|p| p.ends_with("c/Cargo.toml")));
+    assert!(rig.cx.debug_bounds("publish-step-0").is_none(), "Enter closes the dialog");
+
+    show(&mut rig);
+    rig.cx.simulate_keystrokes("down down enter");
+    rig.until("a's manifest", |cx| opened(cx).is_some_and(|p| p.ends_with("a/Cargo.toml")));
+    assert_eq!(read(), before, "the preview edits no manifest");
+}

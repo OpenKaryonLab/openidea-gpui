@@ -420,6 +420,8 @@ pub struct Workspace {
     session_task: Option<Task<()>>,
     /// Settings › Trusted Locations, while open.
     trust_dialog: Option<Entity<crate::trust::TrustedLocations>>,
+    /// Show Publish Order of a Cargo package, while open.
+    publish_order: Option<Entity<crate::publishorder::PublishOrder>>,
     /// Deployment Configuration, Sync with Deployed or a password question.
     deploy_dialog: Option<AnyView>,
     /// Credential prompts of `ssh`, `git` and `svn`, shown while this window is the active one.
@@ -764,7 +766,7 @@ impl Workspace {
                     cx.defer(move |cx| run.update(cx, |r, cx| r.xcode_action_on(action, Some(&path), cx)));
                 }
             }),
-            cx.subscribe(&cargo, |this, _, event: &crate::cargo::CargoEvent, cx| match event {
+            cx.subscribe_in(&cargo, window, |this, _, event: &crate::cargo::CargoEvent, window, cx| match event {
                 crate::cargo::CargoEvent::Run(config) => {
                     let run = this.run_bar.read(cx).run().clone();
                     this.show_tool(ToolId::Run, cx);
@@ -779,6 +781,9 @@ impl Workspace {
                 crate::cargo::CargoEvent::Open(path) => {
                     let path = path.clone();
                     this.intel.update(cx, |i, cx| i.open(path, None, cx));
+                }
+                crate::cargo::CargoEvent::PublishOrder(package, plan) => {
+                    this.show_publish_order(package.clone(), (**plan).clone(), window, cx)
                 }
             }),
             cx.subscribe(&gitlab_share, |this, _, event: &crate::gitlab::share::Shared, cx| {
@@ -1086,6 +1091,7 @@ impl Workspace {
             stripe_menu: None,
             gear: None,
             trust_dialog: None,
+            publish_order: None,
             deploy_dialog: None,
             askpass,
             deploy_restore: None,
@@ -4237,6 +4243,35 @@ impl Workspace {
         .detach();
     }
 
+    fn show_publish_order(
+        &mut self,
+        package: String,
+        plan: ide_sdk::cargo::PublishPlan,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let dialog = cx.new(|cx| crate::publishorder::PublishOrder::new(package, plan, window, cx));
+        cx.subscribe_in(&dialog, window, |this, _, event: &crate::publishorder::PublishEvent, window, cx| {
+            this.publish_order = None;
+            match event {
+                crate::publishorder::PublishEvent::Close => {
+                    if let Ok(cargo) = this.panel(ToolId::Cargo).downcast::<crate::cargo::CargoPanel>() {
+                        let focus = cargo.read(cx).focus_handle(cx);
+                        window.focus(&focus, cx);
+                    }
+                }
+                crate::publishorder::PublishEvent::Open(path) => {
+                    let path = path.clone();
+                    this.intel.update(cx, |i, cx| i.open(path, None, cx));
+                }
+            }
+            cx.notify();
+        })
+        .detach();
+        self.publish_order = Some(dialog);
+        cx.notify();
+    }
+
     /// Settings › Trusted Locations.
     pub fn manage_trusted_locations(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.trust_dialog.is_some() {
@@ -5300,6 +5335,11 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this, _: &crate::scratch::NewScratchFile, window, cx| this.new_scratch_file(window, cx)),
             )
+            .on_action(cx.listener(|this, _: &crate::cargo::ShowPublishOrder, _, cx| {
+                if let Ok(cargo) = this.panel(ToolId::Cargo).downcast::<crate::cargo::CargoPanel>() {
+                    cargo.update(cx, |c, cx| c.show_publish_order(cx));
+                }
+            }))
             .on_action(cx.listener(|this, _: &crate::trust::ManageTrustedLocations, window, cx| {
                 this.manage_trusted_locations(window, cx)
             }));
@@ -5861,6 +5901,7 @@ impl Render for Workspace {
             .child(self.gitlab_snippet.clone())
             .child(self.conflicts.clone())
             .children(self.trust_dialog.clone())
+            .children(self.publish_order.clone())
             .children(self.assistant_popup(cx))
             .child(self.overlay.clone())
             .children(self.trust_question.clone())

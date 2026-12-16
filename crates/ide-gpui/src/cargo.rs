@@ -13,10 +13,12 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use ide_host::ops;
 use ide_run::RunConfig;
-use ide_sdk::cargo::{CargoPackage, CargoTarget, CargoWorkspace};
+use ide_sdk::cargo::{CargoPackage, CargoTarget, CargoWorkspace, PublishPlan};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+
+actions!(cargo, [ShowPublishOrder]);
 
 /// The id prefix of the configurations the window makes for targets.
 pub const TARGET_ID: &str = "cargo-window:";
@@ -27,6 +29,8 @@ pub enum CargoEvent {
     Debug(Box<RunConfig>),
     /// A crate's source file to open.
     Open(PathBuf),
+    /// The publish order of the named package, to show.
+    PublishOrder(String, Box<PublishPlan>),
 }
 
 impl EventEmitter<CargoEvent> for CargoPanel {}
@@ -459,6 +463,25 @@ impl CargoPanel {
         }
     }
 
+    fn selected_package(&self) -> Option<usize> {
+        match self.selected? {
+            Row::Package(p)
+            | Row::Targets(p)
+            | Row::Target(p, _)
+            | Row::Features(p)
+            | Row::Feature(p, _)
+            | Row::Dependencies(p)
+            | Row::Dependency(p, _) => Some(p),
+        }
+    }
+
+    /// Show Publish Order for the package of the selected row.
+    pub fn show_publish_order(&mut self, cx: &mut Context<Self>) {
+        let (Some(w), Some(p)) = (self.workspace(), self.selected_package()) else { return };
+        let plan = ide_sdk::cargo::publish_plan(w, p);
+        cx.emit(CargoEvent::PublishOrder(w.packages[p].name.clone(), Box::new(plan)));
+    }
+
     fn run_selected(&mut self, debug: bool, cx: &mut Context<Self>) {
         let Some(w) = self.workspace() else { return };
         let Some((package, target)) = self.selected_target() else { return };
@@ -719,6 +742,7 @@ impl Render for CargoPanel {
         let target = self.selected_target().map(|(_, t)| t.kind.clone());
         let runnable = target.is_some();
         let debuggable = target.as_deref().is_some_and(|k| matches!(k, "bin" | "example" | "test" | "bench"));
+        let packaged = self.selected_package().is_some();
         let release = self.profile == "release";
         let toolbar = div()
             .h(px(28.))
@@ -739,6 +763,10 @@ impl Render for CargoPanel {
             .child(
                 button("cargo-debug", "debug", "Debug Target", debuggable)
                     .on_click(cx.listener(|this, _, _, cx| this.run_selected(true, cx))),
+            )
+            .child(
+                button("cargo-publish-order", "build-dependencies", "Show Publish Order", packaged)
+                    .on_click(cx.listener(|this, _, _, cx| this.show_publish_order(cx))),
             )
             .child(div().flex_1())
             .child(
@@ -820,6 +848,8 @@ mod tests {
             targets: vec![target("tool", "bin", &["tls"]), target("app", "lib", &[]), target("it", "test", &[])],
             features: vec![CargoFeature { name: "tls".into(), enables: vec![] }],
             default_features: vec![],
+            publish: None,
+            dependencies: vec![],
         }
     }
 
