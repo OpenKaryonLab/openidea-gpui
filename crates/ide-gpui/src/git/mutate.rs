@@ -124,12 +124,65 @@ impl Git {
     }
 
     fn run_operation(&mut self, label: &str, op: GitOperation, notice: String, cx: &mut Context<Self>) {
+        self.run_listing(label, op, notice, None, cx);
+    }
+
+    /// Runs `op`; with `list` and Create changelists automatically on, an operation that stops on conflicts puts the changes it left into that list.
+    fn run_listing(
+        &mut self,
+        label: &str,
+        op: GitOperation,
+        notice: String,
+        list: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         if self.busy.is_some() {
             return;
         }
+        let list = list.filter(|_| self.backend.effective().vcs.create_changelists_automatically);
+        let listing = list.is_some();
+        let key = self.key.clone();
         let task = self.backend.call_trusted(cx, move |host, w| async move {
+            let paths =
+                |status: Vec<ide_vcs::FileStatus>| status.into_iter().map(|c| (c.rel_path, c.staged, c.unstaged));
+            let before = match listing {
+                true => ide_host::ops::vcs::vcs_status(&host, &w)
+                    .await
+                    .ok()
+                    .map(|s| s.into_iter().map(|c| c.rel_path).collect::<Vec<_>>()),
+                false => None,
+            };
             let sink = Channel::new(|_: String| {});
-            vcs::vcs_operation(&host, &w, None, RequestId::next(), op, sink).await.map(|_| ())
+            let done = vcs::vcs_operation(&host, &w, None, RequestId::next(), op, sink).await.map(|_| ());
+            let mut new = Vec::new();
+            // a failed read here must not replace the operation's own error: no list then
+            if let (Some(before), true) = (&before, done.is_err())
+                && let (Ok(info), Ok(status)) =
+                    (vcs::vcs_branch_info(&host, &w, None).await, ide_host::ops::vcs::vcs_status(&host, &w).await)
+                && super::stopped_operation(Some(&info))
+            {
+                let now = paths(status);
+                // shortcut: paths are relative to their repository, as in the changelist model, so equal
+                // paths in two repositories of one project count as one; upgrade with per-root lists
+                let fresh: Vec<_> = now.filter(|(rel, ..)| !before.contains(rel)).collect();
+                let conflicted = |k: &Option<ide_vcs::ChangeKind>| *k == Some(ide_vcs::ChangeKind::Conflicted);
+                if fresh.iter().any(|(_, s, u)| conflicted(s) || conflicted(u)) {
+                    new = fresh.into_iter().map(|(rel, ..)| rel).collect();
+                }
+            }
+            Ok((done, new))
+        });
+        let task = cx.spawn(async move |this, cx| {
+            let (done, new) = task.await?;
+            if let (Some(name), false) = (list, new.is_empty()) {
+                this.update(cx, |this, cx| {
+                    if this.key == key {
+                        this.list_paths(&name, &new, cx);
+                    }
+                })
+                .ok();
+            }
+            done
         });
         self.exec(label, task, cx, move |this, (), cx| this.done(notice, cx));
     }
@@ -149,13 +202,30 @@ impl Git {
     pub fn cherry_pick(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
         let Some(mut commits) = self.ordered(ids, cx) else { return };
         commits.reverse();
+        let name = self.list_name(&commits, "Cherry-pick");
         let op = GitOperation::CherryPick { commits, record_origin: false, record_origin_for: Vec::new() };
-        self.operation("Cherry-picking\u{2026}", op, "Cherry-picked".into(), cx);
+        self.listing("Cherry-picking\u{2026}", op, "Cherry-picked".into(), name, cx);
     }
 
     pub fn revert_commits(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
         let Some(commits) = self.ordered(ids, cx) else { return };
-        self.operation("Reverting\u{2026}", GitOperation::Revert { commits }, "Reverted".into(), cx);
+        let name = self.list_name(&commits, "Revert");
+        self.listing("Reverting\u{2026}", GitOperation::Revert { commits }, "Reverted".into(), name, cx);
+    }
+
+    /// The subject of the one commit picked or reverted; the operation's name for several, which one stops is not known here.
+    fn list_name(&self, commits: &[String], operation: &str) -> String {
+        match commits {
+            [id] => self.log.iter().find(|c| &c.id == id).map(|c| c.summary.trim()).filter(|s| !s.is_empty()),
+            _ => None,
+        }
+        .unwrap_or(operation)
+        .to_owned()
+    }
+
+    fn listing(&mut self, label: &str, op: GitOperation, notice: String, list: String, cx: &mut Context<Self>) {
+        let label = label.to_owned();
+        self.after_saving(move |this, cx| this.run_listing(&label, op, notice, Some(list), cx), cx);
     }
 
     pub fn confirm_reset(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {

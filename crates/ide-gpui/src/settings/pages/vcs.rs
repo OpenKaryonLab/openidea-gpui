@@ -92,6 +92,15 @@ pub(super) fn pages() -> Vec<PageSpec> {
                     &[("ask", "Ask"), ("no", "Do nothing"), ("reveal", "Show in the file manager")],
                 ),
             ])),
+        PageSpec::new("vcs.changelists", groups::VCS, "Changelists")
+            .order(25)
+            .keywords(&["changelist", "change list", "cherry-pick", "revert", "conflict"])
+            .project_scope()
+            .section(Section::plain(vec![
+                Opt::toggle("vcs.createChangelistsAutomatically", "Create changelists automatically").hint(
+                    "A Cherry-pick or Revert from the Git log that stops on conflicts puts the changes it leaves into a changelist named after the commit (the operation's name for several commits). A list of that name is reused; a new one goes away once its changes are committed or reverted.",
+                ),
+            ])),
         PageSpec::new("vcs.issueNavigation", groups::VCS, "Issue Navigation")
             .order(30)
             .keywords(&["issue links", "issue tracker", "jira", "youtrack", "commit message links"])

@@ -34,6 +34,8 @@ The GOROOT list shows the SDKs the IDE finds: the `go` on `PATH`, `/usr/local/go
 
 Right-click a `go.mod` (in the Project view, an editor tab or the editor) for **Go Mod Tidy** and **Download Go Modules**; right-click a `go.work` for **Sync Go Workspace** and **Add Directory to Go Workspace…**. A `.go` file offers **Go Generate File** and **Go Generate Package**.
 
+**Add Go Module…** (on `go.mod` and `go.work`) searches pkg.go.dev for a module, lists its versions, lets you choose the `go.mod` of the workspace to change and shows the exact `go get` before it runs in the Run window. Typing sends nothing: only Enter or **Search** sends the query, and never when `GOPRIVATE`, `GONOPROXY` or `GOPROXY=off` forbids it. A private module path typed in full can still be added. Afterwards the IDE lists anything besides the module itself that changed, and puts the manifests back when the run fails or is stopped.
+
 GOROOT and the module cache appear under **External Libraries** in the Project view.
 
 ## Run and test
