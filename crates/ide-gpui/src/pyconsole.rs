@@ -844,7 +844,7 @@ impl ConsolePanel {
                 .gap_2()
                 .px_2()
                 .py(px(2.))
-                .tooltip(theme::tooltip(v.value.clone()))
+                .tooltip(theme::tooltip_raw(v.value.clone()))
                 .child(div().flex_none().child(v.name.clone()))
                 .child(div().flex_none().text_color(p.fg_muted).child(v.kind.clone()))
                 .child(div().flex_1().min_w_0().truncate().font_family(mono.clone()).child(v.value.clone()))

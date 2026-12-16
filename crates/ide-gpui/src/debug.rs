@@ -539,7 +539,7 @@ pub fn menu_rows(menu: &DbgMenu, paused: bool, has_path: bool, caps: &DebugCapab
             if !objects.is_empty() {
                 rows.push(Row::Sep);
                 rows.extend(objects.iter().enumerate().map(|(i, (object, label))| {
-                    Row::item(TARGET + i, label.clone())
+                    Row::data(TARGET + i, label.clone())
                         .hint(&format!("@{:x}", object.id))
                         .active(selected.contains(&object.id))
                 }));
@@ -547,7 +547,7 @@ pub fn menu_rows(menu: &DbgMenu, paused: bool, has_path: bool, caps: &DebugCapab
             rows
         }
         DbgMenu::Targets(list) => {
-            list.iter().enumerate().map(|(i, t)| Row::item(TARGET + i, t.label.clone())).collect()
+            list.iter().enumerate().map(|(i, t)| Row::data(TARGET + i, t.label.clone())).collect()
         }
     }
 }

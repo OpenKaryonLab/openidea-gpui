@@ -3924,14 +3924,20 @@ impl ConfigForm {
             let (ok_editor, ok_form) = (editor.clone(), form.clone());
             dialog.title(crate::locale::text("Environment Variables")).child(editor.clone()).footer(
                 DialogFooter::new()
-                    .child(Button::new("env-cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
-                    .child(Button::new("env-ok").primary().label("OK").on_click(move |_, window, cx| {
-                        let include = ok_editor.read(cx).include;
-                        if let Ok(env) = ok_editor.read(cx).env(cx) {
-                            ok_form.update(cx, |f, cx| f.apply_env(&env, include, window, cx));
-                            window.close_dialog(cx);
-                        }
-                    })),
+                    .child(
+                        Button::new("env-cancel")
+                            .label(crate::locale::text("Cancel"))
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(Button::new("env-ok").primary().label(crate::locale::text("OK")).on_click(
+                        move |_, window, cx| {
+                            let include = ok_editor.read(cx).include;
+                            if let Ok(env) = ok_editor.read(cx).env(cx) {
+                                ok_form.update(cx, |f, cx| f.apply_env(&env, include, window, cx));
+                                window.close_dialog(cx);
+                            }
+                        },
+                    )),
             )
         });
     }
@@ -4379,8 +4385,12 @@ impl Render for ConfigForm {
                 d.when(ty.is_none_or(|t| !t.owns_cwd), |d| d.child(cwd_row))
                     .child(
                         row("Environment", &self.env).child(
-                            chip("cfg-env-dialog".into(), &crate::locale::text("Edit\u{2026}"), false)
-                                .on_click(cx.listener(|this, _, window, cx| this.open_env(window, cx))),
+                            chip(
+                                "cfg-env-dialog".into(),
+                                &format!("{}\u{2026}", crate::locale::text_in_context("button", "Edit")),
+                                false,
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| this.open_env(window, cx))),
                         ),
                     )
                     .child(env_files_row)

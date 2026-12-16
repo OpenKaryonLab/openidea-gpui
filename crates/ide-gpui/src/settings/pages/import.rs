@@ -86,7 +86,7 @@ impl Import {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Preview settings.zip".into()),
+            prompt: Some(crate::locale::text("Preview settings.zip")),
         });
         self.loading = true;
         cx.notify();
@@ -109,7 +109,7 @@ impl Import {
                     }
                     Some(Err(e)) => {
                         this.preview = None;
-                        this.status = e.message;
+                        this.status = crate::locale::text(&e.message).to_string();
                     }
                     None => {}
                 }
@@ -152,9 +152,10 @@ impl Import {
         match result {
             Ok(()) => {
                 self.preview = None;
-                self.status = "Selected changes are ready. Apply to save or Cancel to discard.".into();
+                self.status =
+                    crate::locale::text("Selected changes are ready. Apply to save or Cancel to discard.").to_string();
             }
-            Err(e) => self.status = e.into(),
+            Err(e) => self.status = crate::locale::text(e).to_string(),
         }
         cx.notify();
     }
@@ -176,7 +177,7 @@ impl Render for Import {
                         .on_click(cx.listener(|this, _, _, cx| this.choose(cx))),
                 ),
             )
-            .child(crate::locale::text(&self.status));
+            .child(self.status.clone());
         if let Some(p) = &self.preview {
             let rows = [
                 (

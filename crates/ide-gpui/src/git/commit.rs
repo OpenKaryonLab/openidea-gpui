@@ -422,7 +422,12 @@ impl CommitPanel {
             .items_center()
             .gap_1()
             .px_2()
-            .child(tab("commit-tab-commit", crate::locale::text("Commit").to_string(), CommitTab::Commit, cx))
+            .child(tab(
+                "commit-tab-commit",
+                crate::locale::text_in_context("tab", "Commit").to_string(),
+                CommitTab::Commit,
+                cx,
+            ))
             .child(tab(
                 "commit-tab-shelf",
                 if shelves > 0 {
@@ -927,7 +932,7 @@ impl CommitPanel {
         }
         rows.push(MenuRow::Sep);
         let mut moves: Vec<MenuRow> =
-            git.lists.lists.iter().enumerate().map(|(i, l)| MenuRow::item(cmd::MOVE + i, l.name.clone())).collect();
+            git.lists.lists.iter().enumerate().map(|(i, l)| MenuRow::data(cmd::MOVE + i, l.name.clone())).collect();
         moves.push(MenuRow::item(cmd::NEW_LIST, "New Changelist\u{2026}"));
         rows.push(MenuRow::Sub { label: "Move to Another Changelist".into(), rows: moves });
         rows
@@ -1509,7 +1514,11 @@ impl CommitPanel {
                 "Commit and Push",
                 true,
             )))
-            .children(block.map(|reason| div().text_sm().text_color(theme.muted_foreground).child(reason)))
+            .children(
+                block.map(|reason| {
+                    div().text_sm().text_color(theme.muted_foreground).child(crate::locale::text(reason))
+                }),
+            )
             .children(
                 git.busy
                     .clone()

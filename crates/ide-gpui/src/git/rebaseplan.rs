@@ -456,8 +456,11 @@ impl Render for RebasePlanDialog {
                     .small()
                     .ghost()
                     .selected(on)
-                    .label(crate::locale::text(action_name(action)))
-                    .tooltip(format!("{} ({key})", crate::locale::text(action_name(action))))
+                    .label(crate::locale::text_in_context("rebase action", action_name(action)))
+                    .tooltip(format!(
+                        "{} ({key})",
+                        crate::locale::text_in_context("rebase action", action_name(action))
+                    ))
                     .on_click(cx.listener(move |this, _, window, cx| this.set_action(action, window, cx))),
             );
         }

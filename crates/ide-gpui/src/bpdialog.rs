@@ -197,13 +197,17 @@ impl Render for BreakpointsDialog {
                     ),
                 )
                 .child(div().flex_1().truncate().text_color(theme.muted_foreground).child(detail))
-                .child(div().id(("bpd-edit", i)).cursor_pointer().child(crate::locale::text("Edit")).on_click(
-                    move |_, window, cx| {
-                        if let Some(open) = edit.upgrade().map(|this| this.read(cx).edit.clone()) {
-                            open(edit_path.clone(), line, window, cx)
-                        }
-                    },
-                ))
+                .child(
+                    div()
+                        .id(("bpd-edit", i))
+                        .cursor_pointer()
+                        .child(crate::locale::text_in_context("button", "Edit"))
+                        .on_click(move |_, window, cx| {
+                            if let Some(open) = edit.upgrade().map(|this| this.read(cx).edit.clone()) {
+                                open(edit_path.clone(), line, window, cx)
+                            }
+                        }),
+                )
                 .child(
                     div()
                         .id(("bpd-rm", i))
@@ -351,7 +355,7 @@ impl Render for BreakpointsDialog {
                             .id(("bpd-class-edit", i))
                             .debug_selector(move || format!("bpd-class-edit-{i}"))
                             .cursor_pointer()
-                            .child(crate::locale::text("Edit"))
+                            .child(crate::locale::text_in_context("button", "Edit"))
                             .on_click(
                                 cx.listener(move |this, _, window, cx| this.edit_exception(&edit_id, window, cx)),
                             ),

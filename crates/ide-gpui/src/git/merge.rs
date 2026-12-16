@@ -529,13 +529,15 @@ impl Render for ConflictsDialog {
                             .child(self.pane("conflict-theirs-pane", theirs, &l.theirs, cx)),
                     )
             }
-            None => div().p_3().text_color(p.fg_muted).child(self.error.clone().unwrap_or_else(|| {
-                if files.is_empty() {
-                    crate::locale::text("No conflicts").to_string()
-                } else {
-                    crate::locale::text("Loading\u{2026}").to_string()
-                }
-            })),
+            None => div().p_3().text_color(p.fg_muted).child(
+                self.error.as_deref().map(|e| crate::locale::text(e).to_string()).unwrap_or_else(|| {
+                    if files.is_empty() {
+                        crate::locale::text("No conflicts").to_string()
+                    } else {
+                        crate::locale::text("Loading\u{2026}").to_string()
+                    }
+                }),
+            ),
         };
         let can_apply = self.loaded.as_ref().is_some_and(|l| !l.versions.binary) && blocks.is_empty() && !busy;
         let whole = |id: &'static str, label: &'static str, side: ConflictSide, cx: &mut Context<Self>| {
@@ -594,7 +596,7 @@ impl Render for ConflictsDialog {
                                 self.error
                                     .clone()
                                     .filter(|_| self.loaded.is_some())
-                                    .map(|e| div().text_color(p.danger).child(e)),
+                                    .map(|e| div().text_color(p.danger).child(crate::locale::text(&e))),
                             )
                             .child(whole("conflict-accept-yours", "Accept Yours", ConflictSide::Ours, cx))
                             .child(whole("conflict-accept-theirs", "Accept Theirs", ConflictSide::Theirs, cx))

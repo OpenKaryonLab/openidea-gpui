@@ -57,13 +57,13 @@ impl SettingsView {
 
     fn page(&self, spec: &PageSpec, narrow: bool) -> SettingPage {
         let scope = if spec.project_scope { PageScope::Chosen } else { PageScope::Global };
-        let mut page = SettingPage::new(tr(&spec.title)).resettable(true);
+        let mut page = SettingPage::new(page_title(&spec.title)).resettable(true);
         if spec.project_scope {
             let draft = self.draft.clone();
             page = page.title_suffix(move |_, cx| scope_switch(&draft, cx));
         }
         // The page title and keywords find every option of the page.
-        let mut words = vec![spec.title.clone(), tr(&spec.title)];
+        let mut words = vec![spec.title.clone(), page_title(&spec.title)];
         words.extend(spec.keywords.iter().cloned());
         for (gi, section) in spec.sections.iter().enumerate() {
             let mut group = SettingGroup::new();
@@ -72,10 +72,9 @@ impl SettingsView {
             }
             for (oi, option) in section.options.iter().enumerate() {
                 let mut item_words = words.clone();
-                item_words.extend(section.title.iter().cloned());
-                item_words.extend(option.search_texts());
+                item_words.extend(section.title.iter().flat_map(|t| [t.clone(), tr(t)]));
                 let id = format!("{}-{gi}-{oi}", spec.id);
-                item_words.extend(option.search_texts().iter().map(|word| tr(word)));
+                item_words.extend(search_words(option));
                 let field = item(&self.draft, option, scope, id).keywords(item_words);
                 group = group.item(if narrow { field.layout(Axis::Vertical) } else { field });
             }
@@ -103,6 +102,29 @@ impl SettingsView {
         }
         settings
     }
+}
+
+/// What the search matches in `option`: its texts as written and as shown in the current language.
+fn search_words(option: &Opt) -> Vec<SharedString> {
+    let mut texts = option.search_texts();
+    texts.extend(option.hint_text().cloned());
+    let shown: Vec<SharedString> = texts.iter().map(|word| tr(word)).collect();
+    texts.into_iter().chain(shown).collect()
+}
+
+/// The choices of a select as shown: fixed labels translated, the stored values untouched.
+fn choices(options: &[(SharedString, SharedString)], translate: bool) -> Vec<(SharedString, SharedString)> {
+    options
+        .iter()
+        .map(|(v, l)| {
+            (v.clone(), if translate || v.as_ref() == crate::theme::THEME_SCHEME { tr(l) } else { l.clone() })
+        })
+        .collect()
+}
+
+/// A page title may have its own Russian text where the menu's word for the same English is a verb.
+fn page_title(title: &str) -> SharedString {
+    crate::locale::text_in_context("settings page", title)
 }
 
 /// Global / This project, for pages that store per project.
@@ -310,12 +332,12 @@ fn item(draft: &Entity<Draft>, option: &Opt, scope: PageScope, id: String) -> Se
             .default_value(default(key).as_f64().unwrap_or(0.));
             with_hint(SettingItem::new(tr(label), field), hint)
         }
-        Opt::Select { key, label, options, hint } => {
+        Opt::Select { key, label, options, translate, hint } => {
             let (get, put) = (get(key), put(key));
             // As for numbers: the empty choice of a key without a default stores unset.
             let optional = default(key).is_null();
             let field = SettingField::scrollable_dropdown(
-                options.clone(),
+                choices(options, *translate),
                 move |cx| as_str(&get(cx)),
                 move |v, cx| put(if optional && v.is_empty() { Json::Null } else { Json::String(v.to_string()) }, cx),
             )
@@ -500,6 +522,98 @@ mod tests {
 
     fn j(text: &str) -> Json {
         serde_json::from_str(text).unwrap()
+    }
+
+    struct English;
+
+    impl Drop for English {
+        fn drop(&mut self) {
+            crate::locale::set("en");
+        }
+    }
+
+    #[test]
+    fn a_russian_settings_window_translates_what_is_shown_and_keeps_what_is_stored() {
+        let _restore = English;
+        let select = Opt::select("terminal.cursorShape", "Cursor shape", &[("block", "Block"), ("bar", "Vertical")]);
+        let Opt::Select { options, translate, .. } = &select else { unreachable!() };
+        crate::locale::set("ru");
+        let shown = choices(options, *translate);
+        assert_eq!(shown[0], (SharedString::from("block"), SharedString::from("Блок")));
+        assert_eq!(shown[1].0.as_ref(), "bar");
+        assert!(search_words(&select).iter().any(|w| w.as_ref() == "Вертикальная черта"));
+        let fonts = Opt::select_owned("editor.fontFamily", "Font", vec![("Block".into(), "Block".into())]);
+        let Opt::Select { options, translate, .. } = &fonts else { unreachable!() };
+        assert_eq!(choices(options, *translate)[0].1.as_ref(), "Block", "a font named like a choice is data");
+        assert_eq!(tr("Nothing added").as_ref(), "Ничего не добавлено");
+        assert_eq!(tr("Add").as_ref(), "Добавить");
+        assert_eq!(crate::locale::message("Detected: {name}", "name", "gcc {name}"), "Найдено: gcc {name}");
+        crate::locale::set("en");
+        assert_eq!(choices(options, true)[0].1.as_ref(), "Block");
+        assert_eq!(choices(&[("bar".into(), "Vertical".into())], true)[0].1.as_ref(), "Vertical");
+        assert_eq!(tr("Nothing added").as_ref(), "Nothing added");
+        assert!(search_words(&select).iter().all(|w| w.as_ref() != "Вертикальная черта"));
+    }
+
+    /// Every text of the registered pages as the window shows it now.
+    fn shown(specs: &[PageSpec]) -> Vec<String> {
+        let mut out = Vec::new();
+        for spec in specs {
+            out.push(page_title(&spec.title).to_string());
+            for section in &spec.sections {
+                out.extend(section.title.iter().map(|t| tr(t).to_string()));
+                for option in &section.options {
+                    out.push(tr(option.label()).to_string());
+                    out.extend(option.hint_text().map(|h| tr(h).to_string()));
+                    if let Opt::Select { options, translate, .. } = option {
+                        out.extend(choices(options, *translate).into_iter().map(|(_, l)| l.to_string()));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn sources(specs: &[PageSpec]) -> Vec<String> {
+        let mut out = Vec::new();
+        for spec in specs {
+            out.push(spec.title.to_string());
+            for section in &spec.sections {
+                out.extend(section.title.iter().map(|t| t.to_string()));
+                for option in &section.options {
+                    out.push(option.label().to_string());
+                    out.extend(option.hint_text().map(|h| h.to_string()));
+                    if let Opt::Select { options, .. } = option {
+                        out.extend(options.iter().map(|(_, l)| l.to_string()));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[gpui_kit::test]
+    fn the_registered_pages_hold_english_and_follow_the_language(cx: &mut gpui_kit::TestAppContext) {
+        let _restore = English;
+        crate::locale::set("ru");
+        let specs = cx.update(|cx| crate::settings::pages(cx));
+        let baked: Vec<String> = sources(&specs)
+            .into_iter()
+            .filter(|t| t.chars().any(|c| ('\u{400}'..='\u{4ff}').contains(&c)) && t != "Русский")
+            .collect();
+        assert!(baked.is_empty(), "specs must hold English, translated when shown: {baked:?}");
+
+        let russian = shown(&specs);
+        crate::locale::set("en");
+        let english = shown(&specs);
+        assert_eq!(english, sources(&specs), "English again after the switch back");
+        let changed = russian.iter().zip(&english).filter(|(r, e)| r != e).count();
+        assert!(changed * 2 > english.len(), "most texts follow the language: {changed} of {}", english.len());
+        let missing: std::collections::BTreeSet<_> =
+            russian.iter().zip(&english).filter(|(r, e)| r == e).map(|(_, e)| e.as_str()).collect();
+        eprintln!("without a Russian entry ({}): {missing:?}", missing.len());
+        crate::locale::set("ru");
+        assert_eq!(shown(&specs), russian, "the same Russian every time");
     }
 
     #[test]

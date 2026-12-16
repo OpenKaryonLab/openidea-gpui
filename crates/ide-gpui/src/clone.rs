@@ -153,9 +153,7 @@ pub fn open_clone(
 
 impl CloneDialog {
     pub fn new(backend: Backend, forges: Vec<Arc<dyn Forge>>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let url = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(crate::locale::text("https://github.com/user/repository.git"))
-        });
+        let url = cx.new(|cx| InputState::new(window, cx).placeholder("https://github.com/user/repository.git"));
         let dir = cx.new(|cx| InputState::new(window, cx));
         let branch = cx.new(|cx| InputState::new(window, cx).placeholder(crate::locale::text("Default branch")));
         let depth = cx.new(|cx| InputState::new(window, cx).default_value("1"));

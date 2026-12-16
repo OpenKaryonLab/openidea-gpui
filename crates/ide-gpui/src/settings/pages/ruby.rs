@@ -4,6 +4,7 @@
 //! RuboCop comes from. Writing the interpreter restarts ruby-lsp on it.
 
 use super::sdk_picker;
+use crate::locale::Note;
 use crate::settings::{Draft, Opt, PageScope, PageSpec, Section, groups};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
@@ -66,7 +67,7 @@ struct Servers {
     loaded: bool,
     tools: Vec<ToolInfo>,
     installing: Option<String>,
-    message: Option<(bool, String)>,
+    message: Option<(bool, Note)>,
 }
 
 impl Global for Servers {}
@@ -108,17 +109,25 @@ fn install(draft: &Entity<Draft>, name: String, cx: &mut App) {
             let state = cx.default_global::<Servers>();
             state.installing = None;
             state.message = Some(match result {
-                Ok(info) => (true, format!("{} installed{}", info.display_name, version(&info))),
-                Err(e) => (false, format!("Cannot install {name}: {}", e.message)),
+                Ok(info) => (
+                    true,
+                    match info.version {
+                        Some(v) => Note::With(
+                            "{name} installed, version {version}",
+                            vec![("name", info.display_name), ("version", v)],
+                        ),
+                        None => Note::With("{name} installed", vec![("name", info.display_name)]),
+                    },
+                ),
+                Err(e) => (
+                    false,
+                    Note::With("Cannot install {name}: {error}", vec![("name", name.clone()), ("error", e.message)]),
+                ),
             });
             load(&draft, cx);
         });
     })
     .detach();
-}
-
-fn version(info: &ToolInfo) -> String {
-    info.version.as_deref().map(|v| format!(", version {v}")).unwrap_or_default()
 }
 
 fn servers(draft: &Entity<Draft>, _: PageScope, _: &mut Window, cx: &mut App) -> AnyElement {
@@ -133,8 +142,11 @@ fn servers(draft: &Entity<Draft>, _: PageScope, _: &mut Window, cx: &mut App) ->
     let used = in_use(&tools).map(|t| t.name.clone());
     let rows = SERVERS.iter().filter_map(|n| tools.iter().find(|t| t.name == *n)).enumerate().map(|(i, t)| {
         let status = match t.status {
-            ToolStatus::Missing => "Not installed".to_owned(),
-            _ => format!("Installed{}", version(t)),
+            ToolStatus::Missing => crate::locale::text("Not installed").to_string(),
+            _ => match t.version.as_deref() {
+                Some(v) => crate::locale::message("Installed, version {version}", "version", v),
+                None => crate::locale::text("Installed").to_string(),
+            },
         };
         let label = if t.status == ToolStatus::Missing { "Install" } else { "Reinstall" };
         let busy = installing.as_deref() == Some(t.name.as_str());
@@ -145,13 +157,13 @@ fn servers(draft: &Entity<Draft>, _: PageScope, _: &mut Window, cx: &mut App) ->
             .gap_2()
             .child(div().w(px(140.)).child(t.display_name.clone()))
             .child(div().flex_1().text_color(muted).child(if used.as_deref() == Some(t.name.as_str()) {
-                format!("{status} · in use")
+                crate::locale::message("{status} · in use", "status", &status)
             } else {
                 status
             }))
             .child(
                 Button::new(("ruby-server-install", i))
-                    .label(if busy { "Installing…" } else { label })
+                    .label(crate::locale::text(if busy { "Installing…" } else { label }))
                     .small()
                     .ghost()
                     .disabled(installing.is_some() || !t.can_install)
@@ -163,14 +175,17 @@ fn servers(draft: &Entity<Draft>, _: PageScope, _: &mut Window, cx: &mut App) ->
         .flex_col()
         .gap_1()
         .children(rows)
-        .children(message.map(|(ok, text)| div().text_color(if ok { muted } else { danger }).child(text)))
+        .children(message.map(|(ok, note)| div().text_color(if ok { muted } else { danger }).child(note.show())))
         .into_any_element()
 }
 
 fn rubocop(draft: &Entity<Draft>, _: PageScope, _: &mut Window, cx: &mut App) -> AnyElement {
     let backend = draft.read(cx).backend().clone();
     let root = backend.host.project(&backend.window).ok().map(|p| p.root.clone());
-    div().text_color(cx.theme().muted_foreground).child(rubocop_source(root.as_deref())).into_any_element()
+    div()
+        .text_color(cx.theme().muted_foreground)
+        .child(crate::locale::text(rubocop_source(root.as_deref())))
+        .into_any_element()
 }
 
 #[cfg(test)]

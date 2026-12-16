@@ -1036,7 +1036,10 @@ impl DocView {
         let (view, kind) = (cx.entity(), format!("{kind:?}").to_lowercase());
         let prompt = Prompt {
             title: "Safe Delete".into(),
-            body: crate::locale::messages("Delete {kind} '{name}'?", &[("kind", &kind), ("name", &name)]),
+            body: crate::locale::messages(
+                "Delete {kind} '{name}'?",
+                &[("kind", &crate::locale::text_in_context("safe delete", &kind)), ("name", &name)],
+            ),
             input: None,
             choices: vec![
                 Choice::new("OK", move |_, window, cx| {
@@ -6047,7 +6050,7 @@ impl EditorArea {
                     .tabs
                     .iter()
                     .enumerate()
-                    .map(|(i, t)| Row::item(cmd::TAB + i, t.read(cx).name()).active(i == g.active))
+                    .map(|(i, t)| Row::data(cmd::TAB + i, t.read(cx).name()).active(i == g.active))
                     .collect();
                 (*at, *gid, None, rows, "tabs-menu")
             }

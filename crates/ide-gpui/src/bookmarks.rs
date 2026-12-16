@@ -880,7 +880,7 @@ impl Render for BookmarksPanel {
                 .lists
                 .iter()
                 .enumerate()
-                .map(|(n, l)| ctxpop::Row::item(MOVE_TO + n, l.name.clone()).when(l.id != at_list))
+                .map(|(n, l)| ctxpop::Row::data(MOVE_TO + n, l.name.clone()).when(l.id != at_list))
                 .collect();
             lists.push(ctxpop::Row::Sep);
             lists.push(ctxpop::Row::item(MOVE_TO_NEW, "New List\u{2026}"));

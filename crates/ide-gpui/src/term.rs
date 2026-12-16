@@ -2314,7 +2314,7 @@ impl Render for TermPanel {
         });
         let shell_menu = self.shell_menu.map(|(at, group)| {
             let mut rows: Vec<ctxpop::Row> =
-                shell_labels(&self.shells).into_iter().enumerate().map(|(i, l)| ctxpop::Row::item(i, l)).collect();
+                shell_labels(&self.shells).into_iter().enumerate().map(|(i, l)| ctxpop::Row::data(i, l)).collect();
             if rows.is_empty() {
                 rows.push(ctxpop::Row::item(usize::MAX, "No shells found").when(false));
             }

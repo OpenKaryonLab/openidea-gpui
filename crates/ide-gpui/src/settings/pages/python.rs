@@ -5,6 +5,7 @@
 //! interpreter; the status bar item follows the setting.
 
 use super::sdk_picker;
+use crate::locale::Note;
 use crate::settings::{Draft, Opt, PageScope, PageSpec, Section, groups};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _};
@@ -124,7 +125,7 @@ fn formatter(id: &'static str, name: &'static str, order: i32, ruff: bool) -> Pa
 struct Packages {
     interpreter: Option<String>,
     loading: bool,
-    list: Result<Vec<PythonPackage>, String>,
+    list: Result<Vec<PythonPackage>, Note>,
 }
 
 impl Default for Packages {
@@ -163,8 +164,8 @@ fn packages(draft: &Entity<Draft>, scope: PageScope, _: &mut Window, cx: &mut Ap
                     state.loading = false;
                     state.list = match result {
                         Ok(Some(list)) => Ok(list),
-                        Ok(None) => Err("No interpreter found.".into()),
-                        Err(e) => Err(e.message),
+                        Ok(None) => Err(Note::Fixed("No interpreter found.")),
+                        Err(e) => Err(Note::Error(e.message)),
                     };
                 }
                 cx.refresh_windows();
@@ -174,9 +175,11 @@ fn packages(draft: &Entity<Draft>, scope: PageScope, _: &mut Window, cx: &mut Ap
     }
     let state = cx.default_global::<Packages>();
     match (&state.list, state.loading) {
-        (_, true) => div().text_color(muted).child("Loading packages…").into_any_element(),
-        (Err(e), _) => div().text_color(danger).child(e.clone()).into_any_element(),
-        (Ok(list), _) if list.is_empty() => div().text_color(muted).child("No packages installed.").into_any_element(),
+        (_, true) => div().text_color(muted).child(crate::locale::text("Loading packages…")).into_any_element(),
+        (Err(e), _) => div().text_color(danger).child(e.show()).into_any_element(),
+        (Ok(list), _) if list.is_empty() => {
+            div().text_color(muted).child(crate::locale::text("No packages installed.")).into_any_element()
+        }
         (Ok(list), _) => div()
             .id("python-packages")
             .max_h(px(220.))
@@ -224,7 +227,7 @@ pub fn with_folders(paths: &Json, owner: &str, folders: Vec<String>) -> Json {
 
 /// Problems of typed folders (missing, not a folder), checked like the host checks them before use.
 #[derive(Default)]
-struct PathProblems(Vec<(String, Option<String>)>);
+struct PathProblems(Vec<(String, Option<Note>)>);
 
 impl Global for PathProblems {}
 
@@ -234,7 +237,7 @@ fn interpreter_paths(draft: &Entity<Draft>, scope: PageScope, _: &mut Window, cx
     let Some(owner) = paths_owner(draft.read(cx), scope) else {
         return div()
             .text_color(muted)
-            .child("Choose an interpreter on the Python page to give it extra folders.")
+            .child(crate::locale::text("Choose an interpreter on the Python page to give it extra folders."))
             .into_any_element();
     };
     let all = draft.read(cx).get(PATHS, scope);
@@ -256,8 +259,8 @@ fn interpreter_paths(draft: &Entity<Draft>, scope: PageScope, _: &mut Window, cx
                 for (folder, problem) in unchecked.into_iter().zip(problems) {
                     if let Some(entry) = known.iter_mut().find(|(k, _)| *k == folder) {
                         entry.1 = problem.map(|p| match p {
-                            ide_sdk::apply::UserPathProblem::Missing => "Not an existing folder".to_owned(),
-                            ide_sdk::apply::UserPathProblem::Invalid => "Not an absolute path".to_owned(),
+                            ide_sdk::apply::UserPathProblem::Missing => Note::Fixed("Not an existing folder"),
+                            ide_sdk::apply::UserPathProblem::Invalid => Note::Fixed("Not an absolute path"),
                         });
                     }
                 }
@@ -275,22 +278,26 @@ fn interpreter_paths(draft: &Entity<Draft>, scope: PageScope, _: &mut Window, cx
             .items_center()
             .gap_2()
             .child(div().flex_1().min_w_0().truncate().child(folder.clone()))
-            .children(problem.map(|p| div().text_color(danger).child(p)))
-            .child(Button::new(("python-path-remove", i)).label("Remove").small().ghost().on_click(move |_, _, cx| {
-                let mut rest = folders.clone();
-                rest.remove(i);
-                let value = with_folders(&all, &owner, rest);
-                draft.update(cx, |d, cx| d.set(PATHS, value, scope, cx));
-            }))
+            .children(problem.map(|p| div().text_color(danger).child(p.show())))
+            .child(
+                Button::new(("python-path-remove", i)).label(crate::locale::text("Remove")).small().ghost().on_click(
+                    move |_, _, cx| {
+                        let mut rest = folders.clone();
+                        rest.remove(i);
+                        let value = with_folders(&all, &owner, rest);
+                        draft.update(cx, |d, cx| d.set(PATHS, value, scope, cx));
+                    },
+                ),
+            )
     });
     let add = {
         let (draft, owner, all, folders) = (draft.clone(), owner.clone(), all.clone(), folders.clone());
-        Button::new("python-path-add").label("Add Folder…").small().on_click(move |_, _, cx| {
+        Button::new("python-path-add").label(crate::locale::text("Add Folder…")).small().on_click(move |_, _, cx| {
             let chosen = cx.prompt_for_paths(PathPromptOptions {
                 files: false,
                 directories: true,
                 multiple: false,
-                prompt: Some("Add".into()),
+                prompt: Some(crate::locale::text("Add")),
             });
             let (draft, owner, all, folders) = (draft.clone(), owner.clone(), all.clone(), folders.clone());
             cx.spawn(async move |cx| {
@@ -311,7 +318,11 @@ fn interpreter_paths(draft: &Entity<Draft>, scope: PageScope, _: &mut Window, cx
         .flex()
         .flex_col()
         .gap_1()
-        .child(div().text_color(muted).child(format!("Added to sys.path of {owner}")))
+        .child(div().text_color(muted).child(crate::locale::message(
+            "Added to sys.path of {interpreter}",
+            "interpreter",
+            &owner,
+        )))
         .children(rows)
         .child(div().flex().child(add))
         .into_any_element()

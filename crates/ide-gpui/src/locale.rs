@@ -35,26 +35,56 @@ pub fn message(source: &str, name: &str, value: &str) -> String {
     messages(source, &[(name, value)])
 }
 
-/// [`message`] with several values, substituted in one pass so no value is read as a placeholder.
+/// As [`message`] for several placeholders, filled in one pass so a value never meets a later placeholder.
 pub fn messages(source: &str, values: &[(&str, &str)]) -> String {
-    let translated = text(source);
-    let (mut out, mut rest) = (String::new(), translated.as_ref());
-    while let Some(open) = rest.find('{') {
-        let after = &rest[open + 1..];
-        let hit = values.iter().find(|(name, _)| after.strip_prefix(name).is_some_and(|r| r.starts_with('}')));
-        out.push_str(&rest[..open]);
-        match hit {
+    let template = text(source);
+    let mut out = String::with_capacity(template.len());
+    let mut rest: &str = &template;
+    while let Some(at) = rest.find('{') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        match values.iter().find(|(name, _)| rest[1..].strip_prefix(name).is_some_and(|r| r.starts_with('}'))) {
             Some((name, value)) => {
                 out.push_str(value);
-                rest = &after[name.len() + 1..];
+                rest = &rest[name.len() + 2..];
             }
             None => {
                 out.push('{');
-                rest = after;
+                rest = &rest[1..];
             }
         }
     }
-    out + rest
+    out.push_str(rest);
+    out
+}
+
+/// The `{source} ({context})` entry when the catalog has one: the same English word, another Russian one.
+pub fn text_in_context(context: &str, source: &str) -> SharedString {
+    let own = format!("{source} ({context})");
+    let translated = text(&own);
+    if translated.as_ref() == own { text(source) } else { translated }
+}
+
+/// A status kept in English and translated each time it is shown, so a language switch reaches it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Note {
+    Fixed(&'static str),
+    With(&'static str, Vec<(&'static str, String)>),
+    /// A sentence of an error: the app's own fixed ones are in the catalog, anything else shows as it is.
+    Error(String),
+}
+
+impl Note {
+    pub fn show(&self) -> String {
+        match self {
+            Note::Fixed(source) => text(source).to_string(),
+            Note::With(source, values) => {
+                let values: Vec<(&str, &str)> = values.iter().map(|(n, v)| (*n, v.as_str())).collect();
+                messages(source, &values)
+            }
+            Note::Error(message) => text(message).to_string(),
+        }
+    }
 }
 
 pub fn menus(menus: &mut [Menu]) {
@@ -105,23 +135,31 @@ mod tests {
     }
 
     #[test]
+    fn several_placeholders_are_filled_in_one_pass() {
+        set("en");
+        assert_eq!(
+            messages("Remove {shortcut} from {action}", &[("shortcut", "{action}"), ("action", "Run")]),
+            "Remove {action} from Run"
+        );
+        assert_eq!(messages("{unknown} {", &[("name", "x")]), "{unknown} {");
+    }
+
+    #[test]
     fn catalog_is_complete_for_message_parameters() {
-        fn words(text: &str) -> BTreeMap<String, usize> {
-            let mut found = BTreeMap::new();
-            let mut rest = text;
-            while let Some(open) = rest.find('{') {
-                rest = &rest[open + 1..];
-                if let Some(close) = rest.find('}')
-                    && !rest[..close].is_empty()
-                    && rest[..close].chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                {
-                    *found.entry(rest[..close].to_owned()).or_default() += 1;
-                }
-            }
-            found
-        }
         for (english, russian) in catalog() {
-            assert_eq!(words(english), words(russian), "{english}");
+            let names = |text: &str| {
+                let mut names: Vec<String> = text
+                    .split('{')
+                    .skip(1)
+                    .filter_map(|rest| rest.split_once('}'))
+                    .map(|(name, _)| name.to_owned())
+                    .filter(|name| !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+                    .collect();
+                names.sort();
+                names
+            };
+            assert_eq!(names(english), names(russian), "{english}");
+            assert!(!russian.ends_with('…'), "{english}: text() adds the ellipsis");
             assert!(!russian.trim().is_empty(), "{english}");
         }
     }

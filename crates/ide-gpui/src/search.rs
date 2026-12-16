@@ -1444,7 +1444,7 @@ impl Render for SearchPanel {
             if kind == Menu::Masks { list.masks.clone() } else { list.finds.clone() }
         });
         let menu = self.menu.zip(recent).map(|((kind, at), items)| {
-            let rows: Vec<_> = items.iter().enumerate().map(|(i, t)| crate::ctxpop::Row::item(i, t.clone())).collect();
+            let rows: Vec<_> = items.iter().enumerate().map(|(i, t)| crate::ctxpop::Row::data(i, t.clone())).collect();
             let (pick, close) = (cx.entity(), cx.entity());
             crate::ctxpop::menu(
                 "search-recent",

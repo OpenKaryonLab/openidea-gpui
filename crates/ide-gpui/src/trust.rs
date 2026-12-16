@@ -350,7 +350,7 @@ impl Render for TrustedLocations {
             vec![
                 Button::new("trust-close")
                     .primary()
-                    .label("Close")
+                    .label(crate::locale::text("Close"))
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(LocationsEvent::Close)))
                     .into_any_element(),
             ],

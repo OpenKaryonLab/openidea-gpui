@@ -267,7 +267,7 @@ impl Render for PasswordPrompt {
             .debug_selector(|| "deploy-password-ok".into())
             .small()
             .primary()
-            .label("OK")
+            .label(crate::locale::text("OK"))
             .on_click(cx.listener(|this, _, _, cx| this.ok(cx)))
             .into_any_element();
         let me = cx.weak_entity();

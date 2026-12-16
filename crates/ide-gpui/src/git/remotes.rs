@@ -397,7 +397,7 @@ impl RemotesDialog {
                     .child(
                         Button::new("remotes-form-ok")
                             .primary()
-                            .label("OK")
+                            .label(crate::locale::text("OK"))
                             .disabled(self.saving || self.form_problem(cx).is_some())
                             .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
                     ),
@@ -459,7 +459,7 @@ impl Render for RemotesDialog {
                     .child(
                         Button::new("remotes-edit")
                             .small()
-                            .label(crate::locale::text("Edit\u{2026}"))
+                            .label(format!("{}\u{2026}", crate::locale::text_in_context("button", "Edit")))
                             .disabled(!has)
                             .on_click(cx.listener(|this, _, window, cx| this.start_edit(window, cx))),
                     ),
