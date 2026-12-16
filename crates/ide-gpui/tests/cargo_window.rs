@@ -105,6 +105,82 @@ fn a_second_reload_while_loading_keeps_the_selected_target(cx: &mut TestAppConte
     });
 }
 
+/// A `cargo` whose first `metadata` call after `slow` exists waits for `go` and reports a `stale` target;
+/// later calls report `fresh` once that file exists, else only `app`.
+#[cfg(unix)]
+const FAKE_CARGO: &str = r#"#!/bin/sh
+d=$(dirname "$0")
+if mv "$d/slow" "$d/started" 2>/dev/null; then
+  while [ -d "$d" ] && [ ! -e "$d/go" ]; do sleep 0.02; done
+  extra=stale
+elif [ -e "$d/fresh" ]; then extra=fresh; else extra=app; fi
+printf '{"packages":[{"name":"app","version":"0.3.0","manifest_path":"%s/Cargo.toml","features":{},"targets":[{"name":"app","kind":["bin"],"src_path":"/p/src/main.rs"},{"name":"%s","kind":["bin"],"src_path":"/p/src/%s.rs"}]}],"workspace_root":"%s","version":1}' "$PWD" "$extra" "$extra" "$PWD"
+touch "$d/done-$extra"
+"#;
+
+#[cfg(unix)]
+#[gpui_kit::test]
+fn only_the_latest_reloads_result_is_shown(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+    let settings = b"[languages.rust]\ntoolchain = \"fakebin\"\n";
+    let files: &[(&str, &[u8])] =
+        &[("Cargo.toml", MANIFEST), ("src/main.rs", MAIN), (".openidea/settings.toml", settings)];
+    let mut rig = common::rig_prepared(cx, files, false, |project| {
+        let bin = project.join("fakebin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("cargo"), FAKE_CARGO).unwrap();
+        std::fs::set_permissions(bin.join("cargo"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    });
+    rig.trust();
+    rig.cx.update(|_, cx| rig.ws.update(cx, |w, cx| w.show_tool(ToolId::Cargo, cx)));
+    rig.until("the package", |cx| cx.debug_bounds("cargo-package-app").is_some());
+    let bin = rig.project().join("fakebin");
+    std::fs::write(bin.join("slow"), b"").unwrap();
+    std::fs::write(bin.join("fresh"), b"").unwrap();
+    let click = |rig: &mut common::Rig| {
+        let button = rig.cx.debug_bounds("cargo-reload").unwrap().center();
+        rig.cx.simulate_click(button, Modifiers::none());
+    };
+    click(&mut rig);
+    rig.until("the first reload running", |_| bin.join("started").exists());
+    // The second reload's cargo is the one that answers at once.
+    rig.until("the reload button", |cx| cx.debug_bounds("cargo-reload").is_some());
+    click(&mut rig);
+    rig.until("the second reload", |cx| cx.debug_bounds("cargo-target-app-bin-fresh").is_some());
+    std::fs::write(bin.join("go"), b"").unwrap();
+    rig.until("the first reload's cargo to finish", |_| bin.join("done-stale").exists());
+    for _ in 0..40 {
+        rig.cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(rig.cx.debug_bounds("cargo-target-app-bin-fresh").is_some(), "the latest reload's result stays");
+    assert!(rig.cx.debug_bounds("cargo-target-app-bin-stale").is_none(), "an older reload's result is dropped");
+}
+
+#[gpui_kit::test]
+fn a_failed_reload_keeps_the_selected_target_for_the_next_one(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("Cargo.toml", MANIFEST), ("src/main.rs", MAIN)]);
+    rig.trust();
+    rig.cx.update(|_, cx| rig.ws.update(cx, |w, cx| w.show_tool(ToolId::Cargo, cx)));
+    rig.until("the target", |cx| cx.debug_bounds("cargo-target-app-bin-app").is_some());
+    let bin = rig.cx.debug_bounds("cargo-target-app-bin-app").unwrap().center();
+    rig.cx.simulate_click(bin, Modifiers::none());
+    let manifest = rig.project().join("Cargo.toml");
+    std::fs::write(&manifest, b"[package\n").unwrap();
+    let button = rig.cx.debug_bounds("cargo-reload").unwrap().center();
+    rig.cx.simulate_click(button, Modifiers::none());
+    rig.until("the error", |cx| cx.debug_bounds("cargo-target-app-bin-app").is_none());
+    std::fs::write(&manifest, MANIFEST).unwrap();
+    let button = rig.cx.debug_bounds("cargo-reload").unwrap().center();
+    rig.cx.simulate_click(button, Modifiers::none());
+    rig.until("the reloaded target", |cx| cx.debug_bounds("cargo-target-app-bin-app").is_some());
+    rig.cx.simulate_keystrokes("enter");
+    let run = rig.ws.read_with(&rig.cx, |w, cx| w.run_bar().read(cx).run().clone());
+    rig.until("the run's output", |cx| {
+        run.read_with(cx, |r, cx| r.view(0).is_some_and(|v| v.read(cx).text().contains("loud=false")))
+    });
+}
+
 #[gpui_kit::test]
 fn reloading_clears_the_selection_when_its_target_is_gone(cx: &mut TestAppContext) {
     let mut rig = rig_with(cx, &[("Cargo.toml", MANIFEST), ("src/main.rs", MAIN)]);

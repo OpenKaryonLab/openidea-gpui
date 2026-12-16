@@ -692,7 +692,9 @@ fn an_unticked_staged_rename_is_left_out_whole(cx: &mut TestAppContext) {
     git_cli(&dir, &["mv", "a.txt", "b.txt"]);
     std::fs::write(dir.join("c.txt"), "c\n").unwrap();
     refresh(&mut rig, &git);
-    wait(&mut rig, &git, "the rename and c", |g| g.changes.len() == 2);
+    wait(&mut rig, &git, "the rename and c", |g| {
+        g.changes.len() == 2 && g.changes.iter().any(|c| c.rel_path == "c.txt")
+    });
     let c = git.read_with(&rig.cx, |g, _| g.changes.iter().find(|c| c.rel_path == "c.txt").unwrap().path.0.clone());
     commit_ticked(&mut rig, &git, vec![c]);
     wait(&mut rig, &git, "the commit", |g| g.changes.len() == 1);
