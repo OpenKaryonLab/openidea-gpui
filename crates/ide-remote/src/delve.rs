@@ -174,7 +174,8 @@ fn split(test: bool, args: &[String]) -> IdeResult<Split> {
 /// `go install` first. `debug` and `test` build with Go, so a missing Go is reported first, and the
 /// program is built into a private folder that goes away when Delve ends. Delve runs as a child, so
 /// the script forwards `docker stop`'s signal (PID 1 ignores it otherwise) and keeps the program's
-/// stdin, which a background job of a non-interactive shell would lose.
+/// stdin, which a background job of a non-interactive shell would lose. Under a parent that is not PID 0 or 1 (an
+/// SSH session) a watcher ends the script when that parent is gone, so a dropped connection leaves nothing.
 fn start_script(install: bool) -> String {
     let go = "command -v go >/dev/null 2>&1";
     let bin = "b=$(go env GOBIN); p=$(go env GOPATH); d=\"${b:-${p%%:*}/bin}/dlv\"";
@@ -195,9 +196,11 @@ fn start_script(install: bool) -> String {
          if [ \"$1\" != exec ]; then t=$(mktemp -d \"${{TMPDIR:-/tmp}}/openidea-dlv.XXXXXX\") || exit 1; m=$1; g=$2; shift 2; set -- \"$m\" \"$g\" \"--output=$t/dlv\" \"$@\"; fi; \
          (exec 3<&0) 2>/dev/null && exec 3<&0 || exec 3</dev/null; \
          \"$d\" \"$@\" <&3 & p=$!; trap 'kill $p 2>/dev/null' TERM INT HUP; \
+         if [ \"${{PPID:-0}}\" -gt 1 ]; then pp=$PPID; s=$$; \
+         ( while kill -0 $pp 2>/dev/null && kill -0 $s 2>/dev/null; do sleep 2; done; kill -0 $pp 2>/dev/null || kill $s 2>/dev/null ) </dev/null >/dev/null 2>&1 & w=$!; fi; \
          wait $p; c=$?; \
          while [ $c -gt 128 ] && kill -0 $p 2>/dev/null; do wait $p; c=$?; done; \
-         [ -z \"$t\" ] || rm -rf \"$t\"; exit $c"
+         [ -z \"$w\" ] || kill $w 2>/dev/null; [ -z \"$t\" ] || rm -rf \"$t\"; exit $c"
     )
 }
 
@@ -354,7 +357,9 @@ mod tests {
         let line = delve("go", &["run", "."]).unwrap();
         assert!(!line.iter().any(|a| a.starts_with("--output")), "{line:?}");
         let script = &line[2];
-        for part in ["mktemp -d", "--output=$t/dlv", "exec 3<&0", "<&3 &", "rm -rf \"$t\"", "trap"] {
+        for part in
+            ["mktemp -d", "--output=$t/dlv", "exec 3<&0", "<&3 &", "rm -rf \"$t\"", "trap", "kill -0 $pp", "kill $w"]
+        {
             assert!(script.contains(part), "{part}: {script}");
         }
         assert!(!script.contains("exec \"$d\""), "Delve is a child, so the folder can be removed: {script}");
