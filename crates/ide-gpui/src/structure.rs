@@ -16,6 +16,32 @@ use std::path::PathBuf;
 
 const MAX_ROWS: usize = 3000;
 
+/// A node told by the names from the root, each with its place among same-named siblings, so it
+/// stays the same node when rows are added above it.
+type NodePath = Vec<(String, usize)>;
+
+fn node_paths(outline: &Outline) -> Vec<NodePath> {
+    let mut seen: HashMap<(Option<usize>, &str), usize> = HashMap::new();
+    let mut paths: Vec<NodePath> = Vec::with_capacity(outline.len());
+    for i in 0..outline.len() {
+        let (parent, name) = (outline.parent(i), outline.node(i).name.as_str());
+        let count = seen.entry((parent, name)).or_default();
+        let mut path = parent.map(|p| paths[p].clone()).unwrap_or_default();
+        path.push((name.to_owned(), *count));
+        *count += 1;
+        paths.push(path);
+    }
+    paths
+}
+
+fn folded(outline: &Outline, collapsed: &HashSet<NodePath>) -> HashSet<usize> {
+    if collapsed.is_empty() {
+        return HashSet::new();
+    }
+    let paths = node_paths(outline);
+    (0..paths.len()).filter(|&i| collapsed.contains(&paths[i])).collect()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Options {
     pub alphabetical: bool,
@@ -74,7 +100,7 @@ enum Shown {
 pub struct StructurePanel {
     editors: Entity<EditorArea>,
     filter: Entity<InputState>,
-    collapsed: HashSet<usize>,
+    collapsed: HashSet<NodePath>,
     options: Options,
     menu: Option<Point<Pixels>>,
     path: Option<PathBuf>,
@@ -351,7 +377,7 @@ impl StructurePanel {
         let view = view.read(cx);
         let outline = &view.decor.outline;
         let query = self.filter.read(cx).value().to_string();
-        shown(outline, &query, &self.collapsed, &self.options, &self.inherited)
+        shown(outline, &query, &folded(outline, &self.collapsed), &self.options, &self.inherited)
             .into_iter()
             .map(|r| match r {
                 Shown::Node(i) => outline.node(i).name.clone(),
@@ -446,16 +472,25 @@ impl StructurePanel {
             .into_any_element()
     }
 
-    fn row(&self, view: &Entity<DocView>, i: usize, current: Option<usize>, cx: &mut Context<Self>) -> AnyElement {
+    fn row(
+        &self,
+        view: &Entity<DocView>,
+        i: usize,
+        current: Option<usize>,
+        collapsed: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let p = *theme::palette(cx);
         let v = view.read(cx);
         let outline = &v.decor.outline;
         let node = outline.node(i).clone();
         let has_children = i + 1 < outline.len() && outline.parent(i + 1) == Some(i);
         let selected = current == Some(i);
-        let collapsed = self.collapsed.contains(&i);
         let at = Pos::new(node.at.0, node.at.1);
         let target = view.clone();
+        let outline_of = view.clone();
+        // A test title can be long: its name gives way, the modifiers after it stay whole.
+        let test = matches!(node.kind, SymbolKind::Test | SymbolKind::TestSuite);
         let label = node.name.clone();
         div()
             .id(("structure-row", i))
@@ -482,8 +517,9 @@ impl StructurePanel {
                     cx,
                 ))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if !this.collapsed.remove(&i) {
-                        this.collapsed.insert(i);
+                    let Some(path) = node_paths(&outline_of.read(cx).decor.outline).into_iter().nth(i) else { return };
+                    if !this.collapsed.remove(&path) {
+                        this.collapsed.insert(path);
                     }
                     cx.notify();
                     cx.stop_propagation();
@@ -492,7 +528,8 @@ impl StructurePanel {
             .child(icons::icon(symbol_icon(node.kind), metrics::ICON, cx))
             .child(
                 div()
-                    .flex_none()
+                    .when(!test, |d| d.flex_none())
+                    .when(test, |d| d.min_w_0().truncate())
                     .debug_selector({
                         let name = node.name.clone();
                         move || format!("structure-name-{name}")
@@ -500,7 +537,12 @@ impl StructurePanel {
                     .child(node.name.clone()),
             )
             .children(node.detail.map(|d| {
-                div().flex_1().min_w_0().truncate().text_color(p.fg_muted).text_size(metrics::fs_small()).child(d)
+                div()
+                    .when(test, |d| d.flex_none())
+                    .when(!test, |d| d.flex_1().min_w_0().truncate())
+                    .text_color(p.fg_muted)
+                    .text_size(metrics::fs_small())
+                    .child(d)
             }))
             .on_click(move |_, window, cx| target.update(cx, |v, cx| v.goto(at, window, cx)))
             .into_any_element()
@@ -523,17 +565,16 @@ impl Render for StructurePanel {
         if self.options.show_inherited {
             self.load_inherited(&view, window, cx);
         }
-        let (rows, current, header) = {
+        let (rows, folded, current, header) = {
             let v = view.read(cx);
             let outline = &v.decor.outline;
             let query = self.filter.read(cx).value().to_string();
             let line = v.cursor(cx).line;
             let current = outline.chain(line).last().copied();
-            let rows: Vec<Shown> = shown(outline, &query, &self.collapsed, &self.options, &self.inherited)
-                .into_iter()
-                .take(MAX_ROWS)
-                .collect();
-            (rows, current, v.path.file_name().map(|n| n.to_string_lossy().to_string()))
+            let folded = folded(outline, &self.collapsed);
+            let rows: Vec<Shown> =
+                shown(outline, &query, &folded, &self.options, &self.inherited).into_iter().take(MAX_ROWS).collect();
+            (rows, folded, current, v.path.file_name().map(|n| n.to_string_lossy().to_string()))
         };
         if self.followed != current {
             if let Some(at) = current.and_then(|c| rows.iter().position(|r| matches!(r, Shown::Node(n) if *n == c))) {
@@ -609,7 +650,7 @@ impl Render for StructurePanel {
             cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
                 range
                     .map(|n| match rows[n] {
-                        Shown::Node(i) => this.row(&view, i, current, cx),
+                        Shown::Node(i) => this.row(&view, i, current, folded.contains(&i), cx),
                         Shown::Inherited(t, k) => this.inherited_row(t, k, cx),
                     })
                     .collect()
@@ -672,6 +713,22 @@ mod tests {
         assert_eq!(visible(&outline, "", &HashSet::from([0]), &Options::default()), vec![0, 3]);
         assert_eq!(visible(&outline, "inf", &HashSet::from([0]), &Options::default()), vec![0, 1]);
         assert!(matches("inner_fn", "IF"));
+    }
+
+    #[test]
+    fn a_collapsed_suite_stays_collapsed_when_a_test_is_added_above() {
+        let tree = |first: &[&str]| {
+            let suite = |name: &str| item(name, vec![item("adds", vec![])]);
+            let mut roots: Vec<OutlineItem> = first.iter().map(|n| item(n, vec![])).collect();
+            roots.extend([suite("Cart"), suite("Cart"), suite("Wishlist")]);
+            Outline::new(&roots)
+        };
+        let before = tree(&[]);
+        let collapsed = HashSet::from([node_paths(&before)[2].clone()]);
+        assert_eq!(folded(&before, &collapsed), HashSet::from([2]));
+        let after = tree(&["it_new"]);
+        assert_eq!(folded(&after, &collapsed), HashSet::from([3]));
+        assert_eq!(visible(&after, "", &folded(&after, &collapsed), &Options::default()), vec![0, 1, 2, 3, 5, 6]);
     }
 
     #[test]
