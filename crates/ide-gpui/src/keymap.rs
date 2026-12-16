@@ -136,6 +136,11 @@ pub fn bind(cx: &mut App) {
             crate::irb::ExecuteSelectionInIrbConsole,
             Some("RubyEditor > Input && mode == editor"),
         ),
+        KeyBinding::new(
+            "alt-shift-e",
+            crate::evcxr::ExecuteSelectionInRustConsole,
+            Some("RustEditor > Input && mode == editor"),
+        ),
         // code.insertLiveTemplate, code.surroundWith, code.surroundWithLiveTemplate
         KeyBinding::new("cmd-j", crate::templates::InsertLiveTemplate, ed),
         KeyBinding::new("cmd-alt-t", crate::templates::SurroundWith, ed),

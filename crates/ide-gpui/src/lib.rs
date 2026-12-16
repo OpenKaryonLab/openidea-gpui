@@ -44,6 +44,7 @@ pub mod doccomment;
 pub mod docsync;
 pub mod editor;
 pub mod envdialog;
+pub mod evcxr;
 pub mod everywhere;
 pub mod exprfield;
 pub mod exttools;

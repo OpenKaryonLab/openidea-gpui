@@ -51,13 +51,18 @@ pub fn console_config(root: &Path) -> RunConfig {
 /// Shows the running console, or starts one.
 pub fn open(ws: &mut Workspace, cx: &mut Context<Workspace>) {
     let Some(root) = ws.project().map(|p| p.root.clone()) else { return };
+    show_or_start(ws, console_config(&root), cx);
+}
+
+/// Shows the running console of `config`, or starts one.
+pub fn show_or_start(ws: &mut Workspace, config: RunConfig, cx: &mut Context<Workspace>) {
     let run = ws.run_bar().read(cx).run().clone();
     ws.show_tool(ToolId::Run, cx);
     // Starting reads the workspace, which is being updated here.
     cx.defer(move |cx| {
         run.update(cx, |r, cx| {
-            if !r.show_running(CONFIG_ID, cx) {
-                r.start(console_config(&root), cx);
+            if !r.show_running(&config.id, cx) {
+                r.start(config, cx);
             }
         })
     });
@@ -90,24 +95,33 @@ pub fn code_at_caret(text: &str, selection: std::ops::Range<usize>, caret: usize
     (!code.trim().is_empty()).then(|| format!("{code}\n"))
 }
 
+/// The selection of the active editor, or its caret's line, when the editor's language is `language`.
+pub fn editor_code(ws: &Workspace, language: &str, cx: &App) -> Option<String> {
+    let view = ws.active_editor(cx)?;
+    let v: &DocView = view.read(cx);
+    if v.language != language {
+        return None;
+    }
+    let s = v.state.read(cx);
+    code_at_caret(&s.text().to_string(), s.selected_range(), s.cursor())
+}
+
 /// Execute Selection in IRB Console, from the active Ruby editor.
 pub fn execute_selection(ws: &mut Workspace, cx: &mut Context<Workspace>) {
-    let Some(view) = ws.active_editor(cx) else { return };
-    let code = {
-        let v: &DocView = view.read(cx);
-        if v.language != "ruby" {
-            return;
-        }
-        let s = v.state.read(cx);
-        code_at_caret(&s.text().to_string(), s.selected_range(), s.cursor())
-    };
-    let Some(code) = code else { return };
+    let Some(code) = editor_code(ws, "ruby", cx) else { return };
     let Some(root) = ws.project().map(|p| p.root.clone()) else { return };
+    send(ws, console_config(&root), code, false, cx);
+}
+
+/// Sends `code` to the console of `config`, starting it first when it is not running. `paste`: the console is ready
+/// only once its terminal has bracketed paste on (a line editor), not when it printed something.
+pub fn send(ws: &mut Workspace, config: RunConfig, code: String, paste: bool, cx: &mut Context<Workspace>) {
     let run = ws.run_bar().read(cx).run().clone();
     ws.show_tool(ToolId::Run, cx);
-    if !run.read(cx).is_running(CONFIG_ID) {
+    let id = config.id.clone();
+    if !run.read(cx).is_running(&id) {
         let run = run.clone();
-        cx.defer(move |cx| run.update(cx, |r, cx| r.start(console_config(&root), cx)));
+        cx.defer(move |cx| run.update(cx, |r, cx| r.start(config, cx)));
     }
     // A console that is starting takes the code once its prompt is shown. Starting can first save the files, so
     // the console is not running yet: the wait ends when it ran and exited, or after a minute.
@@ -115,15 +129,15 @@ pub fn execute_selection(ws: &mut Workspace, cx: &mut Context<Workspace>) {
     cx.spawn(async move |_, cx| {
         let mut started = false;
         loop {
-            let ready = run.update(cx, |r, cx| r.ready_tab(CONFIG_ID, cx));
+            let ready = run.update(cx, |r, cx| if paste { r.paste_ready_tab(&id, cx) } else { r.ready_tab(&id, cx) });
             if let Some(tab) = ready {
                 run.update(cx, |r, cx| {
-                    r.show_running(CONFIG_ID, cx);
+                    r.show_running(&id, cx);
                     r.send_input(tab, code, cx)
                 });
                 return;
             }
-            let running = run.update(cx, |r, _| r.is_running(CONFIG_ID));
+            let running = run.update(cx, |r, _| r.is_running(&id));
             if Instant::now() > end || (started && !running) {
                 return;
             }

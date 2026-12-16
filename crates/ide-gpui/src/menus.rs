@@ -220,6 +220,11 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
     on!(ws.active_editor(cx).is_some(), crate::irb::ExecuteSelectionInIrbConsole, |this, _, cx| {
         crate::irb::execute_selection(this, cx)
     });
+    on!(ws.project().is_some(), crate::evcxr::RunRustConsole, |this, _, cx| crate::evcxr::open(this, cx));
+    on!(ws.project().is_some(), crate::evcxr::RestartRustConsole, |this, _, cx| crate::evcxr::restart(this, cx));
+    on!(ws.active_editor(cx).is_some(), crate::evcxr::ExecuteSelectionInRustConsole, |this, _, cx| {
+        crate::evcxr::execute_selection(this, cx)
+    });
     on!(true, ViewLogcat, |this, window, cx| this.open_tool(ToolId::Logcat, window, cx));
     on!(true, ViewBookmarks, |this, window, cx| this.open_tool(ToolId::Bookmarks, window, cx));
     let editing = ws.active_editor(cx).is_some();
@@ -658,6 +663,8 @@ fn tools() -> Vec<MenuItem> {
         MenuItem::action("Detach Terminal", DetachTerminal),
         MenuItem::action("Dock Terminal", DockTerminal),
         MenuItem::action("IRB Console", crate::irb::RunIrbConsole),
+        MenuItem::action("Rust Console", crate::evcxr::RunRustConsole),
+        MenuItem::action("Restart Rust Console", crate::evcxr::RestartRustConsole),
         MenuItem::action("Run", ViewRun),
         MenuItem::action("Debug", ViewDebug),
         MenuItem::separator(),

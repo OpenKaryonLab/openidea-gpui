@@ -67,6 +67,14 @@ OpenIDEA 读取 `Cargo.toml`（以及 `[workspace]` 的成员），自动识别�
 
 **使用覆盖率运行** 对 `cargo test`、`cargo run` 和 `cargo nextest` 配置使用 `cargo llvm-cov`。缺少时 IDE 会给出 `cargo install cargo-llvm-cov` 命令（还需要 rustup 组件 `llvm-tools-preview`）。见[覆盖率](/zh/guide/coverage)。
 
+## Rust 控制台
+
+在 Cargo 项目中，**View › Rust Console** 会在运行标签页中打开一个 [evcxr](https://github.com/evcxr/evcxr) 会话。变量在多行输入之间保留（先输入 `let x = 21;`，再输入 `x * 2` 得到 `42`），编译错误不会中断会话。**View › Restart Rust Console** 会启动一个没有变量的新会话。**Stop** 或关闭项目会立即结束会话。控制台在当前文件所在的 Cargo 工作区（否则为项目文件夹）中运行，并使用 Rust 设置中选定的工具链。每个窗口有自己的控制台。
+
+**Execute Selection in Rust Console**（`⌥⇧E` / `Alt+Shift+E`，编辑器右键菜单中也有）会把所选内容或光标所在行发送到控制台；控制台未运行时先启动它。除此之外不会发送任何内容。
+
+IDE 不会安装 evcxr。找不到时会弹出通知，请用 `cargo install evcxr_repl` 安装。查找顺序为 `PATH`，然后是 cargo 主目录下的 `bin`。
+
 ## 调试
 
 Rust 调试使用 CodeLLDB。开始调试时如果缺少 CodeLLDB，OpenIDEA 会提示安装，从 GitHub 下载 CodeLLDB 发行版到工具文件夹。cargo 运行 / 测试配置和左侧栏图标都可以调试：CodeLLDB 先用 cargo 构建目标，再启动生成的二进制文件。

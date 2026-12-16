@@ -613,10 +613,16 @@ impl Run {
         (tab.id.get().is_some() && !tab.view.read(cx).text().trim().is_empty()).then_some(i)
     }
 
+    /// [`Self::ready_tab`] once the process has turned bracketed paste on, which a line editor does when its
+    /// prompt is up.
+    pub fn paste_ready_tab(&self, config_id: &str, cx: &App) -> Option<usize> {
+        self.ready_tab(config_id, cx).filter(|&i| self.tabs[i].view.read(cx).bracketed_paste())
+    }
+
     /// Types `text` into the process of `tab`.
     pub fn send_input(&mut self, tab: usize, text: String, cx: &mut Context<Self>) {
-        let Some(id) = self.tabs.get(tab).filter(|t| t.exit.is_none()).and_then(|t| t.id.get()) else { return };
-        self.backend.call_trusted(cx, move |host, _| async move { ops::run::run_stdin(&host, id, text) }).detach();
+        let Some(view) = self.tabs.get(tab).filter(|t| t.exit.is_none()).map(|t| t.view.clone()) else { return };
+        view.update(cx, |v, cx| v.input(text, cx));
     }
 
     /// Kills the running instances of `config` and starts it again, without asking: a console answers the
@@ -1180,6 +1186,11 @@ impl Run {
             config
         };
         let config = crate::targets::with_project_cargo_options(config, &self.backend.host, &self.backend.window);
+        let config = if config.id == crate::evcxr::CONFIG_ID {
+            crate::evcxr::with_toolchain(config, &self.backend.host, &self.backend.window)
+        } else {
+            config
+        };
         if !self.trusted(cx) {
             self.message = Some(RESTRICTED.into());
             self.tell(RESTRICTED.into(), cx);
@@ -1983,11 +1994,18 @@ impl Run {
     pub fn stop(&mut self, tab: usize, cx: &mut Context<Self>) {
         let Some(t) = self.tabs.get_mut(tab).filter(|t| t.exit.is_none()) else { return };
         let first = !t.stopping;
+        // evcxr answers the interrupt by ending only its evaluation process, which loses the values: its first Stop kills.
+        let kills = first && t.config.id == crate::evcxr::CONFIG_ID;
         t.stopping = true;
         match t.id.get() {
             Some(id) => match t.flutter.as_ref().filter(|_| first).and_then(|m| m.lock().unwrap().stop()) {
                 Some(request) => self.stop_flutter(id, request, cx),
-                None => self.send_stop(id, cx),
+                None => {
+                    self.send_stop(id, cx);
+                    if kills {
+                        self.send_stop(id, cx);
+                    }
+                }
             },
             None => t.stops = t.stops.saturating_add(1),
         }

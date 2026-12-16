@@ -106,6 +106,14 @@ fn execute_selection_in_irb_console_is_bound_in_ruby_editors_only(cx: &mut TestA
     assert!(bound(cx, "alt-shift-e", &ruby).is_some_and(|n| n.ends_with("ExecuteSelectionInIrbConsole")));
 }
 
+#[gpui_kit::test]
+fn execute_selection_in_rust_console_is_bound_in_rust_editors_only(cx: &mut TestAppContext) {
+    let plain = ["Workspace", "Input mode=editor"];
+    let rust = ["Workspace", "RustEditor", "Input mode=editor"];
+    assert_eq!(bound(cx, "alt-shift-e", &plain), None);
+    assert!(bound(cx, "alt-shift-e", &rust).is_some_and(|n| n.ends_with("ExecuteSelectionInRustConsole")));
+}
+
 #[cfg(not(target_os = "macos"))]
 #[gpui_kit::test]
 fn ctrl_f2_stops_the_run_and_the_debugger_and_is_the_key_menus_show(cx: &mut TestAppContext) {
