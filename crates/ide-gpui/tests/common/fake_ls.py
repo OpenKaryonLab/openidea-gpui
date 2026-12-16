@@ -132,6 +132,8 @@ def handle(req):
             "codeActionProvider": True,
             "documentFormattingProvider": True,
             "documentRangeFormattingProvider": True,
+            **({"documentOnTypeFormattingProvider": {"firstTriggerCharacter": ";", "moreTriggerCharacter": [] if os.environ.get("FAKE_LS_ONTYPE") == "semicolon" else ["}"]}}
+               if os.environ.get("FAKE_LS_ONTYPE") else {}),
             "renameProvider": {"prepareProvider": True},
             "workspace": {"fileOperations": {"willRename": {"filters": [
                 {"scheme": "file", "pattern": {"glob": "**/rename-retry.fk", "matches": "file"}}
@@ -198,6 +200,14 @@ def handle(req):
         line = lines_of(uri)[row]
         reply(req, [] if line.startswith("LET") else [
             {"range": {"start": {"line": row, "character": 0}, "end": {"line": row, "character": 3}}, "newText": "LET"}])
+    elif method == "textDocument/onTypeFormatting":
+        # The typed character gets a "!" behind it; a `.slow_ontype` file next to the log delays the answer.
+        if log and os.path.exists(log.name + ".slow_ontype"):
+            time.sleep(1)
+        p = params["position"]
+        reply(req, [{"range": {"start": {"line": p["line"], "character": p["character"] - 1},
+                               "end": {"line": p["line"], "character": p["character"]}},
+                     "newText": params["ch"] + "!"}])
     elif method == "textDocument/codeAction":
         uri = params["textDocument"]["uri"]
         bad = [d for d in params.get("context", {}).get("diagnostics", []) if d.get("code") == "E0425"]

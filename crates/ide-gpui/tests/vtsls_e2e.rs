@@ -306,6 +306,16 @@ fn saving_with_optimize_imports_on_sorts_and_drops_unused_imports(cx: &mut TestA
 
 #[gpui_kit::test]
 #[ignore = "needs vtsls"]
+fn typing_a_semicolon_formats_the_statement_when_asked_to(cx: &mut TestAppContext) {
+    let (mut rig, view) = index_ready_with(cx, Some("[languages.typescript]\nformatOnType = true\n"));
+    type_line_after(&mut rig, &view, "const total = cart.total();", "const   crowded  =  1");
+    rig.cx.simulate_keystrokes(";");
+    let shown = view.clone();
+    wait_for(&mut rig, "the formatted statement", 30, move |rig| text(rig, &shown).contains("const crowded = 1;"));
+}
+
+#[gpui_kit::test]
+#[ignore = "needs vtsls"]
 fn go_to_definition_opens_the_other_module(cx: &mut TestAppContext) {
     let (mut rig, view) = index_ready(cx);
     caret_on(&mut rig, &view, "formatMoney(total)", 0);
