@@ -139,14 +139,14 @@ pub fn with_rust_items(mut v: Vec<Entry>) -> Vec<Entry> {
 }
 
 /// Run '<name>' and Debug '<name>' for what Run Context Configuration runs here, before Split Right.
-pub fn with_run_items(mut v: Vec<Entry>, name: &str) -> Vec<Entry> {
+pub fn with_run_items(mut v: Vec<Entry>, name: &str, debug: bool) -> Vec<Entry> {
     let at = v.iter().position(|e| e.label() == Some("Split Right")).unwrap_or(v.len());
     let items = [
-        Entry::Item(format!("Run '{name}'").into(), Box::new(RunContext), false),
-        Entry::Item(format!("Debug '{name}'").into(), Box::new(DebugContext), false),
-        Entry::Sep,
+        Some(Entry::Item(format!("Run '{name}'").into(), Box::new(RunContext), false)),
+        debug.then(|| Entry::Item(format!("Debug '{name}'").into(), Box::new(DebugContext), false)),
+        Some(Entry::Sep),
     ];
-    v.splice(at..at, items);
+    v.splice(at..at, items.into_iter().flatten());
     v
 }
 
@@ -300,7 +300,8 @@ pub fn menu_view(view: &DocView, window: &Window, cx: &mut Context<DocView>) -> 
                 list = with_kotlin_items(list);
             }
             if let Some(target) = view.context_target(cx) {
-                list = with_run_items(list, &crate::targets::label(&target));
+                let debug = crate::decor::native_kotlin(view, &target, cx).is_none_or(|n| n.jvm);
+                list = with_run_items(list, &crate::targets::label(&target), debug);
             }
             list.extend(file_entries(&view.path));
             if view.language == "ruby" {

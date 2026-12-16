@@ -1,0 +1,100 @@
+//! A Kotlin file outside any build runs with `kotlinc`: a `.kt` file is compiled into the run cache and started
+//! with `java`, a `.kts` script runs with its arguments in its folder. Stand-in `kotlinc` and `java` on the `PATH`
+//! answer as the real ones do; the project folder gets nothing, and nothing starts before the project is trusted.
+
+#![cfg(unix)]
+
+mod common;
+
+use common::{Rig, rig_with};
+use gpui_kit::TestAppContext;
+use std::os::unix::fs::PermissionsExt as _;
+
+const KOTLINC: &str = r#"#!/bin/sh
+if [ "$1" = "-script" ]; then
+  for a in "$@"; do echo "kotlinc arg=$a"; done
+  echo "kotlinc cwd=$(pwd)"
+else
+  while [ $# -gt 0 ]; do [ "$1" = "-d" ] && jar="$2"; shift; done
+  : > "$jar"
+fi
+"#;
+
+const JAVA: &str = r#"#!/bin/sh
+[ -f "$2" ] || { echo "no jar $2"; exit 3; }
+echo "hello from java $3"
+"#;
+
+fn tool(dir: &std::path::Path, name: &str, body: &str) {
+    let path = dir.join(name);
+    std::fs::write(&path, body).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn run_of(rig: &Rig) -> gpui_kit::Entity<ide_gpui::run::Run> {
+    rig.ws.read_with(&rig.cx, |w, cx| w.run_bar().read(cx).run().clone())
+}
+
+fn config(rig: &Rig, rel: &str) -> ide_run::RunConfig {
+    let file = rig.project().canonicalize().unwrap().join(rel);
+    let found = ide_gpui::targets::find(rel, &std::fs::read_to_string(&file).unwrap());
+    ide_gpui::targets::config(&found[0], &file, rel).unwrap()
+}
+
+fn run_to_end(rig: &mut Rig, config: ide_run::RunConfig) -> String {
+    let run = run_of(rig);
+    rig.cx.update(|_, cx| run.update(cx, |r, cx| r.start(config.clone(), cx)));
+    let r = run.clone();
+    rig.until("the run to end", |cx| {
+        r.read_with(cx, |r, _| r.tab_count() > 0 && r.exit_code(r.tab_count() - 1).is_some())
+    });
+    run.read_with(&rig.cx, |r, cx| r.view(r.tab_count() - 1).map(|v| v.read(cx).text()).unwrap_or_default())
+}
+
+fn files_of(dir: &std::path::Path) -> Vec<String> {
+    let mut all = vec![dir.display().to_string()];
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        let path = entry.path();
+        all.extend(if path.is_dir() { files_of(&path) } else { vec![path.display().to_string()] });
+    }
+    all.sort();
+    all
+}
+
+#[gpui_kit::test]
+fn standalone_kotlin_files_run_with_kotlinc_and_an_untrusted_project_starts_nothing(cx: &mut TestAppContext) {
+    let files: &[(&str, &[u8])] = &[
+        ("my dir/Hello World.kt", b"fun main() {\n    println(\"hi\")\n}\n"),
+        ("my dir/tool.kts", b"println(args.size)\n"),
+    ];
+    let mut rig = rig_with(cx, files);
+    let bin = rig.dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    tool(&bin, "kotlinc", KOTLINC);
+    tool(&bin, "java", JAVA);
+    // SAFETY: this test binary holds this one test, so nothing reads the environment meanwhile.
+    unsafe { std::env::set_var("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default())) };
+    let before = files_of(&rig.project());
+
+    let kt = config(&rig, "my dir/Hello World.kt");
+    let mut kts = config(&rig, "my dir/tool.kts");
+    kts.args.extend(["--".into(), "one two".into()]);
+
+    let run = run_of(&rig);
+    rig.cx.update(|_, cx| run.update(cx, |r, cx| r.start(kt.clone(), cx)));
+    for _ in 0..50 {
+        rig.cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(run.read_with(&rig.cx, |r, _| r.tab_count()), 0, "nothing starts in Restricted Mode");
+    rig.trust();
+
+    let out = run_to_end(&mut rig, kt);
+    assert!(out.contains("hello from java Hello_WorldKt"), "{out}");
+
+    let out = run_to_end(&mut rig, kts);
+    let cwd = rig.project().canonicalize().unwrap().join("my dir");
+    assert!(out.contains("kotlinc arg=one two"), "{out}");
+    assert!(out.contains(&format!("kotlinc cwd={}", cwd.display())), "{out}");
+    assert_eq!(files_of(&rig.project()), before, "the project folder gets no file");
+}

@@ -643,7 +643,14 @@ impl GradlePanel {
             this.update(cx, |this, cx| {
                 this.sync = Sync::Idle;
                 match result {
-                    Ok(model) => this.set_model(model),
+                    Ok(model) => {
+                        this.set_model(model);
+                        if let Some(run) = this.workspace.upgrade().map(|w| w.read(cx).run_bar().read(cx).run().clone())
+                        {
+                            let models = this.models.clone();
+                            run.update(cx, |r, cx| r.set_kotlin(&models, cx));
+                        }
+                    }
                     Err(e) if e.kind == ide_core::error::ErrorKind::Cancelled => {}
                     Err(e) => this.error = Some(e.message),
                 }
@@ -1257,6 +1264,7 @@ mod tests {
             tasks: vec![task("verification", "test"), task("build", "build"), task("", "custom")],
             resolvable_configurations: None,
             build: build.map(Into::into),
+            kotlin: None,
         }
     }
 

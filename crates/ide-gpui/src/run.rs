@@ -185,6 +185,10 @@ pub struct Run {
     workspace: WeakEntity<Workspace>,
     backend: Backend,
     configs: Vec<RunConfig>,
+    /// The Gradle projects with a Kotlin Multiplatform model (see `kotlinnative`).
+    kotlin: Vec<ide_build::GradleModel>,
+    /// Bumped by each load or set of `kotlin`: an older load that finishes last is dropped.
+    kotlin_serial: u64,
     selected: Option<String>,
     message: Option<String>,
     tabs: Vec<RunTab>,
@@ -304,6 +308,8 @@ impl Run {
             workspace,
             backend,
             configs: Vec::new(),
+            kotlin: Vec::new(),
+            kotlin_serial: 0,
             flutter: Default::default(),
             ios: Default::default(),
             selected: None,
@@ -454,6 +460,42 @@ impl Run {
 
     pub fn configs(&self) -> &[RunConfig] {
         &self.configs
+    }
+
+    pub fn kotlin(&self) -> &[ide_build::GradleModel] {
+        &self.kotlin
+    }
+
+    pub fn root(&self) -> Option<&Path> {
+        self.key.as_ref().map(|k| k.0.as_path())
+    }
+
+    /// Takes the Kotlin Multiplatform projects of a Gradle model (a finished sync brings new executables).
+    pub fn set_kotlin(&mut self, models: &[ide_build::GradleModel], cx: &mut Context<Self>) {
+        self.kotlin_serial += 1;
+        self.kotlin = crate::kotlinnative::only_kotlin(models);
+        cx.notify();
+    }
+
+    fn load_kotlin(&mut self, cx: &mut Context<Self>) {
+        self.kotlin_serial += 1;
+        if !self.root().is_some_and(crate::backend::is_gradle) {
+            self.kotlin.clear();
+            return;
+        }
+        let serial = self.kotlin_serial;
+        let task = self.backend.call_trusted(cx, |host, w| async move { ops::build::build_model(&host, &w).await });
+        let asked = self.key.clone();
+        cx.spawn(async move |this, cx| {
+            let Ok(model) = task.await else { return };
+            this.update(cx, |this, cx| {
+                if this.key == asked && this.kotlin_serial == serial {
+                    this.set_kotlin(&model.gradle, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// The configuration of the list that runs the same thing as `config` (a gutter or context run of a detected
@@ -664,6 +706,7 @@ impl Run {
         if project_changed {
             self.clangd_db = cmake::Database::default();
             self.configs.clear();
+            self.kotlin.clear();
             self.templates.clear();
             self.selected = None;
             while !self.tabs.is_empty() {
@@ -676,6 +719,8 @@ impl Run {
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         if !self.trusted(cx) {
             self.configs.clear();
+            self.kotlin.clear();
+            self.kotlin_serial += 1;
             self.selected = None;
             self.message = self.key.is_some().then(|| RESTRICTED.to_owned());
             cx.emit(());
@@ -683,6 +728,7 @@ impl Run {
             return;
         }
         self.message = None;
+        self.load_kotlin(cx);
         self.cmake_settings = self.cmake_settings();
         let task = self.backend.call_trusted(cx, |host, w| async move { ops::run::run_configs(&host, &w).await });
         let root = self.key.as_ref().map(|k| k.0.clone());
@@ -1221,6 +1267,9 @@ impl Run {
         let has_sh = || runtypes::finds_sh(config, &root);
         if let Some(why) = runtypes::unavailable(config, debug, cfg!(windows), has_sh) {
             return Err(why.to_owned());
+        }
+        if let Some(why) = runtypes::missing_kotlin_compiler(config, &root) {
+            return Err(why);
         }
         if config.kind == "compound" {
             for id in &config.extras.compound {
@@ -2621,7 +2670,7 @@ pub fn config_icon(kind: &str, is_test: bool) -> &'static str {
         "dart" => "file-dart",
         "elixir" => "file-elixir",
         "scala-cli" | "sbt" => "file-scala",
-        "kotlinc" => "file-kotlin",
+        "kotlinc" | "kotlin-file" => "file-kotlin",
         "kotlin" => "file-kotlin-script",
         "zig" | "zig-application" => "file-zig",
         "native" => "file-binary",
