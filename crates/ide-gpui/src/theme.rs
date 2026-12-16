@@ -44,6 +44,7 @@ thread_local! {
     static ZOOM: std::cell::Cell<u32> = const { std::cell::Cell::new(100) };
     static GENERATION: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static STORING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static STORED: std::cell::RefCell<Vec<futures::channel::oneshot::Sender<()>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Counts the palettes installed; views that cache colours compare it to know the theme changed.
@@ -1502,6 +1503,11 @@ pub fn store<Fut>(
             tracing::warn!("could not store the appearance settings: {}", e.message);
         }
         STORING.set(STORING.get() - 1);
+        if !storing() {
+            for tx in STORED.take() {
+                tx.send(()).ok();
+            }
+        }
     })
     .detach();
 }
@@ -1509,6 +1515,17 @@ pub fn store<Fut>(
 /// Whether a [`store`] has not ended yet: the settings files are older than what the windows show.
 pub fn storing() -> bool {
     STORING.get() > 0
+}
+
+/// Resolves when no [`store`] is running any more (at once when none is).
+pub fn stored() -> futures::channel::oneshot::Receiver<()> {
+    let (tx, rx) = futures::channel::oneshot::channel();
+    if storing() {
+        STORED.with_borrow_mut(|waiting| waiting.push(tx));
+    } else {
+        tx.send(()).ok();
+    }
+    rx
 }
 
 /// Switches to another setting at run time; every window repaints.
