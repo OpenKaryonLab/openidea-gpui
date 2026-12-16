@@ -168,8 +168,8 @@ pub struct NotebookView {
     intel: Entity<Intel>,
     /// The last change made to the host: the next one waits for it.
     tail: Option<Shared<Task<()>>>,
-    /// The last send failed: its message is the one a good send clears.
-    send_error: bool,
+    /// Why the last send failed: only a good send or save clears it.
+    pub send_error: Option<String>,
     _backend: Subscription,
     diags: HashMap<String, Vec<lsp::Diag>>,
     /// The source of each cell the host holds: a cell whose editor differs has edits to send.
@@ -228,7 +228,7 @@ impl NotebookView {
             }),
             intel,
             tail: None,
-            send_error: false,
+            send_error: None,
             diags: HashMap::new(),
             sent: HashMap::new(),
             selected: None,
@@ -422,7 +422,7 @@ impl NotebookView {
         let fits = len.is_none_or(|n| editor.text().len() == n);
         let there = match len {
             Some(_) => self.sent.get(cell) == Some(&text),
-            None => !self.send_error,
+            None => self.send_error.is_none(),
         };
         (fits && !self.running && there).then(|| self.id()).flatten()
     }
@@ -511,6 +511,11 @@ impl NotebookView {
                         After::Save | After::Edit(_) | After::Restart => false,
                     };
                     if idle {
+                        if matches!(after, After::Send) && !this.running {
+                            for cell in this.editors.keys().cloned().collect::<Vec<_>>() {
+                                this.show_diags(&cell, cx);
+                            }
+                        }
                         return None;
                     }
                     let sent = edits.clone();
@@ -521,10 +526,7 @@ impl NotebookView {
                             After::Edit(edit) => {
                                 ops::notebook::notebook_edit(&host, &w, id, snapshot.version, edit).await
                             }
-                            After::Restart => {
-                                host.require_trust(&w)?;
-                                ops::notebook::notebook_restart(&host, &w, id).await
-                            }
+                            After::Restart => ops::notebook::notebook_restart(&host, &w, id).await,
                             After::Send | After::Flush => Ok(snapshot),
                         }
                     });
@@ -548,14 +550,15 @@ impl NotebookView {
                         if source_only && !this.is_older(snapshot) {
                             this.snapshot = Some(snapshot.clone());
                         }
-                        if std::mem::take(&mut this.send_error) {
+                        if source_only {
+                            this.send_error = None;
+                        }
+                        if !by_send {
                             this.error = None;
                         }
                     }
-                    Err(e) => {
-                        this.error = Some(e.message.clone());
-                        this.send_error = by_send;
-                    }
+                    Err(e) if by_send => this.send_error = Some(e.message.clone()),
+                    Err(e) => this.error = Some(e.message.clone()),
                 }
                 cx.emit(NotebookEvent::Changed);
                 cx.notify();
@@ -706,6 +709,7 @@ impl NotebookView {
     /// Restart Kernel: the kernel starts afresh and its variables are gone.
     pub fn restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.id() else { return };
+        drop(self.enqueue(After::Flush, cx));
         let done = self.enqueue(After::Restart, cx);
         cx.emit(NotebookEvent::KernelGone(id));
         cx.spawn_in(window, async move |this, cx| {
@@ -789,16 +793,19 @@ impl NotebookView {
         if self.id().is_none() {
             return Task::ready(false);
         }
+        drop(self.enqueue(After::Flush, cx));
         let done = self.enqueue(After::Save, cx);
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Some(result)) = done.await else { return false };
             let ok = result.is_ok();
-            this.update_in(cx, |this, window, cx| match result {
-                Ok(snapshot) => this.apply(snapshot, window, cx),
-                Err(_) => cx.notify(),
+            this.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok(snapshot) => this.apply(snapshot, window, cx),
+                    Err(_) => cx.notify(),
+                }
+                ok && !this.is_dirty(cx)
             })
-            .ok();
-            ok
+            .unwrap_or(false)
         })
     }
 
@@ -1075,7 +1082,7 @@ impl Render for NotebookView {
                 }
             }))
             .child(toolbar)
-            .children(self.error.clone().map(|e| {
+            .children(self.error.clone().or_else(|| self.send_error.clone()).map(|e| {
                 div()
                     .debug_selector(|| "nb-error".into())
                     .px_2()

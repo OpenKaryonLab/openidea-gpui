@@ -321,10 +321,19 @@ fn typed_rig(cx: &mut TestAppContext) -> (Rig, PathBuf, Entity<NotebookView>) {
 }
 
 fn advance(rig: &mut Rig, what: &str, mut done: impl FnMut(&mut gpui_kit::VisualTestContext) -> bool) {
-    rig.until(what, |cx| {
-        cx.executor().advance_clock(Duration::from_millis(30));
-        done(cx)
-    });
+    let end = std::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        rig.cx.executor().advance_clock(Duration::from_millis(30));
+        if done(&mut rig.cx) {
+            return;
+        }
+        if std::time::Instant::now() > end {
+            let log = std::fs::read_to_string(rig.dir.path().join("fake_ls.log")).unwrap_or_default();
+            panic!("timed out waiting for {what}; the server's log:\n{log}");
+        }
+        rig.cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// The byte ranges of the squiggles the editor of `cell` shows.
@@ -399,13 +408,20 @@ fn completion_hover_and_go_to_definition_work_in_a_code_cell(cx: &mut TestAppCon
     let provider = two.read_with(&rig.cx, |e, _| e.lsp().hover_provider.clone()).unwrap();
     let text = two.read_with(&rig.cx, |e, _| e.text().clone());
     let answer = std::rc::Rc::new(std::cell::RefCell::new(None));
-    rig.cx.update(|window, cx| {
-        let task = provider.hover(&text, 3, window, cx);
-        let answer = answer.clone();
-        cx.spawn(async move |_| *answer.borrow_mut() = Some(task.await)).detach();
-    });
-    advance(&mut rig, "the hover", |_| answer.borrow().is_some());
-    let hover = answer.borrow_mut().take().unwrap().unwrap().expect("a hover");
+    let mut hover = None;
+    for _ in 0..5 {
+        rig.cx.update(|window, cx| {
+            let task = provider.hover(&text, 3, window, cx);
+            let answer = answer.clone();
+            cx.spawn(async move |_| *answer.borrow_mut() = Some(task.await)).detach();
+        });
+        advance(&mut rig, "the hover", |_| answer.borrow().is_some());
+        hover = answer.borrow_mut().take().unwrap().unwrap();
+        if hover.is_some() {
+            break;
+        }
+    }
+    let hover = hover.expect("a hover");
     assert!(format!("{hover:?}").contains("hover of add_one"), "{hover:?}");
 
     // Go to definition from the call in cell two lands in cell one, at the name.
@@ -452,7 +468,7 @@ fn completion_hover_and_go_to_definition_work_in_a_code_cell(cx: &mut TestAppCon
         })
     });
     rig.cx.simulate_keystrokes("d");
-    advance(&mut rig, "the menu", |cx| three.read_with(cx, |e, _| e.completion_menu_state().items.len() == 1));
+    menu_of_one(&mut rig, &three);
     assert_eq!(three.read_with(&rig.cx, |e, _| e.completion_menu_state().items[0].label.clone()), "add_one");
     advance(&mut rig, "the resolve", |cx| {
         three
@@ -518,6 +534,22 @@ fn show_docs(rig: &Rig) {
     }
 }
 
+/// Waits for a menu of one item. While the plugins load the host cancels the requests in flight once (the same
+/// for any document), so a menu that stays away is asked for again.
+fn menu_of_one(rig: &mut Rig, editor: &Cell) {
+    let mut polls = 0;
+    advance(rig, "the menu", |cx| {
+        polls += 1;
+        if editor.read_with(cx, |e, _| e.completion_menu_state().items.len() == 1) {
+            return true;
+        }
+        if polls % 100 == 0 {
+            cx.simulate_keystrokes("backspace d");
+        }
+        false
+    });
+}
+
 #[gpui_kit::test]
 fn typing_during_a_send_keeps_completion_working_afterwards(cx: &mut TestAppContext) {
     let (mut rig, _, view) = typed_rig(cx);
@@ -527,7 +559,7 @@ fn typing_during_a_send_keeps_completion_working_afterwards(cx: &mut TestAppCont
     // The send of the first keystroke is in flight when the next one comes.
     rig.cx.executor().advance_clock(Duration::from_millis(450));
     rig.cx.simulate_keystrokes("d");
-    advance(&mut rig, "the menu", |cx| three.read_with(cx, |e, _| e.completion_menu_state().items.len() == 1));
+    menu_of_one(&mut rig, &three);
     assert_eq!(three.read_with(&rig.cx, |e, _| e.value()), "add");
     advance(&mut rig, "the host to hold it", |cx| {
         view.read_with(cx, |v, _| v.snapshot.as_ref().unwrap().cells[3].source == "add")
@@ -590,7 +622,7 @@ fn a_failed_send_answers_no_once(cx: &mut TestAppContext) {
     });
     advance(&mut rig, "the answer", |_| answer.borrow().is_some());
     assert_eq!(answer.borrow().clone().unwrap(), None);
-    assert!(view.read_with(&rig.cx, |v, _| v.error.is_some()));
+    assert!(view.read_with(&rig.cx, |v, _| v.send_error.is_some()));
     let asked = rig.asked("notebookDocument/didChange");
     rig.cx.executor().advance_clock(Duration::from_secs(2));
     rig.cx.run_until_parked();
@@ -645,7 +677,7 @@ fn enter_before_the_resolve_answers_still_adds_the_import(cx: &mut TestAppContex
     advance(&mut rig, "the server", |cx| !squiggles(&view, "two", cx).is_empty());
     let three = set_text(&view, "three", "slow\na", &mut rig);
     rig.cx.simulate_keystrokes("d");
-    advance(&mut rig, "the menu", |cx| three.read_with(cx, |e, _| e.completion_menu_state().items.len() == 1));
+    menu_of_one(&mut rig, &three);
     rig.cx.simulate_keystrokes("enter");
     assert_eq!(three.read_with(&rig.cx, |e, _| e.value()), "slow\nadd_one()", "accepted before the resolve");
     advance(&mut rig, "the late import", |cx| {
@@ -700,7 +732,7 @@ fn tab_with_the_completion_list_open_accepts_the_item(cx: &mut TestAppContext) {
     advance(&mut rig, "the server", |cx| !squiggles(&view, "two", cx).is_empty());
     let three = set_text(&view, "three", "ad", &mut rig);
     rig.cx.simulate_keystrokes("d");
-    advance(&mut rig, "the menu", |cx| three.read_with(cx, |e, _| e.completion_menu_state().items.len() == 1));
+    menu_of_one(&mut rig, &three);
     rig.cx.simulate_keystrokes("tab");
     advance(&mut rig, "the item", |cx| three.read_with(cx, |e, _| e.value().ends_with("add_one()")));
     assert!(!three.read_with(&rig.cx, |e, _| e.value().contains('\t')), "Tab did not indent");
@@ -710,29 +742,42 @@ fn tab_with_the_completion_list_open_accepts_the_item(cx: &mut TestAppContext) {
 fn tab_without_a_list_indents(cx: &mut TestAppContext) {
     let mut rig = rig_with(cx, &[("sums.ipynb", NOTEBOOK.as_bytes())]);
     let (_, view) = open_notebook(&mut rig, "sums.ipynb");
-    let sum = set_text(&view, "sum", "x", &mut rig);
+    let sum = set_text(&view, "sum", "", &mut rig);
     rig.cx.simulate_keystrokes("tab");
-    let text = sum.read_with(&rig.cx, |e, _| e.value().to_string());
-    assert!(text.len() > 1 && text.starts_with("x ") || text.starts_with("x\t"), "{text:?}");
+    assert_eq!(sum.read_with(&rig.cx, |e, _| e.value().to_string()), "    ");
+    let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    let scope = ide_workspace::settings::SettingsScope::Global;
+    let key = "editor.codeStyle.languages.python.tabSize".to_owned();
+    ide_host::ops::project::settings_set(&backend.host, &backend.window, scope, key, "2".into()).unwrap();
+    rig.cx.run_until_parked();
+    set_text(&view, "sum", "", &mut rig);
+    rig.cx.simulate_keystrokes("tab");
+    assert_eq!(sum.read_with(&rig.cx, |e, _| e.value().to_string()), "  ");
 }
 
 #[gpui_kit::test]
 fn text_typed_during_a_run_is_sent_when_it_ends(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
     let mut rig = rig_with(cx, &[("sums.ipynb", NOTEBOOK.as_bytes())]);
+    rig.trust();
     let (_, view) = open_notebook(&mut rig, "sums.ipynb");
+    let script = rig.dir.path().join("hang.sh");
+    std::fs::write(&script, "#!/bin/sh\nexec sleep 60\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    view.update(&mut rig.cx, |v, _| v.python = Some(script.display().to_string()));
     rig.cx.update(|window, cx| view.update(cx, |v, cx| v.run(vec!["sum".into()], window, cx)));
     rig.cx.run_until_parked();
+    assert!(view.read_with(&rig.cx, |v, _| v.running), "the run is under way");
     set_text(&view, "sum", "x = 9", &mut rig);
-    advance(&mut rig, "the run to end", |cx| view.read_with(cx, |v, _| !v.running && v.error.is_some()));
-    for _ in 0..150 {
-        rig.cx.executor().advance_clock(Duration::from_millis(30));
-        rig.cx.run_until_parked();
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let (held, running, error) = view
-        .read_with(&rig.cx, |v, _| (v.snapshot.as_ref().unwrap().cells[1].source.clone(), v.running, v.error.clone()));
-    assert_eq!(held, "x = 9", "running: {running}, error: {error:?}");
-    assert!(view.read_with(&rig.cx, |v, _| v.error.is_some()), "the run's message stays");
+    // The clock stands still: only the send at the end of the run can deliver the text.
+    let v = view.clone();
+    rig.until("the run to end", |cx| {
+        v.update(cx, |v, cx| v.interrupt(cx));
+        v.read_with(cx, |v, _| !v.running)
+    });
+    rig.until("the text to reach the host", |cx| {
+        v.read_with(cx, |v, _| v.snapshot.as_ref().unwrap().cells[1].source == "x = 9")
+    });
 }
 
 #[gpui_kit::test]
@@ -746,11 +791,12 @@ fn a_saved_notebook_keeps_the_squiggles_where_the_text_moved_them(cx: &mut TestA
             e.focus(window, cx);
         })
     });
-    rig.cx.simulate_keystrokes("enter");
+    // The server publishes nothing while a cell says `quiet`: only the text's own moves are left.
+    rig.cx.simulate_keystrokes("q u i e t escape enter");
     rig.cx.update(|window, cx| view.update(cx, |v, cx| v.save(window, cx)));
     let v = view.clone();
     rig.until("the save", |cx| v.read_with(cx, |v, cx| !v.is_dirty(cx)));
-    assert_eq!(squiggles(&view, "two", &rig.cx), [9..12]);
+    assert_eq!(squiggles(&view, "two", &rig.cx), [14..17]);
 }
 
 #[gpui_kit::test]
@@ -759,7 +805,7 @@ fn a_late_import_is_dropped_when_the_text_above_it_changed(cx: &mut TestAppConte
     advance(&mut rig, "the server", |cx| !squiggles(&view, "two", cx).is_empty());
     let three = set_text(&view, "three", "slow\na", &mut rig);
     rig.cx.simulate_keystrokes("d");
-    advance(&mut rig, "the menu", |cx| three.read_with(cx, |e, _| e.completion_menu_state().items.len() == 1));
+    menu_of_one(&mut rig, &three);
     rig.cx.simulate_keystrokes("enter");
     rig.cx.update(|window, cx| {
         three.update(cx, |e, cx| {
@@ -774,4 +820,48 @@ fn a_late_import_is_dropped_when_the_text_above_it_changed(cx: &mut TestAppConte
         std::thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(three.read_with(&rig.cx, |e, _| e.value().to_string()), "#slow\nadd_one()");
+    assert!(rig.asked("completionItem/resolve") >= 1, "the server was asked and answered");
+}
+
+#[gpui_kit::test]
+fn a_failed_save_keeps_its_message_until_a_save_works(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("sums.ipynb", NOTEBOOK.as_bytes())]);
+    let (path, view) = open_notebook(&mut rig, "sums.ipynb");
+    std::fs::write(&path, format!("{NOTEBOOK}\n")).unwrap();
+    set_text(&view, "sum", "x = 1", &mut rig);
+    rig.cx.update(|window, cx| view.update(cx, |v, cx| v.save(window, cx)));
+    advance(&mut rig, "the message", |cx| view.read_with(cx, |v, _| v.error.is_some()));
+    set_text(&view, "sum", "x = ", &mut rig);
+    rig.cx.simulate_keystrokes("2");
+    advance(&mut rig, "the text to be sent", |cx| {
+        view.read_with(cx, |v, _| v.snapshot.as_ref().unwrap().cells[1].source == "x = 2")
+    });
+    assert!(view.read_with(&rig.cx, |v, _| v.error.is_some()), "a good send keeps the save's message");
+    std::fs::write(&path, NOTEBOOK).unwrap();
+    rig.cx.update(|window, cx| view.update(cx, |v, cx| v.save(window, cx)));
+    advance(&mut rig, "the save", |cx| view.read_with(cx, |v, cx| !v.is_dirty(cx)));
+    assert!(view.read_with(&rig.cx, |v, _| v.error.is_none()), "a good save clears it");
+}
+
+#[gpui_kit::test]
+fn restart_sends_the_text_and_a_refused_restart_does_not_stop_later_edits(cx: &mut TestAppContext) {
+    for trusted in [true, false] {
+        let mut rig = rig_with(cx, &[("sums.ipynb", NOTEBOOK.as_bytes())]);
+        if trusted {
+            rig.trust();
+        }
+        let (_, view) = open_notebook(&mut rig, "sums.ipynb");
+        let held = |view: &Entity<NotebookView>, cx: &gpui_kit::VisualTestContext| {
+            view.read_with(cx, |v, _| v.snapshot.as_ref().unwrap().cells[1].source.clone())
+        };
+        set_text(&view, "sum", "x = 5", &mut rig);
+        rig.cx.update(|window, cx| view.update(cx, |v, cx| v.restart(window, cx)));
+        rig.until("the host to hold the text", |cx| held(&view, cx) == "x = 5");
+        if !trusted {
+            rig.until("the refusal", |cx| view.read_with(cx, |v, _| v.error.is_some()));
+        }
+        set_text(&view, "sum", "x = ", &mut rig);
+        rig.cx.simulate_keystrokes("6");
+        advance(&mut rig, "the later edit", |cx| held(&view, cx) == "x = 6");
+    }
 }

@@ -4,7 +4,7 @@
 Every request and notification is appended to $FAKE_LS_LOG as `method <json params>`.
 Rules: `def NAME(PARAM: int)` in a cell and `NAME("text")` in a later cell is reported at the argument;
 completion offers `add_one` and `total`, and a second `add_one` when the cell says `twin` (resolve adds an import edit on the first line, from `other` for the twin; with `slow` in the cell it answers late); hover answers
-`hover of WORD`; definition leads to the cell that defines the word. A closed notebook's diagnostics are not cleared.
+`hover of WORD`; definition leads to the cell that defines the word. A closed notebook's diagnostics are not cleared. While a cell says `quiet`, a change publishes nothing.
 """
 import json
 import os
@@ -105,13 +105,14 @@ def handle(req):
     elif method == "notebookDocument/didChange":
         for c in params["change"].get("cells", {}).get("textContent", []):
             docs[c["document"]["uri"]] = c["changes"][-1]["text"]
-        publish_all()
+        if not any("quiet" in text for text in docs.values()):
+            publish_all()
     elif method == "notebookDocument/didClose":
         for d in params["cellTextDocuments"]:
             docs.pop(d["uri"], None)
         order[:] = []
     elif method == "textDocument/completion":
-        text = docs.get(params["textDocument"]["uri"], "")
+        text = docs[params["textDocument"]["uri"]]
         slow[0] = "slow" in text
         items = [
             {"label": "add_one", "kind": 3, "detail": "(n: int) -> int", "sortText": "1", "data": "add_one"},
