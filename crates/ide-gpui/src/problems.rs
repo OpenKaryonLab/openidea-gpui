@@ -545,17 +545,27 @@ impl Render for ProblemsPanel {
         });
         let row_menu = self.row_menu.clone().map(|(path, pos, at)| {
             let (pick, close) = (cx.entity(), cx.entity());
+            let mut items = vec![ctxpop::Row::item(0, "Show Quick Fixes").hint("\u{2325}\u{21a9}")];
+            let detekt = |d: &Diagnostic| d.source.as_deref() == Some(crate::detekt::SOURCE) && d.range.start == pos;
+            if self.intel.read(cx).diagnostics_for(&path).iter().any(detekt) {
+                items.push(ctxpop::Row::item(1, "Add to Detekt Baseline\u{2026}"));
+            }
             ctxpop::menu(
                 "problem-menu",
                 at,
-                &[ctxpop::Row::item(0, "Show Quick Fixes").hint("\u{2325}\u{21a9}")],
-                move |_| {
+                &items,
+                move |id| {
                     let (panel, path) = (pick.clone(), path.clone());
-                    Box::new(move |_, _, cx| {
+                    Box::new(move |_, window, cx| {
                         panel.update(cx, |this, cx| {
                             this.row_menu = None;
-                            this.show_quick_fixes(path.clone(), pos, cx)
-                        })
+                            if id == 0 {
+                                this.show_quick_fixes(path.clone(), pos, cx)
+                            }
+                        });
+                        if id == 1 {
+                            window.dispatch_action(Box::new(crate::detekt::AddToDetektBaseline), cx);
+                        }
                     })
                 },
                 move |_, cx| {

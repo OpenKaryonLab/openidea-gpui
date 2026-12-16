@@ -111,6 +111,14 @@ The converter works from the file's own text, without the language server, and f
 
 What it cannot convert, such as a `case` that falls through or a chained assignment, stays as commented Java under a `// TODO: not converted from Java` line, and a notification lists it. Getters and setters stay functions: they do not become properties. Check the result and build the project. Java code that calls the converted class may need small changes, for example where a getter is now a property.
 
+### Detekt
+
+**Code › Run Detekt** (also in the editor menu of a Kotlin file) runs `detekt` on the project and lists its findings in **Problems** under the source `detekt`, with the rule name as the code. Findings the baseline hides do not appear. Turn on **Settings › Languages & Frameworks › Detekt › Check a Kotlin file when it is saved** to check each saved Kotlin file alone. Detekt runs only in a trusted project.
+
+Install it first (for example `brew install detekt`) or set its path in the same settings page. An empty configuration file uses the first of `detekt.yml`, `.detekt.yml`, `config/detekt/detekt.yml` and `config/detekt.yml`, and an empty baseline the first of `detekt-baseline.xml`, `config/detekt/baseline.xml` and `config/detekt/detekt-baseline.xml`. A path you set that does not exist is reported as an error.
+
+For a finding of a detekt 1.x project that has a baseline, right-click it in **Problems** and choose **Add to Detekt Baseline…**. The preview shows the one `<ID>` line that is added to `CurrentIssues`; **Add** writes it as an undoable edit and checks the file again. Nothing is written when the file or the baseline changed since the check, or when the baseline is not a detekt 1.x baseline.
+
 ## Run and test
 
 | What                              | How it runs                                                                                                                      |

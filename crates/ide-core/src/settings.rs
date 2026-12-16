@@ -1670,6 +1670,7 @@ pub struct LanguagesSettings {
     pub black: ExternalFormatterSettings,
     pub java: JavaSettings,
     pub kotlin: KotlinSettings,
+    pub detekt: DetektSettings,
     pub ruby: RubySettings,
     pub markdown: MarkdownSettings,
     pub arduino: ArduinoSettings,
@@ -1705,6 +1706,7 @@ impl Default for LanguagesSettings {
             },
             java: JavaSettings::default(),
             kotlin: KotlinSettings::default(),
+            detekt: DetektSettings::default(),
             ruby: RubySettings::default(),
             markdown: MarkdownSettings::default(),
             arduino: ArduinoSettings::default(),
@@ -2143,6 +2145,21 @@ impl KotlinSettings {
     pub fn is_default(&self) -> bool {
         *self == Self::default()
     }
+}
+
+/// Languages & Frameworks › Detekt: static analysis of Kotlin files. Empty paths use the tool's and the
+/// project's usual places.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, Type)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DetektSettings {
+    /// Check a Kotlin file when it is saved.
+    pub check_on_save: bool,
+    /// The `detekt` command; empty = `detekt` on the `PATH`.
+    pub executable: String,
+    /// The configuration file; empty = `detekt.yml` and its usual places in the project.
+    pub config: String,
+    /// The baseline file; empty = `detekt-baseline.xml` and its usual places in the project.
+    pub baseline: String,
 }
 
 /// Build Tools › Gradle.
@@ -3182,6 +3199,25 @@ mod gradle_settings_tests {
         assert_eq!(json["languages"]["kotlin"]["warningsAsErrors"], true);
         let restored: Settings = serde_json::from_value(json).unwrap();
         assert_eq!(restored.languages.kotlin, settings.languages.kotlin);
+    }
+
+    #[test]
+    fn detekt_settings_are_off_by_default_and_independent_of_kotlin() {
+        let old: Settings = serde_json::from_str(r#"{"languages":{"kotlin":{"jvmTarget":"17"}}}"#).unwrap();
+        assert_eq!(old.languages.detekt, DetektSettings::default());
+        assert!(!old.languages.detekt.check_on_save);
+        let mut settings = Settings::default();
+        settings.languages.detekt = DetektSettings {
+            check_on_save: true,
+            executable: "/bin/detekt".into(),
+            config: "d.yml".into(),
+            baseline: "b.xml".into(),
+        };
+        let json = serde_json::to_value(&settings).unwrap();
+        assert_eq!(json["languages"]["detekt"]["checkOnSave"], true);
+        assert!(json["languages"]["kotlin"].get("checkOnSave").is_none());
+        let restored: Settings = serde_json::from_value(json).unwrap();
+        assert_eq!(restored.languages.detekt, settings.languages.detekt);
     }
 }
 

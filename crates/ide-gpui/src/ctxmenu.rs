@@ -145,6 +145,7 @@ pub fn file_entries(path: &std::path::Path) -> Vec<Entry> {
             item("Go Generate File", Box::new(crate::golang::GoGenerateFile)),
             item("Go Generate Package", Box::new(crate::golang::GoGeneratePackage)),
         ],
+        Some("kt" | "kts") => vec![Entry::Sep, item("Run Detekt", Box::new(crate::detekt::RunDetekt))],
         _ => {
             let ops = crate::golang::ModOp::for_file(path);
             let mut v: Vec<Entry> = ops.iter().map(|op| item(op.title(), op.action())).collect();
