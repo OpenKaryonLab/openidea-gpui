@@ -293,6 +293,12 @@ pub struct SemanticTokens {
     pub data: Vec<u32>,
     pub token_types: Vec<String>,
     pub token_modifiers: Vec<String>,
+    /// The server that answered: its label, or its name.
+    #[serde(default)]
+    pub server: Option<String>,
+    /// Indices (in `data`, counted in tokens) of the tokens a plugin added; they do not come from `server`.
+    #[serde(default)]
+    pub plugin_tokens: Vec<u32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Type)]

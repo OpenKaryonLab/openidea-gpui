@@ -4101,6 +4101,8 @@ impl LspManager {
             data: convert::decode_semantic_tokens(&data, enc, text.as_deref()),
             token_types: legend.0,
             token_modifiers: legend.1,
+            server: Some(t.server.display_name().unwrap_or_else(|| t.server.name.clone())),
+            plugin_tokens: Vec::new(),
         }))
     }
 

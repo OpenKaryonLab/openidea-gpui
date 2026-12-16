@@ -166,6 +166,7 @@ pub mod testtree;
 pub mod theme;
 pub mod titlebar;
 pub mod todo;
+pub mod tokeninfo;
 pub mod toolbar;
 pub mod toolprompt;
 pub mod tplui;

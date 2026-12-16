@@ -589,6 +589,11 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
     on!(true, crate::viewopts::ZoomIdeOut, |this, window, cx| this.zoom_ide(-1, window, cx));
     on!(true, crate::viewopts::ZoomIdeReset, |this, window, cx| this.zoom_ide(0, window, cx));
     on!(editing, crate::viewopts::ToggleSoftWrap, |this, window, cx| this.toggle_soft_wrap(window, cx));
+    on!(editing, crate::tokeninfo::InspectSemanticToken, |this, _, cx| {
+        if let Some(view) = this.active_editor(cx) {
+            view.update(cx, |v, cx| v.toggle_token_inspector(cx));
+        }
+    });
     on!(editing, crate::viewopts::ToggleWhitespaces, |this, window, cx| this.toggle_whitespaces(window, cx));
     on!(in_repo, crate::viewopts::ToggleInlineBlame, |this, _, cx| this.toggle_inline_blame(cx));
     on!(project.is_some(), crate::viewopts::ToggleCodeVision, |this, _, cx| this.toggle_code_vision(cx));
@@ -679,6 +684,7 @@ fn tools() -> Vec<MenuItem> {
         MenuItem::action("Method Separators", crate::rainbow::ToggleMethodSeparators)
             .checked(crate::rainbow::look().separators),
         MenuItem::action("Show Macro Expansion", crate::lsp::ShowMacroExpansion),
+        MenuItem::action("Inspect Semantic Token", crate::tokeninfo::InspectSemanticToken),
         MenuItem::action("Increase Font Size", crate::viewopts::IncreaseFontSize),
         MenuItem::action("Decrease Font Size", crate::viewopts::DecreaseFontSize),
         MenuItem::action("Reset Font Size", crate::viewopts::ResetFontSize),
