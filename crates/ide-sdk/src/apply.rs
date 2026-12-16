@@ -1620,6 +1620,21 @@ pub fn configure_server(cfg: &mut LanguageServerConfig, root: &Path, server_root
             }
         }
         merge(&mut settings, build);
+        // Every category is sent, so a toggle reaches a running gopls. An override of one category,
+        // from the user or the server definition, leaves the others to the Go setting. `all_settings`
+        // lets `settings` win over the initialization options, so the override is copied here.
+        let user_settings = s.language_servers.get(&cfg.name).and_then(|ls| ls.settings.as_ref());
+        if !settings["hints"].is_object() {
+            settings["hints"] = json!({});
+        }
+        for (key, on) in s.languages.go.inlay_hints.categories() {
+            let hint = |v: Option<&Value>| v?.get("hints")?.get(key)?.as_bool();
+            let explicit = hint(user_settings)
+                .or_else(|| hint(user_init))
+                .or_else(|| hint(Some(&settings)))
+                .or_else(|| hint(init.as_ref()));
+            settings["hints"][key] = json!(explicit.unwrap_or(on));
+        }
         cfg.settings = Some(settings);
         if let Some(goroot) = goroot(root, s) {
             path_dirs.push(goroot.join("bin"));

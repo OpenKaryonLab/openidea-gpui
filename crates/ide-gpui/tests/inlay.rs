@@ -5,7 +5,7 @@ mod common;
 use common::{Rig, rig_fake};
 use gpui_kit::component::input::EditorState;
 use gpui_kit::{Entity, TestAppContext};
-use ide_core::event::ServerStatus;
+use ide_core::event::{LspRefreshKind, ServerStatus};
 use ide_core::{IdeEvent, ServerId};
 use ide_gpui::backend::BackendEvent;
 use std::time::Duration;
@@ -96,6 +96,38 @@ fn hints_are_asked_again_when_the_server_becomes_ready(cx: &mut TestAppContext) 
             IdeEvent::LanguageServer { server: ServerId(1), name: "fake".into(), label: None, status, message: None };
         rig.cx.update(|_, cx| events.update(cx, |_, cx| cx.emit(BackendEvent::Ide(event))));
     }
+    let s = state.clone();
+    rig.until("the hints again", move |cx| {
+        cx.executor().advance_clock(Duration::from_millis(500));
+        s.read_with(cx, |s, _| s.inlay_hints().len() == 2)
+    });
+}
+
+#[gpui_kit::test]
+fn a_hint_refresh_of_the_documents_server_asks_again(cx: &mut TestAppContext) {
+    let (mut rig, _) = rig_fake(cx, &[("a.fk", b"let x = 1;\nlet y = 2;\n")]);
+    let state = open(&mut rig, "a.fk");
+    let s = state.clone();
+    rig.until("the hints", move |cx| {
+        cx.executor().advance_clock(Duration::from_millis(500));
+        s.read_with(cx, |s, _| s.inlay_hints().len() == 2)
+    });
+    let events = rig.ws.read_with(&rig.cx, |w, _| w.backend().events.clone());
+    let (backend, doc) =
+        rig.ws.read_with(&rig.cx, |w, cx| (w.backend().clone(), w.active_editor(cx).unwrap().read(cx).doc));
+    let ours = ide_host::ops::lsp::lsp_document_servers(&backend.host, &backend.window, doc).unwrap()[0];
+    let refresh = |rig: &mut Rig, server: ServerId| {
+        let event = IdeEvent::LspRefresh { server, kind: LspRefreshKind::InlayHints };
+        rig.cx.update(|_, cx| events.update(cx, |_, cx| cx.emit(BackendEvent::Ide(event))));
+    };
+
+    state.update(&mut rig.cx, |s, cx| s.set_inlay_hints(vec![], cx));
+    refresh(&mut rig, ServerId(ours.0 + 1000));
+    rig.cx.executor().advance_clock(Duration::from_secs(2));
+    rig.cx.run_until_parked();
+    assert!(hints(&rig, &state).is_empty(), "another server's refresh leaves the view alone");
+
+    refresh(&mut rig, ours);
     let s = state.clone();
     rig.until("the hints again", move |cx| {
         cx.executor().advance_clock(Duration::from_millis(500));
