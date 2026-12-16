@@ -184,3 +184,19 @@ fn a_fill_after_wide_characters_lands_at_its_utf16_column(cx: &mut TestAppContex
     assert_eq!(text(&rig, &state).0, "é😀call(1, b = TODO())\n");
     rig.cx.executor().advance_clock(std::time::Duration::from_secs(1));
 }
+
+#[gpui_kit::test]
+fn a_comment_with_dollars_survives_the_fill_as_written(cx: &mut TestAppContext) {
+    let comment = "// from $HOME ${BASE} $1";
+    let before = format!("g(\n    a = 1 {comment}\n)\n");
+    let (mut rig, _) = rig_fake(cx, &[("a.fk", before.as_bytes())]);
+    let (view, state) = open(&mut rig, "a.fk");
+    let (from, to) = (Pos::new(1, 9), Pos::new(1, 10 + comment.len() as u32));
+    let escaped = "// from \\$HOME \\${BASE\\} \\$1";
+    let snippet = format!(", {escaped}\n    b = ${{1:TODO()}}");
+    let one = KotlinFill { label: "g(a: Int, b: Int)".into(), range: Range { start: from, end: to }, snippet };
+    view.update_in(&mut rig.cx, |v, window, cx| v.apply_fills(vec![one], window, cx));
+    rig.cx.run_until_parked();
+    assert_eq!(text(&rig, &state).0, format!("g(\n    a = 1, {comment}\n    b = TODO()\n)\n"));
+    rig.cx.executor().advance_clock(std::time::Duration::from_secs(1));
+}

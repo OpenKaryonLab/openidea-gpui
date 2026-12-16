@@ -9943,3 +9943,20 @@ async fn fill_arguments_sees_only_what_the_call_can_use() {
     let message = h.mgr.kotlin_fill_arguments(doc, Pos::new(4, units("row(uid") + 1), false).await.unwrap_err().message;
     assert!(message.contains("compiled library"), "{message}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fill_arguments_leaves_out_a_private_constructor_the_call_cannot_use() {
+    let h = harness_for("kotlin", "kt", &[("mock", incremental_caps())], &[]);
+    let main = "class M private constructor(val c: Long) { constructor(a: Int, b: Int) : this(0L) }\nfun f() = M(1)\n";
+    let (doc, path) = h.open("Main.kt", main);
+    h.wait_status("mock", ServerStatus::Ready).await;
+    let s = h.launcher.state("mock");
+    let call = Pos::new(1, 11);
+    for pointed_at in ["class M", "private constructor", "(val c"] {
+        s.respond("textDocument/definition", kotlin_location(&path, main, pointed_at));
+        let fills = h.mgr.kotlin_fill_arguments(doc, call, false).await.unwrap();
+        let labels: Vec<_> = fills.iter().map(|f| f.label.as_str()).collect();
+        assert_eq!(labels, ["M(a: Int, b: Int)"], "{pointed_at}");
+        assert_eq!(fills[0].snippet, ", b = ${1:TODO()}");
+    }
+}

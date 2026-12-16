@@ -489,7 +489,10 @@ impl LspManager {
                 let at = source.byte_offset(place.range.start);
                 let found = syntax().kotlin_declarations(&language, source.as_str(), &name);
                 resolved.extend(
-                    found.into_iter().find(|d| d.name_at.start <= at && at <= d.name_at.end).map(|d| (at_path, d)),
+                    found
+                        .into_iter()
+                        .find(|d| d.name_at.iter().any(|r| r.start <= at && at <= r.end))
+                        .map(|d| (at_path, d)),
                 );
             }
             if resolved.is_empty() {
@@ -509,7 +512,9 @@ impl LspManager {
                         (&r.package, &r.container, &r.receiver, r.constructor)
                             == (&d.package, &d.container, &d.receiver, d.constructor)
                     };
-                    let seen = !d.private || at_path == path || resolved.contains(&(at_path.clone(), d.clone()));
+                    let used = call.callee.start;
+                    let in_reach = |r: &std::ops::Range<usize>| r.start <= used && used <= r.end;
+                    let seen = !d.private || (at_path == path && d.visible_in.as_ref().is_none_or(in_reach));
                     if seen && resolved.iter().any(|(_, r)| same(r)) {
                         overloads.push((at_path.clone(), d));
                     }
@@ -517,11 +522,12 @@ impl LspManager {
             }
             overloads.sort_by_key(|o| !resolved.contains(o));
             let variables = syntax().kotlin_variables_at(&language, text, call.callee.start);
+            let types = syntax().kotlin_types(&language, text);
             let (mut fills, mut reasons, mut complete, mut elsewhere) =
                 (Vec::<KotlinFill>::new(), Vec::new(), false, false);
             for o in &overloads {
                 let d = &o.1;
-                match ide_language::kotlin_fill_arguments(text, &call, d, include_defaults, &variables) {
+                match ide_language::kotlin_fill_arguments(text, &call, d, include_defaults, &variables, &types) {
                     Ok(Some((range, snippet))) => {
                         let params: Vec<String> =
                             d.params.iter().map(|p| format!("{}: {}", p.name, p.type_name)).collect();

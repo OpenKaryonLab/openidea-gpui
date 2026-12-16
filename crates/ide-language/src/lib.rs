@@ -30,7 +30,7 @@ pub use syntax::{
 };
 pub use syntax::{
     JavaToKotlin, KotlinArg, KotlinCall, KotlinClass, KotlinDecl, KotlinEdits, KotlinFunction, KotlinIntroduce,
-    KotlinMember, KotlinParam, KotlinVariable, NewParam, kotlin_call_edits, kotlin_extract_interface,
+    KotlinMember, KotlinParam, KotlinTypes, KotlinVariable, NewParam, kotlin_call_edits, kotlin_extract_interface,
     kotlin_extract_superclass, kotlin_fill_arguments, kotlin_introduce_parameter, kotlin_introduce_property,
     kotlin_literal_type,
 };

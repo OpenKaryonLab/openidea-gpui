@@ -506,6 +506,19 @@ impl Syntax {
         })
     }
 
+    /// How a Kotlin `text` names types: its package, imports and own declarations.
+    pub fn kotlin_types(&self, lang: &LanguageId, text: &str) -> KotlinTypes {
+        if !kotlin(lang) {
+            return KotlinTypes::default();
+        }
+        self.analyze(lang, text, |_, tree, text| {
+            let root = tree.root_node();
+            let package = child_kind(root, "package_header").and_then(|p| child_kind(p, "qualified_identifier"));
+            Some(file_types(root, text, package.map_or("", |p| text_of(p, text))))
+        })
+        .unwrap_or_default()
+    }
+
     /// The functions, constructors and classes named `name` in a Kotlin `text`.
     pub fn kotlin_declarations(&self, lang: &LanguageId, text: &str, name: &str) -> Vec<KotlinDecl> {
         if !kotlin(lang) {
@@ -516,7 +529,16 @@ impl Syntax {
             let package = child_kind(root, "package_header").and_then(|p| child_kind(p, "qualified_identifier"));
             let package = package.map(|p| text_of(p, text).to_owned()).unwrap_or_default();
             let mut out = Vec::new();
-            let mut scope = Scope { name, package: &package, container: Vec::new(), generics: Vec::new() };
+            let types = file_types(root, text, &package);
+            let mut scope = Scope {
+                name,
+                package: &package,
+                types: &types,
+                container: Vec::new(),
+                generics: Vec::new(),
+                class_range: None,
+                alias: None,
+            };
             declarations(root, text, &mut scope, &mut out);
             Some(out)
         })
@@ -1313,12 +1335,76 @@ pub struct KotlinDecl {
     /// A primary or secondary constructor of the class `name`.
     pub constructor: bool,
     pub params: Vec<KotlinParam>,
-    /// What a definition lookup of a call points at: the name, or the `constructor` keyword of a secondary constructor.
-    pub name_at: Range<usize>,
+    /// What a definition lookup of a call may point at: from the start of the declaration to its name or, for a
+    /// constructor, up to its parameter list (and the class header, for a class with secondary constructors only).
+    pub name_at: Vec<Range<usize>>,
     pub private: bool,
-    pub is_override: bool,
+    /// Where a private declaration can be used: its class, or the whole file when `None`.
+    pub visible_in: Option<Range<usize>>,
     /// The type parameters of the function and the classes around it.
     pub generics: Vec<String>,
+    /// How the file that declares it names types.
+    pub types: KotlinTypes,
+}
+
+/// How a file names its types: its package and what it imports or declares.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KotlinTypes {
+    package: String,
+    names: Vec<(String, String)>,
+}
+
+impl KotlinTypes {
+    fn qualified(&self, simple: &str) -> Option<&str> {
+        self.names.iter().find(|(n, _)| n == simple).map(|(_, q)| q.as_str())
+    }
+
+    /// Whether every name in `type_name` means the same type here and in `other`: the same import, or the same
+    /// package for a type declared or imported by one file only.
+    pub fn same_as(&self, other: &KotlinTypes, type_name: &str) -> bool {
+        let package_of = |q: &str| q.rsplit_once('.').map_or(String::new(), |(p, _)| p.to_owned());
+        type_name.split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).all(|w| {
+            match (self.qualified(w), other.qualified(w)) {
+                (Some(a), Some(b)) => a == b,
+                (Some(a), None) => package_of(a) == other.package,
+                (None, Some(b)) => package_of(b) == self.package,
+                (None, None) => true,
+            }
+        })
+    }
+}
+
+fn file_types(root: Node, text: &str, package: &str) -> KotlinTypes {
+    let mut names = Vec::new();
+    for import in named_children(root).into_iter().filter(|n| n.kind() == "import") {
+        let Some(path) = child_kind(import, "qualified_identifier").map(|q| text_of(q, text).to_owned()) else {
+            continue;
+        };
+        if let Some(alias) = child_kind(import, "identifier") {
+            names.push((text_of(alias, text).to_owned(), path));
+        } else if !text_of(import, text).contains('*') {
+            names.push((path.rsplit('.').next().unwrap_or_default().to_owned(), path));
+        }
+    }
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        for c in named_children(n) {
+            match c.kind() {
+                "class_declaration" | "object_declaration" | "type_alias" => {
+                    if let Some(id) = c.child_by_field_name("name").map(|i| text_of(i, text)) {
+                        let qualified = if package.is_empty() { id.to_owned() } else { format!("{package}.{id}") };
+                        if !names.iter().any(|(n, _)| n == id) {
+                            names.push((id.to_owned(), qualified));
+                        }
+                    }
+                    stack.push(c);
+                }
+                "companion_object" | "class_body" | "enum_class_body" => stack.push(c),
+                _ => {}
+            }
+        }
+    }
+    KotlinTypes { package: package.to_owned(), names }
 }
 
 /// A variable, parameter or property a name can read at some place, with its type when the text tells it.
@@ -1360,8 +1446,13 @@ fn keyword<'t>(n: Node<'t>, kind: &str) -> Option<Node<'t>> {
 struct Scope<'a> {
     name: &'a str,
     package: &'a str,
+    types: &'a KotlinTypes,
     container: Vec<String>,
     generics: Vec<String>,
+    /// The class whose body is being read.
+    class_range: Option<Range<usize>>,
+    /// The header of that class when its constructors are all secondary: a lookup may point at it.
+    alias: Option<Range<usize>>,
 }
 
 fn declarations(node: Node, text: &str, scope: &mut Scope, out: &mut Vec<KotlinDecl>) {
@@ -1373,9 +1464,10 @@ fn declarations(node: Node, text: &str, scope: &mut Scope, out: &mut Vec<KotlinD
                 params,
                 name_at,
                 owner: Node,
-                extra: Vec<String>| {
+                (extra, inside): (Vec<String>, Option<Range<usize>>)| {
         let mut generics = scope.generics.clone();
         generics.extend(extra);
+        let private = has_modifier(owner, text, "private");
         KotlinDecl {
             name: name.to_owned(),
             package: scope.package.to_owned(),
@@ -1384,9 +1476,10 @@ fn declarations(node: Node, text: &str, scope: &mut Scope, out: &mut Vec<KotlinD
             constructor,
             params,
             name_at,
-            private: has_modifier(owner, text, "private"),
-            is_override: has_modifier(owner, text, "override"),
+            private,
+            visible_in: inside.filter(|_| private),
             generics,
+            types: scope.types.clone(),
         }
     };
     for c in named_children(node) {
@@ -1399,15 +1492,17 @@ fn declarations(node: Node, text: &str, scope: &mut Scope, out: &mut Vec<KotlinD
                     .take_while(|n| n.id() != id.id())
                     .find(|n| is_type(n.kind()))
                     .map(|n| text_of(n, text).to_owned());
-                let own = type_parameter_names(c, text);
-                let params = parameters(list, text);
-                out.push(decl(scope, &scope.container, receiver, false, params, id.byte_range(), c, own));
+                let more = (type_parameter_names(c, text), scope.class_range.clone());
+                let at = vec![c.start_byte()..id.end_byte()];
+                out.push(decl(scope, &scope.container, receiver, false, parameters(list, text), at, c, more));
             }
             "secondary_constructor" if scope.container.last().is_some_and(|n| n == name) => {
                 let Some(list) = child_kind(c, "function_value_parameters") else { continue };
                 let outer = &scope.container[..scope.container.len() - 1];
-                let at = keyword(c, "constructor").map_or(list.start_byte()..list.start_byte(), |k| k.byte_range());
-                out.push(decl(scope, outer, None, true, parameters(list, text), at, c, Vec::new()));
+                let mut at = vec![c.start_byte()..list.start_byte()];
+                at.extend(scope.alias.clone());
+                let more = (Vec::new(), scope.class_range.clone());
+                out.push(decl(scope, outer, None, true, parameters(list, text), at, c, more));
             }
             "class_declaration" | "object_declaration" | "companion_object" => {
                 let id = c.child_by_field_name("name");
@@ -1416,15 +1511,18 @@ fn declarations(node: Node, text: &str, scope: &mut Scope, out: &mut Vec<KotlinD
                 let body = child_kind(c, "class_body").or_else(|| child_kind(c, "enum_class_body"));
                 let secondary = body.is_some_and(|b| child_kind(b, "secondary_constructor").is_some());
                 let primary = child_kind(c, "primary_constructor");
+                let name_end = id.map_or(c.start_byte(), |n| n.end_byte());
                 if c.kind() == "class_declaration" && class == name && (primary.is_some() || !secondary) {
                     let list = primary.and_then(|p| child_kind(p, "class_parameters"));
                     let params = list.map(|l| class_parameters(l, text)).unwrap_or_default();
-                    let id = id.map(|n| n.byte_range()).unwrap_or(c.start_byte()..c.start_byte());
-                    let end = primary.and_then(|p| keyword(p, "constructor")).map_or(id.end, |k| k.end_byte());
+                    let at = vec![c.start_byte()..list.map_or(name_end, |l| l.start_byte())];
                     let owner = primary.filter(|p| has_modifier(*p, text, "private")).unwrap_or(c);
-                    let mut d = decl(scope, &scope.container, None, true, params, id.start..end, owner, own.clone());
-                    d.is_override = false;
-                    out.push(d);
+                    let inside = if owner.id() == c.id() { scope.class_range.clone() } else { Some(c.byte_range()) };
+                    out.push(decl(scope, &scope.container, None, true, params, at, owner, (own.clone(), inside)));
+                }
+                let outer = (scope.class_range.replace(c.byte_range()), scope.alias.take());
+                if primary.is_none() && secondary {
+                    scope.alias = Some(c.start_byte()..name_end);
                 }
                 scope.container.push(class.to_owned());
                 let before = scope.generics.len();
@@ -1434,6 +1532,7 @@ fn declarations(node: Node, text: &str, scope: &mut Scope, out: &mut Vec<KotlinD
                 }
                 scope.generics.truncate(before);
                 scope.container.pop();
+                (scope.class_range, scope.alias) = outer;
             }
             _ => {}
         }
@@ -1481,7 +1580,11 @@ fn typed(name: String, type_name: String) -> KotlinVariable {
 
 /// A binder whose type the text does not tell: it hides an outer variable of its name without being offered.
 fn untyped(v: Node, text: &str) -> Option<KotlinVariable> {
-    child_kind(v, "identifier").map(|id| KotlinVariable { name: text_of(id, text).to_owned(), type_name: None })
+    child_kind(v, "identifier").and_then(|id| untyped_name(id, text))
+}
+
+fn untyped_name(id: Node, text: &str) -> Option<KotlinVariable> {
+    Some(KotlinVariable { name: text_of(id, text).to_owned(), type_name: None })
 }
 
 fn binders(list: Node, text: &str) -> Vec<KotlinVariable> {
@@ -1501,9 +1604,13 @@ fn variables(tree: &Tree, text: &str, at: usize) -> Vec<KotlinVariable> {
     let mut n = tree.root_node().descendant_for_byte_range(at, at);
     // Past a companion, object or nested class, the members of the classes around are not in scope.
     let mut outer_hidden = false;
+    // A constructor parameter that is no property is read in initializers only, not in member functions.
+    let mut in_member = false;
     while let Some(node) = n {
         match node.kind() {
             "function_declaration" | "secondary_constructor" | "anonymous_function" => {
+                in_member |= node.kind() != "anonymous_function"
+                    && node.parent().is_some_and(|p| matches!(p.kind(), "class_body" | "enum_class_body"));
                 let list = child_kind(node, "function_value_parameters");
                 out.extend(
                     list.map(|l| parameters(l, text))
@@ -1517,16 +1624,21 @@ fn variables(tree: &Tree, text: &str, at: usize) -> Vec<KotlinVariable> {
                 if !outer_hidden {
                     for p in list.map(|l| class_parameters(l, text)).unwrap_or_default() {
                         let property = p.prefix.split_whitespace().any(|w| w == "val" || w == "var");
-                        out.push(if property {
-                            typed(p.name, p.type_name)
-                        } else {
-                            KotlinVariable { name: p.name, type_name: None }
-                        });
+                        if property {
+                            out.push(typed(p.name, p.type_name));
+                        } else if !in_member {
+                            out.push(KotlinVariable { name: p.name, type_name: None });
+                        }
                     }
                 }
                 outer_hidden |= member_of_type(node) && !has_modifier(node, text, "inner");
             }
             "object_declaration" | "companion_object" => outer_hidden |= member_of_type(node),
+            "getter" => in_member = true,
+            "setter" => {
+                in_member = true;
+                out.extend(child_kind(node, "identifier").and_then(|id| untyped_name(id, text)));
+            }
             "lambda_literal" => {
                 out.extend(child_kind(node, "lambda_parameters").map(|l| binders(l, text)).unwrap_or_default())
             }
@@ -1561,9 +1673,14 @@ fn variables(tree: &Tree, text: &str, at: usize) -> Vec<KotlinVariable> {
             let members = matches!(node.kind(), "class_body" | "enum_class_body");
             for p in named_children(node).into_iter().filter(|p| p.kind() == "property_declaration") {
                 let inside = p.start_byte() <= at && at < p.end_byte();
-                let reachable = if everywhere { !inside } else { p.end_byte() <= at };
-                if reachable && !(members && outer_hidden) {
-                    out.extend(property_variables(p, text));
+                if (everywhere || p.end_byte() <= at) && !(members && outer_hidden) {
+                    let found = property_variables(p, text);
+                    // Its own initializer reads the property before it has a value, but the name stays taken.
+                    if inside {
+                        out.extend(found.into_iter().map(|v| KotlinVariable { type_name: None, ..v }));
+                    } else {
+                        out.extend(found);
+                    }
                 }
             }
         }
@@ -1632,6 +1749,7 @@ pub fn kotlin_fill_arguments(
     decl: &KotlinDecl,
     include_defaults: bool,
     variables: &[KotlinVariable],
+    types: &KotlinTypes,
 ) -> Result<Option<(Range<usize>, String)>, String> {
     let params = &decl.params[..];
     let mut given = vec![false; params.len()];
@@ -1674,7 +1792,11 @@ pub fn kotlin_fill_arguments(
     {
         let same: Vec<_> = variables.iter().filter(|v| bare(&v.name) == bare(&p.name)).collect();
         let value = match same.as_slice() {
-            [v] if v.type_name.as_deref().is_some_and(|t| fits(t, &p.type_name, &decl.generics)) => {
+            [v] if v
+                .type_name
+                .as_deref()
+                .is_some_and(|t| fits(t, &p.type_name, &decl.generics) && types.same_as(&decl.types, &p.type_name)) =>
+            {
                 snippet_text(&v.name)
             }
             _ => {
@@ -1686,9 +1808,6 @@ pub fn kotlin_fill_arguments(
     }
     if items.is_empty() {
         return Ok(None);
-    }
-    if decl.is_override {
-        return Err("an override takes the default values of the declaration it overrides".into());
     }
     let line_start = |at: usize| text[..at].rfind('\n').map_or(0, |i| i + 1);
     let own_line = |a: &&Range<usize>| text[line_start(a.start)..a.start].trim().is_empty();
@@ -2160,7 +2279,8 @@ class Cart(val owner: String, private val discount: Int) {
         let call = s.kotlin_call_around(&lang(), &text, at).expect("a call");
         let decls = s.kotlin_declarations(&lang(), &text, name);
         let vars = s.kotlin_variables_at(&lang(), &text, call.callee.start);
-        Ok(kotlin_fill_arguments(&text, &call, &decls[0], defaults, &vars)?.map(|(r, snippet)| {
+        let types = s.kotlin_types(&lang(), &text);
+        Ok(kotlin_fill_arguments(&text, &call, &decls[0], defaults, &vars, &types)?.map(|(r, snippet)| {
             let mut out = text.clone();
             out.replace_range(r, &snippet);
             out
@@ -2312,9 +2432,10 @@ class Cart(val owner: String, private val discount: Int) {
         let text = "class V { private constructor(a: Int); constructor() }\n";
         let all = s.kotlin_declarations(&lang(), text, "V");
         assert_eq!(
-            all.iter().map(|d| (d.private, &text[d.name_at.clone()])).collect::<Vec<_>>(),
-            [(true, "constructor"), (false, "constructor")]
+            all.iter().map(|d| (d.private, &text[d.name_at[0].clone()])).collect::<Vec<_>>(),
+            [(true, "private constructor"), (false, "constructor")]
         );
+        assert!(all.iter().all(|d| hit(d, text.find("V").unwrap())), "a lookup of the class finds its constructors");
     }
 
     #[test]
@@ -2387,13 +2508,82 @@ class Cart(val owner: String, private val discount: Int) {
         let text = "fun action(action: (Int) -> Unit) { action(1) }\n";
         let found = s.kotlin_declarations(&lang(), text, "action");
         let d = &found[0];
-        assert_eq!(&text[d.name_at.clone()], "action");
-        assert_eq!(d.name_at.start, 4);
+        assert_eq!(&text[d.name_at[0].clone()], "fun action");
+        assert!(hit(d, 4) && !hit(d, text.find("action:").unwrap()), "the parameter is not the function");
         let class = "class Box private constructor(val v: Int)\n";
         let found = s.kotlin_declarations(&lang(), class, "Box");
         let d = &found[0];
         assert!(d.private);
-        assert_eq!(&class[d.name_at.clone()], "Box private constructor");
+        assert_eq!(&class[d.name_at[0].clone()], "class Box private constructor");
+    }
+
+    fn hit(d: &KotlinDecl, byte: usize) -> bool {
+        d.name_at.iter().any(|r| r.start <= byte && byte <= r.end)
+    }
+
+    #[test]
+    fn a_lookup_may_point_anywhere_in_a_constructor_header() {
+        let s = Syntax::new();
+        let at = |text: &str, name: &str, needle: &str| {
+            let found = s.kotlin_declarations(&lang(), text, name);
+            hit(&found[0], text.find(needle).unwrap())
+        };
+        let generic = "class Box<T>(val v: T)\n";
+        assert!(at(generic, "Box", "<T>") && at(generic, "Box", "(val") && !at(generic, "Box", "val v"));
+        let inject = "class A @Inject constructor(val x: Int)\n";
+        assert!(at(inject, "A", "@Inject") && at(inject, "A", "constructor") && !at(inject, "A", "x:"));
+        let private = "class M private constructor(val c: Long)\n";
+        assert!(at(private, "M", "private") && at(private, "M", "(val"));
+        let secondary = "class P {\n @Inject constructor(a: Int)\n}\n";
+        assert!(at(secondary, "P", "@Inject") && at(secondary, "P", "P {") && !at(secondary, "P", "a: Int"));
+    }
+
+    #[test]
+    fn the_same_name_from_another_package_is_not_the_same_type() {
+        let s = Syntax::new();
+        let decl = "package a\nclass User\nfun render(user: User) {}\n";
+        let fill_in = |call: &str| {
+            let at = call.find('|').unwrap();
+            let call = call.replacen('|', "", 1);
+            let c = s.kotlin_call_around(&lang(), &call, at).unwrap();
+            let found = s.kotlin_declarations(&lang(), decl, "render");
+            let d = &found[0];
+            let vars = s.kotlin_variables_at(&lang(), &call, c.callee.start);
+            let types = s.kotlin_types(&lang(), &call);
+            kotlin_fill_arguments(&call, &c, d, false, &vars, &types).unwrap().unwrap().1
+        };
+        assert_eq!(fill_in("package b\nimport c.User\nfun f(user: User) { render(|) }\n"), "user = ${1:TODO()}");
+        assert_eq!(fill_in("package b\nclass User\nfun f(user: User) { render(|) }\n"), "user = ${1:TODO()}");
+        assert_eq!(fill_in("package b\nimport a.User\nfun f(user: User) { render(|) }\n"), "user = user");
+        assert_eq!(fill_in("package a\nfun f(user: User) { render(|) }\n"), "user = user");
+        assert_eq!(fill_in("package b\nfun f(user: String) { render(|) }\n"), "user = ${1:TODO()}");
+    }
+
+    #[test]
+    fn a_constructor_parameter_that_is_no_property_is_read_in_initializers_only() {
+        let g = "fun greet(name: String) {}\n";
+        let src = |body: &str| filled(&format!("{g}val name: String = \"a\"\n{body}"), "greet");
+        assert!(src("class S(name: String) { val x = greet(|) }\n").contains("greet(name = ${1:TODO()})"));
+        assert!(src("class S(name: String) { init { greet(|) } }\n").contains("greet(name = ${1:TODO()})"));
+        let member = src("class S(name: String) { fun f() = greet(|) }\n");
+        assert!(member.contains("greet(name = name)"), "{member}");
+        let accessor = src("class S(name: String) { val x: String get() = greet(|) }\n");
+        assert!(accessor.contains("greet(name = name)"), "{accessor}");
+    }
+
+    #[test]
+    fn a_setter_parameter_hides_the_property_it_shares_a_name_with() {
+        let src =
+            "fun store(value: String) {}\nclass K(val value: String) { var n: Int = 0\n set(value) { store(|) } }\n";
+        let out = filled(src, "store");
+        assert!(out.contains("store(value = ${1:TODO()})"), "{out}");
+    }
+
+    #[test]
+    fn a_property_being_initialized_keeps_its_name_taken() {
+        let src = "fun wrap(name: String) = name\ninterface Named { val name: String }\nfun named(name: String) = object : Named { override val name: String = wrap(|) }\n";
+        let out = filled(src, "wrap");
+        assert!(out.contains("wrap(name = ${1:TODO()})"), "{out}");
     }
 
     #[test]
@@ -2408,9 +2598,11 @@ class Cart(val owner: String, private val discount: Int) {
     }
 
     #[test]
-    fn an_override_does_not_know_the_defaults_it_inherits() {
+    fn an_override_is_filled_like_any_function() {
+        let plain = "class UserRepo : Repo { override fun save(user: User) {} }\nfun f(r: UserRepo) = r.save(|)\n";
+        assert_eq!(filled(plain, "save").lines().last().unwrap(), "fun f(r: UserRepo) = r.save(user = ${1:TODO()})");
         let src = "class R : S { override fun save(id: Int, force: Boolean) {} }\ninterface S { fun save(id: Int, force: Boolean = false) }\nfun f(r: R) = r.save(|)\n";
-        assert!(fill(src, "save", false).is_err());
+        assert!(filled(src, "save").ends_with("r.save(id = ${1:TODO()}, force = ${2:TODO()})\n"));
         let complete =
             "class R : S { override fun save(id: Int, force: Boolean) {} }\nfun f(r: R) = r.save(1, true|)\n";
         assert_eq!(fill(complete, "save", false), Ok(None));
