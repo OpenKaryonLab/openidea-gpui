@@ -48,25 +48,43 @@ jobs:
           path: ~/.m2/repository
           key: maven-${{ runner.os }}-${{ hashFiles('crates/ide-build/src/jbuild/tests.rs', 'crates/ide-host/tests/java_build.rs') }}
           restore-keys: maven-${{ runner.os }}-
+      # One request at a time with retries and growing pauses, for what the tests below would ask for in parallel:
+      # the goals and plugin versions of their fixture projects (ide-build's jbuild-maven, ide-host's java_build.rs)
+      # and the IDE's own help and dependency goals (ide-build's maven.rs and sync.rs).
+      - name: Fill the Maven repository
+        id: maven-fill
+        if: steps.maven-cache.outputs.cache-hit != 'true'
+        run: |
+          retry="-Daether.connector.http.retryHandler.count=6 -Daether.connector.http.retryHandler.interval=10000 -Daether.connector.http.retryHandler.intervalMax=120000 -Daether.connector.http.retryHandler.serviceUnavailable=429,503"
+          p=org.apache.maven.plugins
+          fixture=$(mktemp -d "$RUNNER_TEMP/jbuild-maven.XXXXXX")
+          cp -R crates/ide-build/tests/fixtures/jbuild-maven/. "$fixture"
+          fill() {
+            (cd "$fixture" && mvn -B -ntp $retry process-resources resources:testResources $p:maven-help-plugin:3.5.1:effective-pom $p:maven-dependency-plugin:3.8.1:tree) &&
+              for a in $p:maven-compiler-plugin:3.13.0 $p:maven-jar-plugin:3.4.1 org.slf4j:slf4j-api:1.7.36; do
+                mvn -B -ntp $retry $p:maven-dependency-plugin:3.8.1:get -Dartifact=$a || return
+              done
+          }
+          for n in 1 2 3 4; do
+            fill && exit 0
+            [ ! -d ~/.m2/repository ] ||
+              find ~/.m2/repository \( -name '*.lastUpdated' -o -name resolver-status.properties \) -delete
+            sleep $((n * 30))
+          done
+          exit 1
+      # Straight after the fill, so that main saves it whether or not the tests pass; a failed fill never reaches
+      # this step, because a key is saved once and a repository saved part-filled would stay so.
+      - name: Save the Maven repository
+        if: github.ref == 'refs/heads/main' && steps.maven-fill.outcome == 'success'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ~/.m2/repository
+          key: ${{ steps.maven-cache.outputs.cache-primary-key }}
       - name: Test the rest of the workspace
         run: cargo test --locked --workspace --exclude ide-gpui --exclude ide-host --exclude ide-lsp
       # One test binary at a time: all of them at once do not fit on the runner's disk.
       - name: Test ide-host and ide-lsp
         run: .github/scripts/cargo-test-each.sh ide-host ide-lsp
-      # Only from a run whose tests passed: a key is saved once, and later runs hit it and save nothing, so a
-      # repository saved part-filled by a failed run would stay so. Without the markers of failed downloads, which
-      # would keep the next runs from trying them again.
-      - name: Drop failed Maven downloads
-        if: success() && github.ref == 'refs/heads/main' && steps.maven-cache.outputs.cache-hit != 'true'
-        run: |
-          [ ! -d ~/.m2/repository ] ||
-            find ~/.m2/repository \( -name '*.lastUpdated' -o -name resolver-status.properties \) -delete
-      - name: Save the Maven repository
-        if: success() && github.ref == 'refs/heads/main' && steps.maven-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
-        with:
-          path: ~/.m2/repository
-          key: ${{ steps.maven-cache.outputs.cache-primary-key }}
 
   linux-gpui:
     name: Linux (ide-gpui tests)
