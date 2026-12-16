@@ -354,3 +354,55 @@ fn a_selection_refused_in_a_restricted_project_does_not_run_once_it_is_trusted(c
     console_shows(&mut rig, tab, "error: cannot find value x");
     assert!(!text(&rig, tab).contains("cannot parse"), "{}", text(&rig, tab));
 }
+
+/// Types at the end of the sample so that the editor has something to save.
+fn make_dirty(rig: &mut Rig) {
+    let view = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx).unwrap());
+    let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+    rig.cx.update(|window, cx| {
+        state.update(cx, |s, cx| {
+            s.set_cursor_position(gpui_kit::component::input::Position::new(2, 0), window, cx);
+            s.insert("x".to_owned(), window, cx)
+        })
+    });
+    let editors = rig.ws.read_with(&rig.cx, |w, _| w.editors().clone());
+    assert!(editors.read_with(&rig.cx, |e, cx| !e.to_save(cx).is_empty()), "the file is unsaved");
+}
+
+#[gpui_kit::test]
+fn a_launch_that_saves_first_still_runs_its_selection(cx: &mut TestAppContext) {
+    let mut env = Env::new();
+    let mut rig = console_rig(cx, &mut env, Some(fake));
+    open_sample(&mut rig);
+    make_dirty(&mut rig);
+    execute(&mut rig, 0..9);
+    std::fs::write(rig.dir.path().join("go"), "").unwrap();
+    let (tab, _) = console_ready(&mut rig, None);
+    console_shows(&mut rig, tab, "parse: let w = x");
+}
+
+#[gpui_kit::test]
+fn an_abandoned_launch_does_not_swallow_the_next_selection(cx: &mut TestAppContext) {
+    let mut env = Env::new();
+    let mut rig = console_rig(cx, &mut env, Some(fake));
+    open_sample(&mut rig);
+    make_dirty(&mut rig);
+    let view = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx).unwrap());
+    rig.cx.update(|_, cx| view.update(cx, |v, cx| v.state.update(cx, |s, cx| s.set_selected_range(0..9, cx))));
+    rig.cx.update(|_, cx| rig.ws.update(cx, ide_gpui::evcxr::execute_selection));
+    // Another operation that waits for the save takes the place of the launch's.
+    let editors = rig.ws.read_with(&rig.cx, |w, _| w.editors().clone());
+    rig.cx.update(|_, cx| editors.update(cx, |e, cx| e.save_all_then(|_, _| {}, cx)));
+    rig.cx.run_until_parked();
+    assert!(!run(&rig).read_with(&rig.cx, |r, _| r.is_running(CONFIG_ID)), "the launch was abandoned");
+    let ws = rig.ws.clone();
+    rig.until("the message", move |cx| {
+        ws.read_with(cx, |w, cx| w.overlay().read(cx).log().iter().any(|e| e.text.contains("ended before")))
+    });
+
+    std::fs::write(rig.dir.path().join("go"), "").unwrap();
+    execute(&mut rig, 11..15);
+    let (tab, _) = console_ready(&mut rig, None);
+    console_shows(&mut rig, tab, "parse: + 1;");
+    assert!(!text(&rig, tab).contains("parse: let w = x"), "{}", text(&rig, tab));
+}
