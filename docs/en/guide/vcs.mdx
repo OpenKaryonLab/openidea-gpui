@@ -85,6 +85,7 @@ Changelists group local changes without touching Git. The default list is called
 - **New Changelist…**, **Edit Changelist…** (`F2` or `⇧F6` / `Shift+F6`), **Delete Changelist**, **Set Active Changelist**.
 - **Move to Another Changelist…** (`⇧⌘M` / `Alt+Shift+M`), or drag files between lists.
 - Right-click a changelist and choose **Commit…** to commit just that list.
+- With **Settings › Version Control › Changelists › Create changelists automatically** on, a Cherry-pick or Revert from the Git log that stops on conflicts moves the changes it left into a changelist named after the commit (the operation's name when several commits were picked; a list of that name is reused). Earlier changes and the active list stay as they are, and a list created this way goes away once its changes are committed or reverted (in the same session; after a restart it stays until you delete it).
 
 ### Commit options and checks
 
@@ -276,6 +277,7 @@ Retention is set in the **Local History** section of **Settings › Appearance &
 
 | Page                   | Main options                                                                                                                                                                                                                                      |
 | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Changelists**        | Create changelists automatically for the changes a conflicting Cherry-pick or Revert leaves.                                                                                                                                                       |
 | **Commit**             | Non-modal commit interface, clearing the message after commit, message inspections (blank line after subject, subject and body length, right margin), default commit checks.                                                                      |
 | **Confirmation**       | What to do when files are created or deleted, **Show options before Update**, confirm before dropping commits, highlight modified folders in the Project view, history row limit.                                                                 |
 | **Directory Mappings** | Add and remove Git repository mappings and exclude auto-detected repositories from Git integration. Unreachable mapped repositories are marked unavailable while other repositories keep working.                                                 |

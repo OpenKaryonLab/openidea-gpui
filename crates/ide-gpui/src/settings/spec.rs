@@ -40,11 +40,13 @@ pub enum Opt {
         integer: bool,
         hint: Option<SharedString>,
     },
-    /// A dropdown of string values: `(value, label)`.
+    /// A dropdown of string values: `(value, label)`. Labels of `select` are fixed texts to translate,
+    /// those of `select_owned` are data (`translate` is off).
     Select {
         key: SharedString,
         label: SharedString,
         options: Vec<(SharedString, SharedString)>,
+        translate: bool,
         hint: Option<SharedString>,
     },
     /// A one-line text field for a string key.
@@ -89,6 +91,7 @@ impl Opt {
             key: key.into(),
             label: label.into(),
             options: options.iter().map(|(v, l)| (SharedString::from(*v), SharedString::from(*l))).collect(),
+            translate: true,
             hint: None,
         }
     }
@@ -99,7 +102,7 @@ impl Opt {
         label: impl Into<SharedString>,
         options: Vec<(SharedString, SharedString)>,
     ) -> Self {
-        Opt::Select { key: key.into(), label: label.into(), options, hint: None }
+        Opt::Select { key: key.into(), label: label.into(), options, translate: false, hint: None }
     }
 
     pub fn text(key: impl Into<SharedString>, label: impl Into<SharedString>) -> Self {
@@ -138,6 +141,18 @@ impl Opt {
             Opt::Custom { .. } => {}
         }
         self
+    }
+
+    pub fn hint_text(&self) -> Option<&SharedString> {
+        match self {
+            Opt::Toggle { hint, .. }
+            | Opt::Number { hint, .. }
+            | Opt::Select { hint, .. }
+            | Opt::Text { hint, .. }
+            | Opt::List { hint, .. }
+            | Opt::Pairs { hint, .. } => hint.as_ref(),
+            Opt::Custom { .. } => None,
+        }
     }
 
     pub fn label(&self) -> &SharedString {

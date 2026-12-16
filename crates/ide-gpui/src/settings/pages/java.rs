@@ -155,11 +155,15 @@ fn missing_jdk_banner() -> Opt {
             .rounded_md()
             .border_1()
             .border_color(theme.warning)
-            .child(div().flex_1().child("No JDK found. Gradle needs a JDK to run: add one or choose its home."))
+            .child(
+                div()
+                    .flex_1()
+                    .child(crate::locale::text("No JDK found. Gradle needs a JDK to run: add one or choose its home.")),
+            )
             .child(
                 Button::new("gradle-choose-jdk")
                     .debug_selector(|| "gradle-choose-jdk".into())
-                    .label("Choose JDK\u{2026}")
+                    .label(crate::locale::text("Choose JDK\u{2026}"))
                     .small()
                     .on_click(|_, window, cx| {
                         if let Some(view) = crate::settings::dialog_view(cx) {
