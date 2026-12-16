@@ -1021,12 +1021,11 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn managed_tools_and_private_debugpy() {
-        use std::os::unix::fs::PermissionsExt;
         let root = std::env::temp_dir().join(format!("openidea-dap-tools-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let exe = |p: &Path, body: &str| {
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-            ide_core::script::write_executable_script(&p, body);
+            ide_core::script::write_executable_script(p, body);
         };
         let adapter = root.join("js-debug").join("bin").join("openidea-test-js-debug-adapter");
         exe(&adapter, "#!/bin/sh\n");
@@ -1101,8 +1100,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn gdb_version_check_probes_the_adapter_command() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let binary = dir.path().join("custom gdb");
         ide_core::script::write_executable_script(
@@ -1124,11 +1121,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn finds_versioned_lldb_dap() {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let exe = |p: &Path| {
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-            ide_core::script::write_executable_script(&p, "");
+            ide_core::script::write_executable_script(p, "");
         };
         let (bin, lib) = (tmp.path().join("bin"), tmp.path().join("lib"));
         exe(&bin.join("lldb-vscode-14"));
@@ -1171,7 +1167,6 @@ mod tests {
         std::fs::write(&fake, "@echo off\r\necho ran>probe-ran\r\necho GNU gdb (GDB) 15.1\r\n").unwrap();
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
             ide_core::script::write_executable_script(&fake, "#!/bin/sh\ntouch probe-ran\necho 'GNU gdb (GDB) 15.1'\n");
         }
         let mut spec = resolve(&builtin("gdb").unwrap(), dir.path().to_owned());
@@ -1191,7 +1186,6 @@ mod tests {
         std::fs::write(&fake, "@echo off\r\nif \"%~1\"==\"--version\" (\r\n echo probe>>probes\r\n echo GNU gdb ^(GDB^) %GDB_TEST_VERSION%\r\n) else (\r\n echo adapter\r\n)\r\n").unwrap();
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
             ide_core::script::write_executable_script(
                 &fake,
                 "#!/bin/sh\nif [ \"$1\" = --version ]; then\n echo probe >> probes\n echo \"GNU gdb (GDB) $GDB_TEST_VERSION\"\nelse\n echo adapter\nfi\n",

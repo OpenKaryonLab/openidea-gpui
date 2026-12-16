@@ -2741,7 +2741,6 @@ mod tests {
     #[tokio::test]
     async fn python_optimize_imports_without_a_server_runs_ruff_on_the_unsaved_text() {
         use super::*;
-        use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
         let base = dunce::canonicalize(temp.path()).unwrap();
         let root = base.join("project");
@@ -2751,12 +2750,10 @@ mod tests {
         std::fs::write(root.join("notes.txt"), "import sys\n").unwrap();
         // A stand-in Ruff that checks its arguments and removes the unused import.
         let ruff = base.join("ruff");
-        std::fs::write(
+        ide_core::script::write_executable_script(
             &ruff,
             "#!/bin/sh\n[ \"$1 $2 $3 $4 $5\" = \"check --extend-select I --fixable I,F401\" ] || exit 2\nsed '/^import sys$/d'\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&ruff, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let host = crate::Host::new(crate::HostConfig {
             config_dir: base.join("config"),
             data_dir: base.join("data"),

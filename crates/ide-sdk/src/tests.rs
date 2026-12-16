@@ -119,9 +119,8 @@ fn an_interpreter_outside_detection_is_named_like_a_detected_one() {
 
 #[cfg(unix)]
 fn working_python(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
     ide_core::script::write_executable_script(
-        &path,
+        path,
         "#!/bin/sh\n[ \"$1\" = '-I' ] && [ \"$2\" = '-c' ] || exit 1\necho 3.12.1\n",
     );
 }
@@ -171,7 +170,6 @@ fn a_real_existing_virtualenv_resolves_from_its_folder_or_platform_executable() 
 #[test]
 #[cfg(unix)]
 fn picked_interpreters_must_run_python_code_even_with_valid_venv_metadata() {
-    use std::os::unix::fs::PermissionsExt;
     let tmp = tempfile::tempdir().unwrap();
     let python = fake_venv(tmp.path(), "broken");
     // A broken runtime can still answer --version.
@@ -1643,7 +1641,6 @@ fn a_virtualenv_inherits_the_base_packages_only_when_asked() {
 #[cfg(unix)]
 #[test]
 fn uv_inherits_the_base_packages_and_no_venv_base_is_inherited_from() {
-    use std::os::unix::fs::PermissionsExt;
     let tmp = tempfile::tempdir().unwrap();
     // A fake uv that records its arguments and fails, so nothing else runs.
     let uv = tmp.path().join("uv");
@@ -1879,11 +1876,10 @@ fn conda_changes_only_the_packages_conda_installed() {
 #[test]
 #[cfg(unix)]
 fn conda_environments_change_condas_packages_with_conda_and_the_rest_with_pip() {
-    use std::os::unix::fs::PermissionsExt;
     let tmp = tempfile::tempdir().unwrap();
     let script = |path: &Path, body: String| {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        ide_core::script::write_executable_script(&path, body);
+        ide_core::script::write_executable_script(path, body);
     };
     // An installation with an environment where conda installed `six`.
     let root = tmp.path().join("miniforge3");
@@ -1918,7 +1914,6 @@ fn conda_environments_change_condas_packages_with_conda_and_the_rest_with_pip() 
 #[test]
 #[cfg(unix)]
 fn a_named_conda_environment_is_found_where_conda_put_it() {
-    use std::os::unix::fs::PermissionsExt;
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("miniconda3");
     let conda = tmp.path().join("conda");
@@ -1959,7 +1954,6 @@ fn a_named_conda_environment_is_found_where_conda_put_it() {
 #[test]
 #[cfg(unix)]
 fn pipenv_creates_the_projects_environment_and_never_replaces_one() {
-    use std::os::unix::fs::PermissionsExt;
     let tmp = tempfile::tempdir().unwrap();
     let tmp = dunce::canonicalize(tmp.path()).unwrap();
     let project = tmp.join("shop");
@@ -2044,7 +2038,6 @@ fn hatch_environment_choices_require_hatch_configuration() {
 #[test]
 #[cfg(unix)]
 fn listing_hatch_environments_gives_up_after_the_timeout() {
-    use std::os::unix::fs::PermissionsExt;
     let tmp = tempfile::tempdir().unwrap();
     std::fs::write(tmp.path().join("hatch.toml"), "").unwrap();
     // Stuck installing an environment plugin, say.
@@ -2061,7 +2054,6 @@ fn listing_hatch_environments_gives_up_after_the_timeout() {
 #[test]
 #[cfg(unix)]
 fn hatch_creates_the_selected_environment_on_the_base_interpreter() {
-    use std::os::unix::fs::PermissionsExt;
     let tmp = tempfile::tempdir().unwrap();
     let project = tmp.path().join("shop");
     std::fs::create_dir_all(&project).unwrap();

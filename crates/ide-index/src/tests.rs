@@ -1329,7 +1329,9 @@ fn reconciling_a_few_changed_files_does_not_show_indexing() {
     // The touched folders are reconciled once the snapshot delay has passed; the snapshot is written after that.
     let settle = |before| {
         assert!(idx.wait_idle(WAIT));
-        wait_until(&idx, "the snapshot rewritten after the reconcile", || stamp() != before);
+        wait_until(&idx, "the snapshot rewritten after the reconcile", || {
+            stamp().is_some_and(|now| Some(now) != before)
+        });
     };
 
     // A program appending to its log in the project, as a debugged Spring app does.

@@ -1084,7 +1084,6 @@ B/IH5NMS4kiErbD5AiEA4Wk0F+vxMVJd7sengAP1g8tF/qxaLfK1xNwN8AVElc8=
     #[test]
     fn git_asks_the_ticket_for_other_repositories_on_the_server_only() {
         use std::io::Write as _;
-        use std::os::unix::fs::PermissionsExt as _;
         use_memory_store();
         let dir = tempfile::tempdir().unwrap();
         let gl = GitLab::new(dir.path());
@@ -1393,7 +1392,6 @@ B/IH5NMS4kiErbD5AiEA4Wk0F+vxMVJd7sengAP1g8tF/qxaLfK1xNwN8AVElc8=
 
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt as _;
             let hook = project.join(".git/hooks/pre-push");
             std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
             // The hook checks every variable, recording only whether it found the sample token.
@@ -1580,7 +1578,6 @@ echo "$result" > .git/hook-config
     #[tokio::test]
     async fn share_uploads_lfs_objects_and_no_pre_push_hook_authenticates_as_the_account() {
         use base64::Engine as _;
-        use std::os::unix::fs::PermissionsExt as _;
         let runs = |program: &str, arg: &str| {
             std::process::Command::new(program).arg(arg).output().is_ok_and(|out| out.status.success())
         };

@@ -264,7 +264,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_option_starts_and_stops_the_projects_tsc() {
-        use std::os::unix::fs::PermissionsExt;
         use std::time::{Duration, Instant};
         let tmp = tempfile::tempdir().unwrap();
         let root = dunce::canonicalize(tmp.path()).unwrap().join("p");

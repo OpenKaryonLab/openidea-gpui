@@ -587,7 +587,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn swift_coverage_keeps_the_file_the_command_names_and_rejects_it_unchanged() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let swift = dir.path().join("bin/swift");
         std::fs::create_dir_all(swift.parent().unwrap()).unwrap();

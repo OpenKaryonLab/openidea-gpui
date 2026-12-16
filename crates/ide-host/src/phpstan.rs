@@ -655,7 +655,6 @@ mod tests {
     #[cfg(unix)]
     impl Fixture {
         fn new() -> Self {
-            use std::os::unix::fs::PermissionsExt;
             let dir = tempfile::tempdir().unwrap();
             let base = dunce::canonicalize(dir.path()).unwrap();
             let root = base.join("project");

@@ -1491,7 +1491,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn dprint_coverage_comes_from_editor_info_cached_per_configuration() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         std::fs::create_dir_all(root.join("src")).unwrap();
@@ -1533,7 +1532,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn dprint_without_a_project_configuration_runs_once_per_project() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         std::fs::create_dir_all(root.join("a/b")).unwrap();
@@ -1690,7 +1688,6 @@ mod tests {
     #[test]
     fn ruff_safe_fixes_use_unsaved_text_and_leave_the_file_on_disk_alone() {
         use std::ffi::OsString;
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let file = root.join("main.py");
@@ -1753,7 +1750,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn php_cs_fixer_fixes_a_copy_of_the_unsaved_text() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let fixer = formatter::PhpCsFixer { config: root.join(".php-cs-fixer.dist.php"), bin: root.join("fixer") };
