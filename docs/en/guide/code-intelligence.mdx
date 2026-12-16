@@ -127,6 +127,12 @@ These list what the language server can generate at the caret (constructors, get
 
 Besides syntax highlighting, colours from the language server's semantic tokens are applied. **Semantic Highlighting** (each local variable and parameter name gets its own colour throughout the file) and **Rainbow Brackets** are toggle actions you can run from Find Action; both are also in **Settings › Editor › Color Scheme**.
 
+## LSP Console
+
+The **LSP Console** tool window shows the requests the IDE sends to one language server: the method, when it was sent, how long it took and how it ended. Open it from the **Language Services** widget in the status bar, or from **View › Tool Windows › LSP Console**. Pick a server, then turn on **Trace**. Tracing is off by default and stops when you turn it off. Requests the server withdrew or you cancelled are counted as cancelled, not failed. **Clear** empties the list and the counters.
+
+The console keeps method names, times and outcomes only, the last 500 requests per server and only in memory. File contents, paths, request parameters, results and server messages are never recorded, and nothing is exported.
+
 ## When something doesn't work
 
 - Check the **Language Services** status bar widget: the server may still be starting, may have failed, or may not be installed.

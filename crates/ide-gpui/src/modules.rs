@@ -393,6 +393,17 @@ pub fn library_roots(root: &Path, build: Option<&ide_build::BuildModel>, caches:
     libraries(root, build, caches, &[]).0
 }
 
+/// A manifest or lock file the libraries come from exists but cannot be read or parsed: the scan finds
+/// none of its libraries then, which says nothing about the dependencies.
+pub fn manifests_unreadable(root: &Path) -> bool {
+    let unreadable = |name: &str, parses: fn(&str) -> bool| {
+        let path = root.join(name);
+        path.exists() && !std::fs::read_to_string(path).is_ok_and(|text| parses(&text))
+    };
+    unreadable("package.json", |t| serde_json::from_str::<serde_json::Value>(t).is_ok())
+        || unreadable("Cargo.lock", |t| toml::from_str::<toml::Value>(t).is_ok())
+}
+
 /// The library roots with their names, and the folders among them the user develops (Swift local packages):
 /// listed with the libraries, but not read-only.
 pub fn libraries(

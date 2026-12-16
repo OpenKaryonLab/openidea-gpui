@@ -584,7 +584,7 @@ fn line_config(view: &DocView, line: u32, doctest: bool, cx: &App) -> Option<ide
         |n| text.slice(text.line_start_offset(n)..text.line_end_offset(n)).to_string(),
         line as usize,
     );
-    let found = crate::targets::find(&rel, &text.to_string());
+    let found = crate::targets::find_at(&view.path, &rel, &text.to_string());
     let target = lens_target(&found, start as u32, line, doctest)?;
     crate::targets::config(target, &view.path, &rel)
 }

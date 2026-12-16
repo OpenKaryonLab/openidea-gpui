@@ -218,6 +218,62 @@ pub async fn cargo_workspace(host: &Host, window: &str) -> IdeResult<ide_sdk::ca
     blocking(move || ide_sdk::cargo::load(&root, &settings)).await
 }
 
+/// The workspace of a New Cargo Crate request must lie in the project, links and `..` resolved.
+fn require_in_project(project: &Project, workspace: &Path) -> IdeResult<()> {
+    use ide_sdk::cargo_crate::resolve;
+    if resolve(workspace).starts_with(resolve(&project.root)) {
+        return Ok(());
+    }
+    Err(IdeError::invalid("The workspace is outside the project"))
+}
+
+/// New Cargo Crate: what the request would do, or why not. Reads manifests only.
+#[command(trust = always)]
+pub async fn cargo_crate_plan(
+    host: &Host,
+    window: &str,
+    request: ide_sdk::cargo_crate::CrateRequest,
+) -> IdeResult<ide_sdk::cargo_crate::CratePlan> {
+    let project = host.project(window)?;
+    require_in_project(&project, &request.workspace)?;
+    blocking(move || Ok(ide_sdk::cargo_crate::plan(&request))).await
+}
+
+/// New Cargo Crate: the names of the workspace's packages from `cargo metadata`, which counts members the manifests
+/// do not list (path dependencies).
+#[command(trust = trusted)]
+pub async fn cargo_crate_names(host: &Host, window: &str, workspace: PathBuf) -> IdeResult<Vec<String>> {
+    host.require_trust(window)?;
+    let project = host.project(window)?;
+    require_in_project(&project, &workspace)?;
+    let settings = project.settings.effective();
+    blocking(move || {
+        let loaded = ide_sdk::cargo::load(&workspace, &settings)?;
+        Ok(loaded.packages.into_iter().map(|p| p.name).collect())
+    })
+    .await
+}
+
+/// New Cargo Crate: `cargo new` of the project's toolchain, then the workspace lists the crate once. On failure
+/// the message says what exists now; nothing is deleted.
+#[command(trust = trusted)]
+pub async fn cargo_crate_create(
+    host: &Host,
+    window: &str,
+    request: ide_sdk::cargo_crate::CrateRequest,
+) -> IdeResult<ide_sdk::cargo_crate::CrateCreated> {
+    host.require_trust(window)?;
+    let project = host.project(window)?;
+    require_in_project(&project, &request.workspace)?;
+    let (root, settings) = (project.root.clone(), project.settings.effective());
+    blocking(move || {
+        let cargo =
+            ide_sdk::cargo::cargo(&root, &settings).ok_or_else(|| IdeError::unavailable("`cargo` not found"))?;
+        ide_sdk::cargo_crate::create(&cargo, &request)
+    })
+    .await
+}
+
 /// Settings › CMake and the toolbar switcher: every profile, saved ones then presets (with
 /// whether each is enabled), and why the presets file cannot be read, if it cannot.
 #[derive(Clone, Debug, serde::Serialize, specta::Type)]
@@ -1960,6 +2016,9 @@ ide_command::domain!(
     build_model,
     build_run,
     build_sync,
+    cargo_crate_create,
+    cargo_crate_names,
+    cargo_crate_plan,
     cargo_workspace,
     cmake_cache,
     cmake_profiles,

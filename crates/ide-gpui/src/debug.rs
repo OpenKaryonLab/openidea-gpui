@@ -39,6 +39,7 @@ use std::rc::Rc;
 
 mod coroutines;
 mod edit;
+mod gotarget;
 mod jvm;
 mod memory;
 mod snapshot;
@@ -267,6 +268,8 @@ struct Session {
     /// The run configuration this session was started from, as it was when it started: Rerun starts that again.
     config: Option<ide_run::RunConfig>,
     stop_run: Option<crate::run::StopAndroidRun>,
+    /// The folder a Rust Single File session compiled into: removed with the session.
+    rundir: Option<crate::runtypes::RunDir>,
     /// The Java module whose jdtls built the program: HotSwap compiles it again.
     module: Option<String>,
     /// Answers that arrive for a stop or frame the user has moved on from are dropped.
@@ -299,6 +302,7 @@ impl Session {
             exit: None,
             config: None,
             stop_run: None,
+            rundir: None,
             flutter_ready: false,
             flutter_service: None,
             module: None,
@@ -400,8 +404,12 @@ pub struct Debugger {
     key: Option<(PathBuf, bool)>,
     /// A start is on its way: another press does nothing.
     starting: bool,
+    /// Debug on a Go run target: the first-run answers and the start under way.
+    go_target: crate::godebugtarget::State,
     /// The before launch steps of a start are running: another press does not run them again.
     steps_running: bool,
+    /// The folder of the Rust Single File start under way, which its session takes.
+    pending_rundir: Option<crate::runtypes::RunDir>,
     /// A tab of the Debug window somebody asked for; the panel takes it on its next frame.
     tab_request: Option<DebugTab>,
     /// The result tree of the Evaluate dialog.
@@ -584,7 +592,9 @@ impl Debugger {
             store,
             key: None,
             starting: false,
+            go_target: Default::default(),
             steps_running: false,
+            pending_rundir: None,
             report: None,
             tab_request: None,
             eval: None,
@@ -798,6 +808,7 @@ impl Debugger {
     }
 
     fn fail(&mut self, text: String, cx: &mut Context<Self>) {
+        self.pending_rundir = None;
         if let Some(report) = self.report.take() {
             report(Err(text.clone()), cx);
         }
@@ -1537,6 +1548,7 @@ impl Debugger {
     }
 
     pub fn stop(&mut self, cx: &mut Context<Self>) {
+        self.go_target.cancel();
         let ids: Vec<DebugSessionId> = self.sessions.iter().map(|s| s.id).collect();
         for id in ids {
             self.stop_session(id, cx);
@@ -1971,7 +1983,7 @@ impl Debugger {
     /// `Some(raw)` while the active session debugs a Cargo build: whether Rust values show without the toolchain's
     /// formatters (`languages.rust.debugRawView`).
     pub fn rust_raw_view(&self, _: &App) -> Option<bool> {
-        let rust = self.current()?.config.as_ref()?.kind == "cargo";
+        let rust = matches!(self.current()?.config.as_ref()?.kind.as_str(), "cargo" | "rustc");
         rust.then(|| self.backend.effective().languages.rust.debug_raw_view)
     }
 
@@ -2318,7 +2330,16 @@ impl Debugger {
     }
 
     /// Debugs `config` whose before launch steps have just run; the session keeps them for a rerun.
-    pub fn start_after_steps(&mut self, config: ide_run::RunConfig, cx: &mut Context<Self>) {
+    pub fn start_after_steps(
+        &mut self,
+        config: ide_run::RunConfig,
+        rundir: Option<crate::runtypes::RunDir>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.starting {
+            return;
+        }
+        self.pending_rundir = rundir;
         self.start_checked(Some(config), false, true, cx)
     }
 
@@ -2392,6 +2413,9 @@ impl Debugger {
         if config.kind == "xcode" {
             return self.start_xcode(config, root, run, cx);
         }
+        if crate::godebugtarget::target_of(&config).is_some() {
+            return self.start_go_target(config, root, run, cx);
+        }
         if config.debug_adapter.is_none() && crate::jvmagent::debuggable(&config) {
             return self.start_agent(config, root, run, cx);
         }
@@ -2412,10 +2436,8 @@ impl Debugger {
         let task = self.backend.call_trusted(cx, move |host, w| async move {
             stop_and_wait(&host, &w, &stale).await?;
             let mut config = crate::python::with_project_interpreter(&host, &w, config).await;
-            let env_files: Vec<PathBuf> =
-                config.extras.env_files.iter().filter(|f| !f.trim().is_empty()).map(|f| root.join(f)).collect();
-            if !env_files.is_empty() {
-                let mut env = ops::run::run_env_files(env_files).await?;
+            if config.extras.env_files.iter().any(|f| !f.trim().is_empty()) {
+                let mut env = ops::run::run_env_files(&host, &w, config.clone()).await?;
                 env.extend(std::mem::take(&mut config.env));
                 config.env = env;
             }
@@ -2457,7 +2479,9 @@ impl Debugger {
                     launch = launch::launch_config(&config, &root).map_err(IdeError::unavailable)?;
                 }
             }
-            if config.kind == "cargo" && crate::backend::effective_settings(&host, &w).languages.rust.debug_raw_view {
+            if matches!(config.kind.as_str(), "cargo" | "rustc")
+                && crate::backend::effective_settings(&host, &w).languages.rust.debug_raw_view
+            {
                 launch::raw_rust_values(&mut launch);
             }
             crate::python::apply_debugger_settings(
@@ -2469,7 +2493,7 @@ impl Debugger {
             ops::debug::debug_replace_breakpoints(&host, &w, files).await?;
             match ops::debug::debug_start(&host, &w, launch).await {
                 Ok(id) => {
-                    let rust = config.kind == "cargo";
+                    let rust = matches!(config.kind.as_str(), "cargo" | "rustc");
                     Ok(Started::Session(id, module, codelldb_missing.filter(|_| rust).map(Box::new)))
                 }
                 Err(e) => {
@@ -2607,6 +2631,7 @@ impl Debugger {
                 if let Some(info) = codelldb {
                     self.missing = Some(Missing::lldb_dap_instead(&info));
                 }
+                let rundir = self.pending_rundir.take();
                 if self.ended.contains(&id) {
                     // A program that exits at once ends its session before the start is reported;
                     // Rerun still needs its configuration.
@@ -2618,12 +2643,14 @@ impl Debugger {
                 let session = self.session_mut(id);
                 session.config = config;
                 session.module = module;
+                session.rundir = rundir;
                 self.activate(Some(id));
                 self.finished = None;
                 cx.notify();
             }
             Ok(Started::Missing(info)) => {
                 self.starting = false;
+                self.pending_rundir = None;
                 if let Some(report) = self.report.take() {
                     report(Err(format!("{} is not installed", info.display_name)), cx);
                 }
@@ -2642,6 +2669,7 @@ impl Debugger {
             }
             Err(e) => {
                 self.starting = false;
+                self.pending_rundir = None;
                 self.prune(cx);
                 self.fail(format!("Cannot debug: {}", e.message), cx)
             }
@@ -2832,35 +2860,59 @@ impl Debugger {
         .detach();
         cx.spawn(async move |this, cx| {
             let result = task.await;
-            this.update(cx, |this, cx| {
-                // The user may have selected another configuration during the install.
-                let Some(missing) = this.missing.as_mut().filter(|m| m.request == Some(request)) else { return };
-                match result {
-                    Ok(()) => {
-                        let retry = missing.retry.take();
-                        let tool = missing.tool.clone();
-                        this.missing = None;
-                        if let Some(retry) = retry
-                            && this.backend.host.project(&this.backend.window).is_ok_and(|p| p.root == retry.0)
-                        {
-                            // Before-launch tasks ran on the first attempt.
-                            this.start_after_steps(retry.1.clone(), cx);
-                        } else {
-                            this.tell(Level::Info, format!("{tool} installed. Press Debug to start."), cx);
-                        }
-                    }
-                    Err(e) => {
-                        missing.request = None;
-                        missing.installing = false;
-                        missing.error = Some(e.message);
-                    }
-                }
-                cx.notify();
-            })
-            .ok();
+            this.update(cx, |this, cx| this.install_done(request, result.map_err(|e| e.message), cx)).ok();
         })
         .detach();
         cx.notify();
+    }
+
+    fn install_done(&mut self, request: ide_core::RequestId, result: Result<(), String>, cx: &mut Context<Self>) {
+        // The user may have selected another configuration during the install.
+        let Some(missing) = self.missing.as_mut().filter(|m| m.request == Some(request)) else { return };
+        match result {
+            Ok(()) => {
+                let retry = missing.retry.take();
+                let tool = missing.tool.clone();
+                self.missing = None;
+                if let Some(retry) = retry
+                    && self.backend.host.project(&self.backend.window).is_ok_and(|p| p.root == retry.0)
+                {
+                    // Before-launch tasks ran on the first attempt.
+                    self.start_after_steps(retry.1.clone(), None, cx);
+                } else {
+                    self.tell(Level::Info, format!("{tool} installed. Press Debug to start."), cx);
+                }
+            }
+            Err(e) => {
+                missing.request = None;
+                missing.installing = false;
+                missing.error = Some(e);
+            }
+        }
+        cx.notify();
+    }
+
+    /// An install of js-debug that offered `retry` ends with `result`, without downloading anything.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn finish_install_for_test(
+        &mut self,
+        retry: (PathBuf, ide_run::RunConfig),
+        result: Result<(), String>,
+        cx: &mut Context<Self>,
+    ) {
+        let request = ide_core::RequestId::next();
+        self.missing = Some(Missing {
+            tool: "js-debug".into(),
+            title: String::new(),
+            note: String::new(),
+            can_install: true,
+            installing: true,
+            request: Some(request),
+            retry: Some(Rc::new(retry)),
+            progress: None,
+            error: None,
+        });
+        self.install_done(request, result, cx);
     }
 }
 
@@ -2934,9 +2986,9 @@ impl Missing {
 /// reads the workspace.
 pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
     let debugger = ws.debugger().clone();
-    let (stopped, live, rerunnable) = {
+    let (stopped, live, rerunnable, can_stop) = {
         let d = debugger.read(cx);
-        (d.is_stopped(), d.is_live(), d.can_rerun())
+        (d.is_stopped(), d.is_live(), d.can_rerun(), d.can_stop())
     };
     let (can_run, ..) = ws.run_state(cx);
     let editor = ws.active_editor(cx).is_some();
@@ -2970,7 +3022,7 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
     on!(stopped, StepOut, |d, cx| d.step(StepKind::Out, cx));
     on!(stopped, Resume, |d, cx| d.resume(cx));
     on!(live && !stopped, PauseDebug, |d, cx| d.pause(cx));
-    on!(live, StopDebug, |d, cx| d.stop(cx));
+    on!(can_stop, StopDebug, |d, cx| d.stop(cx));
     on!(stopped && editor, RunToCursor, |d, cx| d.run_to_cursor(cx));
     on!(live, ReloadChangedClasses, |d, cx| d.reload_changed_classes(cx));
     on!(rerunnable, RerunDebug, |d, cx| d.rerun(cx));
@@ -3734,7 +3786,10 @@ impl Render for DebugPanel {
             )
         };
         let running = live && !stopped;
-        let can_rerun = self.debugger.read(cx).can_rerun();
+        let (can_rerun, can_stop) = {
+            let d = self.debugger.read(cx);
+            (d.can_rerun(), d.can_stop())
+        };
         let (frames, frame_index, threads, selected_thread, variables, watches, console, finished_name) = {
             let d = self.debugger.read(cx);
             let finished = d.finished().map(|f| format!("{} finished", f.name));
@@ -3901,7 +3956,9 @@ impl Render for DebugPanel {
                 ))
             })
             .child(
-                self.tool("dbg-stop", "stop", "Stop (\u{2318}F2)", live, false, Some(p.danger), cx, |d, cx| d.stop(cx)),
+                self.tool("dbg-stop", "stop", "Stop (\u{2318}F2)", can_stop, false, Some(p.danger), cx, |d, cx| {
+                    d.stop(cx)
+                }),
             )
             .child(sep())
             .child(self.tool("dbg-resume", "resume", "Resume (F9)", stopped, false, None, cx, |d, cx| d.resume(cx)))

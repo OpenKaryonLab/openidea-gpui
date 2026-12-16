@@ -295,7 +295,7 @@ fn workspace_run_manager_skips_templates_and_temporary_configurations() {
     </configuration>
     <configuration name="App" type="PythonConfigurationType" factoryName="Python" folderName="Tools" singleton="false">
       <module name="shop" />
-      <option name="ENV_FILES" value="$PROJECT_DIR$/.env{SEP}$PROJECT_DIR$/.env.local" />
+      <option name="ENV_FILES" value="$PROJECT_DIR$/.env{SEP}$PROJECT_DIR$/.env.local{SEP}$PROJECT_DIR$/vars.yaml" />
       <option name="INTERPRETER_OPTIONS" value="-X dev" />
       <option name="PARENT_ENVS" value="false" />
       <envs><env name="LOG_LEVEL" value="debug" /></envs>
@@ -398,7 +398,9 @@ fn workspace_run_manager_skips_templates_and_temporary_configurations() {
     assert_eq!(app.extras.env_files, s(&[".env", ".env.local"]));
     assert!(!app.extras.include_system_env && app.extras.emulate_terminal && app.allow_parallel);
     assert_eq!(app.extras.folder.as_deref(), Some("Tools"));
-    assert_eq!(ignored(&r, "App"), ["before launch"]);
+    let dropped = ignored(&r, "App");
+    assert!(dropped.contains(&"before launch".to_owned()), "{dropped:?}");
+    assert!(dropped.contains(&"ENV_FILES $PROJECT_DIR$/vars.yaml".to_owned()), "{dropped:?}");
 
     let unit = get(&r, "Unit");
     assert_eq!(unit.kind, "pytest");
@@ -612,6 +614,13 @@ fn macros_env_files_and_missing_manage_py() {
         <ENTRY IS_ENABLED="true" PARSER="env" IS_EXECUTABLE="false" PATH=".env" />
         <ENTRY IS_ENABLED="false" PARSER="env" IS_EXECUTABLE="false" PATH=".env.off" />
         <ENTRY IS_ENABLED="true" PARSER="yaml" IS_EXECUTABLE="false" PATH="secrets.yml" />
+        <ENTRY IS_ENABLED="true" PARSER="json" IS_EXECUTABLE="false" PATH="config/vars.json" />
+        <ENTRY IS_ENABLED="true" PARSER="yaml" IS_EXECUTABLE="true" PATH="gen.yml" />
+        <ENTRY IS_ENABLED="true" PARSER="json" IS_EXECUTABLE="true" PATH="gen.json" />
+        <ENTRY IS_ENABLED="true" PARSER="yaml" IS_EXECUTABLE="false" PATH="plain.env" />
+        <ENTRY IS_ENABLED="true" PARSER="json" IS_EXECUTABLE="false" PATH="vars.yaml" />
+        <ENTRY IS_ENABLED="true" PARSER="toml" IS_EXECUTABLE="false" PATH="vars.toml" />
+        <ENTRY IS_ENABLED="true" PARSER="env" IS_EXECUTABLE="false" PATH="vars.json" />
       </ENTRIES>
     </extension>
     <method v="2" />
@@ -650,8 +659,18 @@ fn macros_env_files_and_missing_manage_py() {
     let sync = get(&r, "Sync");
     assert_eq!(cwd(sync), Some(PathBuf::from("jobs")));
     assert_eq!(sync.args, s(&["sync.py"]));
-    assert_eq!(sync.extras.env_files, s(&[".env"]));
-    assert_eq!(ignored(&r, "Sync"), ["EnvFile secrets.yml"]);
+    assert_eq!(sync.extras.env_files, s(&[".env", "secrets.yml", "config/vars.json"]));
+    assert_eq!(
+        ignored(&r, "Sync"),
+        [
+            "EnvFile gen.json",
+            "EnvFile gen.yml",
+            "EnvFile plain.env",
+            "EnvFile vars.json",
+            "EnvFile vars.toml",
+            "EnvFile vars.yaml"
+        ]
+    );
     assert!(!sync.extras.local);
     assert_eq!(reason(&r, "Repo"), &SkipReason::PathVariable { variable: "$MAVEN_REPOSITORY$".into() });
     assert_eq!(reason(&r, "Server"), &SkipReason::MissingFile { file: "manage.py".into() });

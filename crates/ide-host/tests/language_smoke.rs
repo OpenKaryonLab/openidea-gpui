@@ -1142,6 +1142,128 @@ const GO: Checks = Checks {
 #[ignore = "language smoke: needs gopls"]
 async fn go() {
     smoke("go", GO).await;
+    go_templates_find_named_templates_in_unopened_files().await;
+    go_templates_leave_out_helm_charts().await;
+    go_templates_follow_the_users_extensions().await;
+    go_templates_stay_unfound_when_the_user_turns_them_off().await;
+}
+
+const GO_TEMPLATES: Checks = Checks {
+    files: &[
+        ("web/page.gotmpl", "{{template \"row\" .}}\n"),
+        ("web/rows.gotmpl", "{{define \"row\"}}<li>{{.}}</li>{{end}}\n"),
+        ("web/card.tmpl", "{{template \"badge\" .}}\n"),
+        ("web/badges.tmpl", "{{define \"badge\"}}<b>{{.}}</b>{{end}}\n"),
+        ("web/tags.gotmpl", "{{template \"tag\" .}}\n"),
+        ("web/tag.tpl2", "{{define \"tag\"}}<i>{{.}}</i>{{end}}\n"),
+        ("web/broken.gotmpl", "{{define \"broken\"}}{{if}}\n"),
+        ("chart/Chart.yaml", "apiVersion: v2\nname: demo\nversion: 0.1.0\n"),
+        ("chart/templates/_helpers.tmpl", "{{define \"row\"}}{{include \"demo.name\" . | quote}}{{end}}\n"),
+        ("chart/templates/config.gotmpl", "{{toYaml .Values | nindent 2}} {{if}}\n"),
+    ],
+    ..GO
+};
+
+impl Smoke {
+    async fn template_definition(&self, from: &'static str, name: &'static str) -> BTreeSet<String> {
+        let (doc, pos) = self.locate(at(from, "{{template", name)).await;
+        let found = ops::lsp::lsp_goto(&self.host, WINDOW, doc, pos, GotoKind::Definition).await;
+        let found = found.map(|l| l.into_iter().map(|l| l.path).collect::<Vec<_>>());
+        self.files(found.unwrap_or_default())
+    }
+
+    async fn defined_in(&self, from: &'static str, name: &'static str, to: &str) {
+        self.retry("template definition", self.warm_up, || async {
+            let found = self.template_definition(from, name).await;
+            if found.contains(to) { Ok(()) } else { Err(found) }
+        })
+        .await;
+    }
+
+    /// gopls is up and has analysed the project: Go to definition in Go code answers.
+    async fn gopls_is_ready(&self) {
+        let call = at("cmd/server/main.go", "s := store.New()", "New");
+        self.definition(call, at("internal/store/store.go", "func New() *Store", "New")).await;
+    }
+}
+
+async fn go_templates(first: &str, user: Option<serde_json::Value>) -> Smoke {
+    let smoke = Smoke::start("go", &GO_TEMPLATES).await;
+    if let Some(value) = user {
+        let scope = ide_workspace::settings::SettingsScope::Global;
+        let key = "languageServers.gopls".to_owned();
+        ops::project::settings_set(&smoke.host, WINDOW, scope, key, value.to_string()).unwrap();
+    }
+    smoke.doc(first).await;
+    smoke
+}
+
+/// Named templates of unopened files are found, whichever language opened gopls first.
+async fn go_templates_find_named_templates_in_unopened_files() {
+    for first in ["web/page.gotmpl", "cmd/server/main.go", "go.mod"] {
+        let smoke = go_templates(first, None).await;
+        smoke.defined_in("web/page.gotmpl", "row", "web/rows.gotmpl").await;
+        smoke.defined_in("web/card.tmpl", "badge", "web/badges.tmpl").await;
+        smoke.references(at("web/rows.gotmpl", "define", "row"), &["web/page.gotmpl"]).await;
+        smoke.doc("web/broken.gotmpl").await;
+        smoke.diagnostic("web/broken.gotmpl", "").await;
+        smoke.defined_in("web/page.gotmpl", "row", "web/rows.gotmpl").await;
+    }
+}
+
+/// A Helm chart's templates belong to helm-ls: gopls neither reports them nor offers them.
+async fn go_templates_leave_out_helm_charts() {
+    let smoke = go_templates("web/page.gotmpl", None).await;
+    smoke.defined_in("web/page.gotmpl", "row", "web/rows.gotmpl").await;
+    smoke.doc("web/broken.gotmpl").await;
+    smoke.diagnostic("web/broken.gotmpl", "").await;
+    assert_eq!(
+        smoke.template_definition("web/page.gotmpl", "row").await,
+        BTreeSet::from(["web/rows.gotmpl".to_owned()])
+    );
+    let (doc, pos) = smoke.locate(at("web/rows.gotmpl", "define", "row")).await;
+    let found = ops::lsp::lsp_references(
+        &smoke.host,
+        WINDOW,
+        RequestId(1),
+        doc,
+        pos,
+        true,
+        true,
+        false,
+        ops::Channel::new(|_| {}),
+    )
+    .await
+    .unwrap();
+    let files = smoke.files(found.locations.iter().map(|l| l.path.clone()));
+    assert!(files.iter().all(|f| !f.starts_with("chart/")), "references in the chart: {files:?}");
+    let events = smoke.events.lock().unwrap();
+    let reported: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            IdeEvent::Diagnostics { path, items, .. } if !items.is_empty() => Some(smoke.files([&**path])),
+            _ => None,
+        })
+        .flatten()
+        .filter(|f| f.starts_with("chart/"))
+        .collect();
+    assert!(reported.is_empty(), "diagnostics for chart files: {reported:?}");
+}
+
+/// A user's `templateExtensions` replaces the defaults.
+async fn go_templates_follow_the_users_extensions() {
+    let custom = serde_json::json!({"initializationOptions": {"templateExtensions": ["tpl2"]}});
+    let smoke = go_templates("web/tags.gotmpl", Some(custom)).await;
+    smoke.defined_in("web/tags.gotmpl", "tag", "web/tag.tpl2").await;
+    assert!(smoke.template_definition("web/card.tmpl", "badge").await.is_empty());
+}
+
+/// An explicit empty list turns the discovery off.
+async fn go_templates_stay_unfound_when_the_user_turns_them_off() {
+    let off = serde_json::json!({"initializationOptions": {"templateExtensions": []}});
+    let smoke = go_templates("web/page.gotmpl", Some(off)).await;
+    smoke.gopls_is_ready().await;
+    assert!(smoke.template_definition("web/page.gotmpl", "row").await.is_empty());
 }
 
 const SWIFT: Checks = Checks {
