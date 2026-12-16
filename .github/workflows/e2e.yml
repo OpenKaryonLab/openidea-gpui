@@ -77,9 +77,12 @@ jobs:
 
       - name: Swift and sourcekit-lsp
         if: matrix.language == 'swift'
-        uses: swift-actions/setup-swift@7ca6abe6b3b0e8b5421b88be48feee39cbf52c6a # v2.4.0
-        with:
-          swift-version: "${{ env.SWIFT }}"
+        run: |
+          mkdir -p "$RUNNER_TEMP/swift"
+          curl -fsSL "https://download.swift.org/swift-$SWIFT-release/ubuntu2404/swift-$SWIFT-RELEASE/swift-$SWIFT-RELEASE-ubuntu24.04.tar.gz" \
+            | tar xz -C "$RUNNER_TEMP/swift" --strip-components=1
+          echo "$RUNNER_TEMP/swift/usr/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/swift/usr/bin/swift" --version
 
       - name: rust-analyzer
         if: matrix.language == 'rust'
