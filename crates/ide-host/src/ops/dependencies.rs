@@ -185,6 +185,13 @@ impl GoModules {
         let go = ide_core::tool_path::find_command("go", &search, &self.root)
             .ok_or_else(|| IdeError::unavailable("Go SDK is unavailable"))?;
         let mut cmd = Command::new(go);
+        // `dir` is outside the project, so `.envrc` does not reach the command by its working directory.
+        for (key, value) in ide_core::project_env::for_dir(&self.root).iter() {
+            match value {
+                Some(value) => cmd.env(key, value),
+                None => cmd.env_remove(key),
+            };
+        }
         cmd.current_dir(dir)
             .env("PATH", search)
             .envs(&self.env)
@@ -195,7 +202,7 @@ impl GoModules {
         Ok(cmd)
     }
 
-    /// The output of `cmd`, which is cancelled after 10 seconds.
+    /// The output of `cmd`, which fails as timed out after 10 seconds.
     pub(super) fn run(&self, cmd: Command, cancel: &CancellationToken) -> IdeResult<String> {
         let query = cancel.child_token();
         // Fetches run on Host::blocking's Tokio pool, which keeps a runtime current.
@@ -208,6 +215,12 @@ impl GoModules {
         });
         let output = ide_tools::run_streamed(cmd, &query, &|_| {});
         deadline.abort();
+        if output.is_err() && query.is_cancelled() && !cancel.is_cancelled() {
+            return Err(IdeError::new(
+                ide_core::error::ErrorKind::TimedOut,
+                "Go did not answer within 10 seconds (timed out)",
+            ));
+        }
         output
     }
 }

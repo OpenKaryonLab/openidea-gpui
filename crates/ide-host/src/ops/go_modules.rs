@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 const SEARCH_URL: &str = "https://pkg.go.dev";
-/// Replaces the pkg.go.dev address, over plain HTTP too: a test serves the answers itself.
+/// Replaces the pkg.go.dev address, over plain HTTP too: a test serves the answers itself. Debug builds only.
 pub const SEARCH_URL_VARIABLE: &str = "OPENIDEA_GO_SEARCH_URL";
 const MAX_HITS: usize = 20;
 const MAX_QUERY: usize = 200;
@@ -53,7 +53,8 @@ struct Privacy {
 }
 
 enum Verdict {
-    Send,
+    /// The words to ask pkg.go.dev for, normalised: the text typed is never sent.
+    Send(String),
     Refuse(String),
     /// The one module path of the query is private: it goes straight to `go list`.
     Private(String),
@@ -118,32 +119,95 @@ fn leads(patterns: &str, target: &str) -> bool {
     })
 }
 
-/// A word of the query as a module path: no scheme, version or trailing slash.
-fn module_of(word: &str) -> &str {
-    let word = word.split_once("://").map_or(word, |(_, rest)| rest);
-    word.split('@').next().unwrap_or(word).trim_end_matches('/')
+fn is_version(version: &str) -> bool {
+    version == "latest"
+        || version.strip_prefix('v').is_some_and(|v| {
+            v.starts_with(|c: char| c.is_ascii_digit())
+                && v.chars().all(|c| c.is_ascii_alphanumeric() || "-.+".contains(c))
+        })
+}
+
+/// A word of the query as it is sent: no quotes, http(s) scheme, `pkg.go.dev` prefix, `@version`, `.git`, empty
+/// or trailing parts; its host in lower case. `None` for anything that could carry more than a module path or a
+/// search word: user info (also the scp form), another scheme, other characters than letters, digits and `._~-/`.
+fn normalise(word: &str) -> Option<String> {
+    let mut rest = word.trim_matches(['"', '\'', '`']);
+    if let Some((scheme, after)) = rest.split_once("://") {
+        if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+            return None;
+        }
+        rest = after;
+    }
+    rest = rest.trim_end_matches('/');
+    if let Some((path, version)) = rest.rsplit_once('@') {
+        if !is_version(version) {
+            return None;
+        }
+        rest = path;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for part in rest.split('/').filter(|p| !p.is_empty() && *p != ".") {
+        if part == ".." {
+            return None;
+        }
+        parts.push(part);
+    }
+    if parts.first().is_some_and(|p| p.eq_ignore_ascii_case("pkg.go.dev")) {
+        parts.remove(0);
+        if parts.first().is_some_and(|p| p.eq_ignore_ascii_case("mod")) {
+            parts.remove(0);
+        }
+    }
+    let mut path: Vec<String> = parts.iter().map(|p| (*p).to_owned()).collect();
+    if let Some(last) = path.last_mut()
+        && last.len() > 4
+        && last.get(last.len() - 4..).is_some_and(|tail| tail.eq_ignore_ascii_case(".git"))
+    {
+        last.truncate(last.len() - 4);
+    }
+    if path.len() > 1 {
+        path[0] = path[0].trim_end_matches('.').to_lowercase();
+    }
+    let plain = |c: char| c.is_alphanumeric() || "._~-".contains(c);
+    path.iter().all(|p| p.chars().all(plain)).then(|| path.join("/"))
 }
 
 fn verdict(query: &str, env: &Privacy) -> Verdict {
     if env.goproxy.trim() == "off" {
         return Verdict::Refuse("GOPROXY is off, so Go cannot look modules up; nothing was sent to pkg.go.dev.".into());
     }
-    let patterns = format!("{},{}", env.goprivate, env.gonoproxy);
-    let words: Vec<&str> = query.split_whitespace().map(module_of).filter(|w| !w.is_empty()).collect();
-    if let Some(word) = words.iter().find(|w| covered(&patterns, w)) {
+    let mut words = Vec::new();
+    for word in query.split_whitespace() {
+        match normalise(word) {
+            Some(word) if word.is_empty() => {}
+            Some(word) => words.push(word),
+            None => {
+                return Verdict::Refuse(
+                    "A word of the query is not a plain search word or module path (no user name, no scheme but \
+                     http or https, only letters, digits and . _ ~ - /); nothing was sent to pkg.go.dev."
+                        .into(),
+                );
+            }
+        }
+    }
+    if words.is_empty() {
+        return Verdict::Refuse("There is nothing to search for; nothing was sent to pkg.go.dev.".into());
+    }
+    let patterns = format!("{},{}", env.goprivate, env.gonoproxy).to_lowercase();
+    if let Some(word) = words.iter().find(|w| covered(&patterns, &w.to_lowercase())) {
         if words.len() == 1 && ide_core::go::valid_module_path(word) {
-            return Verdict::Private((*word).to_owned());
+            return Verdict::Private(word.clone());
         }
         return Verdict::Refuse(format!(
             "`{word}` is private (GOPRIVATE or GONOPROXY); the query was not sent to pkg.go.dev."
         ));
     }
-    if let Some(word) = words.iter().find(|w| leads(&patterns, w)) {
+    if let Some(word) = words.iter().find(|w| leads(&patterns, &w.to_lowercase())) {
         return Verdict::Refuse(format!(
             "`{word}` is the beginning of a private module path (GOPRIVATE or GONOPROXY); the query was not sent to pkg.go.dev."
         ));
     }
-    Verdict::Send
+    Verdict::Send(words.join(" "))
 }
 
 fn go_environment(source: &GoModules, cancel: &CancellationToken) -> IdeResult<Privacy> {
@@ -173,6 +237,7 @@ fn search(
             "Settings > Tools > Download Mirrors allows only the configured package registries; pkg.go.dev was not asked.",
         );
     }
+    ide_core::project_env::wait(&project.root, cancel);
     let source = go_source(project, config_dir, &project.root)?;
     let env = match go_environment(&source, cancel) {
         Ok(env) => env,
@@ -181,15 +246,15 @@ fn search(
             return refused(format!("Cannot read the Go environment ({}); nothing was sent to pkg.go.dev.", e.message));
         }
     };
-    match verdict(query, &env) {
+    let query = match verdict(query, &env) {
         Verdict::Refuse(why) => return refused(why),
         Verdict::Private(module) => {
             let hit = GoModuleHit { module, version: String::new(), synopsis: String::new(), private: true };
             return Ok(GoModuleSearch { hits: vec![hit], refused: None });
         }
-        Verdict::Send => {}
-    }
-    let base = std::env::var(SEARCH_URL_VARIABLE).ok().filter(|base| !base.is_empty());
+        Verdict::Send(query) => query,
+    };
+    let base = std::env::var(SEARCH_URL_VARIABLE).ok().filter(|base| cfg!(debug_assertions) && !base.is_empty());
     let q: String = url::form_urlencoded::byte_serialize(query.as_bytes()).collect();
     let url = format!("{}/v1/search?q={q}&limit=30", base.as_deref().unwrap_or(SEARCH_URL));
     let mut http = ide_tools::Http::new(&std::env::var_os("PATH").unwrap_or_default())?;
@@ -241,6 +306,7 @@ pub async fn go_module_versions(
     let cancel = host.begin_project_request(window, request);
     let result = host
         .blocking(move || {
+            ide_core::project_env::wait(&go_mod, &cancel);
             let source = go_source(&project, &config_dir, &go_mod)?;
             let dir = tempfile::tempdir()?;
             let mut cmd = source.command(dir.path())?;
@@ -295,6 +361,47 @@ mod tests {
         assert!(refuses("yaml", &env("", "", "off")));
         assert!(
             matches!(verdict("github.com/acme/tool@v1.0.0", &acme), Verdict::Private(m) if m == "github.com/acme/tool")
+        );
+    }
+
+    #[test]
+    fn every_spelling_of_a_private_module_is_refused_and_only_normalised_words_go_out() {
+        let acme = env("github.com/acme/*", "", "");
+        for query in [
+            "git@github.com:acme/secret.git",
+            "ssh://git@github.com/acme/secret",
+            "https://tok:x@github.com/acme/secret",
+            "\"github.com/acme/secret\"",
+            "github.com//acme/secret",
+            "GitHub.com/acme/secret",
+            "https://pkg.go.dev/github.com/acme/secret",
+            "https://pkg.go.dev/mod/github.com/acme/secret@v1.0.0",
+            "HTTPS://GITHUB.COM/ACME/Secret.GIT/",
+            "github.com/acme/secret/",
+            "github.com./acme/secret",
+            "github.com/./acme/secret",
+            "github.com/x/../acme/secret",
+            "github.com/acme/secret?x=1",
+            "ghp_token@github.com",
+            "github.com:443/acme/secret",
+            "yaml github.com/acme/secret.git",
+        ] {
+            assert!(!matches!(verdict(query, &acme), Verdict::Send(_)), "{query}");
+        }
+        for (query, sent) in [
+            ("github.com/spf13/cobra", "github.com/spf13/cobra"),
+            ("https://GitHub.com/spf13/cobra.git@v1.8.0/", "github.com/spf13/cobra"),
+            ("yaml", "yaml"),
+            ("http router", "http router"),
+            ("\"yaml\"  parser//", "yaml parser"),
+        ] {
+            assert!(matches!(verdict(query, &acme), Verdict::Send(words) if words == sent), "{query}");
+        }
+        for query in ["a:b", "a%2Fb", "tok@github.com/x", "c++", "ftp://x.example/y", "", " / "] {
+            assert!(refuses(query, &acme), "{query}");
+        }
+        assert!(
+            matches!(verdict("GitHub.com/acme/Secret.git", &acme), Verdict::Private(m) if m == "github.com/acme/Secret")
         );
     }
 

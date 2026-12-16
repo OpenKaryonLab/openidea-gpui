@@ -581,7 +581,7 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
         )*};
     }
     go_module!(GoModTidy Tidy, GoModDownload Download, GoModVendor Vendor, GoWorkSync Sync, GoWorkUse Use);
-    on!(project == Some(true), crate::golang::GoModGet, |this, window, cx| {
+    on!(project.is_some(), crate::golang::GoModGet, |this, window, cx| {
         let path = this.active_editor(cx).map(|v| v.read(cx).path.clone());
         this.add_go_module(path, window, cx)
     });

@@ -643,7 +643,7 @@ async fn start_inner(
         conda_prefix,
     };
     project.require_trust()?;
-    if config.kind == "go" && matches!(config.args.first().map(String::as_str), Some("mod" | "work")) {
+    if config.kind == "go" && matches!(config.args.first().map(String::as_str), Some("mod" | "work" | "get")) {
         let previous = sink;
         let root = project.root.clone();
         sink = std::sync::Arc::new(move |event: ide_core::IdeEvent| {

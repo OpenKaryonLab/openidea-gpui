@@ -113,7 +113,7 @@ pub fn command_line(config: &RunConfig) -> String {
 pub fn changes_modules(config: &RunConfig) -> bool {
     config.kind == "go"
         && config.id.starts_with("go:")
-        && matches!(config.args.first().map(String::as_str), Some("mod" | "work" | "get"))
+        && matches!(config.args.first().map(String::as_str), Some("mod" | "work"))
 }
 
 /// `module@version` in the module cache, its capitals escaped (`!x`) as `go` writes them.
@@ -429,7 +429,7 @@ mod tests {
         assert_eq!(get.args, ["get", "--", "gopkg.in/yaml.v3@v3.0.1"]);
         assert_eq!(command_line(&get), "go get -- gopkg.in/yaml.v3@v3.0.1");
         assert_eq!(get.cwd.as_ref().unwrap().0, Path::new("/w/a"));
-        assert!(changes_modules(&get) && get.env.is_empty());
+        assert!(get.env.is_empty());
         assert_ne!(get.id, get_command(Path::new("/w/b/go.mod"), "gopkg.in/yaml.v3", "v3.0.1").unwrap().id);
         for (module, version) in
             [("-u", "v1.0.0"), ("a b", "v1.0.0"), ("a@v1", "v1.0.0"), ("a", "latest"), ("a", "-v1.0.0")]

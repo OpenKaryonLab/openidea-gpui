@@ -184,6 +184,47 @@ async fn private_queries_send_nothing_and_a_public_one_beside_them_does() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_spellings_send_nothing_and_a_public_one_goes_out_normalised() {
+    if !go_available() {
+        return;
+    }
+    environment();
+    let project = open(&[("GOPRIVATE", "github.com/acme/*")], true).await;
+    for query in [
+        "git@github.com:acme/secret.git",
+        "ssh://git@github.com/acme/secret",
+        "https://tok:x@github.com/acme/secret",
+        "\"github.com/acme/secret\"",
+        "github.com//acme/secret",
+        "GitHub.com/acme/secret",
+        "https://pkg.go.dev/github.com/acme/secret",
+        "yaml github.com/acme/secret.git",
+    ] {
+        search(&project, query).await.unwrap();
+    }
+    let found = search(&project, "HTTPS://GitHub.com/spf13/Cobra.git@v1.8.0/").await.unwrap();
+    assert_eq!(found.refused, None);
+    let log = ASKED.lock().unwrap().clone();
+    assert!(log.iter().all(|q| !q.to_lowercase().contains("secret") && !q.contains("tok")), "{log:?}");
+    assert_eq!(asked("github.com/spf13/Cobra"), 1, "{log:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_environment_of_the_project_decides_what_is_private() {
+    if !go_available() {
+        return;
+    }
+    environment();
+    let project = open(&[], true).await;
+    let root = project.go_mod.parent().unwrap().to_owned();
+    ide_core::project_env::set(&root, vec![("GOPRIVATE".into(), Some("envrc.example/*".into()))]);
+    let found = search(&project, "envrc.example/x y").await.unwrap();
+    ide_core::project_env::remove(&root);
+    assert!(found.refused.is_some(), "GOPRIVATE of .envrc applies");
+    assert_eq!(asked("envrc.example/x y"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nothing_is_sent_when_go_cannot_say_or_forbids_it() {
     if !go_available() {
         return;

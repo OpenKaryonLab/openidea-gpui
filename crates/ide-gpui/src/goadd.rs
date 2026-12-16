@@ -4,7 +4,7 @@
 use crate::backend::Backend;
 use crate::golang;
 use crate::locale;
-use crate::prompt::Level;
+use crate::prompt::{Choice, Level, Prompt};
 use crate::quick::{QuickClose, QuickDown, QuickUp};
 use crate::theme::{self, metrics};
 use crate::workspace::Workspace;
@@ -15,14 +15,20 @@ use gpui_kit::component::{ActiveTheme as _, Disableable as _, IndexPath, Sizable
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use ide_core::RequestId;
-use ide_core::go::{Manifests, compare, restore, snapshot};
+use ide_core::go::{Manifests, changed, compare, restore, snapshot};
 use ide_host::ops::{self, go_modules::GoModuleHit};
 use ide_run::RunConfig;
 use std::path::{Path, PathBuf};
 
 pub enum GoAddEvent {
     Close,
-    Add { go_mod: PathBuf, module: String, version: String },
+    /// `targets`: the `go.mod` files the dialog lists, whose manifests are compared afterwards.
+    Add {
+        go_mod: PathBuf,
+        module: String,
+        version: String,
+        targets: Vec<PathBuf>,
+    },
 }
 
 impl EventEmitter<GoAddEvent> for GoAddDialog {}
@@ -60,6 +66,10 @@ enum Work {
 pub struct GoAddDialog {
     backend: Backend,
     root: PathBuf,
+    /// The `go.mod` the command was called on: always a target.
+    called_on: Option<PathBuf>,
+    /// The file open in the editor: the `go.mod` above it is the target unless the command was called on one.
+    active: Option<PathBuf>,
     targets: Vec<PathBuf>,
     query: Entity<InputState>,
     /// The query of the search the rows below answer.
@@ -88,11 +98,12 @@ impl GoAddDialog {
     fn new(
         backend: Backend,
         root: PathBuf,
-        targets: Vec<PathBuf>,
-        at: Option<usize>,
+        called_on: Option<PathBuf>,
+        active: Option<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let targets: Vec<PathBuf> = called_on.iter().cloned().collect();
         let query = cx.new(|cx| {
             InputState::new(window, cx).placeholder(locale::text("Search public Go modules or type a module path"))
         });
@@ -101,7 +112,8 @@ impl GoAddDialog {
             .iter()
             .map(|t| Pick { value: t.to_string_lossy().into_owned(), title: shown(&root, t).into() })
             .collect();
-        let target = cx.new(|cx| SelectState::new(picks, at.map(IndexPath::new), window, cx));
+        let at = (!picks.is_empty()).then_some(IndexPath::new(0));
+        let target = cx.new(|cx| SelectState::new(picks, at, window, cx));
         let versions = cx.new(|cx| SelectState::new(Vec::<Pick>::new(), None, window, cx));
         let subscriptions = vec![
             cx.subscribe_in(&query, window, |this, _, event: &InputEvent, window, cx| match event {
@@ -113,11 +125,15 @@ impl GoAddDialog {
                 _ => {}
             }),
             cx.subscribe(&versions, |_, _, _: &SelectEvent<Vec<Pick>>, cx| cx.notify()),
-            cx.subscribe(&target, |_, _, _: &SelectEvent<Vec<Pick>>, cx| cx.notify()),
+            cx.subscribe_in(&target, window, |this, _, _: &SelectEvent<Vec<Pick>>, window, cx| {
+                this.load_versions(window, cx)
+            }),
         ];
         Self {
             backend,
             root,
+            called_on,
+            active,
             targets,
             query,
             searched: String::new(),
@@ -241,20 +257,30 @@ impl GoAddDialog {
         .detach();
     }
 
-    /// Asks `go list` for the versions of the module of row `i`.
+    /// The module of row `i`: `go list` is asked for its versions.
     pub fn choose(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(hit) = self.hits.get(i) else { return };
+        if i >= self.hits.len() {
+            return;
+        }
+        self.cursor = Some(i);
+        self.chosen = Some(i);
+        self.load_versions(window, cx);
+    }
+
+    /// Asks `go list` for the versions of the chosen module with the settings of the chosen `go.mod`.
+    fn load_versions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(hit) = self.chosen.and_then(|i| self.hits.get(i)) else { return };
         let module = hit.module.clone();
-        let Some(go_mod) = self.target_choice(cx).or_else(|| self.targets.first().cloned()) else { return };
+        let kept = self.version(cx);
         self.cancel();
         self.generation += 1;
         let generation = self.generation;
-        self.cursor = Some(i);
-        self.chosen = Some(i);
-        self.working = Some(Work::Versions);
+        self.working = None;
         self.note = None;
         self.listed.clear();
         self.versions.update(cx, |v, cx| v.set_items(Vec::new(), window, cx));
+        let Some(go_mod) = self.target_choice(cx) else { return cx.notify() };
+        self.working = Some(Work::Versions);
         let request = RequestId::next();
         self.request = Some(request);
         let task = self.backend.call_trusted(cx, move |host, w| async move {
@@ -275,10 +301,11 @@ impl GoAddDialog {
                     }
                     Ok(found) => {
                         this.listed = found.versions.clone();
-                        let items: Vec<Pick> = found.versions.into_iter().map(Pick::of).collect();
+                        let items: Vec<Pick> = found.versions.iter().cloned().map(Pick::of).collect();
+                        let version = kept.filter(|v| found.versions.contains(v)).or(found.preselected);
                         this.versions.update(cx, |v, cx| {
                             v.set_items(items, window, cx);
-                            if let Some(version) = &found.preselected {
+                            if let Some(version) = &version {
                                 v.set_selected_value(version, window, cx);
                             }
                         });
@@ -292,6 +319,49 @@ impl GoAddDialog {
         .detach();
     }
 
+    /// The `go.mod` files found below the root, in the background: they join the one the command was called on.
+    fn scan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let root = self.root.clone();
+        let found = cx.background_spawn(async move { go_mods(&root) });
+        cx.spawn_in(window, async move |this, cx| {
+            let found = found.await;
+            this.update_in(cx, |this, window, cx| this.set_targets(found, window, cx)).ok();
+        })
+        .detach();
+    }
+
+    fn set_targets(&mut self, mut targets: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        targets.extend(self.called_on.clone());
+        targets.sort();
+        targets.dedup();
+        if targets.is_empty() {
+            self.note = Some((locale::text("There is no go.mod in the project.").to_string(), true));
+            return cx.notify();
+        }
+        let picks: Vec<Pick> = targets
+            .iter()
+            .map(|t| Pick { value: t.to_string_lossy().into_owned(), title: shown(&self.root, t).into() })
+            .collect();
+        self.targets = targets;
+        self.target.update(cx, |t, cx| t.set_items(picks, window, cx));
+        if self.target_choice(cx).is_none() {
+            let above = |path: &Path| {
+                path.ancestors().skip(1).find_map(|a| self.targets.iter().position(|t| *t == a.join("go.mod")))
+            };
+            let at = self
+                .called_on
+                .as_deref()
+                .and_then(|p| self.targets.iter().position(|t| t == p))
+                .or_else(|| self.active.as_deref().and_then(above))
+                .or_else(|| (self.targets.len() == 1).then_some(0));
+            if let Some(at) = at {
+                self.target.update(cx, |t, cx| t.set_selected_index(Some(IndexPath::new(at)), window, cx));
+                self.load_versions(window, cx);
+            }
+        }
+        cx.notify();
+    }
+
     pub fn pick_version(&mut self, version: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.versions.update(cx, |v, cx| v.set_selected_value(&version.to_owned(), window, cx));
     }
@@ -299,6 +369,7 @@ impl GoAddDialog {
     pub fn pick_target(&mut self, go_mod: &Path, window: &mut Window, cx: &mut Context<Self>) {
         let value = go_mod.to_string_lossy().into_owned();
         self.target.update(cx, |t, cx| t.set_selected_value(&value, window, cx));
+        self.load_versions(window, cx);
     }
 
     fn step(&mut self, by: isize, cx: &mut Context<Self>) {
@@ -327,7 +398,7 @@ impl GoAddDialog {
         let version = self.versions.read(cx).selected_value().cloned().unwrap_or_default();
         let go_mod = self.target_choice(cx).unwrap_or_default();
         self.cancel();
-        cx.emit(GoAddEvent::Add { go_mod, module, version });
+        cx.emit(GoAddEvent::Add { go_mod, module, version, targets: self.targets.clone() });
     }
 }
 
@@ -405,63 +476,68 @@ impl Render for GoAddDialog {
             )),
         };
         let label = |text: &'static str| div().w(px(70.)).flex_none().text_color(p.fg_muted).child(locale::text(text));
-        let body =
-            div()
-                .key_context("QuickOpen")
-                .on_action(cx.listener(|this, _: &QuickUp, _, cx| this.step(-1, cx)))
-                .on_action(cx.listener(|this, _: &QuickDown, _, cx| this.step(1, cx)))
-                .on_action(cx.listener(|this, _: &QuickClose, _, cx| this.close(cx)))
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(dialog_hint(locale::text("The search asks pkg.go.dev with the text you typed.").to_string(), cx))
-                .child(
+        let body = div()
+            .key_context("QuickOpen")
+            .on_action(cx.listener(|this, _: &QuickUp, _, cx| this.step(-1, cx)))
+            .on_action(cx.listener(|this, _: &QuickDown, _, cx| this.step(1, cx)))
+            .on_action(cx.listener(|this, _: &QuickClose, _, cx| this.close(cx)))
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(dialog_hint(locale::text("The search asks pkg.go.dev with the text you typed.").to_string(), cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_2()
+                    .child(div().flex_1().debug_selector(|| "go-add-query".to_owned()).child(Input::new(&self.query)))
+                    .child(
+                        Button::new("go-add-search")
+                            .small()
+                            .label(locale::text("Search"))
+                            .on_click(cx.listener(|this, _, window, cx| this.search(window, cx))),
+                    ),
+            )
+            .when_some(self.note.clone(), |d, (text, refused)| {
+                d.child(
                     div()
-                        .flex()
-                        .flex_row()
-                        .gap_2()
-                        .child(
-                            div().flex_1().debug_selector(|| "go-add-query".to_owned()).child(Input::new(&self.query)),
-                        )
-                        .child(
-                            Button::new("go-add-search")
-                                .small()
-                                .label(locale::text("Search"))
-                                .on_click(cx.listener(|this, _, window, cx| this.search(window, cx))),
-                        ),
+                        .id("go-add-note")
+                        .debug_selector(|| "go-add-note".to_owned())
+                        .text_size(metrics::fs_small())
+                        .text_color(if refused { p.warning } else { p.danger })
+                        .child(text),
                 )
-                .when_some(self.note.clone(), |d, (text, refused)| {
-                    d.child(
-                        div()
-                            .id("go-add-note")
-                            .debug_selector(|| "go-add-note".to_owned())
-                            .text_size(metrics::fs_small())
-                            .text_color(if refused { p.warning } else { p.danger })
-                            .child(text),
-                    )
-                })
-                .when_some(status, |d, text| d.child(dialog_hint(text.to_string(), cx)))
-                .when(!self.hits.is_empty(), |d| {
-                    d.child(
-                        div()
-                            .id("go-add-results")
-                            .max_h(px(200.))
-                            .overflow_y_scroll()
-                            .border_1()
-                            .border_color(p.border)
-                            .rounded(metrics::control_radius())
-                            .p_1()
-                            .children(rows),
-                    )
-                })
-                .child(div().flex().flex_row().items_center().gap_2().child(label("Version")).child(
-                    div().flex_1().child(Select::new(&self.versions).placeholder(locale::text("Choose a version"))),
-                ))
-                .child(div().flex().flex_row().items_center().gap_2().child(label("Add to")).child(
+            })
+            .when_some(status, |d, text| d.child(dialog_hint(text.to_string(), cx)))
+            .when(!self.hits.is_empty(), |d| {
+                d.child(
+                    div()
+                        .id("go-add-results")
+                        .max_h(px(200.))
+                        .overflow_y_scroll()
+                        .border_1()
+                        .border_color(p.border)
+                        .rounded(metrics::control_radius())
+                        .p_1()
+                        .children(rows),
+                )
+            })
+            .child(div().flex().flex_row().items_center().gap_2().child(label("Version")).child(div().flex_1().child(
+                Select::new(&self.versions).placeholder(locale::text(
+                    if self.chosen.is_some() && self.target_choice(cx).is_none() {
+                        "Choose a go.mod first"
+                    } else {
+                        "Choose a version"
+                    },
+                )),
+            )))
+            .child(
+                div().flex().flex_row().items_center().gap_2().child(label("Add to")).child(
                     div().flex_1().child(Select::new(&self.target).placeholder(locale::text("Choose a go.mod"))),
-                ))
-                .child(preview);
+                ),
+            )
+            .child(preview);
         let buttons = vec![
             Button::new("go-add-cancel")
                 .small()
@@ -519,28 +595,19 @@ fn manifest_files(root: &Path, mods: &[PathBuf]) -> Vec<PathBuf> {
     files
 }
 
-/// Opens the dialog. `from` is the file the command was called on: its `go.mod`, else the one above the active file.
+/// Opens the dialog. `from` is the file the command was called on: when it is a `go.mod` it is the target, else the
+/// `go.mod` above the active file is. The other `go.mod` files of the project are looked for in the background.
 pub fn open(ws: &mut Workspace, from: Option<PathBuf>, window: &mut Window, cx: &mut Context<Workspace>) {
     let Some(root) = ws.project().map(|p| p.root.clone()) else { return };
-    let targets = go_mods(&root);
-    if targets.is_empty() {
-        return ws.notify(Level::Info, locale::text("There is no go.mod in the project.").to_string(), cx);
-    }
-    let above =
-        |path: &Path| path.ancestors().skip(1).find_map(|a| targets.iter().position(|t| *t == a.join("go.mod")));
+    let called_on = from.filter(|p| p.file_name().is_some_and(|n| n == "go.mod"));
     let active = ws.active_editor(cx).map(|v| v.read(cx).path.clone());
-    let at = from
-        .as_deref()
-        .filter(|p| p.file_name().is_some_and(|n| n == "go.mod"))
-        .and_then(above)
-        .or_else(|| active.as_deref().and_then(above))
-        .or_else(|| (targets.len() == 1).then_some(0));
     let backend = ws.backend().clone();
-    let dialog = cx.new(|cx| GoAddDialog::new(backend, root, targets, at, window, cx));
+    let dialog = cx.new(|cx| GoAddDialog::new(backend, root, called_on, active, window, cx));
+    dialog.update(cx, |d, cx| d.scan(window, cx));
     cx.subscribe_in(&dialog, window, |ws, _, event: &GoAddEvent, window, cx| {
         ws.close_dialog(window, cx);
-        if let GoAddEvent::Add { go_mod, module, version } = event {
-            start(ws, go_mod.clone(), module.clone(), version.clone(), cx);
+        if let GoAddEvent::Add { go_mod, module, version, targets } = event {
+            start(ws, go_mod.clone(), module.clone(), version.clone(), targets, window.window_handle(), cx);
         }
     })
     .detach();
@@ -555,19 +622,28 @@ struct Add {
     go_mod: PathBuf,
     module: String,
     version: String,
+    window: AnyWindowHandle,
 }
 
-fn start(ws: &mut Workspace, go_mod: PathBuf, module: String, version: String, cx: &mut Context<Workspace>) {
+fn start(
+    ws: &mut Workspace,
+    go_mod: PathBuf,
+    module: String,
+    version: String,
+    targets: &[PathBuf],
+    window: AnyWindowHandle,
+    cx: &mut Context<Workspace>,
+) {
     let (Some(root), Some(config)) =
         (ws.project().map(|p| p.root.clone()), golang::get_command(&go_mod, &module, &version))
     else {
         return;
     };
-    let mut files = manifest_files(&root, &go_mods(&root));
+    let mut files = manifest_files(&root, targets);
     if !files.contains(&go_mod) {
         files.extend([go_mod.clone(), go_mod.with_file_name("go.sum")]);
     }
-    let add = Add { config, root, files, go_mod, module, version };
+    let add = Add { config, root, files, go_mod, module, version, window };
     // The files are read once the editors have written their changes: what the run did is measured against them.
     let editors = ws.editors().clone();
     if editors.read(cx).to_save(cx).is_empty() {
@@ -591,7 +667,14 @@ fn run(ws: &mut Workspace, add: Add, cx: &mut Context<Workspace>) {
     ws.run_config_then(
         config,
         move |_, exit, cx| {
-            weak.update(cx, |ws, cx| finished(ws, add, before, exit, cx)).ok();
+            // After the update that ended the run: the question needs the window.
+            cx.defer(move |cx| {
+                add.window
+                    .update(cx, |_, window, cx| {
+                        weak.update(cx, |ws, cx| finished(ws, add, before, exit, window, cx)).ok();
+                    })
+                    .ok();
+            });
         },
         cx,
     );
@@ -602,23 +685,52 @@ fn finished(
     add: Add,
     before: Manifests,
     exit: Option<crate::run::Exit>,
+    window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
+    // The module may be in go.mod already and only be missing from the cache: no manifest tells the views.
+    ws.tree().update(cx, |t, cx| t.go_modules_changed(cx));
     let after = snapshot(add.files.clone());
     let what = format!("{}@{}", add.module, add.version);
     if !exit.is_some_and(|e| e.code == Some(0) && !e.stopped) {
         let why = if exit.is_some_and(|e| e.stopped) { "was stopped" } else { "failed" };
-        let text = match restore(&before, &after) {
-            Ok(files) if files.is_empty() => format!("go get {what} {why}; no file was changed."),
-            Ok(files) => {
-                let names: Vec<_> = files.iter().map(|f| shown(&add.root, f)).collect();
-                format!("go get {what} {why}; restored {}.", names.join(", "))
-            }
-            Err(e) => {
-                return ws.notify(Level::Error, format!("go get {what} {why}; cannot restore the files: {e}"), cx);
-            }
+        let left = changed(&before, &after);
+        if left.is_empty() {
+            return ws.notify(Level::Warning, format!("go get {what} {why}; no file was changed."), cx);
+        }
+        let names: Vec<_> = left.iter().map(|f| shown(&add.root, f)).collect();
+        let body = format!(
+            "go get {what} {why}.\n{}\n{}",
+            locale::text(
+                "It left these files changed. Restore puts back what they held before the run, unless a file was edited since."
+            ),
+            names.join("\n")
+        );
+        let this = cx.entity();
+        let root = add.root;
+        let prompt = Prompt {
+            title: "Add Go Module".into(),
+            body,
+            input: None,
+            choices: vec![
+                Choice::new("Restore", move |_, _, cx| {
+                    let text = match restore(&before, &after) {
+                        Ok(files) if files.is_empty() => {
+                            (Level::Warning, "Nothing was restored: the files were edited since.".to_owned())
+                        }
+                        Ok(files) => {
+                            let names: Vec<_> = files.iter().map(|f| shown(&root, f)).collect();
+                            (Level::Info, format!("Restored {}.", names.join(", ")))
+                        }
+                        Err(e) => (Level::Error, format!("Cannot restore the files: {e}")),
+                    };
+                    this.update(cx, |ws, cx| ws.notify(text.0, text.1, cx));
+                })
+                .primary(),
+                Choice::new("Keep", |_, _, _| {}),
+            ],
         };
-        return ws.notify(Level::Warning, text, cx);
+        return ws.overlay().update(cx, |o, cx| o.ask(prompt, window, cx));
     }
     let found = compare(&before, &after, &add.root, &add.go_mod, &add.module, &add.version);
     let file = shown(&add.root, &add.go_mod);

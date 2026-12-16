@@ -128,7 +128,7 @@ pub fn directive_value(text: &str, name: &str) -> Option<String> {
 pub struct Comparison {
     /// `target` requires `module` at `version` now.
     pub added: bool,
-    /// Everything besides the module itself and its `go.sum`: requirements that moved, a changed `go` or
+    /// Everything besides the module itself and its `go.sum`: requirements that moved or came with it, a changed `go` or
     /// `toolchain` line, a sibling `go.mod` or a `go.work` that changed.
     pub unexpected: Vec<String>,
 }
@@ -160,6 +160,9 @@ pub fn compare(
                     None => out.unexpected.push(format!("{m} {v} removed")),
                 }
             }
+            for (m, v) in now.iter().filter(|(m, _)| *m != module && !was.contains_key(*m)) {
+                out.unexpected.push(format!("{m} {v} added"));
+            }
             for line in ["go", "toolchain"] {
                 let (a, b) = (directive_value(&old, line), directive_value(&new, line));
                 if a != b {
@@ -181,6 +184,11 @@ pub fn compare(
         }
     }
     out
+}
+
+/// The manifests whose text differs between `before` and `after`.
+pub fn changed(before: &Manifests, after: &Manifests) -> Vec<PathBuf> {
+    before.iter().filter(|(path, old)| after.get(*path) != Some(*old)).map(|(path, _)| path.clone()).collect()
 }
 
 /// Puts back the manifests that `after` shows changed from `before`, unless one was edited since: the files that
@@ -331,6 +339,20 @@ mod tests {
             (found.added, found.unexpected),
             (false, vec!["example.com/lib is at v1.3.0, not v1.1.0".to_owned()])
         );
+    }
+
+    #[test]
+    fn a_requirement_that_came_with_the_module_is_reported_and_changed_files_are_listed() {
+        let before = manifests(&[("/w/go.mod", "module a\n"), ("/w/go.sum", ""), ("/w/b/go.mod", "module b\n")]);
+        let mut after = before.clone();
+        after.insert(
+            "/w/go.mod".into(),
+            Some("module a\n\nrequire (\n\texample.com/lib v1.1.0\n\texample.com/new v1.0.0\n)\n".into()),
+        );
+        let found = compare(&before, &after, Path::new("/w"), Path::new("/w/go.mod"), "example.com/lib", "v1.1.0");
+        assert_eq!((found.added, found.unexpected), (true, vec!["example.com/new v1.0.0 added".to_owned()]));
+        assert_eq!(changed(&before, &after), [PathBuf::from("/w/go.mod")]);
+        assert!(changed(&before, &before).is_empty());
     }
 
     #[test]
