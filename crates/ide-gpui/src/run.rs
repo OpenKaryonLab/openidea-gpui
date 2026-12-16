@@ -1186,7 +1186,8 @@ impl Run {
             cx.notify();
             return job.fail(self, RESTRICTED.into(), cx);
         }
-        if let Err(why) = self.supported(&config, job.debug, 0) {
+        let checked = crate::targets::with_project_jdk(config.clone(), &self.backend.host, &self.backend.window);
+        if let Err(why) = self.supported(&checked, job.debug, 0) {
             self.tell(why.clone(), cx);
             return job.fail(self, why, cx);
         }
@@ -1221,6 +1222,9 @@ impl Run {
         let has_sh = || runtypes::finds_sh(config, &root);
         if let Some(why) = runtypes::unavailable(config, debug, cfg!(windows), has_sh) {
             return Err(why.to_owned());
+        }
+        if let Some(why) = runtypes::kotlin_unavailable(config, &root) {
+            return Err(why);
         }
         if config.kind == "compound" {
             for id in &config.extras.compound {
@@ -1276,7 +1280,18 @@ impl Run {
             "command" if target.trim().is_empty() => Err("No command".to_owned()),
             "command" => {
                 let line = if config.kind == "cc" { runtypes::cc_step(&config.extras.params, &target) } else { target };
-                Ok(step_config(&config, &line, &line, Vec::new(), config.cwd.clone()))
+                let mut step = step_config(&config, &line, &line, Vec::new(), config.cwd.clone());
+                if config.kind == "kotlin-file" {
+                    // kotlinc needs the configuration's PATH and the JAVA_HOME of the project JDK, here.
+                    let local =
+                        crate::targets::with_project_jdk(config.clone(), &self.backend.host, &self.backend.window);
+                    step.env = if local.extras.target.as_deref().is_none_or(str::is_empty) {
+                        local.env
+                    } else {
+                        config.env.clone()
+                    };
+                }
+                Ok(step)
             }
             kind @ ("maven" | "gradle") => {
                 let dir = task.project_dir.as_deref().filter(|d| !d.is_empty()).map(|d| root.join(d));
@@ -2621,7 +2636,7 @@ pub fn config_icon(kind: &str, is_test: bool) -> &'static str {
         "dart" => "file-dart",
         "elixir" => "file-elixir",
         "scala-cli" | "sbt" => "file-scala",
-        "kotlinc" => "file-kotlin",
+        "kotlinc" | "kotlin-file" => "file-kotlin",
         "kotlin" => "file-kotlin-script",
         "zig" | "zig-application" => "file-zig",
         "native" => "file-binary",

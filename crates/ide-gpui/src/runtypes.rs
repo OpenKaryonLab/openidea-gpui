@@ -1442,15 +1442,19 @@ pub fn android_display(q: &Params) -> String {
     )
 }
 
-/// The binary a C/C++ Single File configuration compiles `file` into, in the run cache (web: `compiled`).
-pub fn cc_output(file: &str) -> String {
+/// A file of the run cache named after `file` and its path's hash, so equal names in two folders do not meet.
+fn compiled(file: &str, ext: &str) -> String {
     use std::hash::{Hash as _, Hasher as _};
     let stem = std::path::Path::new(file).file_stem().map_or("main".into(), |s| s.to_string_lossy());
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     file.hash(&mut hasher);
-    let ext = if cfg!(windows) { ".exe" } else { "" };
     let name = format!("{stem}-{:08x}{ext}", hasher.finish() as u32);
     ide_sdk::locate::compile_dir().join(name).to_string_lossy().into_owned()
+}
+
+/// The binary a C/C++ Single File configuration compiles `file` into, in the run cache (web: `compiled`).
+pub fn cc_output(file: &str) -> String {
+    compiled(file, if cfg!(windows) { ".exe" } else { "" })
 }
 
 /// The shell line that compiles a C/C++ Single File configuration: its before launch step.
@@ -1458,27 +1462,131 @@ pub fn cc_build_line(q: &Params) -> String {
     cc_line(q, cfg!(windows))
 }
 
+/// A word of a compile line: its text, and whether it is quoted strictly (a path, which may hold any character) or
+/// as the C/C++ configurations always did (the compiler and the flags, where `~` and `*` are the shell's to expand).
+type Word = (String, bool);
+
 /// `sh` runs the line, or `cmd` on Windows, whose `mkdir` has no `-p` and fails on a folder that exists.
 fn cc_line(q: &Params, windows: bool) -> String {
+    compile_line(&cc_words(q), windows, false)
+}
+
+fn cc_words(q: &Params) -> Vec<Word> {
     let file = p(q, "file").trim();
     let compiler = match p(q, "compiler").trim() {
         "" if file.ends_with(".c") => "cc",
         "" => "c++",
         compiler => compiler,
     };
-    let dir = ide_sdk::locate::compile_dir().to_string_lossy().into_owned();
-    let words = [
-        vec![compiler.to_owned(), "-g".to_owned()],
-        words(q, "flags"),
-        vec!["-o".to_owned(), cc_output(file), file.to_owned()],
+    let lax = |w: String| (w, false);
+    let strict = |w: String| (w, true);
+    [
+        vec![lax(compiler.to_owned()), lax("-g".to_owned())],
+        words(q, "flags").into_iter().map(lax).collect(),
+        vec![lax("-o".to_owned()), strict(cc_output(file)), strict(file.to_owned())],
     ]
-    .concat();
+    .concat()
+}
+
+/// `words` as the line that creates the run cache folder and then runs them, for `sh` or for `cmd`. `legacy` quotes
+/// every word as the first versions did, to recognise a step saved then.
+fn compile_line(words: &[Word], windows: bool, legacy: bool) -> String {
+    let dir = ide_sdk::locate::compile_dir().to_string_lossy().into_owned();
     if windows {
         let (compiler, args) = words.split_first().expect("the compiler");
-        let words: Vec<String> = std::iter::once(cmd_path(compiler)).chain(args.iter().map(|w| cmd_arg(w))).collect();
+        let words: Vec<String> = std::iter::once(cmd_path(&compiler.0))
+            .chain(args.iter().map(|(w, strict)| cmd_word(w, *strict && !legacy)))
+            .collect();
         return format!("(if not exist {0} mkdir {0}) && {1}", cmd_path(&dir), words.join(" "));
     }
-    format!("mkdir -p {} && {}", join_args(&[dir]), join_args(&words))
+    let line: Vec<String> = words.iter().map(|(w, strict)| sh_arg(w, *strict && !legacy)).collect();
+    format!("mkdir -p {} && {}", sh_arg(&dir, !legacy), line.join(" "))
+}
+
+/// A word of an `sh` line: `strict` quotes whatever the shell reads as its own (a leading `~/` stays); else it is
+/// quoted only where a blank or a quote needs it.
+fn sh_arg(word: &str, strict: bool) -> String {
+    if !strict {
+        return join_args(&[word.to_owned()]);
+    }
+    let (home, rest) = word.strip_prefix("~/").map_or(("", word), |rest| ("~/", rest));
+    let plain = !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphanumeric() || "_-./:=+,@%".contains(c));
+    if plain { word.to_owned() } else { format!("{home}{}", sh_quote(rest)) }
+}
+
+/// The compile steps a configuration of type `id` with `q` had under any earlier quoting, for either shell.
+fn step_lines(id: &str, q: &Params) -> Vec<String> {
+    let words = match id {
+        "cc" => cc_words(q),
+        "kotlin-file" => kotlin_words(q).unwrap_or_default(),
+        _ => return Vec::new(),
+    };
+    if words.is_empty() {
+        return Vec::new();
+    }
+    [(false, false), (true, false), (false, true), (true, true)]
+        .map(|(windows, legacy)| compile_line(&words, windows, legacy))
+        .to_vec()
+}
+
+/// The jar a Kotlin File configuration compiles the `.kt` file `file` into, in the run cache.
+fn kotlin_jar(file: &str) -> String {
+    compiled(file, ".jar")
+}
+
+fn kotlin_compiler(q: &Params) -> &str {
+    Some(p(q, "compiler").trim()).filter(|c| !c.is_empty()).unwrap_or("kotlinc")
+}
+
+fn kotlin_words(q: &Params) -> Option<Vec<Word>> {
+    let file = p(q, "file").trim();
+    let words = [kotlin_compiler(q), file, "-include-runtime", "-d", &kotlin_jar(file)];
+    (!file.ends_with(".kts")).then(|| words.map(|w| (w.to_owned(), true)).to_vec())
+}
+
+/// The compile step of a Kotlin File configuration: none for a `.kts` script, which `kotlinc -script` runs.
+fn kotlin_line(q: &Params, windows: bool) -> Option<String> {
+    kotlin_words(q).map(|words| compile_line(&words, windows, false))
+}
+
+/// The before launch step of a configuration of type `id` with `q`, as `windows` runs it.
+fn build_step(id: &str, q: &Params, windows: bool) -> Option<String> {
+    match id {
+        "cc" => Some(cc_line(q, windows)),
+        "kotlin-file" => kotlin_line(q, windows),
+        _ => None,
+    }
+}
+
+/// Why a Kotlin File run of `config` cannot start: a Gradle build script, a `.kt` file on another run target, or a
+/// compiler on no path the run searches (a path to it that exists counts). `root` is the project folder.
+pub fn kotlin_unavailable(config: &RunConfig, root: &std::path::Path) -> Option<String> {
+    if config.kind != "kotlin-file" {
+        return None;
+    }
+    let file = p(&config.extras.params, "file").trim();
+    if [file].into_iter().chain(config.args.iter().map(String::as_str)).any(|a| a.ends_with(".gradle.kts")) {
+        return Some("A Gradle build script is not run as a Kotlin script: run its tasks with Gradle.".into());
+    }
+    if config.extras.target.as_deref().is_some_and(|t| !t.is_empty()) {
+        let why = "A .kt file is compiled on this machine and cannot run on another run target: choose Local.";
+        return file.ends_with(".kt").then(|| why.into());
+    }
+    let compiler = kotlin_compiler(&config.extras.params);
+    let dir = config.cwd.as_deref().map_or_else(|| root.to_path_buf(), |d| root.join(d));
+    let found = if compiler.contains(['/', '\\']) {
+        dir.join(compiler).is_file()
+    } else {
+        ide_core::process::find_executable(compiler, &ide_run::wrap::search_path_in(config, &dir)).is_some()
+    };
+    let install =
+        if cfg!(windows) { "`scoop install kotlin`" } else { "`brew install kotlin` or `sdk install kotlin`" };
+    (!found).then(|| {
+        format!(
+            "Kotlin File needs the Kotlin compiler: '{compiler}' was not found. Install it (for example {install}) \
+             or set Kotlin compiler in the run configuration."
+        )
+    })
 }
 
 /// The compile step a C/C++ Single File configuration runs for its saved `target`. On Windows a step saved before
@@ -1488,7 +1596,12 @@ pub fn cc_step(q: &Params, target: &str) -> String {
 }
 
 fn cc_step_for(q: &Params, target: &str, windows: bool) -> String {
-    if windows && target == cc_line(q, false) { cc_line(q, true) } else { target.to_owned() }
+    let saved_for_sh = |legacy| compile_line(&cc_words(q), false, legacy);
+    if windows && (target == saved_for_sh(false) || target == saved_for_sh(true)) {
+        cc_line(q, true)
+    } else {
+        target.to_owned()
+    }
 }
 
 /// A path as cmd reads a command name or a builtin's argument: quoted when it has a blank or a character of cmd's own.
@@ -1502,7 +1615,14 @@ fn cmd_path(w: &str) -> String {
 /// quote and at the end of the word doubled), then with cmd's own characters escaped, so that cmd hands it on as it
 /// is and no `&`, `|` or `>` in it starts another command.
 fn cmd_arg(w: &str) -> String {
-    let quoted = if !w.is_empty() && !w.contains(|c: char| c.is_whitespace() || c == '"') {
+    cmd_word(w, true)
+}
+
+/// [`cmd_arg`]; `strict` also quotes a word with a character of cmd's own and no blank: a batch file (`kotlinc.bat`)
+/// reads its arguments again.
+fn cmd_word(w: &str, strict: bool) -> String {
+    let special = |c: char| c.is_whitespace() || (if strict { "\"&|<>^()%!,;" } else { "\"" }).contains(c);
+    let quoted = if !w.is_empty() && !w.contains(special) {
         w.to_owned()
     } else {
         let mut out = String::from('"');
@@ -1542,6 +1662,32 @@ static CC: Type = Type {
         f("programArgs", "Program arguments"),
     ],
     line: |q| line(cc_output(p(q, "file").trim()), words(q, "programArgs")),
+    // Only the IDE makes these, always with their params.
+    from: |_| None,
+};
+
+static KOTLIN_FILE: Type = Type {
+    id: "kotlin-file",
+    label: "Kotlin File",
+    owns_cwd: false,
+    defaults: &[],
+    fields: &[
+        req("file", "Source file"),
+        Field { visible: |q| p(q, "file").trim().ends_with(".kt"), ..req("mainClass", "Main class") },
+        f("compiler", "Kotlin compiler"),
+        f("programArgs", "Program arguments"),
+    ],
+    line: |q| {
+        let file = p(q, "file").trim();
+        let args = words(q, "programArgs");
+        if file.ends_with(".kts") {
+            let separator = if args.is_empty() { vec![] } else { vec!["--".to_owned()] };
+            let head = vec!["-script".to_owned(), file.to_owned()];
+            return line(kotlin_compiler(q), [head, separator, args].concat());
+        }
+        let head = vec!["-cp".to_owned(), kotlin_jar(file), p(q, "mainClass").trim().to_owned()];
+        line("java", [head, args].concat())
+    },
     // Only the IDE makes these, always with their params.
     from: |_| None,
 };
@@ -1690,7 +1836,7 @@ static XCODE: Type = Type {
     },
 };
 
-pub static TYPES: [&Type; 25 + cfg!(target_os = "macos") as usize] = [
+pub static TYPES: [&Type; 26 + cfg!(target_os = "macos") as usize] = [
     #[cfg(target_os = "macos")]
     &XCODE,
     &SHELL,
@@ -1712,6 +1858,7 @@ pub static TYPES: [&Type; 25 + cfg!(target_os = "macos") as usize] = [
     &ANDROID,
     &FLUTTER,
     &CC,
+    &KOTLIN_FILE,
     &CMAKE_APPLICATION,
     &MESON_APPLICATION,
     &MAKE,
@@ -1760,16 +1907,15 @@ impl Type {
     /// `config` with `params` and the command line they produce.
     pub fn apply(&self, mut config: RunConfig, params: Params) -> RunConfig {
         let line = (self.line)(&params);
-        if self.id == "cc" {
-            // The compile step follows the file, compiler and flags.
-            let old = cc_build_line(&config.extras.params);
-            // A Windows configuration saved before its line was cmd's has the `sh` one.
-            let saved = cc_line(&config.extras.params, false);
+        if matches!(self.id, "cc" | "kotlin-file") {
+            // The compile step follows the file, compiler and flags; one saved with older quoting, or as the `sh`
+            // line on Windows, goes too.
+            let old = step_lines(self.id, &config.extras.params);
             let steps = &mut config.extras.before_launch;
-            steps.retain(|t| !(t.kind == "command" && (t.target == old || t.target == saved)));
-            let build =
-                ide_run::BeforeLaunchTask { kind: "command".into(), target: cc_build_line(&params), project_dir: None };
-            steps.insert(0, build);
+            steps.retain(|t| !(t.kind == "command" && old.contains(&t.target)));
+            if let Some(target) = build_step(self.id, &params, cfg!(windows)) {
+                steps.insert(0, ide_run::BeforeLaunchTask { kind: "command".into(), target, project_dir: None });
+            }
         }
         let new_main = (self.id == "application").then(|| main_class(&line.args).cloned());
         if let Some(main) = new_main {
@@ -1964,6 +2110,129 @@ mod tests {
         assert_eq!(cc.extras.before_launch.len(), 1, "the compile step was replaced");
         assert!(cc.extras.before_launch[0].target.contains("-O2"));
         assert_eq!(CC.apply(saved, faster).extras.before_launch, cc.extras.before_launch, "a step saved as sh's");
+    }
+
+    #[test]
+    fn a_kotlin_file_compiles_a_kt_and_runs_a_kts_with_its_arguments() {
+        let q = |file: &str, args: &str| -> Params {
+            [("file", file), ("mainClass", "app.HelloKt"), ("compiler", "kc"), ("programArgs", args)]
+                .iter()
+                .map(|(k, v)| ((*k).into(), (*v).into()))
+                .collect()
+        };
+        let kt = KOTLIN_FILE.apply(config("kotlin-file", "", &[]), q("/p q/Hello.kt", "a 'b c'"));
+        let jar = kotlin_jar("/p q/Hello.kt");
+        assert_eq!(
+            (kt.command.as_str(), kt.args.clone()),
+            ("java", vec!["-cp".into(), jar.clone(), "app.HelloKt".into(), "a".into(), "b c".into()])
+        );
+        assert!(jar.ends_with(".jar") && jar.contains("Hello-"));
+        let step = &kt.extras.before_launch[0].target;
+        assert!(step.ends_with(&format!("kc '/p q/Hello.kt' -include-runtime -d {jar}")) || cfg!(windows), "{step}");
+
+        let kts = KOTLIN_FILE.apply(kt, q("/p q/run.kts", "a 'b c'"));
+        assert_eq!(
+            (kts.command.as_str(), kts.args.as_slice()),
+            ("kc", &["-script", "/p q/run.kts", "--", "a", "b c"].map(String::from)[..])
+        );
+        assert!(kts.extras.before_launch.is_empty(), "the compile step of the .kt file is gone");
+        let bare = KOTLIN_FILE.apply(kts, q("/p/run.kts", ""));
+        assert_eq!(bare.args, ["-script", "/p/run.kts"]);
+    }
+
+    #[test]
+    fn a_missing_kotlin_compiler_is_reported_with_what_to_do() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = config("kotlin-file", "", &[]);
+        c.env.insert("PATH".into(), dir.path().to_string_lossy().into_owned());
+        c.extras.params = [("file".to_owned(), "/p/a.kts".to_owned())].into();
+        let why = kotlin_unavailable(&c, dir.path()).unwrap();
+        assert!(
+            why.contains("'kotlinc' was not found") && why.contains("Kotlin compiler in the run configuration"),
+            "{why}"
+        );
+        let tool = dir.path().join(if cfg!(windows) { "kotlinc.exe" } else { "kotlinc" });
+        std::fs::write(&tool, "").unwrap();
+        assert_eq!(kotlin_unavailable(&c, dir.path()), None);
+        std::fs::remove_file(&tool).unwrap();
+        c.extras.params.insert("compiler".into(), tool.to_string_lossy().into_owned());
+        assert!(kotlin_unavailable(&c, dir.path()).is_some());
+        std::fs::write(&tool, "").unwrap();
+        assert_eq!(kotlin_unavailable(&c, dir.path()), None);
+    }
+
+    #[test]
+    fn kotlin_files_that_cannot_run_say_why() {
+        let mut c = config("kotlin-file", "", &[]);
+        c.extras.params = [("file".to_owned(), "/p/build.gradle.kts".to_owned())].into();
+        let why = kotlin_unavailable(&c, "/p".as_ref()).unwrap();
+        assert!(why.contains("Gradle build script"), "{why}");
+        c.extras.params = [("file".to_owned(), "/p/a.kts".to_owned())].into();
+        c.args = vec!["-script".into(), "/p/settings.gradle.kts".into()];
+        assert!(kotlin_unavailable(&c, "/p".as_ref()).is_some());
+        c.args.clear();
+
+        c.extras.target = Some("ssh".into());
+        assert_eq!(kotlin_unavailable(&c, "/p".as_ref()), None, "a script runs on another target");
+        c.extras.params.insert("file".into(), "/p/a.kt".into());
+        assert!(kotlin_unavailable(&c, "/p".as_ref()).unwrap().contains("another run target"));
+        c.extras.target = Some(String::new());
+        c.env.insert("PATH".into(), String::new());
+        assert!(
+            kotlin_unavailable(&c, "/p".as_ref()).unwrap().contains("'kotlinc' was not found"),
+            "Some(\"\") is local"
+        );
+        assert!(KOTLIN_FILE.fields.iter().any(|f| f.key == "mainClass" && f.required));
+    }
+
+    #[test]
+    fn compile_steps_quote_what_the_shell_and_cmd_read_as_their_own() {
+        for file in ["/p/R&D/Hello.kt", "/p/Foo(1)/a;b.kt", "/p/it's #1/a b.kt"] {
+            let q: Params = [("file", file), ("mainClass", "A"), ("compiler", "kc")]
+                .iter()
+                .map(|(k, v)| ((*k).into(), (*v).into()))
+                .collect();
+            let line = kotlin_line(&q, false).unwrap();
+            assert!(line.contains(&format!(" kc {} -include-runtime", sh_quote(file))), "{line}");
+            let win = kotlin_line(&q, true).unwrap();
+            assert!(win.contains("^\"") && !win.contains(&format!(" {file} ")), "{win}");
+        }
+        assert_eq!(sh_arg("-O2", true), "-O2");
+        assert_eq!(sh_arg("~/bin/kotlinc", true), "~/bin/kotlinc");
+        assert!(cmd_arg("R&D").starts_with("^\""));
+    }
+
+    #[test]
+    fn c_compiler_and_flags_keep_their_shell_expansion() {
+        let q: Params = [("file", "/p/R&D/a.c"), ("compiler", "~/bin/gcc"), ("flags", "-I ~/include src/*.c")]
+            .iter()
+            .map(|(k, v)| ((*k).into(), (*v).into()))
+            .collect();
+        let line = cc_line(&q, false);
+        assert!(line.contains(" && ~/bin/gcc -g -I ~/include src/*.c -o "), "{line}");
+        assert!(line.ends_with(" '/p/R&D/a.c'"), "{line}");
+    }
+
+    #[test]
+    fn an_older_compile_step_is_replaced_and_a_users_own_step_stays() {
+        for file in ["/p q/hello.c", r"C:\my src\hello.c"] {
+            let q: Params =
+                [("file", file), ("compiler", "gcc")].iter().map(|(k, v)| ((*k).into(), (*v).into())).collect();
+            let old = compile_line(&cc_words(&q), false, true);
+            assert!(old.starts_with("mkdir -p "));
+            assert_eq!(cc_step_for(&q, &old, true), cc_line(&q, true), "{old}");
+            let mut cc = CC.apply(config("cc", "", &[]), q.clone());
+            let own =
+                ide_run::BeforeLaunchTask { kind: "command".into(), target: format!("echo {old}"), project_dir: None };
+            cc.extras.before_launch = vec![
+                own.clone(),
+                ide_run::BeforeLaunchTask { kind: "command".into(), target: old.clone(), project_dir: None },
+            ];
+            let cc = CC.apply(cc, q);
+            assert_eq!(cc.extras.before_launch.len(), 2, "{:?}", cc.extras.before_launch);
+            assert_eq!(cc.extras.before_launch[1].target, own.target);
+            assert_ne!(cc.extras.before_launch[0].target, old);
+        }
     }
 
     #[test]

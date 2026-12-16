@@ -78,7 +78,7 @@ pub(super) fn project_configs(
 
 /// A project's detected configurations (minus removed ones and unlinked Maven projects), then
 /// its saved ones; toolchains from Languages & Frameworks applied. Build-tool choices stay as saved:
-/// derived defaults must not be written back as explicit environment.
+/// derived defaults must not be written back as explicit environment. A Kotlin File gets its JDK at launch.
 fn detected_and_saved(
     root: &std::path::Path,
     settings: &ide_core::settings::Settings,
@@ -104,7 +104,7 @@ fn detected_and_saved(
         .filter(|d| linked_config(root, gradle.as_deref(), &excluded_poms, d))
         .collect();
     all.extend(saved);
-    for config in all.iter_mut().filter(|c| !matches!(c.kind.as_str(), "gradle" | "maven")) {
+    for config in all.iter_mut().filter(|c| !matches!(c.kind.as_str(), "gradle" | "maven" | "kotlin-file")) {
         ide_sdk::apply::apply_to_run_configs(std::slice::from_mut(config), root, settings);
     }
     all
@@ -260,6 +260,15 @@ fn settings_only(
         }
         None => (project.root.clone(), project.settings.effective()),
     })
+}
+
+/// `config` with the toolchain its project's settings choose (a workspace member's own), as a local start gets it.
+pub fn with_project_settings(host: &Host, window: &str, mut config: RunConfig) -> IdeResult<RunConfig> {
+    let project = host.project(window)?;
+    let (root, settings, fallback) = settings_for(host, &project, &mut config)?;
+    let slot = std::slice::from_mut(&mut config);
+    ide_sdk::apply::apply_to_run_configs_in(slot, &root, fallback.as_deref(), &settings);
+    Ok(config)
 }
 
 /// Temporary configurations as they are kept between sessions: without what settings derived.
@@ -499,7 +508,7 @@ async fn start_inner(
     // what makes the setting take effect without reopening the project.
     if config.kind == "maven" {
         ide_sdk::apply::prepare_maven_run(&mut config, root, &settings);
-    } else if matches!(config.kind.as_str(), "gradle" | "tomcat" | "junit") {
+    } else if matches!(config.kind.as_str(), "gradle" | "tomcat" | "junit" | "kotlin-file") {
         ide_sdk::apply::apply_to_run_configs_in(
             std::slice::from_mut(&mut config),
             root,
@@ -1054,6 +1063,34 @@ pub use commands::*;
 #[cfg(test)]
 mod ownership_tests {
     use super::*;
+
+    #[test]
+    fn a_saved_kotlin_file_configuration_is_listed_without_a_derived_jdk() {
+        let temp = tempfile::tempdir().unwrap();
+        let jdk = temp.path().join("jdk21");
+        std::fs::create_dir_all(jdk.join("bin")).unwrap();
+        std::fs::write(jdk.join("bin").join(if cfg!(windows) { "java.exe" } else { "java" }), "").unwrap();
+        std::fs::write(jdk.join("release"), "JAVA_VERSION=\"21.0.1\"\n").unwrap();
+        let mut settings = ide_core::settings::Settings::default();
+        settings.languages.java.jdk = jdk.to_string_lossy().into_owned();
+        let saved = RunConfig {
+            id: "context:file:A.kt:AKt".into(),
+            name: "A.kt".into(),
+            kind: "kotlin-file".into(),
+            command: "java".into(),
+            args: Vec::new(),
+            cwd: None,
+            env: Default::default(),
+            detected: false,
+            is_test: false,
+            debug_adapter: None,
+            allow_parallel: false,
+            extras: Default::default(),
+        };
+        let listed = detected_and_saved(temp.path(), &settings, &[saved], &[]);
+        let listed = listed.iter().find(|c| c.kind == "kotlin-file").unwrap();
+        assert_eq!((listed.command.as_str(), listed.env.contains_key("JAVA_HOME")), ("java", false));
+    }
 
     #[cfg(unix)]
     #[test]
