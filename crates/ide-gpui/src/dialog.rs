@@ -44,6 +44,7 @@ pub fn modal(
                 .id(SharedString::from(format!("{id}-card")))
                 .debug_selector(move || format!("{id}-card"))
                 .w(width)
+                .max_w(relative(0.9))
                 .max_h(relative(0.9))
                 .p_4()
                 .gap_3()

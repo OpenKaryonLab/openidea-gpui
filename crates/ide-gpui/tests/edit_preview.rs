@@ -67,3 +67,25 @@ fn escape_applies_nothing(cx: &mut TestAppContext) {
     assert!(rig.cx.debug_bounds("edit-preview").is_none());
     assert!(calls.borrow().is_empty());
 }
+
+#[gpui_kit::test]
+fn enter_on_the_focused_cancel_button_applies_nothing(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    open(&mut rig, &calls, false);
+    rig.cx.simulate_keystrokes("tab enter");
+    rig.cx.run_until_parked();
+    assert!(calls.borrow().is_empty(), "Enter on Cancel must not apply");
+}
+
+#[gpui_kit::test]
+fn a_click_on_a_row_selects_it_without_toggling(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    open(&mut rig, &calls, false);
+    let at = rig.cx.debug_bounds("edit-preview-row-0").unwrap().center();
+    rig.cx.simulate_click(at, gpui_kit::Modifiers::none());
+    rig.cx.simulate_keystrokes("enter");
+    rig.cx.run_until_parked();
+    assert_eq!(*calls.borrow(), vec![vec![2]]);
+}
