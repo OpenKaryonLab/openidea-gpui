@@ -260,7 +260,7 @@ fn env_files(root: &Path, config: &RunConfig) -> IdeResult<BTreeMap<String, Stri
         .map(|f| if Path::new(f).is_absolute() { PathBuf::from(f) } else { root.join(f) })
         .collect();
     let base = if extras.include_system_env { ide_run::system_env() } else { BTreeMap::new() };
-    ide_run::envfile::load(&paths, &base).map_err(|e| IdeError::not_found(format!("cannot read .env file: {e}")))
+    ide_run::envfile::load(&paths, &base).map_err(|e| IdeError::not_found(format!("cannot load environment file: {e}")))
 }
 
 /// On Linux the container writes files as the project folder's owner, unless the

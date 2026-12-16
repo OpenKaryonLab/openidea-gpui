@@ -3642,7 +3642,7 @@ impl ConfigForm {
         let x = b.map(|c| &c.extras);
         let env_files = text(
             x.map(|x| x.env_files.join(";")).unwrap_or_default(),
-            "Paths to .env files, separated by ;",
+            "Paths to .env, .yaml or .json files, separated by ;",
             window,
             cx,
         );
@@ -4211,6 +4211,8 @@ impl Render for ConfigForm {
         let danger = cx.theme().danger;
         let browse_row = |label: &'static str, state: &Entity<InputState>, field: Browse, cx: &mut Context<Self>| {
             let id = format!("cfg-browse-{field:?}");
+            let tip =
+                if field == Browse::EnvFiles { "Browse\u{2026} (.env, .yaml or .json)" } else { "Browse\u{2026}" };
             div()
                 .flex()
                 .flex_row()
@@ -4227,7 +4229,7 @@ impl Render for ConfigForm {
                         .rounded(metrics::control_radius())
                         .hover(|d| d.bg(p.toolbar_hover))
                         .child(icons::icon("folder", px(14.), cx))
-                        .tooltip(theme::tooltip("Browse\u{2026}"))
+                        .tooltip(theme::tooltip(tip))
                         .on_click(cx.listener(move |this, _, window, cx| this.browse(field, window, cx))),
                 )
         };
@@ -4381,7 +4383,7 @@ impl Render for ConfigForm {
             })
             .collect::<Vec<_>>();
         let cwd_row = browse_row("Working dir", &self.cwd, Browse::Cwd, cx);
-        let env_files_row = browse_row(".env files", &self.env_files, Browse::EnvFiles, cx);
+        let env_files_row = browse_row("Env files", &self.env_files, Browse::EnvFiles, cx);
         let stdin_row = browse_row("Redirect input", &self.stdin_file, Browse::Stdin, cx);
         let kinds = KINDS.iter().filter(|&&k| !self.template || k != "compound").map(|&k| {
             chip(format!("cfg-kind-{k}"), if k == "xcode" { "Xcode App" } else { k }, self.kind == k)

@@ -124,6 +124,8 @@ The debugger adds attach-only types such as **Remote JVM Debug**, **Go Remote**,
 
 Turn on **Modify options › Paths to ".env" files** to load one or more `.env` files (relative to the project root, separated by `;`). They support `KEY=value`, `export` prefixes, `#` comments, quoted values and `${VAR}` references. Variables set in the configuration override the ones from `.env` files.
 
+A file ending in `.yaml`, `.yml` or `.json` is read in that format, no longer as dotenv: it is read as a flat list of `KEY: value` pairs (strings, numbers and booleans) and nothing is evaluated or expanded: tags, anchors, nested values, empty values and `${VAR}` references are not supported, and an error names the file, line and key but not the value. Run and Debug load the files the same way, in order, with later files overriding earlier ones.
+
 With **Include system environment variables** on, the process also gets the IDE's environment and the variables of your login shell.
 
 ### direnv and Nix flakes

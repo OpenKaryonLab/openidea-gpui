@@ -243,6 +243,18 @@ fn nextjs_recipes() {
 }
 
 #[test]
+fn env_files_in_other_formats_are_not_imported_as_dotenv() {
+    let (_dir, r) = run(r#"{
+        "configurations": [
+            { "name": "Json", "type": "node", "request": "launch", "program": "a.js",
+              "envFile": "${workspaceFolder}/vars.json" }
+        ]
+    }"#);
+    assert!(get(&r, "Json").extras.env_files.is_empty());
+    assert_eq!(ignored(&r, "Json"), ["envFile"]);
+}
+
+#[test]
 fn node_runtimes_npm_scripts_and_terminal_commands() {
     let (_dir, r) = run(r#"{
         "configurations": [

@@ -2423,10 +2423,8 @@ impl Debugger {
         let task = self.backend.call_trusted(cx, move |host, w| async move {
             stop_and_wait(&host, &w, &stale).await?;
             let mut config = crate::python::with_project_interpreter(&host, &w, config).await;
-            let env_files: Vec<PathBuf> =
-                config.extras.env_files.iter().filter(|f| !f.trim().is_empty()).map(|f| root.join(f)).collect();
-            if !env_files.is_empty() {
-                let mut env = ops::run::run_env_files(env_files).await?;
+            if config.extras.env_files.iter().any(|f| !f.trim().is_empty()) {
+                let mut env = ops::run::run_env_files(&host, &w, config.clone()).await?;
                 env.extend(std::mem::take(&mut config.env));
                 config.env = env;
             }
