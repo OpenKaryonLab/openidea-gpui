@@ -56,21 +56,58 @@ fn compact_batch_path(cmd: &mut Command) {
     };
     let Some(path) = path.filter(|p| p.encode_wide().count() > CMD_ENV_LIMIT) else { return };
 
-    // The IDE includes possible locations of as-yet uninstalled tools. Prune paths that are
-    // missing now, keeping search precedence and leaving UNC and relative paths alone.
-    let dirs = std::env::split_paths(&path).filter(|dir| {
-        let local = dir.is_absolute()
+    // Only folders on a local disk are judged; UNC and relative paths stay.
+    let local = |dir: &Path| {
+        dir.is_absolute()
             && matches!(dir.components().next(), Some(Component::Prefix(p))
-                if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)));
-        !local
-            || !std::fs::symlink_metadata(dir)
+                if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+    };
+    let missing = |dir: &Path| {
+        local(dir)
+            && std::fs::symlink_metadata(dir)
                 .is_err_and(|e| matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory))
-    });
-    if let Ok(compact) = std::env::join_paths(dirs)
-        && compact.encode_wide().count() <= CMD_ENV_LIMIT
-    {
+    };
+    let without_programs = |dir: &Path| {
+        local(dir)
+            && std::fs::read_dir(dir).is_ok_and(|mut files| {
+                !files.any(|f| {
+                    f.is_ok_and(|f| {
+                        f.path().extension().is_some_and(|e| {
+                            ["exe", "cmd", "bat", "com"].iter().any(|runnable| e.eq_ignore_ascii_case(runnable))
+                        })
+                    })
+                })
+            })
+    };
+    if let Some(compact) = fit_path(&path, CMD_ENV_LIMIT, missing, without_programs) {
         cmd.env("PATH", compact);
     }
+}
+
+#[cfg(any(windows, test))]
+/// `path` with as little removed as it takes to fit `limit` UTF-16 units: first the folders `missing` now
+/// (the IDE lists locations of tools not installed yet), then repeats, then the folders `without_programs`
+/// (build output folders a test run puts in front). Search order is kept. `None` when that is not enough.
+fn fit_path(
+    path: &OsStr,
+    limit: usize,
+    missing: impl Fn(&Path) -> bool,
+    without_programs: impl Fn(&Path) -> bool,
+) -> Option<OsString> {
+    let fits = |dirs: &[std::path::PathBuf]| {
+        std::env::join_paths(dirs).ok().filter(|p| p.to_string_lossy().encode_utf16().count() <= limit)
+    };
+    let mut dirs: Vec<_> = std::env::split_paths(path).filter(|dir| !missing(dir)).collect();
+    if let Some(path) = fits(&dirs) {
+        return Some(path);
+    }
+    let mut seen = std::collections::HashSet::new();
+    dirs.retain(|dir| seen.insert(dir.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase()));
+    if let Some(path) = fits(&dirs) {
+        return Some(path);
+    }
+    dirs.retain(|dir| !without_programs(dir));
+    fits(&dirs)
 }
 
 /// Starts the child as the leader of its own process group on Unix, so [`kill_tree`] and
@@ -1200,6 +1237,19 @@ mod tests {
 
         let mut native = Command::new(root.path().join("server.exe"));
         assert_eq!(path_in(prepare(native.env("PATH", &path))), Some(path));
+    }
+
+    #[test]
+    fn a_long_path_loses_missing_folders_repeats_then_folders_without_programs_in_order() {
+        let join = |dirs: &[&str]| std::env::join_paths(dirs).unwrap();
+        let path = join(&["/gone", "/out1", "/bin", "/out2", "/BIN/", "/node", "/bin"]);
+        let missing = |d: &Path| d == Path::new("/gone");
+        let empty = |d: &Path| d.to_string_lossy().starts_with("/out");
+        let fit = |limit| fit_path(&path, limit, missing, empty);
+        assert_eq!(fit(100), Some(join(&["/out1", "/bin", "/out2", "/BIN/", "/node", "/bin"])));
+        assert_eq!(fit(25), Some(join(&["/out1", "/bin", "/out2", "/node"])));
+        assert_eq!(fit(10), Some(join(&["/bin", "/node"])));
+        assert_eq!(fit(5), None);
     }
 
     #[cfg(unix)]
