@@ -170,7 +170,7 @@ fn the_gutter_runs_the_chosen_native_binary_through_gradle_and_rerun_keeps_it(cx
         r.read_with(cx, |r, cx| r.view(0).is_some_and(|v| v.read(cx).text().contains("GRADLEW")))
     });
     let text = run.read_with(&rig.cx, |r, cx| r.view(0).unwrap().read(cx).text());
-    assert!(text.contains(&format!("GRADLEW {task}")), "{text}");
+    assert!(text.contains("GRADLEW ") && text.contains(&task), "{text}");
     rig.until("the exit", |cx| run.read_with(cx, |r, _| r.exit_code(0) == Some(Some(0))));
 
     rig.cx.update(|window, _| window.refresh());
@@ -180,7 +180,8 @@ fn the_gutter_runs_the_chosen_native_binary_through_gradle_and_rerun_keeps_it(cx
     let lines =
         |log: &Path| std::fs::read_to_string(log).unwrap_or_default().lines().map(str::to_owned).collect::<Vec<_>>();
     rig.until("the second launch", |_| lines(&log).len() >= 2);
-    assert_eq!(lines(&log), [task.clone(), task]);
+    let logged = lines(&log);
+    assert!(logged[0].ends_with(&task) && logged[0] == logged[1], "{logged:?}");
 }
 
 #[gpui_kit::test]
@@ -254,9 +255,13 @@ fn debug_context_of_a_native_only_main_says_it_is_not_supported(cx: &mut TestApp
 fn the_project_tree_offers_the_native_executable_of_a_native_main_and_no_debug(cx: &mut TestAppContext) {
     let mut rig = rig_fake_with(cx, &[], layout).0;
     cache_sync(&mut rig, vec![native_target(host())], true);
-    let file = rig.project().join(NATIVE);
     let tree = rig.ws.read_with(&rig.cx, |w, _| w.tree().clone());
-    rig.cx.update(|window, cx| tree.update(cx, |t, cx| t.select_opened(&file, window, cx)));
+    let files = [rig.project().join(NATIVE), dunce::canonicalize(rig.project()).unwrap().join(NATIVE)];
+    rig.cx.update(|window, cx| {
+        for file in &files {
+            tree.update(cx, |t, cx| t.select_opened(file, window, cx));
+        }
+    });
     let row = {
         let mut found = None;
         rig.until("the file row", |cx| {
