@@ -1022,6 +1022,7 @@ pub fn menus() -> Vec<Menu> {
             vec![
                 MenuItem::action("HTTP Client: Select Environment\u{2026}", crate::httpclient::SelectHttpEnvironment),
                 MenuItem::action("HTTP Client: Show History\u{2026}", crate::httpclient::ShowHttpHistory),
+                MenuItem::action("Show Publish Order", crate::cargo::ShowPublishOrder),
                 MenuItem::separator(),
                 MenuItem::Submenu(Menu {
                     name: "Deployment".into(),

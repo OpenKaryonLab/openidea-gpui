@@ -123,6 +123,7 @@ pub mod plugins;
 pub mod problems;
 pub mod profiler;
 pub mod prompt;
+pub mod publishorder;
 pub mod pullup;
 pub mod pyconsole;
 pub mod pydantic;
