@@ -165,6 +165,13 @@ pub fn with_kotlin_items(mut v: Vec<Entry>, read_only: bool) -> Vec<Entry> {
     v
 }
 
+/// A Go file's menu also has JSON to Go Struct, after Generate.
+pub fn with_go_items(mut v: Vec<Entry>, read_only: bool) -> Vec<Entry> {
+    let at = v.iter().position(|e| e.label() == Some("Generate\u{2026}")).map_or(v.len(), |i| i + 1);
+    v.insert(at, Entry::Item("JSON to Go Struct\u{2026}".into(), Box::new(crate::gojson::JsonToGoStruct), read_only));
+    v
+}
+
 /// Run '<name>' and Debug '<name>' for what Run Context Configuration runs here, before Split Right.
 pub fn with_run_items(mut v: Vec<Entry>, name: &str, debug: bool) -> Vec<Entry> {
     let at = v.iter().position(|e| e.label() == Some("Split Right")).unwrap_or(v.len());
@@ -325,6 +332,9 @@ pub fn menu_view(view: &DocView, window: &Window, cx: &mut Context<DocView>) -> 
             }
             if view.language == "kotlin" {
                 list = with_kotlin_items(list, view.read_only);
+            }
+            if view.language == "go" {
+                list = with_go_items(list, view.read_only);
             }
             if let Some(target) = view.context_target(cx) {
                 let debug = crate::decor::native_kotlin(view, &target, cx).is_none_or(|n| n.jvm);

@@ -603,6 +603,7 @@ pub fn keymap_actions() -> Vec<KeymapAction> {
         a::<StartNewLine>("Code", "code.startNewLine", "Start New Line"),
         a::<PasteFromHistory>("Code", "code.pasteFromHistory", "Paste from History\u{2026}"),
         a::<crate::jsonstructs::PasteJsonAsStructs>("Code", "rust.pasteJsonAsStructs", "Paste JSON as Structs"),
+        a::<crate::gojson::JsonToGoStruct>("Code", "go.jsonToStruct", "JSON to Go Struct\u{2026}"),
         a::<AddNextOccurrence>("Code", "code.addCaretNextOccurrence", "Add Selection for Next Occurrence"),
         a::<SelectAllOccurrences>("Code", "code.selectAllOccurrences", "Select All Occurrences"),
         a::<UnselectOccurrence>("Code", "code.unselectOccurrence", "Unselect Occurrence"),

@@ -38,6 +38,10 @@ GOROOT 列表会显示 IDE 找到的 SDK：`PATH` 上的 `go`、`/usr/local/go`�
 
 GOROOT 和模块缓存会出现在项目视图的 **外部库** 下。
 
+## JSON to Go Struct
+
+**Code › JSON to Go Struct…**、Go 文件的编辑器右键菜单和 Find Action（`go.jsonToStruct`，无默认快捷键）会把 JSON 样本转成 Go 结构体。样本的初始内容是选中的文本（须为 JSON），不会读取剪贴板。对话框显示可编辑的样本（语法错误会给出行列）、每个推断类型的名称（重命名会更新所有引用，文件中已有的名称会被拒绝），以及与 gofmt 输出一致的预览。键会变成导出的字段名（`user_id` 为 `UserID`，`html_url` 为 `HTMLURL`）并带上 `json:"<键>"` 标签；`encoding/json` 的标签无法表示的键会被省略并留下注释。部分列表元素缺失的字段会变成带 `omitempty` 的指针，部分为 `null` 的字段会变成指针，可按字段选择 **Keep as a plain value**。样本无法确定的字段（只有 `null`、空数组、混合类型、超出 `int64` 的整数）需要选择类型，全部选好之前无法插入。插入会把代码放在光标所在声明之后（光标在空行时放在该行，绝不会在 package 子句或 import 之前），在代码需要时把 `encoding/json` 加入 import，并且是一次编辑，一次撤销即可全部还原。不会发送任何内容。
+
 ## 运行与测试
 
 OpenIDEA 会为每个模块（项目中的每个 `go.mod`，或 `go.work` 中列出的模块）识别运行配置：

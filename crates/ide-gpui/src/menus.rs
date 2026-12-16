@@ -185,6 +185,16 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
                 crate::jsonstructs::open(this, view, Box::new(lang), window, cx);
             }
         });
+        let go = ws.active_editor(cx).is_some_and(|v| {
+            let v = v.read(cx);
+            v.language == "go" && !v.read_only
+        });
+        on!(go, crate::gojson::JsonToGoStruct, |this, window, cx| {
+            if let Some(view) = this.active_editor(cx) {
+                let lang = crate::gojson::Go::new(&view.read(cx).text(cx));
+                crate::jsonstructs::open(this, view, Box::new(lang), window, cx);
+            }
+        });
     }
     let project = ws.project().map(|p| p.trusted);
     let (run, configured, running) = ws.run_state(cx);
@@ -1000,6 +1010,7 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action("Generate Missing Actuals\u{2026}", crate::kmpactuals::GenerateMissingActuals),
                 MenuItem::action("Fill Missing Arguments", crate::kotlinfill::FillMissingArguments),
                 MenuItem::action("Fill All Arguments", crate::kotlinfill::FillAllArguments),
+                MenuItem::action("JSON to Go Struct\u{2026}", crate::gojson::JsonToGoStruct),
                 MenuItem::separator(),
                 MenuItem::action("Convert Java File to Kotlin File", crate::lsp::ConvertJavaToKotlin),
                 MenuItem::action("Generate TypeScript Client\u{2026}", crate::tsclient::GenerateTypeScriptClient),
