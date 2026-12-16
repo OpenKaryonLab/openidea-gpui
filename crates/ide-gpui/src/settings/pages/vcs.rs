@@ -64,6 +64,15 @@ pub(super) fn pages() -> Vec<PageSpec> {
                 "vcs.confirmation.confirmDropCommits",
                 "Confirm before dropping commits",
             )])),
+        PageSpec::new("vcs.changelists", groups::VCS, "Changelists")
+            .order(25)
+            .keywords(&["changelist", "change list", "cherry-pick", "revert", "conflict"])
+            .project_scope()
+            .section(Section::plain(vec![
+                Opt::toggle("vcs.createChangelistsAutomatically", "Create changelists automatically").hint(
+                    "Cherry-pick and Revert from the Git log put the changes they leave in conflict into a new changelist named after the commit.",
+                ),
+            ])),
         PageSpec::new("vcs.issueNavigation", groups::VCS, "Issue Navigation")
             .order(30)
             .keywords(&["issue links", "issue tracker", "jira", "youtrack", "commit message links"])

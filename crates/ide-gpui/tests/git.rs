@@ -2022,3 +2022,147 @@ fn an_automatic_save_after_a_context_checkout_keeps_the_checked_out_file(cx: &mu
     assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "other\n");
     rig.until("the conflict bar", |cx| view.read_with(cx, |v, _| v.is_dirty() && v.conflict.is_some()));
 }
+
+fn commit_all(dir: &Path, message: &str) -> String {
+    git_cli(dir, &["add", "-A"]);
+    git_cli(dir, &["commit", "-qm", message]);
+    git_cli(dir, &["rev-parse", "HEAD"]).trim().to_owned()
+}
+
+fn edit_a(dir: &Path, line: &str) {
+    let text: String = (1..=40).map(|i| if i == 5 { format!("{line}\n") } else { format!("line {i}\n") }).collect();
+    std::fs::write(dir.join("a.txt"), text).unwrap();
+}
+
+/// The commit to pick conflicts in a.txt and adds s.txt; b.txt has a local change made before the pick.
+fn pick_setup(rig: &mut Rig) -> (Entity<Git>, std::path::PathBuf, String) {
+    let (git, dir) = repo(rig);
+    std::fs::write(dir.join("b.txt"), "b\n").unwrap();
+    commit_all(&dir, "add b");
+    let base = git_cli(&dir, &["branch", "--show-current"]).trim().to_owned();
+    git_cli(&dir, &["checkout", "-q", "-b", "side"]);
+    edit_a(&dir, "from side");
+    std::fs::write(dir.join("s.txt"), "s\n").unwrap();
+    let side = commit_all(&dir, "side edit");
+    git_cli(&dir, &["checkout", "-q", &base]);
+    edit_a(&dir, "from main");
+    commit_all(&dir, "main edit");
+    std::fs::write(dir.join("b.txt"), "b local\n").unwrap();
+    refresh(rig, &git);
+    show_log(rig, &git, false);
+    wait(rig, &git, "the log and the local change", |g| g.log.iter().any(|c| c.id == side) && !g.changes.is_empty());
+    (git, dir, side)
+}
+
+fn lists_of(git: &Entity<Git>, rig: &Rig) -> Vec<(String, Vec<String>)> {
+    git.read_with(&rig.cx, |g, _| {
+        let files: Vec<&str> = g.changes.iter().map(|c| c.rel_path.as_str()).collect();
+        g.lists
+            .lists
+            .iter()
+            .map(|l| {
+                let mut own: Vec<String> = files
+                    .iter()
+                    .filter(|f| ide_gpui::git::list_of(&g.lists, f) == l.id)
+                    .map(|f| f.to_string())
+                    .collect();
+                own.sort();
+                (l.name.clone(), own)
+            })
+            .collect()
+    })
+}
+
+fn automatic_lists(rig: &Rig, scope: ide_workspace::settings::SettingsScope) {
+    set_setting(rig, scope, "vcs.createChangelistsAutomatically", "true");
+}
+
+#[gpui_kit::test]
+fn a_conflicting_cherry_pick_puts_its_changes_in_a_list_named_after_the_commit(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir, side) = pick_setup(&mut rig);
+    automatic_lists(&rig, ide_workspace::settings::SettingsScope::Global);
+    let active = git.read_with(&rig.cx, |g, _| g.lists.active.clone());
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.cherry_pick(vec![side], cx)));
+    wait(&mut rig, &git, "the new list", |g| g.lists.lists.len() == 2);
+    wait(&mut rig, &git, "the conflict", |g| g.changes.iter().any(|c| c.rel_path == "a.txt"));
+    assert!(dir.join("s.txt").exists());
+    let lists = lists_of(&git, &rig);
+    assert_eq!(lists[1], ("side edit".to_owned(), vec!["a.txt".to_owned(), "s.txt".to_owned()]), "{lists:?}");
+    assert_eq!(lists[0].1, vec!["b.txt".to_owned()], "{lists:?}");
+    assert_eq!(git.read_with(&rig.cx, |g, _| g.lists.active.clone()), active);
+}
+
+#[gpui_kit::test]
+fn a_conflicting_revert_puts_its_changes_in_a_list_named_after_the_commit(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir) = repo(&mut rig);
+    std::fs::write(dir.join("b.txt"), "b\n").unwrap();
+    commit_all(&dir, "add b");
+    edit_a(&dir, "from x");
+    std::fs::write(dir.join("s.txt"), "s\n").unwrap();
+    let x = commit_all(&dir, "x edit");
+    edit_a(&dir, "from y");
+    commit_all(&dir, "y edit");
+    std::fs::write(dir.join("b.txt"), "b local\n").unwrap();
+    refresh(&mut rig, &git);
+    show_log(&mut rig, &git, false);
+    wait(&mut rig, &git, "the log and the local change", |g| g.log.iter().any(|c| c.id == x) && !g.changes.is_empty());
+    automatic_lists(&rig, ide_workspace::settings::SettingsScope::Global);
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.revert_commits(vec![x], cx)));
+    wait(&mut rig, &git, "the new list", |g| g.lists.lists.len() == 2);
+    wait(&mut rig, &git, "the conflict", |g| g.changes.iter().any(|c| c.rel_path == "a.txt"));
+    let lists = lists_of(&git, &rig);
+    assert_eq!(lists[1], ("x edit".to_owned(), vec!["a.txt".to_owned(), "s.txt".to_owned()]), "{lists:?}");
+    assert_eq!(lists[0].1, vec!["b.txt".to_owned()], "{lists:?}");
+}
+
+#[gpui_kit::test]
+fn a_conflicting_cherry_pick_adds_no_list_while_the_option_is_off(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, _dir, side) = pick_setup(&mut rig);
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.cherry_pick(vec![side], cx)));
+    wait(&mut rig, &git, "the conflict", |g| g.changes.iter().any(|c| c.rel_path == "a.txt"));
+    refresh(&mut rig, &git);
+    wait(&mut rig, &git, "the refreshed conflict", |g| !g.output.is_empty());
+    rig.cx.run_until_parked();
+    let out = git.read_with(&rig.cx, |g, _| g.output.clone());
+    assert_eq!(lists_of(&git, &rig).len(), 1, "{:?} {out}", lists_of(&git, &rig));
+}
+
+#[gpui_kit::test]
+fn a_refused_cherry_pick_adds_no_list(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir) = repo(&mut rig);
+    let base = git_cli(&dir, &["branch", "--show-current"]).trim().to_owned();
+    git_cli(&dir, &["checkout", "-q", "-b", "side"]);
+    let text: String =
+        (1..=40).map(|i| if i == 30 { "from side\n".to_owned() } else { format!("line {i}\n") }).collect();
+    std::fs::write(dir.join("a.txt"), text).unwrap();
+    let side = commit_all(&dir, "side edit");
+    git_cli(&dir, &["checkout", "-q", &base]);
+    refresh(&mut rig, &git);
+    show_log(&mut rig, &git, false);
+    wait(&mut rig, &git, "the log", |g| g.log.iter().any(|c| c.id == side));
+    automatic_lists(&rig, ide_workspace::settings::SettingsScope::Project);
+    // the pick starts before any refresh has seen the file
+    edit_a(&dir, "local");
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.cherry_pick(vec![side], cx)));
+    wait(&mut rig, &git, "the refusal", |g| !g.output.is_empty());
+    refresh(&mut rig, &git);
+    wait(&mut rig, &git, "the refreshed tree", |g| g.changes.iter().any(|c| c.rel_path == "a.txt"));
+    rig.cx.run_until_parked();
+    let out = git.read_with(&rig.cx, |g, _| g.output.clone());
+    assert_eq!(lists_of(&git, &rig).len(), 1, "{:?} {out}", lists_of(&git, &rig));
+}
+
+#[gpui_kit::test]
+fn the_project_setting_turns_automatic_changelists_on(cx: &mut TestAppContext) {
+    use ide_workspace::settings::SettingsScope::{Global, Project};
+    let mut rig = rig(cx);
+    let (git, _dir, side) = pick_setup(&mut rig);
+    set_setting(&rig, Global, "vcs.createChangelistsAutomatically", "false");
+    automatic_lists(&rig, Project);
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.cherry_pick(vec![side], cx)));
+    wait(&mut rig, &git, "the new list", |g| g.lists.lists.iter().any(|l| l.name == "side edit"));
+}

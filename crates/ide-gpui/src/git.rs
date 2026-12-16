@@ -189,6 +189,8 @@ pub struct Git {
     pub output: String,
     refreshing: bool,
     lists_edits: u64,
+    /// A failed Cherry-pick or Revert waits for the refresh that brings its changes: the list name and the paths changed before it.
+    pending_list: Option<(String, Vec<String>)>,
     again: bool,
     /// The refresh that waits for files changed outside the editor to settle.
     files_changed: Option<Task<()>>,
@@ -232,6 +234,7 @@ impl Git {
         });
         Self {
             files_changed: None,
+            pending_list: None,
             workspace,
             backend,
             key: None,
@@ -291,6 +294,7 @@ impl Git {
             return;
         }
         self.key = key;
+        self.pending_list = None;
         self.repo = RepoState::Unknown;
         self.changes.clear();
         self.lists = ChangelistState::initial();
@@ -372,6 +376,7 @@ impl Git {
         }
         self.refreshing = true;
         let edits = self.lists_edits;
+        let listing = self.pending_list.take();
         let task = self.backend.call(cx, |host, w| async move {
             let status = ops::vcs::vcs_status(&host, &w).await?;
             let info = vcs::vcs_branch_info(&host, &w, None).await?;
@@ -400,6 +405,9 @@ impl Git {
                         this.branches_version += 1;
                         if edits == this.lists_edits {
                             this.lists = lists;
+                        }
+                        if let Some((name, before)) = listing {
+                            this.list_new_changes(&name, &before, cx);
                         }
                         this.reload_diff(cx);
                         this.sync_merge(cx);
@@ -824,6 +832,28 @@ impl Git {
         })
         .detach();
         cx.notify();
+    }
+
+    /// After an operation that stopped on the way, moves the changes that are not in `before` into the list `name`, which is added unless it exists.
+    fn list_new_changes(&mut self, name: &str, before: &[String], cx: &mut Context<Self>) {
+        if !matches!(self.info.as_ref().and_then(|i| i.operation.as_deref()), Some("cherry-pick" | "revert")) {
+            return;
+        }
+        let new: Vec<String> =
+            self.changes.iter().map(|c| c.rel_path.clone()).filter(|rel| !before.contains(rel)).collect();
+        if new.is_empty() {
+            return;
+        }
+        self.edit_lists(
+            |state| {
+                let id = match state.lists.iter().find(|l| l.name == name) {
+                    Some(list) => list.id.clone(),
+                    None => add_list(state, name),
+                };
+                move_files(state, &new, &id);
+            },
+            cx,
+        );
     }
 
     /// Keep unsaved buffers in memory for a context switch. Other Git operations retain
