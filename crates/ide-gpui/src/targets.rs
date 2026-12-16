@@ -1883,7 +1883,7 @@ fn wrapper(root: &Path, file: &str, wrapped: &'static str, plain: &'static str) 
 /// its first letter in capitals, or the name of `@file:JvmName` when `text` has one.
 fn file_class(package: &str, file: &Path, text: Option<&str>) -> Option<String> {
     let stem = file.file_stem()?.to_string_lossy();
-    let mut chars = stem.chars().map(|c| if c.is_alphanumeric() || c == '_' || c == '$' { c } else { '_' });
+    let mut chars = stem.chars().map(|c| if c.is_alphanumeric() || c == '_' { c } else { '_' });
     let first = chars.next()?;
     let mut name: String = if first.is_ascii_digit() { format!("_{first}") } else { first.to_uppercase().collect() };
     name.extend(chars);
@@ -1934,6 +1934,33 @@ fn kotlin_file_config(target: &Target, file: &Path, rel: &str, text: Option<&str
 fn has_build(file: &Path) -> bool {
     const BUILDS: [&str; 5] = ["pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"];
     file.ancestors().skip(1).any(|d| BUILDS.iter().any(|b| d.join(b).exists()))
+}
+
+/// The nearest folder at or above `file` with a Maven or Gradle build file.
+fn build_root(file: &Path) -> Option<&Path> {
+    file.ancestors()
+        .find(|d| d.join("pom.xml").exists() || d.join("build.gradle").exists() || d.join("build.gradle.kts").exists())
+}
+
+/// Whether `target`, a `main` of the Kotlin file `file`, has nothing to run: a script inside a build, or a `main`
+/// that only a settings file owns. The play icon, the tree menu and Run Context leave it out.
+pub fn kotlin_main_runs_nothing(target: &Target, file: &Path) -> bool {
+    let ext = file.extension().and_then(|e| e.to_str());
+    target.kind == Kind::Main
+        && matches!(ext, Some("kt" | "kts"))
+        && has_build(file)
+        && (ext == Some("kts") || build_root(file).is_none())
+}
+
+/// `config` for a Kotlin File run with the project JDK: its `JAVA_HOME` (kotlinc needs it), and `java` for a `.kt`.
+pub fn with_project_jdk(mut config: RunConfig, host: &ide_host::Host, window: &str) -> RunConfig {
+    if config.kind == "kotlin-file"
+        && let Ok(project) = host.project(window)
+    {
+        let settings = ide_host::ops::project::settings_get(host, window);
+        ide_sdk::apply::apply_to_run_configs_in(std::slice::from_mut(&mut config), &project.root, None, &settings);
+    }
+    config
 }
 
 /// An Application configuration for the class of a `main`: the module's classpath is resolved at launch.
@@ -2264,10 +2291,7 @@ pub fn config_in(target: &Target, file: &Path, rel: &str, text: Option<&str>) ->
                 (kind, "ruby", args, test, None)
             }
             "java" | "kt" | "kts" => {
-                let root = file.ancestors().find(|d| {
-                    d.join("pom.xml").exists() || d.join("build.gradle").exists() || d.join("build.gradle.kts").exists()
-                });
-                let Some(root) = root else {
+                let Some(root) = build_root(file) else {
                     let standalone = !rel.ends_with(".java")
                         && !rel.ends_with(".gradle.kts")
                         && target.kind == Kind::Main
@@ -3286,6 +3310,22 @@ fun main() {}
         let kt = find("src/Main.kt", "fun main() {}\n");
         let c = config(&kt[0], &dir.path().join("src/Main.kt"), "src/Main.kt").unwrap();
         assert_eq!((c.kind.as_str(), c.args[2].as_str()), ("application", "MainKt"));
+    }
+
+    #[test]
+    fn a_kotlin_main_a_build_owns_but_no_config_runs_has_no_run_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let kts = find("a.kts", "println(1)\n");
+        let kt = find("src/A.kt", "fun main() {}\n");
+        let (kts_file, kt_file) = (dir.path().join("a.kts"), dir.path().join("src/A.kt"));
+        assert!(!kotlin_main_runs_nothing(&kts[0], &kts_file) && !kotlin_main_runs_nothing(&kt[0], &kt_file));
+        std::fs::write(dir.path().join("settings.gradle.kts"), "").unwrap();
+        assert!(kotlin_main_runs_nothing(&kts[0], &kts_file), "a script in a build");
+        assert!(kotlin_main_runs_nothing(&kt[0], &kt_file), "only a settings file above it");
+        std::fs::write(dir.path().join("build.gradle.kts"), "").unwrap();
+        assert!(!kotlin_main_runs_nothing(&kt[0], &kt_file), "a build runs it as before");
+        let c = find("a$b.kt", "fun main() {}\n");
+        assert_eq!(config(&c[0], &dir.path().join("a$b.kt"), "a$b.kt").unwrap().args[2], "A_bKt");
     }
 
     #[test]

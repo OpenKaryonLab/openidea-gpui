@@ -11,6 +11,7 @@ use gpui_kit::TestAppContext;
 use std::os::unix::fs::PermissionsExt as _;
 
 const KOTLINC: &str = r#"#!/bin/sh
+echo "kotlinc JAVA_HOME=$JAVA_HOME"
 if [ "$1" = "-script" ]; then
   for a in "$@"; do echo "kotlinc arg=$a"; done
   echo "kotlinc cwd=$(pwd)"
@@ -19,6 +20,8 @@ else
   : > "$jar"
 fi
 "#;
+
+const FAILING_KOTLINC: &str = "#!/bin/sh\necho boom >&2\nexit 1\n";
 
 const JAVA: &str = r#"#!/bin/sh
 [ -f "$2" ] || { echo "no jar $2"; exit 3; }
@@ -66,19 +69,26 @@ fn standalone_kotlin_files_run_with_kotlinc_and_an_untrusted_project_starts_noth
     let files: &[(&str, &[u8])] = &[
         ("my dir/Hello World.kt", b"fun main() {\n    println(\"hi\")\n}\n"),
         ("my dir/tool.kts", b"println(args.size)\n"),
+        (".openidea/settings.toml", b"[languages.java]\njdk = \"jdk\"\n"),
+        ("jdk/release", b"JAVA_VERSION=\"21.0.1\"\n"),
     ];
     let mut rig = rig_with(cx, files);
     let bin = rig.dir.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     tool(&bin, "kotlinc", KOTLINC);
-    tool(&bin, "java", JAVA);
+    // The project JDK holds the only `java`: none is on the PATH.
+    std::fs::create_dir_all(rig.project().join("jdk/bin")).unwrap();
+    tool(&rig.project().join("jdk/bin"), "java", JAVA);
     // SAFETY: this test binary holds this one test, so nothing reads the environment meanwhile.
     unsafe { std::env::set_var("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default())) };
     let before = files_of(&rig.project());
 
     let kt = config(&rig, "my dir/Hello World.kt");
-    let mut kts = config(&rig, "my dir/tool.kts");
-    kts.args.extend(["--".into(), "one two".into()]);
+    let kts = config(&rig, "my dir/tool.kts");
+    let ty = ide_gpui::runtypes::type_for("kotlin-file").unwrap();
+    let mut params = kts.extras.params.clone();
+    params.insert("programArgs".into(), "'one two' three".into());
+    let kts = ty.apply(kts, params);
 
     let run = run_of(&rig);
     rig.cx.update(|_, cx| run.update(cx, |r, cx| r.start(kt.clone(), cx)));
@@ -89,12 +99,24 @@ fn standalone_kotlin_files_run_with_kotlinc_and_an_untrusted_project_starts_noth
     assert_eq!(run.read_with(&rig.cx, |r, _| r.tab_count()), 0, "nothing starts in Restricted Mode");
     rig.trust();
 
-    let out = run_to_end(&mut rig, kt);
+    let out = run_to_end(&mut rig, kt.clone());
     assert!(out.contains("hello from java Hello_WorldKt"), "{out}");
+    let jdk = rig.project().canonicalize().unwrap().join("jdk");
+    assert!(
+        out.contains(&format!("kotlinc JAVA_HOME={}", jdk.display())),
+        "the compile step has the project JDK: {out}"
+    );
 
     let out = run_to_end(&mut rig, kts);
     let cwd = rig.project().canonicalize().unwrap().join("my dir");
-    assert!(out.contains("kotlinc arg=one two"), "{out}");
+    assert!(out.contains("kotlinc arg=one two") && out.contains("kotlinc arg=three"), "{out}");
     assert!(out.contains(&format!("kotlinc cwd={}", cwd.display())), "{out}");
+    assert!(out.contains(&format!("kotlinc JAVA_HOME={}", jdk.display())), "a script gets it too: {out}");
     assert_eq!(files_of(&rig.project()), before, "the project folder gets no file");
+
+    // A compiler that fails stops the run, though an older jar is there: java is not started.
+    tool(&bin, "kotlinc", FAILING_KOTLINC);
+    std::fs::write(&kt.args[1], "").unwrap();
+    let out = run_to_end(&mut rig, kt);
+    assert!(out.contains("boom") && !out.contains("hello from java"), "{out}");
 }
