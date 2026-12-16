@@ -369,7 +369,7 @@ impl ConflictsDialog {
         }
     }
 
-    fn pane(&self, id: &'static str, title: String, state: &Entity<EditorState>, cx: &App) -> Div {
+    fn pane(&self, id: &'static str, title: String, state: &Entity<EditorState>, readonly: bool, cx: &App) -> Div {
         let p = *theme::palette(cx);
         div()
             .flex_1()
@@ -392,6 +392,7 @@ impl ConflictsDialog {
             .child(
                 div().id(id).flex_1().min_h_0().child(
                     Editor::new(state)
+                        .readonly(readonly)
                         .h(relative(1.))
                         .bordered(false)
                         .text_size(crate::viewopts::code_size())
@@ -509,9 +510,9 @@ impl Render for ConflictsDialog {
                             .min_h_0()
                             .flex()
                             .flex_row()
-                            .child(self.pane("conflict-yours-pane", yours, &l.yours, cx))
-                            .child(self.pane("conflict-result-pane", "Result".into(), &l.result, cx))
-                            .child(self.pane("conflict-theirs-pane", theirs, &l.theirs, cx)),
+                            .child(self.pane("conflict-yours-pane", yours, &l.yours, true, cx))
+                            .child(self.pane("conflict-result-pane", "Result".into(), &l.result, false, cx))
+                            .child(self.pane("conflict-theirs-pane", theirs, &l.theirs, true, cx)),
                     )
             }
             None => div().p_3().text_color(p.fg_muted).child(

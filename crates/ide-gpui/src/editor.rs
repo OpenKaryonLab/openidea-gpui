@@ -3611,6 +3611,7 @@ impl Render for DocView {
                                 .capture_any_mouse_down(cx.listener(Self::gutter_click))
                                 .child(
                                     Editor::new(&self.state)
+                                        .readonly(self.read_only)
                                         .h(relative(1.))
                                         .bordered(false)
                                         .text_size(crate::viewopts::code_size())
