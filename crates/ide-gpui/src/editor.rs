@@ -1557,8 +1557,47 @@ impl DocView {
     }
 
     /// Run or Debug [`Self::context_target`] as its play icon would.
-    pub fn run_context(&mut self, debug: bool, cx: &mut Context<Self>) {
+    pub fn run_context(&mut self, debug: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(target) = self.context_target(cx) else { return };
+        if let Some(native) = crate::decor::native_kotlin(self, &target, cx) {
+            let jvm = crate::decor::target_config(self, target.row, &target, cx).filter(|_| native.jvm);
+            let mut choices = if debug { Vec::new() } else { native.native };
+            choices.extend(jvm.filter(|c| !debug || crate::targets::can_debug(&target, c)));
+            let trusted = self.backend.host.project(&self.backend.window).is_ok_and(|p| p.is_trusted());
+            match choices.len() {
+                0 if debug => self.say(Level::Info, "Debugging Kotlin/Native is not supported".into(), cx),
+                0 if !trusted => self.say(Level::Info, "Trust the project to find its native executables".into(), cx),
+                0 => self.say(Level::Info, native.blocked.join("\n"), cx),
+                1 => {
+                    let config = Box::new(choices.remove(0));
+                    cx.emit(if debug { DocEvent::Debug(config) } else { DocEvent::Run(config) });
+                }
+                _ => {
+                    use crate::chooser::{Item, Picked};
+                    let items: Vec<Item> = choices
+                        .iter()
+                        .map(|c| {
+                            let how = if c.id.starts_with(crate::kotlinnative::ID) { "Kotlin/Native" } else { "JVM" };
+                            Item::new(c.name.clone()).detail(how)
+                        })
+                        .collect();
+                    let view = cx.entity();
+                    window.defer(cx, move |window, cx| {
+                        let Some(ws) = crate::workspace::Workspace::of_window(window, cx) else { return };
+                        let chooser = ws.read(cx).chooser().clone();
+                        chooser.update(cx, |c, cx| {
+                            let pick = move |picked: Picked, _: &mut Window, cx: &mut App| {
+                                let Picked::Item(i) = picked else { return };
+                                let config = Box::new(choices[i].clone());
+                                view.update(cx, |_, cx| cx.emit(DocEvent::Run(config)));
+                            };
+                            c.show("Run", "Choose what to run", items, false, pick, window, cx)
+                        });
+                    });
+                }
+            }
+            return;
+        }
         let Some(config) = crate::decor::target_config(self, target.row, &target, cx) else { return };
         if debug && !crate::targets::can_debug(&target, &config) {
             return;
@@ -3389,8 +3428,8 @@ impl Render for DocView {
             .on_action(cx.listener(|this, _: &crate::actions::ReformatChangedText, window, cx| {
                 this.format_scope(None, true, window, cx)
             }))
-            .on_action(cx.listener(|this, _: &crate::menus::RunContext, _, cx| this.run_context(false, cx)))
-            .on_action(cx.listener(|this, _: &crate::menus::DebugContext, _, cx| this.run_context(true, cx)))
+            .on_action(cx.listener(|this, _: &crate::menus::RunContext, w, cx| this.run_context(false, w, cx)))
+            .on_action(cx.listener(|this, _: &crate::menus::DebugContext, w, cx| this.run_context(true, w, cx)))
             .on_action(
                 cx.listener(|this, _: &crate::templates::InsertLiveTemplate, w, cx| this.insert_live_template(w, cx)),
             )

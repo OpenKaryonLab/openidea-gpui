@@ -51,6 +51,64 @@ pub struct GradleProject {
     /// `:buildSrc`); null for the opened build.
     #[serde(default)]
     pub build: Option<String>,
+    /// Source sets and targets of a Kotlin Multiplatform project, from the last sync.
+    #[serde(default)]
+    #[specta(optional)]
+    pub kotlin: Option<KotlinProject>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase", default)]
+pub struct KotlinProject {
+    pub sets: Vec<KotlinSourceSet>,
+    pub targets: Vec<KotlinTarget>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase", default)]
+pub struct KotlinSourceSet {
+    pub name: String,
+    /// Absolute source folders.
+    pub src: Vec<String>,
+    pub depends_on: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase", default)]
+pub struct KotlinTarget {
+    pub name: String,
+    /// `jvm`, `androidJvm`, `js`, `wasm`, `native` or `common`.
+    pub platform: String,
+    /// Kotlin/Native target (`macos_arm64`) of a native target.
+    pub konan: Option<String>,
+    /// Source sets of the compilations that are no tests (the main one, custom ones, every Android variant), with
+    /// the ones they depend on.
+    pub sets: Vec<String>,
+    /// Source sets of the test compilations, with the ones they depend on.
+    pub test_sets: Vec<String>,
+    /// Every compilation with its source sets.
+    pub compilations: Vec<KotlinCompilation>,
+    pub binaries: Vec<NativeBinary>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase", default)]
+pub struct KotlinCompilation {
+    pub name: String,
+    /// The compilation's source sets with the ones they depend on.
+    pub sets: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase", default)]
+pub struct NativeBinary {
+    pub name: String,
+    pub build_type: String,
+    /// The compilation the binary is linked from.
+    pub compilation: String,
+    /// The Gradle task running it; null where the plugin makes none.
+    pub task: Option<String>,
+    pub entry_point: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -341,6 +399,7 @@ fn project_at(root: &Path, path: String, name: String, pdir: &Path) -> GradlePro
         tasks,
         resolvable_configurations: None,
         build: None,
+        kotlin: None,
     }
 }
 
@@ -364,6 +423,9 @@ pub struct ReportedProject {
     /// Identity path of the nested build (included build, buildSrc) reporting the project.
     #[serde(default)]
     pub build: Option<String>,
+    /// Set for a Kotlin Multiplatform project.
+    #[serde(default)]
+    pub kotlin: Option<KotlinProject>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -455,6 +517,7 @@ pub fn merge_reported_projects(root: &Path, model: &mut GradleModel, reported: &
             }
             project.resolvable_configurations = p.resolvable_configurations.clone();
             project.build = p.build.clone();
+            project.kotlin = p.kotlin.clone();
             project
         })
         .collect();
@@ -1688,6 +1751,40 @@ Pattern: clean<TaskName>: Cleans the output files of a task.
 
         let none = tempfile::tempdir().unwrap();
         assert!(load(none.path()).is_none());
+    }
+
+    #[test]
+    fn kotlin_model_is_reported_merged_and_optional_in_old_caches() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("settings.gradle.kts"), "include(\":app\")").unwrap();
+        let app = tmp.path().join("app").to_string_lossy().into_owned();
+        let out = format!(
+            "{MODEL_LINE}{{\"path\":\":app\",\"dir\":{app:?},\"kotlin\":{{\"sets\":[{{\"name\":\"nativeMain\",\"src\":[\"/a\"],\"dependsOn\":[\"commonMain\"]}}],\
+\"targets\":[{{\"name\":\"macosArm64\",\"platform\":\"native\",\"konan\":\"macos_arm64\",\"sets\":[\"nativeMain\"],\
+\"binaries\":[{{\"name\":\"executable\",\"buildType\":\"DEBUG\",\"task\":\"runDebugExecutableMacosArm64\",\"entryPoint\":null}}]}}]}}}}\n\
+{MODEL_LINE}{{\"path\":\":\",\"dir\":{root:?}}}\n",
+            root = tmp.path().to_string_lossy()
+        );
+        let reported = parse_reported_projects(&out);
+        let mut model = load(tmp.path()).unwrap();
+        merge_reported_projects(tmp.path(), &mut model, &reported);
+        let kotlin = model.projects.iter().find(|p| p.path == ":app").unwrap().kotlin.clone().unwrap();
+        assert_eq!(kotlin.sets[0].depends_on, ["commonMain"]);
+        let target = &kotlin.targets[0];
+        assert_eq!(
+            (target.konan.as_deref(), target.sets.as_slice()),
+            (Some("macos_arm64"), &["nativeMain".to_owned()][..])
+        );
+        assert!(target.test_sets.is_empty());
+        assert_eq!(target.binaries[0].task.as_deref(), Some("runDebugExecutableMacosArm64"));
+        assert!(model.projects.iter().find(|p| p.path == ":").unwrap().kotlin.is_none());
+
+        let mut json = serde_json::to_value(&model).unwrap();
+        for p in json["projects"].as_array_mut().unwrap() {
+            p.as_object_mut().unwrap().remove("kotlin");
+        }
+        let old: GradleModel = serde_json::from_value(json).unwrap();
+        assert!(old.projects.iter().all(|p| p.kotlin.is_none()));
     }
 
     #[test]

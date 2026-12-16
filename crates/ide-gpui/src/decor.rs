@@ -476,6 +476,12 @@ pub fn target_config(view: &DocView, row: u32, target: &Target, cx: &App) -> Opt
     })
 }
 
+/// What the play icon of a Kotlin `main` of a multiplatform source set runs natively, when it does.
+pub fn native_kotlin(view: &DocView, target: &Target, cx: &App) -> Option<crate::kotlinnative::Choices> {
+    let run = view.decor.marks.runs.borrow().as_ref().and_then(|r| r.upgrade())?;
+    crate::kotlinnative::resolve_in(run.read(cx), &view.path, target)
+}
+
 /// The last result of each test icon; a Python test's results are those of its own file.
 fn set_states(view: &DocView, run: &crate::run::Run, cx: &App) {
     let marks = &view.decor.marks;
