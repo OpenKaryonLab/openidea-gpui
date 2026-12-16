@@ -663,12 +663,12 @@ fn macros_env_files_and_missing_manage_py() {
     assert_eq!(
         ignored(&r, "Sync"),
         [
-            "EnvFile gen.yml",
             "EnvFile gen.json",
+            "EnvFile gen.yml",
             "EnvFile plain.env",
-            "EnvFile vars.yaml",
+            "EnvFile vars.json",
             "EnvFile vars.toml",
-            "EnvFile vars.json"
+            "EnvFile vars.yaml"
         ]
     );
     assert!(!sync.extras.local);
