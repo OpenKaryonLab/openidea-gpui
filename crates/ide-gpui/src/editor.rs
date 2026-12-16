@@ -2739,8 +2739,11 @@ impl DocView {
 
     fn on_backend(&mut self, event: &BackendEvent, window: &mut Window, cx: &mut Context<Self>) {
         decor::backend_event(self, event, cx);
-        if let BackendEvent::Ide(IdeEvent::LspRefresh { kind: ide_core::event::LspRefreshKind::InlayHints, .. }) = event
-            && self.path.extension().is_some_and(|e| e == "dart")
+        if let BackendEvent::Ide(IdeEvent::LspRefresh { server, kind: ide_core::event::LspRefreshKind::InlayHints }) =
+            event
+            && (self.path.extension().is_some_and(|e| e == "dart")
+                || ide_host::ops::lsp::lsp_document_servers(&self.backend.host, &self.backend.window, self.doc)
+                    .is_ok_and(|servers| servers.contains(server)))
             && let Some(provider) = self.provider.clone()
         {
             self.hints.lookup_inlay(&provider, &self.state, std::time::Duration::ZERO, 0, cx);
