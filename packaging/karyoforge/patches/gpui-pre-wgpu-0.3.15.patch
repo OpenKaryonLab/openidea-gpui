@@ -315,3 +315,64 @@
          Ok(())
      }
  
+@@ -2575,6 +2650,7 @@
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    use wgpu::naga;
+     use gpui::{
+         BorderStyle, ColorSpace, ContentMask, Corners, Edges, Hsla, MonochromeSprite, PathCurve,
+         PathPaint, PathTile, Point, PolychromeSprite, Quad, Shadow, Size, SubpixelSprite,
+@@ -2635,6 +2711,52 @@
+     const BLUE: [u8; 4] = [0, 0, 255, 255];
+     #[cfg(target_os = "linux")]
+     const BLACK: [u8; 4] = [0, 0, 0, 255];
++
++    #[cfg(target_os = "linux")]
++    #[test]
++    fn retained_damage_matches_full_pixels() -> anyhow::Result<()> {
++        let mut reference = WgpuHeadlessRenderer::new()?;
++        let mut cached = WgpuHeadlessRenderer::new()?;
++        // Simulate fresh swapchain images. Keep only the renderer's own history.
++        for (i, y) in [5., 8., 20., 20., 0., 4., 7., 8., 2.].into_iter().enumerate() {
++            let width = if i < 6 { 160 } else { 173 };
++            let size = device_size(width, 70);
++            let mut scene = Scene::default();
++            if i != 5 {
++                scene.insert_primitive(solid_quad(0., 0., width as f32, 70., gpui::blue()));
++            }
++            if i != 4 {
++                let mut color = gpui::red();
++                color.a = 0.6;
++                scene.insert_primitive(solid_quad(20.25, y, 42., 22., color));
++                scene.insert_primitive(solid_quad(width as f32 - 6., y, 4., 8., gpui::red()));
++            }
++            scene.finish();
++            let expected = reference.render_scene_to_image(&scene, size)?;
++            let texture = cached.core.resources.device.create_texture(&wgpu::TextureDescriptor {
++                label: Some("fresh_frame"),
++                size: wgpu::Extent3d { width: width as u32, height: 70, depth_or_array_layers: 1 },
++                mip_level_count: 1,
++                sample_count: 1,
++                dimension: wgpu::TextureDimension::D2,
++                format: cached.core.target_format,
++                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC
++                    | wgpu::TextureUsages::COPY_DST,
++                view_formats: &[],
++            });
++            let view = texture.create_view(&Default::default());
++            if i == 7 {
++                cached.core.atlas.clear();
++            }
++            cached.core.render_frame(&scene, &view, size, wgpu::Color::BLACK, Some(&texture))?;
++            assert!(cached.core.history.is_some());
++            cached.render_target = Some(HeadlessRenderTarget { texture, view });
++            let actual = cached.read_image()?;
++            cached.check_gpu_errors()?;
++            assert!(actual == expected, "mismatched frame {i}");
++        }
++        Ok(())
++    }
+ 
+     #[cfg(target_os = "linux")]
+     #[test]

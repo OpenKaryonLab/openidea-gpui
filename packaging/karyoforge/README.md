@@ -12,6 +12,22 @@ builder verifies crate checksums from Cargo.lock before extracting and
 patching Linux dependencies. A plain cargo build from the checkout
 therefore uses upstream platform crates. Use the script for profiling.
 
+### Partial redraw on CPU adapters
+
+The packaged WGPU renderer compares ordered paint primitives across frames.
+It keeps one colour texture per eligible window and redraws only the damaged
+region, optionally separating distant changes on the right edge. The final
+copy to the swapchain still covers the whole window. This does not change
+scroll event frequency, text layout or language server settings.
+
+The fast path needs a CPU adapter, a surface with COPY_DST support and at
+most 8,847,360 pixels. It clears and repaints on first use, size or format
+change, atlas mutation, a rendering error or insufficient opaque coverage.
+Hardware adapters and ordinary headless captures use the original path.
+Quit the process before switching modes. Set `KARYOFORGE_FULL_REDRAW=1`
+to bypass retention or `KARYOFORGE_DAMAGE_TRACE=1` to print redraw decisions
+and pixel bounds on stderr. Leave tracing unset for timed runs.
+
 ### Optional compact launcher
 
 On Linux hosts using transparent huge pages in always mode, launch
@@ -65,6 +81,20 @@ docker run --rm --network none "${flags[@]}" "$image" bash -ec '
   xvfb-run -a cargo test --frozen --release -p ide-gpui --test menus every_area_has_a_menu
 '
 ```
+
+The packaged WGPU library tests include pixel comparisons on a fresh
+target for each frame. The registry package omits the upstream test fonts.
+To run these tests in the same disposable snapshot, supply these unmodified
+files under `assets/fonts/` in that snapshot only. Use Zed revision
+`a36d4850f3c087bfef8a3552e2e15d72d97efdf4` from the crate metadata.
+
+- `lilex/Lilex-Regular.ttf`
+- `lilex/Lilex-Bold.ttf`
+- `ibm-plex-sans/IBMPlexSans-Regular.ttf`
+
+Run `cargo test --frozen --release -p gpui-pre-wgpu --lib -- --test-threads=1`
+inside that snapshot with a Vulkan adapter (Mesa lavapipe works). The fonts
+are test fixtures only and do not belong in the archive.
 
 ## Trial on a copy
 
