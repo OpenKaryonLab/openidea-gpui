@@ -22,7 +22,12 @@ scroll event frequency, text layout or language server settings.
 
 The fast path needs a CPU adapter, a surface with COPY_DST support and at
 most 8,847,360 pixels. It clears and repaints on first use, size or format
-change, atlas mutation, a rendering error or insufficient opaque coverage.
+change, destructive atlas changes, a rendering error or insufficient opaque
+coverage. Appending a new mask to a fresh monochrome page preserves earlier
+tiles. A transparent texel between masks isolates linear sampling. Recycled
+pages, exact-fit allocations and colour uploads still invalidate history.
+The final redraw and the copy share a submission. Earlier regions must be
+submitted first because each region rewrites the same instance buffers.
 Hardware adapters and ordinary headless captures use the original path.
 Quit the process before switching modes. Set `KARYOFORGE_FULL_REDRAW=1`
 to bypass retention or `KARYOFORGE_DAMAGE_TRACE=1` to print redraw decisions

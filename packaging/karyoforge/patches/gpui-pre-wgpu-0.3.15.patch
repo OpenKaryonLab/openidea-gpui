@@ -78,7 +78,7 @@
      fn get_or_insert_with<'a>(
          &self,
          key: AtlasKey,
-@@ -138,6 +158,7 @@
+@@ -138,12 +158,14 @@
      }
  
      fn remove(&mut self, tile: AtlasTile) {
@@ -86,7 +86,14 @@
          let id = tile.texture_id;
          let Some(texture_slot) = self.storage[id.kind].textures.get_mut(id.index as usize) else {
              return;
-@@ -186,9 +207,9 @@
+         };
+ 
+         if let Some(mut texture) = texture_slot.take() {
++            texture.recycled = true;
+             texture.allocator.deallocate(tile.tile_id.into());
+             texture.decrement_ref_count();
+             if texture.is_unreferenced() {
+@@ -186,9 +208,9 @@
          min_size: Size<DevicePixels>,
          kind: AtlasTextureKind,
      ) -> &mut WgpuAtlasTexture {
@@ -99,7 +106,7 @@
          };
          let max_texture_size = self.max_texture_size as i32;
          let max_atlas_size = Size {
-@@ -196,7 +217,7 @@
+@@ -196,7 +218,7 @@
              height: DevicePixels(max_texture_size),
          };
  
@@ -108,18 +115,85 @@
          let format = match kind {
              AtlasTextureKind::Monochrome => wgpu::TextureFormat::R8Unorm,
              AtlasTextureKind::Subpixel | AtlasTextureKind::Polychrome => self.color_texture_format,
-@@ -255,6 +276,7 @@
+@@ -235,6 +257,7 @@
+             texture,
+             view,
+             live_atlas_keys: 0,
++            recycled: index.is_some(),
+         };
+ 
+         if let Some(ix) = index {
+@@ -255,6 +278,12 @@
      }
  
      fn upload_texture(&mut self, id: AtlasTextureId, bounds: Bounds<DevicePixels>, bytes: &[u8]) {
-+        self.revision = self.revision.wrapping_add(1);
++        // An append on a fresh, padded mask page cannot change an existing
++        // sample. New sprites are already covered by scene damage. Keep the
++        // conservative invalidation for images, recycled slots and resets.
++        if self.storage.get(id).is_none_or(|t| !t.is_append_only_mask()) {
++            self.revision = self.revision.wrapping_add(1);
++        }
          let data = self
              .storage
              .get(id)
-@@ -435,6 +457,31 @@
+@@ -344,11 +373,30 @@
+     view: wgpu::TextureView,
+     format: wgpu::TextureFormat,
+     live_atlas_keys: u32,
++    // Once a slot can be recycled, old scenes may still name the same coordinates.
++    recycled: bool,
+ }
+ 
+ impl WgpuAtlasTexture {
++    fn is_append_only_mask(&self) -> bool {
++        !self.recycled && self.id.kind == AtlasTextureKind::Monochrome
++    }
++
+     fn allocate(&mut self, size: Size<DevicePixels>) -> Option<AtlasTile> {
+-        let allocation = self.allocator.allocate(device_size_to_etagere(size))?;
++        let mut extent = device_size_to_etagere(size);
++        if self.is_append_only_mask() {
++            // Reserve a transparent texel between adjacent tiles for bilinear
++            // sampling. Do not grow an exact-fit image beyond the texture.
++            if size.width.0 as u32 >= self.texture.width()
++                || size.height.0 as u32 >= self.texture.height()
++            {
++                self.recycled = true;
++            } else {
++                extent.width += 1;
++                extent.height += 1;
++            }
++        }
++        let allocation = self.allocator.allocate(extent)?;
+         let tile = AtlasTile {
+             texture_id: self.id,
+             tile_id: allocation.id.into(),
+@@ -435,6 +483,53 @@
      }
  
      #[test]
++    fn fresh_mask_appends_keep_existing_pixels_and_epoch() -> anyhow::Result<()> {
++        let (device, queue) = test_device_and_queue()?;
++        let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
++        let size = Size { width: DevicePixels(8), height: DevicePixels(8) };
++        let key = |name: &'static str| AtlasKey::Svg(gpui::RenderSvgParams { path: name.into(), size });
++        let mut build = || Ok(Some((size, Cow::Owned(vec![255; 64]))));
++        let a = atlas.get_or_insert_with(key("a"), &mut build)?.unwrap();
++        let epoch = atlas.flush_and_revision();
++        let b = atlas.get_or_insert_with(key("b"), &mut build)?.unwrap();
++        assert_eq!(a.texture_id, b.texture_id);
++        assert!(a.bounds.right() < b.bounds.left() || a.bounds.bottom() < b.bounds.top()
++            || b.bounds.right() < a.bounds.left() || b.bounds.bottom() < a.bounds.top());
++        assert_eq!(atlas.flush_and_revision(), epoch);
++        atlas.remove(&key("a"));
++        let removed = atlas.flush_and_revision();
++        assert_ne!(removed, epoch);
++        atlas.get_or_insert_with(key("c"), &mut build)?;
++        assert_ne!(atlas.flush_and_revision(), removed);
++        Ok(())
++    }
++
++    #[test]
 +    fn editor_row_epoch_rejects_recycled_and_cleared_tiles() -> anyhow::Result<()> {
 +        let (device, queue) = test_device_and_queue()?;
 +        let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
