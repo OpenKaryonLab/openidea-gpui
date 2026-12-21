@@ -12,6 +12,18 @@ builder verifies crate checksums from Cargo.lock before extracting and
 patching Linux dependencies. A plain cargo build from the checkout
 therefore uses upstream platform crates. Use the script for profiling.
 
+### Optional compact launcher
+
+On Linux hosts using transparent huge pages in always mode, launch
+`karyoforge-compact` beside `karyoforge-gpui` to request ordinary pages
+before starting the same client. Arguments and working directory pass
+through. The launcher replaces itself and needs no administrator privileges.
+This policy also affects child processes such as language servers, terminals
+and programs run from the IDE. If those benefit from huge pages, use the
+regular executable. Completely quit the previous instance before switching.
+System settings are never changed. A denied request prints a warning and
+starts the client with the original policy.
+
 ## Build with Docker on x86-64 Linux
 
 Run from the root of the modified checkout. The registry download needs network
