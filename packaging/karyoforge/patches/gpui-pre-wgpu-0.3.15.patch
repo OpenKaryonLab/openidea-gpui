@@ -146,7 +146,7 @@
  
  impl WgpuAtlasTexture {
 +    fn is_append_only_mask(&self) -> bool {
-+        !self.recycled && self.id.kind == AtlasTextureKind::Monochrome
++        !self.recycled && matches!(self.id.kind, AtlasTextureKind::Monochrome | AtlasTextureKind::Subpixel)
 +    }
 +
      fn allocate(&mut self, size: Size<DevicePixels>) -> Option<AtlasTile> {
@@ -168,7 +168,7 @@
          let tile = AtlasTile {
              texture_id: self.id,
              tile_id: allocation.id.into(),
-@@ -435,6 +483,53 @@
+@@ -435,6 +483,70 @@
      }
  
      #[test]
@@ -190,6 +190,23 @@
 +        assert_ne!(removed, epoch);
 +        atlas.get_or_insert_with(key("c"), &mut build)?;
 +        assert_ne!(atlas.flush_and_revision(), removed);
++        Ok(())
++    }
++
++    #[test]
++    fn subpixel_appends_keep_the_mask_epoch_until_removal() -> anyhow::Result<()> {
++        let (device, queue) = test_device_and_queue()?;
++        let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
++        let mut state = atlas.0.lock();
++        let size = Size { width: DevicePixels(10), height: DevicePixels(12) };
++        let page = &mut state.backend;
++        let epoch = page.revision;
++        let a = page.insert(AtlasTextureKind::Subpixel, size, &[128; 480])?;
++        let b = page.insert(AtlasTextureKind::Subpixel, size, &[255; 480])?;
++        assert_eq!(a.texture_id, b.texture_id);
++        assert_eq!(page.revision, epoch);
++        page.remove(a);
++        assert_ne!(page.revision, epoch);
 +        Ok(())
 +    }
 +

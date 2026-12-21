@@ -23,7 +23,7 @@ scroll event frequency, text layout or language server settings.
 The fast path needs a CPU adapter, a surface with COPY_DST support and at
 most 8,847,360 pixels. It clears and repaints on first use, size or format
 change, destructive atlas changes, a rendering error or insufficient opaque
-coverage. Appending a new mask to a fresh monochrome page preserves earlier
+coverage. Appending a new mask to a fresh monochrome or subpixel page preserves earlier
 tiles. A transparent texel between masks isolates linear sampling. Recycled
 pages, exact-fit allocations and colour uploads still invalidate history.
 The final redraw and the copy share a submission. Earlier regions must be
