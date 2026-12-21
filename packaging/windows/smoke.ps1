@@ -74,8 +74,8 @@ fn main() {
 }
 '@
 $environment = @{
-    OPENIDEA_GPUI_CONFIG_DIR = "$root/config"
-    OPENIDEA_GPUI_DATA_DIR = "$root/data"
+    KARYOFORGE_GPUI_CONFIG_DIR = "$root/config"
+    KARYOFORGE_GPUI_DATA_DIR = "$root/data"
     CARGO_NET_OFFLINE = 'true'
     CARGO_TARGET_DIR = "$root/target"
 }

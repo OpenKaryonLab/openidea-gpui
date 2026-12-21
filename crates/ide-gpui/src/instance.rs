@@ -13,9 +13,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// Set to any value to start a separate process even when one runs for the same data folder.
-pub const ENV_NEW_INSTANCE: &str = "OPENIDEA_GPUI_NEW_INSTANCE";
+pub const ENV_NEW_INSTANCE: &str = "KARYOFORGE_GPUI_NEW_INSTANCE";
 
-const HELLO: &[u8] = b"openidea-gpui open 1\n";
+const HELLO: &[u8] = b"karyoforge-gpui open 1\n";
 const TAKEN: &[u8] = b"ok\n";
 /// How long a second launch waits for a first one that is still starting to listen.
 const CONNECT_LIMIT: Duration = Duration::from_secs(5);
@@ -58,7 +58,7 @@ fn paths_in(dir: &Path, runtime: impl FnOnce() -> Option<PathBuf>) -> (PathBuf, 
     // SAFETY: getuid has no preconditions and cannot fail.
     let uid = unsafe { libc::getuid() };
     let base = runtime().unwrap_or_else(std::env::temp_dir);
-    (dir.join(format!("instance-{key}.lock")), base.join(format!("openidea-gpui-{uid}")).join(sock))
+    (dir.join(format!("instance-{key}.lock")), base.join(format!("karyoforge-gpui-{uid}")).join(sock))
 }
 
 /// Creates `dir` private to this user, or accepts an existing one only if it is a real directory of ours that

@@ -44,9 +44,9 @@ fn fake_daemon(owner: Option<u32>) -> std::process::Child {
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
     command
         .args(["--ignored", "--exact", "fake_daemon_sleeps", "org.gradle.launcher.daemon.bootstrap.GradleDaemon"])
-        .env_remove("OPENIDEA_GPUI_OWNER");
+        .env_remove("KARYOFORGE_GPUI_OWNER");
     if let Some(owner) = owner {
-        command.env("OPENIDEA_GPUI_OWNER", owner.to_string());
+        command.env("KARYOFORGE_GPUI_OWNER", owner.to_string());
     }
     command.stdout(std::process::Stdio::null()).spawn().unwrap()
 }

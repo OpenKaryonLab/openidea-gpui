@@ -29,16 +29,15 @@ selection or, when nothing is selected, the complete in-memory document.
 
 ## Data locations
 
-On macOS the app keeps its settings and its data in `~/Library/Application Support/io.github.pecnikas.openidea-gpui`. On Linux it keeps its settings in `~/.config/io.github.pecnikas.openidea-gpui` and its data in `~/.local/share/io.github.pecnikas.openidea-gpui` (`$XDG_CONFIG_HOME` and `$XDG_DATA_HOME` move them). The folder name is the app identity `io.github.pecnikas.openidea-gpui`. Version 0.1.0 used `ai.l0ng.openidea.gpui`; 0.1.1 moves that folder to the new name on first start (only when the new folder does not exist yet and no override variable is set); the official OpenIDEA app uses `ai.l0ng.openidea`, and the GPUI build never reads or writes that one, so both can be installed and run side by side without sharing settings, keymaps or state.
+The experimental KaryoForge GPUI client uses the profile name `org.openkaryon.karyoforge-gpui`.
+It keeps configuration and data under the platform's configuration and data directories.
+The client leaves existing OpenIDEA profiles in place. Override either location with an absolute path:
 
-Quit 0.1.0 before the first start of 0.1.1, because the folder is moved on that start. macOS treats 0.1.1 as a new app, so privacy permission prompts and saved window state start fresh. The first start also reads the login shell PATH again (a one-time cache under `~/Library/Caches`).
+- KARYOFORGE_GPUI_CONFIG_DIR for configuration
+- KARYOFORGE_GPUI_DATA_DIR for UI state, recovery files and caches
 
-On macOS configuration and data share that folder by default. On any platform, move them separately with these environment variables (absolute paths only):
-
-- `OPENIDEA_GPUI_CONFIG_DIR` for configuration
-- `OPENIDEA_GPUI_DATA_DIR` for data (UI state, recovery files, caches)
-
-On Linux and macOS a second launch of the same binary hands its arguments to the running process and exits. A folder opens as a window (or brings its window forward), and a file opens in the window whose project contains it. Set `OPENIDEA_GPUI_NEW_INSTANCE=1` to start a separate process.
+On Unix desktops, a second launch forwards its arguments to the running instance.
+Set KARYOFORGE_GPUI_NEW_INSTANCE=1 to start a separate process.
 
 Things that live outside these folders are shared with any other tool, as usual: your projects, the per-project `.openidea/` folder, and toolchain folders such as `~/.cargo` and `~/go` that language support reads.
 

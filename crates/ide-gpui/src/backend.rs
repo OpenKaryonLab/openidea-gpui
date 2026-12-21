@@ -25,13 +25,12 @@ use std::time::Duration;
 /// How long a quit or a termination signal waits for the host to stop its children.
 pub const SHUTDOWN_LIMIT: Duration = Duration::from_secs(10);
 
-pub const IDENTITY: &str = "io.github.pecnikas.openidea-gpui";
-const IDENTITY_0_1_0: &str = "ai.l0ng.openidea.gpui";
+pub const IDENTITY: &str = "org.openkaryon.karyoforge-gpui";
 
-pub const ENV_CONFIG_DIR: &str = "OPENIDEA_GPUI_CONFIG_DIR";
-pub const ENV_DATA_DIR: &str = "OPENIDEA_GPUI_DATA_DIR";
+pub const ENV_CONFIG_DIR: &str = "KARYOFORGE_GPUI_CONFIG_DIR";
+pub const ENV_DATA_DIR: &str = "KARYOFORGE_GPUI_DATA_DIR";
 
-/// Never the directories of the desktop app (`ai.l0ng.openidea`).
+/// Separate from both OpenIDEA profiles and the IntelliJ edition.
 #[derive(Clone, Debug)]
 pub struct Dirs {
     pub config: PathBuf,
@@ -42,37 +41,20 @@ pub struct Dirs {
 
 impl Dirs {
     pub fn from_env() -> Self {
-        let var = |name: &str| std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute());
-        let under = |base: Option<PathBuf>| {
-            let base = base.unwrap_or_else(std::env::temp_dir);
-            adopt_old_dir(&base.join(IDENTITY_0_1_0), base.join(IDENTITY))
+        Self::profile(dirs::config_dir(), dirs::data_dir(), |key| std::env::var_os(key).map(PathBuf::from))
+    }
+
+    fn profile(config: Option<PathBuf>, data: Option<PathBuf>, get: impl Fn(&str) -> Option<PathBuf>) -> Self {
+        let under = |key, base: Option<PathBuf>| {
+            get(key)
+                .filter(|p| p.is_absolute())
+                .unwrap_or_else(|| base.unwrap_or_else(std::env::temp_dir).join(IDENTITY))
         };
-        Self {
-            config: var(ENV_CONFIG_DIR).unwrap_or_else(|| under(dirs::config_dir())),
-            data: var(ENV_DATA_DIR).unwrap_or_else(|| under(dirs::data_dir())),
-            home: None,
-        }
+        Self { config: under(ENV_CONFIG_DIR, config), data: under(ENV_DATA_DIR, data), home: None }
     }
 
     pub fn under(base: &Path) -> Self {
         Self { config: base.join("config"), data: base.join("data"), home: Some(base.join("home")) }
-    }
-}
-
-/// Moves the 0.1.0 folder to its new name once. Returns the folder to use: `new`, or `old` when the rename fails so no settings are lost.
-fn adopt_old_dir(old: &Path, new: PathBuf) -> PathBuf {
-    if new.exists() || !old.exists() {
-        return new;
-    }
-    match std::fs::rename(old, &new) {
-        Ok(()) => new,
-        Err(e) => {
-            if new.exists() {
-                return new;
-            }
-            tracing::warn!("cannot move {} to {}: {e}", old.display(), new.display());
-            old.to_path_buf()
-        }
     }
 }
 
@@ -722,78 +704,28 @@ pub fn effective_settings(host: &Host, window: &str) -> ide_core::settings::Sett
 }
 
 #[cfg(test)]
-mod adopt_old_dir_tests {
-    use super::{IDENTITY, IDENTITY_0_1_0, adopt_old_dir};
+mod profile_tests {
+    use super::{Dirs, ENV_CONFIG_DIR, IDENTITY};
 
     #[test]
-    fn moves_old_when_new_is_missing() {
+    fn keeps_openidea_profiles_separate() {
         let t = tempfile::tempdir().unwrap();
-        let (old, new) = (t.path().join("old"), t.path().join("new"));
-        std::fs::create_dir(&old).unwrap();
-        std::fs::write(old.join("a.toml"), "x").unwrap();
-        assert_eq!(adopt_old_dir(&old, new.clone()), new);
-        assert!(!old.exists());
-        assert_eq!(std::fs::read_to_string(new.join("a.toml")).unwrap(), "x");
-    }
-
-    #[test]
-    fn keeps_both_when_new_exists() {
-        let t = tempfile::tempdir().unwrap();
-        let (old, new) = (t.path().join("old"), t.path().join("new"));
-        std::fs::create_dir(&old).unwrap();
-        std::fs::create_dir(&new).unwrap();
-        std::fs::write(old.join("a"), "o").unwrap();
-        assert_eq!(adopt_old_dir(&old, new.clone()), new);
-        assert!(old.join("a").exists());
-        assert!(!new.join("a").exists());
-    }
-
-    #[test]
-    fn does_nothing_when_neither_exists() {
-        let t = tempfile::tempdir().unwrap();
-        let new = t.path().join("new");
-        assert_eq!(adopt_old_dir(&t.path().join("old"), new.clone()), new);
-        assert!(!new.exists() && !t.path().join("old").exists());
-    }
-
-    #[test]
-    fn config_and_data_in_one_folder_move_once() {
-        let t = tempfile::tempdir().unwrap();
-        let (old, new) = (t.path().join("old"), t.path().join("new"));
-        std::fs::create_dir(&old).unwrap();
-        std::fs::write(old.join("a"), "x").unwrap();
-        assert_eq!(adopt_old_dir(&old, new.clone()), new);
-        assert_eq!(adopt_old_dir(&old, new.clone()), new);
-        assert_eq!(std::fs::read_to_string(new.join("a")).unwrap(), "x");
-    }
-
-    #[test]
-    fn leaves_the_upstream_folder_alone() {
-        let t = tempfile::tempdir().unwrap();
-        let upstream = t.path().join("ai.l0ng.openidea");
-        let (old, new) = (t.path().join(IDENTITY_0_1_0), t.path().join(IDENTITY));
-        std::fs::create_dir(&upstream).unwrap();
-        std::fs::write(upstream.join("s"), "u").unwrap();
-        std::fs::create_dir(&old).unwrap();
-        adopt_old_dir(&old, new.clone());
-        assert_eq!(std::fs::read_to_string(upstream.join("s")).unwrap(), "u");
-        assert!(new.exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn keeps_old_when_the_rename_fails() {
-        use std::os::unix::fs::PermissionsExt;
-        let t = tempfile::tempdir().unwrap();
-        let base = t.path().join("base");
-        let (old, new) = (base.join("old"), base.join("new"));
-        std::fs::create_dir_all(&old).unwrap();
-        std::fs::write(old.join("a"), "x").unwrap();
-        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o555)).unwrap();
-        let got = adopt_old_dir(&old, new.clone());
-        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(got, old);
-        assert_eq!(std::fs::read_to_string(old.join("a")).unwrap(), "x");
-        assert!(!new.exists());
+        for other in ["ai.l0ng.openidea.gpui", "io.github.pecnikas.openidea-gpui", "ai.l0ng.openidea"] {
+            let path = t.path().join(other);
+            std::fs::create_dir(&path).unwrap();
+            std::fs::write(path.join("marker"), "untouched").unwrap();
+            let base = Some(t.path().to_path_buf());
+            let dirs = Dirs::profile(base.clone(), base, |_| None);
+            assert_eq!(dirs.config, t.path().join(IDENTITY));
+            assert_eq!(dirs.data, t.path().join(IDENTITY));
+            assert_eq!(std::fs::read_to_string(path.join("marker")).unwrap(), "untouched");
+        }
+        let custom = t.path().join("custom");
+        let dirs = Dirs::profile(None, Some(t.path().into()), |key| match key {
+            ENV_CONFIG_DIR => Some(custom.clone()),
+            _ => Some("relative".into()),
+        });
+        assert_eq!(dirs.config, custom);
+        assert_eq!(dirs.data, t.path().join(IDENTITY));
     }
 }

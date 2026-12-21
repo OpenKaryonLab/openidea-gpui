@@ -5,7 +5,7 @@ use gpui_kit::{App, AsyncApp, WeakEntity};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-pub const ENV_COMMANDS: &str = "OPENIDEA_GPUI_COMMANDS";
+pub const ENV_COMMANDS: &str = "KARYOFORGE_GPUI_COMMANDS";
 
 fn canonical(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())

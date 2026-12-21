@@ -1,8 +1,8 @@
 //! The Gradle daemons this app started. A daemon takes the environment of the client that starts it, so every
-//! child of the app (language servers, runs) carries `OPENIDEA_GPUI_OWNER=<app pid>`; a daemon with that value is
+//! child of the app (language servers, runs) carries `KARYOFORGE_GPUI_OWNER=<app pid>`; a daemon with that value is
 //! ours, one a terminal or another app started is not and stays.
 
-const OWNER: &str = "OPENIDEA_GPUI_OWNER";
+const OWNER: &str = "KARYOFORGE_GPUI_OWNER";
 const DAEMONS: [&str; 2] =
     ["org.gradle.launcher.daemon.bootstrap.GradleDaemon", "org.jetbrains.kotlin.daemon.KotlinCompileDaemon"];
 
@@ -67,12 +67,12 @@ mod tests {
 
     #[test]
     fn only_daemons_with_our_marker_are_found() {
-        let list = "11 java org.gradle.launcher.daemon.bootstrap.GradleDaemon 8.10 HOME=/h OPENIDEA_GPUI_OWNER=7 X=1\n\
-                    12 java org.gradle.launcher.daemon.bootstrap.GradleDaemon 8.10 OPENIDEA_GPUI_OWNER=8\n\
+        let list = "11 java org.gradle.launcher.daemon.bootstrap.GradleDaemon 8.10 HOME=/h KARYOFORGE_GPUI_OWNER=7 X=1\n\
+                    12 java org.gradle.launcher.daemon.bootstrap.GradleDaemon 8.10 KARYOFORGE_GPUI_OWNER=8\n\
                     13 java org.gradle.launcher.daemon.bootstrap.GradleDaemon 8.10 HOME=/h\n\
-                    16 grep GradleDaemon OPENIDEA_GPUI_OWNER=7\n\
-                    14 java app OPENIDEA_GPUI_OWNER=7\n\
-                    15 java org.jetbrains.kotlin.daemon.KotlinCompileDaemon OPENIDEA_GPUI_OWNER=7\n";
+                    16 grep GradleDaemon KARYOFORGE_GPUI_OWNER=7\n\
+                    14 java app KARYOFORGE_GPUI_OWNER=7\n\
+                    15 java org.jetbrains.kotlin.daemon.KotlinCompileDaemon KARYOFORGE_GPUI_OWNER=7\n";
         assert_eq!(owned_in(list, 7), [11, 15]);
     }
 }
