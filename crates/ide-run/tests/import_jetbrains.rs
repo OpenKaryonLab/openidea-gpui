@@ -663,12 +663,15 @@ fn macros_env_files_and_missing_manage_py() {
     assert_eq!(
         ignored(&r, "Sync"),
         [
+            "ADD_CONTENT_ROOTS",
+            "ADD_SOURCE_ROOTS",
             "EnvFile gen.json",
             "EnvFile gen.yml",
             "EnvFile plain.env",
             "EnvFile vars.json",
             "EnvFile vars.toml",
-            "EnvFile vars.yaml"
+            "EnvFile vars.yaml",
+            "JetBrains SDK binding (verify the project interpreter)"
         ]
     );
     assert!(!sync.extras.local);
@@ -722,6 +725,43 @@ fn imported_configurations_round_trip_through_run_toml() {
     assert_eq!(configs[0].command, "./scripts/seed.sh");
     ide_run::save_user_configs(dir.path(), &configs).unwrap();
     assert_eq!(ide_run::load_user_configs(dir.path()).unwrap(), configs);
+}
+
+#[test]
+fn python_import_reports_unmapped_sdk_and_roots_and_preserves_originals() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("Проект с пробелами");
+    let xml = run_file(
+        "Builder",
+        &format!(
+            r#"<configuration name="NAME" type="PythonConfigurationType">
+        {PY_COMMON}
+        <option name="WORKING_DIRECTORY" value="$PROJECT_DIR$"/>
+        <option name="SCRIPT_NAME" value="$PROJECT_DIR$/проверка запуска.py"/>
+        <option name="PARAMETERS" value="&quot;два слова&quot; 42"/>
+        <envs><env name="PILOT_CHECK" value="42"/></envs>
+        </configuration>"#
+        ),
+    );
+    let misc = r#"<project version="4"><component name="ProjectRootManager" project-jdk-name="local"/></project>"#;
+    write(&root, ".run/Builder.run.xml", &xml);
+    write(&root, ".idea/misc.xml", misc);
+    write(&root, VENV_PYTHON, "");
+    let result = import_from(&root, &[]);
+    let cfg = get(&result, "Builder");
+    assert_eq!(cfg.args, s(&["проверка запуска.py", "два слова", "42"]));
+    assert_eq!(cfg.command, VENV_PYTHON);
+    assert_eq!(cfg.env["PILOT_CHECK"], "42");
+    assert_eq!(
+        ignored(&result, "Builder"),
+        ["ADD_CONTENT_ROOTS", "ADD_SOURCE_ROOTS", "JetBrains SDK binding (verify the project interpreter)"]
+    );
+    ide_run::save_user_configs(&root, std::slice::from_ref(cfg)).unwrap();
+    let saved = ide_run::load_user_configs(&root).unwrap();
+    assert_eq!(saved, [cfg.clone()]);
+    assert!(import_from(&root, &saved).imported.is_empty());
+    assert_eq!(fs::read_to_string(root.join(".run/Builder.run.xml")).unwrap(), xml);
+    assert_eq!(fs::read_to_string(root.join(".idea/misc.xml")).unwrap(), misc);
 }
 
 #[test]
@@ -805,7 +845,15 @@ fn pytest_python_targets_become_node_ids() {
     assert_eq!(target("Root from api"), s(&["../../tests/test_money.py::test_round"]));
     // Not in the project: pytest looks the module up by name; the parameters can't follow it.
     assert_eq!(target("Installed"), s(&["--pyargs", "somelib.tests.test_core"]));
-    assert_eq!(ignored(&r, "Installed"), ["_new_parameters"]);
+    assert_eq!(
+        ignored(&r, "Installed"),
+        [
+            "ADD_CONTENT_ROOTS",
+            "ADD_SOURCE_ROOTS",
+            "JetBrains SDK binding (verify the project interpreter)",
+            "_new_parameters"
+        ]
+    );
 }
 
 #[test]
@@ -858,8 +906,14 @@ fn flags_defaults_inherited_variables_and_nested_django_tests() {
     assert_eq!(old.env["TAG"], "$NOT_SET$");
     assert!(!old.extras.local);
 
-    assert!(ignored(&r, "Tool off").is_empty());
-    assert_eq!(ignored(&r, "Tool on"), ["RUN_TOOL"]);
+    assert_eq!(
+        ignored(&r, "Tool off"),
+        ["ADD_CONTENT_ROOTS", "ADD_SOURCE_ROOTS", "JetBrains SDK binding (verify the project interpreter)"]
+    );
+    assert_eq!(
+        ignored(&r, "Tool on"),
+        ["ADD_CONTENT_ROOTS", "ADD_SOURCE_ROOTS", "JetBrains SDK binding (verify the project interpreter)", "RUN_TOOL"]
+    );
 
     // `backend/manage.py test` from the root: a Python run, still a test configuration.
     let tests = get(&r, "Backend tests");

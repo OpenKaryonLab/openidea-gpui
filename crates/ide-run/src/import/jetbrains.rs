@@ -679,6 +679,14 @@ impl Cx<'_> {
     fn interpreter(&self, c: &El, ignored: &mut Vec<String>) -> Res<(String, Vec<String>, PathBuf, Option<PathBuf>)> {
         let (dir, cwd) = self.cwd(c.option("WORKING_DIRECTORY"))?;
         let sdk = if c.flag("IS_MODULE_SDK") { None } else { self.path(c.option("SDK_HOME"))? };
+        if sdk.is_none() && (c.flag("IS_MODULE_SDK") || c.option("SDK_NAME").is_some_and(|s| !s.trim().is_empty())) {
+            ignored.push("JetBrains SDK binding (verify the project interpreter)".into());
+        }
+        for key in ["ADD_SOURCE_ROOTS", "ADD_CONTENT_ROOTS"] {
+            if c.flag(key) {
+                ignored.push(key.into());
+            }
+        }
         let (exe, mut args) = match sdk {
             Some(sdk) => (path_from(self.root, sdk, &dir), Vec::new()),
             None => project_python(self.root, &dir),
