@@ -225,7 +225,23 @@
              self.failed_frame_count += 1;
              log::error!(
                  "GPU error during frame (failure {} of 10): {error}",
-@@ -1160,7 +1182,7 @@
+@@ -1130,6 +1152,7 @@
+             self.failed_frame_count = 0;
+         }
+ 
++        let _acquire = gpui::frame_trace::stage("acquire");
+         let frame = match surface.get_current_texture() {
+             wgpu::CurrentSurfaceTexture::Success(frame) => frame,
+             wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
+@@ -1151,6 +1174,7 @@
+             }
+         };
+ 
++        drop(_acquire);
+         // The acquired texture is the authority on frame dimensions; the surface
+         // configuration is only a request.
+         let size = Size {
+@@ -1160,11 +1184,12 @@
          let frame_view = frame
              .texture
              .create_view(&wgpu::TextureViewDescriptor::default());
@@ -234,7 +250,12 @@
              log::error!("{error:#}");
              return false;
          }
-@@ -1294,6 +1316,8 @@
+ 
++        let _present = gpui::frame_trace::stage("present");
+         core.resources.queue.present(frame);
+         true
+     }
+@@ -1294,6 +1319,8 @@
              dual_source_blending,
              transient_attachments: context.supports_transient_attachments(),
              adapter_info: context.adapter.get_info(),
@@ -243,7 +264,7 @@
              depth_texture: None,
              #[cfg(all(
                  not(target_family = "wasm"),
-@@ -1333,6 +1357,7 @@
+@@ -1333,6 +1360,7 @@
          target_view: &wgpu::TextureView,
          size: Size<DevicePixels>,
          clear_color: wgpu::Color,
@@ -251,7 +272,7 @@
      ) -> Result<wgpu::SubmissionIndex> {
          anyhow::ensure!(
              size.width.0 > 0 && size.height.0 > 0,
-@@ -1345,7 +1370,6 @@
+@@ -1345,7 +1373,6 @@
              self.max_texture_size
          );
  
@@ -259,7 +280,7 @@
  
          let gamma_params = GammaParams {
              gamma_ratios: self.rendering_params.gamma_ratios,
-@@ -1360,8 +1384,9 @@
+@@ -1360,8 +1387,9 @@
              bytemuck::bytes_of(&gamma_params),
          );
  
@@ -270,12 +291,13 @@
                  // Queue writes are staged before encoding; flush them even if the frame fails.
                  self.resources.queue.submit(std::iter::empty());
              })
-@@ -1373,6 +1398,48 @@
+@@ -1373,7 +1401,55 @@
          frame_view: &wgpu::TextureView,
          size: Size<DevicePixels>,
          clear_color: wgpu::Color,
 +        frame: Option<&wgpu::Texture>,
-+    ) -> Result<wgpu::SubmissionIndex> {
+     ) -> Result<wgpu::SubmissionIndex> {
++        let _damage = gpui::frame_trace::stage("damage");
 +        let revision = self.atlas.flush_and_revision();
 +        let plan = match frame {
 +            Some(texture) => damage::History::prepare(
@@ -283,11 +305,13 @@
 +            ),
 +            None => [Redraw::Full, Redraw::Reuse],
 +        };
++        drop(_damage);
 +        let mut submission = None;
 +        for redraw in plan {
 +            if redraw == Redraw::Reuse {
 +                continue;
 +            }
++            let _filter = gpui::frame_trace::stage("filter");
 +            let mut clipped = std::mem::take(&mut self.clipped);
 +            let visible = if matches!(redraw, Redraw::Clip(..)) {
 +                redraw.filter(scene, &mut clipped);
@@ -295,11 +319,13 @@
 +            } else {
 +                scene
 +            };
++            drop(_filter);
 +            submission = Some(self.render_region(visible, frame_view, size, clear_color, redraw)?);
 +            clipped.clear();
 +            self.clipped = clipped;
 +        }
 +        if let (Some(history), Some(frame)) = (&self.history, frame) {
++            let _copy_submit = gpui::frame_trace::stage("copy_submit");
 +            let mut encoder = self.resources.device.create_command_encoder(&Default::default());
 +            encoder.copy_texture_to_texture(
 +                history.texture.as_image_copy(), frame.as_image_copy(), frame.size(),
@@ -316,10 +342,21 @@
 +        size: Size<DevicePixels>,
 +        clear_color: wgpu::Color,
 +        redraw: Redraw,
-     ) -> Result<wgpu::SubmissionIndex> {
++    ) -> Result<wgpu::SubmissionIndex> {
++        let _upload = gpui::frame_trace::stage("upload");
          let mut instance_offset = 0;
          let instance_bindings = self
-@@ -1424,13 +1491,18 @@
+             .write_instances(scene, &mut instance_offset)
+@@ -1405,6 +1481,8 @@
+             bytemuck::bytes_of(&globals),
+         );
+         self.prepare_texture_bind_groups(scene);
++        drop(_upload);
++        let _encode = gpui::frame_trace::stage("encode");
+         self.ensure_depth_texture(size);
+         let depth_view = &self
+             .depth_texture
+@@ -1424,13 +1502,18 @@
                  });
  
          {
@@ -339,7 +376,7 @@
                          store: wgpu::StoreOp::Store,
                      },
                      depth_slice: None,
-@@ -1445,6 +1517,9 @@
+@@ -1445,6 +1528,9 @@
                  }),
                  ..Default::default()
              });
@@ -349,7 +386,16 @@
              pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
  
              self.draw_instances(
-@@ -2376,7 +2451,7 @@
+@@ -1552,6 +1638,8 @@
+             }
+         }
+ 
++        drop(_encode);
++        let _submit = gpui::frame_trace::stage("submit");
+         let submission = self
+             .resources()
+             .queue
+@@ -2376,7 +2464,7 @@
              .view
              .clone();
          self.core
@@ -358,7 +404,7 @@
          Ok(())
      }
  
-@@ -2575,6 +2650,7 @@
+@@ -2575,6 +2663,7 @@
  #[cfg(test)]
  mod tests {
      use super::*;
@@ -366,7 +412,7 @@
      use gpui::{
          BorderStyle, ColorSpace, ContentMask, Corners, Edges, Hsla, MonochromeSprite, PathCurve,
          PathPaint, PathTile, Point, PolychromeSprite, Quad, Shadow, Size, SubpixelSprite,
-@@ -2635,6 +2711,52 @@
+@@ -2635,6 +2724,52 @@
      const BLUE: [u8; 4] = [0, 0, 255, 255];
      #[cfg(target_os = "linux")]
      const BLACK: [u8; 4] = [0, 0, 0, 255];

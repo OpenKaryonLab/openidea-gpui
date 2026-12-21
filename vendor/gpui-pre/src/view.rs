@@ -371,6 +371,7 @@ impl<V: View> Element for ViewElement<V> {
     ) -> (LayoutId, Self::RequestLayoutState) {
         if let Some(entity_id) = self.entity_id {
             // Stateful path: create a reactive boundary.
+            let _view = crate::frame_trace::stage(type_name::<V>());
             #[cfg(feature = "profiler")]
             let start = window.window_profiler.begin_view();
             let view = &mut self.view;

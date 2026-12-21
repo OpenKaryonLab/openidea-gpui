@@ -69,6 +69,7 @@ marked with `OpenIDEA:` in the code and listed here, one line per purpose (file,
 
 | file | what | why |
 |---|---|---|
+| src/frame_trace.rs, window.rs and gpui-base input/base/element.rs | opt-in inclusive frame and editor timings | separate main-thread work from driver waits in the Linux pilot |
 | src/window/editor_row.rs, window.rs, platform.rs, scene.rs | replay immutable row glyphs with the current draw order | avoid repeated atlas lookups when shifting visible text |
 | `src/scene.rs`, `src/path_winding.rs` | compare ordered primitives and expose painted bounds | invalidate both old and new pixels during software rendering |
 | `src/window.rs` | `Window::set_ui_zoom` / `ui_zoom`: `scale_factor` = platform scale x zoom, `viewport_size`, `bounds().size`, `visual_viewport_bounds` and the tracked mouse position are divided by the zoom; `resize`, `show_window_menu`, `set_traffic_light_position` and the IME rectangle are multiplied by it; `window_bounds` (saved frame) stays in OS points | whole-window IDE zoom (View > Zoom IDE), every px size scales |

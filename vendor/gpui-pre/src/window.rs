@@ -3907,6 +3907,7 @@ impl Window {
     /// the contents of the new [`Scene`], use [`Self::present`].
     #[profiling::function]
     pub fn draw(&mut self, cx: &mut App) -> ArenaClearNeeded {
+        let _draw = crate::frame_trace::stage("draw");
         // Drain every draw in profiler builds so a previous frame's
         // first-invalidation timestamp can't be attributed to this one.
         #[cfg(feature = "profiler")]
@@ -3995,7 +3996,9 @@ impl Window {
 
         self.layout_engine.as_mut().unwrap().clear();
         self.text_system().finish_frame();
+        let _finish = crate::frame_trace::stage("finish");
         self.next_frame.finish(&mut self.rendered_frame);
+        drop(_finish);
 
         self.invalidator.set_phase(DrawPhase::Focus);
         let previous_focus_path = self.rendered_frame.focus_path();
@@ -4096,7 +4099,9 @@ impl Window {
         let _foreground_turn = profiler::journal::foreground_turn();
         #[cfg(feature = "profiler")]
         let present_start = Instant::now();
+        let _platform = crate::frame_trace::stage("platform");
         self.platform_window.draw(&self.rendered_frame.scene);
+        drop(_platform);
         #[cfg(feature = "profiler")]
         self.window_profiler.record_present(
             present_start,
@@ -4191,8 +4196,11 @@ impl Window {
         let scale_factor = self.scale_factor();
         #[cfg(feature = "profiler")]
         let request_layout_start = Instant::now();
+        let _request = crate::frame_trace::stage("request");
         let mut root_element = self.root.as_ref().unwrap().clone().into_any_element();
         let root_layout_id = root_element.request_layout(self, cx);
+        drop(_request);
+        let _prepaint = crate::frame_trace::stage("prepaint");
         #[cfg(feature = "profiler")]
         let prepaint_start = Instant::now();
         self.layout_engine
@@ -4231,6 +4239,8 @@ impl Window {
 
         self.mouse_hit_test = self.next_frame.hit_test(self.mouse_position);
 
+        drop(_prepaint);
+        let _paint = crate::frame_trace::stage("paint");
         // Now actually paint the elements.
         #[cfg(feature = "profiler")]
         let paint_start = Instant::now();
@@ -4261,6 +4271,7 @@ impl Window {
                 paint: Instant::now().duration_since(paint_start),
             });
 
+        drop(_paint);
         // a11y may have been activated/deactivated halfway through the frame
         let a11y_active_start_of_frame = self.a11y.is_active();
         self.a11y.sync_active_flag();

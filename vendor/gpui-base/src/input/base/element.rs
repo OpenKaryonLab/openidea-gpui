@@ -3414,6 +3414,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
+        let _input_pre = gpui::frame_trace::stage("input_pre");
         let style = window.text_style();
         let font = style.font();
         let text_size = style.font_size.to_pixels(window.rem_size());
@@ -3555,8 +3556,10 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
         let visible_start_offset = state.text.line_start_offset(visible_range.start);
         let visible_end_offset = state.text.line_end_offset(visible_range.end.saturating_sub(1));
 
+        let _syntax = gpui::frame_trace::stage("syntax");
         let highlight_styles =
             self.highlight_lines(&visible_buffer_lines, visible_top, visible_start_offset..visible_end_offset, cx);
+        drop(_syntax);
 
         let state = self.state.read(cx);
 
@@ -3652,6 +3655,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
         let margin = visible_display_rows.len();
         let shaped_display_rows =
             visible_display_rows.start.saturating_sub(margin)..visible_display_rows.end.saturating_add(margin);
+        let _lines = gpui::frame_trace::stage("lines");
         let mut lines = Self::layout_lines(
             &state,
             &display_text,
@@ -3663,6 +3667,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             whitespace_indicators,
             window,
         );
+        drop(_lines);
         // A text area starts each paragraph at the edge it reads from, the way
         // a native text view's natural alignment does; a field and a code
         // editor keep one alignment for the whole.
@@ -4045,6 +4050,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
         window: &mut Window,
         cx: &mut App,
     ) {
+        let _input_paint = gpui::frame_trace::stage("input_paint");
         let (focus_handle, show_cursor, disabled, editor_style, editor_paddings) = {
             let state = self.state.read(cx);
             (

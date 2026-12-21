@@ -28,6 +28,20 @@ Quit the process before switching modes. Set `KARYOFORGE_FULL_REDRAW=1`
 to bypass retention or `KARYOFORGE_DAMAGE_TRACE=1` to print redraw decisions
 and pixel bounds on stderr. Leave tracing unset for timed runs.
 
+### Profiling a scroll
+
+Start with `KARYOFORGE_TRACE_FRAME=1` for diagnostic runs only. Stderr records
+`kf-stage NAME WALL_NS THREAD_CPU_NS` on scope exit. CPU time is -1 if
+unavailable. The scopes are inclusive. In particular, draw contains
+request, prepaint (including input_pre, syntax and lines), paint (including
+input_paint) and finish. Platform includes acquire, damage, filter, upload,
+encode, submit, copy_submit and present. A frame can include multiple inputs
+and render regions. Stateful layout scopes use Rust type names.
+Compare totals per scroll, not just per invocation.
+Queue calls measure host work and possible waits, not asynchronous execution.
+Use process and per-thread deltas alongside these records to include Mesa
+worker threads. Disable tracing before performance comparisons.
+
 ### Editor row reuse
 
 The code editor keeps up to 96 unwrapped styled rows per input. The key
