@@ -116,6 +116,38 @@
          let data = self
              .storage
              .get(id)
+@@ -435,6 +457,31 @@
+     }
+ 
+     #[test]
++    fn editor_row_epoch_rejects_recycled_and_cleared_tiles() -> anyhow::Result<()> {
++        let (device, queue) = test_device_and_queue()?;
++        let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
++        let key = AtlasKey::Image(RenderImageParams {
++            image_id: ImageId(1),
++            frame_index: 0,
++        });
++        let size = Size { width: DevicePixels(1), height: DevicePixels(1) };
++        let mut build = || Ok(Some((size, Cow::Owned(vec![0, 0, 0, 255]))));
++        atlas.get_or_insert_with(key.clone(), &mut build)?;
++        let recorded = atlas.glyph_epoch().expect("WGPU supports replay");
++        atlas.get_or_insert_with(key.clone(), &mut build)?;
++        atlas.before_frame();
++        assert_eq!(atlas.glyph_epoch(), Some(recorded));
++        atlas.remove(&key);
++        assert_ne!(atlas.glyph_epoch(), Some(recorded));
++        atlas.get_or_insert_with(key, &mut build)?;
++        let replacement = atlas.glyph_epoch();
++        assert_ne!(replacement, Some(recorded));
++        atlas.clear();
++        assert_ne!(atlas.glyph_epoch(), replacement);
++        Ok(())
++    }
++
++    #[test]
+     fn before_frame_skips_uploads_for_removed_texture() -> anyhow::Result<()> {
+         let (device, queue) = test_device_and_queue()?;
+ 
 --- a/src/wgpu_renderer.rs
 +++ b/src/wgpu_renderer.rs
 @@ -1,4 +1,7 @@
