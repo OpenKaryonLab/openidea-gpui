@@ -28,6 +28,21 @@ Quit the process before switching modes. Set `KARYOFORGE_FULL_REDRAW=1`
 to bypass retention or `KARYOFORGE_DAMAGE_TRACE=1` to print redraw decisions
 and pixel bounds on stderr. Leave tracing unset for timed runs.
 
+### Editor row reuse
+
+The code editor keeps up to 96 unwrapped styled rows per input. The key
+includes text, font generation, font size, tab stop and all style runs.
+The WGPU build can replay a visible glyph layer at a different baseline
+when the atlas, clip and raster settings still match. This reuses rasterized
+glyphs and their positions. The renderer still composites the visible area.
+
+For A/B tests restart the client between configurations. Set
+KARYOFORGE_NO_ROW_REPLAY=1 to keep just the layout cache, or set both
+KARYOFORGE_NO_ROW_CACHE=1 and KARYOFORGE_NO_ROW_REPLAY=1 to bypass both
+optimizations. Add KARYOFORGE_FULL_REDRAW=1 for a full-render reference.
+KARYOFORGE_TRACE_ROWS=1 emits layout hit/miss and capture/replay events to
+stderr without the text itself. Leave this unset for timed runs.
+
 ### Optional compact launcher
 
 On Linux hosts using transparent huge pages in always mode, launch
