@@ -62,7 +62,7 @@ fn main() {
     let args = ide_gpui::commands::arguments(std::env::args_os().skip(1).map(PathBuf::from));
     if args.first().is_some_and(|p| p == std::path::Path::new("--diff")) {
         if !matches!(args.len(), 3 | 4) {
-            eprintln!("Usage: openidea-gpui diff LEFT [ORIGINAL] RIGHT");
+            eprintln!("Usage: karyoforge-gpui diff LEFT [ORIGINAL] RIGHT");
             std::process::exit(2);
         }
         if let Some(path) = args[1..].iter().find(|p| !p.is_file()) {

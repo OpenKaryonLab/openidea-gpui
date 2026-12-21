@@ -200,8 +200,8 @@ impl Render for Splash {
             .border_color(p.border_strong)
             .rounded(metrics_radius())
             .text_color(p.fg_strong)
-            .child(crate::titlebar::avatar("OpenIDEA", px(56.), cx).text_size(px(22.)))
-            .child(div().text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).child("OpenIDEA GPUI"))
+            .child(crate::titlebar::avatar("KaryoForge", px(56.), cx).text_size(px(22.)))
+            .child(div().text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).child("KaryoForge GPUI"))
             .child(
                 div()
                     .text_size(theme::metrics::fs_small())

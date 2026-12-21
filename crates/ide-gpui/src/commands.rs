@@ -29,9 +29,13 @@ pub fn arguments(args: impl Iterator<Item = PathBuf>) -> Vec<PathBuf> {
 /// The files after it open in a window of their own instead of a tab; folders open as usual.
 const NEW_WINDOW: &str = "--new-window";
 
-/// What `--version` prints.
+/// What `--version` prints: this edition and the upstream version it is built on.
 pub fn version() -> String {
-    format!("OpenIDEA {}\nBuild #{}", env!("CARGO_PKG_VERSION"), option_env!("OPENIDEA_BUILD").unwrap_or("dev"))
+    format!(
+        "KaryoForge GPUI (experimental, OpenIDEA GPUI {})\nBuild #{}",
+        env!("CARGO_PKG_VERSION"),
+        option_env!("OPENIDEA_BUILD").unwrap_or("dev")
+    )
 }
 
 /// The arguments without [`NEW_WINDOW`]; with it, the files are opened here and only the folders are left. `None`

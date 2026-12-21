@@ -40,7 +40,7 @@ pub fn is_linked_worktree(root: &Path) -> bool {
 }
 
 impl Workspace {
-    /// `<project> — OpenIDEA GPUI`; the window of a linked worktree also names its branch.
+    /// `<project> — KaryoForge GPUI`; the window of a linked worktree also names its branch.
     pub(super) fn update_title(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(project) = &self.project else { return };
         let git = self.git_bar.read(cx).git().read(cx);
@@ -48,7 +48,7 @@ impl Workspace {
         let branch = branch.filter(|_| project.linked_worktree && git.root() == Some(project.root.as_path()));
         let branch = branch.map(|b| format!(" ({b})")).unwrap_or_default();
         let on = self.remote.as_ref().map(|s| format!(" [{}]", s.read(cx).label())).unwrap_or_default();
-        let title = format!("{}{branch}{on} \u{2014} OpenIDEA GPUI", project.name);
+        let title = format!("{}{branch}{on} \u{2014} KaryoForge GPUI", project.name);
         if self.title != title {
             window.set_window_title(&title);
             self.title = title;

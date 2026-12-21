@@ -141,7 +141,7 @@ impl Render for WhatsNewPage {
                         .text_color(p.fg_strong)
                         .child("What's New"),
                 )
-                .child(div().text_color(p.fg_secondary).child(format!("OpenIDEA GPUI {}", self.version)))
+                .child(div().text_color(p.fg_secondary).child(format!("KaryoForge GPUI {}", self.version)))
                 .child(
                     div().pt_2().child(
                         Checkbox::new("whats-new-show")

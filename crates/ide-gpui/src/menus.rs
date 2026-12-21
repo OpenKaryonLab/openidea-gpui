@@ -1117,7 +1117,7 @@ pub fn menus() -> Vec<Menu> {
     }
     let mut menus = vec![
         menu(
-            "OpenIDEA GPUI",
+            "KaryoForge GPUI",
             vec![
                 MenuItem::action("Settings\u{2026}", crate::settings::OpenSettings),
                 MenuItem::separator(),

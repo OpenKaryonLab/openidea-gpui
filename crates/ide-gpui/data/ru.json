@@ -3166,5 +3166,9 @@
   "Scratches and Consoles": "Черновики и консоли",
   "no usages": "не используется",
   "1 usage": "1 использование",
-  "{n} usages": "использований: {n}"
+  "{n} usages": "использований: {n}",
+  "No newer upstream release found.": "Более свежих выпусков OpenIDEA нет.",
+  "New upstream version": "Новая версия OpenIDEA",
+  "Checks upstream OpenIDEA releases only. KaryoForge GPUI is updated separately.": "Проверяются только выпуски OpenIDEA. KaryoForge GPUI обновляется отдельно.",
+  "View Upstream Releases": "Посмотреть выпуски OpenIDEA"
 }

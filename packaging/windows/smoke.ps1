@@ -83,7 +83,7 @@ $app = Start-Process $exe.FullName -ArgumentList "`"$project`" `"$project/src/ma
     -Environment $environment -PassThru
 try {
     Wait-SmokeCondition 'Rust project window' {
-        $app.MainWindowTitle -like 'Rust Sample * OpenIDEA GPUI' -and $app.Responding
+        $app.MainWindowTitle -like 'Rust Sample * KaryoForge GPUI' -and $app.Responding
     } 60
     $main = $app.MainWindowHandle
     $null = [SmokeWindow]::SetForegroundWindow($main)

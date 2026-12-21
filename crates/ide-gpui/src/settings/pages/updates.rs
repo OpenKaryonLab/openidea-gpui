@@ -121,18 +121,18 @@ impl Updates {
 impl Render for Updates {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let status = match &self.result {
-            Some(Ok(Release::Current)) => text("You have the latest stable version."),
+            Some(Ok(Release::Current)) => text("No newer upstream release found."),
             Some(Ok(Release::Unpublished)) => text("No public stable release was found."),
-            Some(Ok(Release::New(tag))) => format!("{} {tag}", text("Update available")).into(),
+            Some(Ok(Release::New(tag))) => format!("{} {tag}", text("New upstream version")).into(),
             Some(Err(e)) => text(&e.message),
             None if self.checking => text("Checking for updates…"),
-            None => text("Checks GitHub only on request. Updates are installed manually."),
+            None => text("Checks upstream OpenIDEA releases only. KaryoForge GPUI is updated separately."),
         };
         div()
             .flex()
             .flex_col()
             .gap_2()
-            .child(format!("OpenIDEA GPUI {VERSION} · Pecnikas/openidea-gpui"))
+            .child(format!("KaryoForge GPUI · Experimental (OpenIDEA GPUI {VERSION})"))
             .child(status)
             .child(
                 div()
@@ -149,7 +149,7 @@ impl Render for Updates {
                     .child(
                         Button::new("open-releases")
                             .small()
-                            .label(text("View Releases on GitHub"))
+                            .label(text("View Upstream Releases"))
                             .on_click(|_, _, cx| cx.open_url(RELEASES)),
                     ),
             )
