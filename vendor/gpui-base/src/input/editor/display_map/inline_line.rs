@@ -1,5 +1,5 @@
 //! A visual row whose offsets remain in source UTF-8 bytes.
-use gpui::{App, Pixels, Point, ShapedLine, SharedString, TextAlign, Window, point, px};
+use gpui::{App, EditorRow, Pixels, Point, ShapedLine, SharedString, TextAlign, Window, point, px};
 use std::{ops::Range, rc::Rc};
 
 pub(crate) struct InlineFragment {
@@ -20,16 +20,16 @@ pub(crate) struct InputLine {
 // that would otherwise each be that large. Only shaped rows near the viewport
 // pay the allocation.
 enum Content {
-    Text(Rc<ShapedLine>),
+    Text(Rc<EditorRow>),
     Inline(Vec<InlineFragment>),
 }
 impl From<ShapedLine> for InputLine {
     fn from(line: ShapedLine) -> Self {
-        Self::from(Rc::new(line))
+        Self::from(Rc::new(EditorRow::new(line)))
     }
 }
-impl From<Rc<ShapedLine>> for InputLine {
-    fn from(line: Rc<ShapedLine>) -> Self {
+impl From<Rc<EditorRow>> for InputLine {
+    fn from(line: Rc<EditorRow>) -> Self {
         Self { len: line.len, width: line.width, text: line.text.clone(), content: Content::Text(line) }
     }
 }
@@ -132,6 +132,9 @@ impl InputLine {
             }
         };
         match &self.content {
+            Content::Text(line) if !background => {
+                let _ = line.paint_row(pos, height, align, width, window, cx);
+            }
             Content::Text(line) => paint(line, pos, align, width, window, cx),
             Content::Inline(fragments) => {
                 let remaining = (width.unwrap_or(self.width) - self.width).max(px(0.));

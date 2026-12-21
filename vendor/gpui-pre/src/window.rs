@@ -70,6 +70,9 @@ use std::{
 use uuid::Uuid;
 
 pub(crate) mod a11y;
+// OpenIDEA: sprite replay for immutable editor rows.
+mod editor_row;
+pub use editor_row::EditorRow;
 mod native_view;
 mod prompts;
 

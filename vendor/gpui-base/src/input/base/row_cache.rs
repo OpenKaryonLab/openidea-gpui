@@ -1,6 +1,6 @@
 //! OpenIDEA: share the final shaped, decorated, tab-expanded row across scroll frames.
 use super::tab_stops::expand_tabs;
-use gpui::{Pixels, ShapedLine, TextRun, WindowTextSystem};
+use gpui::{EditorRow, Pixels, ShapedLine, TextRun, WindowTextSystem};
 use std::rc::{Rc, Weak};
 
 const SLOTS: usize = 96;
@@ -12,7 +12,7 @@ struct Entry {
     size: Pixels,
     tab: Pixels,
     runs: Vec<TextRun>,
-    line: Rc<ShapedLine>,
+    line: Rc<EditorRow>,
 }
 
 #[derive(Default)]
@@ -41,7 +41,7 @@ impl RowCache {
         tab: Pixels,
         runs: Vec<TextRun>,
         shape: impl FnOnce(&[TextRun]) -> ShapedLine,
-    ) -> Rc<ShapedLine> {
+    ) -> Rc<EditorRow> {
         let slot = &mut self.slots[row % SLOTS];
         if let Some(old) = slot
             && old.row == row
@@ -54,7 +54,7 @@ impl RowCache {
         }
         let mut line = shape(&runs);
         expand_tabs(&mut line, tab);
-        let line = Rc::new(line);
+        let line = Rc::new(EditorRow::new(line));
         *slot = (text.len() <= MAX_BYTES && runs.len() <= MAX_RUNS).then(|| Entry {
             row,
             size,
