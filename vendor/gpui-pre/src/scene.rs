@@ -38,6 +38,57 @@ impl PaddedBool32 {
     }
 }
 
+// OpenIDEA: keep a translated row as a single operation in the scene log.
+// Every glyph belongs to the same isolated text layer and uses one clip.
+pub(crate) struct GlyphRow {
+    bounds: Bounds<ScaledPixels>,
+    mask: ContentMask<ScaledPixels>,
+    mono: Vec<MonochromeSprite>,
+    subpixel: Vec<SubpixelSprite>,
+}
+
+impl GlyphRow {
+    pub(crate) fn capture(ops: &[PaintOperation]) -> Option<Rc<Self>> {
+        let [PaintOperation::StartLayer, body @ .., PaintOperation::EndLayer] = ops else { return None };
+        if body.is_empty() || body.len() > 256 {
+            return None;
+        }
+        let mut row = Self {
+            bounds: Bounds::default(),
+            mask: ContentMask::default(),
+            mono: Vec::new(),
+            subpixel: Vec::new(),
+        };
+        for (ix, op) in body.iter().enumerate() {
+            let PaintOperation::Primitive(p) = op else { return None };
+            if ix == 0 {
+                row.mask = *p.content_mask();
+            }
+            if *p.content_mask() != row.mask || p.transformation() != TransformationMatrix::unit() {
+                return None;
+            }
+            match p {
+                Primitive::MonochromeSprite(s) if s.animation == SpriteAnimationId::NONE => {
+                    row.mono.push(*s);
+                }
+                Primitive::SubpixelSprite(s) => row.subpixel.push(*s),
+                _ => return None,
+            }
+            row.bounds = row.bounds.join(p.bounds());
+        }
+        row.shifted(0.)?;
+        Some(Rc::new(row))
+    }
+
+    fn shifted(&self, dy: f32) -> Option<Bounds<ScaledPixels>> {
+        let mut bounds = self.bounds;
+        bounds.origin.y.0 += dy;
+        let mask = &self.mask.bounds;
+        (bounds.top() >= mask.top() && bounds.bottom() <= mask.bottom())
+            .then(|| bounds.intersect(mask))
+    }
+}
+
 struct Layer {
     primitives: SmallVec<[Range<usize>; 1]>,
     bounds: Bounds<ScaledPixels>,
@@ -132,6 +183,28 @@ impl Scene {
         self.paint_operations.len()
     }
 
+    // OpenIDEA: a row is always a separate layer, including when nested.
+    pub(crate) fn replay_row(&mut self, row: &Rc<GlyphRow>, dy: f32) -> bool {
+        let Some(bounds) = row.shifted(dy) else { return false };
+        self.push_layer();
+        self.append_row(row, dy, bounds);
+        self.pop_layer();
+        true
+    }
+
+    fn append_row(&mut self, row: &Rc<GlyphRow>, dy: f32, bounds: Bounds<ScaledPixels>) {
+        let layer = self.layers.back_mut().unwrap();
+        let mono = PrimitiveKind::MonochromeSprite;
+        let subpixel = PrimitiveKind::SubpixelSprite;
+        layer.bounds = bounds;
+        layer.max_kind = if row.subpixel.is_empty() { mono } else { subpixel };
+        let first = if row.mono.is_empty() { subpixel } else { mono };
+        layer.max_shared_kind = first.max_shared_kind();
+        let index = self.paint_operations.len();
+        layer.primitives.push(index..index + 1);
+        self.paint_operations.push(PaintOperation::GlyphRow(row.clone(), dy));
+    }
+
     pub fn push_layer(&mut self) {
         self.layer_stack.push(self.layers.len());
         self.layers.push_back(Layer {
@@ -166,9 +239,21 @@ impl Scene {
             self.primitive_bounds
                 .insert(layer.bounds, layer.max_kind, layer.max_shared_kind);
         for index in layer.primitives.into_iter().flatten() {
-            if let PaintOperation::Primitive(primitive) = &self.paint_operations[index] {
-                let primitive = primitive.clone();
-                self.push_primitive(primitive, order);
+            match &self.paint_operations[index] {
+                PaintOperation::Primitive(primitive) => self.push_primitive(primitive.clone(), order),
+                PaintOperation::GlyphRow(row, dy) => {
+                    self.monochrome_sprites.extend(row.mono.iter().map(|&s| {
+                        let mut glyph = MonochromeSprite { order, ..s };
+                        glyph.bounds.origin.y.0 += *dy;
+                        glyph
+                    }));
+                    self.subpixel_sprites.extend(row.subpixel.iter().map(|&s| {
+                        let mut glyph = SubpixelSprite { order, ..s };
+                        glyph.bounds.origin.y.0 += *dy;
+                        glyph
+                    }));
+                }
+                _ => {}
             }
         }
     }
@@ -296,6 +381,10 @@ impl Scene {
                     } else {
                         self.insert_primitive(primitive.clone());
                     }
+                }
+                PaintOperation::GlyphRow(row, dy) => {
+                    // StartLayer and EndLayer are already present in the log.
+                    self.append_row(row, *dy, row.shifted(*dy).expect("recorded row is visible"));
                 }
                 PaintOperation::StartLayer => self.push_layer(),
                 PaintOperation::EndLayer => self.pop_layer(),
@@ -483,6 +572,7 @@ impl PrimitiveKind {
 }
 
 pub(crate) enum PaintOperation {
+    GlyphRow(Rc<GlyphRow>, f32),
     Primitive(Primitive),
     StartLayer,
     EndLayer,
@@ -1353,6 +1443,62 @@ mod tests {
     fn batch_labels(scene: &mut Scene) -> Vec<String> {
         scene.finish();
         scene.batches().map(|batch| batch.label()).collect()
+    }
+
+    #[test]
+    fn replay_translates_a_row_preserving_layer_order_and_clip() {
+        let mut clip = square(0.);
+        clip.size.height = ScaledPixels(32.);
+        let glyph = |y| MonochromeSprite {
+            order: 0,
+            animation: SpriteAnimationId::NONE,
+            bounds: Bounds { origin: point(ScaledPixels(0.), ScaledPixels(y)), ..square(0.) },
+            content_mask: ContentMask { bounds: clip },
+            color: Hsla::default(),
+            transformation: TransformationMatrix::unit(),
+            tile: AtlasTile {
+                texture_id: AtlasTextureId { index: 0, kind: crate::AtlasTextureKind::Monochrome },
+                tile_id: crate::TileId(0),
+                padding: 0,
+                bounds: Default::default(),
+            },
+        };
+        let mut source = Scene::default();
+        source.push_layer();
+        source.insert_primitive(glyph(0.));
+        source.pop_layer();
+        let row = GlyphRow::capture(&source.paint_operations).unwrap();
+        let mut cached = Scene::default();
+        assert!(!cached.replay_row(&row, -1.));
+        assert!(!cached.replay_row(&row, 23.));
+        assert_eq!(cached.len(), 0);
+        let mut direct = Scene::default();
+        for scene in [&mut cached, &mut direct] {
+            scene.push_layer();
+            scene.insert_primitive(quad(0.));
+        }
+        assert!(cached.replay_row(&row, 6.));
+        direct.push_layer();
+        direct.insert_primitive(glyph(6.));
+        direct.pop_layer();
+        for scene in [&mut cached, &mut direct] {
+            scene.pop_layer();
+            scene.insert_primitive(underline(0.));
+            scene.finish();
+        }
+        let mut replayed = Scene::default();
+        replayed.replay(0..cached.len(), &cached);
+        replayed.finish();
+        for scene in [cached, replayed] {
+            assert_eq!(scene.monochrome_sprites, direct.monochrome_sprites);
+            assert_eq!(scene.quads, direct.quads);
+            assert_eq!(scene.underlines, direct.underlines);
+        }
+        source.clear();
+        source.push_layer();
+        source.insert_primitive(underline(0.));
+        source.pop_layer();
+        assert!(GlyphRow::capture(&source.paint_operations).is_none());
     }
 
     #[test]

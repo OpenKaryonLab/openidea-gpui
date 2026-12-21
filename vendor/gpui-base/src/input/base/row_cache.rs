@@ -42,6 +42,8 @@ impl RowCache {
         runs: Vec<TextRun>,
         shape: impl FnOnce(&[TextRun]) -> ShapedLine,
     ) -> Rc<EditorRow> {
+        static TRACE: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var_os("KARYOFORGE_TRACE_ROWS").is_some());
         let slot = &mut self.slots[row % SLOTS];
         if let Some(old) = slot
             && old.row == row
@@ -50,7 +52,13 @@ impl RowCache {
             && &*old.line.text == text
             && old.runs == runs
         {
+            if *TRACE {
+                eprintln!("editor-layout hit");
+            }
             return old.line.clone();
+        }
+        if *TRACE {
+            eprintln!("editor-layout miss");
         }
         let mut line = shape(&runs);
         expand_tabs(&mut line, tab);

@@ -1,8 +1,8 @@
 //! OpenIDEA: replay already rasterized glyphs of unchanged, fully visible editor rows.
 use super::Window;
 use crate::{
-    App, Bounds, ContentMask, MonochromeSprite, PaintOperation, Pixels, Point, Primitive, Result, ScaledPixels,
-    ShapedLine, SubpixelSprite, TextAlign, TextRenderingMode, WindowId, px, util::round_half_toward_zero,
+    App, Bounds, GlyphRow, Pixels, Point, Result, ShapedLine, TextAlign, TextRenderingMode, WindowId, px,
+    util::round_half_toward_zero,
 };
 use std::{cell::RefCell, ops::Deref, sync::LazyLock};
 
@@ -34,75 +34,10 @@ struct Key {
     subpixel: bool,
 }
 
-enum Glyph {
-    Mono(MonochromeSprite),
-    Subpixel(SubpixelSprite),
-}
-
 struct Recording {
     key: Key,
     baseline: f32,
-    glyphs: Vec<Glyph>,
-}
-
-impl Recording {
-    fn capture(key: Key, baseline: f32, ops: &[PaintOperation]) -> Option<Self> {
-        let [PaintOperation::StartLayer, body @ .., PaintOperation::EndLayer] = ops else { return None };
-        if body.is_empty() || body.len() > 256 {
-            return None;
-        }
-        let mut glyphs = Vec::with_capacity(body.len());
-        for op in body {
-            let (glyph, bounds, mask) = match op {
-                PaintOperation::Primitive(Primitive::MonochromeSprite(s)) => {
-                    (Glyph::Mono(*s), s.bounds, s.content_mask)
-                }
-                PaintOperation::Primitive(Primitive::SubpixelSprite(s)) => {
-                    (Glyph::Subpixel(*s), s.bounds, s.content_mask)
-                }
-                _ => return None,
-            };
-            if !inside(bounds, mask, 0.) {
-                return None;
-            }
-            glyphs.push(glyph);
-        }
-        Some(Self { key, baseline, glyphs })
-    }
-
-    fn replay(&self, key: &Key, baseline: f32, window: &mut Window) -> bool {
-        if self.key != *key {
-            return false;
-        }
-        let dy = baseline - self.baseline;
-        // A clipped edge row always goes through normal painting.
-        if self.glyphs.iter().any(|g| match g {
-            Glyph::Mono(s) => !inside(s.bounds, s.content_mask, dy),
-            Glyph::Subpixel(s) => !inside(s.bounds, s.content_mask, dy),
-        }) {
-            return false;
-        }
-        window.paint_layer(|window| {
-            let scene = &mut window.next_frame.scene;
-            for g in &self.glyphs {
-                match *g {
-                    Glyph::Mono(mut s) => {
-                        s.bounds.origin.y.0 += dy;
-                        scene.insert_primitive(s);
-                    }
-                    Glyph::Subpixel(mut s) => {
-                        s.bounds.origin.y.0 += dy;
-                        scene.insert_primitive(s);
-                    }
-                }
-            }
-        });
-        true
-    }
-}
-
-fn inside(bounds: Bounds<ScaledPixels>, mask: ContentMask<ScaledPixels>, dy: f32) -> bool {
-    bounds.top().0 + dy >= mask.bounds.top().0 && bounds.bottom().0 + dy <= mask.bounds.bottom().0
+    row: std::rc::Rc<GlyphRow>,
 }
 
 impl EditorRow {
@@ -152,7 +87,14 @@ impl EditorRow {
         // Same rounding as paint_glyph. All accepted glyphs share this baseline.
         let offset = (height - self.line.ascent - self.line.descent) / 2. + self.line.ascent;
         let baseline = round_half_toward_zero(f32::from(origin.y + offset) * scale);
-        if self.paint.borrow().as_ref().is_some_and(|p| p.replay(&key, baseline, window)) {
+        static TRACE: LazyLock<bool> = LazyLock::new(|| std::env::var_os("KARYOFORGE_TRACE_ROWS").is_some());
+        if let Some(recording) = self.paint.borrow().as_ref()
+            && recording.key == key
+            && window.next_frame.scene.replay_row(&recording.row, baseline - recording.baseline)
+        {
+            if *TRACE {
+                eprintln!("editor-row replay");
+            }
             return Ok(());
         }
         if self.line.runs.iter().flat_map(|r| &r.glyphs).any(|g| g.is_emoji || g.position.y != px(0.)) {
@@ -160,8 +102,11 @@ impl EditorRow {
         }
         let start = window.next_frame.scene.len();
         ordinary(window, cx)?;
-        *self.paint.borrow_mut() =
-            Recording::capture(key, baseline, &window.next_frame.scene.paint_operations[start..]);
+        let row = GlyphRow::capture(&window.next_frame.scene.paint_operations[start..]);
+        if *TRACE {
+            eprintln!("editor-row capture {}", row.is_some());
+        }
+        *self.paint.borrow_mut() = row.map(|row| Recording { key, baseline, row });
         Ok(())
     }
 }
