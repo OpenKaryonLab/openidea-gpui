@@ -10,5 +10,6 @@ snapshot="$(mktemp -d /work/snapshot.XXXXXX)"
 tar -C /input --exclude='./.git' --exclude='./target' --exclude='./dist' -cf - . | tar -C "$snapshot" -xf -
 cd "$snapshot"
 rustc --version
+python3 packaging/karyoforge/prepare-linux.py
 cargo build --frozen --release -p ide-gpui -p ide-host --bin openidea-gpui --bin openidea-server
 bash packaging/karyoforge/package-linux.sh
