@@ -1,0 +1,102 @@
+# KaryoForge GPUI · experimental Linux pilot
+
+This checkout contains local changes on Pecnikas/openidea-gpui at
+`8f7e1abf9ed1841d78830b057bb12883dc19d7ef`. Use the modified tree, including
+`packaging/karyoforge`. The binaries keep their Rust target names during compilation.
+The launcher in the archive is `karyoforge-gpui`. Keep `openidea-server` beside it.
+The archive includes upstream attribution and an optional Jedi profile.
+
+## Build with Docker on x86-64 Linux
+
+Run from the root of the modified checkout. The registry download needs network
+access. All compilation and test commands below use the cached dependencies.
+Use a fresh dedicated volume for an independent build. The toolchain image is
+pinned and Cargo.lock is enforced. Package repository updates and archive
+timestamps can change the binary or archive digest between builds.
+
+```bash
+set -euo pipefail
+image=karyoforge-gpui-build:rust100
+volume=karyoforge-gpui-work
+docker build -t "$image" -f packaging/karyoforge/Dockerfile packaging/karyoforge
+docker volume create "$volume"
+flags=(--mount "type=volume,source=$volume,target=/work"
+  --mount "type=bind,source=$PWD,target=/input,readonly"
+  -e CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang
+  -e "RUSTFLAGS=-C link-arg=-fuse-ld=lld")
+docker run --rm "${flags[@]}" -w /input "$image" cargo fetch --locked --target x86_64-unknown-linux-gnu
+mkdir -p dist
+docker run --rm --network none "${flags[@]}" \
+  --mount "type=bind,source=$PWD/dist,target=/output" \
+  -e KARYOFORGE_OUTPUT=/output "$image" bash /input/packaging/karyoforge/build-linux.sh
+(cd dist && sha256sum -c karyoforge-gpui-pilot-linux-x86_64.tar.gz.sha256)
+```
+
+The build used a 25 GiB container limit, ten Cargo jobs and LLVM lld.
+For a smaller host lower CARGO_BUILD_JOBS. Keep the Cargo cache outside
+the checkout. To run focused checks after the build in the same shell
+
+```bash
+docker run --rm --network none "${flags[@]}" "$image" bash -ec '
+  cd "$(ls -td /work/snapshot.* | head -1)"
+  cargo test --frozen --release -p ide-run --test import_jetbrains
+  cargo test --frozen --release -p ide-sdk --lib lightweight_python
+  cargo test --frozen --release -p ide-core --lib settings::tests
+  cargo test --frozen --release -p ide-plugin --lib
+  xvfb-run -a cargo test --frozen --release -p ide-gpui --lib -- session::pinned_tests run::imports::tests daemons::tests instance::tests backend::profile_tests
+  xvfb-run -a cargo test --frozen --release -p ide-gpui --test menus every_area_has_a_menu
+'
+```
+
+## Trial on a copy
+
+Extract into an empty directory on Debian 13 or Karyo Linux x86-64 with a
+working X11 or Wayland desktop and Mesa or a GPU driver. Use a disposable
+project copy without credentials. Trust only reviewed projects. Opening
+a trusted build can execute its code. No system installation is needed.
+
+```bash
+tar -xzf karyoforge-gpui-pilot-linux-x86_64.tar.gz
+./karyoforge-gpui/karyoforge-gpui "/absolute/path/to/copy"
+```
+
+The profile is `org.openkaryon.karyoforge-gpui` under the XDG config and
+data roots. Absolute `KARYOFORGE_GPUI_CONFIG_DIR` and
+`KARYOFORGE_GPUI_DATA_DIR` override these roots individually.
+Upstream profile migration is off. In a project copy, local configuration
+still uses `.openidea/`. The upstream release checker is manual and only
+describes the upstream project. This pilot has no installer or update feed.
+
+## Python and project migration
+
+* Install the desired servers in your own tools environment. The test used
+  ty 1.5.0, BasedPyright 1.40.2 and python-lsp-server 1.15.0. None of these
+  interpreters or servers is bundled. Make their commands available in the
+  login shell. In a controlled terminal with a prepared PATH, use
+  `OPENIDEA_SKIP_SHELL_ENV=1 ./karyoforge-gpui/karyoforge-gpui /path/to/copy`
+  to keep the launcher's environment for this run.
+* Choose the Python interpreter explicitly in Settings → Python. The default
+  lightweight profile prefers ty and leaves the other type checkers available
+  as fallbacks. Explicit server settings take precedence. Disable
+  “Prefer ty for lightweight analysis” and reopen for the original selection
+  order, including BasedPyright and the optional Rope integration.
+* For completion and navigation with Jedi, merge `python-jedi.toml` into
+  `.openidea/settings.toml` on a copy and reopen. Preserve existing settings
+  and avoid duplicate tables. The command `pylsp` must resolve to a working
+  installation with Jedi. This profile disables the built-in type checkers.
+  The built-in pylsp entry is scoped to refactorings, so the example defines
+  a separate full language server. Undo the added tables to restore defaults.
+* From Find Action (Ctrl+Shift+A) use “Import JetBrains Run Configurations”.
+  Review ignored options, SDK, working directory, arguments and environment
+  before importing. A single chosen configuration becomes selected after a
+  successful save. Importing never runs it. Check the selection before Ctrl+R.
+  The last selected ID is kept in the local editor session when tabs persist.
+  The project must still be trusted and the configuration must exist.
+  Ctrl+B in the editor navigates to a definition on Linux.
+* Inspect `.openidea/run.toml` before sharing a project. Imported environment
+  variables may be sensitive. The importer does not reproduce the whole
+  JetBrains module model, interpreter registry, plugin runtime or source roots.
+* JVM workflows need an external JDK, Gradle or Maven and any required language
+  servers. Kotlin compilation in the pilot used an explicit kotlinc task.
+  Notebook execution and Python debugging require ipykernel and debugpy.
+  Run the tests on copies before using data from another IDE.
