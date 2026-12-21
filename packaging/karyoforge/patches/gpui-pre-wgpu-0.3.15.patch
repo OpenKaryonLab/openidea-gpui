@@ -1,0 +1,75 @@
+--- a/src/wgpu_atlas.rs
++++ b/src/wgpu_atlas.rs
+@@ -33,6 +33,7 @@
+     device: Arc<wgpu::Device>,
+     queue: Arc<wgpu::Queue>,
+     max_texture_size: u32,
++    initial_edge: i32,
+     color_texture_format: wgpu::TextureFormat,
+     storage: WgpuAtlasStorage,
+     pending_uploads: Vec<PendingUpload>,
+@@ -56,6 +57,7 @@
+             device,
+             queue,
+             max_texture_size,
++            initial_edge: 1024,
+             color_texture_format,
+             storage: WgpuAtlasStorage::default(),
+             pending_uploads: Vec::new(),
+@@ -64,11 +66,16 @@
+     }
+ 
+     pub fn from_context(context: &WgpuContext) -> Self {
+-        Self::new(
++        let atlas = Self::new(
+             context.device.clone(),
+             context.queue.clone(),
+             context.color_texture_format(),
+-        )
++        );
++        // Start small on llvmpipe. Larger sprites and additional pages still grow on demand.
++        if context.adapter.get_info().device_type == wgpu::DeviceType::Cpu {
++            atlas.0.lock().backend.initial_edge = 512;
++        }
++        atlas
+     }
+ 
+     pub fn before_frame(&self) {
+@@ -186,9 +193,9 @@
+         min_size: Size<DevicePixels>,
+         kind: AtlasTextureKind,
+     ) -> &mut WgpuAtlasTexture {
+-        const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
+-            width: DevicePixels(1024),
+-            height: DevicePixels(1024),
++        let initial_size = Size {
++            width: DevicePixels(self.initial_edge),
++            height: DevicePixels(self.initial_edge),
+         };
+         let max_texture_size = self.max_texture_size as i32;
+         let max_atlas_size = Size {
+@@ -196,7 +203,7 @@
+             height: DevicePixels(max_texture_size),
+         };
+ 
+-        let size = min_size.min(&max_atlas_size).max(&DEFAULT_ATLAS_SIZE);
++        let size = min_size.min(&max_atlas_size).max(&initial_size);
+         let format = match kind {
+             AtlasTextureKind::Monochrome => wgpu::TextureFormat::R8Unorm,
+             AtlasTextureKind::Subpixel | AtlasTextureKind::Polychrome => self.color_texture_format,
+--- a/src/wgpu_renderer.rs
++++ b/src/wgpu_renderer.rs
+@@ -478,7 +478,12 @@
+                 .preferred_present_mode
+                 .filter(|mode| surface_caps.present_modes.contains(mode))
+                 .unwrap_or(wgpu::PresentMode::Fifo),
+-            desired_maximum_frame_latency: 2,
++            // Avoid queuing an extra full-size image on CPU adapters.
++            desired_maximum_frame_latency: if adapter.get_info().device_type == wgpu::DeviceType::Cpu {
++                1
++            } else {
++                2
++            },
+             alpha_mode,
+             view_formats: vec![],
+         };
