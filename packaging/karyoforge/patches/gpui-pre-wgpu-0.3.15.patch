@@ -115,15 +115,16 @@
  use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
  use anyhow::{Context as _, Result};
  use bytemuck::{Pod, Zeroable};
-@@ -225,6 +228,7 @@
+@@ -225,6 +228,8 @@
      dual_source_blending: bool,
      transient_attachments: bool,
      adapter_info: wgpu::AdapterInfo,
 +    history: Option<damage::History>,
++    clipped: Scene,
      depth_texture: Option<DepthTexture>,
      /// Read by the headless renderer to create its render target.
      #[cfg(all(
-@@ -469,7 +473,14 @@
+@@ -469,7 +474,14 @@
          }
  
          let surface_config = wgpu::SurfaceConfiguration {
@@ -139,7 +140,7 @@
              format: surface_format,
              color_space: wgpu::SurfaceColorSpace::Auto,
              width: clamped_width.max(1),
-@@ -478,7 +489,12 @@
+@@ -478,7 +490,12 @@
                  .preferred_present_mode
                  .filter(|mode| surface_caps.present_modes.contains(mode))
                  .unwrap_or(wgpu::PresentMode::Fifo),
@@ -153,7 +154,7 @@
              alpha_mode,
              view_formats: vec![],
          };
-@@ -1029,7 +1045,10 @@
+@@ -1029,7 +1046,10 @@
      pub fn set_subpixel_layout(&mut self, is_bgr: bool) {
          self.is_bgr = is_bgr;
          if let Some(core) = self.core_mut() {
@@ -165,7 +166,7 @@
          }
      }
  
-@@ -1048,6 +1067,7 @@
+@@ -1048,6 +1068,7 @@
          let Some(core) = self.core_mut() else {
              return;
          };
@@ -173,7 +174,7 @@
          core.rebuild_pipelines(format, new_alpha_mode);
  
          if let RendererState::Ready { surface, core } = &self.state {
-@@ -1111,6 +1131,7 @@
+@@ -1111,6 +1132,7 @@
              self.device_errors
                  .observe_error(&mut self.observed_error_generation)
          }) {
@@ -181,7 +182,7 @@
              self.failed_frame_count += 1;
              log::error!(
                  "GPU error during frame (failure {} of 10): {error}",
-@@ -1160,7 +1181,7 @@
+@@ -1160,7 +1182,7 @@
          let frame_view = frame
              .texture
              .create_view(&wgpu::TextureViewDescriptor::default());
@@ -190,15 +191,16 @@
              log::error!("{error:#}");
              return false;
          }
-@@ -1294,6 +1315,7 @@
+@@ -1294,6 +1316,8 @@
              dual_source_blending,
              transient_attachments: context.supports_transient_attachments(),
              adapter_info: context.adapter.get_info(),
 +            history: None,
++            clipped: Scene::default(),
              depth_texture: None,
              #[cfg(all(
                  not(target_family = "wasm"),
-@@ -1333,6 +1355,7 @@
+@@ -1333,6 +1357,7 @@
          target_view: &wgpu::TextureView,
          size: Size<DevicePixels>,
          clear_color: wgpu::Color,
@@ -206,7 +208,7 @@
      ) -> Result<wgpu::SubmissionIndex> {
          anyhow::ensure!(
              size.width.0 > 0 && size.height.0 > 0,
-@@ -1345,7 +1368,6 @@
+@@ -1345,7 +1370,6 @@
              self.max_texture_size
          );
  
@@ -214,7 +216,7 @@
  
          let gamma_params = GammaParams {
              gamma_ratios: self.rendering_params.gamma_ratios,
-@@ -1360,8 +1382,9 @@
+@@ -1360,8 +1384,9 @@
              bytemuck::bytes_of(&gamma_params),
          );
  
@@ -225,28 +227,59 @@
                  // Queue writes are staged before encoding; flush them even if the frame fails.
                  self.resources.queue.submit(std::iter::empty());
              })
-@@ -1373,7 +1396,15 @@
+@@ -1373,6 +1398,48 @@
          frame_view: &wgpu::TextureView,
          size: Size<DevicePixels>,
          clear_color: wgpu::Color,
 +        frame: Option<&wgpu::Texture>,
-     ) -> Result<wgpu::SubmissionIndex> {
++    ) -> Result<wgpu::SubmissionIndex> {
 +        let revision = self.atlas.flush_and_revision();
-+        let redraw = match frame {
++        let plan = match frame {
 +            Some(texture) => damage::History::prepare(
 +                &mut self.history, &self.resources.device, texture, scene, revision,
 +            ),
-+            None => Redraw::Full,
++            None => [Redraw::Full, Redraw::Reuse],
 +        };
++        let mut submission = None;
++        for redraw in plan {
++            if redraw == Redraw::Reuse {
++                continue;
++            }
++            let mut clipped = std::mem::take(&mut self.clipped);
++            let visible = if matches!(redraw, Redraw::Clip(..)) {
++                redraw.filter(scene, &mut clipped);
++                &clipped
++            } else {
++                scene
++            };
++            submission = Some(self.render_region(visible, frame_view, size, clear_color, redraw)?);
++            clipped.clear();
++            self.clipped = clipped;
++        }
++        if let (Some(history), Some(frame)) = (&self.history, frame) {
++            let mut encoder = self.resources.device.create_command_encoder(&Default::default());
++            encoder.copy_texture_to_texture(
++                history.texture.as_image_copy(), frame.as_image_copy(), frame.size(),
++            );
++            return Ok(self.resources.queue.submit([encoder.finish()]));
++        }
++        submission.context("missing render submission")
++    }
++
++    fn render_region(
++        &mut self,
++        scene: &Scene,
++        frame_view: &wgpu::TextureView,
++        size: Size<DevicePixels>,
++        clear_color: wgpu::Color,
++        redraw: Redraw,
+     ) -> Result<wgpu::SubmissionIndex> {
          let mut instance_offset = 0;
          let instance_bindings = self
-             .write_instances(scene, &mut instance_offset)
-@@ -1423,14 +1454,19 @@
-                     label: Some("main_encoder"),
+@@ -1424,13 +1491,18 @@
                  });
  
--        {
-+        if redraw != Redraw::Reuse {
+         {
 +            let frame_view = self.history.as_ref().map_or(frame_view, |h| &h.view);
              let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                  label: Some("main_pass"),
@@ -263,7 +296,7 @@
                          store: wgpu::StoreOp::Store,
                      },
                      depth_slice: None,
-@@ -1445,6 +1481,9 @@
+@@ -1445,6 +1517,9 @@
                  }),
                  ..Default::default()
              });
@@ -273,19 +306,7 @@
              pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
  
              self.draw_instances(
-@@ -1552,6 +1591,11 @@
-             }
-         }
- 
-+        if let (Some(history), Some(frame)) = (&self.history, frame) {
-+            encoder.copy_texture_to_texture(
-+                history.texture.as_image_copy(), frame.as_image_copy(), frame.size(),
-+            );
-+        }
-         let submission = self
-             .resources()
-             .queue
-@@ -2376,7 +2420,7 @@
+@@ -2376,7 +2451,7 @@
              .view
              .clone();
          self.core
