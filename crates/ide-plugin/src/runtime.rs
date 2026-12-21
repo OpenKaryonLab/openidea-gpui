@@ -833,6 +833,7 @@ pub trait HostApi: Send + Sync {
 
 /// Shared compilation engine plus an epoch ticker thread for wall-clock limits.
 pub struct PluginEngine {
+    epoch_started: Mutex<bool>,
     engine: Engine,
     linker: Linker<StoreData>,
 }
@@ -850,7 +851,17 @@ impl PluginEngine {
         // `tasks` host calls refill `StoreContextMut::set_fuel` directly on return.
         bind_task_fuel_refill(&mut linker).map_err(|e| e.to_string())?;
 
-        let weak = engine.weak();
+        Ok(Self { engine, linker, epoch_started: Mutex::new(false) })
+    }
+
+    // Only a live Wasm store needs deadlines. Start before any guest code can execute,
+    // including component initialization, and retain the original tick for all stores.
+    fn ensure_epoch(&self) -> Result<(), String> {
+        let mut started = self.epoch_started.lock();
+        if *started {
+            return Ok(());
+        }
+        let weak = self.engine.weak();
         std::thread::Builder::new()
             .name("plugin-epoch".into())
             .spawn(move || {
@@ -861,7 +872,8 @@ impl PluginEngine {
                 }
             })
             .map_err(|e| e.to_string())?;
-        Ok(Self { engine, linker })
+        *started = true;
+        Ok(())
     }
 
     pub fn compile(&self, wasm: &Path) -> Result<Component, String> {
@@ -1351,6 +1363,7 @@ fn event_to_wit(e: WorkbenchEvent) -> wit_events::Event {
 
 impl Runtime {
     pub fn instantiate(engine: &PluginEngine, component: &Component, setup: RuntimeSetup) -> Result<Self, String> {
+        engine.ensure_epoch()?;
         let stderr = PluginStderr::new();
         // No preopened dirs, env, args or network: host imports are the only way out.
         let wasi = WasiCtx::builder().stderr(stderr.clone()).build();
@@ -3691,6 +3704,18 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(20));
         engine.compile_cached(&wasm, cache.path()).unwrap();
         assert_eq!(cached(), before, "loaded, not compiled and stored again");
+    }
+
+    #[test]
+    fn epoch_is_lazy_and_can_be_requested_concurrently() {
+        let engine = PluginEngine::new().unwrap();
+        assert!(!*engine.epoch_started.lock());
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| engine.ensure_epoch().unwrap());
+            }
+        });
+        assert!(*engine.epoch_started.lock());
     }
 
     #[test]
