@@ -291,7 +291,7 @@
                  // Queue writes are staged before encoding; flush them even if the frame fails.
                  self.resources.queue.submit(std::iter::empty());
              })
-@@ -1373,7 +1401,55 @@
+@@ -1373,7 +1401,62 @@
          frame_view: &wgpu::TextureView,
          size: Size<DevicePixels>,
          clear_color: wgpu::Color,
@@ -307,10 +307,11 @@
 +        };
 +        drop(_damage);
 +        let mut submission = None;
-+        for redraw in plan {
-+            if redraw == Redraw::Reuse {
-+                continue;
-+            }
++        // Instance and uniform buffers are reused between regions. Submit
++        // earlier regions before overwriting them, but append the final copy
++        // to the last draw instead of waiting on a second queue submission.
++        let mut regions = plan.into_iter().filter(|r| *r != Redraw::Reuse).peekable();
++        while let Some(redraw) = regions.next() {
 +            let _filter = gpui::frame_trace::stage("filter");
 +            let mut clipped = std::mem::take(&mut self.clipped);
 +            let visible = if matches!(redraw, Redraw::Clip(..)) {
@@ -320,10 +321,15 @@
 +                scene
 +            };
 +            drop(_filter);
-+            submission = Some(self.render_region(visible, frame_view, size, clear_color, redraw)?);
++            let output = if regions.peek().is_none() { frame } else { None };
++            submission = Some(self.render_region(visible, frame_view, size, clear_color, redraw, output)?);
 +            clipped.clear();
 +            self.clipped = clipped;
 +        }
++        if let Some(submission) = submission {
++            return Ok(submission);
++        }
++        // Even a completely unchanged frame needs a fresh swapchain image.
 +        if let (Some(history), Some(frame)) = (&self.history, frame) {
 +            let _copy_submit = gpui::frame_trace::stage("copy_submit");
 +            let mut encoder = self.resources.device.create_command_encoder(&Default::default());
@@ -332,7 +338,7 @@
 +            );
 +            return Ok(self.resources.queue.submit([encoder.finish()]));
 +        }
-+        submission.context("missing render submission")
++        anyhow::bail!("missing render submission")
 +    }
 +
 +    fn render_region(
@@ -342,12 +348,13 @@
 +        size: Size<DevicePixels>,
 +        clear_color: wgpu::Color,
 +        redraw: Redraw,
++        output: Option<&wgpu::Texture>,
 +    ) -> Result<wgpu::SubmissionIndex> {
 +        let _upload = gpui::frame_trace::stage("upload");
          let mut instance_offset = 0;
          let instance_bindings = self
              .write_instances(scene, &mut instance_offset)
-@@ -1405,6 +1481,8 @@
+@@ -1405,6 +1488,8 @@
              bytemuck::bytes_of(&globals),
          );
          self.prepare_texture_bind_groups(scene);
@@ -356,7 +363,7 @@
          self.ensure_depth_texture(size);
          let depth_view = &self
              .depth_texture
-@@ -1424,13 +1502,18 @@
+@@ -1424,13 +1509,18 @@
                  });
  
          {
@@ -376,7 +383,7 @@
                          store: wgpu::StoreOp::Store,
                      },
                      depth_slice: None,
-@@ -1445,6 +1528,9 @@
+@@ -1445,6 +1535,9 @@
                  }),
                  ..Default::default()
              });
@@ -386,16 +393,21 @@
              pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
  
              self.draw_instances(
-@@ -1552,6 +1638,8 @@
+@@ -1552,6 +1645,13 @@
              }
          }
  
++        if let (Some(history), Some(output)) = (&self.history, output) {
++            encoder.copy_texture_to_texture(
++                history.texture.as_image_copy(), output.as_image_copy(), output.size(),
++            );
++        }
 +        drop(_encode);
 +        let _submit = gpui::frame_trace::stage("submit");
          let submission = self
              .resources()
              .queue
-@@ -2376,7 +2464,7 @@
+@@ -2376,7 +2476,7 @@
              .view
              .clone();
          self.core
@@ -404,7 +416,7 @@
          Ok(())
      }
  
-@@ -2575,6 +2663,7 @@
+@@ -2575,6 +2675,7 @@
  #[cfg(test)]
  mod tests {
      use super::*;
@@ -412,7 +424,7 @@
      use gpui::{
          BorderStyle, ColorSpace, ContentMask, Corners, Edges, Hsla, MonochromeSprite, PathCurve,
          PathPaint, PathTile, Point, PolychromeSprite, Quad, Shadow, Size, SubpixelSprite,
-@@ -2635,6 +2724,52 @@
+@@ -2635,6 +2736,52 @@
      const BLUE: [u8; 4] = [0, 0, 255, 255];
      #[cfg(target_os = "linux")]
      const BLACK: [u8; 4] = [0, 0, 0, 255];
