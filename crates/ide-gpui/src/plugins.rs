@@ -51,8 +51,14 @@ const MARKET_REFRESH: Duration = Duration::from_secs(24 * 60 * 60);
 /// Starts the plugin host over `<data>/plugins` for `host`: plugin events reach the window they are for (or
 /// every window), plugin languages join the projects, and installed plugins load in the background.
 pub fn start_host(data: &Path, host: &Arc<Host>, tx: UnboundedSender<Tagged>) -> IdeResult<Arc<PluginHost>> {
+    // Buffer a single notification so installing between the empty check and
+    // recv_timeout cannot lose a wake. The sender dies with the plugin host.
+    let (wake, changes) = std::sync::mpsc::sync_channel(1);
     let projects = Arc::downgrade(host);
     let sink = move |client: Option<&str>, event: PluginEvent| {
+        if matches!(event, PluginEvent::CommandsChanged) {
+            let _ = wake.try_send(());
+        }
         if matches!(event, PluginEvent::LanguagesChanged)
             && let Some(projects) = projects.upgrade()
         {
@@ -89,12 +95,30 @@ pub fn start_host(data: &Path, host: &Arc<Host>, tx: UnboundedSender<Tagged>) ->
             host.warm_component_cache();
             drop(host);
             let mut market_due = std::time::Instant::now() + Duration::from_secs(60);
-            for n in 1u32.. {
-                std::thread::sleep(EVENT_FLUSH);
+            let mut ticks = 0;
+            loop {
                 let Some(host) = loader.upgrade() else { return };
-                host.flush_events();
-                if n % TICKS_PER_SUPERVISION == 0 {
-                    host.tick();
+                let loaded = host.has_plugins();
+                drop(host);
+                if loaded {
+                    std::thread::sleep(EVENT_FLUSH);
+                } else {
+                    ticks = 0;
+                    match changes.recv_timeout(market_due.saturating_duration_since(std::time::Instant::now())) {
+                        Ok(()) => continue,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    }
+                }
+                let Some(host) = loader.upgrade() else { return };
+                if loaded {
+                    ticks += 1;
+                    if ticks == TICKS_PER_SUPERVISION {
+                        host.tick(); // Includes flush_events.
+                        ticks = 0;
+                    } else {
+                        host.flush_events();
+                    }
                 }
                 if std::time::Instant::now() >= market_due {
                     market_due = std::time::Instant::now() + MARKET_REFRESH;

@@ -3136,6 +3136,11 @@ impl PluginHost {
         self.flush_events_at(now);
     }
 
+    /// Inactive and project-local packages also need event delivery and supervision.
+    pub fn has_plugins(&self) -> bool {
+        !self.plugins.read().is_empty()
+    }
+
     /// Number of plugins with a live Wasm instance.
     pub fn instances(&self) -> usize {
         self.plugins.read().values().filter(|p| p.runtime.lock().as_ref().is_some_and(|a| a.is_alive())).count()
@@ -4215,6 +4220,27 @@ impl ide_language::ExternalSyntax for PluginSyntax {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_install_wakes_an_empty_host_and_last_removal_allows_sleep() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let sink = move |_: Option<&str>, event| {
+            if matches!(event, PluginEvent::CommandsChanged) {
+                let _ = tx.try_send(());
+            }
+        };
+        let host = PluginHost::new(tmp.path().join("plugins"), Arc::new(sink), Limits::default()).unwrap();
+        host.load_all();
+        assert!(!host.has_plugins());
+        let _ = rx.try_recv();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ide-plugin/tests/fixtures/diagnostics");
+        host.install_from_dir(&fixture, &Consent::all()).unwrap();
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(host.has_plugins());
+        host.uninstall("test.diagnostics").unwrap();
+        assert!(!host.has_plugins());
+    }
 
     #[test]
     fn host_panics_stop_actor_and_reply_on_every_call_path() {
