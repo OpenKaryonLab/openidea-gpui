@@ -165,6 +165,32 @@ mod tests {
         assert!(wait_for(&count, seen + 1), "global file");
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reloading_after_a_save_does_not_schedule_another_reload() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        let config = root.join(project_dir::DIR);
+        std::fs::create_dir(&config).unwrap();
+        let path = config.join(FILE);
+        let source = path.clone();
+        let (tx, rx) = mpsc::channel();
+        let reload = move || {
+            let _ = tx.send(std::fs::read_to_string(&source).ok());
+        };
+        let _watch = SourcesWatch::start(&root, None, Box::new(reload)).unwrap();
+        let next = || rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        std::fs::write(&path, "first").unwrap();
+        assert_eq!(next().as_deref(), Some("first"));
+        assert_eq!(rx.recv_timeout(SETTLE * 3), Err(mpsc::RecvTimeoutError::Timeout));
+        let staging = config.join("staging");
+        std::fs::write(&staging, "replacement").unwrap();
+        std::fs::rename(staging, &path).unwrap();
+        assert_eq!(next().as_deref(), Some("replacement"));
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(next(), None);
+    }
+
     #[test]
     fn ignores_source_reads_and_unrelated_writes() {
         let tmp = tempfile::tempdir().unwrap();
