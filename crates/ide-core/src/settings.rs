@@ -3334,7 +3334,7 @@ mod tests {
                     "enabled": true,
                     "port": 7000,
                     "backgroundProjects": "listed",
-                    "backgroundProjectPaths": ["/projects/inventory"],
+                    "backgroundProjectPaths": ["/workspaces/inventory"],
                     "backgroundIdleMinutes": 10,
                     "backgroundProjectLimit": 3,
                 },
@@ -3343,7 +3343,7 @@ mod tests {
             let settings: Settings = serde_json::from_value(json).unwrap_or_else(|e| panic!("{key}: {e}"));
             let mcp = settings.mcp_server;
             let (mode, paths) = if key == "backgroundProjects" {
-                (McpBackgroundProjects::Off, vec!["/projects/inventory".to_owned()])
+                (McpBackgroundProjects::Off, vec!["/workspaces/inventory".to_owned()])
             } else {
                 (McpBackgroundProjects::Listed, Vec::new())
             };
@@ -3360,7 +3360,7 @@ mod tests {
             let mut settings = Settings::default();
             settings.mcp_server.background_projects = mode;
             settings.mcp_server.background_project_paths =
-                vec!["/projects/inventory".into(), "/projects/billing".into()];
+                vec!["/workspaces/inventory".into(), "/workspaces/billing".into()];
             settings.mcp_server.background_idle_minutes = 0;
             settings.mcp_server.background_project_limit = 32;
             let json = serde_json::to_string(&settings).unwrap();
