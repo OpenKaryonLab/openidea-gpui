@@ -518,6 +518,8 @@ pub struct Workspace {
     window_place: Option<[f32; 4]>,
     /// The project whose editor session is kept up to date; none while it loads.
     session_root: Option<PathBuf>,
+    /// Keep the last choice while run configurations are still being discovered.
+    session_run_config: Option<String>,
     /// The project (its claim) this window opened beside the window that has it: that one keeps the saved tabs.
     sharing: Option<PathBuf>,
     contexts: contexts::Tracker,
@@ -1416,6 +1418,7 @@ impl Workspace {
             window_place: None,
             bottom: None,
             session_root: None,
+            session_run_config: None,
             sharing: None,
             contexts: contexts::Tracker::default(),
             new_project: None,
@@ -3812,6 +3815,11 @@ impl Workspace {
             );
         }
         let sizes = self.sizes;
+        let run = self.run_bar.read(cx).run().read(cx);
+        if run.root() == Some(root.as_path()) && self.project.as_ref().is_some_and(|p| p.trusted) {
+            let selected = run.selected_config().map(|c| c.id.as_str());
+            crate::session::remember_run(&mut self.session_run_config, run.loaded(), selected);
+        }
         let session = self.editors.read(cx).snapshot(cx).map(|mut s| {
             s.tools = Some(crate::session::Tools {
                 left: self.left.map(|t| t.name().to_owned()).or_else(|| self.absent_tools[0].clone()),
@@ -3820,6 +3828,7 @@ impl Workspace {
                 left_size: sizes.0,
                 bottom_size: sizes.1,
                 window: self.window_place,
+                run_config: self.session_run_config.clone(),
                 pinned: Some(
                     ToolId::ALL.into_iter().filter(|t| self.pinned.contains(t)).map(|t| t.label().to_owned()).collect(),
                 ),
@@ -3839,7 +3848,9 @@ impl Workspace {
         if self.backend.is_file(&root.join("Cargo.toml")) {
             self.pinned.insert(ToolId::Cargo);
         }
+        self.session_run_config = None;
         let Some(session) = crate::session::load(&self.backend.dirs.data, root) else { return };
+        self.session_run_config = session.tools.as_ref().and_then(|tools| tools.run_config.clone());
         if let Some(tools) = &session.tools {
             let all = self.tools();
             let find = |name: &Option<String>| all.iter().copied().find(|t| Some(t.name()) == name.as_deref());

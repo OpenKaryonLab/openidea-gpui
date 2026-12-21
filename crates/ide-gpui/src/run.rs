@@ -1051,10 +1051,12 @@ impl Run {
         let task = self.backend.call_trusted(cx, |host, w| async move { ops::run::run_configs(&host, &w).await });
         let root = self.key.as_ref().map(|k| k.0.clone());
         // The host leaves out the detected configurations the user deleted; Android ones are detected here, so here.
+        let restore = self.selected.is_none().then(|| self.backend.dirs.data.clone());
         let android = cx.background_spawn(async move {
             root.map(|r| {
                 let hidden = ide_run::load_suppressed_config_ids(&r).unwrap_or_default();
-                (crate::android::run_configs(&r), hidden)
+                let saved = restore.and_then(|data| crate::session::load(&data, &r)?.tools?.run_config);
+                (crate::android::run_configs(&r), hidden, saved)
             })
             .unwrap_or_default()
         });
@@ -1068,10 +1070,10 @@ impl Run {
                 }
                 match result {
                     Ok(mut configs) => {
-                        let (android, hidden) = android;
+                        let (android, hidden, saved) = android;
                         configs.retain(xcode::visible);
                         add_detected(&mut configs, android, &hidden);
-                        let keep = this.selected.clone().filter(|id| configs.iter().any(|c| &c.id == id));
+                        let keep = this.selected.clone().or(saved).filter(|id| configs.iter().any(|c| &c.id == id));
                         this.selected = keep.or_else(|| configs.first().map(|c| c.id.clone()));
                         let database = cmake::Database::of(&configs);
                         if this.clangd_db.restarts_clangd(&database) {

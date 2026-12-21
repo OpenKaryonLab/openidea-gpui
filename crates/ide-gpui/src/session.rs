@@ -41,6 +41,9 @@ pub struct Tools {
     /// The plugins' tool windows whose stripe button was hidden.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hidden: Vec<String>,
+    /// Identifier only, resolved against the trusted project's current configurations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_config: Option<String>,
     /// Where the window was: x, y, width, height.
     #[serde(default)]
     pub window: Option<[f32; 4]>,
@@ -54,6 +57,13 @@ pub struct Session {
     pub files: BTreeMap<String, View>,
     #[serde(default)]
     pub tools: Option<Tools>,
+}
+
+/// An early editor save must not erase the selection before configuration discovery returns.
+pub(super) fn remember_run(saved: &mut Option<String>, loaded: bool, selected: Option<&str>) {
+    if loaded {
+        *saved = selected.map(str::to_owned);
+    }
 }
 
 fn file(data: &Path, root: &Path) -> PathBuf {
@@ -170,6 +180,17 @@ mod tests {
     }
 
     #[test]
+    fn early_save_keeps_the_run_until_discovery_finishes() {
+        let mut saved = Some(String::from("user:second"));
+        remember_run(&mut saved, false, None);
+        assert_eq!(saved.as_deref(), Some("user:second"));
+        remember_run(&mut saved, true, Some("user:first"));
+        assert_eq!(saved.as_deref(), Some("user:first"));
+        remember_run(&mut saved, true, None);
+        assert_eq!(saved, None);
+    }
+
+    #[test]
     fn a_session_round_trips_and_is_cleaned() {
         let root = Path::new("/p");
         let layout = Layout::Split {
@@ -202,11 +223,14 @@ mod pinned_tests {
 
     #[test]
     fn the_pinned_stripe_buttons_survive_a_round_trip_and_an_old_session_has_none() {
-        let tools = Tools { pinned: Some(vec!["Git".into()]), ..Tools::default() };
+        let tools =
+            Tools { pinned: Some(vec!["Git".into()]), run_config: Some("user:builder".into()), ..Tools::default() };
         let back: Tools = serde_json::from_str(&serde_json::to_string(&tools).unwrap()).unwrap();
         assert_eq!(back.pinned, Some(vec!["Git".to_owned()]));
         let old: Tools = serde_json::from_str(r#"{"left":null,"bottom":null}"#).unwrap();
         assert_eq!(old.pinned, None);
+        assert_eq!(old.run_config, None);
+        assert_eq!(back.run_config.as_deref(), Some("user:builder"));
     }
 
     #[test]

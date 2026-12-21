@@ -96,7 +96,7 @@ impl Run {
                     choices: vec![
                         Choice::new("Import", move |text, _, cx| {
                             run.update(cx, |r, cx| {
-                                if r.key.as_ref() != Some(&(root, true)) {
+                                if r.key.as_ref() != Some(&(root.clone(), true)) {
                                     return;
                                 }
                                 let Some(selected) = choice(text.as_deref().unwrap_or(""), configs.len()) else {
@@ -118,6 +118,9 @@ impl Run {
                                     return r.tell("Select all members of the compound configuration too.".into(), cx);
                                 }
                                 let mut saved: Vec<_> = r.configs.iter().filter(|c| !c.detected).cloned().collect();
+                                let imported =
+                                    selected.first().filter(|_| selected.len() == 1).map(|&i| configs[i].id.clone());
+                                let previous = r.selected.clone();
                                 for (i, mut c) in configs.into_iter().enumerate() {
                                     if !selected.contains(&i) {
                                         continue;
@@ -136,9 +139,19 @@ impl Run {
                                 });
                                 cx.spawn(async move |this, cx| {
                                     let result = save.await;
-                                    this.update(cx, |r, cx| match result {
-                                        Ok(()) => r.reload(cx),
-                                        Err(e) => r.tell(e.message, cx),
+                                    this.update(cx, |r, cx| {
+                                        if r.key.as_ref() != Some(&(root, true)) {
+                                            return;
+                                        }
+                                        match result {
+                                            Ok(()) => {
+                                                if imported.is_some() && r.selected == previous {
+                                                    r.selected = imported;
+                                                }
+                                                r.reload(cx);
+                                            }
+                                            Err(e) => r.tell(e.message, cx),
+                                        }
                                     })
                                     .ok();
                                 })
