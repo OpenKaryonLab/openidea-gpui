@@ -1442,6 +1442,33 @@ fn persisting_a_maven_goal_keeps_explicit_options_equal_to_the_defaults() {
 }
 
 #[test]
+fn lightweight_python_keeps_fallbacks_and_explicit_overrides() {
+    use crate::apply::language_servers;
+    use ide_core::settings::LanguageServerSettings;
+
+    let mut s = Settings::default();
+    let mut defs = ["basedpyright", "pyright", "ty", "pyrefly", "ruff", "pylsp"].map(server);
+    for def in &mut defs[1..4] {
+        def.fallback = true;
+    }
+    let active = |s: &Settings| {
+        language_servers("python", &defs, s).into_iter().map(|c| (c.name, c.fallback)).collect::<Vec<_>>()
+    };
+    let lite = active(&s);
+    assert_eq!(lite[0], ("ty".into(), false));
+    assert_eq!(lite[1], ("basedpyright".into(), true));
+    assert_eq!(lite.last().unwrap(), &("ruff".into(), false));
+    assert_eq!(lite.len(), 5);
+    s.language_servers.insert("pylsp".into(), LanguageServerSettings { enabled: true, ..Default::default() });
+    assert_eq!(active(&s).len(), 6);
+    s.language_servers.insert("ty".into(), LanguageServerSettings { enabled: false, ..Default::default() });
+    assert_eq!(active(&s)[0], ("basedpyright".into(), false));
+    s.languages.python.lightweight_analysis = false;
+    s.language_servers.clear();
+    assert_eq!(active(&s), defs.iter().map(|c| (c.name.clone(), c.fallback)).collect::<Vec<_>>());
+}
+
+#[test]
 fn language_server_settings_disable_add_and_override() {
     use crate::apply::{language_servers, server_launch_overrides, server_protocol_overrides, with_custom_servers};
     use ide_core::settings::LanguageServerSettings;

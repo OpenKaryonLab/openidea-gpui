@@ -1974,6 +1974,8 @@ impl Default for ExternalFormatterSettings {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
 #[serde(default, rename_all = "camelCase")]
 pub struct PythonSettings {
+    /// Prefer ty and defer optional Rope actions unless explicitly enabled.
+    pub lightweight_analysis: bool,
     /// Project interpreter executable; empty = auto-detect (project venv, else `python3`);
     /// `target:<run-target-id>` = the Python of a Docker or Compose run target.
     pub interpreter: String,
@@ -2006,6 +2008,7 @@ pub struct PythonSettings {
 impl Default for PythonSettings {
     fn default() -> Self {
         Self {
+            lightweight_analysis: true,
             interpreter: String::new(),
             activate_virtualenv: true,
             interpreters: Vec::new(),

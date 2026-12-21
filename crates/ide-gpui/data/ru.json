@@ -3170,5 +3170,7 @@
   "No newer upstream release found.": "Более свежих выпусков OpenIDEA нет.",
   "New upstream version": "Новая версия OpenIDEA",
   "Checks upstream OpenIDEA releases only. KaryoForge GPUI is updated separately.": "Проверяются только выпуски OpenIDEA. KaryoForge GPUI обновляется отдельно.",
-  "View Upstream Releases": "Посмотреть выпуски OpenIDEA"
+  "View Upstream Releases": "Посмотреть выпуски OpenIDEA",
+  "Prefer ty for lightweight analysis": "Использовать ty для облегчённого анализа",
+  "Falls back to the available type checker. Disable for BasedPyright and Rope integration.": "Если ty недоступен, используется другой анализатор типов. Отключите эту настройку для интеграции с BasedPyright и Rope."
 }

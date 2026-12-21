@@ -2259,8 +2259,19 @@ pub fn configure_tsconfig_plugins(cfg: &mut LanguageServerConfig, server_root: &
 /// The servers `language` uses after Settings › Language Servers: the
 /// definition's ones that aren't disabled, then the ones defined in settings for it.
 pub fn language_servers(language: &str, defined: &[LanguageServerConfig], s: &Settings) -> Vec<LanguageServerConfig> {
-    let enabled = |name: &str| s.language_servers.get(name).is_none_or(|ls| ls.enabled);
+    let light = language == "python" && s.languages.python.lightweight_analysis;
+    let enabled = |name: &str| s.language_servers.get(name).map_or(!(light && name == "pylsp"), |ls| ls.enabled);
     let mut out: Vec<LanguageServerConfig> = defined.iter().filter(|c| enabled(&c.name)).cloned().collect();
+    // Use the existing fallback mechanism so a missing ty never disables Python intelligence.
+    if light && let Some(i) = out.iter().position(|c| c.name == "ty") {
+        out[..=i].rotate_right(1);
+        out[0].fallback = false;
+        for server in &mut out[1..] {
+            if matches!(server.name.as_str(), "basedpyright" | "pyright" | "pyrefly") {
+                server.fallback = true;
+            }
+        }
+    }
     for (name, ls) in &s.language_servers {
         if ls.enabled && ls.languages.iter().any(|l| l == language) && !out.iter().any(|c| &c.name == name) {
             out.push(custom_server(name, ls));

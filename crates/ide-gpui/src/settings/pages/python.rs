@@ -24,7 +24,17 @@ pub(super) fn pages() -> Vec<PageSpec> {
     vec![
         PageSpec::new("languages.python", groups::LANGUAGES, "Python")
             .order(60)
-            .keywords(&["interpreter", "virtualenv", "venv", "packages", "pip", "pyright", "conda"])
+            .keywords(&[
+                "interpreter",
+                "virtualenv",
+                "venv",
+                "packages",
+                "pip",
+                "pyright",
+                "conda",
+                "ty",
+                "lightweight",
+            ])
             .project_scope()
             .section(Section::new(
                 "Python Interpreter",
@@ -37,6 +47,9 @@ pub(super) fn pages() -> Vec<PageSpec> {
                     ),
                     Opt::text(INTERPRETER, "Interpreter path")
                         .hint("Runs, tests, the console and the Python language servers use this interpreter."),
+                    Opt::toggle("languages.python.lightweightAnalysis", "Prefer ty for lightweight analysis").hint(
+                        "Falls back to the available type checker. Disable for BasedPyright and Rope integration.",
+                    ),
                     Opt::toggle("languages.python.activateVirtualenv", "Activate virtualenv in new terminals"),
                     Opt::toggle("languages.python.showPlotsInToolWindow", "Show plots in the Plots tool window"),
                 ],
