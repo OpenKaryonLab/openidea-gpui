@@ -11,5 +11,7 @@ tar -C /input --exclude='./.git' --exclude='./target' --exclude='./dist' -cf - .
 cd "$snapshot"
 rustc --version
 python3 packaging/karyoforge/prepare-linux.py
-cargo build --frozen --release -p ide-gpui -p ide-host --bin openidea-gpui --bin openidea-server
+# Keep remote server ABI unchanged. The Trixie desktop uses glibc >= 2.36.
+cargo rustc --frozen --release -p ide-gpui --bin openidea-gpui -- -C link-arg=-Wl,-z,pack-relative-relocs
+cargo build --frozen --release -p ide-host --bin openidea-server
 bash packaging/karyoforge/package-linux.sh

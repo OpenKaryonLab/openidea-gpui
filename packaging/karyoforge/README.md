@@ -6,6 +6,12 @@ This checkout contains local changes on Pecnikas/openidea-gpui at
 The launcher in the archive is `karyoforge-gpui`. Keep `openidea-server` beside it.
 The archive includes upstream attribution and an optional Jedi profile.
 
+The packaged desktop targets glibc 2.36 or newer (DT_RELR). The server
+keeps ordinary relocations. In the disposable build snapshot only, the
+builder verifies crate checksums from Cargo.lock before extracting and
+patching Linux dependencies. A plain cargo build from the checkout
+therefore uses upstream platform crates. Use the script for profiling.
+
 ## Build with Docker on x86-64 Linux
 
 Run from the root of the modified checkout. The registry download needs network
