@@ -1,0 +1,139 @@
+--- a/src/linux/x11/client.rs
++++ b/src/linux/x11/client.rs
+@@ -112,7 +112,7 @@
+ }
+ 
+ enum RefreshState {
+-    Hidden {
++    Parked {
+         refresh_rate: Duration,
+     },
+     PeriodicRefresh {
+@@ -1717,7 +1717,7 @@
+             .resource_database
+             .get_string("Xft.rgba", "Xft.Rgba")
+             .is_some_and(|v| v.eq_ignore_ascii_case("bgr"));
+-        let window = X11Window::new(
++        let mut window = X11Window::new(
+             handle,
+             X11ClientStatePtr(Rc::downgrade(&self.0)),
+             state.common.borrow().foreground_executor.clone(),
+@@ -1748,6 +1748,21 @@
+         .log_err();
+         xcb_flush(&state.xcb_connection);
+ 
++        // OpenIDEA: defer the restart. Invalidation can run inside X11 dispatch
++        // while the client is borrowed. Capture only a weak client and the flag.
++        let this = state.this.clone();
++        let pending = window.0.frame_pending.clone();
++        let handle = state.loop_handle.clone();
++        window.0.frame_waker = Some(Rc::new(move || {
++            if !pending.replace(true) {
++                let this = this.clone();
++                handle.insert_idle(move |_| {
++                    if let Some(client) = this.get_client() {
++                        client.0.borrow_mut().update_refresh_loop(x_window);
++                    }
++                });
++            }
++        }));
+         let window_ref = WindowRef {
+             window: window.0.clone(),
+             refresh_state: None,
+@@ -1978,7 +1993,7 @@
+         };
+         let is_visible = window_ref.visibility().is_visible();
+         match (is_visible, window_ref.refresh_state.take()) {
+-            (false, refresh_state @ Some(RefreshState::Hidden { .. }))
++            (false, refresh_state @ Some(RefreshState::Parked { .. }))
+             | (false, refresh_state @ None)
+             | (true, refresh_state @ Some(RefreshState::PeriodicRefresh { .. })) => {
+                 window_ref.refresh_state = refresh_state;
+@@ -1991,9 +2006,9 @@
+                 }),
+             ) => {
+                 self.loop_handle.remove(event_loop_token);
+-                window_ref.refresh_state = Some(RefreshState::Hidden { refresh_rate });
+-            }
+-            (true, Some(RefreshState::Hidden { refresh_rate })) => {
++                window_ref.refresh_state = Some(RefreshState::Parked { refresh_rate });
++            }
++            (true, Some(RefreshState::Parked { refresh_rate })) => {
+                 let event_loop_token = self.start_refresh_loop(x_window, refresh_rate);
+                 let Some(window_ref) = self.windows.get_mut(&x_window) else {
+                     return;
+@@ -2058,6 +2073,8 @@
+         x_window: xproto::Window,
+         refresh_rate: Duration,
+     ) -> RegistrationToken {
++        // Always paint on map, including a window invalidated while hidden.
++        self.windows[&x_window].frame_pending.set(true);
+         self.loop_handle
+             .insert_source(calloop::timer::Timer::immediate(), {
+                 let this = self.this.clone();
+@@ -2069,6 +2086,12 @@
+                         let mut state = client.0.borrow_mut();
+                         let xcb_connection = state.xcb_connection.clone();
+                         if let Some(window) = state.windows.get_mut(&x_window) {
++                            // Keep the next tick as a deadline, not a busy loop.
++                            // Drop its token before calloop can reuse it.
++                            if !window.frame_pending.replace(false) {
++                                window.refresh_state = Some(RefreshState::Parked { refresh_rate });
++                                return calloop::timer::TimeoutAction::Drop;
++                            }
+                             let window = window.window.clone();
+                             drop(state);
+                             window.refresh(RequestFrameOptions {
+--- a/src/linux/x11/window.rs
++++ b/src/linux/x11/window.rs
+@@ -314,6 +314,8 @@
+ 
+ #[derive(Clone)]
+ pub(crate) struct X11WindowStatePtr {
++    pub(crate) frame_pending: Rc<std::cell::Cell<bool>>,
++    pub(crate) frame_waker: Option<Rc<dyn Fn()>>,
+     pub state: Rc<RefCell<X11WindowState>>,
+     pub(crate) callbacks: Rc<RefCell<Callbacks>>,
+     xcb: Rc<XCBConnection>,
+@@ -942,6 +944,8 @@
+         is_bgr: bool,
+     ) -> anyhow::Result<Self> {
+         let ptr = X11WindowStatePtr {
++            frame_pending: Default::default(),
++            frame_waker: None,
+             state: Rc::new(RefCell::new(X11WindowState::new(
+                 handle,
+                 client,
+@@ -1728,6 +1732,16 @@
+         self.0.state.borrow().fullscreen
+     }
+ 
++    fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
++        self.0.frame_waker.clone()
++    }
++
++    fn schedule_frame(&self) {
++        if let Some(wake) = &self.0.frame_waker {
++            wake();
++        }
++    }
++
+     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
+         self.0.callbacks.borrow_mut().request_frame = Some(callback);
+     }
+@@ -1803,6 +1817,7 @@
+             }
+ 
+             inner.force_render_after_recovery = true;
++            self.schedule_frame();
+             return;
+         }
+ 
+@@ -1810,6 +1825,7 @@
+ 
+         if renderer.needs_redraw() {
+             inner.force_render_after_recovery = true;
++            self.schedule_frame();
+         }
+     }
+ 
