@@ -3,6 +3,7 @@ import hashlib
 import os
 from pathlib import Path
 import subprocess
+import shutil
 import tarfile
 import tomllib
 
@@ -33,6 +34,8 @@ for patch in sorted(Path("packaging/karyoforge/patches").glob("*.patch")):
         source.extractall("vendor", filter="data")
     subprocess.run(["git", "apply", "--no-index", "--whitespace=error",
                     str(patch.resolve())], cwd=target, check=True)
+    if name == "gpui-pre-wgpu":
+        shutil.copyfile("packaging/karyoforge/damage.rs", target / "src/damage.rs")
     toml += f'\n{name} = {{ path = "{target}" }}\n'
     # Only the patched package changes provenance. Keep the resolved graph frozen.
     blocks[index] = "".join(line for line in block.splitlines(True)

@@ -1,6 +1,6 @@
 --- a/src/wgpu_atlas.rs
 +++ b/src/wgpu_atlas.rs
-@@ -33,6 +33,7 @@
+@@ -33,9 +33,11 @@
      device: Arc<wgpu::Device>,
      queue: Arc<wgpu::Queue>,
      max_texture_size: u32,
@@ -8,7 +8,11 @@
      color_texture_format: wgpu::TextureFormat,
      storage: WgpuAtlasStorage,
      pending_uploads: Vec<PendingUpload>,
-@@ -56,6 +57,7 @@
++    revision: u64,
+     next_texture_generation: u64,
+ }
+ 
+@@ -56,24 +58,36 @@
              device,
              queue,
              max_texture_size,
@@ -16,7 +20,9 @@
              color_texture_format,
              storage: WgpuAtlasStorage::default(),
              pending_uploads: Vec::new(),
-@@ -64,11 +66,16 @@
++            revision: 0,
+             next_texture_generation: 0,
+         })))
      }
  
      pub fn from_context(context: &WgpuContext) -> Self {
@@ -35,7 +41,41 @@
      }
  
      pub fn before_frame(&self) {
-@@ -186,9 +193,9 @@
++        self.flush_and_revision();
++    }
++
++    pub(crate) fn flush_and_revision(&self) -> u64 {
+         let mut lock = self.0.lock();
+         lock.backend.flush_uploads();
++        lock.backend.revision
+     }
+ 
+     /// Returns the view backing `id`, or `None` once every tile in it has been
+@@ -93,6 +107,7 @@
+     /// Use this for incremental recovery when the device is still valid.
+     pub fn clear(&self) {
+         self.0.lock().clear(|textures| {
++            textures.revision = textures.revision.wrapping_add(1);
+             textures.storage = WgpuAtlasStorage::default();
+             textures.pending_uploads.clear();
+         });
+@@ -105,6 +120,7 @@
+             textures.device = context.device.clone();
+             textures.queue = context.queue.clone();
+             textures.color_texture_format = context.color_texture_format();
++            textures.revision = textures.revision.wrapping_add(1);
+             textures.storage = WgpuAtlasStorage::default();
+             textures.pending_uploads.clear();
+         });
+@@ -138,6 +154,7 @@
+     }
+ 
+     fn remove(&mut self, tile: AtlasTile) {
++        self.revision = self.revision.wrapping_add(1);
+         let id = tile.texture_id;
+         let Some(texture_slot) = self.storage[id.kind].textures.get_mut(id.index as usize) else {
+             return;
+@@ -186,9 +203,9 @@
          min_size: Size<DevicePixels>,
          kind: AtlasTextureKind,
      ) -> &mut WgpuAtlasTexture {
@@ -48,7 +88,7 @@
          };
          let max_texture_size = self.max_texture_size as i32;
          let max_atlas_size = Size {
-@@ -196,7 +203,7 @@
+@@ -196,7 +213,7 @@
              height: DevicePixels(max_texture_size),
          };
  
@@ -57,9 +97,49 @@
          let format = match kind {
              AtlasTextureKind::Monochrome => wgpu::TextureFormat::R8Unorm,
              AtlasTextureKind::Subpixel | AtlasTextureKind::Polychrome => self.color_texture_format,
+@@ -255,6 +272,7 @@
+     }
+ 
+     fn upload_texture(&mut self, id: AtlasTextureId, bounds: Bounds<DevicePixels>, bytes: &[u8]) {
++        self.revision = self.revision.wrapping_add(1);
+         let data = self
+             .storage
+             .get(id)
 --- a/src/wgpu_renderer.rs
 +++ b/src/wgpu_renderer.rs
-@@ -478,7 +478,12 @@
+@@ -1,4 +1,7 @@
+ // Modified for gpui-pre (snapshot of zed@a36d485): adapt device queues and sRGB detection to wgpu 30.0.1.
++#[path = "damage.rs"]
++mod damage;
++use damage::Redraw;
+ use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
+ use anyhow::{Context as _, Result};
+ use bytemuck::{Pod, Zeroable};
+@@ -225,6 +228,7 @@
+     dual_source_blending: bool,
+     transient_attachments: bool,
+     adapter_info: wgpu::AdapterInfo,
++    history: Option<damage::History>,
+     depth_texture: Option<DepthTexture>,
+     /// Read by the headless renderer to create its render target.
+     #[cfg(all(
+@@ -469,7 +473,14 @@
+         }
+ 
+         let surface_config = wgpu::SurfaceConfiguration {
+-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
++            usage: if adapter.get_info().device_type == wgpu::DeviceType::Cpu
++                && surface_caps.usages.contains(wgpu::TextureUsages::COPY_DST)
++                && std::env::var_os("KARYOFORGE_FULL_REDRAW").is_none()
++            {
++                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST
++            } else {
++                wgpu::TextureUsages::RENDER_ATTACHMENT
++            },
+             format: surface_format,
+             color_space: wgpu::SurfaceColorSpace::Auto,
+             width: clamped_width.max(1),
+@@ -478,7 +489,12 @@
                  .preferred_present_mode
                  .filter(|mode| surface_caps.present_modes.contains(mode))
                  .unwrap_or(wgpu::PresentMode::Fifo),
@@ -73,3 +153,144 @@
              alpha_mode,
              view_formats: vec![],
          };
+@@ -1029,7 +1045,10 @@
+     pub fn set_subpixel_layout(&mut self, is_bgr: bool) {
+         self.is_bgr = is_bgr;
+         if let Some(core) = self.core_mut() {
+-            core.is_bgr = is_bgr;
++            if core.is_bgr != is_bgr {
++                core.history = None;
++                core.is_bgr = is_bgr;
++            }
+         }
+     }
+ 
+@@ -1048,6 +1067,7 @@
+         let Some(core) = self.core_mut() else {
+             return;
+         };
++        core.history = None;
+         core.rebuild_pipelines(format, new_alpha_mode);
+ 
+         if let RendererState::Ready { surface, core } = &self.state {
+@@ -1111,6 +1131,7 @@
+             self.device_errors
+                 .observe_error(&mut self.observed_error_generation)
+         }) {
++            core.history = None;
+             self.failed_frame_count += 1;
+             log::error!(
+                 "GPU error during frame (failure {} of 10): {error}",
+@@ -1160,7 +1181,7 @@
+         let frame_view = frame
+             .texture
+             .create_view(&wgpu::TextureViewDescriptor::default());
+-        if let Err(error) = core.render_frame(scene, &frame_view, size, wgpu::Color::TRANSPARENT) {
++        if let Err(error) = core.render_frame(scene, &frame_view, size, wgpu::Color::TRANSPARENT, Some(&frame.texture)) {
+             log::error!("{error:#}");
+             return false;
+         }
+@@ -1294,6 +1315,7 @@
+             dual_source_blending,
+             transient_attachments: context.supports_transient_attachments(),
+             adapter_info: context.adapter.get_info(),
++            history: None,
+             depth_texture: None,
+             #[cfg(all(
+                 not(target_family = "wasm"),
+@@ -1333,6 +1355,7 @@
+         target_view: &wgpu::TextureView,
+         size: Size<DevicePixels>,
+         clear_color: wgpu::Color,
++        frame: Option<&wgpu::Texture>,
+     ) -> Result<wgpu::SubmissionIndex> {
+         anyhow::ensure!(
+             size.width.0 > 0 && size.height.0 > 0,
+@@ -1345,7 +1368,6 @@
+             self.max_texture_size
+         );
+ 
+-        self.atlas.before_frame();
+ 
+         let gamma_params = GammaParams {
+             gamma_ratios: self.rendering_params.gamma_ratios,
+@@ -1360,8 +1382,9 @@
+             bytemuck::bytes_of(&gamma_params),
+         );
+ 
+-        self.record_frame(scene, target_view, size, clear_color)
++        self.record_frame(scene, target_view, size, clear_color, frame)
+             .inspect_err(|_| {
++                self.history = None;
+                 // Queue writes are staged before encoding; flush them even if the frame fails.
+                 self.resources.queue.submit(std::iter::empty());
+             })
+@@ -1373,7 +1396,15 @@
+         frame_view: &wgpu::TextureView,
+         size: Size<DevicePixels>,
+         clear_color: wgpu::Color,
++        frame: Option<&wgpu::Texture>,
+     ) -> Result<wgpu::SubmissionIndex> {
++        let revision = self.atlas.flush_and_revision();
++        let redraw = match frame {
++            Some(texture) => damage::History::prepare(
++                &mut self.history, &self.resources.device, texture, scene, revision,
++            ),
++            None => Redraw::Full,
++        };
+         let mut instance_offset = 0;
+         let instance_bindings = self
+             .write_instances(scene, &mut instance_offset)
+@@ -1423,14 +1454,19 @@
+                     label: Some("main_encoder"),
+                 });
+ 
+-        {
++        if redraw != Redraw::Reuse {
++            let frame_view = self.history.as_ref().map_or(frame_view, |h| &h.view);
+             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                 label: Some("main_pass"),
+                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                     view: frame_view,
+                     resolve_target: None,
+                     ops: wgpu::Operations {
+-                        load: wgpu::LoadOp::Clear(clear_color),
++                        load: if redraw == Redraw::Full {
++                            wgpu::LoadOp::Clear(clear_color)
++                        } else {
++                            wgpu::LoadOp::Load
++                        },
+                         store: wgpu::StoreOp::Store,
+                     },
+                     depth_slice: None,
+@@ -1445,6 +1481,9 @@
+                 }),
+                 ..Default::default()
+             });
++            if let Redraw::Clip(x, y, width, height) = redraw {
++                pass.set_scissor_rect(x, y, width, height);
++            }
+             pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
+ 
+             self.draw_instances(
+@@ -1552,6 +1591,11 @@
+             }
+         }
+ 
++        if let (Some(history), Some(frame)) = (&self.history, frame) {
++            encoder.copy_texture_to_texture(
++                history.texture.as_image_copy(), frame.as_image_copy(), frame.size(),
++            );
++        }
+         let submission = self
+             .resources()
+             .queue
+@@ -2376,7 +2420,7 @@
+             .view
+             .clone();
+         self.core
+-            .render_frame(scene, &view, size, wgpu::Color::BLACK)?;
++            .render_frame(scene, &view, size, wgpu::Color::BLACK, None)?;
+         Ok(())
+     }
+ 
