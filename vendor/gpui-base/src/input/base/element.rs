@@ -2900,14 +2900,27 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             // One logical line can wrap into far more rows than the viewport shows. Rows away
             // from it keep their length unshaped, so offsets and row positions stay exact. The
             // first row is always shaped: continuation rows are indented by its glyphs.
-            let first_display_row =
-                state.display_map.buffer_line_to_display_row_range(buffer_line).map(|rows| rows.start);
-
-            let line_start = state.text.line_start_offset(buffer_line);
-            let hints = &state.inlay_hints;
-            let hints = &hints[hints.partition_point(|h| h.offset < line_start)
-                ..hints.partition_point(|h| h.offset <= line_start + line_text.len())];
+            // OpenIDEA: only continuation rows need a display-row lookup.
             let row_count = line_item.wrapped_lines.len();
+            let first_display_row = if row_count > 1 {
+                state.display_map.buffer_line_to_display_row_range(buffer_line).map(|rows| rows.start)
+            } else {
+                None
+            };
+
+            let hints = &state.inlay_hints;
+            let (line_start, hints) = if hints.is_empty() {
+                (0, &hints[..])
+            } else {
+                let start = if state.masked {
+                    state.text.line_start_offset(buffer_line)
+                } else {
+                    last_layout.visible_line_byte_offsets[vi]
+                };
+                let first = hints.partition_point(|h| h.offset < start);
+                let end = hints.partition_point(|h| h.offset <= start + line_text.len());
+                (start, &hints[first..end])
+            };
 
             for (row, range) in line_item.wrapped_lines.iter().enumerate() {
                 let near_viewport =
@@ -3126,7 +3139,13 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
 
         while let Some(&line) = visible_iter.next() {
             // Check if this line is too long for highlighting
-            let line_len = text.slice_line(line).len();
+            // OpenIDEA: the display map already holds the byte length for
+            // unmasked lines. Masked rows must use the original buffer.
+            let line_len = if !state.masked && let Some(item) = state.display_map.line(line) {
+                item.len()
+            } else {
+                text.slice_line(line).len()
+            };
             if line_len > MAX_HIGHLIGHT_LINE_LENGTH {
                 // Flush any accumulated range first
                 if let Some(start) = range_start.take() {
