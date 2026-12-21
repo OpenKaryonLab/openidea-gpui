@@ -860,7 +860,8 @@ impl PrimitiveBatch {
     }
 }
 
-#[derive(Default, Debug, Copy, Clone)]
+// OpenIDEA: compare final ordered GPU primitives, including masks and visual attributes.
+#[derive(PartialEq, Default, Debug, Copy, Clone)]
 #[repr(C)]
 #[expect(missing_docs)]
 pub struct Quad {
@@ -880,7 +881,7 @@ impl From<Quad> for Primitive {
     }
 }
 
-#[derive(Debug, Copy, Clone)]
+#[derive(PartialEq, Debug, Copy, Clone)]
 #[repr(C)]
 #[expect(missing_docs)]
 pub struct Underline {
@@ -899,7 +900,7 @@ impl From<Underline> for Primitive {
     }
 }
 
-#[derive(Debug, Copy, Clone)]
+#[derive(PartialEq, Debug, Copy, Clone)]
 #[repr(C)]
 #[expect(missing_docs)]
 pub struct Shadow {
@@ -1017,7 +1018,8 @@ impl TransformationMatrix {
     }
 
     /// The smallest bounds that contain `bounds` once it is transformed.
-    pub(crate) fn transform_bounds(&self, bounds: Bounds<ScaledPixels>) -> Bounds<ScaledPixels> {
+    /// OpenIDEA: conservative sprite coverage for retained frame damage.
+    pub fn transform_bounds(&self, bounds: Bounds<ScaledPixels>) -> Bounds<ScaledPixels> {
         if *self == Self::unit() {
             return bounds;
         }
@@ -1060,7 +1062,7 @@ impl Default for TransformationMatrix {
     }
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(PartialEq, Copy, Clone, Debug)]
 #[repr(C)]
 #[expect(missing_docs)]
 pub struct MonochromeSprite {
@@ -1125,7 +1127,7 @@ impl From<MonochromeSprite> for Primitive {
     }
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(PartialEq, Copy, Clone, Debug)]
 #[repr(C)]
 #[expect(missing_docs)]
 pub struct SubpixelSprite {
@@ -1144,7 +1146,7 @@ impl From<SubpixelSprite> for Primitive {
     }
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(PartialEq, Copy, Clone, Debug)]
 #[repr(C)]
 #[expect(missing_docs)]
 pub struct PolychromeSprite {
@@ -1220,7 +1222,7 @@ pub struct PathCurve {
     pub pad: u32, // align to 8 bytes
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(PartialEq, Clone, Copy, Debug)]
 #[repr(C)]
 #[expect(missing_docs)]
 pub struct PathPaint {
@@ -1247,7 +1249,7 @@ pub struct PathTile {
     pub curves_bottom_right: Point<f32>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(PartialEq, Clone, Debug)]
 #[expect(missing_docs)]
 pub struct PaintedPath {
     order: DrawOrder,
@@ -1258,6 +1260,11 @@ pub struct PaintedPath {
 
 #[expect(missing_docs)]
 impl PaintedPath {
+    // OpenIDEA: include the winding margin when invalidating a removed path.
+    pub fn painted_bounds(&self) -> Bounds<ScaledPixels> {
+        self.bounds
+    }
+
     /// Bins `path` into tiles, to be filled with `color` within `content_mask`.
     pub fn new(
         path: Path,

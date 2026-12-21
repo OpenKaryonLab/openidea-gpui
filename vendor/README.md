@@ -68,6 +68,7 @@ marked with `OpenIDEA:` in the code and listed here, one line per purpose (file,
 
 | file | what | why |
 |---|---|---|
+| `src/scene.rs`, `src/path_winding.rs` | compare ordered primitives and expose painted bounds | invalidate both old and new pixels during software rendering |
 | `src/window.rs` | `Window::set_ui_zoom` / `ui_zoom`: `scale_factor` = platform scale x zoom, `viewport_size`, `bounds().size`, `visual_viewport_bounds` and the tracked mouse position are divided by the zoom; `resize`, `show_window_menu`, `set_traffic_light_position` and the IME rectangle are multiplied by it; `window_bounds` (saved frame) stays in OS points | whole-window IDE zoom (View > Zoom IDE), every px size scales |
 | `src/interactive.rs` | `PlatformInput::unzoom`, called in the platform `on_input` callback (OS events only; events GPUI synthesizes are not divided): mouse, scroll (pixel deltas), pinch, touch, long press, drag and file drop positions are divided by the zoom | pointer input in the zoomed space |
 | `src/platform.rs` | `PlatformInputHandler`: `bounds_for_range` / `selection_bounds_for_range` are multiplied, `character_index_for_point` divided by the zoom | IME candidate window and text services use OS points |

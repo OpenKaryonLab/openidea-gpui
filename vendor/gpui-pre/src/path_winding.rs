@@ -59,7 +59,8 @@ impl FastFloat for f32 {
 }
 
 /// A path's curves binned into tiles for one display scale.
-#[derive(Debug, Default)]
+// OpenIDEA: compare path geometry when reusing the previous GPU frame.
+#[derive(Debug, Default, PartialEq)]
 pub(crate) struct PathTiles {
     bounds: Bounds<ScaledPixels>,
     tiles: Vec<PathTile>,
