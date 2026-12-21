@@ -1,0 +1,100 @@
+//! OpenIDEA: share the final shaped, decorated, tab-expanded row across scroll frames.
+use super::tab_stops::expand_tabs;
+use gpui::{Pixels, ShapedLine, TextRun, WindowTextSystem};
+use std::rc::{Rc, Weak};
+
+const SLOTS: usize = 96;
+const MAX_BYTES: usize = 512;
+const MAX_RUNS: usize = 32;
+
+struct Entry {
+    row: usize,
+    size: Pixels,
+    tab: Pixels,
+    runs: Vec<TextRun>,
+    line: Rc<ShapedLine>,
+}
+
+#[derive(Default)]
+pub(super) struct RowCache {
+    owner: Weak<WindowTextSystem>,
+    generation: usize,
+    slots: Vec<Option<Entry>>,
+}
+
+impl RowCache {
+    pub(super) fn prepare(&mut self, system: &Rc<WindowTextSystem>) {
+        let generation = system.font_generation();
+        if self.owner.as_ptr() != Rc::as_ptr(system) || self.generation != generation {
+            self.slots.clear();
+            self.slots.resize_with(SLOTS, || None);
+            self.owner = Rc::downgrade(system);
+            self.generation = generation;
+        }
+    }
+
+    pub(super) fn get_or_shape(
+        &mut self,
+        row: usize,
+        text: &str,
+        size: Pixels,
+        tab: Pixels,
+        runs: Vec<TextRun>,
+        shape: impl FnOnce(&[TextRun]) -> ShapedLine,
+    ) -> Rc<ShapedLine> {
+        let slot = &mut self.slots[row % SLOTS];
+        if let Some(old) = slot
+            && old.row == row
+            && old.size == size
+            && old.tab == tab
+            && &*old.line.text == text
+            && old.runs == runs
+        {
+            return old.line.clone();
+        }
+        let mut line = shape(&runs);
+        expand_tabs(&mut line, tab);
+        let line = Rc::new(line);
+        *slot = (text.len() <= MAX_BYTES && runs.len() <= MAX_RUNS).then(|| Entry {
+            row,
+            size,
+            tab,
+            runs,
+            line: line.clone(),
+        });
+        line
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::px;
+
+    #[test]
+    fn exact_hits_only_and_bounded_slots() {
+        let mut cache = RowCache::default();
+        cache.slots.resize_with(SLOTS, || None);
+        let mut row = |index, text: &str, size, tab, runs| {
+            cache.get_or_shape(index, text, px(size), px(tab), runs, |_| {
+                let mut line = ShapedLine::default();
+                line.text = text.to_string().into();
+                line
+            })
+        };
+        let a = row(0, "α", 14., 24., vec![]);
+        assert!(Rc::ptr_eq(&a, &row(0, "α", 14., 24., vec![])));
+        let b = row(0, "β", 14., 24., vec![]);
+        assert!(!Rc::ptr_eq(&a, &b));
+        let c = row(0, "β", 15., 24., vec![]);
+        assert!(!Rc::ptr_eq(&b, &c));
+        let d = row(0, "β", 15., 32., vec![]);
+        assert!(!Rc::ptr_eq(&c, &d));
+        let e = row(0, "β", 15., 32., vec![TextRun::default()]);
+        assert!(!Rc::ptr_eq(&d, &e));
+        let f = row(SLOTS, "β", 15., 32., vec![TextRun::default()]);
+        assert!(!Rc::ptr_eq(&e, &f));
+        let long = "x".repeat(MAX_BYTES + 1);
+        assert!(!Rc::ptr_eq(&row(0, &long, 14., 24., vec![]), &row(0, &long, 14., 24., vec![])));
+    }
+}

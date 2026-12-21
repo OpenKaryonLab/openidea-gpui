@@ -78,6 +78,9 @@ mod spacers;
 mod spelling;
 #[path = "base/state.rs"]
 mod state;
+// OpenIDEA: bounded per-editor layout cache.
+#[path = "base/row_cache.rs"]
+mod row_cache;
 #[path = "base/tab_stops.rs"]
 mod tab_stops;
 mod textarea;

@@ -1,6 +1,6 @@
 //! A visual row whose offsets remain in source UTF-8 bytes.
 use gpui::{App, Pixels, Point, ShapedLine, SharedString, TextAlign, Window, point, px};
-use std::ops::Range;
+use std::{ops::Range, rc::Rc};
 
 pub(crate) struct InlineFragment {
     pub(crate) range: Range<usize>,
@@ -15,17 +15,22 @@ pub(crate) struct InputLine {
     pub(crate) text: SharedString,
     content: Content,
 }
-// A shaped row is boxed: `ShapedLine` keeps its decoration runs inline, kilobytes
+// OpenIDEA: share shaped rows with the editor cache: `ShapedLine` keeps its decoration runs inline, kilobytes
 // per row, and a long wrapped line lays out tens of thousands of unshaped rows
 // that would otherwise each be that large. Only shaped rows near the viewport
 // pay the allocation.
 enum Content {
-    Text(Box<ShapedLine>),
+    Text(Rc<ShapedLine>),
     Inline(Vec<InlineFragment>),
 }
 impl From<ShapedLine> for InputLine {
     fn from(line: ShapedLine) -> Self {
-        Self { len: line.len, width: line.width, text: line.text.clone(), content: Content::Text(Box::new(line)) }
+        Self::from(Rc::new(line))
+    }
+}
+impl From<Rc<ShapedLine>> for InputLine {
+    fn from(line: Rc<ShapedLine>) -> Self {
+        Self { len: line.len, width: line.width, text: line.text.clone(), content: Content::Text(line) }
     }
 }
 impl InputLine {

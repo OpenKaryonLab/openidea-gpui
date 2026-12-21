@@ -653,7 +653,8 @@ impl WindowTextSystem {
     }
 
     /// Changes whenever fonts are added, which can change how any text is shaped.
-    pub(crate) fn font_generation(&self) -> usize {
+    /// OpenIDEA: allow editor row caches to observe font changes.
+    pub fn font_generation(&self) -> usize {
         self.text_system.font_generation.load(Ordering::Acquire)
     }
 

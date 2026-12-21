@@ -485,6 +485,8 @@ pub struct InputBaseState<M: InputModeKind> {
     pub(super) ime_marked_range: Option<CursorSelection>,
     /// Text before an unannounced IME composition, until the next change.
     ime_original_text: Option<Rope>,
+    // OpenIDEA: keep a bounded viewport of ordinary code rows.
+    pub(super) row_cache: std::cell::RefCell<super::row_cache::RowCache>,
     pub(super) last_layout: Option<LastLayout>,
     /// Fresh caret geometry stashed during prepaint for caret-anchored popups.
     ///
@@ -1054,6 +1056,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             number_min: None,
             number_max: None,
             mode: LayoutMode::default(),
+            row_cache: Default::default(),
             last_layout: None,
             prepaint_caret_geometry: None,
             last_bounds: None,

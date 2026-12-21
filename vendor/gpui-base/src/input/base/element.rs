@@ -2880,6 +2880,14 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         // only cover visible (non-folded) lines.
         let mut run_offset = 0;
         let run_index = RunIndex::new(runs);
+        // OpenIDEA: match final styled text, never just a buffer offset or a revision.
+        static CACHE_ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            std::env::var_os("KARYOFORGE_NO_ROW_CACHE").is_none()
+        });
+        let mut cache = (state.is_code_editor() && *CACHE_ENABLED).then(|| state.row_cache.borrow_mut());
+        if let Some(cache) = cache.as_mut() {
+            cache.prepare(window.text_system());
+        }
 
         for (vi, &buffer_line) in last_layout.visible_buffer_lines.iter().enumerate() {
             let line_text: String = display_text.slice_line(buffer_line).into();
@@ -2999,13 +3007,21 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                     )
                 };
 
-                let sub_line: SharedString = line_text[range.clone()].to_string().into();
-                let line_runs = align_runs_to_char_boundaries(&sub_line, &line_runs).unwrap_or(line_runs);
-                let mut shaped_line = window.text_system().shape_line(sub_line, font_size, &line_runs, None);
-                expand_tabs(&mut shaped_line, tab_stop);
-
+                let text = &line_text[range.clone()];
+                let line_runs = align_runs_to_char_boundaries(text, &line_runs).unwrap_or(line_runs);
                 line_has_background |= has_background(&line_runs);
-                wrapped_lines.push(InputLine::from(shaped_line));
+                let shape =
+                    |runs: &[TextRun]| window.text_system().shape_line(text.to_owned().into(), font_size, runs, None);
+                if row_count == 1
+                    && let Some(cache) = cache.as_mut()
+                {
+                    let line = cache.get_or_shape(buffer_line, text, font_size, tab_stop, line_runs, shape);
+                    wrapped_lines.push(InputLine::from(line));
+                } else {
+                    let mut line = shape(&line_runs);
+                    expand_tabs(&mut line, tab_stop);
+                    wrapped_lines.push(InputLine::from(line));
+                }
             }
 
             // Use the first visual line's indentation width for continuation lines.
