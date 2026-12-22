@@ -4589,3 +4589,40 @@ fn the_styled_plugin_stays_one_ides_copy_when_the_tsconfig_declares_it() {
     assert_eq!(plugins[0]["location"], tools.to_string_lossy().as_ref());
     assert!(init.pointer("/typescript/tsserver/pluginPaths").is_none());
 }
+
+#[test]
+fn phpantom_is_trusted_and_gets_the_file_filters_at_startup_and_on_every_configuration_change() {
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut s = Settings::default();
+    s.project_structure.excluded = vec!["storage/".into()];
+    s.files.file_types.insert(
+        "php".into(),
+        ide_core::settings::FileTypeAssociation {
+            // Only the patterns that name an extension: `inc`, `module`.
+            patterns: vec![
+                "*.inc".into(),
+                " *.module ".into(),
+                "*.blade.php".into(),
+                "Jenkinsfile".into(),
+                "*.".into(),
+            ],
+            ..Default::default()
+        },
+    );
+    let mut cfg = server("phpantom");
+    configure_server(&mut cfg, tmp.path(), tmp.path(), &s);
+    let options = serde_json::to_value(&cfg.initialization_options).unwrap();
+    assert_eq!(options["workspaceTrusted"], json!(true));
+    let indexing = &options["indexing"];
+    assert_eq!(indexing["extensions"], json!(["inc", "module"]));
+    assert_eq!(indexing["exclude"], json!(s.exclude_globs()));
+    assert!(s.exclude_globs().contains(&"/storage".to_owned()));
+    // What `workspace/didChangeConfiguration` carries: PHPantom reads the `phpantom` section.
+    assert_eq!(cfg.settings, Some(json!({"phpantom": {"indexing": indexing}})));
+
+    // An empty list is sent too: it clears what an earlier notification set.
+    let mut cfg = server("phpantom");
+    configure_server(&mut cfg, tmp.path(), tmp.path(), &Settings::default());
+    assert_eq!(cfg.settings.unwrap()["phpantom"]["indexing"]["extensions"], json!([]));
+}

@@ -1891,6 +1891,9 @@ pub fn configure_server(cfg: &mut LanguageServerConfig, root: &Path, server_root
     if let Some(dir) = node_dir(root, s) {
         path_dirs.push(dir);
     }
+    if name == "phpantom" {
+        crate::php::configure_phpantom(cfg, s);
+    }
     // PHP servers (phpactor, `php intelephense`-style wrappers) on the selected PHP.
     if let Some(dir) = php_dir(root, s) {
         path_dirs.push(dir);
