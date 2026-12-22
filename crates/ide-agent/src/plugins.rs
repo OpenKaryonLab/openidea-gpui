@@ -5420,7 +5420,7 @@ mod tests {
                 .unwrap()
                 .capabilities;
             let scanned = scan_local_subtree(dir, MAX_PLUGIN_FILES, MAX_PLUGIN_BYTES, "plugin").unwrap();
-            let preview = inspect_fetched_subtree(&scanned, "plugin", None).unwrap().capabilities;
+            let preview = inspect_fetched_subtree(&scanned, "plugin").unwrap().capabilities;
             for caps in [&installed, &preview] {
                 assert_eq!(caps.lsp_commands, vec![command.to_owned()], "{}", dir.display());
                 assert!(caps.requires_consent, "{}", dir.display());

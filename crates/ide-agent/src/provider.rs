@@ -184,6 +184,11 @@ impl ProviderSpec {
         self
     }
 
+    /// The program as configured, or the one [`Self::resolve_for_launch`] chose.
+    pub(crate) fn executable(&self) -> &str {
+        &self.command
+    }
+
     pub(crate) fn prepare_node(mut self, cwd: &Path) -> IdeResult<Self> {
         let mut program = PathBuf::from(&self.command);
         crate::node_runtime::prepare(&self.name, &mut program, &mut self.args, &mut self.env, cwd)?;
@@ -589,7 +594,6 @@ fn allows_additional_args(builtin: &ProviderSpec, driver: Driver) -> bool {
 }
 
 /// [`describe_with_login`] without a project or terminal sign-in arguments.
-#[cfg(test)]
 pub(crate) fn describe(spec: &ProviderSpec) -> AgentProvider {
     describe_with_login(spec, Path::new("."), None)
 }
@@ -1875,9 +1879,8 @@ github.com
         input.command = bin.to_string_lossy().into_owned();
         input.args = Vec::new();
         save_custom(dir.path(), None, &input).unwrap();
-        let spec = spec_of(dir.path(), "mine").unwrap();
+        let spec = load(Some(dir.path()), None).into_iter().find(|s| s.id == "mine").unwrap();
         assert!(!describe(&spec).can_sign_in);
         assert!(describe_with_login(&spec, dir.path(), Some(&["login".to_owned()])).can_sign_in);
     }
-
 }

@@ -1693,13 +1693,11 @@ async fn discover_timeout_and_transient_network_errors_never_request_sticky_acp_
             name: "GitHub Copilot".into(),
             driver: Driver::Copilot,
             command: path.to_string_lossy().into_owned(),
-            managed_cli: None,
             args: vec!["--headless".into(), "--no-auto-update".into(), "--stdio".into()],
             additional_args_len: 0,
             env: Vec::new(),
             login_hint: String::new(),
             source: crate::AgentSource::Builtin,
-            base: None,
         }
     };
 

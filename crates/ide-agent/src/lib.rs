@@ -5853,7 +5853,9 @@ impl Task {
             }
         });
         // Speaks ACP v1 or v2, whichever the agent chooses; the task sees v1 either way.
-        let client = Client::new(self, epoch, 
+        let client = Client::new(
+            self,
+            epoch,
             saved.as_deref().filter(|_| pending_model.is_some() || spec.driver == provider::Driver::Copilot),
         );
         let handler = acp::Dialect::wrap(client.clone());
@@ -5866,7 +5868,8 @@ impl Task {
                     native::copilot::AcpFallback::Sticky
                 },
             })?;
-        let mut stop_on_err = OpeningPeer::register(self, raw_peer.clone(), epoch).ok_or_else(|| SessionOpenError::no_fallback("The agent manager shut down.".into()))?;
+        let mut stop_on_err = OpeningPeer::register(self, raw_peer.clone(), epoch)
+            .ok_or_else(|| SessionOpenError::no_fallback("The agent manager shut down."))?;
         let peer = acp::Conn::new(raw_peer, handler);
 
         let init = peer.initialize(&client_info()).await.map_err(|e| {
@@ -5884,7 +5887,7 @@ impl Task {
         let sign_in_message = login_spec.sign_in_message(&init.auth_methods);
         let can_load = init.load_session();
         if !can_load && saved.is_some() && self.adopts_replay() {
-            return Err(SessionOpenError::no_fallback("The agent no longer supports resuming the selected session.".into()));
+            return Err(SessionOpenError::no_fallback("The agent no longer supports resuming the selected session."));
         }
         let (capabilities, embedded) = capabilities_of(&init);
         let (mcp_overrides, project_root) = {
@@ -7382,11 +7385,7 @@ fn unanswered_prompt(entries: &[AgentEntry]) -> Option<(String, Vec<AgentImage>)
 /// What an automatic retry sends: the same prompt when its turn produced nothing (`quiet`),
 /// otherwise a request to continue the interrupted turn.
 fn retry_prompt(prompt: AgentPrompt, quiet: bool, reason: InterruptionReason) -> AgentPrompt {
-    if quiet {
-        prompt
-    } else {
-        continuation_prompt_for(reason)
-    }
+    if quiet { prompt } else { continuation_prompt_for(reason) }
 }
 
 fn continuation_prompt_for(reason: InterruptionReason) -> AgentPrompt {

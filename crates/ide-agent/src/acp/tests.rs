@@ -147,6 +147,7 @@ fn the_negotiating_request_carries_both_versions() {
     let mut expected = sent;
     expected["_meta"] = p["clientCapabilities"]["_meta"].clone();
     expected["elicitation"] = p["clientCapabilities"]["elicitation"].clone();
+    expected["session"] = session;
     assert_eq!(expected, p["clientCapabilities"]);
 }
 
