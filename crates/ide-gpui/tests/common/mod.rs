@@ -187,6 +187,8 @@ fn stand_in_for_adb() {
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/adb/fake-adb");
         let hash = fnv(&std::fs::read(&source).unwrap());
         let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
+        // Cargo makes it when it builds; the binary may run on another machine (e2e.yml).
+        std::fs::create_dir_all(root).unwrap();
         let dir = root.join(format!("no-adb-{hash:016x}"));
         if !dir.is_dir() {
             let build = tempfile::Builder::new().prefix("no-adb-build-").tempdir_in(root).unwrap().keep();
