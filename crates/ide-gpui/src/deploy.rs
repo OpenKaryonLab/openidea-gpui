@@ -11,7 +11,7 @@ use crate::theme::{self, metrics};
 use crate::workspace::Workspace;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -802,6 +802,69 @@ impl Render for SyncDialog {
 // ---------------------------------------------------------------------------------------------------------------
 // Remote Host tool window
 
+/// Sets the SSH configurations apart from the deployment servers in [`RemoteHostPanel::server`].
+const SSH_PREFIX: &str = "ssh:";
+
+/// What the Remote Host tool window shows the files of.
+#[derive(Clone)]
+pub enum HostTarget {
+    Deployment(DeploymentServer),
+    Ssh(SshConfiguration),
+}
+
+impl HostTarget {
+    pub fn deployment(&self) -> Option<&DeploymentServer> {
+        match self {
+            Self::Deployment(server) => Some(server),
+            Self::Ssh(_) => None,
+        }
+    }
+
+    pub fn id(&self) -> String {
+        match self {
+            Self::Deployment(server) => server.id.clone(),
+            Self::Ssh(config) => format!("{SSH_PREFIX}{}", config.id),
+        }
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            Self::Deployment(server) => server.name.clone(),
+            Self::Ssh(config) => {
+                let name = config.name.trim();
+                format!("SSH: {}", if name.is_empty() { config.label() } else { name.to_owned() })
+            }
+        }
+    }
+
+    pub fn connection(&self) -> FsConnection {
+        match self {
+            Self::Deployment(server) => connection(server),
+            Self::Ssh(config) => FsConnection::Sftp { ssh: config.id.clone() },
+        }
+    }
+
+    pub fn secret_key(&self) -> String {
+        match self {
+            Self::Deployment(server) => secret_key(server),
+            Self::Ssh(config) => config.id.clone(),
+        }
+    }
+}
+
+/// The deployment servers, then the SSH configurations that name a host.
+pub fn host_targets(deployment: &DeploymentSettings, ssh: &[SshConfiguration]) -> Vec<HostTarget> {
+    let servers = deployment.servers.iter().cloned().map(HostTarget::Deployment);
+    let hosts = ssh.iter().filter(|c| !c.host.trim().is_empty()).cloned().map(HostTarget::Ssh);
+    servers.chain(hosts).collect()
+}
+
+/// The folder above `path`; none above the root.
+pub fn parent_folder(path: &str) -> Option<String> {
+    let (parent, name) = path.trim_end_matches('/').rsplit_once('/')?;
+    (!name.is_empty()).then(|| if parent.is_empty() { "/".to_owned() } else { parent.to_owned() })
+}
+
 pub enum RemoteHostEvent {
     Configure,
     /// The root of the server, then its listing, through the workspace (which can ask for passwords).
@@ -816,11 +879,11 @@ pub enum RemoteHostEvent {
 }
 
 pub struct RemoteHostPanel {
-    pub servers: Vec<DeploymentServer>,
     pub groups: Vec<DeploymentGroup>,
     pub mappings: Vec<ide_remote::ResolvedMapping>,
     /// Where the context menu stands, and its entry (`None` for the root).
     menu: Option<(Point<Pixels>, Option<RemoteEntry>)>,
+    pub targets: Vec<HostTarget>,
     pub server: Option<String>,
     pub root: Option<String>,
     pub listings: BTreeMap<String, Vec<RemoteEntry>>,
@@ -828,6 +891,10 @@ pub struct RemoteHostPanel {
     pub error: Option<String>,
     pub loading: bool,
     pub selected: Option<String>,
+    /// The folder of an SSH host to show; its home without one.
+    pub folder: Option<String>,
+    /// The path field of an SSH host, and the text the panel last put there.
+    path: Option<(Entity<InputState>, String)>,
     backend: Backend,
     focus: FocusHandle,
     started: bool,
@@ -844,10 +911,10 @@ struct HostRow {
 impl RemoteHostPanel {
     pub fn new(backend: Backend, cx: &mut Context<Self>) -> Self {
         Self {
-            servers: Vec::new(),
             groups: Vec::new(),
             mappings: Vec::new(),
             menu: None,
+            targets: Vec::new(),
             server: None,
             root: None,
             listings: BTreeMap::new(),
@@ -855,6 +922,8 @@ impl RemoteHostPanel {
             error: None,
             loading: false,
             selected: None,
+            folder: None,
+            path: None,
             backend,
             focus: cx.focus_handle(),
             started: false,
@@ -867,17 +936,18 @@ impl RemoteHostPanel {
         self.generation
     }
 
-    pub fn current(&self) -> Option<&DeploymentServer> {
-        self.server.as_ref().and_then(|id| self.servers.iter().find(|s| &s.id == id))
+    pub fn current(&self) -> Option<&HostTarget> {
+        self.server.as_ref().and_then(|id| self.targets.iter().find(|t| &t.id() == id))
     }
 
     /// Takes the servers from the settings; a change of server starts over.
-    pub fn set_settings(&mut self, settings: &DeploymentSettings, cx: &mut Context<Self>) {
-        self.servers = settings.servers.clone();
+    pub fn set_settings(&mut self, settings: &DeploymentSettings, ssh: &[SshConfiguration], cx: &mut Context<Self>) {
+        self.targets = host_targets(settings, ssh);
         self.groups = settings.groups.clone();
-        let keep = self.server.as_ref().is_some_and(|id| self.servers.iter().any(|s| &s.id == id));
-        if !keep {
-            let next = default_server(settings).map(|s| s.id.clone());
+        if self.current().is_none() {
+            // Without a default server none is connected to; an SSH configuration is, when there is nothing else.
+            let first = self.targets.first().filter(|_| settings.servers.is_empty());
+            let next = default_server(settings).map(|s| s.id.clone()).or(first.map(HostTarget::id));
             self.choose(next, cx);
         } else if self.started && self.root.is_none() && !self.loading && self.error.is_none() {
             self.refresh(cx);
@@ -886,6 +956,17 @@ impl RemoteHostPanel {
     }
 
     pub fn choose(&mut self, server: Option<String>, cx: &mut Context<Self>) {
+        self.folder = None;
+        self.load(server, cx);
+    }
+
+    /// Shows this folder of the SSH host (`~` is its home).
+    pub fn go(&mut self, folder: String, cx: &mut Context<Self>) {
+        self.folder = Some(folder);
+        self.load(self.server.clone(), cx);
+    }
+
+    fn load(&mut self, server: Option<String>, cx: &mut Context<Self>) {
         self.generation += 1;
         self.server = server;
         self.root = None;
@@ -908,8 +989,7 @@ impl RemoteHostPanel {
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        let server = self.server.clone();
-        self.choose(server, cx);
+        self.load(self.server.clone(), cx);
     }
 
     /// The root a [`RemoteHostEvent::Load`] resolved, and its entries.
@@ -948,8 +1028,7 @@ impl RemoteHostPanel {
 
     /// Lists a folder of the connected server (the root resolved, so the password is known by now).
     fn list(&mut self, path: String, cx: &mut Context<Self>) {
-        let Some(server) = self.current().cloned() else { return };
-        let connection = connection(&server);
+        let Some(connection) = self.current().map(HostTarget::connection) else { return };
         let (p, generation) = (path.clone(), self.generation);
         let task = self
             .backend
@@ -988,10 +1067,14 @@ impl RemoteHostPanel {
         let mut rows = Vec::new();
         if !is_dir {
             rows.push(MenuRow::item(0, "Open"));
-            rows.push(MenuRow::item(1, "Compare with Local Version").when(local.is_some()));
+            if server.deployment().is_some() {
+                rows.push(MenuRow::item(1, "Compare with Local Version").when(local.is_some()));
+            }
         }
-        rows.push(MenuRow::item(2, "Sync with Local\u{2026}").when(local.is_some()));
-        if server.kind == DeploymentType::Sftp {
+        if server.deployment().is_some() {
+            rows.push(MenuRow::item(2, "Sync with Local\u{2026}").when(local.is_some()));
+        }
+        if server.deployment().is_none_or(|s| s.kind == DeploymentType::Sftp) {
             rows.push(MenuRow::Sep);
             rows.push(MenuRow::item(3, "Start SSH Session in Directory"));
         }
@@ -999,7 +1082,7 @@ impl RemoteHostPanel {
         rows.push(MenuRow::item(4, "Copy Remote Path"));
         let (me, closer) = (cx.entity(), cx.entity());
         let pick = move |which: usize| -> crate::ctxpop::Pick {
-            let (me, id, entry) = (me.clone(), server.id.clone(), entry.clone());
+            let (me, id, entry) = (me.clone(), server.id(), entry.clone());
             let (path, local) = (path.clone(), local.clone());
             Box::new(move |_, _, cx| {
                 me.update(cx, |this, cx| {
@@ -1053,6 +1136,73 @@ impl RemoteHostPanel {
     }
 }
 
+impl RemoteHostPanel {
+    /// The path field of an SSH host with the buttons to its parent and home folders.
+    fn path_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let shown = self.root.clone().or(self.folder.clone()).unwrap_or_else(|| "~".to_owned());
+        let input = match &mut self.path {
+            Some((input, text)) => {
+                if *text != shown {
+                    input.update(cx, |i, cx| i.set_value(shown.clone(), window, cx));
+                    *text = shown;
+                }
+                input.clone()
+            }
+            None => {
+                let input = cx.new(|cx| InputState::new(window, cx).default_value(shown.clone()));
+                cx.subscribe(&input, |this, input, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        let folder = input.read(cx).value().trim().to_owned();
+                        this.go(if folder.is_empty() { "~".to_owned() } else { folder }, cx);
+                    }
+                })
+                .detach();
+                self.path = Some((input.clone(), shown));
+                input
+            }
+        };
+        let parent = self.root.as_deref().and_then(parent_folder);
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .px_1()
+            .py_1()
+            .child(
+                Button::new("rh-parent")
+                    .debug_selector(|| "rh-parent".into())
+                    .small()
+                    .ghost()
+                    .child(icons::icon("arrow-up", px(16.), cx))
+                    .tooltip(crate::locale::text("Parent Folder"))
+                    .disabled(parent.is_none())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(parent) = parent.clone() {
+                            this.go(parent, cx);
+                        }
+                    })),
+            )
+            .child(
+                Button::new("rh-home")
+                    .debug_selector(|| "rh-home".into())
+                    .small()
+                    .ghost()
+                    .label("~")
+                    .tooltip(crate::locale::text("Home Folder"))
+                    .on_click(cx.listener(|this, _, _, cx| this.go("~".to_owned(), cx))),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "rh-path".into())
+                    .flex_1()
+                    .min_w_0()
+                    .child(Input::new(&input).small().aria_label(crate::locale::text("Remote path"))),
+            )
+            .into_any_element()
+    }
+}
+
 impl Focusable for RemoteHostPanel {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
@@ -1060,7 +1210,7 @@ impl Focusable for RemoteHostPanel {
 }
 
 impl Render for RemoteHostPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.started {
             self.started = true;
             cx.emit(RemoteHostEvent::Load(String::new()));
@@ -1075,7 +1225,7 @@ impl Render for RemoteHostPanel {
             .flex_col()
             .text_size(metrics::fs_ui())
             .text_color(p.fg);
-        if self.servers.is_empty() {
+        if self.targets.is_empty() {
             return panel.child(
                 div()
                     .flex_1()
@@ -1084,7 +1234,11 @@ impl Render for RemoteHostPanel {
                     .items_center()
                     .justify_center()
                     .gap_2()
-                    .child(div().text_color(p.fg_muted).child(crate::locale::text("No deployment servers")))
+                    .child(
+                        div()
+                            .text_color(p.fg_muted)
+                            .child(crate::locale::text("No deployment servers or SSH configurations")),
+                    )
                     .child(
                         Button::new("rh-configure")
                             .debug_selector(|| "rh-configure".into())
@@ -1094,36 +1248,47 @@ impl Render for RemoteHostPanel {
                     ),
             );
         }
+        let path_bar = matches!(self.current(), Some(HostTarget::Ssh(_))).then(|| self.path_bar(window, cx));
+        let deployments: Vec<DeploymentServer> =
+            self.targets.iter().filter_map(HostTarget::deployment).cloned().collect();
         let grouped = !self.groups.is_empty();
-        let mut sections = by_group(&self.servers, &self.groups);
-        if !grouped {
-            sections = vec![(None, self.servers.iter().collect())];
+        let mut sections: Vec<(Option<SharedString>, Vec<(String, String)>)> = Vec::new();
+        if grouped {
+            for (group, servers) in by_group(&deployments, &self.groups) {
+                let heading = group.map_or_else(|| crate::locale::text("Other servers"), |g| g.name.clone().into());
+                sections.push((Some(heading), servers.into_iter().map(|s| (s.id.clone(), s.name.clone())).collect()));
+            }
+        }
+        // SSH configurations are in no group: they follow the servers, under no heading.
+        let ungrouped = self.targets.iter().filter(|t| !grouped || t.deployment().is_none());
+        let ungrouped: Vec<_> = ungrouped.map(|t| (t.id(), t.label())).collect();
+        if !ungrouped.is_empty() {
+            sections.push((None, ungrouped));
         }
         let sections: Vec<AnyElement> = sections
             .into_iter()
             .enumerate()
-            .map(|(section, (group, servers))| {
-                let heading = grouped
-                    .then(|| group.map_or_else(|| crate::locale::text("Other servers"), |g| g.name.clone().into()));
-                let servers = servers.into_iter().map(|s| {
-                    let chosen = self.server.as_deref() == Some(s.id.as_str());
-                    let id = s.id.clone();
-                    let selector = format!("rh-server-{}", s.id);
-                    div()
-                        .id(SharedString::from(format!("rh-server-{section}-{}", s.id)))
-                        .debug_selector(move || selector)
-                        .px_2()
-                        .h(px(22.))
-                        .flex()
-                        .items_center()
-                        .rounded(metrics::control_radius())
-                        .when(chosen, |d| d.bg(p.selected).text_color(p.fg_strong))
-                        .when(!chosen, |d| d.hover(|d| d.bg(p.hover)))
-                        .child(s.name.clone())
-                        .on_click(cx.listener(move |this, _, _, cx| this.choose(Some(id.clone()), cx)))
-                        .into_any_element()
-                });
-                let servers: Vec<AnyElement> = servers.collect();
+            .map(|(section, (heading, servers))| {
+                let servers: Vec<AnyElement> = servers
+                    .into_iter()
+                    .map(|(id, label)| {
+                        let chosen = self.server.as_ref() == Some(&id);
+                        let selector = format!("rh-server-{id}");
+                        div()
+                            .id(SharedString::from(format!("rh-server-{section}-{id}")))
+                            .debug_selector(move || selector)
+                            .px_2()
+                            .h(px(22.))
+                            .flex()
+                            .items_center()
+                            .rounded(metrics::control_radius())
+                            .when(chosen, |d| d.bg(p.selected).text_color(p.fg_strong))
+                            .when(!chosen, |d| d.hover(|d| d.bg(p.hover)))
+                            .child(label)
+                            .on_click(cx.listener(move |this, _, _, cx| this.choose(Some(id.clone()), cx)))
+                            .into_any_element()
+                    })
+                    .collect();
                 div()
                     .flex()
                     .flex_col()
@@ -1240,9 +1405,10 @@ impl Render for RemoteHostPanel {
             .collect();
         panel
             .child(header)
-            .when_some(self.root.clone(), |d, root| {
+            .when_some(self.root.clone().filter(|_| path_bar.is_none()), |d, root| {
                 d.child(div().px_2().py_1().text_color(p.fg_muted).text_size(metrics::fs_small()).child(root))
             })
+            .children(path_bar)
             .when(self.loading, |d| {
                 d.child(div().px_2().py_1().text_color(p.fg_muted).child(crate::locale::text("Connecting\u{2026}")))
             })
@@ -1410,8 +1576,13 @@ impl Workspace {
                 self.sync_paths(server, local.clone(), window, cx)
             }
             RemoteHostEvent::Terminal(id, dir) => {
-                let Some(server) = self.deployment_server(id) else { return };
-                self.start_ssh(server.ssh_config, server.name, Some(dir.clone()), window, cx)
+                let target = self.remote_host_panel().read(cx).targets.iter().find(|t| &t.id() == id).cloned();
+                let (ssh, name) = match target {
+                    Some(HostTarget::Deployment(server)) => (server.ssh_config, server.name),
+                    Some(HostTarget::Ssh(config)) => (config.id.clone(), HostTarget::Ssh(config).label()),
+                    None => return,
+                };
+                self.start_ssh(ssh, name, Some(dir.clone()), window, cx)
             }
             _ => {}
         }
@@ -1556,6 +1727,29 @@ mod tests {
         assert_eq!(secret_key(&server(DeploymentType::Sftp)), "prod");
         assert_eq!(secret_key(&server(DeploymentType::Ftp)), "ftp:prod");
         assert_eq!(secret_key(&server(DeploymentType::Ftps)), "ftp:prod");
+    }
+
+    #[test]
+    fn remote_host_lists_the_ssh_configurations_that_name_a_host() {
+        let deployment = DeploymentSettings { servers: vec![server("a")], ..Default::default() };
+        let config = |id: &str, name: &str, host: &str| SshConfiguration {
+            id: id.into(),
+            name: name.into(),
+            host: host.into(),
+            ..Default::default()
+        };
+        let ssh = [config("a", "", "box"), config("b", "Build", "ci"), config("c", "Empty", " ")];
+        let targets = host_targets(&deployment, &ssh);
+        assert_eq!(targets.iter().map(HostTarget::id).collect::<Vec<_>>(), ["a", "ssh:a", "ssh:b"]);
+        assert_eq!(targets[2].label(), "SSH: Build");
+        assert_eq!(targets[1].connection(), FsConnection::Sftp { ssh: "a".into() });
+    }
+
+    #[test]
+    fn the_parent_of_a_remote_folder() {
+        assert_eq!(parent_folder("/srv/app").as_deref(), Some("/srv"));
+        assert_eq!(parent_folder("/srv/").as_deref(), Some("/"));
+        assert_eq!(parent_folder("/"), None);
     }
 
     #[test]

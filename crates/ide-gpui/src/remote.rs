@@ -90,7 +90,7 @@ impl ConnectWindow {
         }
         window.set_window_title(&locale::text("Remote Development"));
         cx.on_release(|this, cx| this.local.close_window(cx)).detach();
-        let host = cx.new(|cx| InputState::new(window, cx).placeholder("user@host or SSH alias"));
+        let host = cx.new(|cx| InputState::new(window, cx).placeholder(locale::text("user@host or SSH alias")));
         cx.subscribe_in(&host, window, |this, _, event: &gpui_kit::component::input::InputEvent, window, cx| {
             if matches!(event, gpui_kit::component::input::InputEvent::Change) {
                 this.secret.update(cx, |s, cx| s.set_value("", window, cx));
