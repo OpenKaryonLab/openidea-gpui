@@ -1598,24 +1598,6 @@ pub fn launch_failure(result: &BuildResult) -> Option<String> {
     Some(format!("Build failed:\n{}", errors.join("\n")))
 }
 
-/// What a failed launch build reports: its first errors. `None` when it succeeded.
-pub fn launch_failure(result: &BuildResult) -> Option<String> {
-    if result.success {
-        return None;
-    }
-    let errors: Vec<String> = result
-        .messages
-        .iter()
-        .filter(|m| m.severity == Severity::Error)
-        .take(5)
-        .map(|m| match (&m.path, m.range) {
-            (Some(p), Some(r)) => format!("{}:{}: {}", p.display(), r.start.line + 1, m.text),
-            _ => m.text.clone(),
-        })
-        .collect();
-    Some(format!("Build failed:\n{}", errors.join("\n")))
-}
-
 /// Maven output directories for a launch, including directories that have yet to be created.
 pub fn maven_launch_output_dirs(root: &Path, model: &maven::MavenModel, module: &Path, test: bool) -> Vec<PathBuf> {
     output_dirs_of(maven_launch_projects(root, model, module, test), root, module, test)

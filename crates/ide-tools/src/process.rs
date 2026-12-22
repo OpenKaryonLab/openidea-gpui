@@ -282,40 +282,6 @@ fn collect_shared(buf: &Arc<Mutex<Vec<u8>>>, done: &mpsc::Receiver<()>, deadline
     decode_tool_output(&bytes)
 }
 
-/// How long output may keep arriving after the child exits before a run stops reading it.
-/// Absolute: a descendant that keeps writing must not hold the call open.
-const OUTPUT_AFTER_EXIT: Duration = Duration::from_secs(1);
-
-type SharedPipe = (Arc<Mutex<Vec<u8>>>, mpsc::Receiver<()>);
-
-fn read_shared(mut pipe: impl Read + Send + 'static) -> SharedPipe {
-    let buf = Arc::new(Mutex::new(Vec::new()));
-    let out = buf.clone();
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let mut tmp = [0u8; 8192];
-        loop {
-            match pipe.read(&mut tmp) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => out.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&tmp[..n]),
-            }
-        }
-        let _ = tx.send(());
-    });
-    (buf, rx)
-}
-
-fn collect_shared(buf: &Arc<Mutex<Vec<u8>>>, done: &mpsc::Receiver<()>, deadline: Instant) -> String {
-    let left = deadline.saturating_duration_since(Instant::now());
-    if left.is_zero() {
-        let _ = done.try_recv();
-    } else {
-        let _ = done.recv_timeout(left);
-    }
-    let bytes = buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    decode_tool_output(&bytes)
-}
-
 /// Runs `cmd` to completion within `timeout`; returns (success, stdout + stderr).
 pub fn run_quiet(mut cmd: Command, timeout: Duration) -> Option<(bool, String)> {
     own_group(ide_core::process::prepare(&mut cmd)).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());

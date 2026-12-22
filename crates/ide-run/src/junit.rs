@@ -270,14 +270,6 @@ fn child_dirs(parent: &Path) -> impl Iterator<Item = PathBuf> {
         .map(|entry| entry.path())
 }
 
-fn module_report_dirs(modules: &[PathBuf], nested: bool) -> Vec<PathBuf> {
-    let dirs_of = if nested { report_dirs } else { own_report_dirs };
-    let mut dirs: Vec<_> = modules.iter().flat_map(|module| dirs_of(module)).collect();
-    dirs.sort();
-    dirs.dedup();
-    dirs
-}
-
 /// The report directories of `modules`; the projects nested below them are looked up only when
 /// the build's own modules are not known (`nested`).
 fn module_report_dirs(modules: &[PathBuf], nested: bool) -> Vec<PathBuf> {

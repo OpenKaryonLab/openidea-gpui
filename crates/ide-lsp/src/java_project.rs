@@ -190,29 +190,6 @@ impl LspManager {
         }
     }
 
-    /// Re-imports projects on java-analyzer even when their build files did not change, as
-    /// [`Self::java_update_project_configs`] does on jdtls. java-analyzer has no command for it;
-    /// it re-imports when a build file it watches changes, so `files` are reported as changed.
-    pub fn java_analyzer_reimport(&self, files: &[PathBuf]) {
-        let java = LanguageId::new("java");
-        let mut targets: HashMap<_, (Running, Vec<Value>)> = HashMap::new();
-        for file in files {
-            for server in self.servers_for(&java, file) {
-                if is_java_analyzer(&binary(&server))
-                    && let Some(run) = server.running()
-                {
-                    let (_, changes) = targets.entry(server.id).or_insert_with(|| (run, Vec::new()));
-                    changes.push(json!({ "uri": uri::path_to_uri(file), "type": 2 }));
-                }
-            }
-        }
-        for (run, changes) in targets.into_values() {
-            if let Err(e) = run.peer.notify("workspace/didChangeWatchedFiles", json!({ "changes": changes })) {
-                tracing::debug!("java-analyzer: didChangeWatchedFiles: {e}");
-            }
-        }
-    }
-
     /// Resolve a compiled class to the document that the project's Java server opens.
     /// The internal name is only read for disk classes handled by a server other than jdtls.
     pub async fn java_class_file(
