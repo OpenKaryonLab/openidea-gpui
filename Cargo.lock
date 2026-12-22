@@ -6437,6 +6437,7 @@ dependencies = [
  "ide-workspace",
  "ignore",
  "lsp-types",
+ "memchr",
  "parking_lot 0.12.5",
  "percent-encoding",
  "serde",
