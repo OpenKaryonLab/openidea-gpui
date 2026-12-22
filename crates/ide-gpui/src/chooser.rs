@@ -82,6 +82,11 @@ pub enum Picked {
 }
 
 type OnPick = Rc<dyn Fn(Picked, &mut Window, &mut App)>;
+/// Lists the rows for the typed text, each with the text it is picked as.
+type Fetch = Rc<dyn Fn(String, &mut App) -> Task<Vec<(Item, String)>>>;
+
+/// How long a fetched list waits after a keystroke: typing a word is one search.
+const FETCH_AFTER: std::time::Duration = std::time::Duration::from_millis(150);
 
 /// The indices of `items` whose label (or detail) matches `query`: sections keep their order, the best match
 /// first within each; all of them in order for no query. `per_section` caps the rows of each section.
@@ -137,6 +142,10 @@ pub struct Chooser {
     anchor: Option<Point<Pixels>>,
     open: bool,
     on_pick: Option<OnPick>,
+    fetch: Option<Fetch>,
+    /// What the rows of a fetched list are picked as.
+    values: Vec<String>,
+    fetching: Option<Task<()>>,
     restore: Option<FocusHandle>,
     _sub: Subscription,
 }
@@ -161,6 +170,9 @@ impl Chooser {
             anchor: None,
             open: false,
             on_pick: None,
+            fetch: None,
+            values: Vec::new(),
+            fetching: None,
             restore: None,
             _sub: sub,
         }
@@ -185,6 +197,9 @@ impl Chooser {
         self.per_section = None;
         self.ticked = None;
         self.anchor = None;
+        self.fetch = None;
+        self.values = Vec::new();
+        self.fetching = None;
         self.on_pick = Some(Rc::new(on_pick));
         self.open = true;
         let placeholder = placeholder.into();
@@ -194,6 +209,38 @@ impl Chooser {
             s.focus(window, cx);
         });
         self.refilter(cx);
+    }
+
+    /// Opens a list that `fetch` fills for the typed text, in its order; the row's own text goes to `on_pick`.
+    pub fn show_fetched(
+        &mut self,
+        title: impl Into<SharedString>,
+        placeholder: impl Into<SharedString>,
+        fetch: impl Fn(String, &mut App) -> Task<Vec<(Item, String)>> + 'static,
+        on_pick: impl Fn(Picked, &mut Window, &mut App) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show(title, placeholder, Vec::new(), false, on_pick, window, cx);
+        self.fetch = Some(Rc::new(fetch));
+        self.refilter(cx);
+    }
+
+    fn search(&mut self, fetch: Fetch, cx: &mut Context<Self>) {
+        let query = self.input.read(cx).value().trim().to_string();
+        self.fetching = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(FETCH_AFTER).await;
+            let found = cx.update(|cx| fetch(query, cx)).await;
+            this.update(cx, |this, cx| {
+                (this.items, this.values) = found.into_iter().unzip();
+                this.shown = (0..this.items.len()).collect();
+                this.selected = 0;
+                this.fetching = None;
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
     }
 
     /// Caps the rows each section shows (Run Anything shows eight per group).
@@ -257,6 +304,9 @@ impl Chooser {
     }
 
     fn refilter(&mut self, cx: &mut Context<Self>) {
+        if let Some(fetch) = self.fetch.clone() {
+            return self.search(fetch, cx);
+        }
         let query = self.input.read(cx).value().to_string();
         self.shown = filter(&self.items, &query, self.per_section);
         self.selected = match (self.free_text, query.trim()) {
@@ -285,6 +335,8 @@ impl Chooser {
         }
         self.open = false;
         self.on_pick = None;
+        self.fetch = None;
+        self.fetching = None;
         if let Some(handle) = self.restore.take() {
             window.focus(&handle, cx);
         }
@@ -307,6 +359,12 @@ impl Chooser {
     }
 
     fn choose(&mut self, picked: Picked, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = match picked {
+            // The rows on screen may answer an earlier query: no pick until the search is over.
+            Picked::Item(_) if self.fetching.is_some() => return,
+            Picked::Item(i) if self.fetch.is_some() => Picked::Text(self.values[i].clone()),
+            other => other,
+        };
         let run = self.on_pick.clone();
         self.close(window, cx);
         if let Some(run) = run {
@@ -380,7 +438,13 @@ impl Render for Chooser {
             );
         }
         let empty = self.shown.is_empty().then(|| {
-            let text = if self.free_text { "Press Enter to run the typed text" } else { "Nothing found" };
+            let text = if self.fetching.is_some() {
+                "Searching\u{2026}"
+            } else if self.free_text {
+                "Press Enter to run the typed text"
+            } else {
+                "Nothing found"
+            };
             div().px_2().py_1().text_color(p.fg_muted).child(text)
         });
         let hint = self.ticked.is_some().then(|| {

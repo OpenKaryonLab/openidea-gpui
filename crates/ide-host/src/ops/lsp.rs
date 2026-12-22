@@ -781,7 +781,8 @@ pub async fn plugin_line_markers(
 }
 
 /// Where other files import the document's file (Find Usages on a file, a Vue component's
-/// usages). Cancel with `cancel_request(request)`.
+/// usages); for a Svelte component, also its tags and script references. Cancel with
+/// `cancel_request(request)`.
 #[command(trust = trusted)]
 pub async fn lsp_file_references(
     host: &Host,
@@ -2552,6 +2553,40 @@ pub async fn lsp_semantic_tokens(host: &Host, window: &str, doc: DocId) -> IdeRe
     Ok(Some(crate::plugins::merge_semantic_tokens(server, tokens)))
 }
 
+/// The semantic tokens of `range`, for a document whose `lsp_semantic_tokens` answer came back
+/// `by_range` (a file too large for the server's whole-file answer); cancellable while scrolling.
+#[command(trust = trusted)]
+pub async fn lsp_semantic_tokens_range(
+    host: &Host,
+    window: &str,
+    request: RequestId,
+    doc: DocId,
+    range: Range,
+) -> IdeResult<Option<SemanticTokens>> {
+    let lsp = host.project(window)?.lsp.clone();
+    let cancel = host.begin_request(request);
+    let result = tokio::select! {
+        r = lsp.semantic_tokens_range(doc, range, cancel.clone()) => r,
+        _ = cancel.cancelled() => Err(IdeError::cancelled()),
+    };
+    host.end_request(request);
+    let Some((plugins, d)) = plugin_providers(host, window, doc, ProviderKind::SemanticTokens) else {
+        return result;
+    };
+    let server = result?;
+    let lines = range.start.line..=range.end.line;
+    let tokens: Vec<_> = plugin_call(move || plugins.provide_semantic_tokens(&d))
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|t| lines.contains(&t.range.start.line))
+        .collect();
+    if tokens.is_empty() {
+        return Ok(server);
+    }
+    Ok(Some(crate::plugins::merge_semantic_tokens(server, tokens)))
+}
+
 #[command(trust = trusted)]
 pub async fn lsp_code_lens(host: &Host, window: &str, doc: DocId) -> IdeResult<Vec<CodeLens>> {
     let server = host.project(window)?.lsp.code_lens(doc).await;
@@ -2901,6 +2936,22 @@ pub async fn lsp_resolve_command(
     result
 }
 
+#[command(trust = trusted)]
+pub async fn lsp_resolve_enum(
+    host: &Host,
+    window: &str,
+    request: RequestId,
+    doc: DocId,
+    server: ServerId,
+    query: EnumQuery,
+) -> IdeResult<Vec<FormEnumEntry>> {
+    // Lists a lazyEnum form field's entries for the user's query; never applies edits.
+    let lsp = host.project(window)?.lsp.clone();
+    let cancel = host.begin_request(request);
+    let result = lsp.resolve_enum(doc, server, query, cancel).await;
+    host.end_request(request);
+    result
+}
 #[command(trust = trusted)]
 pub async fn lsp_execute_code_action(
     host: &Host,
@@ -3991,10 +4042,12 @@ ide_command::domain!(
     lsp_resolve_class_file,
     lsp_resolve_code_action,
     lsp_resolve_command,
+    lsp_resolve_enum,
     lsp_resolve_completion,
     lsp_restart,
     lsp_stop,
     lsp_semantic_tokens,
+    lsp_semantic_tokens_range,
     lsp_servers,
     lsp_trace,
     lsp_set_trace,

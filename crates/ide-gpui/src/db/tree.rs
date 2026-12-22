@@ -5,6 +5,8 @@ use super::*;
 use crate::ctxpop::{self, Row as MenuRow};
 use ide_db::{DbTableKind, TableSize, assist};
 
+/// The first entry a plugin adds to the menu.
+const PLUGIN: usize = 100;
 const SIZES_KEY: &str = "db-table-sizes";
 
 pub(super) struct Row {
@@ -27,6 +29,7 @@ pub(super) struct Tree {
     /// Where a Shift selection starts.
     anchor: Option<Node>,
     menu: Option<Point<Pixels>>,
+    plugin: menu::PluginEntries,
     scroll: ScrollHandle,
     show_sizes: bool,
     sizes: HashMap<(String, String), HashMap<String, TableSize>>,
@@ -38,6 +41,7 @@ impl Tree {
             marked: Vec::new(),
             anchor: None,
             menu: None,
+            plugin: Default::default(),
             scroll: ScrollHandle::new(),
             show_sizes: crate::session::ui_load(&backend.dirs.data, SIZES_KEY).unwrap_or(false),
             sizes: HashMap::new(),
@@ -161,7 +165,7 @@ impl DatabasePanel {
                 }
                 match result {
                     Ok(details) => {
-                        this.columns.insert(node, details.columns);
+                        this.columns.insert(node, details);
                     }
                     Err(e) => {
                         this.expanded.remove(&node);
@@ -178,7 +182,7 @@ impl DatabasePanel {
     /// The columns shown under a table, once read, with their type and default value.
     pub fn columns(&self, id: &str, schema: &str, table: &str) -> Option<Vec<(String, String)>> {
         let node = Node::Table(id.to_owned(), schema.to_owned(), table.to_owned());
-        self.columns.get(&node).map(|c| c.iter().map(|c| (c.name.clone(), column_detail(c))).collect())
+        self.columns.get(&node).map(|d| d.columns.iter().map(|c| (c.name.clone(), column_detail(c))).collect())
     }
 
     // -- Table sizes
@@ -409,6 +413,10 @@ impl DatabasePanel {
         } else {
             rows.push(MenuRow::item(7, "Drop\u{2026}").when(self.drop_target().is_some()));
         }
+        if !self.tree.plugin.list.is_empty() {
+            rows.push(MenuRow::Sep);
+            rows.extend(crate::plugins::ui::rows(&self.tree.plugin.list, PLUGIN));
+        }
         let (pick, close) = (cx.entity(), cx.entity());
         let menu = ctxpop::menu(
             "db-menu",
@@ -428,11 +436,15 @@ impl DatabasePanel {
                             }
                             1 => this.open_console_for_selected(cx),
                             2 => this.ask_script(window, cx),
-                            3 => this.refresh(cx),
+                            3 => match this.selected.clone() {
+                                Some(node) => this.reload(&node, cx),
+                                None => this.refresh(cx),
+                            },
                             4 => this.toggle_sizes(cx),
                             5 => this.disconnect_selected(cx),
                             6 => this.remove_selected(cx),
-                            _ => this.ask_drop(window, cx),
+                            7 => this.ask_drop(window, cx),
+                            _ => this.tree.plugin.run(i - PLUGIN, window, cx),
                         }
                         cx.notify();
                     })
@@ -526,13 +538,15 @@ impl DatabasePanel {
                         selector: format!("db-node-{}/{schema}/{}", s.name, t.name),
                         node: node.clone(),
                     });
-                    for c in self.columns.get(&node).filter(|_| open).into_iter().flatten() {
+                    let Some(details) = self.columns.get(&node).filter(|_| open) else { continue };
+                    for c in &details.columns {
+                        let key = c.primary_key || menu::is_foreign(details, &c.name);
                         rows.push(Row {
                             depth: 3,
                             label: c.name.clone(),
                             detail: Some(column_detail(c)),
                             size: None,
-                            icon: if c.primary_key { "db-column-key" } else { "db-column" },
+                            icon: if key { "db-column-key" } else { "db-column" },
                             expanded: None,
                             selector: format!("db-node-{}/{schema}/{}/{}", s.name, t.name, c.name),
                             node: Node::Column(s.id.clone(), schema.clone(), t.name.clone(), c.name.clone()),
@@ -666,6 +680,7 @@ impl Render for DatabasePanel {
                             this.pick(context.clone(), false, false, cx);
                         }
                         this.tree.menu = Some(e.position);
+                        this.tree.plugin = this.plugin_entries(&context, cx);
                         window.focus(&this.focus, cx);
                         cx.stop_propagation();
                         cx.notify();

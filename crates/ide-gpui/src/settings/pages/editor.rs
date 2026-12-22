@@ -91,9 +91,10 @@ fn gutter_icon(group: &'static str, label: &'static str) -> Opt {
     })
 }
 
-fn schemes() -> Vec<(gpui_kit::SharedString, gpui_kit::SharedString)> {
+fn schemes(cx: &App) -> Vec<(gpui_kit::SharedString, gpui_kit::SharedString)> {
     let mut out = vec![(crate::theme::THEME_SCHEME.into(), "Same as the IDE theme".into())];
     out.extend(crate::theme::BUILTIN_THEMES.iter().map(|(id, label, _)| ((*id).into(), (*label).into())));
+    out.extend(crate::theme::plugin_schemes(cx).into_iter().map(|(id, name)| (id.into(), name.into())));
     out
 }
 
@@ -180,7 +181,7 @@ pub(super) fn pages(cx: &App) -> Vec<PageSpec> {
             .order(15)
             .keywords(&["colors", "syntax highlighting", "foreground", "bold", "italic", "rainbow brackets"])
             .section(Section::plain(vec![
-                Opt::select_owned("editor.colorScheme", "Scheme", schemes())
+                Opt::select_owned("editor.colorScheme", "Scheme", schemes(cx))
                     .hint("The editor's syntax colours and background; the IDE theme keeps its own."),
             ]))
             .section(Section::new(
@@ -201,6 +202,19 @@ pub(super) fn pages(cx: &App) -> Vec<PageSpec> {
                             .join(", ");
                         div().text_color(cx.theme().muted_foreground).child(names).into_any_element()
                     }),
+                    Opt::custom(
+                        "Attribute ids of one language",
+                        &["JSON", "C#", "Rust", "Java", "Kotlin", "JavaScript", "type parameter", "macro"],
+                        |_, _, _, cx| {
+                            let names = crate::theme::LANGUAGE_ATTRIBUTES
+                                .iter()
+                                .map(|(id, name, ..)| format!("{id} ({})", crate::locale::text(name)))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            div().text_color(cx.theme().muted_foreground).child(names).into_any_element()
+                        },
+                    )
+                    .hint("Any other attribute applies to one language with its id in front, e.g. python.keyword."),
                 ],
             ))
             .section(Section::new(

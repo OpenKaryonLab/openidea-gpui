@@ -130,7 +130,7 @@ pub(crate) static SPECS: &[Spec] = &[
         name: "scala",
         language: tree_sitter_scala::LANGUAGE,
         outline: outline!("scala"),
-        highlights: None,
+        highlights: Some(Highlights { query: tree_sitter_scala::HIGHLIGHTS_QUERY, first_wins: false }),
         fold_nodes: &["string"],
         fold_bodies: &["indented_block", "template_body"],
         imports: &["import_declaration"],
@@ -160,7 +160,7 @@ pub(crate) static SPECS: &[Spec] = &[
         name: "objc",
         language: tree_sitter_objc::LANGUAGE,
         outline: outline!("objc"),
-        highlights: None,
+        highlights: Some(Highlights { query: highlights!("objc"), first_wins: false }),
         // `@interface` / `@implementation` / `@protocol` ... `@end` have no brackets.
         fold_nodes: &[
             "class_interface",
@@ -178,7 +178,7 @@ pub(crate) static SPECS: &[Spec] = &[
         name: "csharp",
         language: tree_sitter_c_sharp::LANGUAGE,
         outline: outline!("csharp"),
-        highlights: None,
+        highlights: Some(Highlights { query: tree_sitter_c_sharp::HIGHLIGHTS_QUERY, first_wins: false }),
         fold_nodes: &["preproc_region", "raw_string_literal", "verbatim_string_literal"],
         fold_bodies: NONE,
         imports: &["using_directive"],
@@ -188,7 +188,7 @@ pub(crate) static SPECS: &[Spec] = &[
         name: "swift",
         language: tree_sitter_swift::LANGUAGE,
         outline: outline!("swift"),
-        highlights: None,
+        highlights: Some(Highlights { query: tree_sitter_swift::HIGHLIGHTS_QUERY, first_wins: false }),
         // Control-flow statements hold `{ statements }` without a block node of their own.
         fold_nodes: &[
             "multi_line_string_literal",
@@ -263,7 +263,7 @@ pub(crate) static SPECS: &[Spec] = &[
         name: "dart",
         language: tree_sitter_dart::LANGUAGE,
         outline: outline!("dart"),
-        highlights: None,
+        highlights: Some(Highlights { query: tree_sitter_dart::HIGHLIGHTS_QUERY, first_wins: false }),
         fold_nodes: NONE,
         fold_bodies: NONE,
         imports: &["import_or_export", "library_name", "part_directive", "part_of_directive"],
@@ -280,6 +280,38 @@ pub(crate) static SPECS: &[Spec] = &[
         constructors: NONE,
     },
     Spec {
+        name: "odin",
+        language: tree_sitter_odin::LANGUAGE,
+        outline: outline!("odin"),
+        highlights: Some(Highlights { query: tree_sitter_odin::HIGHLIGHTS_QUERY, first_wins: false }),
+        fold_nodes: NONE,
+        fold_bodies: NONE,
+        imports: &["import_declaration"],
+        constructors: NONE,
+    },
+    Spec {
+        name: "gleam",
+        language: tree_sitter_gleam::LANGUAGE,
+        outline: outline!("gleam"),
+        // The 1.0.0 query lists specific patterns before `(identifier) @variable`.
+        highlights: Some(Highlights { query: tree_sitter_gleam::HIGHLIGHT_QUERY, first_wins: true }),
+        // These own their braces after a leading keyword, which the bracket fold skips;
+        // `#(` tuples and `<<` bit arrays have no bracket pair.
+        fold_nodes: &[
+            "function",
+            "anonymous_function",
+            "case",
+            "type_definition",
+            "target_group",
+            "tuple",
+            "bit_string",
+            "string",
+        ],
+        fold_bodies: NONE,
+        imports: &["import"],
+        constructors: NONE,
+    },
+    Spec {
         name: "elixir",
         language: tree_sitter_elixir::LANGUAGE,
         outline: outline!("elixir"),
@@ -293,7 +325,7 @@ pub(crate) static SPECS: &[Spec] = &[
         name: "haskell",
         language: tree_sitter_haskell::LANGUAGE,
         outline: outline!("haskell"),
-        highlights: None,
+        highlights: Some(Highlights { query: tree_sitter_haskell::HIGHLIGHTS_QUERY, first_wins: false }),
         // `bind`: equations without arguments (`main = do …`).
         fold_nodes: &["function", "bind", "data_type", "newtype", "class", "instance", "signature"],
         fold_bodies: NONE,
@@ -304,7 +336,7 @@ pub(crate) static SPECS: &[Spec] = &[
         name: "ocaml",
         language: tree_sitter_ocaml::LANGUAGE_OCAML,
         outline: outline!("ocaml"),
-        highlights: None,
+        highlights: Some(Highlights { query: tree_sitter_ocaml::HIGHLIGHTS_QUERY, first_wins: false }),
         fold_nodes: &[
             "value_definition",
             "type_definition",
@@ -322,7 +354,7 @@ pub(crate) static SPECS: &[Spec] = &[
         name: "ocaml_interface",
         language: tree_sitter_ocaml::LANGUAGE_OCAML_INTERFACE,
         outline: outline!("ocaml_interface"),
-        highlights: None,
+        highlights: Some(Highlights { query: tree_sitter_ocaml::HIGHLIGHTS_QUERY, first_wins: false }),
         fold_nodes: &["module_definition", "module_type_definition", "signature", "type_definition"],
         fold_bodies: NONE,
         imports: &["open_module"],
@@ -466,7 +498,7 @@ pub(crate) static SPECS: &[Spec] = &[
         name: "proto",
         language: tree_sitter_proto::LANGUAGE,
         outline: outline!("proto"),
-        highlights: None,
+        highlights: Some(Highlights { query: highlights!("proto"), first_wins: false }),
         fold_nodes: NONE,
         fold_bodies: NONE,
         imports: &["import"],
@@ -506,7 +538,7 @@ pub(crate) static SPECS: &[Spec] = &[
         name: "cmake",
         language: tree_sitter_cmake::LANGUAGE,
         outline: outline!("cmake"),
-        highlights: None,
+        highlights: Some(Highlights { query: tree_sitter_cmake::HIGHLIGHTS_QUERY, first_wins: false }),
         fold_nodes: &["function_def", "macro_def", "if_condition", "foreach_loop", "while_loop", "block_def"],
         fold_bodies: NONE,
         imports: NONE,
@@ -522,81 +554,54 @@ pub(crate) static SPECS: &[Spec] = &[
         imports: NONE,
         constructors: &["_init"],
     },
+    Spec {
+        name: "cfml",
+        language: tree_sitter_cfml::LANGUAGE_CFML,
+        outline: outline!("cfml"),
+        highlights: Some(Highlights { query: highlights!("cfml"), first_wins: false }),
+        fold_nodes: &[
+            "cf_if_tag",
+            "cf_output_tag",
+            "cf_function_tag",
+            "cf_query_tag",
+            "cf_script_tag",
+            "cf_xml_tag",
+            "cf_savecontent_tag",
+            "cf_tag",
+            "element",
+        ],
+        fold_bodies: NONE,
+        imports: NONE,
+        constructors: &["init"],
+    },
+    Spec {
+        name: "cfscript",
+        language: tree_sitter_cfml::LANGUAGE_CFSCRIPT,
+        outline: outline!("cfscript"),
+        highlights: Some(Highlights { query: highlights!("cfscript"), first_wins: false }),
+        fold_nodes: NONE,
+        fold_bodies: NONE,
+        imports: &["import_statement"],
+        constructors: &["init"],
+    },
+    Spec {
+        name: "wgsl",
+        language: tree_sitter_wgsl_bevy::LANGUAGE,
+        outline: outline!("wgsl"),
+        highlights: Some(Highlights { query: highlights!("wgsl"), first_wins: false }),
+        fold_nodes: NONE,
+        fold_bodies: NONE,
+        imports: NONE,
+        constructors: NONE,
+    },
+    Spec {
+        name: "asm",
+        language: tree_sitter_asm::LANGUAGE,
+        outline: outline!("asm"),
+        highlights: Some(Highlights { query: tree_sitter_asm::HIGHLIGHTS_QUERY, first_wins: false }),
+        fold_nodes: NONE,
+        fold_bodies: NONE,
+        imports: NONE,
+        constructors: NONE,
+    },
 ];
-
-/// A bundled grammar with a highlight query, for an editor that parses by itself.
-pub struct EditorGrammar {
-    pub name: &'static str,
-    pub language: tree_sitter::Language,
-    /// Its first pattern of a node names the colour, whichever way round the grammar wrote them.
-    pub highlights: String,
-}
-
-/// The bundled grammars that have a highlight query.
-pub fn editor_grammars() -> impl Iterator<Item = EditorGrammar> {
-    SPECS.iter().filter_map(|spec| {
-        let own = spec.highlights.as_ref()?;
-        let mut highlights = if own.first_wins { own.query.to_owned() } else { reversed(own.query) };
-        if spec.name.starts_with("fsharp") {
-            // `(const (_) @constant)` matches before the pattern of the literal inside, wherever it stands.
-            highlights = highlights.replace("(const\n  [\n   (_) @constant\n", "(const\n  [\n");
-            // The editor takes the first capture of a node, and `@spell` has no colour.
-            highlights = highlights.replace("@spell @string", "@string");
-        }
-        Some(EditorGrammar { name: spec.name, language: spec.language.into(), highlights })
-    })
-}
-
-/// `query` with its patterns in the opposite order. Reads the text only: compiling every query would cost the start
-/// of the app too much.
-fn reversed(query: &str) -> String {
-    let bytes = query.as_bytes();
-    let (mut starts, mut depth, mut i) = (Vec::new(), 0_usize, 0);
-    while i < bytes.len() {
-        if depth == 0 && matches!(bytes[i], b'(' | b'[' | b'"') {
-            starts.push(i);
-        }
-        match bytes[i] {
-            b'(' | b'[' => depth += 1,
-            b')' | b']' => depth = depth.saturating_sub(1),
-            b';' => i += query[i..].find('\n').unwrap_or(query.len() - i),
-            b'"' => {
-                i += 1;
-                while i < bytes.len() && bytes[i] != b'"' {
-                    i += if bytes[i] == b'\\' { 2 } else { 1 };
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    let ends = starts.iter().skip(1).copied().chain([query.len()]);
-    let patterns: Vec<&str> = starts.iter().zip(ends).map(|(from, to)| query[*from..to].trim_end()).collect();
-    patterns.into_iter().rev().flat_map(|p| [p, "\n"]).collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reversed_queries_keep_every_pattern() {
-        let captures = |q: &tree_sitter::Query| {
-            let mut names: Vec<String> = q.capture_names().iter().map(|n| (*n).to_owned()).collect();
-            names.sort();
-            names
-        };
-        for spec in SPECS {
-            let Some(own) = &spec.highlights else { continue };
-            let language: tree_sitter::Language = spec.language.into();
-            let compile =
-                |text: &str| tree_sitter::Query::new(&language, text).unwrap_or_else(|e| panic!("{}: {e}", spec.name));
-            let (before, after) = (compile(own.query), compile(&reversed(own.query)));
-            assert_eq!(before.pattern_count(), after.pattern_count(), "{}", spec.name);
-            assert_eq!(captures(&before), captures(&after), "{}", spec.name);
-        }
-        let shown = editor_grammars().filter(|g| g.name.starts_with("fsharp"));
-        assert!(shown.map(|g| g.highlights.contains("(const\n  [\n   (unit)")).eq([true, true]));
-        assert_eq!(reversed("; a [\n(a) @x ; b (\n[\"(\" (b)]+ @y\n"), "[\"(\" (b)]+ @y\n(a) @x ; b (\n");
-    }
-}

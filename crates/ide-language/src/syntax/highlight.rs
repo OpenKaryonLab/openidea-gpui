@@ -115,7 +115,7 @@ impl SyntaxHighlights {
 
 /// What a capture paints over its node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Paint {
+pub(super) enum Paint {
     Kind(SyntaxHighlightKind),
     /// `@embedded`: code inside a string, uncoloured unless captured itself.
     Clear,
@@ -182,7 +182,7 @@ const CAPTURES: &[(&str, Paint)] = {
 
 /// The paint for a capture name: its longest prefix (on `.` boundaries) in
 /// [`CAPTURES`]. Private captures (`@__name__`) and unknown names paint nothing.
-fn paint_for(name: &str) -> Option<Paint> {
+pub(super) fn paint_for(name: &str) -> Option<Paint> {
     if name.starts_with('_') {
         return None;
     }
@@ -255,7 +255,7 @@ impl HighlightQuery {
 }
 
 /// Translates the Lua patterns used by nvim queries (`^[A-Z][A-Z_0-9]+$`, `^//!`) to regex syntax.
-fn lua_pattern_to_regex(pat: &str) -> String {
+pub(super) fn lua_pattern_to_regex(pat: &str) -> String {
     let class = |c: char| match c {
         'a' => Some("A-Za-z"),
         'd' => Some("0-9"),
@@ -483,8 +483,51 @@ mod tests {
         assert_eq!(kind(":ok"), Some(K::Atom));
         assert_eq!(kind("end"), Some(K::Keyword));
         // Sorted and non-overlapping.
-        let h = crate::Syntax::new().highlights(&ide_core::LanguageId::new("elixir"), src).unwrap();
-        assert!(h.data.chunks(3).zip(h.data.chunks(3).skip(1)).all(|(a, b)| a[0] < a[1] && a[1] <= b[0]));
+        assert!(sorted_non_overlapping("elixir", src));
+    }
+
+    #[test]
+    fn highlights_scala() {
+        use SyntaxHighlightKind as K;
+        let src = "// hi\npackage demo\n\nclass Greeter(name: String) {\n  val greeting: String = \"hello\"\n  def greet(prefix: String): String = greeting + prefix\n}\nobject Main {\n  def main(args: Array[String]): Unit = println(s\"$greeting\", 42)\n}\n";
+        let got = spans("scala", src);
+        let kind = |t: &str| got.iter().find(|(s, _)| s == t).map(|(_, k)| *k);
+        assert_eq!(kind("// hi"), Some(K::Comment));
+        assert_eq!(kind("package"), Some(K::Keyword));
+        assert_eq!(kind("class"), Some(K::Keyword));
+        assert_eq!(kind("Greeter"), Some(K::Type));
+        assert_eq!(kind("String"), Some(K::Type));
+        assert_eq!(kind("name"), Some(K::Variable));
+        assert_eq!(kind("val"), Some(K::Keyword));
+        assert_eq!(kind("greeting"), Some(K::Variable));
+        assert_eq!(kind("\"hello\""), Some(K::String));
+        assert_eq!(kind("def"), Some(K::Keyword));
+        assert_eq!(kind("greet"), Some(K::FunctionCall));
+        assert_eq!(kind("prefix"), Some(K::Variable));
+        assert_eq!(kind("object"), Some(K::Keyword));
+        assert_eq!(kind("Main"), Some(K::Type));
+        assert_eq!(kind("main"), Some(K::FunctionCall));
+        assert_eq!(kind("args"), Some(K::Variable));
+        assert_eq!(kind("Array"), Some(K::Type));
+        assert_eq!(kind("Unit"), Some(K::Type));
+        assert_eq!(kind("println"), Some(K::FunctionCall));
+        // Interpolated string: the interpolator is a call, `$` punctuation; the inner
+        // identifier keeps the outer string colour (its `@none` capture paints nothing).
+        assert_eq!(kind("s"), Some(K::FunctionCall));
+        assert_eq!(kind("$"), Some(K::Punctuation));
+        // The interpolated identifier's span runs to the closing quote: `$greeting"` is one
+        // String-coloured range (the engine clears a capture only on `@embedded`).
+        let interpolated_tail: Option<K> = kind("greeting\"");
+        assert_eq!(interpolated_tail, Some(K::String));
+        assert_eq!(kind("42"), Some(K::Number));
+        // Sorted and non-overlapping.
+        assert!(sorted_non_overlapping("scala", src));
+    }
+
+    /// Highlights are sorted by start and never overlap.
+    fn sorted_non_overlapping(lang: &str, text: &str) -> bool {
+        let h = crate::Syntax::new().highlights(&ide_core::LanguageId::new(lang), text).unwrap();
+        h.data.chunks(3).zip(h.data.chunks(3).skip(1)).all(|(a, b)| a[0] < a[1] && a[1] <= b[0])
     }
 
     #[test]
@@ -501,6 +544,35 @@ mod tests {
                     ("// hi", K::Comment),
                     ("42", K::Number),
                     ("u32", K::Builtin),
+                ],
+            ),
+            (
+                "odin",
+                "package main\nimport \"core:fmt\"\n// hi\nmain :: proc() {\n    x: u32 = 42\n    fmt.println(x)\n}\n",
+                &[
+                    ("package", K::Keyword),
+                    ("\"core:fmt\"", K::String),
+                    ("// hi", K::Comment),
+                    ("proc", K::Keyword),
+                    ("42", K::Number),
+                    ("u32", K::Builtin),
+                ],
+            ),
+            (
+                "gleam",
+                "import gleam/io\n// hi\n@external(erlang, \"m\", \"f\")\npub fn ext() -> Int\n\npub fn main() {\n  let x: Int = 42\n  x |> io.debug\n  io.println(\"hi\")\n}\n",
+                &[
+                    ("import", K::Keyword),
+                    ("pub", K::Keyword),
+                    ("// hi", K::Comment),
+                    ("42", K::Number),
+                    ("|>", K::Operator),
+                    ("io", K::Namespace),
+                    ("println", K::FunctionCall),
+                    ("@external", K::Attribute),
+                    ("Int", K::Type),
+                    // A declared name: with the last pattern winning it would be a Variable.
+                    ("main", K::FunctionCall),
                 ],
             ),
             (

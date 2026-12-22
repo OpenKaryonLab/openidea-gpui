@@ -6454,9 +6454,11 @@ dependencies = [
  "toml 0.9.12+spec-1.1.0",
  "tracing",
  "tree-sitter",
+ "tree-sitter-asm",
  "tree-sitter-bash 0.25.1",
  "tree-sitter-c",
  "tree-sitter-c-sharp",
+ "tree-sitter-cfml",
  "tree-sitter-cmake",
  "tree-sitter-cpp",
  "tree-sitter-css 0.25.0",
@@ -6464,6 +6466,7 @@ dependencies = [
  "tree-sitter-elixir",
  "tree-sitter-fsharp",
  "tree-sitter-gdscript",
+ "tree-sitter-gleam",
  "tree-sitter-go 0.25.0",
  "tree-sitter-graphql 0.3.0",
  "tree-sitter-haskell",
@@ -6480,6 +6483,7 @@ dependencies = [
  "tree-sitter-nix",
  "tree-sitter-objc",
  "tree-sitter-ocaml",
+ "tree-sitter-odin",
  "tree-sitter-php 0.25.1",
  "tree-sitter-prisma-io",
  "tree-sitter-proto 0.6.0",
@@ -6490,6 +6494,7 @@ dependencies = [
  "tree-sitter-swift",
  "tree-sitter-toml-ng",
  "tree-sitter-typescript",
+ "tree-sitter-wgsl-bevy",
  "tree-sitter-xml",
  "tree-sitter-yaml",
  "tree-sitter-zig",
@@ -6512,6 +6517,7 @@ dependencies = [
  "ide-text",
  "ide-vfs",
  "ignore",
+ "jiff 0.2.38",
  "lsp-types",
  "parking_lot 0.12.5",
  "percent-encoding",
@@ -12653,6 +12659,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tree-sitter-asm"
+version = "0.24.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "743a0377253cd5505841e61ba1093a04b3a949b2b751752ff956040dda14f1bc"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
 name = "tree-sitter-astro-next"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -12697,6 +12713,16 @@ name = "tree-sitter-c-sharp"
 version = "0.23.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c1aac67f1ad71de1d6d39708d34811081c26dfa495658de6c14c34200849357c"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
+name = "tree-sitter-cfml"
+version = "0.26.47"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d58db037a35115dea0533291f45ed30006f63c65b2fae2097420590ea533d7ea"
 dependencies = [
  "cc",
  "tree-sitter-language",
@@ -12797,6 +12823,16 @@ name = "tree-sitter-gdscript"
 version = "6.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b7a37fe8c0a10c0c39ecd5b2f7db53933f691488f5572409a4d3c0dfeb3f6108"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
+name = "tree-sitter-gleam"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f0175c53793bda5d444360dd5add25463d18d66afb7f521d6791e2fc61bf2fb3"
 dependencies = [
  "cc",
  "tree-sitter-language",
@@ -13009,6 +13045,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tree-sitter-odin"
+version = "1.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "24db210fe9ba2237c71c5030d7b146c7025420ba72dd8013d13cd822c3a8d77a"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
 name = "tree-sitter-php"
 version = "0.24.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -13153,6 +13199,16 @@ name = "tree-sitter-typescript"
 version = "0.23.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c5f76ed8d947a75cc446d5fccd8b602ebf0cde64ccf2ffa434d873d7a575eff"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
+name = "tree-sitter-wgsl-bevy"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c96503dc3a7f1d17d954d2569c65143a9af03d40c6ad83f7ba5241a3965c60d0"
 dependencies = [
  "cc",
  "tree-sitter-language",

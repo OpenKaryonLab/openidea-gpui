@@ -313,6 +313,8 @@ mod tests {
         assert_eq!(file_icon_name(".env.local"), "file-dotenv");
         assert_eq!(file_icon_name("README"), "file-readme");
         assert_eq!(file_icon_name("vite.config.ts"), "file-config");
+        assert_eq!(file_icon_name("shape.gleam"), "file-gleam");
+        assert_eq!(file_icon_name("tint.wgsl"), "file-wgsl");
         assert_eq!(file_icon_name("noext"), "file-text");
         assert_eq!(file_icon_name("a.zzz"), "file-unknown");
         assert_eq!(file_icon_name("x_test.go"), "file-go-test");

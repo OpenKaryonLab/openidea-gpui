@@ -73,6 +73,8 @@ pub enum DocEvent {
     HttpRequest(u32),
     /// The gutter icon of a request mapping was clicked.
     Endpoint(Box<ide_host::ops::routes::Endpoint>),
+    /// Find Usages of the file itself: Show component usages.
+    FileUsages,
     Saved,
     SaveFailed(String),
     /// An automatic save left the file alone: it changed on disk after this text was edited.
@@ -397,6 +399,8 @@ impl DocView {
         let language = info.language.0.clone();
         let language_id = language.clone();
         let settings = ide_host::ops::project::settings_get(&backend.host, &backend.window);
+        let grammar = crate::syntax::grammar_of(&backend.host, &language);
+        crate::indent::install_editing(&backend.host, &language, &grammar, cx);
         let state = cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
                 .line_number(true)
@@ -405,7 +409,7 @@ impl DocView {
                 .searchable(false)
                 .default_value(info.text.clone());
             if !plain {
-                state = state.language(crate::syntax::grammar_of(&backend.host, &language));
+                state = state.language(grammar);
                 if let Some(factory) = crate::templatehl::factory(&language) {
                     state.set_highlighter_factory(factory, cx);
                 }
@@ -2542,7 +2546,14 @@ impl DocView {
             if !own
                 && event.edits().len() == 1
                 && insert.len() == 1
-                && let Some((span, indent)) = crate::indent::dedent_close(&after.to_string(), edit.start_byte)
+                && let Some((span, indent)) = {
+                    let text = after.to_string();
+                    crate::indent::dedent_close(&text, edit.start_byte).or_else(|| {
+                        (self.language == "svelte")
+                            .then(|| crate::indent::dedent_svelte(&text, edit.start_byte))
+                            .flatten()
+                    })
+                }
             {
                 dedent = Some((span, indent));
             }
@@ -3286,6 +3297,7 @@ impl DocView {
         // A large file opened without highlighting stays without it.
         if !self.state.read(cx).language_name().is_empty() && self.highlighting != Highlighting::None {
             let grammar = crate::syntax::grammar_of(&self.backend.host, &language);
+            crate::indent::install_editing(&self.backend.host, &language, &grammar, cx);
             self.state.update(cx, |s, cx| s.set_highlighter(grammar, cx));
         }
         self.format_inputs.0 = crate::indent::convention(&self.backend.host, &language);
@@ -3834,6 +3846,7 @@ impl Render for DocView {
         if let Some(provider) = self.provider.clone() {
             let state = self.state.clone();
             self.hints.tick(&provider, &state, cx);
+            self.hints.scrolled(&state, window, cx);
             if let Some(check) = self.manifest.as_mut() {
                 check.tick(&self.path, &provider, &state, cx);
             }
@@ -4569,6 +4582,8 @@ pub enum AreaEvent {
     Changed,
     Diff(PathBuf),
     StageHunk(PathBuf, u32, u32),
+    /// Find Usages of this file.
+    FileUsages(PathBuf),
     Run(Box<ide_run::RunConfig>),
     Debug(Box<ide_run::RunConfig>),
     Coverage(Box<ide_run::RunConfig>),
@@ -4778,7 +4793,7 @@ mod cmd {
     pub const SWIFT_UPDATE: usize = 27;
     pub const SYNC_REQUIREMENTS: usize = 28;
     pub const INSTALL_DEPENDENCIES: usize = 29;
-    pub const COPY_ABSOLUTE_LINE: usize = 30;
+    pub const COPY_ABSOLUTE_LINE: usize = 39;
     /// Rows of the File Color submenu: `COLOR + index`, then `CLEAR_COLOR`.
     pub const COLOR: usize = 30;
     pub const CLEAR_COLOR: usize = 37;
@@ -6003,6 +6018,7 @@ impl EditorArea {
             DocEvent::StageHunk(path, start, lines) => cx.emit(AreaEvent::StageHunk(path.clone(), *start, *lines)),
             DocEvent::Run(config) => cx.emit(AreaEvent::Run(config.clone())),
             DocEvent::Endpoint(endpoint) => cx.emit(AreaEvent::Endpoint(endpoint.clone())),
+            DocEvent::FileUsages => cx.emit(AreaEvent::FileUsages(view.read(cx).path.clone())),
             DocEvent::HttpRequest(row) => {
                 let text = view.read(cx).text(cx);
                 let found = ide_http::parse::requests(&text).unwrap_or_default().into_iter().find(|r| r.line == *row);

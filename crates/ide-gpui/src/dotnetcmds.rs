@@ -784,7 +784,7 @@ fn run_t4(ws: &mut Workspace, file: PathBuf, window: &mut Window, cx: &mut Conte
                 return start(ws, Job::T4 { file }, window, cx);
             }
             let body = text("Running T4 templates needs the .NET tool dotnet-t4.").to_string();
-            ws.tool_prompts().clone().update(cx, |t, cx| t.offer_tool("t4", Level::Warning, body, cx));
+            ws.tool_prompts().clone().update(cx, |t, cx| t.offer_tool("t4".to_owned(), Level::Warning, body, cx));
         })
         .ok();
     })

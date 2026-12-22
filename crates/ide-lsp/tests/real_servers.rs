@@ -59,6 +59,7 @@ fn lang(id: &str, ext: &str, server: LanguageServerConfig) -> LanguageConfig {
         formatter: None,
         scratch_template: None,
         rainbow_brackets: Default::default(),
+        editing: Default::default(),
         tree_sitter: None,
         language_servers: vec![server],
         debugger: None,
@@ -617,6 +618,54 @@ async fn pyrefly_python_end_to_end() {
     .await;
 }
 
+/// gopls refuses whole-file semantic tokens over 100 KB (`maxFullFileSize`): the document is
+/// answered by range instead, and a range of it has the tokens a small file gets in full.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires gopls"]
+async fn gopls_large_file_semantic_tokens_by_range() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::write(root.join("go.mod"), "module demo\n\ngo 1.21\n").unwrap();
+    let mut text = String::from("package main\n\ntype Point struct{ X, Y int }\n\n");
+    let mut n = 0;
+    while text.len() <= 110_000 {
+        text.push_str(&format!("func f{n}(p Point) int {{\n\treturn p.X + p.Y\n}}\n\n"));
+        n += 1;
+    }
+    let path = root.join("main.go");
+    std::fs::write(&path, &text).unwrap();
+    let go = LanguageRegistry::load(None).unwrap().get(&LanguageId::new("go")).unwrap();
+    let (mgr, events) = manager(&root, LanguageRegistry::from_configs(vec![go]));
+    let doc = DocId::next();
+    mgr.did_open(doc, &path, &LanguageId::new("go"), 1, &text);
+    retry("gopls ready", Duration::from_secs(60), || {
+        let s = last_status(&events, "gopls");
+        if let Some((ServerStatus::Crashed | ServerStatus::Missing | ServerStatus::Misconfigured, msg)) = &s {
+            panic!("gopls failed: {msg:?}");
+        }
+        async move { matches!(s, Some((ServerStatus::Ready | ServerStatus::Busy, _))).then_some(()) }
+    })
+    .await;
+
+    let whole = retry("semantic tokens", Duration::from_secs(60), || {
+        let mgr = mgr.clone();
+        async move { mgr.semantic_tokens(doc).await.ok().flatten() }
+    })
+    .await;
+    assert!(whole.by_range && whole.data.is_empty());
+
+    // Lines 4–6 of the middle function: `func fK(p Point) int { return p.X + p.Y }`.
+    let first = (n / 2 * 4 + 4) as u32;
+    let range = Range::new(Pos::new(first, 0), Pos::new(first + 2, 1));
+    let tokens = mgr.semantic_tokens_range(doc, range, Default::default()).await.unwrap().unwrap();
+    let types: Vec<&str> = tokens.data.chunks(5).map(|t| tokens.token_types[t[3] as usize].as_str()).collect();
+    assert!(tokens.data.chunks(5).all(|t| (first..=first + 2).contains(&t[0])), "{:?}", tokens.data);
+    for kind in ["function", "parameter", "type", "variable"] {
+        assert!(types.contains(&kind), "{kind} missing from {types:?}");
+    }
+    tokio::time::timeout(Duration::from_secs(10), mgr.shutdown_all()).await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires rust-analyzer"]
 async fn rust_analyzer_end_to_end() {
@@ -691,6 +740,23 @@ async fn rust_analyzer_end_to_end() {
     let tokens = mgr.semantic_tokens(doc).await.unwrap().unwrap();
     assert!(!tokens.data.is_empty() && tokens.data.len() % 5 == 0);
 
+    // Undo the edit. Asked for deltas from then on (rust-analyzer answers the first after an
+    // edit in full, the next with edits), the tokens must match a fresh document's full answer.
+    mgr.did_change(
+        doc,
+        3,
+        &[AppliedChange { range: Range::new(insert_at, Pos::new(14, 0)), text: String::new() }],
+        &|| unreachable!(),
+    );
+    let updated = mgr.semantic_tokens(doc).await.unwrap().unwrap();
+    assert_eq!(mgr.semantic_tokens(doc).await.unwrap().unwrap().data, updated.data);
+    mgr.did_close(doc);
+    let fresh = DocId::next();
+    mgr.did_open(fresh, &main, &LanguageId::new("rust"), 1, MAIN_RS);
+    let full = mgr.semantic_tokens(fresh).await.unwrap().unwrap();
+    assert_eq!(updated.data, full.data);
+    assert_ne!(updated.data, tokens.data);
+
     tokio::time::timeout(Duration::from_secs(10), mgr.shutdown_all()).await.unwrap();
     assert_eq!(last_status(&events, "rust-analyzer").unwrap().0, ServerStatus::Stopped);
 }
@@ -762,6 +828,17 @@ async fn typescript_language_server_end_to_end() {
 }
 
 const APP_VUE: &str = "<script setup lang=\"ts\">\nconst count: number = 1\n</script>\n\n<template>\n  <div>{{ count }}</div>\n</template>\n";
+
+/// svelte-language-server from `tools`. The npm shim needs `node` on the launcher's `PATH`: start
+/// the script with node itself.
+fn svelte_server(tools: &Path) -> LanguageServerConfig {
+    let mut server = npm_server(tools, "svelte-language-server", "svelteserver", None);
+    server.command = std::env::var("OPENIDEA_TEST_NODE").unwrap_or_else(|_| "node".into());
+    server
+        .args
+        .insert(0, tools.join("node_modules/svelte-language-server/bin/server.js").to_string_lossy().into_owned());
+    server
+}
 
 fn npm_server(tools: &Path, name: &str, bin: &str, init: Option<serde_json::Value>) -> LanguageServerConfig {
     LanguageServerConfig {
@@ -892,6 +969,76 @@ async fn vue_hybrid_mode_end_to_end() {
         assert!(matches!(symbols, Ok(Ok(_))), "vue-language-server did not answer: {symbols:?}");
         let crashed = matches!(last_status(&events, "vue-language-server"), Some((ServerStatus::Crashed, _)));
         assert!(!crashed, "{:?}", last_status(&events, "vue-language-server"));
+        tokio::time::timeout(Duration::from_secs(10), mgr.shutdown_all()).await.unwrap();
+    }
+}
+
+/// `typescript-svelte-plugin` in vtsls, registered by the settings hook from the Svelte server
+/// tool: a TypeScript file's `.svelte` import goes to the component, with a tsconfig.json and
+/// in a config-less project. Set `OPENIDEA_TEST_NPM_TOOLS` to a dir with
+/// `npm i @vtsls/language-server typescript@6 svelte-language-server typescript-svelte-plugin svelte`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires @vtsls/language-server, svelte-language-server and typescript-svelte-plugin (OPENIDEA_TEST_NPM_TOOLS)"]
+async fn svelte_plugin_goes_from_typescript_to_components() {
+    let tools = std::path::PathBuf::from(std::env::var("OPENIDEA_TEST_NPM_TOOLS").expect("OPENIDEA_TEST_NPM_TOOLS"));
+    let svelteserver =
+        tools.join("node_modules/.bin").join(if cfg!(windows) { "svelteserver.cmd" } else { "svelteserver" });
+    let mut settings = ide_core::settings::Settings::default();
+    settings.tools.insert(
+        "svelteserver".into(),
+        ide_core::settings::ToolSettings { path: svelteserver.to_string_lossy().into_owned() },
+    );
+    for with_tsconfig in [true, false] {
+        // Below the tools dir: the plugin loads the project's `svelte` from there.
+        let dir = tempfile::tempdir_in(&tools).unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"app","private":true,"devDependencies":{"svelte":"^5.0.0"}}"#,
+        )
+        .unwrap();
+        if with_tsconfig {
+            std::fs::write(
+                root.join("tsconfig.json"),
+                r#"{"compilerOptions":{"strict":true,"module":"ESNext","moduleResolution":"Bundler"},"include":["src"]}"#,
+            )
+            .unwrap();
+        }
+        let app = root.join("src/App.svelte");
+        std::fs::write(
+            &app,
+            "<script lang=\"ts\">\n  let { name }: { name: string } = $props();\n</script>\n\n<h1>Hello {name}!</h1>\n",
+        )
+        .unwrap();
+        let main = root.join("src/main.ts");
+        let text = "import { mount } from 'svelte';\nimport App from './App.svelte';\n\nexport const app = mount(App, { target: document.body, props: { name: 'world' } });\n";
+        std::fs::write(&main, text).unwrap();
+
+        let mut vtsls = npm_server(&tools, "vtsls", "vtsls", None);
+        vtsls.tsserver_project = true;
+        ide_sdk::apply::configure_server(&mut vtsls, &root, &root, &settings);
+        let options = serde_json::to_value(&vtsls.initialization_options).unwrap();
+        assert_eq!(
+            options.pointer("/vtsls/tsserver/globalPlugins/0/name"),
+            Some(&serde_json::json!("typescript-svelte-plugin")),
+            "{options}"
+        );
+        assert_eq!(vtsls.tsserver_project_extras.extensions, ["svelte"]);
+        let (mgr, _events) = manager(&root, LanguageRegistry::from_configs(vec![lang("typescript", "ts", vtsls)]));
+        let doc = DocId::next();
+        mgr.did_open(doc, &main, &LanguageId::new("typescript"), 1, text);
+        // `App` in the import: the component, not the ambient `*.svelte` module declaration.
+        let defs =
+            retry(&format!("definition in App.svelte (tsconfig: {with_tsconfig})"), Duration::from_secs(90), || {
+                let (mgr, app) = (mgr.clone(), app.clone());
+                async move {
+                    let defs = mgr.goto(doc, Pos::new(1, 8), GotoKind::Definition).await.ok()?;
+                    defs.iter().any(|d| d.path == app).then_some(defs)
+                }
+            })
+            .await;
+        assert!(defs.iter().all(|d| d.path == app), "{defs:?}");
         tokio::time::timeout(Duration::from_secs(10), mgr.shutdown_all()).await.unwrap();
     }
 }
@@ -2107,4 +2254,47 @@ async fn some_sass_indented_end_to_end() {
     .await;
     assert!(errors.iter().any(|d| d.range.start.line >= 5), "{errors:?}");
     tokio::time::timeout(Duration::from_secs(10), mgr.shutdown_all()).await.unwrap();
+}
+/// A Svelte component's usages from svelte-language-server's `$/getComponentReferences`: the
+/// imports binding it, its opening tags and its script references, in Svelte and TypeScript files.
+/// Set `OPENIDEA_TEST_NPM_TOOLS` to a dir with `npm i svelte-language-server`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires svelte-language-server (OPENIDEA_TEST_NPM_TOOLS)"]
+async fn svelte_component_references_list_tags_and_imports() {
+    let tools = std::path::PathBuf::from(std::env::var("OPENIDEA_TEST_NPM_TOOLS").expect("OPENIDEA_TEST_NPM_TOOLS"));
+    let dir = tempfile::tempdir().unwrap();
+    let root = dunce::canonicalize(dir.path()).unwrap();
+    std::fs::write(root.join("package.json"), "{\"name\":\"app\",\"private\":true,\"type\":\"module\"}").unwrap();
+    std::fs::write(root.join("tsconfig.json"), "{\"compilerOptions\":{\"strict\":true},\"include\":[\"src/**/*\"]}")
+        .unwrap();
+    std::fs::create_dir_all(root.join("src/lib")).unwrap();
+    let button = root.join("src/lib/Button.svelte");
+    let button_text =
+        "<script lang=\"ts\">\n  let { label }: { label: string } = $props();\n</script>\n\n<button>{label}</button>\n";
+    std::fs::write(&button, button_text).unwrap();
+    let app = root.join("src/App.svelte");
+    std::fs::write(
+        &app,
+        "<script lang=\"ts\">\n  import Button from './lib/Button.svelte';\n</script>\n\n<Button label=\"a\" />\n<div>\n  <Button label=\"b\"></Button>\n</div>\n",
+    )
+    .unwrap();
+    let main = root.join("src/main.ts");
+    std::fs::write(&main, "import Button from './lib/Button.svelte';\nexport const B = Button;\n").unwrap();
+
+    let svelte = lang("svelte", "svelte", svelte_server(&tools));
+    let (mgr, _events) = manager(&root, LanguageRegistry::from_configs(vec![svelte]));
+    let doc = DocId::next();
+    mgr.did_open(doc, &button, &LanguageId::new("svelte"), 1, button_text);
+    let found = retry("component references", Duration::from_secs(90), || {
+        let mgr = mgr.clone();
+        async move {
+            let found = mgr.file_references(doc, ide_core::CancellationToken::new()).await.ok()?;
+            (!found.is_empty()).then_some(found)
+        }
+    })
+    .await;
+    let mut at: Vec<_> = found.iter().map(|l| (l.path.to_path_buf(), l.range.start.line, l.range.start.col)).collect();
+    at.sort();
+    assert_eq!(at, [(app.clone(), 1, 9), (app.clone(), 4, 1), (app, 6, 3), (main.clone(), 0, 7), (main, 1, 17)]);
+    mgr.shutdown_all().await;
 }

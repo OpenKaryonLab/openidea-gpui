@@ -495,7 +495,7 @@ fn offer(workspace: &WeakEntity<Workspace>, name: &'static str, why: &str, cx: &
     let why = text(why).to_string();
     workspace
         .update(cx, |w, cx| {
-            w.tool_prompts().clone().update(cx, |t, cx| t.offer_tool(name, Level::Warning, why, cx));
+            w.tool_prompts().clone().update(cx, |t, cx| t.offer_tool(name.to_owned(), Level::Warning, why, cx));
         })
         .ok();
 }

@@ -350,6 +350,19 @@ impl Provider {
         self.view.clone()
     }
 
+    pub fn doc(&self) -> DocId {
+        self.doc
+    }
+
+    pub fn backend(&self) -> &Backend {
+        &self.backend
+    }
+
+    /// The language the document is edited as, while its tab is open.
+    pub fn language(&self, cx: &App) -> Option<ide_core::LanguageId> {
+        self.view.upgrade().map(|v| ide_core::LanguageId::new(&v.read(cx).language))
+    }
+
     /// Whether the document is C, C++ or Objective-C.
     pub fn is_c_family(&self, cx: &App) -> bool {
         self.view.upgrade().is_some_and(|v| is_c_family(&v.read(cx).path))
@@ -1626,6 +1639,12 @@ pub enum IntelEvent {
     Changed,
     /// A language server became ready: answers asked while it started may have been empty.
     Ready,
+    /// A server runs but something keeps it from working well; `install_tool` is the tool that fixes it, or empty.
+    Warning {
+        name: String,
+        message: String,
+        install_tool: String,
+    },
     /// A server could not start: its program is missing, or its configuration cannot launch it.
     Unavailable {
         name: String,
@@ -1728,8 +1747,10 @@ impl Intel {
                 self.servers.remove(&server.0);
                 cx.emit(IntelEvent::Changed);
             }
-            IdeEvent::LanguageServerWarning { name, message, .. } => {
+            IdeEvent::LanguageServerWarning { name, message, install_tool } => {
                 self.warnings.push(format!("{name}: {message}"));
+                let (name, message, install_tool) = (name.clone(), message.clone(), install_tool.clone());
+                cx.emit(IntelEvent::Warning { name, message, install_tool });
                 cx.emit(IntelEvent::Changed);
             }
             IdeEvent::SettingsChanged { .. } => return self.reload_profile(cx),

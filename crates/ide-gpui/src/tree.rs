@@ -132,10 +132,10 @@ pub mod cmd {
     pub const CONVERT_PY_PACKAGE: usize = 60;
     pub const CONVERT_PY_MODULE: usize = 61;
     pub const SYNC_REQUIREMENTS: usize = 63;
-    pub const INSTALL_DEPENDENCIES: usize = 64;
-    pub const ADD_MAVEN: usize = 65;
+    pub const INSTALL_DEPENDENCIES: usize = 80;
+    pub const ADD_MAVEN: usize = 81;
     /// `DOTNET + i`: the `i`-th of `dotnetcmds::COMMANDS`.
-    pub const DOTNET: usize = 70;
+    pub const DOTNET: usize = 110;
     pub const LOCAL_HISTORY: usize = 38;
     pub const PUT_LABEL: usize = 39;
     pub const NEW_PACKAGE: usize = 100;

@@ -64,3 +64,25 @@ fn a_missing_server_offers_its_install_and_a_missing_jdk_offers_the_download(cx:
     });
     assert!(actions(&rig).iter().any(|(text, _)| text.contains("jdtls needs JDK 21")));
 }
+
+#[gpui_kit::test]
+fn a_warning_of_a_running_server_is_shown_once(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    rig.trust();
+    let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    let warning = |message: &str| IdeEvent::LanguageServerWarning {
+        name: "vtsls".into(),
+        message: message.into(),
+        install_tool: String::new(),
+    };
+    for message in ["found node_modules above", "found node_modules above", "another"] {
+        backend.emit(warning(message));
+    }
+    let ws = rig.ws.clone();
+    rig.until("the last balloon", |cx| {
+        let overlay = ws.read_with(cx, |w, _| w.overlay().clone());
+        overlay.read_with(cx, |o, _| o.balloons().iter().any(|e| e.text == "vtsls: another"))
+    });
+    let shown = actions(&rig);
+    assert_eq!(shown.iter().filter(|(text, _)| text == "vtsls: found node_modules above").count(), 1, "{shown:?}");
+}

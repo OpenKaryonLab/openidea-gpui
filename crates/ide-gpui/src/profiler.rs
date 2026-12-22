@@ -265,7 +265,9 @@ fn start(ws: &mut Workspace, config: RunConfig, mode: ProfileMode, cx: &mut Cont
             Err(e) if matches!(&e.data, Some(ide_core::error::ErrorData::Tool { missing: true, .. })) => {
                 let text = "Profiling needs the .NET tool dotnet-trace.";
                 let text = crate::locale::text(text).to_string();
-                w.tool_prompts().clone().update(cx, |t, cx| t.offer_tool(DOTNET_TRACE, Level::Warning, text, cx));
+                w.tool_prompts()
+                    .clone()
+                    .update(cx, |t, cx| t.offer_tool(DOTNET_TRACE.to_owned(), Level::Warning, text, cx));
             }
             Err(e) => w.notify(Level::Error, format!("Cannot profile '{}': {}", config.name, e.message), cx),
             Ok(ProfilePrepared::Unsupported { reason }) => {

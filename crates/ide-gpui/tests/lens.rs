@@ -277,6 +277,41 @@ fn a_count_the_server_could_not_give_is_asked_again(cx: &mut TestAppContext) {
     rig.cx.executor().advance_clock(Duration::from_secs(1));
 }
 
+#[gpui_kit::test]
+fn a_svelte_component_lists_its_usages_from_the_lens_above_it(cx: &mut TestAppContext) {
+    let files: [(&str, &[u8]); 2] =
+        [("Button.svelte", b"<button>ok</button>\n"), ("App.svelte", b"<Button />\n<p>app</p>\n")];
+    let (mut rig, _) = rig_fake_with(cx, &files, |project| {
+        // The fake server under the Svelte server's name.
+        let languages = project.join("../config/languages");
+        let fake = std::fs::read_to_string(languages.join("fake.toml")).unwrap();
+        let svelte = fake
+            .replace("id = \"fake\"", "id = \"svelte\"")
+            .replace("name = \"Fake\"", "name = \"Svelte\"")
+            .replace("[\"fk\"]", "[\"svelte\"]")
+            .replace("\"fake-ls\"", "\"svelte-language-server\"");
+        std::fs::write(languages.join("svelte.toml"), svelte).unwrap();
+    });
+    let file = rig.project().join("Button.svelte");
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(file, None, window, cx)));
+    let ws = rig.ws.clone();
+    rig.until("the tab", |cx| ws.read_with(cx, |w, cx| w.editors().read(cx).tabs().len() == 1));
+    let view = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+    let title = "Show component usages";
+    wait(&mut rig, "the component's lens", 100, |cx| lens_at(&view, cx, 0, title).is_some());
+    let at = lens_at(&view, &rig.cx, 0, title).unwrap();
+    rig.cx.simulate_click(at, Modifiers::default());
+    let ws = rig.ws.clone();
+    wait(&mut rig, "the usages", 100, |cx| {
+        ws.read_with(cx, |w, _| {
+            let (a, b) = w.open_tools();
+            a == Some(ToolId::Search) || b == Some(ToolId::Search)
+        })
+    });
+    assert_eq!(rig.asked("$/getComponentReferences"), 1);
+    rig.cx.executor().advance_clock(Duration::from_secs(1));
+}
+
 const SHAPES: &str = "trait Shape {\n    fn area(&self) -> f64;\n}\n\nstruct Square(f64);\n\nimpl Shape for Square {\n    fn area(&self) -> f64 {\n        self.0 * self.0\n    }\n}\n\nstruct Circle(f64);\n\nimpl Shape for Circle {\n    fn area(&self) -> f64 {\n        3.0 * self.0 * self.0\n    }\n}\n\nfn main() {\n    println!(\"{}\", Square(2.0).area() + Circle(1.0).area());\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn adds() {\n        assert_eq!(1 + 1, 2);\n    }\n}\n";
 
 fn server_lenses<C: gpui_kit::AppContext>(cx: &C, view: &Entity<DocView>) -> Vec<(u32, String)> {

@@ -335,6 +335,7 @@ fn harness_languages(languages: &[MockLanguage<'_>], adjust: impl Fn(&mut Langua
             formatter: None,
             scratch_template: None,
             rainbow_brackets: Default::default(),
+            editing: Default::default(),
             tree_sitter: None,
             language_servers: servers
                 .iter()
@@ -2791,6 +2792,101 @@ async fn withdrawn_editor_decoration_requests_are_asked_again() {
         assert!(answered.unwrap_or(false), "{method} was not asked again");
         assert_eq!(s.requested(method).len(), 2, "{method}");
     }
+}
+
+/// A server that supports semantic token deltas is asked for one after its first answer, and
+/// the edits are applied to the tokens it sent; a delta it can't give falls back to everything.
+#[tokio::test(flavor = "multi_thread")]
+async fn semantic_tokens_are_updated_with_deltas() {
+    let mut caps = incremental_caps();
+    caps["semanticTokensProvider"]["full"] = json!({ "delta": true });
+    let h = harness(&[("mock", caps)]);
+    let (doc, _) = h.open("a.mk", "let x = 1\nlet y = 2");
+    h.wait_status("mock", ServerStatus::Ready).await;
+    let s = h.launcher.state("mock");
+    const FULL: &str = "textDocument/semanticTokens/full";
+    const DELTA: &str = "textDocument/semanticTokens/full/delta";
+
+    s.respond(FULL, json!({ "resultId": "1", "data": [0, 4, 1, 1, 1, 1, 4, 1, 1, 1] }));
+    assert_eq!(h.mgr.semantic_tokens(doc).await.unwrap().unwrap().data, [0, 4, 1, 1, 1, 1, 4, 1, 1, 1]);
+    assert!(s.requested(DELTA).is_empty());
+
+    // `y` loses its declaration modifier and becomes a function.
+    s.respond(DELTA, json!({ "resultId": "2", "edits": [{ "start": 8, "deleteCount": 2, "data": [0, 0] }] }));
+    assert_eq!(h.mgr.semantic_tokens(doc).await.unwrap().unwrap().data, [0, 4, 1, 1, 1, 1, 4, 1, 0, 0]);
+    assert_eq!(s.requested(DELTA)[0]["previousResultId"], "1");
+    assert_eq!(s.requested(FULL).len(), 1);
+
+    // The next delta builds on the one before.
+    s.respond(DELTA, json!({ "resultId": "3", "edits": [{ "start": 5, "deleteCount": 5 }] }));
+    assert_eq!(h.mgr.semantic_tokens(doc).await.unwrap().unwrap().data, [0, 4, 1, 1, 1]);
+    assert_eq!(s.requested(DELTA)[1]["previousResultId"], "2");
+
+    // An edit outside the tokens it was computed from: everything is asked for again.
+    s.respond(DELTA, json!({ "resultId": "4", "edits": [{ "start": 50, "deleteCount": 1 }] }));
+    s.respond(FULL, json!({ "resultId": "5", "data": [1, 4, 1, 0, 0] }));
+    assert_eq!(h.mgr.semantic_tokens(doc).await.unwrap().unwrap().data, [1, 4, 1, 0, 0]);
+    assert_eq!(s.requested(FULL).len(), 2);
+
+    // So is a delta the server refuses.
+    s.errors.lock().insert(DELTA.into(), (-32603, "unknown result id".into()));
+    s.respond(FULL, json!({ "data": [0, 0, 3, 0, 0] }));
+    assert_eq!(h.mgr.semantic_tokens(doc).await.unwrap().unwrap().data, [0, 0, 3, 0, 0]);
+    assert_eq!(s.requested(DELTA).last().unwrap()["previousResultId"], "5");
+    assert_eq!(s.requested(FULL).len(), 3);
+
+    // Without a `resultId` there is nothing to build on.
+    s.errors.lock().remove(DELTA);
+    let deltas = s.requested(DELTA).len();
+    h.mgr.semantic_tokens(doc).await.unwrap();
+    assert_eq!(s.requested(DELTA).len(), deltas);
+    assert_eq!(s.requested(FULL).len(), 4);
+}
+
+/// A server that can't send a whole file's tokens (gopls refuses files over 100 KB) but answers
+/// ranges: the document is asked by range from then on, without a whole-file request each time.
+#[tokio::test(flavor = "multi_thread")]
+async fn semantic_tokens_fall_back_to_ranges_when_the_whole_file_fails() {
+    let mut caps = incremental_caps();
+    caps["semanticTokensProvider"]["range"] = json!(true);
+    let h = harness(&[("mock", caps)]);
+    let (doc, _) = h.open("a.mk", "let x = 1\nlet y = 2\nlet z = 3");
+    h.wait_status("mock", ServerStatus::Ready).await;
+    let s = h.launcher.state("mock");
+    const FULL: &str = "textDocument/semanticTokens/full";
+    const RANGE: &str = "textDocument/semanticTokens/range";
+
+    s.errors.lock().insert(FULL.into(), (0, "semantic tokens: range a.mk too large (258839 > 100000)".into()));
+    let answer = h.mgr.semantic_tokens(doc).await.unwrap().unwrap();
+    assert!(answer.by_range && answer.data.is_empty());
+    assert_eq!(answer.token_types, ["function", "variable"]);
+
+    // Range answers are relative to the start of the file, like whole-file ones.
+    s.respond(RANGE, json!({ "data": [1, 4, 1, 1, 1, 1, 4, 1, 0, 0] }));
+    let lines = Range::new(Pos::new(1, 0), Pos::new(2, 9));
+    let tokens = h.mgr.semantic_tokens_range(doc, lines, CancellationToken::new()).await.unwrap().unwrap();
+    assert_eq!(tokens.data, [1, 4, 1, 1, 1, 2, 4, 1, 0, 0]);
+    assert_eq!(
+        s.requested(RANGE)[0]["range"],
+        json!({"start":{"line":1,"character":0},"end":{"line":2,"character":9}})
+    );
+
+    // The whole file is not asked again for this server instance.
+    assert!(h.mgr.semantic_tokens(doc).await.unwrap().unwrap().by_range);
+    assert_eq!(s.requested(FULL).len(), 1);
+}
+
+/// Without range support a failed whole-file request stays an error: there is nothing to fall back to.
+#[tokio::test(flavor = "multi_thread")]
+async fn semantic_tokens_without_range_support_report_the_failure() {
+    let h = harness(&[("mock", incremental_caps())]);
+    let (doc, _) = h.open("a.mk", "let x = 1");
+    h.wait_status("mock", ServerStatus::Ready).await;
+    let s = h.launcher.state("mock");
+    s.errors.lock().insert("textDocument/semanticTokens/full".into(), (0, "too large".into()));
+    assert!(h.mgr.semantic_tokens(doc).await.is_err());
+    let lines = Range::new(Pos::new(0, 0), Pos::new(0, 9));
+    assert!(h.mgr.semantic_tokens_range(doc, lines, CancellationToken::new()).await.unwrap().is_none());
 }
 
 /// A server disabled in settings while its crash backoff is still sleeping stays gone: the
@@ -7869,7 +7965,7 @@ async fn gopls_interactive_command_validates_before_execution_and_applies_edits(
     let server = h.mgr.servers()[0].id;
     assert_eq!(
         s.requested("initialize")[0]["capabilities"]["experimental"]["interactiveResolve"],
-        json!({"inputTypes": ["string"]})
+        json!({"inputTypes": ["string", "enum", "lazyEnum", "file"]})
     );
     let new_file = h.root.join("probe_test.go");
     let edit = json!({"documentChanges": [{"kind": "create", "uri": uri_of(&new_file)}, {
@@ -7968,6 +8064,121 @@ async fn gopls_interactive_command_validates_before_execution_and_applies_edits(
         .await
         .unwrap();
     assert_eq!(created, vec![new_file]);
+}
+
+/// gopls asks the remaining interactive input types for its newer refactorings: `enum` (a
+/// static choice, e.g. a struct-tag naming rule), `lazyEnum` (a symbol search the client
+/// queries with `interactive/listEnum`) and `file` (a document URI). The client capability
+/// advertises all of them, their forms parse, and the entries round-trip.
+#[tokio::test(flavor = "multi_thread")]
+async fn gopls_interactive_enum_lazy_enum_and_file_fields_are_supported() {
+    let mut caps = incremental_caps();
+    caps["experimental"] = json!({"interactiveResolveProvider": {"kinds": ["command"]}});
+    caps["executeCommandProvider"] = json!({"commands": ["gopls.modify_tags"]});
+    let h = harness(&[("gopls", caps)]);
+    let (doc, _) = h.open("probe.mk", "type T struct{}\n");
+    h.wait_status("gopls", ServerStatus::Ready).await;
+    let s = h.launcher.state("gopls");
+    let server = h.mgr.servers()[0].id;
+    assert_eq!(
+        s.requested("initialize")[0]["capabilities"]["experimental"]["interactiveResolve"],
+        json!({"inputTypes": ["string", "enum", "lazyEnum", "file"]})
+    );
+    *s.responder.lock() = Some(Arc::new(move |_, method, p| {
+        if method == "command/resolve" {
+            return Some(json!({
+                "command": p["command"], "arguments": p["arguments"],
+                "formFields": [
+                    {"id": "transform", "description": "Naming convention", "required": true,
+                     "type": {"kind": "enum", "entries": [{"value": "snakecase", "description": "snake_case"}, {"value": "camelcase", "description": "camelCase"}]},
+                     "default": "camelcase"},
+                    {"id": "interface", "description": "Interface", "required": true,
+                     "type": {"kind": "lazyEnum", "source": "workspaceSymbol", "config": {"kinds": [11]}}},
+                    {"id": "output", "description": "Output file", "required": false,
+                     "type": {"kind": "file", "existence": 3, "type": 1, "filters": ["go"]}},
+                ],
+            }));
+        }
+        if method == "interactive/listEnum" {
+            assert_eq!(p["source"], json!("workspaceSymbol"));
+            assert_eq!(p["config"], json!({"kinds": [11]}));
+            return Some(json!([{ "value": "io.Reader", "description": "interface io.Reader" }]));
+        }
+        None
+    }));
+    let token = ide_core::CancellationToken::new;
+    let command = Command { title: "Tags".into(), command: "gopls.modify_tags".into(), arguments: vec![] };
+    let form = h.mgr.resolve_command(doc, server, command, vec![], token()).await.unwrap().unwrap();
+    let [transform, interface, output] = &form.form_fields[..] else { panic!("three fields") };
+    assert_eq!(transform.id, "transform");
+    match &transform.field_type {
+        FormFieldType::Enum { entries } => {
+            assert_eq!(entries[0].value, "snakecase");
+            assert_eq!(entries[0].description, "snake_case");
+        }
+        other => panic!("enum field: {other:?}"),
+    }
+    match &interface.field_type {
+        FormFieldType::LazyEnum { source, config } => {
+            assert_eq!(source, "workspaceSymbol");
+            assert_eq!(config.as_ref().unwrap(), &json!({"kinds": [11]}));
+        }
+        other => panic!("lazyEnum field: {other:?}"),
+    }
+    match &output.field_type {
+        FormFieldType::File { existence, file_type, filters } => {
+            assert_eq!(*existence, 3);
+            assert_eq!(*file_type, 1);
+            assert_eq!(filters, &["go"]);
+        }
+        other => panic!("file field: {other:?}"),
+    }
+    // A lazyEnum's entries come from the server as the user types, echoing source and config.
+    let entries = h
+        .mgr
+        .resolve_enum(
+            doc,
+            server,
+            EnumQuery { source: "workspaceSymbol".into(), config: Some(json!({"kinds": [11]})), query: "read".into() },
+            token(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].value, "io.Reader");
+    assert_eq!(entries[0].description, "interface io.Reader");
+    assert_eq!(s.requested("interactive/listEnum")[0]["query"], json!("read"));
+    // A server without interactive resolution resolves nothing instead of erroring.
+    let plain = harness(&[("plain", incremental_caps())]);
+    let (pdoc, _) = plain.open("probe.mk", "x\n");
+    plain.wait_status("plain", ServerStatus::Ready).await;
+    let pserver = plain.mgr.servers()[0].id;
+    let entries = plain
+        .mgr
+        .resolve_enum(
+            pdoc,
+            pserver,
+            EnumQuery { source: "workspaceSymbol".into(), config: None, query: String::new() },
+            token(),
+        )
+        .await
+        .unwrap();
+    assert!(entries.is_empty());
+    // A kind the client does not render (bool, number, list) still refuses the command.
+    *s.responder.lock() = Some(Arc::new(move |_, method, p| {
+        if method == "command/resolve" {
+            return Some(json!({
+                "command": p["command"], "arguments": p["arguments"],
+                "formFields": [{"id": "count", "description": "Times", "required": false, "type": {"kind": "number"}}],
+            }));
+        }
+        None
+    }));
+    let command = Command { title: "Tags".into(), command: "gopls.modify_tags".into(), arguments: vec![] };
+    let err = h.mgr.resolve_command(doc, server, command, vec![], token()).await.unwrap_err();
+    assert!(err.message.contains("unsupported command input type"), "{err}");
+    h.mgr.shutdown_all().await;
+    plain.mgr.shutdown_all().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -9508,6 +9719,41 @@ async fn switch_source_header_asks_clangd_and_only_clangd() {
     h.wait_status("mock", ServerStatus::Ready).await;
     assert_eq!(h.mgr.switch_source_header(doc, CancellationToken::new()).await.unwrap(), None);
     assert!(h.launcher.state("mock").requested("textDocument/switchSourceHeader").is_empty());
+    h.mgr.shutdown_all().await;
+}
+
+/// A Svelte component's file references come from svelte-language-server's
+/// `$/getComponentReferences` (by-position params: the bare URI); another server is never asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn svelte_component_references_ask_the_svelte_server() {
+    const METHOD: &str = "$/getComponentReferences";
+    let h = harness_for("svelte", "svelte", &[("svelte-language-server", incremental_caps())], &[]);
+    let (doc, path) = h.open("Button.svelte", "<button>a</button>\n");
+    h.wait_status("svelte-language-server", ServerStatus::Ready).await;
+    let s = h.launcher.state("svelte-language-server");
+    let app = h.root.join("App.svelte");
+    std::fs::write(&app, "<script>\n  import Button from './Button.svelte';\n</script>\n<Button />\n").unwrap();
+    let r = |l: u32, c0: u32, c1: u32| json!({"start":{"line":l,"character":c0},"end":{"line":l,"character":c1}});
+    s.respond(
+        METHOD,
+        json!([{ "uri": uri_of(&app), "range": r(1, 9, 15) }, { "uri": uri_of(&app), "range": r(3, 1, 7) }]),
+    );
+    let found = h.mgr.file_references(doc, CancellationToken::new()).await.unwrap();
+    assert_eq!(
+        found.iter().map(|l| (l.path.to_path_buf(), l.range.start)).collect::<Vec<_>>(),
+        [(app.clone(), Pos::new(1, 9)), (app, Pos::new(3, 1))]
+    );
+    assert_eq!(s.requested(METHOD), vec![json!([uri_of(&path)])]);
+    s.respond(METHOD, Value::Null);
+    assert!(h.mgr.file_references(doc, CancellationToken::new()).await.unwrap().is_empty());
+    h.mgr.shutdown_all().await;
+
+    let h = harness_for("svelte", "svelte", &[("mock", incremental_caps())], &[]);
+    let (doc, _) = h.open("Button.svelte", "");
+    h.wait_status("mock", ServerStatus::Ready).await;
+    let e = h.mgr.file_references(doc, CancellationToken::new()).await.unwrap_err();
+    assert_eq!(e.kind, ide_core::error::ErrorKind::Unavailable);
+    assert!(h.launcher.state("mock").requested(METHOD).is_empty());
     h.mgr.shutdown_all().await;
 }
 

@@ -1197,6 +1197,10 @@ impl Workspace {
                         let git = this.git(cx);
                         cx.defer(move |cx| git.update(cx, |g, cx| g.stage_lines(path, start, lines, cx)));
                     }
+                    AreaEvent::FileUsages(path) => {
+                        let path = path.clone();
+                        this.tree.update(cx, |t, cx| t.find_usages(path, window, cx));
+                    }
                     AreaEvent::Created(path) => this.git_created(vec![path.clone()], true, window, cx),
                     AreaEvent::RenameAgentTask(task) => {
                         this.agent_panel().update(cx, |a, cx| a.rename(task, window, cx));
@@ -6261,7 +6265,7 @@ impl Render for Workspace {
                                 .child(self.editors.clone()),
                         ),
                 )
-                .children(crate::look::background(cx.global::<theme::Setting>(), window.viewport_size()))
+                .children(crate::look::background(&theme::background_image(cx), window.viewport_size()))
                 .child(self.quick.clone())
                 .child(self.everywhere.clone())
                 .child(self.find_popup.clone())
@@ -6313,7 +6317,7 @@ impl Render for Workspace {
                     .children(right_strip),
             )
             .when(setting.show_status_bar, |d| d.child(self.status_bar.clone()))
-            .children(crate::look::background(cx.global::<theme::Setting>(), window.viewport_size()))
+            .children(crate::look::background(&theme::background_image(cx), window.viewport_size()))
             .children(more_menu)
             .children(gear_menu)
             .children(toolbar_menu)

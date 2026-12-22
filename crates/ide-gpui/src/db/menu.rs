@@ -1,32 +1,32 @@
-//! The right-click menu of the Database tree, with the entries plugins add to data sources, schemas, tables and
-//! columns. A plugin is told names only, never how to connect.
+//! What plugins add to the right-click menu of data sources, schemas, tables and columns in the Database tree. A plugin
+//! is told names only, never how to connect.
 
 use super::{DatabasePanel, Node};
-use crate::ctxpop::{self, Row};
 use crate::plugins::ui::{self, MenuEntry};
 use crate::plugins::when::Facts;
 use gpui_kit::*;
 use ide_db::TableDetails;
 use serde_json::{Value, json};
 
-const OPEN: usize = 0;
-const REFRESH: usize = 1;
-const DISCONNECT: usize = 2;
-const PLUGIN: usize = 100;
-
-pub(super) struct Menu {
-    at: Point<Pixels>,
-    node: Node,
-    entries: Vec<MenuEntry>,
+/// The plugin entries of the open menu and the argument their commands get.
+#[derive(Default)]
+pub(super) struct PluginEntries {
+    pub list: Vec<MenuEntry>,
     arg: String,
 }
 
+impl PluginEntries {
+    pub fn run(&self, i: usize, window: &mut Window, cx: &mut App) {
+        if let Some(entry) = self.list.get(i) {
+            window.dispatch_action(Box::new(entry.action(Some(self.arg.clone()), &[])), cx);
+        }
+    }
+}
+
 impl DatabasePanel {
-    pub fn open_menu(&mut self, node: Node, at: Point<Pixels>, cx: &mut Context<Self>) {
-        let (slot, about, arg) = self.about(&node);
-        let entries = ui::menu(slot, &ui::facts(&self.backend, cx), &[about], cx);
-        self.menu = Some(Menu { at, node, entries, arg: arg.to_string() });
-        cx.notify();
+    pub(super) fn plugin_entries(&self, node: &Node, cx: &App) -> PluginEntries {
+        let (slot, about, arg) = self.about(node);
+        PluginEntries { list: ui::menu(slot, &ui::facts(&self.backend, cx), &[about], cx), arg: arg.to_string() }
     }
 
     fn driver(&self, id: &str) -> Value {
@@ -71,7 +71,7 @@ impl DatabasePanel {
                 ("database.table.context", facts(id, kind, &more), json!({"tables": [arg]}))
             }
             Node::Column(id, schema, table, column) => {
-                let details = self.columns.get(&(id.clone(), schema.clone(), table.clone()));
+                let details = self.columns.get(&Node::Table(id.clone(), schema.clone(), table.clone()));
                 let info = details.and_then(|d| d.columns.iter().find(|c| c.name == *column));
                 let foreign = details.is_some_and(|d| is_foreign(d, column));
                 let type_name = info.map(|c| c.data_type.clone());
@@ -92,105 +92,32 @@ impl DatabasePanel {
         }
     }
 
-    pub(super) fn node_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let menu = self.menu.as_ref()?;
-        let mut rows = match &menu.node {
-            Node::Source(id) => vec![
-                Row::item(OPEN, "Open Query Console"),
-                Row::item(REFRESH, "Refresh"),
-                Row::item(DISCONNECT, "Disconnect").when(self.connected.contains(id)),
-            ],
-            Node::Schema(..) => vec![Row::item(REFRESH, "Refresh")],
-            Node::Table(..) => vec![Row::item(OPEN, "Open Table"), Row::item(REFRESH, "Refresh")],
-            Node::Column(..) => Vec::new(),
-        };
-        if !rows.is_empty() && !menu.entries.is_empty() {
-            rows.push(Row::Sep);
-        }
-        rows.extend(ui::rows(&menu.entries, PLUGIN));
-        if rows.is_empty() {
-            return None;
-        }
-        let (pick, close) = (cx.entity(), cx.entity());
-        let pick = move |id| -> ctxpop::Pick {
-            let panel = pick.clone();
-            Box::new(move |_, window, cx| panel.update(cx, |p, cx| p.menu_pick(id, window, cx)))
-        };
-        let close = move |_: &mut Window, cx: &mut App| {
-            close.update(cx, |p, cx| {
-                p.menu = None;
-                cx.notify()
-            })
-        };
-        Some(ctxpop::menu("db-menu", menu.at, &rows, pick, close, cx).into_any_element())
-    }
-
-    /// Runs the entry `id` of the open menu.
-    pub fn menu_pick(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(menu) = self.menu.take() else { return };
-        match id {
-            OPEN => self.open(&menu.node, cx),
-            REFRESH => self.reload(&menu.node, cx),
-            DISCONNECT => self.disconnect_selected(cx),
-            _ => {
-                if let Some(entry) = menu.entries.get(id - PLUGIN) {
-                    window.dispatch_action(Box::new(entry.action(Some(menu.arg), &[])), cx);
-                }
-            }
-        }
-        cx.notify();
-    }
-
     /// Reads what is under `node` again.
-    fn reload(&mut self, node: &Node, cx: &mut Context<Self>) {
+    pub(super) fn reload(&mut self, node: &Node, cx: &mut Context<Self>) {
         match node {
             Node::Source(id) => {
                 self.tables.retain(|(s, _), _| s != id);
-                self.columns.retain(|(s, ..), _| s != id);
+                self.columns.retain(|n, _| n.source() != id);
+                self.expanded.retain(|n| n.source() != id || n == node);
+                self.tree.forget_sizes(id);
                 self.load_schemas(id.clone(), cx).detach();
             }
             Node::Schema(id, schema) => {
-                self.columns.retain(|(s, n, _), _| s != id || n != schema);
+                let within = |n: &Node| matches!(n, Node::Table(s, n, _) if s == id && n == schema);
+                for table in self.expanded.iter().filter(|n| within(n)).cloned().collect::<Vec<_>>() {
+                    self.load_columns(table, cx);
+                }
                 self.load_tables(id.clone(), schema.clone(), cx);
             }
-            Node::Table(id, schema, table) => self.load_columns((id.clone(), schema.clone(), table.clone()), cx),
-            Node::Column(..) => {}
+            Node::Table(..) => self.load_columns(node.clone(), cx),
+            Node::Column(id, schema, table, _) => {
+                self.load_columns(Node::Table(id.clone(), schema.clone(), table.clone()), cx)
+            }
         }
-    }
-
-    pub(super) fn load_columns(&mut self, table: (String, String, String), cx: &mut Context<Self>) {
-        let (id, schema, name) = table.clone();
-        let task = self.backend.call_trusted(cx, move |host, w| async move {
-            ide_host::ops::db::db_table_details(&host, &w, id, schema, name).await
-        });
-        let generation = self.generation;
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            this.update(cx, |this, cx| {
-                if this.generation != generation {
-                    return;
-                }
-                match result {
-                    Ok(details) => {
-                        this.columns.insert(table, details);
-                    }
-                    Err(e) => this.error = Some(e.message),
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    /// The column rows of `table`: name, type and whether it belongs to a key.
-    pub(super) fn column_rows(&self, table: &(String, String, String)) -> Vec<(String, String, bool)> {
-        let Some(details) = self.columns.get(table) else { return Vec::new() };
-        let key = |c: &ide_db::ColumnInfo| c.primary_key || is_foreign(details, &c.name);
-        details.columns.iter().map(|c| (c.name.clone(), c.data_type.clone(), key(c))).collect()
     }
 }
 
-fn is_foreign(details: &TableDetails, column: &str) -> bool {
+/// Whether `column` belongs to a foreign key.
+pub(super) fn is_foreign(details: &TableDetails, column: &str) -> bool {
     details.foreign_keys.iter().any(|k| k.columns.iter().any(|c| c == column))
 }

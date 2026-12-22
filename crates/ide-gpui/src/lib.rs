@@ -19,6 +19,7 @@ pub mod catalog;
 pub mod chooser;
 pub mod clone;
 pub mod cmake;
+pub mod cmdform;
 pub mod colors;
 pub mod commands;
 mod compare;

@@ -45,6 +45,7 @@ marked with `OpenIDEA:` in the code and listed here, one line per purpose (file,
 | `src/input/base/element.rs` | fold column 16 px (was 18), chevrons only on gutter hover or when folded, not on the current line | web fold gutter (B4) |
 | `src/input/base/state.rs`, `src/input/editor/lsp/overlay.rs` | `InputEvent::CompletionAccepted(data)` after an item is inserted | kotlin-lsp items carry no text: the host runs their command (B30) |
 | `src/input/base/state.rs` | `InputEvent::Typed(text)` after typed (not replayed) text, also when a typed closer only moves the caret | the host formats a statement as it is typed (#476) |
+| `src/input/editor/language_config.rs`, `src/input/base/state.rs` | `LanguageConfig::{dedent_after, quote_prefixes}`: a line that ends a block, words that may stand before an automatically closed quote | the `[editing]` rules of language definitions |
 | `src/input/mod.rs` | `LanguageConfig` is `pub` | `set_language_config` could not be called from outside the kit: YAML indent rule (B24) |
 | `src/input/base/{state,element}.rs` | `set_overview_lane_width` / `overview_lane_width`; overview mark minimum height 3 px (was 6) | 12 px lane with the web's own 6 px thumb and 3 px marks (B9) |
 | `gpui-base/src/input/editor/highlighting.rs`, `gpui-component/src/highlighter/input_adapter.rs`, `src/input/base/state.rs` | `InputHighlighter::{is_string_or_comment, tag_names_at}` (default no), `EditorState::{in_string_or_comment, tag_names_at}` read from the syntax tree | brackets in strings and comments do not pair, HTML / JSX tag names pair (B16) |
@@ -58,6 +59,7 @@ marked with `OpenIDEA:` in the code and listed here, one line per purpose (file,
 | `src/input/base/state.rs`, `src/input/editor/indent.rs`, `src/input/base/element.rs` | `set_indent_level_fills` / `indent_level_fills`: the whitespace of indent level k is filled with colour k mod n | rainbow indent guides, Fill indent levels |
 | `src/input/base/{state,element}.rs`, `src/input/editor/highlighting.rs`, `gpui-component/src/input/input.rs` | `set_fold_end_arrows`, `fold_ending_at`, `fold_end_icon_renderer`: a chevron at the last line of an open block collapses it | bottom folding arrows |
 | `src/input/editor/decorations.rs`, `src/input/base/element.rs` | `RangeDecorationStyle::Rule`: a 1 px line across the text area at the top of the decoration's first row; `TextDecorationCollection::get` | method separators (#120); tests read the rainbow bracket colours |
+| `gpui-component/src/highlighter/{registry,highlighter}.rs`, `gpui-base/src/input/editor/{highlighting,mod}.rs`, `lsp/semantic_tokens.rs` | `HighlightStyleResolver::style_in(language, name)`, `SyntaxColors::{languages, others}`, `ThemeStyle::underline`: styles for one language, names beyond the fixed list, underlined names; unset parts come from the parent name | C#, Rust, Java, Kotlin and JSON attributes of the Color Scheme |
 
 ## gpui-pre 0.3.15 (the `gpui` of gpui-kit's default feature)
 
@@ -73,4 +75,5 @@ marked with `OpenIDEA:` in the code and listed here, one line per purpose (file,
 | file | what | why |
 |---|---|---|
 | `src/native_menu/macos.rs` | the popup position is multiplied by `Window::ui_zoom()` | AppKit places the menu in unzoomed view points |
+| `src/highlighter/input_adapter.rs` | `next_branch_row`: a Svelte block folds up to its next `{:else}`, `{:then}` or `{:catch}` | each branch folds on its own |
 | `src/menu/popup_menu.rs` | the menu height limit reads `viewport_size` (zoomed) instead of `window_bounds` (OS points) | menu height under IDE zoom |
