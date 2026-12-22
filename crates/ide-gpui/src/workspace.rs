@@ -5205,6 +5205,7 @@ impl Workspace {
                         this.lsp_console().update(cx, |p, cx| p.reset(cx));
                         this.editors.update(cx, |a, cx| a.set_root(Some(root.clone()), cx));
                         this.reset_database(window, cx);
+                        this.database_panel().update(cx, |d, cx| d.offer_idea_sources(cx));
                         let (servers, ssh) = (this.deployment_settings(), this.ssh_configurations());
                         this.remote_host_panel().update(cx, |p, cx| {
                             p.choose(None, cx);
