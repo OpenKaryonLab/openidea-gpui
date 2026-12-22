@@ -4,6 +4,7 @@
 
 pub mod catalog;
 mod clickhouse;
+mod console_session;
 mod external_tunnel;
 pub use external_tunnel::stop_external_tunnels_on_exit;
 mod jdbc;
@@ -397,11 +398,21 @@ pub struct ConsoleId<'a> {
     pub window: &'a str,
     pub path: &'a str,
     expected_manual: Option<bool>,
+    /// Keeps its connection from the first statement on, not from the first that needs one.
+    script: bool,
 }
 
 impl<'a> ConsoleId<'a> {
     pub const fn new(window: &'a str, path: &'a str) -> Self {
-        Self { window, path, expected_manual: None }
+        Self { window, path, expected_manual: None, script: false }
+    }
+
+    /// A run of statements outside any console, `run` naming it uniquely in `window`. It runs on one
+    /// connection, as each database's own client runs a script, and releasing it with
+    /// [`DbManager::release_target_console`] closes that connection instead of returning it to the
+    /// pool with the session state the script left.
+    pub const fn script(window: &'a str, run: &'a str) -> Self {
+        Self { window, path: run, expected_manual: None, script: true }
     }
 
     pub fn expecting_manual(mut self, manual: Option<bool>) -> Self {
@@ -2125,6 +2136,8 @@ impl DbManager {
             let _ = self.run(id, &plan::oracle_plan_cleanup(&plan_id), 0, 0, cancel, None, None).await;
             return nodes;
         }
+        // SHOWPLAN is a setting of the connection that would stay on in the console's session.
+        let console = console.filter(|_| driver != DbDriver::SqlServer);
         let result = self
             .run(id, &plan::explain_statement(driver, statement), 0, MAX_META_ROWS, cancel, schema, console)
             .await?;
@@ -2172,7 +2185,9 @@ impl DbManager {
         {
             return p.execute_in_console(statement, skip, max_rows, cancel, console).await;
         }
-        let console = console.filter(|_| matches!(&*pool, Pool::Postgres(_)));
+        let editor = console.filter(|_| !matches!(&*pool, Pool::Snowflake(_)) && !pool.transaction_read_only());
+        // A script has no console transaction: it runs in the data source's manual transaction, if any.
+        let console = console.filter(|c| !c.script && matches!(&*pool, Pool::Postgres(_)));
         let session = match console {
             Some(console) => connection.console_transactions.session(console),
             None => self.sessions.lock().get(id).cloned(),
@@ -2185,6 +2200,15 @@ impl DbManager {
         if !cursor || (protected && skip == 0 && paging) {
             // A cursor's open statement could keep this one waiting (a lock), and would show data from before it.
             self.cursors.release_target(id);
+        }
+        if session.is_none()
+            && let Some(editor) = editor
+            && let Some(result) = connection
+                .console_transactions
+                .execute_auto(editor, &pool, statement, skip, max_rows, cancel, schema)
+                .await?
+        {
+            return Ok(result);
         }
         if paging && session.is_none() && (skip > 0 || protected) && pool.keeps_cursors() && cursor {
             let key = conn::CursorKey::new(id, statement, schema).with_console(console);
@@ -2218,6 +2242,7 @@ impl DbManager {
                 conn.discard().await;
                 return Err(IdeError::cancelled());
             }
+            conn.release_after(statement, pool.driver()).await;
             return r;
         };
         if pool.driver() == DbDriver::Clickhouse {
@@ -2237,6 +2262,12 @@ impl DbManager {
         if manual {
             if self.source(id)?.driver == DbDriver::Clickhouse {
                 return Err(IdeError::invalid("ClickHouse manual transactions are unsupported"));
+            }
+            if self.source(id)?.driver != DbDriver::Postgres
+                && let Some(connection) = self.opened_connection(id)
+            {
+                // Their statements now run in the transaction of the whole data source.
+                connection.console_transactions.release_all_auto().await;
             }
             self.sessions.lock().entry(id.to_owned()).or_default();
         } else {
@@ -2267,7 +2298,9 @@ impl DbManager {
             return Err(IdeError::invalid("Scoped manual transactions require a PostgreSQL data source"));
         }
         if manual {
-            self.connection(id).await?.console_transactions.enable(console)
+            let connection = self.connection(id).await?;
+            connection.console_transactions.release_auto(console).await;
+            connection.console_transactions.enable(console)
         } else {
             if let Some(connection) = self.opened_connection(id) {
                 connection.console_transactions.release(console).await?;
