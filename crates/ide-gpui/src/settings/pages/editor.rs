@@ -88,7 +88,13 @@ pub(super) fn pages(cx: &App) -> Vec<PageSpec> {
                     Opt::toggle("editor.general.softWrapIndent", "Indent wrapped lines like the first line"),
                 ],
             ))
-            .section(Section::new("Appearance", vec![Opt::toggle("editor.showWhitespace", "Show whitespaces")]))
+            .section(Section::new(
+                "Appearance",
+                vec![
+                    Opt::toggle("editor.showWhitespace", "Show whitespaces"),
+                    Opt::toggle("editor.appearance.colorPreviewBackground", "Show CSS color preview as background"),
+                ],
+            ))
             .section(Section::new(
                 "Smart Keys",
                 vec![

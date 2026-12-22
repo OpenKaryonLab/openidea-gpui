@@ -49,6 +49,8 @@ pub enum MarkKind {
         at: Pos,
         title: String,
     },
+    /// A colour of the line, with the declaration of the variable that gives it.
+    Color(Hsla, Option<(PathBuf, Pos)>),
 }
 
 #[derive(Clone, Debug)]
@@ -68,6 +70,7 @@ pub struct Marks {
     /// Kotlin Multiplatform `expect` / `actual` pairs: a down arrow to the actuals, an up arrow to the expect.
     paired: RefCell<Vec<Mark>>,
     stubs: RefCell<Vec<Mark>>,
+    colors: RefCell<Vec<Mark>>,
     /// Where the stub markers' counterpart was looked for: a change there refreshes them.
     stub_candidates: RefCell<Vec<PathBuf>>,
     /// The answer of `most_per_row`; cleared whenever a list changes.
@@ -126,13 +129,14 @@ impl Marks {
         Self::in_rows(&self.overrides, &rows, &mut f);
         Self::in_rows(&self.paired, &rows, &mut f);
         Self::in_rows(&self.stubs, &rows, &mut f);
+        Self::in_rows(&self.colors, &rows, &mut f);
     }
 
     /// The most icons any row holds.
     pub fn most_per_row(&self) -> usize {
         self.most.get().unwrap_or_else(|| {
             let mut rows = std::collections::BTreeMap::<usize, usize>::new();
-            for list in [&self.run, &self.implemented, &self.overrides, &self.paired, &self.stubs] {
+            for list in [&self.run, &self.implemented, &self.overrides, &self.paired, &self.stubs, &self.colors] {
                 for m in list.borrow().iter() {
                     *rows.entry(m.row as usize).or_default() += 1;
                 }
@@ -152,7 +156,7 @@ impl Marks {
 
     fn shift(&self, e: RowEdit) {
         self.most.take();
-        for list in [&self.run, &self.implemented, &self.overrides, &self.paired, &self.stubs] {
+        for list in [&self.run, &self.implemented, &self.overrides, &self.paired, &self.stubs, &self.colors] {
             list.borrow_mut().retain_mut(|m| {
                 let (row, kept) = outline::map_row(m.row, e);
                 m.row = row;
@@ -182,6 +186,9 @@ pub struct Decor {
     pub crumb_popup: Option<usize>,
     /// The Run / Debug menu of a play icon: its row and target.
     pub run_menu: Option<(u32, Target)>,
+    /// The colours of a style sheet painted behind their text, and the text colour that reads on each.
+    swatches: RangeDecorationCollection,
+    swatch_text: TextDecorationCollection,
     occurrences: RangeDecorationCollection,
     /// The occurrences of the selected text on the overview lane.
     selected: OverviewRulerDecorationCollection,
@@ -203,7 +210,7 @@ pub struct Decor {
     pub outline: Outline,
     pub indent: (u8, bool),
     pub sticky_rows: usize,
-    tasks: [Option<Task<()>>; 8],
+    tasks: [Option<Task<()>>; 9],
 }
 
 #[derive(Clone, Copy)]
@@ -216,6 +223,7 @@ enum Slot {
     Overrides,
     Paired,
     Stubs,
+    Colors,
 }
 
 impl Decor {
@@ -240,6 +248,8 @@ impl Decor {
             popup: None,
             crumb_popup: None,
             run_menu: None,
+            swatches: state.create_range_decorations_collection(Vec::new(), cx),
+            swatch_text: state.create_decorations_collection(Vec::new(), cx),
             occurrences: state.create_range_decorations_collection(Vec::new(), cx),
             selected: state.create_overview_ruler_decorations_collection(Vec::new(), cx),
             brackets: state.create_range_decorations_collection(Vec::new(), cx),
@@ -270,6 +280,10 @@ impl Decor {
 
     pub fn bracket_ranges(&self, cx: &App) -> Vec<Range<usize>> {
         self.brackets.get_ranges(cx)
+    }
+
+    pub fn swatch_ranges(&self, cx: &App) -> Vec<Range<usize>> {
+        self.swatches.get_ranges(cx)
     }
 
     pub fn occurrence_ranges(&self, cx: &App) -> Vec<Range<usize>> {
@@ -369,6 +383,7 @@ pub fn open(view: &mut DocView, cx: &mut Context<DocView>) {
     outline_later(view, Duration::ZERO, cx);
     paired_later(view, cx);
     stubs_later(view, Duration::ZERO, cx);
+    colors_later(view, Duration::ZERO, cx);
     run_targets(view, Duration::ZERO, cx);
     crate::lens::later(view, crate::lens::AFTER, cx);
     crate::cppcode::open(view, cx);
@@ -404,6 +419,7 @@ pub fn backend_event(view: &mut DocView, event: &crate::backend::BackendEvent, c
         BackendEvent::Ide(IdeEvent::SettingsChanged { .. }) => {
             // The margin follows the project's effective Code Style in `DocView::on_backend`.
             crate::lens::reconfigured(view, cx);
+            colors_later(view, Duration::ZERO, cx);
             cx.notify();
         }
         _ => {}
@@ -425,6 +441,7 @@ pub fn edited(view: &mut DocView, cx: &mut Context<DocView>) {
     changes(view, CHANGES_AFTER_EDIT, cx);
     outline_later(view, OUTLINE_AFTER_EDIT, cx);
     paired_later(view, cx);
+    colors_later(view, RUN_AFTER_EDIT, cx);
     run_targets(view, RUN_AFTER_EDIT, cx);
     crate::lens::later(view, crate::lens::AFTER, cx);
     crate::cppcode::edited(view, cx);
@@ -860,6 +877,59 @@ impl Decor {
 
 // --- change bars and their marks on the error stripe ---
 
+/// Finds the colours of a style sheet; `var()` usages resolve through the project's custom properties.
+fn colors_later(view: &mut DocView, delay: Duration, cx: &mut Context<DocView>) {
+    if !crate::colors::supported(&view.language) {
+        return;
+    }
+    let language = view.language.clone();
+    let task = fetch(
+        cx,
+        delay,
+        false,
+        move |v, cx| (v.state.read(cx).text().clone(), language),
+        |host, w, doc, (text, language)| async move {
+            let mut places = std::collections::HashMap::new();
+            for v in ide_host::ops::nav::web_css_variables(&host, &w, doc).await.unwrap_or_default() {
+                let place = (v.location.path.to_path_buf(), v.location.range.start);
+                places.entry(v.name).or_insert((v.value.unwrap_or_default(), place));
+            }
+            let found = crate::colors::find(&text.to_string(), &language, &|name| {
+                places.get(name).map(|(value, _)| value.clone())
+            });
+            let place = |c: &crate::colors::Color| Some(places.get(c.variable.as_ref()?)?.1.clone());
+            Ok(found.into_iter().map(|c| (place(&c), c)).collect::<Vec<_>>())
+        },
+        |v, found, cx| {
+            let Some(found) = found else { return };
+            let text = v.state.read(cx).text().clone();
+            let marks = found.iter().map(|(place, c)| Mark {
+                row: lsp::pos_at(&text, c.range.start).line,
+                kind: MarkKind::Color(c.color, place.clone()),
+            });
+            v.decor.marks.colors.replace(marks.collect());
+            v.decor.marks.most.take();
+            let behind = ide_host::ops::project::settings_get(&v.backend.host, &v.backend.window)
+                .editor
+                .appearance
+                .color_preview_background;
+            let painted = || found.iter().filter(|_| behind).map(|(_, c)| c);
+            let fills = painted().map(|c| {
+                RangeDecoration::new(c.range.clone()).with_style(RangeDecorationStyle::Fill).with_color(c.color)
+            });
+            v.decor.swatches.set(fills.collect(), cx);
+            let texts = painted().filter_map(|c| {
+                let color = Some(crate::colors::text_on(c.color)?);
+                Some(TextDecoration::new(c.range.clone(), gpui::HighlightStyle { color, ..Default::default() }))
+            });
+            v.decor.swatch_text.set(texts.collect(), cx);
+            v.state.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        },
+    );
+    view.decor.put(Slot::Colors, task);
+}
+
 fn changes(view: &mut DocView, delay: Duration, cx: &mut Context<DocView>) {
     let path = view.path.clone();
     let task = fetch(
@@ -1202,6 +1272,8 @@ pub fn icon_click(view: &mut DocView, row: usize, slot: usize, cx: &mut Context<
             view.decor.run_menu = Some((mark.row, target));
             cx.notify();
         }
+        MarkKind::Color(_, None) => {}
+        MarkKind::Color(_, Some((path, at))) => view.intel.clone().update(cx, |i, cx| i.open(path, Some(at), cx)),
         MarkKind::Stub { path, at, .. } => view.intel.clone().update(cx, |i, cx| i.open(path, Some(at), cx)),
         MarkKind::Implemented(places) | MarkKind::Overrides(places) => {
             let items: Vec<(String, PathBuf, Pos)> =

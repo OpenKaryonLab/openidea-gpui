@@ -525,3 +525,42 @@ fn a_pinned_line_number_of_three_digits_stays_on_one_line_in_the_gutter(cx: &mut
     assert!(number.size.height < gpui_kit::px(22.) * 1.5, "one line, not wrapped: {number:?}");
     assert!(number.size.width <= width + gpui_kit::px(1.), "{number:?} in a column of {width:?}");
 }
+
+#[gpui_kit::test]
+fn a_style_sheet_shows_its_colours_and_paints_them_behind_the_text_on_request(cx: &mut TestAppContext) {
+    use ide_gpui::decor::MarkKind;
+    let css = "a {\n  color: #ff0000;\n  background: var(--brand);\n}\n";
+    let mut rig =
+        common::rig_with(cx, &[("a.css", css.as_bytes()), ("vars.css", b":root {\n  --brand: #336699;\n}\n")]);
+    let file = rig.project().join("a.css");
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(file, None, window, cx)));
+    let ws = rig.ws.clone();
+    rig.until("the tab", |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some()));
+    let view = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+    // The other file's variable is known once the project is indexed.
+    let v = view.clone();
+    rig.until("both swatches", |cx| {
+        v.update(cx, |v, cx| ide_gpui::decor::open(v, cx));
+        v.read_with(cx, |v, _| v.decor.marks.nth(1, 0).is_some() && v.decor.marks.nth(2, 0).is_some())
+    });
+    let mark = |rig: &Rig, row| view.read_with(&rig.cx, |v, _| v.decor.marks.nth(row, 0)).unwrap().kind;
+    assert!(matches!(mark(&rig, 1), MarkKind::Color(_, None)));
+    let MarkKind::Color(_, Some((path, at))) = mark(&rig, 2) else { panic!("a resolved variable") };
+    assert!(path.ends_with("vars.css") && at.line == 1, "{path:?} {at:?}");
+    assert!(view.read_with(&rig.cx, |v, cx| v.decor.swatch_ranges(cx)).is_empty());
+
+    let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    ide_host::ops::project::settings_set(
+        &backend.host,
+        &backend.window,
+        ide_workspace::settings::SettingsScope::Global,
+        "editor.appearance.colorPreviewBackground".into(),
+        "true".into(),
+    )
+    .unwrap();
+    let v = view.clone();
+    rig.until("the painted colours", |cx| {
+        v.update(cx, |v, cx| ide_gpui::decor::open(v, cx));
+        v.read_with(cx, |v, cx| v.decor.swatch_ranges(cx).len() == 2)
+    });
+}

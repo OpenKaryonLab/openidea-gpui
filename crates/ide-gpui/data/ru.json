@@ -1439,6 +1439,7 @@
   "Show code vision above declarations": "Показывать подсказки над объявлениями",
   "Show Coverage": "Показать покрытие",
   "Show Covering Tests": "Показать покрывающие тесты",
+  "Show CSS color preview as background": "Показывать цвета CSS фоном текста",
   "Show History": "Показать историю",
   "Show History for Selection": "Показать историю выделения",
   "Show Inline Blame": "Показать авторов строк",
