@@ -30,6 +30,19 @@ pub enum Item {
     File { path: PathBuf, rel: String },
 }
 
+/// Changed files dragged out of the list, for an agent's composer.
+#[derive(Clone)]
+pub(crate) struct ChangesDrag {
+    pub paths: Vec<PathBuf>,
+    label: String,
+}
+
+impl Render for ChangesDrag {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::tree::drag_label(&self.label, cx)
+    }
+}
+
 /// One visible row of the changes tree with every file below it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TreeRow {
@@ -1185,6 +1198,9 @@ impl CommitPanel {
                     this.fold(&click_key, !collapsed, cx);
                 }
             }))
+            .when(!row.files.is_empty(), |d| {
+                d.on_drag(self.dragged(row, selected), |drag, _, _, cx| cx.new(|_| drag.clone()))
+            })
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -1193,6 +1209,23 @@ impl CommitPanel {
                 }),
             )
             .into_any_element()
+    }
+
+    /// What a drag of `row` carries: every selected file when the row is one of them.
+    fn dragged(&self, row: &TreeRow, selected: bool) -> ChangesDrag {
+        let mut paths = Vec::new();
+        for r in self.rows.iter().filter(|r| if selected { self.selected.contains(&r.key) } else { r.key == row.key }) {
+            for file in &r.files {
+                if !paths.contains(file) {
+                    paths.push(file.clone());
+                }
+            }
+        }
+        let label = match paths.as_slice() {
+            [one] => one.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+            many => file_count(many.len()),
+        };
+        ChangesDrag { paths, label }
     }
 
     fn view_menu_view(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {

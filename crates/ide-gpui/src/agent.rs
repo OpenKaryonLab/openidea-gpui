@@ -10,6 +10,7 @@ pub mod automations;
 pub mod changes;
 mod compose;
 pub mod composer;
+mod dropin;
 mod external;
 pub mod mcp;
 pub mod mcp_catalog;
@@ -2368,9 +2369,11 @@ impl Render for AgentPanel {
             .children(completion)
             .when(!chips.is_empty(), |d| d.child(div().flex().flex_row().flex_wrap().gap_1().children(chips)))
             .child(
-                div()
-                    .when(completing, |d| d.key_context("AgentCompletion"))
-                    .child(Textarea::new(&self.composer).aria_label("Message to the agent")),
+                div().when(completing, |d| d.key_context("AgentCompletion")).child(
+                    Textarea::new(&self.composer)
+                        .aria_label("Message to the agent")
+                        .on_paste(move |item, _, cx| pasted.update(cx, |this, cx| this.paste(item, cx))),
+                ),
             )
             .when(!settings.is_empty(), |d| {
                 d.child(div().flex().flex_row().flex_wrap().items_center().gap_1().children(settings))

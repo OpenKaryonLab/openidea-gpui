@@ -2904,3 +2904,56 @@ fn the_open_file_goes_with_a_message(cx: &mut TestAppContext) {
     assert!(sent(&a).contains("b.txt"), "{}", sent(&a));
 }
 
+/// Files dropped on the composer and files or pictures pasted into it are attached; copied text is still inserted.
+#[gpui_kit::test]
+fn dropped_and_pasted_files_are_attached(cx: &mut TestAppContext) {
+    use gpui_kit::{ClipboardEntry, ClipboardItem, ExternalPaths, FileDropEvent, Image, ImageFormat};
+    let mut a = agent_rig(cx, &[("a.txt", b"a\n"), ("b.txt", b"b\n")], true);
+    let (one, two) = (a.rig.project().join("a.txt"), a.rig.project().join("b.txt"));
+    let at = a.cx().debug_bounds("agent-composer").unwrap().center();
+    a.cx().simulate_event(FileDropEvent::Entered { position: at, paths: ExternalPaths(vec![one.clone()].into()) });
+    a.cx().simulate_event(FileDropEvent::Submit { position: at });
+    a.cx().run_until_parked();
+    assert_eq!(a.read(|p, _| p.files.clone()), [one.clone()]);
+
+    let paste = |a: &mut AgentRig, item: ClipboardItem| {
+        a.cx().update(|_, cx| cx.write_to_clipboard(item));
+        a.cx().dispatch_action(gpui_kit::component::input::Paste);
+        a.cx().run_until_parked();
+    };
+    let paths = ExternalPaths(vec![two.clone()].into());
+    paste(&mut a, ClipboardItem { entries: vec![ClipboardEntry::ExternalPaths(paths)] });
+    assert_eq!(a.read(|p, _| p.files.clone()), [one, two]);
+    paste(&mut a, ClipboardItem::new_image(&Image::from_bytes(ImageFormat::Png, vec![1, 2, 3])));
+    assert_eq!(a.read(|p, _| p.images.iter().map(|i| i.mime_type.clone()).collect::<Vec<_>>()), ["image/png"]);
+    assert_eq!(a.composer_text(), "");
+    paste(&mut a, ClipboardItem::new_string("plain".into()));
+    assert_eq!(a.composer_text(), "plain");
+}
+
+/// A changed file dragged out of the Commit tool window onto the composer is attached.
+#[gpui_kit::test]
+fn a_changed_file_dragged_from_the_commit_window_is_attached(cx: &mut TestAppContext) {
+    use gpui_kit::{Modifiers, MouseButton, point};
+    let mut a = agent_rig(cx, &[("README.md", b"# demo\n")], true);
+    let file = a.rig.project().join("README.md");
+    std::fs::write(&file, "# demo\n\nMore notes.\n").unwrap();
+    let ws = a.rig.ws.clone();
+    let git = ws.read_with(a.cx(), |w, cx| w.git_bar().read(cx).git().clone());
+    a.cx().update(|_, cx| git.update(cx, |g, cx| g.refresh(cx)));
+    until(a.cx(), "the change", |cx| git.read_with(cx, |g, _| g.busy.is_none() && !g.changes.is_empty()));
+    a.cx().update(|window, cx| ws.update(cx, |w, cx| w.open_tool(ToolId::Commit, window, cx)));
+    rig::refresh(a.cx());
+
+    let from = a.cx().debug_bounds("commit-file-README.md").unwrap().center();
+    let to = a.cx().debug_bounds("agent-composer").unwrap().center();
+    a.cx().simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+    for step in 1..=4 {
+        let part = step as f32 / 4.;
+        let at = point(from.x + (to.x - from.x) * part, from.y + (to.y - from.y) * part);
+        a.cx().simulate_mouse_move(at, MouseButton::Left, Modifiers::none());
+    }
+    a.cx().simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+    a.cx().run_until_parked();
+    assert_eq!(a.read(|p, _| p.files.clone()), [file]);
+}

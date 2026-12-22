@@ -6,7 +6,7 @@
 
 mod branchmenu;
 pub(crate) mod checks;
-mod commit;
+pub(crate) mod commit;
 pub mod commitmsg;
 mod graph;
 mod history;
