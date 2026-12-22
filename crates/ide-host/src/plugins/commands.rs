@@ -531,7 +531,7 @@ pub async fn plugin_debug_attach_target(
 }
 
 /// Bounded slice of a log file tailed for a plugin run console tab.
-#[derive(Clone, Debug, Default, serde::Serialize, specta::Type)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginLogTailChunk {
     pub content: String,

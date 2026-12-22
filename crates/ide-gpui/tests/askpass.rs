@@ -109,7 +109,7 @@ fn credential_prompts_are_answered_in_the_window(cx: &mut gpui_kit::TestAppConte
     let at = rig.cx.debug_bounds("git-password-forget-0").expect("the saved passphrase").center();
     let delta = gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-5000.)));
     let position = point(at.x, rig.cx.update(|window, _| window.viewport_size().height / 2.));
-    rig.cx.simulate_event(gpui_kit::ScrollWheelEvent { position, delta, ..Default::default() });
+    rig.cx.simulate_event(gpui_kit::ScrollEvent { position, delta, ..Default::default() });
     click(&mut rig.cx, "git-password-forget-0");
     assert!(!shown(&mut rig.cx, "git-password-forget-0"));
     assert!(ide_ssh::git_creds::get().unwrap().list().is_empty());

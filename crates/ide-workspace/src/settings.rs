@@ -2129,7 +2129,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn agent_idle_release_minutes_is_user_only_persists_and_falls_back_on_invalid() {
         let tmp = tempfile::tempdir().unwrap();
         let config = tmp.path().join("config");

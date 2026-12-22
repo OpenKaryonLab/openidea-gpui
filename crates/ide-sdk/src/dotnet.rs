@@ -2,7 +2,7 @@
 
 use crate::exec::query_in;
 use crate::{Sdk, discover::dotnet_sdks};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use specta::Type;
 use std::collections::BTreeMap;
@@ -15,7 +15,7 @@ use std::time::Duration;
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The `global.json` `dotnet` reads for the project: the nearest one at or above its folder.
-#[derive(Clone, Debug, PartialEq, Serialize, Type)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct GlobalJson {
     pub path: ide_core::IpcPath,
@@ -29,7 +29,7 @@ pub struct GlobalJson {
     pub roll_forward: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Type)]
+#[derive(Clone, Debug, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct DotnetStatus {
     /// `dotnet` is on the project's search path.
@@ -232,7 +232,7 @@ pub fn user_secrets_id(project: &Path, init: bool) -> Result<Option<String>, Str
 }
 
 /// Why `dotnet ef` cannot run in a folder.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Type)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub enum EfProblem {
     /// The tool manifest names it, but it was never restored (`dotnet tool restore`).

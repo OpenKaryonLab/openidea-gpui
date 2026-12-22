@@ -491,36 +491,37 @@ impl Render for BuildPanel {
                 .tooltip(theme::tooltip(tip.to_owned()))
                 .child(icons::icon(icon, metrics::ICON, cx))
         };
-        let header = div()
-            .flex_none()
-            .h(px(28.))
-            .px_2()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .child(button("build-run", "rerun", "Rebuild Last", !running, cx).when(!running, |d| {
-                d.on_click(cx.listener(move |this, _, _, cx| this.begin(last.clone(), None, cx)))
-            }))
-            .child(
-                button("build-stop", "stop", "Stop Build", running, cx)
-                    .when(running, |d| d.on_click(cx.listener(|this, _, _, cx| this.stop(cx)))),
-            )
-            .child(
-                button("build-warnings", "warning", "Show Warnings", true, cx)
-                    .when(self.show_warnings, |d| d.bg(p.selected))
-                    .on_click(cx.listener(|this, _, _, cx| this.set_show_warnings(!this.show_warnings, cx))),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .text_color(p.fg_muted)
-                    .child(self.status.clone().unwrap_or_default()),
-            );
+        let header =
+            div()
+                .flex_none()
+                .h(px(28.))
+                .px_2()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .child(button("build-run", "rerun", "Rebuild Last", !running, cx).when(!running, |d| {
+                    d.on_click(cx.listener(move |this, _, _, cx| this.begin(last.clone(), None, cx)))
+                }))
+                .child(
+                    button("build-stop", "stop", "Stop Build", running, cx)
+                        .when(running, |d| d.on_click(cx.listener(|this, _, _, cx| this.stop(cx)))),
+                )
+                .child(
+                    button("build-warnings", "warning", "Show Warnings", true, cx)
+                        .when(self.show_warnings, |d| d.bg(p.selected))
+                        .on_click(cx.listener(|this, _, _, cx| this.set_show_warnings(!this.show_warnings, cx))),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_color(p.fg_muted)
+                        .child(self.status.clone().unwrap_or_default()),
+                );
         let list = uniform_list(
             "build-rows",
             self.rows.len(),

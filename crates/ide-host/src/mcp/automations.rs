@@ -593,6 +593,7 @@ Never modifies OS login-service settings (`autoStartService`) or global approval
                 text: prompt_text,
                 files: existing.as_ref().map(|e| e.prompt.files.clone()).unwrap_or_default(),
                 images: existing.as_ref().map(|e| e.prompt.images.clone()).unwrap_or_default(),
+                editor: None,
             };
             let input = SaveAutomationInput {
                 id,

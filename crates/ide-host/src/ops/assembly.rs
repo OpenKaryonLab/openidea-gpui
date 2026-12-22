@@ -13,7 +13,7 @@ use ide_command::command;
 use ide_core::cli_process::{CliTool, Decoding};
 use ide_core::{CancellationToken, IdeError, IdeResult, IpcPath, RequestId};
 use parking_lot::Mutex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::collections::HashMap;
 use std::io::Read;
@@ -27,7 +27,7 @@ pub const TOOL: &str = "ilspycmd";
 /// A large framework assembly decompiles a big type in seconds; this only stops a hung run.
 const TIMEOUT: Duration = Duration::from_secs(120);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Type)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub enum TypeKind {
     Class,
@@ -38,7 +38,7 @@ pub enum TypeKind {
 }
 
 /// A type an assembly defines, or forwards to another assembly.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Type)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct AssemblyType {
     /// Metadata name: namespace, `` `arity `` for generics, `+` before a nested type's name
@@ -50,7 +50,7 @@ pub struct AssemblyType {
     pub forwarded_to: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Type)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub enum MemberKind {
     Field,
@@ -60,7 +60,7 @@ pub enum MemberKind {
     Event,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Type)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct AssemblyMember {
     /// The metadata name; constructors are `.ctor` / `.cctor`.
@@ -69,7 +69,7 @@ pub struct AssemblyMember {
 }
 
 /// A decompiled file and the line (0-based) of the type or member asked for.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Type)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct DecompiledType {
     pub path: IpcPath,

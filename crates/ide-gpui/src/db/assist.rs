@@ -50,8 +50,10 @@ impl Console {
     pub(super) fn update_hints(&mut self, cx: &mut Context<Self>) {
         let text = self.editor.read(cx).value();
         let columns = assist::insert_columns(&text, self.source.driver, self.model.as_ref());
-        let hints =
-            columns.into_iter().map(|(offset, name)| InlayHint { offset, label: format!("{name}: ").into() }).collect();
+        let hints = columns
+            .into_iter()
+            .map(|(offset, name)| InlayHint { offset, label: format!("{name}: ").into(), color: None })
+            .collect();
         self.editor.update(cx, |e, cx| e.set_inlay_hints(hints, cx));
     }
 

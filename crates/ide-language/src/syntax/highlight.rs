@@ -673,11 +673,6 @@ mod tests {
         }
     }
 
-    fn sorted_non_overlapping(lang: &str, text: &str) -> bool {
-        let h = crate::Syntax::new().highlights(&ide_core::LanguageId::new(lang), text).unwrap();
-        h.data.chunks(3).zip(h.data.chunks(3).skip(1)).all(|(a, b)| a[0] < a[1] && a[1] <= b[0])
-    }
-
     #[test]
     fn unity_yaml_highlights_signed_anchors_after_non_ascii_text() {
         let src = "  m_Name: 𐐀\r\n--- !u!114 &-987654321 stripped\r\n  ref: {fileID: -34}\n";

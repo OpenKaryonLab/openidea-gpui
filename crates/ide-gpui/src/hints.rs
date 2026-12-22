@@ -1382,7 +1382,9 @@ mod tests {
         };
         assert_eq!((kind(true), kind(false)), ("comment.inactive", "comment"));
         // Without the dimming they give no token at all.
-        assert!(delta_tokens(&[0, 0, 1, 0, 0], &without_comments(&types), &[], true, lines("x")).is_empty());
+        assert!(
+            delta_tokens(&[0, 0, 1, 0, 0], &without_comments(&types), &[], &FileKind::default(), lines("x")).is_empty()
+        );
     }
 
     #[test]

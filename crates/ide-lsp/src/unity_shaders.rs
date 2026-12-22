@@ -41,6 +41,7 @@ fn completion_item(doc: &shader_languages::SymbolDoc, range: Range) -> Completio
         commit_characters: Vec::new(),
         command: None,
         data: None,
+        distance: None,
         server: BUILTIN_SERVER,
     }
 }

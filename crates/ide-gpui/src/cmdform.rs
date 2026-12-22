@@ -188,11 +188,10 @@ async fn answer(
                 .collect();
             let (reply, rx) = Reply::new();
             // A file that need not exist yet is typed, from the project's root.
-            choose(field, items, existence & NEW != 0, window, cx, move |picked| {
-                reply.send(match picked {
-                    Picked::Item(i) => ide_lsp::path_to_uri_string(&files[i]),
-                    Picked::Text(typed) => uri(&root, &typed),
-                });
+            choose(field, items, existence & NEW != 0, window, cx, move |picked| match picked {
+                Picked::Item(i) => reply.send(ide_lsp::path_to_uri_string(&files[i])),
+                Picked::Text(typed) => reply.send(uri(&root, &typed)),
+                Picked::Many(_) => {}
             })?;
             Ok(rx.await.ok())
         }

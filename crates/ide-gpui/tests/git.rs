@@ -2710,8 +2710,7 @@ fn conflicts_of_java_imports_resolve_to_both_sides_when_asked(cx: &mut TestAppCo
     write("import a.A;\nimport a.Side;\n");
     git_cli(&dir, &["checkout", "-q", &base]);
     write("import a.A;\nimport a.Main;\n");
-    let merged = Command::new("git").args(["merge", "side"]).current_dir(&dir).output().unwrap();
-    assert!(!merged.status.success());
+    git_conflict(&dir, &["merge", "side"]);
     refresh(&mut rig, &git);
     wait(&mut rig, &git, "the conflict", |g| !ide_gpui::git::ConflictsDialog::conflicted(g).is_empty());
     let dialog = rig.ws.read_with(&rig.cx, |w, _| w.conflicts().clone());

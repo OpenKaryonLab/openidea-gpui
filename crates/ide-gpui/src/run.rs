@@ -4598,7 +4598,7 @@ impl ConfigForm {
                 // `dotnet run` builds by itself; the debugger starts what this step built.
                 if kind == "dotnet" {
                     self.adapter.update(cx, |s, cx| {
-                        s.set_items(adapter_items("netcoredbg"), window, cx);
+                        s.set_items(adapter_items("netcoredbg", &languages), window, cx);
                         s.set_selected_value(&"netcoredbg".to_owned(), window, cx)
                     });
                     if self.before_launch.is_empty() {

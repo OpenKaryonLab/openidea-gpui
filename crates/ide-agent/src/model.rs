@@ -2009,7 +2009,7 @@ pub struct McpProbeResult {
 /// Payload for creating a custom ACP agent, or an instance of built-in `base` (which
 /// launches as its base does when `command` is empty); the id becomes the
 /// `<config>/agents/<id>.toml` file name.
-#[derive(Clone, Debug, Deserialize, Type)]
+#[derive(Clone, Debug, Deserialize, Serialize, Type)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CustomAgentInput {
     pub id: String,
