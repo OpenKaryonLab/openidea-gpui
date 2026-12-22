@@ -353,10 +353,20 @@ fn the_task_list_filters_groups_and_changes_tasks(cx: &mut TestAppContext) {
     assert!(listed(&mut a, &first));
 
     // Rename from the menu.
+    let automatic = title(&a, &first).unwrap();
     rig::right_click(a.cx(), &format!("agent-task-{first}"));
     click(a.cx(), "agent-task-menu-1");
     a.answer(Some("Renamed task"), "Rename");
     a.wait("the new title", |p| p.task(&first).is_some_and(|t| t.title == "Renamed task"));
+    // A blank name brings the automatic title back.
+    rig::right_click(a.cx(), &format!("agent-task-{first}"));
+    click(a.cx(), "agent-task-menu-1");
+    a.answer(Some(" "), "Rename");
+    a.wait("the automatic title", |p| p.task(&first).is_some_and(|t| t.title == automatic));
+    rig::right_click(a.cx(), &format!("agent-task-{first}"));
+    click(a.cx(), "agent-task-menu-1");
+    a.answer(Some("Renamed task"), "Rename");
+    a.wait("the name again", |p| p.task(&first).is_some_and(|t| t.title == "Renamed task"));
 
     // Fork: a new task with the conversation, shown.
     rig::right_click(a.cx(), &format!("agent-task-{first}"));

@@ -943,6 +943,7 @@
   "Name of the list": "Имя списка",
   "Name of the new branch; it is checked out.": "Имя новой ветки; она станет текущей.",
   "Name this layout. An existing context with this name will be updated.": "Введите имя контекста. Если такое имя уже есть, контекст обновится.",
+  "Name. Empty: the automatic title.": "Название. Пусто — автоматический заголовок.",
   "Name:": "Имя:",
   "Navigate": "Навигация",
   "Navigation Bar": "Панель навигации",

@@ -113,14 +113,11 @@ impl AgentPanel {
         let (panel, id) = (cx.entity(), task.to_owned());
         let prompt = Prompt {
             title: "Rename Agent Task".into(),
-            body: "Name".into(),
+            body: "Name. Empty: the automatic title.".into(),
             input: Some(title),
             choices: vec![
                 Choice::new("Rename", move |value, _, cx| {
                     let title = value.unwrap_or_default().trim().to_owned();
-                    if title.is_empty() {
-                        return;
-                    }
                     panel.update(cx, |this, cx| {
                         let call = this
                             .backend
