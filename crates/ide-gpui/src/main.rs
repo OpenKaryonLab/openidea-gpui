@@ -33,6 +33,12 @@ fn main() {
         }
         return;
     }
+    if let [_, flag] = raw.as_slice()
+        && matches!(flag.as_str(), "--version" | "-V")
+    {
+        println!("{}", ide_gpui::commands::version());
+        return;
+    }
     if let Ok(exe) = std::env::current_exe() {
         ide_gpui::android::apk::register(exe);
     }
