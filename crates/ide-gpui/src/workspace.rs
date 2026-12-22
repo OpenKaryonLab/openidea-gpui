@@ -1067,6 +1067,9 @@ impl Workspace {
                         cx.defer(move |cx| git.update(cx, |g, cx| g.stage_lines(path, start, lines, cx)));
                     }
                     AreaEvent::Created(path) => this.git_created(vec![path.clone()], true, window, cx),
+                    AreaEvent::RenameAgentTask(task) => {
+                        this.agent_panel().update(cx, |a, cx| a.rename(task, window, cx));
+                    }
                     AreaEvent::Changed => this.schedule_session_save(cx),
                     AreaEvent::UndoFileMove(_) => {}
                 }

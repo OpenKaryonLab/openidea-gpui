@@ -353,10 +353,16 @@ fn the_task_list_filters_groups_and_changes_tasks(cx: &mut TestAppContext) {
     assert!(listed(&mut a, &first));
 
     // Rename from the menu.
+    let automatic = title(&a, &first).unwrap();
     rig::right_click(a.cx(), &format!("agent-task-{first}"));
     click(a.cx(), "agent-task-menu-1");
     a.answer(Some("Renamed task"), "Rename");
     a.wait("the new title", |p| p.task(&first).is_some_and(|t| t.title == "Renamed task"));
+    // Without a name it is called what it was before.
+    rig::right_click(a.cx(), &format!("agent-task-{first}"));
+    click(a.cx(), "agent-task-menu-1");
+    a.answer(Some(" "), "Rename");
+    a.wait("the automatic title", |p| p.task(&first).is_some_and(|t| t.title == automatic));
 
     // Fork: a new task with the conversation, shown.
     rig::right_click(a.cx(), &format!("agent-task-{first}"));
@@ -1509,6 +1515,12 @@ fn a_task_opens_in_an_editor_tab_in_step_with_the_agent_window(cx: &mut TestAppC
     });
     rig::refresh(a.cx());
     assert!(rig::shown(a.cx(), &format!("extra-tab-{key}")));
+
+    // The tab's own menu renames the task.
+    rig::right_click(a.cx(), &format!("extra-tab-{key}"));
+    click(a.cx(), "extra-tab-menu-1");
+    a.answer(Some("Named in the tab"), "Rename");
+    a.wait("the new title", |p| p.task(&task).is_some_and(|t| t.title == "Named in the tab"));
 
     // A message sent from the tab streams in both places, and the dot shows the running turn.
     let release = hold_turn(&a);

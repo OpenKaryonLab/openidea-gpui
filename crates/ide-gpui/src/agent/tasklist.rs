@@ -116,9 +116,7 @@ impl AgentPanel {
             choices: vec![
                 Choice::new("Rename", move |value, _, cx| {
                     let title = value.unwrap_or_default().trim().to_owned();
-                    if title.is_empty() {
-                        return;
-                    }
+                    // Without a name the task goes back to its automatic title.
                     panel.update(cx, |this, cx| {
                         let call = this
                             .backend
