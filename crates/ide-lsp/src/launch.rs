@@ -102,7 +102,10 @@ impl Launcher for ProcessLauncher {
         let binary = match &config.pinned {
             // A plugin's server: the approved program, unchanged since.
             Some(pin) => Some(pin.verify().map_err(LaunchError::Failed)?.to_path_buf()),
-            None => find_live_command(&config.command, &search, root, cancel),
+            // mise can delegate to rustup, which tries the same shim again.
+            None => find_live_command(&config.command, &search, root, cancel).or_else(|| {
+                (config.command == "rust-analyzer").then(|| installed_rustup_tool(&config.command)).flatten()
+            }),
         };
         let mut env: Vec<(String, String)> = vec![("PATH".into(), search.to_string_lossy().into_owned())];
         env.extend(config.env.iter().filter(|(k, _)| *k != "PATH").map(|(k, v)| (k.clone(), v.clone())));
@@ -150,8 +153,15 @@ pub(crate) fn server_search_path(config: &LanguageServerConfig, root: &Path) -> 
 }
 
 /// What a version manager's shim says when the active version has no such tool.
-const DEAD_SHIM_MESSAGES: &[&str] =
-    &["no version is set for", "no preset version", "command not found", "exists in these", "is not installed"];
+const DEAD_SHIM_MESSAGES: &[&str] = &[
+    "no version is set for",
+    "no preset version",
+    "command not found",
+    "exists in these",
+    "is not installed",
+    "shim fallback recursion detected",
+    "infinite recursion detected",
+];
 
 /// The program `command` names on `search`. A dead version-manager shim must not hide a real
 /// binary (such as an IDE-managed install) in a later folder.
@@ -244,19 +254,16 @@ fn resolve_rustup_proxy(command: &str, binary: PathBuf, root: &Path) -> Option<P
     if proxy_works(&binary, root) {
         return Some(binary);
     }
+    installed_rustup_tool(command)
+}
+
+fn installed_rustup_tool(command: &str) -> Option<PathBuf> {
     let mut candidates = rustup_home().map(|h| toolchain_binaries(&h.join("toolchains"), command)).unwrap_or_default();
     // Prefer stable-looking toolchains, then the most recently installed.
     candidates.sort_by_key(|(mtime, p)| (!p.to_string_lossy().contains("nightly"), *mtime));
-    match candidates.pop() {
-        Some((_, path)) => {
-            tracing::info!("using {} instead of the rustup proxy", path.display());
-            Some(path)
-        }
-        None => {
-            tracing::info!("{} is a rustup proxy without the component", binary.display());
-            None
-        }
-    }
+    let (_, path) = candidates.pop()?;
+    tracing::info!("using {} instead of the unavailable {command} proxy", path.display());
+    Some(path)
 }
 
 /// Whether the proxy runs for the toolchain active in `root`. A probe that hangs or can't
@@ -362,7 +369,12 @@ mod tests {
         let search = OsString::from("/usr/bin:/bin");
         let dead = script("ruby-lsp", "echo 'mise ERROR No version is set for shim: ruby-lsp' >&2; exit 1");
         assert_eq!(reject_dead_shim(dead, &search, tmp.path()), None);
-        let works = script("good", "echo 1.0");
+        let recursive =
+            script("rust-analyzer", "echo 'mise ERROR shim fallback recursion detected for rust-analyzer' >&2; exit 1");
+        assert_eq!(reject_dead_shim(recursive, &search, tmp.path()), None);
+        let recursive = script("rust-analyzer", "echo 'error: infinite recursion detected' >&2; exit 1");
+        assert_eq!(reject_dead_shim(recursive, &search, tmp.path()), None);
+        let works = script("rust-analyzer", "echo 1.0");
         assert_eq!(reject_dead_shim(works.clone(), &search, tmp.path()), Some(works));
         // A tool with no `--version` that fails for its own reasons still starts.
         let odd = script("odd", "echo 'usage: odd' >&2; exit 2");
