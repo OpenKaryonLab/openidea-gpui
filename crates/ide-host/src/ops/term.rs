@@ -41,25 +41,22 @@ pub async fn term_spawn(
     let (shell, args) = ide_terminal::resolve_shell(options.shell.as_deref(), &options.args);
     options.shell = Some(shell.clone());
     options.args = args;
-    // Python › "Activate virtualenv": typed into the same shell the PTY starts.
+    // Python › "Activate virtualenv", for the same shell the PTY starts.
     let activation = host
         .project(window)
         .ok()
         .filter(|p| p.is_trusted())
         .and_then(|p| ide_sdk::apply::terminal_activation(&p.root, &p.settings.effective(), &shell));
     let key = host.owner_window(window).to_owned();
-    let info = host.terminals.spawn(
+    let info = host.terminals.spawn_shell(
         options,
+        activation.as_deref(),
         key,
         host.window_sink(window),
         Box::new(move |chunk| {
             let _ = on_output.send(chunk);
         }),
-        None,
     )?;
-    if let Some(line) = activation {
-        let _ = host.terminals.write(info.id, &format!(" {line}\r"));
-    }
     Ok(info)
 }
 
