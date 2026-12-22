@@ -1939,7 +1939,7 @@ impl Workspace {
                         let set = cx
                             .update(|_, cx| {
                                 backend.call(cx, move |host, w| async move {
-                                    ops::ssh::ssh_set_secret(&host, &w, key, Some(secret), save);
+                                    ops::ssh::ssh_set_secret(&host, &w, key, Some(secret), save).await;
                                     Ok(())
                                 })
                             })
@@ -2169,7 +2169,7 @@ impl Workspace {
         cx.subscribe_in(&view, window, |this, view, event: &crate::deploy::ConfigEvent, window, cx| {
             use crate::deploy::ConfigEvent as E;
             let result = match event {
-                E::Add(form) => this.add_deployment_server(form),
+                E::Add(form) => this.add_deployment_server(form, cx),
                 E::Remove(id) => this.change_deployment(|d| {
                     d.servers.retain(|s| &s.id != id);
                     if &d.default_server == id {
@@ -2225,7 +2225,7 @@ impl Workspace {
     }
 
     /// Adds the SSH configuration and the SFTP server of the form; the first server becomes the default.
-    fn add_deployment_server(&mut self, form: &crate::deploy::ServerForm) -> ide_core::IdeResult<()> {
+    fn add_deployment_server(&mut self, form: &crate::deploy::ServerForm, cx: &App) -> ide_core::IdeResult<()> {
         let mut configs = self.backend.host.global_settings.effective().ssh.configs;
         let ssh_ids: Vec<String> = configs.iter().map(|c| c.id.clone()).collect();
         let server_ids: Vec<String> = self.deployment_settings().servers.iter().map(|s| s.id.clone()).collect();
@@ -2240,7 +2240,12 @@ impl Workspace {
             serde_json::to_string(&configs).map_err(|e| ide_core::IdeError::internal(e.to_string()))?,
         )?;
         if !form.password.is_empty() {
-            ops::ssh::ssh_set_secret(&host, &w, ssh.id.clone(), Some(form.password.clone()), form.save_password);
+            let (id, password, save) = (ssh.id.clone(), form.password.clone(), form.save_password);
+            let set = self.backend.call(cx, move |host, w| async move {
+                ops::ssh::ssh_set_secret(&host, &w, id, Some(password), save).await;
+                Ok(())
+            });
+            set.detach();
         }
         self.change_deployment(move |d| {
             if d.default_server.is_empty() {

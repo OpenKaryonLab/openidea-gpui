@@ -187,7 +187,8 @@ fn upload_sync_and_a_wrong_password_against_a_real_sftp_server(cx: &mut TestAppC
     let ssh = rig.ws.read_with(&rig.cx, |w, _| w.deployment_settings().servers[0].ssh_config.clone());
     let host = rig.ws.read_with(&rig.cx, |w, _| w.backend().host.clone());
     ide_host::ops::ssh::ssh_disconnect(&host, ssh.clone());
-    ide_host::ops::ssh::ssh_set_secret(&host, "main", ssh, Some("wrong".into()), false);
+    let set = ide_host::ops::ssh::ssh_set_secret(&host, "main", ssh, Some("wrong".into()), false);
+    tokio::runtime::Runtime::new().unwrap().block_on(set);
     std::fs::write(rig.project().join("new.txt"), "new\n").unwrap();
     open(&mut rig, "new.txt");
     rig.cx.dispatch_action(ide_gpui::deploy::UploadToDefaultServer);
