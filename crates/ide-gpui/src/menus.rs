@@ -184,7 +184,13 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
             ToggleCase,
             StartNewLine,
             PasteFromHistory,
-            CopyReference
+            CopyReference,
+            CopyPathWithLineNumber,
+            CopyAbsolutePathWithLineNumber,
+            TextStart,
+            TextEnd,
+            TextStartWithSelection,
+            TextEndWithSelection
         );
         let rust = ws.active_editor(cx).is_some_and(|v| {
             let v = v.read(cx);
@@ -207,6 +213,20 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
             }
         });
     }
+    let markup = ws.active_editor(cx).is_some_and(|v| {
+        let v = v.read(cx);
+        crate::entities::supported(&v.language) && !v.read_only
+    });
+    on!(markup, EscapeEntities, |this, window, cx| this.forward_to_editor(&EscapeEntities, window, cx));
+    macro_rules! tabs {
+        ($($action:ident $at:expr),*) => {$(
+            on!(true, crate::workspace::$action, |this, _, cx| this.editors().update(cx, |a, cx| a.go_to_tab($at, cx)));
+        )*};
+    }
+    tabs!(
+        GoToTab1 Some(0), GoToTab2 Some(1), GoToTab3 Some(2), GoToTab4 Some(3), GoToTab5 Some(4), GoToTab6 Some(5),
+        GoToTab7 Some(6), GoToTab8 Some(7), GoToTab9 Some(8), GoToLastTab None
+    );
     let project = ws.project().map(|p| p.trusted);
     let (run, configured, running) = ws.run_state(cx);
     let in_repo = ws.in_repo(cx);
@@ -764,6 +784,7 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
     on!(editing, crate::viewopts::ToggleWhitespaces, |this, window, cx| this.toggle_whitespaces(window, cx));
     on!(in_repo, crate::viewopts::ToggleInlineBlame, |this, _, cx| this.toggle_inline_blame(cx));
     on!(project.is_some(), crate::viewopts::ToggleCodeVision, |this, _, cx| this.toggle_code_vision(cx));
+    on!(project.is_some(), crate::viewopts::ToggleInlayHints, |this, _, cx| this.toggle_inlay_hints(cx));
     on!(true, crate::modes::ToggleDistractionFreeMode, |this, window, cx| {
         this.toggle_view_mode(crate::modes::Mode::DistractionFree, window, cx)
     });
@@ -776,6 +797,9 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
     on!(true, crate::wintabs::MergeAllWindows, |_this, window, _cx| window.merge_all_windows());
     on!(true, crate::wintabs::MoveTabToNewWindow, |_this, window, _cx| window.move_tab_to_new_window());
     on!(true, crate::wintabs::ShowAllTabs, |_this, window, _cx| window.toggle_window_tab_overview());
+    on!(ws.active_editor(cx).is_some(), crate::inspect::ConfigureCurrentFile, |this, window, cx| {
+        crate::inspect::configure_current_file(this, window, cx)
+    });
     on!(true, crate::vim::ToggleVim, |this, _, cx| this.toggle_vim(cx));
     on!(true, crate::vim::ReloadRc, |this, _, cx| this.reload_vimrc(cx));
     on!(true, crate::tbdialog::CustomizeMainToolbar, |this, window, cx| this.customize_main_toolbar(window, cx));
@@ -850,6 +874,7 @@ fn tools() -> Vec<MenuItem> {
         MenuItem::action("Soft-Wrap", crate::viewopts::ToggleSoftWrap).checked(crate::viewopts::checks()[0]),
         MenuItem::action("Show Whitespaces", crate::viewopts::ToggleWhitespaces).checked(crate::viewopts::checks()[1]),
         MenuItem::action("Code Vision", crate::viewopts::ToggleCodeVision).checked(crate::viewopts::checks()[3]),
+        MenuItem::action("Toggle Inlay Hints Globally", crate::viewopts::ToggleInlayHints),
         MenuItem::action("Rainbow Brackets", crate::rainbow::ToggleRainbowBrackets)
             .checked(crate::rainbow::look().brackets),
         MenuItem::action("Rainbow Indent Guides", crate::rainbow::ToggleRainbowIndentGuides)
@@ -1079,6 +1104,8 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action("Cut", Cut),
                 MenuItem::action("Copy", Copy),
                 MenuItem::action("Copy Reference", CopyReference),
+                MenuItem::action("Copy Path with Line Number", CopyPathWithLineNumber),
+                MenuItem::action("Copy Absolute Path with Line Number", CopyAbsolutePathWithLineNumber),
                 MenuItem::action("Paste", Paste),
                 MenuItem::action("Paste from History\u{2026}", PasteFromHistory),
                 MenuItem::action("Paste JSON as Structs", crate::jsonstructs::PasteJsonAsStructs),
@@ -1087,6 +1114,17 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action("Join Lines", JoinLines),
                 MenuItem::action("Toggle Case", ToggleCase),
                 MenuItem::action("Start New Line", StartNewLine),
+                MenuItem::action("Encode XML/HTML Special Characters", EscapeEntities),
+                MenuItem::Submenu(Menu {
+                    name: "Move Caret".into(),
+                    disabled: false,
+                    items: vec![
+                        MenuItem::action("Move Caret to Text Start", TextStart),
+                        MenuItem::action("Move Caret to Text End", TextEnd),
+                        MenuItem::action("Move Caret to Text Start with Selection", TextStartWithSelection),
+                        MenuItem::action("Move Caret to Text End with Selection", TextEndWithSelection),
+                    ],
+                }),
                 MenuItem::separator(),
                 MenuItem::action("Find\u{2026}", FindInFile),
                 MenuItem::action("Replace\u{2026}", ReplaceInFile),
@@ -1125,6 +1163,22 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::separator(),
                 MenuItem::action("Next Tab", NextTab),
                 MenuItem::action("Previous Tab", PrevTab),
+                MenuItem::Submenu(Menu {
+                    name: "Select Tab".into(),
+                    disabled: false,
+                    items: vec![
+                        MenuItem::action("Select Tab 1", crate::workspace::GoToTab1),
+                        MenuItem::action("Select Tab 2", crate::workspace::GoToTab2),
+                        MenuItem::action("Select Tab 3", crate::workspace::GoToTab3),
+                        MenuItem::action("Select Tab 4", crate::workspace::GoToTab4),
+                        MenuItem::action("Select Tab 5", crate::workspace::GoToTab5),
+                        MenuItem::action("Select Tab 6", crate::workspace::GoToTab6),
+                        MenuItem::action("Select Tab 7", crate::workspace::GoToTab7),
+                        MenuItem::action("Select Tab 8", crate::workspace::GoToTab8),
+                        MenuItem::action("Select Tab 9", crate::workspace::GoToTab9),
+                        MenuItem::action("Select Last Tab", crate::workspace::GoToLastTab),
+                    ],
+                }),
             ],
         ),
         menu(
@@ -1184,6 +1238,7 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action("Data Flow to Here\u{2026}", crate::structural::DataFlowTo),
                 MenuItem::action("Data Flow from Here\u{2026}", crate::structural::DataFlowFrom),
                 MenuItem::action("Inspect Current File", crate::inspect::InspectCurrentFile),
+                MenuItem::action("Configure Current File Analysis\u{2026}", crate::inspect::ConfigureCurrentFile),
                 MenuItem::action("Run Inspection by Name\u{2026}", crate::inspect::RunInspectionByName),
                 MenuItem::action("Rust External Linter\u{2026}", RustExternalLinter),
                 MenuItem::action("Install Dependencies", crate::installdeps::InstallDependencies),

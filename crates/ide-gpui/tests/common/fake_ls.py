@@ -119,6 +119,7 @@ def handle(req):
         reply(req, {"capabilities": {
             "textDocumentSync": {"openClose": True, "change": 1, "save": True} if os.environ.get("FAKE_LS_SAVE") else 1,
             "inlayHintProvider": True,
+            "colorProvider": True,
             "codeLensProvider": {"resolveProvider": True},
             "completionProvider": {"resolveProvider": True, "triggerCharacters": ["."]},
             "semanticTokensProvider": {"legend": {"tokenTypes": os.environ.get("FAKE_LS_LEGEND", "keyword").split(","), "tokenModifiers": []}, "full": True},
@@ -127,6 +128,7 @@ def handle(req):
             "definitionProvider": True,
             "referencesProvider": True,
             "documentSymbolProvider": True,
+            "implementationProvider": True,
             "typeHierarchyProvider": True,
             "callHierarchyProvider": True,
             "documentHighlightProvider": True,
@@ -141,6 +143,9 @@ def handle(req):
             ]}}},
             "executeCommandProvider": {"commands": ["fake.apply"] + (["typescript.tsserverRequest"] if os.environ.get("FAKE_LS_TSSERVER") else [])},
         }})
+    elif method == "textDocument/documentColor":
+        reply(req, [{"range": r, "color": {"red": 1, "green": 0, "blue": 0, "alpha": 1}}
+                    for r in occurrences(params["textDocument"]["uri"], "tw_red")])
     elif method == "workspace/willRenameFiles":
         if not log or not os.path.isfile(log.name + ".ready"):
             send({"jsonrpc": "2.0", "id": req["id"], "error": {"code": -32603, "message": "Index unavailable"}})
@@ -374,6 +379,16 @@ def handle(req):
         reply(req, out)
     elif method == "callHierarchy/outgoingCalls":
         reply(req, [])
+    elif method == "textDocument/implementation":
+        # Only of `Shape`, so that the other tests keep their gutters.
+        uri = params["textDocument"]["uri"]
+        ls = lines_of(uri)
+        out = []
+        if re.match(r"class Shape\b", ls[params["position"]["line"]]):
+            for i, l in enumerate(ls):
+                if re.match(r"class \w+ < Shape\b", l):
+                    out.append({"uri": uri, "range": {"start": {"line": i, "character": 6}, "end": {"line": i, "character": 7}}})
+        reply(req, out)
     elif method == "typeHierarchy/subtypes":
         uri = params["item"]["uri"]
         name = params["item"]["name"]

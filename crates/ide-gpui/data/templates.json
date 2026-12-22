@@ -1801,6 +1801,16 @@
    ]
   },
   {
+   "abbrev": "soutc",
+   "description": "System.out::println",
+   "body": "System.out::println",
+   "id": "java.soutc",
+   "group": "Java",
+   "contexts": [
+    "java"
+   ]
+  },
+  {
    "abbrev": "souf",
    "description": "System.out.printf",
    "body": "System.out.printf(\"$END$\");",
@@ -1815,6 +1825,16 @@
    "description": "System.err.println",
    "body": "System.err.println($END$);",
    "id": "java.serr",
+   "group": "Java",
+   "contexts": [
+    "java"
+   ]
+  },
+  {
+   "abbrev": "serrc",
+   "description": "System.err::println",
+   "body": "System.err::println",
+   "id": "java.serrc",
    "group": "Java",
    "contexts": [
     "java"
@@ -1886,10 +1906,30 @@
    ]
   },
   {
+   "abbrev": "St",
+   "description": "String",
+   "body": "String $END$",
+   "id": "java.St",
+   "group": "Java",
+   "contexts": [
+    "java"
+   ]
+  },
+  {
    "abbrev": "psf",
    "description": "public static final",
    "body": "public static final $END$",
    "id": "java.psf",
+   "group": "Java",
+   "contexts": [
+    "java"
+   ]
+  },
+  {
+   "abbrev": "psfi",
+   "description": "public static final int",
+   "body": "public static final int $END$",
+   "id": "java.psfi",
    "group": "Java",
    "contexts": [
     "java"
@@ -1910,6 +1950,16 @@
    "description": "private static final",
    "body": "private static final $END$",
    "id": "java.prsf",
+   "group": "Java",
+   "contexts": [
+    "java"
+   ]
+  },
+  {
+   "abbrev": "else-if",
+   "description": "Add else-if branch",
+   "body": "else if ($CONDITION$) {\n\t$END$\n}",
+   "id": "java.else-if",
    "group": "Java",
    "contexts": [
     "java"
@@ -1982,6 +2032,36 @@
    ]
   },
   {
+   "abbrev": "psvma",
+   "description": "main(args) function",
+   "body": "fun main(args: Array<String>) {\n\t$END$\n}",
+   "id": "kt.psvma",
+   "group": "Kotlin",
+   "contexts": [
+    "kotlin"
+   ]
+  },
+  {
+   "abbrev": "maino",
+   "description": "main(args) function",
+   "body": "@JvmStatic\nfun main(args: Array<String>) {\n\t$END$\n}",
+   "id": "kt.maino",
+   "group": "Kotlin",
+   "contexts": [
+    "kotlin"
+   ]
+  },
+  {
+   "abbrev": "psvmo",
+   "description": "main(args) function",
+   "body": "@JvmStatic\nfun main(args: Array<String>) {\n\t$END$\n}",
+   "id": "kt.psvmo",
+   "group": "Kotlin",
+   "contexts": [
+    "kotlin"
+   ]
+  },
+  {
    "abbrev": "fun",
    "description": "Function",
    "body": "fun $NAME$($PARAMS$) {\n\t$END$\n}",
@@ -1992,10 +2072,169 @@
    ]
   },
   {
+   "abbrev": "void",
+   "description": "Function returning nothing",
+   "body": "fun $NAME$($PARAMS$) {\n\t$END$\n}",
+   "id": "kt.void",
+   "group": "Kotlin",
+   "contexts": [
+    "kotlin"
+   ]
+  },
+  {
+   "abbrev": "fun0",
+   "description": "Function with no parameters",
+   "body": "fun $NAME$(): $RETURN$ {\n\t$END$\n}",
+   "variables": [
+    {
+     "name": "NAME"
+    },
+    {
+     "name": "RETURN",
+     "defaultValue": "\"Unit\""
+    }
+   ],
+   "id": "kt.fun0",
+   "group": "Kotlin",
+   "contexts": [
+    "kotlin"
+   ]
+  },
+  {
    "abbrev": "fun1",
    "description": "Function with return type",
    "body": "fun $NAME$($PARAMS$): $RET$ {\n\t$END$\n}",
    "id": "kt.fun1",
+   "group": "Kotlin",
+   "contexts": [
+    "kotlin"
+   ]
+  },
+  {
+   "abbrev": "fun2",
+   "description": "Function with two parameters",
+   "body": "fun $NAME$($PARAM1$: $PARAM1TYPE$, $PARAM2$: $PARAM2TYPE$): $RETURN$ {\n\t$END$\n}",
+   "variables": [
+    {
+     "name": "NAME"
+    },
+    {
+     "name": "PARAM1",
+     "defaultValue": "\"x\""
+    },
+    {
+     "name": "PARAM1TYPE",
+     "defaultValue": "\"Any\""
+    },
+    {
+     "name": "PARAM2",
+     "defaultValue": "\"y\""
+    },
+    {
+     "name": "PARAM2TYPE",
+     "defaultValue": "\"Any\""
+    },
+    {
+     "name": "RETURN",
+     "defaultValue": "\"Unit\""
+    }
+   ],
+   "id": "kt.fun2",
+   "group": "Kotlin",
+   "contexts": [
+    "kotlin"
+   ]
+  },
+  {
+   "abbrev": "closure",
+   "description": "Closure (function without name)",
+   "body": "{ $PARAM$ -> $PARAM_COPY$ }",
+   "variables": [
+    {
+     "name": "PARAM",
+     "defaultValue": "\"x\""
+    },
+    {
+     "name": "PARAM_COPY",
+     "expression": "PARAM"
+    }
+   ],
+   "id": "kt.closure",
+   "group": "Kotlin",
+   "contexts": [
+    "kotlin"
+   ]
+  },
+  {
+   "abbrev": "exfun",
+   "description": "Extension function",
+   "body": "fun $RECEIVER$.$NAME$($PARAMS$): $RETURN$ {\n\t$END$\n}",
+   "variables": [
+    {
+     "name": "RECEIVER",
+     "defaultValue": "\"Any\""
+    },
+    {
+     "name": "NAME",
+     "defaultValue": "\"f\""
+    },
+    {
+     "name": "PARAMS"
+    },
+    {
+     "name": "RETURN",
+     "defaultValue": "\"Unit\""
+    }
+   ],
+   "id": "kt.exfun",
+   "group": "Kotlin",
+   "contexts": [
+    "kotlin"
+   ]
+  },
+  {
+   "abbrev": "exval",
+   "description": "Extension read-only property",
+   "body": "val $RECEIVER$.$NAME$: $TYPE$\n\tget() {\n\t\t$END$\n\t}",
+   "variables": [
+    {
+     "name": "RECEIVER",
+     "defaultValue": "\"Any\""
+    },
+    {
+     "name": "NAME",
+     "defaultValue": "\"v\""
+    },
+    {
+     "name": "TYPE",
+     "defaultValue": "\"Any\""
+    }
+   ],
+   "id": "kt.exval",
+   "group": "Kotlin",
+   "contexts": [
+    "kotlin"
+   ]
+  },
+  {
+   "abbrev": "exvar",
+   "description": "Extension read-write property",
+   "body": "var $RECEIVER$.$NAME$: $TYPE$\n\tget() {\n\t\t$END$\n\t}\n\tset(value) {\n\t\t\n\t}",
+   "variables": [
+    {
+     "name": "RECEIVER",
+     "defaultValue": "\"Any\""
+    },
+    {
+     "name": "NAME",
+     "defaultValue": "\"v\""
+    },
+    {
+     "name": "TYPE",
+     "defaultValue": "\"Any\""
+    }
+   ],
+   "id": "kt.exvar",
    "group": "Kotlin",
    "contexts": [
     "kotlin"
@@ -2105,6 +2344,26 @@
    "description": "Class",
    "body": "class $NAME$ {\n\t$END$\n}",
    "id": "kt.cls",
+   "group": "Kotlin",
+   "contexts": [
+    "kotlin"
+   ]
+  },
+  {
+   "abbrev": "interface",
+   "description": "Interface",
+   "body": "interface $NAME$ {\n\t$END$\n}",
+   "id": "kt.interface",
+   "group": "Kotlin",
+   "contexts": [
+    "kotlin"
+   ]
+  },
+  {
+   "abbrev": "singleton",
+   "description": "Singleton",
+   "body": "object $NAME$ {\n\t$END$\n}",
+   "id": "kt.singleton",
    "group": "Kotlin",
    "contexts": [
     "kotlin"

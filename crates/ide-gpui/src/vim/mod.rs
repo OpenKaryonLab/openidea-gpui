@@ -2,6 +2,7 @@
 //! shows in the status bar and `~/.openideavimrc` / `~/.ideavimrc` mappings apply. It is an IDE-level option kept
 //! in `vim.json` of the data folder, as the web keeps it in local storage.
 
+pub mod actions;
 pub mod engine;
 pub mod objects;
 pub mod rc;
@@ -167,6 +168,18 @@ pub fn key_name(k: &Keystroke) -> Option<String> {
     })
 }
 
+/// The name of a Ctrl or Alt key while Vim wants it: `<C-w>` and the key after it, and keys that are mapped.
+fn chord(k: &Keystroke, vim: &Vim) -> Option<String> {
+    let m = &k.modifiers;
+    if m.platform || m.function || m.control == m.alt || k.key.chars().count() != 1 {
+        return None;
+    }
+    let name = format!("<{}-{}>", if m.alt { "A" } else { "C" }, k.key.to_lowercase());
+    let command = vim.mode != Mode::Insert && !vim.typing_command_line();
+    let window = m.control && command && (name == "<C-w>" || vim.window_pending());
+    (window || vim.mapped_key(&name)).then_some(name)
+}
+
 fn apply(out: &engine::Outcome, state: &Entity<EditorState>, window: &mut Window, cx: &mut App) {
     state.update(cx, |s, cx| {
         let after = out.selection.clone().map_or_else(Vec::new, |(r, rev)| vec![(r, rev)]);
@@ -212,7 +225,7 @@ fn on_key(event: &KeystrokeEvent, window: &mut Window, cx: &mut App) {
         }
         cx.global_mut::<State>().engine.leave_editor();
     }
-    let Some(key) = key_name(&event.keystroke) else {
+    let Some(key) = key_name(&event.keystroke).or_else(|| chord(&event.keystroke, &cx.global::<State>().engine)) else {
         flush(&state, window, cx);
         return;
     };
@@ -249,32 +262,43 @@ fn on_key(event: &KeystrokeEvent, window: &mut Window, cx: &mut App) {
         });
     }
     if let Some(id) = out.action {
-        run_action(&id, window, cx);
+        run_action(&id, &ws, window, cx);
     }
     let bar = ws.read(cx).status_bar().clone();
     bar.update(cx, |_, cx| cx.notify());
     view.update(cx, |_, cx| cx.notify());
 }
 
-/// Runs an IdeaVim action id (`SaveAll`, `GotoDeclaration`…) or an action of this app by its name (`ide::Save`).
-fn run_action(id: &str, window: &mut Window, cx: &mut App) {
-    let action: Box<dyn Action> = match id {
-        "SaveAll" => Box::new(crate::workspace::SaveAll),
-        "SaveDocument" => Box::new(crate::workspace::Save),
-        "GotoDeclaration" | "GotoImplementation" => Box::new(gpui_kit::component::input::GoToDefinition),
-        "GotoFile" => Box::new(crate::quick::OpenFile),
-        "RecentFiles" => Box::new(crate::quick::RecentFiles),
-        "GotoLine" => Box::new(crate::quick::GoToLine),
-        "SearchEverywhere" => Box::new(crate::everywhere::SearchEverywhere),
-        "GotoAction" => Box::new(crate::everywhere::SearchActions),
-        "FindInPath" => Box::new(crate::search::FindInFiles),
-        other => match cx.build_action(other, None) {
-            Ok(action) => action,
-            Err(_) => {
-                tracing::info!("vimrc: unknown action {id}");
-                return;
-            }
-        },
+/// Runs an IdeaVim action id (`SaveAll`, `GotoDeclaration`…), an action of the Keymap page by its id or an action of
+/// this app by its name (`ide::Save`); or a window command or `:actionlist` of the engine.
+fn run_action(id: &str, ws: &Entity<Workspace>, window: &mut Window, cx: &mut App) {
+    if let Some(command) = id.strip_prefix(engine::WINDOW_COMMAND) {
+        let mut chars = command.chars();
+        let Some(key) = chars.next() else { return };
+        let count = chars.as_str().parse().unwrap_or(1);
+        return run_window_command(key, count, ws, window, cx);
+    }
+    if let Some(pattern) = id.strip_prefix(engine::ACTION_LIST) {
+        return actions::show_list(ws, pattern, window, cx);
+    }
+    match actions::resolve(id, cx) {
+        Some(action) => window.dispatch_action(action, cx),
+        None => tracing::info!("vimrc: unknown action {id}"),
+    }
+}
+
+fn run_window_command(key: char, count: usize, ws: &Entity<Workspace>, window: &mut Window, cx: &mut App) {
+    let action: Box<dyn Action> = match key {
+        'v' => Box::new(crate::workspace::SplitRight),
+        's' => Box::new(crate::workspace::SplitDown),
+        'c' => Box::new(crate::workspace::Unsplit),
+        'o' => Box::new(crate::workspace::UnsplitAll),
+        'q' => Box::new(crate::workspace::CloseTab),
+        _ => {
+            let editors = ws.read(cx).editors().clone();
+            editors.update(cx, |a, cx| a.window_command(key, count, cx));
+            return;
+        }
     };
     window.dispatch_action(action, cx);
 }

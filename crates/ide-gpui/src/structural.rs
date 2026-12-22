@@ -358,6 +358,26 @@ impl Panel {
         cx.notify()
     }
 
+    /// The duplicate the selected one is compared with, and the selected one: the first of the group with the
+    /// selection, or with the second while the first is selected.
+    pub fn duplicate_pair(&self) -> Option<(&Hit, &Hit)> {
+        if self.mode != Mode::Duplicates {
+            return None;
+        }
+        let first = self.hits().get(..=self.selected)?.iter().rposition(|h| h.heading.is_some())?;
+        let other = self.selected.max(first + 1);
+        let other = self.hits().get(other).filter(|h| h.heading.is_none())?;
+        Some((&self.hits()[first], other))
+    }
+
+    /// Opens the pair of the selected duplicate in the diff viewer.
+    pub fn show_diff(&mut self, cx: &mut Context<Self>) {
+        let Some((a, b)) = self.duplicate_pair() else { return };
+        let name = |h: &Hit| format!("{}:{}", h.label, h.range.start.line + 1);
+        let (path, sides, names) = (b.path.clone(), (a.content.clone(), b.content.clone()), (name(a), name(b)));
+        self.workspace.update(cx, |ws, cx| ws.open_texts_diff(path, sides, names, cx)).ok();
+    }
+
     fn clear(&mut self, cx: &mut Context<Self>) {
         if let Some(id) = self.request.take() {
             self.backend.host.cancel_request(id);

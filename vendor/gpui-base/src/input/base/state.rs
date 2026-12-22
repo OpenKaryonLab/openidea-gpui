@@ -158,6 +158,8 @@ pub enum InputEvent {
 pub struct InlayHint {
     pub offset: usize,
     pub label: SharedString,
+    /// The label is drawn in this colour and without a background: a swatch.
+    pub color: Option<Hsla>,
 }
 
 /// An immutable batch of text edits emitted for one input change.
@@ -596,10 +598,14 @@ pub struct InputBaseState<M: InputModeKind> {
     /// colours once and then never see them as unset again, which is the same
     /// freeze in a different place.
     projected_editor_style: InputEditorStyle,
+    /// OpenIDEA: a chevron at the last line of an open fold.
+    pub(super) fold_end_arrows: bool,
     pub(super) fold_placeholder_renderer: Option<FoldPlaceholderRenderer>,
     pub(super) fold_background: Option<Hsla>,
     /// OpenIDEA: colours of the indent guides by nesting level (rainbow guides); empty draws them in the border colour.
     pub(super) indent_guide_colors: Vec<Hsla>,
+    /// OpenIDEA: the colours the indent levels are filled with; empty: no fill.
+    pub(super) indent_level_fills: Vec<Hsla>,
     pub(super) accessibility: Option<InputAccessibility>,
     /// What paints in place of Base's editor scrollbar, when a consumer
     /// supplies its own.
@@ -1134,9 +1140,11 @@ impl<M: InputModeKind> InputBaseState<M> {
             mask_pattern_set: false,
             editor_style: InputEditorStyle::default(),
             projected_editor_style: InputEditorStyle::default(),
+            fold_end_arrows: false,
             fold_placeholder_renderer: None,
             fold_background: None,
             indent_guide_colors: Vec::new(),
+            indent_level_fills: Vec::new(),
             accessibility: None,
             scrollbar_renderer: None,
             overview_lane_width: None,
@@ -1253,6 +1261,31 @@ impl<M: InputModeKind> InputBaseState<M> {
         cx.notify();
     }
 
+    /// OpenIDEA: shows a chevron at the last line of a block that collapses the block from there.
+    pub fn set_fold_end_arrows(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.fold_end_arrows != on {
+            self.fold_end_arrows = on;
+            cx.notify();
+        }
+    }
+
+    /// OpenIDEA: the block whose last line is `line`, by its first line: the innermost open one.
+    pub fn fold_ending_at(&self, line: usize) -> Option<usize> {
+        let map = &self.display_map;
+        map.fold_candidates()
+            .iter()
+            .filter(|f| f.end_line == line + 1 && f.start_line < line && !map.is_folded_at(f.start_line))
+            .map(|f| f.start_line)
+            .max()
+    }
+
+    /// OpenIDEA: collapses the block that starts at `line` and keeps that line in view.
+    pub(crate) fn fold_from_end(&mut self, line: usize, cx: &mut Context<Self>) {
+        self.display_map.set_folded(line, true);
+        self.scroll_to(self.text.line_start_offset(line), None, cx);
+        cx.notify();
+    }
+
     /// Fills each folded line across the editor, as VS Code's
     /// `editor.foldBackground`.
     pub fn set_fold_background(&mut self, color: Option<Hsla>, cx: &mut Context<Self>) {
@@ -1266,6 +1299,19 @@ impl<M: InputModeKind> InputBaseState<M> {
             self.indent_guide_colors = colors;
             cx.notify();
         }
+    }
+
+    /// OpenIDEA: the whitespace of indent level `k` is filled with colour `k % n`; empty fills nothing.
+    pub fn set_indent_level_fills(&mut self, colors: Vec<Hsla>, cx: &mut Context<Self>) {
+        if self.indent_level_fills != colors {
+            self.indent_level_fills = colors;
+            cx.notify();
+        }
+    }
+
+    /// OpenIDEA: the colours set by `set_indent_level_fills`.
+    pub fn indent_level_fills(&self) -> &[Hsla] {
+        &self.indent_level_fills
     }
 
     /// OpenIDEA: the colours set by `set_indent_guide_colors`.

@@ -85,8 +85,25 @@ impl Keys {
     }
 }
 
+/// The right button that opened the menu is still held and has left the place of the press: its release runs the row under it.
+struct RightDrag;
+
+impl Global for RightDrag {}
+
+/// How far the held right button moves before it counts as a drag.
+const RIGHT_DRAG: f32 = 4.;
+
+fn end_right_drag(cx: &mut App) -> bool {
+    let on = cx.has_global::<RightDrag>();
+    if on {
+        cx.remove_global::<RightDrag>();
+    }
+    on
+}
+
 /// The menu is gone (a pick, a close, or its owner stopped painting it): no row is highlighted, no submenu is open.
 fn release(cx: &mut App) {
+    end_right_drag(cx);
     cx.set_global(OpenSub::default());
     if cx.has_global::<Keys>() {
         let keys = cx.global_mut::<Keys>();
@@ -245,7 +262,16 @@ fn rows(
                 let lit = if steered { marked == Some(n) } else { *active };
                 let base = if lit { base.bg(p.hover) } else { base };
                 if *enabled {
-                    base.cursor_pointer().hover(|d| d.bg(p.hover)).on_click(pick(*id)).into_any_element()
+                    let run = pick(*id);
+                    base.cursor_pointer()
+                        .hover(|d| d.bg(p.hover))
+                        .on_click(pick(*id))
+                        .on_mouse_up(MouseButton::Right, move |_, window, cx| {
+                            if end_right_drag(cx) {
+                                run(&ClickEvent::default(), window, cx)
+                            }
+                        })
+                        .into_any_element()
                 } else {
                     base.text_color(p.fg_muted).into_any_element()
                 }
@@ -286,10 +312,20 @@ fn rows(
                     .when(open, |d| {
                         d.child(
                             div().absolute().left_full().top(px(-4.)).child(
-                                deferred(anchored().snap_to_window_with_margin(px(8.)).child(frame(
-                                    rows(root, &format!("{prefix}-{n}"), &path, &deeper, inner, pick, cx),
-                                    cx,
-                                )))
+                                deferred(
+                                    anchored().snap_to_window_with_margin(px(8.)).child(
+                                        frame(
+                                            rows(root, &format!("{prefix}-{n}"), &path, &deeper, inner, pick, cx),
+                                            cx,
+                                        )
+                                        .on_mouse_up(
+                                            MouseButton::Right,
+                                            |_, _, cx| {
+                                                end_right_drag(cx);
+                                            },
+                                        ),
+                                    ),
+                                )
                                 .with_priority(3),
                             ),
                         )
@@ -349,7 +385,7 @@ pub fn menu(
             run(event, window, cx)
         })
     };
-    let on_press = close.clone();
+    let (on_press, on_drop) = (close.clone(), close.clone());
     let (root, rows_now, key_close) = (prefix.to_owned(), list.to_vec(), close.clone());
     let first_lit = list.iter().position(|r| matches!(r, Row::Item { active: true, .. }));
     let scroll = SCROLLS.with(|s| s.borrow_mut().entry(prefix.to_owned()).or_default().clone());
@@ -364,6 +400,18 @@ pub fn menu(
             if event.button != MouseButton::Left {
                 on_press(window, cx)
             }
+        })
+        .on_mouse_up(MouseButton::Right, |_, _, cx| {
+            end_right_drag(cx);
+        })
+        .on_mouse_up_out(MouseButton::Right, move |_, window, cx| {
+            // A submenu lies outside these bounds: its own handlers, which run after this one, end the drag.
+            let close = on_drop.clone();
+            window.defer(cx, move |window, cx| {
+                if end_right_drag(cx) {
+                    close(window, cx)
+                }
+            })
         })
         .on_mouse_up_out(MouseButton::Left, move |_, window, cx| {
             // A click on a submenu row keeps the menu: its own handler, which runs after this one, says so.
@@ -380,6 +428,14 @@ pub fn menu(
             canvas(
                 |_, _, _| (),
                 move |_, _, window, cx| {
+                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                        if phase != DispatchPhase::Capture {
+                        } else if event.pressed_button != Some(MouseButton::Right) {
+                            end_right_drag(cx);
+                        } else if (event.position - at).magnitude() > RIGHT_DRAG.into() {
+                            cx.set_global(RightDrag);
+                        }
+                    });
                     let name = root.clone();
                     let away = key_close.clone();
                     let guard =

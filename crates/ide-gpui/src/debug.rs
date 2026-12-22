@@ -3379,6 +3379,7 @@ impl LineDecorationProvider for Gutter {
         };
         self.marks.for_rows(rows.clone(), |m| {
             let (icon, color) = match m.kind {
+                crate::decor::MarkKind::Color(color, _) => (crate::icons::GUTTER_COLOR, color),
                 crate::decor::MarkKind::Run(_) => self.marks.run_look(m.row, cx),
                 crate::decor::MarkKind::Implemented(_) => {
                     (crate::icons::GUTTER_IMPLEMENTED, theme::palette(cx).fg_icon)

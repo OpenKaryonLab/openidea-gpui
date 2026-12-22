@@ -21,7 +21,8 @@ actions!(
         ToggleSoftWrap,
         ToggleWhitespaces,
         ToggleInlineBlame,
-        ToggleCodeVision
+        ToggleCodeVision,
+        ToggleInlayHints
     ]
 );
 
@@ -120,6 +121,7 @@ pub fn reapply(
         s.set_soft_wrap(on_wrap, window, cx);
         s.set_show_whitespaces(on_whitespace, window, cx);
         s.set_wrapping_indent(wrap_indent(settings), window, cx);
+        s.set_fold_end_arrows(settings.editor.folding.show_bottom_arrows, cx);
     });
 }
 
@@ -263,6 +265,19 @@ impl Workspace {
         self.backend()
             .call(cx, move |host, w| async move {
                 ide_host::ops::project::settings_set(&host, &w, scope, "editor.inlay.codeVision".into(), on.to_string())
+                    .map(drop)
+            })
+            .detach();
+    }
+
+    /// Toggle Inlay Hints Globally: flips the effective `editor.inlayHints`, as `toggle_code_vision` does its setting.
+    pub fn toggle_inlay_hints(&mut self, cx: &mut Context<Self>) {
+        let (host, window) = (&self.backend().host, &self.backend().window);
+        let on = !ide_host::ops::project::settings_get(host, window).editor.inlay_hints;
+        let scope = self.scope_of("editor.inlayHints");
+        self.backend()
+            .call(cx, move |host, w| async move {
+                ide_host::ops::project::settings_set(&host, &w, scope, "editor.inlayHints".into(), on.to_string())
                     .map(drop)
             })
             .detach();

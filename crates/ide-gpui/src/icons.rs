@@ -77,6 +77,8 @@ pub const GUTTER_OVERRIDING: &str = "ui-icons/expui/gutter/overridingMethod.svg"
 pub const GUTTER_STUB: &str = "ui-icons/expui/general/autoscrollToSource.svg";
 /// A Spring request mapping.
 pub const GUTTER_ENDPOINT: &str = "ui-icons/openidea/gutter/endpoint.svg";
+/// A colour of a style sheet, in that colour.
+pub const GUTTER_COLOR: &str = "ui-icons/openidea/color.svg";
 pub const GUTTER_BREAKPOINT: &str = "ui-icons/expui/breakpoints/breakpoint.svg";
 pub const GUTTER_BULB: &str = "ui-icons/expui/codeInsight/intentionBulb.svg";
 pub const GUTTER_BP_DISABLED: &str = "ui-icons/expui/breakpoints/breakpointDisabled.svg";

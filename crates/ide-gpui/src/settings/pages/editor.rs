@@ -113,7 +113,17 @@ pub(super) fn pages(cx: &App) -> Vec<PageSpec> {
                     Opt::toggle("editor.general.softWrapIndent", "Indent wrapped lines like the first line"),
                 ],
             ))
-            .section(Section::new("Appearance", vec![Opt::toggle("editor.showWhitespace", "Show whitespaces")]))
+            .section(Section::new(
+                "Appearance",
+                vec![
+                    Opt::toggle("editor.showWhitespace", "Show whitespaces"),
+                    Opt::toggle("editor.appearance.rainbowIndentGuides", "Rainbow indent guides"),
+                    Opt::toggle("editor.appearance.rainbowIndentGuidesFill", "Fill indent levels")
+                        .hint("Tints the whitespace of each level while the rainbow guides are on."),
+                    Opt::toggle("editor.appearance.colorPreviewBackground", "Show CSS color preview as background"),
+                    Opt::toggle("editor.folding.showBottomArrows", "Show a folding arrow at the last line of a block"),
+                ],
+            ))
             .section(Section::new(
                 "Gutter Icons",
                 vec![gutter_icon(crate::decor::SPRING_REQUESTS, "Spring request mappings")],
@@ -201,6 +211,8 @@ pub(super) fn pages(cx: &App) -> Vec<PageSpec> {
                     Opt::toggle("editor.rainbowBracketKinds.square", "Square brackets [ ]"),
                     Opt::toggle("editor.rainbowBracketKinds.curly", "Curly braces { }"),
                     Opt::int("editor.rainbowBracketColors", "Number of colors", 2, 5),
+                    Opt::toggle("editor.dimInactiveCode", "Dim inactive preprocessor code")
+                        .hint("Grey out the #if/#ifdef branches clangd reports as inactive (C and C++)."),
                 ],
             )),
         PageSpec::new("editor.inlayHints", groups::EDITOR, "Inlay Hints")
@@ -213,7 +225,16 @@ pub(super) fn pages(cx: &App) -> Vec<PageSpec> {
                 Opt::toggle("editor.inlay.parameters", "Parameter names"),
                 Opt::toggle("editor.inlay.other", "Other hints"),
                 Opt::toggle("editor.inlay.closingLabels", "Closing labels"),
-            ])),
+            ]))
+            .section(Section::new(
+                "Code Vision",
+                vec![
+                    Opt::toggle("editor.inlay.codeVision", "Show code vision above declarations"),
+                    Opt::toggle("editor.inlay.codeVisionUsages", "Usages"),
+                    Opt::toggle("editor.inlay.codeVisionInheritors", "Inheritors"),
+                    Opt::toggle("editor.inlay.codeVisionAuthor", "Code author"),
+                ],
+            )),
         PageSpec::new("editor.spelling", groups::EDITOR, "Spelling")
             .order(60)
             .keywords(&["natural languages", "typo", "dictionary", "proofreading"])

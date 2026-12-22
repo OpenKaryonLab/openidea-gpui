@@ -163,6 +163,29 @@ pub const TYPESCRIPT_SERVERS: [&str; 2] = ["vtsls", "typescript-language-server"
 /// The notice of a read-only file (its permissions, an external library, outside the project).
 const READ_ONLY: &str = "The file is read-only.";
 
+/// How much of the analysis an editor shows (Configure Current File Analysis…).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Highlighting {
+    /// Plain text.
+    None,
+    /// Syntax and semantic colours without problems.
+    Syntax,
+    #[default]
+    All,
+}
+
+impl Highlighting {
+    pub const ALL: [Highlighting; 3] = [Self::None, Self::Syntax, Self::All];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Syntax => "Syntax",
+            Self::All => "All Problems",
+        }
+    }
+}
+
 pub struct DocView {
     delimited: delimited::State,
     pub blame: Entity<crate::blame::Blame>,
@@ -228,6 +251,9 @@ pub struct DocView {
     pub(crate) diags: Vec<Diag>,
     /// The widget's counts of `diags`, set when they are replaced.
     pub(crate) inspections: [usize; 4],
+    highlighting: Highlighting,
+    /// The file was opened without a highlighter (a large one): it stays without.
+    plain: bool,
     /// Edited rows since each producer's last report. A newline change affects all rows below it.
     touched: HashMap<String, Vec<(usize, usize)>>,
     pub(crate) grown: Vec<Vec<crate::actions::Sel>>,
@@ -345,11 +371,12 @@ pub(crate) fn show_diags(state: &Entity<EditorState>, diags: Vec<lsp::Diag>, cx:
 
 impl DocView {
     /// The `\u{2026}` chip of a folded block, in the colour of the current theme.
-    fn fold_chip(state: &Entity<EditorState>, cx: &mut App) {
-        let chip = theme::palette(cx).fold_placeholder;
+    fn fold_chip(state: &Entity<EditorState>, tints: &decor::FoldTints, cx: &mut App) {
+        let (chip, tints) = (theme::palette(cx).fold_placeholder, tints.clone());
         state.update(cx, |state, cx| {
             state.set_fold_placeholder_renderer(
-                Some(Rc::new(move |_| {
+                Some(Rc::new(move |line| {
+                    let chip = tints.borrow().get(&line).copied().unwrap_or(chip);
                     div().mx(px(4.)).px(px(4.)).rounded(px(4.)).bg(chip).child("\u{2026}").into_any_element()
                 })),
                 cx,
@@ -395,7 +422,6 @@ impl DocView {
         state.update(cx, |state, cx| {
             state.set_tab_size(TabSize { tab_size: indent.width(), hard_tabs: !indent.insert_spaces }, cx);
         });
-        Self::fold_chip(&state, cx);
         if info.read_only || info.too_large {
             state.update(cx, |state, cx| state.set_readonly(true, cx));
         }
@@ -471,6 +497,7 @@ impl DocView {
         let rename_marks = crate::rename::new_marks(&state, cx);
         let path = info.path.to_path_buf();
         let mut decor = state.update(cx, Decor::new);
+        Self::fold_chip(&state, &decor.fold_tints, cx);
         decor.look = crate::rainbow::Look::of(&settings);
         let lens = Lens::default();
         if provider.is_some() {
@@ -535,7 +562,9 @@ impl DocView {
                 this.drop_stale_typed(cx);
                 cx.notify()
             }),
-            cx.observe_global::<gpui_kit::component::Theme>(|this, cx| Self::fold_chip(&this.state, cx)),
+            cx.observe_global::<gpui_kit::component::Theme>(|this, cx| {
+                Self::fold_chip(&this.state, &this.decor.fold_tints, cx)
+            }),
         ];
         let load_changes = crate::loadchanges::applies(&info.path).then_some(load_changes);
         subscriptions.extend(load_changes.as_ref().map(|l| cx.observe(l, |_, _, cx| cx.notify())));
@@ -613,6 +642,8 @@ impl DocView {
             manifest,
             diags: Vec::new(),
             inspections: [0; 4],
+            highlighting: Highlighting::All,
+            plain: false,
             touched: HashMap::new(),
             grown: Vec::new(),
             chord: Default::default(),
@@ -776,6 +807,7 @@ impl DocView {
                 .map(|(row, version)| gpui_kit::component::input::InlayHint {
                     offset: text.line_end_offset(row as usize),
                     label: format!(" {version}").into(),
+                    color: None,
                 })
                 .collect();
         self.hints_mut().set_values(values, &state, cx);
@@ -804,7 +836,9 @@ impl DocView {
         }
         let hints = values
             .into_iter()
-            .filter_map(|(line, label)| Some(InlayHint { offset: *ends.get(line as usize)?, label: label.into() }))
+            .filter_map(|(line, label)| {
+                Some(InlayHint { offset: *ends.get(line as usize)?, label: label.into(), color: None })
+            })
             .collect();
         self.hints.set_values(hints, &state, cx);
     }
@@ -837,8 +871,38 @@ impl DocView {
         cx.notify();
     }
 
+    /// The highlighting level of this editor; it is not saved.
+    pub fn highlighting(&self) -> Highlighting {
+        self.highlighting
+    }
+
+    pub fn set_highlighting(&mut self, level: Highlighting, window: &mut Window, cx: &mut Context<Self>) {
+        let was = std::mem::replace(&mut self.highlighting, level);
+        if was == level {
+            return;
+        }
+        if (was == Highlighting::None) != (level == Highlighting::None) {
+            if level == Highlighting::None {
+                self.plain = self.state.read(cx).language_name().is_empty();
+            }
+            if !self.plain {
+                let grammar = match level {
+                    Highlighting::None => "text".into(),
+                    _ => crate::syntax::grammar_of(&self.backend.host, &self.language),
+                };
+                self.state.update(cx, |s, cx| s.set_highlighter(grammar, cx));
+            }
+            self.state.update(cx, |s, cx| s.refresh_semantic_tokens(window, cx));
+        }
+        self.refresh_diags(cx);
+        cx.notify();
+    }
+
     fn refresh_diags(&mut self, cx: &mut Context<Self>) {
-        let items = self.intel.read(cx).diagnostics_for(&self.path);
+        let mut items = self.intel.read(cx).diagnostics_for(&self.path);
+        if self.highlighting != Highlighting::All {
+            items.clear();
+        }
         // The host analysed the text it held; with edits still on their way the columns can be a few off until it reports again.
         self.diags = lsp::diags_in(self.state.read(cx).text(), &items);
         self.diags.extend(crate::depupdates::diags(&self.updates));
@@ -1544,8 +1608,15 @@ impl DocView {
         if let Ok(Some(path)) = ide_host::ops::yaml::key_path(host, &self.backend.window, self.doc, &text, pos) {
             return path;
         }
-        let file = self.root.as_ref().and_then(|r| self.path.strip_prefix(r).ok()).unwrap_or(&self.path);
-        format!("{}:{}", file.display(), pos.line + 1)
+        self.path_with_line(false, cx)
+    }
+
+    /// The path (from the project root unless `absolute`) and the caret's line, as `src/main.rs:12`.
+    pub(crate) fn path_with_line(&self, absolute: bool, cx: &App) -> String {
+        let state = self.state.read(cx);
+        let line = lsp::pos_at(state.text(), state.cursor()).line + 1;
+        let inside = self.root.as_ref().filter(|_| !absolute).and_then(|r| self.path.strip_prefix(r).ok());
+        format!("{}:{line}", inside.unwrap_or(&self.path).display())
     }
 
     pub(crate) fn word(&self, cx: &App) -> String {
@@ -3182,6 +3253,9 @@ impl DocView {
             });
             self.margin_column = Backend::hard_wrap_of(&settings, &self.language);
             crate::viewopts::reapply(&self.state, &self.path, self.provider.is_none(), &settings, window, cx);
+            if lsp::is_c_family(&self.path) {
+                self.state.update(cx, |s, cx| s.refresh_semantic_tokens(window, cx));
+            }
             if let Some(provider) = self.provider.clone() {
                 // Hints already on screen follow the inlay options at once, not at the next edit.
                 let state = self.state.clone();
@@ -3210,7 +3284,7 @@ impl DocView {
     fn change_language(&mut self, language: String, cx: &mut Context<Self>) {
         let settings = ide_host::ops::project::settings_get(&self.backend.host, &self.backend.window);
         // A large file opened without highlighting stays without it.
-        if !self.state.read(cx).language_name().is_empty() {
+        if !self.state.read(cx).language_name().is_empty() && self.highlighting != Highlighting::None {
             let grammar = crate::syntax::grammar_of(&self.backend.host, &language);
             self.state.update(cx, |s, cx| s.set_highlighter(grammar, cx));
         }
@@ -4704,9 +4778,11 @@ mod cmd {
     pub const SWIFT_UPDATE: usize = 27;
     pub const SYNC_REQUIREMENTS: usize = 28;
     pub const INSTALL_DEPENDENCIES: usize = 29;
+    pub const COPY_ABSOLUTE_LINE: usize = 30;
     /// Rows of the File Color submenu: `COLOR + index`, then `CLEAR_COLOR`.
     pub const COLOR: usize = 30;
     pub const CLEAR_COLOR: usize = 37;
+    pub const COPY_RELATIVE_LINE: usize = 38;
     /// Rows of the overflow list: `TAB + index`.
     pub const TAB: usize = 100;
 }
@@ -4729,6 +4805,8 @@ pub struct EditorArea {
     layout: Node,
     focus: usize,
     next_group: usize,
+    /// The group with the keyboard as [`Self::changed`] saw it last, and the one before it.
+    visited: (usize, Option<usize>),
     maximized: bool,
     /// Whether the Project tool window is hidden: only then the empty editor offers it.
     pub project_hidden: bool,
@@ -4787,6 +4865,7 @@ impl EditorArea {
             layout: Node::Leaf(0),
             focus: 0,
             next_group: 1,
+            visited: (0, None),
             maximized: false,
             project_hidden: false,
             hint_keys: Vec::new(),
@@ -5114,6 +5193,9 @@ impl EditorArea {
     }
 
     fn changed(&mut self, cx: &mut Context<Self>) {
+        if self.visited.0 != self.focus {
+            self.visited = (self.focus, Some(self.visited.0));
+        }
         // What is shown or open changed: a model's file may be one of them.
         for view in self.shown() {
             cx.defer(move |cx| view.update(cx, |v, cx| crate::pydantic::schedule(v, false, cx)));
@@ -5420,6 +5502,20 @@ impl EditorArea {
         }
     }
 
+    /// Selects the tab at `position` (0-based) of the focused group as its strip shows them, or its last one.
+    pub fn go_to_tab(&mut self, position: Option<usize>, cx: &mut Context<Self>) {
+        let g = self.cur();
+        let (files, diff) = (g.tabs.len(), usize::from(g.diff.is_some()));
+        let count = files + diff + g.extras.len();
+        let Some(at) = position.or(count.checked_sub(1)).filter(|at| *at < count) else { return };
+        if at < files {
+            return self.activate(at, cx);
+        }
+        let g = self.cur_mut();
+        (g.diff_front, g.extra_front) = (at < files + diff, (at - files).checked_sub(diff));
+        self.changed(cx);
+    }
+
     /// Gives the keyboard to group `id`.
     pub fn focus_group(&mut self, id: usize, cx: &mut Context<Self>) {
         if self.at(id).is_none() {
@@ -5441,6 +5537,59 @@ impl EditorArea {
         let leaves = self.layout.leaves();
         let at = leaves.iter().position(|l| *l == self.focus).unwrap_or(0) as isize;
         self.focus_group(leaves[(at + step).rem_euclid(leaves.len() as isize) as usize], cx);
+    }
+
+    /// Vim's `<C-w>` commands that move between the groups or rearrange them; `false` for a key it does not know.
+    pub fn window_command(&mut self, key: char, count: usize, cx: &mut Context<Self>) -> bool {
+        let (id, leaves) = (self.focus, self.layout.leaves());
+        let count = count.clamp(1, 1000);
+        let side = |key: char| match key.to_ascii_lowercase() {
+            'h' => (Dir::Row, false),
+            'l' => (Dir::Row, true),
+            'k' => (Dir::Column, false),
+            _ => (Dir::Column, true),
+        };
+        let moved = match key {
+            'h' | 'j' | 'k' | 'l' => {
+                let (dir, forward) = side(key);
+                let mut to = id;
+                for _ in 0..count.min(leaves.len()) {
+                    to = self.layout.adjacent(to, dir, forward).unwrap_or(to);
+                }
+                self.focus_group(to, cx);
+                return true;
+            }
+            'w' => {
+                self.next_group_by(count as isize, cx);
+                return true;
+            }
+            'W' => {
+                self.next_group_by(-(count as isize), cx);
+                return true;
+            }
+            'p' | 't' | 'b' => {
+                let to = match key {
+                    'p' => self.visited.1,
+                    't' => leaves.first().copied(),
+                    _ => leaves.last().copied(),
+                };
+                if let Some(to) = to {
+                    self.focus_group(to, cx);
+                }
+                return true;
+            }
+            'x' => self.layout.swap(id),
+            'r' | 'R' => self.layout.rotate(id, key == 'r'),
+            'H' | 'J' | 'K' | 'L' => {
+                let (dir, forward) = side(key);
+                self.layout.move_to_edge(id, dir, !forward)
+            }
+            _ => return false,
+        };
+        if moved {
+            self.changed(cx);
+        }
+        true
     }
 
     /// The group that shows `view`: the active one when it does, else the first that does, else `fallback`.
@@ -6503,8 +6652,10 @@ impl EditorArea {
                 label: "Copy Path/Reference\u{2026}".into(),
                 rows: [
                     Some(Row::item(COPY_ABSOLUTE, "Absolute Path")),
+                    Some(Row::item(COPY_ABSOLUTE_LINE, "Absolute Path with Line Number")),
                     Some(Row::item(COPY_NAME, "File Name")),
                     inside.then(|| Row::item(COPY_RELATIVE, "Path From Content Root")),
+                    inside.then(|| Row::item(COPY_RELATIVE_LINE, "Path with Line Number")),
                     Some(Row::item(COPY_REFERENCE, "Reference").hint(&clipped(&view.read(cx).reference(cx)))),
                 ]
                 .into_iter()
@@ -6643,6 +6794,8 @@ impl EditorArea {
                 self.set_file_color(&path, crate::filecolor::NAMES.get(n - COLOR).map(|c| c.0), cx)
             }
             COPY_ABSOLUTE => copy(path.display().to_string(), cx),
+            COPY_ABSOLUTE_LINE => copy(view.read(cx).path_with_line(true, cx), cx),
+            COPY_RELATIVE_LINE => copy(view.read(cx).path_with_line(false, cx), cx),
             COPY_NAME => copy(view.read(cx).name(), cx),
             COPY_REFERENCE => copy(view.read(cx).reference(cx), cx),
             COPY_RELATIVE => {

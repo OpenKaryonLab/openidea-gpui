@@ -1502,6 +1502,21 @@ fn selection_ranges_rust_grow_outwards() {
 }
 
 #[test]
+fn selection_ranges_have_a_step_for_adjacent_statements() {
+    let src =
+        "fn f() {\n    let z = 0;\n\n    // note\n    let a = one|();\n    two(\n        a,\n    );\n\n    end();\n}\n";
+    let group = "// note\n    let a = one();\n    two(\n        a,\n    );";
+    let ranges = sel_texts("rust", src, "|");
+    let at = ranges.iter().position(|r| r == group).unwrap_or_else(|| panic!("{ranges:#?}"));
+    assert_eq!(ranges[at - 1], "let a = one();");
+    assert!(ranges[at + 1].starts_with("let z") && ranges[at + 1].ends_with("end();"), "{ranges:#?}");
+
+    let src = "class A { void f(int x) { switch (x) { case 1:\n a|();\n b();\n case 2:\n c(); } } }";
+    let ranges = sel_texts("java", src, "|");
+    assert!(ranges.contains(&"a();\n b();".to_owned()), "a switch label ends the group: {ranges:#?}");
+}
+
+#[test]
 fn selection_ranges_words_inside_comments_and_strings() {
     let ranges = sel_texts("python", "x = \"hello wo|rld\"\n", "|");
     assert_eq!(&ranges[..3], &["world".to_owned(), "hello world".to_owned(), "\"hello world\"".to_owned()]);
