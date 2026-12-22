@@ -1433,6 +1433,8 @@ struct Tab_ {
     custom: Option<String>,
     exit: Option<Option<i32>>,
     group: u32,
+    /// The key, the operation and the host of a terminal a plugin opened.
+    plugin: Option<(String, String, Arc<ide_host::plugins::PluginHost>)>,
 }
 
 /// The tab groups the tool window is split into: a group, or groups side by side (`horizontal`) or stacked.
@@ -2040,6 +2042,7 @@ impl TermPanel {
             custom: title,
             exit: None,
             group,
+            plugin: None,
         });
         self.select(self.tabs.len() - 1);
         cx.spawn(async move |this, cx| {
@@ -2074,6 +2077,41 @@ impl TermPanel {
         cx.notify();
     }
 
+    /// The tab of a plugin's terminal `key`, running what `operation` was approved for; it is brought to the front
+    /// while its process runs.
+    pub(crate) fn plugin_tab(
+        &mut self,
+        plugins: Arc<ide_host::plugins::PluginHost>,
+        operation: String,
+        key: String,
+        title: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_project(window, cx);
+        let same = |t: &Tab_| t.plugin.as_ref().is_some_and(|(k, _, _)| *k == key);
+        if let Some(i) = self.tabs.iter().position(|t| same(t) && t.exit.is_none()) {
+            self.select(i);
+            return cx.notify();
+        }
+        if let Some(i) = self.tabs.iter().position(same) {
+            self.close_tab(i, cx);
+        }
+        let backend = self.backend.clone();
+        let (host, op) = (plugins.clone(), operation.clone());
+        let spawn: Spawn = Box::new(move |cols, rows, sink, cx| {
+            backend.call_trusted(cx, move |ide, w| async move {
+                let channel = Channel::new(move |text: String| sink.send(text));
+                ide_host::plugins::commands::plugin_terminal_session_spawn(&ide, &host, &w, op, cols, rows, channel)
+                    .await
+            })
+        });
+        self.open_tab(Some(title), spawn, window, cx);
+        if let Some(tab) = self.tabs.last_mut() {
+            tab.plugin = Some((key, operation, plugins));
+        }
+    }
+
     pub fn close_tab(&mut self, index: usize, cx: &mut Context<Self>) {
         if index >= self.tabs.len() {
             return;
@@ -2082,6 +2120,10 @@ impl TermPanel {
         let active_serial = self.tabs.get(self.active).map(|t| t.serial);
         let groups_before = self.groups();
         let tab = self.tabs.remove(index);
+        if let Some((_, operation, plugins)) = tab.plugin {
+            let window = self.backend.window.clone();
+            cx.background_spawn(async move { plugins.close_terminal_session(&window, &operation).ok() }).detach();
+        }
         if let Some(id) = tab.id.get() {
             self.backend.call(cx, move |host, _| async move { ops::term::term_kill(&host, id) }).detach();
         }

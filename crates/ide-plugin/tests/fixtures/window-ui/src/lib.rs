@@ -1,0 +1,146 @@
+//! What a plugin asks of its window (API 1.22): prompts, runs, terminals, tabs and events. Each command shows its
+//! outcome in the status bar item `answer`.
+use openidea_plugin::{
+    ContentAction, ContentDiff, ContentTab, ContentTabAction, ContentTabReply, Error, Event, EventKind, Invocation,
+    PickItem, Plugin, RunConfigDraft, StatusItem, host, register_plugin,
+};
+
+#[derive(Default)]
+struct WindowUi {
+    seen: Vec<String>,
+    run: Option<String>,
+}
+
+fn show(text: impl Into<String>) -> Result<Option<String>, Error> {
+    let text = text.into();
+    host::set_status_item("answer", &StatusItem { text: text.clone(), tooltip: None, command: Some("drain".into()) });
+    Ok(Some(text))
+}
+
+fn items() -> [PickItem; 3] {
+    [PickItem::new("a", "Alpha").description("first"), PickItem::new("b", "Beta"), PickItem::new("c", "Gamma")]
+}
+
+impl Plugin for WindowUi {
+    fn run_command(&mut self, id: &str, _: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
+        match id {
+            "about" | "secret" => show(format!("{id}: {}", arg.unwrap_or("nothing"))),
+            "pick" => show(host::pick("Choose a letter", &items())?.unwrap_or_else(|| "none".into())),
+            "pick-many" => {
+                show(host::pick_many("Choose letters", &items())?.map_or_else(|| "none".into(), |k| k.join("+")))
+            }
+            "confirm" => show(if host::confirm("Deploy now?", "The site restarts.")? { "yes" } else { "no" }),
+            "input" => show(host::input("Name", Some("draft"))?.unwrap_or_else(|| "none".into())),
+            "ask-twice" => {
+                let first = host::pick("First", &items())?.unwrap_or_default();
+                let second = host::pick("Second", &items())?.unwrap_or_default();
+                show(format!("{first}{second}"))
+            }
+            "subscribe" => {
+                for kind in [
+                    EventKind::FileOpened,
+                    EventKind::FileSaved,
+                    EventKind::ActionPerformed,
+                    EventKind::CaretMoved,
+                    EventKind::ProjectTreeExpanded,
+                    EventKind::ProblemsChanged,
+                ] {
+                    host::subscribe(kind)?;
+                }
+                host::subscribe_paths("document-changed", &["**"])?;
+                show("subscribed")
+            }
+            "drain" => show(std::mem::take(&mut self.seen).join(" ")),
+            "run" => {
+                let id = host::start_run("marked", &[], false)?;
+                self.run = Some(id);
+                show("running")
+            }
+            "stop" => {
+                host::stop_run(self.run.as_deref().unwrap_or_default())?;
+                show("stopping")
+            }
+            "configure" => {
+                let id = host::upsert_run_configuration(&RunConfigDraft {
+                    id: arg.map(str::to_owned),
+                    type_id: "deploy".into(),
+                    name: if arg.is_some() { "Deploy twice" } else { "Deploy once" }.into(),
+                    command: Some("sh".into()),
+                    args: vec!["-c".into(), "true".into()],
+                    ..Default::default()
+                })?;
+                show(id)
+            }
+            "terminal" => {
+                let command = host::Command::new("sh").args(["-c", "echo plugin-shell; read line; exit 3"]);
+                host::open_terminal_session("shell", "Plugin Shell", &command)?;
+                show("terminal")
+            }
+            "content" => {
+                host::open_content_tab(&ContentTab {
+                    key: "notes".into(),
+                    title: "Notes".into(),
+                    file_name: Some("notes.md".into()),
+                    content: "# Notes\n".into(),
+                    actions: vec![ContentAction {
+                        id: "save".into(),
+                        label: "Save".into(),
+                        save: true,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                })?;
+                show("content")
+            }
+            "diff" => {
+                let diff = ContentDiff { left: "before\n".into(), right: "after\n".into(), ..Default::default() };
+                host::open_diff(&diff, Some("review.rs"))?;
+                show("diff")
+            }
+            "clipboard" => show(host::read_clipboard()?.text.unwrap_or_else(|| "empty".into())),
+            "execute" => {
+                host::execute_command(arg.unwrap_or("toolwindow.bookmarks"), None)?;
+                show("executed")
+            }
+            "task" => {
+                let task = host::begin_task("Long work", true);
+                task.report(1, Some(4), Some("Counting"));
+                while !task.is_cancelled() {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                show("cancelled")
+            }
+            _ => Err(Error::NotFound(id.into())),
+        }
+    }
+
+    fn handle_events(&mut self, events: &[Event], _: &Invocation) {
+        for event in events {
+            let name = |p: &str| p.rsplit(['/', '\\']).next().unwrap_or(p).to_owned();
+            match event {
+                Event::FileOpened(p) => self.seen.push(format!("opened:{}", name(p))),
+                Event::FileSaved(p) => self.seen.push(format!("saved:{}", name(p))),
+                Event::ActionPerformed(a) => self.seen.push(format!("action:{}", a.action)),
+                Event::DocumentChanged(c) => self.seen.push(format!("changed:{}", name(&c.path))),
+                Event::Other { kind, data } if kind == "content-tab-action" => {
+                    let Ok(action) = serde_json::from_str::<ContentTabAction>(data) else { continue };
+                    let reply = ContentTabReply {
+                        saved: Some(true),
+                        status: Some(format!("Saved {} bytes", action.content.len())),
+                        ..Default::default()
+                    };
+                    let _ = host::reply_content_tab(&action.request_id, &reply);
+                }
+                Event::Other { kind, data } if kind == "caret-moved" => {
+                    let caret: serde_json::Value = serde_json::from_str(data).unwrap_or_default();
+                    let settled = if caret["settled"] == true { "settled" } else { "caret" };
+                    self.seen.push(format!("{settled}:{}:{}", caret["line"], caret["col"]));
+                }
+                Event::Other { kind, .. } => self.seen.push(kind.clone()),
+                _ => {}
+            }
+        }
+    }
+}
+
+register_plugin!(WindowUi);

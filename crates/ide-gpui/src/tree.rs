@@ -4,6 +4,7 @@ use crate::backend::{Backend, BackendEvent};
 use crate::ctxpop::{self, Row as MenuRow};
 use crate::editor::{AreaEvent, EditorArea};
 use crate::icons;
+use crate::plugins::ui::MenuEntry;
 use crate::prompt::{Choice, Level, Overlay, Prompt};
 use crate::theme::{self, metrics};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -57,6 +58,8 @@ pub enum Sort {
 mod nesting;
 
 pub mod cmd {
+    /// The first of the plugins' entries.
+    pub const PLUGIN: usize = 1_000_000;
     pub const NEW_FILE: usize = 0;
     pub const NEW_DIR: usize = 1;
     pub const CUT: usize = 2;
@@ -858,6 +861,11 @@ impl Tree {
             self.anchor = Some(path.clone());
             self.selected = Some(path);
         }
+    }
+
+    /// The open folders whose contents are on screen.
+    pub fn open_folders(&self) -> std::collections::BTreeSet<PathBuf> {
+        self.rows.iter().filter(|r| r.dir && self.expanded.contains(&r.path)).map(|r| r.path.clone()).collect()
     }
 
     pub fn is_loaded(&self, dir: &Path) -> bool {
@@ -2386,7 +2394,16 @@ impl Tree {
                 rows.remove(at + 1);
             }
         }
+        let (list, open_in) = self.plugin_entries(cx);
+        crate::plugins::ui::extend_file_menu(&mut rows, &list, &open_in, PLUGIN);
         rows
+    }
+
+    /// What plugins add to the menu of the selection.
+    fn plugin_entries(&self, cx: &App) -> (Vec<MenuEntry>, Vec<MenuEntry>) {
+        let sel = self.selection();
+        let dir = self.rows.iter().any(|r| Some(&r.path) == sel.first() && r.dir);
+        crate::plugins::ui::file_menu("projectView.context", &sel, dir, &self.backend, cx)
     }
 
     fn option_rows(&self) -> Vec<MenuRow> {
@@ -2507,6 +2524,10 @@ impl Tree {
         use cmd::*;
         self.menu = None;
         let paths = self.selection();
+        if command >= PLUGIN {
+            let entries = self.plugin_entries(cx);
+            return crate::plugins::ui::run_file_entry(&entries, command - PLUGIN, &paths, window, cx);
+        }
         let relative =
             |p: &PathBuf| self.root.as_deref().and_then(|r| p.strip_prefix(r).ok()).map(|r| r.display().to_string());
         let joined = |list: Vec<String>| ClipboardItem::new_string(list.join("\n"));

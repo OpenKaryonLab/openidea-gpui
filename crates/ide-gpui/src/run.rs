@@ -1239,7 +1239,18 @@ impl Run {
     }
 
     /// Stores `config` as a user configuration (a detected one it replaces stays hidden behind it).
-    pub fn save(&mut self, mut config: RunConfig, cx: &mut Context<Self>) {
+    pub fn save(&mut self, config: RunConfig, cx: &mut Context<Self>) {
+        let task = self.save_checked(config, cx);
+        cx.spawn(async move |this, cx| {
+            if let Err(e) = task.await {
+                this.update(cx, |this, cx| this.tell(format!("Cannot save the configuration: {}", e.message), cx)).ok();
+            }
+        })
+        .detach();
+    }
+
+    /// Saves and selects `config`; the caller hears whether it was written.
+    pub fn save_checked(&mut self, mut config: RunConfig, cx: &mut Context<Self>) -> Task<ide_core::IdeResult<()>> {
         config.detected = false;
         let mut user: Vec<RunConfig> = self.configs.iter().filter(|c| !c.detected).cloned().collect();
         match user.iter_mut().find(|c| c.id == config.id) {
@@ -1251,14 +1262,10 @@ impl Run {
             .backend
             .call_trusted(cx, move |host, w| async move { ops::run::run_save_configs(&host, &w, user, None).await });
         cx.spawn(async move |this, cx| {
-            let result = task.await;
-            this.update(cx, |this, cx| match result {
-                Ok(()) => this.reload(cx),
-                Err(e) => this.tell(format!("Cannot save the configuration: {}", e.message), cx),
-            })
-            .ok();
+            task.await?;
+            this.update(cx, |this, cx| this.reload(cx)).ok();
+            Ok(())
         })
-        .detach();
     }
 
     /// Stores the template of `config.kind`; a new configuration of the type starts from it.

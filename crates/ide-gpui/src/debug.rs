@@ -352,7 +352,7 @@ impl Session {
 /// What is left of a session that ended: its console and how it exited.
 pub struct Finished {
     pub name: String,
-    config: Option<ide_run::RunConfig>,
+    pub(crate) config: Option<ide_run::RunConfig>,
     pub code: Option<i32>,
     pub console: Vec<Line>,
 }

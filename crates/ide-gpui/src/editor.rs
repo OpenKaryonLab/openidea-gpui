@@ -2036,6 +2036,17 @@ impl DocView {
         cx.notify();
     }
 
+    /// Scrolls `line` to the middle; the caret stays.
+    pub(crate) fn show_line(&mut self, line: u32, cx: &mut Context<Self>) {
+        self.state.update(cx, |state, cx| {
+            let point = gpui_kit::component::input::BufferPoint::new(line as usize, 0);
+            let row = state.display_map().buffer_pos_to_display_pos(point).row;
+            if let (Some(rows), Some(height)) = (state.visible_row_range(), state.line_height()) {
+                state.set_scroll_y_f64(-(row.saturating_sub(rows.len() / 2) as f64) * f64::from(height), cx);
+            }
+        });
+    }
+
     /// Selects `range` (host positions); the caret is at its end.
     pub fn select_range(&mut self, range: ide_core::Range, cx: &mut Context<Self>) {
         let text = self.state.read(cx).text().clone();
@@ -4375,6 +4386,14 @@ enum DocOp {
 type Then = Box<dyn FnOnce(&mut Window, &mut App)>;
 
 pub enum AreaEvent {
+    /// The host accepted an edit of the document.
+    Edited {
+        path: PathBuf,
+        base_version: u32,
+        version: u32,
+        changes: ide_core::ChangeSet,
+    },
+    Saved(PathBuf),
     DartSaved(PathBuf),
     Changed,
     Diff(PathBuf),
@@ -4539,6 +4558,8 @@ enum Pop {
 }
 
 mod cmd {
+    /// The first of the plugins' entries.
+    pub const PLUGIN: usize = 1_000_000;
     pub const CLOSE: usize = 0;
     pub const OTHERS: usize = 1;
     pub const ALL: usize = 2;
@@ -5691,9 +5712,13 @@ impl EditorArea {
                     other.update(cx, |v, cx| v.sibling_patch(*base_version, *version, changes.clone(), window, cx));
                 }
                 self.tab_of(view, cx).update(cx, |v, cx| v.poke(cx));
+                let path = view.read(cx).path.clone();
+                let (base_version, version) = (*base_version, *version);
+                cx.emit(AreaEvent::Edited { path, base_version, version, changes: changes.clone() });
                 cx.notify();
             }
             DocEvent::Saved => {
+                cx.emit(AreaEvent::Saved(view.read(cx).path.clone()));
                 // Typed again while saving: what was asked for is not true any more.
                 if view.read(cx).is_dirty() {
                     self.when_clean = None;
@@ -6243,6 +6268,15 @@ impl EditorArea {
         self.changed(cx);
     }
 
+    fn plugin_tab_entries(
+        &self,
+        path: &PathBuf,
+        cx: &App,
+    ) -> (Vec<crate::plugins::ui::MenuEntry>, Vec<crate::plugins::ui::MenuEntry>) {
+        let backend = &self.services.backend;
+        crate::plugins::ui::file_menu("editorTab.context", std::slice::from_ref(path), false, backend, cx)
+    }
+
     fn tab_rows(&self, gid: usize, view: &Entity<DocView>, cx: &App) -> Vec<Row> {
         use cmd::*;
         let Some(g) = self.at(gid).map(|i| &self.groups[i]) else { return Vec::new() };
@@ -6336,6 +6370,8 @@ impl EditorArea {
             Row::Sep,
             Row::item(REVEAL, "Reveal in Finder"),
         ]);
+        let (list, open_in) = self.plugin_tab_entries(&view.read(cx).path, cx);
+        crate::plugins::ui::extend_file_menu(&mut rows, &list, &open_in, PLUGIN);
         rows
     }
 
@@ -6376,6 +6412,11 @@ impl EditorArea {
     ) {
         use cmd::*;
         self.menu = None;
+        if command >= PLUGIN {
+            let path = view.read(cx).path.clone();
+            let entries = self.plugin_tab_entries(&path, cx);
+            return crate::plugins::ui::run_file_entry(&entries, command - PLUGIN, &[path], window, cx);
+        }
         let Some(gi) = self.at(gid) else { return };
         let tabs = self.groups[gi].tabs.clone();
         let at = tabs.iter().position(|t| t == view).unwrap_or(0);

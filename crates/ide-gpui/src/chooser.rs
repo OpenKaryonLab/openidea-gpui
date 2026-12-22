@@ -2,11 +2,13 @@
 //! New from Template). Up, Down and Escape are the quick open's keys; Enter picks the selected row, or the typed
 //! text when the list allows free text and nothing matches.
 
-use crate::quick::{QuickClose, QuickDown, QuickUp};
+use crate::quick::{QuickClose, QuickDown, QuickUp, TickRow};
 use crate::theme::{self, metrics};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -60,6 +62,8 @@ fn typed_row(items: &[Item], shown: &[usize], typed: &str) -> usize {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Picked {
     Item(usize),
+    /// The ticked rows of a list that takes several, in the list's order.
+    Many(Vec<usize>),
     Text(String),
 }
 
@@ -105,6 +109,10 @@ pub struct Chooser {
     selected: usize,
     free_text: bool,
     per_section: Option<usize>,
+    /// The ticked items of a list that takes several; none for a list that takes one.
+    ticked: Option<BTreeSet<usize>>,
+    /// Where the list opens instead of at the top of the window.
+    anchor: Option<Point<Pixels>>,
     open: bool,
     on_pick: Option<OnPick>,
     restore: Option<FocusHandle>,
@@ -127,6 +135,8 @@ impl Chooser {
             selected: 0,
             free_text: false,
             per_section: None,
+            ticked: None,
+            anchor: None,
             open: false,
             on_pick: None,
             restore: None,
@@ -151,6 +161,8 @@ impl Chooser {
         self.items = items;
         self.free_text = free_text;
         self.per_section = None;
+        self.ticked = None;
+        self.anchor = None;
         self.on_pick = Some(Rc::new(on_pick));
         self.open = true;
         let placeholder = placeholder.into();
@@ -166,6 +178,38 @@ impl Chooser {
     pub fn set_per_section(&mut self, cap: Option<usize>, cx: &mut Context<Self>) {
         self.per_section = cap;
         self.refilter(cx);
+    }
+
+    /// Lets the user tick several rows (click or Tab); Enter hands all of them over.
+    pub fn set_multiple(&mut self, multiple: bool, cx: &mut Context<Self>) {
+        self.ticked = multiple.then(BTreeSet::new);
+        cx.notify();
+    }
+
+    /// Opens the list at a point of the window, such as below a line of code.
+    pub fn set_anchor(&mut self, at: Option<Point<Pixels>>, cx: &mut Context<Self>) {
+        self.anchor = at;
+        cx.notify();
+    }
+
+    pub fn anchor(&self) -> Option<Point<Pixels>> {
+        self.anchor
+    }
+
+    fn tick(&mut self, item: usize, cx: &mut Context<Self>) {
+        if let Some(ticked) = &mut self.ticked {
+            if !ticked.remove(&item) {
+                ticked.insert(item);
+            }
+            cx.notify();
+        }
+    }
+
+    /// Ticks or clears the selected row.
+    pub fn tick_selected(&mut self, cx: &mut Context<Self>) {
+        if let Some(&item) = self.shown.get(self.selected) {
+            self.tick(item, cx);
+        }
     }
 
     pub fn is_open(&self) -> bool {
@@ -227,6 +271,10 @@ impl Chooser {
 
     /// Picks the selected row (or the typed text); the list closes first.
     pub fn pick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ticked) = &self.ticked {
+            let picked = Picked::Many(ticked.iter().copied().collect());
+            return self.choose(picked, window, cx);
+        }
         let text = self.input.read(cx).value().trim().to_string();
         let picked = match self.shown.get(self.selected) {
             Some(i) => Picked::Item(*i),
@@ -285,6 +333,11 @@ impl Render for Chooser {
                     .overflow_hidden()
                     .when(row == self.selected, |d| d.bg(p.selected))
                     .when(row != self.selected, |d| d.hover(|d| d.bg(p.hover)))
+                    .children(
+                        self.ticked
+                            .as_ref()
+                            .map(|t| Checkbox::new(("chooser-tick", row)).checked(t.contains(&i)).tab_stop(false)),
+                    )
                     .children(item.icon.map(|name| crate::icons::icon(name, metrics::ICON, cx)))
                     .child(div().flex_none().child(item.label.clone()))
                     .child(
@@ -297,7 +350,10 @@ impl Render for Chooser {
                             .text_color(p.fg_secondary)
                             .child(item.detail.clone()),
                     )
-                    .on_click(cx.listener(move |this, _, window, cx| this.choose(Picked::Item(i), window, cx)))
+                    .on_click(cx.listener(move |this, _, window, cx| match this.ticked {
+                        Some(_) => this.tick(i, cx),
+                        None => this.choose(Picked::Item(i), window, cx),
+                    }))
                     .into_any_element(),
             );
         }
@@ -305,17 +361,19 @@ impl Render for Chooser {
             let text = if self.free_text { "Press Enter to run the typed text" } else { "Nothing found" };
             div().px_2().py_1().text_color(p.fg_muted).child(text)
         });
-        div()
-            .key_context("QuickOpen")
+        let hint = self.ticked.is_some().then(|| {
+            div()
+                .px_1()
+                .text_size(metrics::fs_small())
+                .text_color(p.fg_muted)
+                .child(crate::locale::text("Tab ticks a row, Enter confirms"))
+        });
+        let list = div()
+            .key_context(if self.ticked.is_some() { "QuickOpen TickList" } else { "QuickOpen" })
+            .on_action(cx.listener(|this, _: &TickRow, _, cx| this.tick_selected(cx)))
             .on_action(cx.listener(|this, _: &QuickUp, _, cx| this.step(-1, cx)))
             .on_action(cx.listener(|this, _: &QuickDown, _, cx| this.step(1, cx)))
             .on_action(cx.listener(|this, _: &QuickClose, window, cx| this.close(window, cx)))
-            .absolute()
-            .top(px(50.))
-            .left_0()
-            .right_0()
-            .flex()
-            .justify_center()
             .child(
                 div()
                     .id("chooser")
@@ -343,9 +401,17 @@ impl Render for Chooser {
                             .flex_col()
                             .children(rows)
                             .children(empty),
-                    ),
-            )
-            .into_any_element()
+                    )
+                    .children(hint),
+            );
+        match self.anchor {
+            Some(at) => {
+                deferred(anchored().position(at).snap_to_window_with_margin(px(8.)).child(list)).into_any_element()
+            }
+            None => {
+                div().absolute().top(px(50.)).left_0().right_0().flex().justify_center().child(list).into_any_element()
+            }
+        }
     }
 }
 

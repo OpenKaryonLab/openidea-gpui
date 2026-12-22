@@ -210,6 +210,7 @@ fn schema_rows(info: &SchemaInfo, query: &str) -> (Vec<SchemaRow>, usize) {
     (rows, more)
 }
 
+#[derive(Clone)]
 struct Task {
     id: TaskId,
     title: String,
@@ -218,17 +219,19 @@ struct Task {
     done: bool,
     cancellable: bool,
     shown: bool,
+    /// The id a plugin's task has with the plugin host.
+    plugin: Option<String>,
 }
 
 pub struct StatusBar {
-    workspace: WeakEntity<Workspace>,
+    pub(crate) workspace: WeakEntity<Workspace>,
     editors: Entity<EditorArea>,
     overlay: Entity<Overlay>,
     intel: Entity<Intel>,
     branch: Entity<GitBar>,
     python: Entity<Interpreters>,
     ruby: Entity<Rubies>,
-    backend: Backend,
+    pub(crate) backend: Backend,
     tasks: Vec<Task>,
     search: Entity<InputState>,
     open: Option<Item>,
@@ -252,6 +255,7 @@ pub struct StatusBar {
     /// Projects the MCP server holds open without a window, and where their menu is open.
     pub background: Vec<ide_host::mcp::McpBackgroundProject>,
     background_menu: Option<Point<Pixels>>,
+    pub(crate) plugins: crate::plugins::status::Items,
     _subscription: Subscription,
 }
 
@@ -295,6 +299,7 @@ impl StatusBar {
                         done: *done,
                         cancellable: *cancellable,
                         shown: false,
+                        plugin: None,
                     },
                     cx,
                 );
@@ -360,6 +365,7 @@ impl StatusBar {
             _mcp_poll: poll,
             background: Vec::new(),
             background_menu: None,
+            plugins: Default::default(),
             search,
             workspace,
             editors,
@@ -507,6 +513,62 @@ impl StatusBar {
             .detach();
         }
         cx.notify();
+    }
+
+    /// The items plugins show.
+    pub fn plugin_list(&self) -> &[crate::plugins::status::Item] {
+        self.plugins.list()
+    }
+
+    pub fn cancel_first_task(&self) {
+        if let Some(task) = self.tasks.first() {
+            self.cancel_task(task.id);
+        }
+    }
+
+    fn cancel_task(&self, id: TaskId) {
+        match self.tasks.iter().find(|t| t.id == id).and_then(|t| t.plugin.as_ref()) {
+            Some(task) => {
+                if let Some(host) = self.backend.plugins() {
+                    host.cancel_task(task);
+                }
+            }
+            None => {
+                ide_host::ops::project::cancel_task(id);
+            }
+        }
+    }
+
+    /// A plugin's task began (`title`), moved on or ended.
+    pub(crate) fn plugin_task(&mut self, event: &ide_host::plugins::PluginEvent, cx: &mut Context<Self>) {
+        use ide_host::plugins::PluginEvent::{TaskEnded, TaskProgress, TaskStarted};
+        let (TaskStarted { task_id, .. } | TaskProgress { task_id, .. } | TaskEnded { task_id, .. }) = event else {
+            return;
+        };
+        let known = self.tasks.iter().find(|t| t.plugin.as_ref() == Some(task_id));
+        let mut task = match (event, known) {
+            (TaskStarted { title, cancellable, .. }, _) => Task {
+                id: TaskId::next(),
+                title: title.clone(),
+                message: None,
+                fraction: None,
+                done: false,
+                cancellable: *cancellable,
+                shown: false,
+                plugin: Some(task_id.clone()),
+            },
+            (_, Some(task)) => task.clone(),
+            (_, None) => return,
+        };
+        match event {
+            TaskProgress { done, total, message, .. } => {
+                task.message = message.clone();
+                task.fraction = total.filter(|t| *t > 0).map(|t| (*done as f32 / t as f32).min(1.));
+            }
+            TaskEnded { .. } => task.done = true,
+            _ => {}
+        }
+        self.upsert(task, cx);
     }
 
     pub fn tasks(&self) -> Vec<(String, bool)> {
@@ -1373,9 +1435,7 @@ impl StatusBar {
                                                 .cursor_pointer()
                                                 .child(icons::icon("stop", px(14.), cx))
                                                 .tooltip(theme::tooltip("Cancel"))
-                                                .on_click(move |_, _, _| {
-                                                    ide_host::ops::project::cancel_task(id);
-                                                }),
+                                                .on_click(cx.listener(move |this, _, _, _| this.cancel_task(id))),
                                         )
                                     }),
                             )
@@ -1663,6 +1723,7 @@ impl Render for StatusBar {
             .text_size(metrics::fs_ui())
             .text_color(p.fg_muted)
             .child(crumb_row)
+            .children(self.plugin_items(crate::plugins::status::Side::Left, cx))
             .child(div().flex_1().min_w_0())
             .children(restricted.then(|| div().px(px(4.)).flex_none().text_color(p.warning).child("Restricted mode")))
             .children(self.agents(cx))
@@ -1692,6 +1753,8 @@ impl Render for StatusBar {
                         this.workspace.update(cx, |w, cx| w.toggle_mcp_server(cx)).ok();
                     }))
             }))
+            .children(self.plugin_items(crate::plugins::status::Side::Right, cx))
+            .children(self.plugin_item_menu(cx))
             .children(more)
             .children(shown)
             .child(bell)
