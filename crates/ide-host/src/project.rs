@@ -492,7 +492,7 @@ impl Host {
             // a cycle that leaks every closed project's documents, registry and language manager.
             let documents = Arc::downgrade(&documents);
             lsp.set_apply_edit_hook(Box::new(move |edit| {
-                documents.upgrade().is_some_and(|documents| documents.apply_workspace_edit(&edit).is_ok())
+                documents.upgrade().is_some_and(|documents| documents.apply_server_edit(edit).is_ok())
             }));
         }
         let syntax = Arc::new(SyntaxCache::new(self.syntax()));
