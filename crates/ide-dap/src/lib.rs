@@ -193,6 +193,9 @@ pub struct DebugCapabilities {
     pub disassemble: bool,
     /// Steps can move by one instruction ([`DebugManager::step_instruction`]).
     pub instruction_stepping: bool,
+    /// `evaluate` takes the `clipboard` context: the whole value as Copy Value should put it.
+    #[serde(default)]
+    pub clipboard_context: bool,
 }
 
 /// Result of [`DebugManager::redefine_classes`].
@@ -802,6 +805,7 @@ pub(crate) fn capabilities_from(caps: &Value) -> DebugCapabilities {
         read_memory: has("supportsReadMemoryRequest"),
         disassemble: has("supportsDisassembleRequest"),
         instruction_stepping: has("supportsSteppingGranularity"),
+        clipboard_context: has("supportsClipboardContext"),
     }
 }
 
