@@ -59,6 +59,11 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("tab", Tab, ctx),
         KeyBinding::new("shift-tab", BackTab, ctx),
         KeyBinding::new("ctrl-c", Interrupt, ctx),
+        // Ctrl+C and Ctrl+V belong to the shell.
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-c", input::Copy, ctx),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-v", input::Paste, ctx),
         KeyBinding::new("cmd-c", input::Copy, ctx),
         KeyBinding::new("cmd-v", input::Paste, ctx),
     ]);
