@@ -183,6 +183,8 @@ pub struct Decor {
     /// The Run / Debug menu of a play icon: its row and target.
     pub run_menu: Option<(u32, Target)>,
     occurrences: RangeDecorationCollection,
+    /// The occurrences of the selected text on the overview lane.
+    selected: OverviewRulerDecorationCollection,
     brackets: RangeDecorationCollection,
     bold: TextDecorationCollection,
     /// Rainbow bracket colours and method separators (`rainbow.rs`).
@@ -239,6 +241,7 @@ impl Decor {
             crumb_popup: None,
             run_menu: None,
             occurrences: state.create_range_decorations_collection(Vec::new(), cx),
+            selected: state.create_overview_ruler_decorations_collection(Vec::new(), cx),
             brackets: state.create_range_decorations_collection(Vec::new(), cx),
             bold: state.create_decorations_collection(Vec::new(), cx),
             rainbow: state.create_decorations_collection(Vec::new(), cx),
@@ -275,6 +278,10 @@ impl Decor {
 
     pub fn typo_ranges(&self, cx: &App) -> Vec<Range<usize>> {
         self.typos.get_ranges(cx)
+    }
+
+    pub fn selected_ranges(&self, cx: &App) -> Vec<Range<usize>> {
+        self.selected.get_ranges(cx)
     }
 
     pub fn stripe_ranges(&self, cx: &App) -> Vec<Range<usize>> {
@@ -983,10 +990,11 @@ pub fn stripe(view: &mut DocView, cx: &mut Context<DocView>) {
     view.decor.typos.set(typos, cx);
 }
 
-/// The ranges the overview lane lets a press go to: problems and changes.
+/// The ranges the overview lane lets a press go to: problems, changes and the occurrences of the selected text.
 pub fn lane_marks(view: &DocView, cx: &App) -> Vec<Range<usize>> {
     let mut marks = view.decor.stripe.get_ranges(cx);
     marks.extend(view.decor.ruler.get_ranges(cx));
+    marks.extend(view.decor.selected.get_ranges(cx));
     marks
 }
 
@@ -1096,12 +1104,13 @@ pub fn find_all(text: &str, needle: &str, cap: usize) -> Vec<Range<usize>> {
 }
 
 fn occurrences(view: &mut DocView, cx: &mut Context<DocView>) {
-    let (selection, text) = {
+    let (selection, text, carets) = {
         let s = view.state.read(cx);
-        (s.selected_range(), s.text().clone())
+        (s.selected_range(), s.text().clone(), s.selections().len())
     };
     let p = *theme::palette(cx);
     let task = if selection.is_empty() {
+        view.decor.selected.set(Vec::new(), cx);
         fetch(
             cx,
             OCCURRENCES_AFTER,
@@ -1142,6 +1151,11 @@ fn occurrences(view: &mut DocView, cx: &mut Context<DocView>) {
                 None => Vec::new(),
             };
             this.update(cx, |v, cx| {
+                let lane = if carets == 1 { found.clone() } else { Vec::new() };
+                let lane = lane.into_iter().map(|r| {
+                    OverviewRulerDecoration::new(r).with_lane(OverviewRulerLane::Right).with_color(p.fg_muted)
+                });
+                v.decor.selected.set(lane.collect(), cx);
                 let marks = found
                     .into_iter()
                     .map(|r| {
