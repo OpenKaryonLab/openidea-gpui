@@ -1391,6 +1391,75 @@ fn apply_overrides(
     }
 }
 
+/// The syntax colours of a theme file and the highlight names they paint.
+const SYNTAX_TOKENS: &[(&str, &[&str])] = &[
+    ("--fg-editor", &["embedded", "primary", "label"]),
+    ("--syn-keyword", &["keyword", "preproc"]),
+    ("--syn-string", &["string", "string.special", "string.special.symbol", "text.literal"]),
+    ("--syn-type", &["type", "constructor", "enum", "variant"]),
+    ("--syn-function", &["function"]),
+    ("--syn-function-call", &["function.call"]),
+    ("--syn-builtin", &["function.builtin"]),
+    ("--syn-comment", &["comment", "tag.doctype"]),
+    ("--syn-doc-comment", &["comment.doc"]),
+    ("--syn-annotation", &["attribute"]),
+    ("--syn-number", &["number", "boolean"]),
+    ("--syn-punct", PUNCTUATION),
+    ("--syn-variable", &["variable", "variable.special"]),
+    ("--syn-param", &["variable.parameter"]),
+    ("--syn-self", &["variable.self"]),
+    ("--syn-property", &["property"]),
+    ("--syn-constant", &["constant"]),
+    ("--syn-escape", &["string.escape"]),
+    ("--syn-regexp", &["string.regex"]),
+    ("--syn-tag", &["tag"]),
+    ("--syn-link", &["link_text", "link_uri"]),
+    ("--syn-markup-heading", &["title"]),
+    ("--fg-unused", &["comment.inactive"]),
+    ("--fg-inlay", &["hint", "predictive"]),
+];
+
+/// Whether a theme file sets colours of the editor, not only of the windows around it.
+pub fn paints_editor(tokens: &std::collections::BTreeMap<String, String>) -> bool {
+    let editor = |t: &str| t.starts_with("--syn-") || t == "--fg-editor" || t == "--bg-editor";
+    tokens.keys().any(|t| editor(t) && token_color(tokens, t).is_some())
+}
+
+/// The colour `tokens` give `name`, through `var(--other)` references between them.
+fn token_color(tokens: &std::collections::BTreeMap<String, String>, name: &str) -> Option<Hsla> {
+    let mut value = tokens.get(name)?.trim();
+    // A theme may name a token that leads back to itself.
+    for _ in 0..8 {
+        let Some(other) = value.strip_prefix("var(").and_then(|v| v.strip_suffix(')')) else { break };
+        value = tokens.get(other.trim())?.trim();
+    }
+    css_color(value)
+}
+
+/// Lays the syntax colours of a theme file over those of a built-in scheme.
+fn apply_syntax_tokens(syntax: &mut serde_json::Value, tokens: &std::collections::BTreeMap<String, String>) {
+    let mut painted = false;
+    for (token, names) in SYNTAX_TOKENS {
+        let Some(color) = token_color(tokens, token) else { continue };
+        painted |= token.starts_with("--syn-");
+        for name in *names {
+            if syntax[*name].is_null() {
+                syntax[*name] = serde_json::json!({});
+            }
+            syntax[*name]["color"] = hex(color).into();
+        }
+    }
+    for (token, name) in [("--syn-comment-style", "comment"), ("--syn-comment-style", "comment.doc")] {
+        if let Some(style @ ("italic" | "normal")) = tokens.get(token).map(|s| s.trim()) {
+            syntax[name]["font_style"] = style.into();
+        }
+    }
+    // The scheme's own colours for C# or Rust belong to the colours just replaced.
+    if painted {
+        syntax["languages"] = serde_json::json!({});
+    }
+}
+
 /// The editor grammars of the language a scheme names.
 fn grammars(language: &str) -> Vec<&str> {
     match language {
@@ -1434,6 +1503,8 @@ pub fn config_of(id: &str, red_green: bool) -> ThemeConfig {
 /// The editor part of a theme file: the scheme whose colours the editor takes, and the overrides of it.
 struct EditorScheme<'a> {
     id: &'static str,
+    /// The colours a theme plugin sets on top of the scheme `id`.
+    tokens: Option<&'a std::collections::BTreeMap<String, String>>,
     overrides: Option<&'a std::collections::BTreeMap<String, ide_core::editor_settings::TextAttributesOverride>>,
 }
 
@@ -1526,16 +1597,23 @@ fn config_with(
     ];
     // Another scheme than the theme's brings its own editor surfaces along with its syntax colours.
     let scheme = editor.as_ref().map_or(id, |e| e.id);
-    let e = if scheme == id { p } else { Palette::named(scheme, red_green) };
+    let tokens = editor.as_ref().and_then(|e| e.tokens);
+    let e = match tokens {
+        Some(tokens) => Palette::named(scheme, red_green).with_tokens(tokens),
+        None if scheme == id => p,
+        None => Palette::named(scheme, red_green),
+    };
+    let editor_bg = tokens.and_then(|t| token_color(t, "--bg-editor")).unwrap_or(e.island);
+    let gutter_bg = tokens.and_then(|t| token_color(t, "--bg-editor-gutter")).unwrap_or(editor_bg);
     let mut highlight = serde_json::Map::new();
     for (key, value) in [
         ("editor.foreground", c(e.editor_fg)),
-        ("editor.background", c(e.island)),
+        ("editor.background", c(editor_bg)),
         ("editor.active_line.background", c(e.current_line)),
         ("editor.line_number", c(e.line_number)),
         ("editor.active_line_number", c(e.line_number_current)),
         ("editor.invisible", c(e.line_number)),
-        ("editor.gutter.background", c(e.island)),
+        ("editor.gutter.background", c(gutter_bg)),
         ("editor.gutter.border", c(e.border_gutter)),
         ("error", c(p.danger)),
         ("error.background", c(p.feedback_error)),
@@ -1559,6 +1637,9 @@ fn config_with(
         highlight.insert(key.into(), value);
     }
     let mut syntax = syntax(scheme, red_green);
+    if let Some(tokens) = tokens {
+        apply_syntax_tokens(&mut syntax, tokens);
+    }
     if let Some(overrides) = editor.and_then(|e| e.overrides) {
         apply_overrides(&mut highlight, &mut syntax, overrides);
     }
@@ -1587,6 +1668,7 @@ fn config_with(
 #[derive(Clone, Debug, PartialEq)]
 pub struct PluginTheme {
     pub reference: String,
+    pub name: String,
     pub dark: bool,
     pub tokens: std::collections::BTreeMap<String, String>,
 }
@@ -1596,6 +1678,41 @@ pub struct PluginTheme {
 struct SelectedPluginTheme(Option<PluginTheme>);
 
 impl Global for SelectedPluginTheme {}
+
+/// The themes of the live plugins that paint the editor: each is a colour scheme of its own too.
+#[derive(Default)]
+struct PluginSchemes(Vec<PluginTheme>);
+
+impl Global for PluginSchemes {}
+
+/// How `editor.colorScheme` names the editor colours of the plugin theme `reference` (`plugin:<plugin>/<theme>`).
+fn scheme_ref(reference: &str) -> String {
+    format!("plugin-scheme:{}", reference.trim_start_matches("plugin:"))
+}
+
+/// The colour schemes theme plugins bring: the value of `editor.colorScheme` and the name.
+pub fn plugin_schemes(cx: &App) -> Vec<(String, String)> {
+    let list = cx.try_global::<PluginSchemes>().map(|s| s.0.as_slice()).unwrap_or_default();
+    list.iter().map(|t| (scheme_ref(&t.reference), t.name.clone())).collect()
+}
+
+/// Sets the themes of the live plugins; those that paint the editor are offered as colour schemes.
+pub fn set_plugin_schemes(themes: Vec<PluginTheme>, cx: &mut App) {
+    let list: Vec<_> = themes.into_iter().filter(|t| paints_editor(&t.tokens)).collect();
+    if cx.try_global::<PluginSchemes>().map_or(list.is_empty(), |s| s.0 == list) {
+        return;
+    }
+    cx.set_global(PluginSchemes(list));
+    reapply(cx);
+}
+
+/// Installs the colours of the setting in effect again.
+fn reapply(cx: &mut App) {
+    if let Some(setting) = cx.try_global::<Setting>().cloned() {
+        let system_dark = cx.window_appearance() == gpui_kit::WindowAppearance::Dark;
+        set_setting(setting, system_dark, cx);
+    }
+}
 
 /// The plugin theme in effect: the selected one, when the setting names it.
 fn plugin_theme(cx: &App) -> Option<PluginTheme> {
@@ -1611,10 +1728,7 @@ pub fn set_plugin_theme(theme: Option<PluginTheme>, cx: &mut App) {
         return;
     }
     cx.set_global(SelectedPluginTheme(theme));
-    if let Some(setting) = cx.try_global::<Setting>().cloned() {
-        let system_dark = cx.window_appearance() == gpui_kit::WindowAppearance::Dark;
-        set_setting(setting, system_dark, cx);
-    }
+    reapply(cx);
 }
 
 fn install(id: &str, red_green: bool, cx: &mut App) {
@@ -1628,8 +1742,24 @@ fn install(id: &str, red_green: bool, cx: &mut App) {
     };
     cx.set_global(palette);
     let setting = cx.try_global::<Setting>();
+    let chosen = setting.map_or(THEME_SCHEME, |s| s.color_scheme.as_str());
+    let schemes = cx.try_global::<PluginSchemes>().map(|s| s.0.as_slice()).unwrap_or_default();
     let scheme = setting.map_or(id, |s| s.scheme_id(id));
-    let editor = EditorScheme { id: scheme, overrides: setting.and_then(|s| s.color_overrides.get(scheme)) };
+    // The scheme of a plugin that is off or gone shows the theme's own colours until it is back.
+    let from_plugin = match schemes.iter().find(|t| scheme_ref(&t.reference) == chosen) {
+        Some(t) => Some(t),
+        None if BUILTIN_THEMES.iter().any(|t| t.0 == chosen) => None,
+        None => plugin.as_ref(),
+    };
+    let overrides = setting.map(|s| &s.color_overrides);
+    let editor = match from_plugin {
+        Some(t) => {
+            let base = if t.dark { "dark" } else { "light" };
+            let own = overrides.and_then(|o| o.get(&scheme_ref(&t.reference)).or_else(|| o.get(base)));
+            EditorScheme { id: base, tokens: Some(&t.tokens), overrides: own }
+        }
+        None => EditorScheme { id: scheme, tokens: None, overrides: overrides.and_then(|o| o.get(scheme)) },
+    };
     let current = Rc::new(config_with(palette, id, label, dark, red_green, Some(editor)));
     // The kit's slot of the other kind keeps the Islands theme of that kind.
     let (light, night) = if dark {
@@ -1932,7 +2062,7 @@ mod tests {
                 ((*id).to_owned(), o)
             })
             .collect();
-        let editor = EditorScheme { id, overrides: Some(&overrides) };
+        let editor = EditorScheme { id, tokens: None, overrides: Some(&overrides) };
         let (id, label, dark) = builtin(id);
         config_with(Palette::named(id, false), id, label, dark, false, Some(editor))
             .highlight
@@ -1989,6 +2119,35 @@ mod tests {
             assert_eq!(local.color, syntax.style("variable").and_then(|s| s.color));
             assert!(local.underline.is_some());
         }
+    }
+
+    #[test]
+    fn a_theme_file_paints_the_syntax_and_leaves_the_rest_to_the_islands_scheme() {
+        let tokens = [
+            ("--syn-keyword", "#112233"),
+            ("--syn-variable", "#445566"),
+            ("--syn-param", "var(--syn-variable)"),
+            ("--syn-self", "var(--syn-self)"),
+            ("--syn-comment-style", "italic"),
+            ("--bg-editor", "#010203"),
+        ];
+        let tokens = tokens.map(|(k, v)| (k.to_owned(), v.to_owned())).into();
+        assert!(paints_editor(&tokens));
+        assert!(!paints_editor(&[("--bg-frame".to_owned(), "#112233".to_owned())].into()));
+        let editor = EditorScheme { id: "dark", tokens: Some(&tokens), overrides: None };
+        let own = config_with(Palette::of(true), "dark", "T", true, false, Some(editor)).highlight.unwrap();
+        let plain = config(true).highlight.unwrap();
+        let color = |c: &gpui_kit::component::highlighter::HighlightThemeStyle, language, name| {
+            c.syntax.style_in(language, name).and_then(|s| s.color)
+        };
+        assert_eq!(color(&own, "java", "keyword"), css_color("#112233"));
+        assert_eq!(color(&own, "java", "variable.parameter"), css_color("#445566"));
+        assert_eq!(color(&own, "java", "variable.self"), css_color("#445566"), "a token naming itself is left out");
+        assert_eq!(color(&own, "java", "string"), color(&plain, "java", "string"));
+        assert_eq!(color(&own, "csharp", "keyword"), css_color("#112233"), "not Rider's keyword");
+        assert_eq!(own.editor_background, css_color("#010203"));
+        let comment = own.syntax.style_in("java", "comment").unwrap();
+        assert_eq!(comment.font_style, Some(gpui_kit::FontStyle::Italic));
     }
 
     #[test]

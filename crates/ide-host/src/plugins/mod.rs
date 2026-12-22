@@ -81,7 +81,7 @@ pub use points::{COMMANDS, CommandDecl, register_builtin_points};
 pub use providers::{ProviderKind, set_editor_providers};
 pub(crate) use providers::{editor_plugin_host, editor_providers as editor_providers_for};
 pub(crate) use semantic_tokens::merge as merge_semantic_tokens;
-pub use theme::{ThemeDef, ThemeKind};
+pub use theme::{POINT_ID as THEMES, ThemeDef, ThemeKind};
 pub use types::*;
 
 use ide_core::{IdeError, IdeResult, LanguageId};

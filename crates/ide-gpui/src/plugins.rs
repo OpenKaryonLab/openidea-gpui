@@ -136,6 +136,22 @@ pub fn refresh(plugins: &PluginHost, cx: &mut App) {
     let list = commands_of(&snapshot);
     cx.default_global::<Commands>().list = list;
     apply_theme(snapshot.active_theme.as_ref(), cx);
+    theme::set_plugin_schemes(themes_of(&snapshot), cx);
+}
+
+/// The themes `snapshot`'s live plugins contribute, in plugin order.
+fn themes_of(snapshot: &PluginsSnapshot) -> Vec<theme::PluginTheme> {
+    let themes = snapshot.ui.iter().filter(|c| c.point == ide_host::plugins::THEMES);
+    themes.filter_map(|c| Some(plugin_theme(&c.plugin_id, serde_json::from_value(c.decl.clone()).ok()?))).collect()
+}
+
+fn plugin_theme(plugin: &str, def: ThemeDef) -> theme::PluginTheme {
+    theme::PluginTheme {
+        reference: theme_ref(plugin, &def.id),
+        name: def.name,
+        dark: def.kind != ThemeKind::Light,
+        tokens: def.tokens,
+    }
 }
 
 /// The commands of `snapshot`'s live plugins, in plugin order.
@@ -166,12 +182,7 @@ pub fn take_command(cx: &mut App) -> Option<(String, String)> {
 
 /// The selected plugin theme becomes the palette's when the appearance setting names it.
 pub fn apply_theme(active: Option<&ActiveTheme>, cx: &mut App) {
-    let theme = active.map(|a| theme::PluginTheme {
-        reference: theme_ref(&a.plugin_id, &a.theme.id),
-        dark: a.theme.kind != ThemeKind::Light,
-        tokens: a.theme.tokens.clone(),
-    });
-    theme::set_plugin_theme(theme, cx);
+    theme::set_plugin_theme(active.map(|a| plugin_theme(&a.plugin_id, a.theme.clone())), cx);
 }
 
 /// How the appearance setting names a plugin theme.
@@ -778,9 +789,10 @@ pub fn use_theme(backend: &Backend, plugin: &str, theme: &str, cx: &mut App) {
         if let Ok(active) = task.await {
             cx.update(|cx| {
                 apply_theme(active.as_ref(), cx);
-                if let Some(appearance) = Backend::appearance(cx) {
+                // With the editor's font and colour scheme, which are not part of the appearance settings.
+                if let Some(settings) = Backend::settings(cx) {
                     let system_dark = cx.window_appearance() == WindowAppearance::Dark;
-                    theme::set_setting(theme::Setting::from(&appearance), system_dark, cx);
+                    theme::set_setting(theme::Setting::from_settings(&settings), system_dark, cx);
                 }
             });
         }

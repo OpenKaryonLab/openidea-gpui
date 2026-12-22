@@ -66,9 +66,10 @@ fn write_overrides(rows: Vec<Vec<String>>, _: &[Column], current: &Json) -> Json
     Json::Object(out)
 }
 
-fn schemes() -> Vec<(gpui_kit::SharedString, gpui_kit::SharedString)> {
+fn schemes(cx: &App) -> Vec<(gpui_kit::SharedString, gpui_kit::SharedString)> {
     let mut out = vec![(crate::theme::THEME_SCHEME.into(), "Same as the IDE theme".into())];
     out.extend(crate::theme::BUILTIN_THEMES.iter().map(|(id, label, _)| ((*id).into(), (*label).into())));
+    out.extend(crate::theme::plugin_schemes(cx).into_iter().map(|(id, name)| (id.into(), name.into())));
     out
 }
 
@@ -141,7 +142,7 @@ pub(super) fn pages(cx: &App) -> Vec<PageSpec> {
             .order(15)
             .keywords(&["colors", "syntax highlighting", "foreground", "bold", "italic", "rainbow brackets"])
             .section(Section::plain(vec![
-                Opt::select_owned("editor.colorScheme", "Scheme", schemes())
+                Opt::select_owned("editor.colorScheme", "Scheme", schemes(cx))
                     .hint("The editor's syntax colours and background; the IDE theme keeps its own."),
             ]))
             .section(Section::new(
