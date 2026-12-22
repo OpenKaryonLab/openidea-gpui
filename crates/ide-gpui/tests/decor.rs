@@ -418,6 +418,8 @@ fn the_hunk_popup_opens_the_diff_of_the_file(cx: &mut TestAppContext) {
     rig.cx.run_until_parked();
     rig.cx.update(|window, _| window.refresh());
     rig.cx.run_until_parked();
+    let words = |rig: &Rig| view.read_with(&rig.cx, |v, cx| v.decor.popup_word_ranges(cx));
+    assert_eq!(words(&rig), Vec::<std::ops::Range<usize>>::new(), "the whole line is another word");
     let at = rig.cx.debug_bounds("hunk-diff").expect("the Show Diff button").center();
     rig.cx.simulate_click(at, gpui_kit::Modifiers::none());
     rig.cx.run_until_parked();
@@ -513,4 +515,22 @@ fn a_pinned_line_number_of_three_digits_stays_on_one_line_in_the_gutter(cx: &mut
     });
     assert!(number.size.height < gpui_kit::px(22.) * 1.5, "one line, not wrapped: {number:?}");
     assert!(number.size.width <= width + gpui_kit::px(1.), "{number:?} in a column of {width:?}");
+}
+
+#[gpui_kit::test]
+fn the_hunk_popup_marks_the_changed_words_until_it_closes(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("a.txt", b"let total = 1;\nend\n")]);
+    let dir = rig.project();
+    git_cli(&dir, &["init", "-q"]);
+    git_cli(&dir, &["add", "-A"]);
+    git_cli(&dir, &["-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-q", "-m", "first"]);
+    let view = open(&mut rig, "a.txt");
+    edit(&mut rig, &view, Position::new(0, 4), "sub");
+    wait(&mut rig, "a hunk", |cx| view.read_with(cx, |v, _| v.decor.hunks.len() == 1));
+    let words = |rig: &Rig| view.read_with(&rig.cx, |v, cx| v.decor.popup_word_ranges(cx));
+    assert!(words(&rig).is_empty());
+    rig.cx.update(|window, cx| view.update(cx, |v, cx| decor::goto_hunk(v, 0, window, cx)));
+    assert_eq!(words(&rig), std::slice::from_ref(&(4..12)));
+    edit(&mut rig, &view, Position::new(1, 0), "x");
+    assert!(words(&rig).is_empty(), "an edit closes the popup and takes the marks away");
 }

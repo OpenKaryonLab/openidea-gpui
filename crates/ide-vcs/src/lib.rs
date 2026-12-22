@@ -34,6 +34,10 @@ pub struct FileStatus {
     /// Unstaged (working tree) change, if any.
     pub unstaged: Option<ChangeKind>,
     pub renamed_from: Option<String>,
+    /// True when the entry itself is a directory (e.g. a Subversion folder with property changes).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[specta(optional)]
+    pub dir: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -1089,7 +1093,7 @@ pub use submodules::SubmoduleRollbackSource;
 mod text_encoding;
 mod write;
 
-pub use backend::{Backend, BackendProvider};
+pub use backend::{Backend, BackendProvider, ExternalUpdate, UpdateSummary, UpdatedItem};
 pub use cherry_pick_plan::CherryPickOptions;
 pub use cli::{
     GitCommandObserver, askpass_env, detected_git_executable, filter_overrides_from, git_version, restrict,
@@ -1835,6 +1839,11 @@ impl Repo {
     pub fn restore_unstaged(&self, paths: &[PathBuf]) -> IdeResult<()> {
         let _scope = self.execution_scope();
         write::restore_unstaged(self, paths)
+    }
+    /// Replaces the selected worktree files with their content in `source`.
+    pub fn restore_from(&self, source: &str, paths: &[PathBuf]) -> IdeResult<()> {
+        let _scope = self.execution_scope();
+        write::restore_from(self, source, paths)
     }
     /// Applies a unified-diff patch to the index (partial staging of hunks/lines).
     /// Zero-context patches (see [`build_partial_patch`]) are accepted.

@@ -34,6 +34,17 @@ pub struct VcsSettings {
 }
 
 /// Settings › Version Control › Subversion (`vcs.svn`).
+/// Branch and tag URL layout configured for one Subversion repository.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SvnBranchConfig {
+    /// Trunk URL (e.g. `https://svn.example.com/repos/project/trunk`).
+    pub trunk_url: String,
+    /// Folders holding branches/tags (e.g. `["https://svn.example.com/repos/project/branches"]`).
+    pub branch_locations: Vec<String>,
+}
+
+/// Settings › Version Control › Subversion (`vcs.svn`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(default, rename_all = "camelCase")]
 pub struct SvnSettings {
@@ -45,6 +56,14 @@ pub struct SvnSettings {
     /// Pass `--config-dir config_dir` to every svn command.
     pub use_custom_config_dir: bool,
     pub config_dir: String,
+    /// Configured trunk/branch locations keyed by normalized repository root URL or WC root.
+    pub branch_configurations: std::collections::BTreeMap<String, SvnBranchConfig>,
+    /// Get from VCS › Subversion's repository locations (IntelliJ's `SvnApplicationSettings`
+    /// checkout URLs), newest first. Global only.
+    pub checkout_urls: Vec<String>,
+    /// URLs typed into New Repository Location / Edit Location URL, newest first (at most 20).
+    /// Global only.
+    pub typed_urls: Vec<String>,
 }
 
 impl Default for SvnSettings {
@@ -56,6 +75,9 @@ impl Default for SvnSettings {
             interactive: !cfg!(windows),
             use_custom_config_dir: false,
             config_dir: String::new(),
+            branch_configurations: std::collections::BTreeMap::new(),
+            checkout_urls: Vec::new(),
+            typed_urls: Vec::new(),
         }
     }
 }

@@ -66,6 +66,10 @@ pub struct Project {
     pub detected_roots: Arc<RwLock<Vec<SourceFolder>>>,
     /// The excluded folders of the workspace's other projects; see [`member_excludes`].
     pub(crate) member_excludes: MemberExcludes,
+    /// OpenIDEA's own runtime directories (`data_dir`, `local_data_dir`, and the server's
+    /// `logs`/`run`/`server`), excluded whenever they sit inside a watched root so opening `~`
+    /// or `/` cannot watch, index or snapshot the IDE's own state.
+    internal_dirs: Vec<PathBuf>,
     /// Last reported trust state of attached workspace members, so trust changes on an
     /// attached-only root still emit `ProjectTrustChanged` for the workspace window.
     pub(crate) member_trust: RwLock<BTreeMap<PathBuf, bool>>,
@@ -229,8 +233,10 @@ impl Host {
                     .collect()
             })
             .unwrap_or_default();
-        let excludes = exclude_globs(&root, &settings.effective(), &detected_roots.read(), &member_excludes.read());
+        let mut excludes = exclude_globs(&root, &settings.effective(), &detected_roots.read(), &member_excludes.read());
         let build_cache = self.local_data_dir.join("cache").join(project_key(&root)).join("build");
+        let internal_dirs = host_internal_dirs(&self.config_dir, &self.data_dir, &self.local_data_dir);
+        excludes.extend(internal_exclude_globs(&root, &internal_dirs));
         let extra_roots = content_roots(&settings.effective(), &root, &build_cache, trusted.load(Ordering::Acquire));
         mark("roots");
 
@@ -243,6 +249,7 @@ impl Host {
         {
             let history = history.clone();
             let retention = history_retention(&settings.effective());
+            history.set_retention(retention);
             std::thread::Builder::new().name("openidea-history-prune".into()).spawn(move || {
                 if let Err(e) = history.apply_retention(retention) {
                     tracing::warn!("local history: {e}");
@@ -570,6 +577,7 @@ impl Host {
             let root = root.clone();
             let detected_roots = detected_roots.clone();
             let member_excludes = member_excludes.clone();
+            let internal_excludes = internal_exclude_globs(&root, &internal_dirs);
             let history = history.clone();
             let remote = self.remote.clone();
             let runtime = self.runtime.clone();
@@ -641,6 +649,8 @@ impl Host {
                             // Detected excluded folders (`target`, `build`) leave the index too.
                             let effective = settings.effective();
                             let members = member_excludes.read();
+                            let mut fresh_excludes = exclude_globs(&root, &effective, &fresh, &members);
+                            fresh_excludes.extend(internal_excludes.iter().cloned());
                             index.set_scope(
                                 index_roots(
                                     &root,
@@ -648,7 +658,7 @@ impl Host {
                                     &effective,
                                     &members,
                                 ),
-                                exclude_globs(&root, &effective, &fresh, &members),
+                                fresh_excludes,
                             );
                             *detected_roots.write() = fresh;
                             sink.emit(IdeEvent::ProjectRootsChanged { root: root.clone().into() });
@@ -905,6 +915,7 @@ impl Host {
             syntax,
             detected_roots,
             member_excludes,
+            internal_dirs,
             member_trust: RwLock::new(initial_member_trust),
             cache_dir: self.local_data_dir.join("cache").join(&project_key),
             java_launches: Default::default(),
@@ -1239,6 +1250,7 @@ impl Host {
         let documents = documents(&sink, &languages, None);
         documents.set_file_defaults(ide_workspace::FileDefaults::from_settings(&effective, None));
         let history = Arc::new(LocalHistory::open(&self.data_dir.join("history"), &dir)?);
+        history.set_retention(history_retention(&effective));
         let index = ProjectIndex::unindexed(&dir, languages.clone(), self.syntax(), sink.clone())?;
         let lsp = LspManager::new(dir.clone(), languages.clone(), sink.clone());
         lsp.set_servers_hook(Box::new(|_, _| Vec::new()));
@@ -1297,6 +1309,7 @@ impl Host {
             syntax,
             detected_roots: Arc::default(),
             member_excludes: Arc::default(),
+            internal_dirs: host_internal_dirs(&self.config_dir, &self.data_dir, &self.local_data_dir),
             member_trust: RwLock::default(),
             cache_dir: self.local_data_dir.join("cache").join(&project_key),
             java_launches: Default::default(),
@@ -2037,14 +2050,27 @@ impl Project {
 
     /// `files.exclude`, the ignored names and the effective excluded roots (user-marked and detected).
     pub fn exclude_globs(&self) -> Vec<String> {
-        exclude_globs(&self.root, &self.settings.effective(), &self.detected_roots.read(), &self.member_excludes.read())
+        let mut globs = exclude_globs(
+            &self.root,
+            &self.settings.effective(),
+            &self.detected_roots.read(),
+            &self.member_excludes.read(),
+        );
+        globs.extend(internal_exclude_globs(&self.root, &self.internal_dirs));
+        globs
     }
 
     /// The exclude globs below `dir` (the project folder or a content root), relative to it: a
     /// project attached to this one has its own excluded folders, the other roots share these.
     pub fn exclude_globs_in(&self, dir: &Path) -> Vec<String> {
-        let own = root_globs(&self.settings.effective(), &self.member_excludes.read(), dir);
-        own.unwrap_or_else(|| self.exclude_globs())
+        let mut globs = root_globs(&self.settings.effective(), &self.member_excludes.read(), dir)
+            .unwrap_or_else(|| self.exclude_globs());
+        for g in internal_exclude_globs(dir, &self.internal_dirs) {
+            if !globs.contains(&g) {
+                globs.push(g);
+            }
+        }
+        globs
     }
 
     /// The workspace projects outside this one's folder, which have exclusions of their own.
@@ -2181,7 +2207,7 @@ fn ignored_changes(batch: &ide_vfs::FsBatch) -> (Vec<PathBuf>, Vec<PathBuf>) {
 
 fn record_external_changes(history: &LocalHistory, changed: &[PathBuf], removed: &[PathBuf]) {
     for path in changed.iter().take(HISTORY_BATCH_LIMIT) {
-        if let Err(e) = history.record_file(path, "External change", false) {
+        if let Err(e) = history.record_external(path) {
             tracing::debug!("local history: {e}");
         }
     }
@@ -2706,6 +2732,84 @@ fn exclude_globs(
     globs
 }
 
+fn canonicalize_existing(path: &Path) -> PathBuf {
+    if let Ok(canon) = dunce::canonicalize(path) {
+        return canon;
+    }
+    let mut tail = Vec::new();
+    let mut cur = path;
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if let Ok(mut canon) = dunce::canonicalize(parent) {
+            for part in tail.into_iter().rev() {
+                canon.push(part);
+            }
+            return canon;
+        }
+        cur = parent;
+    }
+    path.to_path_buf()
+}
+
+fn escape_glob_literal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '*' | '?' | '[' | ']' | '{' | '}' => {
+                out.push('[');
+                out.push(ch);
+                out.push(']');
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Host-owned runtime directories that must not be watched or indexed if a user opens an
+/// ancestor directory (such as `~` or `/` over SSH). The config directory stays visible: it
+/// holds the user's settings, which a dotfiles project may track.
+fn host_internal_dirs(config_dir: &Path, data_dir: &Path, local_data_dir: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![data_dir.to_path_buf(), local_data_dir.to_path_buf()];
+    // `openidea-server` lays out `<base>/{config,data,logs,run,server}` under `~/.openidea`.
+    // Exclude its runtime siblings too without hiding a project's own `.openidea/settings.toml`.
+    if data_dir.file_name().is_some_and(|n| n == "data")
+        && config_dir.file_name().is_some_and(|n| n == "config")
+        && let (Some(dp), Some(cp)) = (data_dir.parent(), config_dir.parent())
+        && dp == cp
+    {
+        for name in ["logs", "run", "server"] {
+            dirs.push(dp.join(name));
+        }
+    }
+    let mut out = Vec::with_capacity(dirs.len());
+    for dir in dirs {
+        let canonical = canonicalize_existing(&dir);
+        if !out.contains(&canonical) {
+            out.push(canonical);
+        }
+    }
+    out
+}
+
+/// Anchored exclude globs for any host internal directories nested under `root`.
+fn internal_exclude_globs(root: &Path, internal_dirs: &[PathBuf]) -> Vec<String> {
+    let canonical_root = canonicalize_existing(root);
+    let mut globs = Vec::new();
+    for dir in internal_dirs {
+        let rel = dir.strip_prefix(&canonical_root).or_else(|_| dir.strip_prefix(root));
+        if let Ok(rel) = rel
+            && !rel.as_os_str().is_empty()
+        {
+            let text = rel.to_string_lossy().replace('\\', "/");
+            globs.push(format!("/{}", escape_glob_literal(&text)));
+        }
+    }
+    globs
+}
+
 pub(crate) fn project_key(root: &Path) -> String {
     // Stable FNV-1a directory name per project for caches.
     let s = root.to_string_lossy();
@@ -2845,7 +2949,7 @@ impl DocumentObserver for HistoryObserver {
         }
     }
     fn saved(&self, _doc: ide_core::DocId, path: &Path, text: &str) {
-        if let Err(e) = self.history.record(path, text, "Saved") {
+        if let Err(e) = self.history.record_saved(path, text, "Saved") {
             tracing::warn!("local history: {e}");
         }
     }
@@ -3674,5 +3778,43 @@ mod external_git_metadata_tests {
             assert!(*seen.lock() > 0, "no VcsChanged for a commit in {}", repo.display());
             host.close_project("main");
         }
+    }
+}
+
+#[cfg(test)]
+mod internal_exclude_tests {
+    use super::{host_internal_dirs, internal_exclude_globs};
+    use ide_vfs::ExcludeMatcher;
+    use std::path::Path;
+
+    #[test]
+    fn opening_home_excludes_server_runtime_dirs_but_keeps_project_settings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("root");
+        let server_home = home.join(".openidea");
+        let config_dir = server_home.join("config");
+        let data_dir = server_home.join("data");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let internal_dirs = host_internal_dirs(&config_dir, &data_dir, &data_dir);
+        let globs = internal_exclude_globs(&home, &internal_dirs);
+        let matcher = ExcludeMatcher::new(&globs);
+
+        assert!(matcher.is_excluded(Path::new(".openidea/data/history/abc/index.jsonl")));
+        assert!(matcher.is_excluded(Path::new(".openidea/data/index/xyz/segments")));
+        assert!(matcher.is_excluded(Path::new(".openidea/logs/server.log")));
+        assert!(matcher.is_excluded(Path::new(".openidea/run/h-123.sock")));
+        assert!(matcher.is_excluded(Path::new(".openidea/server/0.1.59/openidea-server")));
+
+        // The user's settings, project-level `.openidea/settings.toml` and source files remain visible.
+        assert!(!matcher.is_excluded(Path::new(".openidea/config/settings.toml")));
+        assert!(!matcher.is_excluded(Path::new(".openidea/settings.toml")));
+        assert!(!matcher.is_excluded(Path::new("src/main.rs")));
+
+        // Opening a normal subdirectory adds no internal excludes.
+        let subproject = home.join("repo");
+        std::fs::create_dir_all(&subproject).unwrap();
+        assert!(internal_exclude_globs(&subproject, &internal_dirs).is_empty());
     }
 }

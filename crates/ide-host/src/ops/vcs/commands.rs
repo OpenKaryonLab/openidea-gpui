@@ -256,6 +256,11 @@ pub enum RemoteOp {
     UpdateProjectBranch {
         rebase: bool,
     },
+    /// Subversion › Update File / Update Directory: `svn update` of these paths of the
+    /// working copy only.
+    UpdateFiles {
+        paths: Vec<PathBuf>,
+    },
     UpdateSubmodule {
         parent: PathBuf,
     },
@@ -345,6 +350,56 @@ pub enum RemoteOp {
 pub enum RemoteOpReport {
     Push(PushReport),
     Fetch(FetchReport),
+    Update(UpdateReport),
+}
+
+/// What an update of a non-Git working copy (`svn update`) changed.
+#[derive(Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateReport {
+    /// Files and folders added, deleted, changed or merged.
+    pub updated_files: u32,
+    /// Each file or folder the update touched (Update Info's tree).
+    #[serde(default)]
+    pub items: Vec<UpdatedItemReport>,
+    /// The working copy's revision before and after the update.
+    #[serde(default)]
+    pub from_revision: Option<String>,
+    #[serde(default)]
+    pub to_revision: Option<String>,
+    /// Externals the update fetched, each with its own revision.
+    #[serde(default)]
+    pub externals: Vec<ExternalUpdateReport>,
+}
+
+/// The files of an external an update fetched: another repository, at its own revision.
+#[derive(Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalUpdateReport {
+    pub root: PathBuf,
+    pub items: Vec<UpdatedItemReport>,
+    pub to_revision: Option<String>,
+}
+
+/// One file or folder of an [`UpdateReport`]: `action` is svn's four status columns as it
+/// prints them (`U   `, ` U  `, `C   `, `   C`), or `restored` / `skipped`.
+#[derive(Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdatedItemReport {
+    pub path: PathBuf,
+    pub action: String,
+    /// Its path in the repository (`/trunk/src/a.txt`), when known.
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    /// Its own revision before the update, when not the working copy's (`from_revision`).
+    #[serde(default)]
+    pub from_revision: Option<String>,
+}
+
+impl From<ide_vcs::UpdatedItem> for UpdatedItemReport {
+    fn from(i: ide_vcs::UpdatedItem) -> Self {
+        Self { path: i.path, action: i.action, repo_path: i.repo_path, from_revision: i.from_revision }
+    }
 }
 
 #[derive(Serialize, Deserialize, Type)]
@@ -1976,12 +2031,34 @@ pub async fn vcs_remote(
             _ => None,
         };
         // Update Project on a non-Git working copy is its own update (`svn update`, `p4 sync`).
-        if matches!(op, RemoteOp::Pull { .. } | RemoteOp::UpdateProjectBranch { .. })
+        let paths = match &op {
+            RemoteOp::UpdateFiles { paths } => Some(paths.as_slice()),
+            RemoteOp::Pull { .. } | RemoteOp::UpdateProjectBranch { .. } => Some(&[][..]),
+            _ => None,
+        };
+        if let Some(paths) = paths
             && project.backend_at(repo.as_deref()).is_some()
         {
             let result = with_shelf_batch(&project, shelf_batch, || {
-                project
-                    .with_backend_recorded(repo.as_deref(), Some("Update"), |b| b.update(&cancel, &out).map(|()| None))
+                project.with_backend_recorded(repo.as_deref(), Some("Update"), |b| {
+                    b.update(paths, &cancel, &out).map(|summary| {
+                        Some(RemoteOpReport::Update(UpdateReport {
+                            updated_files: u32::try_from(summary.changed).unwrap_or(u32::MAX),
+                            items: summary.items.into_iter().map(Into::into).collect(),
+                            from_revision: summary.from_revision,
+                            to_revision: summary.to_revision,
+                            externals: summary
+                                .externals
+                                .into_iter()
+                                .map(|e| ExternalUpdateReport {
+                                    root: e.root,
+                                    items: e.items.into_iter().map(Into::into).collect(),
+                                    to_revision: e.to_revision,
+                                })
+                                .collect(),
+                        }))
+                    })
+                })
             });
             // An update brings or takes away externals (working copies of their own): the roots
             // are known when it returns, not only once a later scan runs.
@@ -2025,6 +2102,9 @@ pub async fn vcs_remote(
                 RemoteOp::InitSubmodules => r.init_submodules(&cancel, &out).map(|()| None),
                 RemoteOp::SyncSubmodules => r.sync_submodules(&cancel, &out).map(|()| None),
                 RemoteOp::ResetToUpstream => r.reset_to_upstream_with_tags(tags_mode, &cancel, &out).map(|()| None),
+                RemoteOp::UpdateFiles { .. } => Err(ide_core::IdeError::invalid(
+                    "Update File is for working copies of other version control systems",
+                )),
                 RemoteOp::Push { force_with_lease, set_upstream, tags, force, no_verify } => r
                     .push_with(PushOptions { force_with_lease, force, set_upstream, tags, no_verify }, &cancel, &out)
                     .map(|report| Some(RemoteOpReport::Push(report))),
@@ -2935,6 +3015,35 @@ pub async fn vcs_compare_paths(
     result
 }
 
+/// Get from Revision: the working files `restored` take their content in `revision`, and `removed`, which the
+/// revision lacks, go to the Trash. Local History keeps what they held.
+#[command(trust = trusted)]
+pub async fn vcs_get_from_revision(
+    host: &Host,
+    window: &str,
+    revision: String,
+    restored: Vec<PathBuf>,
+    removed: Vec<PathBuf>,
+) -> IdeResult<()> {
+    host.require_trust(window)?;
+    let project = host.project(window)?;
+    blocking(move || {
+        for path in restored.iter().filter(|p| p.is_file()) {
+            if let Err(e) = project.history.record_file(path, "Before Get from Revision", true) {
+                tracing::debug!("local history: {e}");
+            }
+        }
+        if !restored.is_empty() {
+            per_repo(&project, &restored, Some("Get from Revision"), |r, paths| r.restore_from(&revision, paths))?;
+        }
+        for path in removed.iter().filter(|p| p.symlink_metadata().is_ok()) {
+            crate::ops::fs::delete_recorded(Some(&project), path, false)?;
+        }
+        Ok(())
+    })
+    .await
+}
+
 /// Compare with Local: tracked files that differ between `rev` and the working tree.
 #[command(trust = always)]
 pub async fn vcs_diff_with_worktree(
@@ -3748,6 +3857,7 @@ ide_command::domain!(
     vcs_commit_selection_changes,
     vcs_compare_paths,
     vcs_compare_scope,
+    vcs_get_from_revision,
     vcs_config_get,
     vcs_config_get_bool,
     vcs_signing_config,

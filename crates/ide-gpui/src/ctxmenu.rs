@@ -13,7 +13,8 @@ use crate::lsp::{
     RefactorSuperclass, RefactorThis, RefactorTypeAlias, RefactorVariable, RenameSymbol,
 };
 use crate::menus::{
-    DebugContext, GitShowHistory, GitShowHistoryForSelection, LocalHistoryPutLabel, LocalHistoryShow, RunContext,
+    DebugContext, GitCompareWithRevision, GitShowHistory, GitShowHistoryForSelection, LocalHistoryPutLabel,
+    LocalHistoryShow, LocalHistoryShowForSelection, RunContext,
 };
 use crate::search::FindInFiles;
 use crate::workspace::SplitRight;
@@ -98,6 +99,7 @@ pub fn entries(selection: bool, read_only: bool, python: bool) -> Vec<Entry> {
         "Local History".into(),
         vec![
             item("Show History", Box::new(LocalHistoryShow)),
+            item("Show History for Selection", Box::new(LocalHistoryShowForSelection)),
             item("Put Label\u{2026}", Box::new(LocalHistoryPutLabel)),
         ],
     ));
@@ -106,6 +108,7 @@ pub fn entries(selection: bool, read_only: bool, python: bool) -> Vec<Entry> {
         vec![
             item("Show History", Box::new(GitShowHistory)),
             item("Show History for Selection", Box::new(GitShowHistoryForSelection)),
+            item("Compare with Branch or Revision\u{2026}", Box::new(GitCompareWithRevision)),
         ],
     ));
     if python {

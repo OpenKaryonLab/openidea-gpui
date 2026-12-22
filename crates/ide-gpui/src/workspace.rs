@@ -750,6 +750,18 @@ impl Workspace {
                         this.open_local_history(path.clone(), cx);
                     }
                 }
+                TreeEvent::Git(crate::tree::GitCommand::Compare, paths) => {
+                    let (ws, paths) = (cx.weak_entity(), paths.clone());
+                    window.defer(cx, move |window, cx| {
+                        ws.update(cx, |w, cx| w.compare_with_revision(paths, window, cx)).ok();
+                    });
+                }
+                TreeEvent::Git(crate::tree::GitCommand::Svn(command), paths) => {
+                    let (ws, command, paths) = (cx.weak_entity(), *command, paths.clone());
+                    window.defer(cx, move |window, cx| {
+                        ws.update(cx, |w, cx| w.svn_command(command, paths, window, cx)).ok();
+                    });
+                }
                 TreeEvent::Git(crate::tree::GitCommand::PutLabel, _) => this.put_label(window, cx),
                 TreeEvent::Git(command, paths) => {
                     let (git, paths) = (this.git(cx), paths.clone());
@@ -760,6 +772,8 @@ impl Workspace {
                             crate::tree::GitCommand::Unstage => g.unstage(paths, cx),
                             crate::tree::GitCommand::Rollback => g.confirm_rollback(paths, window, cx),
                             crate::tree::GitCommand::History
+                            | crate::tree::GitCommand::Compare
+                            | crate::tree::GitCommand::Svn(_)
                             | crate::tree::GitCommand::LocalHistory
                             | crate::tree::GitCommand::PutLabel => {}
                         })
@@ -874,6 +888,9 @@ impl Workspace {
             ),
             cx.subscribe(&git, |this, _, event: &crate::git::GitEvent, cx| match event {
                 crate::git::GitEvent::Pushed(target) => this.offer_merge_request(target.clone(), cx),
+                crate::git::GitEvent::CommittedClean(paths) => {
+                    this.editors.update(cx, |a, cx| a.close_committed_diffs(paths, cx))
+                }
                 crate::git::GitEvent::RemotesChanged => this.gitlab.update(cx, |g, cx| g.reload(cx)),
                 crate::git::GitEvent::Committed => this.agent_panel().update(cx, |p, cx| p.load_strip(cx)),
                 _ => {}
@@ -983,6 +1000,7 @@ impl Workspace {
                 move |this, git, cx| {
                     let g = git.read(cx);
                     let now = Some((g.revision, g.changes.len(), g.repo));
+                    let svn = g.svn_roots();
                     if stamp != now {
                         stamp = now;
                         let changes = g.changes.clone();
@@ -996,6 +1014,7 @@ impl Workspace {
                         let branches = branches.clone();
                         this.tree.update(cx, |t, cx| t.set_root_branches(branches, cx));
                     }
+                    this.tree.update(cx, |t, _| t.set_svn_roots(svn));
                     cx.notify()
                 }
             }),
@@ -2559,6 +2578,43 @@ impl Workspace {
         crate::dircompare::open_dir_compare(backend, git, cx.weak_entity(), left, right, window, cx)
     }
 
+    /// Runs the entry `command` (a `tree::cmd` id) of the Subversion menu on `paths`.
+    pub fn svn_command(&mut self, command: usize, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::tree::cmd::*;
+        let git = self.git(cx);
+        let Some(first) = paths.first().cloned() else { return };
+        let Some(root) = git.read(cx).svn_root_of(&first) else { return };
+        if command == SVN_PROPERTIES {
+            crate::git::svn::open_properties(git, first, window, cx);
+            return;
+        }
+        // A prompt is asked in the overlay of this workspace, which is being updated now.
+        window.defer(cx, move |window, cx| {
+            git.update(cx, |g, cx| match command {
+                SVN_UPDATE => g.svn_update(paths, cx),
+                SVN_IGNORE => g.ask_svn_ignore(paths, window, cx),
+                SVN_LOCK => g.ask_svn_lock(paths, window, cx),
+                SVN_UNLOCK => g.ask_svn_unlock(paths, window, cx),
+                SVN_LINE => g.ask_svn_line(root, window, cx),
+                SVN_MERGE => g.ask_svn_merge(root, window, cx),
+                SVN_RELOCATE => g.ask_svn_relocate(root, window, cx),
+                SVN_CLEANUP => g.svn_cleanup(root, cx),
+                _ => {}
+            })
+        });
+    }
+
+    /// Compare with Branch or Revision of the files and folders `paths`.
+    pub fn compare_with_revision(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<crate::branchcompare::BranchCompareDialog> {
+        let (backend, git) = (self.backend.clone(), self.git(cx));
+        crate::branchcompare::open_branch_compare(backend, git, cx.weak_entity(), paths, window, cx)
+    }
+
     /// Opens `path` as a tab without showing it, so the diff viewer can edit its document.
     pub fn open_doc_behind(
         &mut self,
@@ -2584,6 +2640,17 @@ impl Workspace {
     pub fn open_local_history(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let (git, weak) = (self.git(cx), cx.weak_entity());
         let tab = cx.new(|cx| crate::difftab::DiffTab::local_history(git, weak, path, cx));
+        self.editors.update(cx, |a, cx| a.open_diff(tab, cx));
+    }
+
+    /// Opens the Local History of the lines selected in the active editor, or of the caret line.
+    pub fn open_local_selection_history(&mut self, cx: &mut Context<Self>) {
+        let Some(view) = self.active_editor(cx) else { return };
+        let (path, (from, to)) = view.read(cx).selected_lines(cx);
+        let text = view.read(cx).text(cx);
+        let (git, weak) = (self.git(cx), cx.weak_entity());
+        let lines = (from as usize, to as usize);
+        let tab = cx.new(|cx| crate::difftab::DiffTab::local_selection_history(git, weak, path, text, lines, cx));
         self.editors.update(cx, |a, cx| a.open_diff(tab, cx));
     }
 

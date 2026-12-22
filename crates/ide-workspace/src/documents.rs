@@ -1369,7 +1369,8 @@ impl Documents {
         })
     }
 
-    /// Copies the current buffer without changing the source; another open target is never overwritten.
+    /// Copies the document without changing the source: an unmodified one as its file's bytes, as a closed file is
+    /// copied, one with unsaved changes as its buffer. Another open target is never overwritten.
     pub fn copy_as(&self, doc: DocId, target: &Path) -> IdeResult<bool> {
         // Keep the operation lock across the target check and write so opening cannot race the copy.
         let _operation = self.operations.lock();
@@ -1395,7 +1396,12 @@ impl Documents {
         if st.uri.is_some() || ide_vfs::is_archive_path(&st.path) {
             return Err(IdeError::invalid("only a file document can be copied to a new path"));
         }
-        Self::write_to(&st, &target).map(|_| true)
+        // Re-encoding a clean buffer would unify mixed line endings and empty a binary file opened as text.
+        if st.dirty || st.disk_conflict || !st.path.is_file() {
+            Self::write_to(&st, &target).map(|_| true)
+        } else {
+            std::fs::copy(&st.path, &target).map(|_| true).map_err(IdeError::from)
+        }
     }
 
     pub fn has_unsaved_changes(&self) -> bool {

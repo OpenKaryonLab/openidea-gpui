@@ -1872,12 +1872,9 @@ impl DocView {
         }
         if event.button == MouseButton::Left {
             let handled = match column {
-                Some(GutterColumn::Decorations) => decor::hunk_at_row(self, row, cx)
-                    .inspect(|i| {
-                        self.decor.popup = Some(*i);
-                        cx.notify();
-                    })
-                    .is_some(),
+                Some(GutterColumn::Decorations) => {
+                    decor::hunk_at_row(self, row, cx).inspect(|i| decor::show_popup(self, Some(*i), cx)).is_some()
+                }
                 Some(GutterColumn::Icons) => {
                     let slot = self.state.read(cx).gutter_icon_slot_at(event.position).unwrap_or(0);
                     slot < self.decor.marks.most_per_row().max(1) && decor::icon_click(self, row, slot, cx)
@@ -4232,7 +4229,7 @@ const MAX_TOUCHED_PARTS: usize = 256;
 
 /// `edits` (UTF-16 positions in the current text) as one undo step; the carets keep their place in the text, and
 /// follow the lines of `moves` (Rearrange Code) they sit in.
-fn apply_text_edits(
+pub(crate) fn apply_text_edits(
     state: &mut EditorState,
     edits: &[ide_core::TextEdit],
     moves: &[ide_core::LineMove],
@@ -5231,6 +5228,20 @@ impl EditorArea {
                 self.drop_group(gid);
             }
             self.changed(cx);
+        }
+    }
+
+    /// Closes the diffs of the local changes of `paths`, which a commit left without any.
+    pub fn close_committed_diffs(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        let done = |g: &&Group| {
+            g.diff.as_ref().is_some_and(|d| {
+                let d = d.read(cx);
+                d.shows_local_changes() && paths.contains(&d.path)
+            })
+        };
+        let groups: Vec<usize> = self.groups.iter().filter(done).map(|g| g.id).collect();
+        for id in groups {
+            self.close_diff(id, cx);
         }
     }
 

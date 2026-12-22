@@ -96,6 +96,16 @@ pub mod cmd {
     pub const SAFE_DELETE: usize = 35;
     pub const ASSOCIATED_APP: usize = 36;
     pub const GIT_HISTORY: usize = 37;
+    pub const GIT_COMPARE: usize = 64;
+    pub const SVN_UPDATE: usize = 65;
+    pub const SVN_IGNORE: usize = 66;
+    pub const SVN_LOCK: usize = 67;
+    pub const SVN_UNLOCK: usize = 68;
+    pub const SVN_PROPERTIES: usize = 69;
+    pub const SVN_LINE: usize = 70;
+    pub const SVN_RELOCATE: usize = 71;
+    pub const SVN_CLEANUP: usize = 72;
+    pub const SVN_MERGE: usize = 73;
     pub const BOOKMARK: usize = 40;
     pub const COMPACT: usize = 41;
     pub const PREVIEW_TAB: usize = 42;
@@ -309,6 +319,10 @@ pub enum GitCommand {
     Unstage,
     Rollback,
     History,
+    /// Compare with Branch or Revision.
+    Compare,
+    /// An entry of the Subversion submenu, by its `cmd` id.
+    Svn(usize),
     LocalHistory,
     PutLabel,
 }
@@ -610,6 +624,8 @@ pub struct Tree {
     /// The branch shown beside each repository root.
     pub root_branches: HashMap<PathBuf, crate::git::RootBranch>,
     dirs: HashMap<PathBuf, ChangeKind>,
+    /// The Subversion working copies of the project; the Subversion menu shows in them.
+    svn_roots: Vec<PathBuf>,
     roots: Vec<SourceFolder>,
     extras: Vec<Extra>,
     /// The library roots of the External Libraries node, read when the project opens.
@@ -737,6 +753,7 @@ impl Tree {
             status: HashMap::new(),
             root_branches: HashMap::new(),
             dirs: HashMap::new(),
+            svn_roots: Vec::new(),
             roots: Vec::new(),
             extras: Vec::new(),
             libs: None,
@@ -970,6 +987,10 @@ impl Tree {
                         .child("*")
                 })),
         )
+    }
+
+    pub fn set_svn_roots(&mut self, roots: Vec<PathBuf>) {
+        self.svn_roots = roots;
     }
 
     /// Colours the names of the files git reports as changed.
@@ -2265,6 +2286,8 @@ impl Tree {
         let single = sel.len() == 1;
         let file = single && self.rows.iter().any(|r| Some(&r.path) == sel.first() && !r.dir);
         let dirs = sel.iter().filter(|p| self.rows.iter().any(|r| r.path == **p && r.dir)).count();
+        // An archive is compared as the folder it holds.
+        let folders = dirs + sel.iter().filter(|p| ide_vfs::is_archive_file(p) && p.is_file()).count();
         let inside = self.root.is_some();
         let convert = match sel.as_slice() {
             [one] => self.python_conversion(one),
@@ -2358,12 +2381,30 @@ impl Tree {
                     MenuRow::item(GIT_UNSTAGE, "Unstage"),
                     MenuRow::item(GIT_ROLLBACK, "Rollback\u{2026}"),
                     MenuRow::item(GIT_HISTORY, "Show History").when(single),
+                    MenuRow::item(GIT_COMPARE, "Compare with Branch or Revision\u{2026}"),
                 ],
             }
             .when(inside),
-            MenuRow::item(COMPARE_DIRS, "Compare Directories").when(dirs == 2 && sel.len() == 2),
-            MenuRow::item(COMPARE_FILES, "Compare Files").when(dirs == 0 && matches!(sel.len(), 2 | 3)),
-            MenuRow::item(COMPARE_WITH, "Compare With\u{2026}").when(dirs == 1 && single),
+            MenuRow::Sub {
+                label: "Subversion".into(),
+                rows: vec![
+                    MenuRow::item(SVN_UPDATE, "Update"),
+                    MenuRow::item(SVN_IGNORE, "Add to svn:ignore\u{2026}"),
+                    MenuRow::item(SVN_LOCK, "Lock\u{2026}").when(dirs == 0),
+                    MenuRow::item(SVN_UNLOCK, "Unlock\u{2026}").when(dirs == 0),
+                    MenuRow::item(SVN_PROPERTIES, "Properties").when(single),
+                    MenuRow::Sep,
+                    MenuRow::item(SVN_LINE, "Create Branch or Tag\u{2026}"),
+                    MenuRow::item(SVN_MERGE, "Merge From\u{2026}"),
+                    MenuRow::item(SVN_RELOCATE, "Relocate\u{2026}"),
+                    MenuRow::item(SVN_CLEANUP, "Cleanup"),
+                ],
+            }
+            .when(!sel.is_empty() && sel.iter().all(|p| self.svn_roots.iter().any(|r| p.starts_with(r)))),
+            MenuRow::item(COMPARE_DIRS, "Compare Directories").when(folders == 2 && sel.len() == 2),
+            MenuRow::item(COMPARE_FILES, "Compare Files")
+                .when(folders < sel.len() && dirs == 0 && matches!(sel.len(), 2 | 3)),
+            MenuRow::item(COMPARE_WITH, "Compare With\u{2026}").when(folders == 1 && single),
             MenuRow::Sub {
                 label: "Local History".into(),
                 rows: vec![MenuRow::item(LOCAL_HISTORY, "Show History"), MenuRow::item(PUT_LABEL, "Put Label\u{2026}")],
@@ -2667,9 +2708,10 @@ impl Tree {
             COMPARE_FILES => cx.emit(TreeEvent::CompareFiles(paths)),
             COMPARE_WITH => {
                 let Some(left) = paths.into_iter().next() else { return };
+                let archive = left.is_file();
                 let chosen = cx.prompt_for_paths(PathPromptOptions {
-                    files: false,
-                    directories: true,
+                    files: archive,
+                    directories: !archive,
                     multiple: false,
                     prompt: Some("Compare".into()),
                 });
@@ -2691,11 +2733,13 @@ impl Tree {
                 let kind = if command == PUT_LABEL { GitCommand::PutLabel } else { GitCommand::LocalHistory };
                 cx.emit(TreeEvent::Git(kind, paths));
             }
-            GIT_ADD | GIT_UNSTAGE | GIT_ROLLBACK | GIT_HISTORY => {
+            SVN_UPDATE..=SVN_MERGE => cx.emit(TreeEvent::Git(GitCommand::Svn(command), paths)),
+            GIT_ADD | GIT_UNSTAGE | GIT_ROLLBACK | GIT_HISTORY | GIT_COMPARE => {
                 let kind = match command {
                     GIT_ADD => GitCommand::Add,
                     GIT_UNSTAGE => GitCommand::Unstage,
                     GIT_HISTORY => GitCommand::History,
+                    GIT_COMPARE => GitCommand::Compare,
                     _ => GitCommand::Rollback,
                 };
                 cx.emit(TreeEvent::Git(kind, paths));

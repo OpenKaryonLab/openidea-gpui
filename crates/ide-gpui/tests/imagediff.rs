@@ -237,3 +237,23 @@ fn switching_from_an_image_to_a_text_file_drops_the_pictures(cx: &mut TestAppCon
     rig.until("the text diff", |cx| probe.read_with(cx, |t, _| !t.is_loading()));
     assert!(tab.read_with(&rig.cx, |t, _| t.images().is_none()), "no picture under the text file");
 }
+
+#[gpui_kit::test]
+fn difference_marks_the_changed_pixels_and_is_remembered(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir) = repo(&mut rig);
+    let logo = dir.join("logo.png");
+    std::fs::write(&logo, blue()).unwrap();
+    let (_, images) = open(&mut rig, &git, &logo, 1);
+    click(&mut rig, "image-mode-difference");
+    let probe = images.clone();
+    rig.until("the comparison", |cx| probe.read_with(cx, |i, _| i.changed_pixels().is_some()));
+    assert_eq!(images.read_with(&rig.cx, |i, _| i.changed_pixels()), Some(300 * 200), "every pixel is another");
+    rig.cx.run_until_parked();
+    assert!(rig.cx.debug_bounds("image-difference").is_some());
+
+    let (_, again) = open(&mut rig, &git, &logo, 1);
+    assert_eq!(again.read_with(&rig.cx, |i, _| i.mode()), ImageMode::Difference, "the next diff opens the same way");
+    let probe = again.clone();
+    rig.until("compared at once", |cx| probe.read_with(cx, |i, _| i.changed_pixels().is_some()));
+}

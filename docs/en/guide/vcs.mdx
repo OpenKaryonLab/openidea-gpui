@@ -307,7 +307,7 @@ OpenIDEA runs your installed `svn` (1.8 or later), so its configuration and save
 
 **Conflicts** use the same conflicts dialog and three-way merge editor. Applying a merge result marks the file resolved (`svn resolve --accept working`); **Accept Yours** and **Accept Theirs** take one side whole. Property conflicts show both values, and tree conflicts show what happened (for example "local file edit, incoming file delete upon update") with **Mark Resolved**, **Accept Deletion** and **Show Incoming Change**.
 
-The **Subversion** submenu (in the **Git** main menu and the file context menus) has what only Subversion has: **Cleanup**, **Lock…** and **Unlock**, **Relocate…** and **Properties…**. A file with `svn:needs-lock` is locked when you start editing it.
+The **Subversion** submenu (in the **Git** main menu and the file context menus) has what only Subversion has: **Update** of the selected files, **Add to svn:ignore…**, **Lock…** and **Unlock…**, **Properties**, **Create Branch or Tag…**, **Merge From…**, **Relocate…** and **Cleanup**. **Reverse Merge** on revisions of the log takes their changes back out of the working copy. A file with `svn:needs-lock` is locked when you start editing it.
 
 To get a project, choose **Subversion** under **Version control** in **File › Project from Version Control…** and enter the URL to check out.
 
