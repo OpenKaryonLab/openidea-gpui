@@ -1467,13 +1467,23 @@ impl Provider {
         if let Some(link) = self.go_mod_folder(&text, offset, cx) {
             return Task::ready(Ok(vec![link]));
         }
+        let jvm = self.view.upgrade().map(|v| v.read(cx).path.clone()).filter(|p| crate::javanav::applies(p));
+        let jvm = jvm.map(|path| (path, text.to_string()));
         let ask = self.ask(&self.definition, text.len(), cx, move |host, w, _, doc| async move {
             // A pytest fixture's name leads to the fixture pytest uses; the server sees a parameter.
             if python && let Some((_, fixture)) = crate::python::fixture_definition(&host, &w, doc, pos, pydantic).await
             {
                 return Ok(vec![fixture]);
             }
-            ide_host::ops::lsp::lsp_goto(&host, &w, doc, pos, GotoKind::Definition).await
+            let found = ide_host::ops::lsp::lsp_goto(&host, &w, doc, pos, GotoKind::Definition).await;
+            // A package or a property key, which a JVM server has no declaration for.
+            if let Some((path, text)) = jvm.filter(|_| !found.as_ref().is_ok_and(|f| !f.is_empty())) {
+                let own = crate::javanav::definitions(&host, &w, &path, &text, offset).await;
+                if !own.is_empty() {
+                    return Ok(own);
+                }
+            }
+            found
         });
         let cell = self.definitions.clone();
         let view = self.view.clone();
