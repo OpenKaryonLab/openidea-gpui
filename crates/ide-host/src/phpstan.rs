@@ -655,7 +655,6 @@ mod tests {
     #[cfg(unix)]
     impl Fixture {
         fn new() -> Self {
-            use std::os::unix::fs::PermissionsExt;
             let dir = tempfile::tempdir().unwrap();
             let base = dunce::canonicalize(dir.path()).unwrap();
             let root = base.join("project");
@@ -667,8 +666,7 @@ mod tests {
             std::fs::create_dir_all(php.parent().unwrap()).unwrap();
             let script = "#!/bin/sh\nshift\npause=\"$(cat pause 2>/dev/null || echo 0)\"\n\
                 echo \"$XDEBUG_MODE $*\" >> runs.log\nsleep \"$pause\"\ncat stderr >&2 2>/dev/null\ncat report\n";
-            std::fs::write(&php, script).unwrap();
-            std::fs::set_permissions(&php, std::fs::Permissions::from_mode(0o755)).unwrap();
+            ide_core::script::write_executable_script(&php, script);
             std::fs::create_dir_all(root.join(".openidea")).unwrap();
             let settings = format!("[languages.php]\ninterpreter = {:?}\n", php.to_string_lossy());
             std::fs::write(root.join(".openidea/settings.toml"), settings).unwrap();

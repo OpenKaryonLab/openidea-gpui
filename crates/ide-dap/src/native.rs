@@ -200,10 +200,8 @@ mod tests {
 
     #[cfg(unix)]
     fn fake_gdb(dir: &Path, version: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let gdb = dir.join("gdb");
-        std::fs::write(&gdb, format!("#!/bin/sh\necho '{version}'\n")).unwrap();
-        std::fs::set_permissions(&gdb, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::write_executable_script(&gdb, format!("#!/bin/sh\necho '{version}'\n"));
         gdb
     }
 

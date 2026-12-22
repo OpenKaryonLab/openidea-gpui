@@ -1491,7 +1491,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn dprint_coverage_comes_from_editor_info_cached_per_configuration() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         std::fs::create_dir_all(root.join("src")).unwrap();
@@ -1503,8 +1502,7 @@ mod tests {
         let script = format!(
             "#!/bin/sh\necho run >> \"$0.runs\"\n[ -f fail ] && {{ echo 'bad config' >&2; exit 1; }}\nprintf '%s' '{info}'\n"
         );
-        std::fs::write(&fake, script).unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::write_executable_script(&fake, script);
         let tools = Tools::with_paths(root.join("tools"), Default::default(), ide_tools::platform::Platform::current());
         let runs = || std::fs::read_to_string(root.join("fake-dprint.runs")).unwrap_or_default().lines().count();
         let covers = |file: &str, retry| dprint_covers(&tools, Some(&fake), &root.join(file), root, retry);
@@ -1534,13 +1532,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn dprint_without_a_project_configuration_runs_once_per_project() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         std::fs::create_dir_all(root.join("a/b")).unwrap();
         let fake = root.join("fake-dprint");
-        std::fs::write(&fake, "#!/bin/sh\necho run >> \"$0.runs\"\nprintf '%s' '{\"plugins\":[]}'\n").unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::write_executable_script(
+            &fake,
+            "#!/bin/sh\necho run >> \"$0.runs\"\nprintf '%s' '{\"plugins\":[]}'\n",
+        );
         let tools = Tools::with_paths(root.join("tools"), Default::default(), ide_tools::platform::Platform::current());
         for file in ["a/x.ts", "a/b/y.ts", "z.ts"] {
             assert!(!dprint_covers(&tools, Some(&fake), &root.join(file), root, false).unwrap());
@@ -1689,18 +1688,15 @@ mod tests {
     #[test]
     fn ruff_safe_fixes_use_unsaved_text_and_leave_the_file_on_disk_alone() {
         use std::ffi::OsString;
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let file = root.join("main.py");
         std::fs::write(&file, "on disk\n").unwrap();
         let fake = root.join("ruff");
-        std::fs::write(
+        ide_core::script::write_executable_script(
             &fake,
             "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.args\"\nwhile IFS= read -r line || [ -n \"$line\" ]; do\n  if [ \"$line\" = 'import os' ]; then printf 'import sys\\n'; else printf '%s\\n' \"$line\"; fi\ndone\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let tools = Tools::with_paths(root.join("tools"), OsString::new(), ide_tools::platform::Platform::current());
         let mut settings = Settings::default();
         settings.languages.ruff.path = fake.to_string_lossy().into_owned();
@@ -1754,20 +1750,17 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn php_cs_fixer_fixes_a_copy_of_the_unsaved_text() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let fixer = formatter::PhpCsFixer { config: root.join(".php-cs-fixer.dist.php"), bin: root.join("fixer") };
         std::fs::write(&fixer.config, "<?php").unwrap();
         let php = root.join("php");
         // Stands in for `php vendor/bin/php-cs-fixer fix … <file>`: rewrites the last argument.
-        std::fs::write(
+        ide_core::script::write_executable_script(
             &php,
             "#!/bin/sh\nfor last; do :; done\ncase \"$last\" in */Kernel.php) ;; *) exit 3 ;; esac\n\
              [ \"$2\" = fix ] || exit 4\nsed 's/  echo/    echo/' \"$last\" > \"$last.new\" && mv \"$last.new\" \"$last\"\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&php, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let file = root.join("src/Kernel.php");
         let tools = Tools::new(&root.join("tools"));
         let edits = php_cs_fixer_edits(&tools, Some(&php), &fixer, &file, "<?php\n  echo 1;\n").unwrap();

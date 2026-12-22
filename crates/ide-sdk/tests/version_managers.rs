@@ -6,7 +6,6 @@ use ide_core::settings::Settings;
 use ide_run::RunConfig;
 use ide_sdk::{Sdk, SdkKind, detect};
 use std::collections::BTreeMap;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 fn write(path: &Path, text: &str) {
@@ -16,8 +15,8 @@ fn write(path: &Path, text: &str) {
 
 /// An executable that prints `out` (a `--version` answer).
 fn script(path: &Path, out: &str) {
-    write(path, &format!("#!/bin/sh\necho '{out}'\n"));
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    ide_core::script::write_executable_script(path, format!("#!/bin/sh\necho '{out}'\n"));
 }
 
 fn jdk(home: &Path, version: &str) {

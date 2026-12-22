@@ -212,14 +212,13 @@ mod tests {
     use super::*;
     use ide_core::EventSink;
     use parking_lot::Mutex;
-    use std::os::unix::fs::PermissionsExt;
     use std::sync::Arc;
 
     /// A stand-in `direnv`: checks its arguments, then prints `stderr` and `out.json` of the
     /// folder it runs in and exits with `code`, or blocks like direnv on an `.envrc` not allowed.
     fn fake_direnv(dir: &Path) -> PathBuf {
         let program = dir.join("direnv");
-        std::fs::write(
+        ide_core::script::write_executable_script(
             &program,
             r#"#!/bin/sh
 [ "$1 $2" = "export json" ] || { echo "direnv: unexpected arguments $*" >&2; exit 2; }
@@ -231,9 +230,7 @@ echo "direnv: loading $PWD/.envrc" >&2
 echo "direnv: export +NIX_DEV" >&2
 exit "$(cat code 2>/dev/null || echo 0)"
 "#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         program
     }
 

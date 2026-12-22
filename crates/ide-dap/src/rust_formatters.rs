@@ -101,12 +101,10 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn the_sysroot_probe_runs_prepared() {
-        use std::os::unix::fs::PermissionsExt;
         ide_core::process::set_env_overlay(vec![("OPENIDEA_TEST_PREPARED".into(), Some("yes".into()))]);
         let dir = tempfile::tempdir().unwrap();
         let rustc = dir.path().join("rustc");
-        std::fs::write(&rustc, "#!/bin/sh\necho \"/prepared=$OPENIDEA_TEST_PREPARED\"\n").unwrap();
-        std::fs::set_permissions(&rustc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::write_executable_script(&rustc, "#!/bin/sh\necho \"/prepared=$OPENIDEA_TEST_PREPARED\"\n");
         let found = sysroot(&rustc, None, dir.path(), Duration::from_secs(10)).await;
         assert_eq!(found, Some(PathBuf::from("/prepared=yes")));
     }
@@ -114,11 +112,12 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_probe_that_stalls_is_stopped_when_it_is_given_up() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let (rustc, pid) = (dir.path().join("rustc"), dir.path().join("pid"));
-        std::fs::write(&rustc, format!("#!/bin/sh\necho $$ > '{}'\nexec sleep 30\n", pid.display())).unwrap();
-        std::fs::set_permissions(&rustc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::write_executable_script(
+            &rustc,
+            format!("#!/bin/sh\necho $$ > '{}'\nexec sleep 30\n", pid.display()),
+        );
         assert_eq!(sysroot(&rustc, None, dir.path(), Duration::from_millis(500)).await, None);
         let pid = std::fs::read_to_string(&pid).unwrap().trim().to_owned();
         let alive = || {

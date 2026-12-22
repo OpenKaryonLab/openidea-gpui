@@ -666,20 +666,21 @@ mod delegation_tests {
         )).unwrap();
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
             let script = root.join("mvnw");
-            fs::write(&script, concat!(
-                "#!/bin/sh\nset -e\nprintf '%s\\n' \"$*\" >> calls\n",
-                "if [ -f fail-build ]; then exit 1; fi\n",
-                "for arg in \"$@\"; do if [ \"$arg\" = clean ]; then rm -rf target; fi; done\n",
-                "mkdir -p target/classes\ncp src/main/java/Main.java target/classes/Main.class\n",
-                "if [ -f src/main/kotlin/Extra.kt ]; then cp src/main/kotlin/Extra.kt target/classes/Extra.class; fi\n",
-                "if [ -f edit-during-build ]; then echo changed >> src/main/java/Main.java; fi\n",
-                "if [ -f block-record ]; then\n",
-                "mkdir -p cache/java-launch/records\nrm -f cache/java-launch/records/main.json\n",
-                "mkdir cache/java-launch/records/main.json\nfi\n",
-            )).unwrap();
-            fs::set_permissions(script, fs::Permissions::from_mode(0o755)).unwrap();
+            ide_core::script::write_executable_script(
+                &script,
+                concat!(
+                    "#!/bin/sh\nset -e\nprintf '%s\\n' \"$*\" >> calls\n",
+                    "if [ -f fail-build ]; then exit 1; fi\n",
+                    "for arg in \"$@\"; do if [ \"$arg\" = clean ]; then rm -rf target; fi; done\n",
+                    "mkdir -p target/classes\ncp src/main/java/Main.java target/classes/Main.class\n",
+                    "if [ -f src/main/kotlin/Extra.kt ]; then cp src/main/kotlin/Extra.kt target/classes/Extra.class; fi\n",
+                    "if [ -f edit-during-build ]; then echo changed >> src/main/java/Main.java; fi\n",
+                    "if [ -f block-record ]; then\n",
+                    "mkdir -p cache/java-launch/records\nrm -f cache/java-launch/records/main.json\n",
+                    "mkdir cache/java-launch/records/main.json\nfi\n",
+                ),
+            );
         }
         ide_build::load(root, &root.join("cache"), None)
     }
@@ -859,7 +860,6 @@ mod delegation_tests {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     fn fixture(root: &Path) -> ide_build::BuildModel {
         fs::write(
@@ -868,8 +868,10 @@ mod tests {
         )
         .unwrap();
         let script = root.join("mvnw");
-        fs::write(&script, "#!/bin/sh\necho build \"$@\" >> calls\nif [ -f src/main/kotlin/broken ]; then exit 1; fi\nmkdir -p target/classes\ncp src/main/kotlin/Main.kt target/classes/Main.class\n").unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::write_executable_script(
+            &script,
+            "#!/bin/sh\necho build \"$@\" >> calls\nif [ -f src/main/kotlin/broken ]; then exit 1; fi\nmkdir -p target/classes\ncp src/main/kotlin/Main.kt target/classes/Main.class\n",
+        );
         fs::create_dir_all(root.join("src/main/kotlin")).unwrap();
         fs::write(root.join("src/main/kotlin/Main.kt"), "first").unwrap();
         ide_build::load(root, &root.join("cache"), None)
@@ -898,8 +900,10 @@ mod tests {
             fs::write(root.join(module).join("src/main/java/Main.java"), module).unwrap();
         }
         let script = root.join("mvnw");
-        fs::write(&script, "#!/bin/sh\necho build \"$@\" >> calls\nif [ -f broken ]; then exit 1; fi\nfor m in lib a b; do mkdir -p $m/target/classes; cp $m/src/main/java/Main.java $m/target/classes/Main.class; done\n").unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::write_executable_script(
+            &script,
+            "#!/bin/sh\necho build \"$@\" >> calls\nif [ -f broken ]; then exit 1; fi\nfor m in lib a b; do mkdir -p $m/target/classes; cp $m/src/main/java/Main.java $m/target/classes/Main.class; done\n",
+        );
         ide_build::load(root, &root.join("cache"), None)
     }
 
@@ -1021,8 +1025,10 @@ mod tests {
         )
         .unwrap();
         let script = root.join("mvnw");
-        fs::write(&script, "#!/bin/sh\necho build \"$@\" >> calls\nif [ -f src/main/kotlin/broken ]; then exit 1; fi\nmkdir -p target/classes\nif [ ! -f target/classes/Main.class ] || [ src/main/kotlin/Main.kt -nt target/classes/Main.class ]; then\ncp src/main/kotlin/Main.kt target/classes/Main.class\nfi\n").unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::write_executable_script(
+            &script,
+            "#!/bin/sh\necho build \"$@\" >> calls\nif [ -f src/main/kotlin/broken ]; then exit 1; fi\nmkdir -p target/classes\nif [ ! -f target/classes/Main.class ] || [ src/main/kotlin/Main.kt -nt target/classes/Main.class ]; then\ncp src/main/kotlin/Main.kt target/classes/Main.class\nfi\n",
+        );
         fs::create_dir_all(root.join("src/main/kotlin")).unwrap();
         fs::write(root.join("src/main/kotlin/Main.kt"), "first").unwrap();
         ide_build::load(root, &root.join("cache"), None)

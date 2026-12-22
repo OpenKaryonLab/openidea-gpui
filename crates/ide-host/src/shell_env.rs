@@ -239,15 +239,16 @@ pub fn inherit_login_shell_env(_identifier: &str) {}
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
 
     /// A stand-in login shell: runs the IDE's `-ilc` script after exporting what `rc` holds.
     fn fake_shell(dir: &std::path::Path) -> (String, std::path::PathBuf) {
         let rc = dir.join("rc");
         let shell = dir.join("shell");
-        std::fs::write(&shell, format!("#!/bin/sh\n. {}\nshift\nexec /bin/sh -c \"$1\"\n", rc.display())).unwrap();
-        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::write_executable_script(
+            &shell,
+            format!("#!/bin/sh\n. {}\nshift\nexec /bin/sh -c \"$1\"\n", rc.display()),
+        );
         (shell.to_string_lossy().into_owned(), rc)
     }
 

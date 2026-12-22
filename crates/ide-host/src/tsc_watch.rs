@@ -264,7 +264,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_option_starts_and_stops_the_projects_tsc() {
-        use std::os::unix::fs::PermissionsExt;
         use std::time::{Duration, Instant};
         let tmp = tempfile::tempdir().unwrap();
         let root = dunce::canonicalize(tmp.path()).unwrap().join("p");
@@ -274,14 +273,12 @@ mod tests {
         std::fs::write(root.join("src/b.ts"), "export const b: number = a;\n").unwrap();
         // Records its process, prints one compilation and keeps watching, like `tsc --watch`.
         let tsc = root.join("node_modules/.bin/tsc");
-        std::fs::write(
+        ide_core::script::write_executable_script(
             &tsc,
             "#!/bin/sh\necho $$ >> pids.txt\n\
              echo 'src/b.ts(1,26): error TS2322: Type string is not assignable to type number.'\n\
              echo '1:00:00 PM - Found 1 error. Watching for file changes.'\nexec sleep 60\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&tsc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let settings = Arc::new(SettingsStore::load(&tmp.path().join("config"), Some(&root)));
         let events: Arc<Mutex<Vec<(PathBuf, usize)>>> = Arc::default();

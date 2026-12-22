@@ -57,6 +57,15 @@ fn files(idx: &ProjectIndex, q: &str) -> Vec<String> {
     idx.find_files(q, 20).into_iter().map(|m| m.rel_path).collect()
 }
 
+fn wait_until(idx: &ProjectIndex, what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + WAIT;
+    while !done() {
+        assert!(std::time::Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(idx.wait_idle(WAIT));
+}
+
 fn assert_filename_only(idx: &ProjectIndex, path: &str) {
     assert!(files(idx, path).iter().any(|found| found == path), "{path} must be findable");
     let data = idx.shared.data.read();
@@ -1315,20 +1324,24 @@ fn reconciling_a_few_changed_files_does_not_show_indexing() {
             .filter(|e| matches!(e, IdeEvent::IndexState { indexing: true, .. } | IdeEvent::Task { done: false, .. }))
             .count()
     };
-    let settle = || {
+    let snapshot = fx.cache.join("index.snapshot");
+    let stamp = || std::fs::metadata(&snapshot).and_then(|m| m.modified()).ok();
+    // The touched folders are reconciled once the snapshot delay has passed; the snapshot is written after that.
+    let settle = |before| {
         assert!(idx.wait_idle(WAIT));
-        // The touched folders are reconciled once the snapshot delay has passed.
-        std::thread::sleep(Duration::from_millis(300));
-        assert!(idx.wait_idle(WAIT));
+        wait_until(&idx, "the snapshot rewritten after the reconcile", || {
+            stamp().is_some_and(|now| Some(now) != before)
+        });
     };
 
     // A program appending to its log in the project, as a debugged Spring app does.
     events.lock().clear();
     let log = fx.write("logs/app.log", "start\n");
     for i in 0..3 {
+        let before = stamp();
         std::fs::write(&log, format!("line {i}\n").repeat(i + 1)).unwrap();
         idx.update(std::slice::from_ref(&log), &[]);
-        settle();
+        settle(before);
     }
     assert_eq!(announced(&events), 0, "a log being written must not show Indexing");
     assert!(files(&idx, "app.log").contains(&"logs/app.log".to_owned()), "the log is still indexed");
@@ -1351,8 +1364,9 @@ fn reconciling_a_root_change_lists_only_that_folder() {
     idx.update(std::slice::from_ref(&log), &[]);
     assert!(idx.wait_idle(WAIT));
     // The touched folders are reconciled once the snapshot delay has passed.
-    std::thread::sleep(Duration::from_millis(300));
-    assert!(idx.wait_idle(WAIT));
+    wait_until(&idx, "the touched folders reconciled", || {
+        !files(&idx, "Unlisted").is_empty() && !files(&idx, "Fresh").is_empty() && files(&idx, "maintenance").is_empty()
+    });
 
     assert!(files(&idx, "app.log").contains(&"app.log".to_owned()), "the changed file is indexed");
     assert!(files(&idx, "Unlisted").contains(&"Unlisted.txt".to_owned()), "the root folder is listed");

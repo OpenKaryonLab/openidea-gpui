@@ -223,10 +223,8 @@ mod tests {
     /// A stand-in interpreter that prints `stderr` and exits with `code`.
     #[cfg(unix)]
     fn fake_python(dir: &Path, stderr: &str, code: i32) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let p = dir.join("python");
-        std::fs::write(&p, format!("#!/bin/sh\necho '{stderr}' >&2\nexit {code}\n")).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::write_executable_script(&p, format!("#!/bin/sh\necho '{stderr}' >&2\nexit {code}\n"));
         p
     }
 

@@ -111,7 +111,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn says_when_docutils_is_missing() {
-        use std::os::unix::fs::PermissionsExt;
         let Some(python) = python() else {
             eprintln!("skipped: no Python");
             return;
@@ -128,8 +127,7 @@ mod tests {
             blocker.display(),
             python.display()
         );
-        std::fs::write(&fake, script).unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::write_executable_script(&fake, script);
         let error = render(&fake, Path::new("doc.rst"), "x", None).unwrap_err();
         assert!(error.to_string().contains("docutils is not installed"), "{error}");
     }
@@ -137,11 +135,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn cancelling_stops_the_interpreter() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let slow = dir.path().join("python");
-        std::fs::write(&slow, "#!/bin/sh\nsleep 30\n").unwrap();
-        std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::write_executable_script(&slow, "#!/bin/sh\nsleep 30\n");
         let cancel = CancellationToken::new();
         let later = cancel.clone();
         std::thread::spawn(move || {

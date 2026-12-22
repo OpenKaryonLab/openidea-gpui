@@ -17,6 +17,10 @@ thiserror.workspace = true
 tokio-util.workspace = true
 portable-pty.workspace = true
 
+[features]
+# `testing`: helpers for the tests of crates built on this one.
+testing = []
+
 [dev-dependencies]
 sha2 = "0.10"
 tempfile.workspace = true
