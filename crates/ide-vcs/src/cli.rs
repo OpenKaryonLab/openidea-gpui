@@ -306,6 +306,12 @@ fn no_program() -> &'static std::ffi::OsStr {
 /// driver ([`filter_overrides_from`] empties those); signing, transport and credential helpers
 /// are not covered.
 pub fn restrict(cmd: &mut Command) {
+    restrict_repository_programs(cmd);
+    // Older Git versions ignore GIT_NO_LAZY_FETCH. Restricted reads need no transports.
+    cmd.env("GIT_ALLOW_PROTOCOL", "");
+}
+
+fn restrict_repository_programs(cmd: &mut Command) {
     for setting in RESTRICTED_CONFIG {
         cmd.arg("-c").arg(setting);
     }
@@ -325,6 +331,10 @@ pub(crate) const UTF8_LOG_OUTPUT: [&str; 2] = ["-c", "i18n.logOutputEncoding=UTF
 
 /// Builds a `git` command with the environment every invocation needs.
 pub(crate) fn command(root: &Path) -> IdeResult<Command> {
+    command_with_transport(root, false)
+}
+
+fn command_with_transport(root: &Path, settings_transport: bool) -> IdeResult<Command> {
     let restricted = !crate::execution_allowed();
     let binary = if restricted {
         detected_git().ok_or_else(|| IdeError::unavailable("git executable not found"))?.to_path_buf()
@@ -332,7 +342,9 @@ pub(crate) fn command(root: &Path) -> IdeResult<Command> {
         git_binary()?
     };
     let mut cmd = Command::new(binary);
-    if restricted {
+    if restricted && settings_transport {
+        restrict_repository_programs(&mut cmd);
+    } else if restricted {
         restrict(&mut cmd);
     }
     cmd.current_dir(root)
@@ -702,7 +714,18 @@ fn suppress_credential_prompts(cmd: &mut Command) {
     }
 }
 
+pub(crate) fn settings_transport(
+    root: &Path,
+    args: &[&str],
+    cancel: &CancellationToken,
+    prompts: bool,
+) -> IdeResult<Output> {
+    let max = if prompts { usize::MAX } else { 1 << 20 };
+    run_capture(root, args, None, cancel, max, Credentials::SettingsSync { prompts }, &[])
+}
+
 enum Credentials {
+    SettingsSync { prompts: bool },
     Interactive,
     Saved,
 }
@@ -719,10 +742,10 @@ fn run_capture(
     if cancel.is_cancelled() {
         return Err(IdeError::cancelled());
     }
-    let mut cmd = command(root)?;
+    let mut cmd = command_with_transport(root, matches!(credentials, Credentials::SettingsSync { .. }))?;
     match credentials {
-        Credentials::Interactive => {}
-        Credentials::Saved => suppress_credential_prompts(&mut cmd),
+        Credentials::Interactive | Credentials::SettingsSync { prompts: true } => {}
+        Credentials::Saved | Credentials::SettingsSync { prompts: false } => suppress_credential_prompts(&mut cmd),
     }
     cmd.args(args).envs(env.iter().copied());
     let refresh = IndexRefresh::before(root, args, env);
@@ -1269,6 +1292,7 @@ mod restrict_tests {
     fn restrict_names_a_verifier_git_opens_directly_and_cannot_find() {
         let mut cmd = Command::new("git");
         restrict(&mut cmd);
+        assert_eq!(cmd.get_envs().find(|(key, _)| *key == "GIT_ALLOW_PROTOCOL").unwrap().1, Some("".as_ref()));
         let args: Vec<_> = cmd.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
         let programs: Vec<_> = args.iter().filter_map(|arg| arg.split_once(".program=")).collect();
         assert_eq!(programs.len(), 4, "{args:?}");
