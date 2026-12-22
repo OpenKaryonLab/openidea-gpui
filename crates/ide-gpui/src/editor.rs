@@ -427,6 +427,15 @@ impl DocView {
             // Ahead of the servers' actions, as PyCharm lists Create function before a suppression comment.
             state.update(cx, |state, _| state.lsp_mut().code_action_providers.insert(0, Rc::new(intentions)));
         }
+        if provider.is_some() && crate::pyintent::applies(&info.path) {
+            let fixes = crate::pyinstall::Fixes {
+                backend: backend.clone(),
+                intel: intel.clone(),
+                path: info.path.to_path_buf(),
+                view: cx.weak_entity(),
+            };
+            state.update(cx, |state, _| state.lsp_mut().code_action_providers.insert(0, Rc::new(fixes)));
+        }
         if let Some(provider) = provider.as_ref().filter(|_| crate::manifest::is_manifest(&info.path)) {
             provider.cargo_manifest.set(!info.read_only);
         }
