@@ -1195,26 +1195,89 @@ pub fn clone_with_env(
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
         Err(e) => return Err(e.into()),
     };
-    let args = clone_args(url, &dest.to_string_lossy(), options)?;
-    // Cloning must not inherit an enclosing project's executable Git settings.
-    let cwd = tempfile::tempdir()?;
-    // No repository's config applies in that empty folder, so the user's git runs as it is.
-    let _scope = ExecutionScope::enter(true);
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let env: Vec<(&str, &std::ffi::OsStr)> = env.iter().map(|(k, v)| (k.as_str(), std::ffi::OsStr::new(v))).collect();
-    let result = cli::run_streaming_env(cwd.path(), &args, &env, cancel, on_output);
+    let result = run_clone(url, &dest, options, &env, cancel, on_output);
     if result.is_err() && created && dest.exists() {
         let _ = std::fs::remove_dir_all(&dest);
     }
     result
 }
 
+fn run_clone(
+    url: &str,
+    dest: &Path,
+    options: &CloneOptions,
+    env: &[(&str, &std::ffi::OsStr)],
+    cancel: &CancellationToken,
+    on_output: &dyn Fn(String),
+) -> IdeResult<()> {
+    #[cfg(windows)]
+    if let Some(target) = wsl_clone_target(dest) {
+        let args = clone_args(url, &target.dest, options)?;
+        let mut cmd = cli::wsl_git_command(&target.distro, &target.cwd, env);
+        cmd.args(&args);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        return cli::run_streaming_prepared(cmd, &args, cancel, on_output);
+    }
+    let args = clone_args(url, &dest.to_string_lossy(), options)?;
+    // Cloning must not inherit an enclosing project's executable Git settings.
+    let cwd = tempfile::tempdir()?;
+    // No repository's config applies in that empty folder, so the user's git runs as it is.
+    let _scope = ExecutionScope::enter(true);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    cli::run_streaming_env(cwd.path(), &args, env, cancel, on_output)
+}
+
+/// Where a clone into a WSL distro's share (`\\wsl.localhost\<distro>\…`) runs: that distro's
+/// git, in the Linux parent of the destination.
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+struct WslCloneTarget {
+    distro: String,
+    cwd: String,
+    dest: String,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn wsl_clone_target(dest: &Path) -> Option<WslCloneTarget> {
+    let wsl = ide_core::wsl::parse(dest)?;
+    if !ide_core::wsl::is_valid_distro(&wsl.distro) || wsl.path == "/" {
+        return None;
+    }
+    let cwd = match wsl.path.rsplit_once('/') {
+        Some(("", _)) | None => "/".to_owned(),
+        Some((parent, _)) => parent.to_owned(),
+    };
+    Some(WslCloneTarget { distro: wsl.distro, cwd, dest: wsl.path })
+}
+
 #[cfg(test)]
 mod clone_tests {
-    use super::{CloneOptions, clone_args};
+    use super::{CloneOptions, WslCloneTarget, clone_args, wsl_clone_target};
+    use std::path::Path;
 
     fn options(depth: Option<u32>, branch: Option<&str>, recurse_submodules: bool) -> CloneOptions {
         CloneOptions { depth, branch: branch.map(str::to_owned), recurse_submodules }
+    }
+
+    #[test]
+    fn a_clone_into_a_wsl_share_runs_in_that_distro() {
+        assert_eq!(
+            wsl_clone_target(Path::new(r"\\wsl.localhost\Ubuntu-24.04\home\me\code\app")),
+            Some(WslCloneTarget {
+                distro: "Ubuntu-24.04".into(),
+                cwd: "/home/me/code".into(),
+                dest: "/home/me/code/app".into(),
+            })
+        );
+        assert_eq!(
+            wsl_clone_target(Path::new("//wsl$/Debian/app")),
+            Some(WslCloneTarget { distro: "Debian".into(), cwd: "/".into(), dest: "/app".into() })
+        );
+        assert_eq!(wsl_clone_target(Path::new(r"C:\code\app")), None);
+        assert_eq!(wsl_clone_target(Path::new(r"\\server\share\app")), None);
+        assert_eq!(wsl_clone_target(Path::new(r"\\wsl.localhost\Ubuntu")), None);
+        assert_eq!(wsl_clone_target(Path::new(r"\\wsl.localhost\-x\app")), None);
     }
 
     #[test]
