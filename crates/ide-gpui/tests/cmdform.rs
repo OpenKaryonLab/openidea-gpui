@@ -4,7 +4,6 @@
 mod common;
 
 use common::{Rig, rig_fake_with};
-use gpui_kit::component::input::CodeActionProvider as _;
 use gpui_kit::{Entity, TestAppContext};
 use ide_gpui::editor::DocView;
 use std::time::Duration;
@@ -116,7 +115,12 @@ fn every_field_is_asked_and_the_command_runs_with_the_answers(cx: &mut TestAppCo
     answer(&mut rig, "fresh");
 
     let log = rig.dir.path().join("fake_ls.log");
-    let ran = || std::fs::read_to_string(&log).unwrap().lines().find_map(|l| l.strip_prefix("workspace/executeCommand ").map(str::to_owned));
+    let ran = || {
+        std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .find_map(|l| l.strip_prefix("workspace/executeCommand ").map(str::to_owned))
+    };
     let executor = rig.cx.executor();
     rig.until("the command", |_| {
         executor.advance_clock(Duration::from_millis(50));

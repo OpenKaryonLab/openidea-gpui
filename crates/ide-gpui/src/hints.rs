@@ -489,7 +489,9 @@ impl CodeActionProvider for Fixes {
                 Ok(None) => {}
                 Ok(Some(_)) => return Ok(()),
                 Err(e) => {
-                    let cancelled = e.downcast_ref::<ide_core::IdeError>().is_some_and(|e| e.kind == ide_core::error::ErrorKind::Cancelled);
+                    let cancelled = e
+                        .downcast_ref::<ide_core::IdeError>()
+                        .is_some_and(|e| e.kind == ide_core::error::ErrorKind::Cancelled);
                     if !cancelled {
                         view.update(cx, |v, cx| v.say(crate::prompt::Level::Error, e.to_string(), cx)).ok();
                     }

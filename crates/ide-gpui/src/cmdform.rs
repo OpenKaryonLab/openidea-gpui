@@ -8,9 +8,7 @@ use crate::workspace::Workspace;
 use futures::channel::oneshot;
 use gpui_kit::*;
 use ide_host::{Host, ops};
-use ide_lsp::types::{
-    CodeAction, CommandForm, EnumQuery, FormAnswer, FormEnumEntry, FormField, FormFieldType,
-};
+use ide_lsp::types::{CodeAction, CommandForm, EnumQuery, FormAnswer, FormEnumEntry, FormField, FormFieldType};
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;

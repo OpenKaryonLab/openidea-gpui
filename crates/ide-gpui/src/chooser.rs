@@ -362,7 +362,11 @@ impl Render for Chooser {
         let empty = self.shown.is_empty().then(|| {
             let text = if self.fetching.is_some() {
                 "Searching\u{2026}"
-            } else if self.free_text { "Press Enter to run the typed text" } else { "Nothing found" };
+            } else if self.free_text {
+                "Press Enter to run the typed text"
+            } else {
+                "Nothing found"
+            };
             div().px_2().py_1().text_color(p.fg_muted).child(text)
         });
         div()
