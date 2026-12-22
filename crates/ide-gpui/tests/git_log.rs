@@ -271,6 +271,20 @@ fn select_filters_the_log_by_several_users(cx: &mut TestAppContext) {
     click(&mut rig, "git-choose-2", Modifiers::none());
     rig.cx.simulate_keystrokes("enter");
     wait(&mut rig, &git, "two users", |g| g.filter.authors().len() == 2 && g.log.len() == 2);
+    // Both of the picked people stand for all their identities.
+    let dir = rig.project();
+    git_cli(&dir, &["config", "user.name", "Cidney Roe"]);
+    commit(&dir, "again.txt", "Cid again");
+    rig.cx.update(|_, cx| {
+        git.update(cx, |g, cx| {
+            g.refresh(cx);
+            g.load_users(cx)
+        })
+    });
+    wait(&mut rig, &git, "the new identity", |g| g.users.len() == 4);
+    let two = git.read_with(&rig.cx, |g, _| g.filter.clone());
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.set_filter(two, cx)));
+    wait(&mut rig, &git, "the second person's other identity", |g| g.log.len() == 3);
 }
 
 #[gpui_kit::test]

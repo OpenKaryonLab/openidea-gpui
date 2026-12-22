@@ -1650,6 +1650,7 @@ impl Git {
         let mut query = self.filter.query(skip);
         query.limit = limit;
         query.branch = query.branch.map(|name| branch_ref(&self.branches, name));
+        query.branches = query.branches.into_iter().map(|name| branch_ref(&self.branches, name)).collect();
         let picked = self.filter.authors();
         if !picked.is_empty() {
             let identities = self.identities();
