@@ -16,13 +16,14 @@ use gpui_kit::component::{Disableable as _, Sizable as _, Size};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use ide_core::error::ErrorKind;
+use ide_core::event::IdeEvent;
 use ide_core::{IdeResult, Pos, RequestId};
 use ide_host::Host;
 use ide_host::notebook::NotebookVariable;
 use ide_host::ops;
 use ide_notebook::{NotebookEdit, NotebookSnapshot};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -166,6 +167,9 @@ async fn send_edits(host: &Host, window: &str, id: &str, edits: Vec<(String, Str
     Ok(snapshot)
 }
 
+/// Shown below a cell whose output passed the kernel's limit.
+const OUTPUT_TRUNCATED: &str = "Output truncated: this cell printed more than the notebook keeps. The kernel keeps running and its variables are intact.";
+
 pub enum NotebookEvent {
     /// The title or the dirty state changed.
     Changed,
@@ -200,6 +204,8 @@ pub struct NotebookView {
     _clock: Option<Task<()>>,
     /// Whether the last reply this view saw for a cell was a success, with the reply's time in its metadata.
     replies: HashMap<String, (String, bool)>,
+    /// The cells whose last run printed more than the notebook keeps.
+    pub truncated: HashSet<String>,
     pub error: Option<String>,
     /// The interpreter the kernel runs on; the project's when `None`.
     pub python: Option<String>,
@@ -229,12 +235,19 @@ impl NotebookView {
         .detach();
         let events = backend.events.clone();
         let mut this = Self {
-            _backend: cx.subscribe(&events, |this, _, event: &BackendEvent, cx| {
-                if matches!(event, BackendEvent::Ide(ide_core::event::IdeEvent::SettingsChanged { .. })) {
+            _backend: cx.subscribe_in(&events, window, |this, _, event: &BackendEvent, window, cx| match event {
+                BackendEvent::Ide(IdeEvent::SettingsChanged { .. }) => {
                     for (cell, editor) in &this.editors {
                         this.set_indent(editor, this.is_code(cell), cx);
                     }
                 }
+                // A program that saves by replacing the file reports it as created.
+                BackendEvent::Ide(IdeEvent::FsChanged { created, modified, .. })
+                    if created.iter().chain(modified).any(|p| this.is_at(&p.to_path_buf())) =>
+                {
+                    this.reload_external(window, cx);
+                }
+                _ => {}
             }),
             backend,
             path,
@@ -259,6 +272,7 @@ impl NotebookView {
             executing: None,
             _clock: None,
             replies: HashMap::new(),
+            truncated: HashSet::new(),
             error: None,
             python: None,
             request: None,
@@ -400,7 +414,7 @@ impl NotebookView {
     /// The indent of a cell: the language's, as Code Style and what the cell's own text uses say.
     fn set_indent(&self, editor: &Entity<EditorState>, code: bool, cx: &mut App) {
         let language = if code { "python" } else { "markdown" };
-        let settings = ops::project::settings_get(&self.backend.host, &self.backend.window);
+        let settings = self.backend.effective();
         let known = crate::indent::convention(&self.backend.host, language);
         let detected = crate::indent::detect(editor.read(cx).value().as_ref());
         let indent = crate::indent::effective(&settings, language, known, None, detected);
@@ -688,6 +702,7 @@ impl NotebookView {
         self.running = true;
         self.error = None;
         self.queued = cells.clone();
+        self.truncated.retain(|c| !cells.contains(c));
         let request = RequestId::next();
         self.request = Some(request);
         let python = self.python.clone();
@@ -703,6 +718,9 @@ impl NotebookView {
                 let Ok(task) = this.update(cx, |this, cx| {
                     for event in &events {
                         this.follow(event, cx);
+                        if event.kind == "output_truncated" {
+                            this.truncated.insert(event.cell.clone());
+                        }
                     }
                     let id = this.id()?;
                     Some(
@@ -767,6 +785,25 @@ impl NotebookView {
                 cx.notify();
             })
             .ok();
+        })
+        .detach();
+    }
+
+    /// Takes a change another program made to the file, unless there are unsaved edits or a run here: then the file is
+    /// left alone and Save reports the conflict. The host checks again under its lock.
+    fn reload_external(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.id().filter(|_| !self.running && !self.is_dirty(cx)) else { return };
+        let task = self
+            .backend
+            .call(cx, move |host, w| async move { ops::notebook::notebook_reload_external(&host, &w, id).await });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Some(snapshot)) = task.await {
+                this.update_in(cx, |this, window, cx| {
+                    this.truncated.clear();
+                    this.apply(snapshot, window, cx);
+                })
+                .ok();
+            }
         })
         .detach();
     }
@@ -960,6 +997,16 @@ impl NotebookView {
         let outputs: Vec<AnyElement> =
             outputs(&cell.outputs).into_iter().enumerate().map(|(i, o)| output(&cell.id, i, o, cx)).collect();
         let has_outputs = !outputs.is_empty();
+        let truncated = self.truncated.contains(&cell.id).then(|| {
+            div()
+                .debug_selector({
+                    let s = format!("nb-truncated-{at}");
+                    move || s
+                })
+                .text_size(metrics::fs_small())
+                .text_color(p.fg_muted)
+                .child(crate::locale::text(OUTPUT_TRUNCATED))
+        });
         div()
             .id(SharedString::from(format!("nb-cell-{}", cell.id)))
             .debug_selector({
@@ -1021,7 +1068,8 @@ impl NotebookView {
                                 .text_size(metrics::fs_code())
                                 .children(outputs),
                         )
-                    }),
+                    })
+                    .children(truncated),
             )
             .into_any_element()
     }

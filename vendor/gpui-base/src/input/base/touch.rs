@@ -15,9 +15,7 @@
 use gpui::{Context, LongPressEvent, Pixels, Point, TouchPhase, Window, point};
 
 use super::{InputBaseState, InputModeKind};
-use crate::touch_selection::{
-    EdgeDrag, SelectionEdge, TouchSelectionSnapshot, caret_in_view, caret_line_box,
-};
+use crate::touch_selection::{EdgeDrag, SelectionEdge, TouchSelectionSnapshot, caret_in_view, caret_line_box};
 
 /// The selection a touch gesture made, and what it is doing now.
 #[derive(Debug, Default)]
@@ -105,11 +103,7 @@ impl<M: InputModeKind> InputBaseState<M> {
 
     /// Reopens the edit menu when `position` is on the touch selection, the
     /// way a tap on selected text asks for it. Returns whether it did.
-    pub(super) fn reopen_edit_menu_at(
-        &mut self,
-        position: Point<Pixels>,
-        cx: &mut Context<Self>,
-    ) -> bool {
+    pub(super) fn reopen_edit_menu_at(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) -> bool {
         let Some(snapshot) = self.touch_selection() else {
             return false;
         };
@@ -181,13 +175,12 @@ impl<M: InputModeKind> InputBaseState<M> {
                 M::clear_inline_completion(self, cx);
                 self.touch_selection = TouchSelection::default();
 
-                let (offset, line_end_affinity, _) =
-                    self.resolve_mouse_position(event.start_position);
+                let (offset, line_end_affinity, _) = self.resolve_mouse_position(event.start_position);
                 self.selections.remove_all_but_active();
                 self.set_cursor_to(offset);
                 self.select_word(offset, window, cx);
-                let pressed_word = !self.active_selection().is_empty()
-                    && !self.selected_text().chars().all(char::is_whitespace);
+                let pressed_word =
+                    !self.active_selection().is_empty() && !self.selected_text().chars().all(char::is_whitespace);
                 if !pressed_word {
                     // Whitespace or an empty field: the press places the caret,
                     // and the menu offers Paste and Select All.
@@ -227,12 +220,7 @@ impl<M: InputModeKind> InputBaseState<M> {
     ///
     /// The other end stays where it is. The menu closes for the duration of the
     /// drag and reopens on [`Self::end_edge_drag`].
-    pub fn begin_edge_drag(
-        &mut self,
-        edge: SelectionEdge,
-        finger: Point<Pixels>,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn begin_edge_drag(&mut self, edge: SelectionEdge, finger: Point<Pixels>, cx: &mut Context<Self>) {
         let Some(snapshot) = self.touch_selection() else {
             return;
         };
@@ -285,11 +273,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         }
         // Dragging one end past the other swaps them: the selection now runs
         // the other way and the finger holds what became the other handle.
-        let edge = if self.active_selection().reversed {
-            SelectionEdge::Start
-        } else {
-            SelectionEdge::End
-        };
+        let edge = if self.active_selection().reversed { SelectionEdge::Start } else { SelectionEdge::End };
         if let Some(drag) = self.touch_selection.drag.as_mut() {
             drag.set_edge(edge);
         }
@@ -324,9 +308,8 @@ impl<M: InputModeKind> InputBaseState<M> {
 #[cfg(test)]
 mod tests {
     use gpui::{
-        AppContext as _, Context, Entity, IntoElement, LongPressEvent, MouseButton,
-        ParentElement as _, Render, Styled as _, TestAppContext, TouchPhase, VisualTestContext,
-        Window, div, point, px,
+        AppContext as _, Context, Entity, IntoElement, LongPressEvent, MouseButton, ParentElement as _, Render,
+        Styled as _, TestAppContext, TouchPhase, VisualTestContext, Window, div, point, px,
     };
 
     use crate::input::{InputState, TextareaState};
@@ -349,10 +332,7 @@ mod tests {
         }
     }
 
-    fn open_input<'a>(
-        cx: &'a mut TestAppContext,
-        value: &str,
-    ) -> (Entity<InputState>, &'a mut VisualTestContext) {
+    fn open_input<'a>(cx: &'a mut TestAppContext, value: &str) -> (Entity<InputState>, &'a mut VisualTestContext) {
         cx.update(crate::init);
         let value = value.to_string();
         let (root, cx) = cx.add_window_view(move |window, cx| {
@@ -371,12 +351,7 @@ mod tests {
         (input, cx)
     }
 
-    fn long_press(
-        cx: &mut VisualTestContext,
-        phase: TouchPhase,
-        start: (f32, f32),
-        at: (f32, f32),
-    ) {
+    fn long_press(cx: &mut VisualTestContext, phase: TouchPhase, start: (f32, f32), at: (f32, f32)) {
         cx.simulate_event(LongPressEvent {
             phase,
             start_position: point(px(start.0), px(start.1)),
@@ -454,9 +429,7 @@ mod tests {
         });
         input.read_with(cx, |state, _| {
             assert_eq!(state.selected_text().to_string(), "select");
-            let snapshot = state
-                .touch_selection()
-                .expect("a double tap is a touch selection");
+            let snapshot = state.touch_selection().expect("a double tap is a touch selection");
             assert!(snapshot.is_menu_open());
         });
     }
@@ -544,11 +517,7 @@ mod tests {
         let start_caret = caret_at(&input, cx, 6);
         cx.update(|_, cx| {
             input.update(cx, |state, cx| {
-                state.begin_edge_drag(
-                    SelectionEdge::Start,
-                    point(px(start_caret.0), px(start_caret.1)),
-                    cx,
-                );
+                state.begin_edge_drag(SelectionEdge::Start, point(px(start_caret.0), px(start_caret.1)), cx);
             });
         });
         let target = caret_at(&input, cx, 18);
@@ -559,10 +528,7 @@ mod tests {
         });
         input.read_with(cx, |state, _| {
             assert_eq!(state.selected_text().to_string(), " value");
-            assert_eq!(
-                state.touch_selection().unwrap().dragging(),
-                Some(SelectionEdge::End)
-            );
+            assert_eq!(state.touch_selection().unwrap().dragging(), Some(SelectionEdge::End));
         });
 
         // And back across again: it is the start handle once more.
@@ -617,11 +583,7 @@ mod tests {
         long_press(cx, TouchPhase::Ended, start, start);
         input.read_with(cx, |state, _| assert!(state.touch_selection().is_some()));
         let elsewhere = caret_at(&input, cx, 0);
-        cx.simulate_mouse_down(
-            point(px(elsewhere.0), px(elsewhere.1)),
-            MouseButton::Left,
-            Default::default(),
-        );
+        cx.simulate_mouse_down(point(px(elsewhere.0), px(elsewhere.1)), MouseButton::Left, Default::default());
         input.read_with(cx, |state, _| assert!(state.touch_selection().is_none()));
     }
 
@@ -680,9 +642,7 @@ mod tests {
             let _ = window.draw(cx);
         });
         textarea.read_with(cx, |state, _| {
-            let snapshot = state
-                .touch_selection()
-                .expect("the selection is still the touch one");
+            let snapshot = state.touch_selection().expect("the selection is still the touch one");
             assert!(!snapshot.is_edge_visible(SelectionEdge::Start));
             assert!(!snapshot.is_edge_visible(SelectionEdge::End));
             assert_eq!(snapshot.bounds(), None);

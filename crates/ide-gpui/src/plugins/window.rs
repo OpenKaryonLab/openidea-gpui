@@ -4,7 +4,7 @@ use super::requests::DatabaseTarget;
 use super::ui::RunCommand;
 use crate::editor::DocView;
 use crate::prompt::Level;
-use crate::workspace::Workspace;
+use crate::workspace::{ToolId, Workspace};
 use crate::{lsp, plugins::ui};
 use gpui_kit::component::RopeExt as _;
 use gpui_kit::*;
@@ -131,6 +131,7 @@ impl Workspace {
                     super::console::refresh(&plugins, cx);
                 }
             }
+            PluginEvent::DecorationsChanged { plugin_id, sets } => super::decorations::set(plugin_id, sets.clone(), cx),
             PluginEvent::ThemeChanged { theme } => {
                 crate::plugins::apply_theme(theme.as_ref(), cx);
                 cx.refresh_windows();
@@ -195,9 +196,33 @@ impl Workspace {
                 let target = DatabaseTarget::Table { schema: schema.clone(), table: table.clone() };
                 self.plugin_database(source_id.clone(), target, window, cx)
             }
+            PluginEvent::OpenAgentTask { task_id, prompt } => {
+                self.show_tool(ToolId::Agent, cx);
+                let panel = self.agent_panel();
+                panel.update(cx, |p, cx| p.open_with_prompt(task_id.clone(), prompt.clone(), cx));
+                window.focus(&panel.read(cx).composer().focus_handle(cx), cx);
+            }
             PluginEvent::OpenProject { path, .. } => self.open_project(path.into(), None, window, cx),
             PluginEvent::OpenSettings { .. } => {
                 self.open_plugins(window, cx);
+            }
+            PluginEvent::ViewChanged { plugin_id, view } => {
+                for panel in self.plugin_panels.values() {
+                    panel.update(cx, |p, cx| p.changed(plugin_id, view, cx));
+                }
+            }
+            PluginEvent::RevealView { plugin_id, view } => self.reveal_plugin_view(plugin_id, view, window, cx),
+            PluginEvent::ViewBadgeChanged { plugin_id, view, badge } => {
+                let key = (plugin_id.clone(), view.clone());
+                match badge {
+                    Some(badge) => self.view_badges.insert(key, badge.clone()),
+                    None => self.view_badges.remove(&key),
+                };
+                // The tabs of a group show the badges of its views.
+                for panel in self.plugin_panels.values() {
+                    panel.update(cx, |_, cx| cx.notify());
+                }
+                cx.notify();
             }
             PluginEvent::ProjectViewRefresh { plugin_id, view_id, directory } => {
                 let pane = (plugin_id.clone(), view_id.clone());
@@ -205,7 +230,7 @@ impl Workspace {
             }
             PluginEvent::ProjectViewSelect { plugin_id, view_id, path, focus } => {
                 let pane = (view_id != crate::tree::panes::PROJECT).then(|| (plugin_id.clone(), view_id.clone()));
-                self.show_tool(crate::workspace::ToolId::Project, cx);
+                self.show_tool(ToolId::Project, cx);
                 let tree = self.tree().clone();
                 tree.update(cx, |t, cx| {
                     t.choose_pane(pane, cx);

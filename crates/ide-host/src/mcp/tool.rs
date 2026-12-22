@@ -175,18 +175,21 @@ impl Call {
     }
     pub async fn resolve_readable(&self, path: &str) -> IdeResult<PathBuf> {
         let root = self.root().to_path_buf();
-        let mut roots = self.project.content_roots();
-        roots.extend(self.host.mcp_reports.libraries(&self.host.mcp_windows(self.root())));
-        roots.extend(
-            self.project
-                .settings
-                .effective()
-                .project_structure
-                .libraries
-                .iter()
-                .flat_map(|l| l.sources.iter().chain(&l.classes).chain(&l.javadocs))
-                .map(|p| self.root().join(p)),
-        );
+        let mut roots = Vec::new();
+        if self.project.is_trusted() {
+            roots = self.project.content_roots();
+            roots.extend(self.host.mcp_reports.libraries(&self.host.mcp_windows(self.root())));
+            roots.extend(
+                self.project
+                    .settings
+                    .effective()
+                    .project_structure
+                    .libraries
+                    .iter()
+                    .flat_map(|l| l.sources.iter().chain(&l.classes).chain(&l.javadocs))
+                    .map(|p| self.root().join(p)),
+            );
+        }
         let path = path.to_owned();
         self.host
             .blocking(move || {
@@ -337,7 +340,7 @@ pub fn resolve_inside(root: &Path, raw: &str) -> IdeResult<PathBuf> {
         PathBuf::from(raw)
     };
     let path = if path.is_absolute() { path } else { root.join(path) };
-    if path.components().any(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case(".git")) {
+    if ide_core::real_path::names_git_dir(&path) {
         return Err(IdeError::invalid("VCS metadata cannot be changed"));
     }
     let path = normalize(&path);
@@ -354,12 +357,7 @@ pub fn resolve_inside(root: &Path, raw: &str) -> IdeResult<PathBuf> {
             "path is outside the project: these tools change files inside it only; ask the user before touching anything outside it",
         ));
     }
-    if real
-        .strip_prefix(&root)
-        .unwrap()
-        .components()
-        .any(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case(".git"))
-    {
+    if ide_core::real_path::reaches_git_dir(&root, &real) {
         return Err(IdeError::invalid("VCS metadata cannot be changed"));
     }
     Ok(real)

@@ -1,6 +1,5 @@
 //! Keep only a bounded excerpt per tool call. The full file may have changed again by the time it is opened.
 use crate::{AgentDiffPreview, AgentToolDiff};
-use ide_core::IpcPath;
 use serde_json::Value;
 
 #[derive(Default)]
@@ -14,7 +13,8 @@ impl PreviewBudget {
         let field = |key: &str| item.get(key).and_then(Value::as_str).unwrap_or_default();
         let old = field("oldText");
         let new = field("newText");
-        let mut diff = AgentToolDiff { path: IpcPath(field("path").into()), added: 0, removed: 0, preview: None };
+        let mut diff =
+            AgentToolDiff { path: crate::timeline::agent_path(field("path")), added: 0, removed: 0, preview: None };
         let mut preview = AgentDiffPreview { patch: String::new(), numbered: true, truncated: false };
         let mut push = |prefix: &str, text: &str| {
             let size = prefix.len() + text.len() + 1;

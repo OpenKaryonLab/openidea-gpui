@@ -55,10 +55,7 @@ impl From<lsp_types::Diagnostic> for Diagnostic {
     fn from(value: lsp_types::Diagnostic) -> Self {
         Self {
             range: value.range.start..value.range.end,
-            severity: value
-                .severity
-                .map(Into::into)
-                .unwrap_or(DiagnosticSeverity::Info),
+            severity: value.severity.map(Into::into).unwrap_or(DiagnosticSeverity::Info),
             code: value.code.map(|c| match c {
                 lsp_types::NumberOrString::Number(n) => SharedString::from(n.to_string()),
                 lsp_types::NumberOrString::String(s) => SharedString::from(s),
@@ -96,11 +93,7 @@ impl From<lsp_types::DiagnosticSeverity> for DiagnosticSeverity {
 
 impl Diagnostic {
     pub fn new(range: Range<impl Into<Position>>, message: impl Into<SharedString>) -> Self {
-        Self {
-            range: range.start.into()..range.end.into(),
-            message: message.into(),
-            ..Default::default()
-        }
+        Self { range: range.start.into()..range.end.into(), message: message.into(), ..Default::default() }
     }
 
     pub fn with_severity(mut self, severity: impl Into<DiagnosticSeverity>) -> Self {
@@ -144,22 +137,14 @@ pub struct DiagnosticSummary {
 impl sum_tree::Item for DiagnosticEntry {
     type Summary = DiagnosticSummary;
     fn summary(&self, _cx: &()) -> Self::Summary {
-        DiagnosticSummary {
-            count: 1,
-            start: self.range.start,
-            end: self.range.end,
-        }
+        DiagnosticSummary { count: 1, start: self.range.start, end: self.range.end }
     }
 }
 
 impl sum_tree::Summary for DiagnosticSummary {
     type Context<'a> = &'a ();
     fn zero(_: Self::Context<'_>) -> Self {
-        DiagnosticSummary {
-            count: 0,
-            start: usize::MIN,
-            end: usize::MIN,
-        }
+        DiagnosticSummary { count: 0, start: usize::MIN, end: usize::MIN }
     }
 
     fn add_summary(&mut self, other: &Self, _: Self::Context<'_>) {
@@ -190,10 +175,7 @@ pub struct DiagnosticSet {
 
 impl DiagnosticSet {
     pub fn new(text: &Rope) -> Self {
-        Self {
-            text: text.clone(),
-            diagnostics: SumTree::new(&()),
-        }
+        Self { text: text.clone(), diagnostics: SumTree::new(&()) }
     }
 
     pub fn reset(&mut self, text: &Rope) {
@@ -206,13 +188,7 @@ impl DiagnosticSet {
         let start = self.text.position_to_offset(&diagnostic.range.start);
         let end = self.text.position_to_offset(&diagnostic.range.end);
 
-        self.diagnostics.push(
-            DiagnosticEntry {
-                range: start..end,
-                diagnostic,
-            },
-            &(),
-        );
+        self.diagnostics.push(DiagnosticEntry { range: start..end, diagnostic }, &());
     }
 
     pub fn extend<D, I>(&mut self, diagnostics: D)
@@ -275,11 +251,8 @@ mod tests {
         let mut diagnostics = DiagnosticSet::new(&text);
 
         diagnostics.push(
-            Diagnostic::new(
-                Position::new(0, 7)..Position::new(0, 17),
-                "Spelling mistake",
-            )
-            .with_severity(DiagnosticSeverity::Warning),
+            Diagnostic::new(Position::new(0, 7)..Position::new(0, 17), "Spelling mistake")
+                .with_severity(DiagnosticSeverity::Warning),
         );
         diagnostics.push(
             Diagnostic::new(Position::new(2, 9)..Position::new(2, 14), "Syntax error")

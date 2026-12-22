@@ -278,7 +278,11 @@ impl Repo {
         let (author, author_date) = self.apply_author(kind, &commit, cancel);
         let index = cli::run_bounded(
             self.root(),
-            &["diff", "--cached", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-relative", &base, "--"],
+            &[
+                &cli::NO_RELATIVE_DIFF[..],
+                &["diff", "--cached", "--name-only", "-z", "--no-renames", "--no-ext-diff", &base, "--"],
+            ]
+            .concat(),
             cancel,
             4 << 20,
         )
@@ -335,18 +339,21 @@ impl Repo {
         let raw = cli::run_bounded_env(
             self.root(),
             &[
-                "diff",
-                "--cached",
-                "--raw",
-                "-z",
-                "--no-abbrev",
-                "--no-renames",
-                "--no-ext-diff",
-                "--no-relative",
-                "--ignore-submodules=none",
-                &head,
-                "--",
-            ],
+                &cli::NO_RELATIVE_DIFF[..],
+                &[
+                    "diff",
+                    "--cached",
+                    "--raw",
+                    "-z",
+                    "--no-abbrev",
+                    "--no-renames",
+                    "--no-ext-diff",
+                    "--ignore-submodules=none",
+                    &head,
+                    "--",
+                ],
+            ]
+            .concat(),
             cancel,
             16 << 20,
             env,
@@ -429,9 +436,10 @@ impl Repo {
     }
 
     fn commit_author(&self, commit: &str, cancel: &CancellationToken) -> Option<(String, String)> {
+        let [c, utf8] = cli::UTF8_LOG_OUTPUT;
         let raw = cli::run_bounded(
             self.root(),
-            &["show", "-s", "--no-show-signature", "--format=%an%x00%ae%x00%aI", commit, "--"],
+            &[c, utf8, "show", "-s", "--no-show-signature", "--format=%an%x00%ae%x00%aI", commit, "--"],
             cancel,
             64 << 10,
         )

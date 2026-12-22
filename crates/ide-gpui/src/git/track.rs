@@ -30,8 +30,12 @@ impl Git {
             if !matches!(policy.as_str(), "ask" | "silently") {
                 return Ok((policy, Vec::new()));
             }
-            let project = host.project(&w)?;
-            let paths: Vec<PathBuf> = paths.into_iter().filter(|p| project.backend_of(p).is_none()).collect();
+            let paths: Vec<PathBuf> = if host.remote_link().is_some() {
+                paths
+            } else {
+                let project = host.project(&w)?;
+                paths.into_iter().filter(|p| project.backend_of(p).is_none()).collect()
+            };
             let files = still_wanted(&host, &w, created, paths).await?;
             Ok((policy, files))
         });

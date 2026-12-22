@@ -205,10 +205,10 @@ fn validate_diff_parts(
         }
     }
     for value in labels.into_iter().flatten() {
-        label(value, 128)?;
+        label(value, ide_plugin::MAX_DIFF_LABEL)?;
     }
     if let Some(title) = title {
-        label(title, 256)?;
+        label(title, ide_plugin::MAX_DIFF_TITLE)?;
     }
     Ok(())
 }
@@ -391,6 +391,27 @@ pub(super) fn configurations_declaration(
 }
 
 impl PluginHost {
+    /// Whether the caller is currently executing on `plugin`'s actor thread.
+    pub(crate) fn on_plugin_thread(&self, plugin: &str) -> bool {
+        let Ok(loaded) = self.get(plugin) else { return false };
+        loaded.runtime.lock().as_ref().is_some_and(|actor| actor.is_current_thread())
+    }
+
+    fn plugin_declares_run_configurations(&self, plugin: &str, root: &std::path::Path) -> bool {
+        if !self.shared.workspace().is_some_and(|w| w.trusted(root)) {
+            return false;
+        }
+        let Ok(loaded) = self.get(plugin) else { return false };
+        if loaded.dev_root.as_deref().is_some_and(|r| r != root) {
+            return false;
+        }
+        self.ui.items("runConfigurations", Some(plugin)).into_iter().any(|d| {
+            d.decl["files"]
+                .as_array()
+                .is_some_and(|files| files.iter().filter_map(|f| f.as_str()).any(|f| root.join(f).is_file()))
+        })
+    }
+
     /// Refreshes configuration exports on the same listing path as static detectors.
     pub fn refresh_run_configurations(&self, root: &std::path::Path) {
         if !self.shared.workspace().is_some_and(|w| w.trusted(root)) {
@@ -409,20 +430,80 @@ impl PluginHost {
             .collect();
         self.shared.run_configurations.write().retain(|(p, r), _| r != root || owners.contains(p));
         for plugin in owners {
-            let project = root.to_path_buf();
-            let invocation = ide_plugin::Invocation { workspace_root: Some(project.clone()), ..Default::default() };
-            let result = self.code_call(&plugin, invocation, "run-configurations", |rt, ctx| {
-                rt.run_configurations(
-                    ctx.workspace_root.unwrap().to_string_lossy().into_owned(),
-                    Duration::from_secs(2),
-                )
-            });
-            let Ok(items) = result else { continue };
-            if let Err(error) = validate_configurations(root, &items) {
-                tracing::warn!(%plugin, %error, "invalid run configurations");
+            self.refresh_plugin_run_configurations_unchecked(&plugin, root);
+        }
+    }
+
+    /// Refreshes a single plugin's dynamic run configurations for `root` if it declares matching
+    /// `runConfigurations` for that trusted project. Skips when already on `plugin`'s actor thread.
+    pub fn refresh_plugin_run_configurations(&self, plugin: &str, root: &std::path::Path) {
+        if !self.plugin_declares_run_configurations(plugin, root) {
+            self.shared.run_configurations.write().remove(&(plugin.to_owned(), root.to_path_buf()));
+            return;
+        }
+        if self.on_plugin_thread(plugin) {
+            return;
+        }
+        self.refresh_plugin_run_configurations_unchecked(plugin, root);
+    }
+
+    /// Populates `plugin`'s dynamic run configurations for `root` once if the cache is empty,
+    /// so `run.start` / `run.start-with-options` inside a subsequent plugin call resolves them
+    /// without needing a prior frontend listing or re-entering the plugin's actor thread.
+    pub(crate) fn ensure_run_configurations_cached(&self, plugin: &str, root: &std::path::Path) {
+        if self.ui.items("runConfigurations", Some(plugin)).is_empty() {
+            return;
+        }
+        if self.shared.run_configurations.read().contains_key(&(plugin.to_owned(), root.to_path_buf())) {
+            return;
+        }
+        self.refresh_plugin_run_configurations(plugin, root);
+    }
+
+    fn refresh_plugin_run_configurations_unchecked(&self, plugin: &str, root: &std::path::Path) {
+        let project = root.to_path_buf();
+        let invocation = ide_plugin::Invocation { workspace_root: Some(project.clone()), ..Default::default() };
+        let result = self.code_call(plugin, invocation, "run-configurations", |rt, ctx| {
+            rt.run_configurations(ctx.workspace_root.unwrap().to_string_lossy().into_owned(), Duration::from_secs(2))
+        });
+        let Ok(items) = result else { return };
+        if let Err(error) = validate_configurations(root, &items) {
+            tracing::warn!(%plugin, %error, "invalid run configurations");
+            return;
+        }
+        self.warn_unlisted_programs(plugin, root, &items);
+        self.shared.run_configurations.write().insert((plugin.to_owned(), project), items);
+    }
+
+    /// A configuration whose program has no `process:` grant is left out of the list. Says so once,
+    /// when a program first appears in the plugin's configurations for the project.
+    fn warn_unlisted_programs(
+        &self,
+        plugin: &str,
+        root: &std::path::Path,
+        items: &[ide_plugin::PluginRunConfiguration],
+    ) {
+        let before: std::collections::HashSet<String> = self
+            .shared
+            .run_configurations
+            .read()
+            .get(&(plugin.to_owned(), root.to_path_buf()))
+            .map(|old| old.iter().map(|c| c.program.clone()).collect())
+            .unwrap_or_default();
+        let mut warned = std::collections::HashSet::new();
+        for c in items {
+            if before.contains(&c.program)
+                || !warned.insert(c.program.as_str())
+                || super::run_detectors::program_pinned(&self.pins, &self.shared.project_pins, plugin, &c.program, root)
+            {
                 continue;
             }
-            self.shared.run_configurations.write().insert((plugin, project), items);
+            tracing::warn!(
+                %plugin,
+                config = %c.id,
+                program = %c.program,
+                "run configuration not listed: no approved `process:` grant for its program"
+            );
         }
     }
     /// Resolves only an owned plugin test configuration in the client's trusted project.
@@ -569,6 +650,9 @@ fn validate_env(env: &[(String, String)]) -> Result<(), HostError> {
         if value.len() > 4096 || value.contains('\0') {
             return Err(HostError::Invalid(format!("the value of {name:?} is too long or holds a NUL")));
         }
+        if is_loader_env(name) {
+            return Err(HostError::Invalid(format!("environment variable {name:?} controls program loading")));
+        }
         let key = if cfg!(windows) { name.to_ascii_uppercase() } else { name.clone() };
         if !names.insert(key) || inherited_env(name) {
             return Err(HostError::Invalid(format!(
@@ -577,6 +661,12 @@ fn validate_env(env: &[(String, String)]) -> Result<(), HostError> {
         }
     }
     Ok(())
+}
+
+/// A variable that decides what a program loads or runs besides itself.
+pub(super) fn is_loader_env(name: &str) -> bool {
+    ide_extension::is_code_injection_env(name)
+        || matches!(name.to_ascii_uppercase().as_str(), "NODE_PATH" | "PYTHONPATH" | "RUBYLIB" | "PERL5LIB")
 }
 
 fn inherited_env(name: &str) -> bool {
@@ -768,35 +858,6 @@ fn validate_plugin_run_args(args: &[String]) -> IdeResult<()> {
         return Err(IdeError::invalid("invalid plugin run configuration arguments"));
     }
     Ok(())
-}
-
-pub(super) fn is_loader_env(name: &str) -> bool {
-    let name = name.to_ascii_uppercase();
-    name.starts_with("LD_")
-        || name.starts_with("DYLD_")
-        || matches!(
-            name.as_str(),
-            "GCONV_PATH"
-                | "PYTHONSTARTUP"
-                | "GIT_SSH_COMMAND"
-                | "GIT_SSH"
-                | "GIT_EXEC_PATH"
-                | "GIT_CONFIG_PARAMETERS"
-                | "GIT_CONFIG_COUNT"
-                | "NODE_OPTIONS"
-                | "NODE_PATH"
-                | "PYTHONPATH"
-                | "PYTHONHOME"
-                | "RUBYOPT"
-                | "RUBYLIB"
-                | "PERL5OPT"
-                | "PERL5LIB"
-                | "JAVA_TOOL_OPTIONS"
-                | "_JAVA_OPTIONS"
-                | "JDK_JAVA_OPTIONS"
-                | "BASH_ENV"
-                | "ENV"
-        )
 }
 
 fn validate_plugin_run_env(env: &std::collections::BTreeMap<String, String>) -> IdeResult<()> {
@@ -1506,7 +1567,7 @@ impl PluginHost {
                 Err(ide_plugin::Refusal::Denied(cap)) => {
                     return Err(IdeError::new(ide_core::error::ErrorKind::PermissionDenied, format!("denied {cap}")));
                 }
-                Err(ide_plugin::Refusal::Invalid(_)) => {
+                Err(ide_plugin::Refusal::Invalid(_) | ide_plugin::Refusal::NotFound(_)) => {
                     let write_caps: Vec<_> = read_caps
                         .iter()
                         .filter_map(|c| match c {

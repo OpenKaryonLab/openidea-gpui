@@ -164,6 +164,7 @@ pub struct AgentSettings {
     /// Minutes an idle resumable agent stays alive after its turn before being stopped (at most
     /// 1440); 0 disables automatic idle release (the agent still stops on archive, window close,
     /// or quit). User settings only.
+    #[serde(deserialize_with = "agent_idle_release_minutes")]
     pub idle_release_minutes: u32,
     /// Settings new tasks of an agent start with: agent id → option id → value.
     #[serde(deserialize_with = "agent_defaults")]
@@ -500,6 +501,14 @@ where
     T: serde::de::DeserializeOwned + Default,
 {
     Ok(serde_json::from_value(serde_json::Value::deserialize(d)?).unwrap_or_default())
+}
+
+/// A value that is not a number of minutes reads as the default, never as 0 (idle release off).
+fn agent_idle_release_minutes<'de, D>(d: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(serde_json::from_value(serde_json::Value::deserialize(d)?).unwrap_or(DEFAULT_AGENT_IDLE_RELEASE_MINUTES))
 }
 
 /// The built-in themes that were removed (#2981; the One Dark Pro plugin
@@ -1154,6 +1163,8 @@ pub struct GeneralSettings {
     pub close_tabs_with_window: bool,
     /// Where Open… puts a project while one is open: `ask` | `new` | `same` | `attach`.
     pub open_project_in: String,
+    /// What closing a remote development window does with its backend: `ask` | `keep` | `stop`.
+    pub close_remote_window: String,
     /// Initial folder of the Open / Clone dialogs; empty = the OS default.
     pub default_project_directory: String,
     /// Save all files after `idle_seconds` without input.
@@ -1184,6 +1195,7 @@ impl Default for GeneralSettings {
             close_without_welcome: false,
             close_tabs_with_window: false,
             open_project_in: "ask".into(),
+            close_remote_window: "ask".into(),
             default_project_directory: String::new(),
             save_on_idle: false,
             idle_seconds: 15,
@@ -1761,6 +1773,7 @@ pub struct LanguagesSettings {
     pub zig: ZigSettings,
     pub flutter: FlutterSettings,
     pub swift: SwiftSettings,
+    pub unity: UnitySettings,
 }
 
 impl Default for LanguagesSettings {
@@ -1797,6 +1810,7 @@ impl Default for LanguagesSettings {
             zig: ZigSettings::default(),
             flutter: FlutterSettings::default(),
             swift: SwiftSettings::default(),
+            unity: UnitySettings::default(),
         }
     }
 }
@@ -2167,6 +2181,20 @@ pub struct FlutterSettings {
     pub sdk: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
+#[serde(default, rename_all = "camelCase")]
+pub struct UnitySettings {
+    /// The running Unity Editor imports changes after a file of the project is saved, as its own
+    /// Auto Refresh preference allows.
+    pub refresh_on_save: bool,
+}
+
+impl Default for UnitySettings {
+    fn default() -> Self {
+        Self { refresh_on_save: true }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, Type)]
 #[serde(default, rename_all = "camelCase")]
 pub struct GoSettings {
@@ -2422,6 +2450,8 @@ impl MavenSettings {
     pub fn profiles(&self, choices: &[String]) -> Vec<String> {
         let mut profiles = Vec::new();
         for profile in self.active_profiles.split(',').chain(choices.iter().map(String::as_str)).map(str::trim) {
+            // Maven's explicit activation marker is not part of the profile ID in settings.xml.
+            let profile = profile.strip_prefix('+').unwrap_or(profile);
             if !profile.is_empty() && !profiles.iter().any(|p| p == profile) {
                 profiles.push(profile.to_owned());
             }
@@ -2587,6 +2617,18 @@ pub struct FacetConfig {
     pub descriptor: String,
     /// Web resource root directory for Web facets (e.g. `src/main/webapp`).
     pub web_root: String,
+}
+
+impl FacetConfig {
+    /// The folder a Web facet serves at `/`: its web root, else the folder holding its descriptor.
+    pub fn web_dir(&self) -> String {
+        let dir = self.web_root.trim();
+        if !dir.is_empty() {
+            return dir.to_owned();
+        }
+        let descriptor = self.descriptor.trim().replace('\\', "/");
+        descriptor.strip_suffix("/WEB-INF/web.xml").unwrap_or_default().to_owned()
+    }
 }
 
 /// Packaging type of a Project Structure artifact.
@@ -3255,6 +3297,23 @@ mod tests {
     }
 
     #[test]
+    fn a_web_facet_serves_its_web_root_or_the_folder_of_its_descriptor() {
+        let mut facet = FacetConfig {
+            kind: "web".into(),
+            module: ".".into(),
+            descriptor: "src/main/webapp/WEB-INF/web.xml".into(),
+            web_root: String::new(),
+        };
+        assert_eq!(facet.web_dir(), "src/main/webapp");
+        facet.web_root = " WebRoot ".into();
+        assert_eq!(facet.web_dir(), "WebRoot");
+        // A descriptor that is not a `WEB-INF/web.xml` names no folder at all.
+        facet.web_root = String::new();
+        facet.descriptor = "src/main/resources/META-INF/persistence.xml".into();
+        assert_eq!(facet.web_dir(), "");
+    }
+
+    #[test]
     fn background_projects_default_to_off_with_no_paths_30_idle_minutes_and_a_limit_of_8() {
         for settings in [Settings::default(), serde_json::from_str(r#"{"mcpServer":{"enabled":true}}"#).unwrap()] {
             let mcp = settings.mcp_server;
@@ -3405,6 +3464,8 @@ mod maven_linkage_tests {
         assert_eq!(settings.profiles(&["!b".into(), "c".into(), "a".into()]), ["a", "!b", "c"]);
         let settings = MavenSettings { active_profiles: "!a".into(), ..Default::default() };
         assert_eq!(settings.profiles(&["a".into()]), ["!a"]);
+        let settings = MavenSettings { active_profiles: "+ci,+slow,+native".into(), ..Default::default() };
+        assert_eq!(settings.profiles(&["ci".into(), "!slow".into(), "-native".into()]), ["ci", "!slow", "-native"]);
     }
 
     #[test]

@@ -25,6 +25,7 @@ const LIMITS: usize = 2;
 const STATUS_LINE: usize = 3;
 const TOOL_OUTPUT: usize = 4;
 const OPEN_FILE: usize = 5;
+const GO_TO_TURN: usize = 6;
 const THINKING: usize = 10;
 
 const THINKING_MODES: [(ThinkingDisplay, &str, &str); 3] = [
@@ -183,6 +184,9 @@ impl AgentPanel {
     /// Runs `item` of the View Options menu.
     pub fn view_command(&mut self, item: usize, cx: &mut Context<Self>) {
         self.view_menu = None;
+        if item == GO_TO_TURN {
+            return self.pick_turn(cx);
+        }
         let d = &self.display;
         let (key, value) = match item {
             CONTEXT => ("showContextUsage", (!d.show_context_usage).into()),
@@ -218,6 +222,8 @@ impl AgentPanel {
             .map(|(i, (mode, _, label))| ctxpop::Row::item(THINKING + i, *label).active(d.thinking == *mode))
             .collect();
         let rows = [
+            ctxpop::Row::item(GO_TO_TURN, "Go to Turn\u{2026}").when(self.turns().len() > 1),
+            ctxpop::Row::Sep,
             ctxpop::Row::item(CONTEXT, "Context Window Usage").active(d.show_context_usage),
             ctxpop::Row::item(WORK_TIME, "Working Time").active(d.show_work_time),
             ctxpop::Row::item(LIMITS, "Usage Limits").active(d.show_usage_limits),

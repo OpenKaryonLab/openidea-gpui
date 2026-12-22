@@ -2,7 +2,7 @@ use ide_core::error::ErrorKind;
 use ide_core::{ChangeSet, DocId, IdeEvent, LanguageId, Pos, Range, SharedSink, TextChange, TextEdit};
 use ide_text::{AppliedChange, LineEnding};
 use ide_workspace::documents::DocumentObserver;
-use ide_workspace::{DocumentInfo, Documents};
+use ide_workspace::{DocumentInfo, Documents, SaveIoBlock};
 use parking_lot::Mutex;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -20,7 +20,7 @@ impl DocumentObserver for Recorder {
     fn changed(&self, _: DocId, _: &Path, version: u32, changes: &[AppliedChange], full: &dyn Fn() -> String) {
         self.log.lock().push(format!("change v{version} n{} {:?}", changes.len(), full()));
     }
-    fn saved(&self, _: DocId, _: &Path, text: &str) {
+    fn saved(&self, _: DocId, _: &Path, text: &str, _: &[u8]) {
         self.log.lock().push(format!("save {text:?}"));
     }
     fn closed(&self, _: DocId, _: &Path) {
@@ -57,12 +57,63 @@ fn fixture() -> Fixture {
 }
 
 #[test]
+fn unwatched_sync_leaves_covered_documents_to_the_watcher() {
+    let f = fixture();
+    let watched = f.root.join("watched.txt");
+    let unwatched = f.root.join("unwatched.txt");
+    for path in [&watched, &unwatched] {
+        fs::write(path, "original\n").unwrap();
+    }
+    let watched_doc = f.docs.open(&watched).unwrap();
+    let unwatched_doc = f.docs.open(&unwatched).unwrap();
+    for path in [&watched, &unwatched] {
+        fs::write(path, "rewritten source\n").unwrap();
+    }
+
+    f.docs.sync_unwatched_from_disk(|path| path == watched);
+
+    assert_eq!(f.docs.snapshot(watched_doc.id).unwrap().version, watched_doc.version);
+    assert_eq!(f.docs.snapshot(unwatched_doc.id).unwrap().text, "rewritten source\n");
+}
+
+#[test]
+fn has_unwatched_documents_tracks_open_disk_buffers() {
+    let f = fixture();
+    let watched = f.root.join("watched.txt");
+    let unwatched = f.root.join("unwatched.txt");
+    let binary = f.root.join("blob.bin");
+    fs::write(&watched, "a\n").unwrap();
+    fs::write(&unwatched, "b\n").unwrap();
+    fs::write(&binary, b"\0\0binary").unwrap();
+    let is_watched = |path: &Path| path == watched;
+
+    assert!(!f.docs.has_unwatched_documents(is_watched));
+
+    let _virtual_doc =
+        f.docs.open_virtual("test://virtual", LanguageId::plain_text(), "v", "utf-8", false, false).unwrap();
+    let untitled = f.docs.open_untitled(None).unwrap();
+    let _binary_doc = f.docs.open(&binary).unwrap();
+    let _watched_doc = f.docs.open(&watched).unwrap();
+    assert!(!f.docs.has_unwatched_documents(is_watched));
+
+    let unwatched_doc = f.docs.open(&unwatched).unwrap();
+    assert!(f.docs.has_unwatched_documents(is_watched));
+
+    f.docs.close(unwatched_doc.id);
+    assert!(!f.docs.has_unwatched_documents(is_watched));
+
+    let saved_outside = f.root.join("saved-unwatched.txt");
+    f.docs.save_as(untitled.id, &saved_outside).unwrap();
+    assert!(f.docs.has_unwatched_documents(is_watched));
+}
+
+#[test]
 fn own_disk_changes_preserve_the_open_documents_encoding() {
     let f = fixture();
     let path = f.root.join("query.sql");
     let original = "SELECT '中文';\r\n";
     fs::write(&path, ide_vfs::encode(original, "gbk", false).unwrap()).unwrap();
-    let mut defaults = f.docs.file_defaults();
+    let mut defaults = (*f.docs.file_defaults()).clone();
     defaults.project_fallback = "gbk".into();
     f.docs.set_file_defaults(defaults.clone());
     let doc = f.docs.open(&path).unwrap();
@@ -681,6 +732,92 @@ fn external_changes() {
     f.docs.on_disk_changed(&[f.root.join("other.txt")]);
 }
 
+/// Dropped watcher events: the open files the watcher covers are re-checked as their own
+/// events would have been, by content, even where the `(mtime, length)` stamp still matches.
+#[test]
+fn dropped_events_recheck_covered_open_files_by_content() {
+    let f = fixture();
+    let (covered, other) = (f.root.join("a/stamp.txt"), f.root.join("b/stamp.txt"));
+    let ids: Vec<_> = [&covered, &other]
+        .map(|path| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "first").unwrap();
+            f.docs.open(path).unwrap().id
+        })
+        .into();
+    for path in [&covered, &other] {
+        let mtime = fs::metadata(path).unwrap().modified().unwrap();
+        fs::write(path, "other").unwrap();
+        fs::File::options().write(true).open(path).unwrap().set_modified(mtime).unwrap();
+    }
+
+    // The blind re-check trusts the stamp.
+    f.docs.sync_from_disk();
+    assert_eq!(f.docs.snapshot(ids[0]).unwrap().text, "first");
+
+    f.docs.on_events_dropped(|path| path.starts_with(f.root.join("a")));
+    let snap = f.docs.snapshot(ids[0]).unwrap();
+    assert_eq!(snap.text, "other");
+    assert!(!snap.dirty);
+    assert_eq!(f.docs.snapshot(ids[1]).unwrap().text, "first");
+}
+
+/// An empty file opened with the UTF-8 BOM default keeps it through a re-check: an unchanged
+/// empty file has nothing to compare, and the BOM is only written on save.
+#[test]
+fn rechecking_an_unchanged_empty_file_keeps_the_default_bom() {
+    let f = fixture();
+    let mut defaults = (*f.docs.file_defaults()).clone();
+    defaults.encoding = "utf-8".into();
+    defaults.utf8_bom = true;
+    f.docs.set_file_defaults(defaults);
+    let path = f.root.join("empty.txt");
+    fs::write(&path, "").unwrap();
+    let info = f.docs.open(&path).unwrap();
+    assert!(info.has_bom);
+
+    f.docs.on_events_dropped(|_| true);
+    f.docs.on_disk_changed(std::slice::from_ref(&path));
+    let version = f.docs.snapshot(info.id).unwrap().version;
+    f.docs.edit(info.id, version, change(0, 0, "x")).unwrap();
+    f.docs.save(info.id).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"\xEF\xBB\xBFx");
+}
+
+/// Re-checking by content after dropped events leaves an unchanged file alone even when
+/// saving its buffer would write different bytes (mixed line endings, undecodable bytes).
+#[test]
+fn dropped_events_leave_unchanged_files_alone() {
+    let f = fixture();
+    let mixed = f.root.join("mixed.txt");
+    fs::write(&mixed, "a\r\nb\nc\r\n").unwrap();
+    let invalid = f.root.join("invalid.txt");
+    fs::write(&invalid, b"ok \xff\xfe bytes\n").unwrap();
+    let ids: Vec<_> = [&mixed, &invalid].map(|p| f.docs.open(p).unwrap()).into();
+    let before: Vec<_> = ids
+        .iter()
+        .map(|i| {
+            let s = f.docs.snapshot(i.id).unwrap();
+            (s.version, s.text)
+        })
+        .collect();
+    let events = f.events.lock().len();
+    f.docs.on_events_dropped(|_| true);
+    f.docs.on_events_dropped(|_| true);
+    let after: Vec<_> = ids
+        .iter()
+        .map(|i| {
+            let s = f.docs.snapshot(i.id).unwrap();
+            (s.version, s.text)
+        })
+        .collect();
+    let new_events: Vec<String> =
+        f.events.lock()[events..].iter().map(|e| format!("{e:?}").chars().take(160).collect()).collect();
+    assert_eq!(before, after, "events: {new_events:#?}");
+    assert!(new_events.is_empty(), "{new_events:#?}");
+    assert!(f.rec.log.lock().iter().all(|l| !l.starts_with("change")), "{:?}", f.rec.log.lock());
+}
+
 /// An IDE operation that rewrites a file with the same length and mtime still refreshes
 /// the clean buffer.
 #[test]
@@ -719,6 +856,46 @@ fn external_change_preserving_length_and_mtime_reloads_a_clean_document() {
     f.docs.on_disk_changed(std::slice::from_ref(&path));
     assert_eq!(f.events.lock().len(), before);
     assert_eq!(f.docs.snapshot(id).unwrap().text, "other");
+}
+
+/// The watcher's event for our own save changes nothing, whatever encoding, BOM and line
+/// separator the save wrote.
+#[test]
+fn the_echo_of_our_own_save_is_ignored() {
+    let f = fixture();
+    let path = f.root.join("saved.txt");
+    fs::write(&path, b"\xEF\xBB\xBFalpha\r\nbeta\r\n").unwrap();
+    let id = f.docs.open(&path).unwrap().id;
+    f.docs.edit(id, 0, change(0, 5, "gamma")).unwrap();
+    f.docs.save(id).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"\xEF\xBB\xBFgamma\r\nbeta\r\n");
+    let (events, log) = (f.events.lock().len(), f.rec.log.lock().len());
+
+    f.docs.on_disk_changed(std::slice::from_ref(&path));
+    f.docs.on_disk_changed(std::slice::from_ref(&path));
+    let snap = f.docs.snapshot(id).unwrap();
+    assert_eq!((snap.version, snap.dirty, snap.text.as_str()), (1, false, "gamma\nbeta\n"));
+    assert_eq!(f.events.lock().len(), events);
+    assert_eq!(f.rec.log.lock().len(), log);
+}
+
+/// An external write right after our save, keeping the length and the mtime the save left,
+/// still reloads the clean document.
+#[test]
+fn an_external_write_right_after_our_save_is_reloaded() {
+    let f = fixture();
+    let path = f.root.join("saved.txt");
+    fs::write(&path, "alpha\nbeta\n").unwrap();
+    let id = f.docs.open(&path).unwrap().id;
+    f.docs.edit(id, 0, change(0, 5, "gamma")).unwrap();
+    f.docs.save(id).unwrap();
+    let saved = fs::metadata(&path).unwrap().modified().unwrap();
+
+    fs::write(&path, "delta\nbeta\n").unwrap();
+    fs::File::options().write(true).open(&path).unwrap().set_modified(saved).unwrap();
+    f.docs.on_disk_changed(std::slice::from_ref(&path));
+    let snap = f.docs.snapshot(id).unwrap();
+    assert_eq!((snap.text.as_str(), snap.dirty), ("delta\nbeta\n", false));
 }
 
 #[test]
@@ -877,6 +1054,113 @@ fn load_changes_from_disk_tells_the_editor_a_new_bom() {
     assert_eq!(seen, [("utf-8".to_owned(), true)]);
 }
 
+/// Opens a file, has `reload` rewrite it with the other line separator and read it again: the
+/// buffer, the editor and the next save follow the file's new separator.
+fn assert_reload_takes_the_line_separator(reload: impl Fn(&Fixture, &DocumentInfo, &str)) {
+    for (before, after, expected) in
+        [("a\r\nb\r\n", "a\nc\n", LineEnding::Lf), ("a\nb\n", "a\r\nc\r\n", LineEnding::CrLf)]
+    {
+        let f = fixture();
+        let path = f.root.join("plain.txt");
+        fs::write(&path, before).unwrap();
+        let info = f.docs.open(&path).unwrap();
+        reload(&f, &info, after);
+        let snapshot = f.docs.snapshot(info.id).unwrap();
+        assert_eq!(snapshot.line_ending, expected, "{after:?}");
+        let announced = f.events.lock().iter().rev().find_map(|e| match e {
+            IdeEvent::DocEncoding { doc, line_ending, .. } if *doc == info.id => Some(line_ending.clone()),
+            _ => None,
+        });
+        assert_eq!(announced.as_deref(), Some(expected.name()), "{after:?}");
+        // Converting every line back is a change the user never made.
+        f.docs.edit(info.id, snapshot.version, change(0, 0, "// ")).unwrap();
+        f.docs.save(info.id).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), format!("// a{0}c{0}", expected.as_str()), "{after:?}");
+    }
+}
+
+#[test]
+fn load_changes_from_disk_takes_the_files_line_separator() {
+    assert_reload_takes_the_line_separator(|f, info, after| {
+        // The file was rewritten under unsaved changes.
+        f.docs.edit(info.id, info.version, change(0, 0, "x")).unwrap();
+        fs::write(&info.path, after).unwrap();
+        f.docs.discard_and_reload(info.id).unwrap();
+    });
+}
+
+#[test]
+fn reload_from_disk_takes_the_files_line_separator() {
+    // File › Reload from Disk is Reload with Encoding in the current encoding.
+    assert_reload_takes_the_line_separator(|f, info, after| {
+        fs::write(&info.path, after).unwrap();
+        f.docs.set_encoding(info.id, &info.encoding, true).unwrap();
+    });
+}
+
+#[test]
+fn reloading_text_without_a_line_break_keeps_the_separator() {
+    let f = fixture();
+    let mut defaults = (*f.docs.file_defaults()).clone();
+    defaults.line_ending = LineEnding::CrLf;
+    f.docs.set_file_defaults(defaults);
+    // An empty file opens with the separator of the settings.
+    let empty = f.root.join("empty.txt");
+    fs::write(&empty, "").unwrap();
+    let info = f.docs.open(&empty).unwrap();
+    f.docs.set_encoding(info.id, &info.encoding, true).unwrap();
+    assert_eq!(f.docs.snapshot(info.id).unwrap().line_ending, LineEnding::CrLf);
+
+    let path = f.root.join("plain.txt");
+    fs::write(&path, "a\r\nb\r\n").unwrap();
+    let info = f.docs.open(&path).unwrap();
+    fs::write(&path, "one line").unwrap();
+    f.docs.on_disk_changed(std::slice::from_ref(&path));
+    let snapshot = f.docs.snapshot(info.id).unwrap();
+    assert_eq!((snapshot.text.as_str(), snapshot.line_ending), ("one line", LineEnding::CrLf));
+}
+
+#[test]
+fn an_open_file_follows_its_read_only_attribute_on_disk() {
+    let f = fixture();
+    let path = f.root.join("locked.txt");
+    fs::write(&path, "text\n").unwrap();
+    let info = f.docs.open(&path).unwrap();
+    assert!(!info.read_only);
+
+    // Another program clears the write bits (`chmod a-w`, a VCS sync): text and stamp stay as they were.
+    ide_vfs::set_writable(&path, false).unwrap();
+    f.docs.on_disk_changed(std::slice::from_ref(&path));
+    assert!(f.docs.snapshot(info.id).unwrap().read_only);
+    let refused = f.docs.edit(info.id, info.version, change(0, 0, "x")).unwrap_err();
+    assert_eq!(refused.kind, ErrorKind::PermissionDenied);
+
+    // Made writable again, seen when the window regains focus.
+    ide_vfs::set_writable(&path, true).unwrap();
+    f.docs.sync_from_disk();
+    assert!(!f.docs.snapshot(info.id).unwrap().read_only);
+    f.docs.edit(info.id, info.version, change(0, 0, "x")).unwrap();
+
+    // Load Changes from Disk reads it with the new text.
+    fs::write(&path, "new\n").unwrap();
+    ide_vfs::set_writable(&path, false).unwrap();
+    f.docs.discard_and_reload(info.id).unwrap();
+    let snapshot = f.docs.snapshot(info.id).unwrap();
+    assert_eq!((snapshot.text.as_str(), snapshot.read_only, snapshot.dirty), ("new\n", true, false));
+
+    let announced: Vec<bool> = f
+        .events
+        .lock()
+        .iter()
+        .filter_map(|e| match e {
+            IdeEvent::DocReadOnly { doc, read_only } if *doc == info.id => Some(*read_only),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(announced, [true, false, true]);
+    ide_vfs::set_writable(&path, true).unwrap();
+}
+
 #[test]
 fn utf8_bom_is_added_and_removed_on_save() {
     let f = fixture();
@@ -967,7 +1251,7 @@ fn code_insight_limit_uses_file_bytes_for_disk_and_virtual_documents() {
     fs::write(&path, ide_vfs::encode(&decoded, "utf-16le", true).unwrap()).unwrap();
     let doc = f.docs.open(&path).unwrap();
     assert!(doc.large && !doc.too_large && !doc.read_only);
-    assert!(f.docs.load_file_as(&path, "utf-16le").unwrap().large);
+    assert!(f.docs.load_file_as(&path, "utf-16le", false).unwrap().large);
     f.docs.close(doc.id);
     set_limit(2);
     let reopened = f.docs.open(&path).unwrap();
@@ -1227,7 +1511,7 @@ fn properties_conversion_uses_displayed_utf16_and_survives_reload() {
     let path = f.root.join("messages.properties");
     let original = "greeting=\\u4f60\\u597d\\uD83D\\uDE00!\r\nliteral=\\\\u0041\r\nbad=\\u12xz\r\n";
     fs::write(&path, original).unwrap();
-    let mut defaults = f.docs.file_defaults();
+    let mut defaults = (*f.docs.file_defaults()).clone();
     defaults.native_to_ascii = true;
     f.docs.set_file_defaults(defaults);
     let doc = f.docs.open(&path).unwrap();
@@ -1268,7 +1552,7 @@ fn properties_pasted_escapes_survive_save_and_decode_on_reload() {
             let path = f.root.join("test_zh_CN.properties");
             let source = pasted.replace('\n', eol);
             fs::write(&path, ide_vfs::encode(&source, encoding, encoding == "utf-16le").unwrap()).unwrap();
-            let mut defaults = f.docs.file_defaults();
+            let mut defaults = (*f.docs.file_defaults()).clone();
             defaults.native_to_ascii = true;
             defaults.properties_fallback = encoding.into();
             f.docs.set_file_defaults(defaults.clone());
@@ -1318,7 +1602,7 @@ fn properties_toggle_reloads_only_clean_properties_and_pins_dirty_codec() {
     }
     let [clean, dirty, other] = paths.each_ref().map(|p| f.docs.open(p).unwrap());
     f.docs.edit(dirty.id, dirty.version, change(12, 12, "!")).unwrap();
-    let mut defaults = f.docs.file_defaults();
+    let mut defaults = (*f.docs.file_defaults()).clone();
     defaults.native_to_ascii = true;
     f.docs.set_file_defaults(defaults.clone());
     f.docs.reload_properties();
@@ -1344,7 +1628,7 @@ fn properties_toggle_reloads_only_clean_properties_and_pins_dirty_codec() {
 #[test]
 fn properties_ascii_noop_and_charset_conversion() {
     let f = fixture();
-    let mut defaults = f.docs.file_defaults();
+    let mut defaults = (*f.docs.file_defaults()).clone();
     defaults.native_to_ascii = true;
     f.docs.set_file_defaults(defaults);
     for (i, source) in ["a=b\r\n# comment\r\n", r"a=\u0041", r"a=\\u0041", r"a=\uD800"].iter().enumerate() {
@@ -1372,7 +1656,7 @@ fn properties_ascii_noop_and_charset_conversion() {
 #[test]
 fn untitled_buffers_are_editable_and_saved_to_a_chosen_path() {
     let f = fixture();
-    let mut defaults = f.docs.file_defaults();
+    let mut defaults = (*f.docs.file_defaults()).clone();
     defaults.line_ending = LineEnding::Lf;
     f.docs.set_file_defaults(defaults);
     let info = f.docs.open_untitled(None).unwrap();
@@ -1474,6 +1758,51 @@ fn save_as_same_path_is_a_noop_and_copy_failures_leave_the_source_unchanged() {
 }
 
 #[test]
+fn save_as_never_replaces_what_exists_at_the_target() {
+    let f = fixture();
+    let source = f.root.join("source.txt");
+    fs::write(&source, "saved\n").unwrap();
+    let info = f.docs.open(&source).unwrap();
+    f.docs.edit(info.id, info.version, change(0, 0, "dirty ")).unwrap();
+
+    let file = f.root.join("sub/closed.txt");
+    fs::create_dir(f.root.join("sub")).unwrap();
+    fs::write(&file, "precious\n").unwrap();
+    let folder = f.root.join("folder");
+    fs::create_dir(&folder).unwrap();
+    for target in [&file, &folder] {
+        assert_eq!(f.docs.copy_as(info.id, target).unwrap_err().kind, ErrorKind::AlreadyExists);
+    }
+    assert_eq!(fs::read_to_string(&file).unwrap(), "precious\n");
+    assert!(folder.is_dir());
+
+    // A link to nowhere is still a name that is taken.
+    #[cfg(unix)]
+    {
+        let link = f.root.join("link.txt");
+        let missing = f.root.join("missing.txt");
+        std::os::unix::fs::symlink(&missing, &link).unwrap();
+        assert_eq!(f.docs.copy_as(info.id, &link).unwrap_err().kind, ErrorKind::AlreadyExists);
+        assert!(!missing.exists());
+    }
+    assert!(f.docs.is_dirty(info.id).unwrap());
+}
+
+#[test]
+fn a_failed_save_as_leaves_no_file_behind() {
+    let f = fixture();
+    let source = f.root.join("source.txt");
+    fs::write(&source, "saved\n").unwrap();
+    let info = f.docs.open(&source).unwrap();
+    f.docs.set_encoding(info.id, "ISO-8859-1", false).unwrap();
+    f.docs.edit(info.id, info.version, change(0, 0, "中")).unwrap();
+
+    let target = f.root.join("copy.txt");
+    assert!(f.docs.copy_as(info.id, &target).is_err());
+    assert!(!target.exists());
+}
+
+#[test]
 fn copying_a_clean_open_file_copies_its_bytes() {
     let f = fixture();
     for (name, bytes) in [
@@ -1534,7 +1863,7 @@ fn save_as_rejects_paths_opened_elsewhere_and_reuses_free_names() {
 #[test]
 fn untitled_buffers_take_file_defaults_and_refuse_encoding_reloads() {
     let f = fixture();
-    let mut defaults = f.docs.file_defaults();
+    let mut defaults = (*f.docs.file_defaults()).clone();
     defaults.line_ending = LineEnding::CrLf;
     defaults.encoding = "utf-8".into();
     defaults.utf8_bom = true;
@@ -1588,7 +1917,7 @@ fn language_of_a_closed_file_reads_the_hashbang() {
 }
 
 fn latin_project(f: &Fixture) {
-    let mut defaults = f.docs.file_defaults();
+    let mut defaults = (*f.docs.file_defaults()).clone();
     defaults.project_fallback = "iso-8859-15".into();
     f.docs.set_file_defaults(defaults);
 }
@@ -1726,7 +2055,7 @@ fn an_external_change_keeps_the_editorconfig_charset_of_an_ascii_file() {
 #[test]
 fn editorconfig_charset_applies_to_a_native_to_ascii_properties_file() {
     let f = fixture();
-    let mut defaults = f.docs.file_defaults();
+    let mut defaults = (*f.docs.file_defaults()).clone();
     defaults.native_to_ascii = true;
     f.docs.set_file_defaults(defaults);
     fs::write(f.root.join(".editorconfig"), "root = true\n[*.properties]\ncharset = latin1\n").unwrap();
@@ -1773,7 +2102,7 @@ fn undo_clean_snapshot_keeps_its_file_byte_limit_when_code_insight_changes() {
     // UTF-16 source bytes determine the snapshot budget, even when the rope is smaller.
     for (insight_limit, units, expect_clean) in [(1, 1024 * 1024, true), (50, 5 * 1024 * 1024 / 2, false)] {
         let f = fixture();
-        let mut defaults = f.docs.file_defaults();
+        let mut defaults = (*f.docs.file_defaults()).clone();
         defaults.max_code_insight_bytes = insight_limit * 1024 * 1024;
         f.docs.set_file_defaults(defaults);
         let path = f.root.join("undo.txt");
@@ -1812,7 +2141,7 @@ fn undo_back_to_the_disk_text_reloads_on_checkout() {
 }
 
 fn project_encoding(f: &Fixture, label: &str) {
-    let mut defaults = f.docs.file_defaults();
+    let mut defaults = (*f.docs.file_defaults()).clone();
     defaults.project_fallback = label.into();
     f.docs.set_file_defaults(defaults);
 }
@@ -1876,7 +2205,7 @@ fn editorconfig_charset_survives_a_reload_from_disk() {
 fn editorconfig_without_a_usable_charset_leaves_the_encoding_alone() {
     let open = |project: Option<&str>, editorconfig: &str, enabled: bool| {
         let f = fixture();
-        let mut defaults = f.docs.file_defaults();
+        let mut defaults = (*f.docs.file_defaults()).clone();
         if let Some(project) = project {
             defaults.project_fallback = project.into();
         }
@@ -1956,7 +2285,7 @@ fn switching_editorconfig_support_off_stops_the_charset_on_reload() {
     let path = f.root.join("A.java");
     fs::write(&path, b"class A {}\n").unwrap();
     let doc = f.docs.open(&path).unwrap();
-    let mut defaults = f.docs.file_defaults();
+    let mut defaults = (*f.docs.file_defaults()).clone();
     defaults.editorconfig = false;
     f.docs.set_file_defaults(defaults);
 
@@ -1981,7 +2310,7 @@ fn a_file_declared_utf8_that_is_not_utf8_is_decoded_with_the_project_encoding() 
 
 /// `[editor.encodings.mappings]` as the host hands it over: project paths with their labels.
 fn encoding_mappings(f: &Fixture, entries: &[(&str, &str)]) {
-    let mut defaults = f.docs.file_defaults();
+    let mut defaults = (*f.docs.file_defaults()).clone();
     defaults.mappings = entries.iter().map(|(rel, label)| (in_root(f, rel), (*label).to_owned())).collect();
     f.docs.set_file_defaults(defaults);
 }
@@ -2031,7 +2360,7 @@ fn encoding_mapping_of_a_file_to_utf8_holds_in_a_latin_project() {
 #[test]
 fn encoding_mapping_of_a_file_beats_editorconfig_and_a_folder_mapping_loses_to_it() {
     let f = fixture();
-    let mut defaults = f.docs.file_defaults();
+    let mut defaults = (*f.docs.file_defaults()).clone();
     defaults.project_fallback = "gbk".into();
     f.docs.set_file_defaults(defaults);
     fs::write(f.root.join(".editorconfig"), "root = true\n[*.java]\ncharset = latin1\nend_of_line = crlf\n").unwrap();
@@ -2058,7 +2387,7 @@ fn encoding_mapping_of_a_file_beats_editorconfig_and_a_folder_mapping_loses_to_i
 #[test]
 fn encoding_mapping_of_a_folder_is_left_out_where_editorconfig_sets_the_charset() {
     let f = fixture();
-    let mut defaults = f.docs.file_defaults();
+    let mut defaults = (*f.docs.file_defaults()).clone();
     defaults.project_fallback = "gbk".into();
     f.docs.set_file_defaults(defaults);
     fs::write(f.root.join(".editorconfig"), "root = true\n[*.java]\ncharset = latin1\n").unwrap();
@@ -2309,7 +2638,7 @@ fn a_missing_file_opens_in_the_encoding_mapped_for_it() {
 #[test]
 fn save_copy_writes_like_save_and_refuses_a_target_open_elsewhere() {
     let f = fixture();
-    let mut defaults = f.docs.file_defaults();
+    let mut defaults = (*f.docs.file_defaults()).clone();
     defaults.line_ending = LineEnding::CrLf;
     f.docs.set_file_defaults(defaults);
     let (a, b) = (in_root(&f, "a.txt"), in_root(&f, "b.txt"));
@@ -2325,7 +2654,7 @@ fn save_copy_writes_like_save_and_refuses_a_target_open_elsewhere() {
 #[test]
 fn a_missing_file_opens_empty_in_conflict_and_only_an_explicit_save_writes_it() {
     let f = fixture();
-    let mut defaults = f.docs.file_defaults();
+    let mut defaults = (*f.docs.file_defaults()).clone();
     defaults.line_ending = LineEnding::Lf;
     f.docs.set_file_defaults(defaults);
     let path = f.root.join("gone/lib.rs");
@@ -2752,6 +3081,24 @@ fn open_documents_of_a_library_turn_read_only_unless_they_have_unsaved_changes()
 
 #[cfg(unix)]
 #[test]
+fn a_library_file_stays_locked_when_it_is_read_from_disk_again() {
+    let f = fixture();
+    let libraries = with_libraries(&f);
+    f.docs.set_libraries(1, libraries);
+    let path = f.root.join("node_modules/lib/index.d.ts");
+    let lib = f.docs.open(&path).unwrap();
+
+    // The window regains focus, then an install rewrites the file.
+    f.docs.sync_from_disk();
+    assert!(f.docs.is_read_only(lib.id).unwrap());
+    fs::write(&path, "export const b = 1;\n").unwrap();
+    f.docs.on_disk_changed(std::slice::from_ref(&path));
+    let snapshot = f.docs.snapshot(lib.id).unwrap();
+    assert_eq!((snapshot.text.as_str(), snapshot.read_only), ("export const b = 1;\n", true));
+}
+
+#[cfg(unix)]
+#[test]
 fn a_removed_library_lifts_the_lock_unless_the_file_is_read_only_on_disk() {
     let f = fixture();
     let libraries = with_libraries(&f);
@@ -2855,4 +3202,220 @@ fn pom_encodings_that_arrive_later_decode_clean_open_files_again() {
     // The POM no longer names it: back to what the file is detected as.
     f.docs.set_pom_encodings(Vec::new());
     assert_eq!(f.docs.snapshot(a.id).unwrap().encoding, a.encoding);
+}
+
+/// Another program writing the file right after a save, before Local History records it.
+struct Overwriter;
+
+impl DocumentObserver for Overwriter {
+    fn saved(&self, _: DocId, path: &Path, _: &str, _: &[u8]) {
+        fs::write(path, b"").unwrap();
+    }
+}
+
+struct HistoryRecorder(Arc<ide_workspace::history::LocalHistory>);
+
+impl DocumentObserver for HistoryRecorder {
+    fn saved(&self, _: DocId, path: &Path, text: &str, bytes: &[u8]) {
+        self.0.record_saved(path, text, "Saved", bytes).unwrap();
+    }
+}
+
+#[test]
+fn local_history_keeps_the_bytes_a_save_wrote_when_the_file_changes_right_after() {
+    let f = fixture();
+    let project = f.root.join("project");
+    fs::create_dir_all(&project).unwrap();
+    let history = Arc::new(ide_workspace::history::LocalHistory::open(&f.root.join("history"), &project).unwrap());
+    f.docs.add_observer(Arc::new(Overwriter));
+    f.docs.add_observer(Arc::new(HistoryRecorder(history.clone())));
+    let path = project.join("run.bat");
+    fs::write(&path, b"echo one\r\n").unwrap();
+    let info = f.docs.open(&path).unwrap();
+    f.docs.edit(info.id, info.version, change(9, 9, "echo two\n")).unwrap();
+    f.docs.save(info.id).unwrap();
+    f.docs.close(info.id);
+    // The watcher records the other program's write as its own revision.
+    history.record_file(&path, "External change", false).unwrap();
+
+    // Reverting the deleted file to the saved revision writes back what that save wrote.
+    fs::remove_file(&path).unwrap();
+    history.note_removed(std::slice::from_ref(&path)).unwrap();
+    let saved = history.list(&path).unwrap().into_iter().find(|e| e.label == "Saved").unwrap();
+    assert!(history.restore_deleted(&path, &saved.id).unwrap());
+    assert_eq!(String::from_utf8_lossy(&fs::read(&path).unwrap()), "echo one\r\necho two\r\n");
+}
+
+#[test]
+fn edit_completes_while_another_document_save_is_blocked_on_io() {
+    let f = fixture();
+    let docs = Arc::new(f.docs);
+    let path_a = f.root.join("a.txt");
+    let path_b = f.root.join("b.txt");
+    fs::write(&path_a, "alpha\n").unwrap();
+    fs::write(&path_b, "bravo\n").unwrap();
+    let a = docs.open(&path_a).unwrap();
+    let b = docs.open(&path_b).unwrap();
+    docs.edit(b.id, b.version, change(5, 5, "!")).unwrap();
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    docs.test_block_save_io(SaveIoBlock { entered: entered_tx, release: release_rx });
+
+    let docs_save = Arc::clone(&docs);
+    let save = std::thread::spawn(move || docs_save.save(b.id));
+    entered_rx.recv_timeout(std::time::Duration::from_secs(2)).expect("save did not reach disk IO");
+
+    let docs_edit = Arc::clone(&docs);
+    let (edited_tx, edited_rx) = std::sync::mpsc::channel();
+    let edit = std::thread::spawn(move || {
+        let result = docs_edit.edit(a.id, a.version, change(5, 5, "?"));
+        let _ = edited_tx.send(result);
+    });
+    let edited = edited_rx.recv_timeout(std::time::Duration::from_secs(2));
+    let _ = release_tx.send(());
+    save.join().unwrap().unwrap();
+    edit.join().unwrap();
+    let version = edited.expect("edit of another document waited for a save blocked on IO").unwrap();
+    assert_eq!(docs.snapshot(a.id).unwrap().text, "alpha?\n");
+    assert_eq!(version, a.version + 1);
+}
+
+#[test]
+fn undo_during_a_save_write_leaves_the_document_dirty() {
+    let f = fixture();
+    let docs = Arc::new(f.docs);
+    let path = f.root.join("a.txt");
+    fs::write(&path, "alpha\n").unwrap();
+    let doc = docs.open(&path).unwrap();
+    let edited = docs.edit(doc.id, doc.version, change(5, 5, "!")).unwrap();
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    docs.test_block_save_io(SaveIoBlock { entered: entered_tx, release: release_rx });
+    let docs_save = Arc::clone(&docs);
+    let save = std::thread::spawn(move || docs_save.save(doc.id));
+    entered_rx.recv_timeout(std::time::Duration::from_secs(2)).expect("save did not reach disk IO");
+
+    // The undo takes `operations` and waits for the document while the write runs.
+    let docs_undo = Arc::clone(&docs);
+    let undo = std::thread::spawn(move || docs_undo.edit(doc.id, edited, change(5, 6, "")));
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    release_tx.send(()).unwrap();
+    save.join().unwrap().unwrap();
+    undo.join().unwrap().unwrap();
+
+    assert_eq!(fs::read_to_string(&path).unwrap(), "alpha!\n");
+    let log = f.rec.log.lock().clone();
+    let saved = log.iter().position(|line| line == "save \"alpha!\\n\"").expect("saved");
+    let undone =
+        log.iter().position(|line| line.ends_with("\"alpha\\n\"") && line.starts_with("change")).expect("undo");
+    assert!(saved < undone, "{log:?}");
+    let snap = docs.snapshot(doc.id).unwrap();
+    assert_eq!(snap.text, "alpha\n");
+    assert!(snap.dirty, "the buffer differs from the file it was just saved to");
+    docs.save(doc.id).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "alpha\n");
+}
+
+#[test]
+fn autosave_waiting_on_a_save_write_does_not_report_that_save_as_an_outside_change() {
+    let f = fixture();
+    let docs = Arc::new(f.docs);
+    let path = f.root.join("a.txt");
+    fs::write(&path, "alpha\n").unwrap();
+    let doc = docs.open(&path).unwrap();
+    docs.edit(doc.id, doc.version, change(5, 5, "!")).unwrap();
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    docs.test_block_save_io(SaveIoBlock { entered: entered_tx, release: release_rx });
+    let docs_save = Arc::clone(&docs);
+    let save = std::thread::spawn(move || docs_save.save(doc.id));
+    entered_rx.recv_timeout(std::time::Duration::from_secs(2)).expect("save did not reach disk IO");
+
+    // The autosave takes `operations` and waits for the document while the write runs.
+    let docs_autosave = Arc::clone(&docs);
+    let autosave = std::thread::spawn(move || docs_autosave.autosave(doc.id));
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    release_tx.send(()).unwrap();
+    save.join().unwrap().unwrap();
+    assert!(autosave.join().unwrap().unwrap());
+
+    assert!(!f.events.lock().iter().any(|e| matches!(e, IdeEvent::DocDiskConflict { .. })));
+    assert!(!docs.snapshot(doc.id).unwrap().dirty);
+}
+
+#[test]
+fn a_disconnect_during_a_save_write_closes_the_document_after_saved() {
+    let f = fixture();
+    let docs = Arc::new(f.docs);
+    let path = f.root.join("a.txt");
+    fs::write(&path, "alpha\n").unwrap();
+    let doc = docs.open(&path).unwrap();
+    docs.edit(doc.id, doc.version, change(5, 5, "!")).unwrap();
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    docs.test_block_save_io(SaveIoBlock { entered: entered_tx, release: release_rx });
+    let docs_save = Arc::clone(&docs);
+    let save = std::thread::spawn(move || docs_save.save(doc.id));
+    entered_rx.recv_timeout(std::time::Duration::from_secs(2)).expect("save did not reach disk IO");
+
+    // The remote client disconnects: it takes `operations` and waits for the document.
+    let docs_release = Arc::clone(&docs);
+    let release = std::thread::spawn(move || docs_release.release_client_refs());
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    release_tx.send(()).unwrap();
+    save.join().unwrap().unwrap();
+    release.join().unwrap();
+
+    let log = f.rec.log.lock().clone();
+    let saved = log.iter().position(|line| line == "save \"alpha!\\n\"").expect("saved");
+    let closed = log.iter().position(|line| line == "close").expect("closed");
+    assert!(saved < closed, "{log:?}");
+}
+
+/// Holds `saved` until `release` delivers a message.
+struct BlockingSaved {
+    entered: Mutex<std::sync::mpsc::Sender<()>>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl DocumentObserver for BlockingSaved {
+    fn saved(&self, _: DocId, _: &Path, _: &str, _: &[u8]) {
+        let _ = self.entered.lock().send(());
+        let _ = self.release.lock().recv();
+    }
+}
+
+#[test]
+fn edit_completes_while_another_document_save_notifies_observers() {
+    let f = fixture();
+    let docs = Arc::new(f.docs);
+    let path_a = f.root.join("a.txt");
+    let path_b = f.root.join("b.txt");
+    fs::write(&path_a, "alpha\n").unwrap();
+    fs::write(&path_b, "bravo\n").unwrap();
+    let a = docs.open(&path_a).unwrap();
+    let b = docs.open(&path_b).unwrap();
+    docs.edit(b.id, b.version, change(5, 5, "!")).unwrap();
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    docs.add_observer(Arc::new(BlockingSaved { entered: Mutex::new(entered_tx), release: Mutex::new(release_rx) }));
+    let docs_save = Arc::clone(&docs);
+    let save = std::thread::spawn(move || docs_save.save(b.id));
+    entered_rx.recv_timeout(std::time::Duration::from_secs(2)).expect("save did not notify observers");
+
+    let docs_edit = Arc::clone(&docs);
+    let (edited_tx, edited_rx) = std::sync::mpsc::channel();
+    let edit = std::thread::spawn(move || {
+        let _ = edited_tx.send(docs_edit.edit(a.id, a.version, change(5, 5, "?")));
+    });
+    let edited = edited_rx.recv_timeout(std::time::Duration::from_secs(2));
+    let _ = release_tx.send(());
+    save.join().unwrap().unwrap();
+    edit.join().unwrap();
+    edited.expect("edit of another document waited for a save's observers").unwrap();
 }

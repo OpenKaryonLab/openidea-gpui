@@ -3,9 +3,8 @@ use gpui::{App, Context, Pixels, Point, Window};
 use sum_tree::Bias;
 
 use crate::input::{
-    InputBaseState, MoveDown, MoveEnd, MoveHome, MoveLeft, MovePageDown, MovePageUp, MoveRight,
-    MoveToEnd, MoveToNextWord, MoveToPreviousWord, MoveToStart, MoveUp, RopeExt as _,
-    cursor::CursorSelection,
+    InputBaseState, MoveDown, MoveEnd, MoveHome, MoveLeft, MovePageDown, MovePageUp, MoveRight, MoveToEnd,
+    MoveToNextWord, MoveToPreviousWord, MoveToStart, MoveUp, RopeExt as _, cursor::CursorSelection,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -49,8 +48,7 @@ impl<M: InputModeKind> InputBaseState<M> {
     /// Called after moving the cursor. Updates the active selection's
     /// `column_anchor` if we know where the cursor now is.
     pub(super) fn update_preferred_column(&mut self) {
-        let anchor =
-            self.preferred_column_for_with_affinity(self.cursor(), self.cursor_line_end_affinity);
+        let anchor = self.preferred_column_for_with_affinity(self.cursor(), self.cursor_line_end_affinity);
         self.active_selection_mut().column_anchor = anchor;
     }
 
@@ -59,12 +57,7 @@ impl<M: InputModeKind> InputBaseState<M> {
     /// The offset is the UTF-8 offset.
     ///
     /// Ensure the offset use self.next_boundary or self.previous_boundary to get the correct offset.
-    pub(crate) fn move_to(
-        &mut self,
-        offset: usize,
-        direction: Option<MoveDirection>,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn move_to(&mut self, offset: usize, direction: Option<MoveDirection>, cx: &mut Context<Self>) {
         self.move_to_with_affinity(offset, direction, false, cx);
     }
 
@@ -113,54 +106,39 @@ impl<M: InputModeKind> InputBaseState<M> {
 
         // Start from the row the caret is drawn on, not the row the raw offset falls in: on a
         // soft wrap boundary those are two different rows.
-        let mut display_point = self
-            .display_map
-            .offset_to_wrap_display_point_with_affinity(offset, line_end_affinity);
+        let mut display_point = self.display_map.offset_to_wrap_display_point_with_affinity(offset, line_end_affinity);
 
         // Convert wrap row → display row (skips folded rows), move, then convert back
         let current_display_row = self
             .display_map
             .wrap_row_to_display_row(display_point.row)
-            .unwrap_or_else(|| {
-                self.display_map
-                    .nearest_visible_display_row(display_point.row)
-            });
+            .unwrap_or_else(|| self.display_map.nearest_visible_display_row(display_point.row));
         let max_display_row = self.display_map.display_row_count().saturating_sub(1);
         // A spacer row holds no text: the caret steps past it.
         let target_display_row = self.display_map.text_display_row(
-            current_display_row
-                .saturating_add_signed(move_lines)
-                .min(max_display_row),
+            current_display_row.saturating_add_signed(move_lines).min(max_display_row),
             move_lines > 0,
         );
-        let target_wrap_row = self
-            .display_map
-            .display_row_to_wrap_row(target_display_row)
-            .unwrap_or(display_point.row);
+        let target_wrap_row = self.display_map.display_row_to_wrap_row(target_display_row).unwrap_or(display_point.row);
 
         display_point.row = target_wrap_row;
         display_point.column = 0;
         let mut new_offset = self.display_map.wrap_display_point_to_offset(display_point);
 
-        let column_anchor = column_anchor
-            .or_else(|| self.preferred_column_for_with_affinity(offset, line_end_affinity));
+        let column_anchor =
+            column_anchor.or_else(|| self.preferred_column_for_with_affinity(offset, line_end_affinity));
         let mut new_affinity = false;
         if let Some((preferred_x, column)) = column_anchor {
             // Get display point again to update local_row.
             let mut next_display_point = self.display_map.offset_to_wrap_display_point(new_offset);
             next_display_point.column = 0;
-            let next_point = self
-                .display_map
-                .wrap_display_point_to_point(next_display_point);
+            let next_point = self.display_map.wrap_display_point_to_point(next_display_point);
             let line_start_offset = self.text.line_start_offset(next_point.row);
 
             // If in visible range, prefer to use position to get column.
             if let Some(line) = last_layout.line(next_point.row) {
                 if let Some((x, line_end_affinity)) = line.closest_index_for_position(
-                    Point {
-                        x: preferred_x,
-                        y: next_display_point.local_row * last_layout.line_height,
-                    },
+                    Point { x: preferred_x, y: next_display_point.local_row * last_layout.line_height },
                     last_layout,
                 ) {
                     new_offset = line_start_offset + x;
@@ -190,11 +168,8 @@ impl<M: InputModeKind> InputBaseState<M> {
     ) -> (usize, bool) {
         let target = self.vertical_target(offset, column_anchor, line_end_affinity, move_lines);
         if self.last_layout.is_some() {
-            let row = |offset, affinity| {
-                self.display_map
-                    .offset_to_wrap_display_point_with_affinity(offset, affinity)
-                    .row
-            };
+            let row =
+                |offset, affinity| self.display_map.offset_to_wrap_display_point_with_affinity(offset, affinity).row;
             if row(offset, line_end_affinity) == row(target.0, target.1) {
                 return (if move_lines < 0 { 0 } else { self.text.len() }, false);
             }
@@ -245,46 +220,27 @@ impl<M: InputModeKind> InputBaseState<M> {
     /// When `collapse` is set, a non-empty selection first collapses to just
     /// outside its start (up) or end (down) before moving, otherwise the cursor
     /// offset is used.
-    fn move_vertical(
-        &mut self,
-        move_lines: isize,
-        collapse: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn move_vertical(&mut self, move_lines: isize, collapse: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_single_line() {
             return;
         }
         self.pause_blink_cursor(cx);
 
-        let direction = if move_lines < 0 {
-            MoveDirection::Up
-        } else {
-            MoveDirection::Down
-        };
+        let direction = if move_lines < 0 { MoveDirection::Up } else { MoveDirection::Down };
 
         self.move_all_cursors(
             move |s, sel| {
                 let (effective, anchor, affinity) = if sel.is_empty() || !collapse {
-                    (
-                        sel.cursor_offset(),
-                        sel.column_anchor,
-                        s.line_end_affinity_for(sel),
-                    )
+                    (sel.cursor_offset(), sel.column_anchor, s.line_end_affinity_for(sel))
                 } else if move_lines < 0 {
                     let e = s.previous_boundary(sel.start.saturating_sub(1));
                     (e, s.preferred_column_for(e), false)
                 } else {
                     let e = s.next_boundary(sel.end.saturating_sub(1));
                     let affinity = s.line_end_affinity_at(e);
-                    (
-                        e,
-                        s.preferred_column_for_with_affinity(e, affinity),
-                        affinity,
-                    )
+                    (e, s.preferred_column_for_with_affinity(e, affinity), affinity)
                 };
-                let anchor =
-                    anchor.or_else(|| s.preferred_column_for_with_affinity(effective, affinity));
+                let anchor = anchor.or_else(|| s.preferred_column_for_with_affinity(effective, affinity));
                 let (offset, affinity) = s.vertical_target(effective, anchor, affinity, move_lines);
                 (offset, anchor, affinity)
             },
@@ -331,11 +287,7 @@ impl<M: InputModeKind> InputBaseState<M> {
 
         self.move_all_cursors(
             |s, sel| {
-                let offset = if sel.is_empty() {
-                    s.previous_boundary(sel.cursor_offset())
-                } else {
-                    sel.start
-                };
+                let offset = if sel.is_empty() { s.previous_boundary(sel.cursor_offset()) } else { sel.start };
                 (offset, s.preferred_column_for(offset), false)
             },
             None,
@@ -348,21 +300,14 @@ impl<M: InputModeKind> InputBaseState<M> {
     fn move_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Mirror `move_backward`: a lone cursor at the end of the text has nowhere to
         // move, so let the keystroke bubble to an ancestor.
-        if self.selections.is_single()
-            && self.active_selection().is_empty()
-            && self.cursor() == self.text.len()
-        {
+        if self.selections.is_single() && self.active_selection().is_empty() && self.cursor() == self.text.len() {
             cx.propagate();
             return;
         }
 
         self.move_all_cursors(
             |s, sel| {
-                let offset = if sel.is_empty() {
-                    s.next_boundary(sel.cursor_offset())
-                } else {
-                    sel.end
-                };
+                let offset = if sel.is_empty() { s.next_boundary(sel.cursor_offset()) } else { sel.end };
                 (offset, s.preferred_column_for(offset), false)
             },
             None,
@@ -400,12 +345,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.move_vertical(-display_lines, false, window, cx);
     }
 
-    pub(super) fn page_down(
-        &mut self,
-        _: &MovePageDown,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn page_down(&mut self, _: &MovePageDown, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_single_line() {
             return;
         }
@@ -443,12 +383,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         );
     }
 
-    pub(super) fn move_to_start(
-        &mut self,
-        _: &MoveToStart,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn move_to_start(&mut self, _: &MoveToStart, _: &mut Window, cx: &mut Context<Self>) {
         self.move_to(0, None, cx);
     }
 
@@ -478,12 +413,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         );
     }
 
-    pub(super) fn move_to_next_word(
-        &mut self,
-        _: &MoveToNextWord,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn move_to_next_word(&mut self, _: &MoveToNextWord, window: &mut Window, cx: &mut Context<Self>) {
         let mirrored = self.arrows_mirrored(cx);
         self.move_all_cursors(
             move |s, sel| {

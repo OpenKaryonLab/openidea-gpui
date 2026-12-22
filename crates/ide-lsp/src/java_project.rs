@@ -1,16 +1,41 @@
 //! Java project queries and class-file navigation for servers other than jdtls.
 
 use crate::jdtls::{JavaClasspath, SERVER as JDTLS};
+use crate::server::{Running, Server};
+use crate::types::LibrarySourceOrigin;
 use crate::{ErrorKind, LspManager, Target, uri};
+use ide_core::ipc_path::to_ipc;
 use ide_core::{CancellationToken, IdeError, IdeResult, LanguageId};
+use ide_language::LanguageServerConfig;
 use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// `{ uri, scope: "runtime" | "test" }` → `{ projectRoot, classPaths, modulePaths, jdkHome }`.
 const CLASSPATH: &str = "java-analyzer/projectClasspath";
 const CLASS_FILE: &str = "java-analyzer/classFile";
+const SOURCE_ORIGIN: &str = "java-analyzer/sourceOrigin";
+const REPLACE_LIBRARIES: &str = "java-analyzer/replaceLibraries";
+/// Where java-analyzer's configuration carries the Project Structure libraries: it takes them
+/// through [`REPLACE_LIBRARIES`], not as settings (which it ignores). Written by
+/// `ide_sdk::apply::configure_java_analyzer_libraries`.
+const LIBRARIES_SETTING: &str = "/openidea/libraries";
+const MODULES_SETTING: &str = "/openidea/modules";
+
+fn java_libraries(cfg: &LanguageServerConfig) -> Option<&Value> {
+    cfg.settings.as_ref()?.pointer(LIBRARIES_SETTING)
+}
+
+fn library_snapshot_fits(roots: usize, libraries: &Value) -> bool {
+    const MAX_LIBRARY_BYTES: usize = 16 * 1024 * 1024;
+    serde_json::to_vec(libraries).is_ok_and(|list| list.len().saturating_mul(roots) <= MAX_LIBRARY_BYTES)
+}
+
+/// Asked on every reveal of a cached library file, Autoscroll from Source included.
+const ORIGIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Waiting for the server to start and import the project.
 const READY_TIMEOUT: Duration = Duration::from_secs(120);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
@@ -20,6 +45,75 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 pub struct ServerClasspath {
     pub classpath: JavaClasspath,
     pub jdk_home: Option<PathBuf>,
+}
+
+/// With a root POM java-analyzer only follows that reactor. Keep the other builds
+/// as separate workspace folders on the same server.
+pub(crate) fn nested_builds(
+    root: &Path,
+    linked: &[PathBuf],
+    excludes: ide_vfs::ExcludeMatcher,
+    cancel: &CancellationToken,
+) -> Vec<PathBuf> {
+    use ide_core::project_roots::{SEARCH_DEPTH, is_linked_worktree, is_skipped_dir};
+
+    if !root.join("pom.xml").is_file() {
+        return Vec::new();
+    }
+    let mut walker = ignore::WalkBuilder::new(root);
+    let base = root.to_owned();
+    walker.max_depth(Some(SEARCH_DEPTH + 1)).require_git(false).filter_entry(move |entry| {
+        entry.depth() == 0
+            || !entry.file_type().is_some_and(|ty| ty.is_dir())
+            || (entry.file_name() != "src"
+                && !is_skipped_dir(&entry.file_name().to_string_lossy())
+                && !entry.path().strip_prefix(&base).is_ok_and(|rel| excludes.is_excluded(rel))
+                && !is_linked_worktree(entry.path()))
+    });
+    let mut modules = HashSet::new();
+    let mut builds = Vec::new();
+    for entry in walker.build().take(50_000).flatten() {
+        if cancel.is_cancelled() {
+            return Vec::new();
+        }
+        if !entry.file_type().is_some_and(|ty| ty.is_file()) {
+            continue;
+        }
+        let Some(dir) = entry.path().parent() else { continue };
+        match entry.file_name().to_str() {
+            Some("pom.xml") => collect_modules(dir, &mut modules),
+            // Respect the host's Gradle discovery and explicit unlinking.
+            Some("settings.gradle" | "settings.gradle.kts") if linked.iter().any(|path| path == dir) => {}
+            _ => continue,
+        }
+        if dir != root {
+            builds.push(dir.to_owned());
+        }
+    }
+    builds.retain(|dir| !modules.contains(dir));
+    builds.sort();
+    builds.dedup();
+    builds
+}
+
+fn collect_modules(dir: &Path, modules: &mut HashSet<PathBuf>) {
+    let pom = dir.join("pom.xml");
+    if !pom.metadata().is_ok_and(|m| m.len() <= 2 * 1024 * 1024) {
+        return;
+    }
+    let Ok(xml) = std::fs::read_to_string(pom) else { return };
+    let Ok(doc) = roxmltree::Document::parse(&xml) else { return };
+    for group in doc.descendants().filter(|n| n.has_tag_name("modules") || n.has_tag_name("subprojects")) {
+        if !group.parent().is_some_and(|p| p.has_tag_name("project") || p.has_tag_name("profile")) {
+            continue;
+        }
+        for node in group.children().filter(|n| n.has_tag_name("module") || n.has_tag_name("subproject")) {
+            if let Some(name) = node.text() {
+                let path = ide_core::project_roots::resolve(dir, Path::new(name.trim()));
+                modules.insert(if path.ends_with("pom.xml") { path.parent().unwrap().to_owned() } else { path });
+            }
+        }
+    }
 }
 
 impl LspManager {
@@ -32,10 +126,68 @@ impl LspManager {
     /// The java-analyzer executable among the Java servers of `path`, whatever the server is
     /// named in settings: its `dap` subcommand debugs modules jdtls doesn't serve.
     pub fn java_analyzer_binary(&self, path: &Path) -> Option<PathBuf> {
-        self.servers_for(&LanguageId::new("java"), path).into_iter().find_map(|s| {
-            let binary = s.resolved_binary.read().clone().unwrap_or_else(|| s.effective_config().command.into());
-            is_java_analyzer(&binary).then_some(binary)
-        })
+        self.java_analyzer(path).map(|server| binary(&server))
+    }
+
+    /// Resolve the fallback before a cold Debug or Attach commits to an adapter.
+    pub async fn java_debug_uses_analyzer(self: &Arc<Self>, path: &Path) -> IdeResult<bool> {
+        if self.java_served_by_jdtls(path) {
+            return Ok(false);
+        }
+        let Some(analyzer) = self.java_analyzer(path) else { return Ok(false) };
+        if !analyzer.gave_up() && analyzer.resolved_binary.read().is_none() {
+            let manager = self.clone();
+            let probe = analyzer.clone();
+            let available = tokio::task::spawn_blocking(move || {
+                manager.launcher.available(&manager.configured(&probe), &probe.root)
+            })
+            .await
+            .map_err(|e| IdeError::internal(e.to_string()))?;
+            if !available {
+                // Let normal startup publish Missing and expose jdtls. When the
+                // executable is installed, Debug needn't wait for an LSP import.
+                self.ensure_started(&analyzer);
+                analyzer.wait_ready(READY_TIMEOUT).await;
+            }
+        }
+        Ok(!self.java_served_by_jdtls(path))
+    }
+
+    fn java_analyzer(&self, path: &Path) -> Option<Arc<Server>> {
+        self.servers_for(&LanguageId::new("java"), path).into_iter().find(|server| is_java_analyzer(&binary(server)))
+    }
+
+    /// Re-imports projects on java-analyzer even when their build files did not change, as
+    /// [`Self::java_update_project_configs`] does on jdtls. java-analyzer has no command for it;
+    /// it re-imports when a build file it watches changes, so `files` are reported as changed.
+    pub fn java_analyzer_reimport(&self, files: &[PathBuf]) {
+        let java = LanguageId::new("java");
+        let mut targets: HashMap<_, (Running, Vec<Value>)> = HashMap::new();
+        for file in files {
+            for server in self.servers_for(&java, file) {
+                if is_java_analyzer(&binary(&server))
+                    && let Some(run) = server.running()
+                {
+                    let (_, changes) = targets.entry(server.id).or_insert_with(|| (run, Vec::new()));
+                    changes.push(json!({ "uri": uri::path_to_uri(file), "type": 2 }));
+                }
+            }
+        }
+        for (run, changes) in targets.into_values() {
+            if let Err(e) = run.peer.notify("workspace/didChangeWatchedFiles", json!({ "changes": changes })) {
+                tracing::debug!("java-analyzer: didChangeWatchedFiles: {e}");
+            }
+        }
+    }
+
+    /// Where jdtls is looked up for a class file: the project root, unless jdtls doesn't serve it
+    /// (a root without a build file) and the class is on disk in the project, then its module.
+    pub(crate) fn jdtls_class_route<'a>(&'a self, path: &'a Path, archive: bool) -> &'a Path {
+        if archive || !path.starts_with(&self.project_root) || self.java_served_by_jdtls(&self.project_root) {
+            &self.project_root
+        } else {
+            path
+        }
     }
 
     /// Resolve a compiled class to the document that the project's Java server opens.
@@ -46,10 +198,11 @@ impl LspManager {
         archive: Option<(PathBuf, String)>,
         internal_name: impl Future<Output = IdeResult<String>>,
     ) -> IdeResult<String> {
-        if self.java_served_by_jdtls(&self.project_root) {
+        let jdtls_route = self.jdtls_class_route(path, archive.is_some());
+        if self.java_served_by_jdtls(jdtls_route) {
             let result = self.jdtls_class_file(path, archive.clone()).await;
             // Starting jdtls can expose a configured fallback.
-            if result.is_ok() || self.java_served_by_jdtls(&self.project_root) {
+            if result.is_ok() || self.java_served_by_jdtls(jdtls_route) {
                 return result;
             }
         }
@@ -79,11 +232,103 @@ impl LspManager {
             let doc = result
                 .ok_or_else(|| IdeError::not_found(format!("{} could not resolve {}", server.name, path.display())))?;
             // Go-to-definition also opens these materialized file URIs as ordinary editor paths.
-            return uri::uri_to_path(&doc.uri)
-                .map(|path| path.to_string_lossy().into_owned())
-                .ok_or_else(|| IdeError::new(ErrorKind::Protocol, format!("{CLASS_FILE}: expected a file URI")));
+            // The UI compares path strings (`fileKey`), and sessions restore `/`-separated paths,
+            // so return the same IPC spelling as every other backend path. A native `C:\...`
+            // here would open the same source twice after a restart.
+            return resolved_class_file_path(&doc.uri);
+        }
+        // A preferred server found missing only now exposes the jdtls fallback.
+        if self.java_served_by_jdtls(jdtls_route) {
+            return self.jdtls_class_file(path, archive).await;
         }
         Err(crate::unsupported(&servers, "Java class-file resolution"))
+    }
+
+    /// The archive entry behind a library file that a running java-analyzer materialized in its
+    /// cache. `None` when no running server advertises the request or the file isn't in its cache.
+    pub async fn java_source_origin(&self, path: &Path) -> IdeResult<Option<LibrarySourceOrigin>> {
+        // The cache lies outside every server's root: ask the running instances that advertise
+        // the request, without routing (which may create an instance for the path).
+        let running: Vec<_> = self
+            .servers
+            .lock()
+            .iter()
+            .filter_map(|s| s.running().map(|run| (s.clone(), run)))
+            .filter(|(_, run)| run.caps.read().raw["experimental"][SOURCE_ORIGIN] == true)
+            .collect();
+        for (server, run) in running {
+            let target = Target::new(server, run);
+            let params = json!({ "uri": uri::path_to_uri_string(path) });
+            // Another instance (a different module's server) may have materialized the file.
+            let origin = match self
+                .call::<_, Option<RawSourceOrigin>>(&target, SOURCE_ORIGIN, params, None, ORIGIN_TIMEOUT)
+                .await
+            {
+                Ok(Some(origin)) => origin,
+                Ok(None) => continue,
+                Err(e) => {
+                    tracing::debug!(server = target.server.name, "{SOURCE_ORIGIN}: {e}");
+                    continue;
+                }
+            };
+            let file = |u: &str| {
+                uri::uri_to_path(u).map(|p| p.to_string_lossy().into_owned()).ok_or_else(|| {
+                    IdeError::new(ErrorKind::Protocol, format!("{SOURCE_ORIGIN}: expected a file URI, got {u}"))
+                })
+            };
+            return Ok(Some(LibrarySourceOrigin {
+                archive: file(&origin.archive)?,
+                entry: origin.entry,
+                binary_archive: origin.binary_archive.as_deref().map(file).transpose()?,
+            }));
+        }
+        Ok(None)
+    }
+
+    /// Sends a java-analyzer the libraries of its configuration when they differ from `previous`
+    /// (`None` for a new instance). The request is a full snapshot, so an empty one withdraws them.
+    pub(crate) fn send_java_libraries(&self, server: &Server, run: &Running, previous: Option<&LanguageServerConfig>) {
+        if server.name != "java-analyzer" {
+            return;
+        }
+        let config = server.instance_config();
+        let libraries = java_libraries(&config);
+        if libraries == previous.and_then(java_libraries) {
+            return;
+        }
+        let mut roots = Vec::new();
+        if libraries.is_some() {
+            roots = self.server_workspace_roots(server);
+            let modules = config.settings.as_ref().and_then(|s| s.pointer(MODULES_SETTING));
+            roots.extend(
+                modules.and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(PathBuf::from),
+            );
+            roots.sort();
+            roots.dedup();
+        }
+        let peer = run.peer.clone();
+        // The server answers after import. Build the snapshot off the reconfiguration path.
+        self.runtime.spawn(async move {
+            #[derive(serde::Serialize)]
+            struct Project<'a> {
+                uri: String,
+                libraries: &'a Value,
+            }
+            #[derive(serde::Serialize)]
+            struct Snapshot<'a> {
+                projects: Vec<Project<'a>>,
+            }
+            let libraries = java_libraries(&config).unwrap_or(&Value::Null);
+            // Each module needs the entire list. Bound the product before JSON-RPC expands it.
+            if !library_snapshot_fits(roots.len(), libraries) {
+                tracing::warn!("java-analyzer: Project Structure libraries exceed the snapshot size limit");
+                return;
+            }
+            let projects = roots.iter().map(|root| Project { uri: uri::path_to_uri_string(root), libraries }).collect();
+            if let Err(e) = peer.request::<_, Value>(REPLACE_LIBRARIES, Snapshot { projects }, None).await {
+                tracing::warn!("java-analyzer: Project Structure libraries were not applied: {e}");
+            }
+        });
     }
 
     /// Runtime (`test == false`) or test classpath of the module at `path` from the first
@@ -127,6 +372,14 @@ impl LspManager {
 }
 
 #[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawSourceOrigin {
+    archive: String,
+    entry: String,
+    binary_archive: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
 struct ClassFileDocument {
     uri: String,
 }
@@ -166,6 +419,24 @@ fn parse(v: &Value) -> Option<ServerClasspath> {
     })
 }
 
+fn binary(server: &Server) -> PathBuf {
+    server.resolved_binary.read().clone().unwrap_or_else(|| server.effective_config().command.into())
+}
+
+/// The editor path for a materialized `java-analyzer/classFile` document. IPC paths are
+/// `/`-separated on every OS, matching session restore and the UI's path comparisons.
+fn resolved_class_file_path(uri: &str) -> IdeResult<String> {
+    uri::uri_to_path(uri)
+        .map(|path| to_ipc(&path))
+        .ok_or_else(|| IdeError::new(ErrorKind::Protocol, format!("{CLASS_FILE}: expected a file URI")))
+}
+
+/// Whether the server tells when it imported the project. java-analyzer, which a user may
+/// configure under jdtls' name, does not.
+pub(crate) fn reports_import(server: &Server) -> bool {
+    server.name == JDTLS && !is_java_analyzer(&binary(server))
+}
+
 /// `java-analyzer` or `java-analyzer.exe`, wherever it is installed.
 fn is_java_analyzer(binary: &Path) -> bool {
     binary.file_stem().is_some_and(|stem| stem == "java-analyzer")
@@ -178,6 +449,33 @@ mod tests {
     use ide_core::event::ServerStatus;
     use ide_language::LanguageRegistry;
     use std::sync::Arc;
+
+    #[test]
+    fn class_file_uri_roundtrips_to_an_ipc_path() {
+        let path = std::env::temp_dir().join("java-analyzer").join("module-info.java");
+        let uri = crate::uri::path_to_uri_string(&path);
+        assert_eq!(resolved_class_file_path(&uri).unwrap(), to_ipc(&path));
+        assert!(resolved_class_file_path("jdt://contents/x/module-info.class").is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn class_file_uri_uses_forward_slashes_on_windows() {
+        assert_eq!(
+            resolved_class_file_path(
+                "file:///C:/Users/u/AppData/Local/java-analyzer/sources/stubs/abc/module-info.java"
+            )
+            .unwrap(),
+            "C:/Users/u/AppData/Local/java-analyzer/sources/stubs/abc/module-info.java"
+        );
+    }
+
+    #[test]
+    fn library_budget_accounts_for_every_module() {
+        let libraries = json!([{ "path": "a".repeat(1024), "test": false }]);
+        assert!(library_snapshot_fits(1_000, &libraries));
+        assert!(!library_snapshot_fits(20_000, &libraries));
+    }
 
     #[test]
     fn missing_jdtls_leaves_java_analyzer_to_serve_the_module() {
@@ -196,6 +494,49 @@ mod tests {
         assert_eq!(manager.java_analyzer_binary(root).as_deref(), Some(Path::new("java-analyzer")));
     }
 
+    #[tokio::test]
+    async fn first_debug_uses_jdtls_when_the_configured_analyzer_is_missing() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let manager =
+            LspManager::new(root.to_path_buf(), Arc::new(LanguageRegistry::load(None).unwrap()), Arc::new(|_| {}));
+        manager.set_servers_hook(crate::jdtls::analyzer_first());
+        let missing = root.join("missing/java-analyzer");
+        manager.set_config_hook(Box::new(move |cfg, _| {
+            if cfg.name == "java-analyzer" {
+                cfg.command = missing.to_string_lossy().into_owned();
+            }
+        }));
+
+        assert!(!manager.java_served_by_jdtls(root));
+        assert!(!manager.java_debug_uses_analyzer(root).await.unwrap());
+        assert!(manager.java_served_by_jdtls(root));
+    }
+
+    #[tokio::test]
+    async fn first_debug_keeps_an_installed_analyzer_without_starting_it() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let manager =
+            LspManager::new(root.to_path_buf(), Arc::new(LanguageRegistry::load(None).unwrap()), Arc::new(|_| {}));
+        manager.set_servers_hook(crate::jdtls::analyzer_first());
+        let command = root.join(if cfg!(windows) { "java-analyzer.exe" } else { "java-analyzer" });
+        std::fs::write(&command, "").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        manager.set_config_hook(Box::new(move |cfg, _| {
+            if cfg.name == "java-analyzer" {
+                cfg.command = command.to_string_lossy().into_owned();
+            }
+        }));
+
+        assert!(manager.java_debug_uses_analyzer(root).await.unwrap());
+        assert_eq!(manager.java_analyzer(root).unwrap().status(), ServerStatus::Stopped);
+    }
+
     #[test]
     fn recognises_java_analyzer_by_its_executable() {
         assert!(is_java_analyzer(Path::new("/src/java-analyzer/target/release/java-analyzer")));
@@ -203,6 +544,18 @@ mod tests {
         assert!(is_java_analyzer(Path::new("/tools/java-analyzer.exe")));
         assert!(!is_java_analyzer(Path::new("/opt/jdtls/bin/jdtls")));
         assert!(!is_java_analyzer(Path::new("/opt/java-analyzer/bin/start.sh")));
+    }
+
+    /// Nothing waits for the import of a server that never reports it.
+    #[test]
+    fn java_analyzer_under_jdtls_name_is_not_waited_for() {
+        let server = |name: &str, command: &str| {
+            let config = toml::from_str(&format!("name = \"{name}\"\ncommand = \"{command}\"")).unwrap();
+            Server::new(config, PathBuf::from("/p"), LanguageId::new("java"))
+        };
+        assert!(reports_import(&server("jdtls", "jdtls")));
+        assert!(!reports_import(&server("jdtls", "/tools/java-analyzer")));
+        assert!(!reports_import(&server("java-analyzer", "java-analyzer")));
     }
 
     #[test]

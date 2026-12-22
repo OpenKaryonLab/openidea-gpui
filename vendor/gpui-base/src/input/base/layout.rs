@@ -32,12 +32,7 @@ pub enum GutterColumn {
 
 impl GutterColumn {
     /// The columns in their default order, from the text outward.
-    pub(crate) const DEFAULT_ORDER: [Self; 4] = [
-        Self::FoldIcons,
-        Self::LineNumbers,
-        Self::Icons,
-        Self::Decorations,
-    ];
+    pub(crate) const DEFAULT_ORDER: [Self; 4] = [Self::FoldIcons, Self::LineNumbers, Self::Icons, Self::Decorations];
 
     /// Return every column once, those listed first and the rest in their
     /// default order.
@@ -145,9 +140,7 @@ impl LastLayout {
     pub(super) fn spacers(&self, ix: usize) -> (Pixels, Pixels) {
         self.spacer_rows
             .get(ix)
-            .map_or((px(0.), px(0.)), |&(above, below)| {
-                (self.line_height * above, self.line_height * below)
-            })
+            .map_or((px(0.), px(0.)), |&(above, below)| (self.line_height * above, self.line_height * below))
     }
 
     /// The top and height of each laid-out row, in `visible_buffer_lines` order.
@@ -158,44 +151,36 @@ impl LastLayout {
     /// below it.
     pub(super) fn row_extents(&self) -> impl Iterator<Item = (Pixels, Pixels)> + '_ {
         let mut top = self.visible_top;
-        self.lines
-            .iter()
-            .zip(&self.visible_buffer_lines)
-            .enumerate()
-            .map(move |(ix, (line, &row))| {
-                let (above, below) = self.spacers(ix);
-                top += above;
-                let height = line.size(self.line_height).height;
-                let extent = (top, height);
-                top += height;
-                if let Some((ghost_row, ghost_height)) = self.ghost_lines
-                    && ghost_row == row
-                {
-                    top += ghost_height;
-                }
-                top += below;
-                extent
-            })
+        self.lines.iter().zip(&self.visible_buffer_lines).enumerate().map(move |(ix, (line, &row))| {
+            let (above, below) = self.spacers(ix);
+            top += above;
+            let height = line.size(self.line_height).height;
+            let extent = (top, height);
+            top += height;
+            if let Some((ghost_row, ghost_height)) = self.ghost_lines
+                && ghost_row == row
+            {
+                top += ghost_height;
+            }
+            top += below;
+            extent
+        })
     }
 
     /// The buffer row at `y`, relative to the content origin, and whether `y`
     /// is on one of its spacer rows. `None` above the first row, below the
     /// last and on ghost lines.
     pub(super) fn row_at(&self, y: Pixels) -> Option<(usize, bool)> {
-        self.row_extents()
-            .zip(&self.visible_buffer_lines)
-            .enumerate()
-            .find_map(|(ix, ((top, height), &row))| {
-                let (above, below) = self.spacers(ix);
-                let bottom = top + height;
-                let below_top = match self.ghost_lines {
-                    Some((ghost_row, ghost_height)) if ghost_row == row => bottom + ghost_height,
-                    _ => bottom,
-                };
-                let spacer =
-                    (y >= top - above && y < top) || (y >= below_top && y < below_top + below);
-                (spacer || (y >= top && y < bottom)).then_some((row, spacer))
-            })
+        self.row_extents().zip(&self.visible_buffer_lines).enumerate().find_map(|(ix, ((top, height), &row))| {
+            let (above, below) = self.spacers(ix);
+            let bottom = top + height;
+            let below_top = match self.ghost_lines {
+                Some((ghost_row, ghost_height)) if ghost_row == row => bottom + ghost_height,
+                _ => bottom,
+            };
+            let spacer = (y >= top - above && y < top) || (y >= below_top && y < below_top + below);
+            (spacer || (y >= top && y < bottom)).then_some((row, spacer))
+        })
     }
 
     #[cfg(test)]

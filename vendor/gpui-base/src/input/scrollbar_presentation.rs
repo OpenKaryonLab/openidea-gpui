@@ -66,5 +66,4 @@ impl ScrollbarHandle for EditorScrollbarContext {
 }
 
 /// Supply a scrollbar from the consuming UI library. None retains Base's default.
-pub type EditorScrollbarRenderer =
-    Rc<dyn Fn(EditorScrollbarContext, &mut Window, &mut App) -> AnyElement>;
+pub type EditorScrollbarRenderer = Rc<dyn Fn(EditorScrollbarContext, &mut Window, &mut App) -> AnyElement>;

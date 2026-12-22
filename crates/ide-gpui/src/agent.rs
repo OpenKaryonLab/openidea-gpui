@@ -962,6 +962,16 @@ impl AgentPanel {
         cx.notify();
     }
 
+    /// Shows `task` with `prompt` in its message field, for the user to read and send.
+    pub fn open_with_prompt(&mut self, task: String, prompt: String, cx: &mut Context<Self>) {
+        // Leaving and coming back lets `switch_composer` put the text in, whichever task is shown.
+        if self.selected.as_ref() == Some(&task) {
+            self.select(None, cx);
+        }
+        self.composers.entry(Some(task.clone())).or_default().text = prompt;
+        self.select(Some(task), cx);
+    }
+
     /// Keeps what the composer holds for the task left, and puts back what it held for `next`: a draft, its file
     /// references and images never go to another task.
     fn switch_composer(&mut self, next: &Option<String>, cx: &mut Context<Self>) {
@@ -2064,7 +2074,14 @@ impl AgentPanel {
             AgentEntry::Notice { title, description, severity } => {
                 base.child(self.notice_row(index, title, description, severity, cx)).into_any_element()
             }
-            AgentEntry::Error { message } => base.text_color(p.danger).child(message.clone()).into_any_element(),
+            AgentEntry::Error { message, warning: true } => base
+                .flex()
+                .items_start()
+                .gap_1p5()
+                .child(crate::icons::icon_tinted("warning", px(14.), Some(p.warning), cx))
+                .child(small(message.clone(), p.fg_muted).flex_1().min_w_0())
+                .into_any_element(),
+            AgentEntry::Error { message, .. } => base.text_color(p.danger).child(message.clone()).into_any_element(),
         }
     }
 
@@ -2214,7 +2231,6 @@ impl Render for AgentPanel {
                                     .on_click(cx.listener(|this, _, window, cx| this.review_attempt(window, cx))),
                             )
                         })
-                        .children(self.turns_button(cx))
                         .child(self.view_button(cx))
                         .child(
                             Button::new("agent-changes-toggle")

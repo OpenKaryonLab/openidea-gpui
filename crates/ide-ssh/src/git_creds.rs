@@ -60,13 +60,33 @@ pub fn get() -> Option<GitCredentials> {
 }
 
 /// `scheme://host[:port]` of an HTTPS prompt (`Username for 'https://host'` /
-/// `Password for 'https://user@host'`); `None` for anything else (SSH prompts,
-/// passphrases, host-key questions — none of git's business here).
+/// `Password for 'https://user@host'`), or `ssh-key:<path>` of an SSH key passphrase prompt.
 pub fn prompt_key(prompt: &str) -> Option<String> {
-    if let Some(key) = key_file(prompt.trim_end_matches(' ')) {
-        return Some(format!("{SSH_KEY}{key}"));
+    ssh_prompt_key(prompt).or_else(|| git_https_prompt_key(prompt))
+}
+
+/// Scoped prompt key lookup: `GIT_ASKPASS` may only access `http(s)://` credentials,
+/// while `SSH_ASKPASS` may only access `ssh-key:` passphrases (preventing a remote SSH
+/// server from soliciting saved Git HTTPS credentials via keyboard-interactive prompts).
+pub(crate) fn prompt_key_for(source: crate::askpass::AskpassSource, prompt: &str) -> Option<String> {
+    match source {
+        crate::askpass::AskpassSource::Git => git_https_prompt_key(prompt),
+        crate::askpass::AskpassSource::Ssh => ssh_prompt_key(prompt),
     }
-    let quoted = prompt.split('\'').nth(1)?;
+}
+
+fn ssh_prompt_key(prompt: &str) -> Option<String> {
+    let prompt = prompt.trim_end_matches(' ');
+    key_file(prompt).map(|key| format!("{SSH_KEY}{key}"))
+}
+
+fn git_https_prompt_key(prompt: &str) -> Option<String> {
+    let prompt = prompt.trim_end_matches(' ');
+    let quoted =
+        prompt.strip_prefix("Username for '").or_else(|| prompt.strip_prefix("Password for '"))?.strip_suffix("':")?;
+    if quoted.contains('\'') || quoted.chars().any(char::is_control) {
+        return None;
+    }
     let (scheme, rest) = quoted.split_once("://")?;
     if !matches!(scheme, "http" | "https") {
         return None;
@@ -80,6 +100,8 @@ pub fn prompt_key(prompt: &str) -> Option<String> {
     Some(format!("{scheme}://{host}"))
 }
 
+/// The user name embedded in a password prompt (`https://user@host`), if any.
+/// Git URL-encodes it (`%40` for `@`), which a lookup must match.
 /// Key of a saved SSH private key passphrase: this prefix and the key file's path.
 pub const SSH_KEY: &str = "ssh-key:";
 
@@ -96,13 +118,16 @@ fn key_file(prompt: &str) -> Option<&str> {
     (!path.is_empty() && !path.contains('\'') && !path.chars().any(char::is_control)).then_some(path)
 }
 
+/// Whether `prompt` is `ssh` asking for the passphrase of a key file.
+pub(crate) fn is_key_prompt(prompt: &str) -> bool {
+    key_file(prompt.trim_end_matches(' ')).is_some()
+}
+
 /// `ssh` asking again: the passphrase it was just given (possibly the saved one) was wrong.
 fn is_retry(prompt: &str) -> bool {
     prompt.starts_with("Bad passphrase")
 }
 
-/// The user name embedded in a password prompt (`https://user@host`), if any.
-/// Git URL-encodes it (`%40` for `@`), which a lookup must match.
 fn prompt_user(prompt: &str) -> Option<String> {
     let quoted = prompt.split('\'').nth(1)?;
     let authority = quoted.split_once("://")?.1.split('/').next()?;
@@ -160,10 +185,26 @@ impl GitCredentials {
     /// Only a consumed *password* marks `key` as used — a stored user name
     /// alone proves nothing about the credential's validity.
     pub fn answer_saved(&self, command_id: u64, prompt: &str) -> Option<String> {
+        let key = prompt_key(prompt)?;
+        self.answer_saved_with_key(command_id, prompt, key)
+    }
+
+    /// Scoped version of [`Self::answer_saved`] that restricts `GIT_ASKPASS` to HTTPS
+    /// credentials and `SSH_ASKPASS` to SSH private-key passphrases.
+    pub(crate) fn answer_saved_for(
+        &self,
+        source: crate::askpass::AskpassSource,
+        command_id: u64,
+        prompt: &str,
+    ) -> Option<String> {
+        let key = prompt_key_for(source, prompt)?;
+        self.answer_saved_with_key(command_id, prompt, key)
+    }
+
+    fn answer_saved_with_key(&self, command_id: u64, prompt: &str, key: String) -> Option<String> {
         if is_retry(prompt) {
             return None;
         }
-        let key = prompt_key(prompt)?;
         let mut sessions = self.sessions.lock();
         let credential = self.credential(&key)?;
         if prompt.to_ascii_lowercase().starts_with("username") {
@@ -182,10 +223,28 @@ impl GitCredentials {
     /// key only for pending saves: a re-typed answer does not consume the
     /// stored credential, so an auth failure must not delete it.
     pub fn answered(&self, command_id: u64, prompt: &str, answer: &str, remember: bool) {
+        if let Some(key) = prompt_key(prompt) {
+            self.answered_with_key(command_id, prompt, key, answer, remember);
+        }
+    }
+
+    pub(crate) fn answered_for(
+        &self,
+        source: crate::askpass::AskpassSource,
+        command_id: u64,
+        prompt: &str,
+        answer: &str,
+        remember: bool,
+    ) {
+        if let Some(key) = prompt_key_for(source, prompt) {
+            self.answered_with_key(command_id, prompt, key, answer, remember);
+        }
+    }
+
+    fn answered_with_key(&self, command_id: u64, prompt: &str, key: String, answer: &str, remember: bool) {
         if !remember {
             return;
         }
-        let Some(key) = prompt_key(prompt) else { return };
         let mut sessions = self.sessions.lock();
         let s = sessions.entry(command_id).or_default();
         let wants_user = prompt.to_ascii_lowercase().starts_with("username");
@@ -259,6 +318,13 @@ mod tests {
             prompt_key("Password for 'https://user%40mail.com@example.com:8443/x': ").as_deref(),
             Some("https://example.com:8443")
         );
+        for prompt in [
+            "Notice 'https://example.test'",
+            "Password for 'https://example.test': extra",
+            "Password for 'https://example.test",
+        ] {
+            assert_eq!(prompt_key(prompt), None);
+        }
         assert_eq!(prompt_key("git@github.com's password: "), None);
         assert_eq!(
             prompt_key("Enter passphrase for key '/u/.ssh/id_ed25519': ").as_deref(),
@@ -437,5 +503,29 @@ mod tests {
         ] {
             assert!(!is_auth_failure(message), "{message}");
         }
+    }
+
+    #[test]
+    fn ssh_askpass_cannot_read_saved_git_https_credentials() {
+        let (_t, c) = store();
+        let https_prompt = "Password for 'https://me@github.com': ";
+        let ssh_prompt = "Enter passphrase for key '/u/.ssh/id_ed25519': ";
+
+        c.answered_for(crate::askpass::AskpassSource::Git, 1, https_prompt, "ghp_secret", true);
+        c.answered_for(crate::askpass::AskpassSource::Ssh, 1, ssh_prompt, "key_pass", true);
+        c.command_finished(1, true, "");
+
+        // Git askpass reads HTTPS credentials, never SSH key passphrases.
+        assert_eq!(
+            c.answer_saved_for(crate::askpass::AskpassSource::Git, 2, https_prompt).as_deref(),
+            Some("ghp_secret")
+        );
+        assert_eq!(c.answer_saved_for(crate::askpass::AskpassSource::Git, 2, ssh_prompt), None);
+
+        // SSH askpass reads SSH key passphrases, never Git HTTPS credentials.
+        assert_eq!(c.answer_saved_for(crate::askpass::AskpassSource::Ssh, 2, https_prompt), None);
+        assert_eq!(c.answer_saved_for(crate::askpass::AskpassSource::Ssh, 2, ssh_prompt).as_deref(), Some("key_pass"));
+        assert!(!crate::askpass::remembers_for(crate::askpass::AskpassSource::Ssh, https_prompt));
+        assert!(crate::askpass::remembers_for(crate::askpass::AskpassSource::Git, https_prompt));
     }
 }

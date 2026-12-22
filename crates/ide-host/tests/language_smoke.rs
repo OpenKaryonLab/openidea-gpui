@@ -175,10 +175,14 @@ fn find_word(line: &str, word: &str) -> Option<usize> {
 
 impl Smoke {
     async fn start(language: &'static str, checks: &Checks) -> Self {
+        Self::open(language, checks.fixture, checks.files, checks.warm_up)
+    }
+
+    fn open(language: &'static str, fixture: &str, files: &[(&'static str, &'static str)], warm_up: Duration) -> Self {
         let tmp = tempfile::tempdir().unwrap();
-        let root = dunce::canonicalize(tmp.path()).unwrap().join(checks.fixture);
-        copy_dir(&fixture_dir(checks.fixture), &root);
-        for (path, text) in checks.files {
+        let root = dunce::canonicalize(tmp.path()).unwrap().join(fixture);
+        copy_dir(&fixture_dir(fixture), &root);
+        for (path, text) in files {
             let path = root.join(path);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, text).unwrap();
@@ -197,7 +201,7 @@ impl Smoke {
         }));
         host.trust.decide(&root, true, false).unwrap();
         host.open_project(WINDOW, &root).unwrap();
-        Smoke { language, host, root, events, warm_up: checks.warm_up, _tmp: tmp }
+        Smoke { language, host, root, events, warm_up, _tmp: tmp }
     }
 
     fn fail(&self, check: &str, message: impl std::fmt::Display) -> ! {
@@ -1600,6 +1604,49 @@ const RUBY: Checks = Checks {
 #[ignore = "language smoke: needs ruby-lsp and rubocop"]
 async fn ruby() {
     smoke("ruby", RUBY).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "language smoke: needs jdtls, JDK 21 and Maven"]
+async fn java_overlapping_windows() {
+    const CHILD: &str = "child";
+    let smoke = Smoke::open("java", "java-multimodule", &[], Duration::from_secs(300));
+    let core = smoke.root.join("core");
+    let file = core.join("src/main/java/com/example/core/Greeter.java");
+    let class = core.join("target/classes/com/example/core/Greeter.class");
+    let cancel = ide_core::CancellationToken::new();
+    ops::doc::doc_open(&smoke.host, WINDOW, file.clone()).await.unwrap();
+    let parent = smoke.host.project(WINDOW).unwrap();
+    parent.lsp.wait_jdtls_imported(&file, tokio::time::Instant::now() + smoke.warm_up, &cancel).await.unwrap();
+    assert_eq!(
+        ops::java::java_build_workspace(&smoke.host, WINDOW, core.clone(), None).await.unwrap(),
+        ide_lsp::jdtls::JavaBuildStatus::Succeeded
+    );
+    let written = std::fs::metadata(&class).unwrap().modified().unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    smoke.host.trust.decide(&core, true, false).unwrap();
+    smoke.host.open_project(CHILD, &core).unwrap();
+    ops::doc::doc_open(&smoke.host, CHILD, file.clone()).await.unwrap();
+    let child = smoke.host.project(CHILD).unwrap();
+    child.lsp.wait_jdtls_imported(&file, tokio::time::Instant::now() + smoke.warm_up, &cancel).await.unwrap();
+    child.lsp.java_classpath(&core, false, &cancel).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        std::fs::metadata(&class).unwrap().modified().unwrap(),
+        written,
+        "the child window rebuilt the same output"
+    );
+    eprintln!("Maven parent and child windows imported; no second automatic write to Greeter.class");
+
+    let (a, b) = tokio::join!(
+        ops::java::java_build_workspace(&smoke.host, WINDOW, core.clone(), None),
+        ops::java::java_build_workspace(&smoke.host, CHILD, core.clone(), None),
+    );
+    assert_eq!(a.unwrap(), ide_lsp::jdtls::JavaBuildStatus::Succeeded);
+    assert_eq!(b.unwrap(), ide_lsp::jdtls::JavaBuildStatus::Succeeded);
+    eprintln!("both explicit builds succeeded without competing automatic writers");
+    smoke.host.close_project(CHILD);
 }
 
 const C: Checks = Checks {

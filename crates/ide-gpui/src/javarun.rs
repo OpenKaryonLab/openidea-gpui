@@ -48,7 +48,7 @@ pub fn main_class(args: &[String]) -> (Option<&str>, Option<bool>) {
             i += 2;
         } else if WITH_VALUE.contains(&a) {
             i += 2;
-        } else if a.starts_with('-') {
+        } else if a.starts_with(['-', '@']) {
             i += 1;
         } else {
             return (Some(a), test);
@@ -141,7 +141,8 @@ pub fn parse_java_args(args: &[String]) -> JavaArgs {
             out.vm_args.push(a.to_owned());
             out.vm_args.push(args.get(i + 1).cloned().unwrap_or_default());
             i += 2;
-        } else if a.starts_with('-') {
+        } else if a.starts_with(['-', '@']) {
+            // `@file`: an argument file the launcher expands among the VM options.
             out.vm_args.push(a.to_owned());
             i += 1;
         } else {
@@ -192,6 +193,8 @@ pub async fn resolve(
         debug,
         policy,
         RequestId::next(),
+        // As Spring Boot's own run does, a launch of its main class sees the `provided` dependencies.
+        config.kind == "spring-boot" && test == Some(false),
         Channel::new(|_: ide_build::compile::BuildEvent| {}),
     )
     .await?;
@@ -273,6 +276,10 @@ mod tests {
         assert_eq!(a.vm_args, ["-ea", "--add-opens", "a/b=c"]);
         assert_eq!((a.main_class.as_deref(), a.explicit_classpath.as_deref()), (Some("app.Main"), Some("x.jar")));
         assert_eq!(a.program_args, ["-v", "y"]);
+        let file = strings(&["@app.vmoptions", "app.Main", "@users.txt"]);
+        let a = parse_java_args(&file);
+        assert_eq!((a.vm_args, a.program_args), (strings(&["@app.vmoptions"]), strings(&["@users.txt"])));
+        assert_eq!(main_class(&file).0, Some("app.Main"));
         let placeholder = parse_java_args(&strings(&["-cp", "${classpath}", "M"]));
         assert_eq!((placeholder.explicit_classpath, placeholder.main_class.as_deref()), (None, Some("M")));
         assert_eq!(parse_java_args(&strings(&["-Xmx1g", "-jar", "a.jar", "p"])).main_class, None);

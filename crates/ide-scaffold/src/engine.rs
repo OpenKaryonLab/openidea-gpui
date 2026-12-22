@@ -117,6 +117,14 @@ pub fn requirements(id: &str, values: &Values) -> IdeResult<Vec<Requirement>> {
     requirements_in(id, values, &[])
 }
 
+/// Whether generator `id` runs `program` for `values`.
+pub fn needs_program(id: &str, values: &Values, program: &str) -> bool {
+    def(id).is_some_and(|def| {
+        let values = with_defaults(def, "app", values);
+        def.requires.iter().any(|r| matches(&r.when, &values) && render(&r.program, &values) == program)
+    })
+}
+
 /// [`requirements`], looking in `tool_dirs` before `PATH` as [`create`] does with [`CreateRequest::tool_dirs`].
 pub fn requirements_in(id: &str, values: &Values, tool_dirs: &[PathBuf]) -> IdeResult<Vec<Requirement>> {
     let def = def(id).ok_or_else(|| unknown(id))?;
@@ -394,7 +402,7 @@ fn download_service(
     emit(ScaffoldEvent::Line { text: url.clone() });
     let zip = staging.join("project.zip");
     let sink = line_sink(emit);
-    Http::new(&search_path())?.download(&url, &zip, None, cancel, &sink)?;
+    providers::for_server(Http::new(&search_path())?, &url).download(&url, &zip, None, cancel, &sink)?;
     emit(ScaffoldEvent::Step { text: "Extracting".into() });
     extract(&zip, ArchiveKind::Zip, project, "", cancel)?;
     let _ = std::fs::remove_file(&zip);

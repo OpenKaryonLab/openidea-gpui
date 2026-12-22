@@ -2100,7 +2100,12 @@ impl TermPanel {
     }
 
     /// The connection to the project's machine is back: the shells that still run there continue in their tabs.
-    pub fn reconnected(&mut self, cx: &mut Context<Self>) {
+    /// None runs on a restarted server, where their ids may name others.
+    pub fn reconnected(&mut self, restarted: bool, cx: &mut Context<Self>) {
+        if restarted {
+            let open: Vec<_> = self.tabs.iter().filter(|t| t.exit.is_none()).filter_map(|t| t.id.get()).collect();
+            return open.into_iter().for_each(|id| self.exited(id, None, cx));
+        }
         for tab in self.tabs.iter().filter(|t| t.exit.is_none()) {
             let Some(id) = tab.id.get() else { continue };
             let (cols, rows) = tab.view.read(cx).size();
