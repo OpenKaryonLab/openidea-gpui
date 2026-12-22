@@ -3,7 +3,7 @@
 use super::requests::DatabaseTarget;
 use super::ui::RunCommand;
 use crate::editor::DocView;
-use crate::prompt::Level;
+use crate::prompt::{Choice, Level, Prompt};
 use crate::workspace::{ToolId, Workspace};
 use crate::{lsp, plugins::ui};
 use gpui_kit::component::RopeExt as _;
@@ -41,6 +41,41 @@ impl Workspace {
         if let Some((plugin, command)) = super::take_command(cx) {
             self.run_plugin(RunCommand { plugin, command, ..RunCommand::default() }, cx);
         }
+    }
+
+    /// Asks whether a plugin that waits for consent (linked, or asking for more since an update) may run.
+    pub(crate) fn review_plugin(
+        &mut self,
+        plugin: &ide_host::plugins::PluginInfo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (me, id, consent) = (cx.weak_entity(), plugin.id.clone(), super::consent_to_run(plugin));
+        let allow = Choice::new("Allow", move |_, _, cx| {
+            me.update(cx, |this, cx| {
+                let Some(plugins) = this.backend.plugins() else { return };
+                let task = cx.background_spawn(async move { plugins.grant(&id, &consent) });
+                cx.spawn(async move |this, cx| {
+                    let result = task.await;
+                    this.update(cx, |this, cx| {
+                        if let Err(e) = result {
+                            this.notify(Level::Error, e.message, cx);
+                        }
+                        this.refresh_plugins(cx);
+                    })
+                    .ok();
+                })
+                .detach();
+            })
+            .ok();
+        });
+        let prompt = Prompt {
+            title: crate::locale::message("Allow {name} to run?", "name", &plugin.name),
+            body: super::run_text(plugin),
+            input: None,
+            choices: vec![allow.primary(), Choice::cancel()],
+        };
+        self.overlay.update(cx, |o, cx| o.ask(prompt, window, cx));
     }
 
     pub fn plugin_editor(&self, cx: &App) -> Option<PluginEditor> {
@@ -203,8 +238,17 @@ impl Workspace {
                 window.focus(&panel.read(cx).composer().focus_handle(cx), cx);
             }
             PluginEvent::OpenProject { path, .. } => self.open_project(path.into(), None, window, cx),
-            PluginEvent::OpenSettings { .. } => {
-                self.open_plugins(window, cx);
+            // Asked when a command runs that an older version's plugin has no consent for yet.
+            PluginEvent::ConsentRequested { plugin_id, .. } => {
+                if let Some(Ok(plugin)) = self.backend.plugins().map(|p| p.info_of(plugin_id)) {
+                    self.review_plugin(&plugin, window, cx);
+                }
+            }
+            PluginEvent::OpenSettings { plugin_id, page, permissions } => {
+                match super::settings::page_id(plugin_id, page.as_deref(), *permissions, cx) {
+                    Some(page) => crate::settings::open(self.backend.clone(), Some(&page), window, cx),
+                    None => drop(self.open_plugins(window, cx)),
+                }
             }
             PluginEvent::ViewChanged { plugin_id, view } => {
                 for panel in self.plugin_panels.values() {

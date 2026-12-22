@@ -152,8 +152,8 @@ fn one_undo_in_the_expect_editor_takes_back_a_new_and_an_extended_file(cx: &mut 
     let undo = if cfg!(target_os = "macos") { "cmd-z" } else { "ctrl-z" };
     rig.cx.simulate_keystrokes(undo);
     wait_for(&mut rig, "the undo", |_| !created.exists());
-    assert_eq!(std::fs::read_to_string(&extended).unwrap(), IOS);
     wait_for(&mut rig, "the host undo to finish", |r| view.read_with(&r.cx, |v, _| !v.refactoring()));
+    assert_eq!(std::fs::read_to_string(&extended).unwrap(), IOS);
     assert_eq!(view.read_with(&rig.cx, |v, cx| v.text(cx)), typed, "the typing is kept");
     rig.cx.simulate_keystrokes(undo);
     wait_for(&mut rig, "the typing undone", |r| view.read_with(&r.cx, |v, cx| v.text(cx)) == EXPECT);
