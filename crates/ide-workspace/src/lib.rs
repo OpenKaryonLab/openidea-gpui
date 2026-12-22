@@ -33,7 +33,7 @@ pub use history::{DeletionUndo, DirectoryHistory, HistoryEntry, HistoryKind, Loc
 pub use libraries::LibraryRoots;
 pub use recent::{RecentProject, RecentProjectGroup, RecentProjects};
 pub use roots::{ProjectRoots, RootKind, SourceFolder};
-pub use settings::{SettingsScope, SettingsStore};
+pub use settings::{ProjectSettingsReader, SettingsScope, SettingsStore};
 
 #[cfg(test)]
 mod assertions {

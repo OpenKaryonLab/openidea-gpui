@@ -47,8 +47,9 @@ pub(super) fn project_configs(
     let root_suppressed = ide_run::load_suppressed_config_ids(root)?;
     let mut all = detected_and_saved(root, settings, &user, &root_suppressed);
     if let Some(workspace) = ide_workspace::workspace::Workspace::load(root)? {
+        let mut reader = ide_workspace::ProjectSettingsReader::new(config_dir);
         for member in workspace.projects.into_iter().filter(|p| p != root && p.is_dir()) {
-            let settings = ide_workspace::SettingsStore::load(config_dir, Some(&member)).effective();
+            let settings = reader.effective(&member);
             let saved = ide_run::load_user_configs(&member)?;
             let suppressed = ide_run::load_suppressed_config_ids(&member)?;
             let configs = detected_and_saved(&member, &settings, &saved, &suppressed);
@@ -1419,10 +1420,7 @@ mod ownership_tests {
         let configs = detected_and_saved(&root, &settings, &[], &[]);
         let ids: Vec<&str> = configs.iter().map(|c| c.id.as_str()).collect();
         assert!(ids.iter().any(|id| id.contains(":app")), "main repo CMake config should be detected: {ids:?}");
-        assert!(
-            !ids.iter().any(|id| id.contains(".worktrees")),
-            "nested linked worktree must be skipped: {ids:?}"
-        );
+        assert!(!ids.iter().any(|id| id.contains(".worktrees")), "nested linked worktree must be skipped: {ids:?}");
         assert!(!ids.iter().any(|id| id.contains("scratch")), "files.exclude folder must be skipped: {ids:?}");
     }
 }
