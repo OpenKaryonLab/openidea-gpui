@@ -1374,6 +1374,7 @@ fn interrupted_tasks_are_reported_resumed_and_dismissed(cx: &mut TestAppContext)
         })
         .unwrap()
     });
+    common::dismiss_slow_sync(&ws, cx);
     let mut cx2 = VisualTestContext::from_window(handle, cx);
     let panel = ws.read_with(&cx2, |w, _| w.agent_panel());
     let overlay = ws.read_with(&cx2, |w, _| w.overlay().clone());
