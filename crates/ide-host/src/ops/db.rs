@@ -642,7 +642,7 @@ async fn execute_statements(
     let run = format!("\0script {request}");
     let script = (console.is_none() && statements.len() > 1).then(|| ConsoleId::script(window, &run));
     let result = async {
-        db.validate_console_script(id, &statements, console).await?;
+        db.validate_console_script(id, &statements, console, cancel).await?;
         for (index, statement) in statements.into_iter().enumerate() {
             if cancel.is_cancelled() {
                 return Err(IdeError::cancelled());
