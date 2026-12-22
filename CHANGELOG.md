@@ -99,6 +99,8 @@ PHP, .NET and Unity support, remote development in a full window, the Agent wind
 - Settings: an invalid value is dropped with a warning instead of the whole file.
 - A debugger stop in a background tab is no longer hidden behind a tool window.
 - The Gradle and Maven windows no longer stay empty after a project is trusted.
+- Open in New Window opens only the chosen file, not the other window's tabs.
+- Agent View Options changed in quick succession keep the last choice.
 - Agents: imported sessions open with their history, and a hanging version check no longer stops the agents from loading.
 
 ## [0.2.0] - 2026-12-08
