@@ -221,7 +221,7 @@ impl NotebookView {
                 }
                 // A program that saves by replacing the file reports it as created.
                 BackendEvent::Ide(IdeEvent::FsChanged { created, modified, .. })
-                    if created.iter().chain(modified).any(|p| this.is_at(&p.to_path_buf())) =>
+                    if created.iter().chain(modified).any(|p| this.is_at(p)) =>
                 {
                     this.reload_external(window, cx);
                 }
