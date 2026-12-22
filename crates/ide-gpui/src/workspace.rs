@@ -509,7 +509,10 @@ impl Workspace {
         tree.update(cx, |t, _| t.set_runs(&run));
         let term = cx.new(|cx| TermPanel::new(weak.clone(), backend.clone(), cx));
         let build = cx.new(|cx| crate::build::BuildPanel::new(weak.clone(), backend.clone(), cx));
-        let gradle = cx.new(|cx| crate::gradle::GradlePanel::new(weak.clone(), backend.clone(), cx));
+        let logcat = cx.new(|cx| crate::logcat::LogcatPanel::new(window, cx));
+        let gradle =
+            cx.new(|cx| crate::gradle::GradlePanel::new(weak.clone(), backend.clone(), load_changes.clone(), cx));
+        let maven = cx.new(|cx| crate::maven::MavenPanel::new(weak.clone(), backend.clone(), load_changes.clone(), cx));
         let run_bar = cx.new(|cx| RunBar::new(run.clone(), weak.clone(), debugger.clone(), window, cx));
         let quick = cx.new(|cx| QuickOpen::new(backend.clone(), intel.clone(), window, cx));
         quick.update(cx, |q, _| {
@@ -660,7 +663,7 @@ impl Workspace {
                 ToolId::FlutterProperties,
                 cx.new(|cx| crate::flutter::properties::Properties::new(editors.clone(), cx)).into(),
             ),
-            (ToolId::Logcat, cx.new(|cx| crate::logcat::LogcatPanel::new(window, cx)).into()),
+            (ToolId::Logcat, logcat.clone().into()),
             (
                 ToolId::LspConsole,
                 cx.new(|cx| crate::lspconsole::LspConsolePanel::new(backend.clone(), &intel, cx)).into(),
@@ -974,6 +977,18 @@ impl Workspace {
                         this.editors.update(cx, |a, cx| a.set_status(&changes, cx));
                     }
                     cx.notify()
+                }
+            }),
+            cx.subscribe_in(&logcat, window, |this, _, event: &crate::logcat::FrameClicked, window, cx| {
+                let (own, backend, link) = (cx.entity().downgrade(), this.backend.clone(), event.0.clone());
+                let handle = window.window_handle();
+                cx.defer(move |cx| crate::run::open_link(link, &own, Some(handle), &backend, None, cx));
+            }),
+            cx.subscribe(&load_changes, |this, _, event: &crate::loadchanges::LoadRequested, cx| match event.0 {
+                ide_build::BuildTool::Maven => this.maven.update(cx, |m, cx| m.reload(cx)),
+                ide_build::BuildTool::Gradle => {
+                    let build = event.1.clone();
+                    this.gradle.update(cx, |g, cx| g.reload(build, cx))
                 }
             }),
             cx.subscribe_in(&intel, window, |this, _, event: &IntelEvent, window, cx| match event {
