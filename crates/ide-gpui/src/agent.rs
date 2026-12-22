@@ -1923,7 +1923,7 @@ impl AgentPanel {
                 .flex()
                 .items_start()
                 .gap_1p5()
-                .child(icon("warning", 14., p.warning))
+                .child(crate::icons::icon_tinted("warning", px(14.), Some(p.warning), cx))
                 .child(small(message.clone(), p.fg_muted).flex_1().min_w_0())
                 .into_any_element(),
             AgentEntry::Error { message, .. } => base.text_color(p.danger).child(message.clone()).into_any_element(),
