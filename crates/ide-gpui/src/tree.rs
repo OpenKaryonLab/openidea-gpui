@@ -127,6 +127,7 @@ pub mod cmd {
     pub const CONVERT_PY_MODULE: usize = 61;
     pub const SYNC_REQUIREMENTS: usize = 63;
     pub const INSTALL_DEPENDENCIES: usize = 64;
+    pub const ADD_MAVEN: usize = 65;
     pub const LOCAL_HISTORY: usize = 38;
     pub const PUT_LABEL: usize = 39;
     pub const NEW_PACKAGE: usize = 100;
@@ -641,6 +642,7 @@ pub struct Tree {
     focus: FocusHandle,
     overlay: Entity<Overlay>,
     bookmarks: Option<Entity<crate::bookmarks::Bookmarks>>,
+    maven: Option<Entity<crate::maven::MavenPanel>>,
     editors: Entity<EditorArea>,
     backend: Backend,
     scroll: UniformListScrollHandle,
@@ -765,6 +767,7 @@ impl Tree {
             focus: cx.focus_handle(),
             overlay,
             bookmarks: None,
+            maven: None,
             editors,
             backend,
             scroll: UniformListScrollHandle::new(),
@@ -1934,6 +1937,10 @@ impl Tree {
         blocked
     }
 
+    pub fn set_maven(&mut self, maven: Entity<crate::maven::MavenPanel>) {
+        self.maven = Some(maven);
+    }
+
     pub fn set_bookmarks(&mut self, bookmarks: Entity<crate::bookmarks::Bookmarks>) {
         self.bookmarks = Some(bookmarks);
     }
@@ -2424,6 +2431,12 @@ impl Tree {
             go.push(MenuRow::Sep);
             rows.splice(at..at, go);
         }
+        let addable = |p: &PathBuf| self.maven.as_ref().is_some_and(|m| m.read(cx).addable(p).is_some());
+        if single && sel.first().is_some_and(addable) {
+            let at =
+                rows.iter().position(|r| matches!(r, MenuRow::Item { id, .. } if *id == BESIDE)).unwrap_or(rows.len());
+            rows.splice(at..at, [MenuRow::item(ADD_MAVEN, "Add as Maven Project"), MenuRow::Sep]);
+        }
         let go_file = file && sel.first().is_some_and(|p| p.extension().is_some_and(|e| e == "go"));
         if go_file {
             let at =
@@ -2840,6 +2853,14 @@ impl Tree {
                 }
             }
             BOOKMARK => self.toggle_bookmark(cx),
+            ADD_MAVEN => {
+                let Some((maven, path)) = self.maven.clone().zip(paths.first()) else { return };
+                maven.update(cx, |m, cx| {
+                    if let Some(pom) = m.addable(path) {
+                        m.set_linked(&pom, true, cx);
+                    }
+                });
+            }
             MOVE | COPY_TO => self.ask_destination(command == MOVE, window, cx),
             AUTOSCROLL => {
                 let on = !self.autoscroll;

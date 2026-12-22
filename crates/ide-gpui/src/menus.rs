@@ -318,6 +318,9 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
     on!(editing, crate::hierarchy::CallHierarchy, |this, window, cx| {
         this.show_hierarchy(crate::hierarchy::Mode::Call, window, cx)
     });
+    on!(editing, crate::hierarchy::MethodHierarchy, |this, window, cx| {
+        this.show_hierarchy(crate::hierarchy::Mode::Method, window, cx)
+    });
     macro_rules! mnemonics {
         ($($toggle:ident $goto:ident $c:literal),*) => {$(
             on!(editing, crate::bookmarks::$toggle, |this, _, cx| {
@@ -1041,6 +1044,10 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action("TypeScript Project Configuration", crate::lsp::GotoProjectConfig),
                 MenuItem::action("TypeScript Server Log", crate::lsp::OpenTsServerLog),
                 MenuItem::action("Related Symbol\u{2026}", crate::lsp::GotoRelated),
+                MenuItem::separator(),
+                MenuItem::action("Type Hierarchy", crate::hierarchy::TypeHierarchy),
+                MenuItem::action("Method Hierarchy", crate::hierarchy::MethodHierarchy),
+                MenuItem::action("Call Hierarchy", crate::hierarchy::CallHierarchy),
                 MenuItem::separator(),
                 MenuItem::action("Next Tab", NextTab),
                 MenuItem::action("Previous Tab", PrevTab),

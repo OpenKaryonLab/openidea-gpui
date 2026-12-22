@@ -23,6 +23,7 @@ mod javac;
 mod model;
 
 pub use classfile::{ClassFile, class_file_name};
+pub(crate) use javac::with_heap_limit;
 pub use javac::{JavacPool, Reply, ServerKey};
 
 use incremental::{ClassRecord, SetStamp, SetState};
@@ -372,6 +373,7 @@ pub struct JavaBuild<'a> {
     pub local_repo: Option<PathBuf>,
     /// Explicit Maven goals the project's settings allow the IDE to skip in compile phases.
     pub ignored_maven_compile_goals: &'a [String],
+    pub javac_heap_mb: Option<u32>,
     pub service: &'a JavaBuildService,
     /// The JDK home that compiles for a release, when Maven's environment names none.
     pub jdk: &'a (dyn Fn(Option<u32>) -> Option<PathBuf> + Sync),
@@ -1084,7 +1086,7 @@ impl JavaBuild<'_> {
             libraries,
             upstream_states,
             processor_path: config.processor_path.unwrap_or_default(),
-            jvm_args: jvm_config(top, &subdir(self.root, top.rel_dir())),
+            jvm_args: with_heap_limit(jvm_config(top, &subdir(self.root, top.rel_dir())), self.javac_heap_mb),
             java_home,
             encoding: config.encoding.as_deref(),
             state_file: state_path(dir, project, test, "compile"),

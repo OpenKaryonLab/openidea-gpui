@@ -450,7 +450,7 @@ impl Host {
                     );
                     ide_sdk::apply::configure_gradle_import(
                         cfg,
-                        effective.languages.java.gradle.linked_projects.as_deref(),
+                        ide_build::gradle::explicit_links(root, &effective.languages.java.gradle).as_deref(),
                         build_files.as_deref(),
                     );
                     // After the import settings: they extend the workspace folder's name.
@@ -989,6 +989,16 @@ impl Host {
         self.insert_project(window, project.clone());
         for (key, text, dirty) in &carried {
             let _ = project.documents.restore_untitled_buffer(key, text, *dirty);
+        }
+        // A module's sources use the encoding of its POM. Reading the build model can take a while in a
+        // large reactor, so it doesn't hold up the window: files it restores before then are decoded again.
+        if project.is_trusted() {
+            let (project, config) = (project.clone(), self.config_dir.clone());
+            self.runtime.spawn_blocking(move || {
+                if let Err(e) = crate::ops::build::load_source_encodings(&project, &config) {
+                    tracing::warn!("build model of {}: {e}", project.root.display());
+                }
+            });
         }
         project.lsp.prewarm_java_configuration();
         if let Some(bridge) = &project.kotlin_bridge {
@@ -2589,14 +2599,15 @@ pub(crate) fn jdtls_maven_import(
 ) -> (Vec<PathBuf>, Option<Vec<String>>) {
     let maven = &settings.languages.java.maven;
     let gradle = &settings.languages.java.gradle;
-    if maven.unlinked_projects.is_empty() && gradle.linked_projects.is_none() {
+    let linked_gradle = ide_build::gradle::explicit_links(root, gradle).is_some();
+    if maven.unlinked_projects.is_empty() && !linked_gradle {
         return (Vec::new(), None);
     }
     let model = ide_build::maven::load_linked(root, maven);
     let unlinked = ide_build::maven::UnlinkedProjects::from_model(&model, maven);
     let excluded = unlinked.poms().map(PathBuf::from).collect();
     let poms = unlinked.import_poms(&model).or_else(|| {
-        gradle.linked_projects.as_ref().map(|_| {
+        linked_gradle.then(|| {
             model
                 .projects
                 .iter()
@@ -2611,11 +2622,7 @@ pub(crate) fn jdtls_maven_import(
             let names = ide_build::gradle::SETTINGS_FILES.iter().chain(ide_build::gradle::BUILD_FILES);
             names.map(|n| dir.join(n)).find(|f| f.is_file())
         });
-        let eclipse = if settings.languages.java.gradle.linked_projects.is_some() {
-            independent_eclipse_projects(root)
-        } else {
-            Vec::new()
-        };
+        let eclipse = if linked_gradle { independent_eclipse_projects(root) } else { Vec::new() };
         poms.iter()
             .map(|pom| root.join(pom))
             .chain(gradle)
@@ -3053,6 +3060,30 @@ mod vue_release_tests {
 
 #[cfg(test)]
 mod maven_linkage_tests {
+    #[test]
+    fn jdtls_imports_a_nested_gradle_build_linked_in_idea() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for dir in ["", "mc/legacy"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            std::fs::write(root.join(dir).join("settings.gradle"), "").unwrap();
+        }
+        let settings = ide_core::settings::Settings::default();
+        assert_eq!(super::jdtls_maven_import(root, &settings).1, None);
+        std::fs::create_dir(root.join(".idea")).unwrap();
+        std::fs::write(
+            root.join(".idea/gradle.xml"),
+            r#"<project><option name="externalProjectPath" value="$PROJECT_DIR$/mc/legacy" /></project>"#,
+        )
+        .unwrap();
+        ide_build::gradle::forget_build_dirs(root);
+        let uri = |path: &str| ide_lsp::path_to_uri_string(&root.join(path));
+        assert_eq!(
+            super::jdtls_maven_import(root, &settings).1.unwrap(),
+            [uri("settings.gradle"), uri("mc/legacy/settings.gradle")]
+        );
+    }
+
     #[test]
     fn explicit_gradle_links_preserve_independent_eclipse_projects() {
         let tmp = tempfile::tempdir().unwrap();

@@ -25,6 +25,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::links::{self, Link};
+
 actions!(logcat, [OlderFilter, NewerFilter, CopyLines, SelectAllLines]);
 
 /// Kept lines; a chatty device must not grow the buffer without bound.
@@ -1076,16 +1078,67 @@ impl LogcatPanel {
                     .min_w_0()
                     .when(line.level == LogcatLevel::Fatal, |d| d.font_weight(FontWeight::SEMIBOLD))
                     .when(!self.wrap, |d| d.truncate())
-                    .child(if self.wrap {
-                        line.message.clone()
-                    } else {
-                        // Cut, a multi-line message shows its first line.
-                        line.message.split('\n').next().unwrap_or_default().to_owned()
-                    }),
+                    .child(self.message(
+                        id,
+                        if self.wrap {
+                            line.message.clone()
+                        } else {
+                            // Cut, a multi-line message shows its first line.
+                            line.message.split('\n').next().unwrap_or_default().to_owned()
+                        },
+                        this,
+                        cx,
+                    )),
             )
             .into_any_element()
     }
+
+    /// The message, its stack frames as links to their source.
+    fn message(&self, id: u64, text: String, this: &Entity<Self>, cx: &App) -> AnyElement {
+        let frames = frames(&text);
+        if frames.is_empty() {
+            return text.into_any_element();
+        }
+        let link = theme::palette(cx).link;
+        let style = HighlightStyle {
+            color: Some(link),
+            underline: Some(UnderlineStyle { thickness: px(1.), color: Some(link), wavy: false }),
+            ..Default::default()
+        };
+        let (ranges, links): (Vec<_>, Vec<_>) = frames.into_iter().unzip();
+        let styled = StyledText::new(text).with_highlights(ranges.iter().map(|r| (r.clone(), style)));
+        let this = this.clone();
+        InteractiveText::new(("logcat-frames", id), styled)
+            .on_click(ranges, move |i, _, cx| {
+                let link = links[i].clone();
+                this.update(cx, |_, cx| cx.emit(FrameClicked(link)));
+            })
+            .into_any_element()
+    }
 }
+
+/// The stack frames in `message`, by byte range.
+pub fn frames(message: &str) -> Vec<(std::ops::Range<usize>, Link)> {
+    let mut at = 0;
+    let mut out = Vec::new();
+    for line in message.split('\n') {
+        // A link counts characters.
+        let byte = |n: usize| at + line.char_indices().nth(n).map_or(line.len(), |(i, _)| i);
+        for link in links::find_links(line) {
+            if matches!(&link, Link::File { target, .. } if target.by_name) {
+                let (start, end) = link.range();
+                out.push((byte(start)..byte(end), link));
+            }
+        }
+        at += line.len() + 1;
+    }
+    out
+}
+
+/// A click on a stack frame of a message.
+pub struct FrameClicked(pub Link);
+
+impl EventEmitter<FrameClicked> for LogcatPanel {}
 
 fn tool_button(id: &'static str, icon: &'static str, tip: &'static str, pressed: bool, cx: &App) -> Stateful<Div> {
     let p = theme::palette(cx);

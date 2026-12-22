@@ -307,7 +307,13 @@ def handle(req):
     elif method in ("textDocument/definition", "textDocument/references"):
         uri = params["textDocument"]["uri"]
         loc = {"uri": uri, "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}}
-        if method.endswith("definition") and "extern" in lines_of(uri)[params["position"]["line"]]:
+        told = re.search(r"//def (\d+):(\d+)", lines_of(uri)[params["position"]["line"]])
+        if method.endswith("definition") and told:
+            at = {"line": int(told.group(1)), "character": int(told.group(2))}
+            reply(req, [{"uri": uri, "range": {"start": at, "end": at}}])
+        elif method.endswith("definition") and "//nodef" in lines_of(uri)[params["position"]["line"]]:
+            reply(req, [])
+        elif method.endswith("definition") and "extern" in lines_of(uri)[params["position"]["line"]]:
             root = os.path.dirname(uri[len("file://"):])
             reply(req, [{"uri": "jar:file://" + root + "/lib.jar!/Lib.java", "range": loc["range"]}])
         elif method.endswith("definition"):

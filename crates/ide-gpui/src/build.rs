@@ -67,11 +67,13 @@ fn rank(s: Severity) -> u8 {
     }
 }
 
-/// Files with messages (errors first, then by path) and the indexes of the messages that name no file.
-fn group(messages: &[BuildMessage]) -> (Vec<Group>, Vec<usize>) {
+/// Files with messages (errors first, then by path) and the indexes of the messages that name no file. Without
+/// `show_warnings` the warnings are left out, and with them the files that have nothing else.
+fn group(messages: &[BuildMessage], show_warnings: bool) -> (Vec<Group>, Vec<usize>) {
     let mut by_file: Vec<Group> = Vec::new();
     let mut general = Vec::new();
-    for (i, m) in messages.iter().enumerate() {
+    let shown = |m: &BuildMessage| show_warnings || m.severity != Severity::Warning;
+    for (i, m) in messages.iter().enumerate().filter(|(_, m)| shown(m)) {
         let Some(path) = &m.path else {
             general.push(i);
             continue;
@@ -114,6 +116,8 @@ fn counts(errors: usize, warnings: usize) -> String {
     [word(errors, "error"), word(warnings, "warning")].into_iter().flatten().collect::<Vec<_>>().join(", ")
 }
 
+const SHOW_WARNINGS_KEY: &str = "build-show-warnings";
+
 type BuildCallback = Box<dyn FnOnce(bool, &mut Context<BuildPanel>)>;
 
 pub struct BuildPanel {
@@ -124,6 +128,7 @@ pub struct BuildPanel {
     groups: Vec<Group>,
     general: Vec<usize>,
     stale: bool,
+    show_warnings: bool,
     collapsed: std::collections::HashSet<PathBuf>,
     rows: Vec<Row>,
     status: Option<String>,
@@ -144,6 +149,7 @@ pub struct BuildPanel {
 
 impl BuildPanel {
     pub fn new(workspace: WeakEntity<Workspace>, backend: Backend, _: &mut Context<Self>) -> Self {
+        let show_warnings = crate::session::ui_load(&backend.dirs.data, SHOW_WARNINGS_KEY).unwrap_or(true);
         Self {
             workspace,
             backend,
@@ -152,6 +158,7 @@ impl BuildPanel {
             groups: Vec::new(),
             general: Vec::new(),
             stale: false,
+            show_warnings,
             collapsed: Default::default(),
             rows: Vec::new(),
             status: None,
@@ -176,6 +183,18 @@ impl BuildPanel {
     /// The files of the tree with their message counts (errors, warnings), in the order shown.
     pub fn files(&self) -> Vec<(&std::path::Path, usize, usize)> {
         self.groups.iter().map(|g| (g.path.as_path(), g.errors, g.warnings)).collect()
+    }
+
+    pub fn show_warnings(&self) -> bool {
+        self.show_warnings
+    }
+
+    /// Show Warnings, on by default: off, the tree holds the errors only. Kept across builds and restarts.
+    pub fn set_show_warnings(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.show_warnings = on;
+        self.stale = true;
+        crate::session::ui_store(&self.backend.dirs.data, SHOW_WARNINGS_KEY, &on);
+        cx.notify();
     }
 
     pub fn is_running(&self) -> bool {
@@ -321,7 +340,7 @@ impl BuildPanel {
 
     fn regroup(&mut self) {
         if self.stale {
-            (self.groups, self.general) = group(&self.messages);
+            (self.groups, self.general) = group(&self.messages, self.show_warnings);
             self.stale = false;
         }
         self.rows.clear();
@@ -395,6 +414,11 @@ impl Render for BuildPanel {
             .child(
                 button("build-stop", "stop", "Stop Build", running, cx)
                     .when(running, |d| d.on_click(cx.listener(|this, _, _, cx| this.stop(cx)))),
+            )
+            .child(
+                button("build-warnings", "warning", "Show Warnings", true, cx)
+                    .when(self.show_warnings, |d| d.bg(p.selected))
+                    .on_click(cx.listener(|this, _, _, cx| this.set_show_warnings(!this.show_warnings, cx))),
             )
             .child(
                 div()
@@ -508,6 +532,32 @@ impl Render for BuildPanel {
 mod tests {
     use super::*;
     use core::prelude::v1::test;
+
+    #[test]
+    fn without_warnings_a_file_that_has_only_warnings_is_left_out() {
+        let message = |path: Option<&str>, severity| BuildMessage {
+            severity,
+            text: "m".into(),
+            path: path.map(|p| PathBuf::from(p).into()),
+            range: None,
+            code: None,
+        };
+        let messages = [
+            message(Some("/a"), Severity::Warning),
+            message(Some("/b"), Severity::Warning),
+            message(Some("/b"), Severity::Error),
+            message(None, Severity::Warning),
+            message(None, Severity::Error),
+        ];
+        let (files, general) = group(&messages, true);
+        assert_eq!((files.len(), general.len()), (2, 2));
+        let (files, general) = group(&messages, false);
+        assert_eq!(
+            files.iter().map(|g| (g.path.clone(), g.msgs.clone())).collect::<Vec<_>>(),
+            [("/b".into(), vec![2])]
+        );
+        assert_eq!(general, [4]);
+    }
 
     #[test]
     fn the_root_row_says_what_became_of_the_build() {

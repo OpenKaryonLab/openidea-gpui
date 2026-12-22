@@ -35,6 +35,8 @@ pub(super) fn pages(cx: &App) -> Vec<PageSpec> {
                         .hint("Empty: the login shell. Applies to new tabs; not in an untrusted project."),
                     Opt::toggle("terminal.shellIntegration", "Shell integration")
                         .hint("New bash, zsh and fish tabs report their working directory and command status."),
+                    Opt::toggle("terminal.useProjectSdks", "Use the project's SDKs")
+                        .hint("New tabs find the JDK, Maven, Node.js, Go and other SDKs selected in the settings first."),
                     Opt::toggle("terminal.mouseReporting", "Mouse reporting")
                         .hint("Clicks and the wheel go to programs that ask for them; Shift keeps them for selection."),
                     Opt::toggle("terminal.copyOnSelection", "Copy to clipboard on selection"),

@@ -110,10 +110,11 @@ Inline hints for parameter names, inferred types and other details (such as chai
 | **Structure** tool window | `⌘7`   | `Alt+7`         |
 | **Call Hierarchy**        | `⌃⌥H`  | `Ctrl+Alt+H`    |
 | **Type Hierarchy**        | `⌃H`   | `Ctrl+H`        |
+| **Method Hierarchy**      | `⌃⇧H`  | `Ctrl+Shift+H`  |
 
 **File Structure** opens a popup of the file's declarations; type to filter and press `↵` / `Enter` to jump. The **Structure** tool window shows the same outline; its toolbar can make it follow the caret. Breadcrumbs at the top or bottom of the editor show where the caret is; set their position and languages in **Settings › Editor › General › Breadcrumbs**.
 
-**Call Hierarchy** and **Type Hierarchy** open in the **Hierarchy** tool window. Levels load as you expand them. They need a language server that supports the LSP call and type hierarchy requests.
+**Call Hierarchy**, **Type Hierarchy** and **Method Hierarchy** (which classes of the hierarchy define the method at the caret) open in the **Hierarchy** tool window, which can sort by name and limit the rows to a scope. Levels load as you expand them. They need a language server that supports the LSP call and type hierarchy requests.
 
 ## Generating code
 

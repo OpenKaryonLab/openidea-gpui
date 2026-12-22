@@ -19,6 +19,8 @@ pub struct StructureRoots {
     pub resources: Vec<PathBuf>,
     pub test_resources: Vec<PathBuf>,
     pub excluded: Vec<PathBuf>,
+    /// Extra javac arguments (Compiler › Additional command line parameters), after the IDE's own.
+    pub javac_options: Vec<String>,
 }
 
 /// The JDK compiling the project.
@@ -297,6 +299,7 @@ pub fn structure_plan(
             step.args.extend(["-cp".into(), classpath(cp)]);
         }
         step.args.extend(single::release_args(level, jdk.map(|j| j.major)));
+        step.args.extend(roots.javac_options.iter().cloned());
         step.args.push(format!("@{}", args_file.to_string_lossy()));
         step.env = env.clone();
         step.mkdirs = vec![out.to_path_buf()];
@@ -373,7 +376,7 @@ pub fn structure_compile_file_plan(
 
     let (level, env, javac) = structure_compiler(root, ps, jdk, language_level);
     let release = single::release_args(level, jdk.map(|j| j.major));
-    let step = single::build_javac_step(&javac, root, out_dir, &cp, &src_roots, release, file, env)?;
+    let step = single::build_javac_step(&javac, root, out_dir, &cp, "UTF-8", &src_roots, release, file, env)?;
     Ok(BuildPlan { system: BuildSystem::Javac, title: format!("Compile {name}"), steps: vec![step] })
 }
 
@@ -968,6 +971,7 @@ pub struct StructureBuildContext<'a> {
     pub roots: &'a StructureRoots,
     pub jdk: &'a StructureJdk,
     pub language_level: &'a str,
+    pub javac_heap_mb: Option<u32>,
     pub cache: &'a Path,
     pub jar: &'a Path,
     pub service: &'a crate::jbuild::JavaBuildService,
@@ -979,6 +983,7 @@ fn structure_javac_options(
     generated: &Path,
     level: Option<u32>,
     jdk_major: u32,
+    extra: &[String],
 ) -> Vec<String> {
     let separator = if cfg!(windows) { ";" } else { ":" };
     let classpath = std::iter::once(out.to_string_lossy().into_owned())
@@ -999,6 +1004,7 @@ fn structure_javac_options(
         "-g".into(),
     ];
     args.extend(single::release_args(level, Some(jdk_major)));
+    args.extend(extra.iter().cloned());
     args
 }
 
@@ -1046,7 +1052,7 @@ fn build_structure_set(
     any_work: &mut bool,
 ) -> IdeResult<bool> {
     if !sources.is_empty() || state_file.is_file() {
-        let options = structure_javac_options(out, cp, generated_dir, level, ctx.jdk.major);
+        let options = structure_javac_options(out, cp, generated_dir, level, ctx.jdk.major, &ctx.roots.javac_options);
         let libraries: Vec<PathBuf> =
             cp.iter().filter(|e| *e != out && !upstream_states.iter().any(|(u, _)| u == *e)).cloned().collect();
         let force = BTreeSet::new();
@@ -1061,7 +1067,7 @@ fn build_structure_set(
             upstream_states,
             processor_path: Vec::new(),
             java_home: ctx.jdk.home.clone(),
-            jvm_args: Vec::new(),
+            jvm_args: crate::jbuild::with_heap_limit(Vec::new(), ctx.javac_heap_mb),
             encoding: Some("UTF-8"),
             state_file: state_file.to_path_buf(),
             generated_dir: generated_dir.to_path_buf(),
@@ -1451,6 +1457,14 @@ mod tests {
             .unwrap()
             .unwrap();
         let javac = &plan.steps[0];
+        let extra =
+            StructureRoots { javac_options: vec!["-Xlint:unchecked".into(), "-parameters".into()], ..roots.clone() };
+        let with_extra = structure_plan(&root, &ps, &extra, Some(&jdk), "21", BuildKind::Build, &tmp.path().join("c"))
+            .unwrap()
+            .unwrap();
+        let args = &with_extra.steps[0].args;
+        assert!(args.windows(2).any(|w| w == ["-Xlint:unchecked", "-parameters"]), "{args:?}");
+        assert!(args.last().is_some_and(|a| a.starts_with('@')), "the source list comes last: {args:?}");
         assert!(!javac.args.iter().any(|a| a == "-cp"), "{:?}", javac.args);
         assert!(javac.args.windows(4).any(|w| w == ["-source", "1.8", "-target", "1.8"]));
         assert!(
@@ -1865,9 +1879,10 @@ mod tests {
     fn structure_javac_options_supports_jdk8_and_modern_jdks() {
         let out = Path::new("/tmp/out");
         let generated = Path::new("/tmp/gen");
-        let opts8 = structure_javac_options(out, &[], generated, Some(8), 8);
+        let opts8 = structure_javac_options(out, &[], generated, Some(8), 8, &["-parameters".into()]);
+        assert_eq!(opts8.last().map(String::as_str), Some("-parameters"));
         assert!(opts8.windows(4).any(|w| w == ["-source", "1.8", "-target", "1.8"]), "{opts8:?}");
-        let opts21 = structure_javac_options(out, &[], generated, Some(17), 21);
+        let opts21 = structure_javac_options(out, &[], generated, Some(17), 21, &[]);
         assert!(opts21.windows(2).any(|w| w == ["--release", "17"]), "{opts21:?}");
     }
 
@@ -1970,6 +1985,7 @@ mod tests {
             roots: &roots,
             jdk: &jdk,
             language_level: &level,
+            javac_heap_mb: None,
             cache: &cache,
             jar,
             service: &service,
@@ -2095,6 +2111,7 @@ mod tests {
             roots: &roots,
             jdk: &jdk,
             language_level: &level,
+            javac_heap_mb: None,
             cache: &cache,
             jar,
             service: &service,

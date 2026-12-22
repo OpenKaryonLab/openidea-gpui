@@ -1217,6 +1217,9 @@ impl Provider {
         offset: usize,
         cx: &mut App,
     ) -> Task<Result<Option<lsp_types::Hover>>> {
+        if let Some(hover) = self.catalog_hover(text, offset, cx) {
+            return Task::ready(Ok(Some(hover)));
+        }
         let (text, pos) = (text.clone(), pos_at(text, offset));
         let ask = self.ask(slot, text.len(), cx, move |host, w, id, doc| async move {
             ide_host::ops::lsp::lsp_hover(&host, &w, id, doc, pos).await
@@ -1317,8 +1320,13 @@ impl Provider {
         })
     }
 
-    /// In a Gradle build script, a version catalog accessor (`libs.ktor.client`) leads to its alias in the TOML file.
-    fn catalog_definition(&self, text: &Rope, offset: usize, cx: &App) -> Option<lsp_types::LocationLink> {
+    /// The catalog alias a Gradle build script's accessor (`libs.ktor.client`) names, and the accessor's range.
+    fn catalog_entry(
+        &self,
+        text: &Rope,
+        offset: usize,
+        cx: &App,
+    ) -> Option<(crate::catalog::Catalog, crate::catalog::Entry, lsp_types::Range)> {
         let view = self.view.upgrade()?;
         let (path, root) = {
             let v = view.read(cx);
@@ -1336,16 +1344,34 @@ impl Provider {
         let (catalogs, _) = crate::catalog::file_catalogs(&path, &root);
         let (from, to, _) = crate::catalog::chain_at(&line, offset - start)?;
         let (catalog, entry) = crate::catalog::lookup(&catalogs, &line, offset - start)?;
+        let origin = lsp_types::Range::new(text.offset_to_position(start + from), text.offset_to_position(start + to));
+        Some((catalog.clone(), entry.clone(), origin))
+    }
+
+    /// The coordinates and versions a version catalog accessor stands for.
+    fn catalog_hover(&self, text: &Rope, offset: usize, cx: &App) -> Option<lsp_types::Hover> {
+        let (catalog, entry, range) = self.catalog_entry(text, offset, cx)?;
+        let lines = crate::catalog::resolved(&std::fs::read_to_string(&catalog.path).ok()?, &entry)?;
+        let value = format!("```text\n{}\n```\n\n{}", lines.join("\n"), catalog.path.file_name()?.to_string_lossy());
+        Some(lsp_types::Hover {
+            contents: lsp_types::HoverContents::Markup(lsp_types::MarkupContent {
+                kind: lsp_types::MarkupKind::Markdown,
+                value,
+            }),
+            range: Some(range),
+        })
+    }
+
+    /// In a Gradle build script, a version catalog accessor (`libs.ktor.client`) leads to its alias in the TOML file.
+    fn catalog_definition(&self, text: &Rope, offset: usize, cx: &App) -> Option<lsp_types::LocationLink> {
+        let (catalog, entry, origin) = self.catalog_entry(text, offset, cx)?;
         let alias_end = entry.col + entry.alias.encode_utf16().count() as u32;
         let range = ide_core::Range::new(Pos::new(entry.line, entry.col), Pos::new(entry.line, alias_end));
         *self.definitions.borrow_mut() = vec![Location { path: catalog.path.clone().into(), range, uri: None }];
         let to_lsp = |p: Pos| lsp_types::Position::new(p.line, p.col);
         let target = lsp_types::Range::new(to_lsp(range.start), to_lsp(range.end));
         Some(lsp_types::LocationLink {
-            origin_selection_range: Some(lsp_types::Range::new(
-                text.offset_to_position(start + from),
-                text.offset_to_position(start + to),
-            )),
+            origin_selection_range: Some(origin),
             target_uri: uri_of(&catalog.path)?,
             target_range: target,
             target_selection_range: target,
@@ -1478,6 +1504,8 @@ impl Provider {
             .then(|| crate::xmljava::segment_at(&text.to_string(), offset))
             .flatten();
         let segment = java.as_ref().map(|s| s.range.clone());
+        let jvm = self.view.upgrade().map(|v| v.read(cx).path.clone()).filter(|p| crate::javanav::applies(p));
+        let jvm = jvm.map(|path| (path, text.to_string()));
         let ask = self.ask(&self.definition, text.len(), cx, move |host, w, _, doc| async move {
             if let Some(segment) = java {
                 return crate::xmljava::targets(&host, &w, path, segment).await;
@@ -1487,7 +1515,15 @@ impl Provider {
             {
                 return Ok(vec![fixture]);
             }
-            ide_host::ops::lsp::lsp_goto(&host, &w, doc, pos, GotoKind::Definition).await
+            let found = ide_host::ops::lsp::lsp_goto(&host, &w, doc, pos, GotoKind::Definition).await;
+            // A package or a property key, which a JVM server has no declaration for.
+            if let Some((path, text)) = jvm.filter(|_| !found.as_ref().is_ok_and(|f| !f.is_empty())) {
+                let own = crate::javanav::definitions(&host, &w, &path, &text, offset).await;
+                if !own.is_empty() {
+                    return Ok(own);
+                }
+            }
+            found
         });
         let cell = self.definitions.clone();
         let view = self.view.clone();

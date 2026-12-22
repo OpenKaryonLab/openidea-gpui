@@ -550,7 +550,7 @@ pub struct SqlResolutionScope {
     pub schema: String,
 }
 
-/// Build, Execution, Deployment › Compiler (Build tool window behaviour).
+/// Build, Execution, Deployment › Compiler.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
 #[serde(default, rename_all = "camelCase")]
 pub struct BuildSettings {
@@ -558,6 +558,11 @@ pub struct BuildSettings {
     pub open_tool_window: String,
     /// When to focus the Build tool window: `always` | `onError` | `never`.
     pub focus_tool_window: String,
+    /// Maximum heap (MB) of the IDE's resident javac server. Unset keeps the project's JVM options.
+    #[specta(optional)]
+    pub javac_heap_mb: Option<u32>,
+    /// Extra `javac` arguments for projects built from their Project Structure.
+    pub javac_options: String,
     /// Build an Xcode project in the background when xcode-build-server has no build log to read
     /// yet, so cross-file code insight works before the first Run.
     pub xcode_index_build: bool,
@@ -566,7 +571,13 @@ pub struct BuildSettings {
 impl Default for BuildSettings {
     fn default() -> Self {
         // Builds open the tool window without taking focus.
-        Self { open_tool_window: "always".into(), focus_tool_window: "never".into(), xcode_index_build: true }
+        Self {
+            open_tool_window: "always".into(),
+            focus_tool_window: "never".into(),
+            javac_heap_mb: None,
+            javac_options: String::new(),
+            xcode_index_build: true,
+        }
     }
 }
 
@@ -783,6 +794,8 @@ pub struct TerminalSettings {
     pub right_click_paste: bool,
     pub override_ide_shortcuts: bool,
     pub shell_integration: bool,
+    /// New tabs of a trusted project find the SDKs selected in the settings first on their PATH.
+    pub use_project_sdks: bool,
     pub highlight_hyperlinks: bool,
     /// Highlights typed commands the IDE recognises; Run Highlighted Command runs them with it.
     pub run_commands_using_ide: bool,
@@ -824,6 +837,7 @@ impl Default for TerminalSettings {
             right_click_paste: false,
             override_ide_shortcuts: true,
             shell_integration: false,
+            use_project_sdks: false,
             highlight_hyperlinks: true,
             run_commands_using_ide: true,
             option_as_meta: false,
