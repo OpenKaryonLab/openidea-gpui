@@ -34,7 +34,7 @@ pub use detect::cmake::toolchain as cmake_toolchain;
 pub use detect::cmake::{build_configs as cmake_build_configs, file_api as cmake_file_api, prepare as prepare_cmake};
 pub use detect::meson::{APPLICATION as MESON_APPLICATION, BUILD_DIR as MESON_BUILD_DIR};
 pub use detect::{uses_pytest, uses_rspec};
-pub use process::{DetachedProcessKills, ProcessManager, StartOptions};
+pub use process::{CondaEnvironment, DetachedProcessKills, ProcessManager, StartOptions};
 
 use ide_core::{IdeResult, RunId};
 use serde::{Deserialize, Serialize};
