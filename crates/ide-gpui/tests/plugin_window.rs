@@ -14,11 +14,18 @@ use std::path::PathBuf;
 const PLUGIN: &str = "test.window-ui";
 
 fn installed(cx: &mut TestAppContext, files: &[(&str, &[u8])]) -> Rig {
+    let mut rig = with_plugin(cx, files, "window-ui");
+    let ws = rig.ws.clone();
+    rig.until("its status item", |cx| answer(&ws, cx).is_some());
+    rig
+}
+
+fn with_plugin(cx: &mut TestAppContext, files: &[(&str, &[u8])], fixture: &str) -> Rig {
     let mut rig = rig_with(cx, files);
     rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
     rig.trust();
     let ws = rig.ws.clone();
-    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../ide-plugin/tests/fixtures/window-ui");
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../ide-plugin/tests/fixtures").join(fixture);
     rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.install_plugin(fixture, window, cx)));
     let overlay = ws.read_with(&rig.cx, |w, _| w.overlay().clone());
     let o = overlay.clone();
@@ -30,7 +37,6 @@ fn installed(cx: &mut TestAppContext, files: &[(&str, &[u8])]) -> Rig {
     });
     rig.cx.update(|window, cx| overlay.update(cx, |o, cx| o.choose("Install", window, cx)));
     rig.until("its commands", |cx| cx.read(|cx| !ide_gpui::plugins::commands(cx).is_empty()));
-    rig.until("its status item", |cx| answer(&ws, cx).is_some());
     rig
 }
 
@@ -512,4 +518,72 @@ fn a_plugin_adds_to_the_branches_popup_and_compares_revisions(cx: &mut TestAppCo
     expect(&mut rig, "compared");
     let editors = rig.ws.read_with(&rig.cx, |w, _| w.editors().clone());
     rig.until("the comparison", |cx| editors.read_with(cx, |e, _| e.diff_tab().is_some()));
+}
+
+#[gpui_kit::test]
+fn a_pane_of_a_plugin_groups_the_project_view(cx: &mut TestAppContext) {
+    let files: [(&str, &[u8]); 4] = [("mod_a.go", b""), ("mod_b.go", b""), ("other.go", b""), ("sub/mod_c.go", b"")];
+    let mut rig = with_plugin(cx, &files, "project-view");
+    let ws = rig.ws.clone();
+    let tree = ws.read_with(&rig.cx, |w, _| w.tree().clone());
+    let names = |rig: &Rig| tree.read_with(&rig.cx, |t, _| t.visible());
+    let wait = |rig: &mut Rig, wanted: &[&str]| {
+        for _ in 0..100 {
+            if names(rig) == wanted {
+                return;
+            }
+            rig.settle(std::time::Duration::from_millis(50));
+        }
+        panic!("wanted {wanted:?}, got {:?}", names(rig));
+    };
+    let command = |rig: &mut Rig, command: &str, arg: Option<String>| {
+        let run =
+            RunCommand { plugin: "test.project-view".into(), command: command.into(), arg, ..RunCommand::default() };
+        rig.cx.update(|_, cx| ws.update(cx, |w, cx| w.run_plugin(run, cx)));
+    };
+    wait(&mut rig, &["sub", "mod_a.go", "mod_b.go", "other.go"]);
+
+    // The options menu of the Project view has the pane, after the built-in one.
+    rig.cx.update(|window, cx| tree.update(cx, |t, cx| t.open_options(window.mouse_position(), cx)));
+    click(&mut rig, &format!("tree-options-{}", ide_gpui::tree::cmd::PANE + 1));
+    wait(&mut rig, &["mod", "sub", "other.go"]);
+    click(&mut rig, "tree-row-0");
+    wait(&mut rig, &["mod", "mod_a.go", "mod_b.go", "sub", "other.go"]);
+
+    // A virtual folder is no file: no path to act on, only entries that ask for the pane.
+    assert_eq!(tree.read_with(&rig.cx, |t, _| t.selection()), Vec::<PathBuf>::new());
+    rig.cx.update(|window, cx| tree.update(cx, |t, cx| t.run_command(ide_gpui::tree::cmd::DELETE, window, cx)));
+    assert!(rig.project().join("mod_a.go").exists());
+    press(&mut rig, "tree-row-0", MouseButton::Right);
+    assert!(rig.cx.debug_bounds("tree-menu-0").is_none(), "no New");
+    click(&mut rig, &format!("tree-menu-{}", ide_gpui::tree::cmd::PLUGIN));
+    let overlay = ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    let wanted = serde_json::json!({
+        "viewId": "plugin:test.project-view:grouped", "nodes": [{"id": "mod", "kind": "virtualFolder"}],
+    });
+    let mut told = None;
+    for _ in 0..100 {
+        told = overlay.read_with(&rig.cx, |o, _| o.notice().map(|(_, text)| text.clone()));
+        if told.as_ref().is_some_and(|t| t.starts_with("Where")) {
+            break;
+        }
+        rig.settle(std::time::Duration::from_millis(50));
+    }
+    let told = told.unwrap_or_default();
+    let told: serde_json::Value = serde_json::from_str(told.trim_start_matches("Where: ")).expect(&told);
+    assert_eq!(told, wanted);
+
+    // The plugin's rules change, and it selects a file inside a closed group.
+    command(&mut rig, "regroup", None);
+    wait(&mut rig, &["mod", "sub", "mod_a.go", "mod_b.go", "other.go"]);
+    click(&mut rig, "tree-row-0");
+    wait(&mut rig, &["mod"]);
+    let file = rig.project().join("sub").join("mod_c.go");
+    command(&mut rig, "locate", Some(file.to_string_lossy().into_owned()));
+    wait(&mut rig, &["mod", "sub", "mod", "mod_c.go", "mod_a.go", "mod_b.go", "other.go"]);
+    assert_eq!(tree.read_with(&rig.cx, |t, _| t.selected().map(Into::into)), Some(file));
+
+    // Back to the built-in pane.
+    rig.cx.update(|_, cx| tree.update(cx, |t, cx| t.choose_pane(None, cx)));
+    wait(&mut rig, &["sub", "mod_c.go", "mod_a.go", "mod_b.go", "other.go"]);
 }

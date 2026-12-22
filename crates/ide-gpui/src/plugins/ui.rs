@@ -323,6 +323,70 @@ pub fn file_menu(
     (menu(kind, &facts, &about, cx), menu("openIn", &facts, &about, cx))
 }
 
+/// A pane a plugin adds to the Project view.
+pub struct ProjectPane {
+    pub plugin: String,
+    pub id: String,
+    pub title: String,
+}
+
+/// The plugins' panes of the Project view, in their order.
+pub fn project_panes(cx: &App) -> Vec<ProjectPane> {
+    let Some(all) = cx.try_global::<Declared>() else { return Vec::new() };
+    let mut list: Vec<_> = all
+        .ui
+        .iter()
+        .filter(|c| c.point == "projectViewPanes")
+        .filter_map(|c| {
+            let text = |key: &str| c.decl[key].as_str().map(str::to_owned);
+            let pane = ProjectPane { plugin: c.plugin_id.clone(), id: text("id")?, title: text("title")? };
+            Some((c.decl["weight"].as_i64().unwrap_or(0), pane))
+        })
+        .collect();
+    list.sort_by(|a, b| (a.0, &a.1.plugin, &a.1.id).cmp(&(b.0, &b.1.plugin, &b.1.id)));
+    list.into_iter().map(|(_, p)| p).collect()
+}
+
+/// [`file_menu`] of the Project view: `about` is the pane and its selected rows. A selection without files (virtual
+/// folders) has only the entries that ask for the pane.
+pub fn project_menu(
+    paths: &[PathBuf],
+    is_dir: bool,
+    about: &Value,
+    backend: &Backend,
+    cx: &App,
+) -> (Vec<MenuEntry>, Vec<MenuEntry>) {
+    if !declares("menus", cx) {
+        return Default::default();
+    }
+    let facts = facts(backend, cx);
+    let mut of = resource_facts(paths, is_dir);
+    of.insert("projectViewId".into(), about["viewId"].clone());
+    of.insert("projectViewNodeKind".into(), about["nodes"][0]["kind"].clone());
+    let of = [of];
+    let mut list = menu("projectView.context", &facts, &of, cx);
+    if paths.is_empty() {
+        list.retain(|e| e.project_view);
+        return (list, Vec::new());
+    }
+    (list, menu("openIn", &facts, &of, cx))
+}
+
+/// Runs entry `n` of [`project_menu`].
+pub fn run_project_entry(
+    entries: &(Vec<MenuEntry>, Vec<MenuEntry>),
+    n: usize,
+    paths: &[PathBuf],
+    about: &Value,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    match entries.0.get(n).filter(|e| e.project_view) {
+        Some(e) => window.dispatch_action(Box::new(e.action(Some(about.to_string()), paths)), cx),
+        None => run_file_entry(entries, n, paths, window, cx),
+    }
+}
+
 /// Runs entry `n` of [`file_menu`] about `paths`.
 pub fn run_file_entry(
     (list, open_in): &(Vec<MenuEntry>, Vec<MenuEntry>),

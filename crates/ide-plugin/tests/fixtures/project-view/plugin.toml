@@ -22,3 +22,21 @@ title = "Compare Commits"
 [[contributes.menus]]
 menu = "git.branch.context"
 command = "branch"
+
+[[contributes.commands]]
+id = "regroup"
+title = "Group Everything"
+
+[[contributes.commands]]
+id = "locate"
+title = "Locate"
+
+[[contributes.commands]]
+id = "where"
+title = "Tell Where"
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "where"
+when = "projectViewId == 'plugin:test.project-view:grouped'"
+projectViewContext = true

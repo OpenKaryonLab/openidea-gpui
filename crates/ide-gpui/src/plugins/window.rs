@@ -199,6 +199,22 @@ impl Workspace {
             PluginEvent::OpenSettings { .. } => {
                 self.open_plugins(window, cx);
             }
+            PluginEvent::ProjectViewRefresh { plugin_id, view_id, directory } => {
+                let pane = (plugin_id.clone(), view_id.clone());
+                self.tree().clone().update(cx, |t, cx| t.refresh_pane(&pane, directory.as_ref().map(|d| &*d.0), cx));
+            }
+            PluginEvent::ProjectViewSelect { plugin_id, view_id, path, focus } => {
+                let pane = (view_id != crate::tree::panes::PROJECT).then(|| (plugin_id.clone(), view_id.clone()));
+                self.show_tool(crate::workspace::ToolId::Project, cx);
+                let tree = self.tree().clone();
+                tree.update(cx, |t, cx| {
+                    t.choose_pane(pane, cx);
+                    t.select_opened(&path.0, window, cx);
+                });
+                if *focus {
+                    window.focus(&tree.focus_handle(cx), cx);
+                }
+            }
             PluginEvent::EditorRanges { path, ranges, reveal } => {
                 self.plugin_editor_ranges(&path.0, ranges, *reveal, cx)
             }

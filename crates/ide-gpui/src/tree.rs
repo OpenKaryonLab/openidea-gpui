@@ -56,10 +56,13 @@ pub enum Sort {
 }
 
 mod nesting;
+pub mod panes;
 
 pub mod cmd {
     /// The first of the plugins' entries.
     pub const PLUGIN: usize = 1_000_000;
+    /// The built-in pane; the plugins' ones follow.
+    pub const PANE: usize = 900_000;
     pub const NEW_FILE: usize = 0;
     pub const NEW_DIR: usize = 1;
     pub const CUT: usize = 2;
@@ -146,6 +149,8 @@ struct Options {
     compact: bool,
     nesting: bool,
     nesting_rules: nesting::Rules,
+    /// The plugin and the id of the pane shown instead of the built-in one.
+    pane: Option<(String, String)>,
 }
 
 impl Default for Options {
@@ -164,6 +169,7 @@ impl Default for Options {
             compact: true,
             nesting: false,
             nesting_rules: vec![(".js".into(), ".js.map".into()), (".css".into(), ".css.map".into())],
+            pane: None,
         }
     }
 }
@@ -586,6 +592,7 @@ pub struct Tree {
     nested_parents: HashSet<PathBuf>,
     folded_files: HashSet<PathBuf>,
     nesting_rules: nesting::Rules,
+    panes: panes::Panes,
     sort: Sort,
     folders_first: bool,
     show_hidden: bool,
@@ -710,6 +717,7 @@ impl Tree {
             compact: o.compact,
             nesting: o.nesting,
             nesting_rules: o.nesting_rules,
+            panes: panes::Panes::new(o.pane),
             nested_parents: HashSet::new(),
             folded_files: HashSet::new(),
             sort: o.sort,
@@ -749,6 +757,7 @@ impl Tree {
         self.children.clear();
         self.folded_files.clear();
         self.expanded.clear();
+        self.panes.forget();
         self.selected = None;
         self.multi.clear();
         self.inline = None;
@@ -792,7 +801,7 @@ impl Tree {
     }
 
     pub fn selected(&self) -> Option<&Path> {
-        self.selected.as_deref()
+        self.selected.as_deref().filter(|p| !self.panes.virtuals.contains_key(*p))
     }
 
     pub fn select(&mut self, path: PathBuf, cx: &mut Context<Self>) {
@@ -810,8 +819,14 @@ impl Tree {
         cx.notify();
     }
 
-    /// The selected paths in the order of the rows.
+    /// The selected paths in the order of the rows; a virtual folder has none.
     pub fn selection(&self) -> Vec<PathBuf> {
+        let mut paths = self.selected_rows();
+        paths.retain(|p| !self.panes.virtuals.contains_key(p));
+        paths
+    }
+
+    fn selected_rows(&self) -> Vec<PathBuf> {
         if self.multi.is_empty() {
             return self.selected.iter().cloned().collect();
         }
@@ -847,7 +862,7 @@ impl Tree {
             self.multi = self.rows[lo..=hi].iter().filter(|r| !r.new).map(|r| r.path.clone()).collect();
             self.selected = Some(path);
         } else if mods.platform || mods.control {
-            let mut all = self.selection();
+            let mut all = self.selected_rows();
             if let Some(at) = all.iter().position(|p| *p == path) {
                 all.remove(at);
             } else {
@@ -865,7 +880,8 @@ impl Tree {
 
     /// The open folders whose contents are on screen.
     pub fn open_folders(&self) -> std::collections::BTreeSet<PathBuf> {
-        self.rows.iter().filter(|r| r.dir && self.expanded.contains(&r.path)).map(|r| r.path.clone()).collect()
+        let open = self.rows.iter().filter(|r| r.dir && self.expanded.contains(&r.path));
+        open.filter(|r| !self.panes.virtuals.contains_key(&r.path)).map(|r| r.path.clone()).collect()
     }
 
     pub fn is_loaded(&self, dir: &Path) -> bool {
@@ -1079,6 +1095,11 @@ impl Tree {
     }
 
     fn rebuild(&mut self) {
+        if self.panes.is_active()
+            && let Some(path) = self.reveal.clone()
+        {
+            self.open_groups_above(&path);
+        }
         let mut rows = Vec::new();
         if let Some(root) = self.root.as_ref().filter(|r| self.expanded.contains(*r)) {
             self.walk(root, 1, &mut rows);
@@ -1107,7 +1128,7 @@ impl Tree {
             self.push_libraries(&mut rows);
         }
         self.nested_parents.clear();
-        if self.nesting {
+        if self.nesting && !self.panes.is_active() {
             // Hide folded rows only after walking the actual directory. Reveal can reopen
             // every visual parent even when the directory finished loading asynchronously.
             self.nested_parents.extend(rows.windows(2).filter_map(|pair| {
@@ -1137,6 +1158,8 @@ impl Tree {
             });
         }
         self.rows = rows;
+        self.note_virtuals();
+        self.find_ungrouped();
         if let Some(path) = self.reveal.clone()
             && let Some(i) = self.index_of(&path)
         {
@@ -1161,6 +1184,14 @@ impl Tree {
                 detail: None,
             });
         }
+        if !self.walk_grouped(dir, depth, rows) {
+            self.entry_rows(dir, depth).into_iter().for_each(|row| self.push_entry(row, rows));
+        }
+    }
+
+    /// A row for each entry of `dir` that is shown, in order, without what is below them.
+    fn entry_rows(&self, dir: &Path, depth: usize) -> Vec<Row> {
+        let mut rows = Vec::new();
         let mut entries: Vec<&FileEntry> = self.shown(dir).collect();
         let is_dir = |e: &FileEntry| e.kind == EntryKind::Dir || e.target_kind == Some(EntryKind::Dir);
         let extension = |e: &FileEntry| e.name.rsplit_once('.').map(|(_, x)| x.to_lowercase()).unwrap_or_default();
@@ -1172,7 +1203,7 @@ impl Tree {
                 Sort::Modified => b.mtime_ms.total_cmp(&a.mtime_ms),
             })
         });
-        let order = if self.nesting {
+        let order = if self.nesting && !self.panes.is_active() {
             let names = entries.iter().map(|e| (!is_dir(e)).then_some(e.name.as_str())).collect::<Vec<_>>();
             nesting::order(&names, &self.nesting_rules)
         } else {
@@ -1209,9 +1240,15 @@ impl Tree {
                 new: false,
                 detail: None,
             });
-            if is_dir && self.expanded.contains(&path) {
-                self.walk(&path, depth + 1, rows);
-            }
+        }
+        rows
+    }
+
+    fn push_entry(&self, row: Row, rows: &mut Vec<Row>) {
+        let open = (row.dir && self.expanded.contains(&row.path)).then(|| (row.path.clone(), row.depth + 1));
+        rows.push(row);
+        if let Some((path, depth)) = open {
+            self.walk(&path, depth, rows);
         }
     }
 
@@ -1318,7 +1355,9 @@ impl Tree {
     fn toggle(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if !self.expanded.remove(&path) {
             self.open_chain(&path);
-            if path == libraries_node() {
+            if self.panes.virtuals.contains_key(&path) {
+                // Its rows are the folder's own.
+            } else if path == libraries_node() {
                 if self.libs.is_none() {
                     self.load_libs(cx);
                 }
@@ -1454,6 +1493,8 @@ impl Tree {
 
     /// Opens the selected folder and every folder below it that is already loaded.
     pub fn expand_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let folders = self.selected_rows().into_iter().filter(|p| self.panes.virtuals.contains_key(p));
+        self.expanded.extend(folders.collect::<Vec<_>>());
         for path in self.selection() {
             let all: Vec<PathBuf> = self.children.keys().filter(|d| d.starts_with(&path)).cloned().collect();
             if self.rows.iter().any(|r| r.path == path && r.dir) {
@@ -1544,6 +1585,9 @@ impl Tree {
         let selected = self.selected.as_ref()?;
         if self.root.as_ref() == Some(selected) {
             return self.root.clone();
+        }
+        if let Some(v) = self.panes.virtuals.get(selected) {
+            return Some(v.dir.clone());
         }
         let row = self.rows.iter().find(|r| &r.path == selected);
         match row {
@@ -1827,6 +1871,7 @@ impl Tree {
     /// The project root and the extra top-level folders cannot be renamed, moved or deleted from the tree.
     fn is_fixed(&self, path: &Path) -> bool {
         self.root.as_deref() == Some(path)
+            || self.panes.virtuals.contains_key(path)
             || self.extras.iter().any(|e| e.path == path)
             || path == libraries_node()
             || self.libs.iter().flatten().any(|(l, _)| path == l)
@@ -2208,6 +2253,10 @@ impl Tree {
     fn item_rows(&self, cx: &App) -> Vec<MenuRow> {
         use cmd::*;
         let sel = self.selection();
+        if sel.is_empty() && self.selected.is_some() {
+            let (list, _) = self.plugin_entries(cx);
+            return crate::plugins::ui::rows(&list, PLUGIN);
+        }
         let single = sel.len() == 1;
         let file = single && self.rows.iter().any(|r| Some(&r.path) == sel.first() && !r.dir);
         let dirs = sel.iter().filter(|p| self.rows.iter().any(|r| r.path == **p && r.dir)).count();
@@ -2403,13 +2452,14 @@ impl Tree {
     fn plugin_entries(&self, cx: &App) -> (Vec<MenuEntry>, Vec<MenuEntry>) {
         let sel = self.selection();
         let dir = self.rows.iter().any(|r| Some(&r.path) == sel.first() && r.dir);
-        crate::plugins::ui::file_menu("projectView.context", &sel, dir, &self.backend, cx)
+        crate::plugins::ui::project_menu(&sel, dir, &self.pane_context(), &self.backend, cx)
     }
 
-    fn option_rows(&self) -> Vec<MenuRow> {
+    fn option_rows(&self, cx: &App) -> Vec<MenuRow> {
         use cmd::*;
         let mark = |on: bool| if on { "\u{2713}" } else { "" };
-        vec![
+        let mut rows = self.pane_rows(cx);
+        rows.extend([
             MenuRow::item(AUTOSCROLL, "Always Select Opened File").hint(mark(self.autoscroll)),
             MenuRow::item(FOLDERS_FIRST, "Sort Folders First").hint(mark(self.folders_first)),
             MenuRow::item(SHOW_HIDDEN, "Show Hidden Files").hint(mark(self.show_hidden)),
@@ -2426,7 +2476,8 @@ impl Tree {
             MenuRow::item(SORT_NAME, "Sort by Name").hint(mark(self.sort == Sort::Name)),
             MenuRow::item(SORT_TYPE, "Sort by Type").hint(mark(self.sort == Sort::Type)),
             MenuRow::item(SORT_MODIFIED, "Sort by Modification Time").hint(mark(self.sort == Sort::Modified)),
-        ]
+        ]);
+        rows
     }
 
     /// A folder with a `go.mod` inside the project's `go.work` folder that the workspace does not use yet.
@@ -2494,7 +2545,7 @@ impl Tree {
     fn menu_view(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (at, rows, prefix) = match self.menu.as_ref()? {
             Pop::Item(at) => (*at, self.item_rows(cx), "tree-menu"),
-            Pop::Options(at) => (*at, self.option_rows(), "tree-options"),
+            Pop::Options(at) => (*at, self.option_rows(cx), "tree-options"),
             Pop::New(at) => (*at, self.new_rows_here(), "tree-new"),
         };
         let (pick, close) = (cx.entity(), cx.entity());
@@ -2526,7 +2577,11 @@ impl Tree {
         let paths = self.selection();
         if command >= PLUGIN {
             let entries = self.plugin_entries(cx);
-            return crate::plugins::ui::run_file_entry(&entries, command - PLUGIN, &paths, window, cx);
+            let about = self.pane_context();
+            return crate::plugins::ui::run_project_entry(&entries, command - PLUGIN, &paths, &about, window, cx);
+        }
+        if command >= PANE {
+            return self.pick_pane(command - PANE, cx);
         }
         let relative =
             |p: &PathBuf| self.root.as_deref().and_then(|r| p.strip_prefix(r).ok()).map(|r| r.display().to_string());
@@ -2800,6 +2855,7 @@ impl Tree {
             compact: self.compact,
             nesting: self.nesting,
             nesting_rules: self.nesting_rules.clone(),
+            pane: self.panes.chosen.clone(),
         };
         crate::session::ui_store(&self.backend.dirs.data, "tree", &options);
     }
@@ -2886,7 +2942,7 @@ impl Tree {
 
     fn row_dir(&self, i: usize) -> Option<PathBuf> {
         let row = self.rows.get(i).filter(|r| !r.new)?;
-        drop_dir(&row.path, row.dir)
+        self.panes.virtuals.get(&row.path).map(|v| v.dir.clone()).or_else(|| drop_dir(&row.path, row.dir))
     }
 
     /// A drop of tree rows on a folder: the Move dialog (Copy with alt) opens for them, as for Cut and Paste.
@@ -3037,6 +3093,7 @@ impl Render for Tree {
         if !self.focus.contains_focused(window, cx) {
             self.query.clear();
         }
+        self.ask_pane(cx);
         let p = *theme::palette(cx);
         let show_root_paths = self.show_root_paths;
         let root = self.root_label().zip(self.root.clone()).map(|((name, path), root)| {
@@ -3200,7 +3257,9 @@ impl Render for Tree {
                                         )
                                     }),
                             )
-                            .child(if row.dir {
+                            .child(if let Some(icon) = this.virtual_icon(&row.path) {
+                                icons::icon(icon, metrics::ICON, cx)
+                            } else if row.dir {
                                 icons::folder_icon(row.kind, metrics::ICON, cx)
                             } else {
                                 icons::file_icon(&row.name, metrics::ICON, cx)

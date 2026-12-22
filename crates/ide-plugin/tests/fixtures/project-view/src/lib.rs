@@ -1,8 +1,11 @@
 use openidea_plugin::project_view::{NativeNode, ProjectViewProvider, ProjectionKind, ProjectionNode};
-use openidea_plugin::{Error, Invocation, Plugin, RevisionComparison, host, register_plugin};
+use openidea_plugin::{Error, Invocation, NotificationLevel, Plugin, RevisionComparison, host, register_plugin};
 
 #[derive(Default)]
-struct Fixture;
+struct Fixture {
+    /// Groups every file, not only `mod_*`.
+    all: bool,
+}
 
 impl Plugin for Fixture {
     fn run_command(&mut self, id: &str, ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
@@ -16,6 +19,22 @@ impl Plugin for Fixture {
                 RevisionComparison { repository, left, right, left_label: Some("Base".into()), right_label: None };
             host::open_revision_comparison(&comparison)?;
             return Ok(None);
+        }
+        match (id, arg) {
+            ("regroup", _) => {
+                self.all = !self.all;
+                host::refresh_project_view("grouped", None)?;
+                return Ok(None);
+            }
+            ("locate", Some(path)) => {
+                host::select_in_project_view("grouped", path, None)?;
+                return Ok(None);
+            }
+            ("where", _) => {
+                host::notify(NotificationLevel::Info, "Where", arg.unwrap_or_default());
+                return Ok(None);
+            }
+            _ => {}
         }
         if id != "branch" {
             return Err(Error::NotFound(id.into()));
@@ -38,7 +57,7 @@ impl ProjectViewProvider for Fixture {
         if settings.contains("\"plain\":true") {
             return None;
         }
-        let grouped: Vec<_> = children.iter().filter(|node| node.label.starts_with("mod_")).collect();
+        let grouped: Vec<_> = children.iter().filter(|node| self.all || node.label.starts_with("mod_")).collect();
         if grouped.is_empty() {
             return None;
         }
