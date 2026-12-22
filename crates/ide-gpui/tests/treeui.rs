@@ -478,23 +478,66 @@ fn the_options_menu_shows_hidden_files_and_opens_with_a_single_click(cx: &mut Te
 }
 
 #[gpui_kit::test]
-fn the_options_are_kept_and_autoscroll_to_source_opens_the_selected_file(cx: &mut TestAppContext) {
+fn the_options_are_kept(cx: &mut TestAppContext) {
     let mut rig = rig(cx);
     rig.click("tree-options-button");
-    rig.click("tree-options-30");
+    rig.click("tree-options-29");
     rig.click("tree-options-button");
     rig.click("tree-options-31");
-    let data = Dirs::under(rig._dir.path()).data;
-    let kept: serde_json::Value = ide_gpui::session::ui_load(&data, "tree").expect("the options file");
-    assert_eq!(kept["autoscroll_to_source"], true);
+    let kept = kept_options(&rig);
+    assert_eq!(kept["single_click_open"], true);
+    assert_eq!(kept["preview_tab"], false);
     assert_eq!(kept["show_root_paths"], false);
     assert!(rig.cx.debug_bounds("tree-root").is_some());
-    let name = rig.visible().iter().position(|n| n == "a.txt").unwrap();
-    rig.click(["tree-row-0", "tree-row-1", "tree-row-2", "tree-row-3", "tree-row-4"][name]);
-    let ws = rig.ws.clone();
-    rig.until("the file shown by one click", |r| {
-        ws.read_with(&r.cx, |w, cx| w.editors().read(cx).active().is_some_and(|v| v.read(cx).path.ends_with("a.txt")))
-    });
+}
+
+fn kept_options(rig: &Rig) -> serde_json::Value {
+    let data = Dirs::under(rig._dir.path()).data;
+    ide_gpui::session::ui_load(&data, "tree").expect("the options file")
+}
+
+fn click_file(rig: &mut Rig, name: &str) {
+    let at = rig.visible().iter().position(|n| n == name).unwrap();
+    rig.click(["tree-row-0", "tree-row-1", "tree-row-2", "tree-row-3", "tree-row-4"][at]);
+}
+
+fn active_is(rig: &Rig, name: &str) -> bool {
+    rig.ws.read_with(&rig.cx, |w, cx| {
+        w.editors().read(cx).active().is_some_and(|v| v.read(cx).path.file_name().is_some_and(|n| n == name))
+    })
+}
+
+fn preview_is(rig: &Rig, name: &str) -> bool {
+    rig.ws.read_with(&rig.cx, |w, cx| w.editors().read(cx).preview_path(cx)).is_some_and(|p| p.ends_with(name))
+}
+
+/// The options file of an earlier version, there before the window opens.
+fn save_options(root: &std::path::Path, options: &serde_json::Value) {
+    let data = Dirs::under(root.parent().unwrap()).data;
+    std::fs::create_dir_all(&data).unwrap();
+    ide_gpui::session::ui_store(&data, "tree", options);
+}
+
+#[gpui_kit::test]
+fn a_saved_autoscroll_to_source_becomes_open_files_with_a_single_click(cx: &mut TestAppContext) {
+    let saved = serde_json::json!({"autoscroll_to_source": true, "single_click_open": false, "preview_tab": false});
+    let mut rig = rig_with(cx, |root| save_options(root, &saved));
+    click_file(&mut rig, "a.txt");
+    rig.until("the file shown by one click", |r| active_is(r, "a.txt"));
+    assert!(!preview_is(&rig, "a.txt"), "a tab of its own");
+    rig.click("tree-options-button");
+    assert!(rig.cx.debug_bounds("tree-options-30").is_none(), "one option is left");
+    rig.click("tree-options-29");
+    let kept = kept_options(&rig);
+    assert_eq!(kept["single_click_open"], false);
+    assert!(kept.get("autoscroll_to_source").is_none(), "switching it off is not undone at the next start");
+}
+
+#[gpui_kit::test]
+fn a_saved_preview_tab_stays_on(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, |root| save_options(root, &serde_json::json!({"preview_tab": true})));
+    click_file(&mut rig, "a.txt");
+    rig.until("the preview", |r| preview_is(r, "a.txt"));
 }
 
 #[gpui_kit::test]
@@ -763,35 +806,34 @@ fn the_external_libraries_node_lists_the_node_packages_of_ts_app(cx: &mut TestAp
 }
 
 #[gpui_kit::test]
-fn a_single_click_opens_a_preview_unless_the_preview_tab_is_off(cx: &mut TestAppContext) {
+fn a_single_click_only_selects_until_the_preview_tab_is_on(cx: &mut TestAppContext) {
     let mut rig = rig(cx);
-    let name = rig.visible().iter().position(|n| n == "a.txt").unwrap();
-    let row = ["tree-row-0", "tree-row-1", "tree-row-2", "tree-row-3", "tree-row-4"][name];
-    let preview = |r: &Rig| r.ws.read_with(&r.cx, |w, cx| w.editors().read(cx).preview_path(cx));
-    rig.click(row);
-    rig.until("the preview", |r| preview(r).is_some_and(|p| p.ends_with("a.txt")));
+    let nothing_open = |r: &Rig| r.ws.read_with(&r.cx, |w, cx| w.editors().read(cx).active().is_none());
+    click_file(&mut rig, "a.txt");
+    rig.cx.simulate_keystrokes("down");
+    rig.cx.run_until_parked();
+    assert_eq!(rig.selection(), ["b.txt"]);
+    assert!(nothing_open(&rig), "the preview tab is off by default");
 
     rig.click("tree-options-button");
     rig.click("tree-options-42");
-    let data = Dirs::under(rig._dir.path()).data;
-    let kept: serde_json::Value = ide_gpui::session::ui_load(&data, "tree").expect("the options file");
-    assert_eq!(kept["preview_tab"], false);
-    let b = rig.visible().iter().position(|n| n == "b.txt").unwrap();
-    rig.click(["tree-row-0", "tree-row-1", "tree-row-2", "tree-row-3", "tree-row-4"][b]);
-    rig.cx.run_until_parked();
-    assert!(preview(&rig).is_some_and(|p| p.ends_with("a.txt")), "no new preview with the option off");
-    assert!(
-        rig.ws.read_with(&rig.cx, |w, cx| w
-            .editors()
-            .read(cx)
-            .active()
-            .is_some_and(|v| v.read(cx).path.ends_with("a.txt")))
-    );
+    assert_eq!(kept_options(&rig)["preview_tab"], true);
+    click_file(&mut rig, "a.txt");
+    rig.until("the preview", |r| preview_is(r, "a.txt"));
+    rig.cx.simulate_keystrokes("down");
+    rig.until("the preview follows the arrows", |r| preview_is(r, "b.txt"));
+
+    // With both options on, one click still opens the preview.
+    rig.click("tree-options-button");
+    rig.click("tree-options-29");
+    click_file(&mut rig, "bee.txt");
+    rig.until("the preview of the other file", |r| preview_is(r, "bee.txt"));
 }
 
 #[gpui_kit::test]
 fn a_file_preview_keeps_typing_in_tree_search_and_arrows_cycle_only_matches(cx: &mut TestAppContext) {
     let mut rig = rig(cx);
+    run_command(&mut rig, ide_gpui::tree::cmd::PREVIEW_TAB);
     rig.click("tree-row-1");
     rig.until("preview loaded", |r| r.ws.read_with(&r.cx, |w, cx| w.active_editor(cx).is_some()));
     rig.cx.update(|window, _| window.refresh());

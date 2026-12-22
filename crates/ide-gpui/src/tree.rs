@@ -87,7 +87,6 @@ pub mod cmd {
     pub const SHOW_HIDDEN: usize = 27;
     pub const SHOW_EXCLUDED: usize = 28;
     pub const SINGLE_CLICK_OPEN: usize = 29;
-    pub const AUTOSCROLL_TO_SOURCE: usize = 30;
     pub const SHOW_ROOT_PATHS: usize = 31;
     pub const FILE_DETAILS: usize = 32;
     pub const REFORMAT: usize = 33;
@@ -131,6 +130,8 @@ pub mod cmd {
 #[serde(default)]
 struct Options {
     always_select: bool,
+    /// The former duplicate of `single_click_open`: read from older files, no longer written.
+    #[serde(skip_serializing)]
     autoscroll_to_source: bool,
     sort: Sort,
     folders_first: bool,
@@ -155,7 +156,7 @@ impl Default for Options {
             show_hidden: false,
             show_excluded: true,
             single_click_open: false,
-            preview_tab: true,
+            preview_tab: false,
             show_root_paths: true,
             file_details: false,
             compact: true,
@@ -575,7 +576,6 @@ pub struct Tree {
     native: Option<ide_run::RunConfig>,
     runs: Option<gpui::WeakEntity<crate::run::Run>>,
     autoscroll: bool,
-    autoscroll_to_source: bool,
     show_root_paths: bool,
     file_details: bool,
     compact: bool,
@@ -701,7 +701,6 @@ impl Tree {
             native: None,
             runs: None,
             autoscroll: o.always_select,
-            autoscroll_to_source: o.autoscroll_to_source,
             show_root_paths: o.show_root_paths,
             file_details: o.file_details,
             compact: o.compact,
@@ -713,7 +712,7 @@ impl Tree {
             folders_first: o.folders_first,
             show_hidden: o.show_hidden,
             show_excluded: o.show_excluded,
-            single_click_open: o.single_click_open,
+            single_click_open: o.single_click_open || o.autoscroll_to_source,
             preview_tab: o.preview_tab,
             followed: None,
             reveal: None,
@@ -1347,14 +1346,6 @@ impl Tree {
         }
     }
 
-    fn select_preview(&mut self, index: usize, cx: &mut Context<Self>) {
-        let path = self.rows[index].path.clone();
-        self.select(path.clone(), cx);
-        if path.extension().is_none_or(|e| e != "jar") {
-            cx.emit(TreeEvent::Preview(path));
-        }
-    }
-
     fn open_selected(&mut self, _: &Open, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(i) = self.selected.as_ref().and_then(|s| self.index_of(s)) {
             self.activate(i, window, cx);
@@ -1381,13 +1372,19 @@ impl Tree {
         cx.notify();
     }
 
+    /// Shows the selected file as the options ask, keeping the focus in the tree: in the preview tab, else in a tab
+    /// of its own. A file another tool opens waits for a double click or Enter.
     fn peek(&self, cx: &mut Context<Self>) {
-        let Some(path) = self.selected.clone().filter(|_| self.autoscroll_to_source && self.multi.is_empty()) else {
+        if !(self.preview_tab || self.single_click_open) || !self.multi.is_empty() {
             return;
-        };
-        if self.rows.iter().any(|r| r.path == path && !r.dir) {
-            cx.emit(TreeEvent::Peek(path));
         }
+        let Some(path) = self.selected.clone() else { return };
+        if path.extension().is_some_and(|e| e == "jar" || e == "cpuprofile")
+            || !self.rows.iter().any(|r| r.path == path && !r.dir && !r.new)
+        {
+            return;
+        }
+        cx.emit(if self.preview_tab { TreeEvent::Preview(path) } else { TreeEvent::Peek(path) });
     }
 
     fn step(&mut self, delta: isize, extend: bool, cx: &mut Context<Self>) {
@@ -2439,13 +2436,12 @@ impl Tree {
         use cmd::*;
         let mark = |on: bool| if on { "\u{2713}" } else { "" };
         vec![
+            MenuRow::item(PREVIEW_TAB, "Enable Preview Tab").hint(mark(self.preview_tab)),
+            MenuRow::item(SINGLE_CLICK_OPEN, "Open Files with Single Click").hint(mark(self.single_click_open)),
             MenuRow::item(AUTOSCROLL, "Always Select Opened File").hint(mark(self.autoscroll)),
             MenuRow::item(FOLDERS_FIRST, "Sort Folders First").hint(mark(self.folders_first)),
             MenuRow::item(SHOW_HIDDEN, "Show Hidden Files").hint(mark(self.show_hidden)),
             MenuRow::item(SHOW_EXCLUDED, "Show Excluded Files").hint(mark(self.show_excluded)),
-            MenuRow::item(SINGLE_CLICK_OPEN, "Open Files with Single Click").hint(mark(self.single_click_open)),
-            MenuRow::item(PREVIEW_TAB, "Enable Preview Tab").hint(mark(self.preview_tab)),
-            MenuRow::item(AUTOSCROLL_TO_SOURCE, "Autoscroll to Source").hint(mark(self.autoscroll_to_source)),
             MenuRow::item(SHOW_ROOT_PATHS, "Show Root Paths").hint(mark(self.show_root_paths)),
             MenuRow::item(FILE_DETAILS, "File Details").hint(mark(self.file_details)),
             MenuRow::item(COMPACT, "Compact Middle Packages").hint(mark(self.compact)),
@@ -2754,7 +2750,6 @@ impl Tree {
             SORT_NAME => self.sort = Sort::Name,
             SORT_TYPE => self.sort = Sort::Type,
             SORT_MODIFIED => self.sort = Sort::Modified,
-            AUTOSCROLL_TO_SOURCE => self.autoscroll_to_source = !self.autoscroll_to_source,
             SHOW_ROOT_PATHS => self.show_root_paths = !self.show_root_paths,
             FILE_DETAILS => self.file_details = !self.file_details,
             COMPACT => self.compact = !self.compact,
@@ -2813,7 +2808,7 @@ impl Tree {
     fn save_options(&self) {
         let options = Options {
             always_select: self.autoscroll,
-            autoscroll_to_source: self.autoscroll_to_source,
+            autoscroll_to_source: false,
             sort: self.sort,
             folders_first: self.folders_first,
             show_hidden: self.show_hidden,
@@ -3283,16 +3278,7 @@ impl Render for Tree {
                                 if mods.shift || (mods.platform || mods.control) {
                                     this.click_select(i, mods);
                                     cx.notify();
-                                } else if event.click_count() < 2
-                                    && this.preview_tab
-                                    && !this.single_click_open
-                                    && this.rows.get(i).is_some_and(|r| !r.dir && !r.new)
-                                {
-                                    this.select_preview(i, cx);
-                                } else if event.click_count() >= 2
-                                    || this.single_click_open
-                                    || this.rows.get(i).is_some_and(|r| r.dir)
-                                {
+                                } else if event.click_count() >= 2 || this.rows.get(i).is_some_and(|r| r.dir) {
                                     this.activate(i, window, cx);
                                 } else {
                                     this.click_select(i, mods);
