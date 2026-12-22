@@ -979,6 +979,9 @@ impl Workspace {
             cx.subscribe_in(&intel, window, |this, _, event: &IntelEvent, window, cx| match event {
                 IntelEvent::Open(path, _) if path.is_dir() => this.open_folder(path.clone(), window, cx),
                 IntelEvent::Open(path, pos) => this.open_file(path.clone(), *pos, window, cx),
+                IntelEvent::Reveal(path, pos) => {
+                    this.editors.update(cx, |area, cx| area.reveal_source(path.clone(), *pos, window, cx))
+                }
                 IntelEvent::Show(tool) => this.show_tool(*tool, cx),
                 IntelEvent::QuickFixes(path, pos) => {
                     this.open_file(path.clone(), Some(*pos), window, cx);

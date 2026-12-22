@@ -280,6 +280,9 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
     on!(editing, crate::bookmarks::RenameBookmarkAtCaret, |this, window, cx| {
         this.bookmarks_panel().update(cx, |b, cx| b.rename_at_caret(window, cx))
     });
+    on!(!ws.editors().read(cx).tabs().is_empty(), crate::bookmarks::BookmarkOpenTabs, |this, window, cx| {
+        this.bookmarks_panel().update(cx, |b, cx| b.bookmark_open_tabs(window, cx))
+    });
     on!(true, crate::bookmarks::ShowBookmarks, |this, window, cx| this.show_bookmarks_popup(window, cx));
     on!(editing, crate::hierarchy::TypeHierarchy, |this, window, cx| {
         this.show_hierarchy(crate::hierarchy::Mode::Type, window, cx)

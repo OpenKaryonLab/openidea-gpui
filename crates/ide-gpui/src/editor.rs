@@ -2057,6 +2057,16 @@ impl DocView {
         self.jumped = true;
     }
 
+    /// `goto` for a list that shows its rows in the editor: the keyboard stays where it is.
+    fn show_at(&mut self, pos: Pos, cx: &mut Context<Self>) {
+        self.state.update(cx, |state, cx| {
+            let at = lsp::offset_of(state.text(), pos);
+            state.set_selected_range(at..at, cx);
+            reveal_caret(state, cx);
+        });
+        self.jumped = true;
+    }
+
     pub fn save(&mut self, cx: &mut Context<Self>) {
         if let Some(owner) = self.owner.as_ref().and_then(|o| o.upgrade()) {
             return owner.update(cx, |v, cx| v.save(cx));
@@ -4568,6 +4578,7 @@ mod cmd {
     pub const SWIFT_RESOLVE: usize = 26;
     pub const SWIFT_UPDATE: usize = 27;
     pub const SYNC_REQUIREMENTS: usize = 28;
+    pub const BOOKMARK_TABS: usize = 29;
     /// Rows of the File Color submenu: `COLOR + index`, then `CLEAR_COLOR`.
     pub const COLOR: usize = 30;
     pub const CLEAR_COLOR: usize = 37;
@@ -5334,6 +5345,12 @@ impl EditorArea {
         self.open_in(path, None, group, OpenMode::KeepTreeFocus, window, cx);
     }
 
+    /// Autoscroll to Source: `open_preview` at `pos`, the keyboard stays in the list.
+    pub fn reveal_source(&mut self, path: PathBuf, pos: Pos, window: &mut Window, cx: &mut Context<Self>) {
+        self.want_preview = (!self.tabs.iter().any(|t| t.read(cx).path == path)).then(|| path.clone());
+        self.open_in(path, Some(pos), self.focus, OpenMode::KeepTreeFocus, window, cx);
+    }
+
     pub(crate) fn peek(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.want_preview.take_if(|p| *p == path);
         self.open_in(path, None, self.focus, OpenMode::KeepTreeFocus, window, cx);
@@ -5448,9 +5465,20 @@ impl EditorArea {
     /// Shows `path` in group `gid`: its existing tab when the file is open (in the active group, else where it is),
     /// else a new one. `restore` opens belong to a session restore.
     /// The caret moves in the view the group shows: the second view of the file when it has one.
-    fn goto_in(&mut self, tab: &Entity<DocView>, gid: usize, pos: Pos, window: &mut Window, cx: &mut Context<Self>) {
+    fn goto_in(
+        &mut self,
+        tab: &Entity<DocView>,
+        gid: usize,
+        pos: Pos,
+        mode: OpenMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let shown = self.mirrors.get(&(gid, tab.entity_id())).unwrap_or(tab).clone();
-        shown.update(cx, |view, cx| view.goto(pos, window, cx));
+        shown.update(cx, |view, cx| match mode {
+            OpenMode::KeepTreeFocus => view.show_at(pos, cx),
+            _ => view.goto(pos, window, cx),
+        });
     }
 
     fn open_in(
@@ -5479,7 +5507,7 @@ impl EditorArea {
             self.apply_recovered(&view, window, cx);
             self.place(&view, gid, mode, cx);
             if let Some(pos) = pos {
-                self.goto_in(&view, gid, pos, window, cx);
+                self.goto_in(&view, gid, pos, mode, window, cx);
             }
             if restore {
                 self.restored_one(&path, Some(&view), cx);
@@ -5548,7 +5576,7 @@ impl EditorArea {
                             this.make_preview(&view, window, cx);
                         }
                         if let Some(pos) = pos {
-                            this.goto_in(&view, gid, pos, window, cx);
+                            this.goto_in(&view, gid, pos, mode, window, cx);
                         }
                         if restore {
                             this.restored_one(&path, Some(&view), cx);
@@ -6335,6 +6363,8 @@ impl EditorArea {
             Row::item(REOPEN, "Reopen Closed Tab").hint("\u{2325}\u{21E7}\u{2318}T").when(!self.closed.is_empty()),
             Row::Sep,
             Row::item(REVEAL, "Reveal in Finder"),
+            Row::Sep,
+            Row::item(BOOKMARK_TABS, "Bookmark Open Tabs\u{2026}"),
         ]);
         rows
     }
@@ -6413,6 +6443,7 @@ impl EditorArea {
             SWIFT_RESOLVE => cx.emit(AreaEvent::SwiftPackage(crate::swift::PackageOperation::Resolve, path)),
             SWIFT_UPDATE => cx.emit(AreaEvent::SwiftPackage(crate::swift::PackageOperation::Update, path)),
             SYNC_REQUIREMENTS => cx.emit(AreaEvent::SyncRequirements(path)),
+            BOOKMARK_TABS => window.dispatch_action(Box::new(crate::bookmarks::BookmarkOpenTabs), cx),
             n @ COLOR..=CLEAR_COLOR => {
                 self.set_file_color(&path, crate::filecolor::NAMES.get(n - COLOR).map(|c| c.0), cx)
             }
