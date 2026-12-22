@@ -4514,44 +4514,6 @@ mod internal_exclude_tests {
     }
 }
 
-#[cfg(test)]
-mod internal_exclude_tests {
-    use super::{host_internal_dirs, internal_exclude_globs};
-    use ide_vfs::ExcludeMatcher;
-    use std::path::Path;
-
-    #[test]
-    fn opening_home_excludes_server_runtime_dirs_but_keeps_project_settings() {
-        let tmp = tempfile::tempdir().unwrap();
-        let home = tmp.path().join("root");
-        let server_home = home.join(".openidea");
-        let config_dir = server_home.join("config");
-        let data_dir = server_home.join("data");
-        std::fs::create_dir_all(&config_dir).unwrap();
-        std::fs::create_dir_all(&data_dir).unwrap();
-
-        let internal_dirs = host_internal_dirs(&config_dir, &data_dir, &data_dir);
-        let globs = internal_exclude_globs(&home, &internal_dirs);
-        let matcher = ExcludeMatcher::new(&globs);
-
-        assert!(matcher.is_excluded(Path::new(".openidea/data/history/abc/index.jsonl")));
-        assert!(matcher.is_excluded(Path::new(".openidea/data/index/xyz/segments")));
-        assert!(matcher.is_excluded(Path::new(".openidea/logs/server.log")));
-        assert!(matcher.is_excluded(Path::new(".openidea/run/h-123.sock")));
-        assert!(matcher.is_excluded(Path::new(".openidea/server/0.1.59/openidea-server")));
-
-        // The user's settings, project-level `.openidea/settings.toml` and source files remain visible.
-        assert!(!matcher.is_excluded(Path::new(".openidea/config/settings.toml")));
-        assert!(!matcher.is_excluded(Path::new(".openidea/settings.toml")));
-        assert!(!matcher.is_excluded(Path::new("src/main.rs")));
-
-        // Opening a normal subdirectory adds no internal excludes.
-        let subproject = home.join("repo");
-        std::fs::create_dir_all(&subproject).unwrap();
-        assert!(internal_exclude_globs(&subproject, &internal_dirs).is_empty());
-    }
-}
-
 /// Resolves the TypeScript workspace trust boundary, trust decision, and settings layer for an
 /// LSP server launched at `server_root` inside a window opened on `window_root`.
 ///

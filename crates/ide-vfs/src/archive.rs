@@ -290,8 +290,8 @@ fn archive(path: &Path) -> IdeResult<Arc<Archive>> {
 /// the archives being browsed.
 pub fn archive_file_names(path: &Path) -> IdeResult<Vec<String>> {
     let file = File::open(path)?;
-    let nodes = if is_tar_gz(path) {
-        tar_nodes(&file)?
+    let nodes = if let Some(kind) = tar_kind(path) {
+        tar_nodes(kind, &file)?
     } else {
         zip_nodes(&mut zip::ZipArchive::new(file).map_err(|e| zip_error(path, e))?)?
     };

@@ -448,6 +448,7 @@ mod tests {
             auth: SshAuth::Password,
             key_file: String::new(),
             save_secret: true,
+            start_directory: String::new(),
         };
 
         let worker_id = std::thread::current().id();

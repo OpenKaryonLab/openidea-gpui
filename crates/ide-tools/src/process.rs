@@ -836,7 +836,7 @@ pub(crate) fn run_input(
 ) -> IdeResult<String> {
     let run = collect_input(cmd, input, timeout, cancel)?;
     if !run.status.success() {
-        let diagnostics = String::from_utf8_lossy(&run.stderr).into_owned();
+        let diagnostics = decode_console_tool_output(&run.stderr);
         return Err(IdeError::invalid(if diagnostics.trim().is_empty() {
             format!("Formatter exited with {}", run.status)
         } else {
