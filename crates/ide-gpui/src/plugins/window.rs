@@ -10,7 +10,6 @@ use gpui_kit::component::RopeExt as _;
 use gpui_kit::*;
 use ide_core::Pos;
 use ide_host::plugins::{PluginEditor, PluginEvent};
-use ide_plugin::NotificationLevel;
 use std::path::Path;
 
 /// The editor a plugin call is about: its file, its selections and the lines on screen.
@@ -172,11 +171,7 @@ impl Workspace {
                 cx.refresh_windows();
             }
             PluginEvent::Notification { level, title, body, .. } => {
-                let level = match level {
-                    NotificationLevel::Error => Level::Error,
-                    NotificationLevel::Warning => Level::Warning,
-                    _ => Level::Info,
-                };
+                let level = super::prompts::level(*level);
                 let text = if body.is_empty() { title.clone() } else { format!("{title}: {body}") };
                 self.notify(level, text, cx);
             }

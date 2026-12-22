@@ -1,0 +1,28 @@
+id = "maven-build"
+name = "Maven build test"
+version = "0.1.0"
+engines.openidea = "^1.23"
+wasm = "dist/plugin.wasm"
+activation = ["on-command:*", "on-event:build-synced"]
+
+[capabilities]
+required = ["build.read", "build.run", "events", "project.read"]
+
+[capabilities.reasons]
+"build.run" = "Reload the build and run its goals"
+
+[[contributes.commands]]
+id = "modules"
+title = "List the Maven modules and what the app depends on"
+
+[[contributes.commands]]
+id = "reload"
+title = "Reload the Maven build"
+
+[[contributes.commands]]
+id = "run"
+title = "Run `validate` in the module given"
+
+[[contributes.commands]]
+id = "save"
+title = "Save a configuration of `validate` in the module given"
