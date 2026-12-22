@@ -837,6 +837,7 @@ impl History {
     fn read(path: &Path) -> Self {
         match read_body(path) {
             Ok(mut history) => {
+                overlay_subagent_sidecar(&mut history, path);
                 history.conversation.settle(now_ms());
                 history
             }
@@ -847,6 +848,10 @@ impl History {
         }
     }
 }
+
+/// How many times a save cloned the whole task, in test builds.
+#[cfg(test)]
+static TASK_FILE_COPIES: std::sync::LazyLock<Mutex<HashMap<String, u32>>> = std::sync::LazyLock::new(Mutex::default);
 
 /// A task's [`History`], read from its file the first time anything needs it: most tasks of
 /// a project aren't opened between two starts, and their conversations are most of what the
@@ -1071,6 +1076,8 @@ struct Task {
     /// Saves asked for (see `persist`); the file holds those up to `file.saved`.
     saves_asked: AtomicU64,
     save_scheduled: AtomicBool,
+    /// A coalesced save must rewrite the whole task file, not only the subagent sidecar.
+    save_full: AtomicBool,
     /// Held while the file is written, so saves land in order and none follows a delete.
     file: Mutex<SavedFile>,
 }
@@ -3468,6 +3475,10 @@ impl AgentManager {
             if Self::store_contains(&store, &record) {
                 let _ = std::fs::remove_file(record);
             }
+            let subagents = store.join(format!("{id}.subagents"));
+            if Self::store_contains(&store, &subagents) {
+                let _ = std::fs::remove_file(subagents);
+            }
             let turn = store.join(format!("{id}.turn"));
             if Self::store_contains(&store, &turn) {
                 let _ = std::fs::remove_dir_all(turn);
@@ -4183,6 +4194,7 @@ impl Task {
             stderr: Mutex::new(VecDeque::new()),
             saves_asked: AtomicU64::new(0),
             save_scheduled: AtomicBool::new(false),
+            save_full: AtomicBool::new(false),
             file: Mutex::new(SavedFile::default()),
         })
     }
@@ -4544,6 +4556,21 @@ impl Task {
             return;
         }
         self.saves_asked.fetch_add(1, Ordering::AcqRel);
+        self.save_full.store(true, Ordering::Release);
+        self.schedule_save(epoch);
+    }
+
+    /// Like [`Self::persist_soon_for_epoch`], but a save that only has subagent progress
+    /// writes the sidecar instead of cloning and rewriting the whole task file.
+    fn persist_subagents_soon_for_epoch(self: &Arc<Self>, epoch: u64) {
+        if self.shared.shut_down_since(epoch) {
+            return;
+        }
+        self.saves_asked.fetch_add(1, Ordering::AcqRel);
+        self.schedule_save(epoch);
+    }
+
+    fn schedule_save(self: &Arc<Self>, epoch: u64) {
         if !self.save_scheduled.swap(true, Ordering::AcqRel) {
             let task = self.clone();
             self.shared.runtime.spawn(async move {
@@ -4552,7 +4579,15 @@ impl Task {
                     return;
                 }
                 task.save_scheduled.store(false, Ordering::Release);
-                let _ = tokio::task::spawn_blocking(move || task.save_for_epoch(epoch)).await;
+                let full = task.save_full.swap(false, Ordering::AcqRel);
+                let _ = tokio::task::spawn_blocking(move || {
+                    if full {
+                        task.save_for_epoch(epoch);
+                    } else {
+                        task.save_subagents_for_epoch(epoch);
+                    }
+                })
+                .await;
             });
         }
     }
@@ -4573,6 +4608,18 @@ impl Task {
         self.save_locked(&mut file);
     }
 
+    fn save_subagents_for_epoch(&self, epoch: u64) {
+        let mut file = self.file.lock();
+        if self.shared.shut_down_since(epoch) {
+            return;
+        }
+        if self.save_full.load(Ordering::Acquire) {
+            self.save_locked(&mut file);
+            return;
+        }
+        self.save_subagents_locked(&mut file);
+    }
+
     fn save_locked(&self, file: &mut SavedFile) {
         // Read before the copy: whatever was asked for up to now is in it.
         let asked = self.saves_asked.load(Ordering::Acquire);
@@ -4586,6 +4633,10 @@ impl Task {
             if s.history.unreadable {
                 tracing::warn!("not saving agent task {}: its conversation couldn't be read", self.id);
                 return;
+            }
+            #[cfg(test)]
+            {
+                *TASK_FILE_COPIES.lock().entry(s.task.id.clone()).or_default() += 1;
             }
             TaskFile {
                 task: s.task.clone(),
@@ -4610,8 +4661,42 @@ impl Task {
         drop(copy);
         let path = self.shared.paths.store_dir.join(format!("{}.json", self.id));
         match bytes.map_err(|e| e.to_string()).and_then(|b| write_file(&path, &b)) {
-            Ok(()) => file.saved = asked,
+            Ok(()) => {
+                file.saved = asked;
+                self.state.lock().history.set_file(path.clone());
+                remove_subagent_sidecar(&path);
+            }
             Err(e) => tracing::warn!("saving agent task {}: {e}", self.id),
+        }
+    }
+
+    /// Writes only the subagent conversations and cards, so a long transcript is neither
+    /// cloned under the state lock nor rewritten while subagents tick.
+    fn save_subagents_locked(&self, file: &mut SavedFile) {
+        if file.deleted || self.state.lock().ephemeral {
+            return;
+        }
+        let copy = {
+            let s = self.state.lock();
+            if s.history.unreadable {
+                tracing::warn!("not saving agent task {}: its conversation couldn't be read", self.id);
+                return;
+            }
+            SubagentSidecar {
+                subagents: s.history.conversation.saved_subagents(),
+                cards: s
+                    .history
+                    .conversation
+                    .saved_subagent_cards()
+                    .into_iter()
+                    .map(|(owner, entry)| SavedSubagentCard { owner, entry })
+                    .collect(),
+            }
+        };
+        let path = subagent_sidecar_path(&self.shared.paths.store_dir.join(format!("{}.json", self.id)));
+        match serde_json::to_vec(&copy).map_err(|e| e.to_string()).and_then(|b| write_sidecar(&path, &b)) {
+            Ok(()) => {}
+            Err(e) => tracing::warn!("saving subagents of agent task {}: {e}", self.id),
         }
     }
 
@@ -6867,7 +6952,9 @@ impl Task {
             self.cancel_requests_of(&Some(child.to_owned()));
         }
         // A subagent can start or finish after the turn that started it: nothing else saves it then.
-        if matches!(kind, "subagent_update" | "user_question") {
+        if kind == "subagent_update" {
+            self.persist_subagents_soon_for_epoch(epoch);
+        } else if kind == "user_question" {
             self.persist_soon_for_epoch(epoch);
         }
     }
@@ -8114,6 +8201,51 @@ fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
         *FILE_WRITES.lock().entry(path.to_owned()).or_default() += 1;
     }
     Ok(())
+}
+
+/// Subagent progress saved beside the task file, without rewriting the transcript.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SubagentSidecar {
+    subagents: Vec<SavedSubagent>,
+    cards: Vec<SavedSubagentCard>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SavedSubagentCard {
+    owner: Option<String>,
+    entry: AgentEntry,
+}
+
+fn subagent_sidecar_path(task_file: &Path) -> PathBuf {
+    task_file.with_extension("subagents")
+}
+
+fn overlay_subagent_sidecar(history: &mut History, task_file: &Path) {
+    let path = subagent_sidecar_path(task_file);
+    let Ok(bytes) = std::fs::read(&path) else { return };
+    match serde_json::from_slice::<SubagentSidecar>(&bytes) {
+        Ok(save) => {
+            history.conversation.restore_subagents(
+                save.subagents,
+                save.cards.into_iter().map(|card| (card.owner, card.entry)).collect(),
+            );
+        }
+        Err(e) => tracing::warn!("reading subagents of agent task {}: {e}", path.display()),
+    }
+}
+
+fn write_sidecar(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let tmp = path.with_extension("subagents.tmp");
+    std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path)).map_err(|e| e.to_string())
+}
+
+fn remove_subagent_sidecar(task_file: &Path) {
+    let _ = std::fs::remove_file(subagent_sidecar_path(task_file));
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> IdeResult<T> + Send + 'static) -> IdeResult<T> {
