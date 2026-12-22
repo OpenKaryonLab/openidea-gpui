@@ -122,6 +122,7 @@ pub fn rig_opened(
     #[cfg(unix)]
     ide_gpui::signals::restore_defaults();
     keep_git_line_endings();
+    ignore_users_git_config();
     stand_in_for_adb();
     cx.executor().allow_parking();
     // Not under a `.tmpXYZ` folder: yaml-language-server's file globs skip dot segments.
@@ -282,6 +283,21 @@ fn git_output(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> std::process::
 pub fn keep_git_line_endings() {
     #[cfg(windows)]
     add_git_config("core.autocrlf", "false");
+}
+
+/// The git of the tests and the backend reads no user's `~/.gitconfig`: signing turned on there needs a key, and
+/// changes what the signing settings show. A `GIT_CONFIG_GLOBAL` given to the test run is kept.
+pub fn ignore_users_git_config() {
+    #[cfg(unix)]
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            if std::env::var_os("GIT_CONFIG_GLOBAL").is_none() {
+                // SAFETY: set once, before this process starts its first git.
+                unsafe { std::env::set_var("GIT_CONFIG_GLOBAL", "/dev/null") };
+            }
+        });
+    }
 }
 
 /// Adds `key = value` to the configuration of every git this process starts (`GIT_CONFIG_COUNT` and its pairs),

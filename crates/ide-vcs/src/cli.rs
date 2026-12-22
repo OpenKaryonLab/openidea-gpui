@@ -344,6 +344,11 @@ pub(crate) fn command(root: &Path) -> IdeResult<Command> {
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE");
+    // The unit tests read no user's `~/.gitconfig`: signing turned on there needs a key and shows in their results.
+    #[cfg(all(test, unix))]
+    if std::env::var_os("GIT_CONFIG_GLOBAL").is_none() {
+        cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
+    }
     for (k, v) in ASKPASS.read().unwrap_or_else(|e| e.into_inner()).iter() {
         cmd.env(k, v);
     }
