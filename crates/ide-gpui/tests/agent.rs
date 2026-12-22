@@ -585,7 +585,9 @@ fn a_model_the_agent_does_not_list_is_typed_in(cx: &mut TestAppContext) {
     let model = |a: &rig::AgentRig| a.read(|p, _| p.new_config.get("model").cloned()).unwrap_or_default();
     let kept =
         |p: &ide_gpui::agent::AgentPanel| p.display.custom_models.values().flatten().cloned().collect::<Vec<_>>();
-    click(a.cx(), "agent-config-model");
+    // An installed Claude Code can report its own settings meanwhile, which move the button and lengthen the list.
+    let open = |a: &mut AgentRig| a.click_until("agent-config-model", "the model picker", |p, _| p.picker.is_some());
+    open(&mut a);
     a.cx().simulate_input("relay/glm-6");
     click(a.cx(), "agent-model-use");
     assert_eq!(model(&a), "relay/glm-6");
@@ -593,12 +595,12 @@ fn a_model_the_agent_does_not_list_is_typed_in(cx: &mut TestAppContext) {
     a.wait("the setting", |p| kept(p) == ["relay/glm-6"]);
 
     // Enter uses the ID as typed when nothing matches, else the first match.
-    click(a.cx(), "agent-config-model");
+    open(&mut a);
     a.cx().simulate_input("other-model");
     a.cx().simulate_keystrokes("enter");
     assert_eq!(model(&a), "other-model");
     a.wait("both settings", |p| kept(p) == ["relay/glm-6", "other-model"]);
-    click(a.cx(), "agent-config-model");
+    open(&mut a);
     a.cx().simulate_input("GLM");
     assert!(rig::shown(a.cx(), "agent-config-value-relay/glm-6"));
     assert!(!rig::shown(a.cx(), "agent-config-value-other-model"));
@@ -606,12 +608,37 @@ fn a_model_the_agent_does_not_list_is_typed_in(cx: &mut TestAppContext) {
     assert_eq!(model(&a), "relay/glm-6");
 
     // The one in use stays; another can go.
-    click(a.cx(), "agent-config-model");
+    open(&mut a);
     assert!(!rig::shown(a.cx(), "agent-model-remove-relay/glm-6"));
-    click(a.cx(), "agent-model-remove-other-model");
+    a.cx().simulate_input("other");
+    a.click_until("agent-model-remove-other-model", "one model less", |p, _| kept(p) == ["relay/glm-6"]);
     a.wait("forgotten", |p| kept(p) == ["relay/glm-6"]);
     a.cx().simulate_keystrokes("escape");
     assert!(a.read(|p, _| p.picker.is_none()));
+}
+
+/// Display settings changed in quick succession are saved in that order, so the last choice stays.
+#[gpui_kit::test]
+fn quick_display_changes_keep_the_last_one(cx: &mut TestAppContext) {
+    use ide_core::settings::ThinkingDisplay;
+    let mut a = agent_rig(cx, &[("README.md", b"# demo\n")], false);
+    let backend = a.rig.ws.read_with(&a.rig.cx, |w, _| w.backend().clone());
+    let stored = || backend.host.global_settings.effective().agents.thinking;
+    let choices = [ThinkingDisplay::Auto, ThinkingDisplay::Expanded, ThinkingDisplay::Collapsed];
+    for last in [2, 0, 1] {
+        a.update(|p, _, cx| {
+            for n in 0..40 {
+                p.view_command(10 + (last + 1 + n % 2) % 3, cx);
+            }
+            p.view_command(10 + last, cx);
+        });
+        until(a.cx(), "the last choice", |_| stored() == choices[last]);
+        // An overtaken save would land about now.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        a.cx().run_until_parked();
+        assert_eq!(stored(), choices[last]);
+        a.wait("the last choice shown", |p| p.display.thinking == choices[last]);
+    }
 }
 
 /// A message handed to an agent that takes it only at its next step stays above the composer until then.
@@ -1374,6 +1401,7 @@ fn interrupted_tasks_are_reported_resumed_and_dismissed(cx: &mut TestAppContext)
         })
         .unwrap()
     });
+    common::dismiss_slow_sync(&ws, cx);
     let mut cx2 = VisualTestContext::from_window(handle, cx);
     let panel = ws.read_with(&cx2, |w, _| w.agent_panel());
     let overlay = ws.read_with(&cx2, |w, _| w.overlay().clone());
