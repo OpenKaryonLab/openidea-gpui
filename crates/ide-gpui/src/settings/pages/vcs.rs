@@ -131,6 +131,16 @@ pub(super) fn pages() -> Vec<PageSpec> {
                     .hint("Update of the branch menu pulls the current branch with it."),
                 Opt::text("vcs.git.protectedBranches", "Protected branches")
                     .hint("Branch name globs, separated by ; — force push to them is prohibited."),
+                Opt::toggle(
+                    "vcs.git.showBranchInProjectView",
+                    "Show the current branch beside repository roots in the Project view",
+                )
+                .hint("Only applies to projects with several Git repositories."),
+                Opt::toggle(
+                    "vcs.git.showSyncDetailsInProjectView",
+                    "Also show incoming/outgoing commits and local changes in the Project view",
+                )
+                .hint("Only applies to projects with several Git repositories and when the branch is shown."),
                 Opt::toggle("vcs.git.inlineBlame", "Show inline blame for the current line"),
                 Opt::toggle("vcs.git.stagingArea", "Enable staging area"),
                 Opt::toggle("vcs.restoreBranchContext", "Restore editor context on branch switch")

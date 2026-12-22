@@ -973,6 +973,11 @@ impl Workspace {
                         this.tree.update(cx, |t, cx| t.set_status(&changes, cx));
                         this.editors.update(cx, |a, cx| a.set_status(&changes, cx));
                     }
+                    let branches = &git.read(cx).root_branches;
+                    if *branches != this.tree.read(cx).root_branches {
+                        let branches = branches.clone();
+                        this.tree.update(cx, |t, cx| t.set_root_branches(branches, cx));
+                    }
                     cx.notify()
                 }
             }),

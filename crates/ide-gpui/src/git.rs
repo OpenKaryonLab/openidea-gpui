@@ -46,6 +46,7 @@ pub use revtree::RevisionBrowser;
 pub use share::{ShareDialog, ShareEvent, ShareForm, open_share};
 pub use shelf::ShelfPanel;
 pub use stash::StashPanel;
+pub use submodules::RootBranch;
 pub use sync::{Mode as SyncMode, SyncDialog};
 pub use worktrees::{
     NewWorktreeDialog, WorktreesView, default_location as worktree_location, open_new_worktree, worktree_problem,
@@ -210,6 +211,9 @@ pub struct Git {
     pub remotes: Vec<ide_vcs::Remote>,
     /// The repositories of the project, the primary first (submodules and nested repositories after it).
     pub roots: Vec<vcs::VcsRoot>,
+    /// The branch beside each repository root of the Project view.
+    pub root_branches: std::collections::HashMap<PathBuf, RootBranch>,
+    root_branches_run: u64,
     _events: Subscription,
     /// Created or deleted files waiting for their question or staging.
     pending: Vec<track::Request>,
@@ -229,6 +233,7 @@ impl Git {
             BackendEvent::Ide(IdeEvent::VcsChanged { .. }) | BackendEvent::Saved { result: Ok(()), .. } => {
                 this.refresh(cx)
             }
+            BackendEvent::Ide(IdeEvent::SettingsChanged { .. }) => this.load_root_branches(cx),
             // A status run rewrites `.git/index`, so a batch with nothing outside `.git` is left alone.
             BackendEvent::Ide(IdeEvent::FsChanged { created, modified, removed, ignore_rules })
                 if !ignore_rules.is_empty()
@@ -298,6 +303,8 @@ impl Git {
             last_deleted_tag: None,
             remotes: Vec::new(),
             roots: Vec::new(),
+            root_branches: Default::default(),
+            root_branches_run: 0,
             _events: events,
             pending: Vec::new(),
             wakers: Vec::new(),
@@ -326,6 +333,9 @@ impl Git {
         self.info = None;
         self.branches.clear();
         self.roots.clear();
+        self.users.clear();
+        self.root_branches.clear();
+        self.root_branches_run += 1;
         self.branches_version += 1;
         self.diff = None;
         self.shown = None;

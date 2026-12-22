@@ -31,7 +31,77 @@ pub fn by_repository(roots: &[PathBuf], files: &[PathBuf]) -> Vec<(PathBuf, Vec<
     groups
 }
 
+/// What the Project view shows beside a repository root.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RootBranch {
+    pub branch: String,
+    pub outgoing: u32,
+    pub incoming: u32,
+    /// Changed files of the repository, when the settings ask for the details.
+    pub changed: usize,
+}
+
 impl Git {
+    /// Reads the branches for the Project view: nothing with one Git repository or with the setting off.
+    pub(super) fn load_root_branches(&mut self, cx: &mut Context<Self>) {
+        let settings = self.backend.effective().vcs.git;
+        let git: Vec<(PathBuf, Option<String>)> = self
+            .roots
+            .iter()
+            .filter(|r| r.kind == ide_vcs::VcsKind::Git)
+            .map(|r| (r.root.0.clone(), r.head.clone()))
+            .collect();
+        self.root_branches_run += 1;
+        let run = self.root_branches_run;
+        if !settings.show_branch_in_project_view || git.len() < 2 {
+            return self.set_root_branches(Default::default(), cx);
+        }
+        let paths = self.root_paths();
+        let changes = self.changes.iter().map(|c| c.path.0.clone()).collect::<Vec<_>>();
+        let mut found: std::collections::HashMap<PathBuf, RootBranch> = git
+            .into_iter()
+            .filter_map(|(root, head)| Some((root, RootBranch { branch: head?, ..Default::default() })))
+            .collect();
+        if !settings.show_sync_details_in_project_view {
+            return self.set_root_branches(found, cx);
+        }
+        let ask: Vec<PathBuf> = found.keys().cloned().collect();
+        let task = self.backend.call(cx, move |host, w| async move {
+            let mut infos = Vec::new();
+            for root in ask {
+                if let Ok(info) = vcs::vcs_branch_info(&host, &w, Some(root.clone())).await {
+                    infos.push((root, info.outgoing.map_or(info.ahead, |o| o.count), info.behind));
+                }
+            }
+            Ok(infos)
+        });
+        cx.spawn(async move |this, cx| {
+            let infos = task.await.unwrap_or_default();
+            this.update(cx, |this, cx| {
+                // A later read, or the setting turned off meanwhile, has the last word.
+                if this.root_branches_run != run {
+                    return;
+                }
+                for (root, outgoing, incoming) in infos {
+                    if let Some(b) = found.get_mut(&root) {
+                        (b.outgoing, b.incoming) = (outgoing, incoming);
+                        b.changed = changes.iter().filter(|c| owner_of(&paths, c) == Some(&root)).count();
+                    }
+                }
+                this.set_root_branches(found, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn set_root_branches(&mut self, found: std::collections::HashMap<PathBuf, RootBranch>, cx: &mut Context<Self>) {
+        if self.root_branches != found {
+            self.root_branches = found;
+            cx.notify();
+        }
+    }
+
     /// Loads the repositories after a refresh, apart from it, so the status never waits for them.
     pub(super) fn load_roots(&mut self, cx: &mut Context<Self>) {
         let task = self.backend.call(cx, |host, w| async move { vcs::vcs_roots(&host, &w).await });
@@ -39,6 +109,7 @@ impl Git {
             if let Ok(roots) = task.await {
                 this.update(cx, |this, cx| {
                     this.roots = roots;
+                    this.load_root_branches(cx);
                     cx.notify();
                 })
                 .ok();
