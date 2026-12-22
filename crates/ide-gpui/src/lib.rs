@@ -88,6 +88,7 @@ pub mod issuelinks;
 pub mod j2k;
 pub mod javadebug;
 pub mod javadlg;
+pub mod javaintent;
 pub mod javanav;
 pub mod javarun;
 pub mod jsonrust;

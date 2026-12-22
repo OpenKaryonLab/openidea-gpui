@@ -8,6 +8,8 @@ mod folding;
 mod grammars;
 mod highlight;
 mod inheritance;
+mod java_recursion;
+mod java_strings;
 mod java_to_kotlin;
 mod kotlin_actual;
 mod kotlin_refactor;
@@ -43,6 +45,8 @@ use grammars::{SPECS, Spec};
 pub use highlight::{SyntaxHighlightKind, SyntaxHighlights};
 use ide_core::{LanguageId, OutlineItem, Pos, Range};
 pub use inheritance::ClassBases;
+pub use java_recursion::JavaRecursion;
+pub use java_strings::JavaString;
 pub use java_to_kotlin::JavaToKotlin;
 pub use kotlin_actual::{ActualStub, DeclShape};
 pub use kotlin_refactor::{

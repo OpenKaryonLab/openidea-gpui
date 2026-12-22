@@ -49,6 +49,8 @@ pub enum MarkKind {
         at: Pos,
         title: String,
     },
+    /// The line calls the method it is in.
+    Recursive,
 }
 
 #[derive(Clone, Debug)]
@@ -68,6 +70,7 @@ pub struct Marks {
     /// Kotlin Multiplatform `expect` / `actual` pairs: a down arrow to the actuals, an up arrow to the expect.
     paired: RefCell<Vec<Mark>>,
     stubs: RefCell<Vec<Mark>>,
+    recursive: RefCell<Vec<Mark>>,
     /// Where the stub markers' counterpart was looked for: a change there refreshes them.
     stub_candidates: RefCell<Vec<PathBuf>>,
     /// The answer of `most_per_row`; cleared whenever a list changes.
@@ -117,13 +120,14 @@ impl Marks {
         Self::in_rows(&self.overrides, &rows, &mut f);
         Self::in_rows(&self.paired, &rows, &mut f);
         Self::in_rows(&self.stubs, &rows, &mut f);
+        Self::in_rows(&self.recursive, &rows, &mut f);
     }
 
     /// The most icons any row holds.
     pub fn most_per_row(&self) -> usize {
         self.most.get().unwrap_or_else(|| {
             let mut rows = std::collections::BTreeMap::<usize, usize>::new();
-            for list in [&self.run, &self.implemented, &self.overrides, &self.paired, &self.stubs] {
+            for list in [&self.run, &self.implemented, &self.overrides, &self.paired, &self.stubs, &self.recursive] {
                 for m in list.borrow().iter() {
                     *rows.entry(m.row as usize).or_default() += 1;
                 }
@@ -143,7 +147,7 @@ impl Marks {
 
     fn shift(&self, e: RowEdit) {
         self.most.take();
-        for list in [&self.run, &self.implemented, &self.overrides, &self.paired, &self.stubs] {
+        for list in [&self.run, &self.implemented, &self.overrides, &self.paired, &self.stubs, &self.recursive] {
             list.borrow_mut().retain_mut(|m| {
                 let (row, kept) = outline::map_row(m.row, e);
                 m.row = row;
@@ -192,7 +196,7 @@ pub struct Decor {
     pub outline: Outline,
     pub indent: (u8, bool),
     pub sticky_rows: usize,
-    tasks: [Option<Task<()>>; 8],
+    tasks: [Option<Task<()>>; 9],
 }
 
 #[derive(Clone, Copy)]
@@ -205,6 +209,7 @@ enum Slot {
     Overrides,
     Paired,
     Stubs,
+    Recursive,
 }
 
 impl Decor {
@@ -563,6 +568,7 @@ fn outline_later(view: &mut DocView, delay: Duration, cx: &mut Context<DocView>)
             v.decor.indent = outline::detect_indent(&head);
             implemented_later(v, cx);
             overrides_later(v, cx);
+            recursive_later(v, cx);
             stubs_later(v, Duration::ZERO, cx);
             cx.notify();
         },
@@ -782,6 +788,55 @@ fn overrides_later(view: &mut DocView, cx: &mut Context<DocView>) {
         },
     );
     view.decor.put(Slot::Overrides, task);
+}
+
+/// The calls of a Java file that reach the method they are in, one icon a line.
+fn recursive_later(view: &mut DocView, cx: &mut Context<DocView>) {
+    if view.path.extension().is_none_or(|e| e != "java") {
+        return;
+    }
+    let task = fetch(
+        cx,
+        IMPLEMENTED_AFTER,
+        true,
+        |v, cx| (v.path.clone(), v.state.read(cx).text().to_string()),
+        |host, w, doc, (path, text)| async move {
+            let syntax = host.syntax();
+            let mut calls = ide_host::ops::blocking(move || {
+                Ok(syntax.java_recursive_calls(&ide_core::LanguageId::new("java"), &text))
+            })
+            .await?;
+            calls.truncate(100);
+            if calls.is_empty() {
+                return Ok(Vec::new());
+            }
+            let asked = calls.iter().map(|c| c.call).chain(calls.iter().filter_map(|c| c.qualifier.map(|q| q.0)));
+            let kind = ide_lsp::types::GotoKind::Definition;
+            let found =
+                ide_host::ops::lsp::lsp_gotos(&host, &w, ide_core::RequestId::next(), doc, kind, asked.collect())
+                    .await?;
+            let reaches = |answer: Option<&Vec<ide_core::Location>>, at: Pos| {
+                answer.is_some_and(|l| l.iter().any(|l| l.range.start == at && *l.path == *path))
+            };
+            let mut qualifiers = found.iter().skip(calls.len());
+            let mut rows: Vec<u32> = Vec::new();
+            for (call, answer) in calls.iter().zip(&found) {
+                let class = call.qualifier.is_none_or(|(_, class)| reaches(qualifiers.next(), class));
+                if class && reaches(Some(answer), call.method) {
+                    rows.push(call.call.line);
+                }
+            }
+            rows.dedup();
+            Ok(rows)
+        },
+        |v, rows, cx| {
+            let marks = rows.unwrap_or_default().into_iter().map(|row| Mark { row, kind: MarkKind::Recursive });
+            *v.decor.marks.recursive.borrow_mut() = marks.collect();
+            v.decor.marks.most.take();
+            v.state.update(cx, |_, cx| cx.notify());
+        },
+    );
+    view.decor.put(Slot::Recursive, task);
 }
 
 /// Python stub markers (web `pythonStubs.ts`): the declarations of a module that its stub declares too, and
@@ -1178,6 +1233,7 @@ pub fn icon_click(view: &mut DocView, row: usize, slot: usize, cx: &mut Context<
             view.decor.run_menu = Some((mark.row, target));
             cx.notify();
         }
+        MarkKind::Recursive => {}
         MarkKind::Stub { path, at, .. } => view.intel.clone().update(cx, |i, cx| i.open(path, Some(at), cx)),
         MarkKind::Implemented(places) | MarkKind::Overrides(places) => {
             let items: Vec<(String, PathBuf, Pos)> =
