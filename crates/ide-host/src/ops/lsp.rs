@@ -2732,12 +2732,21 @@ pub async fn lsp_type_hierarchy(
 ) -> IdeResult<Vec<HierarchyItem>> {
     let lsp = host.project(window)?.lsp.clone();
     let cancel = host.begin_request(request);
-    let served = lsp.type_hierarchy(doc, pos, direction, cancel).await;
+    let work = async {
+        let served = lsp.type_hierarchy(doc, pos, direction, cancel.clone()).await;
+        if matches!(&served, Ok(items) if !items.is_empty()) || !super::ts_types::applies(&doc_path(host, window, doc)?)
+        {
+            return served;
+        }
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(IdeError::cancelled()),
+            found = super::ts_types::related(host, window, doc, pos, direction) => found,
+        }
+    };
+    let found = work.await;
     host.end_request(request);
-    if matches!(&served, Ok(items) if !items.is_empty()) || !super::ts_types::applies(&doc_path(host, window, doc)?) {
-        return served;
-    }
-    super::ts_types::related(host, window, doc, pos, direction).await
+    found
 }
 
 fn doc_path(host: &Host, window: &str, doc: DocId) -> IdeResult<std::path::PathBuf> {
