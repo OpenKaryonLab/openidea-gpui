@@ -64,6 +64,42 @@ pub struct ProjectRoots {
     pub detected: Vec<SourceFolder>,
 }
 
+/// Mark Directory as / Mark File as: `rel` takes `role`, or loses its mark with `None`. A mark that
+/// detection already gives is not stored, and unmarking a detected root is remembered.
+pub fn mark(
+    ps: &ProjectStructureSettings,
+    rel: &str,
+    role: Option<RootKind>,
+    detected: &[SourceFolder],
+) -> ProjectStructureSettings {
+    let rel = normalize(rel);
+    let mut next = ps.clone();
+    for list in [
+        &mut next.source_roots,
+        &mut next.test_roots,
+        &mut next.resource_roots,
+        &mut next.test_resource_roots,
+        &mut next.excluded,
+        &mut next.unmarked,
+    ] {
+        list.retain(|p| normalize(p) != rel);
+    }
+    let auto = detected.iter().find(|d| d.path == rel).map(|d| d.kind);
+    let list = match role {
+        None if auto.is_some() => &mut next.unmarked,
+        None => return next,
+        Some(kind) if Some(kind) == auto => return next,
+        Some(RootKind::Source) => &mut next.source_roots,
+        Some(RootKind::Test) => &mut next.test_roots,
+        Some(RootKind::Resources) => &mut next.resource_roots,
+        Some(RootKind::TestResources) => &mut next.test_resource_roots,
+        Some(RootKind::Excluded) => &mut next.excluded,
+    };
+    list.push(rel);
+    list.sort();
+    next
+}
+
 /// `/`-separated, no leading `./` or `/`, no trailing `/` (mirrors the UI's `normalizeFolder`).
 pub fn normalize(path: &str) -> String {
     let mut p = path.trim().replace('\\', "/");
@@ -154,6 +190,22 @@ pub fn is_test_file_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mark_replaces_the_previous_one_and_a_detected_root_stays_unmarked() {
+        let detected =
+            [SourceFolder { path: "target".into(), kind: RootKind::Excluded, detected_from: Some("pom.xml".into()) }];
+        let ps = ProjectStructureSettings { source_roots: vec!["gen/".into()], ..Default::default() };
+        let ps = mark(&ps, "gen", Some(RootKind::Excluded), &detected);
+        assert_eq!((ps.source_roots.len(), ps.excluded.as_slice()), (0, ["gen".to_owned()].as_slice()));
+        let ps = mark(&ps, "gen", None, &detected);
+        assert!(ps.excluded.is_empty() && ps.unmarked.is_empty());
+        // Cancel Exclusion of a detected folder is remembered; excluding it again needs no mark.
+        let ps = mark(&ps, "target", None, &detected);
+        assert_eq!(ps.unmarked, ["target"]);
+        let ps = mark(&ps, "target", Some(RootKind::Excluded), &detected);
+        assert!(ps.unmarked.is_empty() && ps.excluded.is_empty());
+    }
 
     fn d(path: &str, kind: RootKind) -> SourceFolder {
         SourceFolder { path: path.into(), kind, detected_from: Some("pom.xml".into()) }

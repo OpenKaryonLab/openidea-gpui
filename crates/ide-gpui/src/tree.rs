@@ -15,7 +15,7 @@ use ide_host::ops;
 use ide_vcs::{ChangeKind, FileStatus};
 use ide_vfs::{EntryKind, FileEntry};
 use ide_workspace::LibraryRoots;
-use ide_workspace::roots::SourceFolder;
+use ide_workspace::roots::{RootKind, SourceFolder};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -116,6 +116,9 @@ pub mod cmd {
     pub const CONVERT_PY_PACKAGE: usize = 60;
     pub const CONVERT_PY_MODULE: usize = 61;
     pub const SYNC_REQUIREMENTS: usize = 63;
+    /// `MARK + i`: the `i`-th entry of [`super::ROLES`].
+    pub const MARK: usize = 64;
+    pub const UNMARK: usize = 69;
     pub const LOCAL_HISTORY: usize = 38;
     pub const PUT_LABEL: usize = 39;
     pub const NEW_PACKAGE: usize = 100;
@@ -125,6 +128,15 @@ pub mod cmd {
     pub const NEW_TEMPLATE: usize = 1000;
     pub const KINDS: usize = 16;
 }
+
+/// The roles of Mark Directory as, with the label that takes each away.
+const ROLES: [(RootKind, &str, &str); 5] = [
+    (RootKind::Source, "Sources Root", "Unmark as Sources Root"),
+    (RootKind::Test, "Test Sources Root", "Unmark as Test Sources Root"),
+    (RootKind::Resources, "Resources Root", "Unmark as Resources Root"),
+    (RootKind::TestResources, "Test Resources Root", "Unmark as Test Resources Root"),
+    (RootKind::Excluded, "Excluded", "Cancel Exclusion"),
+];
 
 /// The toggles of the options menu, kept in the UI state file under `tree`.
 #[derive(Serialize, Deserialize)]
@@ -384,7 +396,6 @@ fn generated_kind(rel: &str, roots: &[SourceFolder]) -> Option<icons::FolderKind
 /// The icon kind of a project folder from the effective roots: a marked root, a folder inside an
 /// excluded one, a folder holding a build file (module, Maven root), else plain.
 pub fn folder_kind(rel: &str, roots: &[SourceFolder], excluded: bool) -> icons::FolderKind {
-    use ide_workspace::roots::RootKind;
     let inside =
         |root: &str| root.is_empty() || rel == root || rel.strip_prefix(root).is_some_and(|r| r.starts_with('/'));
     if let Some(exact) = roots.iter().find(|r| r.path == rel && !r.path.is_empty()) {
@@ -424,7 +435,6 @@ fn within(rel: &str, dir: &str) -> bool {
 /// `Jvm` inside a Java or Kotlin source or test root, `Python` inside a Python module: which package kind New offers
 /// for the folder `rel` (project-tree/packages.ts `packageKindAt`).
 pub fn package_kind(rel: &str, roots: &[SourceFolder]) -> Option<PackageKind> {
-    use ide_workspace::roots::RootKind;
     let root = roots.iter().filter(|r| within(rel, &r.path)).max_by_key(|r| r.path.len());
     if root.is_some_and(|r| r.kind == RootKind::Excluded) {
         return None;
@@ -646,6 +656,14 @@ impl Tree {
             if matches!(event, BackendEvent::Ide(IdeEvent::ProjectRootsChanged { .. })) {
                 this.load_roots(cx);
                 this.load_extras(cx);
+                // Which entries are excluded comes with the listings.
+                let shown: Vec<PathBuf> = this
+                    .children
+                    .keys()
+                    .filter(|d| this.root.as_ref().is_some_and(|r| d.starts_with(r)))
+                    .cloned()
+                    .collect();
+                this.load_all(shown, window, cx);
             }
             if let BackendEvent::Ide(IdeEvent::FsChanged { created, modified, removed, .. }) = event {
                 // `go work use` and `go mod tidy`: the module folders and libraries are read again.
@@ -2197,6 +2215,89 @@ impl Tree {
 }
 
 impl Tree {
+    /// "Mark Directory as" for folders of the project, "Mark File as" for files, which can only be
+    /// excluded; `None` for a mixed selection, the project folder and files of an excluded folder.
+    fn mark_menu(&self, sel: &[PathBuf]) -> Option<MenuRow> {
+        let root = self.root.as_ref()?;
+        let rels: Vec<String> = sel
+            .iter()
+            .map(|p| p.strip_prefix(root).ok().map(|_| self.relative(p)).filter(|rel| !rel.is_empty()))
+            .collect::<Option<_>>()?;
+        let dirs = sel.iter().filter(|p| self.rows.iter().any(|r| r.path == **p && r.dir)).count();
+        if rels.is_empty() || (dirs != 0 && dirs != sel.len()) {
+            return None;
+        }
+        let marked = |rel: &str| self.roots.iter().find(|r| r.path == rel);
+        let current: Vec<Option<RootKind>> = rels.iter().map(|rel| marked(rel).map(|r| r.kind)).collect();
+        if dirs == 0 {
+            let inside_excluded = |rel: &String| {
+                let parents = self.roots.iter().filter(|r| r.path != *rel && within(rel, &r.path));
+                parents.max_by_key(|r| r.path.len()).is_some_and(|r| r.kind == RootKind::Excluded)
+            };
+            if rels.iter().any(inside_excluded) {
+                return None;
+            }
+            let row = if current.iter().all(|c| *c == Some(RootKind::Excluded)) {
+                MenuRow::item(cmd::UNMARK, "Cancel Exclusion")
+            } else {
+                MenuRow::item(cmd::MARK + ROLES.len() - 1, "Excluded")
+            };
+            return Some(MenuRow::Sub { label: "Mark File as".into(), rows: vec![row] });
+        }
+        let mut rows: Vec<MenuRow> = ROLES
+            .iter()
+            .enumerate()
+            .filter(|(_, (kind, ..))| !current.contains(&Some(*kind)))
+            .map(|(i, (_, label, _))| MenuRow::item(cmd::MARK + i, *label))
+            .collect();
+        let shared = current[0].filter(|kind| current.iter().all(|c| *c == Some(*kind)));
+        if let Some((kind, _, unmark)) = ROLES.iter().find(|(kind, ..)| Some(*kind) == shared) {
+            // Which build file excluded the folder: what Cancel Exclusion overrides.
+            let from = marked(&rels[0]).and_then(|r| r.detected_from.as_deref());
+            let same = rels.iter().all(|rel| marked(rel).and_then(|r| r.detected_from.as_deref()) == from);
+            if let Some(from) = from.filter(|_| same && *kind == RootKind::Excluded) {
+                rows.push(MenuRow::Sep);
+                rows.push(MenuRow::data(0, crate::locale::message("Excluded by {file}", "file", from)).when(false));
+            }
+            rows.push(MenuRow::item(cmd::UNMARK, *unmark));
+        }
+        Some(MenuRow::Sub { label: "Mark Directory as".into(), rows })
+    }
+
+    /// Stores the role of the folders or files in the project's Project Structure settings.
+    fn mark_as(&mut self, role: Option<RootKind>, paths: &[PathBuf], cx: &mut Context<Self>) {
+        let rels: Vec<String> = paths.iter().map(|p| self.relative(p)).filter(|rel| !rel.is_empty()).collect();
+        let task = self.backend.call(cx, move |host, w| async move {
+            let project = host.project(&w)?;
+            let detected = project.roots().detected;
+            let before = project.settings.effective().project_structure.clone();
+            let after =
+                rels.iter().fold(before.clone(), |ps, rel| ide_workspace::roots::mark(&ps, rel, role, &detected));
+            for (key, old, new) in [
+                ("sourceRoots", before.source_roots, after.source_roots),
+                ("testRoots", before.test_roots, after.test_roots),
+                ("resourceRoots", before.resource_roots, after.resource_roots),
+                ("testResourceRoots", before.test_resource_roots, after.test_resource_roots),
+                ("excluded", before.excluded, after.excluded),
+                ("unmarked", before.unmarked, after.unmarked),
+            ] {
+                if old != new {
+                    let value = serde_json::json!(new).to_string();
+                    let scope = ide_workspace::SettingsScope::Project;
+                    ops::project::settings_set(&host, &w, scope, format!("projectStructure.{key}"), value)?;
+                }
+            }
+            Ok(())
+        });
+        let overlay = self.overlay.clone();
+        cx.spawn(async move |_, cx| {
+            if let Err(e) = task.await {
+                overlay.update(cx, |o, cx| o.notify(Level::Error, e.message, cx));
+            }
+        })
+        .detach();
+    }
+
     fn item_rows(&self, cx: &App) -> Vec<MenuRow> {
         use cmd::*;
         let sel = self.selection();
@@ -2308,6 +2409,9 @@ impl Tree {
             }
             .when(single),
         ];
+        if let Some(mark) = self.mark_menu(&sel) {
+            rows.extend([MenuRow::Sep, mark]);
+        }
         let go_ops = sel.first().filter(|_| file).map_or(&[][..], |p| crate::golang::ModOp::for_file(p));
         let go_work_add = single && !file && self.go_work_candidate(sel.first());
         if !go_ops.is_empty() || go_work_add {
@@ -2695,6 +2799,8 @@ impl Tree {
                 }
             }
             BOOKMARK => self.toggle_bookmark(cx),
+            UNMARK => self.mark_as(None, &paths, cx),
+            id if (MARK..MARK + ROLES.len()).contains(&id) => self.mark_as(Some(ROLES[id - MARK].0), &paths, cx),
             MOVE | COPY_TO => self.ask_destination(command == MOVE, window, cx),
             AUTOSCROLL => {
                 let on = !self.autoscroll;
