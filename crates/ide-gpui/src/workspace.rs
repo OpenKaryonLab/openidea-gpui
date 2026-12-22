@@ -3018,7 +3018,13 @@ impl Workspace {
     pub fn find_in_files(&mut self, replacing: bool, window: &mut Window, cx: &mut Context<Self>) {
         let active = self.active_editor(cx).map(|v| v.read(cx).path.clone());
         let open: Vec<PathBuf> = self.editors.read(cx).tabs().iter().map(|v| v.read(cx).path.clone()).collect();
-        self.find_popup.update(cx, |p, cx| p.show(replacing, active, open, window, cx));
+        let excluded = self.tree.read(cx).excluded_folder(window, cx);
+        self.find_popup.update(cx, |p, cx| {
+            p.show(replacing, active, open, window, cx);
+            if let Some(dir) = excluded {
+                p.panel().clone().update(cx, |panel, cx| panel.search_in(&dir, window, cx));
+            }
+        });
     }
 
     pub fn search_everywhere(&mut self, tab: crate::everywhere::Tab, window: &mut Window, cx: &mut Context<Self>) {

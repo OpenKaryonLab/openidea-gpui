@@ -1089,6 +1089,17 @@ fn mark_as_excluded_leaves_files_and_folders_out_and_cancel_exclusion_brings_the
     rig.until("the settings folder", |r| r.visible().iter().any(|n| n == ".openidea"));
     assert!(pick_mark(&mut rig, "sub", EXCLUDED));
     rig.until("the excluded folder", |r| has(r, "/sub"));
+    // Find in Files from the excluded folder searches it; elsewhere it stays out.
+    rig.focus_tree();
+    let tree = rig.tree();
+    rig.until("the tree has the new roots", |r| {
+        r.cx.update(|window, cx| tree.read(cx).excluded_folder(window, cx).is_some())
+    });
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.find_in_files(false, window, cx)));
+    let popup = rig.ws.read_with(&rig.cx, |w, _| w.find_popup().clone());
+    let asked = popup.read_with(&rig.cx, |p, cx| p.panel().read(cx).directory_input().read(cx).value().to_string());
+    assert_eq!(asked, rig.project.join("sub").display().to_string());
+    rig.cx.update(|window, cx| popup.update(cx, |p, cx| p.close(window, cx)));
     // The row offers Cancel Exclusion once the tree has read the new roots.
     rig.until("Cancel Exclusion", |r| pick_mark(r, "sub", UNMARK));
     rig.until("the folder is back", |r| !has(r, "/sub"));

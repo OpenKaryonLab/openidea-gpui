@@ -433,6 +433,13 @@ impl SearchPanel {
         cx.notify();
     }
 
+    /// Searches the folder `dir` only.
+    pub fn search_in(&mut self, dir: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_scope(Scope::Directory, Named::Project, cx);
+        let dir = dir.to_string_lossy().into_owned();
+        self.directory.update(cx, |i, cx| i.set_value(dir, window, cx));
+    }
+
     pub fn directory_input(&self) -> &Entity<InputState> {
         &self.directory
     }

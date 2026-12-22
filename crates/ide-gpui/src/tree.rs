@@ -860,6 +860,18 @@ impl Tree {
         cx.notify();
     }
 
+    /// The selected folder when the tree has the keyboard and the folder is excluded: a search of the whole
+    /// project would leave it out.
+    pub fn excluded_folder(&self, window: &Window, cx: &App) -> Option<PathBuf> {
+        let [path] = self.selection().try_into().ok()?;
+        if !self.focus.contains_focused(window, cx) || !self.rows.iter().any(|r| r.path == path && r.dir) {
+            return None;
+        }
+        let rel = path.strip_prefix(self.root.as_ref()?).ok().map(|_| self.relative(&path))?;
+        let holders = self.roots.iter().filter(|r| within(&rel, &r.path));
+        holders.max_by_key(|r| r.path.len()).is_some_and(|r| r.kind == RootKind::Excluded).then_some(path)
+    }
+
     /// The archives under External Libraries, as the folders their entries are listed in.
     pub fn library_archives(&self) -> Vec<PathBuf> {
         let archives = self.libs.iter().flatten().filter(|(_, dir)| !dir);
