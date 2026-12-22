@@ -5,7 +5,7 @@
 use ide_profiler::{ProfileMode, ProfilePrepared, collect, prepare};
 use ide_run::RunConfig;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 fn gradle() -> Option<PathBuf> {
     std::env::var_os("JAVA_HOME")?;
@@ -93,9 +93,14 @@ fn each_java_exec_task_records_and_the_profile_merges_them() {
         {
             std::fs::remove_file(f.path()).unwrap();
         }
-        let run = Command::new(&launch.command).args(&launch.args).current_dir(&root).output().unwrap();
-        let text = format!("{}{}", String::from_utf8_lossy(&run.stdout), String::from_utf8_lossy(&run.stderr));
-        assert!(run.status.success(), "{text}");
+        // Into a file: on Windows the Gradle daemon, which stays, would hold a pipe open and `output` with it.
+        let log = dir.path().join("gradle.log");
+        let sink = std::fs::File::create(&log).unwrap();
+        let mut run = Command::new(&launch.command);
+        run.args(&launch.args).current_dir(&root).stdin(Stdio::null());
+        let status = run.stdout(sink.try_clone().unwrap()).stderr(sink).status().unwrap();
+        let text = String::from_utf8_lossy(&std::fs::read(&log).unwrap()).into_owned();
+        assert!(status.success(), "{text}");
         let cache =
             if attempt == "stores" { "Configuration cache entry stored" } else { "Reusing configuration cache" };
         assert!(text.contains(cache), "the build {attempt} the configuration cache:\n{text}");
