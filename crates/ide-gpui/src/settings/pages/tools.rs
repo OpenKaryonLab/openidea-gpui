@@ -119,6 +119,8 @@ pub(super) fn pages(cx: &App) -> Vec<PageSpec> {
                     .hint("Switching keeps the Git repository and WebDAV account."),
                 Opt::text("settingsSync.repository", "Repository URL")
                     .hint("A Git repository the settings are pushed to and pulled from; empty turns sync off. No login or token in the URL: git's credential helper or SSH keys sign in."),
+                Opt::text("settingsSync.repositoryFolder", "Repository folder")
+                    .hint("The folder of the repository the settings are kept in, such as openidea; empty for its root, and for a Gist, which has no folders. Files outside the folder stay as they are."),
                 Opt::text("settingsSync.webdavUrl", "WebDAV URL")
                     .hint("HTTPS file URL or folder ending in /. Apply before checking the connection."),
                 Opt::text("settingsSync.webdavLogin", "WebDAV login"),

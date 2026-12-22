@@ -723,6 +723,8 @@ pub struct SettingsSyncSettings {
     /// Clone URL (a secret GitHub Gist's works too, though anyone with its link can read it);
     /// empty = sync off.
     pub repository: String,
+    /// Folder of the Git repository the settings files live in; empty = its root.
+    pub repository_folder: String,
     /// Git and WebDAV keep separate destinations. The password lives in the OS credential store.
     pub use_webdav: bool,
     pub webdav_url: String,
@@ -748,6 +750,7 @@ impl Default for SettingsSyncSettings {
     fn default() -> Self {
         Self {
             repository: String::new(),
+            repository_folder: String::new(),
             use_webdav: false,
             webdav_url: String::new(),
             webdav_login: String::new(),
