@@ -461,8 +461,8 @@ impl Documents {
     /// model contributed.
     pub fn set_settings_defaults(&self, defaults: FileDefaults) {
         let mut current = self.defaults.write();
-        let pom_encodings = std::mem::take(&mut current.pom_encodings);
-        *current = FileDefaults { pom_encodings, ..defaults };
+        let pom_encodings = std::mem::take(&mut Arc::make_mut(&mut current).pom_encodings);
+        *current = Arc::new(FileDefaults { pom_encodings, ..defaults });
     }
 
     /// Source encodings of the Maven modules (see [`FileDefaults::pom_encodings`]), from the build model.
@@ -471,6 +471,7 @@ impl Documents {
     pub fn set_pom_encodings(&self, encodings: Vec<(PathBuf, String)>) {
         let changed: Vec<PathBuf> = {
             let mut defaults = self.defaults.write();
+            let defaults = Arc::make_mut(&mut defaults);
             let mut changed: Vec<PathBuf> = defaults
                 .pom_encodings
                 .iter()
