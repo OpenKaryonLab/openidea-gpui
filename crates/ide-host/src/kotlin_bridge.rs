@@ -229,6 +229,8 @@ impl KotlinBridge {
                 continue;
             }
             if poms.is_empty() {
+                self.clear_diagnostics(&mut diagnostics);
+                last_failure.clear();
                 let gradle = gradle_libraries(&self.root, &model);
                 if !gradle.is_empty() || (gradle_published && !model.gradle.is_empty()) {
                     match self.replace(&gradle, &cancel).await {

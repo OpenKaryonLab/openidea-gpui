@@ -219,6 +219,10 @@ impl Host {
             }
             return Ok(current);
         }
+        // Creating a workspace in this folder waits for its open, and the other way round.
+        let opening_root = (!crate::mcp::BackgroundProjects::is_key(window))
+            .then(|| self.opening(&format!("root:{}", root.display())));
+        let _opening_root = opening_root.as_ref().map(|lock| lock.lock());
         // A window takes the root over from the MCP server's background project, whose
         // shutdown the wait below sits out; none opens until this open is over.
         let _claim = (!crate::mcp::BackgroundProjects::is_key(window)).then(|| self.mcp_background.claim(self, &root));

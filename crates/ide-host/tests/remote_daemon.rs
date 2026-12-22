@@ -1178,6 +1178,6 @@ async fn daemon_log_rotates_while_the_daemon_stays_up() {
     until("daemon log rotation", || backup.exists()).await;
 
     assert!(std::fs::metadata(&backup).is_ok_and(|meta| meta.len() >= LIMIT as u64));
-    invoke(&peer, "host_instance", json!({})).await.unwrap();
+    invoke(&peer, "remote_idle_timeout_minutes", json!({})).await.unwrap();
     shutdown(&peer).await;
 }

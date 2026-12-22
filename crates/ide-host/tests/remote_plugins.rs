@@ -1139,14 +1139,14 @@ async fn remote_sync_recovers_pending_uninstall_without_desktop_secret_access() 
     let desktop =
         PluginHost::new(tmp.path().join("desktop/plugins"), Arc::new(|_: Option<&str>, _| {}), Limits::default())
             .unwrap();
-    let id = "test.ai-completion";
-    desktop.install_from_dir(&fixture("ai-completion"), &Consent::all()).unwrap();
+    let id = "openidea.ai-completion";
+    desktop.install_from_dir(&official("ai-completion"), &Consent::all()).unwrap();
     desktop.set_secret(id, "api-key", Some("keep")).unwrap();
 
     let data = tmp.path().join("data");
     let root = data.join("remote-plugins");
     let old = root.join(id).join("0.1.0");
-    let marker = root.join(".uninstall/test.ai-completion.json");
+    let marker = root.join(".uninstall/openidea.ai-completion.json");
     std::fs::create_dir_all(&old).unwrap();
     std::fs::write(old.join(".awaiting-start"), "").unwrap();
     std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
