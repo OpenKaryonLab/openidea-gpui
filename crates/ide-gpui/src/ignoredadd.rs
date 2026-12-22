@@ -30,7 +30,7 @@ impl Workspace {
     pub(crate) fn offer_unstage_ignored(&mut self, ignore_file: PathBuf, cx: &mut Context<Self>) {
         let path = ignore_file.clone();
         let task = self
-            .backend
+            .backend()
             .call_trusted(cx, move |host, w| async move { vcs::vcs_ignored_additions(&host, &w, path).await });
         cx.spawn(async move |this, cx| {
             // No repository, another version control system or Restricted Mode: nothing to offer.
