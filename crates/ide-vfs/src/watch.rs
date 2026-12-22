@@ -183,7 +183,7 @@ impl Watcher {
     /// look for `.git` and re-read every `.gitignore` up to the repository root each time.
     pub fn read_dir(&self, dir: &Path, excludes: &[String]) -> IdeResult<Vec<crate::FileEntry>> {
         let shared = dir.starts_with(&self.root).then_some(&*self.rules);
-        crate::read_dir_with(dir, excludes, shared)
+        crate::read_dir_with(dir, excludes, shared, None)
     }
 
     /// Number of OS-level watches (1 in recursive and flat mode).
