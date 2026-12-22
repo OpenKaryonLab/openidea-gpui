@@ -50,11 +50,10 @@ pub fn agent_rig(cx: &mut TestAppContext, files: &[(&str, &[u8])], git: bool) ->
     rig.trust();
     let log = rig.dir.path().join("fake_acp.log");
     let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
-    backend
-        .host
-        .project(&backend.window)
-        .unwrap()
-        .agents
+    let agents = backend.host.project(&backend.window).unwrap().agents.clone();
+    // An installed Claude Code would be asked for its settings, and they move the composer's buttons when they come.
+    agents.set_builtin_command("claude", Some("/nonexistent/claude".into())).unwrap();
+    agents
         .save_custom_agent(CustomAgentInput {
             id: "scripted".into(),
             base: None,
