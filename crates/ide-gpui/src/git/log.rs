@@ -1870,11 +1870,7 @@ impl LogPanel {
                 Some(ctxpop::menu("git-filter-menu", *at, &rows, pick, close, cx).into_any_element())
             }
             Menu::Branch(branch, at) => {
-                let current = self.git.read(cx).branch_name().map(str::to_owned);
-                let rows = {
-                    let favorite = self.git.read(cx).is_favorite(branch);
-                    super::branch_menu_rows(branch, current.as_deref(), favorite)
-                };
+                let rows = self.git.read(cx).branch_rows(branch, cx);
                 let branch = branch.as_ref().clone();
                 let pick = move |id| -> ctxpop::Pick {
                     let (me, branch) = (me.clone(), branch.clone());

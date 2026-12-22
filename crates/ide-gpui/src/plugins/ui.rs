@@ -21,6 +21,8 @@ pub struct RunCommand {
     pub arg: Option<String>,
     pub paths: Vec<PathBuf>,
 }
+    /// The repositories and the branch a Git menu is about.
+    pub git: Option<ide_plugin::GitActionContext>,
 
 /// The UI contributions of the live plugins, their names, and what each window's editor is.
 #[derive(Default)]
@@ -121,7 +123,7 @@ pub struct MenuEntry {
 
 impl MenuEntry {
     pub fn action(&self, arg: Option<String>, paths: &[PathBuf]) -> RunCommand {
-        RunCommand { plugin: self.plugin.clone(), command: self.command.clone(), arg, paths: paths.to_vec() }
+        RunCommand { plugin: self.plugin.clone(), command: self.command.clone(), arg, paths: paths.to_vec(), git: None }
     }
 }
 
@@ -166,6 +168,66 @@ fn entries(menu: &str, view: Option<(&str, &str)>, base: &Facts, about: &[Facts]
 }
 
 /// The rows of `entries`, numbered from `first`: those of one plugin that name the same submenu are collected under it,
+/// The plugins' entries of the branches popup, or of the menu of a branch.
+pub fn git_menu(branch: bool, backend: &Backend, cx: &App) -> Vec<MenuEntry> {
+    let slot = if branch { "git.branch.context" } else { "git.branches.popup" };
+    let about = Facts::from([("vcsKind".into(), json!("git")), ("vcsAnyGit".into(), json!(true))]);
+    menu(slot, &facts(backend, cx), &[about], cx)
+}
+
+/// The buttons plugins add to the toolbar `menu`; `about` and `arg` say what a click is about.
+pub fn toolbar(slot: &str, about: &Facts, arg: Option<String>, backend: &Backend, cx: &mut App) -> Vec<AnyElement> {
+    if !declares("menus", cx) {
+        return Vec::new();
+    }
+    let list = menu(slot, &facts(backend, cx), std::slice::from_ref(about), cx);
+    let host = backend.plugins();
+    list.into_iter()
+        .map(|e| {
+            let asset = |_| format!("commandIcon/{}", e.command);
+            let icon = e.icon.as_deref().and_then(|i| icon(&e.plugin, i, asset, metrics::ICON, host.as_deref(), cx));
+            let icon = icon.unwrap_or_else(|| crate::icons::icon("plugin", metrics::ICON, cx));
+            let selector = format!("plugin-tool-{}-{}", e.plugin, e.command);
+            let run = e.action(arg.clone(), &[]);
+            let hover = theme::palette(cx).toolbar_hover;
+            div()
+                .id(SharedString::from(selector.clone()))
+                .debug_selector(move || selector.clone())
+                .size(px(22.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(metrics::control_radius())
+                .cursor_pointer()
+                .hover(move |d| d.bg(hover))
+                .tooltip(theme::tooltip(e.title.clone()))
+                .on_click(move |_, window, cx| window.dispatch_action(run.boxed_clone(), cx))
+                .child(icon)
+                .into_any_element()
+        })
+        .collect()
+}
+
+/// The plugins' buttons in the toolbar of a Run or Debug console.
+pub fn run_toolbar(
+    id: String,
+    config: &ide_run::RunConfig,
+    running: bool,
+    debug: bool,
+    backend: &Backend,
+    cx: &mut App,
+) -> Vec<AnyElement> {
+    let about = Facts::from([
+        ("runConfigKind".into(), json!(config.kind)),
+        ("runConfigId".into(), json!(config.id)),
+        ("runActive".into(), json!(running)),
+        ("runDebug".into(), json!(debug)),
+    ]);
+    let arg = json!({"id": id, "configId": config.id, "kind": config.kind, "running": running, "debug": debug});
+    toolbar("runConsole.toolbar", &about, Some(arg.to_string()), backend, cx)
+}
+
 /// a submenu of one row is that row.
 pub fn rows(entries: &[MenuEntry], first: usize) -> Vec<Row> {
     let mut out: Vec<(Option<(&str, &str)>, Vec<Row>)> = Vec::new();

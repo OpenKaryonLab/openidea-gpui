@@ -170,6 +170,7 @@ impl StatusBar {
                         command: command.clone(),
                         arg: argument.clone(),
                         paths: Vec::new(),
+                        git: None,
                     },
                     _ => return Box::new(|_, _, _| {}),
                 };

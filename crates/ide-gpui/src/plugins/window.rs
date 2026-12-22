@@ -70,6 +70,13 @@ impl Workspace {
         let paths = (!run.paths.is_empty()).then_some(run.paths);
         self.backend.call_trusted(cx, move |host, w| async move {
             let plugins = plugins.ok_or_else(|| ide_core::IdeError::not_found("no plugins"))?;
+            if let Some(git) = run.git {
+                let (plugin, command) = (run.plugin, run.command);
+                return ide_host::plugins::commands::plugin_run_git_command(
+                    &host, &plugins, &w, plugin, command, git, editor,
+                )
+                .await;
+            }
             ide_host::plugins::commands::plugin_run_command(
                 &host,
                 &plugins,
@@ -119,6 +126,11 @@ impl Workspace {
     pub(crate) fn on_plugin_event(&mut self, event: &PluginEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             PluginEvent::CommandsChanged => self.refresh_plugins(cx),
+            PluginEvent::ConsoleRulesChanged { .. } | PluginEvent::ConsoleLinksChanged { .. } => {
+                if let Some(plugins) = self.backend.plugins() {
+                    super::console::refresh(&plugins, cx);
+                }
+            }
             PluginEvent::ThemeChanged { theme } => {
                 crate::plugins::apply_theme(theme.as_ref(), cx);
                 cx.refresh_windows();
