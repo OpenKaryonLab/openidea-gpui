@@ -660,8 +660,8 @@ impl Workspace {
         let find_popup = cx.new(|cx| FindPopup::new(overlay.clone(), backend.clone(), intel.clone(), window, cx));
         let chooser = cx.new(|cx| crate::chooser::Chooser::new(window, cx));
         let database = cx.new(|cx| crate::db::DatabasePanel::new(backend.clone(), overlay.clone(), cx));
-        let services = cx.new(|cx| crate::services::ServicesPanel::new(backend.clone(), cx));
         let remote_host = cx.new(|cx| crate::deploy::RemoteHostPanel::new(backend.clone(), cx));
+        let services = cx.new(|cx| crate::services::ServicesPanel::new(backend.clone(), cx));
         let cargo = cx.new(|cx| crate::cargo::CargoPanel::new(backend.clone(), window, cx));
         let npm_scripts = cx.new(|cx| crate::npmscripts::NpmPanel::new(run.clone(), weak.clone(), cx));
         let endpoints = cx.new(|cx| crate::endpoints::EndpointsPanel::new(backend.clone(), weak.clone(), window, cx));
@@ -2094,6 +2094,7 @@ impl Workspace {
     fn services_event(&mut self, event: &crate::services::ServicesEvent, window: &mut Window, cx: &mut Context<Self>) {
         use crate::services::ServicesEvent as E;
         match event.clone() {
+            E::ChangeLimits(container) => self.change_container_limits(container, window, cx),
             E::Terminal { title, program, args } => {
                 self.show_tool(ToolId::Terminal, cx);
                 self.in_terminal_window(window, cx, move |t, window, cx| {
@@ -2559,6 +2560,20 @@ impl Workspace {
             .ok();
         })
         .detach();
+    }
+
+    fn change_container_limits(
+        &mut self,
+        container: crate::services::limits::DevContainer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::services::limits::{Closed, LimitsDialog};
+        let restore = window.focused(cx);
+        let view = cx.new(|cx| LimitsDialog::new(self.backend.clone(), container, window, cx));
+        cx.subscribe_in(&view, window, |this, _, _: &Closed, window, cx| this.close_dialog(window, cx)).detach();
+        self.show_dialog(view.into(), None, window, cx);
+        self.deploy_restore = restore;
     }
 
     pub fn deployment_configuration(&mut self, window: &mut Window, cx: &mut Context<Self>) {

@@ -89,6 +89,23 @@ fn alt_shift_enter_applies_the_preferred_fix_without_the_list(cx: &mut TestAppCo
     assert!(!state.read_with(&rig.cx, |s, _| s.code_action_menu_state().open));
 }
 
+/// Generate leaves its filter for the list it is about to open; a quick fix asked for before that takes none of it.
+#[gpui_kit::test]
+fn a_quick_fix_right_after_generate_is_a_quick_fix(cx: &mut TestAppContext) {
+    let (mut rig, _) = rig_fake(cx, &[("a.fk", b"let value = 1;\n")]);
+    let file = rig.project().join("a.fk");
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(file, None, window, cx)));
+    let ws = rig.ws.clone();
+    rig.until("the tab", |cx| ws.read_with(cx, |w, cx| w.editors().read(cx).tabs().len() == 1));
+    rig.cx.run_until_parked();
+    let view = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+    rig.cx.update(|window, cx| {
+        window.dispatch_action(Box::new(ide_gpui::lsp::GenerateCode), cx);
+        window.dispatch_action(Box::new(ide_gpui::lsp::ApplyQuickFix), cx);
+    });
+    rig.until("the fix", |cx| view.read_with(cx, |v, cx| v.text(cx)) == "_let value = 1;\n");
+}
+
 /// A chosen action that cannot run says so: the editor would only close the list.
 #[gpui_kit::test]
 fn an_action_that_fails_says_why(cx: &mut TestAppContext) {
