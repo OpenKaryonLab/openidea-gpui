@@ -2,7 +2,7 @@
 use super::*;
 use crate::settings::pages::{detected, sdk_label};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
-use ide_scaffold::DependencyGroup;
+use ide_scaffold::{ChoiceOption, DependencyGroup};
 use ide_sdk::{Sdk, SdkKind};
 
 impl Drop for NewProjectDialog {
@@ -27,15 +27,70 @@ fn sdk_value(sdk: &Sdk, version: bool, min: Option<&str>) -> Option<String> {
 }
 
 impl NewProjectDialog {
-    pub(super) fn load_options(&mut self, debounce: bool, cx: &mut Context<Self>) {
+    /// The generator's fields: a field its service adds takes the place of the fixed one with the same id
+    /// (.NET's installed templates), the others follow.
+    pub fn fields(&self) -> Vec<Field> {
+        let own = &self.generator().fields;
+        let service = &self.provider_fields;
+        own.iter()
+            .map(|f| service.iter().find(|s| s.id == f.id).unwrap_or(f))
+            .chain(service.iter().filter(|s| !own.iter().any(|f| f.id == s.id)))
+            .cloned()
+            .collect()
+    }
+
+    /// Takes the fields a service reported. What was chosen in a field it replaces stays when it is still offered.
+    pub fn set_provider_fields(&mut self, fields: Vec<Field>, window: &mut Window, cx: &mut Context<Self>) {
+        for field in &fields {
+            if let FieldKind::Text { readonly: false, .. } = &field.kind {
+                let value = initial(field);
+                let input = cx.new(|cx| InputState::new(window, cx).default_value(value));
+                self.inputs.insert(field.id.clone(), input);
+                continue;
+            }
+            let offered = |value: &String| match &field.kind {
+                FieldKind::Choice { options, .. } => options.iter().any(|o| &o.value == value),
+                _ => false,
+            };
+            if !self.values.get(&field.id).is_some_and(offered) {
+                self.values.insert(field.id.clone(), initial(field));
+            }
+        }
+        self.provider_fields = fields;
+        cx.notify();
+    }
+
+    fn clear_provider_fields(&mut self) {
+        for old in std::mem::take(&mut self.provider_fields) {
+            match self.generator().fields.iter().find(|f| f.id == old.id) {
+                // The fixed field is back: a choice it lacks goes back to its default.
+                Some(own) => {
+                    let known = match &own.kind {
+                        FieldKind::Choice { options, .. } => {
+                            self.values.get(&own.id).is_some_and(|v| options.iter().any(|o| &o.value == v))
+                        }
+                        _ => false,
+                    };
+                    if !known {
+                        let value = initial(own);
+                        self.values.insert(old.id, value);
+                    }
+                }
+                None => {
+                    self.values.remove(&old.id);
+                    self.inputs.remove(&old.id);
+                }
+            }
+        }
+    }
+
+    pub(super) fn load_options(&mut self, debounce: bool, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self.options_request.take() {
             self.backend.host.cancel_request(id);
         }
         self.options_task = None;
         self.options_error = None;
-        for old in self.provider_fields.drain(..) {
-            self.values.remove(&old.id);
-        }
+        self.clear_provider_fields();
         cx.notify();
         if !self.generator().dynamic {
             return;
@@ -44,7 +99,7 @@ impl NewProjectDialog {
         self.options_request = Some(id);
         let generator = self.generator().id.clone();
         let values = self.collect(cx);
-        self.options_task = Some(cx.spawn(async move |this, cx| {
+        self.options_task = Some(cx.spawn_in(window, async move |this, cx| {
             if debounce {
                 cx.background_executor().timer(std::time::Duration::from_millis(350)).await;
             }
@@ -56,18 +111,13 @@ impl NewProjectDialog {
                 return;
             };
             let result = task.await;
-            this.update(cx, |this, cx| {
+            this.update_in(cx, |this, window, cx| {
                 if this.options_request != Some(id) {
                     return;
                 }
                 this.options_request = None;
                 match result {
-                    Ok(fields) => {
-                        for field in &fields {
-                            this.values.insert(field.id.clone(), initial(field));
-                        }
-                        this.provider_fields = fields;
-                    }
+                    Ok(fields) => this.set_provider_fields(fields, window, cx),
                     Err(e) => this.options_error = Some(e.message),
                 }
                 cx.notify();
@@ -112,17 +162,55 @@ impl NewProjectDialog {
             .dropdown_menu(move |mut menu: PopupMenu, _, _| {
                 for (label, value) in choices.clone() {
                     let (view, key) = (view.clone(), key.clone());
-                    menu = menu.item(PopupMenuItem::new(label).checked(value == current).on_click(move |_, _, cx| {
-                        view.update(cx, |this, cx| {
-                            this.values.insert(key.clone(), value.clone());
-                            cx.notify();
-                        })
-                        .ok();
-                    }));
+                    menu = menu.item(PopupMenuItem::new(label).checked(value == current).on_click(
+                        move |_, window, cx| {
+                            view.update(cx, |this, cx| {
+                                let changed = this.values.insert(key.clone(), value.clone()).as_ref() != Some(&value);
+                                // The installed .NET templates belong to the chosen SDK.
+                                if changed && this.generator().id == "dotnet" {
+                                    this.load_options(false, window, cx);
+                                }
+                                cx.notify();
+                            })
+                            .ok();
+                        },
+                    ));
                 }
                 menu
             })
             .into_any_element()
+    }
+
+    /// A choice with too many options for a row of buttons.
+    pub(super) fn choice_menu(&self, field: &Field, options: &[ChoiceOption], cx: &mut Context<Self>) -> AnyElement {
+        let key = field.id.clone();
+        let current = self.values.get(&key).cloned().unwrap_or_default();
+        let shown = options.iter().find(|o| o.value == current).map_or(current.clone(), |o| o.label.clone());
+        let (options, view) = (options.to_vec(), cx.weak_entity());
+        let selector = format!("np-menu-{key}");
+        Button::new(SharedString::from(selector.clone()))
+            .debug_selector(move || selector.clone())
+            .label(shown)
+            .small()
+            .outline()
+            .dropdown_caret(true)
+            .dropdown_menu(move |menu: PopupMenu, _, _| {
+                options.iter().fold(menu.scrollable(true).max_h(px(320.)), |menu, option| {
+                    let (view, key, value) = (view.clone(), key.clone(), option.value.clone());
+                    let item = PopupMenuItem::new(option.label.clone()).checked(option.value == current);
+                    menu.item(item.on_click(move |_, _, cx| {
+                        view.update(cx, |this, cx| this.choose(&key, &value, cx)).ok();
+                    }))
+                })
+            })
+            .into_any_element()
+    }
+
+    /// Picks `value` in the choice field `id`.
+    pub fn choose(&mut self, id: &str, value: &str, cx: &mut Context<Self>) {
+        self.values.insert(id.to_owned(), value.to_owned());
+        self.check_requirements(cx);
+        cx.notify();
     }
 
     pub(super) fn dependencies(&self, field: &Field, groups: &[DependencyGroup], cx: &mut Context<Self>) -> AnyElement {
