@@ -1532,5 +1532,4 @@ mod tests {
             "2 of 3 could not be removed:\nconflict: unable to delete i1\nconflict: unable to delete i2"
         );
     }
-
 }
