@@ -605,8 +605,9 @@ pub trait HostApi: Send + Sync {
     fn task_end(&self, id: u64);
     /// The plugin's view (or custom editors) `view` must be rendered again.
     fn refresh_view(&self, view: &str);
-    /// A message for the script of the `html` body of `view`.
-    fn post_view_message(&self, view: &str, message: String) -> Result<(), HostError>;
+    /// A message for the script of the `html` body of `view`, delivered to
+    /// `client`'s window (a broadcast without one).
+    fn post_view_message(&self, client: Option<&str>, view: &str, message: String) -> Result<(), HostError>;
     /// Opens a terminal in `client`'s window running the approved file of
     /// `process:<program>` in `cwd`.
     fn open_terminal(
