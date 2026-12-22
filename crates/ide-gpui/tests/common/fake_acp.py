@@ -433,6 +433,8 @@ def prompt(message):
         reply_to(session, text)
     elif word == "form":
         form(session)
+    elif word == "notice":
+        update(session, {"sessionUpdate": "notice", "title": "Memory injected", "description": rest,
     elif word == "compact":
         meta = {"openidea": {"compaction": {"preTokens": 120000, "postTokens": 32000}}}
         update(session, {"sessionUpdate": "tool_call", "toolCallId": "k1", "title": "Compact conversation",

@@ -1712,6 +1712,7 @@ impl AgentPanel {
                             ))
                         }),
                 )
+                .children(turn_summary.map(|s| self.turn_summary(index, s, cx)))
                 .into_any_element(),
             AgentEntry::Agent { text } | AgentEntry::Message { text, .. } => {
                 let markdown = self.linked(text);
@@ -1940,6 +1941,9 @@ impl AgentPanel {
             }
             AgentEntry::Question { title, questions, chosen, .. } => {
                 base.child(self.question_card(index, title, questions, chosen.as_deref(), cx)).into_any_element()
+            }
+            AgentEntry::Notice { title, description, severity } => {
+                base.child(self.notice_row(index, title, description, severity, cx)).into_any_element()
             }
             AgentEntry::Error { message } => base.text_color(p.danger).child(message.clone()).into_any_element(),
         }

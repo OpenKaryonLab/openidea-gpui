@@ -121,6 +121,14 @@ impl Timeline {
                 self.merge_tool(index, update);
                 out.changed.push(index);
             }
+            "notice" => {
+                let severity = Some(str_field(update, "severity")).filter(|s| !s.is_empty());
+                out.changed.push(self.push(AgentEntry::Notice {
+                    title: str_field(update, "title"),
+                    description: str_field(update, "description"),
+                    severity: severity.unwrap_or_else(|| "info".to_owned()),
+                }));
+            }
             "plan" => {
                 let items = update
                     .get("entries")
@@ -726,6 +734,23 @@ mod tests {
         assert_eq!(*explanation, None);
     }
 
+    #[test]
+    fn a_notice_is_an_entry_of_its_own() {
+        let mut t = Timeline::default();
+        assert!(t.apply(&json!({"sessionUpdate": "future_kind", "x": 1})).changed.is_empty());
+        let miss = json!({"sessionUpdate": "notice", "title": "Cache miss", "severity": "warning",
+            "description": "1200 tokens"});
+        assert_eq!(t.apply(&miss).changed, [0]);
+        assert_eq!(t.apply(&json!({"sessionUpdate": "notice", "title": 5})).changed, [1]);
+        let notice = |title: &str, description: &str, severity: &str| AgentEntry::Notice {
+            title: title.into(),
+            description: description.into(),
+            severity: severity.into(),
+        };
+        assert_eq!(t.entries, [notice("Cache miss", "1200 tokens", "warning"), notice("", "", "info")]);
+    }
+
+    #[test]
     fn end_turn_records_when_the_last_message_was_answered() {
         let user = |sent: f64| AgentEntry::User {
             text: "q".into(),
@@ -736,6 +761,7 @@ mod tests {
             steered: false,
             recovery: None,
             retry_attempt: None,
+            turn_summary: None,
         };
         let mut t = Timeline::default();
         t.push(user(1.0));
@@ -759,6 +785,7 @@ mod tests {
             steered,
             recovery: None,
             retry_attempt: None,
+            turn_summary: None,
         };
         let mut t = Timeline::default();
         t.push(user(1.0, false));

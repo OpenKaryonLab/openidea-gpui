@@ -5759,6 +5759,44 @@ async fn turn_changed(mgr: &AgentManager, id: &str) -> Vec<(String, ide_vcs::Cha
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_turn_records_the_summary_of_what_it_changed() {
+    let summaries = |mgr: &AgentManager, id: &str| -> Vec<Option<AgentTurnSummary>> {
+        let entries = mgr.entries(id, None).unwrap();
+        let of =
+            |e: &AgentEntry| if let AgentEntry::User { turn_summary, .. } = e { Some(*turn_summary) } else { None };
+        entries.iter().filter_map(of).collect()
+    };
+    for isolation in [Isolation::Local, Isolation::Worktree] {
+        let repo = Checkout::new(Eol::Lf);
+        repo.write("a.txt", "base\n");
+        repo.commit("init");
+        let mgr = manager(&repo.dir, Arc::new(FakeAgent::default()));
+        let task = mgr
+            .create(NewAgentTask { prompt: text("Hello"), provider: "claude".into(), isolation, ..Default::default() })
+            .await
+            .unwrap();
+        let cwd = task.cwd.0.clone();
+        wait_for(&mgr, &task.id, AgentStatus::NeedsInput).await;
+        assert_eq!(summaries(&mgr, &task.id), [None]);
+        one_turn(&mgr, &task.id, None, || {
+            std::fs::write(cwd.join("a.txt"), "turn 1\n").unwrap();
+            std::fs::write(cwd.join("one.txt"), "one\ntwo\n").unwrap();
+            std::fs::write(cwd.join("large.txt"), "y\n".repeat(MAX_SUMMARY_BYTES)).unwrap();
+        })
+        .await;
+        assert_eq!(summaries(&mgr, &task.id), [first], "{isolation:?}");
+
+        // A turn that changes nothing says nothing, and the earlier one keeps its summary after a restart.
+        one_turn(&mgr, &task.id, Some("more"), || {}).await;
+        assert_eq!(summaries(&mgr, &task.id), [first, None], "{isolation:?}");
+        mgr.shutdown();
+        let mgr = manager(&repo.dir, Arc::new(FakeAgent::default()));
+        assert_eq!(summaries(&mgr, &task.id), [first, None], "{isolation:?}");
+        mgr.shutdown();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_task_lists_what_it_changed_in_a_nested_repository() {
     let tmp = tempfile::tempdir().unwrap();
     let base = dunce::canonicalize(tmp.path()).unwrap();

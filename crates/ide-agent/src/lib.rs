@@ -192,6 +192,8 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const EXIT_WAIT: Duration = Duration::from_secs(5);
 /// Change lists can each open several Git pipes; leave room for interactive VCS operations.
 const MAX_CHANGE_READS: usize = 4;
+/// What a turn's summary may read to count its lines.
+const MAX_SUMMARY_BYTES: usize = 4 * 1024 * 1024;
 
 /// The agent tasks of one project.
 pub struct AgentManager {
@@ -3347,7 +3349,7 @@ impl AgentManager {
                 Some(changed) => changed.clone(),
                 None => worktree::changed_in_turn(&cwd, &turn)?.1,
             };
-            worktree::turn_changes(&cwd, &turn, &dir, &changed)
+            worktree::turn_changes(&cwd, &turn, &dir, &changed, None)
         })
         .await
     }
@@ -3550,7 +3552,7 @@ impl AgentManager {
                 None => worktree::changed_in_turn(&cwd, &turn)?.1,
             };
             let mut restamped = Vec::new();
-            for change in worktree::turn_changes(&cwd, &turn, &dir, &changed)?
+            for change in worktree::turn_changes(&cwd, &turn, &dir, &changed, None)?
                 .iter()
                 .filter(|c| rel_paths.as_ref().is_none_or(|p| p.contains(&c.rel_path)))
             {
@@ -4014,14 +4016,24 @@ impl Task {
     }
 
     /// Records the files that changed in the checkout while the turn ran: the turn's, and in
-    /// the project's own checkout also the task's.
+    /// the project's own checkout also the task's, with a summary on the message that started it.
     async fn record_turn_changes(self: &Arc<Self>, epoch: u64) {
-        let (cwd, turn, _) = self.last_turn();
+        let (cwd, turn, dir) = self.last_turn();
         let Some(turn) = turn else { return };
         let start = turn.clone();
-        let Ok((in_worktree, all)) = vcs(&self.shared, move || worktree::changed_in_turn(&cwd, &start)).await else {
-            return;
-        };
+        let read = vcs(&self.shared, move || {
+            let (in_worktree, all) = worktree::changed_in_turn(&cwd, &start)?;
+            let summary = match worktree::turn_changes(&cwd, &start, &dir, &all, Some(MAX_SUMMARY_BYTES)) {
+                Ok(changes) => AgentTurnSummary::of(&changes),
+                Err(e) => {
+                    tracing::warn!("summarizing what a turn changed: {e}");
+                    None
+                }
+            };
+            Ok((in_worktree, all, summary))
+        });
+        let Ok((in_worktree, all, summary)) = read.await else { return };
+        let mut summarized = None;
         {
             let mut s = self.state.lock();
             if self.shared.shut_down_since(epoch) {
@@ -4037,7 +4049,15 @@ impl Task {
             if let Some(last) = s.history.turns.last_mut() {
                 *last = Some(Arc::new(worktree::TurnStart { changed: Some(all), ..(*turn).clone() }));
             }
+            if summary.is_some() {
+                let entries = &mut s.history.conversation.main.entries;
+                summarized = entries.iter().rposition(|e| matches!(e, AgentEntry::User { steered: false, .. }));
+                if let Some(AgentEntry::User { turn_summary, .. }) = summarized.map(|i| &mut entries[i]) {
+                    *turn_summary = summary;
+                }
+            }
         }
+        self.mark_dirty(summarized.map(|i| (None, i)));
         self.persist_soon_for_epoch(epoch);
     }
 
@@ -4340,6 +4360,7 @@ impl Task {
                         steered: false,
                         recovery: None,
                         retry_attempt: None,
+                        turn_summary: None,
                     });
                 }
                 if in_flight {
@@ -5233,6 +5254,7 @@ impl Task {
             steered: true,
             recovery: None,
             retry_attempt: None,
+            turn_summary: None,
         });
         Ok(())
     }
@@ -5269,6 +5291,7 @@ impl Task {
                 steered: false,
                 recovery,
                 retry_attempt,
+                turn_summary: None,
             });
             s.change_status(if starting { AgentStatus::Starting } else { AgentStatus::Running }, None);
             i
@@ -6270,6 +6293,7 @@ impl Task {
                     steered: false,
                     recovery: None,
                     retry_attempt: None,
+                    turn_summary: None,
                 })
             }
         };

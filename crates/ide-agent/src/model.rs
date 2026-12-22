@@ -672,6 +672,9 @@ pub enum AgentEntry {
         /// One-based automatic retry number for this continuation.
         #[serde(default)]
         retry_attempt: Option<u32>,
+        /// in tasks saved before this was kept).
+        #[serde(default)]
+        turn_summary: Option<AgentTurnSummary>,
     },
     Agent {
         text: String,
@@ -767,6 +770,13 @@ pub enum AgentEntry {
         form: Option<AgentForm>,
         /// Name of the chosen option, or `None` while pending. Cancelled requests read "Cancelled".
         chosen: Option<String>,
+    },
+    /// An informational notice from the agent (ACP `notice` update).
+    Notice {
+        title: String,
+        description: String,
+        /// `info`, `warning` or `error`.
+        severity: String,
     },
     Error {
         message: String,
@@ -943,6 +953,21 @@ pub struct AgentCommit {
     /// First parent, or `None` for a root commit.
     pub parent: Option<String>,
     pub files: Vec<AgentChange>,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentTurnSummary {
+    pub files: u32,
+    pub added: u32,
+}
+
+impl AgentTurnSummary {
+    /// The sums of `changes`; `None` when there are none.
+    pub(crate) fn of(changes: &[AgentChange]) -> Option<Self> {
+        (!changes.is_empty()).then(|| Self {
+            files: changes.len() as u32,
+            added: changes.iter().map(|c| c.added).sum(),
+        })
+    }
 }
 
 /// Which comparison a rollback of the task's changes uses.

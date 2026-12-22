@@ -2715,3 +2715,20 @@ fn an_edit_previews_its_lines_and_opens_them(cx: &mut TestAppContext) {
     });
 }
 
+/// A notice of the agent is a row of its own, not part of its reply.
+#[gpui_kit::test]
+fn an_agents_notice_is_a_row(cx: &mut TestAppContext) {
+    let mut a = agent_rig(cx, &[], false);
+    a.turn("notice 3 memories");
+    let row = index_of(&a, |e| matches!(e, AgentEntry::Notice { .. }));
+    assert_eq!(
+        a.entries()[row],
+        AgentEntry::Notice {
+            title: "Memory injected".into(),
+            description: "3 memories".into(),
+            severity: "warning".into()
+        }
+    );
+    assert!(rig::shown(a.cx(), &format!("agent-notice-{row}")));
+    assert!(a.replies().is_empty(), "{:?}", a.replies());
+}

@@ -203,6 +203,9 @@ pub fn searchable(entry: &AgentEntry) -> Vec<&str> {
         }
         AgentEntry::Question { title, .. } => vec![title],
         AgentEntry::Error { message } => vec![message],
+        AgentEntry::Notice { title, description, .. } => {
+            vec![title, description]
+        }
     }
 }
 

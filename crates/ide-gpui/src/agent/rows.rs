@@ -160,6 +160,44 @@ impl AgentPanel {
             .into_any_element()
     }
 
+    /// Something the agent wants known: its severity as the icon, what it says beside it.
+    pub(super) fn notice_row(
+        &self,
+        index: usize,
+        title: &str,
+        description: &str,
+        severity: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = *theme::palette(cx);
+        let icon = match severity {
+            "error" => "error",
+            "warning" => "warning",
+            _ => "info",
+        };
+        let selector = format!("agent-notice-{index}");
+        div()
+            .debug_selector(move || selector)
+            .flex()
+            .flex_row()
+            .items_start()
+            .gap_1()
+            .text_size(metrics::fs_small())
+            .child(div().flex_none().pt_0p5().child(crate::icons::icon(icon, px(12.), cx)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(div().text_color(p.fg_secondary).child(title.to_owned()))
+                    .when(!description.is_empty(), |d| {
+                        d.child(div().text_color(p.fg_muted).child(description.to_owned()))
+                    }),
+            )
+            .into_any_element()
+    }
+
     /// Opens the context menu of the file `path` a row names.
     pub fn open_file_menu(&mut self, path: PathBuf, at: Point<Pixels>, cx: &mut Context<Self>) {
         self.message_menu = None;
