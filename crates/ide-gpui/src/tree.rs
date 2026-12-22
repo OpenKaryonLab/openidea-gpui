@@ -2155,7 +2155,7 @@ impl Tree {
             body: "They move to the trash.".into(),
             input: None,
             choices: vec![
-                Choice::new("Delete", move |_, window, cx| this.update(cx, |t, cx| t.delete(paths, window, cx)))
+                Choice::new("Delete", move |_, window, cx| this.update(cx, |t, cx| t.delete(paths, false, window, cx)))
                     .danger(),
                 Choice::cancel(),
             ],
@@ -2163,16 +2163,17 @@ impl Tree {
         self.overlay.update(cx, |o, cx| o.ask(prompt, window, cx));
     }
 
-    fn delete(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+    /// Moves `paths` to the Trash; `permanently`, chosen after the Trash refused them, deletes them.
+    fn delete(&mut self, paths: Vec<PathBuf>, permanently: bool, window: &mut Window, cx: &mut Context<Self>) {
         let task = self.backend.call(cx, {
             let paths = paths.clone();
             move |host, w| async move {
                 let mut gone = Vec::new();
                 let mut failures = Vec::new();
                 for path in paths {
-                    match ops::fs::fs_delete(&host, &w, path.clone()).await {
+                    match ops::fs::fs_delete(&host, &w, path.clone(), Some(permanently)).await {
                         Ok(()) => gone.push(path),
-                        Err(e) => failures.push(e),
+                        Err(e) => failures.push((path, e)),
                     }
                 }
                 Ok((gone, failures))
@@ -2181,18 +2182,63 @@ impl Tree {
         let editors = self.editors.clone();
         let reload = paths.first().and_then(|p| p.parent()).map(Path::to_path_buf).unwrap_or_default();
         self.after_with(task, reload, window, cx, move |this, (gone, failures), window, cx| {
-            this.selected = None;
+            let (refused, failures): (Vec<_>, Vec<_>) = failures.into_iter().partition(|(_, e)| no_trash(e));
+            // What the Trash refused is still there, and stays selected.
+            this.selected = refused.first().map(|(path, _)| path.clone());
             for path in &gone {
                 editors.update(cx, |a, cx| a.forget_under(path, window, cx));
             }
             for parent in paths.iter().filter_map(|p| p.parent()).collect::<std::collections::BTreeSet<_>>() {
                 this.load(parent.to_path_buf(), window, cx);
             }
-            for e in failures {
+            for (_, e) in failures {
                 this.overlay.update(cx, |o, cx| o.notify(Level::Error, e.message, cx));
             }
             cx.emit(TreeEvent::Deleted(gone));
+            if let Some((_, e)) = refused.first() {
+                let reason = e.message.clone();
+                let paths: Vec<PathBuf> = refused.into_iter().map(|(path, _)| path).collect();
+                let tree = cx.entity();
+                let prompt = delete_permanently_prompt(paths, &reason, move |paths, window, cx| {
+                    tree.update(cx, |t, cx| t.delete(paths, true, window, cx))
+                });
+                this.overlay.update(cx, |o, cx| o.ask(prompt, window, cx));
+            }
         });
+    }
+}
+
+/// Whether a delete failed because the item cannot go to a Trash; the item is still in place.
+pub(crate) fn no_trash(e: &ide_core::IdeError) -> bool {
+    e.data == Some(ide_core::error::ErrorData::TrashUnavailable)
+}
+
+/// Asks whether to delete `paths`, which the Trash refused for `reason`, for good.
+pub(crate) fn delete_permanently_prompt(
+    paths: Vec<PathBuf>,
+    reason: &str,
+    delete: impl FnOnce(Vec<PathBuf>, &mut Window, &mut App) + 'static,
+) -> Prompt {
+    let title = match paths.as_slice() {
+        [one] => crate::locale::message(
+            "Delete {name} permanently?",
+            "name",
+            &one.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+        ),
+        many => crate::locale::message("Delete {count} items permanently?", "count", &many.len().to_string()),
+    };
+    Prompt {
+        title,
+        body: crate::locale::message(
+            "They could not be moved to the Trash: {reason}\nThis cannot be undone.",
+            "reason",
+            reason,
+        ),
+        input: None,
+        choices: vec![
+            Choice::new("Delete Permanently", move |_, window, cx| delete(paths, window, cx)).danger(),
+            Choice::cancel(),
+        ],
     }
 }
 
