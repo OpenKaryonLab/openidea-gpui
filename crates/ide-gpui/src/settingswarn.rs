@@ -3,7 +3,7 @@
 use crate::locale;
 use crate::prompt::Level;
 use crate::workspace::Workspace;
-use gpui::*;
+use gpui_kit::*;
 use ide_host::ops::project::settings_take_warnings;
 use ide_workspace::settings::{SettingsScope, SettingsWarning};
 use std::rc::Rc;
