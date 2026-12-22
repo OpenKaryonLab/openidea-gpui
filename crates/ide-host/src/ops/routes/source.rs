@@ -67,13 +67,16 @@ impl<'a> Source<'a> {
                 continue;
             }
             let quote = b[i];
-            if lang == Lang::Js && quote == b'/' && regex_may_start(before)
-                && let Some(end) = regex_end(b, i) {
-                    blank(&mut code, i..end);
-                    before = b')';
-                    i = end;
-                    continue;
-                }
+            if lang == Lang::Js
+                && quote == b'/'
+                && regex_may_start(before)
+                && let Some(end) = regex_end(b, i)
+            {
+                blank(&mut code, i..end);
+                before = b')';
+                i = end;
+                continue;
+            }
             if quote == b'"' || quote == b'\'' || (quote == b'`' && lang == Lang::Js) {
                 let triple = [quote; 3];
                 let long = b[i..].starts_with(&triple) && !matches!(lang, Lang::Php | Lang::Js);
