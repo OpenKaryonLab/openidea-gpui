@@ -193,7 +193,6 @@ impl Conversation {
         changed.map(|i| (parent, i))
     }
 
-            timeline.archive_cards();
     /// Keeps the task's first `len` entries, and the subagents still shown in them.
     pub fn truncate(&mut self, len: usize) {
         self.main.truncate(len);
@@ -254,8 +253,6 @@ mod tests {
             assert!(matches!(c.main.entries.as_slice(), [AgentEntry::Subagent { .. }]));
             c.apply(Some("child"), &tool, 6.0);
             assert!(matches!(card(&c, &Some("child".into()), 0), AgentEntry::Tool { .. }));
-            c.main.isolate_session(1);
-            assert_eq!(c.apply(None, &tool, 7.0), [(None, 1)]);
         }
         for cursor in [json!({}), json!({"toolCallId": ""})] {
             let mut c = Conversation::default();
@@ -268,7 +265,7 @@ mod tests {
     }
 
     #[test]
-    fn cursor_launch_links_follow_cards_through_rollback_and_archive() {
+    fn cursor_launch_links_follow_cards_through_rollback() {
         let mut c = Conversation::default();
         let spawn = |id: &str, tool: &str| {
             json!({"sessionUpdate": "subagent_update", "sessionId": id,
@@ -282,14 +279,6 @@ mod tests {
         assert!(c.apply(None, &tool("a"), 4.0).is_empty());
         assert_eq!(c.apply(None, &tool("b"), 5.0), [(None, 1)]);
         assert_eq!(c.owner(Some("other")), None);
-
-        c.archive_session();
-        let AgentEntry::Subagent { id: archived, .. } = card(&c, &None, 0) else { panic!() };
-        assert_ne!(archived, "child");
-        assert_eq!(c.apply(None, &tool("a"), 6.0), [(None, 2)]);
-        assert_eq!(c.apply(None, &spawn("child", "a"), 7.0), [(None, 2)]);
-        assert!(matches!(card(&c, &Some(archived), 0), AgentEntry::Tool { id, .. } if id == "inner"));
-        assert!(c.timeline(&Some("child".into())).unwrap().entries.is_empty());
     }
 
     #[test]

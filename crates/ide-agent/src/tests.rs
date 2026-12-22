@@ -3246,63 +3246,24 @@ async fn cursor_routes_child_output_before_updating_the_parent() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn cursor_routes_replay_by_the_requested_session() {
-    for v2 in [false, true] {
-        let tmp = tempfile::tempdir().unwrap();
-        let agent = Arc::new(FakeAgent {
-            v2,
-            load_updates: vec![("unknown".into(), agent_chunk("stray")), ("saved".into(), agent_chunk("startup"))],
-            ..Default::default()
-        });
-        let mgr = manager(tmp.path(), agent.clone());
-        let _down = ShutDown(&mgr);
-        let task = idle_cursor(&mgr).await;
-        task.state.lock().session_id = Some("saved".into());
-        task.adopting_replay.store(true, Ordering::Release);
-        mgr.prompt(&task.id, text("again"), false).await.unwrap();
-        wait_for(&mgr, &task.id, AgentStatus::Ready).await;
-        let method = if v2 { "session/resume" } else { "session/load" };
-        assert!(agent.calls.lock().iter().any(|call| call == method));
-        assert_eq!(task.replay_complete.load(Ordering::Acquire), v2);
-        assert!(task.loading_session.lock().is_none());
-        let entries = mgr.entries(&task.id, None).unwrap();
-        assert_eq!(entries[0], AgentEntry::Agent { text: "startup".into() });
-        assert!(matches!(&entries[1], AgentEntry::User { text, .. } if text == "earlier question"), "{entries:?}");
-        assert_eq!(entries[2], AgentEntry::Agent { text: "replayed history".into() });
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn only_the_cursor_parent_completes_its_replay_and_emits_notices() {
     let tmp = tempfile::tempdir().unwrap();
-    let mgr = manager(tmp.path(), Arc::default());
+    let agent = Arc::new(FakeAgent {
+        load_updates: vec![("unknown".into(), agent_chunk("stray")), ("saved".into(), agent_chunk("startup"))],
+        ..Default::default()
+    });
+    let mgr = manager(tmp.path(), agent.clone());
     let _down = ShutDown(&mgr);
     let task = idle_cursor(&mgr).await;
-    let notices = Arc::new(Mutex::new(Vec::new()));
-    let sink = notices.clone();
-    mgr.subscribe_as(
-        "",
-        Arc::new(move |event| {
-            if let AgentEvent::Notice { title, .. } = event {
-                sink.lock().push(title);
-            }
-        }),
-    );
-    task.on_update(Some("parent"), &cursor_spawn("child"));
-    *task.loading_session.lock() = Some("parent".into());
-    task.replaying.store(true, Ordering::Release);
-    let complete = json!({"sessionUpdate": "replay_complete"});
-    for id in ["child", "unknown"] {
-        task.on_update(Some(id), &complete);
-        assert!(!task.replay_complete.load(Ordering::Acquire));
-    }
-    task.on_update(Some("parent"), &complete);
-    assert!(task.replay_complete.load(Ordering::Acquire));
-    task.replaying.store(false, Ordering::Release);
-    *task.loading_session.lock() = None;
-    for id in ["child", "parent"] {
-        task.on_update(Some(id), &json!({"sessionUpdate": "notice", "title": id}));
-    }
-    assert_eq!(notices.lock().as_slice(), ["parent"]);
+    task.state.lock().session_id = Some("saved".into());
+    task.adopting_replay.store(true, Ordering::Release);
+    mgr.prompt(&task.id, text("again"), false).await.unwrap();
+    wait_for(&mgr, &task.id, AgentStatus::Ready).await;
+    assert!(agent.calls.lock().iter().any(|call| call == "session/load"));
+    assert!(task.loading_session.lock().is_none());
+    let entries = mgr.entries(&task.id, None).unwrap();
+    assert_eq!(entries[0], AgentEntry::Agent { text: "startup".into() });
+    assert!(matches!(&entries[1], AgentEntry::User { text, .. } if text == "earlier question"), "{entries:?}");
+    assert_eq!(entries[2], AgentEntry::Agent { text: "replayed history".into() });
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3348,11 +3309,10 @@ async fn cursor_replaces_a_flushed_task_without_moving_the_next_entry() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn only_cursor_drops_unknown_sessions_while_the_parent_is_connected() {
-    for provider in ["cursor", "cursor-work", "claude"] {
+    for provider in ["cursor", "claude"] {
         let tmp = tempfile::tempdir().unwrap();
         let mgr = manager(tmp.path(), Arc::default());
         let _down = ShutDown(&mgr);
-        mgr.save_custom_agent(instance_of("cursor-work", "cursor")).unwrap();
         let created = mgr
             .create(NewAgentTask { provider: provider.into(), prompt: text("again"), ..Default::default() })
             .await

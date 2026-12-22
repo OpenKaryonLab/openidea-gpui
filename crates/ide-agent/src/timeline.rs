@@ -51,12 +51,6 @@ impl Timeline {
         t
     }
 
-        self.launch_tools.retain(|_, index| *index >= start);
-    pub fn archive_cards(&mut self) {
-        self.cards.clear();
-        self.launch_tools.clear();
-    }
-
     pub fn truncate(&mut self, len: usize) {
         self.entries.truncate(len);
         self.launch_tools.retain(|_, index| *index < len);
@@ -350,7 +344,7 @@ impl Timeline {
                     *field = Some(value.to_owned());
                 }
             }
-            return (index, false);
+            return (index, false, false);
         }
         // Patch semantics: an omitted field is unchanged, `null` clears it.
         if let Some(v) = update.get("title") {

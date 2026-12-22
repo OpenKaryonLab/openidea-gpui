@@ -6821,14 +6821,20 @@ impl Task {
         }
     }
 
+    fn is_foreign_session(&self, session: &str) -> bool {
+        if let Some(loading) = self.loading_session.lock().as_deref() {
+            return session != loading;
+        }
+        // Before new/fork replies, neither a saved id nor a disconnected peer identifies the parent.
+        self.live.lock().as_ref().is_some_and(|live| !live.peer.is_closed() && live.session != session)
+    }
+
     fn merge_session_config(&self, state: &mut TaskState, options: &Value, driver: Option<provider::Driver>) {
         if let Some(mut spec) = self.shared.spec(&state.task.provider) {
             if let Some(driver) = driver {
                 spec.driver = driver;
             }
-            let interactive = state.active_scheduled_turn.is_none()
-                && state.task.automation.is_none()
-                && !state.task.batch.as_deref().is_some_and(|batch| batch.role == AgentBatchRole::Judge);
+            let interactive = state.active_scheduled_turn.is_none() && state.task.automation.is_none();
             let wanted = if interactive { state.wanted.as_slice() } else { &[] };
             config::merge_session_update(&spec, &mut state.task.config, options, wanted);
         } else {
@@ -6843,14 +6849,6 @@ impl Task {
     }
 
     fn on_update_for_epoch(self: &Arc<Self>, session: Option<&str>, update: &Value, epoch: u64) {
-    fn is_foreign_session(&self, session: &str) -> bool {
-        if let Some(loading) = self.loading_session.lock().as_deref() {
-            return session != loading;
-        }
-        // Before new/fork replies, neither a saved id nor a disconnected peer identifies the parent.
-        self.live.lock().as_ref().is_some_and(|live| !live.peer.is_closed() && live.session != session)
-    }
-
         if self.shared.shut_down_since(epoch) {
             return;
         }
@@ -6859,12 +6857,8 @@ impl Task {
             let s = self.state.lock();
             (s.task.provider.clone(), s.history.conversation.owner(session).is_some())
         };
-        let base = self.shared.base_id(&provider);
-        if base == "cursor" {
+        if provider == "cursor" {
             if !is_child && session.is_some_and(|id| self.is_foreign_session(id)) {
-                return;
-            }
-            if is_child && matches!(kind, "replay_complete" | "notice") {
                 return;
             }
             // AIR terminal events can only update a child already announced by its parent.

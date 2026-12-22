@@ -24,7 +24,7 @@ fn agent_can_bypass(config: &[AgentConfigOption]) -> bool {
 }
 
 pub(crate) fn add_client_options(spec: &crate::provider::ProviderSpec, config: &mut Vec<AgentConfigOption>) {
-    let id = if spec.base_id() == "cursor" {
+    let id = if spec.id == "cursor" {
         CURSOR_APPROVAL
     } else if spec.driver == crate::provider::Driver::Acp && !agent_can_bypass(config) {
         CLIENT_APPROVAL
