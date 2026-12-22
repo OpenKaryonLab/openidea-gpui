@@ -893,7 +893,7 @@ pub(crate) fn pending_changes(
     let names = cli::run_env(r.root(), &[&base[..], &["--name-status", "-z"]].concat(), None, env)?;
     let patch = cli::run_env(
         r.root(),
-        &[&base[..], &["--patch", "--src-prefix=a/", "--dst-prefix=b/", "--full-index"]].concat(),
+        &[&base[..], &crate::patch::DIFF_FORMAT, &["--patch", "--full-index"]].concat(),
         None,
         env,
     )?;
