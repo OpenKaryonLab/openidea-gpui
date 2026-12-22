@@ -348,6 +348,7 @@
   "Copy Path": "Копировать путь",
   "Copy Reference": "Копировать ссылку",
   "Copy to clipboard on selection": "Копировать при выделении",
+  "Copy Working Directory": "Копировать рабочий каталог",
   "Copy {what}": "Копировать: {what}",
   "Could not check the worktree for changes. Its folder will be kept.": "Не удалось проверить изменения в рабочем дереве. Его каталог будет сохранён.",
   "Couldn't generate the commit message: {error}": "Не удалось создать сообщение коммита: {error}",

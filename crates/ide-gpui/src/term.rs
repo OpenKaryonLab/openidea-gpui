@@ -1884,9 +1884,23 @@ impl TermPanel {
             2 => (0..self.tabs.len()).rev().for_each(|i| self.close_tab(i, cx)),
             3 => (0..self.tabs.len()).rev().filter(|i| *i != tab).for_each(|i| self.close_tab(i, cx)),
             4 | 5 => self.split_tab(tab, command == 4, false, window, cx),
+            8 => self.copy_working_directory(tab, cx),
             _ => self.split_tab(tab, command == 6, true, window, cx),
         }
         cx.notify();
+    }
+
+    /// Copies the directory the shell of `tab` last reported; without shell integration, the one it started in.
+    fn copy_working_directory(&mut self, tab: usize, cx: &mut Context<Self>) {
+        let Some(id) = self.terminal_id(tab) else { return };
+        let asked = self.backend.call(cx, |host, w| async move { Ok(ops::term::term_list(&host, &w).await) });
+        cx.spawn(async move |_, cx| {
+            let Ok(sessions) = asked.await else { return };
+            if let Some(session) = sessions.into_iter().find(|s| s.id == id && !s.cwd.is_empty()) {
+                cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(session.cwd)));
+            }
+        })
+        .detach();
     }
 
     pub fn open_shell_menu(&mut self, at: Point<Pixels>, group: u32, cx: &mut Context<Self>) {
@@ -2363,6 +2377,8 @@ impl Render for TermPanel {
             let carry = self.tabs.get(tab).is_some_and(|t| self.group_tabs(t.group).len() > 1);
             let rows = vec![
                 ctxpop::Row::item(0, "Rename Session\u{2026}"),
+                ctxpop::Row::item(8, "Copy Working Directory")
+                    .when(self.terminal_id(tab).is_some() && self.exit_code(tab).is_none()),
                 ctxpop::Row::Sep,
                 ctxpop::Row::item(1, "Close Tab"),
                 ctxpop::Row::item(2, "Close All Tabs"),

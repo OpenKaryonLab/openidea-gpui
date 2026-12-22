@@ -1012,3 +1012,30 @@ fn kitty_queries_are_answered_on_the_pty(cx: &mut TestAppContext) {
     assert_eq!(*s.sent.borrow(), ["\x1b_Gi=31;OK\x1b\\"]);
     assert!(s.view.read_with(&s.cx, |v, _| v.picture_positions().is_empty()));
 }
+
+#[gpui_kit::test]
+fn the_tab_menu_copies_the_directory_the_shell_is_in(cx: &mut TestAppContext) {
+    let mut rig = common::rig_with(cx, &[("sub/a.txt", b"x\n")]);
+    let panel = shown_panel(&mut rig);
+    let shell = view(&rig, &panel);
+    // The report shell integration adds to the prompt.
+    type_line(&mut rig, &shell, r#"cd sub && printf '\033]7;file://h%s\007' "$PWD" && echo in-$((40+2))"#);
+    wait_text(&mut rig, &shell, "in-42");
+    let sub = rig.project().join("sub").canonicalize().unwrap();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        settle(&mut rig);
+        let at = rig.cx.debug_bounds("term-tab-0").expect("the tab").center();
+        rig.cx.simulate_mouse_down(at, gpui_kit::MouseButton::Right, gpui_kit::Modifiers::none());
+        rig.cx.simulate_mouse_up(at, gpui_kit::MouseButton::Right, gpui_kit::Modifiers::none());
+        rig.cx.run_until_parked();
+        let row = rig.cx.debug_bounds("term-tab-menu-8").expect("Copy Working Directory").center();
+        rig.cx.simulate_click(row, gpui_kit::Modifiers::none());
+        rig.settle(std::time::Duration::from_millis(100));
+        let copied = clipboard(&rig.cx).and_then(|c| std::path::PathBuf::from(c).canonicalize().ok());
+        if copied.as_ref() == Some(&sub) {
+            break;
+        }
+        assert!(std::time::Instant::now() < end, "copied {copied:?}");
+    }
+}
