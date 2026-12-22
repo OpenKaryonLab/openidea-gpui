@@ -208,3 +208,25 @@ string-prefixes = ["r", "b"]
     }
     assert!(bad.is_empty(), "{bad:#?}");
 }
+
+#[gpui_kit::test]
+fn svelte_blocks_indent_their_body_and_fold_by_branch(cx: &mut TestAppContext) {
+    let folds = b"{#if a}\n  <p>x</p>\n  {x}\n{:else if b}\n  {y}\n  {z}\n{:else}\n  {z}\n{/if}\n<p>end</p>\n";
+    let mut rig = rig_with(cx, &[("A.svelte", b"<div>\n  {#if a}"), ("B.svelte", folds)]);
+    rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
+    let view = open(&mut rig, "A.svelte", 1);
+    caret_at_end(&mut rig, &view);
+    press(&mut rig, "enter");
+    assert_eq!(view.read_with(&rig.cx, |v, cx| v.text(cx)), "<div>\n  {#if a}\n    ");
+    // The branch and the closing tag go back under the opening one as they are typed.
+    press(&mut rig, "x enter { : e l s e");
+    assert_eq!(view.read_with(&rig.cx, |v, cx| v.text(cx)), "<div>\n  {#if a}\n    x\n  {:else}");
+    press(&mut rig, "} enter y enter { / i f");
+    assert_eq!(view.read_with(&rig.cx, |v, cx| v.text(cx)), "<div>\n  {#if a}\n    x\n  {:else}\n    y\n  {/if}");
+
+    let view = open(&mut rig, "B.svelte", 2);
+    let ends = view.read_with(&rig.cx, |v, cx| {
+        v.state.read(cx).fold_candidates().iter().map(|f| (f.start_line, f.end_line)).collect::<Vec<_>>()
+    });
+    assert_eq!(ends, [(0, 3), (3, 6), (6, 8)]);
+}

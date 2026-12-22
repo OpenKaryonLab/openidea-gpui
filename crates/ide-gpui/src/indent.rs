@@ -5,10 +5,57 @@ use ide_core::settings::Settings;
 use ide_workspace::editorconfig::{EditorConfigProps, IndentStyle};
 
 /// YAML: a line that ends in `key:` or `-` opens a level (the language service has no rule for it).
+/// Svelte: so does an opening or branch tag of a block; a branch or closing tag after the caret goes back one.
 pub fn install_rules(cx: &mut gpui_kit::App) {
     use gpui_kit::base::input::{IndentationRules, LanguageConfig};
     let rules = IndentationRules::new(regex::Regex::new(r"(:|-)\s*$").unwrap(), regex::Regex::new(r"a^").unwrap());
     gpui_kit::component::input::set_language_config("yaml", LanguageConfig::default().indentation_rules(rules), cx);
+    let rules = IndentationRules::new(
+        regex::Regex::new(r"[({\[]\s*$|\{\s*[#:](?:if|each|await|key|snippet|else|then|catch)\b.*\}\s*$").unwrap(),
+        regex::Regex::new(r"^\s*(?:[})\]]|\{\s*[:/][a-z])").unwrap(),
+    );
+    gpui_kit::component::input::set_language_config("svelte", LanguageConfig::default().indentation_rules(rules), cx);
+}
+
+/// A Svelte branch or closing tag (`{:else}`, `{/if}`) just completed at `at`, alone on its line, takes the indent of
+/// the tag that opens its block. Returns the blank span to replace and the new indent.
+pub fn dedent_svelte(text: &str, at: usize) -> Option<(std::ops::Range<usize>, String)> {
+    static TAG: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"\{\s*([#:/])([a-z]+)").unwrap());
+    let line = text[..at].rfind('\n').map_or(0, |i| i + 1);
+    let end = text[at..].find('\n').map_or(text.len(), |i| at + i);
+    let content = text[line..end].trim();
+    if !(content.starts_with("{:") || content.starts_with("{/")) || !content.ends_with('}') {
+        return None;
+    }
+    let tag = TAG.captures(content)?;
+    let (sigil, name) = (tag.get(1)?.as_str(), tag.get(2)?.as_str());
+    if !matches!(name, "if" | "each" | "await" | "key" | "snippet" | "else" | "then" | "catch") {
+        return None;
+    }
+    let mut open: Vec<(usize, &str)> = Vec::new();
+    for tag in TAG.captures_iter(&text[..line]) {
+        let (Some(whole), Some(name)) = (tag.get(0), tag.get(2)) else { continue };
+        match &tag[1] {
+            "#" => open.push((whole.start(), name.as_str())),
+            // An unclosed block inside this one ends with it.
+            "/" => {
+                if let Some(i) = open.iter().rposition(|(_, n)| *n == name.as_str()) {
+                    open.truncate(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    let (from, _) = match sigil {
+        "/" => open.iter().rfind(|(_, n)| *n == name),
+        _ => open.last(),
+    }?;
+    let from = text[..*from].rfind('\n').map_or(0, |i| i + 1);
+    let blank = |line: &str| line.len() - line.trim_start_matches([' ', '\t']).len();
+    let indent = &text[from..from + blank(&text[from..])];
+    let span = line..line + blank(&text[line..end]);
+    (indent != &text[span.clone()]).then(|| (span, indent.to_string()))
 }
 
 /// The typing rules of a language definition's `[editing]` table. The editor keeps them by grammar name, so a

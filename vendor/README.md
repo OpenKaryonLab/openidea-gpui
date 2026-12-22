@@ -71,4 +71,5 @@ marked with `OpenIDEA:` in the code and listed here, one line per purpose (file,
 | file | what | why |
 |---|---|---|
 | `src/native_menu/macos.rs` | the popup position is multiplied by `Window::ui_zoom()` | AppKit places the menu in unzoomed view points |
+| `src/highlighter/input_adapter.rs` | `next_branch_row`: a Svelte block folds up to its next `{:else}`, `{:then}` or `{:catch}` | each branch folds on its own |
 | `src/menu/popup_menu.rs` | the menu height limit reads `viewport_size` (zoomed) instead of `window_bounds` (OS points) | menu height under IDE zoom |

@@ -362,6 +362,9 @@ fn extract_fold_ranges_in_rows(
 /// VS Code and Zed do; the closer of a brace goes with the fold and the placeholder repeats it, as the web does) or more code follows the node on that row (`) t; SELECT 1`).
 fn fold_range_for_node(node: tree_sitter::Node, text: &Rope) -> Option<FoldRange> {
     let start = node.start_position().row;
+    if let Some(branch) = next_branch_row(node) {
+        return (branch - start >= 2).then(|| FoldRange::new(start, branch));
+    }
     let end = node.end_position().row;
     let start_line = text.get_line(start, LineType::LF)?.to_string();
     let end_line = text.get_line(end, LineType::LF)?.to_string();
@@ -373,6 +376,24 @@ fn fold_range_for_node(node: tree_sitter::Node, text: &Rope) -> Option<FoldRange
     } else {
         Some(FoldRange::new(start, end + 1))
     }
+}
+
+/// OpenIDEA: the row of the next `{:else}`, `{:then}` or `{:catch}` of a Svelte block, where the fold of its opening
+/// tag or of the branch before ends.
+fn next_branch_row(node: tree_sitter::Node) -> Option<usize> {
+    let opens = |n: tree_sitter::Node| n.child(0).is_some_and(|c| c.kind().ends_with("_start"));
+    if !opens(node) {
+        return None;
+    }
+    let branch = |n: &tree_sitter::Node| n.kind().ends_with("_block") && opens(*n);
+    let inner = node.named_children(&mut node.walk()).find(branch);
+    let mut next = node.next_named_sibling();
+    if !branch(&node) {
+        next = None;
+    }
+    inner
+        .or(next.filter(branch))
+        .map(|n| n.start_position().row)
 }
 
 /// The first row ends with an opening bracket and the last row starts with its closer.

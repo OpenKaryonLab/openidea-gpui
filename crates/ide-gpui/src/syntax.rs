@@ -142,6 +142,11 @@ mod tests {
                 &[("<!--- c --->", "comment"), ("p", "tag"), ("1", "number")],
             ),
             ("cfscript", "function go() { return 1; }\n", &[("function", "keyword"), ("go", "function")]),
+            (
+                "svelte",
+                "{#if ok}\n<p class=\"a\">{ok}</p>\n{/if}\n<!-- c -->\n",
+                &[("if", "keyword.conditional"), ("p", "tag"), ("class", "attribute"), ("<!-- c -->", "comment")],
+            ),
             ("gdscript", "func go():\n\tvar x = 1\n", &[("func", "keyword"), ("1", "number")]),
         ];
         for (lang, text, words) in cases {
