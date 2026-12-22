@@ -12,6 +12,7 @@ mod async_questions;
 mod attempts;
 pub mod automation;
 mod catalogs;
+mod checkpoint_retention;
 mod cli_update;
 mod config;
 mod conversation;
@@ -301,6 +302,7 @@ struct CopilotBinaryKey {
 }
 
 struct Shared {
+    _checkpoint_store: Option<checkpoint_retention::StoreLease>,
     paths: AgentPaths,
     runtime: tokio::runtime::Handle,
     connector: Connector,
@@ -1108,9 +1110,46 @@ impl AgentManager {
         connector: Connector,
         externally_live: &HashSet<String>,
     ) -> Self {
+        // Project open runs on a blocking worker. Sweep before sharing the task registry.
+        let mut checkpoint_store = checkpoint_retention::StoreLease::open(&paths.store_dir)
+            .map_err(|error| tracing::warn!("opening agent checkpoint store: {error}"))
+            .ok();
+        let mut saved = Vec::new();
+        let mut all_readable = true;
+        for entry in std::fs::read_dir(&paths.store_dir).into_iter().flatten() {
+            let Ok(entry) = entry else {
+                all_readable = false;
+                continue;
+            };
+            let path = entry.path();
+            if path.extension().is_none_or(|ext| ext != "json") {
+                continue;
+            }
+            // Only the task header: its conversation is read on first use.
+            match std::fs::read(&path).map_err(|e| e.to_string()).and_then(|bytes| read_head(&bytes)) {
+                Ok((mut file, entries)) => {
+                    file.task.normalize_after_restart(externally_live.contains(&file.task.id));
+                    saved.push(checkpoint_retention::SavedTask { path, file, entries });
+                }
+                Err(error) => {
+                    all_readable = false;
+                    tracing::warn!("skipping agent task {}: {error}", path.display());
+                }
+            }
+        }
+        if let Some(lease) = &mut checkpoint_store
+            && lease.can_sweep()
+        {
+            checkpoint_retention::sweep(&paths.store_dir, &mut saved, all_readable, externally_live, now_ms());
+            if let Err(error) = lease.finish_sweep() {
+                tracing::warn!("finishing agent checkpoint sweep: {error}");
+                checkpoint_store = None;
+            }
+        }
         let known = paths.catalogs.store(&paths.models_file);
         let providers = RwLock::new(provider::load(paths.custom_agents_dir.as_deref(), paths.env_secrets.as_deref()));
         let shared = Arc::new(Shared {
+            _checkpoint_store: checkpoint_store,
             paths,
             runtime,
             connector,
@@ -1150,49 +1189,9 @@ impl AgentManager {
         });
         shared.paths.catalogs.subscribe(&shared);
         let mut tasks = HashMap::new();
-        for file in std::fs::read_dir(&shared.paths.store_dir).into_iter().flatten().flatten() {
-            let path = file.path();
-            if path.extension().is_none_or(|e| e != "json") {
-                continue;
-            }
-            // Only the task's own fields: its conversation is read when something needs it.
-            match std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| read_head(&b)) {
-                Ok((mut f, entries)) => {
-                    let is_remote_live = externally_live.contains(&f.task.id);
-                    // The agent process did not survive the restart unless another live worker owns it.
-                    if !is_remote_live
-                        && matches!(
-                            f.task.status,
-                            AgentStatus::Running | AgentStatus::NeedsInput | AgentStatus::Starting
-                        )
-                    {
-                        let was_waiting_for_input = f.task.status == AgentStatus::NeedsInput;
-                        let approval_mode = config::approval_fingerprint(&f.task.config);
-                        f.task.status = AgentStatus::Ready;
-                        f.task.error = None;
-                        f.task.unread = true;
-                        f.task.interrupted = Some(Box::new(AgentInterrupted {
-                            reason: InterruptionReason::UnexpectedExit,
-                            at_ms: f.task.updated_ms,
-                            was_waiting_for_input,
-                            approval_mode,
-                            auto_resume_once: false,
-                        }));
-                    }
-                    if !is_remote_live {
-                        f.task.retry = None;
-                        f.task.background.clear();
-                    }
-                    // What an archived task's agent offered is only a cache, and a long list
-                    // repeated in every archived task: its next session reports its own.
-                    if f.task.status == AgentStatus::Archived {
-                        f.task.commands = Vec::new();
-                    }
-                    let task = Task::restore_saved(f, entries, path, shared.clone());
-                    tasks.insert(task.id.clone(), task);
-                }
-                Err(e) => tracing::warn!("skipping agent task {}: {e}", path.display()),
-            }
+        for checkpoint_retention::SavedTask { path, file, entries } in saved {
+            let task = Task::restore_saved(file, entries, path, shared.clone());
+            tasks.insert(task.id.clone(), task);
         }
         Self { shared, tasks: RwLock::new(tasks) }
     }
@@ -1625,6 +1624,7 @@ impl AgentManager {
         let id = uuid::Uuid::new_v4().simple().to_string();
         let task = AgentTask {
             comparison: None,
+            expired_checkpoints: None,
             project_root: Some(IpcPath(root)),
             id,
             title: found.title,
@@ -1726,6 +1726,7 @@ impl AgentManager {
         let target = (provider == "claude").then(|| uuid::Uuid::new_v4().to_string());
         let task = AgentTask {
             comparison: None,
+            expired_checkpoints: None,
             project_root: Some(IpcPath(root)),
             id,
             title: found.title,
@@ -1914,6 +1915,7 @@ impl AgentManager {
         };
         let task = AgentTask {
             comparison,
+            expired_checkpoints: None,
             project_root,
             id,
             title,
@@ -2391,6 +2393,10 @@ impl AgentManager {
             let now = now_ms();
             let task = AgentTask {
                 comparison: None,
+                expired_checkpoints: s.task.expired_checkpoints.as_deref().cloned().map(|mut expired| {
+                    expired.turns = expired.turns.min(keep);
+                    Box::new(expired)
+                }),
                 id: uuid::Uuid::new_v4().simple().to_string(),
                 status: AgentStatus::Ready,
                 error: None,
@@ -2719,7 +2725,7 @@ impl AgentManager {
                 let (prompt, recovery, truncated) = if unsent_initial {
                     let popped = s.history.conversation.main.entries.pop();
                     s.history.conversation.truncate(0);
-                    s.history.turns.clear();
+                    Self::finish_rewind(&mut s, 0, Vec::new());
                     match popped {
                         Some(AgentEntry::User { text, images, .. }) => {
                             (AgentPrompt { text, files: Vec::new(), images }, None, true)
@@ -3527,6 +3533,11 @@ impl AgentManager {
         let (cwd, start, before, saved, touched, dropped_changed) = {
             let s = task.state.lock();
             let start = s.history.turns.get(turn).cloned().flatten();
+            if s.task.turn_checkpoint_expired(turn)
+                || (turn == 0 && start.is_none() && s.task.baseline_checkpoint_expired())
+            {
+                return Err(IdeError::unavailable(checkpoint_retention::EXPIRED));
+            }
             let dropped = s.history.turns.get(turn..).unwrap_or(&[]);
             let dropped_changed = (dropped.len() == total_turns - turn
                 && dropped.iter().all(|t| t.as_ref().is_some_and(|t| t.changed.is_some())))
@@ -3594,6 +3605,9 @@ impl AgentManager {
     /// Drops the records of the turns from `turn` on and applies any restamps to `before`.
     fn finish_rewind(s: &mut TaskState, turn: usize, restamped: Vec<(String, worktree::Stamp)>) {
         s.history.turns.truncate(turn);
+        if let Some(expired) = &mut s.task.expired_checkpoints {
+            expired.turns = expired.turns.min(turn as u32);
+        }
         if !restamped.is_empty() {
             let mut before = (*s.before).clone();
             before.extend(restamped);
@@ -3624,6 +3638,9 @@ impl AgentManager {
         }
         if view == AgentChangesView::LastTurn {
             return self.rollback_turn(&task, rel_paths).await;
+        }
+        if task.state.lock().task.baseline_checkpoint_expired() {
+            return Err(IdeError::unavailable(checkpoint_retention::EXPIRED));
         }
         let at = task.base();
         let (before, saved, touched) = {
@@ -3680,32 +3697,35 @@ impl AgentManager {
     /// Puts the last turn's changed files among `rel_paths` (all with `None`) back as they
     /// were when it started.
     async fn rollback_turn(&self, task: &Task, rel_paths: Option<Vec<String>>) -> IdeResult<()> {
-        let (cwd, turn, dir) = task.last_turn();
-        let Some(turn) = turn else { return Ok(()) };
-        let (before, saved) = {
+        let (cwd, turn, before, saved) = {
             let s = task.state.lock();
-            (s.before.clone(), s.saved.as_ref().map(|name| self.shared.paths.store_dir.join(name)))
+            if s.task.expired_checkpoints.is_some()
+                && turn_starts(&s.history.conversation.main.entries)
+                    .len()
+                    .checked_sub(1)
+                    .is_some_and(|index| s.task.turn_checkpoint_expired(index))
+            {
+                return Err(IdeError::unavailable(checkpoint_retention::EXPIRED));
+            }
+            let Some(turn) = s.history.turns.last().cloned().flatten() else { return Ok(()) };
+            (
+                s.task.cwd.0.clone(),
+                turn,
+                s.before.clone(),
+                s.saved.as_ref().map(|name| self.shared.paths.store_dir.join(name)),
+            )
         };
+        let dir = task.turn_dir();
         let restamped = vcs(&self.shared, move || {
-            let changed = match &turn.changed {
+            let mut changed = match &turn.changed {
                 Some(changed) => changed.clone(),
                 None => worktree::changed_in_turn(&cwd, &turn)?.1,
             };
-            let mut restamped = Vec::new();
-            for change in worktree::turn_changes(&cwd, &turn, &dir, &changed)?
-                .iter()
-                .filter(|c| rel_paths.as_ref().is_none_or(|p| p.contains(&c.rel_path)))
-            {
-                worktree::restore_turn(&cwd, &turn, &dir, change)?;
-                // Back to the user's own edits from before the task: not a change of the task.
-                if let Some(Some(_)) = before.get(&change.rel_path)
-                    && let Some(copy) = saved.as_deref().and_then(|d| worktree::saved_copy(d, &change.rel_path))
-                    && std::fs::read(&change.path.0).is_ok_and(|now| now == copy)
-                {
-                    restamped.push((change.rel_path.clone(), worktree::stamp(&change.path.0)));
-                }
+            if let Some(rel_paths) = rel_paths {
+                changed.retain(|rel| rel_paths.contains(rel));
             }
-            Ok(restamped)
+            let planned = worktree::rewind(&cwd, &turn, &dir, &changed)?;
+            worktree::put_back(planned, &before, saved.as_deref())
         })
         .await?;
         if !restamped.is_empty() {
@@ -3898,6 +3918,42 @@ impl AgentManager {
             let was_live = task.kill().is_some();
             task.finish_shutdown(was_live, reason);
         }
+    }
+}
+
+impl AgentTask {
+    fn normalize_after_restart(&mut self, externally_live: bool) {
+        // The agent process did not survive the restart unless another live worker owns it.
+        if !externally_live {
+            if matches!(self.status, AgentStatus::Running | AgentStatus::NeedsInput | AgentStatus::Starting) {
+                let was_waiting_for_input = self.status == AgentStatus::NeedsInput;
+                let approval_mode = config::approval_fingerprint(&self.config);
+                self.status = AgentStatus::Ready;
+                self.error = None;
+                self.unread = true;
+                self.interrupted = Some(Box::new(AgentInterrupted {
+                    reason: InterruptionReason::UnexpectedExit,
+                    at_ms: self.updated_ms,
+                    was_waiting_for_input,
+                    approval_mode,
+                    auto_resume_once: false,
+                }));
+            }
+            self.retry = None;
+            self.background.clear();
+        }
+        // Archived tasks' next sessions report their own commands.
+        if self.status == AgentStatus::Archived {
+            self.commands = Vec::new();
+        }
+    }
+
+    fn turn_checkpoint_expired(&self, turn: usize) -> bool {
+        self.expired_checkpoints.as_ref().is_some_and(|expired| turn < expired.turns as usize)
+    }
+
+    fn baseline_checkpoint_expired(&self) -> bool {
+        self.expired_checkpoints.as_ref().is_some_and(|expired| expired.baseline)
     }
 }
 
