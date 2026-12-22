@@ -333,7 +333,7 @@ Test run calc.MUnitCalc finished: 1 failed, 1 ignored, 2 total 0.042s
 
     fn counts(r: &Results) -> (u32, u32, u32) {
         let c = r.counts();
-        (c.passed as u32, c.failed as u32, c.skipped as u32)
+        (c.passed, c.failed, c.skipped)
     }
 
     #[test]

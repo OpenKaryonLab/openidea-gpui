@@ -33,8 +33,9 @@ impl Run {
                     run.update(cx, |r, cx| r.import_idea(window, cx)).ok();
                 };
                 let text = "This project has run configurations from IntelliJ IDEA (.run, .idea). Import them to run them here.";
-                let actions: Vec<(&'static str, Rc<dyn Fn(&mut Window, &mut App)>)> =
-                    vec![("Import\u{2026}", Rc::new(import))];
+                type Action = Rc<dyn Fn(&mut Window, &mut App)>;
+                let import: Action = Rc::new(import);
+                let actions = vec![("Import\u{2026}", import)];
                 r.workspace
                     .update(cx, |w, cx| {
                         let overlay = w.overlay().clone();

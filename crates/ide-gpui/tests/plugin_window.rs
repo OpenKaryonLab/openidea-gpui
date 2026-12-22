@@ -2,6 +2,8 @@
 //! status items, runs and configurations, terminals, content tabs and diffs, tasks, other commands, and the events
 //! it hears.
 
+#![allow(clippy::single_range_in_vec_init)]
+
 mod common;
 
 use common::{Rig, rig_with};
@@ -447,7 +449,7 @@ fn the_database_tree_has_a_menu_with_the_plugins_entries(cx: &mut TestAppContext
     let editors = rig.ws.read_with(&rig.cx, |w, _| w.editors().clone());
     let key = ide_gpui::db::console_key(&source);
     let tab = editors.read_with(&rig.cx, |e, _| e.extra(&key)).expect("the console");
-    let console = tab.downcast::<ide_gpui::db::Console>().ok().expect("a console");
+    let console = tab.downcast::<ide_gpui::db::Console>().unwrap_or_else(|_| panic!("a console"));
     rig.cx.update(|window, cx| {
         console.update(cx, |c, cx| {
             c.set_text("create table people(id integer primary key, name text)", window, cx);

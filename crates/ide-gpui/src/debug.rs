@@ -3470,6 +3470,7 @@ impl LineDecorationProvider for Gutter {
 }
 
 /// Paints breakpoints and the current-line band in `state`'s gutter.
+#[allow(clippy::too_many_arguments)]
 pub fn install_gutter(
     state: &mut EditorState,
     path: PathBuf,

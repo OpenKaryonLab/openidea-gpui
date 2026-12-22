@@ -163,7 +163,8 @@ impl BreakpointsDialog {
 type Filter = (String, String, bool);
 
 /// The filters of the supported adapters, shown until a session reports the adapter's own.
-const KNOWN_FILTERS: &[(&str, &[(&str, &str, bool)])] = &[
+type KnownFilters = &'static [(&'static str, &'static str, bool)];
+const KNOWN_FILTERS: &[(&str, KnownFilters)] = &[
     ("java-debug", &[("caught", "Caught Exceptions", false), ("uncaught", "Uncaught Exceptions", false)]),
     (
         "debugpy",
