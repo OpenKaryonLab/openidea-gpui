@@ -2572,6 +2572,67 @@ fn order_frame(command: &str, _: &serde_json::Value) -> serde_json::Value {
 }
 
 #[gpui_kit::test]
+fn a_value_is_evaluated_and_watched_from_its_menu_and_watches_move(cx: &mut TestAppContext) {
+    use gpui_kit::component::WindowExt as _;
+    let mut rig = rig(cx);
+    rig.trust();
+    rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
+    let dbg = debugger(&mut rig);
+    dbg.update(&mut rig.cx, |d, cx| d.add_watch("x + 1".into(), cx));
+    let asked = common::dap::scripted(&mut rig, order_frame);
+    rig.until("the variables", |cx| dbg.read_with(cx, |d, _| row(d, "x").is_some() && !d.watch_rows()[0].1.is_empty()));
+    show_debug(&mut rig);
+    let open = |rig: &mut Rig, name: &str| {
+        dbg.update(&mut rig.cx, |d, cx| {
+            let path = row(d, name).unwrap().path;
+            d.open_menu(point(px(300.), px(300.)), ide_gpui::debug::DbgMenu::Variable(path), cx);
+        });
+        rig.cx.run_until_parked();
+    };
+    let click = |rig: &mut Rig, id: &'static str| {
+        let button = at(rig, id).center();
+        rig.cx.simulate_click(button, Modifiers::default());
+        rig.cx.run_until_parked();
+    };
+    open(&mut rig, "x");
+    assert!(rig.cx.debug_bounds("dbg-menu-24").is_none(), "an int has no declaration to jump to");
+    rig.cx.update(|_, cx| dbg.update(cx, |d, cx| d.close_menu(cx)));
+
+    open(&mut rig, "order");
+    assert!(rig.cx.debug_bounds("dbg-menu-24").is_some(), "Jump to Type Source");
+    click(&mut rig, "dbg-menu-25");
+    let watches =
+        |rig: &Rig| dbg.read_with(&rig.cx, |d, _| d.watch_rows().into_iter().map(|w| w.0).collect::<Vec<_>>());
+    assert_eq!(watches(&rig), ["x + 1", "this.order"], "Add to Watches takes the adapter's expression");
+
+    // Evaluate Expression opens the dialog with the value's expression, and Enter runs it.
+    open(&mut rig, "order");
+    while asked.try_recv().is_ok() {}
+    click(&mut rig, "dbg-menu-7");
+    assert!(rig.cx.update(|window, cx| window.has_active_dialog(cx)));
+    rig.cx.simulate_keystrokes("enter");
+    rig.until("the evaluation", |_| {
+        asked.try_iter().any(|(command, args)| command == "evaluate" && args["expression"] == "this.order")
+    });
+    rig.cx.update(|window, cx| window.close_dialog(cx));
+    rig.cx.run_until_parked();
+
+    // The selected watch moves with its shortcut, and stops at the end of the list.
+    rig.until("both values", |cx| dbg.read_with(cx, |d, _| d.watch_rows().iter().all(|w| w.1 == "7")));
+    while asked.try_recv().is_ok() {}
+    click(&mut rig, "dbg-watch-0");
+    rig.cx.simulate_keystrokes("alt-shift-down");
+    assert_eq!(watches(&rig), ["this.order", "x + 1"]);
+    rig.cx.simulate_keystrokes("alt-shift-down");
+    assert_eq!(watches(&rig), ["this.order", "x + 1"]);
+    rig.cx.simulate_keystrokes("alt-shift-up");
+    assert_eq!(watches(&rig), ["x + 1", "this.order"]);
+    assert!(asked.try_iter().all(|(command, _)| command != "evaluate"), "moving evaluates nothing again");
+    dbg.update(&mut rig.cx, |d, cx| d.stop(cx));
+    rig.until("the end", |cx| dbg.read_with(cx, |d, _| !d.is_live()));
+}
+
+#[gpui_kit::test]
 fn clear_all_in_console_empties_the_debug_console(cx: &mut TestAppContext) {
     let mut rig = rig(cx);
     rig.trust();

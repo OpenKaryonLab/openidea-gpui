@@ -5,8 +5,8 @@
 
 use crate::actions::*;
 use crate::debug::{
-    AttachToProcess, EvaluateDialog, RerunDebug, Resume, RunToCursor, ShowExecutionPoint, StartDebug, StepInto,
-    StepOut, StepOver, StopDebug, ToggleBreakpoint, ViewBreakpoints,
+    AttachToProcess, EvaluateDialog, MoveWatchDown, MoveWatchUp, RerunDebug, Resume, RunToCursor, ShowExecutionPoint,
+    StartDebug, StepInto, StepOut, StepOver, StopDebug, ToggleBreakpoint, ViewBreakpoints,
 };
 use crate::find::{FindInFile, ReplaceInFile};
 use crate::lsp::{
@@ -332,6 +332,8 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("cmd-shift-f8", ViewBreakpoints, ws),
         KeyBinding::new("alt-f10", ShowExecutionPoint, ws),
         KeyBinding::new("alt-f8", EvaluateDialog, ws),
+        KeyBinding::new("alt-shift-up", MoveWatchUp, Some("DebugPanel && !Input")),
+        KeyBinding::new("alt-shift-down", MoveWatchDown, Some("DebugPanel && !Input")),
         KeyBinding::new("alt-shift-f5", AttachToProcess, ws),
         // vcs.update, vcs.push, vcs.commit
         KeyBinding::new("cmd-t", GitPull, ws),
@@ -703,6 +705,8 @@ pub fn keymap_actions() -> Vec<KeymapAction> {
         a::<ViewBreakpoints>("Debugger", "debug.viewBreakpoints", "View Breakpoints\u{2026}"),
         a::<ShowExecutionPoint>("Debugger", "debug.showExecutionPoint", "Show Execution Point"),
         a::<EvaluateDialog>("Debugger", "debug.evaluate", "Evaluate Expression\u{2026}"),
+        a::<MoveWatchUp>("Debugger", "debug.moveWatchUp", "Move Watch Up"),
+        a::<MoveWatchDown>("Debugger", "debug.moveWatchDown", "Move Watch Down"),
         a::<GitCommit>("Version Control", "vcs.commit", "Commit\u{2026}"),
         a::<GitCommitAndPush>("Version Control", "vcs.commitAndPush", "Commit and Push\u{2026}"),
         a::<GitGenerateCommitMessage>(
