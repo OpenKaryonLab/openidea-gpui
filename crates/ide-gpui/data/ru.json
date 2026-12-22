@@ -2932,5 +2932,16 @@
   "{n} comments": "Комментариев: {n}",
   "New Branch from Issue": "Новая ветка из задачи",
   "#{number} · created {date}, by {login}": "#{number} · создано {date}, автор {login}",
-  "Your issues": "Ваши задачи"
+  "Your issues": "Ваши задачи",
+  "Checking for conflicts": "Проверка конфликтов",
+  "Elements to Move": "Перемещаемые элементы",
+  "From file:": "Из файла:",
+  "Label for {name}": "Метка для {name}",
+  "Mark Object": "Пометить объект",
+  "Select the elements to move": "Выберите перемещаемые элементы",
+  "The destination is the file itself": "Место назначения — сам этот файл",
+  "The destination must be a .py file": "Место назначения должно быть файлом .py",
+  "The file has no top-level elements to move": "В файле нет элементов верхнего уровня для перемещения",
+  "To file:": "В файл:",
+  "Unmark Object": "Снять пометку с объекта"
 }

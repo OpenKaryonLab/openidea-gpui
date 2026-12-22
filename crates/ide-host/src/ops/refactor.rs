@@ -120,7 +120,7 @@ fn keep_inside(edit: &mut WorkspaceEdit, roots: &[PathBuf]) -> Vec<PathBuf> {
     outside
 }
 
-fn is_python(path: &Path) -> bool {
+pub(crate) fn is_python(path: &Path) -> bool {
     path.extension().is_some_and(|e| e == "py" || e == "pyi")
 }
 
@@ -141,7 +141,7 @@ fn rel_path(root: &Path, path: &Path) -> Option<String> {
 
 /// The dotted name of a Python module file or package folder and the root it is imported from
 /// (`src/a/b.py` → `a.b` from `src` in a `src` layout).
-fn python_module(root: &Path, roots: &ProjectRoots, path: &Path, is_dir: bool) -> Option<(String, String)> {
+pub(crate) fn python_module(root: &Path, roots: &ProjectRoots, path: &Path, is_dir: bool) -> Option<(String, String)> {
     let rel = rel_path(root, path)?;
     let base = python_root(roots, &rel);
     let inner = if base.is_empty() { rel.as_str() } else { rel.strip_prefix(base)?.trim_start_matches('/') };
@@ -154,7 +154,7 @@ fn python_module(root: &Path, roots: &ProjectRoots, path: &Path, is_dir: bool) -
 }
 
 /// The package relative imports in `file` start from.
-fn python_package(root: &Path, roots: &ProjectRoots, file: &Path) -> String {
+pub(crate) fn python_package(root: &Path, roots: &ProjectRoots, file: &Path) -> String {
     let Some((module, _)) = python_module(root, roots, file, false) else { return String::new() };
     if file.file_stem().is_some_and(|s| s == "__init__") {
         module

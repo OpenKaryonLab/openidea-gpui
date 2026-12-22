@@ -1303,6 +1303,7 @@ pub(crate) fn structure_launch_build(
         language_level: &settings.languages.java.language_level,
         cache,
         jar: &jar,
+        javac_heap_mb: settings.build.javac_heap_mb,
         service,
     };
     let result = match compile::structure_build(&ctx, kind, cancel, on_event) {

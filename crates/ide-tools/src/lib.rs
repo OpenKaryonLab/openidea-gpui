@@ -653,6 +653,11 @@ impl Tools {
         Ok(self.python_command(python))
     }
 
+    /// The machine's own Python, for a helper script that needs only the standard library.
+    pub fn system_python(&self) -> Option<PathBuf> {
+        self.python()
+    }
+
     /// The interpreter that installs and probes Python tools. Windows installs `python.exe`
     /// and the `py` launcher, not `python3.exe`; its `WindowsApps` entries are App Execution
     /// Aliases that only open the Store unless the Store's Python is installed, so they count

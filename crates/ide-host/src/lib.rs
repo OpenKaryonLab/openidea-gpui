@@ -27,6 +27,7 @@ mod phpstan;
 pub mod plugins;
 mod project;
 mod proxy;
+mod python_move;
 mod python_signature;
 pub mod relay;
 pub mod remote_link;
