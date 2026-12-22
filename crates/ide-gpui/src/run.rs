@@ -53,7 +53,7 @@ actions!(run, [ClearConsole]);
 /// The files the detected configurations come from (`CONFIG_FILES` of the web's `features/run/index.ts`).
 static CONFIG_FILES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
     regex::Regex::new(
-        r"(?:^|/)(?:\.openidea/run(?:\.local)?\.toml|Package\.swift|project\.pbxproj|[^/]+\.xcscheme|pubspec\.yaml|lib/main\.dart|package\.json|deno\.jsonc?|Cargo\.toml|build\.gradle(?:\.kts)?|pom\.xml|go\.(?:mod|work)|pyproject\.toml|setup\.cfg|pytest\.ini|manage\.py|(?:GNU)?[Mm]akefile|justfile|CMakeLists\.txt|CMakeCache\.txt|index-[^/]+\.json|meson\.build|intro-targets\.json)$",
+        r"(?:^|/)(?:\.openidea/run(?:\.local)?\.toml|Package\.swift|project\.pbxproj|[^/]+\.xcscheme|pubspec\.yaml|lib/main\.dart|package\.json|deno\.jsonc?|Cargo\.toml|gleam\.toml|build\.gradle(?:\.kts)?|pom\.xml|go\.(?:mod|work)|pyproject\.toml|setup\.cfg|pytest\.ini|manage\.py|(?:GNU)?[Mm]akefile|justfile|CMakeLists\.txt|CMakeCache\.txt|index-[^/]+\.json|meson\.build|intro-targets\.json)$",
     )
     .unwrap()
 });

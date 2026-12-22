@@ -1165,6 +1165,46 @@ pub fn native_config(target: &Target, file: &Path, rel: &str, line: &str, config
     Some(config)
 }
 
+pub fn is_gleam(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "gleam")
+}
+
+/// The configuration of the nearest `gleam.toml` project that runs the file at `rel`: `gleam test` for any file under
+/// its `test/`, `gleam run` for its main module.
+pub fn gleam_config(rel: &str, configs: &[RunConfig]) -> Option<RunConfig> {
+    let rel = slashes(rel);
+    let nearest = configs
+        .iter()
+        .filter(|c| c.kind == "gleam" && c.detected)
+        .filter_map(|c| {
+            let module = c.extras.module.as_deref().unwrap_or_default();
+            let inner = if module.is_empty() { &*rel } else { rel.strip_prefix(module)?.strip_prefix('/')? };
+            Some((module.len(), inner, c))
+        })
+        .collect::<Vec<_>>();
+    let depth = nearest.iter().map(|(depth, ..)| *depth).max()?;
+    let runs = |inner: &str, c: &RunConfig| {
+        if inner.starts_with("test/") { c.is_test } else { c.extras.params.get("source").is_some_and(|s| s == inner) }
+    };
+    nearest.into_iter().find(|(d, inner, c)| *d == depth && runs(inner, c)).map(|(.., c)| c.clone())
+}
+
+/// A Gleam file's `pub fn main`; a file below a `test/` folder without one runs as a whole.
+fn gleam(text: &str, rel: &str) -> Vec<Target> {
+    let main = text.lines().position(|l| {
+        let mut words = l.split_whitespace();
+        l.starts_with("pub")
+            && (words.next(), words.next()) == (Some("pub"), Some("fn"))
+            && words.collect::<String>().starts_with("main(")
+    });
+    let test = rel.starts_with("test/") || rel.contains("/test/");
+    let name = if test { "gleam test" } else { "gleam run" };
+    let row = main.or(test.then_some(0));
+    row.map(|row| Target { row: row as u32, kind: Kind::Main, name: name.into(), path: Vec::new() })
+        .into_iter()
+        .collect()
+}
+
 /// The configuration that runs the `main` of a C or C++ file no CMake target builds (web: `compiled`): the file is
 /// compiled on its own into the run cache by a before launch step, so Debug launches the same binary.
 pub fn single_file_config(file: &Path, rel: &str) -> Option<RunConfig> {
@@ -1304,6 +1344,7 @@ pub fn has_language(path: &Path) -> bool {
         || is_package_json(&name)
         || crate::makefile::is_makefile(&name)
         || is_native(path)
+        || is_gleam(path)
         || crate::compose::is_yaml(path)
     {
         return true;
@@ -1466,6 +1507,7 @@ pub fn find(rel: &str, text: &str) -> Vec<Target> {
         Some("kt") => jvm(text, true),
         Some("cs") => csharp(text),
         Some("http" | "rest") => http(text),
+        Some("gleam") => gleam(text, rel),
         Some("swift") => crate::swift::targets(text, rel),
         Some("c" | "cc" | "cpp" | "cxx" | "c++") => cpp(text),
         _ => Vec::new(),
@@ -3228,6 +3270,30 @@ criterion_main!(benches);
         assert_eq!(default_packages(dir.path()), ["app"]);
         write("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n");
         assert!(default_packages(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn a_gleam_file_runs_in_its_nearest_project() {
+        let gleam = |id: &str, module: &str, source: Option<&str>| {
+            let mut c = single_file_config(Path::new("/p/a.c"), "a.c").unwrap();
+            (c.id, c.kind, c.detected, c.is_test) = (id.into(), "gleam".into(), true, source.is_none());
+            c.extras.module = (!module.is_empty()).then(|| module.to_owned());
+            c.extras.params = source.map(|s| ("source".to_owned(), s.to_owned())).into_iter().collect();
+            c
+        };
+        let configs =
+            [gleam("run", "", Some("src/app.gleam")), gleam("test", "", None), gleam("inner-test", "libs/inner", None)];
+        let id = |rel: &str| gleam_config(rel, &configs).map(|c| c.id);
+        assert_eq!(id("src/app.gleam").as_deref(), Some("run"));
+        assert_eq!(id("test/support/helpers.gleam").as_deref(), Some("test"));
+        assert_eq!(id("libs/inner/test/inner_test.gleam").as_deref(), Some("inner-test"));
+        for nothing in ["src/other.gleam", "dev/app_dev.gleam", "libs/inner/src/inner.gleam"] {
+            assert_eq!(id(nothing), None, "{nothing}");
+        }
+        let main = "import gleam/io\n\npub fn main() {\n  io.println(\"a\")\n}\n";
+        assert_eq!(summary(&find("src/app.gleam", main)), [(2, Kind::Main, "".into())]);
+        assert!(find("src/app.gleam", "pub fn mainly() {}\nfn main() {}\n").is_empty());
+        assert_eq!(title(&find("test/app_test.gleam", "pub fn a_test() {}\n")[0]), "Run 'gleam test'");
     }
 
     #[test]

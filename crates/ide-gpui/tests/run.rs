@@ -1942,3 +1942,45 @@ fn a_makefile_rule_runs_from_its_gutter_icon(cx: &mut TestAppContext) {
         run.read_with(cx, |r, cx| r.view(0).is_some_and(|v| v.read(cx).text().contains("made lint")))
     });
 }
+
+#[gpui_kit::test]
+fn a_gleam_projects_main_and_tests_run_from_the_gutter(cx: &mut TestAppContext) {
+    let main: &[u8] = b"import gleam/io\n\npub fn main() {\n  io.println(\"a\")\n}\n";
+    let files: &[(&str, &[u8])] = &[
+        ("shop/gleam.toml", b"name = \"shop\"\nversion = \"1.0.0\"\n"),
+        ("shop/src/shop.gleam", main),
+        ("shop/src/other.gleam", main),
+        ("shop/test/shop_test.gleam", b"pub fn adds_test() {\n  1\n}\n"),
+    ];
+    let mut rig = common::rig_with(cx, files);
+    rig.trust();
+    let run = rig.ws.read_with(&rig.cx, |w, cx| w.run_bar().read(cx).run().clone());
+    rig.until("the configurations", |cx| {
+        run.read_with(cx, |r, _| r.configs().iter().filter(|c| c.kind == "gleam").count() == 2)
+    });
+    for (name, row, args) in [
+        ("shop/src/shop.gleam", Some(2), "run"),
+        ("shop/test/shop_test.gleam", Some(0), "test"),
+        ("shop/src/other.gleam", None, ""),
+    ] {
+        let file = rig.project().join(name);
+        rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(file.clone(), None, window, cx)));
+        let ws = rig.ws.clone();
+        rig.until("the tab", |cx| {
+            ws.read_with(cx, |w, cx| w.active_editor(cx).is_some_and(|v| v.read(cx).path == file))
+        });
+        let view = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+        let executor = rig.cx.executor();
+        let wanted: Vec<u32> = row.into_iter().collect();
+        rig.until("the scan", |cx| {
+            executor.advance_clock(std::time::Duration::from_millis(100));
+            cx.update(|window, _| window.refresh());
+            view.read_with(cx, |v, cx| v.context_target(cx).is_some() && v.decor.marks.run_rows() == wanted)
+        });
+        let config = view.read_with(&rig.cx, |v, cx| {
+            let target = v.context_target(cx).unwrap();
+            ide_gpui::decor::target_config(v, target.row, &target, cx)
+        });
+        assert_eq!(config.map(|c| c.args.join(" ")).unwrap_or_default(), args, "{name}");
+    }
+}

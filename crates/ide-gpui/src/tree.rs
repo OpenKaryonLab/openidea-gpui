@@ -2485,6 +2485,11 @@ impl Tree {
                         self.native = kotlin.and_then(|mut k| (k.native.len() == 1).then(|| k.native.remove(0)));
                         self.native.as_ref().map(|_| t.clone())
                     }
+                    Some(t) if crate::targets::is_gleam(path) => {
+                        let run = self.runs.as_ref().and_then(|r| r.upgrade());
+                        self.native = run.and_then(|r| crate::targets::gleam_config(&rel, r.read(cx).configs()));
+                        self.native.as_ref().map(|_| t.clone())
+                    }
                     Some(t) if crate::targets::is_native(path) => {
                         let run = self.runs.as_ref().and_then(|r| r.upgrade());
                         let configs = run.as_ref().map(|r| r.read(cx).configs()).unwrap_or_default();
