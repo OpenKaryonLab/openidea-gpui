@@ -563,7 +563,7 @@ mod tests {
         "GOEXPERIMENT", "GOPATH", "GOROOT", "Git", "Go", "Go SDK", "Google", "Gradle", "Gradle JVM", "HTTP",
         "HotSwap", "IntelliJ IDEA", "JDKs", "Java", "NAME=value; NAME2=value", "NumPy", "OS", "OpenIDEA",
         "Python", "Python › Black", "Python › Ruff", "RuboCop", "Ruby", "Ruby SDK", "Rust", "Rustfmt", "SDK",
-        "SDKs", "SOCKS", "Swift", "TODO", "TypeScript", "Unittests", "Windows (\\r\\n)", "Wrapper", "Xcode",
+        "SDKs", "SOCKS", "Swift", "TODO", "TypeScript", "Unittests", "Unity", "Windows (\\r\\n)", "Wrapper", "Xcode",
         "amd64", "android", "arm", "arm64", "cProfile", "cgo", "darwin", "freebsd", "ios", "js", "linux",
         "py-spy", "pytest", "reStructuredText", "riscv64", "wasip1", "wasm", "windows", "Русский",
     ];
