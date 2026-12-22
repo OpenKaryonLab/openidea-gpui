@@ -20,8 +20,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub use archive::{
-    ARCHIVE_EXTENSIONS, archive_entry_path, archive_root, is_archive_file, is_archive_path, read_archive_dir,
-    read_archive_entry, split_archive_path,
+    ARCHIVE_EXTENSIONS, archive_entry_path, archive_file_names, archive_root, is_archive_file, is_archive_path,
+    read_archive_dir, read_archive_entry, split_archive_path,
 };
 pub use bytes::{
     ByteRange, FileProbe, MAX_IMAGE_SIZE, MAX_RANGE_LEN, base64, content_path_allowed, image_mime, on_local_drive,
@@ -30,12 +30,14 @@ pub use bytes::{
 pub use compare::{
     DirectoryCompareEntry, DirectoryCompareMode, DirectoryCompareProgress, DirectoryCompareStatus, DirectorySyncAction,
     DirectorySyncFailure, DirectorySyncOperation, DirectorySyncProgress, compare_directories, copy_merge,
+    is_archive_comparison_root,
 };
 pub use decode_stream::{DecodedReader, decode_stream};
 use encoding::SNIFF_LEN;
 pub use encoding::{
     Fallback, LARGE_FILE_THRESHOLD, MAX_OPEN_SIZE, READ_ONLY_THRESHOLD, decode_properties_escapes, encode,
-    encode_properties_ascii, save_properties_text, write_atomic, write_atomic_private, write_atomic_strict,
+    encode_properties_ascii, save_properties_text, sync_file, write_atomic, write_atomic_private, write_atomic_strict,
+    write_atomic_unsynced,
 };
 pub use private::create_private_dir;
 pub use rules::ExcludeMatcher;
@@ -124,15 +126,17 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
 ///
 /// Inside an archive (`<archive>!/<entry>`, or the archive file itself) lists its entries.
 pub fn read_dir(dir: &Path, excludes: &[String]) -> IdeResult<Vec<FileEntry>> {
-    read_dir_with(dir, excludes, None)
+    read_dir_with(dir, excludes, None, None)
 }
 
 /// [`read_dir`] matching `.gitignore` / `.ignore` with `shared` rules (a watcher's, kept current by its
 /// events) instead of rules looked up afresh: on a network share each lookup is several round trips.
+/// When the directory has no enclosing repository, `exclude_base` anchors root-relative excludes.
 pub(crate) fn read_dir_with(
     dir: &Path,
     excludes: &[String],
     shared: Option<&rules::GitignoreStack>,
+    exclude_base: Option<&Path>,
 ) -> IdeResult<Vec<FileEntry>> {
     if let Some((archive, entry)) = split_archive_path(dir) {
         return read_archive_dir(&archive, &entry);
@@ -151,7 +155,7 @@ pub(crate) fn read_dir_with(
             &fresh
         }
     };
-    let base = gitignore.repo_root().unwrap_or(dir).to_path_buf();
+    let base = gitignore.repo_root().or(exclude_base).unwrap_or(dir).to_path_buf();
     let excludes = ExcludeMatcher::new(excludes);
 
     let listed: Vec<fs::DirEntry> = fs::read_dir(dir)?
@@ -321,6 +325,11 @@ pub fn rename(from: &Path, to: &Path) -> IdeResult<()> {
 /// the same filesystem identity rules as [`rename`].
 pub fn validate_rename(from: &Path, to: &Path) -> IdeResult<()> {
     ops::validate_rename(from, to)
+}
+/// Whether two existing paths reach the same file or folder, however they are spelled:
+/// through links, with another case or with a trailing separator.
+pub fn same_file(a: &Path, b: &Path) -> IdeResult<bool> {
+    ops::reach_same_file(a, b)
 }
 /// Moves to the OS trash (recoverable), like IDEA's safe delete for files.
 /// Deletes permanently when the trash is unavailable.

@@ -70,6 +70,7 @@ impl Lsp {
         &self,
         text: &Rope,
         visible_range: &Range<usize>,
+        language: &str,
         theme: &dyn HighlightStyleResolver,
     ) -> Vec<(Range<usize>, HighlightStyle)> {
         if self.semantic_tokens.is_empty() {
@@ -83,12 +84,8 @@ impl Lsp {
         // viewport if its start is before `visible_end` (upper bound) and it
         // is not on a line entirely above the viewport's first line (lower
         // bound — tokens are single-line, so an earlier line cannot reach in).
-        let hi = self
-            .semantic_tokens
-            .partition_point(|(range, _)| range.start < visible_end);
-        let lo = self
-            .semantic_tokens
-            .partition_point(|(range, _)| range.start.line < visible_start.line);
+        let hi = self.semantic_tokens.partition_point(|(range, _)| range.start < visible_end);
+        let lo = self.semantic_tokens.partition_point(|(range, _)| range.start.line < visible_start.line);
 
         self.semantic_tokens[lo..hi]
             .iter()
@@ -99,7 +96,7 @@ impl Lsp {
                     return None;
                 }
 
-                let style = theme.style(name.as_ref())?;
+                let style = theme.style_in(language, name.as_ref())?;
                 Some((start..end, style))
             })
             .collect()
@@ -112,13 +109,7 @@ impl Lsp {
 
     /// OpenIDEA: moves the cached tokens through an edit of `range` (in `old`) to `new_len`
     /// bytes, so colours keep their place until the next answer arrives.
-    pub(crate) fn shift_semantic_tokens(
-        &mut self,
-        old: &Rope,
-        new: &Rope,
-        range: &Range<usize>,
-        new_len: usize,
-    ) {
+    pub(crate) fn shift_semantic_tokens(&mut self, old: &Rope, new: &Rope, range: &Range<usize>, new_len: usize) {
         if self.semantic_tokens.is_empty() {
             return;
         }
@@ -127,11 +118,8 @@ impl Lsp {
         let new_end = new.offset_to_position(range.start + new_len);
         let moved = |p: Position| {
             let line = p.line - old_end.line + new_end.line;
-            let character = if p.line == old_end.line {
-                p.character - old_end.character + new_end.character
-            } else {
-                p.character
-            };
+            let character =
+                if p.line == old_end.line { p.character - old_end.character + new_end.character } else { p.character };
             Position::new(line, character)
         };
         // The list is sorted: an edit inside one line only moves the tokens of that line.
@@ -182,13 +170,9 @@ impl Lsp {
 
         // debounce timer 100ms
         self._semantic_tokens_task = cx.spawn_in(window, async move |_, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(100))
-                .await;
+            cx.background_executor().timer(Duration::from_millis(100)).await;
 
-            let task_result = cx
-                .update(|window, cx| provider.semantic_tokens(&text, range, window, cx))
-                .ok();
+            let task_result = cx.update(|window, cx| provider.semantic_tokens(&text, range, window, cx)).ok();
 
             if let Some(task) = task_result {
                 if let Ok(tokens) = task.await {
@@ -217,11 +201,8 @@ fn decode_semantic_tokens(
 ) -> Vec<(lsp_types::Range, SharedString)> {
     // Resolve the legend names once; tokens then share them via cheap
     // ref-counted clones instead of allocating a String per token.
-    let names: Vec<SharedString> = legend
-        .token_types
-        .iter()
-        .map(|t| SharedString::from(t.as_str().to_owned()))
-        .collect();
+    let names: Vec<SharedString> =
+        legend.token_types.iter().map(|t| SharedString::from(t.as_str().to_owned())).collect();
 
     let mut out = Vec::with_capacity(tokens.data.len());
     let mut line: u32 = 0;
@@ -265,10 +246,8 @@ mod tests {
 
     impl HighlightStyleResolver for TestTheme {
         fn style(&self, name: &str) -> Option<HighlightStyle> {
-            (name == "keyword" || name == "comment").then_some(HighlightStyle {
-                color: Some(hsla(0.5, 0.5, 0.5, 1.)),
-                ..Default::default()
-            })
+            (name == "keyword" || name == "comment")
+                .then_some(HighlightStyle { color: Some(hsla(0.5, 0.5, 0.5, 1.)), ..Default::default() })
         }
     }
 
@@ -278,20 +257,8 @@ mod tests {
         let tokens = SemanticTokens {
             result_id: None,
             data: vec![
-                SemanticToken {
-                    delta_line: 0,
-                    delta_start: 0,
-                    length: 4,
-                    token_type: 0,
-                    token_modifiers_bitset: 0,
-                },
-                SemanticToken {
-                    delta_line: 1,
-                    delta_start: 2,
-                    length: 5,
-                    token_type: 1,
-                    token_modifiers_bitset: 0,
-                },
+                SemanticToken { delta_line: 0, delta_start: 0, length: 4, token_type: 0, token_modifiers_bitset: 0 },
+                SemanticToken { delta_line: 1, delta_start: 2, length: 5, token_type: 1, token_modifiers_bitset: 0 },
             ],
         };
 
@@ -312,10 +279,7 @@ mod tests {
         let old = Rope::from("let foo = 1;\nlet bar = 2;\n");
         let token = |line, a, b| {
             (
-                lsp_types::Range {
-                    start: Position::new(line, a),
-                    end: Position::new(line, b),
-                },
+                lsp_types::Range { start: Position::new(line, a), end: Position::new(line, b) },
                 SharedString::from("variable"),
             )
         };
@@ -362,29 +326,13 @@ mod tests {
         let mut lsp = Lsp::default();
         // "SELECT" (line 0, 0..6) as keyword; comment on line 1.
         lsp.semantic_tokens = vec![
-            (
-                lsp_types::Range {
-                    start: Position::new(0, 0),
-                    end: Position::new(0, 6),
-                },
-                SharedString::from("keyword"),
-            ),
-            (
-                lsp_types::Range {
-                    start: Position::new(1, 0),
-                    end: Position::new(1, 17),
-                },
-                SharedString::from("comment"),
-            ),
+            (lsp_types::Range { start: Position::new(0, 0), end: Position::new(0, 6) }, SharedString::from("keyword")),
+            (lsp_types::Range { start: Position::new(1, 0), end: Position::new(1, 17) }, SharedString::from("comment")),
         ];
 
         // Visible range covering only line 0 (bytes 0..19).
-        let styles = lsp.semantic_tokens_for_range(&text, &(0..19), &theme);
-        assert_eq!(
-            styles.len(),
-            1,
-            "only the line-0 token should be windowed in"
-        );
+        let styles = lsp.semantic_tokens_for_range(&text, &(0..19), "", &theme);
+        assert_eq!(styles.len(), 1, "only the line-0 token should be windowed in");
         assert_eq!(styles[0].0, 0..6, "keyword token maps to bytes 0..6");
         assert!(
             styles[0].1 != HighlightStyle::default(),
@@ -403,10 +351,7 @@ mod tests {
         lsp.semantic_tokens = (0..100u32)
             .map(|line| {
                 (
-                    lsp_types::Range {
-                        start: Position::new(line, 0),
-                        end: Position::new(line, 3),
-                    },
+                    lsp_types::Range { start: Position::new(line, 0), end: Position::new(line, 3) },
                     SharedString::from("keyword"),
                 )
             })
@@ -416,14 +361,11 @@ mod tests {
         // window must return exactly that one token out of 100.
         let line_bytes = "foo bar\n".len();
         let start = 50 * line_bytes;
-        let styles = lsp.semantic_tokens_for_range(&text, &(start..start + 3), &theme);
+        let styles = lsp.semantic_tokens_for_range(&text, &(start..start + 3), "", &theme);
         assert_eq!(styles.len(), 1);
         assert_eq!(styles[0].0, start..start + 3);
 
         // Empty viewport before all tokens windows nothing in.
-        assert!(
-            lsp.semantic_tokens_for_range(&text, &(0..0), &theme)
-                .is_empty()
-        );
+        assert!(lsp.semantic_tokens_for_range(&text, &(0..0), "", &theme).is_empty());
     }
 }

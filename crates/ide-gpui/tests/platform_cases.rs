@@ -260,8 +260,7 @@ fn ctrl_left_in_a_terminal_is_left_to_the_shell(cx: &mut TestAppContext) {
 }
 
 fn git(dir: &std::path::Path, args: &[&str]) {
-    let out = std::process::Command::new("git").args(args).current_dir(dir).output().unwrap();
-    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    common::git_cli(dir, args);
 }
 
 /// A branch switch outside the IDE while a tab has unsaved text, then the window loses the focus: the
@@ -315,9 +314,7 @@ fn autosave_after_a_branch_switch_does_not_overwrite_the_checked_out_file(cx: &m
 }
 
 fn git_out(dir: &std::path::Path, args: &[&str]) -> String {
-    let out = std::process::Command::new("git").args(args).current_dir(dir).output().unwrap();
-    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-    String::from_utf8_lossy(&out.stdout).into_owned()
+    common::git_cli(dir, args)
 }
 
 /// Unstage on the row of a staged rename (what the Commit panel passes: the new path), then a commit of

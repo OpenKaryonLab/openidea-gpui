@@ -3,7 +3,9 @@
 //! files can be rolled back. Files written by external tools or users stay in place.
 
 use crate::catalog::def;
-use crate::model::{CreateRequest, Cwd, Def, Field, RequireDef, Requirement, ScaffoldEvent, StepDef, Values};
+use crate::model::{
+    ArgDef, CreateRequest, Cwd, Def, Field, Provider, RequireDef, Requirement, ScaffoldEvent, StepDef, Values,
+};
 use crate::providers;
 use crate::template::{matches, render};
 use ide_core::error::ErrorKind;
@@ -206,13 +208,13 @@ pub(crate) fn strip_ansi(s: &str) -> String {
 /// The program and arguments of `step`: its `program`, or the `package` run through the
 /// package manager chosen in the `pm` field.
 pub(crate) fn argv(step: &StepDef, values: &Values) -> Vec<String> {
-    let args = step
-        .args
-        .iter()
-        .flat_map(|a| a.applied(values))
-        .map(|a| render(a, values))
-        .filter(|a| !a.is_empty())
-        .collect::<Vec<_>>();
+    let mut args = Vec::new();
+    for arg in &step.args {
+        match arg {
+            ArgDef::Options { options } => providers::merge_args(&mut args, providers::template_args(values, options)),
+            _ => args.extend(arg.applied(values).into_iter().map(|a| render(a, values)).filter(|a| !a.is_empty())),
+        }
+    }
     let Some(package) = &step.package else {
         return std::iter::once(render(&step.program, values)).chain(args).collect();
     };
@@ -384,7 +386,9 @@ fn download_service(
     cancel: &CancellationToken,
     emit: Emit,
 ) -> IdeResult<()> {
-    let Some(service) = &def.service else { return Ok(()) };
+    let Some(service) = def.service.as_ref().filter(|s| s.provider != Provider::DotnetNew) else {
+        return Ok(());
+    };
     let url = providers::download_url(service.provider, values);
     emit(ScaffoldEvent::Step { text: "Downloading the project".into() });
     emit(ScaffoldEvent::Line { text: url.clone() });
@@ -423,7 +427,10 @@ pub(crate) fn create_with(
     if let Some(e) = name_error(name) {
         return Err(IdeError::invalid(e));
     }
-    let values = with_defaults(def, name, &req.values);
+    let mut values = with_defaults(def, name, &req.values);
+    if def.service.as_ref().is_some_and(|s| s.provider == Provider::DotnetNew) {
+        providers::without_default_options(&mut values, cancel);
+    }
     if let Some(platform) = values.get("platform")
         && !def.platforms.is_empty()
         && !def.platforms.contains(platform)

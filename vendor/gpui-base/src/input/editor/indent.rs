@@ -4,8 +4,8 @@ use crate::input::{
     element::TextElement, layout::LastLayout, mode::LayoutMode,
 };
 use gpui::{
-    Bounds, Context, Hsla, Path, PathBuilder, Pixels, Point, SharedString, TextRun, TextStyle, Window,
-    point, px,
+    Bounds, Context, Hsla, PaintQuad, Path, PathBuilder, Pixels, Point, SharedString, TextRun, TextStyle, Window,
+    point, px, size,
 };
 use ropey::RopeSlice;
 
@@ -117,15 +117,25 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         last_layout: &LastLayout,
         text_style: &TextStyle,
         window: &mut Window,
-    ) -> Vec<(Path, Option<Hsla>)> {
+    ) -> (Vec<(Path, Option<Hsla>)>, Vec<PaintQuad>) {
         if !state.is_multi_line() || !state.mode.has_indent_guides() {
-            return Vec::new();
+            return Default::default();
         }
         // OpenIDEA: one path per colour of the rainbow guides; level `k` takes colour `k % n`.
         let colors = &state.indent_guide_colors;
         let mut builders: Vec<PathBuilder> =
             (0..colors.len().max(1)).map(|_| PathBuilder::stroke(px(1.))).collect();
         let slots = builders.len();
+        // OpenIDEA: the whitespace of each level in its colour, clipped to the line's own indent.
+        let level_fills = &state.indent_level_fills;
+        let mut quads = Vec::new();
+        let mut fill_level = |level: usize, x: Pixels, top: Pixels, width: Pixels, rows: usize, height: Pixels| {
+            if !level_fills.is_empty() {
+                let color = level_fills[level % level_fills.len()];
+                let area = Bounds::new(point(x, top) + bounds.origin, size(width, height * rows.max(1) as f32));
+                quads.push(gpui::fill(area, color));
+            }
+        };
 
         let indent_width =
             self.measure_indent_width(text_style, state.mode.tab_size().tab_size, window);
@@ -160,6 +170,9 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                     let builder = &mut builders[current_indents.len() % slots];
                     builder.move_to(from);
                     builder.line_to(to);
+                    let columns = (indent_count - offset).min(tab_size.tab_size) as f32;
+                    let width = indent_width * columns / tab_size.tab_size as f32;
+                    fill_level(current_indents.len(), from.x, offset_y, width, rows, line_height);
                     current_indents.push(from.x);
                 }
             } else if last_indents.len() > 0 {
@@ -168,6 +181,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                     let builder = &mut builders[level % slots];
                     builder.move_to(from);
                     builder.line_to(to);
+                    fill_level(level, *x, offset_y, indent_width, rows, line_height);
                 }
                 current_indents = last_indents.clone();
             }
@@ -176,14 +190,15 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             last_indents = current_indents;
         }
 
-        builders
+        let guides = builders
             .into_iter()
             .enumerate()
             .filter_map(|(ix, mut builder)| {
                 builder.translate(bounds.origin);
                 Some((builder.build().ok()?, colors.get(ix).copied()))
             })
-            .collect()
+            .collect();
+        (guides, quads)
     }
 }
 

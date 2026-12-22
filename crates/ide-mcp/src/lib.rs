@@ -39,8 +39,17 @@ use std::path::{Path, PathBuf};
 
 /// The header naming the project a request is about (an absolute path).
 pub const PROJECT_HEADER: &str = "x-openidea-project";
+/// Header carrying the unguessable per-session capability nonce for sessions spawned by OpenIDEA.
+pub const SESSION_NONCE_HEADER: &str = "x-openidea-mcp-nonce";
+/// Environment variable passed to `--mcp-stdio` holding the per-session capability nonce.
+pub const SESSION_NONCE_ENV: &str = "OPENIDEA_MCP_NONCE";
 /// The command-line flag that runs the executable as the stdio bridge.
 pub const STDIO_FLAG: &str = "--mcp-stdio";
+
+/// Mints a fresh 256-bit OS CSPRNG hex capability nonce for a single live agent session.
+pub fn mint_session_nonce() -> std::io::Result<String> {
+    server::new_token()
+}
 
 /// A tool as `tools/list` shows it.
 #[derive(Clone, Debug, PartialEq)]
@@ -80,11 +89,38 @@ pub trait ToolRegistry: Send + Sync + 'static {
     /// The tools callable for `project` (one of [`Self::projects`] or a root
     /// [`Self::resolve`] gave). `Err` says why there are none (an unsupported project).
     fn tools(&self, project: &Path) -> Result<Vec<Tool>, String>;
+    /// Whether `project` has other trusted projects attached to its workspace.
+    fn has_attached_projects(&self, _project: &Path) -> bool {
+        false
+    }
+    /// Like [`Self::tools`], scoped to the live OpenIDEA agent session identified by
+    /// `session_nonce` when the request came from one.
+    fn tools_for_session(&self, project: &Path, _session_nonce: Option<&str>) -> Result<Vec<Tool>, String> {
+        self.tools(project)
+    }
     /// The tools listed on a connection whose project doesn't resolve (a folder no project
     /// serves, or no folder and not exactly one window): those a trusted project gets. Each
     /// call still resolves its project and refuses by that project's trust.
     fn tools_without_project(&self) -> Vec<Tool> {
         Vec::new()
+    }
+    /// Standalone tools exposed to an internal OpenIDEA session identified by `session_nonce`
+    /// even when its working folder is not an open window or background project (e.g. a headless
+    /// `--scheduler` run or `ChatOnly` automation calling `schedule_next_run`).
+    fn tools_for_session_nonce(&self, _session_nonce: &str) -> Option<Vec<Tool>> {
+        None
+    }
+    /// Handles a standalone tool call for `session_nonce` before project resolution when the tool
+    /// does not require an open project window (`None` falls back to normal project routing).
+    fn call_for_session_nonce(
+        &self,
+        _session_nonce: &str,
+        _name: &str,
+        _arguments: &str,
+        _cancel: CancellationToken,
+        _client: &str,
+    ) -> Option<Result<String, ToolCallError>> {
+        None
     }
     fn call_with_client(
         &self,
@@ -95,6 +131,18 @@ pub trait ToolRegistry: Send + Sync + 'static {
         _client: &str,
     ) -> Result<String, ToolCallError> {
         self.call(project, name, arguments, cancel)
+    }
+
+    fn call_from(
+        &self,
+        project: &Path,
+        name: &str,
+        arguments: &str,
+        cancel: CancellationToken,
+        client: &str,
+        _session_nonce: Option<&str>,
+    ) -> Result<String, ToolCallError> {
+        self.call_with_client(project, name, arguments, cancel, client)
     }
 
     /// Runs tool `name` with `arguments` (a JSON object, as text) for `project`.

@@ -17,6 +17,29 @@ pub const GROUP_LIMIT: usize = 8;
 pub enum Target {
     Line(String),
     Config(String),
+    /// A recent project: it opens as Open Recent does.
+    Project(PathBuf),
+}
+
+/// What follows `open` in the typed line: the filter of the recent projects. `None` for any other line.
+pub fn open_filter(line: &str) -> Option<&str> {
+    let line = line.trim_start();
+    let word = line.get(..4).filter(|w| w.eq_ignore_ascii_case("open"))?;
+    let rest = &line[word.len()..];
+    (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim())
+}
+
+/// The rows of `open <filter>`: the recent projects, as (name, path, branch).
+pub fn project_rows(projects: &[(String, PathBuf, Option<String>)]) -> (Vec<Item>, Vec<Target>) {
+    projects
+        .iter()
+        .map(|(name, path, branch)| {
+            let path_text = path.display().to_string();
+            let detail = branch.as_ref().map_or(path_text.clone(), |b| format!("{path_text} \u{b7} {b}"));
+            let item = Item::new(name.clone()).detail(detail).icon("folder").section("Recent Projects").any_case();
+            (item.when_typed(open_filter), Target::Project(path.clone()))
+        })
+        .unzip()
 }
 
 /// The file of the command history of one project, in the app's data folder. Its name is an FNV-1a hash of the

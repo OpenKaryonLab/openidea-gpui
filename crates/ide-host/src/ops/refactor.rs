@@ -12,6 +12,7 @@ use ide_workspace::roots::{PYTHON_FILES, ProjectRoots, RootKind, SourceFolder};
 use ide_workspace::{FileMove, FolderCleanup, UndoOutcome};
 use parking_lot::Mutex;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use super::blocking;
 
@@ -258,17 +259,42 @@ fn python_import_edits(
     WorkspaceEdit { files: files.collect(), ..Default::default() }
 }
 
+/// A renamed or moved folder keeps its Mark Directory as role.
+fn move_marked_folders(host: &Arc<Host>, window: &str, project: &crate::Project, moves: &[FileMove]) {
+    let before = project.settings.effective().project_structure.clone();
+    let after = ide_workspace::roots::move_marks(&before, &project.root, moves);
+    for (key, old, new) in [
+        ("sourceRoots", before.source_roots, after.source_roots),
+        ("testRoots", before.test_roots, after.test_roots),
+        ("resourceRoots", before.resource_roots, after.resource_roots),
+        ("testResourceRoots", before.test_resource_roots, after.test_resource_roots),
+        ("excluded", before.excluded, after.excluded),
+    ] {
+        if old == new {
+            continue;
+        }
+        let (scope, key) = (ide_workspace::SettingsScope::Project, format!("projectStructure.{key}"));
+        let value = serde_json::json!(new).to_string();
+        if let Err(e) = super::project::settings_set(host, window, scope, key, value) {
+            tracing::warn!("folder marks of a moved folder: {}", e.message);
+        }
+    }
+}
+
 /// Applies `edit` (from [`refactor_file_move_edits`], possibly empty), moves the
 /// files and notifies the servers. Returns the id for [`refactor_undo_file_move`].
 #[command(trust = always)]
 pub async fn refactor_move_files(
-    host: &Host,
+    host: &Arc<Host>,
     window: &str,
     moves: Vec<FileMove>,
     edit: WorkspaceEdit,
     label: String,
 ) -> IdeResult<u32> {
-    move_with(host.project(window)?, moves, edit, label, FolderCleanup::default()).await
+    let project = host.project(window)?;
+    let id = move_with(project.clone(), moves.clone(), edit, label, FolderCleanup::default()).await?;
+    move_marked_folders(host, window, &project, &moves);
+    Ok(id)
 }
 
 async fn move_with(
@@ -331,7 +357,7 @@ pub async fn refactor_convert_python(host: &Host, window: &str, path: PathBuf) -
 
 /// Undoes a file move: moves back and reverts the reference updates.
 #[command(trust = always)]
-pub async fn refactor_undo_file_move(host: &Host, window: &str, id: u32) -> IdeResult<UndoOutcome> {
+pub async fn refactor_undo_file_move(host: &Arc<Host>, window: &str, id: u32) -> IdeResult<UndoOutcome> {
     let project = host.project(window)?;
     let p = project.clone();
     let outcome = blocking(move || {
@@ -343,6 +369,7 @@ pub async fn refactor_undo_file_move(host: &Host, window: &str, id: u32) -> IdeR
     })
     .await?;
     project.lsp.did_rename_files(&pairs(&outcome.moves));
+    move_marked_folders(host, window, &project, &outcome.moves);
     Ok(outcome)
 }
 

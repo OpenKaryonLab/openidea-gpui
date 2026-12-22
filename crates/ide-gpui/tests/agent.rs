@@ -358,11 +358,15 @@ fn the_task_list_filters_groups_and_changes_tasks(cx: &mut TestAppContext) {
     click(a.cx(), "agent-task-menu-1");
     a.answer(Some("Renamed task"), "Rename");
     a.wait("the new title", |p| p.task(&first).is_some_and(|t| t.title == "Renamed task"));
-    // Without a name it is called what it was before.
+    // A blank name brings the automatic title back.
     rig::right_click(a.cx(), &format!("agent-task-{first}"));
     click(a.cx(), "agent-task-menu-1");
     a.answer(Some(" "), "Rename");
     a.wait("the automatic title", |p| p.task(&first).is_some_and(|t| t.title == automatic));
+    rig::right_click(a.cx(), &format!("agent-task-{first}"));
+    click(a.cx(), "agent-task-menu-1");
+    a.answer(Some("Renamed task"), "Rename");
+    a.wait("the name again", |p| p.task(&first).is_some_and(|t| t.title == "Renamed task"));
 
     // Fork: a new task with the conversation, shown.
     rig::right_click(a.cx(), &format!("agent-task-{first}"));
@@ -643,8 +647,7 @@ fn a_worktree_task_starts_from_the_chosen_branch(cx: &mut TestAppContext) {
     let mut a = agent_rig(cx, &[("README.md", b"# demo\n")], true);
     let project = a.rig.project();
     let git = |args: &[&str]| {
-        let out = std::process::Command::new("git").args(args).current_dir(&project).output().unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        common::git_cli(&project, args);
     };
     git(&["branch", "feature"]);
     a.click_until("agent-isolation", "a worktree task", |p, _| p.isolation == ide_agent::Isolation::Worktree);
@@ -1312,6 +1315,24 @@ fn requests_are_pinned_answered_by_keys_and_follow_command_rules(cx: &mut TestAp
     assert_eq!(last_permission(&a).as_deref(), Some("Blocked by policy (echo *)"));
     assert!(said(&a, "denied"), "{:?}", a.replies());
 
+    // The project's own block list is kept in its settings file and leaves the user's alone.
+    a.update(|p, _, cx| p.select(None, cx));
+    rig::refresh(a.cx());
+    click(a.cx(), "agent-rules-project-blocked-input");
+    a.cx().simulate_input("curl *");
+    click(a.cx(), "agent-rules-project-blocked-add");
+    let own = a.rig.project().join(".openidea/settings.toml");
+    until(a.cx(), "the project's rule", |_| std::fs::read_to_string(&own).is_ok_and(|t| t.contains("curl *")));
+    assert!(!security(&backend).blocked_commands.iter().any(|b| b == "curl *"));
+    a.wait("the shown rule", |p| {
+        p.rules.as_ref().is_some_and(|r| matches!(&r.project, Some(Ok(own)) if *own == ["curl *"]))
+    });
+    rig::refresh(a.cx());
+    click(a.cx(), "agent-rules-project-blocked-remove-0");
+    a.wait("no project rule", |p| {
+        p.rules.as_ref().is_some_and(|r| matches!(&r.project, Some(Ok(own)) if own.is_empty()))
+    });
+
     // Removing the rules leaves the defaults.
     a.update(|p, _, cx| p.select(None, cx));
     rig::refresh(a.cx());
@@ -1570,6 +1591,19 @@ fn sessions_from_other_apps_are_imported_and_forked(cx: &mut TestAppContext) {
     assert!(a.read(|p, _| p.import.as_ref().is_some_and(|i| i.progress.is_none())), "Import is off for it");
     click(a.cx(), "agent-import-close");
     assert!(a.read(|p, _| p.import.is_none()));
+
+    // Copy Session ID gives the CLI's own id. Deleting the task keeps the transcript unless its option is ticked.
+    let task = a.read(|p, _| p.tasks.iter().find(|t| t.title == "Fix the parser").unwrap().id.clone());
+    a.update(|p, window, cx| p.task_command(&task, 10, window, cx));
+    until(a.cx(), "the copied id", |cx| {
+        cx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text())).as_deref() == Some(older)
+    });
+    a.update(|p, window, cx| p.delete(&task, window, cx));
+    rig::refresh(a.cx());
+    click(a.cx(), "prompt-option");
+    a.answer(None, "Delete");
+    a.wait("the deletion", |p| p.tasks.iter().all(|t| t.id != task));
+    until(a.cx(), "the transcript in the Trash", |_| !old_file.exists());
 }
 
 /// #256: Open in Editor (task menu) shows the task in an editor tab. A message sent from the tab streams there and in
@@ -1834,6 +1868,42 @@ fn agents_are_tested_added_configured_removed_and_signed_in(cx: &mut TestAppCont
         let title = term.read_with(&a.rig.cx, |t, _| t.tab_title(t.active_tab()).map(str::to_owned));
         assert_eq!(title.as_deref(), Some("Sign In: Codex"));
     }
+}
+
+/// Duplicate adds a copy of a built-in agent under a free name with its own environment; the copy runs its base's
+/// command, its environment is edited in Configure, and Remove takes only the copy away.
+#[gpui_kit::test]
+fn a_built_in_agent_is_duplicated_with_its_own_environment(cx: &mut TestAppContext) {
+    let mut a = agent_rig(cx, &[], false);
+    click(a.cx(), "agent-settings");
+    a.wait("the agents page", |p| p.agents.is_some() && !p.providers.is_empty());
+    click(a.cx(), "agent-agents-search");
+    a.cx().simulate_input("claude");
+    rig::refresh(a.cx());
+    assert!(!rig::shown(a.cx(), "agent-agents-duplicate-scripted"), "only built-in agents have copies");
+    click(a.cx(), "agent-agents-duplicate-claude");
+    assert!(!rig::shown(a.cx(), "agent-agents-custom-command"), "a copy has no command of its own");
+    click(a.cx(), "agent-agents-custom-env");
+    a.cx().simulate_input("CLAUDE_CONFIG_DIR=/work/claude");
+    click(a.cx(), "agent-agents-custom-save");
+    a.wait("the copy", |p| p.providers.iter().any(|q| q.id == "claude-code-2"));
+    let find = |a: &AgentRig, id: &str| a.read(|p, _| p.providers.iter().find(|q| q.id == id).cloned());
+    let (base, copy) = (find(&a, "claude").unwrap(), find(&a, "claude-code-2").unwrap());
+    assert_eq!((copy.name.as_str(), copy.base.as_deref()), ("Claude Code 2", Some("claude")));
+    assert_eq!((&copy.command, copy.installed), (&base.command, base.installed));
+    assert_eq!(copy.env, [("CLAUDE_CONFIG_DIR".to_owned(), "/work/claude".to_owned())].into());
+    assert!(base.env.is_empty(), "the built-in agent keeps its own environment");
+
+    rig::refresh(a.cx());
+    click(a.cx(), "agent-agents-configure-claude-code-2");
+    click(a.cx(), "agent-agents-details-reset");
+    click(a.cx(), "agent-agents-details-apply");
+    a.wait("the cleared environment", |p| p.providers.iter().any(|q| q.id == "claude-code-2" && q.env.is_empty()));
+
+    click(a.cx(), "agent-agents-remove-claude-code-2");
+    a.answer(None, "Remove");
+    a.wait("the removal", |p| !p.providers.iter().any(|q| q.id == "claude-code-2"));
+    assert!(find(&a, "claude").is_some());
 }
 
 /// #260: with a local ACP Registry index, Agents offers its agent under Available. Install runs npm on the agent's
@@ -2369,6 +2439,13 @@ fn automations_start_marked_tasks_and_session_schedules_send_later(cx: &mut Test
     a.cx().simulate_input("echo automated");
     click(a.cx(), "agent-automation-form-schedule-manual");
     click(a.cx(), "agent-automation-form-local");
+    // The agent's model and effort are offered; its approval mode is not (Unattended permissions sets it).
+    a.wait("the agent's settings", |p| p.automations_page.as_ref().unwrap().form.as_ref().unwrap().catalog.is_some());
+    assert!(rig::shown(a.cx(), "agent-automation-form-config-model"));
+    assert!(rig::shown(a.cx(), "agent-automation-form-config-effort"));
+    assert!(!rig::shown(a.cx(), "agent-automation-form-config-mode"));
+    a.update(|p, _, cx| p.automation_choose_config("effort", Some("high".into()), cx));
+    a.update(|p, _, _| p.automations_page.as_mut().unwrap().form.as_mut().unwrap().allow_agent_schedule = true);
     rig::refresh(a.cx());
     click(a.cx(), "agent-automation-form-save");
     a.wait("the automation", |p| {
@@ -2378,6 +2455,8 @@ fn automations_start_marked_tasks_and_session_schedules_send_later(cx: &mut Test
     let auto = automations(&a).unwrap().automations[0].clone();
     assert_eq!((auto.name.as_str(), auto.prompt.text.as_str()), ("Echo check", "echo automated"));
     assert_eq!(auto.trigger, ide_agent::AutomationTrigger::Manual);
+    assert!(auto.config.iter().any(|c| c.id == "effort" && c.value == "high"), "{:?}", auto.config);
+    assert!(auto.allow_agent_schedule);
     assert!(matches!(
         auto.workspace,
         ide_agent::AutomationWorkspace::Project { isolation: ide_agent::Isolation::Local, .. }
@@ -2408,6 +2487,20 @@ fn automations_start_marked_tasks_and_session_schedules_send_later(cx: &mut Test
     rig::refresh(a.cx());
     assert!(rig::shown(a.cx(), "agent-automation-banner"));
     a.settled("the automated turn");
+
+    // The list keeps the run in its own section, and its menu leads back to the automation.
+    a.update(|p, _, cx| p.select(None, cx));
+    assert!(rig::shown(a.cx(), "agent-group-automations"));
+    assert!(!rig::shown(a.cx(), "agent-group-ready"));
+    a.update(|p, window, cx| p.task_command(&task.id, 9, window, cx));
+    a.wait("the paused schedule", |p| {
+        p.automation_snapshot.as_ref().and_then(|s| s.as_ref().ok()).is_some_and(|s| !s.automations[0].enabled)
+    });
+    a.update(|p, window, cx| p.task_command(&task.id, 8, window, cx));
+    assert!(rig::shown(a.cx(), &format!("agent-automation-{}", auto.id)));
+    click(a.cx(), "agent-automations");
+    a.update(|p, _, cx| p.select(Some(task.id.clone()), cx));
+    rig::refresh(a.cx());
 
     // `/after 10s`: the message waits in the strip above the composer, then is sent, and the schedule goes.
     a.send("/after 10s echo later");
@@ -2646,18 +2739,22 @@ fn provider_history_pages_keep_the_oldest_selection_across_a_failed_import(cx: &
 fn another_scripted_provider(a: &mut AgentRig) -> std::path::PathBuf {
     let backend = a.rig.ws.read_with(&a.rig.cx, |w, _| w.backend().clone());
     let log = a.rig.dir.path().join("alternate.log");
-    ide_host::ops::agent::save_custom_agent(
-        &backend.host,
-        &backend.window,
-        ide_agent::CustomAgentInput {
-            id: "alternate".into(),
-            name: "Alternate".into(),
-            command: "python3".into(),
-            args: vec![rig::script("fake_acp.py"), log.display().to_string()],
-            env: [("FAKE_ACP_NAME".into(), "second-script".into())].into_iter().collect(),
-        },
-    )
-    .unwrap();
+    backend
+        .host
+        .runtime
+        .block_on(ide_host::ops::agent::agent_custom_save(
+            &backend.host,
+            &backend.window,
+            ide_agent::CustomAgentInput {
+                id: "alternate".into(),
+                base: None,
+                name: "Alternate".into(),
+                command: "python3".into(),
+                args: vec![rig::script("fake_acp.py"), log.display().to_string()],
+                env: [("FAKE_ACP_NAME".into(), "second-script".into())].into_iter().collect(),
+            },
+        ))
+        .unwrap();
     a.update(|p, _, cx| p.load_providers(cx));
     a.wait("the alternate agent", |p| p.providers.iter().any(|p| p.id == "alternate" && p.installed));
     log

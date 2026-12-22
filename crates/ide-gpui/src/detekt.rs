@@ -996,7 +996,8 @@ mod tests {
         assert_eq!(found[0].diag.range, Range::new(Pos::new(2, 4), Pos::new(2, 7)));
         assert_eq!(found[0].diag.code.as_deref(), Some("MagicNumber"));
         assert_eq!(found[0].diag.severity, Severity::Warning);
-        assert_eq!(found[1].path, PathBuf::from("/abs/B.kt"));
+        let absolute = Path::new("/abs/B.kt");
+        assert_eq!(found[1].path, base().join(absolute), "on Windows on the drive of the project");
         assert_eq!(found[1].diag.range, Range::new(Pos::new(9, 0), Pos::new(9, 0)), "a missing end is the start");
         assert_eq!(found[1].diag.severity, Severity::Error);
         assert!(parse_sarif("nope", &base()).is_err());
@@ -1075,7 +1076,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn detekt_2_gets_the_baseline_because_its_findings_have_no_signatures() {
-        use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let (bin, log) = (root.join("detekt"), root.join("args.log"));
@@ -1083,8 +1083,7 @@ mod tests {
             "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 2.0.0-alpha.1; exit 0; fi\necho \"$*\" > {}\nwhile [ $# -gt 0 ]; do case \"$1\" in --report) case \"$2\" in sarif:*) s=${{2#sarif:}};; txt:*) t=${{2#txt:}};; esac; shift 2;; *) shift;; esac; done\necho '{{\"runs\":[{{\"results\":[]}}]}}' > \"$s\"\n: > \"$t\"\n",
             log.display()
         );
-        std::fs::write(&bin, script).unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::write_executable_script(&bin, script);
         let baseline = root.join("detekt-baseline.xml");
         let setup = Setup { bin, config: None, baseline: Some(baseline.clone()), pinned: false };
         run(&setup, root, root, &CancellationToken::new()).unwrap();
@@ -1095,11 +1094,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn output_is_kept_when_a_descendant_holds_the_pipe() {
-        use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("detekt");
-        std::fs::write(&bin, "#!/bin/sh\necho 'Invalid config: bad.yml' >&2\nsleep 5 &\nexit 3\n").unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::write_executable_script(
+            &bin,
+            "#!/bin/sh\necho 'Invalid config: bad.yml' >&2\nsleep 5 &\nexit 3\n",
+        );
         let out = exec(&bin, &[], dir.path(), &CancellationToken::new()).unwrap();
         assert_eq!(failure(&out), "detekt: Invalid config: bad.yml");
     }
@@ -1205,7 +1205,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_module_baseline_hides_its_findings_of_a_project_run() {
-        use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         std::fs::create_dir_all(root.join("app/src")).unwrap();
@@ -1224,8 +1223,7 @@ mod tests {
         let script = format!(
             "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 1.23.6; exit 0; fi\nwhile [ $# -gt 0 ]; do case \"$1\" in --report) case \"$2\" in sarif:*) s=${{2#sarif:}};; txt:*) t=${{2#txt:}};; esac; shift 2;; *) shift;; esac; done\ncat > \"$s\" <<'EOS'\n{sarif}\nEOS\ncat > \"$t\" <<'EOS'\n{txt}\nEOS\nexit 2\n"
         );
-        std::fs::write(&bin, script).unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::write_executable_script(&bin, script);
         let setup = Setup { bin, config: None, baseline: None, pinned: false };
         let found = run(&setup, root, root, &CancellationToken::new()).unwrap();
         assert_eq!(found.len(), 1, "A.kt is in the module's baseline");

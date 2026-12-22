@@ -58,12 +58,13 @@ pub(crate) fn connect(
     on_stderr: Box<dyn Fn(String) + Send + Sync>,
 ) -> std::io::Result<Peer> {
     let config = Config {
-        program: super::newest_install(&spec.command),
+        program: spec.executable().to_owned(),
         args: spec.args.clone(),
         env: spec.env.clone(),
         config_dir: cli::config_dir(&spec.env),
         pending_dir: std::env::temp_dir().join("openidea-claude"),
         cwd: cwd.to_path_buf(),
+        remote: false,
     };
     let shim = Shim::new(config, Arc::new(cli::Process), Arc::from(on_stderr));
     Ok(super::serve(shim, client))
@@ -81,8 +82,11 @@ pub(crate) struct Discovered {
 /// prompt, ACP session, or pending session file.
 pub(crate) async fn discover(spec: ProviderSpec, cwd: PathBuf) -> Result<Discovered, String> {
     tokio::time::timeout(Duration::from_secs(5), async move {
-        let spec = tokio::task::spawn_blocking(move || (spec.resolve_for_launch(&cwd), cwd));
-        let (spec, cwd) = spec.await.map_err(|e| e.to_string())?;
+        let spec = tokio::task::spawn_blocking(move || {
+            let spec = spec.resolve_for_launch(&cwd).prepare_node(&cwd)?;
+            Ok::<_, ide_core::IdeError>((spec, cwd))
+        });
+        let (spec, cwd) = spec.await.map_err(|e| e.to_string())?.map_err(|e| e.message)?;
         let mut args = spec.args;
         args.extend(Start::New { id: uuid::Uuid::new_v4().to_string() }.args());
         // Metadata discovery must not launch project-configured MCP servers.
@@ -140,6 +144,28 @@ async fn control(
     Err("Claude Code exited".into())
 }
 
+/// Arguments before the claude entry script when the program is `node`.
+fn node_version_prefix(program: &str, args: &[String]) -> Vec<String> {
+    if Path::new(program).file_stem().is_some_and(|stem| stem.eq_ignore_ascii_case("node")) {
+        let prefix_len = args.iter().take_while(|arg| arg.starts_with('-')).count();
+        args.get(..=prefix_len).map(<[String]>::to_vec).unwrap_or_default()
+    } else {
+        Vec::new()
+    }
+}
+
+fn version_probe_env(cwd: &Path, extra: &[(String, String)]) -> Vec<(String, String)> {
+    let mut env: HashMap<String, String> = ide_core::process::shell_env_in(cwd)
+        .map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))
+        .collect();
+    for (k, v) in extra {
+        env.insert(k.clone(), v.clone());
+    }
+    let mut pairs: Vec<_> = env.into_iter().collect();
+    pairs.sort();
+    pairs
+}
+
 struct Config {
     pub program: String,
     /// Extra arguments (a custom agent's), before the session's own.
@@ -150,6 +176,8 @@ struct Config {
     /// Pending starts of sessions not written yet.
     pub pending_dir: PathBuf,
     pub cwd: PathBuf,
+    /// `true` when the CLI runs on another machine ([`connect_remote`]).
+    pub remote: bool,
 }
 
 pub(super) struct Shim {
@@ -469,9 +497,30 @@ impl Shim {
     /// `claude --version`: "2.1.312 (Claude Code)" → "2.1.312". Sessions start their own
     /// processes later, so `initialize` asks the CLI directly.
     fn version(&self) -> Option<String> {
+        let key = super::TextVersionCacheKey::new(
+            self.config.remote,
+            self.config.program.clone(),
+            node_version_prefix(&self.config.program, &self.config.args),
+            self.config.cwd.clone(),
+            version_probe_env(&self.config.cwd, &self.config.env),
+        );
+        super::cached_text_version(key, || self.probe_version())
+    }
+
+    fn probe_version(&self) -> Option<String> {
         let mut cmd = std::process::Command::new(&self.config.program);
+        cmd.args(node_version_prefix(&self.config.program, &self.config.args))
+            .current_dir(&self.config.cwd)
+            .envs(ide_core::process::shell_env_in(&self.config.cwd))
+            .envs(self.config.env.iter().map(|(key, value)| (key, value)));
         ide_core::process::prepare(&mut cmd);
-        let out = cmd.arg("--version").envs(ide_core::process::shell_env()).output().ok()?;
+        let out = super::bounded_command_output(
+            ide_core::process::own_group(&mut cmd)
+                .arg("--version")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped()),
+        )?;
         let text = ide_core::output_encoding::decode_tool_output(&out.stdout);
         text.split_whitespace().next().filter(|v| out.status.success() && !v.is_empty()).map(str::to_owned)
     }

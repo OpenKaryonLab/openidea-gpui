@@ -20,10 +20,15 @@ pub enum Tool {
     Gradle,
     Ruby,
     Zig,
+    Gleam,
+    Erlang,
+    Rebar3,
 }
 
 impl Tool {
-    /// The tool's names in mise and asdf plugins (`nodejs`, `golang` are asdf's).
+    /// The tool's names in mise and asdf plugins (`nodejs`, `golang`, `rebar` are asdf's).
+    /// mise keeps installs pinned as `"aqua:gleam-lang/gleam"` under `aqua-gleam-lang-gleam`,
+    /// and `"github:erlang/rebar3"` under `github-erlang-rebar3`.
     pub fn names(self) -> &'static [&'static str] {
         match self {
             Tool::Java => &["java"],
@@ -34,6 +39,9 @@ impl Tool {
             Tool::Gradle => &["gradle"],
             Tool::Ruby => &["ruby"],
             Tool::Zig => &["zig"],
+            Tool::Gleam => &["gleam", "aqua-gleam-lang-gleam"],
+            Tool::Erlang => &["erlang"],
+            Tool::Rebar3 => &["rebar", "rebar3", "github-erlang-rebar3"],
         }
     }
 }

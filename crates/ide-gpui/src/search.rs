@@ -32,10 +32,36 @@ pub struct Hit {
     pub access: Option<ReferenceAccess>,
 }
 
+/// Whether the line begins an import statement: `import a.b.C;`, `from a import C`.
+pub fn is_import_statement(line: &str) -> bool {
+    let line = line.trim_start();
+    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let after = |keyword: &str| line.strip_prefix(keyword).filter(|rest| !rest.starts_with(word));
+    // `import("./m")` in the middle of an expression is a call.
+    after("import").is_some_and(|rest| !rest.trim_start().starts_with('('))
+        || after("from").is_some_and(|rest| rest.split(|c| !word(c)).any(|w| w == "import"))
+}
+
+/// The scope of a list of usages, by the kind of source root each file is in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UsageScope {
+    All,
+    Production,
+    Test,
+}
+
+const USAGE_SCOPES: [(UsageScope, &str); 3] = [
+    (UsageScope::All, "All Places"),
+    (UsageScope::Production, "Project Production Files"),
+    (UsageScope::Test, "Project Test Files"),
+];
+
 pub struct Group {
     pub path: PathBuf,
     pub rel: String,
     pub hits: Vec<Hit>,
+    /// Whether a project file is a test; `None` outside the project and for matches of a search.
+    pub test: Option<bool>,
 }
 
 pub const DEBOUNCE: Duration = Duration::from_millis(150);
@@ -125,7 +151,18 @@ fn remember(list: &mut Vec<String>, text: &str) {
 enum Menu {
     Masks,
     History,
+    UsageScope,
+    Options,
+    /// The row a right click was on.
+    Row(usize),
 }
+
+/// The Clear row under the recent searches or masks.
+const MENU_CLEAR: usize = usize::MAX;
+const MENU_AUTOSCROLL: usize = 0;
+const MENU_EXPORT: usize = 1;
+const MENU_JUMP: usize = 2;
+const MENU_EXCLUDE: usize = 3;
 
 pub enum PanelEvent {
     Opened,
@@ -154,6 +191,8 @@ struct Preview {
     lines: Vec<String>,
     styles: Vec<crate::syntax::LineStyles>,
     hit: u32,
+    /// The editor soft-wraps this file.
+    wrap: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -187,6 +226,12 @@ pub struct SearchPanel {
     excluded: HashSet<(usize, usize)>,
     /// Show read, show write accesses (the usages window's two buttons).
     access: (bool, bool),
+    /// Show import statements (the button next to them).
+    imports: bool,
+    usage_scope: UsageScope,
+    /// Autoscroll to Source of the tool window: the arrow keys show the selected row in the editor.
+    autoscroll: bool,
+    preview_scroll: ScrollHandle,
     tabs: Vec<Tab>,
     live: usize,
     popup: bool,
@@ -260,6 +305,8 @@ impl SearchPanel {
             }),
         ];
         let access = crate::session::ui_load(&backend.dirs.data, "usages-access").unwrap_or((true, true));
+        let imports = crate::session::ui_load(&backend.dirs.data, "usages-imports").unwrap_or(true);
+        let autoscroll = crate::session::ui_load(&backend.dirs.data, "usages-autoscroll").unwrap_or(false);
         Self {
             intel,
             overlay,
@@ -284,6 +331,10 @@ impl SearchPanel {
             origin: None,
             excluded: HashSet::new(),
             access,
+            imports,
+            usage_scope: UsageScope::All,
+            autoscroll,
+            preview_scroll: ScrollHandle::new(),
             tabs: Vec::new(),
             live: 0,
             popup: false,
@@ -380,6 +431,13 @@ impl SearchPanel {
         self.context = CONTEXTS[(at + 1) % CONTEXTS.len()].0;
         self.changed(window, cx);
         cx.notify();
+    }
+
+    /// Searches the folder `dir` only.
+    pub fn search_in(&mut self, dir: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_scope(Scope::Directory, Named::Project, cx);
+        let dir = dir.to_string_lossy().into_owned();
+        self.directory.update(cx, |i, cx| i.set_value(dir, window, cx));
     }
 
     pub fn directory_input(&self) -> &Entity<InputState> {
@@ -486,7 +544,7 @@ impl SearchPanel {
     }
 
     /// Keeps the list as a tab of its own; the next result fills a new one.
-    fn open_tab(&mut self) {
+    pub fn open_tab(&mut self) {
         self.cancel();
         let label = self.title.clone().unwrap_or_else(|| "Find".into());
         if self.tabs.is_empty() {
@@ -497,6 +555,19 @@ impl SearchPanel {
         self.tabs[self.live] = Tab { label, results };
         self.tabs.push(Tab { label: String::new(), results: Results::default() });
         self.live = self.tabs.len() - 1;
+    }
+
+    /// Selects the results tab `step` places after the shown one, wrapping; `false` with fewer than two tabs.
+    pub fn cycle_tab(&mut self, step: isize, cx: &mut Context<Self>) -> bool {
+        if self.tabs.len() < 2 {
+            return false;
+        }
+        self.select_tab((self.live as isize + step).rem_euclid(self.tabs.len() as isize) as usize, cx);
+        true
+    }
+
+    pub fn live_tab(&self) -> usize {
+        self.live
     }
 
     pub fn select_tab(&mut self, i: usize, cx: &mut Context<Self>) {
@@ -573,7 +644,7 @@ impl SearchPanel {
     }
 
     fn scope_for(&self, cx: &App) -> SearchScope {
-        let root = self.backend.host.project(&self.backend.window).map(|p| p.root.clone()).unwrap_or_default();
+        let root = self.backend.host.project_root(&self.backend.window).unwrap_or_default();
         match self.scope {
             Scope::Project => SearchScope::Project,
             Scope::Module => {
@@ -629,8 +700,7 @@ impl SearchPanel {
 
     /// The list was not made by what the fields hold now, or is still being made.
     fn stale(&self, cx: &App) -> bool {
-        let same = |a: &SearchQuery, b: &SearchQuery| serde_json::to_value(a).ok() == serde_json::to_value(b).ok();
-        self.running || self.dirty || self.listed.as_ref().is_none_or(|q| !same(q, &self.query_for(cx)))
+        self.running || self.dirty || !same(self.listed.as_ref(), &self.query_for(cx))
     }
 
     pub fn cancel(&mut self) {
@@ -708,7 +778,7 @@ impl SearchPanel {
                     .map(|m| Hit { line: m.line, text: m.text, ranges: m.ranges, offset: m.text_offset, access: None })
                     .collect();
                 self.matches += hits.iter().map(|h| h.ranges.len().max(1) as u32).sum::<u32>();
-                self.push_group(Group { path: file.path.to_path_buf(), rel: file.rel_path, hits });
+                self.push_group(Group { path: file.path.to_path_buf(), rel: file.rel_path, hits, test: None });
                 if !matches!(self.rows.get(self.selected), Some(Row::Hit(..)))
                     && let Some(first) = self.rows.iter().position(|r| matches!(r, Row::Hit(..)))
                 {
@@ -729,17 +799,27 @@ impl SearchPanel {
         self.rows.extend(self.group_rows(self.groups.len() - 1));
     }
 
-    /// Whether the read / write buttons of the usages window leave `hit` in the list (unclassified usages always stay).
-    fn shown(&self, hit: &Hit) -> bool {
-        match hit.access {
+    /// Whether the scope and the buttons of the usages window leave `hit` in the list (unclassified usages always stay).
+    fn shown(&self, group: &Group, hit: &Hit) -> bool {
+        if self.title.is_none() {
+            return true;
+        }
+        let access = match hit.access {
             Some(ReferenceAccess::Read) => self.access.0,
             Some(ReferenceAccess::Write) => self.access.1,
             _ => true,
-        }
+        };
+        let scope = match self.usage_scope {
+            UsageScope::All => true,
+            UsageScope::Production => group.test == Some(false),
+            UsageScope::Test => group.test == Some(true),
+        };
+        access && scope && (self.imports || !is_import_statement(&hit.text))
     }
 
     fn group_rows(&self, g: usize) -> Vec<Row> {
-        let hits: Vec<_> = (0..self.groups[g].hits.len()).filter(|&h| self.shown(&self.groups[g].hits[h])).collect();
+        let group = &self.groups[g];
+        let hits: Vec<_> = (0..group.hits.len()).filter(|&h| self.shown(group, &group.hits[h])).collect();
         let head = (!hits.is_empty()).then_some(Row::Head(g));
         head.into_iter().chain(hits.into_iter().map(|h| Row::Hit(g, h))).collect()
     }
@@ -754,9 +834,35 @@ impl SearchPanel {
             if write { self.access.0 = true } else { self.access.1 = true }
         }
         crate::session::ui_store(&self.backend.dirs.data, "usages-access", &self.access);
+        self.filter_again(cx);
+    }
+
+    pub fn toggle_imports(&mut self, cx: &mut Context<Self>) {
+        self.imports = !self.imports;
+        crate::session::ui_store(&self.backend.dirs.data, "usages-imports", &self.imports);
+        self.filter_again(cx);
+    }
+
+    pub fn set_usage_scope(&mut self, scope: UsageScope, cx: &mut Context<Self>) {
+        self.usage_scope = scope;
+        self.filter_again(cx);
+    }
+
+    pub fn autoscroll(&self) -> bool {
+        self.autoscroll
+    }
+
+    pub fn toggle_autoscroll(&mut self, cx: &mut Context<Self>) {
+        self.autoscroll = !self.autoscroll;
+        crate::session::ui_store(&self.backend.dirs.data, "usages-autoscroll", &self.autoscroll);
+        cx.notify();
+    }
+
+    fn filter_again(&mut self, cx: &mut Context<Self>) {
         self.rows = (0..self.groups.len()).flat_map(|g| self.group_rows(g)).collect();
         self.matches = self.rows.iter().filter(|r| matches!(r, Row::Hit(..))).count() as u32;
         self.selected = self.rows.iter().position(|r| matches!(r, Row::Hit(..))).unwrap_or(0);
+        self.preview = None;
         self.load_preview(cx);
         cx.notify();
     }
@@ -781,10 +887,15 @@ impl SearchPanel {
         }
         self.reset();
         self.origin = origin;
-        let root = self.backend.host.project(&self.backend.window).map(|p| p.root.clone()).unwrap_or_default();
+        let root = self.backend.host.project_root(&self.backend.window).unwrap_or_default();
         let locations = locations.into_iter().enumerate().map(|(i, (p, r))| (p, r, access.get(i).cloned().flatten()));
         let locations: Vec<_> = locations.collect();
-        let read = cx.background_spawn(async move { references_in(&root, locations) });
+        let host = self.backend.host.clone();
+        let project = host.project(&self.backend.window).ok();
+        let read = cx.background_spawn(async move {
+            let roots = project.map(|p| p.roots());
+            references_in(&host, &root, roots.as_ref(), locations)
+        });
         self.title = Some(title);
         self.task = Some(cx.spawn_in(window, async move |this, cx| {
             let groups = read.await;
@@ -800,12 +911,16 @@ impl SearchPanel {
         cx.notify();
     }
 
+    fn place(&self, g: usize, h: usize) -> (PathBuf, Pos) {
+        let hit = &self.groups[g].hits[h];
+        let col = hit.offset + hit.ranges.first().map_or(0, |r| r.0);
+        (self.groups[g].path.clone(), Pos::new(hit.line, col))
+    }
+
     fn open_row(&mut self, row: usize, cx: &mut Context<Self>) {
         let Some(Row::Hit(g, h)) = self.rows.get(row).copied() else { return };
         self.selected = row;
-        let (group, hit) = (&self.groups[g], &self.groups[g].hits[h]);
-        let col = hit.offset + hit.ranges.first().map_or(0, |r| r.0);
-        let (path, pos) = (group.path.clone(), Pos::new(hit.line, col));
+        let (path, pos) = self.place(g, h);
         self.intel.update(cx, |i, cx| i.open(path, Some(pos), cx));
         cx.emit(PanelEvent::Opened);
         self.load_preview(cx);
@@ -832,6 +947,10 @@ impl SearchPanel {
         self.selected = i as usize;
         self.scroll.scroll_to_item(self.selected, ScrollStrategy::Nearest);
         self.load_preview(cx);
+        if let Some(Row::Hit(g, h)) = self.rows.get(self.selected).copied().filter(|_| self.autoscroll && !self.popup) {
+            let (path, pos) = self.place(g, h);
+            self.intel.update(cx, |i, cx| i.reveal(path, pos, cx));
+        }
         cx.notify();
     }
 
@@ -848,8 +967,10 @@ impl SearchPanel {
         let ranges = self.groups[g].hits[h].ranges.clone();
         let path_ext = path.extension().map(|e| e.to_string_lossy().into_owned());
         let first = line.saturating_sub(PREVIEW_BEFORE);
+        let wrap = crate::viewopts::soft_wrap(&self.backend.effective(), &path);
+        let host = self.backend.host.clone();
         let read = cx.background_spawn(async move {
-            let text = std::fs::read_to_string(path).unwrap_or_default();
+            let text = crate::backend::read_text(&host, &path).unwrap_or_default();
             text.lines()
                 .skip(first as usize)
                 .take((line - first + PREVIEW_AFTER) as usize)
@@ -873,7 +994,8 @@ impl SearchPanel {
                             .collect();
                         *runs = with_background(std::mem::take(runs), &marks, text.len(), background);
                     }
-                    this.preview = Some(Preview { first, lines, styles, hit: line });
+                    this.preview = Some(Preview { first, lines, styles, hit: line, wrap });
+                    this.preview_scroll.scroll_to_item((line - first) as usize);
                     cx.notify();
                 }
             })
@@ -923,6 +1045,150 @@ impl SearchPanel {
         (matches, files)
     }
 
+    /// The list as text: the title, the count, then each file with its folder and its lines; without what is excluded.
+    pub fn report(&self, cx: &App) -> String {
+        let plural = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+        let (mut body, mut matches, mut files) = (String::new(), 0, 0);
+        for (g, group) in self.groups.iter().enumerate() {
+            let kept: Vec<&Hit> = (0..group.hits.len())
+                .filter(|&h| !self.excluded.contains(&(g, h)) && self.shown(group, &group.hits[h]))
+                .map(|h| &group.hits[h])
+                .collect();
+            if kept.is_empty() {
+                continue;
+            }
+            let count: usize = kept.iter().map(|h| h.ranges.len().max(1)).sum();
+            (matches, files) = (matches + count, files + 1);
+            let rel = Path::new(&group.rel);
+            let name = rel.file_name().unwrap_or_default().to_string_lossy();
+            let dir = rel.parent().map(|d| format!("{}  ", d.display())).filter(|d| d != "  ").unwrap_or_default();
+            body += &format!("    {name}  {dir}({})\n", plural(count, "match", "matches"));
+            for hit in kept {
+                body += &format!("        {}  {}\n", hit.line + 1, hit.text.trim());
+            }
+        }
+        let count = format!("{} in {}", plural(matches, "match", "matches"), plural(files, "file", "files"));
+        format!("{}\n{count}\n{body}", self.live_label(cx))
+    }
+
+    fn can_export(&self) -> bool {
+        !self.running && self.rows.iter().any(|r| matches!(r, Row::Hit(g, h) if !self.excluded.contains(&(*g, *h))))
+    }
+
+    /// Export to Text File…: asks for the file and writes the list as it is shown.
+    pub fn export(&mut self, cx: &mut Context<Self>) {
+        if !self.can_export() {
+            return;
+        }
+        let text = self.report(cx);
+        let name: String = self
+            .live_label(cx)
+            .chars()
+            .map(|c| if c.is_alphanumeric() || " -_.".contains(c) { c } else { '_' })
+            .collect();
+        let name = name.trim_matches(['.', ' ']).chars().take(80).collect::<String>();
+        let name = if name.is_empty() { "find.txt".to_owned() } else { format!("{name}.txt") };
+        let dir = self.backend.host.project(&self.backend.window).map(|p| p.root.to_path_buf());
+        let asked = cx.prompt_for_new_path(&dir.unwrap_or_else(|_| std::env::temp_dir()), Some(&name));
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(path))) = asked.await else { return };
+            let written = cx.background_spawn(async move { std::fs::write(path, text) }).await;
+            if let Err(e) = written {
+                let text = crate::locale::message("Cannot export the results: {error}", "error", &e.to_string());
+                this.update(cx, |this, cx| this.overlay.update(cx, |o, cx| o.notify(Level::Error, text, cx))).ok();
+            }
+        })
+        .detach();
+    }
+
+    fn opens_menu(&self, kind: Menu, cx: &Context<Self>) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+        cx.listener(move |this, e: &ClickEvent, _, cx| {
+            this.menu = Some((kind, e.position()));
+            cx.notify();
+        })
+    }
+
+    fn opens_row_menu(
+        &self,
+        row: usize,
+        cx: &Context<Self>,
+    ) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
+        cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+            window.focus(&this.focus, cx);
+            this.select_row(row, cx);
+            this.menu = Some((Menu::Row(row), e.position));
+        })
+    }
+
+    fn options_button(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        div().debug_selector(|| "search-options".to_owned()).child(
+            Button::new("search-options")
+                .ghost()
+                .small()
+                .tooltip("Options")
+                .child(crate::icons::icon("more", crate::theme::metrics::ICON, cx))
+                .on_click(self.opens_menu(Menu::Options, cx)),
+        )
+    }
+
+    fn menu_rows(&self, kind: Menu, recent: &[String]) -> Vec<crate::ctxpop::Row> {
+        use crate::ctxpop::Row as Entry;
+        let export = Entry::item(MENU_EXPORT, "Export to Text File\u{2026}").when(self.can_export());
+        match kind {
+            Menu::Masks | Menu::History => {
+                let mut rows: Vec<_> = recent.iter().enumerate().map(|(i, t)| Entry::data(i, t.clone())).collect();
+                if !rows.is_empty() {
+                    rows.push(Entry::Sep);
+                    let clear = if kind == Menu::Masks { "Clear Recent File Masks" } else { "Clear Recent Searches" };
+                    rows.push(Entry::item(MENU_CLEAR, clear));
+                }
+                rows
+            }
+            Menu::UsageScope => (USAGE_SCOPES.iter().enumerate())
+                .map(|(i, (scope, label))| Entry::item(i, *label).active(*scope == self.usage_scope))
+                .collect(),
+            Menu::Options => {
+                vec![Entry::item(MENU_AUTOSCROLL, "Autoscroll to Source").active(self.autoscroll), Entry::Sep, export]
+            }
+            Menu::Row(row) => {
+                let mut rows = vec![Entry::item(MENU_JUMP, "Jump to Source").hint("F4"), Entry::Sep];
+                if self.replacing || !(self.popup || self.title.is_some()) {
+                    let out = match self.rows.get(row) {
+                        Some(Row::Hit(g, h)) => self.excluded.contains(&(*g, *h)),
+                        Some(Row::Head(g)) => (0..self.groups[*g].hits.len()).all(|h| self.excluded.contains(&(*g, h))),
+                        None => false,
+                    };
+                    rows.push(Entry::item(MENU_EXCLUDE, if out { "Include" } else { "Exclude" }));
+                }
+                rows.push(export);
+                rows
+            }
+        }
+    }
+
+    fn run_menu(&mut self, kind: Menu, id: usize, recent: &[String], window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        match kind {
+            Menu::Masks | Menu::History if id == MENU_CLEAR => {
+                let list = cx.default_global::<Recent>();
+                if kind == Menu::Masks { list.masks.clear() } else { list.finds.clear() }
+            }
+            Menu::Masks | Menu::History => {
+                if kind == Menu::Masks {
+                    self.mask_on = true;
+                }
+                let field = if kind == Menu::Masks { &self.include } else { &self.query };
+                field.update(cx, |i, cx| i.set_value(recent[id].clone(), window, cx));
+            }
+            Menu::UsageScope => self.set_usage_scope(USAGE_SCOPES[id].0, cx),
+            Menu::Options | Menu::Row(_) if id == MENU_EXPORT => self.export(cx),
+            Menu::Options => self.toggle_autoscroll(cx),
+            Menu::Row(row) if id == MENU_EXCLUDE => self.toggle_exclude(row, cx),
+            Menu::Row(_) => self.open_selected(cx),
+        }
+        cx.notify();
+    }
+
     /// Asks before replacing, with the number of matches and files.
     pub fn replace_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.groups.is_empty() || self.title.is_some() {
@@ -933,6 +1199,9 @@ impl SearchPanel {
             return self.overlay.update(cx, |o, cx| o.notify(Level::Warning, text, cx));
         }
         let with = self.replace.read(cx).value().to_string();
+        if let Some(Err(e)) = self.listed.as_ref().map(|q| ide_search::validate_replacement(q, &with)) {
+            return self.overlay.update(cx, |o, cx| o.notify(Level::Error, e.message, cx));
+        }
         let (matches, files) = self.kept();
         if matches == 0 {
             return;
@@ -985,6 +1254,7 @@ impl SearchPanel {
             .collect();
         let all = self.limit_hit && self.excluded.is_empty();
         let preserve_case = self.preserve_case;
+        let replaced = query.clone();
         let (tx, mut rx) = futures::channel::mpsc::unbounded();
         let call = self.backend.call_trusted(cx, move |host, w| async move {
             let sink = Channel::new(move |event| {
@@ -1018,7 +1288,14 @@ impl SearchPanel {
                     (Ok(()), None) => "Replace finished".into(),
                 };
                 this.overlay.update(cx, |o, cx| o.notify(Level::Info, text, cx));
-                this.start(window, cx);
+                let live = this.listed.as_ref();
+                if same(live, &replaced) || same(live, &this.query_for(cx)) {
+                    this.start(window, cx);
+                }
+                // A list opened meanwhile (usages, another tab) stays. The replaced one then waits in a tab of its own
+                // and no longer matches the files: it asks for a new search before another replace.
+                let old = this.tabs.iter_mut().filter(|t| same(t.results.listed.as_ref(), &replaced));
+                old.for_each(|t| t.results.listed = None);
             })
             .ok();
         })
@@ -1037,9 +1314,16 @@ impl SearchPanel {
     }
 }
 
+/// Whether the list `listed` was made by `query`.
+fn same(listed: Option<&SearchQuery>, query: &SearchQuery) -> bool {
+    listed.is_some_and(|q| serde_json::to_value(q).ok() == serde_json::to_value(query).ok())
+}
+
 /// The text of each reference's line, grouped by file.
 fn references_in(
+    host: &ide_host::Host,
     root: &std::path::Path,
+    roots: Option<&ide_workspace::roots::ProjectRoots>,
     mut locations: Vec<(PathBuf, ide_core::Range, Option<ReferenceAccess>)>,
 ) -> Vec<Group> {
     locations.sort_by(|a, b| (&a.0, a.1.start).cmp(&(&b.0, b.1.start)));
@@ -1047,9 +1331,11 @@ fn references_in(
     let mut lines: Vec<String> = Vec::new();
     for (path, range, access) in locations {
         if groups.last().is_none_or(|g| g.path != path) {
-            lines = std::fs::read_to_string(&path).unwrap_or_default().lines().map(str::to_owned).collect();
+            lines = crate::backend::read_text(host, &path).unwrap_or_default().lines().map(str::to_owned).collect();
             let rel = path.strip_prefix(root).unwrap_or(&path).display().to_string();
-            groups.push(Group { path: path.clone(), rel, hits: Vec::new() });
+            let inside = path.strip_prefix(root).ok().map(|rel| rel.to_string_lossy().replace('\\', "/"));
+            let test = roots.zip(inside).map(|(roots, rel)| roots.is_test(&rel));
+            groups.push(Group { path: path.clone(), rel, hits: Vec::new(), test });
         }
         let text: String =
             lines.get(range.start.line as usize).cloned().unwrap_or_default().chars().take(300).collect();
@@ -1089,6 +1375,28 @@ impl SearchPanel {
                 )
             })
         });
+        let imports = self.groups.iter().flat_map(|g| &g.hits).any(|h| is_import_statement(&h.text)).then(|| {
+            div().debug_selector(|| "show-import-statements".to_owned()).child(
+                Button::new("show-import-statements")
+                    .ghost()
+                    .small()
+                    .selected(self.imports)
+                    .tooltip("Show import statements")
+                    .child(crate::icons::icon("show-import-statements", crate::theme::metrics::ICON, cx))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_imports(cx))),
+            )
+        });
+        let scope = USAGE_SCOPES.iter().find(|s| s.0 == self.usage_scope).map_or("", |s| s.1);
+        let scope = div().debug_selector(|| "usages-scope".to_owned()).child(
+            Button::new("usages-scope")
+                .ghost()
+                .small()
+                .selected(self.usage_scope != UsageScope::All)
+                .label(crate::locale::text(scope))
+                .tooltip("Scope")
+                .on_click(self.opens_menu(Menu::UsageScope, cx)),
+        );
+        let options = self.options_button(cx);
         div()
             .debug_selector(|| "usages-header".to_owned())
             .flex()
@@ -1099,8 +1407,25 @@ impl SearchPanel {
             .p_1()
             .border_b_1()
             .border_color(border)
-            .child(div().font_weight(FontWeight::SEMIBOLD).child(self.title.clone().unwrap_or_default()))
-            .child(div().flex().flex_row().gap_1().children(access.into_iter().flatten()).children(rerun))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(self.title.clone().unwrap_or_default()),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_row()
+                    .gap_1()
+                    .child(scope)
+                    .children(access.into_iter().flatten())
+                    .children(imports)
+                    .children(rerun)
+                    .child(options),
+            )
     }
 
     fn controls(&mut self, cx: &mut Context<Self>) -> Div {
@@ -1155,12 +1480,15 @@ impl SearchPanel {
                     .gap_1()
                     .items_center()
                     .child(div().flex_1().child(Input::new(&self.query)))
-                    .child(Button::new("search-history").ghost().small().label("\u{25be}").on_click(cx.listener(
-                        |this, e: &ClickEvent, _, cx| {
-                            this.menu = Some((Menu::History, e.position()));
-                            cx.notify();
-                        },
-                    )))
+                    .child(
+                        div().debug_selector(|| "search-history".to_owned()).child(
+                            Button::new("search-history")
+                                .ghost()
+                                .small()
+                                .label("\u{25be}")
+                                .on_click(self.opens_menu(Menu::History, cx)),
+                        ),
+                    )
                     .children(toggles)
                     .when(!self.popup, |d| d.child(action)),
             )
@@ -1197,12 +1525,13 @@ impl SearchPanel {
                             .on_click(cx.listener(|this, _, window, cx| this.toggle_mask(window, cx))),
                     )
                     .child(div().flex_1().child(Input::new(&self.include)))
-                    .child(Button::new("search-masks").ghost().small().label("\u{25be}").on_click(cx.listener(
-                        |this, e: &ClickEvent, _, cx| {
-                            this.menu = Some((Menu::Masks, e.position()));
-                            cx.notify();
-                        },
-                    )))
+                    .child(
+                        Button::new("search-masks")
+                            .ghost()
+                            .small()
+                            .label("\u{25be}")
+                            .on_click(self.opens_menu(Menu::Masks, cx)),
+                    )
                     .when(!self.popup, |d| d.child(div().flex_1().child(Input::new(&self.exclude)))),
             )
             .when(replace, |d| {
@@ -1221,7 +1550,14 @@ impl SearchPanel {
                         ),
                 )
             })
-            .child(div().text_sm().text_color(muted).child(self.status()))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .child(div().flex_1().min_w_0().truncate().text_sm().text_color(muted).child(self.status()))
+                    .when(!self.popup, |d| d.child(self.options_button(cx))),
+            )
     }
 
     fn tab_strip(&mut self, cx: &mut Context<Self>) -> Option<Div> {
@@ -1274,7 +1610,7 @@ impl SearchPanel {
         self.preview.as_ref().map(|p| p.styles.clone()).unwrap_or_default()
     }
 
-    fn preview_pane(&self, cx: &App) -> Option<Div> {
+    fn preview_pane(&self, cx: &App) -> Option<Stateful<Div>> {
         let p = self.preview.as_ref()?;
         let theme = cx.theme();
         let lines = p.lines.iter().zip(&p.styles).enumerate().map(|(n, (text, styles))| {
@@ -1284,19 +1620,32 @@ impl SearchPanel {
                 .flex_row()
                 .gap_2()
                 .px_2()
-                .h(px(18.))
-                .when(line == p.hit, |d| d.bg(crate::theme::palette(cx).current_line))
-                .child(div().w(px(36.)).text_color(theme.muted_foreground).child(format!("{}", line + 1)))
-                .child(StyledText::new(text.clone()).with_highlights(styles.clone()))
+                .flex_none()
+                .min_h(px(18.))
+                .when(!p.wrap, |d| d.h(px(18.)).whitespace_nowrap())
+                .when(line == p.hit, |d| {
+                    d.debug_selector(|| "search-preview-hit".to_owned()).bg(crate::theme::palette(cx).current_line)
+                })
+                .child(div().w(px(36.)).flex_none().text_color(theme.muted_foreground).child(format!("{}", line + 1)))
+                .child(
+                    div()
+                        .when(p.wrap, |d| d.flex_1().min_w_0())
+                        .child(StyledText::new(text.clone()).with_highlights(styles.clone())),
+                )
         });
         Some(
             div()
+                .id("search-preview")
                 .debug_selector(|| "search-preview".to_owned())
                 .h(px(160.))
                 .min_h(px(40.))
                 .flex_shrink(1.)
+                .flex()
+                .flex_col()
                 .font_family(theme.mono_font_family.clone())
-                .overflow_hidden()
+                .overflow_x_hidden()
+                .overflow_y_scroll()
+                .track_scroll(&self.preview_scroll)
                 .border_t_1()
                 .border_color(theme.border)
                 .children(lines),
@@ -1376,6 +1725,7 @@ impl Render for SearchPanel {
                                 })
                                 .child(crate::icons::file_icon(&name, crate::theme::metrics::ICON, cx))
                                 .child(format!("{} ({})", this.groups[g].rel, this.groups[g].hits.len()))
+                                .on_mouse_down(MouseButton::Right, this.opens_row_menu(i, cx))
                                 .into_any_element()
                         }
                         Row::Hit(g, h) => {
@@ -1399,6 +1749,8 @@ impl Render for SearchPanel {
                             let kept = !this.excluded.contains(&(g, h));
                             div()
                                 .id(("hit", i))
+                                .debug_selector(move || format!("search-hit-{i}"))
+                                .on_mouse_down(MouseButton::Right, this.opens_row_menu(i, cx))
                                 .w_full()
                                 .h(px(22.))
                                 .pl_6()
@@ -1439,30 +1791,18 @@ impl Render for SearchPanel {
         .track_scroll(&self.scroll)
         .flex_1()
         .min_h(px(66.));
-        let recent = self.menu.map(|(kind, _)| {
+        let menu = self.menu.map(|(kind, at)| {
             let list = cx.default_global::<Recent>();
-            if kind == Menu::Masks { list.masks.clone() } else { list.finds.clone() }
-        });
-        let menu = self.menu.zip(recent).map(|((kind, at), items)| {
-            let rows: Vec<_> = items.iter().enumerate().map(|(i, t)| crate::ctxpop::Row::data(i, t.clone())).collect();
+            let recent = if kind == Menu::Masks { list.masks.clone() } else { list.finds.clone() };
+            let rows = self.menu_rows(kind, &recent);
             let (pick, close) = (cx.entity(), cx.entity());
             crate::ctxpop::menu(
                 "search-recent",
                 at,
                 &rows,
                 move |id| {
-                    let (panel, text) = (pick.clone(), items[id].clone());
-                    Box::new(move |_, window, cx| {
-                        panel.update(cx, |p, cx| {
-                            p.menu = None;
-                            if kind == Menu::Masks {
-                                p.mask_on = true;
-                            }
-                            let field = if kind == Menu::Masks { p.include.clone() } else { p.query.clone() };
-                            field.update(cx, |i, cx| i.set_value(text.clone(), window, cx));
-                            cx.notify();
-                        })
-                    })
+                    let (panel, recent) = (pick.clone(), recent.clone());
+                    Box::new(move |_, window, cx| panel.update(cx, |p, cx| p.run_menu(kind, id, &recent, window, cx)))
                 },
                 move |_, cx| {
                     close.update(cx, |p, cx| {
@@ -1488,5 +1828,26 @@ impl Render for SearchPanel {
             .child(list)
             .children(preview)
             .children(menu)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    #[test]
+    fn import_statements_are_told_from_code_that_mentions_import() {
+        for line in [
+            "import a.b.Bean;",
+            "  import static java.util.Objects.requireNonNull;",
+            "import { Bean } from \"./bean\";",
+            "from myapp.models import Bean",
+        ] {
+            assert!(is_import_statement(line), "{line}");
+        }
+        for line in ["Bean b;", "const m = await import(\"./m\");", "import(\"./m\")", "important(1)", "from(x)", ""] {
+            assert!(!is_import_statement(line), "{line}");
+        }
     }
 }

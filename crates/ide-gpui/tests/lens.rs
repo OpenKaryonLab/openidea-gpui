@@ -5,24 +5,19 @@ mod common;
 use common::{Rig, rig_fake, rig_fake_with};
 use gpui_kit::{Entity, Modifiers, TestAppContext};
 use ide_gpui::editor::DocView;
+use ide_gpui::lens::Part;
 use ide_gpui::workspace::ToolId;
 use std::path::Path;
-use std::process::Command;
 use std::time::Duration;
 
 fn git(dir: &Path, args: &[&str]) {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .env("GIT_AUTHOR_NAME", "Ann")
-        .env("GIT_AUTHOR_EMAIL", "ann@example.com")
-        .env("GIT_COMMITTER_NAME", "Ann")
-        .env("GIT_COMMITTER_EMAIL", "ann@example.com")
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    let env = [
+        ("GIT_AUTHOR_NAME", "Ann"),
+        ("GIT_AUTHOR_EMAIL", "ann@example.com"),
+        ("GIT_COMMITTER_NAME", "Ann"),
+        ("GIT_COMMITTER_EMAIL", "ann@example.com"),
+    ];
+    common::git_cli_env(dir, args, &env);
 }
 
 fn open(rig: &mut Rig) -> Entity<DocView> {
@@ -282,6 +277,41 @@ fn a_count_the_server_could_not_give_is_asked_again(cx: &mut TestAppContext) {
     rig.cx.executor().advance_clock(Duration::from_secs(1));
 }
 
+#[gpui_kit::test]
+fn a_svelte_component_lists_its_usages_from_the_lens_above_it(cx: &mut TestAppContext) {
+    let files: [(&str, &[u8]); 2] =
+        [("Button.svelte", b"<button>ok</button>\n"), ("App.svelte", b"<Button />\n<p>app</p>\n")];
+    let (mut rig, _) = rig_fake_with(cx, &files, |project| {
+        // The fake server under the Svelte server's name.
+        let languages = project.join("../config/languages");
+        let fake = std::fs::read_to_string(languages.join("fake.toml")).unwrap();
+        let svelte = fake
+            .replace("id = \"fake\"", "id = \"svelte\"")
+            .replace("name = \"Fake\"", "name = \"Svelte\"")
+            .replace("[\"fk\"]", "[\"svelte\"]")
+            .replace("\"fake-ls\"", "\"svelte-language-server\"");
+        std::fs::write(languages.join("svelte.toml"), svelte).unwrap();
+    });
+    let file = rig.project().join("Button.svelte");
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(file, None, window, cx)));
+    let ws = rig.ws.clone();
+    rig.until("the tab", |cx| ws.read_with(cx, |w, cx| w.editors().read(cx).tabs().len() == 1));
+    let view = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+    let title = "Show component usages";
+    wait(&mut rig, "the component's lens", 100, |cx| lens_at(&view, cx, 0, title).is_some());
+    let at = lens_at(&view, &rig.cx, 0, title).unwrap();
+    rig.cx.simulate_click(at, Modifiers::default());
+    let ws = rig.ws.clone();
+    wait(&mut rig, "the usages", 100, |cx| {
+        ws.read_with(cx, |w, _| {
+            let (a, b) = w.open_tools();
+            a == Some(ToolId::Search) || b == Some(ToolId::Search)
+        })
+    });
+    assert_eq!(rig.asked("$/getComponentReferences"), 1);
+    rig.cx.executor().advance_clock(Duration::from_secs(1));
+}
+
 const SHAPES: &str = "trait Shape {\n    fn area(&self) -> f64;\n}\n\nstruct Square(f64);\n\nimpl Shape for Square {\n    fn area(&self) -> f64 {\n        self.0 * self.0\n    }\n}\n\nstruct Circle(f64);\n\nimpl Shape for Circle {\n    fn area(&self) -> f64 {\n        3.0 * self.0 * self.0\n    }\n}\n\nfn main() {\n    println!(\"{}\", Square(2.0).area() + Circle(1.0).area());\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn adds() {\n        assert_eq!(1 + 1, 2);\n    }\n}\n";
 
 fn server_lenses<C: gpui_kit::AppContext>(cx: &C, view: &Entity<DocView>) -> Vec<(u32, String)> {
@@ -402,4 +432,33 @@ fn rust_analyzer_lenses_show_run_debug_and_implementations_and_code_vision_turns
     wait(&mut rig, "the lenses again", 100, |cx| {
         server_lenses(cx, &v).iter().any(|(l, t)| *l == 0 && t == "2 implementations")
     });
+}
+
+#[gpui_kit::test]
+fn a_class_shows_how_many_extend_it_until_the_part_is_turned_off(cx: &mut TestAppContext) {
+    let (mut rig, log) = rig_fake(cx, &[("a.fk", b"class Shape\nclass Square < Shape\nclass Disc < Shape\n")]);
+    let view = open(&mut rig);
+    let hint = |cx: &mut gpui_kit::VisualTestContext| {
+        view.read_with(cx, |v, _| v.lens.rows.borrow().iter().find_map(|r| r.inheritors.clone()))
+    };
+    wait(&mut rig, "the hint", 100, |cx| hint(cx).as_deref() == Some("2 inheritors"));
+    let picked = |cx: &gpui_kit::VisualTestContext, part| {
+        view.read_with(cx, |v, _| v.lens.hits.borrow().iter().find(|h| h.part == part).map(|h| h.bounds.center()))
+    };
+    wait(&mut rig, "the painted hint", 100, |cx| picked(cx, Part::Inheritors).is_some());
+    let at = picked(&rig.cx, Part::Inheritors).unwrap();
+    let asked = rig.asked("textDocument/implementation");
+    rig.cx.simulate_click(at, Modifiers::default());
+    wait(&mut rig, "the implementations", 100, |_| common::asked_in(&log, "textDocument/implementation") > asked);
+    let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    ide_host::ops::project::settings_set(
+        &backend.host,
+        &backend.window,
+        ide_workspace::SettingsScope::Global,
+        "editor.inlay.codeVisionInheritors".into(),
+        "false".into(),
+    )
+    .unwrap();
+    wait(&mut rig, "no hint", 100, |cx| hint(cx).is_none());
+    rig.cx.executor().advance_clock(Duration::from_secs(1));
 }

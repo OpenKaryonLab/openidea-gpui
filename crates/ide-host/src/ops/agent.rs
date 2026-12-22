@@ -6,14 +6,14 @@ use crate::agent_secrets::{AgentSecrets, Kept};
 use ide_agent::registry::{AgentRegistry, RegistryPaths};
 use ide_agent::statusline::{input, run};
 use ide_agent::{
-    AcpImportOutcome, AgentAcceptOutcome, AgentAutomation, AgentChange, AgentChanges, AgentChangesView, AgentCliOffer,
-    AgentCliUpdateResult, AgentCommand, AgentContextUsage, AgentEntry, AgentEvent, AgentLoginEvent,
-    AgentMarketplaceBrowseResult, AgentMemoryCatalog, AgentMemoryEntryPolicy, AgentMemoryMode, AgentMemoryOverrides,
-    AgentMemorySettings, AgentModelCatalog, AgentPluginCatalog, AgentPluginPreview, AgentPluginSettings, AgentProbe,
-    AgentPrompt, AgentProvider, AgentProviderMemoryPolicy, AgentQueued, AgentRecoveryReport, AgentSkillMode,
-    AgentSkillPolicy, AgentSkillState, AgentTask, AutoMemoryMode, AutomationRun, AutomationRunsPage,
-    AutomationSnapshot, AutomationTrigger, AutomationWorkspace, CopilotAuthStatus, CreateAgentMemoryInput,
-    CreateSessionScheduleInput, CustomAgentInput, ExternalSession, InstallAgentPluginRequest,
+    AcpImportOutcome, AgentAcceptOutcome, AgentAutomation, AgentChange, AgentChanges, AgentChangesView,
+    AgentCliInstallResult, AgentCliOffer, AgentCliUpdateResult, AgentCommand, AgentContextUsage, AgentEntry,
+    AgentEvent, AgentLoginEvent, AgentMarketplaceBrowseResult, AgentMemoryCatalog, AgentMemoryEntryPolicy,
+    AgentMemoryMode, AgentMemoryOverrides, AgentMemorySettings, AgentModelCatalog, AgentPluginCatalog,
+    AgentPluginPreview, AgentPluginSettings, AgentProbe, AgentPrompt, AgentProvider, AgentProviderMemoryPolicy,
+    AgentQueued, AgentRecoveryReport, AgentSkillMode, AgentSkillPolicy, AgentSkillState, AgentTask, AutoMemoryMode,
+    AutomationRun, AutomationRunsPage, AutomationSnapshot, AutomationTrigger, AutomationWorkspace, CopilotAuthStatus,
+    CreateAgentMemoryInput, CreateSessionScheduleInput, CustomAgentInput, ExternalSession, InstallAgentPluginRequest,
     InstallRemoteSkillRequest, Isolation, LoginLaunch, McpExternalSource, McpImportSelection, McpProbeResult, McpScope,
     McpServer, McpServerInput, McpTransport, NewAgentTask, PromoteAgentMemoryInput, RemoteSkillBrowseResult,
     RemoteSkillPreview, SaveAutomationInput, SessionSchedule, SkillsPolicy,
@@ -69,7 +69,7 @@ pub fn agent_subscribe(
 }
 
 /// Stops the events of a window that closed.
-#[command(trust = always)]
+#[command(trust = always, remote = queued)]
 pub fn agent_unsubscribe(host: &Host, window: &str, subscriber: String) -> IdeResult<()> {
     host.automations.unsubscribe_window_extras(&subscriber);
     if let Ok(proj) = host.project(window) {
@@ -102,8 +102,10 @@ pub async fn agent_hermes_profiles(host: &Host, window: &str) -> IdeResult<Vec<i
 }
 
 /// Refreshes the model catalog; force bypasses freshness, not the cooldown.
+/// Reads provider config and resolves the agent executable on PATH, so it runs on the
+/// blocking pool.
 #[command(trust = trusted)]
-pub fn agent_refresh_models(
+pub async fn agent_refresh_models(
     host: &Host,
     window: &str,
     provider: String,
@@ -112,7 +114,8 @@ pub fn agent_refresh_models(
 ) -> IdeResult<AgentModelCatalog> {
     // Refreshes the selected agent's model catalog without sending a prompt.
     host.require_trust(window)?;
-    host.project(window)?.agents.refresh_models(&provider, force, model.as_deref())
+    let agents = host.project(window)?.agents.clone();
+    host.blocking(move || agents.refresh_models(&provider, force, model.as_deref())).await
 }
 
 /// Probes Copilot's model catalog for a staged GitHub account without persisting until Apply.
@@ -136,6 +139,15 @@ pub fn agent_set_command(host: &Host, window: &str, id: String, command: Option<
     host.project(window)?.agents.set_builtin_command(&id, command)
 }
 
+/// The installs agent `id`'s Executable setting can choose, with their versions, and the
+/// executable used for sign-in. Probes each install's `--version`.
+#[command(trust = trusted)]
+pub async fn agent_executables(host: &Host, window: &str, id: String) -> IdeResult<ide_agent::AgentExecutables> {
+    host.require_trust(window)?;
+    let agents = host.project(window)?.agents.clone();
+    host.blocking(move || agents.executables(&id)).await
+}
+
 /// Sets additional launch arguments for a built-in ACP agent; an empty list resets them.
 #[command(trust = trusted)]
 pub fn agent_set_additional_args(host: &Host, window: &str, id: String, args: Vec<String>) -> IdeResult<()> {
@@ -143,8 +155,8 @@ pub fn agent_set_additional_args(host: &Host, window: &str, id: String, args: Ve
     host.project(window)?.agents.set_builtin_additional_args(&id, args)
 }
 
-/// Environment variables built-in agent `id` starts with (saved in its agent file);
-/// an empty map clears them.
+/// Environment variables built-in agent `id`, or an instance of one, starts with (saved in
+/// its agent file); an empty map clears them.
 #[command(trust = trusted)]
 pub fn agent_set_env(
     host: &Host,
@@ -202,6 +214,14 @@ fn prepare_login_launch_env(
     }
 }
 
+/// `codex login` waits for the browser redirect on a loopback port of this host, which a browser on
+/// the user's machine can't reach, and ignores the remote markers above.
+fn use_device_auth(is_remote: bool, id: &str, args: &mut Vec<String>) {
+    if is_remote && matches!(id, "codex" | "codex-acp") && *args == ["login"] {
+        args.push("--device-auth".into());
+    }
+}
+
 fn apply_remote_login_env(host: &Host, cwd: &std::path::Path, target_is_gh: bool, launch: &mut LoginLaunch) {
     let cwd = if cwd.is_dir() { cwd.to_path_buf() } else { dirs::home_dir().unwrap_or_else(std::env::temp_dir) };
     prepare_login_launch_env(host.environment.is_remote(), target_is_gh, &mut launch.env, |key| {
@@ -243,6 +263,42 @@ fn spawn_login_pty(
     )
 }
 
+async fn resolve_login_launch(
+    host: &Host,
+    window: &str,
+    id: &str,
+) -> IdeResult<(std::path::PathBuf, LoginLaunch, String)> {
+    let agent = id.to_owned();
+    match host.project(window) {
+        Ok(project) => {
+            let root = project.root.clone();
+            let agents = project.agents.clone();
+            let base = agents.base_provider_id(&agent);
+            let launch = host.blocking(move || agents.login_launch(&agent)).await?;
+            Ok((root, launch, base))
+        }
+        Err(_) => {
+            let custom_dir = host.config_dir.join("agents");
+            let secrets = host.agent_secrets.clone();
+            let cwd = dirs::home_dir().unwrap_or_else(std::env::temp_dir);
+            let cwd_for_lookup = cwd.clone();
+            let (launch, base) = host
+                .blocking(move || {
+                    let base = ide_agent::base_provider_id_without_project(Some(&custom_dir), &agent);
+                    ide_agent::login_launch_without_project(
+                        Some(&custom_dir),
+                        Some(secrets.as_ref()),
+                        &cwd_for_lookup,
+                        &agent,
+                    )
+                    .map(|launch| (launch, base))
+                })
+                .await?;
+            Ok((cwd, launch, base))
+        }
+    }
+}
+
 /// Starts agent `id`'s interactive sign-in flow in an IDE-managed PTY and streams its output and exit code.
 #[command(trust = outside_restricted)]
 pub async fn agent_login_spawn(
@@ -254,26 +310,9 @@ pub async fn agent_login_spawn(
     on_event: Channel<AgentLoginEvent>,
 ) -> IdeResult<ide_terminal::TerminalInfo> {
     host.require_trust_if_project(window)?;
-    let (cwd, mut launch) = match host.project(window) {
-        Ok(project) => {
-            let root = project.root.clone();
-            let agents = project.agents.clone();
-            let launch = host.blocking(move || agents.login_launch(&id)).await?;
-            (root, launch)
-        }
-        Err(_) => {
-            let custom_dir = host.config_dir.join("agents");
-            let cwd = dirs::home_dir().unwrap_or_else(std::env::temp_dir);
-            let cwd_for_lookup = cwd.clone();
-            let launch = host
-                .blocking(move || {
-                    ide_agent::login_launch_without_project(Some(&custom_dir), None, &cwd_for_lookup, &id)
-                })
-                .await?;
-            (cwd, launch)
-        }
-    };
+    let (cwd, mut launch, base) = resolve_login_launch(host, window, &id).await?;
     apply_remote_login_env(host, &cwd, false, &mut launch);
+    use_device_auth(host.environment.is_remote(), &base, &mut launch.args);
     spawn_login_pty(host, window, cwd, launch, cols, rows, on_event)
 }
 
@@ -297,22 +336,29 @@ pub async fn agent_gh_login_spawn(
     spawn_login_pty(host, window, cwd, launch, cols, rows, on_event)
 }
 
-/// Saves a new custom ACP agent through its agent file.
-pub fn save_custom_agent(host: &Host, window: &str, input: CustomAgentInput) -> IdeResult<()> {
+/// Saves a new custom ACP agent, or an instance of a built-in agent, through its agent
+/// file; refuses built-in and ACP Registry ids and taken ids.
+#[command(trust = trusted)]
+pub async fn agent_custom_save(host: &Host, window: &str, input: CustomAgentInput) -> IdeResult<()> {
     host.require_trust(window)?;
-    host.project(window)?.agents.save_custom_agent(input)
+    let agents = host.project(window)?.agents.clone();
+    host.blocking(move || agents.save_custom_agent(input)).await
 }
 
-/// Removes a custom agent's file (registry installs go through `registry_remove`).
-pub fn remove_custom_agent(host: &Host, window: &str, id: String) -> IdeResult<()> {
+/// Removes a custom agent's file (registry installs go through `agent_registry_remove`).
+#[command(trust = trusted)]
+pub async fn agent_custom_remove(host: &Host, window: &str, id: String) -> IdeResult<()> {
     host.require_trust(window)?;
-    host.project(window)?.agents.remove_custom_agent(&id)
+    let agents = host.project(window)?.agents.clone();
+    host.blocking(move || agents.remove_custom_agent(&id)).await
 }
 
 /// Imports a JetBrains `acp.json` file's `agent_servers` entries as custom agents.
-pub fn import_acp_agents(host: &Host, window: &str, text: String) -> IdeResult<Vec<AcpImportOutcome>> {
+#[command(trust = trusted)]
+pub async fn agent_custom_import(host: &Host, window: &str, text: String) -> IdeResult<Vec<AcpImportOutcome>> {
     host.require_trust(window)?;
-    host.project(window)?.agents.import_acp_agents(&text)
+    let agents = host.project(window)?.agents.clone();
+    host.blocking(move || agents.import_acp_agents(&text)).await
 }
 
 /// Where ACP Registry agents are saved (`<config>/agents`, like the user's own) and installed.
@@ -375,6 +421,7 @@ pub async fn agent_registry_install(
     // The agent then shows in `agent_providers`.
     let paths = registry_paths(host);
     let public_npm_fallback = !host.configured_registries_only();
+    let downloads = host.tool_downloads();
     let installing = Installing::begin(&id)?;
     let cancel = host.begin_request(request);
     // Also a background task of every project window, so it stays visible and can be
@@ -401,7 +448,7 @@ pub async fn agent_registry_install(
             move || cancel.cancel()
         });
         report(None, None, false);
-        let result = ide_agent::registry::install(&paths, &id, public_npm_fallback, &cancel, &|e| {
+        let result = ide_agent::registry::install(&paths, &id, &downloads, public_npm_fallback, &cancel, &|e| {
             match &e {
                 InstallEvent::Line { text } => report(Some(text.clone()), None, false),
                 InstallEvent::Progress { fraction, message } => {
@@ -647,6 +694,35 @@ pub async fn agent_cli_update_check(
     cli_update(host, window, provider, None, request).await
 }
 
+/// Installs a missing built-in CLI on the project host using the command shown in Agent Setup.
+#[command(trust = trusted)]
+pub async fn agent_cli_install(
+    host: &Host,
+    window: &str,
+    provider: String,
+    approved_command: String,
+    request: RequestId,
+) -> IdeResult<AgentCliInstallResult> {
+    host.require_trust(window)?;
+    let project = host.project(window)?;
+    let installing = Installing::begin(&provider)?;
+    let cancel = host.begin_project_request(window, request);
+    let projects = host.projects();
+    let result = blocking(move || {
+        let _installing = installing;
+        let result = project.agents.cli_install(&provider, &approved_command, &cancel)?;
+        if result == AgentCliInstallResult::Installed {
+            for project in projects {
+                project.agents.reload_providers();
+            }
+        }
+        Ok(result)
+    })
+    .await;
+    host.end_request(request);
+    result
+}
+
 /// Installs the exact version offered if the selected installation still matches.
 #[command(trust = trusted)]
 pub async fn agent_cli_update(
@@ -657,6 +733,24 @@ pub async fn agent_cli_update(
     request: RequestId,
 ) -> IdeResult<AgentCliUpdateResult> {
     cli_update(host, window, provider, Some(offer), request).await
+}
+
+/// Removes the IDE-managed CLI prefix for a built-in agent so it falls back to PATH.
+#[command(trust = trusted)]
+pub async fn agent_cli_remove_managed(host: &Host, window: &str, provider: String) -> IdeResult<()> {
+    host.require_trust(window)?;
+    let project = host.project(window)?;
+    let installing = Installing::begin(&provider)?;
+    let projects = host.projects();
+    blocking(move || {
+        let _installing = installing;
+        project.agents.cli_remove_managed(&provider)?;
+        for project in projects {
+            project.agents.reload_providers();
+        }
+        Ok(())
+    })
+    .await
 }
 
 async fn cli_update(
@@ -670,9 +764,16 @@ async fn cli_update(
     let project = host.project(window)?;
     let installing = offer.as_ref().map(|_| Installing::begin(&provider)).transpose()?;
     let cancel = host.begin_project_request(window, request);
+    let projects = host.projects();
     let result = blocking(move || {
         let _installing = installing;
-        project.agents.cli_update(&provider, offer.as_ref(), &cancel)
+        let result = project.agents.cli_update(&provider, offer.as_ref(), &cancel)?;
+        if matches!(result, AgentCliUpdateResult::Updated { .. }) {
+            for project in projects {
+                project.agents.reload_providers();
+            }
+        }
+        Ok(result)
     })
     .await;
     host.end_request(request);
@@ -694,7 +795,7 @@ pub async fn agent_context_usage(host: &Host, window: &str, task: String) -> Ide
     host.project(window)?.agents.context_usage(&task).await
 }
 
-#[derive(Debug, Default, PartialEq, Eq, serde::Serialize, specta::Type)]
+#[derive(Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentStatusline {
     pub text: Option<String>,
@@ -993,20 +1094,22 @@ pub async fn agent_worktree_commits(host: &Host, window: &str, task: String) -> 
 }
 
 /// With `remove_worktree`, the files `agent_worktree_removal_preview` listed: the worktree is
-/// removed too, unless its files changed since.
+/// removed too, unless its files changed since. `delete_session` also moves the agent CLI's own
+/// record of the session to the trash.
 #[command(trust = trusted)]
 pub async fn agent_delete(
     host: &Host,
     window: &str,
     task: String,
     remove_worktree: Option<Vec<String>>,
+    delete_session: bool,
 ) -> IdeResult<()> {
     host.require_trust_if_project(window)?;
     match host.automations.authorized_local_manager(host, window, &task, true)? {
-        Some(mgr) => mgr.delete(&task, remove_worktree).await,
+        Some(mgr) => mgr.delete(&task, remove_worktree, delete_session).await,
         None => {
             host.require_trust(window)?;
-            host.project(window)?.agents.delete(&task, remove_worktree).await
+            host.project(window)?.agents.delete(&task, remove_worktree, delete_session).await
         }
     }
 }
@@ -1642,11 +1745,12 @@ fn resolve_skills_with_host_plugins(
     );
     let projected = ide_agent::plugins::projected_skill_roots(&plug_states, None);
     ide_agent::skills::resolve(
-        ide_agent::skills::discover_skills_with_agent_plugins(
+        ide_agent::skills::discover_skills_with_indexed_files(
             &policy.workspace_roots,
             home,
             &policy.plugin_dirs,
             &projected,
+            &policy.indexed_skill_files,
         ),
         None,
         &policy.workspace,
@@ -1866,6 +1970,13 @@ pub(crate) fn workspace_skill_roots(root: &std::path::Path) -> Vec<std::path::Pa
     roots
 }
 
+/// Non-ignored `SKILL.md` files currently known to `index`, used to discover deeply nested
+/// workspace skills without walking the filesystem again.
+pub(crate) fn indexed_skill_files(index: &ide_index::ProjectIndex) -> Vec<std::path::PathBuf> {
+    let names = std::collections::HashSet::from([std::ffi::OsStr::new("SKILL.md")]);
+    index.files_with_names(&names)
+}
+
 /// The skill policies a session of `project` (or global Settings without a project) resolves against.
 fn host_skills_policy(host: &Host, project: Option<&crate::Project>) -> SkillsPolicy {
     match project {
@@ -1886,6 +1997,7 @@ fn host_skills_policy(host: &Host, project: Option<&crate::Project>) -> SkillsPo
                 workspace_trusted,
                 workspace_roots: workspace_skill_roots(&project.root),
                 plugin_dirs,
+                indexed_skill_files: indexed_skill_files(&project.index),
             }
         }
         None => {
@@ -1896,6 +2008,7 @@ fn host_skills_policy(host: &Host, project: Option<&crate::Project>) -> SkillsPo
                 workspace_trusted: true,
                 workspace_roots: Vec::new(),
                 plugin_dirs,
+                indexed_skill_files: Vec::new(),
             }
         }
     }
@@ -2046,11 +2159,10 @@ pub async fn agent_memory_set_auto(
 ) -> IdeResult<AgentMemoryCatalog> {
     let project = host.project(window).ok().filter(|p| !p.light);
     let (mut user, mut workspace) = memory_settings_layers(host, project.as_ref());
-    let prov_key = provider
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| ide_agent::memory::normalize_provider_id(s).to_owned());
+    let prov_key = provider.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(|s| {
+        let base = project.as_ref().map(|p| p.agents.base_provider_id(s));
+        ide_agent::memory::normalize_provider_id(base.as_deref().unwrap_or(s)).to_owned()
+    });
     let apply = |layer: &mut AgentMemorySettings| -> bool {
         match &prov_key {
             None => {
@@ -3033,6 +3145,45 @@ mod tests {
         assert!(!ssh_env.contains_key("GH_BROWSER"));
         assert!(!ssh_env.contains_key("GLAMOUR_STYLE"));
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resolve_login_launch_without_project_reads_instance_env_from_secrets() {
+        ide_ssh::secrets::testing::use_memory_store();
+        let tmp = tempfile::tempdir().unwrap();
+        let host = Host::new(crate::HostConfig {
+            config_dir: tmp.path().join("config"),
+            data_dir: tmp.path().join("data"),
+            local_data_dir: tmp.path().join("data"),
+            languages: std::sync::Arc::new(ide_language::LanguageRegistry::load(None).unwrap()),
+            syntax: std::sync::Arc::default(),
+            sink_for: Box::new(|_| std::sync::Arc::new(ide_core::NullSink)),
+            owner: |w| w,
+            runtime: tokio::runtime::Handle::current(),
+            project_environment: false,
+        });
+        let bin = tmp.path().join(if cfg!(windows) { "claude.cmd" } else { "claude" });
+        std::fs::write(&bin, if cfg!(windows) { "@echo off\r\n" } else { "#!/bin/sh\n" }).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let agents_dir = host.config_dir.join("agents");
+        std::fs::create_dir_all(&agents_dir).unwrap();
+        std::fs::write(
+            agents_dir.join("claude.toml"),
+            format!("driver = \"claude\"\ncommand = {:?}\n", bin.to_string_lossy()),
+        )
+        .unwrap();
+        std::fs::write(agents_dir.join("claude-work.toml"), "base = \"claude\"\n[env]\nCLAUDE_CONFIG_DIR = \"\"\n")
+            .unwrap();
+        host.agent_secrets.set("agent/claude-work/env/CLAUDE_CONFIG_DIR", "/home/me/.claude-work").unwrap();
+
+        let (_, launch, base) = resolve_login_launch(&host, "no-project", "claude-work").await.unwrap();
+        assert_eq!(base, "claude");
+        assert_eq!(launch.program, bin);
+        assert_eq!(launch.env.get("CLAUDE_CONFIG_DIR").map(String::as_str), Some("/home/me/.claude-work"));
+    }
 }
 
 ide_command::domain!(
@@ -3044,6 +3195,8 @@ ide_command::domain!(
     agent_cancel,
     agent_context_usage,
     agent_changes,
+    agent_cli_install,
+    agent_cli_remove_managed,
     agent_cli_update,
     agent_automation_delete,
     agent_automation_export_markdown,
@@ -3061,9 +3214,13 @@ ide_command::domain!(
     agent_copilot_auth_status,
     agent_compare,
     agent_create,
+    agent_custom_import,
+    agent_custom_remove,
+    agent_custom_save,
     agent_delete,
     agent_dismiss_interrupted,
     agent_entries,
+    agent_executables,
     agent_external_sessions,
     agent_fork,
     agent_fork_session,

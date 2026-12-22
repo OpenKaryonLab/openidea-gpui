@@ -57,7 +57,7 @@ use std::time::Duration;
 
 pub use moved_venv::drop_moved_venvs;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Type)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub enum ToolStatus {
     /// Installed by the IDE (managed tools dir or a toolchain component it manages).
@@ -70,7 +70,7 @@ pub enum ToolStatus {
 }
 
 /// UI-facing state of one tool.
-#[derive(Clone, Debug, Serialize, Type)]
+#[derive(Clone, Debug, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolInfo {
     /// Server / adapter name from `languages/*.toml`.
@@ -109,7 +109,7 @@ pub struct ToolInfo {
 }
 
 /// Streamed install progress.
-#[derive(Clone, Debug, Serialize, Type)]
+#[derive(Clone, Debug, Serialize, Deserialize, Type)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum InstallEvent {
     /// One line of installer output.
@@ -119,7 +119,7 @@ pub enum InstallEvent {
 }
 
 /// A newer version of a tool the IDE installed, as its install source offers it now.
-#[derive(Clone, Debug, PartialEq, Serialize, Type)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolUpdate {
     pub name: String,
@@ -1788,7 +1788,7 @@ impl Tools {
                 .iter()
                 .map(|(spec, method, current)| {
                     scope.spawn(move || match self.for_method(*method).latest_version(*method, cancel) {
-                        Ok(Some(latest)) if latest != *current => {
+                        Ok(Some(latest)) if ide_core::updates::is_newer(&latest, current) => {
                             Some(ToolUpdate { name: spec.name.into(), current: current.clone(), latest })
                         }
                         Ok(_) => None,
@@ -1954,7 +1954,7 @@ impl Tools {
 /// A mirror may only deliver bytes that can be checked: when neither the release nor its
 /// checksum file gives a hash, an archive from a mirror is discarded and the official host is
 /// tried, because a third party must not be the only word on what gets installed.
-fn fetch_verified(
+pub fn fetch_verified(
     downloads: &ToolDownloadSettings,
     http: &Http,
     dl: &sources::Download,

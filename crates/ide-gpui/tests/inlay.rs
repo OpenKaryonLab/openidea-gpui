@@ -153,8 +153,9 @@ fn a_line_with_hints_wraps_by_the_width_it_is_drawn(cx: &mut TestAppContext) {
         })
     };
     assert!(rows(&mut rig) < 0.5, "the plain line fits one row");
-    let hints =
-        (0..13).map(|i| gpui_kit::component::input::InlayHint { offset: 6 * i, label: "parameter:".into() }).collect();
+    let hints = (0..13)
+        .map(|i| gpui_kit::component::input::InlayHint { offset: 6 * i, label: "parameter:".into(), color: None })
+        .collect();
     state.update(&mut rig.cx, |s, cx| s.set_inlay_hints(hints, cx));
     assert!(rows(&mut rig) > 0.5, "the hints push the end of the line to a second row");
 }
@@ -163,7 +164,7 @@ fn a_line_with_hints_wraps_by_the_width_it_is_drawn(cx: &mut TestAppContext) {
 fn hints_inside_a_replaced_range_are_dropped_and_the_rest_move(cx: &mut TestAppContext) {
     let (mut rig, _) = rig_fake(cx, &[("a.txt", b"one two\nthree four\nfive\n")]);
     let state = open(&mut rig, "a.txt");
-    let hint = |offset| gpui_kit::component::input::InlayHint { offset, label: "x:".into() };
+    let hint = |offset| gpui_kit::component::input::InlayHint { offset, label: "x:".into(), color: None };
     state.update(&mut rig.cx, |s, cx| s.set_inlay_hints(vec![hint(0), hint(4), hint(8), hint(14), hint(19)], cx));
     state.update_in(&mut rig.cx, |s, window, cx| {
         s.set_selected_range(4..16, cx);

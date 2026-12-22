@@ -3,8 +3,9 @@
 mod common;
 
 use common::{Rig, rig_with};
-use gpui_kit::{AppContext as _, Entity, TestAppContext};
+use gpui_kit::{AppContext as _, Entity, Modifiers, MouseButton, TestAppContext};
 use ide_gpui::todo::{Scoped, TodoPanel};
+use ide_gpui::workspace::ToolId;
 use std::time::Duration;
 
 type Shown = Vec<(String, Vec<(u32, String, String)>)>;
@@ -117,4 +118,69 @@ fn a_file_changed_on_disk_is_scanned_again_and_the_scope_tab_lists_the_open_file
     assert_eq!(open.len(), 1, "{open:?}");
     assert!(open[0].0.ends_with("b.rs"), "{open:?}");
     assert_eq!(open[0].1, vec![item(0, "FIXME", "FIXME: later")]);
+}
+
+fn click(rig: &mut Rig, selector: &'static str, button: MouseButton) {
+    rig.cx.run_until_parked();
+    rig.cx.update(|window, _| window.refresh());
+    rig.cx.run_until_parked();
+    let at = rig.cx.debug_bounds(selector).unwrap_or_else(|| panic!("no {selector}")).center();
+    rig.cx.simulate_mouse_down(at, button, Modifiers::none());
+    rig.cx.simulate_mouse_up(at, button, Modifiers::none());
+    rig.cx.run_until_parked();
+}
+
+fn copied(rig: &mut Rig) -> Option<String> {
+    rig.cx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()))
+}
+
+#[gpui_kit::test]
+fn the_row_menu_copies_the_item_and_its_location_and_jumps_to_it(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("a.rs", b"fn a() {}\n// TODO: later\n")]);
+    rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
+    rig.cx.update(|_, cx| rig.ws.update(cx, |w, cx| w.show_tool(ToolId::Todo, cx)));
+    let panel = rig.ws.read_with(&rig.cx, |w, _| w.todo());
+    scanned(&mut rig, &panel);
+
+    click(&mut rig, "todo-item-0-0", MouseButton::Right);
+    click(&mut rig, "todo-row-menu-1", MouseButton::Left);
+    assert_eq!(copied(&mut rig).as_deref(), Some("TODO: later"));
+    click(&mut rig, "todo-item-0-0", MouseButton::Right);
+    click(&mut rig, "todo-row-menu-2", MouseButton::Left);
+    let location = format!("{}:2", rig.project().join("a.rs").display());
+    assert_eq!(copied(&mut rig), Some(location));
+    rig.cx.simulate_keystrokes("cmd-c");
+    assert_eq!(copied(&mut rig).as_deref(), Some("TODO: later"), "the copy key copies the selected item");
+
+    click(&mut rig, "todo-file-0", MouseButton::Right);
+    assert!(rig.cx.debug_bounds("todo-row-menu-1").is_none(), "a file row has nothing to copy");
+    click(&mut rig, "todo-row-menu-0", MouseButton::Left);
+    let ws = rig.ws.clone();
+    rig.until("the tab", |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some()));
+    let view = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+    rig.until("the caret", |cx| view.read_with(cx, |v, cx| v.cursor(cx).line) == 1);
+}
+
+#[gpui_kit::test]
+fn group_by_directory_puts_the_files_under_their_folders_and_is_remembered(cx: &mut TestAppContext) {
+    let todo = b"// TODO: x\n";
+    let mut rig = rig_with(cx, &[("src/ui/b.rs", todo), ("src/a.rs", todo), ("src/z.rs", todo), ("r.rs", todo)]);
+    rig.cx.update(|_, cx| rig.ws.update(cx, |w, cx| w.show_tool(ToolId::Todo, cx)));
+    let panel = rig.ws.read_with(&rig.cx, |w, _| w.todo());
+    scanned(&mut rig, &panel);
+    click(&mut rig, "todo-file-0", MouseButton::Left);
+    assert!(rig.cx.debug_bounds("todo-dir-0").is_none(), "flat until it is turned on");
+    click(&mut rig, "todo-file-0", MouseButton::Left);
+    click(&mut rig, "todo-options", MouseButton::Left);
+    click(&mut rig, "todo-options-menu-0", MouseButton::Left);
+    assert!(panel.read_with(&rig.cx, |p, _| p.groups_by_directory()));
+    click(&mut rig, "todo-dir-1", MouseButton::Left);
+    // project: r.rs; src (folded): a.rs, z.rs; src/ui: b.rs
+    assert!(rig.cx.debug_bounds("todo-item-0-0").is_some());
+    assert!(rig.cx.debug_bounds("todo-item-1-0").is_none() && rig.cx.debug_bounds("todo-item-2-0").is_none());
+    assert!(rig.cx.debug_bounds("todo-item-3-0").is_some());
+    rig.cx.update(|_, cx| panel.update(cx, |p, cx| p.collapse_all(true, cx)));
+    assert_eq!(panel.read_with(&rig.cx, |p, _| p.collapsed_count()), 4 + 3);
+    let again = self::panel(&mut rig);
+    assert!(again.read_with(&rig.cx, |p, _| p.groups_by_directory()), "a new window starts with the last choice");
 }

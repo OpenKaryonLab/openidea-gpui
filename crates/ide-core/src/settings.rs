@@ -67,6 +67,8 @@ pub struct Settings {
     pub deployment: DeploymentSettings,
     /// Build, Execution, Deployment › Run Targets.
     pub run_targets: Vec<RunTarget>,
+    /// Appearance & Behavior › Quick Lists: user-defined popup menus of actions.
+    pub quick_lists: Vec<QuickList>,
     pub cmake: CMakeSettings,
     /// Build, Execution, Deployment › Toolchains; the first is the default.
     pub toolchains: Vec<Toolchain>,
@@ -159,6 +161,10 @@ pub struct AgentSettings {
     /// Warn before closing a local window whose project still has running agent tasks.
     /// User settings only.
     pub confirm_terminate_on_close: bool,
+    /// Minutes an idle resumable agent stays alive after its turn before being stopped (at most
+    /// 1440); 0 disables automatic idle release (the agent still stops on archive, window close,
+    /// or quit). User settings only.
+    pub idle_release_minutes: u32,
     /// Settings new tasks of an agent start with: agent id → option id → value.
     #[serde(deserialize_with = "agent_defaults")]
     #[specta(type = BTreeMap<String, BTreeMap<String, String>>)]
@@ -222,6 +228,7 @@ impl Default for AgentSettings {
             network_retry_window: NetworkRetryWindow::Hour1,
             resume_interrupted: ResumeInterruptedPolicy::Ask,
             confirm_terminate_on_close: true,
+            idle_release_minutes: DEFAULT_AGENT_IDLE_RELEASE_MINUTES,
             defaults: BTreeMap::new(),
             custom_models: BTreeMap::new(),
             mcp_servers: BTreeMap::new(),
@@ -231,6 +238,16 @@ impl Default for AgentSettings {
             automations: AgentAutomationSettings::default(),
         }
     }
+}
+
+/// Default for [`AgentSettings::idle_release_minutes`]: stop idle resumable agents after 5 minutes.
+pub const DEFAULT_AGENT_IDLE_RELEASE_MINUTES: u32 = 5;
+/// Upper bound for [`AgentSettings::idle_release_minutes`]: 24 hours (0 disables idle release).
+pub const MAX_AGENT_IDLE_RELEASE_MINUTES: u32 = 24 * 60;
+
+/// Duration an idle resumable agent stays alive; `None` when `minutes` is 0 (idle release off).
+pub fn agent_idle_release_delay(minutes: u32) -> Option<std::time::Duration> {
+    (minutes > 0).then(|| std::time::Duration::from_secs(u64::from(minutes.min(MAX_AGENT_IDLE_RELEASE_MINUTES)) * 60))
 }
 
 /// Transport of an MCP server configured in Settings › Agents › MCP Servers.
@@ -477,7 +494,7 @@ impl Default for AgentAutomationSettings {
 
 /// A hand-edited value these settings don't know reads as the default, rather than
 /// failing the whole settings file.
-fn or_default<'de, D, T>(d: D) -> Result<T, D::Error>
+pub(crate) fn or_default<'de, D, T>(d: D) -> Result<T, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: serde::de::DeserializeOwned + Default,
@@ -619,6 +636,19 @@ pub enum ResumeInterruptedPolicy {
     Off,
 }
 
+/// Which built-in IDE tools the MCP server exposes before per-tool `disabled_tools` overrides.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum McpToolProfile {
+    /// Expose all built-in IDE tools (default).
+    #[default]
+    All,
+    /// Expose IDE-exclusive tools (code insight, diagnostics, refactoring, editors, run/debug,
+    /// dev containers, HTTP client, automations, plugins) and omit tools that duplicate
+    /// an agent's built-in file, text-search, shell, and Git CLI tools.
+    IdeOnly,
+}
+
 /// Which folders without an open window the MCP server still serves tools for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
@@ -639,6 +669,15 @@ pub enum McpBackgroundProjects {
 pub struct McpServerSettings {
     /// Tool names hidden from all clients and refused on invocation. IDE-wide only.
     pub disabled_tools: Vec<String>,
+    /// Preset controlling whether built-in IDE tools that overlap with CLI agent tools are exposed.
+    /// Read from the IDE's own settings only, never a project's.
+    #[serde(deserialize_with = "or_default")]
+    #[specta(type = McpToolProfile)]
+    pub tool_profile: McpToolProfile,
+    /// Omit tool groups whose backing features are absent from the project (Dev Containers without
+    /// a `devcontainer.json`, HTTP Client without `.http`/`.rest` files). Read from the IDE's own
+    /// settings only.
+    pub contextual_tools: bool,
     /// Serve the tools on [`Self::address`] while the IDE runs.
     pub enabled: bool,
     /// Run the tools that change the project or start processes without asking first
@@ -687,6 +726,8 @@ impl Default for McpServerSettings {
             enabled: false,
             run_without_confirmation: false,
             disabled_tools: Vec::new(),
+            tool_profile: McpToolProfile::All,
+            contextual_tools: false,
             agent_tab_limit: 1,
             agent_archive_limit: 999,
             address: DEFAULT_MCP_ADDRESS.to_owned(),
@@ -733,6 +774,8 @@ pub struct SettingsSyncSettings {
     /// Clone URL (a secret GitHub Gist's works too, though anyone with its link can read it);
     /// empty = sync off.
     pub repository: String,
+    /// Folder of the Git repository the settings files live in; empty = its root.
+    pub repository_folder: String,
     /// Git and WebDAV keep separate destinations. The password lives in the OS credential store.
     pub use_webdav: bool,
     pub webdav_url: String,
@@ -758,6 +801,7 @@ impl Default for SettingsSyncSettings {
     fn default() -> Self {
         Self {
             repository: String::new(),
+            repository_folder: String::new(),
             use_webdav: false,
             webdav_url: String::new(),
             webdav_login: String::new(),
@@ -772,6 +816,17 @@ impl Default for SettingsSyncSettings {
             plugins: true,
         }
     }
+}
+
+/// A user-defined Quick List (Appearance & Behavior › Quick Lists).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(default, rename_all = "camelCase")]
+pub struct QuickList {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    /// Action ids in display order, or `"-"` for a separator.
+    pub actions: Vec<String>,
 }
 
 /// Absent profiles retain automatic discovery for existing projects.
@@ -1004,6 +1059,7 @@ impl Default for Settings {
             remote_development: RemoteDevelopmentSettings::default(),
             deployment: DeploymentSettings::default(),
             run_targets: Vec::new(),
+            quick_lists: Vec::new(),
             cmake: CMakeSettings::default(),
             toolchains: Vec::new(),
             agents: AgentSettings::default(),
@@ -1109,6 +1165,8 @@ pub struct GeneralSettings {
     pub power_save_mode: bool,
     /// File › Rename Project… (project layer): the name shown for the project; empty = its folder name.
     pub project_name: String,
+    /// Keep at most this many recent projects (grouped ones stay); 0 uses the default of 30.
+    pub recent_projects_limit: u32,
     /// Where updates come from: `auto` (the CNB mirror for the Chinese UI, else GitHub) | `github` | `cnb`.
     pub update_source: String,
     pub auto_check_updates: bool,
@@ -1132,6 +1190,7 @@ impl Default for GeneralSettings {
             date_format: DateFormatSettings::default(),
             power_save_mode: false,
             project_name: String::new(),
+            recent_projects_limit: 0,
             update_source: "auto".into(),
             auto_check_updates: true,
             show_whats_new_after_update: true,
@@ -1269,12 +1328,18 @@ pub struct AppearanceSettings {
     pub compact_mode: bool,
     /// IDEA "Use smaller indents in trees": tool window trees indent less per level.
     pub small_tree_indents: bool,
+    /// Trees that opt in (the Project view) keep the folders containing the top row pinned while scrolling.
+    pub tree_sticky_scroll: bool,
+    /// Most folders the sticky stack holds (1-20).
+    pub tree_sticky_scroll_max_rows: u8,
     /// Linux: WebKit animates each mouse wheel step
     pub smooth_scrolling: bool,
     pub full_path_in_title: bool,
     pub project_colors_in_toolbar: bool,
     /// Strength of the project colour tint in the window header, in percent (10–70).
     pub project_color_strength: u8,
+    /// Spread the project colour across the toolbar instead of fading it out from the left.
+    pub project_color_full_width: bool,
     pub dnd_with_alt_only: bool,
     pub menu_icons: bool,
     /// `hamburger` | `merged` | `toolbar` (a separate row): main menu presentation in the frameless title bar.
@@ -1413,10 +1478,13 @@ impl Default for AppearanceSettings {
             different_tool_window_background: false,
             compact_mode: false,
             small_tree_indents: false,
+            tree_sticky_scroll: false,
+            tree_sticky_scroll_max_rows: 5,
             smooth_scrolling: true,
             full_path_in_title: false,
             project_colors_in_toolbar: true,
             project_color_strength: 22,
+            project_color_full_width: false,
             dnd_with_alt_only: false,
             menu_icons: true,
             main_menu_style: "hamburger".into(),
@@ -1476,6 +1544,9 @@ pub struct EditorSettings {
     /// Color Scheme › Language Defaults › Semantic highlighting: local variables and
     /// parameters get a colour derived from their name (IDEA's rainbow identifiers).
     pub semantic_highlighting: bool,
+    /// Color Scheme › Language Defaults › Dim inactive preprocessor code: grey out the
+    /// `#if`/`#ifdef` branches clangd reports as inactive (C and C++).
+    pub dim_inactive_code: bool,
     /// Docstring markup format whose tags and keywords the Python editor highlights
     /// (`plain`, `rest`, `epytext`, `google`, `numpy`).
     pub docstring_format: String,
@@ -1541,6 +1612,7 @@ impl Default for EditorSettings {
             color_overrides: BTreeMap::new(),
             custom_schemes: BTreeMap::new(),
             semantic_highlighting: false,
+            dim_inactive_code: true,
             docstring_format: "rest".into(),
             rainbow_brackets: false,
             rainbow_bracket_kinds: RainbowBracketKinds::default(),
@@ -1910,7 +1982,7 @@ pub struct PythonSettings {
     /// it, else unittest), `pytest` or `unittest`.
     pub test_runner: String,
     /// What Profile runs Python under (Settings › Python › Profiler): `auto` (py-spy where it
-    /// is installed and samples without root, else cProfile), `cprofile` or `py-spy`.
+    /// is installed and samples without root, else cProfile), `cprofile`, `py-spy` or `yappi`.
     pub profiler: String,
     /// Show matplotlib figures of Python runs in the Plots tool window (the IDE sets `MPLBACKEND`
     /// unless the run sets it); off: matplotlib's own window.
@@ -1961,10 +2033,33 @@ pub struct PhpSettings {
     /// Intelephense stub sets loaded on top of its defaults and the `ext-*` entries of
     /// `composer.json` (`wordpress`).
     pub stubs: Vec<String>,
+    /// `composer.json` file (or its folder) used for the Composer install check, Auto PHP
+    /// language level, and Intelephense `ext-*` stubs; empty = automatic discovery. Absolute,
+    /// `~/`, or relative to the project.
+    pub composer_json: String,
     /// PHPStan configuration file for checking saved files; empty = the `phpstan.neon`,
     /// `phpstan.neon.dist` or `phpstan.dist.neon` PHPStan finds in the project root. Absolute,
     /// `~/`, or relative to the project.
     pub phpstan_config: String,
+    /// Laravel Pint configuration file for Reformat Code; empty = the `pint.json` beside the
+    /// `vendor` folder of `vendor/bin/pint`. Absolute, `~/`, or relative to the project.
+    pub pint_config: String,
+    /// What Reformat Code formats PHP files with.
+    #[serde(deserialize_with = "or_default")]
+    #[specta(type = PhpFormatterChoice)]
+    pub formatter: PhpFormatterChoice,
+}
+
+/// The formatter of PHP files. `Auto`: PHP-CS-Fixer when the project has its configuration, else
+/// Laravel Pint when it has `pint.json`, else the language server.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum PhpFormatterChoice {
+    #[default]
+    Auto,
+    PhpCsFixer,
+    Pint,
+    LanguageServer,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, Type)]
@@ -2354,6 +2449,7 @@ impl MavenSettings {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
 #[serde(default, rename_all = "camelCase")]
 pub struct TypeScriptSettings {
+    /// `auto` (`node_modules/typescript` in trusted projects, else bundled),
     /// `bundled` (the server's own TypeScript), `workspace` (`node_modules/typescript`),
     /// or a path to a TypeScript `lib` directory.
     pub version: String,
@@ -2375,7 +2471,7 @@ pub struct TypeScriptSettings {
 impl Default for TypeScriptSettings {
     fn default() -> Self {
         Self {
-            version: "bundled".into(),
+            version: "auto".into(),
             tsserver_max_memory: 0,
             tsserver_log: TsServerLog::Off,
             watch_problems: false,
@@ -2631,6 +2727,44 @@ mod tests {
     }
 
     #[test]
+    fn php_formatter_choice_defaults_to_auto_and_an_unknown_one_keeps_the_other_php_settings() {
+        let old: Settings =
+            serde_json::from_str(r#"{"languages":{"php":{"phpstanConfig":"build/phpstan.neon"}}}"#).unwrap();
+        assert_eq!(old.languages.php.formatter, PhpFormatterChoice::Auto);
+        assert_eq!(old.languages.php.pint_config, "");
+        assert_eq!(old.languages.php.composer_json, "");
+        let composer: Settings =
+            serde_json::from_str(r#"{"languages":{"php":{"composerJson":"www/local/composer.json"}}}"#).unwrap();
+        assert_eq!(composer.languages.php.composer_json, "www/local/composer.json");
+        assert_eq!(
+            serde_json::to_value(&composer).unwrap()["languages"]["php"]["composerJson"],
+            "www/local/composer.json"
+        );
+        let pint: Settings =
+            serde_json::from_str(r#"{"languages":{"php":{"formatter":"pint","pintConfig":"build/pint.json"}}}"#)
+                .unwrap();
+        assert_eq!(pint.languages.php.formatter, PhpFormatterChoice::Pint);
+        assert_eq!(pint.languages.php.pint_config, "build/pint.json");
+        assert_eq!(serde_json::to_value(&pint).unwrap()["languages"]["php"]["pintConfig"], "build/pint.json");
+        let unknown: Settings = serde_json::from_str(
+            r#"{"languages":{"php":{"formatter":"tidy","pintConfig":"pint.json","phpstanConfig":"phpstan.neon"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(unknown.languages.php.formatter, PhpFormatterChoice::Auto);
+        assert_eq!(unknown.languages.php.pint_config, "pint.json");
+        assert_eq!(unknown.languages.php.phpstan_config, "phpstan.neon");
+        for (choice, name) in [
+            (PhpFormatterChoice::Auto, "auto"),
+            (PhpFormatterChoice::PhpCsFixer, "phpCsFixer"),
+            (PhpFormatterChoice::Pint, "pint"),
+            (PhpFormatterChoice::LanguageServer, "languageServer"),
+        ] {
+            assert_eq!(serde_json::to_value(choice).unwrap(), name);
+            assert_eq!(serde_json::from_value::<PhpFormatterChoice>(name.into()).unwrap(), choice);
+        }
+    }
+
+    #[test]
     fn ruff_safe_fixes_on_save_default_off_and_round_trip() {
         let old: Settings = serde_json::from_str(r#"{"languages":{"ruff":{"runOnSave":true}}}"#).unwrap();
         assert!(old.languages.ruff.run_on_save);
@@ -2685,6 +2819,29 @@ mod tests {
         assert!(!off.appearance.smooth_scrolling);
         let json = serde_json::to_value(&off).unwrap();
         assert_eq!(json["appearance"]["smoothScrolling"], false);
+    }
+
+    #[test]
+    fn data_grid_colours_are_off_in_older_settings_and_round_trip() {
+        let old: Settings = serde_json::from_str(r#"{"database":{"inEditorResults":true}}"#).unwrap();
+        let old = serde_json::to_value(&old).unwrap();
+        assert_eq!(old["database"]["alternateRowColors"], false);
+        assert_eq!(old["database"]["tableColorMapping"], "off");
+        assert_eq!(old["database"]["tableColorMappingScope"], "table");
+        assert_eq!(old["database"]["colorBooleanColumns"], true);
+
+        let json = r#"{"database":{"alternateRowColors":true,"tableColorMapping":"diverging","tableColorMappingScope":"column","colorBooleanColumns":false}}"#;
+        let set = serde_json::to_value(serde_json::from_str::<Settings>(json).unwrap()).unwrap();
+        assert_eq!(set["database"]["alternateRowColors"], true);
+        assert_eq!(set["database"]["tableColorMapping"], "diverging");
+        assert_eq!(set["database"]["tableColorMappingScope"], "column");
+        assert_eq!(set["database"]["colorBooleanColumns"], false);
+
+        // A value this version does not know reads as the default and leaves the rest readable.
+        let json = r#"{"database":{"tableColorMapping":"rainbow","alternateRowColors":true}}"#;
+        let unknown = serde_json::to_value(serde_json::from_str::<Settings>(json).unwrap()).unwrap();
+        assert_eq!(unknown["database"]["tableColorMapping"], "off");
+        assert_eq!(unknown["database"]["alternateRowColors"], true);
     }
 
     #[test]
@@ -2847,6 +3004,20 @@ mod tests {
     }
 
     #[test]
+    fn dim_inactive_code_defaults_on_and_round_trips() {
+        let mut settings = Settings::default();
+        assert!(settings.editor.dim_inactive_code);
+        settings.editor.dim_inactive_code = false;
+        let json = serde_json::to_value(&settings).unwrap();
+        assert_eq!(json["editor"]["dimInactiveCode"], false);
+        let restored: Settings = serde_json::from_value(json).unwrap();
+        assert!(!restored.editor.dim_inactive_code);
+        // Settings written before the option existed keep clangd's inactive-code grey.
+        let old: Settings = serde_json::from_str(r#"{"editor":{"semanticHighlighting":true}}"#).unwrap();
+        assert!(old.editor.dim_inactive_code);
+    }
+
+    #[test]
     fn tool_window_badges_default_on_and_round_trip() {
         let old: Settings = serde_json::from_str(r#"{"appearance":{"showToolWindowNames":true}}"#).unwrap();
         assert!(old.appearance.show_tool_window_badges);
@@ -2874,6 +3045,19 @@ mod tests {
             let restored: Settings = serde_json::from_value(json).unwrap();
             assert_eq!(restored.appearance.toggle_tool_windows_on_shortcut, enabled);
         }
+    }
+
+    #[test]
+    fn tree_sticky_scroll_defaults_off_and_loads_from_old_settings() {
+        let defaults = AppearanceSettings::default();
+        assert!(!defaults.tree_sticky_scroll);
+        assert_eq!(defaults.tree_sticky_scroll_max_rows, 5);
+        let old: Settings = serde_json::from_str(r#"{"appearance":{"smallTreeIndents":true}}"#).unwrap();
+        assert!(!old.appearance.tree_sticky_scroll);
+        assert_eq!(old.appearance.tree_sticky_scroll_max_rows, 5);
+        let json = serde_json::to_value(Settings::default()).unwrap();
+        assert_eq!(json["appearance"]["treeStickyScroll"], false);
+        assert_eq!(json["appearance"]["treeStickyScrollMaxRows"], 5);
     }
 
     #[test]
@@ -3126,6 +3310,29 @@ mod tests {
             assert_eq!(restored.mcp_server, settings.mcp_server);
         }
     }
+
+    #[test]
+    fn agent_idle_release_minutes_defaults_to_5_round_trips_and_clamps_delay() {
+        for settings in [Settings::default(), serde_json::from_str(r#"{"agents":{}}"#).unwrap()] {
+            assert_eq!(settings.agents.idle_release_minutes, DEFAULT_AGENT_IDLE_RELEASE_MINUTES);
+            assert_eq!(settings.agents.idle_release_minutes, 5);
+        }
+        for minutes in [0, 5, 30, MAX_AGENT_IDLE_RELEASE_MINUTES] {
+            let mut settings = Settings::default();
+            settings.agents.idle_release_minutes = minutes;
+            let json = serde_json::to_string(&settings).unwrap();
+            assert!(json.contains(&format!(r#""idleReleaseMinutes":{minutes}"#)), "{json}");
+            let restored: Settings = serde_json::from_str(&json).unwrap();
+            assert_eq!(restored.agents.idle_release_minutes, minutes);
+        }
+        assert_eq!(agent_idle_release_delay(0), None);
+        assert_eq!(agent_idle_release_delay(5), Some(std::time::Duration::from_secs(5 * 60)));
+        assert_eq!(agent_idle_release_delay(60), Some(std::time::Duration::from_secs(60 * 60)));
+        assert_eq!(
+            agent_idle_release_delay(MAX_AGENT_IDLE_RELEASE_MINUTES + 500),
+            Some(std::time::Duration::from_secs(u64::from(MAX_AGENT_IDLE_RELEASE_MINUTES) * 60))
+        );
+    }
 }
 
 #[cfg(test)]
@@ -3330,5 +3537,26 @@ mod go_module_tests {
                 .unwrap();
         assert!(!configured.modules.auto_vendor);
         assert_eq!(configured.modules.env["GOPRIVATE"], "example.com/private");
+    }
+
+    #[test]
+    fn quick_lists_default_empty_and_round_trip() {
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        assert!(old.quick_lists.is_empty());
+        let parsed: Settings = serde_json::from_str(
+            r#"{"quickLists":[{"id":"ql-1","name":"My Tools","description":"Common actions","actions":["editor.formatDocument","-","vcs.commit"]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.quick_lists,
+            vec![QuickList {
+                id: "ql-1".into(),
+                name: "My Tools".into(),
+                description: "Common actions".into(),
+                actions: vec!["editor.formatDocument".into(), "-".into(), "vcs.commit".into()],
+            }]
+        );
+        let round: Settings = serde_json::from_value(serde_json::to_value(&parsed).unwrap()).unwrap();
+        assert_eq!(round.quick_lists, parsed.quick_lists);
     }
 }

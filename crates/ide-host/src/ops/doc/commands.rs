@@ -106,7 +106,7 @@ fn remember_encoding(project: &Project, path: &Path, encoding: &str) -> IdeResul
         return Ok(());
     }
     let settings = project.settings.set_map_entry(SettingsScope::Project, MAPPINGS, &file, encoding.into())?;
-    project.documents.set_file_defaults(FileDefaults::from_settings(&settings, Some(&project.root)));
+    project.documents.set_settings_defaults(FileDefaults::from_settings(&settings, Some(&project.root)));
     project.sink.emit(IdeEvent::SettingsChanged { key: MAPPINGS.into() });
     Ok(())
 }
@@ -230,8 +230,8 @@ pub async fn doc_folding(host: &Host, window: &str, doc: DocId) -> IdeResult<Vec
     .await
 }
 
-/// Tree-sitter highlighting for languages the UI has no CodeMirror mode for;
-/// empty when the grammar has no highlights query or the document is large.
+/// Tree-sitter/built-in highlighting for languages the UI has no CodeMirror
+/// mode for (or supplements); empty without a query/parser or on large documents.
 #[command(trust = always)]
 pub async fn doc_highlights(host: &Host, window: &str, doc: DocId) -> IdeResult<SyntaxHighlights> {
     let project = host.project(window)?;

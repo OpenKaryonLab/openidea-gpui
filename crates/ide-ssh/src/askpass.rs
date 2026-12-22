@@ -46,7 +46,7 @@ pub fn classify(prompt: &str) -> AskpassKind {
 }
 
 /// Whether the UI's credential dialog should offer to remember the answer:
-/// git's HTTPS password prompts only (the user name travels inside them).
+/// git's HTTPS password prompts (the user name travels inside them) and `ssh`'s key passphrases.
 pub fn remembers(prompt: &str) -> bool {
     crate::git_creds::prompt_key(prompt).is_some() && classify(prompt) == AskpassKind::Secret
 }
@@ -340,6 +340,7 @@ pub fn run_helper() -> Option<i32> {
     let token = std::env::var(TOKEN_ENV).unwrap_or_default();
     let prompt = std::env::args().nth(1).unwrap_or_else(|| "Password:".into());
     let scope = std::env::var(ASKPASS_SCOPE_ENV).ok();
+    // Set for git's children, `ssh` included: its key passphrase prompt belongs to that command.
     let command_id = std::env::var(COMMAND_ENV).ok().and_then(|id| id.parse().ok());
     let silent = std::env::var(ASKPASS_SILENT_ENV).is_ok_and(|value| value == "1");
     let ask = || -> std::io::Result<Option<String>> {

@@ -330,8 +330,15 @@ fn the_memory_indicator_is_shown_from_the_status_bar_menu_and_a_click_frees_memo
     assert!(notice.as_deref().is_some_and(|t| t.starts_with("Released ")), "{notice:?}");
     // Hiding it in the status bar menu removes it.
     menu(&mut rig);
+    // A report of the setting stored before can still come in and show it until the new value is stored.
+    rig.until("the widget to go", |cx| {
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        cx.debug_bounds("status-memory").is_none()
+            && cx.read(|cx| {
+                ide_gpui::backend::Backend::appearance(cx)
+                    .is_some_and(|a| a.status_bar_widgets.get(ide_gpui::memory::WIDGET) != Some(&true))
+            })
+    });
     assert!(!bar.read_with(&rig.cx, |b, _| b.memory_shown()));
-    rig.cx.update(|window, _| window.refresh());
-    rig.cx.run_until_parked();
-    assert!(rig.cx.debug_bounds("status-memory").is_none());
 }

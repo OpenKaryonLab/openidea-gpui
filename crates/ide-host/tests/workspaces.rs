@@ -13,7 +13,7 @@ use std::{
 async fn java_launch_builds_the_owning_workspace_reactor() {
     use ide_run::BuildPolicy;
     use ide_workspace::{SettingsStore, settings::SettingsScope};
-    use std::{fs, os::unix::fs::PermissionsExt};
+    use std::fs;
 
     let temp = tempfile::tempdir().unwrap();
     let base = dunce::canonicalize(temp.path()).unwrap();
@@ -35,7 +35,7 @@ async fn java_launch_builds_the_owning_workspace_reactor() {
         )
         .unwrap();
         let wrapper = root.join("mvnw");
-        fs::write(
+        ide_core::script::write_executable_script(
             &wrapper,
             r#"#!/bin/sh
 set -eu
@@ -56,9 +56,7 @@ for arg in "$@"; do
   esac
 done
 "#,
-        )
-        .unwrap();
-        fs::set_permissions(wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         SettingsStore::load(&config_dir, Some(root))
             .set(
                 SettingsScope::Project,

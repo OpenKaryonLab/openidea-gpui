@@ -1,73 +1,200 @@
-//! Web framework routes, source side: the project's files that could declare a route
-//! (Spring's Java and Kotlin, Flask's and FastAPI's Python), with their text. The UI owns
-//! the parsers and the index they feed, so this side stays a cheap scan.
+//! The HTTP endpoints a project declares: a scan for the files that could declare a route (Spring and JAX-RS, Flask and
+//! FastAPI, Laravel and Symfony, ASP.NET Core, Node.js) and their list, which Search Everywhere, the Endpoints tool
+//! window and the editor's endpoint icons show. Each framework has its parser in a module of its own.
 
 use crate::Host;
 use ide_command::command;
 use ide_core::IdeResult;
-use regex_lite::Regex;
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+mod aspnet;
+mod jvm;
+mod node;
+mod php;
+mod python;
+mod request;
+mod source;
 
 /// Files handed out at most, and bytes in total: the controllers and HTTP clients of a
-/// large multi-project tree fit well inside these, and the UI indexes them once.
+/// large multi-project tree fit well inside these, and they are indexed once.
 const MAX_FILES: usize = 8192;
 const MAX_BYTES: usize = 128 << 20;
 /// A single source bigger than this is not a controller.
 const MAX_FILE_BYTES: u64 = 4 << 20;
 
-#[derive(Clone, Debug, Serialize, Deserialize, Type)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug)]
 pub struct RouteSource {
     pub path: ide_core::IpcPath,
     pub text: String,
 }
 
-/// Which files a framework's routes can live in: a file names one of `words`, and one of
-/// `owners` when there are any.
+/// A text filter within [`RouteFiles`]: a file matches when it contains one of `words`
+/// and one of `owners` (when `owners` is non-empty).
 #[derive(Clone, Copy)]
-pub(crate) struct RouteFiles {
-    extensions: &'static [&'static str],
+struct RouteRule {
     words: &'static [&'static str],
     owners: &'static [&'static str],
 }
 
-/// Spring mappings: Java and Kotlin sources that name a request mapping annotation and a
-/// controller or Feign client, the only classes the UI reads them from. Other `…Mapping`
-/// names (MapStruct's `@Mapping`, mappers, DTOs) would otherwise fill the file budget in a
-/// large tree and push real controllers out.
-pub(crate) const SPRING: RouteFiles = RouteFiles {
-    extensions: &["java", "kt", "kts"],
-    words: &["RequestMapping", "GetMapping", "PostMapping", "PutMapping", "DeleteMapping", "PatchMapping"],
-    owners: &["Controller", "FeignClient"],
-};
-/// Flask and FastAPI routes: Python sources that import either (blueprints, routers and the
-/// modules registering them all do).
-pub(crate) const PYTHON: RouteFiles = RouteFiles { extensions: &["py"], words: &["flask", "fastapi"], owners: &[] };
-
-impl RouteFiles {
-    fn declares_routes(&self, path: &Path) -> bool {
-        path.extension().and_then(|e| e.to_str()).is_some_and(|e| self.extensions.contains(&e))
-            // Installed packages (a virtualenv the ignore rules don't cover) declare their own examples.
-            && !path.components().any(|c| c.as_os_str() == "site-packages")
+impl RouteRule {
+    fn matches(&self, text: &str) -> bool {
+        self.words.iter().any(|w| text.contains(w))
+            && (self.owners.is_empty() || self.owners.iter().any(|w| text.contains(w)))
     }
 }
 
-/// Files under `root` whose text names a route: `ignore` rules and `excludes`
-/// decide what counts, and the UI ranks the matches itself.
-pub(crate) fn sources_in(root: &Path, excludes: &[String], kind: RouteFiles) -> Vec<RouteSource> {
-    let found: Mutex<Vec<RouteSource>> = Mutex::new(Vec::new());
-    let bytes = AtomicUsize::new(0);
-    let truncated = AtomicBool::new(false);
-    ide_vfs::walk_files(root, excludes, |path| {
-        if !kind.declares_routes(path) {
-            return;
-        }
-        if bytes.load(Ordering::Relaxed) >= MAX_BYTES {
-            truncated.store(true, Ordering::Relaxed);
+/// Which files a framework's routes can live in: a file matches at least one of `rules`.
+#[derive(Clone, Copy)]
+pub(crate) struct RouteFiles {
+    extensions: &'static [&'static str],
+    rules: &'static [RouteRule],
+    /// Folders whose files declare no route of the project.
+    skipped: &'static [&'static str],
+    /// Generated-source folders of a build, relative to the folder of its build file (`pom.xml`,
+    /// `build.gradle(.kts)`): ignored by the project's VCS rules, but sources all the same.
+    generated: &'static [&'static str],
+}
+
+/// Installed packages (a virtualenv the ignore rules don't cover) declare their own examples.
+const PACKAGES: &[&str] = &["site-packages"];
+
+/// Java / Kotlin web routes:
+/// - Spring Web: sources that name a request mapping annotation and a controller, a Feign client
+///   or an interface (such as an OpenAPI-generated `…Api`), excluding MapStruct `@Mapping` DTOs.
+/// - JAX-RS (`jakarta.ws.rs` / `javax.ws.rs`): resources, `Application` subclasses, custom
+///   `@HttpMethod` meta-annotations and sub-resources without a class-level `@Path`.
+///
+/// Generated interfaces live in the build's output.
+pub(crate) const SPRING: RouteFiles = RouteFiles {
+    extensions: &["java", "kt", "kts"],
+    rules: &[
+        RouteRule {
+            words: &["RequestMapping", "GetMapping", "PostMapping", "PutMapping", "DeleteMapping", "PatchMapping"],
+            owners: &["Controller", "FeignClient", "interface"],
+        },
+        RouteRule {
+            words: &["jakarta.ws.rs", "javax.ws.rs"],
+            owners: &["Path", "Application", "HttpMethod", "GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"],
+        },
+    ],
+    skipped: PACKAGES,
+    generated: &["target/generated-sources", "build/generated"],
+};
+/// Flask and FastAPI routes: Python sources that import either (blueprints, routers and the
+/// modules registering them all do).
+pub(crate) const PYTHON: RouteFiles = RouteFiles {
+    extensions: &["py"],
+    rules: &[RouteRule { words: &["flask", "fastapi"], owners: &[] }],
+    skipped: PACKAGES,
+    generated: &[],
+};
+/// Laravel and Symfony routes: PHP sources that call the `Route` facade or carry a `Route`
+/// attribute or annotation, and the YAML files that give a route its controller. Not the
+/// installed packages, nor what the frameworks generate (Symfony's `var`, Laravel's `storage`).
+pub(crate) const PHP: RouteFiles = RouteFiles {
+    extensions: &["php", "yaml", "yml"],
+    rules: &[RouteRule { words: &["Route::", "#[Route", "@Route", "controller:"], owners: &[] }],
+    skipped: &["vendor", "node_modules", "var", "storage"],
+    generated: &[],
+};
+
+/// ASP.NET Core routes: C# sources that name a controller (conventionally routed ones carry no
+/// route attribute), a route attribute or a Minimal API `Map…` call, Razor Pages that declare
+/// `@page`, and the project files (a project's conventional routes apply to its own
+/// controllers). Not the build output (`bin`, `obj`).
+pub(crate) const ASPNET: RouteFiles = RouteFiles {
+    extensions: &["cs", "cshtml", "csproj"],
+    rules: &[RouteRule {
+        words: &[
+            "Controller",
+            "Route",
+            "HttpGet",
+            "HttpPost",
+            "HttpPut",
+            "HttpDelete",
+            "HttpPatch",
+            "HttpHead",
+            "HttpOptions",
+            "AcceptVerbs",
+            "MapGet",
+            "MapPost",
+            "MapPut",
+            "MapDelete",
+            "MapPatch",
+            "MapMethods",
+            "MapGroup",
+            "@page",
+            "<Project",
+        ],
+        owners: &[],
+    }],
+    skipped: &["bin", "obj", "node_modules"],
+    generated: &[],
+};
+
+/// Node.js routes (Express, Fastify, NestJS, Koa, Hono): JS/TS sources that import or require
+/// one of those frameworks (quoted package specifiers so words like `expression` or `honor` do
+/// not match), outside installed packages and build outputs (`node_modules`, `dist`, `build`).
+pub(crate) const NODE: RouteFiles = RouteFiles {
+    extensions: &["js", "ts", "mjs", "cjs", "mts", "cts", "jsx", "tsx"],
+    rules: &[RouteRule {
+        words: &[
+            "'express'",
+            "\"express\"",
+            "'express-promise-router'",
+            "\"express-promise-router\"",
+            "'fastify'",
+            "\"fastify\"",
+            "'fastify/",
+            "\"fastify/",
+            "'fastify-plugin'",
+            "\"fastify-plugin\"",
+            "'@nestjs/",
+            "\"@nestjs/",
+            "'@koa/router'",
+            "\"@koa/router\"",
+            "'koa-router'",
+            "\"koa-router\"",
+            "'koa'",
+            "\"koa\"",
+            "'hono'",
+            "\"hono\"",
+            "'hono/",
+            "\"hono/",
+        ],
+        owners: &[],
+    }],
+    skipped: &["node_modules", "dist", "build"],
+    generated: &[],
+};
+
+impl RouteFiles {
+    fn declares_routes(&self, path: &Path) -> bool {
+        path.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| self.extensions.iter().any(|ext| e.eq_ignore_ascii_case(ext)))
+            && !path.components().any(|c| self.skipped.iter().any(|folder| c.as_os_str() == *folder))
+    }
+}
+
+const BUILD_FILES: &[&str] = &["pom.xml", "build.gradle", "build.gradle.kts"];
+
+/// What the scan has gathered: the route sources and their size, within the budgets.
+struct Found {
+    files: Mutex<Vec<RouteSource>>,
+    bytes: AtomicUsize,
+    truncated: AtomicBool,
+}
+
+impl Found {
+    /// Keeps `path` when its text names a route of `kind`.
+    fn consider(&self, kind: RouteFiles, path: &Path) {
+        if self.bytes.load(Ordering::Relaxed) >= MAX_BYTES {
+            self.truncated.store(true, Ordering::Relaxed);
             return;
         }
         if std::fs::metadata(path).map_or(true, |m| m.len() > MAX_FILE_BYTES) {
@@ -75,27 +202,69 @@ pub(crate) fn sources_in(root: &Path, excludes: &[String], kind: RouteFiles) -> 
         }
         let Ok(text) = std::fs::read_to_string(path) else { return };
         // Only a file that names a mapping annotation (or imports the framework) is worth parsing.
-        if !kind.words.iter().any(|w| text.contains(w))
-            || !(kind.owners.is_empty() || kind.owners.iter().any(|w| text.contains(w)))
+        if !kind.rules.iter().any(|rule| rule.matches(&text)) {
+            return;
+        }
+        let Ok(mut files) = self.files.lock() else { return };
+        if files.len() >= MAX_FILES {
+            self.truncated.store(true, Ordering::Relaxed);
+            return;
+        }
+        self.bytes.fetch_add(text.len(), Ordering::Relaxed);
+        files.push(RouteSource { path: path.to_path_buf().into(), text });
+    }
+}
+
+/// Files under `root` whose text names a route: `ignore` rules and `excludes`
+/// decide what counts. A build's generated sources
+/// (`kind.generated`, next to a build file the walk met) are read although the VCS ignores them.
+pub(crate) fn sources_in(root: &Path, excludes: &[String], kind: RouteFiles) -> Vec<RouteSource> {
+    let found = Found { files: Mutex::new(Vec::new()), bytes: AtomicUsize::new(0), truncated: AtomicBool::new(false) };
+    let builds: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    ide_vfs::walk_files(root, excludes, |path| {
+        if !kind.generated.is_empty()
+            && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| BUILD_FILES.contains(&n))
+            && let (Some(dir), Ok(mut builds)) = (path.parent(), builds.lock())
         {
-            return;
+            builds.push(dir.to_path_buf());
         }
-        let Ok(mut found) = found.lock() else { return };
-        if found.len() >= MAX_FILES {
-            truncated.store(true, Ordering::Relaxed);
-            return;
+        if kind.declares_routes(path.strip_prefix(root).unwrap_or(path)) {
+            found.consider(kind, path);
         }
-        bytes.fetch_add(text.len(), Ordering::Relaxed);
-        found.push(RouteSource { path: path.to_path_buf().into(), text });
     });
-    let mut files = found.into_inner().unwrap_or_default();
-    if truncated.into_inner() {
+    let mut builds = builds.into_inner().unwrap_or_default();
+    builds.sort();
+    builds.dedup();
+    for dir in builds {
+        for generated in kind.generated {
+            walk_generated(&dir.join(generated), kind, &found, 0);
+        }
+    }
+    let mut files = found.files.into_inner().unwrap_or_default();
+    if found.truncated.into_inner() {
         tracing::warn!(
             "routes: more than {MAX_FILES} files or {MAX_BYTES} bytes of route sources under {root:?}; the rest is left out"
         );
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));
+    // A generated folder the VCS doesn't ignore was walked already.
+    files.dedup_by(|a, b| a.path == b.path);
     files
+}
+
+/// The sources under a generated-source folder. Generators write a shallow tree (`openapi/src/
+/// main/java/<package>`), so the depth is bounded instead of following VCS rules.
+fn walk_generated(dir: &Path, kind: RouteFiles, found: &Found, depth: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else { continue };
+        let path = entry.path();
+        if file_type.is_dir() && depth < 16 {
+            walk_generated(&path, kind, found, depth + 1);
+        } else if file_type.is_file() && kind.declares_routes(&path) {
+            found.consider(kind, &path);
+        }
+    }
 }
 
 /// The folders to scan: the project folder itself first, then content roots outside it
@@ -107,155 +276,131 @@ fn scan_roots(root: &Path, content_roots: Vec<PathBuf>) -> Vec<PathBuf> {
     roots
 }
 
-/// Every mapping source of the project, for the request-path index. Walks the whole tree,
-/// so it runs on the blocking pool.
-pub async fn spring_route_sources(host: &Host, window: &str) -> IdeResult<Vec<RouteSource>> {
-    route_sources(host, window, SPRING, "spring").await
-}
+const KINDS: &[RouteFiles] = &[SPRING, PYTHON, PHP, ASPNET, NODE];
+/// Java and Kotlin sources that call an endpoint: the clients Find Clients lists.
+const CLIENTS: RouteFiles = RouteFiles {
+    extensions: &["java", "kt"],
+    rules: &[RouteRule { words: &["FeignClient", "RestTemplate", "WebClient", "RestClient"], owners: &[] }],
+    skipped: PACKAGES,
+    generated: &[],
+};
 
-/// Every Flask / FastAPI source of the project, for the request-path index.
-pub async fn python_route_sources(host: &Host, window: &str) -> IdeResult<Vec<RouteSource>> {
-    route_sources(host, window, PYTHON, "python").await
-}
-
-async fn route_sources(
-    host: &Host,
-    window: &str,
-    kind: RouteFiles,
-    label: &'static str,
-) -> IdeResult<Vec<RouteSource>> {
+/// The project's files of `kinds`. Walks the whole tree, so it runs on the blocking pool.
+async fn route_sources(host: &Host, window: &str, kinds: &'static [RouteFiles]) -> IdeResult<Vec<RouteSource>> {
     let project = host.project(window)?;
     host.blocking(move || {
         let mut out = Vec::new();
         for root in scan_roots(&project.root, project.content_roots()) {
-            out.extend(sources_in(&root, &project.search_excludes_in(&root), kind));
+            let excludes = project.search_excludes_in(&root);
+            kinds.iter().for_each(|kind| out.extend(sources_in(&root, &excludes, *kind)));
         }
         out.sort_by(|a, b| a.path.cmp(&b.path));
         out.dedup_by(|a, b| a.path == b.path);
-        match out.len() {
-            0 => tracing::debug!("{label} routes: no route source under {:?}", project.root),
-            n => tracing::info!("{label} routes: {n} route sources under {:?}", project.root),
-        }
+        tracing::debug!("routes: {} route sources under {:?}", out.len(), project.root);
         Ok(out)
     })
     .await
 }
 
-/// One HTTP endpoint found in a route source, as Search Everywhere lists it (`EndpointEntry` of the web).
-#[derive(Clone, Debug, Serialize, Deserialize, Type)]
+/// One HTTP endpoint found in a route source.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct Endpoint {
     /// `GET`, `POST`, ..., or `ANY` for a mapping without a method.
     pub method: String,
+    /// `Spring`, `JAX-RS`, `Express`, …
     pub framework: String,
-    /// Class-level and method-level mapping joined; `{var}` kept.
+    /// The whole path, its parameters as `{name}`.
     pub url: String,
+    /// The class or module that declares it.
     pub controller: String,
     pub method_name: String,
     pub path: ide_core::IpcPath,
     pub line: u32,
     pub col: u32,
+    /// Query parameters, `name` or `name=default`.
+    pub query: Vec<String>,
+    /// Whether it reads a request body.
+    pub body: bool,
+}
+
+impl Endpoint {
+    /// What answers: `Controller.method`, or the one of them there is.
+    pub fn target(&self) -> String {
+        let parts = [self.controller.as_str(), self.method_name.as_str()];
+        parts.into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(".")
+    }
+}
+
+/// A caller of an endpoint, as Find Clients lists it.
+#[derive(Clone, Debug, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct EndpointClient {
+    /// `Class.method`
+    pub name: String,
+    pub method: String,
+    pub url: String,
+    pub path: ide_core::IpcPath,
+    pub line: u32,
+    pub col: u32,
+    /// The client names no service, or the endpoint's service has no known name.
+    pub possible: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn found(
+    src: &source::Source,
+    path: &Path,
+    framework: &str,
+    method: &str,
+    url: String,
+    controller: &str,
+    method_name: &str,
+    at: usize,
+) -> Endpoint {
+    let (line, col) = src.position(at);
+    Endpoint {
+        method: method.to_owned(),
+        framework: framework.to_owned(),
+        url,
+        controller: controller.to_owned(),
+        method_name: method_name.to_owned(),
+        path: path.to_path_buf().into(),
+        line,
+        col,
+        query: Vec::new(),
+        body: false,
+    }
 }
 
 fn join_url(prefix: &str, path: &str) -> String {
-    let joined = format!("/{}/{}", prefix.trim_matches('/'), path.trim_matches('/'));
-    let joined = joined.split('/').filter(|s| !s.is_empty()).collect::<Vec<_>>().join("/");
-    format!("/{joined}")
+    let segments = prefix.split('/').chain(path.split('/')).filter(|s| !s.is_empty());
+    format!("/{}", segments.collect::<Vec<_>>().join("/"))
 }
 
-/// Spring's mappings and Flask's / FastAPI's decorators of one file, one line per annotation: a class mapping prefixes the
-/// mappings of the methods after it. Annotations that span lines and router prefixes are not followed.
-pub(crate) fn endpoints_in(path: &Path, text: &str) -> Vec<Endpoint> {
-    let spring = Regex::new(r#"@(Get|Post|Put|Delete|Patch|Request)Mapping\b(?:\(([^)]*)\))?"#).expect("a pattern");
-    let quoted = Regex::new(r#""([^"]*)""#).expect("a pattern");
-    let verb = Regex::new(r"RequestMethod\.([A-Z]+)").expect("a pattern");
-    let class = Regex::new(r"\b(?:class|interface|object)\s+([A-Za-z_][A-Za-z0-9_]*)").expect("a pattern");
-    let function = Regex::new(r"(?:\bfun\s+|\bdef\s+|\s)([A-Za-z_][A-Za-z0-9_]*)\s*\(").expect("a pattern");
-    let decorator =
-        Regex::new(r#"^@\w+\.(get|post|put|delete|patch|route)\(\s*["']([^"']*)["'](.*)"#).expect("a pattern");
-    let methods = Regex::new(r#"["']([A-Za-z]+)["']"#).expect("a pattern");
-    let python = path.extension().is_some_and(|e| e == "py");
-    let (mut prefix, mut controller) = (String::new(), String::new());
-    let mut pending: Vec<(String, String, u32)> = Vec::new();
-    let mut out = Vec::new();
-    for (n, line) in text.lines().enumerate() {
-        let trimmed = line.trim();
-        let line_no = n as u32;
-        if python {
-            if let Some(c) = decorator.captures(trimmed) {
-                let given = c[3].to_owned();
-                let verbs: Vec<String> = if &c[1] == "route" {
-                    match given.find("methods") {
-                        Some(at) => methods.captures_iter(&given[at..]).map(|m| m[1].to_uppercase()).collect(),
-                        None => vec!["GET".into()],
-                    }
-                } else {
-                    vec![c[1].to_uppercase()]
-                };
-                pending.extend(verbs.into_iter().map(|v| (v, c[2].to_owned(), line_no)));
-            } else if let Some(c) = trimmed.strip_prefix("def ").and_then(|_| function.captures(trimmed)) {
-                for (method, url, at) in pending.drain(..) {
-                    out.push(Endpoint {
-                        method,
-                        framework: "python".into(),
-                        url: join_url("", &url),
-                        controller: path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
-                        method_name: c[1].to_owned(),
-                        path: path.to_path_buf().into(),
-                        line: at,
-                        col: 0,
-                    });
-                }
-            }
-            continue;
-        }
-        let mappings: Vec<_> = spring.captures_iter(trimmed).collect();
-        if !mappings.is_empty() && !trimmed.contains("fun ") && !class.is_match(trimmed) {
-            for m in mappings {
-                let args = m.get(2).map_or("", |a| a.as_str());
-                let url = quoted.captures(args).map_or(String::new(), |q| q[1].to_owned());
-                let method = match &m[1] {
-                    "Request" => verb.captures(args).map_or("ANY".to_owned(), |v| v[1].to_owned()),
-                    other => other.to_uppercase(),
-                };
-                pending.push((method, url, line_no));
-            }
-            continue;
-        }
-        let comment = ["//", "/*", "*"].iter().any(|p| trimmed.starts_with(p));
-        if let Some(c) = class.captures(trimmed).filter(|_| !comment) {
-            prefix = pending.iter().find(|p| p.0 == "ANY").map_or(String::new(), |p| p.1.clone());
-            controller = c[1].to_owned();
-            pending.clear();
-            continue;
-        }
-        if !pending.is_empty()
-            && let Some(c) = function.captures(trimmed)
-        {
-            for (method, url, at) in pending.drain(..) {
-                out.push(Endpoint {
-                    method,
-                    framework: "spring".into(),
-                    url: join_url(&prefix, &url),
-                    controller: controller.clone(),
-                    method_name: c[1].to_owned(),
-                    path: path.to_path_buf().into(),
-                    line: at,
-                    col: 0,
-                });
-            }
-        }
-    }
-    out
+/// Whether two paths meet: a `{parameter}` of either stands for any segment.
+fn same_route(a: &str, b: &str) -> bool {
+    let segments = |s: &'_ str| s.split('/').filter(|s| !s.is_empty()).map(str::to_owned).collect::<Vec<_>>();
+    let (a, b) = (segments(a), segments(b));
+    let open = |s: &str| s.starts_with('{') && s.ends_with('}');
+    a.len() == b.len() && a.iter().zip(&b).all(|(a, b)| a == b || open(a) || open(b))
 }
 
-/// A query matches a route when each word is in `METHOD url controller.method`; shorter URLs come first.
+/// The module a source belongs to: the folder above its `src/`, `app/` of a generated tree or build output, else its own.
+pub fn module_dir(path: &Path) -> String {
+    let text = path.to_string_lossy().replace('\\', "/");
+    let marks = ["/target/generated-sources/", "/build/generated/", "/src/main/", "/src/"];
+    let at = marks.iter().find_map(|m| text.find(m)).or_else(|| text.rfind('/'));
+    text[..at.unwrap_or(0)].to_owned()
+}
+
+/// A query matches a route when each word is in `METHOD url controller.method`.
 fn route_matches(e: &Endpoint, query: &str) -> bool {
-    let hay = format!("{} {} {}.{}", e.method, e.url, e.controller, e.method_name).to_lowercase();
+    let hay = format!("{} {} {}", e.method, e.url, e.target()).to_lowercase();
     query.split_whitespace().all(|w| hay.contains(&w.to_lowercase()))
 }
 
-type EndpointCache = Mutex<std::collections::HashMap<PathBuf, std::sync::Arc<Vec<Endpoint>>>>;
+type EndpointCache = Mutex<std::collections::HashMap<PathBuf, Arc<Vec<Endpoint>>>>;
 static ENDPOINTS: std::sync::OnceLock<EndpointCache> = std::sync::OnceLock::new();
 /// Bumped on every invalidation, so a scan that raced with a file change is not stored.
 static EPOCH: AtomicUsize = AtomicUsize::new(0);
@@ -264,11 +409,17 @@ fn endpoint_cache() -> &'static EndpointCache {
     ENDPOINTS.get_or_init(Default::default)
 }
 
+/// Whether a change of this file can change the endpoint list.
+pub fn is_route_source(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| KINDS.iter().any(|k| k.extensions.iter().any(|x| e.eq_ignore_ascii_case(x))))
+        && !path.components().any(|c| c.as_os_str() == "node_modules")
+}
+
 /// The project's route sources changed on disk: its endpoint list is read again on the next search.
 pub(crate) fn sources_changed<'a>(root: &Path, changed: impl IntoIterator<Item = &'a PathBuf>) {
-    let routes =
-        |p: &PathBuf| p.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e, "java" | "kt" | "kts" | "py"));
-    if changed.into_iter().any(routes) {
+    if changed.into_iter().any(|p| is_route_source(p)) {
         EPOCH.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut cache) = endpoint_cache().lock() {
             cache.remove(root);
@@ -276,15 +427,14 @@ pub(crate) fn sources_changed<'a>(root: &Path, changed: impl IntoIterator<Item =
     }
 }
 
-async fn project_endpoints(host: &Host, window: &str) -> IdeResult<std::sync::Arc<Vec<Endpoint>>> {
+async fn project_endpoints(host: &Host, window: &str) -> IdeResult<Arc<Vec<Endpoint>>> {
     let root = host.project(window)?.root.clone();
     if let Some(found) = endpoint_cache().lock().ok().and_then(|c| c.get(&root).cloned()) {
         return Ok(found);
     }
     let epoch = EPOCH.load(Ordering::SeqCst);
-    let mut sources = spring_route_sources(host, window).await?;
-    sources.extend(python_route_sources(host, window).await?);
-    let found = std::sync::Arc::new(host.blocking(move || Ok(index_endpoints(&sources))).await?);
+    let sources = route_sources(host, window, KINDS).await?;
+    let found = Arc::new(host.blocking(move || Ok(index_endpoints(&sources))).await?);
     if EPOCH.load(Ordering::SeqCst) == epoch
         && let Ok(mut cache) = endpoint_cache().lock()
     {
@@ -294,24 +444,106 @@ async fn project_endpoints(host: &Host, window: &str) -> IdeResult<std::sync::Ar
 }
 
 fn index_endpoints(sources: &[RouteSource]) -> Vec<Endpoint> {
-    let mut found: Vec<Endpoint> = sources.iter().flat_map(|s| endpoints_in(&s.path.0, &s.text)).collect();
-    found.sort_by(|a, b| (a.url.len(), &a.url, &a.method).cmp(&(b.url.len(), &b.url, &b.method)));
+    let jvm = jvm::Jvm::new(sources);
+    let mut found = jvm.spring();
+    found.extend(jvm.jaxrs());
+    found.extend(python::endpoints(sources));
+    found.extend(php::endpoints(sources));
+    found.extend(aspnet::endpoints(sources));
+    found.extend(node::endpoints(sources));
+    found.sort_by(|a, b| {
+        let key = |e: &Endpoint| (e.url.len(), e.url.clone(), e.method.clone(), e.path.clone(), e.line);
+        key(a).cmp(&key(b))
+    });
+    found.dedup();
     found
 }
 
 /// Search Everywhere's Endpoints tab: the HTTP endpoints of the project's route sources that match `query`.
-/// The list is built once per project and read again after a Java, Kotlin or Python file changes.
+/// The list is built once per project and read again after a route source changes.
 #[command(trust = trusted)]
 pub async fn routes_search(host: &Host, window: &str, query: String, limit: u32) -> IdeResult<Vec<Endpoint>> {
     let all = project_endpoints(host, window).await?;
     Ok(all.iter().filter(|e| route_matches(e, &query)).take(limit as usize).cloned().collect())
 }
 
-ide_command::domain!(routes: routes_search);
+/// Every endpoint of the project, for the Endpoints tool window.
+#[command(trust = trusted)]
+pub async fn routes_list(host: &Host, window: &str) -> IdeResult<Vec<Endpoint>> {
+    Ok(project_endpoints(host, window).await?.to_vec())
+}
+
+/// The Feign, `RestTemplate`, `WebClient` and `RestClient` calls of a Java or Kotlin endpoint. Those that name
+/// another service than the endpoint's (`spring.application.name`) are left out.
+#[command(trust = trusted)]
+pub async fn routes_clients(host: &Host, window: &str, endpoint: Endpoint) -> IdeResult<Vec<EndpointClient>> {
+    let mut sources = route_sources(host, window, &[CLIENTS]).await?;
+    let known: std::collections::HashSet<_> = sources.iter().map(|s| s.path.clone()).collect();
+    // The other route sources hold the constants the clients' paths may be written with.
+    let others = route_sources(host, window, &[SPRING]).await?;
+    sources.extend(others.into_iter().filter(|s| !known.contains(&s.path)));
+    host.blocking(move || {
+        let service = request::service_name(&endpoint.path.0);
+        let mut out: Vec<EndpointClient> = jvm::Jvm::new(&sources)
+            .callers(&endpoint.method, &endpoint.url)
+            .into_iter()
+            .filter(|c| service.is_none() || c.service.is_none() || c.service == service)
+            .map(|c| EndpointClient {
+                possible: service.is_none() || c.service.is_none(),
+                name: c.name,
+                method: c.method,
+                url: c.url,
+                path: c.path.into(),
+                line: c.line,
+                col: c.col,
+            })
+            .collect();
+        out.sort_by_key(|c| c.possible);
+        Ok(out)
+    })
+    .await
+}
+
+/// The endpoint as a block of an `.http` file at `file`: the development server's address, or the environment's
+/// `host` / `baseUrl` variable when `env` (or `$shared`) sets one.
+#[command(trust = trusted)]
+pub async fn routes_request(
+    host: &Host,
+    window: &str,
+    endpoint: Endpoint,
+    file: ide_core::IpcPath,
+    env: Option<String>,
+) -> IdeResult<String> {
+    let project = host.project(window)?;
+    host.blocking(move || {
+        let root = project.root.clone();
+        let address = request::address(&endpoint, &root);
+        // Unreadable environment files: the literal address still works.
+        let known = ide_http::env::Environments::load(Some(&file.0), Some(&root)).unwrap_or_default();
+        Ok(request::block(&endpoint, &address, &known, env.as_deref()))
+    })
+    .await
+}
+
+/// The full URL of an endpoint on its development server, for Copy Full URL.
+#[command(trust = trusted)]
+pub async fn routes_url(host: &Host, window: &str, endpoint: Endpoint) -> IdeResult<String> {
+    let root = host.project(window)?.root.clone();
+    host.blocking(move || Ok(format!("{}{}", request::address(&endpoint, &root), endpoint.url))).await
+}
+
+ide_command::domain!(routes: routes_search, routes_list, routes_clients, routes_request, routes_url);
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The endpoints of one file in the order of its lines; the index itself lists them by URL.
+    fn endpoints_in(path: &Path, text: &str) -> Vec<Endpoint> {
+        let mut found = index_endpoints(&[RouteSource { path: path.to_path_buf().into(), text: text.to_owned() }]);
+        found.sort_by_key(|e| e.line);
+        found
+    }
 
     #[test]
     fn spring_and_flask_routes_are_read_from_their_annotations() {
