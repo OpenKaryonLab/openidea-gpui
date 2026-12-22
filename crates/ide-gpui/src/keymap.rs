@@ -411,6 +411,7 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("up", ResultUp, Some("SearchResults")),
         KeyBinding::new("down", ResultDown, Some("SearchResults")),
         KeyBinding::new("enter", ResultOpen, Some("SearchResults")),
+        KeyBinding::new("f4", ResultOpen, Some("SearchResults")),
     ];
     crate::settings::keymap::set_defaults(&defaults, cx);
     cx.bind_keys(defaults);
