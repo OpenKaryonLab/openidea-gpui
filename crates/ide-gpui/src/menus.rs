@@ -224,10 +224,21 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
     on!(project == Some(true), crate::deploy::UploadToDefaultServer, |this, window, cx| {
         this.upload_to_default_server(window, cx)
     });
+    on!(project == Some(true), crate::deploy::CompareWithDeployed, |this, window, cx| {
+        this.compare_with_deployed(false, window, cx)
+    });
+    on!(project == Some(true), crate::deploy::CompareWithDeployedOn, |this, window, cx| {
+        this.compare_with_deployed(true, window, cx)
+    });
+    on!(project == Some(true), crate::deploy::StartSshSession, |this, window, cx| this.choose_ssh_session(window, cx));
     on!(project == Some(true), crate::deploy::SyncWithDeployed, |this, window, cx| this.sync_with_deployed(window, cx));
     on!(true, crate::pypackages::ShowPythonPackages, |this, window, cx| {
         this.open_tool(ToolId::PythonPackages, window, cx)
     });
+    on!(project.is_some(), crate::endpoints::ViewEndpoints, |this, window, cx| {
+        this.open_tool(ToolId::Endpoints, window, cx)
+    });
+    on!(project.is_some(), crate::endpoints::UrlActions, |this, window, cx| this.url_actions_at_caret(window, cx));
     on!(project.is_some(), crate::npmscripts::ShowNpmScripts, |this, window, cx| {
         this.open_tool(ToolId::NpmScripts, window, cx)
     });
@@ -702,6 +713,7 @@ fn tools() -> Vec<MenuItem> {
         MenuItem::action("Jupyter Variables", crate::notebook::ShowJupyterVariables),
         MenuItem::action("Agent", crate::agent::ShowAgent),
         MenuItem::action("npm Scripts", crate::npmscripts::ShowNpmScripts),
+        MenuItem::action("Endpoints", crate::endpoints::ViewEndpoints),
         MenuItem::action("Python Packages", crate::pypackages::ShowPythonPackages),
         MenuItem::action("Python Console", crate::pyconsole::ShowPythonConsole),
         MenuItem::action("Plots", crate::plots::ShowPlots),
@@ -970,6 +982,7 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::separator(),
                 MenuItem::action("Go to Definition", GoToDefinition),
                 MenuItem::action("Go to Source Definition", crate::lsp::GotoSourceDefinition),
+                MenuItem::action("Actions for URL\u{2026}", crate::endpoints::UrlActions),
                 MenuItem::action("Find References", FindReferences),
                 MenuItem::action("Test", crate::gototest::GotoTest),
                 MenuItem::action("Create Test\u{2026}", crate::gototest::CreateTest),
@@ -1091,6 +1104,11 @@ pub fn menus() -> Vec<Menu> {
                     name: "Deployment".into(),
                     items: vec![
                         MenuItem::action("Upload to Default Server", crate::deploy::UploadToDefaultServer),
+                        MenuItem::action("Compare with Deployed Version", crate::deploy::CompareWithDeployed),
+                        MenuItem::action(
+                            "Compare with Deployed Version on\u{2026}",
+                            crate::deploy::CompareWithDeployedOn,
+                        ),
                         MenuItem::action("Sync with Deployed\u{2026}", crate::deploy::SyncWithDeployed),
                         MenuItem::action("Browse Remote Host", crate::deploy::BrowseRemoteHost),
                         MenuItem::separator(),
@@ -1099,6 +1117,7 @@ pub fn menus() -> Vec<Menu> {
                     disabled: false,
                 }),
                 MenuItem::separator(),
+                MenuItem::action("Start SSH Session\u{2026}", crate::deploy::StartSshSession),
                 MenuItem::action("External Tools\u{2026}", crate::exttools::ExternalTools),
                 MenuItem::action("Explain npm Versions", crate::npmversionsview::ExplainNpmVersions),
                 MenuItem::separator(),

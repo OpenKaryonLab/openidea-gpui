@@ -92,6 +92,11 @@ impl Call {
         if self.host.global_settings.effective().mcp_server.run_without_confirmation {
             return self.project.require_trust();
         }
+        self.confirm_always(subject, detail).await
+    }
+    /// Always asks the user in a trusted project, even with brave mode on.
+    pub async fn confirm_always(&self, subject: &str, detail: Option<String>) -> IdeResult<()> {
+        self.project.require_trust()?;
         self.ask(ide_core::event::McpUiRequest::Confirm {
             client: self.client.clone(),
             tool: self.tool.clone(),

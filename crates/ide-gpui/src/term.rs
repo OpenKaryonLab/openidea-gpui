@@ -1967,6 +1967,50 @@ impl TermPanel {
         self.open_tab(None, spawn, window, cx);
     }
 
+    /// A tab running `program` with `args` instead of a shell, titled `title`.
+    pub fn command_tab(
+        &mut self,
+        title: String,
+        program: String,
+        args: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.follow_project(cx);
+        let Some(root) = self.root.clone() else { return };
+        let backend = self.backend.clone();
+        let spawn: Spawn = Box::new(move |cols, rows, sink, cx| {
+            backend.call_trusted(cx, move |host, w| async move {
+                let settings = crate::backend::effective_settings(&host, &w).terminal;
+                let mut options = tab_options(&settings, &root, Some(program), Some(root.clone()), cols, rows);
+                (options.args, options.shell_integration) = (args, false);
+                let channel = Channel::new(move |chunk: String| sink.send(chunk));
+                ops::term::term_spawn(&host, &w, options, channel).await
+            })
+        });
+        self.open_tab(Some(title), spawn, window, cx);
+    }
+
+    /// A tab with the login shell of SSH configuration `id`, in the remote folder `dir` or its start directory.
+    pub fn ssh_tab(
+        &mut self,
+        id: String,
+        title: String,
+        dir: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.follow_project(cx);
+        let backend = self.backend.clone();
+        let spawn: Spawn = Box::new(move |cols, rows, sink, cx| {
+            backend.call_trusted(cx, move |host, w| async move {
+                let output = std::sync::Arc::new(move |chunk: String| sink.send(chunk));
+                ops::term::spawn_ssh(&host, &w, &id, dir.as_deref(), cols, rows, output).await
+            })
+        });
+        self.open_tab(Some(title), spawn, window, cx);
+    }
+
     /// A tab running agent `id`'s sign-in (`agent_login_spawn`), titled after its `name`.
     pub fn sign_in_tab(&mut self, id: String, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         // The panel catches up with the project when it first draws, closing its tabs: catch up first, so this one stays.
@@ -2095,18 +2139,24 @@ impl TermPanel {
         cx.notify();
     }
 
+    /// Restarts the tabs when the window has another project, with a first shell in it.
     fn sync_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.follow_project(cx) && self.root.is_some() {
+            self.new_tab(None, window, cx);
+        }
+    }
+
+    /// Closes the tabs of another project; whether the project changed.
+    fn follow_project(&mut self, cx: &mut Context<Self>) -> bool {
         let root = self.workspace.read_with(cx, |w, _| w.project().map(|p| p.root.clone())).ok().flatten();
         if root == self.root {
-            return;
+            return false;
         }
-        self.root = root.clone();
+        self.root = root;
         while !self.tabs.is_empty() {
             self.close_tab(0, cx);
         }
-        if root.is_some() {
-            self.new_tab(None, window, cx);
-        }
+        true
     }
 }
 

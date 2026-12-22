@@ -69,7 +69,7 @@ pub(super) fn members(node: &Node, containers: &[DockerContainer]) -> Vec<String
                         c.compose_project.as_ref() == Some(p) && c.compose_service.as_ref() == Some(s)
                     }
                     Node::Container(id) => &c.id == id,
-                    Node::Docker => false,
+                    Node::Docker | Node::Images | Node::Image(_) => false,
                 }
         })
         .map(|c| c.id.clone())

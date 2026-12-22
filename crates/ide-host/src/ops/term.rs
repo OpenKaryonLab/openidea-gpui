@@ -75,11 +75,13 @@ pub(crate) fn apply_output_rate(host: &Host, window: &str) {
 }
 
 /// Tools › Start SSH Session: a login shell on SSH configuration `id`, opened by the
-/// built-in client with the configuration's saved password, key or agent.
+/// built-in client with the configuration's saved password, key or agent. With `cwd` (Remote
+/// Host › Start SSH Session in Directory) the shell starts in that remote folder.
 pub async fn spawn_ssh(
     host: &Host,
     window: &str,
     id: &str,
+    cwd: Option<&str>,
     cols: u16,
     rows: u16,
     on_output: Emit<String>,
@@ -94,7 +96,7 @@ pub async fn spawn_ssh(
     let out = feed.clone();
     let process = session
         .spawn(
-            "",
+            &ssh_shell_command(session_dir(cwd, &config)),
             Some(size),
             Box::new(move |chunk| match chunk {
                 ide_ssh::Output::Stdout(data) | ide_ssh::Output::Stderr(data) => out.output(data),
@@ -133,6 +135,21 @@ pub async fn spawn_ssh(
         host.window_sink(window),
         Box::new(move |chunk| on_output(chunk)),
     )
+}
+
+/// An explicit folder (Start SSH Session in Directory) wins over the configuration's start directory.
+fn session_dir<'a>(cwd: Option<&'a str>, config: &'a ide_core::remote_settings::SshConfiguration) -> Option<&'a str> {
+    cwd.filter(|d| !d.trim().is_empty()).or(Some(config.start_directory.as_str()))
+}
+
+/// The exec command of an SSH terminal: empty for the account's shell, or a `cd` into `cwd` that
+/// then replaces itself with the login shell. A `cd` that fails prints its error and leaves the
+/// shell in the home folder.
+fn ssh_shell_command(cwd: Option<&str>) -> String {
+    match cwd.map(str::trim).filter(|d| !d.is_empty()) {
+        None => String::new(),
+        Some(dir) => format!("cd -- {}; exec \"${{SHELL:-/bin/sh}}\" -l", ide_ssh::shell::tilde_quote(dir)),
+    }
 }
 
 enum SshInput {
@@ -241,6 +258,19 @@ mod tests {
         let error = term_store_image(&host, id, vec![0; MAX_IMAGE_BYTES].into(), "image/png".into()).await.unwrap_err();
         assert_eq!(error.message, "terminal session not found");
         assert!(!host.data_dir.join("terminal-images").exists());
+    }
+
+    #[test]
+    fn an_ssh_session_starts_in_the_chosen_folder_then_the_configured_one() {
+        let config = ide_core::remote_settings::SshConfiguration {
+            start_directory: "/var/www/app".into(),
+            ..Default::default()
+        };
+        assert_eq!(ssh_shell_command(session_dir(None, &config)), "cd -- /var/www/app; exec \"${SHELL:-/bin/sh}\" -l");
+        assert_eq!(session_dir(Some("/srv/other"), &config), Some("/srv/other"));
+        assert_eq!(session_dir(Some(" "), &config), Some("/var/www/app"));
+        // No start directory: the login shell in the home directory, as before.
+        assert_eq!(ssh_shell_command(session_dir(None, &Default::default())), "");
     }
 }
 

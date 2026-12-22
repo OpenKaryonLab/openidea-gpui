@@ -71,6 +71,8 @@ pub enum DocEvent {
     Profile(Box<ide_run::RunConfig>),
     /// The play icon of the request on this line of an `.http` file.
     HttpRequest(u32),
+    /// The gutter icon of a request mapping was clicked.
+    Endpoint(Box<ide_host::ops::routes::Endpoint>),
     Saved,
     SaveFailed(String),
     /// An automatic save left the file alone: it changed on disk after this text was edited.
@@ -211,6 +213,7 @@ pub struct DocView {
     pub updates: crate::depupdates::Updates,
     /// The check of the names a pydantic `field_validator` lists.
     pub pydantic: crate::pydantic::Check,
+    pub httpjson: Option<Task<()>>,
     /// The tab stops of the snippet just inserted, while the user walks them.
     snippet: Option<Session>,
     /// Whether the completion list was open at the last frame: the kit closes it before the Escape key reaches us.
@@ -439,7 +442,10 @@ impl DocView {
             crate::manifest::Check::default()
         });
         if provider.is_some() && crate::pydantic::applies(&info.path) {
-            crate::pydantic::track(info.path.to_path_buf(), intel.clone(), cx);
+            crate::pydantic::track(info.path.to_path_buf(), crate::pydantic::PRODUCER, intel.clone(), cx);
+        }
+        if crate::httpjson::applies(&info.path) {
+            crate::pydantic::track(info.path.to_path_buf(), crate::httpjson::PRODUCER, intel.clone(), cx);
         }
         let find = crate::find::Find::new(&state, window, cx);
         let rename_marks = crate::rename::new_marks(&state, cx);
@@ -569,6 +575,7 @@ impl DocView {
             provider,
             updates: Default::default(),
             pydantic: Default::default(),
+            httpjson: None,
             snippet: None,
             list_open: false,
             mirrored: 0,
@@ -644,6 +651,7 @@ impl DocView {
         decor::open(&mut this, cx);
         crate::depupdates::schedule(&mut this, true, cx);
         crate::pydantic::schedule(&mut this, true, cx);
+        crate::httpjson::schedule(&mut this, true, cx);
         this.ktlint_check(cx);
         this.check_requirements(cx);
         this
@@ -2318,6 +2326,7 @@ impl DocView {
         crate::importpaste::edited(self, cx);
         crate::depupdates::schedule(self, false, cx);
         crate::pydantic::schedule(self, false, cx);
+        crate::httpjson::schedule(self, false, cx);
         let mut last = None;
         let mut typed_here = false;
         let mut pasted_cr = false;
@@ -4383,6 +4392,7 @@ pub enum AreaEvent {
     Debug(Box<ide_run::RunConfig>),
     Coverage(Box<ide_run::RunConfig>),
     Profile(Box<ide_run::RunConfig>),
+    Endpoint(Box<ide_host::ops::routes::Endpoint>),
     /// Send request `index` of `text`, the buffer of the `.http` file `path`.
     Http {
         path: PathBuf,
@@ -5334,6 +5344,12 @@ impl EditorArea {
         self.open_in(path, None, group, OpenMode::KeepTreeFocus, window, cx);
     }
 
+    /// Shows `path` at `at` and leaves the keyboard where it is (Autoscroll to Source).
+    pub(crate) fn scroll_to_source(&mut self, path: PathBuf, at: Pos, window: &mut Window, cx: &mut Context<Self>) {
+        let group = self.focus;
+        self.open_in(path, Some(at), group, OpenMode::KeepTreeFocus, window, cx);
+    }
+
     pub(crate) fn peek(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.want_preview.take_if(|p| *p == path);
         self.open_in(path, None, self.focus, OpenMode::KeepTreeFocus, window, cx);
@@ -5652,11 +5668,12 @@ impl EditorArea {
             }
             DocEvent::StageHunk(path, start, lines) => cx.emit(AreaEvent::StageHunk(path.clone(), *start, *lines)),
             DocEvent::Run(config) => cx.emit(AreaEvent::Run(config.clone())),
+            DocEvent::Endpoint(endpoint) => cx.emit(AreaEvent::Endpoint(endpoint.clone())),
             DocEvent::HttpRequest(row) => {
                 let text = view.read(cx).text(cx);
-                let index = ide_http::parse::requests(&text).iter().position(|r| r.line == *row);
-                if let Some(index) = index {
-                    cx.emit(AreaEvent::Http { path: view.read(cx).path.clone(), text, index: index as u32 });
+                let found = ide_http::parse::requests(&text).unwrap_or_default().into_iter().find(|r| r.line == *row);
+                if let Some(request) = found {
+                    cx.emit(AreaEvent::Http { path: view.read(cx).path.clone(), text, index: request.index });
                 }
             }
             DocEvent::Debug(config) => cx.emit(AreaEvent::Debug(config.clone())),

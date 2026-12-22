@@ -57,6 +57,7 @@ ide-tools = { path = "../ide-tools" }
 ide-sdk.workspace = true
 ide-vcs.workspace = true
 ide-vfs.workspace = true
+ide-web.workspace = true
 ide-workspace.workspace = true
 ide-build.workspace = true
 # The size of a picture in the image diff, from its header.

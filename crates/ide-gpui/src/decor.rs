@@ -17,6 +17,7 @@ use gpui_kit::component::input::{
 use gpui_kit::*;
 use ide_core::{DocId, IdeResult, Pos, Severity};
 use ide_host::Host;
+use ide_host::ops::routes::Endpoint;
 use ide_vcs::{HunkKind, LineHunk};
 use std::cell::RefCell;
 use std::future::Future;
@@ -41,6 +42,8 @@ const SELECTION_MATCHES: usize = 500;
 pub enum MarkKind {
     Run(Target),
     Implemented(Vec<(PathBuf, Pos)>),
+    /// A Spring request mapping.
+    Endpoint(Box<Endpoint>),
     /// The method overrides or implements these declarations (the up arrow).
     Overrides(Vec<(PathBuf, Pos)>),
     /// The Python declaration's counterpart in its stub (`.pyi`), or a stub declaration's implementation.
@@ -68,6 +71,8 @@ pub struct Marks {
     /// Kotlin Multiplatform `expect` / `actual` pairs: a down arrow to the actuals, an up arrow to the expect.
     paired: RefCell<Vec<Mark>>,
     stubs: RefCell<Vec<Mark>>,
+    /// The Spring request mappings, by the row of their annotation.
+    endpoints: RefCell<Vec<Mark>>,
     /// Where the stub markers' counterpart was looked for: a change there refreshes them.
     stub_candidates: RefCell<Vec<PathBuf>>,
     /// The answer of `most_per_row`; cleared whenever a list changes.
@@ -117,13 +122,14 @@ impl Marks {
         Self::in_rows(&self.overrides, &rows, &mut f);
         Self::in_rows(&self.paired, &rows, &mut f);
         Self::in_rows(&self.stubs, &rows, &mut f);
+        Self::in_rows(&self.endpoints, &rows, &mut f);
     }
 
     /// The most icons any row holds.
     pub fn most_per_row(&self) -> usize {
         self.most.get().unwrap_or_else(|| {
             let mut rows = std::collections::BTreeMap::<usize, usize>::new();
-            for list in [&self.run, &self.implemented, &self.overrides, &self.paired, &self.stubs] {
+            for list in [&self.run, &self.implemented, &self.overrides, &self.paired, &self.stubs, &self.endpoints] {
                 for m in list.borrow().iter() {
                     *rows.entry(m.row as usize).or_default() += 1;
                 }
@@ -141,9 +147,19 @@ impl Marks {
         found.into_iter().nth(n)
     }
 
+    /// The request mappings and the rows they stand at now.
+    pub fn endpoints(&self) -> Vec<(u32, Endpoint)> {
+        let marks = self.endpoints.borrow();
+        let of = |m: &Mark| match &m.kind {
+            MarkKind::Endpoint(e) => Some((m.row, (**e).clone())),
+            _ => None,
+        };
+        marks.iter().filter_map(of).collect()
+    }
+
     fn shift(&self, e: RowEdit) {
         self.most.take();
-        for list in [&self.run, &self.implemented, &self.overrides, &self.paired, &self.stubs] {
+        for list in [&self.run, &self.implemented, &self.overrides, &self.paired, &self.stubs, &self.endpoints] {
             list.borrow_mut().retain_mut(|m| {
                 let (row, kept) = outline::map_row(m.row, e);
                 m.row = row;
@@ -192,7 +208,7 @@ pub struct Decor {
     pub outline: Outline,
     pub indent: (u8, bool),
     pub sticky_rows: usize,
-    tasks: [Option<Task<()>>; 8],
+    tasks: [Option<Task<()>>; 9],
 }
 
 #[derive(Clone, Copy)]
@@ -205,6 +221,7 @@ enum Slot {
     Overrides,
     Paired,
     Stubs,
+    Endpoints,
 }
 
 impl Decor {
@@ -353,6 +370,7 @@ pub fn open(view: &mut DocView, cx: &mut Context<DocView>) {
     outline_later(view, Duration::ZERO, cx);
     paired_later(view, cx);
     stubs_later(view, Duration::ZERO, cx);
+    endpoints_later(view, Duration::ZERO, cx);
     run_targets(view, Duration::ZERO, cx);
     crate::lens::later(view, crate::lens::AFTER, cx);
     crate::cppcode::open(view, cx);
@@ -369,6 +387,9 @@ pub fn backend_event(view: &mut DocView, event: &crate::backend::BackendEvent, c
             drop(watched);
             if touched {
                 stubs_later(view, STUBS_AFTER_EDIT, cx);
+            }
+            if created.iter().chain(modified).chain(removed).any(|p| ide_host::ops::routes::is_route_source(&p.0)) {
+                endpoints_later(view, STUBS_AFTER_EDIT, cx);
             }
         }
         BackendEvent::Saved { doc, result: Ok(()) } if *doc == view.doc => changes(view, CHANGES_AFTER_VCS, cx),
@@ -388,6 +409,7 @@ pub fn backend_event(view: &mut DocView, event: &crate::backend::BackendEvent, c
         BackendEvent::Ide(IdeEvent::SettingsChanged { .. }) => {
             // The margin follows the project's effective Code Style in `DocView::on_backend`.
             crate::lens::reconfigured(view, cx);
+            endpoints_later(view, Duration::ZERO, cx);
             cx.notify();
         }
         _ => {}
@@ -827,6 +849,51 @@ fn stubs_later(view: &mut DocView, delay: Duration, cx: &mut Context<DocView>) {
     view.decor.put(Slot::Stubs, task);
 }
 
+/// The gutter icon group of `editor.gutterIconsDisabled` for request mappings.
+pub const SPRING_REQUESTS: &str = "springRequests";
+
+/// The request mappings of a Spring source, as the project's endpoint list has them: that list follows the saved
+/// files, so a mapping being typed gets its icon when the file is saved.
+fn endpoints_later(view: &mut DocView, delay: Duration, cx: &mut Context<DocView>) {
+    if !view.path.extension().is_some_and(|e| e == "java" || e == "kt") {
+        return;
+    }
+    let editor = view.backend.effective().editor;
+    let on = editor.show_gutter_icons && !editor.gutter_icons_disabled.iter().any(|g| g == SPRING_REQUESTS);
+    if !on || !view.state.read(cx).text().to_string().contains("Mapping") {
+        view.decor.tasks[Slot::Endpoints as usize] = None;
+        if !view.decor.marks.endpoints.borrow().is_empty() {
+            view.decor.marks.most.take();
+            view.decor.marks.endpoints.borrow_mut().clear();
+            view.state.update(cx, |_, cx| cx.notify());
+        }
+        return;
+    }
+    let path = view.path.clone();
+    let task = fetch(
+        cx,
+        delay,
+        true,
+        |_, _| (),
+        |host, w, _, ()| async move { ide_host::ops::routes::routes_list(&host, &w).await },
+        move |v, found, cx| {
+            let Some(mut found) = found else { return };
+            found.retain(|e| e.framework == "Spring");
+            let mut marks: Vec<Mark> = Vec::new();
+            for (row, endpoint) in crate::endpoints::of_file(found, &path) {
+                // One mapping of several methods or paths is one icon.
+                if marks.last().is_none_or(|m| m.row != row) {
+                    marks.push(Mark { row, kind: MarkKind::Endpoint(Box::new(endpoint)) });
+                }
+            }
+            v.decor.marks.most.take();
+            *v.decor.marks.endpoints.borrow_mut() = marks;
+            v.state.update(cx, |_, cx| cx.notify());
+        },
+    );
+    view.decor.put(Slot::Endpoints, task);
+}
+
 impl Decor {
     fn overrides_clear(&mut self) {
         self.marks.most.take();
@@ -1178,6 +1245,7 @@ pub fn icon_click(view: &mut DocView, row: usize, slot: usize, cx: &mut Context<
             view.decor.run_menu = Some((mark.row, target));
             cx.notify();
         }
+        MarkKind::Endpoint(endpoint) => cx.emit(crate::editor::DocEvent::Endpoint(endpoint)),
         MarkKind::Stub { path, at, .. } => view.intel.clone().update(cx, |i, cx| i.open(path, Some(at), cx)),
         MarkKind::Implemented(places) | MarkKind::Overrides(places) => {
             let items: Vec<(String, PathBuf, Pos)> =
