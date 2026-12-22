@@ -3,7 +3,7 @@
 use crate::locale;
 use crate::prompt::Level;
 use crate::workspace::Workspace;
-use gpui::*;
+use gpui_kit::*;
 use ide_host::ops::vcs;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
