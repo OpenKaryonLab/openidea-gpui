@@ -70,6 +70,21 @@ pub(super) fn pages() -> Vec<PageSpec> {
                         .hint("Decoupled projects build at the same time (--parallel)."),
                 ],
             )),
+        PageSpec::new("build.javaCompiler", groups::BUILD, "Compiler › Java Compiler")
+            .order(24)
+            .keywords(&["javac", "jvm", "xmx", "jvm.config", "heap", "lint", "parameters"])
+            .project_scope()
+            .section(Section::new(
+                "Java Compiler",
+                vec![
+                    Opt::int("build.javacHeapMb", "Java build process heap size (MB)", 0, 1_048_576).hint(
+                        "Of the IDE's own javac process. 0: the limit in .mvn/jvm.config, else the JVM's default.",
+                    ),
+                    Opt::text("build.javacOptions", "Additional command line parameters").hint(
+                        "Passed to javac for a project without Maven or Gradle, e.g. -Xlint:unchecked -parameters.",
+                    ),
+                ],
+            )),
         PageSpec::new("build.kotlinCompiler", groups::BUILD, "Compiler › Kotlin Compiler")
             .order(25)
             .keywords(&["kotlin", "language version", "api version", "jvm target", "werror", "warnings"])
