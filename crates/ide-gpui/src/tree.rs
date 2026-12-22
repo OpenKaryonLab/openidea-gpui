@@ -932,9 +932,11 @@ impl Tree {
                     .child(n.to_string())
             })
         };
-        let mut label = div()
+        // The path after it gives way first.
+        let label = div()
             .debug_selector(move || format!("tree-branch-{i}"))
-            .min_w_0()
+            .flex_none()
+            .max_w(relative(0.6))
             .flex()
             .flex_row()
             .items_center()
@@ -956,8 +958,6 @@ impl Tree {
                     )))
                     .child("*")
             }));
-        // The path after it gives way first.
-        label.style().flex_shrink = Some(0.001);
         Some(label)
     }
 
