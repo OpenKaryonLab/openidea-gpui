@@ -52,13 +52,15 @@ impl Pattern {
             .collect()
     }
 
-    /// The regular expression the search runs: any of the patterns.
+    /// The regular expression the search runs: any of the patterns. Its `\b` counts only ASCII letters, as
+    /// IDEA's does, so a `TODO` right beside Chinese text is one too; beside a letter of another alphabet
+    /// in the pattern it stays as it is.
     fn query(patterns: &[Pattern]) -> Option<String> {
         let sources: Vec<String> = patterns
             .iter()
             .map(|p| {
                 let s = p.regex.as_str();
-                format!("(?:{})", &s[4..s.len() - 2])
+                format!("(?:{})", ascii_edges(&s[4..s.len() - 2]))
             })
             .collect();
         (!sources.is_empty()).then(|| sources.join("|"))
@@ -68,6 +70,19 @@ impl Pattern {
     fn of<'a>(patterns: &'a [Pattern], matched: &str) -> Option<&'a Pattern> {
         patterns.iter().find(|p| p.regex.is_match(matched))
     }
+}
+
+/// `source` with the `\b` beside its ASCII word characters at either end as the ASCII `\b`.
+fn ascii_edges(source: &str) -> String {
+    let word = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+    let mut out = source.to_owned();
+    if let Some(rest) = out.strip_suffix("\\b").filter(|r| word(r.chars().next_back())) {
+        out = format!("{rest}(?-u:\\b)");
+    }
+    if let Some(rest) = out.strip_prefix("\\b").filter(|r| word(r.chars().next())) {
+        out = format!("(?-u:\\b){rest}");
+    }
+    out
 }
 
 /// The lines of `after` with a TODO item that `before` (the committed text) does not have: 0-based line and text.
@@ -1020,6 +1035,8 @@ mod tests {
         );
         assert_eq!(new_items(None, "// TODO x", &patterns), [(0, "// TODO x".to_owned())], "a new file");
         assert!(new_items(Some(before), before, &patterns).is_empty());
+        let beside = new_items(None, "// TODO\u{4fee}\u{590d}\n// XTODO", &patterns);
+        assert_eq!(beside.iter().map(|i| i.0).collect::<Vec<_>>(), [0], "beside Chinese text, not inside a word");
     }
 
     fn one(text: &str, from: u32, to: u32, offset: u32) -> Vec<Item> {
@@ -1037,7 +1054,7 @@ mod tests {
         };
         let patterns = Pattern::all(&settings);
         assert_eq!(patterns.len(), 2, "an invalid expression is left out");
-        assert_eq!(Pattern::query(&patterns).as_deref(), Some("(?:\\bNOTE\\b)|(?:BUG-\\d+)"));
+        assert_eq!(Pattern::query(&patterns).as_deref(), Some("(?:(?-u:\\b)NOTE(?-u:\\b))|(?:BUG-\\d+)"));
         let found = items_of(&[(0, "// note: and BUG-12".to_owned(), vec![(3, 7), (13, 19)], 0)], &patterns);
         assert_eq!((found[0].keyword.as_str(), found[0].icon.as_str()), ("NOTE", "info"));
         assert_eq!((found[1].keyword.as_str(), found[1].icon.as_str()), ("BUG-12", "error"));
