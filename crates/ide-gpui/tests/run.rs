@@ -1705,3 +1705,47 @@ fn import_preview_can_cancel_and_select_a_sibling_without_launching_it(cx: &mut 
         assert_eq!(r.launches(), 0);
     });
 }
+
+#[gpui_kit::test]
+fn the_chooser_groups_by_type_and_folds_a_group(cx: &mut TestAppContext) {
+    let toml = b"[[configurations]]\nid = \"user:web\"\nname = \"web\"\nkind = \"shell\"\ncommand = \"echo\"\n\n[[configurations]]\nid = \"user:api\"\nname = \"Api\"\nkind = \"shell\"\ncommand = \"echo\"\n\n[[configurations]]\nid = \"user:make\"\nname = \"all\"\nkind = \"make\"\ncommand = \"make\"\n";
+    let mut rig = common::rig_with(cx, &[(".openidea/run.toml", toml)]);
+    rig.trust();
+    let run = run(&rig);
+    let r = run.clone();
+    rig.until("the configurations", |cx| r.read_with(cx, |r, _| r.configs().len() == 3));
+    rig.cx.run_until_parked();
+    click(&mut rig, "run-chooser");
+    let web = rig.cx.debug_bounds("run-config-user:web").expect("web is listed");
+    assert!(rig.cx.debug_bounds("run-group-make").unwrap().top() > web.bottom(), "another type, another group");
+    click(&mut rig, "run-group-shell");
+    assert!(rig.cx.debug_bounds("run-config-user:web").is_none(), "its group is folded");
+    assert!(rig.cx.debug_bounds("run-config-user:make").is_some());
+    // The fold outlives the menu, and a configuration of an open group is picked with a click.
+    click(&mut rig, "run-config-user:make");
+    assert_eq!(run.read_with(&rig.cx, |r, _| r.selected_config().map(|c| c.name.clone())).as_deref(), Some("all"));
+    click(&mut rig, "run-chooser");
+    assert!(rig.cx.debug_bounds("run-config-user:web").is_none());
+    click(&mut rig, "run-group-shell");
+    assert!(rig.cx.debug_bounds("run-config-user:web").is_some());
+}
+
+#[gpui_kit::test]
+fn sort_configurations_orders_and_saves_the_list_of_the_chosen_one(cx: &mut TestAppContext) {
+    let toml = b"[[configurations]]\nid = \"user:web\"\nname = \"web\"\nkind = \"shell\"\ncommand = \"echo\"\n\n[[configurations]]\nid = \"user:api\"\nname = \"Api\"\nkind = \"shell\"\ncommand = \"echo\"\n";
+    let mut rig = common::rig_with(cx, &[(".openidea/run.toml", toml)]);
+    rig.trust();
+    let run = run(&rig);
+    let r = run.clone();
+    rig.until("the configurations", |cx| r.read_with(cx, |r, _| r.configs().len() == 2));
+    let bar = rig.ws.read_with(&rig.cx, |w, _| w.run_bar().clone());
+    rig.cx.update(|window, cx| bar.update(cx, |b, cx| b.edit(false, window, cx)));
+    rig.cx.run_until_parked();
+    click(&mut rig, "cfg-sort");
+    let r = run.clone();
+    rig.until("the new order", |cx| {
+        r.read_with(cx, |r, _| r.configs().iter().map(|c| c.name.as_str()).eq(["Api", "web"]))
+    });
+    let saved = std::fs::read_to_string(rig.project().join(".openidea/run.toml")).unwrap();
+    assert!(saved.find("Api").unwrap() < saved.find("\"web\"").unwrap(), "{saved}");
+}

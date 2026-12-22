@@ -5,6 +5,7 @@
 //! into the same view, stderr in red. Starting needs a trusted project.
 
 mod automation;
+mod chooser;
 mod flutter;
 mod imports;
 pub(crate) mod xcode;
@@ -1259,6 +1260,45 @@ impl Run {
             .ok();
         })
         .detach();
+    }
+
+    /// IDEA's Sort Configurations: orders by name the saved list the configuration `like` is in, or every type's.
+    pub fn sort_configs(&mut self, like: Option<&str>, cx: &mut Context<Self>) {
+        let like = like.and_then(|id| self.configs.iter().find(|c| c.id == id));
+        let Some(sorted) = chooser::sorted(&self.configs, like) else { return };
+        let user: Vec<RunConfig> = sorted.iter().filter(|c| !c.detected).cloned().collect();
+        let task = self
+            .backend
+            .call_trusted(cx, move |host, w| async move { ops::run::run_save_configs(&host, &w, user, None).await });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| match result {
+                Ok(()) => this.reload(cx),
+                Err(e) => this.tell(format!("Cannot save the configuration: {}", e.message), cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn folded_key(&self) -> Option<String> {
+        self.key.as_ref().map(|(root, _)| format!("run-chooser-folded:{}", root.display()))
+    }
+
+    /// The configuration types whose groups are folded in the chooser, kept per project.
+    pub fn folded_groups(&self) -> Vec<String> {
+        self.folded_key().and_then(|key| crate::session::ui_load(&self.backend.dirs.data, &key)).unwrap_or_default()
+    }
+
+    pub fn toggle_group(&mut self, kind: &str, cx: &mut Context<Self>) {
+        let Some(key) = self.folded_key() else { return };
+        let mut folded = self.folded_groups();
+        match folded.iter().position(|k| k == kind) {
+            Some(at) => drop(folded.remove(at)),
+            None => folded.push(kind.to_owned()),
+        }
+        crate::session::ui_store(&self.backend.dirs.data, &key, &folded);
+        cx.notify();
     }
 
     /// Stores the template of `config.kind`; a new configuration of the type starts from it.
@@ -3041,6 +3081,8 @@ pub struct RunBar {
     debugger: Entity<Debugger>,
     form: Option<Entity<ConfigForm>>,
     menu: Option<Menu>,
+    /// The folded groups of the chooser, read when it opens.
+    folded: Vec<String>,
     /// The enabled CMake profiles, read when their menu opens; the error when they cannot be read.
     profiles: Option<Result<Vec<String>, String>>,
     _subscriptions: Vec<Subscription>,
@@ -3055,7 +3097,16 @@ impl RunBar {
         cx: &mut Context<Self>,
     ) -> Self {
         let subscriptions = vec![cx.observe(&run, |_, _, cx| cx.notify())];
-        Self { run, workspace, debugger, form: None, menu: None, profiles: None, _subscriptions: subscriptions }
+        Self {
+            run,
+            workspace,
+            debugger,
+            form: None,
+            menu: None,
+            folded: Vec::new(),
+            profiles: None,
+            _subscriptions: subscriptions,
+        }
     }
 
     pub fn menu_open(&self) -> bool {
@@ -3068,8 +3119,78 @@ impl RunBar {
             self.load_profiles(cx);
         } else if self.menu == Some(Menu::Devices) {
             self.run.update(cx, |r, cx| r.load_devices(false, cx));
+        } else if self.menu == Some(Menu::Chooser) {
+            self.folded = self.run.read(cx).folded_groups();
         }
         cx.notify();
+    }
+
+    fn toggle_group(&mut self, kind: &str, cx: &mut Context<Self>) {
+        self.run.update(cx, |r, cx| r.toggle_group(kind, cx));
+        self.folded = self.run.read(cx).folded_groups();
+        cx.notify();
+    }
+
+    /// The configurations by type, each type under a header that folds it (IDEA's chooser).
+    fn chooser_rows(&self, selected: Option<&str>, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let p = *theme::palette(cx);
+        let run = self.run.read(cx);
+        let groups = chooser::groups(run.configs());
+        let mut rows = Vec::new();
+        for group in groups {
+            let folded = self.folded.contains(&group.kind);
+            let (kind, key) = (group.kind.clone(), group.kind.clone());
+            let label = crate::locale::text(&group.label);
+            let tip = if folded { "Expand {name}" } else { "Collapse {name}" };
+            let toggle = cx.listener(move |this, _, _, cx| this.toggle_group(&kind, cx));
+            rows.push(
+                div()
+                    .id(SharedString::from(format!("run-group-{key}")))
+                    .debug_selector(move || format!("run-group-{key}"))
+                    .tab_index(0)
+                    .h(px(24.))
+                    .flex_none()
+                    .px(px(6.))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .rounded(metrics::control_radius())
+                    .cursor_pointer()
+                    .text_size(metrics::fs_small())
+                    .text_color(p.fg_muted)
+                    .hover(|d| d.bg(p.hover))
+                    .focus_visible(|d| d.bg(p.hover))
+                    .child(icons::icon(if folded { "chevron-right" } else { "chevron-down" }, px(14.), cx))
+                    .child(div().truncate().child(label.clone()))
+                    .child(group.configs.len().to_string())
+                    .tooltip(theme::tooltip(crate::locale::message(tip, "name", &label)))
+                    .on_click(toggle)
+                    .into_any_element(),
+            );
+            for config in group.configs.iter().filter(|_| !folded) {
+                let (id, row) = (config.id.clone(), config.id.clone());
+                rows.push(
+                    crate::titlebar::popup_row(
+                        SharedString::from(format!("run-config-{row}")),
+                        Some(config_icon(&config.kind, config.is_test)),
+                        config.name.clone(),
+                        None,
+                        cx,
+                    )
+                    .debug_selector(move || format!("run-config-{row}"))
+                    .flex_none()
+                    .when(Some(id.as_str()) == selected, |d| d.font_weight(FontWeight::SEMIBOLD))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.menu = None;
+                        this.run.update(cx, |run, cx| run.select(&id, cx));
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                );
+            }
+        }
+        rows
     }
 
     /// Lists the enabled profiles afresh (saved ones, then presets), as the web chooser does when it opens.
@@ -3224,6 +3345,7 @@ struct ConfigDialog {
     run: Entity<Run>,
     form: Entity<ConfigForm>,
     chosen: Option<String>,
+    _run: Subscription,
 }
 
 impl ConfigDialog {
@@ -3237,7 +3359,8 @@ impl ConfigDialog {
     ) -> Self {
         let chosen = base.as_ref().map(|c| c.id.clone());
         let form = Self::form_for(&workspace, &run, base, window, cx);
-        Self { bar, workspace, run, form, chosen }
+        let _run = cx.observe(&run, |_, _, cx| cx.notify());
+        Self { bar, workspace, run, form, chosen, _run }
     }
 
     fn form_for(
@@ -3329,6 +3452,15 @@ impl Render for ConfigDialog {
                     .child(
                         tool("cfg-copy", "copy", "Copy Configuration", has)
                             .on_click(cx.listener(|this, _, window, cx| this.copy(window, cx))),
+                    )
+                    .child(
+                        tool("cfg-sort", "sort", "Sort Configurations", configs.iter().any(|c| !c.detected)).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                let chosen = this.chosen.clone();
+                                this.run.update(cx, |r, cx| r.sort_configs(chosen.as_deref(), cx));
+                                cx.notify();
+                            }),
+                        ),
                     ),
             )
             .children(configs.into_iter().enumerate().map(|(i, c)| {
@@ -3420,7 +3552,6 @@ impl Render for RunBar {
         let selected = run.selected_config().cloned();
         let running = selected.as_ref().is_some_and(|c| run.is_running(&c.id));
         let has_any = !run.configs().is_empty();
-        let configs: Vec<(String, String)> = run.configs().iter().map(|c| (c.id.clone(), c.name.clone())).collect();
         let name = selected.as_ref().map(|c| c.name.clone());
         let profile = run.cmake_profile().map(str::to_owned);
         let flutter = (run.flutter_config().is_some() && matches!(run.key, Some((_, true))))
@@ -3602,19 +3733,8 @@ impl Render for RunBar {
                     None => frame,
                 },
                 Menu::Chooser => frame
-                    .children(configs.iter().enumerate().map(|(i, (id, label))| {
-                        let id = id.clone();
-                        crate::titlebar::popup_row(("run-config", i), Some("run"), label.clone(), None, cx)
-                            .when(Some(&id) == selected.as_ref().map(|c| &c.id), |d| {
-                                d.font_weight(FontWeight::SEMIBOLD)
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.menu = None;
-                                this.run.update(cx, |run, cx| run.select(&id, cx));
-                                cx.notify();
-                            }))
-                    }))
-                    .when(configs.is_empty(), |d| {
+                    .children(self.chooser_rows(selected.as_ref().map(|c| c.id.as_str()), cx))
+                    .when(!has_any, |d| {
                         d.child(div().px(px(8.)).py(px(4.)).text_color(p.fg_muted).child("No configurations"))
                     })
                     .child(
