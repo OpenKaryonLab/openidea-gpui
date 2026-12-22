@@ -457,7 +457,7 @@ fn the_database_tree_has_a_menu_with_the_plugins_entries(cx: &mut TestAppContext
     let c = console.clone();
     rig.until("the statement", |cx| c.read_with(cx, |c, _| !c.running));
     press(&mut rig, "db-node-app.db/main", MouseButton::Right);
-    click(&mut rig, "db-menu-1");
+    click(&mut rig, "db-menu-3");
     let p = panel.clone();
     rig.until("the new table", |cx| p.read_with(cx, |p, _| p.tables(&source, "main").is_some_and(|t| !t.is_empty())));
     let id = panel.read_with(&rig.cx, |p, _| p.sources[0].id.clone());

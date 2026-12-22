@@ -8,7 +8,6 @@ use ide_core::event::DirenvStatus;
 use ide_core::{EventSink, IdeEvent, SharedSink};
 use ide_host::{Host, HostConfig};
 use parking_lot::Mutex;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
@@ -48,12 +47,10 @@ fn direnv_runs_in_trusted_projects_and_reaches_their_children() {
     std::fs::create_dir_all(&bin).unwrap();
     // Logs each run to `runs` and prints `out.json`, or blocks like direnv on `.envrc` not allowed.
     let direnv = bin.join("direnv");
-    std::fs::write(
+    ide_core::script::write_executable_script(
         &direnv,
         "#!/bin/sh\necho run >> runs\n[ -f blocked ] && { echo \"direnv: error $PWD/.envrc is blocked. Run \\`direnv allow\\` to approve its content\" >&2; exit 1; }\ncat out.json\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&direnv, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let path =
         std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())))
             .unwrap();

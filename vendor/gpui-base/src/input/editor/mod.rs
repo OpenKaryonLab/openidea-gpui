@@ -1,10 +1,10 @@
 use gpui::{
-    App, Div, Entity, EntityId, InteractiveElement as _, IntoElement, Pixels, ShapedLine,
-    SharedString, Stateful, TextRun, TextStyle, View, ViewElement, Window, px,
+    App, Div, Entity, EntityId, InteractiveElement as _, IntoElement, Pixels, ShapedLine, SharedString, Stateful,
+    TextRun, TextStyle, View, ViewElement, Window, px,
 };
 
-use ropey::Rope;
 use super::{EditorMode, InputBaseState, InputModeKind, element::LINE_NUMBER_RIGHT_MARGIN};
+use ropey::Rope;
 
 /// Supplies computed line-number geometry and glyphs for a single rendered frame.
 ///
@@ -15,20 +15,11 @@ use super::{EditorMode, InputBaseState, InputModeKind, element::LINE_NUMBER_RIGH
 pub trait EditorLineNumberRenderer: 'static {
     /// Returns the number lane width (excluding the gap) and resolved gap.
     /// A zero digit count requests only the gap when line numbers are hidden.
-    fn measure_line_numbers(
-        &self,
-        digit_count: usize,
-        body_style: &TextStyle,
-        window: &Window,
-    ) -> (Pixels, Pixels);
+    fn measure_line_numbers(&self, digit_count: usize, body_style: &TextStyle, window: &Window) -> (Pixels, Pixels);
 
     /// Resolves a shared vertical offset from the configured fonts before shaping rows.
     /// Renderers using body typography need no vertical correction.
-    fn resolve_line_number_baseline_offset(
-        &self,
-        _body_style: &TextStyle,
-        _window: &Window,
-    ) -> Pixels {
+    fn resolve_line_number_baseline_offset(&self, _body_style: &TextStyle, _window: &Window) -> Pixels {
         px(0.)
     }
 
@@ -44,12 +35,7 @@ pub trait EditorLineNumberRenderer: 'static {
 }
 
 impl EditorLineNumberRenderer for () {
-    fn measure_line_numbers(
-        &self,
-        digit_count: usize,
-        body_style: &TextStyle,
-        window: &Window,
-    ) -> (Pixels, Pixels) {
+    fn measure_line_numbers(&self, digit_count: usize, body_style: &TextStyle, window: &Window) -> (Pixels, Pixels) {
         if digit_count == 0 {
             return (px(0.), LINE_NUMBER_RIGHT_MARGIN);
         }
@@ -88,12 +74,7 @@ impl EditorLineNumberRenderer for () {
             underline: None,
             strikethrough: None,
         };
-        window.text_system().shape_line(
-            label,
-            body_style.font_size.to_pixels(window.rem_size()),
-            &[run],
-            None,
-        )
+        window.text_system().shape_line(label, body_style.font_size.to_pixels(window.rem_size()), &[run], None)
     }
 }
 
@@ -118,11 +99,7 @@ impl InputModeKind for EditorMode {
         state.hover_definition_style()
     }
 
-    fn hover_definition_hitbox(
-        state: &InputBaseState<Self>,
-        window: &mut Window,
-        _cx: &App,
-    ) -> Option<gpui::Hitbox> {
+    fn hover_definition_hitbox(state: &InputBaseState<Self>, window: &mut Window, _cx: &App) -> Option<gpui::Hitbox> {
         state.hover_definition_hitbox(window)
     }
 
@@ -148,23 +125,11 @@ impl InputModeKind for EditorMode {
         range: &std::ops::Range<usize>,
         new_len: usize,
     ) {
-        state
-            .extras
-            .lsp
-            .shift_semantic_tokens(old_text, &state.text, range, new_len);
+        state.extras.lsp.shift_semantic_tokens(old_text, &state.text, range, new_len);
         state.extras.decorations.adjust_for_edit(range, new_len);
-        state
-            .extras
-            .range_decorations
-            .adjust_for_edit(range, new_len);
-        state
-            .extras
-            .gutter_decorations
-            .adjust_for_edit(range, new_len);
-        state
-            .extras
-            .overview_ruler_decorations
-            .adjust_for_edit(range, new_len);
+        state.extras.range_decorations.adjust_for_edit(range, new_len);
+        state.extras.gutter_decorations.adjust_for_edit(range, new_len);
+        state.extras.overview_ruler_decorations.adjust_for_edit(range, new_len);
     }
 
     fn refresh_language_features(
@@ -198,10 +163,7 @@ impl InputModeKind for EditorMode {
         state.handle_click_hover_definition(event, offset, window, cx)
     }
 
-    fn clear_hover_state(
-        state: &mut InputBaseState<Self>,
-        cx: &mut gpui::Context<InputBaseState<Self>>,
-    ) {
+    fn clear_hover_state(state: &mut InputBaseState<Self>, cx: &mut gpui::Context<InputBaseState<Self>>) {
         state.clear_hover_state(cx);
     }
 
@@ -224,17 +186,11 @@ impl InputModeKind for EditorMode {
         state.handle_completion_trigger(range, text, window, cx);
     }
 
-    fn clear_inline_completion(
-        state: &mut InputBaseState<Self>,
-        cx: &mut gpui::Context<InputBaseState<Self>>,
-    ) {
+    fn clear_inline_completion(state: &mut InputBaseState<Self>, cx: &mut gpui::Context<InputBaseState<Self>>) {
         state.clear_inline_completion(cx);
     }
 
-    fn hide_context_menu(
-        state: &mut InputBaseState<Self>,
-        cx: &mut gpui::Context<InputBaseState<Self>>,
-    ) {
+    fn hide_context_menu(state: &mut InputBaseState<Self>, cx: &mut gpui::Context<InputBaseState<Self>>) {
         state.hide_context_menu(cx);
         // The popover belongs to the text and caret it was asked about, so the
         // edits, caret moves and blur that close the menus close it too.
@@ -344,10 +300,7 @@ pub struct Editor<R = ()> {
 
 impl Editor {
     pub fn new(state: &Entity<EditorState>) -> Self {
-        Self {
-            state: state.clone(),
-            line_number_renderer: (),
-        }
+        Self { state: state.clone(), line_number_renderer: () }
     }
 }
 
@@ -355,10 +308,7 @@ impl<R: EditorLineNumberRenderer> Editor<R> {
     /// Supplies presentation for this element's frame without changing editor state.
     #[doc(hidden)]
     pub fn with_line_number_renderer<T: EditorLineNumberRenderer>(self, renderer: T) -> Editor<T> {
-        Editor {
-            state: self.state,
-            line_number_renderer: renderer,
-        }
+        Editor { state: self.state, line_number_renderer: renderer }
     }
 }
 
@@ -378,9 +328,7 @@ impl<R: EditorLineNumberRenderer> View for Editor<R> {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         // Preserve the entity's identity for invalidation and element-state scoping.
         self.state.update(cx, |state, cx| {
-            state
-                .render_with_line_numbers(self.line_number_renderer, window, cx)
-                .into_any_element()
+            state.render_with_line_numbers(self.line_number_renderer, window, cx).into_any_element()
         })
     }
 }
@@ -400,9 +348,7 @@ impl crate::input::InputExtras for super::EditorExtras {
     }
 
     fn gutter_decorations_width(&self) -> Option<gpui::Pixels> {
-        self.gutter_decorations
-            .has_collections()
-            .then_some(self.gutter_decorations_width)
+        self.gutter_decorations.has_collections().then_some(self.gutter_decorations_width)
     }
 
     fn gutter_decorations(&self, range: std::ops::Range<usize>) -> Vec<&super::GutterDecoration> {
@@ -417,11 +363,7 @@ impl crate::input::InputExtras for super::EditorExtras {
         self.overview_ruler_decorations.revision()
     }
 
-    fn line_decorations(
-        &self,
-        rows: std::ops::Range<usize>,
-        cx: &App,
-    ) -> Vec<super::LineDecoration> {
+    fn line_decorations(&self, rows: std::ops::Range<usize>, cx: &App) -> Vec<super::LineDecoration> {
         self.line_decorations.query(rows, cx)
     }
 
@@ -445,9 +387,10 @@ impl crate::input::InputExtras for super::EditorExtras {
         &self,
         text: &ropey::Rope,
         range: &std::ops::Range<usize>,
+        language: &str,
         resolver: &dyn crate::input::HighlightStyleResolver,
     ) -> Vec<(std::ops::Range<usize>, gpui::HighlightStyle)> {
-        self.lsp.semantic_tokens_for_range(text, range, resolver)
+        self.lsp.semantic_tokens_for_range(text, range, language, resolver)
     }
 
     fn document_color_swatches(
@@ -459,9 +402,7 @@ impl crate::input::InputExtras for super::EditorExtras {
     }
 
     fn hover_symbol_range(&self) -> Option<std::ops::Range<usize>> {
-        self.hover_popover
-            .as_ref()
-            .map(|session| session.symbol_range.clone())
+        self.hover_popover.as_ref().map(|session| session.symbol_range.clone())
     }
 
     fn inline_completion_item(&self) -> Option<&lsp_types::InlineCompletionItem> {
@@ -469,9 +410,6 @@ impl crate::input::InputExtras for super::EditorExtras {
     }
 
     fn context_menu_capabilities(&self) -> (bool, bool) {
-        (
-            self.lsp.definition_provider.is_some(),
-            !self.lsp.code_action_providers.is_empty(),
-        )
+        (self.lsp.definition_provider.is_some(), !self.lsp.code_action_providers.is_empty())
     }
 }

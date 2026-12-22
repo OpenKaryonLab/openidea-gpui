@@ -50,6 +50,14 @@ impl commands::Guest for Misbehave {
         match id.as_str() {
             "echo" => Ok(arg),
             "panic" => panic!("boom"),
+            // Writes `arg` KiB (default 4) to stderr and returns, so a long-lived
+            // instance can log across many calls.
+            "stderr" => {
+                let kib: usize = arg.as_deref().unwrap_or("4").parse().unwrap_or(4);
+                let n = kib.saturating_mul(1024).max(1);
+                eprintln!("{}", "e".repeat(n - 1));
+                Ok(Some(kib.to_string()))
+            }
             "spin" => {
                 let mut x: u64 = 0;
                 loop {

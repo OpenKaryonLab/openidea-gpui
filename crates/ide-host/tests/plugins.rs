@@ -616,7 +616,7 @@ fn fs_read_reaches_only_the_granted_paths() {
     assert!(err.contains("not a file"), "{err}");
     let missing = shared.join("gone.txt");
     let err = f.run("misbehave", "fsread", Some(missing.to_str().unwrap())).unwrap_err();
-    assert!(err.contains("no such file"), "{err}");
+    assert!(err.starts_with("not found:"), "{err}");
     // A refusal is the plugin's to handle, like any other error it gets.
     let info = f.host.info_of("misbehave").unwrap();
     assert_eq!((info.status, info.stats.crashes, info.stats.errors), (PluginStatus::Active, 0, 0), "{info:?}");
@@ -1550,6 +1550,17 @@ fn agents_start_task_requires_api_1_21() {
     assert_eq!((info.status, info.stats.crashes), (PluginStatus::Active, 0), "the instance lives on");
 }
 
+/// A long-lived plugin that writes to stderr on every call keeps working: the host keeps each
+/// call's stderr, not the plugin's lifetime total, which once filled a fixed-size pipe.
+#[test]
+fn a_plugin_writing_stderr_on_every_call_keeps_working() {
+    let f = fixture(Limits::default());
+    f.install(&misbehave_pkg());
+    for i in 1..=100 {
+        assert_eq!(f.run("misbehave", "stderr", Some("4")), Ok(Some("4".into())), "call {i}");
+    }
+}
+
 /// A trap drops the instance, which restarts on next use after a
 /// backoff that doubles; only consecutive crashes stop the plugin.
 #[test]
@@ -1647,7 +1658,7 @@ fn memory_limit_traps() {
     let f = fixture(Limits { memory_bytes: 32 << 20, ..Limits::default() });
     f.install(&misbehave_pkg());
     let err = f.run("misbehave", "alloc", None).unwrap_err();
-    assert!(err.contains("memory"), "{err}");
+    assert!(err.contains("(memory limit 32 MiB)"), "{err}");
     assert_eq!(f.host.info_of("misbehave").unwrap().stats.crashes, 1);
 }
 
@@ -2196,13 +2207,11 @@ fn migrated_plugins_get_low_risk_capabilities_and_ask_on_first_use() {
 #[cfg(unix)]
 #[test]
 fn replaced_binaries_are_refused() {
-    use std::os::unix::fs::PermissionsExt;
     let f = fixture(Limits::default());
     let tmp = tempfile::tempdir().unwrap();
     let bin = tmp.path().join("bin");
     std::fs::create_dir(&bin).unwrap();
-    std::fs::write(bin.join("toylsp"), "#!/bin/sh\n").unwrap();
-    std::fs::set_permissions(bin.join("toylsp"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::write_executable_script(&bin.join("toylsp"), "#!/bin/sh\n");
     let path = bin.clone();
     f.host.set_program_path(Arc::new(move || Some(path.clone().into_os_string())));
 
@@ -2240,13 +2249,11 @@ fn replaced_binaries_are_refused() {
 fn plugin_languages_join_the_registry_and_start_only_granted_servers() {
     use ide_core::LanguageId;
     use ide_language::LanguageRegistry;
-    use std::os::unix::fs::PermissionsExt;
     let f = fixture(Limits::default());
     let tmp = tempfile::tempdir().unwrap();
     let bin = tmp.path().join("bin");
     std::fs::create_dir(&bin).unwrap();
-    std::fs::write(bin.join("toylsp"), "#!/bin/sh\n").unwrap();
-    std::fs::set_permissions(bin.join("toylsp"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::write_executable_script(&bin.join("toylsp"), "#!/bin/sh\n");
     let path = bin.clone();
     f.host.set_program_path(Arc::new(move || Some(path.clone().into_os_string())));
 
@@ -2343,13 +2350,11 @@ fn plugin_syntax_for_languages_without_a_grammar() {
 #[cfg(unix)]
 #[test]
 fn run_detectors_offer_granted_commands_in_marked_projects() {
-    use std::os::unix::fs::PermissionsExt;
     let f = fixture(Limits::default());
     let tmp = tempfile::tempdir().unwrap();
     let bin = tmp.path().join("bin");
     std::fs::create_dir(&bin).unwrap();
-    std::fs::write(bin.join("forge"), "#!/bin/sh\n").unwrap();
-    std::fs::set_permissions(bin.join("forge"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::write_executable_script(&bin.join("forge"), "#!/bin/sh\n");
     let path = bin.clone();
     f.host.set_program_path(Arc::new(move || Some(path.clone().into_os_string())));
 
@@ -3350,20 +3355,17 @@ fn official_ai_completion_explains_a_refused_network_permission() {
 #[cfg(unix)]
 #[test]
 fn official_checkstyle_checks_on_save() {
-    use std::os::unix::fs::PermissionsExt;
     let f = fixture(Limits::default());
     let bin = f.plugins_dir.parent().unwrap().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     // Reports a tab on line 2; files containing SLOW take 5 s.
-    std::fs::write(
-        bin.join("checkstyle"),
+    ide_core::script::write_executable_script(
+        &bin.join("checkstyle"),
         "#!/bin/sh\nfor a; do file=\"$a\"; done\ngrep -q SLOW \"$file\" && sleep 5\n\
          echo '<?xml version=\"1.0\"?><checkstyle><file name=\"'\"$file\"'\">'\n\
          echo '<error line=\"2\" column=\"1\" severity=\"warning\" message=\"Line contains a tab character.\" source=\"com.puppycrawl.tools.checkstyle.checks.whitespace.FileTabCharacterCheck\"/>'\n\
          echo '</file></checkstyle>'\nexit 1\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(bin.join("checkstyle"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let path = bin.clone();
     f.host.set_program_path(Arc::new(move || Some(path.clone().into_os_string())));
     let info = f.install(&official("checkstyle"));
@@ -3465,7 +3467,13 @@ fn official_license_header_reports_fixes_and_scans() {
 #[test]
 fn official_mybatis_navigates_between_interface_and_xml() {
     let f = fixture(Limits::default());
+    assert!(f.host.line_marker_languages_with("java").is_empty());
     f.install(&official("mybatis"));
+    // One plugin's two declarations: a saved Kotlin file can change the XML's markers too.
+    let mut languages = f.host.line_marker_languages_with("kotlin");
+    languages.sort();
+    assert_eq!(languages, ["java", "kotlin", "xml"]);
+    assert!(f.host.line_marker_languages_with("markdown").is_empty());
     let java_path = f.project.join("src/main/java/com/acme/UserMapper.java");
     let xml_path = f.project.join("src/main/resources/mapper/UserMapper.xml");
     std::fs::create_dir_all(java_path.parent().unwrap()).unwrap();
@@ -3493,7 +3501,7 @@ fn official_mybatis_navigates_between_interface_and_xml() {
     // skipped. The editor asks again; so does this.
     let deadline = Instant::now() + Duration::from_secs(10);
     let markers = loop {
-        let markers = f.host.provide_line_markers(&jdoc);
+        let markers = f.host.provide_line_markers(&jdoc).0;
         if !markers.is_empty() || Instant::now() > deadline {
             break markers;
         }
@@ -3524,7 +3532,7 @@ fn official_mybatis_navigates_between_interface_and_xml() {
     let mut times = Vec::new();
     for _ in 0..20 {
         let started = Instant::now();
-        assert_eq!(f.host.provide_line_markers(&jdoc).len(), 1);
+        assert_eq!(f.host.provide_line_markers(&jdoc).0.len(), 1);
         times.push(started.elapsed());
     }
     times.sort();
@@ -3935,12 +3943,13 @@ fn plugins_open_their_own_settings_and_explain_their_permissions() {
 #[cfg(unix)]
 #[test]
 fn pinned_programs_fill_views_and_open_terminals() {
-    use std::os::unix::fs::PermissionsExt;
     let f = fixture(Limits::default());
     let bin = f.plugins_dir.parent().unwrap().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    std::fs::write(bin.join("jobs"), "#!/bin/sh\n[ \"$1\" = list ] && printf 'build\\ndeploy\\n'\n").unwrap();
-    std::fs::set_permissions(bin.join("jobs"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::write_executable_script(
+        &bin.join("jobs"),
+        "#!/bin/sh\n[ \"$1\" = list ] && printf 'build\\ndeploy\\n'\n",
+    );
     let path = bin.clone();
     f.host.set_program_path(Arc::new(move || Some(path.clone().into_os_string())));
     let info = f.install(&sample("jobs"));
@@ -4519,6 +4528,103 @@ path = "templates/new.draw"
     f.host.set_enabled("web-demo", false).unwrap();
     assert!(file(&format!("{rev}/web/index.html")).is_err());
     assert!(f.host.web_page("web-demo", "draw").is_err());
+}
+
+/// Links the plugin folders the way `openidea-plugin link` does.
+fn set_links(host: &PluginHost, paths: &[&Path]) {
+    let paths: Vec<_> = paths.iter().map(|path| dunce::canonicalize(path).unwrap()).collect();
+    let links = serde_json::json!({ "paths": paths });
+    std::fs::write(host.plugins_dir().join("links.json"), links.to_string()).unwrap();
+    host.sync_links();
+}
+
+#[test]
+fn reloading_a_plugin_advances_its_web_revision() {
+    let f = fixture(Limits::default());
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. Linked dev plugin (no package digest): mutable files are non-immutable and every
+    //    reload advances the revision so open WebViews fetch fresh assets instead of reusing
+    //    an unchanged `v<version>` URL.
+    let linked = tmp.path().join("linked-web");
+    std::fs::create_dir_all(linked.join("web")).unwrap();
+    std::fs::write(
+        linked.join("plugin.toml"),
+        r#"
+id = "linked-web"
+name = "Linked Web"
+version = "0.1.0"
+engines.openidea = "^1.0"
+
+[[contributes.views]]
+id = "panel"
+title = "Panel"
+web = "web/index.html"
+"#,
+    )
+    .unwrap();
+    std::fs::write(linked.join("web/index.html"), "<p>v1</p>").unwrap();
+
+    set_links(&f.host, &[&linked]);
+    let linked_info = f.host.grant("linked-web", &Consent::default()).unwrap();
+    assert_eq!(linked_info.status, PluginStatus::Static, "{:?}", linked_info.error);
+
+    let p1 = f.host.web_page("linked-web", "panel").unwrap();
+    let (rev1, entry1) = p1.path.strip_prefix("linked-web/").unwrap().split_once('/').unwrap();
+    assert_eq!(entry1, "web/index.html");
+    let f1 = f.host.web_file("linked-web", &format!("{rev1}/{entry1}")).unwrap();
+    assert_eq!(f1.bytes, b"<p>v1</p>");
+    assert!(!f1.immutable);
+    // Unrelated list refresh keeps the exact same revision (no spurious iframe reload).
+    let _ = f.host.list(None);
+    assert_eq!(f.host.web_page("linked-web", "panel").unwrap().path, p1.path);
+
+    // Updating a web file and reloading advances the revision and rejects the stale one.
+    std::fs::write(linked.join("web/index.html"), "<p>v2</p>").unwrap();
+    f.host.reload("linked-web").unwrap();
+    let p2 = f.host.web_page("linked-web", "panel").unwrap();
+    let (rev2, entry2) = p2.path.strip_prefix("linked-web/").unwrap().split_once('/').unwrap();
+    assert_ne!(rev1, rev2, "reloading a linked plugin must produce a new web revision");
+    assert!(f.host.web_file("linked-web", &format!("{rev1}/{entry1}")).is_err());
+    let f2 = f.host.web_file("linked-web", &format!("{rev2}/{entry2}")).unwrap();
+    assert_eq!(f2.bytes, b"<p>v2</p>");
+    assert!(!f2.immutable);
+
+    // 2. Installed plugin (with package digest): immutable on disk, keeps its digest revision
+    //    until explicitly reloaded, and advances on reload so open WebViews re-handshake.
+    let installed_src = tmp.path().join("installed-web");
+    std::fs::create_dir_all(installed_src.join("web")).unwrap();
+    std::fs::write(
+        installed_src.join("plugin.toml"),
+        r#"
+id = "installed-web"
+name = "Installed Web"
+version = "1.0.0"
+engines.openidea = "^1.0"
+
+[[contributes.views]]
+id = "panel"
+title = "Panel"
+web = "web/index.html"
+"#,
+    )
+    .unwrap();
+    std::fs::write(installed_src.join("web/index.html"), "<p>installed</p>").unwrap();
+    let installed_info = f.install(&installed_src);
+    assert_eq!(installed_info.status, PluginStatus::Static, "{:?}", installed_info.error);
+
+    let ip1 = f.host.web_page("installed-web", "panel").unwrap();
+    let (irev1, ientry) = ip1.path.strip_prefix("installed-web/").unwrap().split_once('/').unwrap();
+    let if1 = f.host.web_file("installed-web", &format!("{irev1}/{ientry}")).unwrap();
+    assert!(if1.immutable);
+
+    f.host.reload("installed-web").unwrap();
+    let ip2 = f.host.web_page("installed-web", "panel").unwrap();
+    let (irev2, _) = ip2.path.strip_prefix("installed-web/").unwrap().split_once('/').unwrap();
+    assert_ne!(irev1, irev2, "reloading an installed plugin must advance its web revision");
+    assert!(f.host.web_file("installed-web", &format!("{irev1}/{ientry}")).is_err());
+    let if2 = f.host.web_file("installed-web", &format!("{irev2}/{ientry}")).unwrap();
+    assert!(if2.immutable);
 }
 
 #[test]
@@ -6411,13 +6517,11 @@ fn web_ptys_require_a_current_exact_program_grant_and_project() {
 #[test]
 fn web_ptys_keep_the_approved_file_and_require_api_1_3() {
     use ide_host::plugins::web::WebPtyCommand;
-    use std::os::unix::fs::PermissionsExt;
     let f = fixture(Limits::default());
     let bin = f.plugins_dir.parent().unwrap().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let executable = bin.join("git");
-    std::fs::write(&executable, "#!/bin/sh\nexit 0\n").unwrap();
-    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::write_executable_script(&executable, "#!/bin/sh\nexit 0\n");
     let path = bin.clone();
     f.host.set_program_path(Arc::new(move || Some(path.clone().into_os_string())));
     f.install(&sample("web-pty"));
@@ -6652,8 +6756,8 @@ fn marker_providers_preserve_names_and_package_paths() {
         version: 1,
         text: "marker-icons\nordinary\ncustom\nlegacy".into(),
     };
-    assert!(eventually(|| f.host.provide_line_markers(&doc).len() == 4));
-    let markers = f.host.provide_line_markers(&doc);
+    assert!(eventually(|| f.host.provide_line_markers(&doc).0.len() == 4));
+    let markers = f.host.provide_line_markers(&doc).0;
     assert_eq!(
         markers.iter().map(|(_, m)| m.icon.as_deref().unwrap()).collect::<Vec<_>>(),
         ["run", "database", "icons/very-long-resource-marker-icon.svg", "overriding"]
@@ -7181,6 +7285,36 @@ fn http_setting_of<'a>(info: &'a PluginInfo, setting: &str) -> Option<&'a Plugin
     info.net_settings.iter().find(|s| s.setting == setting && s.http)
 }
 
+/// Listing a plugin with `net:setting:` grants while a grant change refreshes the
+/// pins must not deadlock: the listing reads the ledger after the plugin's state,
+/// the refresh holds the ledger and then reads each plugin's state.
+#[test]
+fn listing_plugins_while_grants_change_does_not_deadlock() {
+    let f = std::sync::Arc::new(fixture(Limits::default()));
+    f.install(&sample("net-setting"));
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let lister = {
+        let f = f.clone();
+        std::thread::spawn(move || {
+            for _ in 0..2000 {
+                f.host.list(None);
+            }
+            done_tx.send(()).unwrap();
+        })
+    };
+    let changer = {
+        let f = f.clone();
+        std::thread::spawn(move || {
+            for i in 0..2000 {
+                f.host.set_capability("netsetting", "net:setting:server", i % 2 == 0).unwrap();
+            }
+        })
+    };
+    done_rx.recv_timeout(Duration::from_secs(60)).expect("plugin listing deadlocked");
+    changer.join().unwrap();
+    lister.join().unwrap();
+}
+
 /// `net:setting:` grants: the host is approved in Settings, materializes while
 /// the setting holds it, replaces and clears with it, and never asks at
 /// request time — a pending host stays denied without a dialog (#3809).
@@ -7517,7 +7651,12 @@ fn api14_command_requests_preserve_window_result_and_reject_cycles() {
     let f = Arc::new(fixture(Limits::default()));
     f.install(&sample("api14"));
     assert!(f.run("api14", "execute", Some("plugin.api14.execute")).unwrap_err().contains("recursive"));
-    for answer in [CommandAnswer::Value(Some("result".into())), CommandAnswer::Value(None), CommandAnswer::NotFound] {
+    for answer in [
+        CommandAnswer::Value(Some("result".into())),
+        CommandAnswer::Value(None),
+        CommandAnswer::NotFound,
+        CommandAnswer::Failed("action failed".into()),
+    ] {
         f.take_events();
         let runner = f.clone();
         let worker = std::thread::spawn(move || runner.run("api14", "execute", Some("test.action")));
@@ -7540,7 +7679,7 @@ fn api14_command_requests_preserve_window_result_and_reject_cycles() {
         match answer {
             CommandAnswer::Value(value) => assert_eq!(result.unwrap(), value),
             CommandAnswer::NotFound => assert!(result.unwrap_err().contains("test.action")),
-            _ => unreachable!(),
+            CommandAnswer::Failed(message) => assert!(result.unwrap_err().contains(&message)),
         }
     }
 }
@@ -7704,7 +7843,6 @@ fn api14_oauth_wait_excludes_the_call_budget_and_closes_after_redirect() {
 #[cfg(unix)]
 #[test]
 fn api14_executable_choices_are_pinned_per_project_and_reset_revalidates() {
-    use std::os::unix::fs::PermissionsExt;
     let f = fixture(Limits::default());
     let package = f._tmp.path().join("api14-process");
     copy_dir(&sample("api14"), &package);
@@ -7715,8 +7853,7 @@ fn api14_executable_choices_are_pinned_per_project_and_reset_revalidates() {
     f.install(&package);
     let executable = |name: &str| {
         let path = f._tmp.path().join(format!("{name}-bin"));
-        std::fs::write(&path, format!("#!/bin/sh\nprintf '{name}'\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::write_executable_script(&path, format!("#!/bin/sh\nprintf '{name}'\n"));
         path.canonicalize().unwrap()
     };
     let global = executable("global");
@@ -7758,13 +7895,11 @@ fn api14_executable_choices_are_pinned_per_project_and_reset_revalidates() {
 
 #[cfg(unix)]
 fn execution_fixture() -> Arc<Fixture> {
-    use std::os::unix::fs::PermissionsExt;
     let f = Arc::new(fixture(Limits { idle_timeout: Some(Duration::from_millis(50)), ..Limits::default() }));
     f.install(&sample("execution"));
     std::fs::write(f.project.join("execution.marker"), "").unwrap();
     let executable = f._tmp.path().join("execution-bin");
-    std::fs::write(&executable, "#!/bin/sh\nprintf '%s\n' \"$@\"\n").unwrap();
-    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::write_executable_script(&executable, "#!/bin/sh\nprintf '%s\n' \"$@\"\n");
     f.host.choose_program("execution", "process:execution-tool", Some(&f.project), Some(&executable)).unwrap();
     f
 }
@@ -8362,7 +8497,6 @@ fn project_write_cannot_replace_the_git_file_of_a_linked_worktree() {
 #[cfg(unix)]
 #[test]
 fn process_timeout_returns_guest_error_without_disabling_plugin() {
-    use std::os::unix::fs::PermissionsExt;
     let f = fixture(Limits {
         timeout: Duration::from_millis(120),
         max_failures: 3,
@@ -8378,8 +8512,7 @@ fn process_timeout_returns_guest_error_without_disabling_plugin() {
     f.install(&package);
 
     let slow = f._tmp.path().join("slow-tool");
-    std::fs::write(&slow, "#!/bin/sh\nsleep 5\n").unwrap();
-    std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::write_executable_script(&slow, "#!/bin/sh\nsleep 5\n");
     let slow = slow.canonicalize().unwrap();
     f.host.choose_program("api14", "process:api14-tool", Some(&f.project), Some(&slow)).unwrap();
 
@@ -8397,7 +8530,6 @@ fn process_timeout_returns_guest_error_without_disabling_plugin() {
 #[cfg(unix)]
 #[test]
 fn process_stdout_accepts_large_payloads_and_reports_overflow_explicitly() {
-    use std::os::unix::fs::PermissionsExt;
     let f = fixture(Limits { timeout: Duration::from_secs(10), ..Limits::default() });
     let package = f._tmp.path().join("api14-large-proc");
     copy_dir(&sample("api14"), &package);
@@ -8409,16 +8541,20 @@ fn process_stdout_accepts_large_payloads_and_reports_overflow_explicitly() {
 
     let medium_bytes = 5 * 1024 * 1024;
     let medium = f._tmp.path().join("medium-tool");
-    std::fs::write(&medium, "#!/bin/sh\ndd if=/dev/zero bs=1048576 count=5 2>/dev/null | tr '\\0' 'x'\n").unwrap();
-    std::fs::set_permissions(&medium, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::write_executable_script(
+        &medium,
+        "#!/bin/sh\ndd if=/dev/zero bs=1048576 count=5 2>/dev/null | tr '\\0' 'x'\n",
+    );
     let medium = medium.canonicalize().unwrap();
     f.host.choose_program("api14", "process:api14-tool", Some(&f.project), Some(&medium)).unwrap();
     let out = f.run("api14", "process-run", None).unwrap().unwrap();
     assert_eq!(out.len(), medium_bytes);
 
     let huge = f._tmp.path().join("huge-tool");
-    std::fs::write(&huge, "#!/bin/sh\ndd if=/dev/zero bs=1048576 count=17 2>/dev/null | tr '\\0' 'x'\n").unwrap();
-    std::fs::set_permissions(&huge, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::write_executable_script(
+        &huge,
+        "#!/bin/sh\ndd if=/dev/zero bs=1048576 count=17 2>/dev/null | tr '\\0' 'x'\n",
+    );
     let huge = huge.canonicalize().unwrap();
     f.host.choose_program("api14", "process:api14-tool", Some(&f.project), Some(&huge)).unwrap();
     let err = f.run("api14", "process-run", None).unwrap_err();
@@ -8863,4 +8999,158 @@ web = "clone/index.html"
     .unwrap();
     let err = f.host.install_from_dir(&old, &Consent::all()).unwrap_err();
     assert!(err.message.contains("new in plugin API 1.21"), "{}", err.message);
+}
+
+#[test]
+fn theme_background_image_resolves_inside_the_package() {
+    let f = fixture(Limits::default());
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("t/img")).unwrap();
+    std::fs::write(
+        dir.path().join("plugin.toml"),
+        "id = \"glassy\"\nname = \"G\"\nversion = \"1.0.0\"\nengines.openidea = \"^1.0\"\n\
+         [[contributes.themes]]\npath = \"t/g.json\"\n",
+    )
+    .unwrap();
+    let theme = |image: &str| {
+        format!(
+            r#"{{"id":"g","name":"G","kind":"dark","tokens":{{}},"backgroundImage":{{"path":"{image}","opacity":40}}}}"#
+        )
+    };
+    std::fs::write(dir.path().join("t/img/bg.png"), b"\x89PNG dummy").unwrap();
+    // Relative to the package, not to the theme file.
+    std::fs::write(dir.path().join("t/g.json"), theme("t/img/bg.png")).unwrap();
+    f.install(dir.path());
+    let item = f.host.ui_items("themes").into_iter().find(|i| i.plugin_id == "glassy").unwrap();
+    let image = &item.decl["backgroundImage"];
+    let path = std::path::PathBuf::from(image["path"].as_str().unwrap());
+    assert!(path.is_absolute() && path.ends_with("t/img/bg.png"), "{path:?}");
+    assert!(path.starts_with(f.plugins_dir.canonicalize().unwrap()), "{path:?}");
+    assert_eq!(image["opacity"], 40);
+
+    for (image, why) in [("../outside.png", "outside"), ("t/img/missing.png", "no such file"), ("t/g.json", "image")] {
+        std::fs::write(dir.path().join("t/g.json"), theme(image)).unwrap();
+        let err = f.host.install_from_dir(dir.path(), &Consent::all()).unwrap_err().message;
+        assert!(err.contains(why), "{image}: {err}");
+    }
+}
+
+/// `misbehave` as `id`, a `line-markers` provider for `text`; with `spin`, also its `spin`
+/// command, which keeps its instance busy until cancelled.
+fn install_marker_provider(f: &Fixture, tmp: &Path, id: &str, spin: bool) {
+    let pkg = tmp.join(id);
+    copy_dir(&misbehave_pkg(), &pkg);
+    let command = if spin { "[[contributes.commands]]\nid = \"spin\"\ntitle = \"spin\"\n" } else { "" };
+    std::fs::write(
+        pkg.join("plugin.toml"),
+        format!(
+            "id = \"{id}\"\nname = \"{id}\"\nversion = \"0.0.1\"\nengines.openidea = \"^1.0\"\n\
+             wasm = \"dist/plugin.wasm\"\nactivation = [\"on-language:text\"]\n{command}\
+             [[contributes.providers]]\nkinds = [\"line-markers\"]\nlanguages = [\"text\"]\n"
+        ),
+    )
+    .unwrap();
+    f.install(&pkg);
+}
+
+fn markers_doc(f: &Fixture) -> ide_plugin::ProviderDocument {
+    ide_plugin::ProviderDocument {
+        path: f.project.join("markers.txt"),
+        language: "text".into(),
+        version: 1,
+        text: "marker-icons\nordinary\ncustom\nlegacy".into(),
+    }
+}
+
+/// A call dropped by the edit-path budget is reported by plugin, not answered as "no markers";
+/// a disabled plugin is not asked, so it is not reported.
+#[test]
+fn line_markers_report_the_plugins_too_late_to_answer() {
+    let f = fixture(Limits { edit_soft: Duration::ZERO, ..Limits::default() });
+    let tmp = tempfile::tempdir().unwrap();
+    install_marker_provider(&f, tmp.path(), "late-a", false);
+    install_marker_provider(&f, tmp.path(), "late-b", false);
+    let (markers, mut late) = f.host.provide_line_markers(&markers_doc(&f));
+    late.sort();
+    assert!(markers.is_empty());
+    assert_eq!(late, ["late-a", "late-b"]);
+    f.host.set_enabled("late-a", false).unwrap();
+    assert_eq!(f.host.provide_line_markers(&markers_doc(&f)), (Vec::new(), vec!["late-b".to_owned()]));
+}
+
+/// A call queued behind a busy instance past the budget is reported as late; the plugins that
+/// answered in time keep their markers.
+#[test]
+fn line_markers_too_late_from_one_provider_keep_the_others() {
+    // A budget no runner misses, so only the call queued behind `spin` is late.
+    let f = fixture(Limits {
+        edit_soft: Duration::from_secs(1),
+        edit_hard: Duration::from_secs(30),
+        timeout: Duration::from_secs(60),
+        fuel: u64::MAX,
+        ..Limits::default()
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    install_marker_provider(&f, tmp.path(), "busy", true);
+    install_marker_provider(&f, tmp.path(), "on-time", false);
+    let doc = markers_doc(&f);
+    assert!(eventually(|| f.host.provide_line_markers(&doc).0.len() == 8));
+    std::thread::scope(|scope| {
+        scope.spawn(|| f.run("busy", "spin", None));
+        // Answered in time until `spin` runs; late from then on.
+        let mut answer = (Vec::new(), Vec::new());
+        let late_seen = eventually(|| {
+            answer = f.host.provide_line_markers(&doc);
+            !answer.1.is_empty()
+        });
+        f.host.cancel("busy");
+        assert!(late_seen, "never late: {answer:?}");
+        let (markers, late) = answer;
+        assert_eq!(late, ["busy"]);
+        assert_eq!(markers.len(), 4);
+        assert!(markers.iter().all(|(id, _)| id == "on-time"));
+    });
+}
+
+/// A disabled plugin's languages don't make a save ask for line markers again.
+#[test]
+fn line_marker_languages_leave_out_disabled_plugins() {
+    let f = fixture(Limits::default());
+    f.install(&official("mybatis"));
+    assert_eq!(f.host.line_marker_languages_with("xml").len(), 3);
+    f.host.set_enabled("openidea.mybatis", false).unwrap();
+    assert!(f.host.line_marker_languages_with("xml").is_empty());
+}
+
+/// Another plugin's languages don't count: only one plugin declaring both links two files.
+#[test]
+fn line_marker_languages_come_from_the_plugins_covering_the_saved_language() {
+    let f = fixture(Limits::default());
+    let tmp = tempfile::tempdir().unwrap();
+    let install = |id: &str, languages: &str| {
+        let pkg = tmp.path().join(id);
+        copy_dir(&misbehave_pkg(), &pkg);
+        std::fs::write(
+            pkg.join("plugin.toml"),
+            format!(
+                "id = \"{id}\"\nname = \"{id}\"\nversion = \"0.0.1\"\nengines.openidea = \"^1.0\"\n\
+                 wasm = \"dist/plugin.wasm\"\nactivation = [\"on-language:text\"]\n\
+                 [[contributes.providers]]\nkinds = [\"line-markers\"]\nlanguages = {languages}\n"
+            ),
+        )
+        .unwrap();
+        f.install(&pkg);
+    };
+    install("text-markers", r#"["text"]"#);
+    install("md-markers", r#"["markdown"]"#);
+    // Another plugin's languages don't come along.
+    assert_eq!(f.host.line_marker_languages_with("text"), ["text"]);
+    assert_eq!(f.host.line_marker_languages_with("markdown"), ["markdown"]);
+    assert!(f.host.line_marker_languages_with("java").is_empty());
+    install("any-markers", r#"["*"]"#);
+    // `any-markers` covers every language, so every save reaches its editors.
+    let mut languages = f.host.line_marker_languages_with("text");
+    languages.sort();
+    assert_eq!(languages, ["*", "text"]);
+    assert_eq!(f.host.line_marker_languages_with("java"), ["*"]);
 }

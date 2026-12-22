@@ -6,6 +6,9 @@
 mod contexts;
 mod detached;
 mod plugintools;
+mod windowing;
+
+pub use windowing::{Side, is_linked_worktree};
 
 use crate::backend::{Backend, BackendEvent};
 use crate::breakpoints::Breakpoints;
@@ -31,6 +34,7 @@ use crate::welcome::{Welcome, WelcomeEvent};
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel, v_resizable};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -50,6 +54,16 @@ actions!(
         ReopenClosedTab,
         NextTab,
         PrevTab,
+        GoToTab1,
+        GoToTab2,
+        GoToTab3,
+        GoToTab4,
+        GoToTab5,
+        GoToTab6,
+        GoToTab7,
+        GoToTab8,
+        GoToTab9,
+        GoToLastTab,
         OpenFolder,
         Quit,
         NewWindow,
@@ -78,6 +92,7 @@ pub struct Services {
     pub debugger: Entity<Debugger>,
     pub recovery: Recovery,
     pub requirements: Entity<crate::requirements::Requirements>,
+    pub load_changes: Entity<crate::loadchanges::LoadChanges>,
 }
 
 type QuitHook = Rc<dyn Fn(&mut App)>;
@@ -125,6 +140,7 @@ pub enum ToolId {
     Hierarchy,
     Todo,
     Gradle,
+    Maven,
     Inspection,
     Coverage,
     Database,
@@ -144,12 +160,16 @@ pub enum ToolId {
     Logcat,
     LspConsole,
     FlutterProperties,
+    Endpoints,
+    UnitTests,
+    /// The ports open on a remote project's machine.
+    Ports,
     Plugin(&'static crate::plugins::view::PluginTool),
 }
 
 impl ToolId {
     /// In stripe order: the upper group, then the bottom tools as the web orders them.
-    pub const ALL: [ToolId; 33] = [
+    pub const ALL: [ToolId; 37] = [
         ToolId::Project,
         ToolId::Commit,
         ToolId::Structure,
@@ -162,6 +182,7 @@ impl ToolId {
         ToolId::Problems,
         ToolId::Todo,
         ToolId::Inspection,
+        ToolId::UnitTests,
         ToolId::Services,
         ToolId::PythonPackages,
         ToolId::PythonConsole,
@@ -173,6 +194,7 @@ impl ToolId {
         ToolId::FlutterProperties,
         ToolId::Hierarchy,
         ToolId::Gradle,
+        ToolId::Maven,
         ToolId::Coverage,
         ToolId::Database,
         ToolId::RemoteHost,
@@ -180,9 +202,11 @@ impl ToolId {
         ToolId::Agent,
         ToolId::Cargo,
         ToolId::NpmScripts,
+        ToolId::Endpoints,
         ToolId::Plots,
         ToolId::Actions,
         ToolId::PullRequests,
+        ToolId::Ports,
     ];
 
     pub fn label(self) -> &'static str {
@@ -208,8 +232,10 @@ impl ToolId {
             ToolId::Debug => "Debug",
             ToolId::Build => "Build",
             ToolId::Gradle => "Gradle",
+            ToolId::Maven => "Maven",
             ToolId::Inspection => "Inspection Results",
             ToolId::Coverage => "Coverage",
+            ToolId::UnitTests => "Unit Tests",
             ToolId::Database => "Database",
             ToolId::RemoteHost => "Remote Host",
             ToolId::Services => "Services",
@@ -217,9 +243,11 @@ impl ToolId {
             ToolId::Agent => "Agent",
             ToolId::Cargo => "Cargo",
             ToolId::NpmScripts => "npm Scripts",
+            ToolId::Endpoints => "Endpoints",
             ToolId::Logcat => "Logcat",
             ToolId::LspConsole => "LSP Console",
             ToolId::FlutterProperties => "Flutter Property Editor",
+            ToolId::Ports => "Ports",
             ToolId::Plugin(t) => &t.title,
         }
     }
@@ -255,12 +283,14 @@ impl ToolId {
             self,
             ToolId::Hierarchy
                 | ToolId::Gradle
+                | ToolId::Maven
                 | ToolId::Coverage
                 | ToolId::Database
                 | ToolId::RemoteHost
                 | ToolId::Agent
                 | ToolId::Cargo
                 | ToolId::NpmScripts
+                | ToolId::Endpoints
                 | ToolId::FlutterProperties
                 | ToolId::Plots
         )
@@ -290,8 +320,10 @@ impl ToolId {
             ToolId::Debug => "toolwindow-debug",
             ToolId::Build => "toolwindow-build",
             ToolId::Gradle => "toolwindow-gradle",
+            ToolId::Maven => "toolwindow-maven",
             ToolId::Inspection => "toolwindow-inspection",
             ToolId::Coverage => "toolwindow-coverage",
+            ToolId::UnitTests => "toolwindow-unit-tests",
             ToolId::Database => "toolwindow-database",
             ToolId::RemoteHost => "toolwindow-remote-host",
             ToolId::Services => "toolwindow-services",
@@ -299,9 +331,11 @@ impl ToolId {
             ToolId::Agent => "toolwindow-agents",
             ToolId::Cargo => "file-cargo",
             ToolId::NpmScripts => "file-npm",
+            ToolId::Endpoints => "toolwindow-endpoints",
             ToolId::Logcat => "toolwindow-logcat",
             ToolId::LspConsole => "toolwindow-logcat",
             ToolId::FlutterProperties => "file-dart",
+            ToolId::Ports => "toolwindow-remote-host",
             ToolId::Plugin(_) => "plugin",
         }
     }
@@ -335,16 +369,20 @@ impl ToolId {
             | ToolId::PullRequests
             | ToolId::Cargo
             | ToolId::NpmScripts
+            | ToolId::Endpoints
             | ToolId::Database
             | ToolId::RemoteHost
             | ToolId::JupyterVariables
             | ToolId::Agent
             | ToolId::Gradle
+            | ToolId::Maven
             | ToolId::Inspection
             | ToolId::Coverage
+            | ToolId::UnitTests
             | ToolId::FlutterProperties
             | ToolId::Logcat
             | ToolId::LspConsole
+            | ToolId::Ports
             | ToolId::Plugin(_) => None,
         }
     }
@@ -364,10 +402,19 @@ pub struct ProjectState {
     pub trusted: bool,
     /// "Stay restricted" was chosen: the banner stays away, the project stays untrusted.
     pub banner_dismissed: bool,
+    /// The root is a linked Git worktree: the window title names its branch.
+    pub linked_worktree: bool,
 }
 
 pub struct Workspace {
     focus: FocusHandle,
+    /// The focus of each tool window as a whole, to tell which one the keyboard is in.
+    tool_focus: HashMap<ToolId, FocusHandle>,
+    hidden: windowing::Hidden,
+    /// The window title as last set.
+    title: String,
+    /// The quick list on screen.
+    pub(crate) quick_list: Option<crate::quicklists::Popup>,
     pub(crate) backend: Backend,
     intel: Entity<Intel>,
     tool_prompts: Entity<crate::toolprompt::ToolPrompts>,
@@ -377,6 +424,9 @@ pub struct Workspace {
     pub(crate) project: Option<ProjectState>,
     /// The folder being opened or open (canonical), so a second request for it finds this window.
     claim: Option<PathBuf>,
+    /// The connection to the machine the project is on, and the password or passphrase it asks for.
+    remote: Option<Entity<crate::remote::RemoteSession>>,
+    remote_secret: Entity<InputState>,
     loading: bool,
     /// Files asked for while the project was still loading.
     pending: Vec<PathBuf>,
@@ -385,10 +435,13 @@ pub struct Workspace {
     pub(crate) editors: Entity<EditorArea>,
     build: Entity<crate::build::BuildPanel>,
     gradle: Entity<crate::gradle::GradlePanel>,
+    maven: Entity<crate::maven::MavenPanel>,
+    load_changes: Entity<crate::loadchanges::LoadChanges>,
     term: Entity<TermPanel>,
     detached_terminal: Option<AnyWindowHandle>,
     pub(crate) overlay: Entity<Overlay>,
     pub(crate) run_bar: Entity<RunBar>,
+    unity: Entity<crate::unity::UnityBar>,
     /// Widths and heights the user dragged; kept for the session even while a tool window is hidden.
     side_split: Entity<ResizableState>,
     low_split: Entity<ResizableState>,
@@ -399,17 +452,14 @@ pub struct Workspace {
     quick: Entity<QuickOpen>,
     everywhere: Entity<crate::everywhere::Everywhere>,
     find_popup: Entity<FindPopup>,
-    /// The environment of the HTTP client's requests (`None`: no environment).
-    http_env: Option<String>,
-    /// The response tab whose events this window follows.
-    http_subscribed: Option<EntityId>,
-    /// Run Again / Environment asked for by the response tab, handled on the next render with a window.
-    http_pending: Option<crate::httpclient::Source>,
+    pub(crate) http: crate::httpclient::State,
+    /// The callers Find Clients found; they are listed in the next frame, which has a window.
+    pub(crate) clients_pending: Option<crate::endpoints::Clients>,
     /// A notebook the editor area was asked to open; it opens in the next frame, which has a window.
     notebook_pending: Option<PathBuf>,
+    assembly_pending: Option<PathBuf>,
     /// Ids of the script configurations whose start waits for their Node.js version.
     scripts_waiting: HashSet<String>,
-    http_choose_pending: bool,
     /// The pick list of New Scratch File, Run Anything and New from Template.
     pub(crate) chooser: Entity<crate::chooser::Chooser>,
     pub(crate) plugin_prompts: crate::plugins::prompts::Prompts,
@@ -511,14 +561,19 @@ impl Workspace {
     }
 
     pub fn new(start: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let backend = Backend::for_window(cx);
+        Self::with_backend(backend, start, window, cx)
+    }
+
+    fn with_backend(backend: Backend, start: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         crate::theme::attach(window, cx);
         crate::gfx::set_drawables(window);
-        let backend = Backend::for_window(cx);
         let intel = cx.new(|cx| Intel::new(&backend, cx));
         let breakpoints = cx.new(|_| Breakpoints::new(backend.clone()));
         let debugger = cx.new(|cx| Debugger::new(backend.clone(), breakpoints.clone(), intel.clone(), cx));
         let bookmarks = cx.new(|_| crate::bookmarks::Bookmarks::new(backend.dirs.data.clone()));
         crate::settingsync::startup(&backend, cx);
+        let load_changes = cx.new(|_| crate::loadchanges::LoadChanges::default());
         let services = Services {
             backend: backend.clone(),
             intel: intel.clone(),
@@ -527,6 +582,7 @@ impl Workspace {
             debugger: debugger.clone(),
             recovery: Recovery::new(backend.store.clone()),
             requirements: cx.new(|cx| crate::requirements::Requirements::new(backend.clone(), intel.clone(), cx)),
+            load_changes: load_changes.clone(),
         };
         let recovery = services.recovery.clone();
         let weak = cx.entity().downgrade();
@@ -541,8 +597,13 @@ impl Workspace {
         tree.update(cx, |t, _| t.set_runs(&run));
         let term = cx.new(|cx| TermPanel::new(weak.clone(), backend.clone(), cx));
         let build = cx.new(|cx| crate::build::BuildPanel::new(weak.clone(), backend.clone(), cx));
-        let gradle = cx.new(|cx| crate::gradle::GradlePanel::new(weak.clone(), backend.clone(), cx));
+        let logcat = cx.new(|cx| crate::logcat::LogcatPanel::new(window, cx));
+        let gradle =
+            cx.new(|cx| crate::gradle::GradlePanel::new(weak.clone(), backend.clone(), load_changes.clone(), cx));
+        let maven = cx.new(|cx| crate::maven::MavenPanel::new(weak.clone(), backend.clone(), load_changes.clone(), cx));
+        tree.update(cx, |t, _| t.set_maven(maven.clone()));
         let run_bar = cx.new(|cx| RunBar::new(run.clone(), weak.clone(), debugger.clone(), window, cx));
+        let unity = cx.new(|_| crate::unity::UnityBar::new(backend.clone(), weak.clone()));
         let quick = cx.new(|cx| QuickOpen::new(backend.clone(), intel.clone(), window, cx));
         quick.update(cx, |q, _| {
             let editors = editors.clone();
@@ -596,15 +657,21 @@ impl Workspace {
         let search_panel = cx.new(|cx| SearchPanel::new(overlay.clone(), backend.clone(), intel.clone(), window, cx));
         let find_popup = cx.new(|cx| FindPopup::new(overlay.clone(), backend.clone(), intel.clone(), window, cx));
         let chooser = cx.new(|cx| crate::chooser::Chooser::new(window, cx));
-        let database = cx.new(|cx| crate::db::DatabasePanel::new(backend.clone(), cx));
+        let database = cx.new(|cx| crate::db::DatabasePanel::new(backend.clone(), overlay.clone(), cx));
+        let services = cx.new(|cx| crate::services::ServicesPanel::new(backend.clone(), cx));
         let remote_host = cx.new(|cx| crate::deploy::RemoteHostPanel::new(backend.clone(), cx));
         let cargo = cx.new(|cx| crate::cargo::CargoPanel::new(backend.clone(), window, cx));
         let npm_scripts = cx.new(|cx| crate::npmscripts::NpmPanel::new(run.clone(), weak.clone(), cx));
+        let endpoints = cx.new(|cx| crate::endpoints::EndpointsPanel::new(backend.clone(), weak.clone(), window, cx));
+        let unit_tests = cx.new(|cx| crate::unittests::UnitTestsPanel::new(backend.clone(), run.clone(), cx));
         let agent = cx.new(|cx| crate::agent::AgentPanel::new(backend.clone(), overlay.clone(), window, cx));
+        agent.update(cx, |a, cx| a.follow_editors(&editors, cx));
         let askpass = cx.new(|cx| crate::askpass::Askpass::new(backend.clone(), window, cx));
         let panels: Vec<(ToolId, AnyView)> = vec![
             (ToolId::Cargo, cargo.clone().into()),
             (ToolId::NpmScripts, npm_scripts.clone().into()),
+            (ToolId::Endpoints, endpoints.clone().into()),
+            (ToolId::UnitTests, unit_tests.clone().into()),
             (ToolId::Project, tree.clone().into()),
             (ToolId::Structure, cx.new(|cx| crate::structure::StructurePanel::new(editors.clone(), window, cx)).into()),
             (
@@ -692,7 +759,7 @@ impl Workspace {
                 ToolId::FlutterProperties,
                 cx.new(|cx| crate::flutter::properties::Properties::new(editors.clone(), cx)).into(),
             ),
-            (ToolId::Logcat, cx.new(|cx| crate::logcat::LogcatPanel::new(window, cx)).into()),
+            (ToolId::Logcat, logcat.clone().into()),
             (
                 ToolId::LspConsole,
                 cx.new(|cx| crate::lspconsole::LspConsolePanel::new(backend.clone(), &intel, cx)).into(),
@@ -700,33 +767,46 @@ impl Workspace {
             (ToolId::Search, search_panel.clone().into()),
             (ToolId::Database, database.clone().into()),
             (ToolId::RemoteHost, remote_host.clone().into()),
+            (ToolId::Ports, cx.new(crate::remote::PortsPanel::new).into()),
             (ToolId::JupyterVariables, cx.new(|cx| crate::notebook::VariablesPanel::new(backend.clone(), cx)).into()),
             (ToolId::Agent, agent.clone().into()),
-            (ToolId::Services, cx.new(|cx| crate::services::ServicesPanel::new(backend.clone(), cx)).into()),
+            (ToolId::Services, services.clone().into()),
             (ToolId::Terminal, term.clone().into()),
             (ToolId::Build, build.clone().into()),
             (ToolId::Gradle, gradle.clone().into()),
+            (ToolId::Maven, maven.clone().into()),
             (ToolId::Run, run.clone().into()),
             (
                 ToolId::Debug,
                 cx.new(|cx| DebugPanel::new(weak.clone(), debugger.clone(), breakpoints.clone(), window, cx)).into(),
             ),
         ];
+        let interpreters = status_bar.read(cx).interpreters().downgrade();
+        intel.update(cx, |i, _| i.interpreters = Some(interpreters));
         let rubies = status_bar.read(cx).rubies().clone();
         let subscriptions = vec![
             cx.subscribe_in(&agent, window, |this, _, event, window, cx| this.agent_event(event, window, cx)),
+            cx.subscribe_in(&services, window, |this, _, event, window, cx| this.services_event(event, window, cx)),
             cx.subscribe_in(&remote_host, window, |this, _, event: &crate::deploy::RemoteHostEvent, window, cx| {
                 use crate::deploy::RemoteHostEvent as E;
                 match event {
                     E::Configure => this.deployment_configuration(window, cx),
                     E::Load(server) => this.remote_host_load(server.clone(), window, cx),
                     E::Open(server, entry) => this.remote_host_open(server.clone(), entry.clone(), window, cx),
+                    E::Compare(..) | E::Sync(..) | E::Terminal(..) => this.remote_host_action(event, window, cx),
                 }
             }),
             cx.subscribe_in(&database, window, |this, _, event: &crate::db::DatabaseEvent, window, cx| match event {
                 crate::db::DatabaseEvent::OpenConsole(source) => this.open_db_console(source.clone(), window, cx),
-                crate::db::DatabaseEvent::OpenTable(source, schema, table) => {
-                    this.open_db_table(source.clone(), schema.clone(), table.clone(), window, cx)
+                crate::db::DatabaseEvent::OpenTable(source, schema, table, column) => {
+                    this.open_db_table(source.clone(), schema.clone(), table.clone(), window, cx);
+                    let key = crate::db::table_key(&source.id, schema, table);
+                    if let Some(column) = column.clone()
+                        && let Some(view) = this.editors.read(cx).extra(&key)
+                        && let Ok(view) = view.downcast::<crate::db::TableView>()
+                    {
+                        view.update(cx, |v, cx| v.show_column(column, cx));
+                    }
                 }
             }),
             // A change of the project Ruby starts a new IRB on it.
@@ -743,8 +823,8 @@ impl Workspace {
                 }
             }),
             cx.subscribe_in(&tree, window, |this, _, event: &TreeEvent, window, cx| match event {
-                // A V8 CPU profile opens in a Profiler tab, as File › Open Profiler Snapshot does.
-                TreeEvent::Open(path) if path.extension().is_some_and(|e| e == "cpuprofile") => {
+                // A V8 CPU profile or JFR recording opens in a Profiler tab, as File › Open Profiler Snapshot does.
+                TreeEvent::Open(path) if path.extension().is_some_and(|e| e == "cpuprofile" || e == "jfr") => {
                     crate::profiler::open_snapshot(this, path.clone(), cx)
                 }
                 TreeEvent::Open(path) => this.open_file(path.clone(), None, window, cx),
@@ -772,6 +852,18 @@ impl Workspace {
                         this.open_local_history(path.clone(), cx);
                     }
                 }
+                TreeEvent::Git(crate::tree::GitCommand::Compare, paths) => {
+                    let (ws, paths) = (cx.weak_entity(), paths.clone());
+                    window.defer(cx, move |window, cx| {
+                        ws.update(cx, |w, cx| w.compare_with_revision(paths, window, cx)).ok();
+                    });
+                }
+                TreeEvent::Git(crate::tree::GitCommand::Svn(command), paths) => {
+                    let (ws, command, paths) = (cx.weak_entity(), *command, paths.clone());
+                    window.defer(cx, move |window, cx| {
+                        ws.update(cx, |w, cx| w.svn_command(command, paths, window, cx)).ok();
+                    });
+                }
                 TreeEvent::Git(crate::tree::GitCommand::PutLabel, _) => this.put_label(window, cx),
                 TreeEvent::Git(command, paths) => {
                     let (git, paths) = (this.git(cx), paths.clone());
@@ -782,6 +874,8 @@ impl Workspace {
                             crate::tree::GitCommand::Unstage => g.unstage(paths, cx),
                             crate::tree::GitCommand::Rollback => g.confirm_rollback(paths, window, cx),
                             crate::tree::GitCommand::History
+                            | crate::tree::GitCommand::Compare
+                            | crate::tree::GitCommand::Svn(_)
                             | crate::tree::GitCommand::LocalHistory
                             | crate::tree::GitCommand::PutLabel => {}
                         })
@@ -797,6 +891,7 @@ impl Workspace {
                         ws.update(cx, |w, cx| w.compare_directories(left, right, window, cx)).ok();
                     });
                 }
+                TreeEvent::OpenProject(dir) => this.open_project(dir.clone(), None, window, cx),
                 TreeEvent::Terminal(dir) => {
                     this.show_tool(ToolId::Terminal, cx);
                     let dir = dir.clone();
@@ -806,6 +901,7 @@ impl Workspace {
                     let config = this.listed(config, cx);
                     this.when_node_known(config, ToolId::Run, cx, |this, config, cx| this.run_config(config, cx))
                 }
+                TreeEvent::ExternalTool(tool, path) => this.run_external_tool_on(tool, Some(path.clone()), cx),
                 TreeEvent::GoModule(op, path) => this.go_module(*op, path.clone(), window, cx),
                 TreeEvent::Debug(config) => {
                     let config = this.listed(config, cx);
@@ -815,6 +911,10 @@ impl Workspace {
                     this.new_cargo_crate(workspace.clone(), folder.clone(), window, cx)
                 }
                 TreeEvent::SwiftPackage(operation, path) => this.swift_package(*operation, Some(path.clone()), cx),
+                TreeEvent::InstallDependencies(path) => crate::installdeps::start(this, Some(path.clone()), cx),
+                TreeEvent::Dotnet(command, path) => {
+                    crate::dotnetcmds::run(this, *command, Some(path.clone()), window, cx)
+                }
                 TreeEvent::SyncRequirements(path) => crate::reqsync::start(this, Some(path.clone()), window, cx),
                 TreeEvent::XcodeContainer { path, delete_derived_data } => {
                     use crate::run::xcode::Operation;
@@ -847,6 +947,9 @@ impl Workspace {
                     this.show_publish_order(package.clone(), (**plan).clone(), window, cx)
                 }
             }),
+            cx.subscribe_in(&endpoints, window, |this, _, event: &crate::endpoints::EndpointsEvent, window, cx| {
+                this.endpoints_event(event, window, cx)
+            }),
             cx.subscribe(&npm_scripts, |this, _, event: &crate::npmscripts::NpmEvent, cx| match event {
                 crate::npmscripts::NpmEvent::Run(config) => {
                     let run = this.run_bar.read(cx).run().clone();
@@ -862,6 +965,24 @@ impl Workspace {
                 crate::npmscripts::NpmEvent::Open(path, at) => {
                     let (path, at) = (path.clone(), *at);
                     this.intel.update(cx, |i, cx| i.open(path, at, cx));
+                }
+            }),
+            cx.subscribe(&unit_tests, |this, _, event: &crate::unittests::UnitTestsEvent, cx| {
+                use crate::unittests::UnitTestsEvent as Event;
+                match event {
+                    Event::Run(configs) => {
+                        let run = this.run_bar.read(cx).run().clone();
+                        this.show_tool(ToolId::Run, cx);
+                        let configs = configs.clone();
+                        cx.defer(move |cx| run.update(cx, |r, cx| r.start_each(configs, cx)));
+                    }
+                    Event::Debug(config) => this.debug_config((**config).clone(), cx),
+                    Event::Coverage(config) => crate::coverage::run(this, (**config).clone(), cx),
+                    Event::Open(path, at) => {
+                        let (path, at) = (path.clone(), *at);
+                        this.intel.update(cx, |i, cx| i.open(path, at, cx));
+                    }
+                    Event::Tell(text) => this.notify(Level::Info, text.clone(), cx),
                 }
             }),
             cx.subscribe(&gitlab_share, |this, _, event: &crate::gitlab::share::Shared, cx| {
@@ -891,7 +1012,11 @@ impl Workspace {
             ),
             cx.subscribe(&git, |this, _, event: &crate::git::GitEvent, cx| match event {
                 crate::git::GitEvent::Pushed(target) => this.offer_merge_request(target.clone(), cx),
+                crate::git::GitEvent::CommittedClean(paths) => {
+                    this.editors.update(cx, |a, cx| a.close_committed_diffs(paths, cx))
+                }
                 crate::git::GitEvent::RemotesChanged => this.gitlab.update(cx, |g, cx| g.reload(cx)),
+                crate::git::GitEvent::Committed => this.agent_panel().update(cx, |p, cx| p.load_strip(cx)),
                 _ => {}
             }),
             cx.subscribe_in(&gitlab_clone, window, |this, _, event: &crate::gitlab::clone::Cloned, window, cx| {
@@ -929,10 +1054,11 @@ impl Workspace {
                         this.check_npm_install(Some(manifests), cx);
                     }
                     for gone in removed.iter().filter(|g| open.iter().any(|t| t.starts_with(&***g))) {
-                        if back.iter().any(|b| b == &**gone) {
-                            continue;
-                        }
-                        for tab in open.iter().filter(|t| t.starts_with(&**gone) && !back.contains(t) && !t.exists()) {
+                        // A folder that is back (replaced as a whole) may lack files that have a tab.
+                        for tab in open
+                            .iter()
+                            .filter(|t| t.starts_with(&**gone) && !back.contains(t) && !this.backend.exists(t))
+                        {
                             this.editors.update(cx, |a, cx| a.forget_under(tab, window, cx));
                         }
                     }
@@ -963,6 +1089,7 @@ impl Workspace {
                 this.schedule_mcp_report(window, cx);
                 let files = this.files_settings();
                 if window.is_window_active() {
+                    crate::filelinks::front(this.project.as_ref().map(|p| p.root.as_path()), cx);
                     this.sync_mode_menus(cx);
                     if files.sync_on_focus {
                         this.sync_from_disk(cx);
@@ -997,21 +1124,57 @@ impl Workspace {
                 this.branch_changed(git, window, cx);
             }),
             cx.observe(&git, {
-                let mut stamp = (u64::MAX, 0);
+                let mut stamp = None;
                 move |this, git, cx| {
                     let g = git.read(cx);
-                    if stamp != (g.revision, g.changes.len()) {
-                        stamp = (g.revision, g.changes.len());
+                    let now = Some((g.revision, g.changes.len(), g.repo));
+                    let svn = g.svn_roots();
+                    if stamp != now {
+                        stamp = now;
                         let changes = g.changes.clone();
                         this.tree.update(cx, |t, cx| t.set_status(&changes, cx));
                         this.editors.update(cx, |a, cx| a.set_status(&changes, cx));
+                        let changed = crate::coverage::changed_files(git.read(cx));
+                        this.coverage().update(cx, |c, cx| c.set_changes(changed, cx));
                     }
+                    let branches = &git.read(cx).root_branches;
+                    if *branches != this.tree.read(cx).root_branches {
+                        let branches = branches.clone();
+                        this.tree.update(cx, |t, cx| t.set_root_branches(branches, cx));
+                    }
+                    this.tree.update(cx, |t, _| t.set_svn_roots(svn));
                     cx.notify()
                 }
             }),
+            cx.subscribe_in(&logcat, window, |this, _, event: &crate::logcat::FrameClicked, window, cx| {
+                let (own, backend, link) = (cx.entity().downgrade(), this.backend.clone(), event.0.clone());
+                let handle = window.window_handle();
+                cx.defer(move |cx| crate::run::open_link(link, &own, Some(handle), &backend, None, cx));
+            }),
+            cx.subscribe(&load_changes, |this, _, event: &crate::loadchanges::LoadRequested, cx| match event.0 {
+                ide_build::BuildTool::Maven => this.maven.update(cx, |m, cx| m.reload(cx)),
+                ide_build::BuildTool::Gradle => {
+                    let build = event.1.clone();
+                    this.gradle.update(cx, |g, cx| g.reload(build, cx))
+                }
+            }),
             cx.subscribe_in(&intel, window, |this, _, event: &IntelEvent, window, cx| match event {
-                IntelEvent::Open(path, _) if path.is_dir() => this.open_folder(path.clone(), window, cx),
+                IntelEvent::Open(path, _) if this.backend.is_dir(path) => this.open_folder(path.clone(), window, cx),
                 IntelEvent::Open(path, pos) => this.open_file(path.clone(), *pos, window, cx),
+                IntelEvent::Reveal(path, pos) => {
+                    this.editors.update(cx, |area, cx| area.reveal_source(path.clone(), *pos, window, cx))
+                }
+                IntelEvent::OpenReadOnly(path, pos) => {
+                    this.open_file(path.clone(), *pos, window, cx);
+                    this.with_synced_view(
+                        path.clone(),
+                        true,
+                        window,
+                        cx,
+                        |view, _, cx| view.update(cx, |v, cx| v.set_read_only(true, cx)),
+                        |_| {},
+                    );
+                }
                 IntelEvent::Show(tool) => this.show_tool(*tool, cx),
                 IntelEvent::QuickFixes(path, pos) => {
                     this.open_file(path.clone(), Some(*pos), window, cx);
@@ -1064,8 +1227,10 @@ impl Workspace {
                     AreaEvent::Http { path, text, index } => {
                         let source =
                             crate::httpclient::Source { path: path.clone(), text: text.clone(), index: *index };
-                        this.http_pending = Some(source);
+                        this.http.pending = Some(source);
                     }
+                    AreaEvent::Endpoint(endpoint) => this.url_actions((**endpoint).clone(), window, cx),
+                    AreaEvent::Assembly(path) => this.assembly_pending = Some(path.clone()),
                     AreaEvent::Edited { path, base_version, version, changes } => {
                         this.plugin_document_changed(path, *base_version, *version, changes, cx)
                     }
@@ -1099,7 +1264,9 @@ impl Workspace {
                             this.debugger().update(cx, |d, cx| d.flutter_restart(false, true, cx));
                         }
                     }
+                    AreaEvent::IgnoreSaved(path) => this.offer_unstage_ignored(path.clone(), cx),
                     AreaEvent::SwiftPackage(operation, path) => this.swift_package(*operation, Some(path.clone()), cx),
+                    AreaEvent::InstallDependencies(path) => crate::installdeps::start(this, Some(path.clone()), cx),
                     AreaEvent::SyncRequirements(path) => crate::reqsync::start(this, Some(path.clone()), window, cx),
                     AreaEvent::Diff(path) => this.open_diff(path.clone(), cx),
                     AreaEvent::StageHunk(path, start, lines) => {
@@ -1107,7 +1274,14 @@ impl Workspace {
                         let git = this.git(cx);
                         cx.defer(move |cx| git.update(cx, |g, cx| g.stage_lines(path, start, lines, cx)));
                     }
+                    AreaEvent::FileUsages(path) => {
+                        let path = path.clone();
+                        this.tree.update(cx, |t, cx| t.find_usages(path, window, cx));
+                    }
                     AreaEvent::Created(path) => this.git_created(vec![path.clone()], true, window, cx),
+                    AreaEvent::RenameAgentTask(task) => {
+                        this.agent_panel().update(cx, |a, cx| a.rename(task, window, cx));
+                    }
                     AreaEvent::Changed => this.schedule_session_save(cx),
                     AreaEvent::UndoFileMove(_) => {}
                 }
@@ -1127,6 +1301,10 @@ impl Workspace {
         let assistant = Backend::appearance(cx).map(|a| a.presentation_assistant).unwrap_or_default();
         let mut this = Self {
             focus: cx.focus_handle(),
+            tool_focus: ToolId::ALL.into_iter().map(|t| (t, cx.focus_handle())).collect(),
+            hidden: Default::default(),
+            title: String::new(),
+            quick_list: None,
             backend,
             intel,
             tool_prompts,
@@ -1135,6 +1313,8 @@ impl Workspace {
             recovery,
             project: None,
             claim: None,
+            remote: None,
+            remote_secret: cx.new(|cx| InputState::new(window, cx).masked(true)),
             loading: false,
             pending: Vec::new(),
             welcome,
@@ -1142,8 +1322,11 @@ impl Workspace {
             editors,
             overlay,
             run_bar,
+            unity,
             build,
             gradle,
+            maven,
+            load_changes,
             term,
             detached_terminal: None,
             side_split: cx.new(|_| ResizableState::default()),
@@ -1158,12 +1341,11 @@ impl Workspace {
             plugin_prompts: Default::default(),
             plugin_events: Default::default(),
             plugin_debugs: Vec::new(),
-            http_env: None,
-            http_subscribed: None,
-            http_pending: None,
+            http: Default::default(),
+            clients_pending: None,
             notebook_pending: None,
+            assembly_pending: None,
             scripts_waiting: HashSet::new(),
-            http_choose_pending: false,
             search_panel: search_panel.clone(),
             double_shift: Default::default(),
             double_ctrl: Default::default(),
@@ -1245,6 +1427,8 @@ impl Workspace {
             this.plugin_action(action.as_ref(), keystroke.clone(), cx);
             this.present(action.as_ref(), Some(keystroke), cx);
         }));
+        let git = this.git(cx);
+        this._subscriptions.push(cx.observe_in(&git, window, |this, _, window, cx| this.update_title(window, cx)));
         window.focus(&this.focus, cx);
         let weak = cx.entity().downgrade();
         window
@@ -1333,6 +1517,14 @@ impl Workspace {
         &self.build
     }
 
+    pub fn maven(&self) -> &Entity<crate::maven::MavenPanel> {
+        &self.maven
+    }
+
+    pub fn load_changes(&self) -> &Entity<crate::loadchanges::LoadChanges> {
+        &self.load_changes
+    }
+
     pub fn gradle(&self) -> &Entity<crate::gradle::GradlePanel> {
         &self.gradle
     }
@@ -1398,6 +1590,10 @@ impl Workspace {
     /// The side tool window and the bottom one: the split state holds the panel sizes.
     pub fn splits(&self) -> (&Entity<ResizableState>, &Entity<ResizableState>) {
         (&self.side_split, &self.bottom_split)
+    }
+
+    pub fn unity(&self) -> &Entity<crate::unity::UnityBar> {
+        &self.unity
     }
 
     pub fn run_bar(&self) -> &Entity<RunBar> {
@@ -1562,11 +1758,14 @@ impl Workspace {
                     self.mcp_next(window, cx);
                 }
             }
-            R::OpenFile { path, line, column } => {
-                let pos = line
-                    .map(|l| ide_core::Pos { line: l.saturating_sub(1), col: column.unwrap_or(1).saturating_sub(1) });
-                self.open_file(path.0.clone(), pos, window, cx);
-                crate::mcp::respond(&self.backend, id, true, None, cx).detach();
+            R::OpenFile { path, line, column, end_line, end_column, focus, preview } => {
+                let at = |line: u32, col: Option<u32>| ide_core::Pos {
+                    line: line.saturating_sub(1),
+                    col: col.unwrap_or(1).saturating_sub(1),
+                };
+                let start = line.map(|l| at(l, *column));
+                let end = end_line.map(|l| at(l, *end_column));
+                self.mcp_open_file(id, path.0.clone(), start, end, *focus, *preview, window, cx);
             }
             R::RunConfiguration { config } => match serde_json::from_value::<ide_run::RunConfig>(config.clone()) {
                 Ok(mut config) => {
@@ -1644,8 +1843,9 @@ impl Workspace {
                     return;
                 }
                 self.open_tool(ToolId::Run, window, cx);
-                let terminal =
-                    self.backend.call(cx, |host, w| async move { Ok(ops::project::settings_get(&host, &w).terminal) });
+                let terminal = self
+                    .backend
+                    .call(cx, |host, w| async move { Ok(crate::backend::effective_settings(&host, &w).terminal) });
                 cx.spawn(async move |_, cx| {
                     let terminal = terminal.await.unwrap_or_default();
                     let config = crate::mcp::agent_config(&name, &command, cwd, &env, &target, &terminal);
@@ -1657,6 +1857,69 @@ impl Workspace {
             }
         }
         cx.notify();
+    }
+
+    /// Shows a file for `open_file_in_editor`. The focus stays with an agent that has it unless the call says
+    /// otherwise, and an agent's own tab stays in view: the file opens beside it. The answer names the tab's state.
+    #[allow(clippy::too_many_arguments)]
+    fn mcp_open_file(
+        &mut self,
+        id: u32,
+        path: PathBuf,
+        start: Option<Pos>,
+        end: Option<Pos>,
+        focus: Option<bool>,
+        preview: Option<bool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let in_panel = self.agent_panel().read(cx).focus_handle(cx).contains_focused(window, cx);
+        let area = self.editors.read(cx);
+        let in_tab = area.front_extra().is_some_and(|key| crate::agent::tab::tab_task(&key).is_some());
+        let focus = focus.unwrap_or(!in_panel && !in_tab);
+        let asked = end.is_some() || preview.is_some();
+        if crate::notebook::is_notebook(&path) || (focus && !asked) {
+            self.open_file(path, start, window, cx);
+            crate::mcp::respond(&self.backend, id, true, None, cx).detach();
+            return;
+        }
+        let already = area.tabs().iter().any(|t| t.read(cx).path == path);
+        self.editors.update(cx, |area, cx| {
+            area.open_shown(path.clone(), focus, preview == Some(true), !focus && in_tab, window, cx)
+        });
+        let (backend, editors) = (self.backend.clone(), self.editors.downgrade());
+        let (failed, shown) = (backend.clone(), path.clone());
+        self.with_synced_view(
+            path.clone(),
+            focus,
+            window,
+            cx,
+            move |view, _, cx| {
+                let selection = start.map(|start| {
+                    view.update(cx, |v, cx| v.select_range(ide_core::Range { start, end: end.unwrap_or(start) }, cx));
+                    let state = view.read(cx).state.read(cx);
+                    let range = crate::actions::selections(state).first().map_or(0..0, |s| s.range());
+                    let (from, to) = (lsp::pos_at(state.text(), range.start), lsp::pos_at(state.text(), range.end));
+                    serde_json::json!({
+                        "startLine": from.line + 1,
+                        "startColumn": from.col + 1,
+                        "endLine": to.line + 1,
+                        "endColumn": to.col + 1,
+                    })
+                });
+                let in_preview =
+                    editors.read_with(cx, |a, cx| a.preview_path(cx).as_ref() == Some(&path)).unwrap_or_default();
+                let mut state = serde_json::json!({ "alreadyOpen": already, "preview": in_preview });
+                if let Some(selection) = selection {
+                    state["selection"] = selection;
+                }
+                crate::mcp::respond_with(&backend, id, true, None, Some(state.to_string()), cx).detach();
+            },
+            move |cx| {
+                let error = format!("{} was not opened", shown.display());
+                crate::mcp::respond(&failed, id, false, Some(error), cx).detach();
+            },
+        );
     }
 
     /// Tells the MCP server the open editors and the focused one's selection, once edits settle.
@@ -1746,6 +2009,9 @@ impl Workspace {
 
     /// File › New Project: the generator dialog; the created project opens in this window.
     pub fn new_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.elsewhere(cx) {
+            return;
+        }
         let backend = self.backend.clone();
         let dialog = cx.new(|cx| crate::newproject::NewProjectDialog::new(backend, window, cx));
         cx.subscribe_in(&dialog, window, |this, _, event: &crate::newproject::NewProjectEvent, window, cx| {
@@ -1807,6 +2073,38 @@ impl Workspace {
         self.panel(ToolId::Agent).downcast().expect("the agent panel")
     }
 
+    fn services_event(&mut self, event: &crate::services::ServicesEvent, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::services::ServicesEvent as E;
+        match event.clone() {
+            E::Terminal { title, program, args } => {
+                self.show_tool(ToolId::Terminal, cx);
+                self.in_terminal_window(window, cx, move |t, window, cx| {
+                    t.command_tab(title, program, args, window, cx)
+                })
+            }
+            E::Push(image) => {
+                let (panel, source) = (self.services_panel(), image.clone());
+                let prompt = Prompt {
+                    title: "Push Image".into(),
+                    body: "Push as, e.g. registry.example.com/team/app:1.0".into(),
+                    input: Some(image),
+                    choices: vec![
+                        Choice::new("Push", move |name, _, cx| {
+                            let Some(name) = name.map(|n| n.trim().to_owned()).filter(|n| !n.is_empty()) else {
+                                return;
+                            };
+                            panel.update(cx, |p, cx| p.push(source, name, cx))
+                        })
+                        .primary(),
+                        Choice::cancel(),
+                    ],
+                };
+                self.overlay.update(cx, |o, cx| o.ask(prompt, window, cx))
+            }
+            E::Notify(level, text) => self.notify(level, text, cx),
+        }
+    }
+
     pub fn services_panel(&self) -> Entity<crate::services::ServicesPanel> {
         self.panel(ToolId::Services).downcast().expect("the services panel")
     }
@@ -1834,6 +2132,21 @@ impl Workspace {
     }
 
     /// Opens `path` in the notebook editor: a tab of its cells, whose runs the Jupyter Variables tool window follows.
+    pub fn open_assembly(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let (key, backend, weak) = (crate::assembly::tab_key(&path), self.backend.clone(), cx.weak_entity());
+        let prompts = self.tool_prompts.clone();
+        let view = self.editors.update(cx, |a, cx| {
+            let make = |cx: &mut Context<EditorArea>| {
+                cx.new(|cx| crate::assembly::AssemblyView::new(weak, prompts, backend, path, cx)).into()
+            };
+            a.open_extra(&key, title, "file-binary", make, cx)
+        });
+        if let Ok(view) = view.downcast::<crate::assembly::AssemblyView>() {
+            window.focus(&view.focus_handle(cx), cx);
+        }
+    }
+
     pub fn open_notebook(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let key = crate::notebook::tab_key(&path);
         let title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -1875,7 +2188,7 @@ impl Workspace {
 
     /// The deployment settings in force for this window (the project's over the global ones).
     pub fn deployment_settings(&self) -> ide_core::remote_settings::DeploymentSettings {
-        ops::project::settings_get(&self.backend.host, &self.backend.window).deployment
+        self.backend.effective().deployment
     }
 
     /// The credential prompts of `ssh`, `git` and `svn` waiting for an answer.
@@ -1928,11 +2241,13 @@ impl Workspace {
         cx.notify();
     }
 
+    fn ssh_configurations(&self) -> Vec<ide_core::remote_settings::SshConfiguration> {
+        self.backend.host.global_settings.effective().ssh.configs
+    }
+
     /// How the SSH configuration (or FTP server) `key` signs in, and the `user@host` it names.
     fn ssh_login(&self, key: &str) -> (ide_core::remote_settings::SshAuth, String) {
-        ops::project::settings_get_global(&self.backend.host)
-            .ssh
-            .configs
+        self.ssh_configurations()
             .into_iter()
             .find(|c| c.id == key)
             .map(|c| (c.auth, c.label()))
@@ -1990,7 +2305,7 @@ impl Workspace {
                         let set = cx
                             .update(|_, cx| {
                                 backend.call(cx, move |host, w| async move {
-                                    ops::ssh::ssh_set_secret(&host, &w, key, Some(secret), save);
+                                    ops::ssh::ssh_set_secret(&host, &w, key, Some(secret), save).await;
                                     Ok(())
                                 })
                             })
@@ -2066,7 +2381,10 @@ impl Workspace {
     }
 
     /// The server Upload and Sync use, or `None` after saying why there is none.
-    fn deploy_server(&mut self, cx: &mut Context<Self>) -> Option<ide_core::remote_settings::DeploymentServer> {
+    pub(crate) fn deploy_server(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<ide_core::remote_settings::DeploymentServer> {
         let settings = self.deployment_settings();
         if let Some(server) = crate::deploy::default_server(&settings) {
             return Some(server.clone());
@@ -2121,6 +2439,17 @@ impl Workspace {
     pub fn sync_with_deployed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.project.as_ref().map(|p| p.root.clone()) else { return };
         let Some(server) = self.deploy_server(cx) else { return };
+        self.sync_paths(server, root, window, cx)
+    }
+
+    /// Compares `path` of the project with `server` and lists what differs.
+    pub(crate) fn sync_paths(
+        &mut self,
+        server: ide_core::remote_settings::DeploymentServer,
+        root: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let (id, name) = (server.id.clone(), server.name.clone());
         let task = self.with_ssh(
             crate::deploy::secret_key(&server),
@@ -2220,25 +2549,40 @@ impl Workspace {
         cx.subscribe_in(&view, window, |this, view, event: &crate::deploy::ConfigEvent, window, cx| {
             use crate::deploy::ConfigEvent as E;
             let result = match event {
-                E::Add(form) => this.add_deployment_server(form),
+                E::Add(form) => return this.add_deployment_server(form, view, cx),
                 E::Remove(id) => this.change_deployment(|d| {
                     d.servers.retain(|s| &s.id != id);
+                    d.groups.iter_mut().for_each(|g| g.servers.retain(|s| s != id));
                     if &d.default_server == id {
                         d.default_server.clear();
                     }
                 }),
                 E::SetDefault(id) => this.change_deployment(|d| d.default_server = id.clone()),
+                E::AddGroup(name) => this.change_deployment(|d| {
+                    // The default is a server or a group by id: the two kinds never share one.
+                    let taken: Vec<String> =
+                        d.groups.iter().map(|g| &g.id).chain(d.servers.iter().map(|s| &s.id)).cloned().collect();
+                    let id = crate::deploy::new_id(&format!("group-{name}"), &taken);
+                    let group = ide_core::remote_settings::DeploymentGroup { id, name: name.clone(), servers: vec![] };
+                    d.groups.push(group);
+                }),
+                E::RemoveGroup(id) => this.change_deployment(|d| {
+                    d.groups.retain(|g| &g.id != id);
+                    if &d.default_server == id {
+                        d.default_server.clear();
+                    }
+                }),
+                E::Member { group, server, on } => this.change_deployment(|d| {
+                    for g in d.groups.iter_mut().filter(|g| &g.id == group) {
+                        g.servers.retain(|s| s != server);
+                        if *on {
+                            g.servers.push(server.clone());
+                        }
+                    }
+                }),
                 E::Close => return this.close_deploy_dialog(window, cx),
             };
-            if let Err(e) = result {
-                view.update(cx, |v, cx| {
-                    v.error = Some(e.message);
-                    cx.notify();
-                });
-            }
-            let settings = this.deployment_settings();
-            view.update(cx, |v, cx| v.set_servers(&settings, cx));
-            this.remote_host_panel().update(cx, |p, cx| p.set_settings(&settings, cx));
+            this.deployment_changed(view, result, cx);
         })
         .detach();
         self.show_deploy_dialog(view.into(), None, window, cx);
@@ -2268,6 +2612,13 @@ impl Workspace {
             host,
             w,
             scope,
+            "deployment.groups".into(),
+            serde_json::to_string(&deployment.groups).map_err(|e| ide_core::IdeError::internal(e.to_string()))?,
+        )?;
+        ops::project::settings_set(
+            host,
+            w,
+            scope,
             "deployment.defaultServer".into(),
             serde_json::to_string(&deployment.default_server)
                 .map_err(|e| ide_core::IdeError::internal(e.to_string()))?,
@@ -2275,14 +2626,66 @@ impl Workspace {
         Ok(())
     }
 
-    /// Adds the SSH configuration and the SFTP server of the form; the first server becomes the default.
-    fn add_deployment_server(&mut self, form: &crate::deploy::ServerForm) -> ide_core::IdeResult<()> {
-        let mut configs = ops::project::settings_get_global(&self.backend.host).ssh.configs;
+    /// Shows the servers after a change, or why it failed.
+    fn deployment_changed(
+        &mut self,
+        view: &Entity<crate::deploy::ConfigDialog>,
+        result: ide_core::IdeResult<()>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(e) = result {
+            view.update(cx, |v, cx| {
+                v.error = Some(e.message);
+                cx.notify();
+            });
+        }
+        let settings = self.deployment_settings();
+        view.update(cx, |v, cx| v.set_servers(&settings, cx));
+        let ssh = self.ssh_configurations();
+        self.remote_host_panel().update(cx, |p, cx| p.set_settings(&settings, &ssh, cx));
+    }
+
+    /// Adds the server of the form once its password is stored, so that connecting to it finds the password.
+    fn add_deployment_server(
+        &mut self,
+        form: &crate::deploy::ServerForm,
+        view: &Entity<crate::deploy::ConfigDialog>,
+        cx: &mut Context<Self>,
+    ) {
+        let configs = ops::project::settings_get_global(&self.backend.host).ssh.configs;
         let ssh_ids: Vec<String> = configs.iter().map(|c| c.id.clone()).collect();
         let server_ids: Vec<String> = self.deployment_settings().servers.iter().map(|s| s.id.clone()).collect();
         let (ssh, server) = crate::deploy::server_from(form, &ssh_ids, &server_ids);
-        configs.push(ssh.clone());
+        let (id, password, save) = (ssh.id.clone(), form.password.clone(), form.save_password);
+        let stored = (!password.is_empty()).then(|| {
+            self.backend.call(cx, move |host, w| async move {
+                ops::ssh::ssh_set_secret(&host, &w, id, Some(password), save).await;
+                Ok(())
+            })
+        });
+        let view = view.clone();
+        cx.spawn(async move |this, cx| {
+            if let Some(stored) = stored {
+                stored.await.ok();
+            }
+            this.update(cx, |this, cx| {
+                let result = this.store_deployment_server(ssh, server);
+                this.deployment_changed(&view, result, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Stores the SSH configuration and its SFTP server; the first server becomes the default.
+    fn store_deployment_server(
+        &mut self,
+        ssh: ide_core::remote_settings::SshConfiguration,
+        server: ide_core::remote_settings::DeploymentServer,
+    ) -> ide_core::IdeResult<()> {
         let (host, w) = (self.backend.host.clone(), self.backend.window.clone());
+        let mut configs = ops::project::settings_get_global(&host).ssh.configs;
+        configs.push(ssh);
         ops::project::settings_set(
             &host,
             &w,
@@ -2290,11 +2693,8 @@ impl Workspace {
             "ssh.configs".into(),
             serde_json::to_string(&configs).map_err(|e| ide_core::IdeError::internal(e.to_string()))?,
         )?;
-        if !form.password.is_empty() {
-            ops::ssh::ssh_set_secret(&host, &w, ssh.id.clone(), Some(form.password.clone()), form.save_password);
-        }
         self.change_deployment(move |d| {
-            if d.default_server.is_empty() {
+            if d.servers.is_empty() && d.default_server.is_empty() {
                 d.default_server = server.id.clone();
             }
             d.servers.push(server);
@@ -2307,19 +2707,27 @@ impl Workspace {
         let panel = self.remote_host_panel();
         let generation = panel.read(cx).generation();
         if server.is_empty() {
-            panel.update(cx, |p, cx| p.set_settings(&settings, cx));
+            let ssh = self.ssh_configurations();
+            panel.update(cx, |p, cx| p.set_settings(&settings, &ssh, cx));
             return;
         }
-        let Some(found) = settings.servers.iter().find(|s| s.id == server).cloned() else { return };
-        let connection = crate::deploy::connection(&found);
-        let id = found.id.clone();
+        let Some(target) = panel.read(cx).targets.iter().find(|t| t.id() == server).cloned() else { return };
+        let folder = panel.read(cx).folder.clone().unwrap_or_else(|| "~".to_owned());
         let task = self.with_ssh(
-            crate::deploy::secret_key(&found),
+            target.secret_key(),
             move |backend, cx| {
-                let (id, connection) = (id.clone(), connection.clone());
+                let (target, connection, folder) = (target.clone(), target.connection(), folder.clone());
                 backend.call_trusted(cx, move |host, w| async move {
-                    let root = ops::deploy::deploy_server_root(&w, &host, id).await?.root;
-                    let entries = ops::deploy::remote_list(&host, connection, root.clone()).await?;
+                    let root = match target {
+                        crate::deploy::HostTarget::Deployment(server) => {
+                            ops::deploy::deploy_server_root(&w, &host, server.id).await?
+                        }
+                        crate::deploy::HostTarget::Ssh(_) => {
+                            let root = ops::deploy::remote_resolve_root(&host, connection.clone(), folder).await?;
+                            ide_remote::DeploymentRoot { root, mappings: Vec::new() }
+                        }
+                    };
+                    let entries = ops::deploy::remote_list(&host, connection, root.root.clone()).await?;
                     Ok((root, entries))
                 })
             },
@@ -2341,11 +2749,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let settings = self.deployment_settings();
-        let Some(found) = settings.servers.iter().find(|s| s.id == server).cloned() else { return };
-        let connection = crate::deploy::connection(&found);
+        let panel = self.remote_host_panel();
+        let Some(target) = panel.read(cx).targets.iter().find(|t| t.id() == server).cloned() else { return };
+        let connection = target.connection();
         let task = self.with_ssh(
-            crate::deploy::secret_key(&found),
+            target.secret_key(),
             move |backend, cx| {
                 let (connection, path) = (connection.clone(), entry.path.clone());
                 backend.call_trusted(cx, move |host, _| async move {
@@ -2406,7 +2814,7 @@ impl Workspace {
         source: ide_db::DataSource,
         schema: String,
         table: String,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let key = crate::db::table_key(&source.id, &schema, &table);
@@ -2417,7 +2825,7 @@ impl Workspace {
                 &key,
                 SharedString::from(title),
                 "db-table",
-                |cx| cx.new(|cx| crate::db::TableView::new(backend, source, schema, table, cx)).into(),
+                |cx| cx.new(|cx| crate::db::TableView::new(backend, source, schema, table, window, cx)).into(),
                 cx,
             )
         });
@@ -2513,6 +2921,43 @@ impl Workspace {
         crate::dircompare::open_dir_compare(backend, git, cx.weak_entity(), left, right, window, cx)
     }
 
+    /// Runs the entry `command` (a `tree::cmd` id) of the Subversion menu on `paths`.
+    pub fn svn_command(&mut self, command: usize, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::tree::cmd::*;
+        let git = self.git(cx);
+        let Some(first) = paths.first().cloned() else { return };
+        let Some(root) = git.read(cx).svn_root_of(&first) else { return };
+        if command == SVN_PROPERTIES {
+            crate::git::svn::open_properties(git, first, window, cx);
+            return;
+        }
+        // A prompt is asked in the overlay of this workspace, which is being updated now.
+        window.defer(cx, move |window, cx| {
+            git.update(cx, |g, cx| match command {
+                SVN_UPDATE => g.svn_update(paths, cx),
+                SVN_IGNORE => g.ask_svn_ignore(paths, window, cx),
+                SVN_LOCK => g.ask_svn_lock(paths, window, cx),
+                SVN_UNLOCK => g.ask_svn_unlock(paths, window, cx),
+                SVN_LINE => g.ask_svn_line(root, window, cx),
+                SVN_MERGE => g.ask_svn_merge(root, window, cx),
+                SVN_RELOCATE => g.ask_svn_relocate(root, window, cx),
+                SVN_CLEANUP => g.svn_cleanup(root, cx),
+                _ => {}
+            })
+        });
+    }
+
+    /// Compare with Branch or Revision of the files and folders `paths`.
+    pub fn compare_with_revision(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<crate::branchcompare::BranchCompareDialog> {
+        let (backend, git) = (self.backend.clone(), self.git(cx));
+        crate::branchcompare::open_branch_compare(backend, git, cx.weak_entity(), paths, window, cx)
+    }
+
     /// Opens `path` as a tab without showing it, so the diff viewer can edit its document.
     pub fn open_doc_behind(
         &mut self,
@@ -2538,6 +2983,17 @@ impl Workspace {
     pub fn open_local_history(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let (git, weak) = (self.git(cx), cx.weak_entity());
         let tab = cx.new(|cx| crate::difftab::DiffTab::local_history(git, weak, path, cx));
+        self.editors.update(cx, |a, cx| a.open_diff(tab, cx));
+    }
+
+    /// Opens the Local History of the lines selected in the active editor, or of the caret line.
+    pub fn open_local_selection_history(&mut self, cx: &mut Context<Self>) {
+        let Some(view) = self.active_editor(cx) else { return };
+        let (path, (from, to)) = view.read(cx).selected_lines(cx);
+        let text = view.read(cx).text(cx);
+        let (git, weak) = (self.git(cx), cx.weak_entity());
+        let lines = (from as usize, to as usize);
+        let tab = cx.new(|cx| crate::difftab::DiffTab::local_selection_history(git, weak, path, text, lines, cx));
         self.editors.update(cx, |a, cx| a.open_diff(tab, cx));
     }
 
@@ -2623,7 +3079,7 @@ impl Workspace {
         cx.defer(move |cx| run.update(cx, |r, cx| r.start(config, cx)));
     }
 
-    fn debug_config(&mut self, config: ide_run::RunConfig, cx: &mut Context<Self>) {
+    pub(crate) fn debug_config(&mut self, config: ide_run::RunConfig, cx: &mut Context<Self>) {
         let debugger = self.debugger.clone();
         cx.defer(move |cx| debugger.update(cx, |d, cx| d.start_with(Some(config), cx)));
     }
@@ -2930,7 +3386,7 @@ impl Workspace {
         if root.as_ref().is_some_and(|r| dir.starts_with(r)) {
             self.show_tool(ToolId::Project, cx);
             self.tree.update(cx, |t, cx| t.open_folder(&dir, window, cx));
-        } else if dir.join("go.mod").is_file() {
+        } else if self.backend.is_file(&dir.join("go.mod")) {
             self.open_file(dir.join("go.mod"), None, window, cx);
         } else {
             self.notify(Level::Info, format!("{} is outside the project", dir.display()), cx);
@@ -3070,13 +3526,23 @@ impl Workspace {
     pub fn find_in_files(&mut self, replacing: bool, window: &mut Window, cx: &mut Context<Self>) {
         let active = self.active_editor(cx).map(|v| v.read(cx).path.clone());
         let open: Vec<PathBuf> = self.editors.read(cx).tabs().iter().map(|v| v.read(cx).path.clone()).collect();
-        self.find_popup.update(cx, |p, cx| p.show(replacing, active, open, window, cx));
+        let excluded = self.tree.read(cx).excluded_folder(window, cx);
+        self.find_popup.update(cx, |p, cx| {
+            p.show(replacing, active, open, window, cx);
+            if let Some(dir) = excluded {
+                p.panel().clone().update(cx, |panel, cx| panel.search_in(&dir, window, cx));
+            }
+        });
     }
 
     pub fn search_everywhere(&mut self, tab: crate::everywhere::Tab, window: &mut Window, cx: &mut Context<Self>) {
         self.publish_plugin_facts(cx);
         let active = self.active_editor(cx).map(|v| v.read(cx).path.clone());
-        self.everywhere.update(cx, |e, cx| e.show(tab, active, window, cx));
+        let libraries = self.tree.read(cx).library_archives();
+        self.everywhere.update(cx, |e, cx| {
+            e.set_libraries(libraries);
+            e.show(tab, active, window, cx)
+        });
     }
 
     pub fn quick_open(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
@@ -3112,6 +3578,25 @@ impl Workspace {
             E::Counts => cx.notify(),
             E::OpenDiff { path, sides, names } => self.open_texts_diff(path.clone(), sides.clone(), names.clone(), cx),
             E::Recovered { interrupted, resumed } => self.agent_recovered(interrupted.clone(), resumed.clone(), cx),
+            E::PickTurn { panel, task, turns } => {
+                let items = turns.iter().map(|(_, text)| crate::chooser::Item::new(text.as_str())).collect();
+                let (panel, task) = (panel.clone(), task.clone());
+                let at: Vec<usize> = turns.iter().map(|(i, _)| *i).collect();
+                self.chooser.update(cx, |c, cx| {
+                    c.show(
+                        "Go to Turn",
+                        "Message",
+                        items,
+                        false,
+                        move |picked, _, cx| {
+                            let crate::chooser::Picked::Item(i) = picked else { return };
+                            panel.update(cx, |p, cx| p.show_turn(&task, at[i], cx)).ok();
+                        },
+                        window,
+                        cx,
+                    );
+                });
+            }
             E::OpenInEditor { task } => self.open_agent_tab(task.clone(), window, cx),
             E::Removed { task } => {
                 let key = crate::agent::tab::tab_key(task);
@@ -3136,6 +3621,8 @@ impl Workspace {
             let (backend, overlay) = (self.backend.clone(), self.overlay.clone());
             let id = task.clone();
             let panel = cx.new(|cx| crate::agent::AgentPanel::pinned(backend, overlay, id, window, cx));
+            let editors = self.editors.clone();
+            panel.update(cx, |a, cx| a.follow_editors(&editors, cx));
             panel.update(cx, |p, cx| p.attach(window, cx));
             let tab_key = key.clone();
             let subscriptions = vec![
@@ -3300,7 +3787,7 @@ impl Workspace {
 
     fn restore_session(&mut self, root: &Path, window: &mut Window, cx: &mut Context<Self>) {
         // A Cargo project shows the Cargo tool window's button, unless a saved layout lists the buttons shown.
-        if root.join("Cargo.toml").is_file() {
+        if self.backend.is_file(&root.join("Cargo.toml")) {
             self.pinned.insert(ToolId::Cargo);
         }
         let Some(session) = crate::session::load(&self.backend.dirs.data, root) else { return };
@@ -3437,6 +3924,10 @@ impl Workspace {
         Some(match id {
             toolbar::PROJECT => self.project_widget.clone().into_any_element(),
             toolbar::VCS => self.git_bar.clone().into_any_element(),
+            toolbar::RUN if self.unity.read(cx).is_unity() => {
+                let (run, unity) = (self.run_bar.clone(), self.unity.clone());
+                div().flex().flex_row().items_center().gap(px(4.)).child(run).child(unity).into_any_element()
+            }
             toolbar::RUN => self.run_bar.clone().into_any_element(),
             toolbar::BUILD => {
                 let building = self.build.read(cx).is_running();
@@ -3445,7 +3936,6 @@ impl Workspace {
                     .when(building, |b| b.opacity(0.4).cursor_default())
                     .when(!building, |b| {
                         b.on_click(cx.listener(|this, _, _, cx| {
-                            this.show_tool(ToolId::Build, cx);
                             let cmake = this.selected_cmake_build(cx);
                             this.build().update(cx, |b, cx| b.start(ide_build::compile::BuildKind::Build, cmake, cx));
                         }))
@@ -3496,7 +3986,7 @@ impl Workspace {
     /// Asks whether rust-analyzer's diagnostics come from `cargo check` or `cargo clippy`, with which extra
     /// arguments, and whether the check runs on save.
     pub fn choose_rust_linter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let rust = ops::project::settings_get(&self.backend.host, &self.backend.window).languages.rust;
+        let rust = self.backend.effective().languages.rust;
         let clippy = rust.check_command == "clippy";
         let set = |values: Vec<(&'static str, serde_json::Value)>, backend: Backend| {
             move |args: Option<String>, _: &mut Window, cx: &mut App| {
@@ -3593,12 +4083,14 @@ impl Workspace {
                 cx.defer(move |cx| later.update(cx, |p, cx| p.select_first(cx)));
                 panel.read(cx).focus_handle(cx)
             }
+            ToolId::UnitTests => self.unit_tests().read(cx).focus_handle().clone(),
             ToolId::LspConsole => self.lsp_console().read(cx).focus_handle().clone(),
+            ToolId::Endpoints => self.endpoints().read(cx).focus_handle(cx),
             ToolId::Plugin(t) => match self.plugin_panels.get(&t.key) {
                 Some(panel) => panel.read(cx).focus_handle(cx),
                 None => self.focus.clone(),
             },
-            _ => self.focus.clone(),
+            _ => self.tool_focus[&tool].clone(),
         };
         window.focus(&focus, cx);
     }
@@ -3703,6 +4195,7 @@ impl Workspace {
     /// Applies the re-read settings; while an appearance write runs, again once it has ended.
     fn apply_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(all) = Backend::settings(cx) else { return };
+        crate::filelinks::apply(cx);
         if crate::locale::set(&all.appearance.locale) {
             cx.set_menus(crate::menus::menus());
         }
@@ -3744,7 +4237,9 @@ impl Workspace {
                 crate::settingsync::changed(&self.backend, cx);
                 cx.refresh_windows();
                 crate::settings::keymap::sync(cx);
+                self.backend.apply_recent_limit();
                 self.apply_settings(window, cx);
+                self.update_project_name(window, cx);
             }
             BackendEvent::Ide(IdeEvent::Askpass { id, prompt, kind, remember }) => {
                 let prompt =
@@ -3758,14 +4253,33 @@ impl Workspace {
                 if let Some(p) = self.project.as_mut().filter(|p| p.root == **root) {
                     p.trusted = *trusted;
                     crate::mcp::set_ready(&self.backend, *trusted, cx).detach();
+                    self.unity.update(cx, |u, cx| u.trust_changed(*trusted, cx));
                     if *trusted {
                         self.agent_panel().update(cx, |a, cx| a.project_trusted(cx));
                     }
                     cx.notify();
                 }
             }
+            BackendEvent::Ide(IdeEvent::UnityEditor { state }) => {
+                self.unity.update(cx, |u, cx| u.set_state(*state, cx));
+            }
+            BackendEvent::Ide(IdeEvent::UnityPipeline { state }) => {
+                self.unity.update(cx, |u, cx| u.set_pipeline(*state, cx));
+            }
             BackendEvent::Ide(IdeEvent::McpRequest { id, request }) => {
                 self.mcp_request(*id, request.clone(), window, cx)
+            }
+            BackendEvent::Ide(IdeEvent::VcsLogFilterChanged { root, branches, paths }) => {
+                if self.project.as_ref().is_some_and(|p| p.root == **root) {
+                    let mut filter = self.git(cx).read(cx).filter.clone();
+                    if let Some(branches) = branches {
+                        filter.set_branches(branches.clone());
+                    }
+                    if let Some(paths) = paths {
+                        filter.set_paths(paths.iter().map(|p| p.to_string_lossy().into_owned()).collect());
+                    }
+                    self.git(cx).update(cx, |g, cx| g.set_filter(filter, cx));
+                }
             }
             BackendEvent::Ide(IdeEvent::McpRequestClosed { id }) => {
                 self.mcp_queue.retain(|(i, _)| i != id);
@@ -3895,8 +4409,8 @@ impl Workspace {
     /// chain and nothing is lost; a second quit while a prompt is up does nothing.
     pub fn quit(cx: &mut App) {
         let windows = Workspace::live(cx);
-        let asking = crate::remote::asking(cx)
-            || windows.iter().any(|(_, ws)| ws.read_with(cx, |w, cx| w.overlay.read(cx).is_open()).unwrap_or(false));
+        let asking =
+            windows.iter().any(|(_, ws)| ws.read_with(cx, |w, cx| w.overlay.read(cx).is_open()).unwrap_or(false));
         let state = cx.default_global::<Windows>();
         if state.closing || (state.quitting && asking) {
             return;
@@ -3921,8 +4435,7 @@ impl Workspace {
                 .ok();
             return;
         }
-        // Remote windows keep their drafts outside the editor areas.
-        crate::remote::confirm_quit(Workspace::finish_quit, cx);
+        Workspace::finish_quit(cx);
     }
 
     fn finish_quit(cx: &mut App) {
@@ -3992,6 +4505,147 @@ impl Workspace {
         Workspace::live(cx).into_iter().find(|(_, ws)| {
             Some(ws.entity_id()) != except && ws.read_with(cx, |w, _| w.claim.as_ref() == Some(&root)).unwrap_or(false)
         })
+    }
+
+    /// Brings the window that has the remote project `location` open to the front.
+    pub fn show_remote(location: &str, cx: &mut App) -> bool {
+        let claim = Path::new(location);
+        let found = Workspace::live(cx)
+            .into_iter()
+            .find(|(_, ws)| ws.read_with(cx, |w, _| w.claim.as_deref() == Some(claim)).unwrap_or(false));
+        let Some((handle, ws)) = found else { return false };
+        Workspace::show(handle, &ws, None, cx);
+        true
+    }
+
+    /// Opens a window for a remote project the connect dialog has connected to.
+    pub fn open_remote(opened: crate::remote::Opened, cx: &mut App) -> Option<WeakEntity<Workspace>> {
+        let windows = cx.default_global::<Windows>();
+        let step = px(28. * (windows.opened % 8) as f32);
+        windows.opened += 1;
+        let root = PathBuf::from(&opened.connected.root);
+        let bounds = match crate::session::window_of(&opened.backend.dirs.data, &root) {
+            Some([x, y, w, h]) => Bounds::new(point(px(x), px(y)), size(px(w), px(h))),
+            None => Bounds::new(point(px(60.) + step, px(60.) + step), size(px(1200.), px(800.))),
+        };
+        gpui_kit::open_window(crate::titlebar::window_options(bounds), cx, |window, cx| {
+            cx.new(|cx| {
+                let mut this = Workspace::with_backend(opened.backend.clone(), None, window, cx);
+                let session = cx.new(|cx| crate::remote::RemoteSession::new(opened, cx));
+                this.attach_remote(session, window, cx);
+                let workspace = cx.entity();
+                window.defer(cx, move |window, cx| {
+                    workspace.update(cx, |w, cx| w.load_project(root, None, window, cx));
+                });
+                this
+            })
+        })
+        .ok()?;
+        Workspace::last_opened(cx)
+    }
+
+    /// The connection of a remote window.
+    pub fn remote(&self) -> Option<&Entity<crate::remote::RemoteSession>> {
+        self.remote.as_ref()
+    }
+
+    fn attach_remote(
+        &mut self,
+        session: Entity<crate::remote::RemoteSession>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.claim = Some(PathBuf::from(&session.read(cx).location));
+        self._subscriptions.push(cx.observe_in(&session, window, |this, session, _, cx| {
+            if !session.read(cx).is_connected() {
+                this.editors.update(cx, |a, cx| a.set_offline(cx));
+            }
+            this.status_bar.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        }));
+        self._subscriptions.push(cx.subscribe_in(&session, window, |this, _, event, window, cx| match event {
+            crate::remote::SessionEvent::Reconnected { restarted } => this.reconnected(*restarted, window, cx),
+        }));
+        if let Ok(ports) = self.panel(ToolId::Ports).downcast::<crate::remote::PortsPanel>() {
+            ports.update(cx, |p, cx| p.set_session(session.clone(), cx));
+        }
+        self.status_bar.update(cx, |b, cx| b.set_remote(session.clone(), cx));
+        self.pinned.insert(ToolId::Ports);
+        self.remote = Some(session);
+    }
+
+    /// The remote project's machine is back: everything the window shows of it is brought up to date.
+    fn reconnected(&mut self, restarted: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.editors.update(cx, |a, cx| a.reconnected(restarted, window, cx));
+        self.term.update(cx, |t, cx| t.reconnected(restarted, cx));
+        self.run_bar.read(cx).run().clone().update(cx, |r, cx| r.reconnected(restarted, cx));
+        self.tree.update(cx, |t, cx| t.reload(window, cx));
+        self.git_bar.read(cx).git().clone().update(cx, |g, cx| g.refresh(cx));
+        self.backend.call(cx, |host, w| async move { ops::lsp::lsp_resend_diagnostics(&host, &w) }).detach();
+    }
+
+    /// New projects are made on this machine: a remote window says so instead of making them on the other one.
+    pub(crate) fn elsewhere(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.remote.is_some() {
+            let text = crate::locale::text("Create new projects from a window with a folder of this computer.");
+            self.notify(Level::Info, text.to_string(), cx);
+        }
+        self.remote.is_some()
+    }
+
+    /// The bar of a remote window without a connection: why, and Reconnect.
+    fn remote_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use crate::remote::State;
+        let session = self.remote.clone()?;
+        let (notice, state) = (session.read(cx).notice()?, session.read(cx).state().clone());
+        let p = *theme::palette(cx);
+        let secret = self.remote_secret.clone();
+        let asks = matches!(state, State::Credential(_));
+        Some(
+            div()
+                .debug_selector(|| "remote-lost".into())
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .mx(metrics::island_gap())
+                .mb(metrics::island_gap())
+                .px_3()
+                .py_1()
+                .rounded(metrics::island_radius())
+                .border_1()
+                .border_color(p.feedback_warning_border)
+                .bg(p.feedback_warning)
+                .child(div().flex_1().min_w_0().child(notice))
+                .when(asks, |d| d.child(div().w(px(180.)).child(Input::new(&self.remote_secret).small())))
+                .when(state != State::Connecting, |d| {
+                    let label = if state == State::HostKey { "Trust Host Key and Reconnect" } else { "Reconnect" };
+                    d.child(
+                        Button::new("remote-reconnect")
+                            .primary()
+                            .small()
+                            .label(crate::locale::text(label))
+                            .debug_selector(|| "remote-reconnect".into())
+                            .on_click(move |_, window, cx| {
+                                let typed = asks.then(|| secret.read(cx).value().to_string());
+                                secret.update(cx, |s, cx| s.set_value("", window, cx));
+                                session.update(cx, |s, cx| match state {
+                                    State::HostKey => s.trust_host_key(cx),
+                                    _ => s.reconnect(typed, cx),
+                                });
+                            }),
+                    )
+                })
+                .into_any_element(),
+        )
+    }
+
+    /// What windows and recovered text are told apart by: the folder, or a remote project's location.
+    fn claim_of(&self, root: &Path, cx: &App) -> PathBuf {
+        match &self.remote {
+            Some(session) => PathBuf::from(&session.read(cx).location),
+            None => canonical(root),
+        }
     }
 
     /// The OS window `workspace` is shown in.
@@ -4088,6 +4742,9 @@ impl Workspace {
         };
         let options = crate::titlebar::window_options(bounds);
         gpui_kit::open_window(options, cx, |window, cx| {
+            window.on_next_frame(|_, _| {
+                crate::startup::painted();
+            });
             cx.new(|cx| {
                 let Some(shared) = start.clone().filter(|_| share) else { return Workspace::new(start, window, cx) };
                 let this = Workspace::new(None, window, cx);
@@ -4118,15 +4775,90 @@ impl Workspace {
 
     /// Closes this window after the unsaved work was dealt with.
     pub fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.guard_unsaved(|window, _| window.remove_window(), window, cx);
+        let this = cx.weak_entity();
+        self.guard_unsaved(
+            move |window, cx| {
+                this.update(cx, |this, cx| this.leave(window, cx)).ok();
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// What closing does with a running remote server: `None` when there is none, or it is kept without asking.
+    fn server_on_close(&self, cx: &App) -> Option<String> {
+        self.remote.as_ref().filter(|s| s.read(cx).is_connected())?;
+        let choice = self.backend.host.global_settings.effective().general.close_remote_window;
+        (choice != "keep").then_some(choice)
+    }
+
+    /// Closes the window for good, once it is settled what happens to the server of a remote project.
+    fn leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(choice) = self.server_on_close(cx) else { return window.remove_window() };
+        if choice == "stop" {
+            return self.stop_server_and_close(window, cx);
+        }
+        let host = self.remote.as_ref().map(|s| s.read(cx).label()).unwrap_or_default();
+        let remember = std::rc::Rc::new(std::cell::Cell::new(false));
+        let save = |choice: &'static str, remember: &std::rc::Rc<std::cell::Cell<bool>>, backend: &Backend| {
+            if remember.get() {
+                let (key, value) = ("general.closeRemoteWindow".into(), format!("\"{choice}\""));
+                let scope = ide_workspace::SettingsScope::Global;
+                if let Err(e) = ops::project::settings_set(&backend.host, &backend.window, scope, key, value) {
+                    tracing::warn!("cannot remember what closing a remote window does: {}", e.message);
+                }
+            }
+        };
+        let (keep, stop, this) = (remember.clone(), remember.clone(), cx.weak_entity());
+        let (keeping, stopping) = (self.backend.clone(), self.backend.clone());
+        let prompt = Prompt {
+            title: "Close Remote Development Window".into(),
+            body: crate::locale::message(
+                "Keep the IDE backend on {host} running so you can reconnect later, or stop it and end its terminals, runs and agent tasks.",
+                "host",
+                &host,
+            ),
+            input: None,
+            choices: vec![
+                Choice::new("Keep Backend Running", move |_, window, _| {
+                    save("keep", &keep, &keeping);
+                    window.remove_window();
+                })
+                .primary(),
+                Choice::new("Stop Backend", move |_, window, cx| {
+                    save("stop", &stop, &stopping);
+                    this.update(cx, |this, cx| this.stop_server_and_close(window, cx)).ok();
+                })
+                .danger(),
+                Choice::cancel(),
+            ],
+        };
+        self.overlay.update(cx, |o, cx| o.ask_with_check(prompt, "Don't ask again", remember, window, cx));
+    }
+
+    fn stop_server_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(link) = self.backend.host.remote_link().cloned() else { return window.remove_window() };
+        let task = self.backend.call(cx, move |_, _| async move { link.stop_server().await });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            this.update_in(cx, |this, window, cx| match result {
+                Ok(()) => window.remove_window(),
+                Err(e) => {
+                    let text = format!("{}: {}", crate::locale::text("Could not stop the remote backend"), e.message);
+                    this.overlay.update(cx, |o, cx| o.notify(Level::Error, text, cx));
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.save_session(cx);
-        if self.editors.read(cx).unsaved(cx) == 0 {
+        if self.editors.read(cx).unsaved(cx) == 0 && self.server_on_close(cx).is_none() {
             return true;
         }
-        self.guard_unsaved(|window, _| window.remove_window(), window, cx);
+        self.close_window(window, cx);
         false
     }
 
@@ -4142,14 +4874,31 @@ impl Workspace {
             multiple: false,
             prompt: Some("Open".into()),
         });
-        cx.spawn_in(window, async move |_, cx| {
-            if let Ok(Ok(Some(paths))) = chosen.await
-                && let Some(path) = paths.into_iter().next()
-            {
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(answer) = chosen.await else { return };
+            let path = this.update(cx, |this, cx| this.chosen_folder(answer, cx)).ok().flatten();
+            if let Some(path) = path {
                 cx.update(|window, cx| then(path, window, cx)).ok();
             }
         })
         .detach();
+    }
+
+    /// The folder of the system dialog's answer. On Linux the dialog comes from the desktop portal, which may
+    /// be missing.
+    pub fn chosen_folder(
+        &mut self,
+        answer: Result<Option<Vec<PathBuf>>, impl std::fmt::Display>,
+        cx: &mut Context<Self>,
+    ) -> Option<PathBuf> {
+        match answer {
+            Ok(paths) => paths.into_iter().flatten().next(),
+            Err(e) => {
+                let text = crate::locale::message("Cannot open the folder dialog: {error}", "error", &e.to_string());
+                self.notify(Level::Error, text, cx);
+                None
+            }
+        }
     }
 
     pub fn browse(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4166,6 +4915,9 @@ impl Workspace {
 
     /// Opens New Python Project; the project it creates opens in this window, as Open Folder does.
     pub fn new_python_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.elsewhere(cx) {
+            return;
+        }
         use crate::newpyproject::{NewPythonProjectDialog, NewPythonProjectEvent};
         use gpui_kit::component::WindowExt as _;
         use gpui_kit::component::dialog::DialogFooter;
@@ -4338,7 +5090,13 @@ impl Workspace {
 
     /// Opens a folder as the project (after dealing with unsaved work) and then an optional file.
     /// A folder another window has open is brought to the front instead.
+    /// A remote window keeps its project: a folder of this machine gets a window of its own.
     pub fn open_project(&mut self, root: PathBuf, file: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.remote.is_some() {
+            return window.defer(cx, move |_, cx| {
+                Workspace::open_target(file.unwrap_or(root), cx);
+            });
+        }
         if let Some((handle, other)) = Workspace::find_window(&root, Some(cx.entity_id()), cx) {
             return window.defer(cx, move |_, cx| Workspace::show(handle, &other, file, cx));
         }
@@ -4397,7 +5155,7 @@ impl Workspace {
         self.session_root = None;
         self.contexts = contexts::Tracker::default();
         self.close_detached_terminal(cx);
-        self.claim = Some(canonical(&root));
+        self.claim = Some(self.claim_of(&root, cx));
         self.loading = true;
         let task = self.backend.call(cx, {
             let root = root.clone();
@@ -4413,40 +5171,58 @@ impl Workspace {
                     Ok(info) => {
                         let root = info.root.to_path_buf();
                         let root_for_trust = root.clone();
-                        this.claim = Some(canonical(&root));
+                        this.claim = Some(this.claim_of(&root, cx));
                         this.recovery.set_root(this.claim.clone());
                         this.editors.update(cx, |a, cx| a.close_all(window, cx));
-                        if let Err(e) = this.backend.recent.touch(&root, None) {
+                        // The recent projects are folders of this machine.
+                        if this.remote.is_none()
+                            && let Err(e) = this.backend.recent.touch(&root, None)
+                        {
                             tracing::warn!("recent projects: {e}");
                         }
-                        window.set_window_title(&format!("{} \u{2014} OpenIDEA GPUI", info.name));
+                        crate::wintabs::update_dock(&this.backend.recent, cx);
                         crate::filecolor::invalidate(&this.backend.window, cx);
+                        let unity = info.unity.as_ref().map(|u| (root.clone(), info.trusted, u.package));
+                        this.unity.update(cx, |u, cx| u.set_project(unity, cx));
                         this.project = Some(ProjectState {
                             root: root.clone(),
                             name: info.name,
                             trusted: info.trusted,
                             banner_dismissed: false,
+                            linked_worktree: is_linked_worktree(&root),
                         });
+                        this.hidden = Default::default();
+                        this.update_title(window, cx);
                         this.pull_requests().update(cx, |p, cx| p.reset(cx));
                         this.plots().update(cx, |p, cx| p.project_changed(cx));
-                        this.tree.update(cx, |t, cx| t.set_root(Some(root.clone()), window, cx));
+                        let unity = this.unity.read(cx).is_unity();
+                        this.tree.update(cx, |t, cx| {
+                            t.set_unity(unity);
+                            t.set_root(Some(root.clone()), window, cx)
+                        });
                         this.bookmarks.update(cx, |b, cx| b.set_root(Some(root.clone()), cx));
                         this.logcat().update(cx, |l, cx| l.set_root(Some(root.clone()), cx));
                         this.lsp_console().update(cx, |p, cx| p.reset(cx));
                         this.editors.update(cx, |a, cx| a.set_root(Some(root.clone()), cx));
                         this.reset_database(window, cx);
-                        let servers = this.deployment_settings();
+                        this.database_panel().update(cx, |d, cx| d.offer_idea_sources(cx));
+                        let (servers, ssh) = (this.deployment_settings(), this.ssh_configurations());
                         this.remote_host_panel().update(cx, |p, cx| {
                             p.choose(None, cx);
-                            p.set_settings(&servers, cx);
+                            p.set_settings(&servers, &ssh, cx);
                         });
                         this.gitlab.update(cx, |g, cx| g.reload(cx));
                         this.restore_session(&root, window, cx);
                         // As in IDEA, a Gradle project shows the Gradle stripe button.
-                        if crate::backend::is_gradle(&root) {
+                        if this.remote.is_none() && crate::backend::is_gradle(&root) {
                             this.pinned.insert(ToolId::Gradle);
                         }
+                        if root.join("pom.xml").is_file() {
+                            this.pinned.insert(ToolId::Maven);
+                        }
                         this.gradle.update(cx, |g, cx| g.project_opened(root.clone(), cx));
+                        this.maven.update(cx, |m, cx| m.project_opened(root.clone(), cx));
+                        this.hierarchy().update(cx, |h, cx| h.project_opened(&root, cx));
                         if let Ok(cargo) = this.panel(ToolId::Cargo).downcast::<crate::cargo::CargoPanel>() {
                             cargo.update(cx, |c, cx| c.project_changed(cx));
                         }
@@ -4458,6 +5234,7 @@ impl Workspace {
                         }
                         this.offer_recovery(window, cx);
                         this.check_npm_install(None, cx);
+                        this.warn_invalid_settings(cx);
                         if !info.trusted {
                             this.ask_trust(root_for_trust.clone(), window, cx);
                         }
@@ -4472,7 +5249,7 @@ impl Workspace {
                         cx.notify();
                     }
                     Err(e) => {
-                        this.claim = this.project.as_ref().map(|p| canonical(&p.root));
+                        this.claim = this.project.as_ref().map(|p| this.claim_of(&p.root, cx));
                         this.session_root = this.project.as_ref().map(|p| p.root.clone());
                         this.pending.clear();
                         let text = format!("Cannot open {}: {}", root.display(), e.message);
@@ -4491,10 +5268,18 @@ impl Workspace {
     /// A trusted project's npm packages that are missing or older than package.json: offer to install them.
     /// `changed` limits the check to the packages of the changed manifests and lockfiles.
     fn check_npm_install(&mut self, changed: Option<Vec<PathBuf>>, cx: &mut Context<Self>) {
+        if self.remote.is_some() {
+            return;
+        }
         let Some(root) = self.project.as_ref().filter(|p| p.trusted).map(|p| p.root.clone()) else { return };
+        let project = self.backend.host.project(&self.backend.window).ok();
+        let manager = project.map(|p| p.settings.read_effective(|s| s.languages.node.package_manager.clone()));
         let task = cx.background_spawn({
             let root = root.clone();
-            async move { crate::npminstall::check(&root, changed.as_deref()) }
+            async move {
+                let found = crate::npminstall::check(&root, changed.as_deref());
+                crate::npminstall::with_manager(found, manager.as_deref().unwrap_or_default())
+            }
         });
         cx.spawn(async move |this, cx| {
             let found = task.await;
@@ -4512,9 +5297,9 @@ impl Workspace {
                     let text = crate::npminstall::message(&pending, &root);
                     let ignore: Action =
                         std::rc::Rc::new(move |_: &mut Window, _: &mut App| crate::npminstall::ignore(&pending));
-                    this.overlay.update(cx, |o, cx| {
-                        o.offer(Level::Warning, text, vec![("Install", install), ("Ignore", ignore)], cx)
-                    });
+                    let topic = crate::mutes::Topic { key: "npm-install".into(), name: "Install npm packages".into() };
+                    let actions = vec![("Install", install), ("Ignore", ignore)];
+                    crate::mutes::offer(&this.overlay, &this.backend, topic, Level::Warning, text, actions, cx);
                 }
             })
             .ok();
@@ -4587,10 +5372,7 @@ impl Workspace {
                     if !trusted {
                         this.notify(Level::Warning, STILL_RESTRICTED, cx);
                     }
-                    // The build model is read for a trusted project only.
-                    this.gradle.update(cx, |g, cx| g.trusted(cx));
-                    this.gitlab.update(cx, |g, cx| g.reload(cx));
-                    this.check_npm_install(None, cx);
+                    this.trust_granted(cx);
                     cx.notify();
                 }
                 Err(e) => this.notify(Level::Error, format!("Cannot trust the project: {}", e.message), cx),
@@ -4635,6 +5417,15 @@ impl Workspace {
         .detach();
     }
 
+    /// Reads what only a trusted project may be asked for.
+    fn trust_granted(&mut self, cx: &mut Context<Self>) {
+        self.gradle.update(cx, |g, cx| g.trusted(cx));
+        self.maven.update(cx, |m, cx| m.trusted(cx));
+        self.gitlab.update(cx, |g, cx| g.reload(cx));
+        self.database_panel().update(cx, |d, cx| d.offer_idea_sources(cx));
+        self.check_npm_install(None, cx);
+    }
+
     pub fn decide_trust(&mut self, root: PathBuf, decision: crate::trust::Decision, cx: &mut Context<Self>) {
         let task = self.backend.call(cx, {
             let root = root.clone();
@@ -4653,6 +5444,9 @@ impl Workspace {
                     }
                     if !trusted && decision != crate::trust::Decision::Restricted {
                         this.notify(Level::Warning, STILL_RESTRICTED, cx);
+                    }
+                    if trusted {
+                        this.trust_granted(cx);
                     }
                     cx.notify();
                 }
@@ -4919,7 +5713,12 @@ impl Workspace {
         let history = crate::runany::read_history(&file);
         let run = self.run_bar.read(cx).run().clone();
         let configs = run.read(cx).configs().to_vec();
-        let (items, targets) = crate::runany::rows(&history, &configs);
+        let (mut items, mut targets) = crate::runany::rows(&history, &configs);
+        let recent = self.backend.recent.list_live().into_iter().filter(|r| !r.missing);
+        let recent: Vec<_> = recent.map(|r| (r.name, r.path.to_path_buf(), r.branch)).collect();
+        let (projects, open) = crate::runany::project_rows(&recent);
+        items.extend(projects);
+        targets.extend(open);
         let me = cx.weak_entity();
         self.chooser.update(cx, |c, cx| {
             c.show(
@@ -4927,13 +5726,17 @@ impl Workspace {
                 "Command or run configuration",
                 items,
                 true,
-                move |picked, _, cx| {
+                move |picked, window, cx| {
                     let target = match picked {
                         crate::chooser::Picked::Item(i) => targets[i].clone(),
                         crate::chooser::Picked::Text(line) => crate::runany::Target::Line(line),
                         crate::chooser::Picked::Many(_) => return,
                     };
-                    me.update(cx, |this, cx| this.run_target(target, cx)).ok();
+                    me.update(cx, |this, cx| match target {
+                        crate::runany::Target::Project(path) => this.open_project(path, None, window, cx),
+                        target => this.run_target(target, cx),
+                    })
+                    .ok();
                 },
                 window,
                 cx,
@@ -4946,6 +5749,7 @@ impl Workspace {
         let Some((root, trusted)) = self.project.as_ref().map(|p| (p.root.clone(), p.trusted)) else { return };
         let run = self.run_bar.read(cx).run().clone();
         let config = match target {
+            crate::runany::Target::Project(_) => None,
             crate::runany::Target::Config(id) => run.read(cx).configs().iter().find(|c| c.id == id).cloned(),
             crate::runany::Target::Line(line) => {
                 // A line Restricted Mode refuses to run is not remembered either.
@@ -4958,222 +5762,6 @@ impl Workspace {
         let Some(config) = config else { return };
         self.show_tool(ToolId::Run, cx);
         cx.defer(move |cx| run.update(cx, |r, cx| r.start(config, cx)));
-    }
-
-    /// The response tab of the HTTP client, opened (and brought to the front) on first use.
-    fn http_view(&mut self, cx: &mut Context<Self>) -> Entity<crate::httpclient::ResponseView> {
-        let env = self.http_env.clone();
-        let view = self.editors.update(cx, |a, cx| {
-            a.open_extra(
-                crate::httpclient::TAB_KEY,
-                "Response",
-                "file-http",
-                |cx| {
-                    cx.new(|_| {
-                        let mut v = crate::httpclient::ResponseView::new();
-                        v.env = env;
-                        v
-                    })
-                    .into()
-                },
-                cx,
-            )
-        });
-        let view: Entity<crate::httpclient::ResponseView> = view.downcast().expect("the response view");
-        if self.http_subscribed.as_ref() != Some(&view.entity_id()) {
-            self.http_subscribed = Some(view.entity_id());
-            cx.subscribe(&view, |this, view, event: &crate::httpclient::ResponseEvent, cx| match event {
-                crate::httpclient::ResponseEvent::ClearGlobals => {
-                    this.backend
-                        .call_trusted(cx, |host, w| async move {
-                            host.project(&w)?.http_session.clear();
-                            Ok(())
-                        })
-                        .detach();
-                }
-                crate::httpclient::ResponseEvent::Rerun => {
-                    if let Some(source) = view.read(cx).source.clone() {
-                        this.http_pending = Some(source);
-                        cx.notify();
-                    }
-                }
-                crate::httpclient::ResponseEvent::ChooseEnvironment => {
-                    this.http_choose_pending = true;
-                    cx.notify();
-                }
-            })
-            .detach();
-        }
-        view
-    }
-
-    /// Sends a request of an `.http` file with the chosen environment and shows the response.
-    pub fn http_send(&mut self, source: crate::httpclient::Source, window: &mut Window, cx: &mut Context<Self>) {
-        let view = self.http_view(cx);
-        let env = self.http_env.clone();
-        view.update(cx, |v, cx| {
-            (v.source, v.running, v.error, v.env) = (Some(source.clone()), true, None, env.clone());
-            v.sends += 1;
-            cx.notify();
-        });
-        let sent = view.read(cx).sends;
-        let task = crate::httpclient::send(&self.backend, source, env, cx);
-        cx.spawn_in(window, async move |this, cx| {
-            let result = task.await;
-            let title = view.update(cx, |v, cx| {
-                if v.sends != sent {
-                    return None;
-                }
-                v.running = false;
-                match result {
-                    Ok(e) => (v.exchange, v.error) = (Some(e), None),
-                    Err(e) => (v.exchange, v.error) = (None, Some(e.message)),
-                }
-                cx.notify();
-                Some(v.title())
-            });
-            let Some(title) = title else { return };
-            this.update(cx, |this, cx| {
-                this.editors.update(cx, |a, cx| a.set_extra_title(crate::httpclient::TAB_KEY, title, cx))
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    /// Select HTTP Environment: the environments of the request file in front (or of the project).
-    pub fn http_choose_environment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let path = self
-            .editors
-            .read(cx)
-            .active()
-            .map(|v| v.read(cx).path.clone())
-            .filter(|p| p.extension().is_some_and(|e| e == "http" || e == "rest"))
-            .or_else(|| {
-                self.editors.read(cx).extra(crate::httpclient::TAB_KEY).and_then(|v| {
-                    v.downcast::<crate::httpclient::ResponseView>()
-                        .ok()?
-                        .read(cx)
-                        .source
-                        .as_ref()
-                        .map(|s| s.path.clone())
-                })
-            });
-        let task = crate::httpclient::environments(&self.backend, path, cx);
-        cx.spawn_in(window, async move |this, cx| {
-            let names = match task.await {
-                Ok(names) => names,
-                Err(e) => {
-                    this.update(cx, |this, cx| {
-                        this.notify(Level::Error, format!("HTTP environments: {}", e.message), cx)
-                    })
-                    .ok();
-                    return;
-                }
-            };
-            this.update_in(cx, |this, window, cx| {
-                let mut items = vec![crate::chooser::Item::new("No Environment")];
-                items.extend(names.iter().map(|n| crate::chooser::Item::new(n.clone()).detail("http-client.env.json")));
-                let me = cx.weak_entity();
-                this.chooser.update(cx, |c, cx| {
-                    c.show(
-                        "HTTP Environment",
-                        "Environment",
-                        items,
-                        false,
-                        move |picked, _, cx| {
-                            if let crate::chooser::Picked::Item(i) = picked {
-                                let env = if i == 0 { None } else { names.get(i - 1).cloned() };
-                                me.update(cx, |this, cx| this.set_http_env(env, cx)).ok();
-                            }
-                        },
-                        window,
-                        cx,
-                    )
-                });
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    pub fn set_http_env(&mut self, env: Option<String>, cx: &mut Context<Self>) {
-        self.http_env = env.clone();
-        if let Some(view) = self.editors.read(cx).extra(crate::httpclient::TAB_KEY)
-            && let Ok(view) = view.downcast::<crate::httpclient::ResponseView>()
-        {
-            view.update(cx, |v, cx| {
-                v.env = env;
-                cx.notify();
-            });
-        }
-        cx.notify();
-    }
-
-    pub fn http_env(&self) -> Option<&str> {
-        self.http_env.as_deref()
-    }
-
-    /// Show HTTP Requests History: a past exchange opens in the response tab.
-    pub fn http_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let task = self.backend.call_trusted(cx, |host, w| async move { ops::http::http_history(&host, &w) });
-        cx.spawn_in(window, async move |this, cx| {
-            let Ok(entries) = task.await else { return };
-            this.update_in(cx, |this, window, cx| {
-                let items = entries
-                    .iter()
-                    .map(|e| {
-                        let status = e.status.map(|s| s.to_string()).or_else(|| e.error.clone()).unwrap_or_default();
-                        crate::chooser::Item::new(format!("{} {}", e.method, e.url)).detail(status)
-                    })
-                    .collect();
-                let ids: Vec<String> = entries.iter().map(|e| e.id.clone()).collect();
-                let me = cx.weak_entity();
-                this.chooser.update(cx, |c, cx| {
-                    c.show(
-                        "HTTP Requests History",
-                        "Request",
-                        items,
-                        false,
-                        move |picked, window, cx| {
-                            if let crate::chooser::Picked::Item(i) = picked {
-                                let id = ids[i].clone();
-                                me.update(cx, |this, cx| this.http_show_history(id, window, cx)).ok();
-                            }
-                        },
-                        window,
-                        cx,
-                    )
-                });
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    fn http_show_history(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        let view = self.http_view(cx);
-        let fetch = view.update(cx, |v, _| {
-            v.sends += 1;
-            v.sends
-        });
-        let task =
-            self.backend.call_trusted(cx, move |host, w| async move { ops::http::http_history_get(&host, &w, id) });
-        cx.spawn_in(window, async move |_, cx| {
-            let result = task.await;
-            view.update(cx, |v, cx| {
-                if v.sends != fetch {
-                    return;
-                }
-                match result {
-                    Ok(exchange) => (v.exchange, v.source, v.error) = (Some(exchange), None, None),
-                    Err(e) => v.error = Some(e.message),
-                }
-                v.running = false;
-                cx.notify();
-            });
-        })
-        .detach();
     }
 
     pub fn chooser(&self) -> &Entity<crate::chooser::Chooser> {
@@ -5212,8 +5800,15 @@ impl Workspace {
     }
 
     pub fn create_scratch(&mut self, lang: crate::scratch::Language, window: &mut Window, cx: &mut Context<Self>) {
-        let task = self.backend.call(cx, move |host, _| async move {
+        let task = self.backend.call(cx, move |host, w| async move {
             let dir = ops::fs::fs_scratches_dir(&host)?.into_path_buf();
+            if host.remote_link().is_some() {
+                let entries = ops::fs::fs_read_dir(&host, &w, dir.clone()).await?;
+                let path = dir.join(crate::scratch::file_name(entries.iter().map(|e| e.name.as_str()), &lang.ext));
+                let (text, caret) = crate::scratch::content(lang.template.as_deref());
+                ops::fs::fs_create_file_bytes(&host, &w, path.clone(), text.into_bytes().into()).await?;
+                return Ok((path, caret));
+            }
             tokio::task::spawn_blocking(move || crate::scratch::create(&dir, &lang))
                 .await
                 .map_err(|e| ide_core::IdeError::internal(e.to_string()))?
@@ -5420,6 +6015,7 @@ impl Workspace {
         let p = *theme::palette(cx);
         div()
             .debug_selector(move || format!("island-{}", tool.name()))
+            .when_some(self.tool_focus.get(&tool), |d, focus| d.track_focus(focus))
             .group("island")
             .size_full()
             .flex()
@@ -5459,6 +6055,10 @@ impl Workspace {
         self.panel(ToolId::Inspection).downcast().expect("the inspection panel")
     }
 
+    pub fn unit_tests(&self) -> Entity<crate::unittests::UnitTestsPanel> {
+        self.panel(ToolId::UnitTests).downcast().expect("the Unit Tests panel")
+    }
+
     pub fn npm_scripts(&self) -> Entity<crate::npmscripts::NpmPanel> {
         self.panel(ToolId::NpmScripts).downcast().expect("the npm Scripts panel")
     }
@@ -5495,7 +6095,7 @@ impl Workspace {
         self.panel(ToolId::Problems).downcast().expect("the problems panel")
     }
 
-    fn panel(&self, tool: ToolId) -> AnyView {
+    pub(crate) fn panel(&self, tool: ToolId) -> AnyView {
         if let Some(panel) = self.plugin_panels.get(tool.name()) {
             return panel.clone().into();
         }
@@ -5519,14 +6119,12 @@ impl Render for Workspace {
             let me = cx.entity();
             window.defer(cx, move |window, cx| me.update(cx, |this, cx| this.open_notebook(path, window, cx)));
         }
-        if let Some(source) = self.http_pending.take() {
+        if let Some(path) = self.assembly_pending.take() {
             let me = cx.entity();
-            window.defer(cx, move |window, cx| me.update(cx, |this, cx| this.http_send(source, window, cx)));
+            window.defer(cx, move |window, cx| me.update(cx, |this, cx| this.open_assembly(path, window, cx)));
         }
-        if std::mem::take(&mut self.http_choose_pending) {
-            let me = cx.entity();
-            window.defer(cx, move |window, cx| me.update(cx, |this, cx| this.http_choose_environment(window, cx)));
-        }
+        self.http_pending(window, cx);
+        self.show_clients(window, cx);
         crate::look::close_splash(window, cx);
         let hidden = *self.slot(ToolId::Project) != Some(ToolId::Project);
         self.editors.update(cx, |a, _| a.project_hidden = hidden);
@@ -5555,6 +6153,11 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &Save, _, cx| this.editors.update(cx, |a, cx| a.save_active(cx))))
             .on_action(cx.listener(|this, _: &SaveAll, window, cx| {
+                let away = this.remote.as_ref().is_some_and(|s| !s.read(cx).is_connected());
+                if away && this.editors.read(cx).unsaved(cx) > 0 {
+                    let text = crate::locale::text("Not saved: not connected, the text is kept here");
+                    return this.overlay.update(cx, |o, cx| o.notify(Level::Error, text, cx));
+                }
                 this.editors.update(cx, |a, cx| a.save_everything_then(|_, _| {}, window, cx))
             }))
             .on_action(
@@ -5640,8 +6243,8 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this, _: &MaximizeEditor, _, cx| this.editors.update(cx, |a, cx| a.toggle_maximized(cx))),
             )
-            .on_action(cx.listener(|this, _: &NextTab, _, cx| this.editors.update(cx, |a, cx| a.next(1, cx))))
-            .on_action(cx.listener(|this, _: &PrevTab, _, cx| this.editors.update(cx, |a, cx| a.next(-1, cx))))
+            .on_action(cx.listener(|this, _: &NextTab, window, cx| this.select_tab(1, window, cx)))
+            .on_action(cx.listener(|this, _: &PrevTab, window, cx| this.select_tab(-1, window, cx)))
             .on_action(cx.listener(|this, _: &lsp::NavBack, window, cx| {
                 this.editors.update(cx, |a, cx| a.navigate(false, window, cx))
             }))
@@ -5698,6 +6301,10 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &Quit, window, cx| this.request_quit(window, cx)))
             .on_action(cx.listener(|this, _: &crate::whatsnew::WhatsNew, window, cx| this.open_whats_new(window, cx)))
             .on_action(cx.listener(|this, _: &crate::exttools::ExternalTools, _, cx| this.choose_external_tool(cx)))
+            .on_action(cx.listener(|this, tool: &crate::exttools::RunExternalTool, _, cx| {
+                let file = this.active_editor(cx).map(|e| e.read(cx).path.clone());
+                this.run_external_tool_on(&tool.0, file, cx)
+            }))
             .on_action(cx.listener(|this, _: &crate::npmversionsview::ExplainNpmVersions, _, cx| {
                 crate::npmversionsview::open(this, cx)
             }))
@@ -5726,6 +6333,7 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this, _: &crate::httpclient::ShowHttpHistory, window, cx| this.http_history(window, cx)),
             )
+            .on_action(cx.listener(|this, _: &crate::httpclient::ConvertToCurl, _, cx| this.http_copy_curl(cx)))
             .on_action(
                 cx.listener(|this, _: &crate::scratch::NewScratchFile, window, cx| this.new_scratch_file(window, cx)),
             )
@@ -5806,6 +6414,7 @@ impl Render for Workspace {
                             .on_click(cx.listener(|this, _, _, cx| this.stay_restricted(cx))),
                     )
             });
+        let lost = self.remote_banner(cx);
         let setting = cx.global::<theme::Setting>().clone();
         let layout = toolbar::layout(setting.main_toolbar.as_ref());
         let zone = |ids: &[String], cx: &mut Context<Self>| -> Vec<AnyElement> {
@@ -5845,7 +6454,8 @@ impl Render for Workspace {
             self.pinned.contains(t) || [self.left, self.left_low, self.right, self.bottom].contains(&Some(*t))
         };
         let tools = self.tools();
-        let more_tools: Vec<ToolId> = tools.iter().copied().filter(|t| !shown(t)).collect();
+        let listed = |t: &ToolId| !shown(t) && (*t != ToolId::Ports || self.remote.is_some());
+        let more_tools: Vec<ToolId> = tools.iter().copied().filter(listed).collect();
         let mut top: Vec<_> =
             tools.iter().copied().filter(|t| t.is_left() && shown(t)).map(|t| self.stripe_button(t, cx)).collect();
         if !more_tools.is_empty() {
@@ -6231,7 +6841,8 @@ impl Render for Workspace {
                                 .child(self.editors.clone()),
                         ),
                 )
-                .children(crate::look::background(cx.global::<theme::Setting>(), window.viewport_size()))
+                .children(crate::look::background(&theme::background_image(cx), window.viewport_size()))
+                .children(self.quick_list_popup(window, cx))
                 .child(self.quick.clone())
                 .child(self.everywhere.clone())
                 .child(self.find_popup.clone())
@@ -6247,6 +6858,7 @@ impl Render for Workspace {
         }
         root.child(title)
             .children(banner)
+            .children(lost)
             .child(
                 div()
                     .flex_1()
@@ -6283,7 +6895,7 @@ impl Render for Workspace {
                     .children(right_strip),
             )
             .when(setting.show_status_bar, |d| d.child(self.status_bar.clone()))
-            .children(crate::look::background(cx.global::<theme::Setting>(), window.viewport_size()))
+            .children(crate::look::background(&theme::background_image(cx), window.viewport_size()))
             .children(more_menu)
             .children(gear_menu)
             .children(toolbar_menu)
@@ -6291,6 +6903,7 @@ impl Render for Workspace {
             .children(recent_menu)
             .children(options_menu)
             .children(stripe_menu)
+            .children(self.quick_list_popup(window, cx))
             .child(self.quick.clone())
             .child(self.everywhere.clone())
             .child(self.find_popup.clone())
@@ -6345,7 +6958,7 @@ const STILL_RESTRICTED: &str = "An attached project is not trusted yet, so this 
 
 /// Whether the host lets the project of window `w` run code: its root and every attached project trusted.
 fn window_trusted(host: &ide_host::Host, w: &str) -> bool {
-    host.project(w).is_ok_and(|p| p.is_trusted())
+    host.require_trust(w).is_ok()
 }
 
 #[cfg(test)]

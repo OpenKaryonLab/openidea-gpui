@@ -32,6 +32,8 @@ pub struct Running {
     /// The registrations by document selector of a `dynamic-documents` server.
     pub documents: Arc<RwLock<crate::doc_selectors::DocumentSelectors>>,
     pub trace: Arc<crate::trace::Trace>,
+    /// Roslyn projects opened after startup or started with missing references.
+    pub opened_projects: Arc<Mutex<std::collections::BTreeSet<PathBuf>>>,
 }
 
 impl Running {
@@ -58,7 +60,8 @@ pub enum Phase {
     Down,
 }
 
-struct State {
+pub(crate) struct State {
+    nested_java_builds: Vec<PathBuf>,
     generation: u64,
     conn: Conn,
     restarting: bool,
@@ -154,6 +157,9 @@ pub struct Server {
     pub id: ServerId,
     pub name: String,
     pub root: PathBuf,
+    /// The Maven workspace folders of a shared java-analyzer route. An ordinary
+    /// analyzer at the same root has no override.
+    pub(crate) java_workspace_folders: Option<Vec<PathBuf>>,
     /// Configuration from the language definition.
     pub config: LanguageServerConfig,
     pub trace: Arc<crate::trace::Trace>,
@@ -161,6 +167,8 @@ pub struct Server {
     trace_ready: Mutex<bool>,
     /// `config` with the settings hook applied, as the current instance was launched.
     effective: Mutex<Option<LanguageServerConfig>>,
+    /// BCP 47 locale sent in `initialize` for the current (or last) instance.
+    effective_locale: Mutex<Option<String>>,
     pub resolved_binary: RwLock<Option<PathBuf>>,
     languages: Mutex<Vec<LanguageId>>,
     state: Mutex<State>,
@@ -182,6 +190,9 @@ pub struct Server {
     /// The last error the server logged (`window/logMessage` type 1): vscode-eslint names a failure there
     /// before it reports the error status.
     pub logged_error: Mutex<Option<String>>,
+    /// The instance whose JetBrains preview build reported, while running, that its license
+    /// ran out: it stops serving after a short grace period, and only an update helps.
+    expired_while_running: Mutex<Option<u64>>,
     pub progress: Mutex<HashMap<String, Progress>>,
     /// What the editor shows per path: the pushed and the pulled diagnostics together.
     diagnostics: Mutex<HashMap<PathBuf, Vec<lsp::Diagnostic>>>,
@@ -190,6 +201,12 @@ pub struct Server {
     /// `textDocument/diagnostic` reports per path, and the latest pull asked for each.
     pulled: Mutex<HashMap<PathBuf, Pulled>>,
     pulls: Mutex<HashMap<PathBuf, u64>>,
+    /// The latest edit that asked for the other open files to be pulled once typing pauses.
+    pub(crate) dependents_pull: std::sync::atomic::AtomicU64,
+    /// Per path, the pull whose request is waiting for an answer.
+    pub(crate) pulling: Mutex<HashMap<PathBuf, u64>>,
+    /// Open files to pull again once the answer they are waiting for arrives.
+    pub(crate) pull_after: Mutex<HashMap<PathBuf, ide_core::DocId>>,
     /// When diagnostics were last published per path (empty lists included).
     published: Mutex<HashMap<PathBuf, Instant>>,
     /// Woken on every `publishDiagnostics` (Inspect Code waits on it).
@@ -209,6 +226,7 @@ pub struct Server {
     /// JDT retirement waits for launch and initialization cleanup, even before `Ready`.
     pub startup_lock: Arc<tokio::sync::Mutex<()>>,
     pub java_autobuild_suspended: std::sync::atomic::AtomicBool,
+    pub java_coordinated_autobuild_suspended: std::sync::atomic::AtomicBool,
     pub external_project: tokio::sync::Mutex<crate::external_project::State>,
     pub external_diagnostics: std::sync::atomic::AtomicBool,
     pub external_refresh_queued: std::sync::atomic::AtomicBool,
@@ -219,6 +237,56 @@ pub struct Server {
     java_ready: std::sync::atomic::AtomicBool,
     /// kotlin-lsp's project import as the current instance last reported it.
     pub(crate) import_state: watch::Sender<Option<crate::kotlin_lsp::ImportState>>,
+    pub(crate) import_cause: Mutex<crate::kotlin_lsp::ImportCause>,
+    /// Test-only: delay this generation's notifications until the gate opens.
+    notify_hold: Mutex<Option<(u64, Arc<NotificationHold>)>>,
+    /// Cancels the previous Java diagnostics refresh when a newer one starts.
+    java_diagnostics_refresh: Mutex<CancellationToken>,
+}
+
+/// Holds [`ClientHandler`] notification handling for one generation until the test opens it.
+#[doc(hidden)]
+pub struct NotificationHold {
+    entered: std::sync::atomic::AtomicBool,
+    open: std::sync::atomic::AtomicBool,
+    handled: std::sync::atomic::AtomicUsize,
+}
+
+impl NotificationHold {
+    fn new() -> Self {
+        Self {
+            entered: std::sync::atomic::AtomicBool::new(false),
+            open: std::sync::atomic::AtomicBool::new(false),
+            handled: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn hold(&self) {
+        self.entered.store(true, std::sync::atomic::Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !self.open.load(std::sync::atomic::Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Whether a notification of the held generation has reached the handler.
+    pub fn entered(&self) -> bool {
+        self.entered.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Lets delayed notifications of the held generation run.
+    pub fn open(&self) {
+        self.open.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Notifications of the held generation that finished handling.
+    pub fn handled(&self) -> usize {
+        self.handled.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn mark_handled(&self) {
+        self.handled.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl Server {
@@ -227,13 +295,16 @@ impl Server {
             id: ServerId::next(),
             name: config.name.clone(),
             root,
+            java_workspace_folders: None,
             config,
             trace: Default::default(),
             trace_ready: Mutex::new(false),
             effective: Mutex::new(None),
+            effective_locale: Mutex::new(None),
             resolved_binary: RwLock::new(None),
             languages: Mutex::new(vec![language]),
             state: Mutex::new(State {
+                nested_java_builds: Vec::new(),
                 generation: 0,
                 conn: Conn::Idle,
                 restarting: false,
@@ -250,11 +321,15 @@ impl Server {
             start_error: Mutex::new(None),
             stderr: Mutex::new(VecDeque::new()),
             logged_error: Mutex::new(None),
+            expired_while_running: Mutex::new(None),
             progress: Mutex::new(HashMap::new()),
             diagnostics: Mutex::new(HashMap::new()),
             pushed: Mutex::new(HashMap::new()),
             pulled: Mutex::new(HashMap::new()),
             pulls: Mutex::new(HashMap::new()),
+            dependents_pull: std::sync::atomic::AtomicU64::new(0),
+            pulling: Mutex::new(HashMap::new()),
+            pull_after: Mutex::new(HashMap::new()),
             published: Mutex::new(HashMap::new()),
             published_notify: Notify::new(),
             idle_notify: Notify::new(),
@@ -265,19 +340,65 @@ impl Server {
             java_absent_outputs: Mutex::new(Default::default()),
             startup_lock: Arc::new(tokio::sync::Mutex::new(())),
             java_autobuild_suspended: std::sync::atomic::AtomicBool::new(false),
+            java_coordinated_autobuild_suspended: std::sync::atomic::AtomicBool::new(false),
             external_project: tokio::sync::Mutex::new(Default::default()),
             external_diagnostics: std::sync::atomic::AtomicBool::new(false),
             external_refresh_queued: std::sync::atomic::AtomicBool::new(false),
             external_loading: std::sync::atomic::AtomicU64::new(0),
             java_ready: std::sync::atomic::AtomicBool::new(false),
             import_state: watch::channel(None).0,
+            import_cause: Mutex::default(),
+            notify_hold: Mutex::new(None),
+            java_diagnostics_refresh: Mutex::new(CancellationToken::new()),
+        }
+    }
+
+    /// Starts a new Java diagnostics refresh and cancels the one still running.
+    pub(crate) fn replace_java_diagnostics_refresh(&self) -> CancellationToken {
+        let next = CancellationToken::new();
+        let mut current = self.java_diagnostics_refresh.lock();
+        current.cancel();
+        *current = next.clone();
+        next
+    }
+
+    /// Generation of the current (or last) instance.
+    pub fn generation(&self) -> u64 {
+        self.state.lock().generation
+    }
+
+    /// Delay notifications of the current generation until [`NotificationHold::open`].
+    #[doc(hidden)]
+    pub fn hold_notifications(&self) -> Arc<NotificationHold> {
+        let hold = Arc::new(NotificationHold::new());
+        *self.notify_hold.lock() = Some((self.generation(), hold.clone()));
+        hold
+    }
+
+    pub(crate) fn wait_if_notifications_held(&self, generation: u64) {
+        let hold = self.notify_hold.lock().clone();
+        if let Some((held, hold)) = hold
+            && held == generation
+        {
+            hold.hold();
+        }
+    }
+
+    pub(crate) fn mark_notification_handled(&self, generation: u64) {
+        let hold = self.notify_hold.lock().clone();
+        if let Some((held, hold)) = hold
+            && held == generation
+        {
+            hold.mark_handled();
         }
     }
 
     /// Configuration of the current (or last) instance; the base config before the first launch.
     pub fn effective_config(&self) -> LanguageServerConfig {
-        let mut config = self.effective.lock().clone().unwrap_or_else(|| self.config.clone());
-        if self.java_autobuild_suspended.load(std::sync::atomic::Ordering::SeqCst) {
+        let mut config = self.instance_config();
+        if self.java_autobuild_suspended.load(std::sync::atomic::Ordering::SeqCst)
+            || self.java_coordinated_autobuild_suspended.load(std::sync::atomic::Ordering::SeqCst)
+        {
             let mut settings = crate::handler::all_settings(&config);
             settings["java"]["autobuild"]["enabled"] = serde_json::json!(false);
             config.settings = Some(settings);
@@ -285,15 +406,42 @@ impl Server {
         config
     }
 
+    /// Settings used to launch the instance, before temporary builder suspension.
+    pub fn instance_config(&self) -> LanguageServerConfig {
+        self.effective.lock().clone().unwrap_or_else(|| self.config.clone())
+    }
+
     /// The configured server's display name for the current (or last) instance.
     pub fn display_name(&self) -> Option<String> {
         self.effective.lock().as_ref().and_then(|c| c.display_name.clone())
+    }
+
+    pub(crate) fn set_nested_java_builds(&self, generation: u64, builds: Vec<PathBuf>) {
+        let mut st = self.state.lock();
+        if st.generation == generation && matches!(st.conn, Conn::Starting) {
+            st.nested_java_builds = builds;
+        }
+    }
+
+    pub(crate) fn nested_java_builds(&self) -> Vec<PathBuf> {
+        self.state.lock().nested_java_builds.clone()
     }
 
     pub fn set_effective_config(&self, generation: u64, config: LanguageServerConfig) {
         let st = self.state.lock();
         if st.generation == generation && matches!(st.conn, Conn::Starting | Conn::Ready(_)) {
             *self.effective.lock() = Some(config);
+        }
+    }
+
+    pub fn effective_locale(&self) -> Option<String> {
+        self.effective_locale.lock().clone()
+    }
+
+    pub fn set_effective_locale(&self, generation: u64, locale: String) {
+        let st = self.state.lock();
+        if st.generation == generation && matches!(st.conn, Conn::Starting | Conn::Ready(_)) {
+            *self.effective_locale.lock() = Some(locale);
         }
     }
 
@@ -306,11 +454,31 @@ impl Server {
         true
     }
 
-    pub fn add_language(&self, language: &LanguageId) {
+    /// Whether `language` was new to this instance.
+    pub fn add_language(&self, language: &LanguageId) -> bool {
         let mut langs = self.languages.lock();
-        if !langs.contains(language) {
-            langs.push(language.clone());
+        if langs.contains(language) {
+            return false;
         }
+        langs.push(language.clone());
+        true
+    }
+
+    /// Reports the current status again while the server runs, so the UI's list of the
+    /// languages it serves (`LspManager::servers`) catches up with one it was given since.
+    pub fn announce_languages(&self, sink: &SharedSink) {
+        let (status, message) = self.status.lock().clone();
+        if !matches!(status, ServerStatus::Starting | ServerStatus::Ready | ServerStatus::Busy) {
+            return;
+        }
+        let event = IdeEvent::LanguageServer {
+            server: self.id,
+            name: self.name.clone(),
+            label: self.display_name(),
+            status,
+            message,
+        };
+        self.emit(sink, event);
     }
 
     pub fn languages(&self) -> Vec<LanguageId> {
@@ -470,6 +638,17 @@ impl Server {
     /// The running instance if it is still generation `generation`.
     pub fn running_gen(&self, generation: u64) -> Option<Running> {
         self.running().filter(|r| r.generation == generation)
+    }
+
+    /// Run `apply` while `generation` is still starting or running. The state lock is held
+    /// for the call: `apply` may take progress, loading, or diagnostics locks, but must not
+    /// take `state` or `docs`, and must not publish.
+    pub(crate) fn with_live_generation<T>(&self, generation: u64, apply: impl FnOnce(&mut State) -> T) -> Option<T> {
+        let mut st = self.state.lock();
+        if st.generation != generation || !matches!(st.conn, Conn::Starting | Conn::Ready(_)) {
+            return None;
+        }
+        Some(apply(&mut st))
     }
 
     /// Instance `generation` is starting or running: not stopped, crashed or replaced.
@@ -743,9 +922,27 @@ impl Server {
         self.publish(sink);
     }
 
+    /// Whether the server is busy, using a progress map the caller already holds.
+    pub(crate) fn busy_with_progress(&self, progress: &HashMap<String, Progress>) -> bool {
+        progress.values().any(|p| !p.stalled) || *self.loading.lock() == Some(true)
+    }
+
+    pub(crate) fn queue_event(st: &mut State, event: IdeEvent) {
+        st.events.push_back(event);
+    }
+
+    /// Queue Ready or Busy from work already observed, without publishing.
+    pub(crate) fn queue_ready_or_busy(&self, st: &mut State, busy: bool) {
+        if !matches!(st.conn, Conn::Ready(_)) {
+            return;
+        }
+        let message = self.expired_message(st.generation);
+        self.queue_status(st, if busy { ServerStatus::Busy } else { ServerStatus::Ready }, message);
+    }
+
     /// One drainer preserves event order, including when a sink reenters
     /// the server. No state or manager lock is held across an external callback.
-    fn publish(&self, sink: &SharedSink) {
+    pub(crate) fn publish(&self, sink: &SharedSink) {
         let mut st = self.state.lock();
         if st.publishing {
             return;
@@ -781,9 +978,33 @@ impl Server {
             return;
         }
         let busy = self.is_busy();
-        self.queue_status(&mut st, if busy { ServerStatus::Busy } else { ServerStatus::Ready }, None);
+        let message = self.expired_message(st.generation);
+        self.queue_status(&mut st, if busy { ServerStatus::Busy } else { ServerStatus::Ready }, message);
         drop(st);
         self.publish(sink);
+    }
+
+    /// A running JetBrains preview build (kotlin-lsp) said its license ran out: it keeps the
+    /// process alive but stops serving once a short grace period ends, without crashing. Its
+    /// status then says the build expired, which offers the update a crashed one gets.
+    pub fn report_expired_while_running(&self, generation: u64, sink: &SharedSink) {
+        let mut st = self.state.lock();
+        if st.generation != generation || !matches!(st.conn, Conn::Ready(_)) {
+            return;
+        }
+        if self.expired_while_running.lock().replace(generation) == Some(generation) {
+            return;
+        }
+        let busy = self.is_busy();
+        let message = self.expired_message(generation);
+        self.queue_status(&mut st, if busy { ServerStatus::Busy } else { ServerStatus::Ready }, message);
+        drop(st);
+        self.publish(sink);
+    }
+
+    fn expired_message(&self, generation: u64) -> Option<String> {
+        (*self.expired_while_running.lock() == Some(generation))
+            .then(|| format!("This build of {} has expired and stops working soon; update it.", self.name))
     }
 
     /// Whether the server reports work in progress (indexing, analysis). A task marked
@@ -795,8 +1016,13 @@ impl Server {
     /// Whether the server says it is still loading the project, so an empty
     /// answer may not be final. Only `serverStatus` tells: `$/progress` also
     /// covers background work (indexing, builds) during which answers are final.
+    /// vtsls is the exception: until its semantic server has loaded the project
+    /// (`Initializing '…'`, `Analyzing '…' and its dependencies`) its single-file
+    /// syntax server answers instead.
     pub fn is_loading(&self) -> bool {
         *self.loading.lock() == Some(true)
+            || (self.config.tsserver_project
+                && self.progress.lock().values().any(|p| !p.stalled && is_tsserver_loading(&p.title)))
     }
 
     /// Records `experimental/serverStatus`: `quiescent` false while the project loads (also
@@ -807,6 +1033,22 @@ impl Server {
         }
         self.refresh_busy_status(sink);
         self.phase_ended();
+    }
+
+    /// [`Self::set_loading`] only while `generation` is still starting or running.
+    pub(crate) fn set_loading_if_live(&self, generation: u64, sink: &SharedSink, loading: bool) {
+        let changed = self.with_live_generation(generation, |st| {
+            if self.loading.lock().replace(loading) == Some(loading) {
+                return false;
+            }
+            let busy = self.is_busy();
+            self.queue_ready_or_busy(st, busy);
+            true
+        });
+        if changed == Some(true) {
+            self.publish(sink);
+            self.phase_ended();
+        }
     }
 
     /// Whether an empty search answer may only mean the server has not indexed the project
@@ -823,6 +1065,38 @@ impl Server {
     pub fn set_java_ready(&self) {
         self.java_ready.store(true, std::sync::atomic::Ordering::Release);
         self.phase_ended();
+    }
+
+    /// Whether jdtls instance `generation` imported the project (`ServiceReady`).
+    pub fn java_ready(&self, generation: u64) -> bool {
+        self.java_ready.load(std::sync::atomic::Ordering::Acquire) && self.running_gen(generation).is_some()
+    }
+
+    /// Waits for [`Server::java_ready`], however long the import takes; false once the instance is
+    /// gone. [`Server::wait_indexed`] also returns while jdtls reports no work yet.
+    pub async fn wait_java_ready(&self, generation: u64) -> bool {
+        loop {
+            let phase = self.phase_notify.notified();
+            if self.java_ready(generation) {
+                return true;
+            }
+            if self.running_gen(generation).is_none() {
+                return false;
+            }
+            phase.await;
+        }
+    }
+
+    /// Down, with nothing about to start it: stopped on request, missing, or given up on.
+    /// Not a server that was never started, is restarting, or crashed and comes back.
+    pub fn is_stopped(&self) -> bool {
+        let st = self.state.lock();
+        match &st.conn {
+            Conn::Starting | Conn::Ready(_) => false,
+            Conn::Stopping => !st.restarting,
+            Conn::Idle => st.generation > 0 && !st.restarting && self.status() != ServerStatus::Crashed,
+            Conn::Missing | Conn::Failed => true,
+        }
     }
 
     /// Whether progress token `token` is still running on this instance.
@@ -900,6 +1174,10 @@ impl Server {
             closed_at: None,
             diagnostics: None,
         });
+        // A late holder of a retired instance must not replace the current copy.
+        if t.holders > 0 && generation < t.generation {
+            return false;
+        }
         if t.holders == 0 || t.generation != generation {
             *t = Transient { holders: 1, generation, taken: false, closed_at: None, diagnostics: None };
             return true;
@@ -908,12 +1186,17 @@ impl Server {
         false
     }
 
+    /// Whether a request holds `path` open on some instance.
+    pub fn holds_transient(&self, path: &Path) -> bool {
+        self.transient.lock().get(path).is_some_and(|t| t.holders > 0)
+    }
+
     /// Drops a holder of `path`; true when the caller must send `didClose`
     /// (last holder, same instance, and the user did not open the file meanwhile).
     pub fn release_transient(&self, path: &Path, generation: u64) -> bool {
         let mut map = self.transient.lock();
         let Some(t) = map.get_mut(path) else { return false };
-        if t.holders == 0 {
+        if t.generation != generation || t.holders == 0 {
             return false;
         }
         t.holders -= 1;
@@ -1172,6 +1455,19 @@ fn is_expired_build_line(line: &str) -> bool {
     line.contains("This build of ") && line.contains(" has expired")
 }
 
+/// What a running JetBrains preview build says once its date passes: "Your JetBrains license has
+/// expired or is no longer valid. The language server keeps working for a short grace period…",
+/// then a parked license gate.
+pub(crate) fn reports_expired_license(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    text.contains("jetbrains license has expired") || text.contains("license gate: parked")
+}
+
+/// vtsls' progress titles while its semantic server loads a project or a file's dependencies.
+fn is_tsserver_loading(title: &str) -> bool {
+    title.starts_with("Initializing '") || (title.starts_with("Analyzing '") && title.ends_with("and its dependencies"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1362,6 +1658,26 @@ mod tests {
         tokio::task::yield_now().await;
         assert!(s.fail_start(generation, Conn::Failed, &sink, ServerStatus::Crashed, Some("boom".into())));
         assert_eq!(waiter.await.unwrap(), (true, ServerStatus::Crashed));
+    }
+
+    #[test]
+    fn only_a_server_nothing_starts_again_is_stopped() {
+        let sink: SharedSink = Arc::new(|_: IdeEvent| {});
+        let s = server();
+        assert!(!s.is_stopped(), "never started");
+        let generation = s.begin_start().unwrap();
+        assert!(!s.is_stopped(), "starting");
+        s.on_closed(generation, &sink, Some(1)).unwrap().unwrap();
+        assert!(!s.is_stopped(), "comes back after the crash");
+        s.begin_start().unwrap();
+        s.begin_stop(&sink, false);
+        assert!(!s.is_stopped(), "restarting");
+        s.begin_start().unwrap();
+        s.begin_stop(&sink, true);
+        assert!(s.is_stopped(), "stopped on request");
+        let generation = s.begin_start().unwrap();
+        assert!(s.fail_start(generation, Conn::Missing, &sink, ServerStatus::Missing, None));
+        assert!(s.is_stopped(), "missing");
     }
 
     #[test]
@@ -1610,5 +1926,31 @@ mod tests {
         assert_eq!(crash_excerpt(&plain, 2), "listening\nbye");
         // "Error" in prose is not a headline.
         assert_eq!(crash_excerpt(&["No Error here: fine", "a", "b"], 2), "a\nb");
+    }
+
+    #[test]
+    fn a_release_from_a_retired_generation_does_not_drop_the_current_hold() {
+        let s = server();
+        let path = PathBuf::from("/p/f.mk");
+        assert!(s.hold_transient(&path, 1));
+        assert!(s.hold_transient(&path, 2));
+        assert!(!s.release_transient(&path, 1), "a retired generation must not close the current copy");
+        assert!(s.suppresses_diagnostics(&path), "the current generation still holds the file");
+        assert!(s.holds_transient(&path));
+        assert!(s.release_transient(&path, 2));
+        assert!(!s.holds_transient(&path));
+    }
+
+    #[test]
+    fn a_hold_from_a_retired_generation_does_not_replace_the_current_hold() {
+        let s = server();
+        let path = PathBuf::from("/p/f.mk");
+        assert!(s.hold_transient(&path, 2));
+        assert!(!s.hold_transient(&path, 1), "an older generation must not take the file over");
+        assert!(s.holds_transient(&path));
+        assert!(s.suppresses_diagnostics(&path));
+        assert!(!s.release_transient(&path, 1));
+        assert!(s.holds_transient(&path), "the current generation still holds the file");
+        assert!(s.release_transient(&path, 2));
     }
 }

@@ -555,6 +555,18 @@ mod tests {
         assert!(search_words(&select).iter().all(|w| w.as_ref() != "Вертикальная черта"));
     }
 
+    /// Names, samples and units that read the same in Russian.
+    #[rustfmt::skip]
+    const SAME_IN_RUSSIAN: &[&str] = &[
+        "Cargo Check", "C/C++", "CMake", "Classic Mac OS (\\r)", "Clippy", "Detekt", "English", "Epytext",
+        "GOEXPERIMENT", "GOPATH", "GOROOT", "Git", "Go", "Go SDK", "Google", "Gradle", "Gradle JVM", "HTTP",
+        "HotSwap", "IntelliJ IDEA", "JDKs", "Java", "NAME=value; NAME2=value", "NumPy", "OS", "OpenIDEA",
+        "Python", "Python › Black", "Python › Ruff", "RuboCop", "Ruby", "Ruby SDK", "Rust", "Rustfmt", "SDK",
+        "SDKs", "SOCKS", "Swift", "TODO", "TypeScript", "Unittests", "Windows (\\r\\n)", "Wrapper", "Xcode",
+        "amd64", "android", "arm", "arm64", "cProfile", "cgo", "darwin", "freebsd", "ios", "js", "linux",
+        "py-spy", "pytest", "reStructuredText", "riscv64", "wasip1", "wasm", "windows", "Русский",
+    ];
+
     /// Every text of the registered pages as the window shows it now.
     fn shown(specs: &[PageSpec]) -> Vec<String> {
         let mut out = Vec::new();
@@ -607,11 +619,23 @@ mod tests {
         crate::locale::set("en");
         let english = shown(&specs);
         assert_eq!(english, sources(&specs), "English again after the switch back");
-        let changed = russian.iter().zip(&english).filter(|(r, e)| r != e).count();
-        assert!(changed * 2 > english.len(), "most texts follow the language: {changed} of {}", english.len());
-        let missing: std::collections::BTreeSet<_> =
+        // The labels of an owned list are data, such as the installed fonts.
+        let options = specs.iter().flat_map(|s| &s.sections).flat_map(|s| &s.options);
+        let data: Vec<&str> = options
+            .filter_map(|o| match o {
+                Opt::Select { options, translate: false, .. } => Some(options),
+                _ => None,
+            })
+            .flatten()
+            .map(|(_, label)| label.as_ref())
+            .collect();
+        let missing: std::collections::BTreeSet<&str> =
             russian.iter().zip(&english).filter(|(r, e)| r == e).map(|(_, e)| e.as_str()).collect();
-        eprintln!("without a Russian entry ({}): {missing:?}", missing.len());
+        let forgotten: Vec<_> = missing
+            .into_iter()
+            .filter(|t| t.contains(char::is_alphabetic) && !SAME_IN_RUSSIAN.contains(t) && !data.contains(t))
+            .collect();
+        assert!(forgotten.is_empty(), "add these to data/ru.json: {forgotten:#?}");
         crate::locale::set("ru");
         assert_eq!(shown(&specs), russian, "the same Russian every time");
     }

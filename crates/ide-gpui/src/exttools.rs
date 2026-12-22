@@ -5,9 +5,19 @@ use crate::workspace::{ToolId, Workspace};
 use gpui_kit::*;
 use ide_core::workflow_settings::ExternalTool;
 use ide_run::RunConfig;
+use regex::Regex;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 actions!(tools, [ExternalTools]);
+
+/// Runs the tool of this name on the active file: the External Tools of the editor's context menu.
+#[derive(Clone, PartialEq, Eq, Debug, Action)]
+#[action(namespace = tools, no_json)]
+pub struct RunExternalTool(pub String);
+
+/// The group of a tool that names none.
+pub const DEFAULT_GROUP: &str = "External Tools";
 
 /// What the macros of a tool stand for when it runs.
 #[derive(Clone, Debug, Default)]
@@ -18,9 +28,57 @@ pub struct Macros {
     pub file: Option<PathBuf>,
     /// The caret's 0-based line and column.
     pub caret: Option<(u32, u32)>,
+    /// The 0-based start and end of the selection, the caret twice without one.
+    pub selection: Option<[(u32, u32); 2]>,
+    /// The text of `file` when it is in an editor; else it is read from disk.
+    pub text: Option<String>,
+    pub clipboard: Option<String>,
 }
 
+/// The files that make their folder a module, the first one found names it.
+const MODULE_FILES: [&str; 8] = [
+    "pom.xml",
+    "build.gradle.kts",
+    "build.gradle",
+    "build.sbt",
+    "Cargo.toml",
+    "package.json",
+    "go.mod",
+    "pyproject.toml",
+];
+
+static PACKAGE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^\s*package\s+([\p{L}_$][\w$.]*)").unwrap());
+static CLASS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?:^|\s)(?:class|object|interface|enum|record|trait)\s+([\p{L}_$][\w$]*)").unwrap());
+static COMMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)//[^\n]*|/\*.*?\*/").unwrap());
+
 impl Macros {
+    /// The build file of the module `file` is in, up to the project's folder.
+    fn module_file(&self) -> Option<PathBuf> {
+        let project = self.project.as_deref()?;
+        let from = self.file.as_deref().filter(|f| f.starts_with(project)).and_then(Path::parent).unwrap_or(project);
+        let mut dirs = from.ancestors().take_while(|d| d.starts_with(project));
+        dirs.find_map(|d| MODULE_FILES.iter().map(|m| d.join(m)).find(|f| f.is_file()))
+    }
+
+    fn module_dir(&self) -> Option<PathBuf> {
+        self.module_file().and_then(|f| f.parent().map(Path::to_path_buf)).or_else(|| self.project.clone())
+    }
+
+    /// The package and the class (its file's name, else the first one) the source of `file` declares.
+    fn declared(&self) -> Option<(String, Option<String>)> {
+        let file = self.file.as_deref()?;
+        let text = match &self.text {
+            Some(text) => text.clone(),
+            None => std::fs::read_to_string(file).ok()?,
+        };
+        let code = COMMENT.replace_all(&text, " ");
+        let package = PACKAGE.captures(&code).map(|m| m[1].trim_end_matches('.').to_owned()).unwrap_or_default();
+        let classes: Vec<String> = CLASS.captures_iter(&code).map(|m| m[1].to_owned()).collect();
+        let named = classes.iter().find(|c| file.file_stem().is_some_and(|s| s == c.as_str()));
+        Some((package, named.or(classes.first()).cloned()))
+    }
+
     fn value(&self, name: &str) -> Option<String> {
         let file = self.file.as_deref();
         let text = |p: &Path| p.to_string_lossy().into_owned();
@@ -32,6 +90,40 @@ impl Macros {
             "FileName" => file?.file_name()?.to_string_lossy().into_owned(),
             "FileNameWithoutExtension" => file?.file_stem()?.to_string_lossy().into_owned(),
             "FileExt" => file?.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default(),
+            "PROJECT_DIR" | "WORKSPACE_DIR" => text(self.project.as_deref()?),
+            "FILE" => text(file?),
+            "FileDirName" => file?.parent()?.file_name()?.to_string_lossy().into_owned(),
+            "FileParentDir" => text(file?.parent()?.parent()?),
+            "FileNameWithoutAllExtensions" => {
+                let name = file?.file_name()?.to_string_lossy().into_owned();
+                name.split('.').next().unwrap_or_default().to_owned()
+            }
+            "FileRelativeDir" => text(file?.parent()?.strip_prefix(self.project.as_deref()?).ok()?),
+            "ModuleFileDir" | "MODULE_DIR" | "MODULE_WORKING_DIR" | "ContentRoot" => text(&self.module_dir()?),
+            "ModuleFilePath" => text(&self.module_file()?),
+            "ModuleName" => {
+                let dir = self.module_dir()?;
+                if self.project.as_ref() == Some(&dir) {
+                    self.project_name.clone()
+                } else {
+                    dir.file_name()?.to_string_lossy().into_owned()
+                }
+            }
+            "FilePathRelativeToProjectRoot" => text(file?.strip_prefix(self.module_dir()?).ok()?),
+            "FileFQPackage" => self.declared()?.0,
+            "FilePackage" => self.declared()?.0.rsplit('.').next().unwrap_or_default().to_owned(),
+            "FileClass" => {
+                let (package, class) = self.declared()?;
+                if package.is_empty() { class? } else { format!("{package}.{}", class?) }
+            }
+            "SelectionStartLine" => (self.selection?[0].0 + 1).to_string(),
+            "SelectionStartColumn" => (self.selection?[0].1 + 1).to_string(),
+            "SelectionEndLine" => (self.selection?[1].0 + 1).to_string(),
+            "SelectionEndColumn" => (self.selection?[1].1 + 1).to_string(),
+            "ClipboardContent" => self.clipboard.clone()?,
+            "USER_HOME" => text(&dirs::home_dir()?),
+            "TempDir" => text(&std::env::temp_dir()),
+            "OSName" => if cfg!(target_os = "macos") { "mac" } else { std::env::consts::OS }.to_owned(),
             "FileRelativePath" => text(file?.strip_prefix(self.project.as_deref()?).ok()?),
             "LineNumber" => (self.caret?.0 + 1).to_string(),
             "ColumnNumber" => (self.caret?.1 + 1).to_string(),
@@ -52,14 +144,17 @@ impl Macros {
                 return Ok(out);
             };
             let name = &after[..end];
-            let known = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric());
+            let known = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
             match self.value(name) {
                 Some(value) if known => {
                     out.push_str(&value);
                     rest = &after[end + 1..];
                 }
                 None if known && KNOWN.contains(&name) => {
-                    return Err(format!("${name}$ has no value: no file is open"));
+                    return Err(match &self.file {
+                        Some(file) => format!("${name}$ has no value for {}", file.display()),
+                        None => format!("${name}$ has no value: no file is open"),
+                    });
                 }
                 _ => {
                     out.push('$');
@@ -72,7 +167,32 @@ impl Macros {
     }
 }
 
-const KNOWN: [&str; 10] = [
+const KNOWN: [&str; 35] = [
+    "PROJECT_DIR",
+    "WORKSPACE_DIR",
+    "FILE",
+    "FileDirName",
+    "FileParentDir",
+    "FileNameWithoutAllExtensions",
+    "FileRelativeDir",
+    "ModuleFileDir",
+    "MODULE_DIR",
+    "MODULE_WORKING_DIR",
+    "ContentRoot",
+    "ModuleFilePath",
+    "ModuleName",
+    "FilePathRelativeToProjectRoot",
+    "FileFQPackage",
+    "FilePackage",
+    "FileClass",
+    "SelectionStartLine",
+    "SelectionStartColumn",
+    "SelectionEndLine",
+    "SelectionEndColumn",
+    "ClipboardContent",
+    "USER_HOME",
+    "TempDir",
+    "OSName",
     "ProjectFileDir",
     "ProjectName",
     "FilePath",
@@ -127,6 +247,19 @@ pub fn listed(tools: &[ExternalTool]) -> Vec<&ExternalTool> {
     tools.iter().filter(|t| t.enabled && !t.name.trim().is_empty()).collect()
 }
 
+/// The submenus of the context menus: each group of enabled tools, in the order of the settings.
+pub fn grouped(tools: &[ExternalTool]) -> Vec<(String, Vec<String>)> {
+    let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+    for tool in listed(tools) {
+        let group = Some(tool.group.trim()).filter(|g| !g.is_empty()).unwrap_or(DEFAULT_GROUP);
+        match groups.iter_mut().find(|(g, _)| g == group) {
+            Some((_, names)) => names.push(tool.name.clone()),
+            None => groups.push((group.to_owned(), vec![tool.name.clone()])),
+        }
+    }
+    groups
+}
+
 impl Workspace {
     /// The macros of this window now: its project and the active editor's file and caret.
     pub fn tool_macros(&self, cx: &App) -> Macros {
@@ -135,6 +268,9 @@ impl Workspace {
             project: self.project().map(|p| p.root.clone()),
             project_name: self.project().map(|p| p.name.clone()).unwrap_or_default(),
             file: editor.as_ref().map(|e| e.read(cx).path.clone()),
+            text: editor.as_ref().map(|e| e.read(cx).text(cx)),
+            clipboard: cx.read_from_clipboard().and_then(|c| c.text()),
+            selection: editor.as_ref().map(|e| e.read(cx).selection_ends(cx).map(|p| (p.line, p.col))),
             caret: editor.map(|e| {
                 let at = e.read(cx).cursor(cx);
                 (at.line, at.character)
@@ -178,7 +314,22 @@ impl Workspace {
     /// Runs `tool` in a Run tab (shown when the tool opens its console); with Synchronize files after
     /// execution, the open files are read again from disk once it ends.
     pub fn run_external_tool(&mut self, tool: &ExternalTool, cx: &mut Context<Self>) {
-        let config = match config(tool, &self.tool_macros(cx)) {
+        self.run_tool_with(tool, self.tool_macros(cx), cx)
+    }
+
+    /// Runs the enabled tool called `name` on `file`; the caret counts only when that file is in the active editor.
+    pub fn run_external_tool_on(&mut self, name: &str, file: Option<PathBuf>, cx: &mut Context<Self>) {
+        let tools = self.backend().effective().external_tools;
+        let Some(tool) = listed(&tools).into_iter().find(|t| t.name == name) else { return };
+        let mut macros = self.tool_macros(cx);
+        if macros.file != file {
+            macros = Macros { file, caret: None, selection: None, text: None, ..macros };
+        }
+        self.run_tool_with(tool, macros, cx)
+    }
+
+    fn run_tool_with(&mut self, tool: &ExternalTool, macros: Macros, cx: &mut Context<Self>) {
+        let config = match config(tool, &macros) {
             Ok(config) => config,
             Err(e) => return self.notify(crate::prompt::Level::Error, e, cx),
         };
@@ -219,7 +370,31 @@ mod tests {
             project_name: "app".into(),
             file: Some("/work/app/src/main.rs".into()),
             caret: Some((9, 4)),
+            ..Default::default()
         }
+    }
+
+    #[test]
+    fn module_package_and_selection_macros() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("core/src/app/Main.kt");
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::write(dir.path().join("core/build.gradle.kts"), "").unwrap();
+        std::fs::write(&source, "/* package no */\npackage shop.app\n\nclass Other\nclass Main\n").unwrap();
+        let m = Macros {
+            project: Some(dir.path().to_path_buf()),
+            file: Some(source),
+            selection: Some([(1, 2), (3, 0)]),
+            ..macros()
+        };
+        assert_eq!(m.expand("$FileFQPackage$ $FilePackage$ $FileClass$").unwrap(), "shop.app app shop.app.Main");
+        assert_eq!(m.expand("$ModuleFileDir$").unwrap(), dir.path().join("core").to_string_lossy());
+        assert_eq!(m.expand("$ModuleName$ $FileDirName$").unwrap(), "core app");
+        assert_eq!(m.expand("$SelectionStartLine$:$SelectionStartColumn$ $SelectionEndLine$").unwrap(), "2:3 4");
+        let outside = Macros { file: None, ..m.clone() };
+        assert_eq!(outside.expand("$ModuleFileDir$").unwrap(), dir.path().to_string_lossy(), "the project's folder");
+        let plain = Macros { text: Some("no code".into()), ..m };
+        assert!(plain.expand("$FileClass$").unwrap_err().starts_with("$FileClass$ has no value for "));
     }
 
     #[test]

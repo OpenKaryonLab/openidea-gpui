@@ -3,8 +3,8 @@
 //! declared command.
 
 use openidea_plugin::{
-    ActionableDecoration, CardAction, DecorationColors, Error, FileDecoration, Invocation, MarkdownDecoration, Plugin, Position, Range,
-    StyledDecoration, host, register_plugin,
+    ActionableDecoration, CardAction, DecorationColors, Error, FileDecoration, Invocation, MarkdownDecoration, Plugin,
+    Position, Range, StyledDecoration, host, register_plugin,
 };
 
 #[derive(Default)]
@@ -137,8 +137,11 @@ impl Plugin for Decorations {
                     }],
                 )?;
                 if replied {
-                    let badge =
-                        FileDecoration { badge: Some("2".into()), style: "warning".into(), tooltip: Some("2 comments".into()) };
+                    let badge = FileDecoration {
+                        badge: Some("2".into()),
+                        style: "warning".into(),
+                        tooltip: Some("2 comments".into()),
+                    };
                     host::set_file_decoration(path, "threads", &badge)?;
                 }
                 Ok(None)

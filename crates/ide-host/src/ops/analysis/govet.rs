@@ -74,6 +74,11 @@ fn split_posn(posn: &str) -> Option<(&str, u32, u32)> {
     }
 }
 
+/// A compile error without the name of the tool in front of it, which is `vet.exe` on Windows.
+fn without_vet(line: &str) -> &str {
+    ["vet: ", "vet.exe: "].iter().find_map(|tool| line.strip_prefix(tool)).unwrap_or(line)
+}
+
 /// `path:line:col: message` of a compile error, split from the left at the first `:number:`.
 fn split_error(text: &str) -> Option<(&str, u32, u32, &str)> {
     text.match_indices(':').find_map(|(at, _)| {
@@ -226,7 +231,7 @@ pub fn parse(stdout: &str, stderr: &str, dir: &Path, read: &dyn Fn(&Path) -> Opt
                 last = Last::Other;
                 continue;
             }
-            let Some((file, row, col, message)) = split_error(raw.strip_prefix("vet: ").unwrap_or(raw)) else {
+            let Some((file, row, col, message)) = split_error(without_vet(raw)) else {
                 out.other.push(raw.to_owned());
                 last = Last::Other;
                 continue;
@@ -410,6 +415,8 @@ mod tests {
         assert_eq!(first.message, "cannot use 1 have A(int) want A(string)");
         assert_eq!(&*second.path, Path::new("/m/b/h/h.go"));
         assert!(second.message.starts_with("no a.go:3:8: no required"), "{}", second.message);
+        let windows = parse("", "vet.exe: h/h.go:9:11: no\n", Path::new("/m/b"), &|_| None);
+        assert_eq!(&*windows.findings[0].path, Path::new("/m/b/h/h.go"), "go vet on Windows names its .exe");
 
         let got = parse(
             "",
@@ -472,8 +479,12 @@ mod tests {
         let file = root.join("b/inner/x.go");
         let dirs = |active: Option<&Path>| module_dirs(&root, active).0;
         assert_eq!(dirs(Some(&file)), [root.join("b/inner")], "the module of the active file");
-        assert_eq!(dirs(Some(&root.join("README.md"))), [root.join("a"), root.join("b"), root.join("c")]);
-        assert_eq!(dirs(Some(Path::new("/elsewhere/x.go"))).len(), 3, "a file outside the project");
+        assert_eq!(
+            dirs(Some(&root.join("README.md"))),
+            [root.join("a"), root.join("b"), root.join("b/inner"), root.join("c")],
+            "a module inside another one is on its own"
+        );
+        assert_eq!(dirs(Some(Path::new("/elsewhere/x.go"))).len(), 4, "a file outside the project");
         assert_eq!(module_dirs(&root, None).1, None);
         std::fs::write(root.join("go.work"), "use (\n\t./a\n\ta\n\t./b/../a\n\t./c\n)\n").unwrap();
         assert_eq!(dirs(Some(&file)), [root.join("a"), root.join("c")], "go.work wins, each once");

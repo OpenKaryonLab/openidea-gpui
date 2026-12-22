@@ -2,7 +2,7 @@
 //! `OPENIDEA_TEST_MYSQL=host:port:user:password` names a throwaway server.
 
 use ide_core::{CancellationToken, IdeResult};
-use ide_db::{DataSource, DbDriver, DbManager, DbOptions};
+use ide_db::{CellValue, DataSource, DbDriver, DbManager, DbOptions, DbRowEdit};
 
 const SCHEMAS: [&str; 2] = ["oi_bin_meta", "oi_数据"];
 
@@ -304,6 +304,78 @@ async fn dumps_and_restores_with_the_client_tools() -> IdeResult<()> {
     Ok(())
 }
 
+/// Edits made from what the grid shows: a binary cell is `0x…` hex.
+#[tokio::test]
+async fn submits_binary_keys_and_values_as_bytes_and_a_missed_key_fails() -> IdeResult<()> {
+    let tmp = tempfile::tempdir().unwrap();
+    let Some(db) = manager(&tmp, "").await else { return Ok(()) };
+    let c = CancellationToken::new();
+    for sql in [
+        "DROP DATABASE IF EXISTS oi_binary",
+        "CREATE DATABASE oi_binary",
+        "CREATE TABLE oi_binary.files (id BINARY(16) PRIMARY KEY, name VARCHAR(20), data VARBINARY(8))",
+        "INSERT INTO oi_binary.files VALUES (UUID_TO_BIN('3f06af63-a93c-11e4-9797-00505690773f'), 'a', 0xCAFE), \
+         (0x01, 'b', NULL)",
+    ] {
+        db.execute("m", sql, 1, &c).await?;
+    }
+    let page = db.table_page("m", "oi_binary", "files", None, &[], 0, 10, &c).await?;
+    let mut ids: Vec<String> = page.result.rows.iter().map(|r| r[0].clone().unwrap()).collect();
+    ids.sort();
+    assert_eq!(ids, ["0x01000000000000000000000000000000", "0x3F06AF63A93C11E4979700505690773F"]);
+    let cell = |column: &str, value: &str| CellValue { column: column.into(), value: Some(value.into()) };
+    let edits = [
+        DbRowEdit::Update {
+            key: vec![cell("id", &ids[1])],
+            values: vec![cell("name", "renamed"), cell("data", "0xCAFF")],
+        },
+        DbRowEdit::Delete { key: vec![cell("id", &ids[0])] },
+    ];
+    assert_eq!(db.apply_edits("m", "oi_binary", "files", &edits).await?, 2);
+    let r = db.execute("m", "SELECT HEX(id), name, HEX(data), LENGTH(data) FROM oi_binary.files", 10, &c).await?;
+    let row = ["3F06AF63A93C11E4979700505690773F", "renamed", "CAFF", "2"].map(|v| Some(v.to_owned()));
+    assert_eq!(r.rows, [row]);
+    // The connection counts matched rows: an edit that leaves the row as it is counts it, and a
+    // key that matches no row fails instead of reporting 0 rows changed.
+    let same = DbRowEdit::Update { key: vec![cell("id", &ids[1])], values: vec![cell("name", "renamed")] };
+    assert_eq!(db.apply_edits("m", "oi_binary", "files", &[same]).await?, 1);
+    let missed = DbRowEdit::Update { key: vec![cell("id", "0x02")], values: vec![cell("name", "lost")] };
+    let error = db.apply_edits("m", "oi_binary", "files", &[missed]).await.unwrap_err();
+    assert!(error.message.contains("expected to change 1 row, changed 0"), "{}", error.message);
+    db.execute("m", "DROP DATABASE oi_binary", 1, &c).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_script_keeps_routine_bodies_and_delimiter_blocks_whole() -> IdeResult<()> {
+    let tmp = tempfile::tempdir().unwrap();
+    let Some(db) = manager(&tmp, "").await else { return Ok(()) };
+    let c = CancellationToken::new();
+    for stmt in ["DROP DATABASE IF EXISTS oi_split", "CREATE DATABASE oi_split"] {
+        db.execute("m", stmt, 1, &c).await?;
+    }
+    // A trigger written without DELIMITER, one as mysqldump writes it (in executable comments), then
+    // a procedure in the mysql client's DELIMITER form.
+    let script = "CREATE TABLE oi_split.t (id INT PRIMARY KEY, a INT, b INT);\n\
+                  CREATE TABLE oi_split.log (id INT);\n\
+                  CREATE TRIGGER oi_split.t_bi BEFORE INSERT ON oi_split.t FOR EACH ROW BEGIN\n  \
+                  SET NEW.a = 1;\n  SET NEW.b = 2;\nEND;\nDELIMITER ;;\n\
+                  /*!50003 CREATE*/ /*!50017 DEFINER=CURRENT_USER*/ /*!50003 TRIGGER oi_split.t_ai AFTER INSERT ON \
+                  oi_split.t FOR EACH ROW BEGIN\n  INSERT INTO oi_split.log VALUES (NEW.id);\nEND */;;\n\
+                  DELIMITER //\nCREATE PROCEDURE oi_split.p()\nBEGIN\n  \
+                  INSERT INTO oi_split.t (id) VALUES (1);\n  INSERT INTO oi_split.t (id) VALUES (2);\nEND //\n\
+                  DELIMITER ;\nCALL oi_split.p();";
+    for statement in ide_db::split::split(script, DbDriver::Mysql) {
+        db.execute("m", &statement.text, 10, &c).await?;
+    }
+    let r = db
+        .execute("m", "SELECT count(*), sum(a), sum(b), (SELECT count(*) FROM oi_split.log) FROM oi_split.t", 1, &c)
+        .await?;
+    assert_eq!(r.rows, [[Some("2".into()), Some("2".into()), Some("4".into()), Some("2".into())]]);
+    db.execute("m", "DROP DATABASE oi_split", 1, &c).await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn later_pages_continue_the_result_where_the_previous_page_stopped() -> IdeResult<()> {
     let tmp = tempfile::tempdir().unwrap();
@@ -389,5 +461,103 @@ async fn related_rows_compare_the_bare_column_and_decode_binary_keys() -> IdeRes
     assert_eq!(find("raw", "0xCAFE").await?.result.rows.len(), 1);
     assert_eq!(find("raw", "0x00FF").await?.result.rows.len(), 1);
     db.execute("m", "DROP DATABASE oi_rel", 1, &c).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn table_sizes_report_mysql_data_and_indexes() -> IdeResult<()> {
+    let tmp = tempfile::tempdir()?;
+    let Some(db) = manager(&tmp, "").await else { return Ok(()) };
+    let schema = format!("oi_sizes_{}", uuid::Uuid::new_v4().simple());
+    let c = CancellationToken::new();
+    assert!(db.connected_table_sizes("m", &schema).await.is_err());
+    for sql in [
+        format!("CREATE DATABASE `{schema}`"),
+        format!(
+            "CREATE TABLE `{schema}`.orders (id integer PRIMARY KEY, label varchar(40), INDEX(label)) ENGINE=InnoDB"
+        ),
+        format!("INSERT INTO `{schema}`.orders VALUES (1, 'paid'), (2, 'shipped')"),
+        format!("CREATE VIEW `{schema}`.orders_view AS SELECT * FROM `{schema}`.orders"),
+    ] {
+        db.execute("m", &sql, 1, &c).await?;
+    }
+    let sizes = db.connected_table_sizes("m", &schema).await?;
+    assert_eq!(sizes.len(), 1, "{sizes:?}");
+    let size = &sizes[0];
+    assert_eq!(size.name, "orders");
+    let index_bytes = size.index_bytes.expect("orders has a known index size");
+    assert!(size.data_bytes > 0 && index_bytes > 0);
+    assert_eq!(size.total_bytes, size.data_bytes + index_bytes);
+    let expected = db
+        .execute(
+            "m",
+            &format!("SELECT data_length, index_length FROM information_schema.tables WHERE table_schema = '{schema}' AND table_name = 'orders'"),
+            1,
+            &c,
+        )
+        .await?;
+    assert_eq!(expected.rows[0], [Some(size.data_bytes.to_string()), Some(index_bytes.to_string())]);
+    db.execute("m", &format!("DROP DATABASE `{schema}`"), 1, &c).await?;
+    Ok(())
+}
+
+/// With every pool slot checked out, cancel must not wait for another slot (see `Pool::cancel_query`).
+#[tokio::test]
+async fn cancelling_with_every_pool_slot_held_returns_promptly() -> IdeResult<()> {
+    use ide_core::error::ErrorKind;
+    use ide_db::{Held, Pool};
+    use std::time::{Duration, Instant};
+
+    let Some((host, port, user, password)) = server() else { return Ok(()) };
+    let source = DataSource {
+        driver: DbDriver::Mysql,
+        host,
+        port: Some(port),
+        user,
+        database: "mysql".into(),
+        ..Default::default()
+    };
+    let pool = Pool::connect(&source, Some(&password), None).await?;
+    let monitor = Pool::connect(&source, Some(&password), None).await?;
+    let _blockers = [Held::acquire(&pool).await?, Held::acquire(&pool).await?, Held::acquire(&pool).await?];
+    let mut runner = Held::acquire(&pool).await?;
+    let stop = CancellationToken::new();
+    let marker = "oi_full_pool_cancel";
+    let slow = format!("SELECT SLEEP(60) AS {marker}");
+    let activity = format!(
+        "SELECT count(*) FROM information_schema.processlist WHERE INFO LIKE '%{marker}%' \
+         AND INFO NOT LIKE '%information_schema.processlist%'"
+    );
+    let (outcome, cancel_at) = tokio::join!(runner.execute(&pool, &slow, 1, &stop), async {
+        for _ in 0..40 {
+            let live = monitor.rows(&activity, 1).await.unwrap();
+            if live[0][0].as_deref() == Some("1") {
+                let at = Instant::now();
+                stop.cancel();
+                return Some(at);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        stop.cancel();
+        None
+    });
+    let cancel_at = cancel_at.expect("the slow statement reached MySQL before cancellation");
+    assert!(cancel_at.elapsed() < Duration::from_secs(4), "cancel waited {:?} for a pool slot", cancel_at.elapsed());
+    assert_eq!(outcome.unwrap_err().kind, ErrorKind::Cancelled);
+    let active = monitor.rows(&activity, 1).await?;
+    assert_eq!(active, [[Some("0".into())]]);
+    Ok(())
+}
+
+// #9326: the handshake sends no `SET sql_mode=(SELECT …)`, which OceanBase and StarRocks reject,
+// so `||` keeps the server's meaning (logical OR by default), as with the MySQL JDBC driver.
+#[tokio::test]
+async fn the_session_does_not_add_pipes_as_concat() -> IdeResult<()> {
+    let tmp = tempfile::tempdir().unwrap();
+    let Some(db) = manager(&tmp, "").await else { return Ok(()) };
+    let sql =
+        "SELECT FIND_IN_SET('PIPES_AS_CONCAT', @@SESSION.sql_mode) = FIND_IN_SET('PIPES_AS_CONCAT', @@GLOBAL.sql_mode)";
+    let r = db.execute("m", sql, 10, &CancellationToken::new()).await?;
+    assert_eq!(r.rows, vec![vec![Some("1".to_owned())]]);
     Ok(())
 }

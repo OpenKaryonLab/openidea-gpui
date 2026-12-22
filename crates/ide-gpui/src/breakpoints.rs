@@ -321,10 +321,10 @@ type Flushed = Box<dyn FnOnce(Result<(), String>, &mut gpui_kit::App)>;
 impl Breakpoints {
     pub fn new(backend: Backend) -> Self {
         Breakpoints {
-            store: backend.dirs.config.join("breakpoints.json"),
-            exception_store: backend.dirs.config.join("exception-breakpoints.json"),
+            store: backend.project_store().join("breakpoints.json"),
+            exception_store: backend.project_store().join("exception-breakpoints.json"),
             exceptions: Vec::new(),
-            others_store: backend.dirs.config.join("watchpoints.json"),
+            others_store: backend.project_store().join("watchpoints.json"),
             others: Others::default(),
             backend,
             root: None,

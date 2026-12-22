@@ -50,6 +50,20 @@ pub struct Postfix {
     pub wrap_compound: bool,
 }
 
+/// A postfix template the user added in Settings, for the languages of one of [`POSTFIX_GROUPS`].
+#[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CustomPostfix {
+    /// `custom.<group>.<unique>`.
+    pub id: String,
+    pub group: String,
+    pub key: String,
+    pub description: String,
+    pub body: String,
+    pub variables: Vec<Var>,
+    pub statement: bool,
+}
+
 #[derive(Deserialize, Clone, Debug, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Surrounder {
@@ -148,18 +162,65 @@ pub fn new_id(group: &str, abbrev: &str, taken: &[Live]) -> String {
     id
 }
 
-#[derive(Deserialize, Clone)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Options {
     pub enabled: bool,
     pub expand_with_tab: bool,
     pub show_in_completion: bool,
     pub disabled: Vec<String>,
+    /// Postfix templates the user added.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub custom: Vec<CustomPostfix>,
+}
+
+impl Options {
+    /// The options in the text of `postfix-templates.json`.
+    pub fn parse(text: Option<&str>) -> Options {
+        text.and_then(|t| serde_json::from_str(t).ok()).unwrap_or_default()
+    }
+
+    pub fn text(&self) -> String {
+        serde_json::to_string_pretty(self).unwrap_or_default()
+    }
+
+    pub fn set_enabled(&mut self, id: &str, on: bool) {
+        self.disabled.retain(|d| d != id);
+        if !on {
+            self.disabled.push(id.to_owned());
+        }
+    }
+
+    /// Adds `template` with a new id when it has none, or replaces the user's template of its id; returns the id.
+    pub fn store(&mut self, mut template: CustomPostfix) -> String {
+        if template.id.is_empty() {
+            let taken = |id: &str| self.custom.iter().any(|t| t.id == id);
+            let id = |n: usize| format!("custom.{}.{}-{n}", template.group, template.key);
+            template.id = (1..).map(id).find(|id| !taken(id)).unwrap_or_default();
+        }
+        let id = template.id.clone();
+        match self.custom.iter_mut().find(|t| t.id == id) {
+            Some(own) => *own = template,
+            None => self.custom.push(template),
+        }
+        id
+    }
+
+    pub fn remove(&mut self, id: &str) {
+        self.custom.retain(|t| t.id != id);
+        self.disabled.retain(|d| d != id);
+    }
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { enabled: true, expand_with_tab: true, show_in_completion: true, disabled: Vec::new() }
+        Self {
+            enabled: true,
+            expand_with_tab: true,
+            show_in_completion: true,
+            disabled: Vec::new(),
+            custom: Vec::new(),
+        }
     }
 }
 
@@ -219,21 +280,78 @@ impl User {
     }
 }
 
+/// What a Unity project adds to `language`'s templates: the messages of its C# scripts, the text of an assembly
+/// definition or reference.
+fn unity_context(language: &str, path: &Path) -> Option<&'static str> {
+    let ext = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+    let context = match (language, ext.as_deref()) {
+        ("csharp", _) => "unity-csharp",
+        ("jsonc", Some("asmdef")) => "unity-asmdef",
+        ("jsonc", Some("asmref")) => "unity-asmref",
+        _ => return None,
+    };
+    path.ancestors().skip(1).any(ide_workspace::unity::is_project).then_some(context)
+}
+
 /// The web's `applicableTemplates`.
-pub fn applicable(user: &User, language: &str, in_code: bool) -> Vec<Live> {
+pub fn applicable(user: &User, language: &str, path: &Path, in_code: bool) -> Vec<Live> {
+    let unity = unity_context(language, path);
     user.live()
         .into_iter()
         .filter(|t| {
             t.enabled != Some(false)
-                && t.contexts.iter().any(|c| c == "any" || c == language)
+                && t.contexts.iter().any(|c| c == "any" || c == language || Some(c.as_str()) == unity)
                 && (in_code || t.scope.as_deref() == Some("any"))
         })
         .collect()
 }
 
-pub fn postfix_for(user: &User, language: &str) -> Vec<&'static Postfix> {
-    let off: HashSet<&str> = user.postfix.disabled.iter().map(String::as_str).collect();
-    data().postfix.iter().filter(|t| t.langs.iter().any(|l| l == language) && !off.contains(t.id.as_str())).collect()
+/// The file Settings › Postfix Completion edits, in the config directory.
+pub const POSTFIX_FILE: &str = FILES[2];
+
+const TS_LANGS: &[&str] = &["typescript", "typescriptreact", "javascript", "javascriptreact", "vue", "svelte"];
+
+/// The language groups of postfix templates: the id prefix, the title and the languages.
+pub const POSTFIX_GROUPS: [(&str, &str, &[&str]); 7] = [
+    ("ts", "JavaScript / TypeScript", TS_LANGS),
+    ("rust", "Rust", &["rust"]),
+    ("py", "Python", &["python"]),
+    ("go", "Go", &["go"]),
+    ("zig", "Zig", &["zig"]),
+    ("java", "Java", &["java"]),
+    ("kt", "Kotlin", &["kotlin"]),
+];
+
+/// The built-in postfix templates of `group`.
+pub fn builtin_postfix(group: &str) -> impl Iterator<Item = &'static Postfix> {
+    data().postfix.iter().filter(move |t| t.id.split('.').next() == Some(group))
+}
+
+/// A usable key: what [`postfix_target`] reads after the dot.
+pub fn is_postfix_key(key: &str) -> bool {
+    key.starts_with(|c: char| c.is_alphabetic() || c == '_') && key.chars().all(|c| c.is_alphanumeric() || c == '_')
+}
+
+/// The postfix templates for `language`: the user's first, and theirs win a key they share with a built-in.
+pub fn postfix_for(user: &User, language: &str) -> Vec<Postfix> {
+    let own = user.postfix.custom.iter().filter(|t| is_postfix_key(&t.key)).filter_map(|t| {
+        let (.., langs) = POSTFIX_GROUPS.iter().find(|(id, ..)| *id == t.group)?;
+        Some(Postfix {
+            id: t.id.clone(),
+            key: t.key.clone(),
+            description: t.description.clone(),
+            langs: langs.iter().map(|l| (*l).to_owned()).collect(),
+            body: t.body.clone(),
+            variables: t.variables.clone(),
+            statement: t.statement,
+            wrap_compound: false,
+        })
+    });
+    let mut keys = HashSet::new();
+    own.chain(data().postfix.iter().cloned())
+        .filter(|t| t.langs.iter().any(|l| l == language) && !user.postfix.disabled.contains(&t.id))
+        .filter(|t| keys.insert(t.key.clone()))
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -599,6 +717,96 @@ pub fn suggest_variable_name(expr: &str, language: &str, fallback: &str) -> Stri
     if KEYWORDS.contains(&name.as_str()) { format!("{name}Value") } else { name }
 }
 
+/// Java's `String.replaceAll` (IDEA's `regularExpression()`): in the replacement `$n` and `${name}` insert groups and
+/// `\` quotes the next character. `None` for an invalid pattern or replacement.
+fn replace_all(text: &str, pattern: &str, replacement: &str) -> Option<String> {
+    let re = Regex::new(pattern).ok()?;
+    let r: Vec<char> = replacement.chars().collect();
+    let (mut out, mut last) = (String::new(), 0);
+    for c in re.captures_iter(text) {
+        let whole = c.get(0)?;
+        out.push_str(&text[last..whole.start()]);
+        last = whole.end();
+        let group = |n: usize| c.get(n).map_or("", |m| m.as_str());
+        let mut i = 0;
+        while i < r.len() {
+            match (r[i], r.get(i + 1)) {
+                ('\\', next) => {
+                    out.push(*next?);
+                    i += 2;
+                }
+                ('$', Some('{')) => {
+                    let end = i + 2 + r[i + 2..].iter().position(|c| *c == '}')?;
+                    let name: String = r[i + 2..end].iter().collect();
+                    re.capture_names().flatten().find(|n| *n == name)?;
+                    out.push_str(c.name(&name).map_or("", |m| m.as_str()));
+                    i = end + 1;
+                }
+                ('$', next) => {
+                    let mut n = next?.to_digit(10)? as usize;
+                    if n >= c.len() {
+                        return None;
+                    }
+                    i += 2;
+                    // Java takes further digits only while they still name an existing group.
+                    while let Some(d) =
+                        r.get(i).and_then(|d| d.to_digit(10)).filter(|d| n * 10 + (*d as usize) < c.len())
+                    {
+                        n = n * 10 + d as usize;
+                        i += 1;
+                    }
+                    out.push_str(group(n));
+                }
+                (other, _) => {
+                    out.push(other);
+                    i += 1;
+                }
+            }
+        }
+    }
+    out.push_str(&text[last..]);
+    Some(out)
+}
+
+/// The words of a name with a space between them, for any script; their case is kept.
+fn space_separated(s: &str) -> String {
+    static CASES: OnceLock<[Regex; 3]> = OnceLock::new();
+    let [camel, acronym, other] = CASES.get_or_init(|| {
+        [r"([\p{Ll}\p{Nd}])(\p{Lu})", r"(\p{Lu}+)(\p{Lu}\p{Ll})", r"[^\p{L}\p{Nd}]+"].map(|r| Regex::new(r).unwrap())
+    });
+    let split = camel.replace_all(s, "$1 $2");
+    let split = acronym.replace_all(&split, "$1 $2");
+    other.replace_all(&split, " ").trim().to_owned()
+}
+
+/// The text as the body of a Java string literal: what IntelliJ does not consider printable becomes `\uXXXX`.
+fn escape_string(s: &str) -> String {
+    static HIDDEN: OnceLock<Regex> = OnceLock::new();
+    let hidden = HIDDEN.get_or_init(|| {
+        Regex::new(r"^[\p{Cn}\p{Cc}\p{Cf}\p{Co}\p{Zl}\p{Zp}\x{FE00}-\x{FE0F}\x{10000}-\x{10FFFF}]$").unwrap()
+    });
+    let mut out = String::new();
+    for c in s.chars() {
+        let short = match c {
+            '\u{8}' => Some('b'),
+            '\t' => Some('t'),
+            '\n' => Some('n'),
+            '\u{c}' => Some('f'),
+            '\r' => Some('r'),
+            '\\' | '"' => Some(c),
+            _ => None,
+        };
+        match short {
+            Some(c) => out.extend(['\\', c]),
+            None if hidden.is_match(c.encode_utf8(&mut [0; 4])) => {
+                c.encode_utf16(&mut [0; 2]).iter().for_each(|u| out.push_str(&format!("\\u{u:04X}")))
+            }
+            None => out.push(c),
+        }
+    }
+    out
+}
+
 fn call(f: &str, a: &[String], env: &Env) -> String {
     let s = |i: usize| a.get(i).map(String::as_str).unwrap_or("");
     let file = env.path.rsplit('/').next().unwrap_or("");
@@ -621,6 +829,25 @@ fn call(f: &str, a: &[String], env: &Env) -> String {
         "date" => format_date(if s(0).is_empty() { "yyyy-MM-dd" } else { s(0) }),
         "time" => format_date(if s(0).is_empty() { "HH:mm" } else { s(0) }),
         "enum" => s(0).to_owned(),
+        "regularExpression" => match a {
+            [text, pattern, replacement] => replace_all(text, pattern, replacement).unwrap_or_default(),
+            _ => String::new(),
+        },
+        "underscoresToCamelCase" => s(0)
+            .split('_')
+            .enumerate()
+            .map(|(i, w)| match i {
+                0 => w.to_lowercase(),
+                // IDEA drops a part that does not start with a letter or digit.
+                _ if w.starts_with(|c: char| c.is_alphabetic() || c.is_ascii_digit()) => capitalize(&w.to_lowercase()),
+                _ => String::new(),
+            })
+            .collect(),
+        "spaceSeparated" => space_separated(s(0)),
+        "spacesToUnderscores" => s(0).replace(' ', "_"),
+        "underscoresToSpaces" => s(0).replace('_', " "),
+        "firstWord" => s(0).split(' ').next().unwrap_or("").to_owned(),
+        "escapeString" => escape_string(s(0)),
         "className" => enclosing(env, true),
         "methodName" | "functionName" => enclosing(env, false),
         "fileName" => file.to_owned(),
@@ -868,7 +1095,7 @@ pub fn live_rows(site: &Site, user: &User, only_exact: bool) -> Vec<Row> {
     let (typed, from) = word.map_or(("", 0), |w| (w, w.len()));
     let env = env_of(site);
     let base: String = line.chars().take_while(|c| *c == ' ' || *c == '\t').collect();
-    applicable(user, site.language, site.in_code)
+    applicable(user, site.language, Path::new(site.path), site.in_code)
         .into_iter()
         .filter(|t| !uses_selection(&t.body) && (!only_exact || t.abbrev == typed))
         .map(|t| {
@@ -1197,7 +1424,7 @@ pub fn tab_postfix(site: &Site, user: &User, ranges: &[Range<usize>]) -> Vec<(St
     widen(site.before, &target, ranges)
         .iter()
         .filter(|c| c.statement || !t.statement)
-        .map(|c| (c.expr.split_whitespace().collect::<Vec<_>>().join(" "), postfix_row(t, c, site)))
+        .map(|c| (c.expr.split_whitespace().collect::<Vec<_>>().join(" "), postfix_row(&t, c, site)))
         .collect()
 }
 
@@ -1209,7 +1436,7 @@ pub fn postfix_rows(site: &Site, user: &User) -> Vec<Row> {
     postfix_for(user, site.language)
         .into_iter()
         .filter(|t| target.statement || !t.statement)
-        .map(|t| postfix_row(t, &target, site))
+        .map(|t| postfix_row(&t, &target, site))
         .collect()
 }
 
@@ -1242,7 +1469,7 @@ pub fn tab_row(site: &Site, user: &User) -> Option<Row> {
         && let Some(t) = postfix_for(user, site.language).into_iter().find(|t| t.key == target.key)
         && (target.statement || !t.statement)
     {
-        return Some(postfix_row(t, &target, site));
+        return Some(postfix_row(&t, &target, site));
     }
     let word = word_before(line)?;
     if line[..line.len() - word.len()].ends_with('.') || !user.live.expand_with_tab {
@@ -1319,7 +1546,7 @@ pub fn surround_entries(user: &User, language: &str, lines: bool, inline: bool, 
             template: false,
         });
     }
-    for t in applicable(user, language, true).into_iter().filter(|t| uses_selection(&t.body)) {
+    for t in applicable(user, language, Path::new(""), true).into_iter().filter(|t| uses_selection(&t.body)) {
         let at = t.abbrev.chars().position(|c| used.insert(c.to_ascii_uppercase()));
         let mnemonic = at.and_then(|i| t.abbrev.chars().nth(i).map(|c| (c, Some(i))));
         out.push(Entry {
@@ -1382,6 +1609,36 @@ mod tests {
     }
 
     #[test]
+    fn unity_templates_are_offered_in_a_unity_project_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        for dir in ["Game/Assets/Core", "Game/ProjectSettings", "Other"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(root.join("Game").join(ide_workspace::unity::VERSION_FILE), "m_EditorVersion: 6000.0.1f1\n")
+            .unwrap();
+        let rows = |file: &str, language: &str, typed: &str| {
+            let path = root.join(file).display().to_string();
+            let site = Site { path: &path, ..site(typed, language) };
+            live_rows(&site, &User::default(), true).into_iter().map(|r| r.snippet).collect::<Vec<_>>()
+        };
+        let trigger = rows("Game/Assets/Player.cs", "csharp", "ontriggerenter");
+        assert_eq!(trigger.len(), 1);
+        assert!(trigger[0].contains("void OnTriggerEnter(Collider "), "{trigger:?}");
+        assert!(rows("Other/Player.cs", "csharp", "ontriggerenter").is_empty());
+        let definition = rows("Game/Assets/Core/Game.Core.asmdef", "jsonc", "asmdef");
+        assert!(definition.len() == 1 && definition[0].contains("Game.Core"), "{definition:?}");
+        assert!(rows("Game/Assets/Core/Game.asmref", "jsonc", "asmdef").is_empty());
+        let offers = |dir: &str| {
+            let dir = root.join(dir);
+            crate::newfile::offered(&dir, root, false, false)
+                .into_iter()
+                .any(|i| crate::newfile::TEMPLATES[i].extension == "asmdef")
+        };
+        assert!(offers("Game/Assets/Core") && !offers("Other"));
+    }
+
+    #[test]
     fn body_variables_end_and_literal_dollar() {
         assert_eq!(
             parse_body("a $X$ $$ $END$ $SELECTION$"),
@@ -1423,6 +1680,89 @@ mod tests {
         let mut tm: libc::tm = unsafe { std::mem::zeroed() };
         (tm.tm_year, tm.tm_mon, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_wday) = (126, 11, 4, 9, 5, 5);
         assert_eq!(format_tm("yyyy-MM-dd HH:mm EEE MMM 'at'", &tm), "2026-12-04 09:05 Fri Dec at");
+    }
+
+    #[test]
+    fn regular_expression_replaces_as_java_does() {
+        let eval = |v: &str, p: &str, r: &str| {
+            let values = [("V", v), ("P", p), ("R", r)].map(|(k, v)| (k.to_owned(), v.to_owned()));
+            eval("regularExpression(V, P, R)", &Env::default(), &HashMap::from(values))
+        };
+        assert_eq!(eval("a-b-c", "-", "_"), "a_b_c");
+        assert_eq!(eval("getName", "^get(.)(.*)$", "$2$1"), "ameN");
+        assert_eq!(eval("ab", "(?<x>a)", "[${x}]"), "[a]b");
+        assert_eq!(eval("ab", "(?i)A", "\\$1"), "$1b");
+        assert_eq!(eval("ab", "(a)", "$12"), "a2b", "$12 is group 1 and a 2 while there is no group 12");
+        for (p, r) in [("(", "x"), ("a", "$1"), ("a", "${no}"), ("a", "\\")] {
+            assert_eq!(eval("abc", p, r), "", "{p} {r}");
+        }
+    }
+
+    #[test]
+    fn string_functions_match_ideas() {
+        let f = |name: &str, v: &str| {
+            eval(&format!("{name}(V)"), &Env::default(), &HashMap::from([("V".to_owned(), v.to_owned())]))
+        };
+        for (name, v, want) in [
+            ("underscoresToCamelCase", "FOO_BAR_BAZ", "fooBarBaz"),
+            ("underscoresToCamelCase", "_foo__bar_", "FooBar"),
+            ("underscoresToCamelCase", "foo_-bar", "foo"),
+            ("underscoresToCamelCase", "foo_\u{b2}bar", "foo"),
+            ("spaceSeparated", "user_name-field", "user name field"),
+            ("spaceSeparated", "имяПользователя", "имя Пользователя"),
+            ("spaceSeparated", "parseHTTPResponse", "parse HTTP Response"),
+            ("spacesToUnderscores", "a b c", "a_b_c"),
+            ("underscoresToSpaces", "a_b", "a b"),
+            ("firstWord", "one two", "one"),
+            ("escapeString", "a\"b\\\n\u{200b}é", "a\\\"b\\\\\\n\\u200Bé"),
+        ] {
+            assert_eq!(f(name, v), want, "{name}({v})");
+        }
+    }
+
+    #[test]
+    fn idea_abbreviations_of_java_and_kotlin_expand() {
+        let user = User::default();
+        let text = |before: &str, language: &str| {
+            tab_row(&site(before, language), &user).map(|r| snippet::parse(&r.snippet).text)
+        };
+        assert_eq!(text("psfi", "java").as_deref(), Some("public static final int "));
+        assert_eq!(text("soutc", "java").as_deref(), Some("System.out::println"));
+        assert_eq!(text("else-if", "java").as_deref(), Some("else if () {\n    \n}"));
+        assert_eq!(text("closure", "kotlin").as_deref(), Some("{ x -> x }"));
+        assert_eq!(text("fun0", "kotlin").as_deref(), Some("fun (): Unit {\n    \n}"));
+        assert_eq!(text("exval", "kotlin").as_deref(), Some("val Any.v: Any\n    get() {\n        \n    }"));
+    }
+
+    #[test]
+    fn a_users_postfix_template_expands_and_wins_over_a_built_in() {
+        let mut options = Options::parse(Some(r#"{"disabled":["rust.if"]}"#));
+        assert!(options.enabled && options.expand_with_tab);
+        let own = CustomPostfix {
+            group: "rust".into(),
+            key: "dbg".into(),
+            body: "trace($EXPR$, $NAME$)$END$".into(),
+            ..CustomPostfix::default()
+        };
+        let id = options.store(own.clone());
+        let stmt = options.store(CustomPostfix { key: "stmt".into(), statement: true, ..own.clone() });
+        assert_ne!(options.store(own), id, "a new template never replaces another");
+        let user = User { postfix: Options::parse(Some(&options.text())), ..User::default() };
+        assert_eq!(user.postfix, options, "the file keeps everything");
+
+        let row = tab_row(&site("let a = b.c().dbg", "rust"), &user).unwrap();
+        assert_eq!(snippet::parse(&row.snippet).text, "trace(b.c(), )");
+        let labels: Vec<String> =
+            postfix_rows(&site("x.d", "rust"), &user).into_iter().map(|r| r.label).filter(|l| l == "dbg").collect();
+        assert_eq!(labels.len(), 1);
+        assert!(tab_row(&site("let a = b.stmt", "rust"), &user).is_none(), "only at the start of a statement");
+        assert!(tab_row(&site("b.stmt", "rust"), &user).is_some());
+        assert!(tab_row(&site("a.dbg", "go"), &user).is_none_or(|r| !r.snippet.starts_with("trace")));
+
+        options.set_enabled(&stmt, false);
+        options.remove(&stmt);
+        assert_eq!(options.disabled, ["rust.if"]);
+        assert!(is_postfix_key("été_1") && !is_postfix_key("1a") && !is_postfix_key("a-b") && !is_postfix_key(""));
     }
 
     #[test]

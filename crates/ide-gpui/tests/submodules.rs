@@ -376,3 +376,49 @@ fn commit_and_push_in_the_primary_repository_reports_a_plain_push(cx: &mut TestA
     assert!(!notice.contains("repositor"), "{notice}");
     assert_eq!(git_cli(&remote, &["rev-parse", "main"]).trim(), head(&dir));
 }
+
+#[gpui_kit::test]
+fn the_project_view_shows_the_branch_of_each_repository_root_and_its_sync_details_when_asked(cx: &mut TestAppContext) {
+    let (mut rig, git) = project_with_submodule(cx);
+    let (dir, lib) = (rig.project(), rig.project().join("lib"));
+    git_cli(&lib, &["checkout", "-q", "main"]);
+    let shown =
+        |rig: &Rig, root: &Path| rig.ws.read_with(&rig.cx, |w, cx| w.tree().read(cx).root_branches.get(root).cloned());
+    settle(&mut rig, &git, "both branches", |g| g.root_branches.len() == 2);
+    rig.cx.run_until_parked();
+    assert_eq!(shown(&rig, &lib).unwrap().branch, "main");
+    assert_eq!(shown(&rig, &dir).unwrap().branch, "main");
+    assert!(rig.cx.debug_bounds("tree-branch-0").is_some(), "beside the folder of the submodule");
+    let beside = rig.cx.debug_bounds("tree-branch-root").expect("beside the project's own row");
+    assert!(beside.size.width > gpui_kit::px(16.), "the long path gives way, not the branch: {beside:?}");
+
+    // One commit that was not pushed, and one local change, in the submodule.
+    std::fs::write(lib.join("x.txt"), "y\n").unwrap();
+    git_cli(&lib, &["commit", "-qam", "ahead"]);
+    std::fs::write(lib.join("x.txt"), "z\n").unwrap();
+    set(&mut rig, "vcs.git.showSyncDetailsInProjectView", true);
+    settle(&mut rig, &git, "the details", |g| {
+        g.root_branches.get(&lib).is_some_and(|b| b.outgoing == 1 && b.changed == 1)
+    });
+    set(&mut rig, "vcs.git.showBranchInProjectView", false);
+    settle(&mut rig, &git, "no branches", |g| g.root_branches.is_empty());
+    rig.cx.run_until_parked();
+    assert!(rig.cx.debug_bounds("tree-branch-0").is_none() && rig.cx.debug_bounds("tree-branch-root").is_none());
+}
+
+fn set(rig: &mut Rig, key: &str, on: bool) {
+    use gpui_kit::AppContext as _;
+    let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    let draft = rig.cx.update(|_, cx| cx.new(|_| ide_gpui::settings::Draft::new(backend)));
+    rig.cx.update(|_, cx| {
+        draft.update(cx, |d, cx| d.set(key, serde_json::json!(on), ide_gpui::settings::PageScope::Global, cx))
+    });
+    let done = std::rc::Rc::new(std::cell::Cell::new(None));
+    let flag = done.clone();
+    rig.cx.update(|window, cx| {
+        let task = ide_gpui::settings::Draft::apply(&draft, window, cx);
+        window.spawn(cx, async move |_| flag.set(Some(task.await))).detach();
+    });
+    rig.until("the write", |_| done.get().is_some());
+    assert_eq!(done.get(), Some(true));
+}

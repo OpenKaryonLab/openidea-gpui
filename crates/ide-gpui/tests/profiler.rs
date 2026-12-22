@@ -1,7 +1,8 @@
 //! Run with Profiler with the profilers of this machine: a Python script under cProfile and a Node.js script under
 //! `node --cpu-prof` run in the Run tool window and open in a Profiler tab (flame graph, call tree, method list) whose
-//! frames open their source. A saved `.cpuprofile` opens the same way, and a JVM or Gradle run without async-profiler
-//! gets the install balloon.
+//! frames open their source. A saved `.cpuprofile` or `.jfr` opens the same way. A JVM program without async-profiler
+//! runs under Java Flight Recorder, and Gradle tests get the install balloon. The yappi test needs an interpreter that
+//! imports yappi: `YAPPI_PYTHON`, else `python3`.
 #![cfg(unix)]
 
 mod common;
@@ -201,6 +202,20 @@ fn a_python_run_under_cprofile_opens_in_the_profiler_tab(cx: &mut TestAppContext
     assert!(rows[work + 1..].iter().any(|r| r.contains("fib")), "{rows:?}");
     assert!(rig.cx.debug_bounds("prof-row-0").is_some());
 
+    // Focus on Subtree of a row's menu shows that call alone with its callees; Escape shows the whole tree.
+    let all = view.read_with(&rig.cx, |v, _| v.rows());
+    let at = rig.cx.debug_bounds(sel(format!("prof-row-{work}"))).unwrap().center();
+    rig.cx.simulate_mouse_down(at, gpui_kit::MouseButton::Right, gpui_kit::Modifiers::none());
+    rig.cx.simulate_mouse_up(at, gpui_kit::MouseButton::Right, gpui_kit::Modifiers::none());
+    click(&mut rig, "prof-menu-0", 1);
+    assert_eq!(view.read_with(&rig.cx, |v, _| v.focused()), Some(all[work].0));
+    let shown = view.read_with(&rig.cx, |v, _| v.rows());
+    assert_eq!(shown[0], (all[work].0, 0));
+    assert!(shown.len() > 1 && shown[1..].iter().all(|r| r.1 > 0), "{shown:?}");
+    assert!(rig.cx.debug_bounds("prof-reset-focus").is_some());
+    rig.cx.simulate_keystrokes("escape");
+    assert_eq!(view.read_with(&rig.cx, |v, _| (v.focused(), v.rows().len())), (None, all.len()));
+
     // The method list, heaviest first; Enter opens the selected method.
     front(&mut rig);
     click(&mut rig, "prof-tab-methods", 1);
@@ -307,24 +322,137 @@ fn top_project_frame(view: &Entity<ProfilerView>, rig: &Rig, project: &Path) -> 
 }
 
 #[gpui_kit::test]
-fn a_jvm_or_gradle_run_without_async_profiler_offers_it(cx: &mut TestAppContext) {
+fn gradle_tests_without_async_profiler_offer_it_and_a_gradle_run_records_with_jfr(cx: &mut TestAppContext) {
     let mut rig = rig(cx);
     rig.trust();
     let project = rig.project().canonicalize().unwrap();
     let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
-    for run in
-        [config("App", "java", &["-cp", "build", "App"], &project), config("run", "./gradlew", &["run"], &project)]
-    {
-        let before = overlay.read_with(&rig.cx, |o, _| o.log().len());
-        rig.cx.update(|_, cx| rig.ws.update(cx, |w, cx| profiler::run(w, run, ProfileMode::Cpu, cx)));
-        rig.until("the balloon", |cx| overlay.read_with(cx, |o, _| o.log().len() > before));
-        let (text, actions) = overlay.read_with(&rig.cx, |o, _| {
-            let e = o.log().last().unwrap();
-            (e.text.clone(), e.actions.iter().map(|a| a.0).collect::<Vec<_>>())
-        });
-        assert!(text.starts_with("async-profiler is not installed."), "{text}");
-        assert_eq!(actions, ["Open Download Page"]);
-    }
+    let before = overlay.read_with(&rig.cx, |o, _| o.log().len());
+    let tests = config("test", "./gradlew", &["test"], &project);
+    rig.cx.update(|_, cx| rig.ws.update(cx, |w, cx| profiler::run(w, tests, ProfileMode::Cpu, cx)));
+    rig.until("the balloon", |cx| overlay.read_with(cx, |o, _| o.log().len() > before));
+    let (text, actions) = overlay.read_with(&rig.cx, |o, _| {
+        let e = o.log().last().unwrap();
+        (e.text.clone(), e.actions.iter().map(|a| a.0).collect::<Vec<_>>())
+    });
+    assert!(text.starts_with("async-profiler is not installed."), "{text}");
+    assert_eq!(actions, ["Open Download Page"]);
+
+    // The build is a script that notes its arguments: the init script of the recording comes first.
+    let gradlew = write(&rig, "gradlew", "#!/bin/sh\necho \"$*\" > args.txt\n");
+    std::fs::set_permissions(&gradlew, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let run = config("run", &gradlew.to_string_lossy(), &["run"], &project);
+    rig.cx.update(|_, cx| rig.ws.update(cx, |w, cx| profiler::run(w, run, ProfileMode::Cpu, cx)));
+    let noted = project.join("args.txt");
+    rig.until("the build", |_| std::fs::read_to_string(&noted).is_ok_and(|t| t.ends_with(" run\n")));
+    let args = std::fs::read_to_string(&noted).unwrap();
+    assert!(args.starts_with("--init-script ") && args.contains("jfr.init.gradle run"), "{args}");
     let build = config("build", "./gradlew", &["build"], &project);
     assert!(!profiler::supports(&build), "a Gradle build that starts no application JVM");
+}
+
+#[gpui_kit::test]
+fn a_java_program_without_async_profiler_records_with_jfr(cx: &mut TestAppContext) {
+    if !has("java", "-version") {
+        eprintln!("no java: skipped");
+        return;
+    }
+    let mut rig = rig(cx);
+    rig.trust();
+    let project = rig.project().canonicalize().unwrap();
+    let spin = "class Spin {
+  static double spin(int n) { double x = 0; for (int i = 0; i < n; i++) x += Math.sqrt(i) % 7; return x; }
+  public static void main(String[] a) {
+    double t = 0;
+    long end = System.currentTimeMillis() + 1500;
+    while (System.currentTimeMillis() < end) t += spin(200000);
+    System.out.println(t > 0);
+  }
+}
+";
+    write(&rig, "Spin.java", spin);
+    let run = config("Spin", "java", &["Spin.java"], &project);
+    rig.cx.update(|_, cx| rig.ws.update(cx, |w, cx| profiler::run(w, run, ProfileMode::Cpu, cx)));
+    let view = profiler_tab(&mut rig);
+    view.read_with(&rig.cx, |v, _| {
+        let p = v.profile();
+        assert_eq!(p.profiler, "JFR");
+        assert!(p.frames.iter().any(|f| f.name == "Spin.spin"), "{:?}", p.frames);
+    });
+}
+
+#[gpui_kit::test]
+fn a_saved_flight_recording_opens_from_the_project_tree(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    rig.trust();
+    let file = rig.project().join("server.jfr");
+    std::fs::write(&file, include_bytes!("../../ide-profiler/testdata/busy.jfr")).unwrap();
+    let tree = rig.ws.read_with(&rig.cx, |w, _| w.tree().clone());
+    rig.cx.update(|_, cx| tree.update(cx, |_, cx| cx.emit(ide_gpui::tree::TreeEvent::Open(file.clone()))));
+    let view = profiler_tab(&mut rig);
+    assert_eq!(
+        view.read_with(&rig.cx, |v, _| (v.profile().profiler.clone(), v.profile().mode)),
+        ("JFR".into(), ProfileMode::Cpu)
+    );
+}
+
+#[gpui_kit::test]
+fn a_yappi_run_shows_one_thread_or_all_of_them(cx: &mut TestAppContext) {
+    let python = std::env::var("YAPPI_PYTHON").unwrap_or_else(|_| "python3".into());
+    if !Command::new(&python).args(["-c", "import yappi"]).output().is_ok_and(|o| o.status.success()) {
+        eprintln!("no yappi: skipped");
+        return;
+    }
+    let mut rig = rig(cx);
+    rig.trust();
+    let project = rig.project().canonicalize().unwrap();
+    let settings = project.join(".openidea/settings.toml");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    std::fs::write(&settings, "[languages.python]\nprofiler = \"yappi\"\n").unwrap();
+    let script = "import threading
+
+def busy(n):
+    return sum(i * i for i in range(n))
+
+def in_worker():
+    busy(300000)
+
+def in_main():
+    busy(100000)
+
+t = threading.Thread(target=in_worker, name='worker')
+t.start()
+in_main()
+t.join()
+";
+    write(&rig, "threads.py", script);
+    let host = rig.ws.read_with(&rig.cx, |w, _| (w.backend().host.clone(), w.backend().window.clone()));
+    rig.until("the setting", |_| {
+        let project = host.0.project(&host.1).unwrap();
+        project.settings.effective().languages.python.profiler == "yappi"
+    });
+    let run = config("threads", &python, &["threads.py"], &project);
+    rig.cx.update(|_, cx| rig.ws.update(cx, |w, cx| profiler::run(w, run, ProfileMode::Cpu, cx)));
+    let view = profiler_tab(&mut rig);
+    let names = |cx: &gpui_kit::VisualTestContext| {
+        view.read_with(cx, |v, _| v.profile().frames.iter().map(|f| f.name.clone()).collect::<Vec<_>>())
+    };
+    let all = names(&rig.cx);
+    assert!(all.iter().any(|n| n == "in_worker") && all.iter().any(|n| n == "in_main"), "{all:?}");
+    let main = view.read_with(&rig.cx, |v, _| {
+        let threads = &v.profile().threads;
+        1 + threads.iter().position(|t| t.name.contains("Main")).unwrap_or_else(|| panic!("{threads:?}"))
+    });
+
+    front(&mut rig);
+    click(&mut rig, "prof-threads", 1);
+    click(&mut rig, sel(format!("prof-thread-{main}")), 1);
+    rig.until("the thread", |cx| view.read_with(cx, |v, _| v.thread().is_some()));
+    let one = names(&rig.cx);
+    assert!(one.iter().any(|n| n == "in_main") && !one.iter().any(|n| n == "in_worker"), "{one:?}");
+    rig.cx.run_until_parked();
+    click(&mut rig, "prof-threads", 1);
+    click(&mut rig, "prof-thread-0", 1);
+    rig.until("all threads", |cx| view.read_with(cx, |v, _| v.thread().is_none()));
+    assert!(names(&rig.cx).iter().any(|n| n == "in_worker"));
 }

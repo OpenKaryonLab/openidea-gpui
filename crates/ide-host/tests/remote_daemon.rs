@@ -98,11 +98,66 @@ fn server_env(home: &Path, server_home: &Path, idle_seconds: u64) -> [(String, S
 }
 
 fn attach_client(home: &Path, server_home: &Path, attach_arg: &str, idle_seconds: u64) -> (Peer, Arc<Client>) {
+    attach_client_with_extra_env(home, server_home, attach_arg, idle_seconds, &[])
+}
+
+fn attach_client_with_extra_env(
+    home: &Path,
+    server_home: &Path,
+    attach_arg: &str,
+    idle_seconds: u64,
+    extra: &[(&str, &str)],
+) -> (Peer, Arc<Client>) {
     let client = Arc::new(Client::default());
     let args = vec!["--attach".to_owned(), attach_arg.to_owned()];
-    let env = server_env(home, server_home, idle_seconds);
+    let mut env = server_env(home, server_home, idle_seconds).into_iter().collect::<Vec<_>>();
+    env.extend(extra.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())));
     let peer = Peer::spawn(SERVER, &args, home, &env, client.clone(), Box::new(|line| eprintln!("{line}"))).unwrap();
     (peer, client)
+}
+
+#[tokio::test]
+async fn a_client_that_stops_reading_cannot_block_another_open_or_stay_after_stdin_eof() {
+    use std::process::Stdio;
+    use tokio::io::{AsyncReadExt, BufReader};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let root = home.join("demo");
+    std::fs::create_dir(&root).unwrap();
+    let server_home = home.join("s");
+    let _guard = DaemonGuard(ide_host::daemon::paths_for(&server_home, home, "~/demo").unwrap().socket);
+    let mut slow = tokio::process::Command::new(SERVER)
+        .args(["--attach", "~/demo"])
+        .envs(server_env(home, &server_home, 60))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut input = slow.stdin.take().unwrap();
+    let mut output = BufReader::new(slow.stdout.take().unwrap());
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"client":"slow"}});
+        ide_jsonrpc::framing::write_message(&mut input, init.to_string().as_bytes()).await.unwrap();
+        ide_jsonrpc::framing::read_message(&mut output).await.unwrap().unwrap();
+        // The echoed string id fills both the stdout pipe and the daemon socket.
+        let large = json!({"jsonrpc":"2.0","id":"x".repeat(2 * 1024 * 1024),"method":"commands"});
+        ide_jsonrpc::framing::write_message(&mut input, large.to_string().as_bytes()).await.unwrap();
+        output.read_u8().await.unwrap();
+    })
+    .await
+    .expect("the first reply never started");
+
+    let (other, _) = attach_client(home, &server_home, "~/demo", 60);
+    initialize(&other).await;
+    let project = invoke(&other, "open_project", json!({"path":root})).await.unwrap();
+    assert_eq!(project["name"], "demo");
+    drop(input);
+    let status =
+        tokio::time::timeout(Duration::from_secs(4), slow.wait()).await.expect("attach ignored stdin EOF").unwrap();
+    assert!(status.success());
+    shutdown(&other).await;
 }
 
 async fn ssh_server(home: &Path, server_home: &Path, project: &Path) -> Arc<ide_ssh::Session> {
@@ -944,8 +999,6 @@ async fn compose_service_survives_disconnect_and_is_removed_on_stop() {
 
 #[tokio::test]
 async fn remote_daemon_preserves_agent_across_disconnect_and_records_backend_stop_for_resume() {
-    use std::os::unix::fs::PermissionsExt;
-
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("home");
     let base = tmp.path().join("server");
@@ -984,8 +1037,7 @@ while IFS= read -r line; do
   esac
 done
 "#;
-    std::fs::write(&agent_script, script).unwrap();
-    std::fs::set_permissions(&agent_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::write_executable_script(&agent_script, script);
     std::fs::write(
         agents_dir.join("mock.toml"),
         format!("name = \"Mock Remote\"\ncommand = {:?}\nargs = []\n", agent_script.to_string_lossy()),
@@ -1093,4 +1145,36 @@ done
     let entries = invoke(&third, "agent_entries", json!({ "task": task_id, "subagent": null })).await.unwrap();
     assert!(entries.as_array().unwrap().iter().any(|e| e["type"] == "agent" && e["text"] == "remote resumed"));
     shutdown(&third).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daemon_log_rotates_while_the_daemon_stays_up() {
+    use std::io::Write as _;
+
+    const LIMIT: usize = 2048;
+
+    let tmp = tempfile::tempdir_in("../..").unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    let base = home.join("s");
+    let paths = ide_host::daemon::paths_for(&base, &home, "~").unwrap();
+    let _guard = DaemonGuard(paths.socket.clone());
+
+    let (peer, _) =
+        attach_client_with_extra_env(&home, &base, "~", 3600, &[("OPENIDEA_DAEMON_LOG_MAX_BYTES", &LIMIT.to_string())]);
+    initialize(&peer).await;
+
+    {
+        let mut log = std::fs::OpenOptions::new().append(true).open(&paths.log).unwrap();
+        log.write_all(&vec![b'x'; LIMIT + 512]).unwrap();
+    }
+
+    let mut backup = paths.log.as_os_str().to_os_string();
+    backup.push(".1");
+    let backup = PathBuf::from(backup);
+
+    until("daemon log rotation", || backup.exists()).await;
+
+    assert!(std::fs::metadata(&backup).is_ok_and(|meta| meta.len() >= LIMIT as u64));
+    invoke(&peer, "remote_idle_timeout_minutes", json!({})).await.unwrap();
+    shutdown(&peer).await;
 }

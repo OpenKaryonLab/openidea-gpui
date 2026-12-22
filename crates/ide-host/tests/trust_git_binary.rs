@@ -4,7 +4,6 @@
 mod common;
 
 use ide_host::{Host, ops};
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -25,8 +24,7 @@ fn repo_with_wrapper(root: &Path, marker: &Path, gate: &Path) {
         gate.display(),
         real.display()
     );
-    std::fs::write(&wrapper, script).unwrap();
-    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::write_executable_script(&wrapper, script);
     let init = std::process::Command::new(&real).arg("init").arg("-q").arg(root).output().unwrap();
     assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
 }
@@ -120,7 +118,7 @@ async fn an_agent_task_worktree_runs_the_project_git() {
     assert!(created > 0, "creating the task's worktree ran another git than the project's");
 
     let listed = ops::agent::agent_worktree_removal_preview(&host, "a", task.id.clone()).await.unwrap();
-    ops::agent::agent_delete(&host, "a", task.id, Some(listed)).await.unwrap();
+    ops::agent::agent_delete(&host, "a", task.id, Some(listed), false).await.unwrap();
     assert!(runs(&marker) > created, "removing the task's worktree ran another git than the project's");
     host.shutdown().await;
 }
@@ -134,8 +132,7 @@ async fn restricted_status_does_not_select_the_project_git_for_other_windows() {
     std::fs::create_dir_all(root.join(".openidea")).unwrap();
     let marker = base.join("git.marker");
     let git = root.join("git");
-    std::fs::write(&git, format!("#!/bin/sh\nprintf executed > '{}'\n", marker.display())).unwrap();
-    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::write_executable_script(&git, format!("#!/bin/sh\nprintf executed > '{}'\n", marker.display()));
     std::fs::write(root.join(".openidea/settings.toml"), format!("[vcs.git]\nexecutable = {:?}\n", git)).unwrap();
     ide_vcs::init(&root).unwrap();
 

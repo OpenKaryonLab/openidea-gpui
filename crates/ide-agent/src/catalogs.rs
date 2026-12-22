@@ -25,6 +25,9 @@ type Key = (PathBuf, PathBuf, String);
 #[derive(Default)]
 pub struct AgentCatalogs {
     state: Mutex<State>,
+    copilot_catalogs: Arc<native::copilot::CatalogCache>,
+    /// Orders model requests by when they were made, not when they reach `state`.
+    tickets: std::sync::atomic::AtomicU64,
     #[cfg(test)]
     clock_ms: std::sync::atomic::AtomicU64,
 }
@@ -49,6 +52,8 @@ struct Entry {
     abort: Option<tokio::task::AbortHandle>,
     flight_model: Option<String>,
     requested_model: Option<String>,
+    /// Ticket of the newest model request applied: an older one arriving late can't supersede it.
+    model_ticket: u64,
     model_failures: HashMap<String, ModelFailure>,
     catalog: Option<CatalogData>,
 }
@@ -68,7 +73,7 @@ pub(crate) struct CatalogData {
 }
 
 impl CatalogData {
-    fn model_option(&self) -> Option<&AgentConfigOption> {
+    pub(crate) fn model_option(&self) -> Option<&AgentConfigOption> {
         self.config.iter().find(|o| o.category.as_deref() == Some("model"))
     }
 
@@ -161,6 +166,10 @@ impl Drop for KillPeer {
 }
 
 impl AgentCatalogs {
+    pub(crate) fn copilot_catalogs(&self) -> &Arc<native::copilot::CatalogCache> {
+        &self.copilot_catalogs
+    }
+
     fn now(&self) -> Instant {
         let now = Instant::now();
         #[cfg(test)]
@@ -224,11 +233,41 @@ impl AgentCatalogs {
             .unwrap_or_else(|| Self::saved(shared, provider))
     }
 
+    /// Returns a cached catalog (in-memory or persisted `models.json`) only when its schema
+    /// and launch fingerprint match `spec`, safe for cold-start seeding of native drivers.
+    pub(crate) fn cached_matching(&self, shared: &Shared, spec: &provider::ProviderSpec) -> Option<CatalogData> {
+        let context = LaunchContext::new(spec.clone(), &shared.paths.project_root);
+        if let Some(entry) = self.state.lock().entries.get(&Self::key(shared, &spec.id))
+            && entry.context == context
+            && let Some(catalog) = entry.catalog.as_ref().filter(|c| c.refreshed_at_ms.is_some())
+        {
+            return Some(catalog.clone());
+        }
+        let cache = shared.known.lock();
+        let saved = cache.get(&spec.id)?.catalogs.get(&shared.root_key())?;
+        (saved.schema == CATALOG_SCHEMA && saved.fingerprint == context.fingerprint()).then(|| saved.catalog.clone())
+    }
+
     /// The entry a chat may switch to: exactly what the picker offers from the cached catalog,
     /// however long ago it was read. Refreshing keeps that catalog current; a listed model is
-    /// never refused because the catalog aged.
-    pub(super) fn listed_model(&self, shared: &Shared, provider: &str, model: &str) -> Option<crate::AgentConfigValue> {
-        self.cached(shared, provider).model_option()?.values.iter().find(|value| value.value == model).cloned()
+    /// never refused because the catalog aged. An agent that accepts any model also takes one
+    /// its catalog doesn't list.
+    pub(super) fn selectable_model(
+        &self,
+        shared: &Shared,
+        provider: &str,
+        model: &str,
+    ) -> Option<crate::AgentConfigValue> {
+        let catalog = self.cached(shared, provider);
+        let listed = catalog.model_option().and_then(|o| o.values.iter().find(|value| value.value == model)).cloned();
+        listed.or_else(|| {
+            (shared.accepts_any_model(provider) && !model.trim().is_empty()).then(|| config::unlisted_model(model))
+        })
+    }
+
+    /// Whether `model` is missing from the models `provider` reported, though it accepts any.
+    pub(super) fn is_unlisted(&self, shared: &Shared, provider: &str, model: &str) -> bool {
+        shared.accepts_any_model(provider) && !self.cached(shared, provider).lists(model)
     }
 
     pub(crate) fn levels(&self, shared: &Shared, provider: &str, model: &str) -> Option<Vec<AgentConfigOption>> {
@@ -252,15 +291,33 @@ impl AgentCatalogs {
         if let Some(levels) = self.levels(shared, provider, model) {
             return Ok(levels);
         }
+        // Discovery can't describe a model the agent doesn't list: it has no known settings.
+        let no_settings =
+            || self.cached(shared, provider).model_option().is_some() && self.is_unlisted(shared, provider, model);
+        if no_settings() {
+            return Ok(Vec::new());
+        }
         let unavailable = || "The agent did not report settings for the selected model".to_owned();
         let spec = shared.spec(provider).ok_or_else(unavailable)?;
-        let (_, flight) = self.request(shared, spec, false, Some(model));
+        // Taken now: the blocking task may run after a newer selection's request.
+        let ticket = self.ticket();
+        let flight = {
+            let catalogs = self.clone();
+            let shared = shared.clone();
+            let model = model.to_owned();
+            tokio::task::spawn_blocking(move || catalogs.request_with(&shared, spec, false, Some(&model), ticket).1)
+                .await
+                .map_err(|e| e.to_string())?
+        };
         if let Some(mut ready) = flight {
             while !*ready.borrow_and_update() {
                 if ready.changed().await.is_err() {
                     break;
                 }
             }
+        }
+        if no_settings() {
+            return Ok(Vec::new());
         }
         self.levels(shared, provider, model).ok_or_else(|| {
             let state = self.state.lock();
@@ -324,12 +381,49 @@ impl AgentCatalogs {
     }
 
     /// Start or join a lookup. No queued refresh can outlive the request that asked for it.
+    /// The model the running discovery of `provider` looks up, if one is running.
+    #[cfg(test)]
+    pub(crate) fn flight_model(&self, shared: &Shared, provider: &str) -> Option<Option<String>> {
+        let state = self.state.lock();
+        let entry = state.entries.get(&Self::key(shared, provider))?;
+        entry.flight.as_ref().map(|_| entry.flight_model.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn request_as_of(
+        self: &Arc<Self>,
+        shared: &Arc<Shared>,
+        spec: provider::ProviderSpec,
+        model: &str,
+        ticket: u64,
+    ) -> Option<watch::Receiver<bool>> {
+        self.request_with(shared, spec, false, Some(model), ticket).1
+    }
+
+    pub(crate) fn ticket(&self) -> u64 {
+        self.tickets.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+    }
+
     pub(crate) fn request(
         self: &Arc<Self>,
         shared: &Arc<Shared>,
         spec: provider::ProviderSpec,
         force: bool,
         model: Option<&str>,
+    ) -> (AgentModelCatalog, Option<watch::Receiver<bool>>) {
+        let ticket = self.ticket();
+        self.request_with(shared, spec, force, model, ticket)
+    }
+
+    /// [`Self::request`] for a request made when `ticket` was taken. A model request older than
+    /// the newest one applied neither changes the requested model nor supersedes its flight.
+    fn request_with(
+        self: &Arc<Self>,
+        shared: &Arc<Shared>,
+        spec: provider::ProviderSpec,
+        force: bool,
+        model: Option<&str>,
+        ticket: u64,
     ) -> (AgentModelCatalog, Option<watch::Receiver<bool>>) {
         let key = Self::key(shared, &spec.id);
         let context = LaunchContext::new(spec.clone(), &shared.paths.project_root);
@@ -381,6 +475,7 @@ impl AgentCatalogs {
                     abort: None,
                     flight_model: None,
                     requested_model: None,
+                    model_ticket: 0,
                     model_failures: HashMap::new(),
                 },
             );
@@ -397,10 +492,15 @@ impl AgentCatalogs {
                     || (!fresh && catalog.model_option().is_none())
             })
             .map(str::to_owned);
-        if model.is_some() && entry.requested_model.as_deref() != model {
-            entry.requested_model = model.map(str::to_owned);
+        let stale = model.is_some() && ticket < entry.model_ticket;
+        if model.is_some() && !stale {
+            entry.model_ticket = ticket;
+            if entry.requested_model.as_deref() != model {
+                entry.requested_model = model.map(str::to_owned);
+            }
         }
-        let superseded = model.is_some()
+        let superseded = !stale
+            && model.is_some()
             && entry.flight.is_some()
             && (entry.flight_model.is_some() || target.is_some())
             && entry.flight_model.as_deref() != target.as_deref();
@@ -444,7 +544,22 @@ impl AgentCatalogs {
             let flight_key = key.clone();
             let task = shared.runtime.clone().spawn(async move {
                 let result = discover(&shared, spec, model.as_deref()).await;
-                coordinator.complete(&shared, flight_key, generation, model, result);
+                let current = {
+                    let shared = shared.clone();
+                    let provider_id = flight_key.2.clone();
+                    tokio::task::spawn_blocking(move || {
+                        shared
+                            .paths
+                            .provider_specs()
+                            .into_iter()
+                            .find(|spec| spec.id == provider_id)
+                            .map(|spec| LaunchContext::new(spec, &shared.paths.project_root))
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                };
+                coordinator.complete(&shared, flight_key, generation, model, current, result);
                 let _ = done.send(true);
             });
             // A subscriber can re-enter and change configuration during the start event.
@@ -466,12 +581,9 @@ impl AgentCatalogs {
         key: Key,
         generation: u64,
         model: Option<String>,
+        current: Option<LaunchContext>,
         result: Result<Discovered, String>,
     ) {
-        let current = provider::load(shared.paths.custom_agents_dir.as_deref(), shared.env_secrets())
-            .into_iter()
-            .find(|spec| spec.id == key.2)
-            .map(|spec| LaunchContext::new(spec, &shared.paths.project_root));
         let mut state = self.state.lock();
         let Some(entry) = state.entries.get_mut(&key).filter(|e| e.generation == generation) else { return };
         // Configuration may have changed without another refresh request arriving.
@@ -622,8 +734,7 @@ impl crate::AgentManager {
     /// Return cached choices immediately and schedule discovery when eligible.
     pub fn refresh_models(&self, provider: &str, force: bool, model: Option<&str>) -> IdeResult<AgentModelCatalog> {
         // Settings and environment secrets can change while this window is open.
-        *self.shared.providers.write() =
-            provider::load(self.shared.paths.custom_agents_dir.as_deref(), self.shared.env_secrets());
+        self.shared.keep_specs(self.shared.read_specs());
         let spec = self.shared.spec(provider).ok_or_else(|| IdeError::invalid(format!("unknown agent {provider}")))?;
         Ok(self.shared.paths.catalogs.request(&self.shared, spec, force, model).0)
     }
@@ -631,7 +742,10 @@ impl crate::AgentManager {
     /// Probes Copilot's model catalog for a staged `account` selection (`""` = Copilot CLI
     /// default) without mutating `models.json` or broadcasting to active sessions before Apply.
     pub async fn preview_copilot_models(&self, account: &str, model: Option<&str>) -> IdeResult<AgentModelCatalog> {
-        let mut spec = provider::load(self.shared.paths.custom_agents_dir.as_deref(), self.shared.env_secrets())
+        let mut spec = self
+            .shared
+            .paths
+            .provider_specs()
             .into_iter()
             .find(|p| p.id == "copilot")
             .ok_or_else(|| IdeError::not_found("unknown agent 'copilot'"))?;
@@ -676,17 +790,14 @@ async fn discover(
             Ok(Discovered {
                 commands: Some(config::commands_of(
                     &serde_json::json!({ "availableCommands": found.commands }),
-                    &spec.id,
+                    spec.base_id(),
                 )),
                 config: config::options_of(&serde_json::json!({ "configOptions": found.options })),
                 levels: found
-                    .efforts
+                    .settings
                     .into_iter()
-                    .map(|(model, option)| {
-                        let levels = option
-                            .map(|o| config::options_of(&serde_json::json!({ "configOptions": [o] })))
-                            .unwrap_or_default();
-                        (model, levels)
+                    .map(|(model, options)| {
+                        (model, config::options_of(&serde_json::json!({ "configOptions": options })))
                     })
                     .collect(),
             })
@@ -696,11 +807,17 @@ async fn discover(
                 let acp_spec = native::copilot::acp_fallback_spec(&spec);
                 return acp::discover::run(shared, &acp_spec, model).await;
             }
-            match native::copilot::discover(spec.clone(), shared.paths.project_root.clone()).await {
+            match native::copilot::discover(
+                spec.clone(),
+                shared.paths.project_root.clone(),
+                shared.paths.catalogs.copilot_catalogs().clone(),
+            )
+            .await
+            {
                 Ok(found) => Ok(Discovered {
                     commands: Some(config::commands_of(
                         &serde_json::json!({ "availableCommands": found.commands }),
-                        &spec.id,
+                        spec.base_id(),
                     )),
                     config: config::options_of(&serde_json::json!({ "configOptions": found.options })),
                     levels: found
@@ -716,14 +833,19 @@ async fn discover(
                         })
                         .collect(),
                 }),
-                Err(err) if err.allow_acp_fallback => {
+                Err(err) if err.acp_fallback != native::copilot::AcpFallback::None => {
                     tracing::warn!(
                         "Copilot headless catalog discovery failed ({}); falling back to `copilot --acp`",
                         err.message
                     );
-                    shared.mark_copilot_acp_fallback(&spec);
                     let acp_spec = native::copilot::acp_fallback_spec(&spec);
-                    acp::discover::run(shared, &acp_spec, model).await
+                    let fallback = acp::discover::run(shared, &acp_spec, model).await;
+                    if fallback.is_ok() && err.acp_fallback == native::copilot::AcpFallback::Sticky {
+                        shared.mark_copilot_acp_fallback(&spec);
+                    }
+                    fallback.map_err(|acp_err| {
+                        format!("{} (fallback to `copilot --acp` also failed: {acp_err})", err.message)
+                    })
                 }
                 Err(err) => Err(err.message),
             }

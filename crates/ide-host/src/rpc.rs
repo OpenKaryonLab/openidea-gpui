@@ -9,7 +9,7 @@
 //! * server → client notification `event` `{ window, event }` (an `IdeEvent`
 //!   for that window, or every window when `window` is null);
 //! * server → client notification `channel` `{ id, data }`: one value of a
-//!   streaming argument;
+//!   streaming argument, and `channel_end` `{ id }` once no more can follow;
 //! * server → client notification `plugin` `{ window, event }` and request
 //!   `plugin_secret` `{ plugin, name }` → `string | null`: code plugins of the
 //!   remote project (`plugins::remote_host`).
@@ -31,8 +31,12 @@ use std::sync::{Arc, OnceLock};
 /// 4: a running tool's output arrives as `AgentEvent::ToolOutput` appends; a client that
 /// doesn't know the event would show stale output.
 /// 5: `SymbolKind` has `TestSuite` and `Test`; a client that doesn't know them can't read an outline.
-pub const PROTOCOL_VERSION: u32 = 5;
+/// 6: fuzzy-match `indices` of file, folder and symbol results are UTF-16 units; a client
+/// of another version would highlight the wrong characters of non-ASCII names.
+pub const PROTOCOL_VERSION: u32 = 6;
 pub const SESSION_REPLACED: &str = "session_replaced";
+/// The server dropped a streaming argument; a client that doesn't know it keeps the receiver.
+pub const CHANNEL_END: &str = "channel_end";
 /// What `openidea-server --attach` reports when another build's backend keeps the project
 /// (clients match it to offer stopping that backend).
 pub const OTHER_BUILD_BUSY: &str = "Another build of OpenIDEA still has this project open, is running tasks, or has \
@@ -54,6 +58,9 @@ pub struct ServerInfo {
     pub os: String,
     pub arch: String,
     pub home: String,
+    /// Names the running host: another one gives the ids of documents, terminals and runs out anew.
+    #[serde(default)]
+    pub instance: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_policy: Option<RemoteIdlePolicy>,
 }
@@ -203,11 +210,12 @@ impl Call {
 
 fn peer_channel_sink(peer: Arc<dyn PeerHandle>) -> ChannelSink {
     Arc::new(move |signal: ChannelSignal| {
-        if let ChannelSignal::Data(msg) = signal
-            && let Some(peer) = peer.current()
-        {
-            let _ = peer.notify("channel", msg);
-        }
+        let Some(peer) = peer.current() else { return };
+        let _ = match signal {
+            ChannelSignal::Opened(_) => return,
+            ChannelSignal::Data(msg) => peer.notify("channel", msg),
+            ChannelSignal::End(id) => peer.notify(CHANNEL_END, serde_json::json!({ "id": id })),
+        };
     })
 }
 
@@ -339,7 +347,7 @@ where
     let connection = Arc::new(OnceLock::new());
     let handler =
         Arc::new(ServerHandler { host, dispatcher, peer: connection.clone(), daemon: Some((shutdown, idle_policy)) });
-    let p = Peer::connect(reader, writer, handler);
+    let p = Peer::connect_bounded(reader, writer, handler, std::time::Duration::from_secs(10));
     let _ = connection.set(p.clone());
     let (_, previous) = peer.install(p.clone());
     debug_assert!(previous.is_none());
@@ -370,6 +378,8 @@ pub fn client_accepts(event: &IdeEvent, trusted: bool) -> bool {
         | IdeEvent::ProjectTrustChanged { .. }
         | IdeEvent::Direnv { .. }
         | IdeEvent::FlutterDevices { .. }
+        | IdeEvent::UnityEditor { .. }
+        | IdeEvent::UnityPipeline { .. }
         | IdeEvent::FsChanged { .. }
         | IdeEvent::ExcludedDirsChanged { .. }
         | IdeEvent::DocPatched { .. }
@@ -378,10 +388,13 @@ pub fn client_accepts(event: &IdeEvent, trusted: bool) -> bool {
         | IdeEvent::WorkspaceEditApplied { .. }
         | IdeEvent::DocLanguage { .. }
         | IdeEvent::DocEncoding { .. }
+        | IdeEvent::DocReadOnly { .. }
         | IdeEvent::Diagnostics { .. }
         | IdeEvent::Task { .. }
         | IdeEvent::IndexState { .. }
         | IdeEvent::VcsChanged { .. }
+        | IdeEvent::VcsLogFilterChanged { .. }
+        | IdeEvent::MailmapChanged { .. }
         | IdeEvent::LanguageServer { .. }
         | IdeEvent::LanguageServerWarning { .. }
         | IdeEvent::LanguageServerRemoved { .. }
@@ -421,8 +434,9 @@ struct ServerHandler {
     daemon: Option<(ide_core::CancellationToken, RemoteIdlePolicy)>,
 }
 
-pub(crate) fn server_info(idle_policy: Option<RemoteIdlePolicy>) -> ServerInfo {
+pub(crate) fn server_info(host: &Host, idle_policy: Option<RemoteIdlePolicy>) -> ServerInfo {
     ServerInfo {
+        instance: host.instance.clone(),
         version: env!("CARGO_PKG_VERSION").into(),
         protocol: PROTOCOL_VERSION,
         os: std::env::consts::OS.into(),
@@ -433,6 +447,11 @@ pub(crate) fn server_info(idle_policy: Option<RemoteIdlePolicy>) -> ServerInfo {
 }
 
 impl Handler for ServerHandler {
+    fn trace_payloads(&self) -> bool {
+        // Remote invocations and channels carry credentials and interactive sign-in output.
+        false
+    }
+
     fn on_notification(&self, _method: &str, _params: Value) {}
 
     fn on_request(&self, method: &str, params: Value) -> Result<Value, (i64, String)> {
@@ -442,7 +461,8 @@ impl Handler for ServerHandler {
         let internal = |e: serde_json::Error| (codes::INTERNAL_ERROR, e.to_string());
         match method {
             "initialize" => {
-                serde_json::to_value(server_info(self.daemon.as_ref().map(|(_, policy)| *policy))).map_err(internal)
+                serde_json::to_value(server_info(&self.host, self.daemon.as_ref().map(|(_, policy)| *policy)))
+                    .map_err(internal)
             }
             "commands" => serde_json::to_value(self.dispatcher.commands()).map_err(internal),
             "shutdown" => Ok(Value::Null),
@@ -548,6 +568,7 @@ mod tests {
                 ignore_rules: vec![],
             },
             IdeEvent::VcsChanged { root: "/srv/app".into() },
+            IdeEvent::VcsLogFilterChanged { root: "/srv/app".into(), branches: Some(vec!["main".into()]), paths: None },
             IdeEvent::Notify { level: NotifyLevel::Info, title: "Build".into(), body: None },
             IdeEvent::Askpass { id: 1, prompt: "Password".into(), kind: AskpassKind::Secret, remember: false },
             IdeEvent::ProjectTrustChanged { root: "/srv/app".into(), trusted: true },

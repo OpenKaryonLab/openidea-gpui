@@ -14,6 +14,7 @@ mod closing_labels;
 mod compose;
 mod convert;
 mod doc_selectors;
+mod dockerfile;
 mod expand_macro;
 mod external_project;
 mod file_ops;
@@ -24,6 +25,7 @@ mod go_scope;
 mod handler;
 mod injections;
 mod inspect;
+mod java_build_coordinator;
 pub mod java_project;
 pub mod jdtls;
 mod kotlin_lsp;
@@ -39,17 +41,26 @@ mod phoxite;
 mod plugin_requests;
 mod pull;
 mod razor;
+mod roslyn;
 mod scope;
 mod server;
+mod server_log;
 mod source_actions;
+mod svelte;
+mod svelte_component_refs;
+mod svelte_file_moves;
 mod switch_source_header;
 mod tcp;
 mod text;
 pub mod trace;
+mod ts_ancestor_modules;
 mod ts_file_moves;
 mod ts_parameter_hints;
 mod tsserver_bridge;
 pub mod types;
+mod unity;
+mod unity_shaders;
+mod unity_ui;
 mod uri;
 mod virtual_doc;
 mod vue_navigation;
@@ -61,6 +72,7 @@ mod yaml_schema;
 pub use compose::{is_compose_content, is_named_compose_file};
 pub use injections::{InjectedRange, InjectionProvider, MAX_INJECTED_DOCUMENT_BYTES};
 pub use inspect::{CheckedServer, DocumentCheck, FileInspection, InspectHost, InspectOptions};
+pub use java_build_coordinator::JavaBuildCoordinator;
 pub use jdtls::exception_breakpoints::JdtExceptionBreakpoints;
 pub use jdtls::jvm_inspect::JdtJvmInspector;
 pub use jdtls::stream_trace::JdtStreamTracer;
@@ -71,13 +83,16 @@ pub use message_requests::answer as answer_message_request;
 pub use notebook::{NotebookCell, NotebookCellDoc, NotebookCellText, cell_uri, parse_cell_uri};
 pub use plugin_requests::plugin_method_allowed;
 pub use scope::{CandidateFiles, CandidateFn, CandidateQuery, MAX_CANDIDATES};
+#[doc(hidden)]
+pub use server::NotificationHold;
+pub use server_log::set_server_log_dir;
 pub use uri::{path_to_uri_string, uri_target, uri_to_path};
 pub use yaml_schema::{NO_SCHEMA_URL, YamlSchema};
 
 use caps::{ServerCaps, SyncKind};
 use convert::{Conv, lsp_range};
-use futures::StreamExt;
 use futures::future::join_all;
+use futures::{FutureExt, StreamExt};
 use ide_core::error::ErrorKind;
 use ide_core::{
     CancellationToken, DocId, IdeError, IdeResult, LanguageId, Location, OutlineItem, Pos, Range, SharedSink, TextEdit,
@@ -184,14 +199,46 @@ struct DocState {
     /// When the servers last got new text (open or change): diagnostics published before are stale.
     changed: std::time::Instant,
     flutter_outline: Option<FlutterOutline>,
+    /// The `textDocument/documentSymbol` request in flight for the current text, joined by every
+    /// caller: the outline, Code Vision, gutter markers and Next Method each ask after an edit.
+    symbols: Option<SymbolsRequest>,
     /// The Dart server's closing labels for the current text; dropped on the next change.
     closing_labels: Option<ClosingLabels>,
+    /// The last semantic tokens a server sent with a `resultId`, to ask it for a delta next.
+    semantic_tokens: Option<SemanticTokensResult>,
+    /// The server instance whose whole-file semantic tokens failed for this document (gopls refuses
+    /// files over 100 KB): until it restarts, the editor asks it for the visible ranges instead.
+    semantic_by_range: Option<(ide_core::ServerId, u64)>,
 }
 
 struct ClosingLabels {
     server: ide_core::ServerId,
     generation: u64,
     hints: Vec<InlayHint>,
+}
+
+struct SemanticTokensResult {
+    server: ide_core::ServerId,
+    generation: u64,
+    result_id: String,
+    /// The server's relative encoding, which its delta edits index into.
+    data: Arc<Vec<i64>>,
+}
+
+/// The `data` of a `SemanticTokens` answer.
+fn semantic_token_array(v: &Value) -> Option<Vec<i64>> {
+    Some(v.get("data")?.as_array()?.iter().map(|n| n.as_i64().unwrap_or(0)).collect())
+}
+
+type SymbolsAnswer = IdeResult<Option<Vec<OutlineItem>>>;
+type SharedSymbols = futures::future::Shared<futures::future::BoxFuture<'static, SymbolsAnswer>>;
+
+struct SymbolsRequest {
+    version: i32,
+    /// The instances asked; a restart or another server becoming ready asks again.
+    servers: Vec<(ide_core::ServerId, u64)>,
+    /// Weak: when every caller gives up, the request is dropped (and cancelled) as before.
+    answer: futures::future::WeakShared<futures::future::BoxFuture<'static, SymbolsAnswer>>,
 }
 
 /// The widget tree last published for a document, valid while that server instance runs.
@@ -203,11 +250,12 @@ struct FlutterOutline {
 }
 
 impl DocState {
-    fn did_open_params(&self) -> Value {
+    /// `language_id`: what the receiving server knows the document's language as.
+    fn did_open_params(&self, language_id: &str) -> Value {
         json!({
             "textDocument": {
                 "uri": self.uri,
-                "languageId": self.language.as_str(),
+                "languageId": language_id,
                 "version": self.version,
                 "text": self.text.as_str(),
             }
@@ -294,6 +342,33 @@ pub type WatchRootsFn = dyn Fn(Vec<PathBuf>) + Send + Sync;
 
 pub type JdtlsSharedFn = dyn Fn() -> bool + Send + Sync;
 
+/// Returns the active UI locale setting (`appearance.locale`, e.g. `"zh"` or `"en"`).
+pub type LocaleFn = dyn Fn() -> String + Send + Sync;
+
+/// Maps OpenIDEA's `appearance.locale` setting to an IETF BCP 47 tag for LSP `initialize.locale`.
+/// Matches `LOCALES` in `src/platform/i18n.ts`; explicit BCP 47 tags pass through normalized,
+/// while empty / `system` / `auto` fall back to `"en"`.
+pub fn lsp_locale(setting: &str) -> String {
+    let trimmed = setting.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("system") || trimmed.eq_ignore_ascii_case("auto") {
+        return "en".into();
+    }
+    let normalized = trimmed.replace('_', "-");
+    match normalized.to_ascii_lowercase().as_str() {
+        "en" => "en".into(),
+        "zh" => "zh-CN".into(),
+        "zh-tw" => "zh-TW".into(),
+        "ko" => "ko".into(),
+        "fr" => "fr".into(),
+        "pl" => "pl".into(),
+        "pt" => "pt-BR".into(),
+        "es" => "es-MX".into(),
+        "tr" => "tr-TR".into(),
+        "ru" => "ru".into(),
+        _ => normalized,
+    }
+}
+
 #[derive(Default)]
 struct JdtlsWorkspace {
     initialized: bool,
@@ -306,6 +381,13 @@ fn is_local_jdtls(config: &LanguageServerConfig) -> bool {
     config.name == "jdtls"
 }
 
+/// How long `shutdown` + `exit` may take before the server is killed. jdtls saves its Eclipse
+/// workspace on shutdown, which takes seconds for a large multi-module project; killed first, it
+/// refreshes and rebuilds the whole workspace on the next start.
+fn graceful_stop_budget(config: &LanguageServerConfig) -> Duration {
+    Duration::from_secs(if is_local_jdtls(config) { 8 } else { 3 })
+}
+
 pub struct LspManager {
     me: Weak<LspManager>,
     project_root: PathBuf,
@@ -314,6 +396,17 @@ pub struct LspManager {
     /// workspace folders; `projectConfigurations` stays unset so the opened root is
     /// still discovered automatically.
     jdtls_import_roots: RwLock<Vec<PathBuf>>,
+    /// Folders of Maven or Gradle builds inside `project_root` (canonical). Two or more
+    /// independent builds share one java-analyzer at the opened
+    /// root, so navigation between them reaches workspace sources, not library copies.
+    linked_build_roots: RwLock<Vec<PathBuf>>,
+    java_build_exclusions: RwLock<ide_vfs::ExcludeMatcher>,
+    /// The projects of a workspace window, as a container or attached to the opened one.
+    java_workspace_projects: RwLock<Vec<PathBuf>>,
+    /// Those of [`Self::java_workspace_projects`] with a `pom.xml` at their top, when there are two
+    /// or more: they share one java-analyzer at the window's root, which imports each of them as a
+    /// workspace folder. Empty otherwise.
+    java_workspace_members: RwLock<Vec<PathBuf>>,
     languages: Arc<LanguageRegistry>,
     sink: SharedSink,
     launcher: Arc<dyn Launcher>,
@@ -329,14 +422,20 @@ pub struct LspManager {
     excludes_hook: RwLock<Option<Arc<external_project::ExcludesFn>>>,
     watch_roots_hook: RwLock<Option<Arc<WatchRootsFn>>>,
     jdtls_shared_hook: RwLock<Option<Arc<JdtlsSharedFn>>>,
+    locale_hook: RwLock<Option<Arc<LocaleFn>>>,
     jdtls_workspace: Mutex<JdtlsWorkspace>,
+    java_build_coordinator: RwLock<Arc<JavaBuildCoordinator>>,
     reconfigure_lock: tokio::sync::Mutex<()>,
     shutting_down: AtomicBool,
     execution_allowed: AtomicBool,
     java_usages_warned: AtomicBool,
-    /// java-debug DAP port → the module path whose jdtls serves it.
-    debug_servers: Mutex<HashMap<u16, PathBuf>>,
+    /// java-debug DAP port → the module path whose jdtls serves it, and the session token
+    /// java-debug 0.60.1+ requires on each connection.
+    debug_servers: Mutex<HashMap<u16, (PathBuf, Option<String>)>>,
     configuration_cache: Arc<Mutex<jdtls::configuration::ConfigurationCache>>,
+    /// Generated Java sources last reported per Maven root; see
+    /// [`LspManager::notify_generated_sources`].
+    generated_sources: Mutex<HashMap<PathBuf, HashMap<PathBuf, std::time::SystemTime>>>,
     /// `window/showMessage` texts already surfaced; servers repeat them on every restart/reconfigure.
     shown_messages: Mutex<HashSet<(String, String)>>,
     /// go.mod files whose upgrades gopls has been asked to check this session.
@@ -382,6 +481,20 @@ fn goto_is_empty(r: &Option<lsp::GotoDefinitionResponse>) -> bool {
         Some(lsp::GotoDefinitionResponse::Scalar(_)) => false,
         Some(lsp::GotoDefinitionResponse::Array(v)) => v.is_empty(),
         Some(lsp::GotoDefinitionResponse::Link(v)) => v.is_empty(),
+    }
+}
+
+/// Whether every target of `r` lies in `uri`, the document asked about. While its semantic
+/// server loads, vtsls answers from a single-file syntax server: a name imported from another
+/// module (`import { getValue } from './lib'`) leads to its own import. Such an answer counts as
+/// incomplete, so it is asked again once loading ends; afterwards a same-file answer is final.
+fn goto_only_in(r: &Option<lsp::GotoDefinitionResponse>, uri: &lsp::Uri) -> bool {
+    let own = |target: &lsp::Uri| target == uri || uri::uri_to_path(target.as_str()) == uri::uri_to_path(uri.as_str());
+    match r {
+        None => false,
+        Some(lsp::GotoDefinitionResponse::Scalar(l)) => own(&l.uri),
+        Some(lsp::GotoDefinitionResponse::Array(v)) => !v.is_empty() && v.iter().all(|l| own(&l.uri)),
+        Some(lsp::GotoDefinitionResponse::Link(v)) => !v.is_empty() && v.iter().all(|l| own(&l.target_uri)),
     }
 }
 
@@ -570,6 +683,9 @@ const JAVA_IMPLEMENTATIONS: &str = "openidea.java.implementations";
 /// with it, for implementation classes in dependencies: its standard request puts those at the
 /// start of the decompiled class instead of at the method.
 const JAVA_IMPLEMENTATION_LOCATIONS: &str = "openidea.java.implementationLocations";
+/// jdtls command (`java/java-usages`): the implementations of several types and methods of a
+/// library class. The standard request searches the JDK too, for one of them at a time.
+const JAVA_IMPLEMENTATION_MARKERS: &str = "openidea.java.implementationMarkers";
 
 /// The answer of [`JAVA_IMPLEMENTATIONS`]: `complete` when the type is declared in the
 /// sources, so no dependency can implement it.
@@ -689,6 +805,10 @@ impl LspManager {
             project_root,
             content_roots: RwLock::new(Vec::new()),
             jdtls_import_roots: RwLock::new(Vec::new()),
+            linked_build_roots: RwLock::new(Vec::new()),
+            java_build_exclusions: RwLock::new(ide_vfs::ExcludeMatcher::new(&[])),
+            java_workspace_projects: RwLock::new(Vec::new()),
+            java_workspace_members: RwLock::new(Vec::new()),
             languages,
             sink: {
                 let me = me.clone();
@@ -715,13 +835,16 @@ impl LspManager {
             excludes_hook: RwLock::new(None),
             watch_roots_hook: RwLock::new(None),
             jdtls_shared_hook: RwLock::new(None),
+            locale_hook: RwLock::new(None),
             jdtls_workspace: Mutex::new(Default::default()),
+            java_build_coordinator: RwLock::new(Arc::default()),
             reconfigure_lock: tokio::sync::Mutex::new(()),
             shutting_down: AtomicBool::new(false),
             execution_allowed: AtomicBool::new(true),
             java_usages_warned: AtomicBool::new(false),
             debug_servers: Mutex::new(HashMap::new()),
             configuration_cache: Arc::new(Mutex::new(Default::default())),
+            generated_sources: Mutex::new(HashMap::new()),
             shown_messages: Mutex::new(HashSet::new()),
             go_mod_checked: Mutex::new(HashSet::new()),
             go_mod_queries: Mutex::new(go_mod::Queries::default()),
@@ -769,13 +892,178 @@ impl LspManager {
         }
     }
 
+    /// Folders whose build markers must not start a separate Java server.
+    pub fn set_java_build_exclusions(&self, globs: &[String]) {
+        *self.java_build_exclusions.write() = ide_vfs::ExcludeMatcher::new(globs);
+    }
+
+    /// The Maven and Gradle builds inside the opened root ([`Self::linked_build_roots`]).
+    pub fn set_linked_build_roots(&self, mut roots: Vec<PathBuf>) {
+        roots.sort();
+        roots.dedup();
+        let changed = {
+            let mut current = self.linked_build_roots.write();
+            let changed = *current != roots;
+            *current = roots;
+            changed
+        };
+        if changed && let Some(me) = self.me.upgrade() {
+            me.reconfigure_soon();
+        }
+    }
+
+    /// The projects of the workspace window ([`Self::java_workspace_projects`]). Their folders are
+    /// resolved when the members are picked, so a folder created later still joins.
+    pub fn set_java_workspace_projects(&self, mut projects: Vec<PathBuf>) {
+        projects.sort();
+        projects.dedup();
+        *self.java_workspace_projects.write() = projects;
+        self.recheck_java_workspace_members();
+    }
+
+    /// Creations and removals can change which workspace projects have a `pom.xml`.
+    pub fn java_build_files_changed<'a>(&self, paths: impl IntoIterator<Item = &'a PathBuf>) {
+        let relevant = {
+            let projects = self.java_workspace_projects.read();
+            let members = self.java_workspace_members.read();
+            !projects.is_empty()
+                && paths.into_iter().any(|path| {
+                    if projects.contains(path) || members.contains(path) {
+                        return true;
+                    }
+                    let Some(parent) =
+                        path.parent().filter(|_| path.file_name().is_some_and(|n| n.eq_ignore_ascii_case("pom.xml")))
+                    else {
+                        return false;
+                    };
+                    // A removed directory can only match its declared or previously resolved path.
+                    projects.iter().chain(members.iter()).any(|dir| dir == parent)
+                        || dunce::canonicalize(parent).is_ok_and(|parent| {
+                            projects.iter().any(|dir| dunce::canonicalize(dir).is_ok_and(|dir| dir == parent))
+                        })
+                })
+        };
+        if relevant {
+            self.recheck_java_workspace_members();
+        }
+    }
+
+    /// Updates [`Self::java_workspace_members`]. java-analyzer gets its workspace folders only when
+    /// it starts, so a changed set restarts it: open files attach to the servers the new set picks.
+    fn recheck_java_workspace_members(&self) {
+        let changed = {
+            let projects = self.java_workspace_projects.read();
+            let mut current = self.java_workspace_members.write();
+            let mut members: Vec<_> = projects
+                .iter()
+                .filter_map(|p| dunce::canonicalize(p).ok())
+                .filter(|p| p.join("pom.xml").is_file())
+                .collect();
+            members.sort();
+            members.dedup();
+            if members.len() < 2 {
+                members.clear();
+            }
+            let changed = *current != members;
+            *current = members;
+            changed
+        };
+        if changed
+            && self.servers.lock().iter().any(|s| s.name == "java-analyzer")
+            && let Some(me) = self.me.upgrade()
+        {
+            self.runtime.spawn(async move { me.restart_java_analyzer().await });
+        }
+    }
+
+    /// Stops every java-analyzer and attaches the open files to the servers they get now.
+    async fn restart_java_analyzer(&self) {
+        // Like `reconfigure`: no start races a reconfiguration, and none follows a shutdown.
+        let _reconfigure = self.reconfigure_lock.lock().await;
+        if self.shutting_down.load(Ordering::Acquire) || !self.execution_allowed.load(Ordering::Acquire) {
+            return;
+        }
+        let retired = {
+            let _gate = self.injections.gate.lock();
+            let mut servers = self.servers.lock();
+            let retired: Vec<_> = servers.iter().filter(|s| s.name == "java-analyzer").cloned().collect();
+            servers.retain(|s| s.name != "java-analyzer");
+            for doc in self.docs.lock().values_mut() {
+                doc.servers.retain(|a| a.server.name != "java-analyzer");
+            }
+            retired
+        };
+        if retired.is_empty() {
+            return;
+        }
+        for server in &retired {
+            self.stop_instance(server, true).await;
+        }
+        self.forget(&retired);
+        self.attach_fallbacks();
+        let pending: Vec<_> = self.servers.lock().iter().filter(|s| s.name == "java-analyzer").cloned().collect();
+        for server in pending {
+            self.ensure_started(&server);
+        }
+    }
+
+    /// The Java server root for a build marker, including the case of one java-analyzer
+    /// shared by several Maven or Gradle builds; `project` is the root holding the file. java-analyzer
+    /// imports one workspace: with several Maven projects linked side by side in the opened
+    /// folder, their files are served from the opened root (which the server scans for every
+    /// project), and in a workspace window the members' files are served from the window's
+    /// root, which imports every member (#8224).
+    fn java_route(&self, cfg: &LanguageServerConfig, root: PathBuf, project: &Path) -> (PathBuf, Option<Vec<PathBuf>>) {
+        if matches!(cfg.name.as_str(), "java-analyzer" | "jdtls")
+            && root != project
+            && (root
+                .strip_prefix(&self.project_root)
+                .is_ok_and(|rel| self.java_build_exclusions.read().is_excluded(rel))
+                || root.ancestors().take_while(|dir| *dir != project).any(ide_core::project_roots::is_linked_worktree))
+        {
+            return (project.to_path_buf(), None);
+        }
+        if cfg.name != "java-analyzer" {
+            return (root, None);
+        }
+        let Ok(marked) = dunce::canonicalize(&root) else { return (root, None) };
+        {
+            let members = self.java_workspace_members.read();
+            if !members.is_empty()
+                && dunce::canonicalize(project).is_ok_and(|project| {
+                    members.contains(&project)
+                        && (marked == project || (marked.starts_with(&project) && marked.join("pom.xml").is_file()))
+                })
+            {
+                return (self.project_root.clone(), Some(members.clone()));
+            }
+        }
+        let linked = self.linked_build_roots.read();
+        (if linked.len() >= 2 && linked.contains(&marked) { project.to_path_buf() } else { root }, None)
+    }
+
     pub fn jdtls_import_roots(&self) -> Vec<PathBuf> {
         self.jdtls_import_roots.read().clone()
+    }
+
+    /// Coordinates Java builders across all project windows of the host.
+    pub fn set_java_build_coordinator(&self, coordinator: Arc<JavaBuildCoordinator>) {
+        *self.java_build_coordinator.write() = coordinator;
     }
 
     /// Shares JDT LS within this manager; callers reconfigure after the hook's value changes.
     pub fn set_jdtls_shared_hook(&self, hook: Box<JdtlsSharedFn>) {
         *self.jdtls_shared_hook.write() = Some(Arc::from(hook));
+    }
+
+    /// Provides the UI locale (`appearance.locale`) sent in LSP `initialize.locale`.
+    /// Callers invoke [`Self::reconfigure`] when the locale changes so running servers restart.
+    pub fn set_locale_hook(&self, hook: Box<LocaleFn>) {
+        *self.locale_hook.write() = Some(Arc::from(hook));
+    }
+
+    fn current_locale(&self) -> String {
+        self.locale_hook.read().as_ref().map(|hook| lsp_locale(&hook())).unwrap_or_else(|| "en".into())
     }
 
     fn desired_jdtls_workspace(&self) -> (bool, Vec<PathBuf>) {
@@ -813,7 +1101,13 @@ impl LspManager {
                 return self.project_and_import_roots();
             }
         }
-        vec![server.root.clone()]
+        // The members only: a container window's own folder holds no sources, and an attached
+        // workspace's opened project is one of the members.
+        let mut roots = server.java_workspace_folders.clone().unwrap_or_else(|| vec![server.root.clone()]);
+        if server.name == "java-analyzer" {
+            roots.extend(server.nested_java_builds());
+        }
+        roots
     }
 
     fn project_and_import_roots(&self) -> Vec<PathBuf> {
@@ -851,22 +1145,30 @@ impl LspManager {
         let mut servers = self.servers.lock();
         let project = self.project_root_for(path);
         let sketch = (cfg.name == arduino::SERVER).then(|| arduino::sketch_root(&project, path)).flatten();
-        let root = if shared.as_ref().is_some_and(|state| state.shared) || self.imports_external_java(cfg, path) {
-            // One server for the opened root and a linked external Maven project, so
-            // Java completion and navigation see the import jdtls made of both.
-            self.project_root.clone()
-        } else {
-            sketch.or_else(|| launch::find_root(&project, path, &cfg.root_markers)).unwrap_or_else(|| {
-                // Outside the project (library sources, …): reuse a running instance.
-                servers
-                    .iter()
-                    .filter(|s| s.name == cfg.name)
-                    .min_by_key(|s| s.root != self.project_root)
-                    .map(|s| s.root.clone())
-                    .unwrap_or_else(|| self.project_root.clone())
-            })
-        };
-        if let Some(s) = servers.iter().find(|s| s.name == cfg.name && s.root == root) {
+        let (root, java_workspace_folders) =
+            if shared.as_ref().is_some_and(|state| state.shared) || self.imports_external_java(cfg, path) {
+                // One server for the opened root and a linked external Maven project, so
+                // Java completion and navigation see the import jdtls made of both.
+                (self.project_root.clone(), None)
+            } else {
+                sketch
+                    .or_else(|| launch::find_root(&project, path, &cfg.root_markers))
+                    .map(|root| self.java_route(cfg, root, &project))
+                    .unwrap_or_else(|| {
+                        // A configuration probe can register a root without starting it. Opening
+                        // library sources should reuse a live module before importing that root.
+                        servers
+                            .iter()
+                            .filter(|s| s.name == cfg.name)
+                            .min_by_key(|s| (!s.is_starting() && s.running().is_none(), s.root != self.project_root))
+                            .map(|s| (s.root.clone(), s.java_workspace_folders.clone()))
+                            .unwrap_or_else(|| (self.project_root.clone(), None))
+                    })
+            };
+        if let Some(s) = servers
+            .iter()
+            .find(|s| s.name == cfg.name && s.root == root && s.java_workspace_folders == java_workspace_folders)
+        {
             if !path.starts_with(&project) {
                 tracing::debug!(
                     server = ?s.id,
@@ -875,10 +1177,16 @@ impl LspManager {
                     "reusing language server for external file"
                 );
             }
-            s.add_language(language);
-            return s.clone();
+            let s = s.clone();
+            drop(servers);
+            if s.add_language(language) {
+                s.announce_languages(&self.sink);
+            }
+            return s;
         }
-        let server = Arc::new(Server::new(cfg.clone(), root, language.clone()));
+        let mut server = Server::new(cfg.clone(), root, language.clone());
+        server.java_workspace_folders = java_workspace_folders;
+        let server = Arc::new(server);
         tracing::debug!(
             server = ?server.id,
             name = %server.name,
@@ -896,6 +1204,10 @@ impl LspManager {
     /// only files below one, and stands in for no other. One that a server before
     /// it `replaces` is left out while that server serves the file.
     fn servers_for(&self, language: &LanguageId, path: &Path) -> Vec<Arc<Server>> {
+        self.declared_servers_for(language, path, true)
+    }
+
+    fn declared_servers_for(&self, language: &LanguageId, path: &Path, allow_joins: bool) -> Vec<Arc<Server>> {
         let path = &*self.in_project_spelling(path);
         if let Some(servers) = self.arduino_servers(language, path) {
             return servers;
@@ -904,12 +1216,21 @@ impl LspManager {
         let mut available_before = false;
         let mut replaced: Vec<String> = Vec::new();
         for sc in &self.language_servers(language) {
-            if (sc.fallback && available_before) || replaced.contains(&sc.name) {
+            if !self.in_scope(sc, path) {
                 continue;
             }
-            if sc.require_root_marker
-                && launch::marked_root(&self.project_root_for(path), path, &sc.root_markers).is_none()
-            {
+            if let Some(host) = sc.joins.as_deref().map(LanguageId::new).filter(|host| host != language) {
+                // The instance that serves the other language here, when this server is that one.
+                if allow_joins
+                    && let Some(server) =
+                        self.declared_servers_for(&host, path, false).into_iter().find(|s| s.name == sc.name)
+                {
+                    server.add_language(language);
+                    out.push(server);
+                }
+                continue;
+            }
+            if (sc.fallback && available_before) || replaced.contains(&sc.name) {
                 continue;
             }
             let server = self.server_for(sc, language, path);
@@ -931,6 +1252,45 @@ impl LspManager {
             }
         }
         out
+    }
+
+    /// Whether `sc` may serve `path` at all: below a root marker when it needs one
+    /// (also when it only joins another language's server), and among its `files`.
+    fn in_scope(&self, sc: &LanguageServerConfig, path: &Path) -> bool {
+        if (sc.require_root_marker || sc.joins.is_some())
+            && launch::marked_root(&self.project_root_for(path), path, &sc.root_markers).is_none()
+        {
+            return false;
+        }
+        sc.files.is_empty() || {
+            let path = path.to_string_lossy().replace('\\', "/");
+            sc.files.iter().any(|pattern| {
+                globset::GlobBuilder::new(pattern)
+                    .literal_separator(true)
+                    .build()
+                    .is_ok_and(|glob| glob.compile_matcher().is_match(&path))
+            })
+        }
+    }
+
+    /// Starts the servers a language of `path` joins, and the ones listed before
+    /// them there: whether a joined server serves the file is known once those
+    /// before it run or turn out to be missing.
+    fn wake_joined(&self, language: &LanguageId, path: &Path) {
+        let path = &*self.in_project_spelling(path);
+        for sc in self.language_servers(language).iter().filter(|sc| sc.joins.is_some() && self.in_scope(sc, path)) {
+            let host = LanguageId::new(sc.joins.as_deref().unwrap_or_default());
+            if &host == language {
+                continue;
+            }
+            let chain = self.language_servers(&host);
+            let upto = chain.iter().position(|c| c.name == sc.name).map_or(0, |at| at + 1);
+            for server in self.declared_servers_for(&host, path, false) {
+                if chain[..upto].iter().any(|c| c.name == server.name) {
+                    self.ensure_started(&server);
+                }
+            }
+        }
     }
 
     /// The definitions of the servers `language` uses.
@@ -972,7 +1332,8 @@ impl LspManager {
                     let mut attached = Attached { server: server.clone(), opened_gen: None };
                     if let Some(run) = server.running() {
                         if run.opens_document(&d.language, &d.path) {
-                            user_did_open(server, &run, &d.path, &d.uri, d.did_open_params());
+                            let language_id = self.languages.server_language_id(&d.language, &server.name);
+                            user_did_open(server, &run, &d.path, &d.uri, d.did_open_params(&language_id));
                         }
                         attached.opened_gen = Some(run.generation);
                         opened.push((id, server.clone()));
@@ -1043,6 +1404,7 @@ impl LspManager {
         // permanently "Crashed" entry behind (e.g. the root vanishing during
         // the crash-restart backoff, or an open-file request arriving later).
         let Some(generation) = server.begin_start() else { return };
+        server.set_effective_locale(generation, self.current_locale());
         let Some(me) = self.me.upgrade() else { return };
         if !server.root.is_dir() {
             tracing::info!("{}: workspace root {} is gone, dropping", server.name, server.root.display());
@@ -1059,6 +1421,15 @@ impl LspManager {
 
     async fn run_instance(self: Arc<Self>, server: Arc<Server>, generation: u64) {
         let Some(cancel) = server.starting_status(generation, &self.sink) else { return };
+        let registration = if is_local_jdtls(&server.config) {
+            let coordinator = self.java_build_coordinator.read().clone();
+            match coordinator.register(&server, generation, self.server_workspace_roots(&server), &cancel).await {
+                Ok(registration) => Some(registration),
+                Err(_) => return,
+            }
+        } else {
+            None
+        };
         // Includes settings/prepare, blocking-pool queueing, launch and initialize.
         let started = std::time::Instant::now();
         tracing::info!(server = ?server.id, generation, name = %server.name, "starting language server");
@@ -1095,14 +1466,26 @@ impl LspManager {
                 let missing = !me.launcher.available(&cfg, &root);
                 return Err(if missing { LaunchError::Missing } else { LaunchError::Config(message.clone()) });
             }
+            if cfg.name == "java-analyzer" && root == me.project_root && tail.java_workspace_folders.is_none() {
+                let linked = me.linked_build_roots.read().clone();
+                let excludes = me.java_build_exclusions.read().clone();
+                let builds = java_project::nested_builds(&root, &linked, excludes, &launch_cancel);
+                tail.set_nested_java_builds(generation, builds);
+            }
             if !me.execution_allowed.load(Ordering::Acquire) || launch_cancel.is_cancelled() {
                 return Err(LaunchError::Config("Project is in Restricted Mode".into()));
             }
+            let log = server_log::ServerLog::open(&cfg.name, &root);
             me.launcher.launch_resolved(
                 &cfg,
                 &root,
                 handler,
-                Box::new(move |line| tail.push_stderr(generation, line)),
+                Box::new(move |line| {
+                    if let Some(log) = &log {
+                        log.line(&line);
+                    }
+                    tail.push_stderr(generation, line)
+                }),
                 &launch_cancel,
             )
         })
@@ -1219,7 +1602,7 @@ impl LspManager {
                 }
                 Self::kill_peer(&server, &peer).await;
                 // Treated like a crash so transient failures retry with backoff.
-                self.spawn_supervisor(server, generation, peer);
+                self.spawn_supervisor(server, generation, peer, registration);
                 return;
             }
         };
@@ -1230,6 +1613,7 @@ impl LspManager {
             watchers: Default::default(),
             documents: Default::default(),
             trace: server.trace.clone(),
+            opened_projects: Default::default(),
         };
         if !server.set_initializing(run.clone()) {
             Self::kill_peer(&server, &peer).await;
@@ -1249,8 +1633,21 @@ impl LspManager {
         if let Err(e) = peer.notify("workspace/didChangeConfiguration", json!({ "settings": settings })) {
             tracing::debug!("{}: didChangeConfiguration: {e}", server.name);
         }
+        if server.name == roslyn::NAME {
+            let root = server.root.clone();
+            let (projects, unresolved) =
+                tokio::task::spawn_blocking(move || roslyn::startup_projects(&root)).await.unwrap_or_default();
+            run.opened_projects.lock().extend(unresolved);
+            if !projects.is_empty() {
+                let projects: Vec<_> = projects.iter().map(|p| uri::path_to_uri_string(p)).collect();
+                if let Err(e) = peer.notify("project/open", json!({ "projects": projects })) {
+                    tracing::debug!("{}: project/open: {e}", server.name);
+                }
+            }
+        }
 
         self.refresh_external_project(&server, &run).await;
+        self.send_java_libraries(&server, &run, None);
 
         // Publish readiness and (re)open attached documents atomically w.r.t. did_change.
         let mut reopened = Vec::new();
@@ -1261,7 +1658,7 @@ impl LspManager {
             } else {
                 for (id, d) in docs.iter_mut().filter(|(_, d)| d.notebook.is_none()) {
                     let open_close = run.opens_document(&d.language, &d.path);
-                    let params = d.did_open_params();
+                    let params = d.did_open_params(&self.languages.server_language_id(&d.language, &server.name));
                     for a in
                         d.servers.iter_mut().filter(|a| a.server.id == server.id && a.opened_gen != Some(generation))
                     {
@@ -1285,15 +1682,27 @@ impl LspManager {
         self.reopen_notebooks(&server, &run);
         self.check_clang_tidy(&server).await;
         self.check_vue_navigation(&server).await;
+        self.check_ts_ancestor_modules(&server).await;
         server.refresh_busy_status(&self.sink);
         server.announce_ready(generation);
-        self.spawn_supervisor(server, generation, peer);
+        self.spawn_supervisor(server, generation, peer, registration);
     }
 
-    fn spawn_supervisor(&self, server: Arc<Server>, generation: u64, peer: ide_jsonrpc::Peer) {
+    fn spawn_supervisor(
+        &self,
+        server: Arc<Server>,
+        generation: u64,
+        peer: ide_jsonrpc::Peer,
+        registration: Option<java_build_coordinator::Registration>,
+    ) {
         let weak = self.me.clone();
         self.runtime.spawn(async move {
             let code = peer.closed().await;
+            if registration.is_some() && peer.pid().is_some() {
+                peer.kill();
+                peer.exited().await;
+            }
+            drop(registration);
             if let Some(me) = weak.upgrade() {
                 me.on_instance_closed(server, generation, code).await;
             }
@@ -1362,10 +1771,16 @@ impl LspManager {
                 init_options["triggerFiles"] = json!(triggers);
             }
         }
+        if server.name == "java-analyzer" {
+            // It imports the project right after `initialize`: with the Maven profiles only in the
+            // `didChangeConfiguration` that follows, it would import twice.
+            init_options = handler::all_settings(&cfg);
+        }
+        let locale = server.effective_locale().unwrap_or_else(|| self.current_locale());
         let mut params = json!({
             "processId": std::process::id(),
             "clientInfo": { "name": "OpenIDEA", "version": env!("CARGO_PKG_VERSION") },
-            "locale": "en",
+            "locale": locale,
             "rootPath": server.root.to_string_lossy(),
             "rootUri": root_uri,
             "workspaceFolders": self.workspace_folders(server),
@@ -1376,7 +1791,8 @@ impl LspManager {
             arduino::configure_client_capabilities(&mut params["capabilities"]);
         }
         if server.name == "gopls" {
-            params["capabilities"]["experimental"]["interactiveResolve"] = json!({ "inputTypes": ["string"] });
+            params["capabilities"]["experimental"]["interactiveResolve"] =
+                json!({ "inputTypes": ["string", "enum", "lazyEnum", "file"] });
         }
         if server.name == "rust-analyzer" {
             // The commands of its lenses that the editor runs itself: without them it sends no Run, Debug or
@@ -1463,6 +1879,7 @@ impl LspManager {
             self.open_razor_document(uri.as_str(), true);
         }
         self.attach(doc, path.to_owned(), uri, language, version, text, servers);
+        self.wake_joined(language, path);
         self.schedule_injections(doc);
     }
 
@@ -1517,21 +1934,27 @@ impl LspManager {
             notebook: None,
             changed: std::time::Instant::now(),
             flutter_outline: None,
+            symbols: None,
             closing_labels: None,
+            semantic_tokens: None,
+            semantic_by_range: None,
         };
         let compose_added = {
             let mut docs = self.docs.lock();
             let already_detected = detected_schema.is_some()
                 && docs.values().any(|d| d.detected_schema == detected_schema && d.path == state.path);
-            let params = state.did_open_params();
-            for a in &mut state.servers {
+            let mut servers = std::mem::take(&mut state.servers);
+            for a in &mut servers {
                 if let Some(run) = a.server.running() {
                     if run.opens_document(&state.language, &state.path) {
-                        user_did_open(&a.server, &run, &state.path, &state.uri, params.clone());
+                        let language_id = self.languages.server_language_id(&state.language, &a.server.name);
+                        let params = state.did_open_params(&language_id);
+                        user_did_open(&a.server, &run, &state.path, &state.uri, params);
                     }
                     a.opened_gen = Some(run.generation);
                 }
             }
+            state.servers = servers;
             docs.insert(doc, state);
             detected_schema.is_some() && !already_detected
         };
@@ -1567,6 +1990,7 @@ impl LspManager {
         d.version = version as i32;
         d.changed = std::time::Instant::now();
         d.closing_labels = None;
+        d.symbols = None;
 
         // Servers that have this document open on their current instance.
         let targets: Vec<(Arc<Server>, Running, SyncKind, Encoding)> = d
@@ -1622,6 +2046,8 @@ impl LspManager {
                 tracing::debug!("{}: didChange: {e}", server.name);
             }
         }
+        // svelte-language-server reads TypeScript and JavaScript files from disk otherwise.
+        self.notify_svelte_ts_or_js(&d.language, &d.canonical, Some(text.as_str()));
         let compose_changed = if d.language.as_str() == "yaml" && !compose::is_named_compose_file(&d.path) {
             let now = compose::detected_schema_with(&d.path, d.helm_schema.as_deref(), text.as_str());
             let was = std::mem::replace(&mut d.detected_schema, now.clone());
@@ -1637,6 +2063,7 @@ impl LspManager {
             me.reconfigure_soon();
         }
         self.schedule_pull(doc, None, pull::AFTER_EDIT);
+        self.pull_dependents_after_edit(doc);
         self.invalidate_injections(doc);
         self.schedule_injections(doc);
     }
@@ -1648,11 +2075,12 @@ impl LspManager {
         if run.caps.read().sync == SyncKind::None {
             return;
         }
-        let docs = self.docs.lock();
-        for d in docs.values().filter(|d| d.notebook.is_none()) {
+        let mut docs = self.docs.lock();
+        for d in docs.values_mut().filter(|d| d.notebook.is_none()) {
             if !d.servers.iter().any(|a| a.server.id == server.id && a.opened_gen == Some(generation)) {
                 continue;
             }
+            d.symbols = None;
             let params = json!({
                 "textDocument": { "uri": d.uri, "version": d.version },
                 "contentChanges": [{ "text": d.text.as_str() }],
@@ -1663,9 +2091,45 @@ impl LspManager {
         }
     }
 
+    /// Reopens the Java files open on `server`'s instance `generation` (a `didClose`/`didOpen`
+    /// pair each) once jdtls has imported the project. A file opened before the import resolves
+    /// to the fallback standalone project, and jdtls never rebinds it to the real one: its later
+    /// `didChange`s silently drop (the re-resolved compilation unit is no working copy), so the
+    /// server's buffer keeps the text it was opened with and only workspace builds — nothing
+    /// triggers one for an open file — refresh its diagnostics. Reopening resolves the file
+    /// against the imported project; the document itself and its versions are unaffected.
+    pub(crate) fn rebind_java_documents(&self, server: &Server, generation: u64) {
+        let Some(run) = server.running_gen(generation) else { return };
+        if run.caps.read().sync == SyncKind::None {
+            return;
+        }
+        let mut docs = self.docs.lock();
+        for d in
+            docs.values_mut().filter(|d| d.notebook.is_none() && d.language.as_str() == "java" && d.path.is_absolute())
+        {
+            if !d.servers.iter().any(|a| a.server.id == server.id && a.opened_gen == Some(generation)) {
+                continue;
+            }
+            if !run.opens_document(&d.language, &d.path) {
+                continue;
+            }
+            d.symbols = None;
+            if let Err(e) = run.peer.notify("textDocument/didClose", json!({ "textDocument": { "uri": d.uri } })) {
+                tracing::debug!("{}: didClose: {e}", server.name);
+                continue;
+            }
+            let language_id = self.languages.server_language_id(&d.language, &server.name);
+            if let Err(e) = run.peer.notify("textDocument/didOpen", d.did_open_params(&language_id)) {
+                tracing::debug!("{}: didOpen: {e}", server.name);
+            }
+        }
+    }
+
     pub fn did_save(&self, doc: DocId, text: &str) {
         let mut docs = self.docs.lock();
         let Some(d) = docs.get_mut(&doc) else { return };
+        // A save can rebuild the project (and the text may differ): ask for symbols again.
+        d.symbols = None;
         if d.text.as_str() != text {
             Arc::make_mut(&mut d.text).set(text);
         }
@@ -1697,12 +2161,13 @@ impl LspManager {
 
     fn close_document(&self, doc: DocId) {
         self.go_mod_queries.lock().cancel(doc);
-        let (d, compose_removed) = {
+        let (d, compose_removed, path_closed) = {
             let mut docs = self.docs.lock();
             let Some(d) = docs.remove(&doc) else { return };
             let removed = d.detected_schema.is_some()
                 && !docs.values().any(|other| other.detected_schema == d.detected_schema && other.path == d.path);
-            (d, removed)
+            let path_closed = !docs.values().any(|other| other.path == d.path);
+            (d, removed, path_closed)
         };
         if compose_removed && let Some(me) = self.me.upgrade() {
             me.reconfigure_soon();
@@ -1710,6 +2175,10 @@ impl LspManager {
         if d.language.as_str() == "razor" {
             let servers: Vec<Arc<Server>> = d.servers.iter().map(|a| a.server.clone()).collect();
             self.close_razor_document(d.uri.as_str(), &servers);
+        }
+        if path_closed {
+            // Unsaved text it was sent goes with the file's last document: it reads the file again.
+            self.notify_svelte_ts_or_js(&d.language, &d.canonical, None);
         }
         for a in &d.servers {
             // A server that never answered the last text need not report the closed one: what it pushed is dropped.
@@ -2048,6 +2517,7 @@ impl LspManager {
         let fut = async {
             let mut value = t.run.peer.request::<Value, Value>(method, params, cancel).await?;
             virtual_doc::normalize_uris(&mut value);
+            convert::clamp_positions(&mut value);
             serde_json::from_value(value).map_err(|e| RpcError::Protocol(format!("{method}: {e}")))
         };
         let result = match t.run.trace.timed_if(traced, label, timeout, fut).await {
@@ -2090,6 +2560,16 @@ impl LspManager {
         trigger: Option<String>,
         cancel: CancellationToken,
     ) -> IdeResult<CompletionList> {
+        let snap = self.snapshot(doc)?;
+        if snap.servers.is_empty() {
+            let text = snap.text.as_str();
+            let offset = snap.text.byte_offset(pos);
+            if let Some(list) = unity_shaders::completion(&snap.language, text, offset, pos)
+                .or_else(|| unity_ui::completion(&snap.language, text, offset, pos))
+            {
+                return Ok(list);
+            }
+        }
         let (snap, targets) = self.doc_targets(doc, "completion", |c| c.has("completionProvider")).await?;
         let requests = targets.iter().filter(|t| snap.asks(t, pos)).map(|t| {
             let context = match &trigger {
@@ -2110,7 +2590,30 @@ impl LspManager {
         for (t, result) in join_all(requests).await {
             match result {
                 Ok(v) => {
-                    let (incomplete, items) = convert::parse_completion_response(v);
+                    let (incomplete, mut items) = convert::parse_completion_response(v);
+                    if t.server.name == jdtls::SERVER
+                        && !cancel.is_cancelled()
+                        && !items.iter().any(|i| i.kind == Some(lsp::CompletionItemKind::METHOD))
+                        && jdtls::type_receiver(&snap.text.as_str()[..snap.text.byte_offset(pos)])
+                        && t.caps().commands().iter().any(|c| c == jdtls::STATIC_METHODS)
+                    {
+                        let params = json!({
+                            "command": jdtls::STATIC_METHODS,
+                            "arguments": [snap.uri, pos.line, pos.col]
+                        });
+                        if let Ok(extra) = self
+                            .call::<_, Value>(
+                                t,
+                                "workspace/executeCommand",
+                                params,
+                                Some(&cancel),
+                                Duration::from_secs(1),
+                            )
+                            .await
+                        {
+                            items.extend(convert::parse_completion_response(extra).1);
+                        }
+                    }
                     let conv = self.conv(t.enc());
                     let list = out.value.get_or_insert(CompletionList { is_incomplete: false, items: Vec::new() });
                     list.is_incomplete |= incomplete;
@@ -2192,6 +2695,16 @@ impl LspManager {
     }
 
     pub async fn hover(&self, doc: DocId, pos: Pos, cancel: CancellationToken) -> IdeResult<Option<Hover>> {
+        let snap = self.snapshot(doc)?;
+        if snap.servers.is_empty() {
+            let text = snap.text.as_str();
+            let offset = snap.text.byte_offset(pos);
+            if let Some(hover) = unity_shaders::hover(&snap.language, text, offset)
+                .or_else(|| unity_ui::hover(&snap.language, text, offset))
+            {
+                return Ok(Some(hover));
+            }
+        }
         let (snap, targets) = self.doc_targets(doc, "hover", |c| c.has("hoverProvider")).await?;
         let mut out = Outcome::new();
         for t in targets.iter().filter(|t| snap.asks(t, pos)) {
@@ -2247,6 +2760,27 @@ impl LspManager {
     pub async fn goto(&self, doc: DocId, pos: Pos, kind: GotoKind) -> IdeResult<Vec<Location>> {
         if matches!(kind, GotoKind::Definition) {
             let snap = self.snapshot(doc)?;
+            if let Some(found) = unity::guid_navigation(
+                self.project_root.clone(),
+                &snap.path,
+                snap.text.as_str(),
+                snap.text.byte_offset(pos),
+            )
+            .await
+            {
+                return Ok(vec![found]);
+            }
+            if let Some(found) = unity_shaders::include_navigation(
+                &snap.language,
+                &self.project_root,
+                &snap.path,
+                snap.text.as_str(),
+                snap.text.byte_offset(pos),
+            )
+            .await
+            {
+                return Ok(vec![found]);
+            }
             if let Some(result) =
                 self.configuration_navigation(&snap, pos, false, false, &CancellationToken::new()).await?
                 && !result.locations.is_empty()
@@ -2314,6 +2848,48 @@ impl LspManager {
         self.goto_each(GotoKind::Implementation, doc, positions, cancel).await
     }
 
+    /// [`Self::implementations`] in a library class jdtls opened, in one request.
+    async fn java_library_implementations(
+        &self,
+        doc: DocId,
+        positions: &[Pos],
+        cancel: CancellationToken,
+    ) -> IdeResult<Vec<Vec<Location>>> {
+        let (_, cap, feature) = goto_method(GotoKind::Implementation);
+        let (snap, targets) = self.doc_targets(doc, feature, |c| c.has(cap)).await?;
+        let supported = |t: &&Target| {
+            t.server.name == jdtls::SERVER && t.caps().commands().iter().any(|c| c == JAVA_IMPLEMENTATION_MARKERS)
+        };
+        let Some(t) = targets.iter().find(supported) else {
+            return Err(IdeError::unavailable("the language server lists no implementations for library classes"));
+        };
+        let at: Vec<_> = positions
+            .iter()
+            .map(|pos| {
+                let position = &snap.pos_params(t, *pos)["position"];
+                json!([position["line"], position["character"]])
+            })
+            .collect();
+        let uri = snap.pos_params(t, Pos::default())["textDocument"]["uri"].clone();
+        let found: Vec<Vec<lsp::Location>> = self
+            .call(
+                t,
+                "workspace/executeCommand",
+                json!({ "command": JAVA_IMPLEMENTATION_MARKERS, "arguments": [uri, at] }),
+                Some(&cancel),
+                LONG_TIMEOUT,
+            )
+            .await?;
+        let mut out = Vec::with_capacity(positions.len());
+        for locations in found {
+            let locs = convert::goto_response(&self.conv(t.enc()), lsp::GotoDefinitionResponse::Array(locations));
+            self.note_virtual(&t.server, locs.iter().map(|l| l.uri.as_deref()));
+            out.push(locs);
+        }
+        out.resize_with(positions.len(), Vec::new);
+        Ok(out)
+    }
+
     /// The same `kind` of go-to request at each of `positions`, with the answers of
     /// [`Self::implementations`] (the ↑ gutter markers of languages without a type hierarchy).
     pub async fn goto_each(
@@ -2323,6 +2899,11 @@ impl LspManager {
         positions: &[Pos],
         cancel: CancellationToken,
     ) -> IdeResult<Vec<Vec<Location>>> {
+        if matches!(kind, GotoKind::Implementation)
+            && self.snapshot(doc).is_ok_and(|snap| virtual_doc::scheme(snap.uri.as_str()) == "jdt")
+        {
+            return self.java_library_implementations(doc, positions, cancel).await;
+        }
         let (method, cap, feature) = goto_method(kind);
         let (snap, targets) = self.doc_targets(doc, feature, |c| c.has(cap)).await?;
         let requests = positions.iter().copied().map(|pos| {
@@ -2557,7 +3138,10 @@ impl LspManager {
                     first = locs;
                 }
             }
-            let r = loading::while_loading(&t.server, cancel, loading::LOADING_WAIT, goto_is_empty, || {
+            let incomplete = |r: &Option<lsp::GotoDefinitionResponse>| {
+                goto_is_empty(r) || (t.server.config.tsserver_project && goto_only_in(r, &snap.uri))
+            };
+            let r = loading::while_loading(&t.server, cancel, loading::LOADING_WAIT, incomplete, || {
                 self.call::<_, Option<lsp::GotoDefinitionResponse>>(
                     t,
                     method,
@@ -2986,8 +3570,67 @@ impl LspManager {
     pub async fn document_symbols(&self, doc: DocId) -> IdeResult<Option<Vec<OutlineItem>>> {
         let snap = self.snapshot(doc)?;
         let targets = self.doc_ready_targets(&snap, &snap.servers, |c| c.has("documentSymbolProvider")).await;
+        let servers: Vec<_> = targets.iter().map(|t| (t.server.id, t.run.generation)).collect();
+        let version = snap.version;
+        let started = std::time::Instant::now();
+        let me = self.me.upgrade().ok_or_else(IdeError::cancelled)?;
+        let (answer, joined) = {
+            let mut docs = self.docs.lock();
+            // A notebook cell's version moves before its servers get the text: don't join across that.
+            let mut d = docs.get_mut(&doc).filter(|d| d.version == version && d.notebook.is_none());
+            let asking = d
+                .as_ref()
+                .and_then(|d| d.symbols.as_ref())
+                .filter(|r| r.version == version && r.servers == servers)
+                .and_then(|r| r.answer.upgrade())
+                .filter(|s| s.peek().is_none());
+            match asking {
+                Some(shared) => (shared, Some((snap, targets))),
+                None => {
+                    let shared: SharedSymbols =
+                        async move { me.ask_document_symbols(&snap, &targets).await }.boxed().shared();
+                    if let Some(d) = d.as_mut() {
+                        d.symbols = shared.downgrade().map(|answer| SymbolsRequest { version, servers, answer });
+                    }
+                    (shared, None)
+                }
+            }
+        };
+        let result = answer.clone().await;
+        // Only requests in flight are shared: a server can answer differently for the same text
+        // later (a build, a classpath or settings change), so the next caller asks again.
+        {
+            let mut docs = self.docs.lock();
+            if let Some(d) = docs.get_mut(&doc)
+                && d.symbols.as_ref().and_then(|r| r.answer.upgrade()).is_some_and(|s| s.ptr_eq(&answer))
+            {
+                d.symbols = None;
+            }
+        }
+        // A caller that joined late would have had its own timeout: a failure isn't its answer.
+        // It asks again within what is left of that timeout.
+        match (result, joined) {
+            (Err(e), Some((snap, targets))) => match DEFAULT_TIMEOUT.checked_sub(started.elapsed()) {
+                Some(left) => {
+                    tokio::time::timeout(left, self.ask_document_symbols(&snap, &targets)).await.unwrap_or(Err(e))
+                }
+                None => Err(e),
+            },
+            (result, _) => result,
+        }
+    }
+
+    /// Callers after this don't join a symbols request of `path` (of every document for `None`)
+    /// sent before: the server analysed again (a build, a classpath change).
+    pub(crate) fn forget_document_symbols(&self, path: Option<&Path>) {
+        for d in self.docs.lock().values_mut().filter(|d| path.is_none_or(|p| d.path == p)) {
+            d.symbols = None;
+        }
+    }
+
+    async fn ask_document_symbols(&self, snap: &DocSnap, targets: &[Target]) -> SymbolsAnswer {
         let mut out = Outcome::new();
-        for t in &targets {
+        for t in targets {
             let params = json!({ "textDocument": snap.ident() });
             match self
                 .call::<_, Option<lsp::DocumentSymbolResponse>>(
@@ -3047,6 +3690,7 @@ impl LspManager {
     }
 
     /// Records a published outline; whether what the open documents of `path` show changed.
+    /// A closed generation leaves the stored outline alone.
     fn set_flutter_outline(
         &self,
         path: &Path,
@@ -3054,15 +3698,23 @@ impl LspManager {
         generation: u64,
         items: Option<Vec<OutlineItem>>,
     ) -> bool {
-        let mut changed = false;
-        for d in self.docs.lock().values_mut().filter(|d| d.path == path) {
-            changed |= d.flutter_outline.is_some() || items.is_some();
-            d.flutter_outline = items.clone().map(|items| FlutterOutline { server: server.id, generation, items });
-        }
-        changed
+        // Lock order is `docs`, then `server.state`.
+        let mut docs = self.docs.lock();
+        server
+            .with_live_generation(generation, |_| {
+                let mut changed = false;
+                for d in docs.values_mut().filter(|d| d.path == path) {
+                    changed |= d.flutter_outline.is_some() || items.is_some();
+                    d.flutter_outline =
+                        items.clone().map(|items| FlutterOutline { server: server.id, generation, items });
+                }
+                changed
+            })
+            .unwrap_or(false)
     }
 
     /// Records published closing labels; whether what the open documents of `path` show changed.
+    /// A closed generation leaves the stored labels alone.
     fn set_closing_labels(
         &self,
         path: &Path,
@@ -3071,16 +3723,32 @@ impl LspManager {
         enc: Encoding,
         labels: Vec<closing_labels::Label>,
     ) -> bool {
-        let mut changed = false;
-        for d in self.docs.lock().values_mut().filter(|d| d.path == path && d.notebook.is_none()) {
-            // Not `self.conv`: it would lock `docs` again for a UTF-8 server's text.
-            let text = d.text.clone();
-            let conv = Conv::new(enc, move |_: &Path| Some(text.clone()));
-            let hints = closing_labels::hints(&conv, path, &d.text, labels.clone());
-            changed |= !hints.is_empty() || d.closing_labels.as_ref().is_some_and(|c| !c.hints.is_empty());
-            d.closing_labels = Some(ClosingLabels { server: server.id, generation, hints });
-        }
-        changed
+        // Lock order is `docs`, then `server.state`. Hints need each document's text,
+        // so they are computed while `docs` is held and before `server.state`.
+        let mut docs = self.docs.lock();
+        let prepared: Vec<(DocId, Vec<InlayHint>, bool)> = docs
+            .iter()
+            .filter(|(_, d)| d.path == path && d.notebook.is_none())
+            .map(|(id, d)| {
+                // Not `self.conv`: it would lock `docs` again for a UTF-8 server's text.
+                let text = d.text.clone();
+                let conv = Conv::new(enc, move |_: &Path| Some(text.clone()));
+                let hints = closing_labels::hints(&conv, path, &d.text, labels.clone());
+                let changed = !hints.is_empty() || d.closing_labels.as_ref().is_some_and(|c| !c.hints.is_empty());
+                (*id, hints, changed)
+            })
+            .collect();
+        server
+            .with_live_generation(generation, |_| {
+                let mut changed = false;
+                for (id, hints, doc_changed) in prepared {
+                    let Some(d) = docs.get_mut(&id) else { continue };
+                    changed |= doc_changed;
+                    d.closing_labels = Some(ClosingLabels { server: server.id, generation, hints });
+                }
+                changed
+            })
+            .unwrap_or(false)
     }
 
     fn closing_label_hints(&self, doc: DocId, range: Range) -> Vec<InlayHint> {
@@ -3245,8 +3913,12 @@ impl LspManager {
         if let Some(command) = action.command.take() {
             action.command = Some(self.injected_command(doc, command)?.1);
         }
-        let resolved: lsp::CodeAction =
-            self.call(&t, "codeAction/resolve", convert::lsp_code_action(&action), None, DEFAULT_TIMEOUT).await?;
+        // rust-analyzer returns the action without its edit while it loads the project.
+        let nothing = |a: &lsp::CodeAction| a.edit.is_none() && a.command.is_none();
+        let resolved: lsp::CodeAction = loading::while_loading(&t.server, None, loading::LOADING_WAIT, nothing, || {
+            self.call(&t, "codeAction/resolve", convert::lsp_code_action(&action), None, DEFAULT_TIMEOUT)
+        })
+        .await?;
         if doc != host_doc {
             self.check_injected_request(doc, snap.version)?;
         }
@@ -3279,15 +3951,16 @@ impl LspManager {
     /// Where other files import `doc`'s file (VS Code's Find File References): tsserver's
     /// `fileReferences` through vtsls' `typescript.tsserverRequest`, which also answers for a
     /// `.vue` component with the Vue TypeScript plugin (vtsls' own command refuses non-TS
-    /// documents). Unavailable when no TypeScript server serves the document.
+    /// documents). A Svelte component's usages come from svelte-language-server instead
+    /// ([`Self::svelte_component_references`]). Unavailable when neither server serves the document.
     pub async fn file_references(&self, doc: DocId, cancel: CancellationToken) -> IdeResult<Vec<Location>> {
         let snap = self.snapshot(doc)?;
-        let targets =
-            self.ready_targets(&snap.servers, |c| c.commands().iter().any(|c| c == ts_file_moves::COMMAND)).await;
-        let t = targets
-            .iter()
-            .find(|t| t.server.config.tsserver_project)
-            .ok_or_else(|| IdeError::unavailable("No language server finds file references"))?;
+        // Only the TypeScript servers are waited for, not every server of the document (linters).
+        let ts: Vec<_> = snap.servers.iter().filter(|s| s.config.tsserver_project).cloned().collect();
+        let targets = self.ready_targets(&ts, |c| c.commands().iter().any(|c| c == ts_file_moves::COMMAND)).await;
+        let Some(t) = targets.first() else {
+            return self.svelte_component_references(&snap, &cancel).await;
+        };
         let params = json!({
             "command": ts_file_moves::COMMAND,
             "arguments": ["fileReferences", { "file": snap.path }],
@@ -3408,6 +4081,43 @@ impl LspManager {
             .ok_or_else(|| IdeError::unavailable(format!("no language server provides command `{name}`")))
     }
 
+    /// The entries a lazyEnum form field offers for `query` (`interactive/listEnum`), on the
+    /// interactive server of `doc`. An empty list when the server does not do interactive resolution.
+    pub async fn resolve_enum(
+        &self,
+        doc: DocId,
+        server: ide_core::ServerId,
+        query: EnumQuery,
+        cancel: CancellationToken,
+    ) -> IdeResult<Vec<FormEnumEntry>> {
+        let interactive = {
+            let servers = match self.snapshot(doc) {
+                Ok(snap) => snap.servers,
+                Err(_) => self.servers.lock().clone(),
+            };
+            servers.iter().find(|s| s.id == server).and_then(|s| s.running()).is_some_and(|run| {
+                run.caps
+                    .read()
+                    .raw
+                    .pointer("/experimental/interactiveResolveProvider/kinds")
+                    .and_then(Value::as_array)
+                    .is_some_and(|k| k.iter().any(|v| v == "command"))
+            })
+        };
+        if !interactive {
+            return Ok(Vec::new());
+        }
+        let snap = self.snapshot(doc)?;
+        let t = self
+            .ready_targets(&snap.servers, |_| true)
+            .await
+            .into_iter()
+            .find(|t| t.server.id == server)
+            .ok_or_else(|| IdeError::unavailable("language server is not running"))?;
+        let params = json!({ "source": query.source, "config": query.config, "query": query.query });
+        self.call(&t, "interactive/listEnum", params, Some(&cancel), LONG_TIMEOUT).await
+    }
+
     /// Resolve only after explicit invocation; previews must never ask for input.
     pub async fn resolve_command(
         &self,
@@ -3440,7 +4150,10 @@ impl LspManager {
         let parse_error = |e: serde_json::Error| IdeError::internal(format!("invalid command form: {e}"));
         let fields = response.get("formFields").filter(|v| !v.is_null()).cloned().unwrap_or(json!([]));
         for field in fields.as_array().into_iter().flatten() {
-            if field.pointer("/type/kind").and_then(Value::as_str) != Some("string") {
+            if !matches!(
+                field.pointer("/type/kind").and_then(Value::as_str),
+                Some("string" | "enum" | "lazyEnum" | "file")
+            ) {
                 return Err(IdeError::unavailable("unsupported command input type"));
             }
         }
@@ -3771,6 +4484,7 @@ impl LspManager {
             runs = join_all(servers.iter().map(|s| s.wait_ready(FILE_OP_START_WAIT))) => runs,
         };
         let mut out = FileRenameEdits::default();
+        let mut svelte = WorkspaceEdit::default();
         for (server, run) in servers.into_iter().zip(ready) {
             let Some(run) = run else {
                 // It failed or timed out, unless its binary turned out to be missing.
@@ -3801,6 +4515,50 @@ impl LspManager {
                         }
                     }
                     drop(opened);
+                } else if t.server.name == svelte_file_moves::SERVER {
+                    out.servers.push(t.server.name.clone());
+                    let opened = self.open_for_file_op(&t, &moves);
+                    for (from, to, _) in &moves {
+                        if cancel.is_cancelled() {
+                            return Err(IdeError::cancelled());
+                        }
+                        let r: IdeResult<Option<lsp::WorkspaceEdit>> = self
+                            .call(
+                                &t,
+                                svelte_file_moves::METHOD,
+                                svelte_file_moves::request(from, to),
+                                Some(&cancel),
+                                LONG_TIMEOUT,
+                            )
+                            .await;
+                        // VS Code asks after the move; here the edits join the move's preview and
+                        // undo, so the request comes first. The server takes it for the move
+                        // itself: its project then holds the file at `to`, read before anything is
+                        // there. Asking for the way back restores its project, whether the move is
+                        // made or not; the documents it dropped are sent again.
+                        let back: IdeResult<Value> = self
+                            .call(
+                                &t,
+                                svelte_file_moves::METHOD,
+                                svelte_file_moves::request(to, from),
+                                None,
+                                LONG_TIMEOUT,
+                            )
+                            .await;
+                        if let Err(e) = back {
+                            tracing::debug!("{}: {}: {e:?}", t.server.name, svelte_file_moves::METHOD);
+                        }
+                        self.reopen_svelte_documents(&t, from);
+                        match r {
+                            Ok(Some(edit)) => {
+                                svelte.files.extend(convert::workspace_edit(&self.conv(t.enc()), edit).files)
+                            }
+                            Ok(None) => {}
+                            Err(e) if e.kind == ErrorKind::Cancelled && cancel.is_cancelled() => return Err(e),
+                            Err(e) => out.errors.push(e.message),
+                        }
+                    }
+                    drop(opened);
                 }
                 continue;
             };
@@ -3816,6 +4574,8 @@ impl LspManager {
                 Err(e) => out.errors.push(e.message),
             }
         }
+        // After the others: what they already update is left out.
+        svelte_file_moves::merge(&mut out.edit, svelte, &moves);
         Ok(out)
     }
 
@@ -3858,11 +4618,57 @@ impl LspManager {
         removed: &[PathBuf],
         excluded_dirs: &[PathBuf],
     ) {
+        self.watched_files_changed_for(None, created, modified, removed, excluded_dirs);
+    }
+
+    /// As `watched_files_changed`, with ignored paths that require a matching registered watcher.
+    pub fn watched_files_changed_with_ignored(
+        &self,
+        created: &[PathBuf],
+        modified: &[PathBuf],
+        removed: &[PathBuf],
+        excluded_dirs: &[PathBuf],
+        ignored: [&[PathBuf]; 3],
+    ) {
+        self.dispatch_watched_files(None, created, modified, removed, excluded_dirs, ignored);
+    }
+
+    /// [`Self::watched_files_changed`] for the servers in `only` (all when `None`).
+    pub(crate) fn watched_files_changed_for(
+        &self,
+        only: Option<&HashSet<ide_core::ServerId>>,
+        created: &[PathBuf],
+        modified: &[PathBuf],
+        removed: &[PathBuf],
+        excluded_dirs: &[PathBuf],
+    ) {
+        self.dispatch_watched_files(only, created, modified, removed, excluded_dirs, [&[]; 3]);
+    }
+
+    fn dispatch_watched_files(
+        &self,
+        only: Option<&HashSet<ide_core::ServerId>>,
+        created: &[PathBuf],
+        modified: &[PathBuf],
+        removed: &[PathBuf],
+        excluded_dirs: &[PathBuf],
+        [ignored_created, ignored_modified, ignored_removed]: [&[PathBuf]; 3],
+    ) {
         use file_watch::Change;
-        if !created.is_empty() || !removed.is_empty() || !excluded_dirs.is_empty() {
+        if !created.is_empty()
+            || !removed.is_empty()
+            || !excluded_dirs.is_empty()
+            || !ignored_created.is_empty()
+            || !ignored_removed.is_empty()
+        {
             self.configuration_cache.lock().invalidate_paths();
         }
         let servers: Vec<Arc<Server>> = self.servers.lock().clone();
+        let reload = if servers.iter().any(|s| s.name == roslyn::NAME) {
+            roslyn::projects_under_new_editorconfigs(created)
+        } else {
+            Vec::new()
+        };
         let open: HashMap<(ide_core::ServerId, u64), HashSet<PathBuf>> = {
             let docs = self.docs.lock();
             let mut open: HashMap<_, HashSet<_>> = HashMap::new();
@@ -3877,9 +4683,19 @@ impl LspManager {
             }
             open
         };
-        let canonical: HashMap<_, _> =
-            created.iter().chain(modified).filter_map(|p| dunce::canonicalize(p).ok().map(|c| (p, c))).collect();
+        let canonical: HashMap<_, _> = created
+            .iter()
+            .chain(modified)
+            .chain(ignored_created)
+            .chain(ignored_modified)
+            .filter_map(|p| dunce::canonicalize(p).ok().map(|c| (p, c)))
+            .collect();
+        // The tree also reports an ignored removal when it cannot tell whether a directory vanished.
+        let ignored_deletions: HashSet<_> = ignored_removed.iter().collect();
         for s in servers {
+            if only.is_some_and(|only| !only.contains(&s.id)) {
+                continue;
+            }
             let Some(run) = s.running() else { continue };
             let open = open.get(&(s.id, run.generation)).filter(|_| run.caps.read().sync != SyncKind::None);
             // jdtls owns its annotation-processor output; javac's copy of those files is not an edit.
@@ -3894,10 +4710,12 @@ impl LspManager {
             };
             let all = [(created, Change::Created), (modified, Change::Changed), (removed, Change::Deleted)]
                 .into_iter()
-                .flat_map(|(paths, change)| paths.iter().map(move |p| (p, change)));
+                .flat_map(|(paths, change)| paths.iter().map(move |p| (p, change)))
+                .filter(|(p, change)| *change != Change::Deleted || !ignored_deletions.contains(p));
             let watchers = run.watchers.read();
             let roots = self.server_workspace_roots(&s);
-            let changes: Vec<(&PathBuf, Change)> = if watchers.is_empty() {
+            let mut projects: Vec<PathBuf>;
+            let mut changes: Vec<(&PathBuf, Change)> = if watchers.is_empty() {
                 // Dart watches the filesystem itself and rejects this unregistered notification.
                 if s.name == "dart" {
                     continue;
@@ -3910,26 +4728,114 @@ impl LspManager {
                 })
                 .collect()
             } else {
+                let ignored = [
+                    (ignored_created, Change::Created),
+                    (ignored_modified, Change::Changed),
+                    (ignored_removed, Change::Deleted),
+                ]
+                .into_iter()
+                .flat_map(|(paths, change)| paths.iter().map(move |p| (p, change)));
                 all.chain(excluded_dirs.iter().map(|p| (p, Change::Created)))
+                    .chain(ignored)
                     .filter(|(p, change)| roots.iter().any(|root| watchers.wants(root, p, *change)) && send(p, *change))
                     .collect()
             };
             drop(watchers);
+            let stale: Vec<PathBuf>;
+            if s.name == roslyn::NAME {
+                // Once each: Roslyn watches the projects it has loaded. One opened before a project
+                // it references existed resolves the reference only when it reloads.
+                let mut opened = run.opened_projects.lock();
+                for path in removed.iter().chain(ignored_removed) {
+                    opened.remove(path);
+                }
+                let mut new = roslyn::new_projects(&roots, created, ignored_created);
+                new.retain(|p| !opened.contains(p));
+                if !new.is_empty() {
+                    stale = roslyn::projects_referencing(&opened, &new);
+                    let uris: Vec<_> = new.iter().map(|p| uri::path_to_uri_string(p)).collect();
+                    if let Err(e) = run.peer.notify("project/open", json!({ "projects": uris })) {
+                        tracing::debug!("{}: project/open: {e}", s.name);
+                    } else {
+                        opened.extend(new);
+                        changes.extend(stale.iter().map(|p| (p, Change::Changed)));
+                    }
+                }
+                drop(opened);
+                changes.extend(reload.iter().map(|p| (p, Change::Changed)));
+                // Roslyn built its project model when the server started, so a source file
+                // created outside the editor stays outside it (#9159): its declaration is
+                // unresolved until the analyzer restarts. The projects above the file are
+                // reported as changed, which has Roslyn reload them with the file. The same
+                // open/canonical filter as above keeps a restored or atomic-replace copy of
+                // an open document from reloading the project behind the editor's back.
+                let languages = s.languages();
+                // Each directory once: a checkout creates many files under the same folders.
+                let dirs: std::collections::BTreeSet<&Path> = created
+                    .iter()
+                    .filter(|p| {
+                        roots.iter().any(|root| p.starts_with(root))
+                            && languages.contains(&self.languages.detect(p, None))
+                            && send(p, Change::Created)
+                    })
+                    .flat_map(|p| {
+                        p.ancestors().skip(1).take_while(|dir| roots.iter().any(|root| dir.starts_with(root)))
+                    })
+                    .collect();
+                projects = dirs
+                    .into_iter()
+                    .filter_map(|dir| std::fs::read_dir(dir).ok())
+                    .flatten()
+                    .filter_map(|entry| entry.ok().map(|e| e.path()))
+                    .filter(|path| {
+                        path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| {
+                            ["csproj", "fsproj", "vbproj"]
+                                .iter()
+                                .any(|project_ext| ext.eq_ignore_ascii_case(project_ext))
+                        }) && path.is_file()
+                    })
+                    .collect();
+                projects.sort();
+                projects.dedup();
+                let new: Vec<(&PathBuf, Change)> = projects
+                    .iter()
+                    .map(|p| (p, Change::Changed))
+                    .filter(|(p, _)| !changes.iter().any(|(c, _)| c == p))
+                    .collect();
+                changes.extend(new);
+            }
             if changes.is_empty() {
                 continue;
             }
-            // jdtls rebuilds a source file that changed on disk but keeps the diagnostics of the
-            // open files it checked before: a reference to a class another tool adds after
-            // rewriting the open file stays "cannot be resolved" until the file is reopened.
-            // Sending the open files again makes it check them against the new sources.
-            let recheck_open = jdtls && changes.iter().any(|(p, _)| p.extension().is_some_and(|e| e == "java"));
+            // A Java server (jdtls, java-analyzer) rebuilds a source file that changed on disk but
+            // keeps the diagnostics of the open files it checked before: a reference to a class
+            // another tool adds (a code generator's output) stays "cannot be resolved" until the
+            // file is edited or reopened. Sending the open files again makes it check them
+            // against the new sources.
+            let recheck_open = (jdtls || s.languages().iter().any(|l| l.as_str() == "java"))
+                && changes.iter().any(|(p, _)| p.extension().is_some_and(|e| e == "java"));
             let changes: Vec<Value> =
                 changes.iter().map(|(p, c)| json!({ "uri": uri::path_to_uri(p), "type": *c as u8 })).collect();
             if let Err(e) = run.peer.notify("workspace/didChangeWatchedFiles", json!({ "changes": changes })) {
                 tracing::debug!("{}: didChangeWatchedFiles: {e}", s.name);
             } else if recheck_open {
-                self.resync_documents(&s, run.generation);
+                self.recheck_documents(&s, run.generation);
             }
+        }
+    }
+
+    /// [`Self::resync_documents`], then pulls their diagnostics from `server` again.
+    fn recheck_documents(&self, server: &Server, generation: u64) {
+        self.resync_documents(server, generation);
+        let docs: Vec<DocId> = self
+            .docs
+            .lock()
+            .iter()
+            .filter(|(_, d)| d.servers.iter().any(|a| a.server.id == server.id && a.opened_gen == Some(generation)))
+            .map(|(id, _)| *id)
+            .collect();
+        for doc in docs {
+            self.schedule_pull(doc, Some(server), pull::AFTER_EDIT);
         }
     }
 
@@ -4132,29 +5038,137 @@ impl LspManager {
     pub async fn semantic_tokens(&self, doc: DocId) -> IdeResult<Option<SemanticTokens>> {
         let snap = self.snapshot(doc)?;
         let targets = self
-            .doc_ready_targets(&snap, &snap.servers, |c| c.semantic_tokens_full() && c.semantic_legend.is_some())
+            .doc_ready_targets(&snap, &snap.servers, |c| {
+                (c.semantic_tokens_full() || c.semantic_tokens_range()) && c.semantic_legend.is_some()
+            })
+            .await;
+        let Some(t) = targets.iter().find(|t| t.caps().semantic_tokens_full()).or(targets.first()) else {
+            return Ok(None);
+        };
+        let by_range = |doc_state: Option<&DocState>| {
+            !t.caps().semantic_tokens_full()
+                || doc_state.and_then(|d| d.semantic_by_range) == Some((t.server.id, t.run.generation))
+        };
+        if by_range(self.docs.lock().get(&doc)) {
+            return Ok(Some(self.decoded_semantic_tokens(t, &snap, &[], true)));
+        }
+        let data = match self.semantic_token_data(doc, &snap, t).await {
+            Ok(Some(data)) => data,
+            Ok(None) => return Ok(None),
+            // Any failure, not one server's wording: a size limit, a timeout on a huge file…
+            Err(e)
+                if t.caps().semantic_tokens_range()
+                    && !matches!(e.kind, ErrorKind::Cancelled | ErrorKind::Unavailable) =>
+            {
+                tracing::debug!("{}: semanticTokens/full: {}; asking by range", t.server.name, e.message);
+                if let Some(d) = self.docs.lock().get_mut(&doc) {
+                    d.semantic_by_range = Some((t.server.id, t.run.generation));
+                    d.semantic_tokens = None;
+                }
+                return Ok(Some(self.decoded_semantic_tokens(t, &snap, &[], true)));
+            }
+            Err(e) => return Err(e),
+        };
+        Ok(Some(self.decoded_semantic_tokens(t, &snap, &data, false)))
+    }
+
+    /// The semantic tokens of `range` (`textDocument/semanticTokens/range`), for a document whose
+    /// whole-file answer came back `by_range`.
+    pub async fn semantic_tokens_range(
+        &self,
+        doc: DocId,
+        range: Range,
+        cancel: CancellationToken,
+    ) -> IdeResult<Option<SemanticTokens>> {
+        let snap = self.snapshot(doc)?;
+        let targets = self
+            .doc_ready_targets(&snap, &snap.servers, |c| c.semantic_tokens_range() && c.semantic_legend.is_some())
             .await;
         let Some(t) = targets.first() else { return Ok(None) };
-        let params = json!({ "textDocument": snap.ident() });
+        let params = json!({ "textDocument": snap.ident(), "range": snap.range(t, range) });
         let r: Option<Value> =
-            self.call_retrying(t, "textDocument/semanticTokens/full", params, DEFAULT_TIMEOUT).await?;
-        let Some(data) = r.as_ref().and_then(|v| v.get("data")).and_then(Value::as_array) else { return Ok(None) };
-        let data: Vec<i64> = data.iter().map(|n| n.as_i64().unwrap_or(0)).collect();
+            self.call(t, "textDocument/semanticTokens/range", params, Some(&cancel), DEFAULT_TIMEOUT).await?;
+        let Some(data) = r.as_ref().and_then(semantic_token_array) else { return Ok(None) };
+        Ok(Some(self.decoded_semantic_tokens(t, &snap, &data, false)))
+    }
+
+    fn decoded_semantic_tokens(&self, t: &Target, snap: &DocSnap, data: &[i64], by_range: bool) -> SemanticTokens {
         let (enc, legend) = {
             let caps = t.caps();
             (caps.encoding, caps.semantic_legend.clone().unwrap_or_default())
         };
-        let text = (enc != Encoding::Utf16).then(|| self.text_for_path(&snap.path).unwrap_or(snap.text.clone()));
-        Ok(Some(SemanticTokens {
-            data: convert::decode_semantic_tokens(&data, enc, text.as_deref()),
+        let text = (enc != Encoding::Utf16 && !data.is_empty())
+            .then(|| self.text_for_path(&snap.path).unwrap_or(snap.text.clone()));
+        SemanticTokens {
+            data: convert::decode_semantic_tokens(data, enc, text.as_deref()),
             token_types: legend.0,
             token_modifiers: legend.1,
             server: Some(t.server.display_name().unwrap_or_else(|| t.server.name.clone())),
             plugin_tokens: Vec::new(),
-        }))
+            by_range,
+        }
     }
 
-    pub async fn code_lens(&self, doc: DocId) -> IdeResult<Vec<CodeLens>> {
+    /// The server's raw token data for the document: a delta on its previous answer when it
+    /// supports them, else (or when the delta can't be used) everything.
+    async fn semantic_token_data(&self, doc: DocId, snap: &DocSnap, t: &Target) -> IdeResult<Option<Arc<Vec<i64>>>> {
+        let previous = t
+            .caps()
+            .semantic_tokens_delta()
+            .then(|| {
+                let docs = self.docs.lock();
+                let p = docs.get(&doc)?.semantic_tokens.as_ref()?;
+                (p.server == t.server.id && p.generation == t.run.generation)
+                    .then(|| (p.result_id.clone(), p.data.clone()))
+            })
+            .flatten();
+        let mut answer = None;
+        if let Some((result_id, base)) = previous {
+            let params = json!({ "textDocument": snap.ident(), "previousResultId": result_id });
+            match self
+                .call_retrying::<_, Option<Value>>(t, "textDocument/semanticTokens/full/delta", params, DEFAULT_TIMEOUT)
+                .await
+            {
+                Ok(Some(v)) => {
+                    let data = match v.get("edits").and_then(Value::as_array) {
+                        Some(edits) => convert::apply_semantic_token_edits(&base, edits),
+                        None => semantic_token_array(&v),
+                    };
+                    answer = data.map(|d| (v.get("resultId").and_then(Value::as_str).map(str::to_owned), d));
+                }
+                Ok(None) => {}
+                Err(e) => tracing::debug!("{}: semanticTokens/full/delta: {}", t.server.name, e.message),
+            }
+        }
+        if answer.is_none() {
+            let params = json!({ "textDocument": snap.ident() });
+            let r: Option<Value> =
+                self.call_retrying(t, "textDocument/semanticTokens/full", params, DEFAULT_TIMEOUT).await?;
+            answer = r.and_then(|v| {
+                Some((v.get("resultId").and_then(Value::as_str).map(str::to_owned), semantic_token_array(&v)?))
+            });
+        }
+        let Some((result_id, data)) = answer else {
+            if let Some(d) = self.docs.lock().get_mut(&doc) {
+                d.semantic_tokens = None;
+            }
+            return Ok(None);
+        };
+        let data = Arc::new(data);
+        if let Some(d) = self.docs.lock().get_mut(&doc) {
+            d.semantic_tokens = result_id.map(|result_id| SemanticTokensResult {
+                server: t.server.id,
+                generation: t.run.generation,
+                result_id,
+                data: data.clone(),
+            });
+        }
+        Ok(Some(data))
+    }
+
+    /// The document's code lenses, resolved. Without `implementations`, java-analyzer's implementation
+    /// counts are left out; its reference counts always are, as Code Vision counts usages itself.
+    pub async fn code_lens(&self, doc: DocId, implementations: bool) -> IdeResult<Vec<CodeLens>> {
         let (snap, targets) = self.doc_targets(doc, "code lens", |c| c.has("codeLensProvider")).await?;
         let requests = targets.iter().map(|t| {
             let params = json!({ "textDocument": snap.ident() });
@@ -4162,7 +5176,15 @@ impl LspManager {
                 let lenses = self
                     .call_retrying::<_, Option<Vec<lsp::CodeLens>>>(t, "textDocument/codeLens", params, DEFAULT_TIMEOUT)
                     .await?;
-                let lenses = lenses.unwrap_or_default();
+                let mut lenses = lenses.unwrap_or_default();
+                // Counting them on resolve searches the whole project for every declaration.
+                if t.server.name == "java-analyzer" {
+                    lenses.retain(|l| {
+                        let counts = l.data.as_ref().and_then(|d| d.get("implementations")).and_then(Value::as_bool);
+                        l.command.is_some()
+                            || counts.is_none_or(|of_implementations| of_implementations && implementations)
+                    });
+                }
                 if !t.caps().has_sub("codeLensProvider", "resolveProvider") {
                     return Ok::<_, IdeError>((t, lenses));
                 }
@@ -4412,13 +5434,15 @@ impl LspManager {
         doc: DocId,
         pos: Pos,
         direction: HierarchyDirection,
+        cancel: CancellationToken,
     ) -> IdeResult<Vec<HierarchyItem>> {
         let (snap, targets) = self.doc_targets(doc, "type hierarchy", |c| c.has("typeHierarchyProvider")).await?;
         let t = &targets[0];
+        let cancel = Some(&cancel);
         // Items stay raw JSON: they go back to the server as they came (`data`),
         // and lsp-types mistypes `tags` (jdtls sends an array).
         let items: Option<Vec<serde_json::Value>> =
-            self.call(t, "textDocument/prepareTypeHierarchy", snap.pos_params(t, pos), None, DEFAULT_TIMEOUT).await?;
+            self.call(t, "textDocument/prepareTypeHierarchy", snap.pos_params(t, pos), cancel, DEFAULT_TIMEOUT).await?;
         let items = items.filter(|i| !i.is_empty()).ok_or_else(no_hierarchy_target)?;
         let method = match direction {
             HierarchyDirection::Incoming => "typeHierarchy/supertypes",
@@ -4427,7 +5451,7 @@ impl LspManager {
         let mut out = Vec::new();
         for item in items {
             let related: Option<Vec<serde_json::Value>> =
-                self.call(t, method, json!({ "item": item }), None, LONG_TIMEOUT).await?;
+                self.call(t, method, json!({ "item": item }), cancel, LONG_TIMEOUT).await?;
             let conv = self.conv(t.enc());
             out.extend(
                 related
@@ -4973,6 +5997,7 @@ impl LspManager {
         self.reconfigure_jdtls_workspace().await;
         self.stop_unlisted().await;
         let Some(me) = self.me.upgrade() else { return };
+        let next_locale = self.current_locale();
         let servers: Vec<Arc<Server>> = self.servers.lock().clone();
         for s in servers {
             // Created in this pass (the jdtls of a new workspace layout): it starts with the
@@ -4993,16 +6018,19 @@ impl LspManager {
                     continue;
                 }
             };
-            let current = s.effective_config();
-            if next == current {
+            let current = s.instance_config();
+            let locale_changed = s.effective_locale().is_some_and(|l| l != next_locale);
+            if next == current && !locale_changed {
                 continue;
             }
             let without_settings = |c: &LanguageServerConfig| LanguageServerConfig { settings: None, ..c.clone() };
-            if let Some(run) = s.running()
+            if !locale_changed
+                && let Some(run) = s.running()
                 && without_settings(&next) == without_settings(&current)
                 && !jdtls::source_paths_removed(&current, &next)
             {
                 s.set_effective_config(run.generation, next);
+                self.send_java_libraries(&s, &run, Some(&current));
                 let params = json!({ "settings": handler::all_settings(&s.effective_config()) });
                 if let Err(e) = run.peer.notify("workspace/didChangeConfiguration", params) {
                     tracing::debug!("{}: didChangeConfiguration: {e}", s.name);
@@ -5016,7 +6044,11 @@ impl LspManager {
                 ide_core::event::ServerStatus::Ready
                 | ide_core::event::ServerStatus::Busy
                 | ide_core::event::ServerStatus::Starting => {
-                    tracing::info!("{}: configuration changed, restarting", s.name);
+                    tracing::info!(
+                        "{}: {} changed, restarting",
+                        s.name,
+                        if locale_changed && next == current { "locale" } else { "configuration" }
+                    );
                     self.stop_instance(&s, false).await;
                     s.reset_for_restart();
                     self.ensure_started(&s);
@@ -5024,11 +6056,13 @@ impl LspManager {
                 // Missing / crashed / misconfigured servers retry with the new configuration (e.g. a new PATH).
                 ide_core::event::ServerStatus::Missing
                 | ide_core::event::ServerStatus::Crashed
-                | ide_core::event::ServerStatus::Misconfigured => {
+                | ide_core::event::ServerStatus::Misconfigured
+                    if next != current =>
+                {
                     s.reset_for_restart();
                     self.ensure_started(&s);
                 }
-                ide_core::event::ServerStatus::Stopped => {}
+                _ => {}
             }
         }
         self.attach_fallbacks();
@@ -5094,7 +6128,7 @@ impl LspManager {
                 .filter(|a| {
                     !wanted.iter().any(|w| w.id == a.server.id)
                         && (a.server.config.dynamic_documents
-                            || configs.iter().any(|c| c.fallback && c.name == a.server.name)
+                            || configs.iter().any(|c| (c.fallback || c.joins.is_some()) && c.name == a.server.name)
                             || configs.iter().any(|c| c.replaces.contains(&a.server.name))
                             || (a.server.name == "clangd" && wanted.iter().any(|s| s.name == arduino::SERVER)))
                 })
@@ -5192,6 +6226,13 @@ impl LspManager {
         }
     }
 
+    /// Delay notifications of `server`'s current generation until the returned hold is opened.
+    #[doc(hidden)]
+    pub fn hold_notifications(&self, server: ide_core::ServerId) -> Option<Arc<NotificationHold>> {
+        let server = self.servers.lock().iter().find(|s| s.id == server).cloned()?;
+        Some(server.hold_notifications())
+    }
+
     pub fn servers(&self) -> Vec<ServerInfo> {
         self.servers
             .lock()
@@ -5272,6 +6313,26 @@ impl LspManager {
         }
     }
 
+    /// Stops the running servers launched from `dir` or loading files from it, and returns
+    /// them to be started again: Windows keeps a running program's files locked, so a tool
+    /// can't be replaced under its server (updating jdtls while it runs).
+    pub async fn stop_using(&self, dir: &Path) -> Vec<ide_core::ServerId> {
+        let _reconfigure = self.reconfigure_lock.lock().await;
+        let servers: Vec<Arc<Server>> = self
+            .servers
+            .lock()
+            .iter()
+            .filter(|s| s.running().is_some() || s.is_starting())
+            .filter(|s| {
+                s.resolved_binary.read().as_deref().is_some_and(|b| b.starts_with(dir))
+                    || config_mentions(&s.effective_config(), dir)
+            })
+            .cloned()
+            .collect();
+        join_all(servers.iter().map(|s| self.stop_instance(s, true))).await;
+        servers.iter().map(|s| s.id).collect()
+    }
+
     /// Stops `server` on request. It stays down until a document it serves is opened again,
     /// which starts it like any first start.
     pub async fn stop(&self, server: ide_core::ServerId) -> IdeResult<()> {
@@ -5310,13 +6371,16 @@ impl LspManager {
             peer.notify("exit", ()).ok();
             peer.closed().await;
         };
-        if tokio::time::timeout(Duration::from_secs(3), graceful).await.is_err() {
+        let budget = graceful_stop_budget(&server.config);
+        if tokio::time::timeout(budget, graceful).await.is_err() {
+            tracing::warn!(server = ?server.id, name = %server.name, "language server did not stop within {budget:?}; killing it");
             peer.kill();
             let _ = tokio::time::timeout(Duration::from_secs(2), peer.closed()).await;
         }
         Self::kill_peer(server, &peer).await;
         if is_local_jdtls(&server.config) {
             let _startup = server.startup_lock.lock().await;
+            self.java_build_coordinator.read().retire(server.id, run.generation);
         }
         server.end_stop(run.generation, &self.sink);
         self.file_watch_roots_changed();
@@ -5393,6 +6457,35 @@ fn typescript_status_version(result: &Value) -> Option<String> {
     body.get("version").and_then(Value::as_str).map(str::to_owned)
 }
 
+/// Whether a server's launch names a path inside `dir` (a bundle it loads, a jar on its command line).
+fn config_mentions(config: &LanguageServerConfig, dir: &Path) -> bool {
+    let Ok(text) = serde_json::to_string(config) else { return false };
+    let dir = dir.to_string_lossy();
+    // In JSON a Windows path's backslashes are escaped; the launch may also use forward slashes.
+    [dir.replace('\\', "\\\\"), dir.replace('\\', "/")].iter().any(|d| text.contains(d.as_str()))
+}
+
+#[cfg(test)]
+mod tool_dir_tests {
+    use super::*;
+
+    #[test]
+    fn a_launch_naming_a_file_of_the_tool_uses_it() {
+        let mut config: LanguageServerConfig = toml::from_str(
+            r#"name = "jdtls"
+command = "jdtls""#,
+        )
+        .unwrap();
+        let tool = Path::new(r"C:\Users\me\AppData\Roaming\openidea\tools\java-debug");
+        assert!(!config_mentions(&config, tool));
+        config.args = vec![r"-javaagent:C:\Users\me\AppData\Roaming\openidea\tools\java-debug\bin\x.jar".into()];
+        assert!(config_mentions(&config, tool));
+        config.args = vec!["--bundle=C:/Users/me/AppData/Roaming/openidea/tools/java-debug/bin/x.jar".into()];
+        assert!(config_mentions(&config, tool));
+        assert!(!config_mentions(&config, Path::new(r"C:\Users\me\AppData\Roaming\openidea\tools\jdtls")));
+    }
+}
+
 #[cfg(test)]
 mod send_check {
     use super::*;
@@ -5404,7 +6497,7 @@ mod send_check {
         let doc = DocId(1);
         assert_send(m.completion(doc, Pos::default(), None, CancellationToken::new()));
         assert_send(m.hover(doc, Pos::default(), CancellationToken::new()));
-        assert_send(m.code_lens(doc));
+        assert_send(m.code_lens(doc, true));
         assert_send(m.workspace_symbols("", CancellationToken::new()));
         assert_send(m.call_hierarchy(doc, Pos::default(), HierarchyDirection::Incoming, CancellationToken::new()));
         assert_send(m.restart(ide_core::ServerId(1)));
@@ -5570,6 +6663,25 @@ mod external_go_routing_tests {
     }
 
     #[tokio::test]
+    async fn java_builds_of_nested_worktrees_get_no_server_of_their_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for dir in ["app", "sub/wt/app"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            std::fs::write(root.join(dir).join("pom.xml"), "<project/>").unwrap();
+        }
+        std::fs::write(root.join("sub/wt/.git"), "gitdir: ../../.git/worktrees/wt").unwrap();
+        let manager = manager(root);
+        let language = LanguageId::new("java");
+        let config = manager.languages.get(&language).unwrap();
+        for server in config.language_servers.iter().filter(|s| matches!(s.name.as_str(), "java-analyzer" | "jdtls")) {
+            let route = |path: &str| manager.server_for(server, &language, &root.join(path)).root.clone();
+            assert_eq!(route("sub/wt/app/A.java"), root);
+            assert_eq!(route("app/A.java"), root.join("app"));
+        }
+    }
+
+    #[tokio::test]
     async fn external_go_file_restored_first_keeps_project_root_fallback() {
         let workspace = tempfile::tempdir().unwrap();
         let cache = tempfile::tempdir().unwrap();
@@ -5582,6 +6694,34 @@ mod external_go_routing_tests {
         assert_ne!(restored.id, consumer.id);
         assert_eq!(route(&manager, &dependency).id, restored.id);
         assert_eq!(manager.servers.lock().len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod java_marker_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn java_markers_ignore_nested_checkouts_and_excluded_folders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let languages = Arc::new(LanguageRegistry::load(None).unwrap());
+        let manager = LspManager::new(root.to_owned(), languages, Arc::new(|_: ide_core::IdeEvent| {}));
+        manager.set_java_build_exclusions(&["/scratch".into()]);
+        let language = LanguageId::new("java");
+        let config = manager.languages.get(&language).unwrap();
+        for dir in ["app", "sub/wt/app", "scratch/app"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            std::fs::write(root.join(dir).join("pom.xml"), "<project/>").unwrap();
+        }
+        std::fs::write(root.join("sub/wt/.git"), "gitdir: ../../.git/worktrees/wt").unwrap();
+        for name in ["java-analyzer", "jdtls"] {
+            let server = config.language_servers.iter().find(|s| s.name == name).unwrap();
+            let route = |path: &str| manager.server_for(server, &language, &root.join(path)).root.clone();
+            assert_eq!(route("sub/wt/app/A.java"), root);
+            assert_eq!(route("scratch/app/A.java"), root);
+            assert_eq!(route("app/A.java"), root.join("app"));
+        }
     }
 }
 
@@ -5612,5 +6752,173 @@ mod typescript_status_tests {
         assert_eq!(typescript_status_version(&full).as_deref(), Some("6.0.3"));
         assert_eq!(typescript_status_version(&json!({ "version": "5.9.2" })).as_deref(), Some("5.9.2"));
         assert_eq!(typescript_status_version(&json!({ "success": false })), None);
+    }
+}
+
+#[cfg(test)]
+mod fsharp_signature_routing_tests {
+    use super::*;
+
+    // `.fsi` files are their own language (own grammar) but belong to the same F# server.
+    #[tokio::test]
+    async fn signature_files_share_the_source_server_and_are_opened_as_fsharp() {
+        let workspace = tempfile::tempdir().unwrap();
+        let languages = Arc::new(LanguageRegistry::load(None).unwrap());
+        let manager = LspManager::new(workspace.path().to_owned(), languages, Arc::new(|_: ide_core::IdeEvent| {}));
+        let route = |id: &str, file: &str| {
+            let language = LanguageId::new(id);
+            let config = manager.languages.get(&language).unwrap();
+            manager.server_for(&config.language_servers[0], &language, &workspace.path().join(file))
+        };
+
+        let source = route("fsharp", "Library.fs");
+        let signature = route("fsharp.signature", "Library.fsi");
+
+        assert_eq!(source.id, signature.id);
+        assert_eq!(manager.languages.server_language_id(&LanguageId::new("fsharp.signature"), &source.name), "fsharp");
+    }
+}
+
+#[cfg(test)]
+mod lsp_locale_tests {
+    use super::lsp_locale;
+
+    #[test]
+    fn maps_ui_locales_to_bcp47_tags() {
+        for (setting, expected) in [
+            ("en", "en"),
+            ("zh", "zh-CN"),
+            ("zh-TW", "zh-TW"),
+            ("zh_tw", "zh-TW"),
+            ("ko", "ko"),
+            ("fr", "fr"),
+            ("pl", "pl"),
+            ("pt", "pt-BR"),
+            ("es", "es-MX"),
+            ("tr", "tr-TR"),
+            ("ru", "ru"),
+            ("zh-CN", "zh-CN"),
+            ("ja_JP", "ja-JP"),
+            ("", "en"),
+            ("system", "en"),
+            ("auto", "en"),
+        ] {
+            assert_eq!(lsp_locale(setting), expected, "setting={setting:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod stale_generation_state_tests {
+    use super::*;
+    use ide_core::{IdeEvent, SymbolKind};
+    use ide_jsonrpc::{NoopHandler, Peer};
+
+    struct Missing;
+    impl Launcher for Missing {
+        fn launch(
+            &self,
+            _: &LanguageServerConfig,
+            _: &Path,
+            _: Arc<dyn ide_jsonrpc::Handler>,
+            _: Box<dyn Fn(String) + Send + Sync>,
+        ) -> Result<Peer, LaunchError> {
+            Err(LaunchError::Missing)
+        }
+    }
+
+    fn start(server: &Arc<Server>) -> u64 {
+        let generation = server.begin_start().unwrap();
+        let run = Running {
+            generation,
+            peer: Peer::connect(tokio::io::empty(), tokio::io::sink(), Arc::new(NoopHandler)),
+            caps: Arc::new(RwLock::new(ServerCaps::parse(json!({
+                "textDocumentSync": { "openClose": true, "change": 1 }
+            })))),
+            watchers: Default::default(),
+            documents: Default::default(),
+            opened_projects: Default::default(),
+            trace: Default::default(),
+        };
+        assert!(server.mark_ready(generation, run));
+        generation
+    }
+
+    fn outline_item(name: &str) -> OutlineItem {
+        let range = Range::new(Pos::new(0, 0), Pos::new(0, 9));
+        OutlineItem {
+            name: name.into(),
+            detail: None,
+            kind: SymbolKind::Widget,
+            range,
+            selection_range: range,
+            children: Vec::new(),
+            visibility: None,
+            implements: None,
+            self_type: None,
+        }
+    }
+
+    /// The notification handler can still reach these setters after a generation check;
+    /// a closed generation must not replace outline or closing-label state already stored.
+    #[tokio::test]
+    async fn stale_closed_generation_does_not_overwrite_outline_or_closing_labels() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("pubspec.yaml"), "name: demo\n").unwrap();
+        let path = root.path().join("main.dart");
+        let text = "Center(\n  child: Text('x'))\n";
+        std::fs::write(&path, text).unwrap();
+        let mgr = LspManager::with_launcher(
+            dunce::canonicalize(root.path()).unwrap(),
+            Arc::new(LanguageRegistry::load(None).unwrap()),
+            Arc::new(|_: IdeEvent| {}),
+            Arc::new(Missing),
+        );
+        let language = LanguageId::new("dart");
+        let config = mgr.languages.get(&language).unwrap();
+        let dart = config.language_servers.iter().find(|s| s.name == "dart").unwrap();
+        let server = mgr.server_for(dart, &language, &path);
+        let generation = start(&server);
+        let doc = DocId::next();
+        mgr.did_open(doc, &path, &language, 1, text);
+
+        assert!(mgr.set_flutter_outline(&path, &server, generation, Some(vec![outline_item("Text")])));
+        assert_eq!(mgr.flutter_outline(doc).unwrap()[0].name, "Text");
+
+        let labels: Vec<closing_labels::Label> = serde_json::from_value(json!([
+            { "range": {"start":{"line":1,"character":9},"end":{"line":1,"character":18}}, "label": "Text" },
+            { "range": {"start":{"line":0,"character":0},"end":{"line":1,"character":19}}, "label": "Center" },
+        ]))
+        .unwrap();
+        assert!(mgr.set_closing_labels(&path, &server, generation, Encoding::Utf16, labels));
+        let whole = Range::new(Pos::new(0, 0), Pos::new(2, 0));
+        assert_eq!(mgr.closing_label_hints(doc, whole)[0].label, "// Text // Center");
+
+        let sink: SharedSink = Arc::new(|_: IdeEvent| {});
+        let run = server.begin_stop(&sink, true).unwrap();
+        server.end_stop(run.generation, &sink);
+        assert!(!server.is_live(generation));
+
+        let stale_labels: Vec<closing_labels::Label> = serde_json::from_value(json!([
+            { "range": {"start":{"line":1,"character":9},"end":{"line":1,"character":18}}, "label": "Icon" },
+        ]))
+        .unwrap();
+        mgr.set_flutter_outline(&path, &server, generation, Some(vec![outline_item("Icon")]));
+        mgr.set_closing_labels(&path, &server, generation, Encoding::Utf16, stale_labels);
+
+        let stored_outline =
+            mgr.docs.lock().get(&doc).unwrap().flutter_outline.as_ref().map(|o| o.items[0].name.clone());
+        assert_eq!(
+            stored_outline.as_deref(),
+            Some("Text"),
+            "a closed generation must not overwrite the stored Flutter outline"
+        );
+        let stored_labels =
+            mgr.docs.lock().get(&doc).unwrap().closing_labels.as_ref().map(|c| c.hints[0].label.clone());
+        assert_eq!(
+            stored_labels.as_deref(),
+            Some("// Text // Center"),
+            "a closed generation must not overwrite the stored closing labels"
+        );
     }
 }

@@ -50,18 +50,20 @@ pub fn agent_rig(cx: &mut TestAppContext, files: &[(&str, &[u8])], git: bool) ->
     rig.trust();
     let log = rig.dir.path().join("fake_acp.log");
     let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
-    ide_host::ops::agent::save_custom_agent(
-        &backend.host,
-        &backend.window,
-        CustomAgentInput {
+    backend
+        .host
+        .project(&backend.window)
+        .unwrap()
+        .agents
+        .save_custom_agent(CustomAgentInput {
             id: "scripted".into(),
+            base: None,
             name: AGENT.into(),
             command: "python3".into(),
             args: vec![script("fake_acp.py"), log.display().to_string()],
             env: Default::default(),
-        },
-    )
-    .unwrap();
+        })
+        .unwrap();
     let ws = rig.ws.clone();
     rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_tool(ToolId::Agent, window, cx)));
     let panel = ws.read_with(&rig.cx, |w, _| w.agent_panel());
@@ -81,23 +83,6 @@ pub fn agent_rig(cx: &mut TestAppContext, files: &[(&str, &[u8])], git: bool) ->
     rig.until("the scripted agent's settings", |cx| {
         probe.read_with(cx, |p, _| {
             p.catalog.as_ref().is_some_and(|catalog| Some(&catalog.provider) == p.provider.as_ref())
-        })
-    });
-    // On shared Linux hosts a polling fallback warning can cover the composer
-    // for the entire inactive test window. Dismiss just this startup balloon,
-    // keeping its log entry and all agent notifications.
-    let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
-    rig.cx.update(|_, cx| {
-        overlay.update(cx, |o, cx| {
-            let warnings: Vec<_> = o
-                .balloons()
-                .into_iter()
-                .filter(|b| b.text.starts_with("External file changes sync may be slow") && b.text.contains("inotify"))
-                .map(|b| b.id)
-                .collect();
-            for id in warnings {
-                o.dismiss_balloon(id, cx);
-            }
         })
     });
     AgentRig { rig, panel, log }

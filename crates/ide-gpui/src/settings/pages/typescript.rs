@@ -13,7 +13,7 @@ pub(super) fn pages() -> Vec<PageSpec> {
                 "TypeScript Language Service",
                 vec![
                     Opt::text("languages.typescript.version", "TypeScript")
-                        .hint("bundled: the server's own; workspace: the project's node_modules/typescript; or the path of a TypeScript lib folder."),
+                        .hint("auto: the project's node_modules/typescript when the project is trusted, else the server's own; bundled: always the server's own; workspace: always the project's; or the path of a TypeScript lib folder."),
                     Opt::int("languages.typescript.tsserverMaxMemory", "Max tsserver memory (MB)", 0, 65536)
                         .hint("0: automatic."),
                     Opt::select(

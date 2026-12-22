@@ -301,7 +301,7 @@ pub async fn mcp_unload_background_project(host: &Arc<Host>, root: IpcPath) -> I
     .await
 }
 
-#[command(trust = trusted)]
+#[command(trust = trusted, remote = queued)]
 pub fn mcp_ui_ready(host: &Host, window: &str, ready: bool) -> IdeResult<()> {
     let window = host.owner_window(window);
     host.project(window)?;
@@ -310,20 +310,20 @@ pub fn mcp_ui_ready(host: &Host, window: &str, ready: bool) -> IdeResult<()> {
 }
 
 /// The user closed the Run tool window tab of an agent command (`run_command`).
-#[command(trust = trusted)]
+#[command(trust = trusted, remote = queued)]
 pub fn mcp_agent_run_closed(host: &Host, window: &str, name: String) -> IdeResult<()> {
     let project = host.project(window)?;
     host.mcp_agent_runs.closed(&project.root, &name);
     Ok(())
 }
 
-#[command(trust = trusted)]
+#[command(trust = trusted, remote = queued)]
 pub fn mcp_respond(host: &Host, window: &str, id: u32, allow: bool, error: Option<String>) -> IdeResult<()> {
     host.mcp_requests.answer(host.owner_window(window), id, allow, error)
 }
 
 /// Like `mcp_respond`, with a value for requests that ask for one (the started debug session id).
-#[command(trust = trusted)]
+#[command(trust = trusted, remote = queued)]
 pub fn mcp_respond_with(
     host: &Host,
     window: &str,

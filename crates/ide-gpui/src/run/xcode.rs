@@ -147,11 +147,11 @@ impl Run {
             return;
         }
         let key = self.key.clone();
-        let task = self.backend.call_trusted(cx, move |host, _| async move {
+        let task = self.backend.call_trusted(cx, move |host, w| async move {
             match change {
                 Some((id, true)) => ops::ios::ios_simulator_boot(&host, id).await,
                 Some((id, false)) => ops::ios::ios_simulator_shutdown(&host, id).await,
-                None => ops::ios::ios_simulator_open_app(&host).await,
+                None => ops::ios::ios_simulator_open_app(&host, &w).await,
             }
         });
         cx.spawn(async move |this, cx| {
@@ -376,7 +376,7 @@ impl Run {
     fn check_xcode(&self, cx: &mut Context<Self>) {
         let key = self.key.clone();
         let task = self.backend.call_trusted(cx, move |host, w| async move {
-            let enabled = ops::project::settings_get(&host, &w).build.xcode_index_build;
+            let enabled = crate::backend::effective_settings(&host, &w).build.xcode_index_build;
             let mut step = setup_step(ops::xcode_bsp::xcode_bsp_setup(&host, &w)?, enabled);
             if let Setup::Generate(tool, container) = step {
                 ops::xcode_bsp::xcode_bsp_generate(&host, &w, tool, container).await?;

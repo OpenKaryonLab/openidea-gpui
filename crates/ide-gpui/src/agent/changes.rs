@@ -75,12 +75,17 @@ impl AgentPanel {
             cx.notify();
             return;
         }
+        self.review_changes(AgentChangesView::SinceStart, window, cx);
+    }
+
+    /// Shows the shown task's changes, compared as `view` does.
+    pub fn review_changes(&mut self, view: AgentChangesView, window: &mut Window, cx: &mut Context<Self>) {
         let Some(task) = self.selected.clone() else { return };
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         self.changes = Some(ChangesState {
             task,
-            view: AgentChangesView::SinceStart,
+            view,
             files: Vec::new(),
             commits: Vec::new(),
             loading: true,
@@ -138,22 +143,28 @@ impl AgentPanel {
         let Some(state) = self.changes.as_mut() else { return };
         let Some(file) = state.files.get(index).cloned() else { return };
         state.cursor = Some(index);
-        let (task, view) = (state.task.clone(), state.view);
+        let view = state.view;
+        self.open_file_diff(&file, view, cx);
+        cx.notify();
+    }
+
+    /// Opens a changed file of the shown task in a diff, its left side as `view` compares it.
+    pub fn open_file_diff(&mut self, file: &AgentChange, view: AgentChangesView, cx: &mut Context<Self>) {
+        let Some(task) = self.selected.clone() else { return };
         let path = file.path.0.clone();
-        let base = base_path(&file);
+        let base = base_path(file);
         let deleted = file.kind == ChangeKind::Deleted;
+        let read = path.clone();
         let call = self.backend.call_trusted(cx, move |host, w| async move {
             let before = ops::agent::agent_base_text(&host, &w, task, IpcPath(base), Some(view)).await?;
-            let after = if deleted { None } else { ops::fs::fs_read_text(&host, &w, path).await.ok() };
+            let after = if deleted { None } else { ops::fs::fs_read_text(&host, &w, read).await.ok() };
             Ok((before.unwrap_or_default(), after.unwrap_or_default()))
         });
-        let path = file.path.0;
         self.after(
             call,
             move |_, sides, cx| cx.emit(AgentPanelEvent::OpenDiff { path, sides, names: side_names(view) }),
             cx,
         );
-        cx.notify();
     }
 
     /// Selects file `index` alone, or with `add` adds it to (or takes it from) the selection.
@@ -200,9 +211,23 @@ impl AgentPanel {
         }
         // The files the confirmation counts, by name: never "all", which the host would read in the view it has then.
         let paths = rollback_paths(&state.files, &state.selected);
+        self.ask_roll_back(state.task.clone(), state.view, paths, window, cx);
+    }
+
+    /// Asks, then puts the files `paths` of `task` back as `view` compares them.
+    pub(super) fn ask_roll_back(
+        &mut self,
+        task: String,
+        view: AgentChangesView,
+        paths: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let count = paths.len();
+        if count == 0 {
+            return;
+        }
         let paths = Some(paths);
-        let (task, view) = (state.task.clone(), state.view);
         let since = match view {
             AgentChangesView::LastTurn => "before the last turn",
             AgentChangesView::SinceStart => "when the task started",
@@ -219,7 +244,14 @@ impl AgentPanel {
                 let call = this.backend.call_trusted(cx, move |host, w| async move {
                     ops::agent::agent_rollback_changes(&host, &w, task, paths, Some(view)).await
                 });
-                this.after(call, |this, _, cx| this.load_changes(cx), cx);
+                this.after(
+                    call,
+                    |this, _, cx| {
+                        this.load_changes(cx);
+                        this.load_strip(cx);
+                    },
+                    cx,
+                );
             })
         };
         let prompt = Prompt {
@@ -246,7 +278,13 @@ impl AgentPanel {
         if listed.is_empty() {
             return;
         }
-        let paths = Some(self.chosen_changes().unwrap_or(listed));
+        let paths = self.chosen_changes().unwrap_or(listed);
+        self.accept_files(task, paths, cx);
+    }
+
+    /// Copies the files `paths` of the worktree task `task` into the project's checkout, and says what came of it.
+    pub(super) fn accept_files(&mut self, task: String, paths: Vec<String>, cx: &mut Context<Self>) {
+        let paths = Some(paths);
         let call = self.backend.call_trusted(cx, move |host, w| async move {
             ops::agent::agent_accept_changes(&host, &w, task, paths).await
         });

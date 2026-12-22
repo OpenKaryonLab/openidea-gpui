@@ -78,6 +78,7 @@ const OPTION_NAME: usize = 2;
 const OPTION_PREVIEW: usize = 3;
 const OPTION_AUTOSCROLL: usize = 4;
 const OPTION_TSC_WATCH: usize = 5;
+const OPTION_BY_INSPECTION: usize = 6;
 
 /// Rows drawn; the rest is counted in the header.
 const MAX_ROWS: usize = 500;
@@ -95,6 +96,7 @@ pub enum Opt {
     Infos,
     BySeverity,
     ByName,
+    ByInspection,
     Preview,
     Autoscroll,
 }
@@ -106,6 +108,7 @@ pub struct Options {
     pub infos: bool,
     pub by_severity: bool,
     pub by_name: bool,
+    pub by_inspection: bool,
     pub preview: bool,
     pub autoscroll: bool,
 }
@@ -118,13 +121,14 @@ impl Default for Options {
             infos: true,
             by_severity: false,
             by_name: false,
+            by_inspection: false,
             preview: false,
             autoscroll: true,
         }
     }
 }
 
-type FileProblems = (PathBuf, Vec<(Diagnostic, Vec<Diagnostic>)>);
+type FileProblems = (PathBuf, Vec<Problem>);
 
 fn rank(severity: Severity) -> u8 {
     match severity {
@@ -168,6 +172,44 @@ pub fn arrange(
     out
 }
 
+type Problem = (Diagnostic, Vec<Diagnostic>);
+
+/// The inspection that reported `d`: its source and code ("eslint no-unused-vars"), or neither.
+fn inspection(d: &Diagnostic) -> Option<String> {
+    let parts = [d.source.as_deref(), d.code.as_deref()];
+    let name = parts.into_iter().flatten().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" ");
+    (!name.is_empty()).then_some(name)
+}
+
+/// `items` under the inspection that reported them, in the order of each inspection's first problem; the problems
+/// no inspection names stay together without a head.
+pub fn by_inspection(items: Vec<Problem>) -> Vec<(Option<String>, Vec<Problem>)> {
+    let mut out: Vec<(Option<String>, Vec<Problem>)> = Vec::new();
+    for item in items {
+        let name = inspection(&item.0);
+        match out.iter_mut().find(|(n, _)| *n == name) {
+            Some((_, list)) => list.push(item),
+            None => out.push((name, vec![item])),
+        }
+    }
+    out
+}
+
+/// "2 errors, 1 warning" for the problems of an inspection.
+fn severity_counts(items: &[Problem]) -> String {
+    let count = |of: fn(Severity) -> bool| items.iter().filter(|(d, _)| of(d.severity)).count();
+    [
+        (count(|s| s == Severity::Error), "1 error", "{count} errors"),
+        (count(|s| s == Severity::Warning), "1 warning", "{count} warnings"),
+        (count(|s| matches!(s, Severity::Info | Severity::Hint)), "1 info", "{count} infos"),
+    ]
+    .into_iter()
+    .filter(|(n, ..)| *n > 0)
+    .map(|(n, one, many)| crate::locale::message(if n == 1 { one } else { many }, "count", &n.to_string()))
+    .collect::<Vec<_>>()
+    .join(", ")
+}
+
 struct Preview {
     first: u32,
     hit: u32,
@@ -181,6 +223,8 @@ pub struct ProblemsPanel {
     tab: Tab,
     options: Options,
     collapsed: HashSet<PathBuf>,
+    /// Inspections folded under their file.
+    folded: HashSet<(PathBuf, String)>,
     selected: Option<(PathBuf, Pos)>,
     /// Message and code of the selected problem, to find it again when the diagnostics change.
     selected_diag: Option<(String, Option<String>)>,
@@ -212,6 +256,7 @@ impl ProblemsPanel {
             tab: Tab::File,
             options: Options::default(),
             collapsed: HashSet::new(),
+            folded: HashSet::new(),
             selected: None,
             selected_diag: None,
             clicked: None,
@@ -245,6 +290,7 @@ impl ProblemsPanel {
             Opt::Infos => &mut o.infos,
             Opt::BySeverity => &mut o.by_severity,
             Opt::ByName => &mut o.by_name,
+            Opt::ByInspection => &mut o.by_inspection,
             Opt::Preview => &mut o.preview,
             Opt::Autoscroll => &mut o.autoscroll,
         };
@@ -285,8 +331,13 @@ impl ProblemsPanel {
     }
 
     pub fn collapse_all(&mut self, collapse: bool, cx: &mut Context<Self>) {
-        self.collapsed =
-            if collapse { self.arranged(cx).into_iter().map(|(p, _)| p).collect() } else { HashSet::new() };
+        let files = if collapse { self.arranged(cx) } else { Vec::new() };
+        self.folded = files
+            .iter()
+            .filter(|_| self.options.by_inspection)
+            .flat_map(|(path, items)| items.iter().filter_map(|(d, _)| Some((path.clone(), inspection(d)?))))
+            .collect();
+        self.collapsed = files.into_iter().map(|(p, _)| p).collect();
         cx.notify();
     }
 
@@ -370,8 +421,9 @@ impl ProblemsPanel {
         }
         if self.options.preview {
             let first = pos.line.saturating_sub(4);
+            let host = self.backend.host.clone();
             let read = cx.background_spawn(async move {
-                let text = std::fs::read_to_string(path).unwrap_or_default();
+                let text = crate::backend::read_text(&host, &path).unwrap_or_default();
                 text.lines()
                     .skip(first as usize)
                     .take((pos.line - first + 8) as usize)
@@ -451,7 +503,7 @@ fn mark(severity: Severity) -> &'static str {
 
 impl Render for ProblemsPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let root = self.backend.host.project(&self.backend.window).ok().map(|p| p.root.clone());
+        let root = self.backend.host.project_root(&self.backend.window).ok();
         let (danger, warning, muted, list_hover) = {
             let t = cx.theme();
             (t.danger, t.warning, t.muted_foreground, t.list_hover)
@@ -522,6 +574,8 @@ impl Render for ProblemsPanel {
                 ctxpop::Row::item(OPTION_SEVERITY, "Severity").active(o.by_severity),
                 ctxpop::Row::item(OPTION_NAME, "Name").active(o.by_name),
                 ctxpop::Row::Sep,
+                ctxpop::Row::item(OPTION_BY_INSPECTION, "Group by Inspection").active(o.by_inspection),
+                ctxpop::Row::Sep,
                 ctxpop::Row::item(OPTION_PREVIEW, "Show Preview").active(o.preview),
                 ctxpop::Row::item(OPTION_AUTOSCROLL, "Autoscroll to Source").active(o.autoscroll),
                 ctxpop::Row::Sep,
@@ -545,6 +599,7 @@ impl Render for ProblemsPanel {
                             let opt = match id {
                                 OPTION_SEVERITY => Opt::BySeverity,
                                 OPTION_NAME => Opt::ByName,
+                                OPTION_BY_INSPECTION => Opt::ByInspection,
                                 OPTION_PREVIEW => Opt::Preview,
                                 _ => Opt::Autoscroll,
                             };
@@ -630,103 +685,145 @@ impl Render for ProblemsPanel {
                 continue;
             }
             let stale = stale_rows(self.editors.read(cx), self.intel.read(cx), &path, cx);
-            for (i, (d, notes)) in items.into_iter().enumerate().take(MAX_ROWS - drawn) {
-                drawn += 1;
-                let colour = match d.severity {
-                    Severity::Error => danger,
-                    Severity::Warning => warning,
-                    _ => muted,
-                };
-                let old = !stale.is_empty() && stale.contains(&(d.range, d.severity, d.message.clone()));
-                let open = |pos: Pos, target: PathBuf| {
-                    cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        window.focus(&this.focus, cx);
-                        this.select(target.clone(), pos, cx)
-                    })
-                };
-                rows.push(
-                    div()
-                        .id(("problem", n * 100_000 + i))
-                        .pl_6()
-                        .pr_2()
-                        .flex()
-                        .flex_row()
-                        .gap_2()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(list_hover))
-                        .when(self.selected.as_ref() == Some(&(path.clone(), d.range.start)), |s| s.bg(p.selected))
-                        .child(div().text_color(colour).child(mark(d.severity)))
-                        .child(
-                            div()
-                                .flex_1()
-                                .truncate()
-                                .when(old, |d| d.text_color(muted))
-                                .child(d.message.lines().next().unwrap_or_default().to_owned()),
-                        )
-                        .when(old, |row| {
-                            row.child(
-                                div()
-                                    .id(("problem-old", n * 100_000 + i))
-                                    .debug_selector(|| "problem-out-of-date".to_owned())
-                                    .flex_none()
-                                    .text_color(muted)
-                                    .child("out of date")
-                                    .tooltip(theme::tooltip("The file changed here since it was analysed")),
-                            )
-                        })
-                        .child(div().text_color(muted).child(format!(
-                            "{}:{}",
-                            d.range.start.line + 1,
-                            d.range.start.col + 1
-                        )))
-                        .on_click({
-                            let (target, shown) = (path.clone(), d.clone());
-                            cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                window.focus(&this.focus, cx);
-                                this.select(target.clone(), shown.range.start, cx);
-                                this.selected_diag = Some((shown.message.clone(), shown.code.clone()));
-                                this.clicked = Some(shown.clone());
-                            })
-                        })
-                        .on_mouse_down(MouseButton::Right, {
-                            let (target, pos) = (path.clone(), d.range.start);
-                            let row = d.clone();
-                            cx.listener(move |this, e: &MouseDownEvent, window, cx| {
-                                window.focus(&this.focus, cx);
-                                this.selected = Some((target.clone(), pos));
-                                this.remember(cx);
-                                // Several problems can start at one position: the menu is for this row.
-                                this.selected_diag = Some((row.message.clone(), row.code.clone()));
-                                this.clicked = Some(row.clone());
-                                this.row_menu = Some((target.clone(), pos, e.position));
-                                cx.notify();
-                            })
-                        })
-                        .into_any_element(),
-                );
-                for (k, note) in notes.into_iter().enumerate() {
+            let groups = if o.by_inspection { by_inspection(items) } else { vec![(None, items)] };
+            let mut i = 0;
+            for (g, (inspection, items)) in groups.into_iter().enumerate() {
+                let under = if inspection.is_some() { px(16.) } else { px(0.) };
+                if let Some(name) = inspection {
+                    let key = (path.clone(), name.clone());
+                    let folded = self.folded.contains(&key);
                     rows.push(
                         div()
-                            .id(("note", n * 100_000 + i * 100 + k))
-                            .pl_12()
+                            .id(("inspection", n * 100_000 + g))
+                            .debug_selector(move || format!("problem-inspection-{n}-{g}"))
+                            .pl_6()
+                            .pr_2()
+                            .flex()
+                            .flex_row()
+                            .gap_1()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(list_hover))
+                            .child(if folded { "\u{25b8}" } else { "\u{25be}" })
+                            .child(div().min_w_0().truncate().child(name))
+                            .child(div().flex_none().text_color(muted).child(severity_counts(&items)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !this.folded.remove(&key) {
+                                    this.folded.insert(key.clone());
+                                }
+                                cx.notify();
+                            }))
+                            .into_any_element(),
+                    );
+                    if folded {
+                        i += items.len();
+                        continue;
+                    }
+                }
+                for (d, notes) in items {
+                    if drawn >= MAX_ROWS {
+                        break;
+                    }
+                    let i = {
+                        i += 1;
+                        i - 1
+                    };
+                    drawn += 1;
+                    let colour = match d.severity {
+                        Severity::Error => danger,
+                        Severity::Warning => warning,
+                        _ => muted,
+                    };
+                    let old = !stale.is_empty() && stale.contains(&(d.range, d.severity, d.message.clone()));
+                    let open = |pos: Pos, target: PathBuf| {
+                        cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            window.focus(&this.focus, cx);
+                            this.select(target.clone(), pos, cx)
+                        })
+                    };
+                    rows.push(
+                        div()
+                            .id(("problem", n * 100_000 + i))
+                            .pl(px(24.) + under)
                             .pr_2()
                             .flex()
                             .flex_row()
                             .gap_2()
-                            .text_sm()
-                            .text_color(muted)
                             .cursor_pointer()
                             .hover(|s| s.bg(list_hover))
+                            .when(self.selected.as_ref() == Some(&(path.clone(), d.range.start)), |s| s.bg(p.selected))
+                            .child(div().text_color(colour).child(mark(d.severity)))
                             .child(
                                 div()
                                     .flex_1()
                                     .truncate()
-                                    .child(note.message.lines().next().unwrap_or_default().to_owned()),
+                                    .when(old, |d| d.text_color(muted))
+                                    .child(d.message.lines().next().unwrap_or_default().to_owned()),
                             )
-                            .child(format!("{}:{}", note.range.start.line + 1, note.range.start.col + 1))
-                            .on_click(open(note.range.start, path.clone()))
+                            .when(old, |row| {
+                                row.child(
+                                    div()
+                                        .id(("problem-old", n * 100_000 + i))
+                                        .debug_selector(|| "problem-out-of-date".to_owned())
+                                        .flex_none()
+                                        .text_color(muted)
+                                        .child("out of date")
+                                        .tooltip(theme::tooltip("The file changed here since it was analysed")),
+                                )
+                            })
+                            .child(div().text_color(muted).child(format!(
+                                "{}:{}",
+                                d.range.start.line + 1,
+                                d.range.start.col + 1
+                            )))
+                            .on_click({
+                                let (target, shown) = (path.clone(), d.clone());
+                                cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    window.focus(&this.focus, cx);
+                                    this.select(target.clone(), shown.range.start, cx);
+                                    this.selected_diag = Some((shown.message.clone(), shown.code.clone()));
+                                    this.clicked = Some(shown.clone());
+                                })
+                            })
+                            .on_mouse_down(MouseButton::Right, {
+                                let (target, pos) = (path.clone(), d.range.start);
+                                let row = d.clone();
+                                cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                                    window.focus(&this.focus, cx);
+                                    this.selected = Some((target.clone(), pos));
+                                    this.remember(cx);
+                                    // Several problems can start at one position: the menu is for this row.
+                                    this.selected_diag = Some((row.message.clone(), row.code.clone()));
+                                    this.clicked = Some(row.clone());
+                                    this.row_menu = Some((target.clone(), pos, e.position));
+                                    cx.notify();
+                                })
+                            })
                             .into_any_element(),
                     );
+                    for (k, note) in notes.into_iter().enumerate() {
+                        rows.push(
+                            div()
+                                .id(("note", n * 100_000 + i * 100 + k))
+                                .pl(px(48.) + under)
+                                .pr_2()
+                                .flex()
+                                .flex_row()
+                                .gap_2()
+                                .text_sm()
+                                .text_color(muted)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(list_hover))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .truncate()
+                                        .child(note.message.lines().next().unwrap_or_default().to_owned()),
+                                )
+                                .child(format!("{}:{}", note.range.start.line + 1, note.range.start.col + 1))
+                                .on_click(open(note.range.start, path.clone()))
+                                .into_any_element(),
+                        );
+                    }
                 }
             }
         }
@@ -842,6 +939,26 @@ mod tests {
         let sorted = arrange(files, Tab::Project, None, &o);
         assert_eq!(sorted[0].0, PathBuf::from("/p/b.rs"));
         assert_eq!(sorted[0].1[0].0.message, "z");
+    }
+
+    #[test]
+    fn problems_group_under_their_inspection_in_the_order_of_its_first_problem() {
+        let of = |line, source: &str, code: Option<&str>| {
+            let source = (!source.is_empty()).then(|| source.to_owned());
+            let d = Diagnostic { source, code: code.map(Into::into), ..diag(line, 0, Severity::Error, "m") };
+            (d, Vec::new())
+        };
+        let items = vec![
+            of(1, "eslint", Some("semi")),
+            of(2, "", None),
+            of(3, "eslint", Some("no-undef")),
+            of(4, "eslint", Some("semi")),
+        ];
+        let lines = |list: &[Problem]| list.iter().map(|(d, _)| d.range.start.line).collect::<Vec<_>>();
+        let groups = by_inspection(items);
+        let shown: Vec<_> = groups.iter().map(|(name, list)| (name.as_deref(), lines(list))).collect();
+        assert_eq!(shown, [(Some("eslint semi"), vec![1, 4]), (None, vec![2]), (Some("eslint no-undef"), vec![3])]);
+        assert_eq!(severity_counts(&groups[0].1), "2 errors");
     }
 
     #[test]

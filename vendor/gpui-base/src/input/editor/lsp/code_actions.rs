@@ -50,11 +50,7 @@ impl InputBaseState<EditorMode> {
     }
 
     /// Show code actions for the cursor.
-    pub(crate) fn handle_code_action_trigger(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn handle_code_action_trigger(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let providers = self.extras.lsp.code_action_providers.clone();
         let range = self.selected_range();
 
@@ -71,10 +67,9 @@ impl InputBaseState<EditorMode> {
             let mut code_actions: Vec<CodeActionItem> = vec![];
             for (provider_id, provider_responses) in provider_responses {
                 if let Some(responses) = provider_responses.await.ok() {
-                    code_actions.extend(responses.into_iter().map(|action| CodeActionItem {
-                        provider_id: provider_id.clone(),
-                        action,
-                    }))
+                    code_actions.extend(
+                        responses.into_iter().map(|action| CodeActionItem { provider_id: provider_id.clone(), action }),
+                    )
                 }
             }
 
@@ -94,12 +89,8 @@ impl InputBaseState<EditorMode> {
                     }
 
                     editor.extras.context_menu_content.code_action.items = code_actions;
-                    editor.extras.context_menu_content.code_action.open = !editor
-                        .extras
-                        .context_menu_content
-                        .code_action
-                        .items
-                        .is_empty();
+                    editor.extras.context_menu_content.code_action.open =
+                        !editor.extras.context_menu_content.code_action.items.is_empty();
                     // The overlay rebuilds on a new revision, so a refresh
                     // while the menu is already open must bump it too.
                     editor.extras.context_menu_content.code_action.bump();
@@ -112,17 +103,9 @@ impl InputBaseState<EditorMode> {
         });
     }
 
-    pub fn perform_code_action(
-        &mut self,
-        item: &CodeActionItem,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn perform_code_action(&mut self, item: &CodeActionItem, window: &mut Window, cx: &mut Context<Self>) {
         let providers = self.extras.lsp.code_action_providers.clone();
-        let Some(provider) = providers
-            .iter()
-            .find(|provider| provider.id() == item.provider_id)
-        else {
+        let Some(provider) = providers.iter().find(|provider| provider.id() == item.provider_id) else {
             return;
         };
 

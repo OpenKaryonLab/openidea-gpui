@@ -1,13 +1,11 @@
-use super::client::{Event, RemoteBackend};
 use super::{container, ssh};
-use futures::channel::mpsc::UnboundedReceiver;
 use ide_core::{IdeError, IdeResult};
 use ide_host::Host;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Port(pub String, pub u16);
 
 impl Port {
@@ -58,10 +56,11 @@ impl Transport {
     }
 }
 
+/// A connection whose project is open on its server.
 pub struct Connected {
-    pub server: Arc<RemoteBackend>,
-    pub events: UnboundedReceiver<Event>,
-    pub session: Transport,
+    /// The project's folder over there (a container's own, not the local one it was built from).
+    pub root: String,
+    pub transport: Transport,
     pub tunnels: BTreeMap<Port, Tunnel>,
 }
 
@@ -122,18 +121,15 @@ impl Prepared {
         }
     }
 
-    pub async fn connect(self, host: &Host, data: PathBuf) -> IdeResult<Connected> {
+    /// Starts the server and opens the project in `remote`, the host of `window`; `host` is this
+    /// machine's, `data` its data folder.
+    pub async fn connect(self, host: &Host, data: PathBuf, remote: &Arc<Host>, window: &str) -> IdeResult<Connected> {
         match self.endpoint {
             Endpoint::Ssh(ssh) => {
-                let ready = ssh.connect(host, data).await?;
-                Ok(Connected {
-                    server: ready.server,
-                    events: ready.events,
-                    session: Transport::Ssh(ready.session),
-                    tunnels: BTreeMap::new(),
-                })
+                let transport = Transport::Ssh(ssh.connect(host, data, remote, window).await?);
+                Ok(Connected { root: self.root, transport, tunnels: BTreeMap::new() })
             }
-            Endpoint::Container(folder) => container::connect(host, folder, self.location, data).await,
+            Endpoint::Container(folder) => container::connect(host, folder, self.location, data, remote, window).await,
         }
     }
 }

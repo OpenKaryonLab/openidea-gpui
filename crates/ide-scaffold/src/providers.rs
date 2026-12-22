@@ -15,8 +15,14 @@ fn http() -> IdeResult<Http> {
     Http::new(&ide_core::process::host_var_os("PATH").unwrap_or_default())
 }
 
+/// `http` for a generator server the user entered: plain HTTP only when they named an
+/// `http://` one (an Initializr on the intranet); otherwise HTTPS, redirects included.
+pub(crate) fn for_server(http: Http, url: &str) -> Http {
+    if url.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://")) { http.allow_insecure() } else { http }
+}
+
 fn get_json(url: &str, accept: &'static str, cancel: &CancellationToken) -> IdeResult<Value> {
-    let text = http()?.accept(accept).get_text(url, cancel)?;
+    let text = for_server(http()?, url).accept(accept).get_text(url, cancel)?;
     serde_json::from_str(&text).map_err(|e| IdeError::new(ide_core::error::ErrorKind::Protocol, format!("{url}: {e}")))
 }
 
@@ -241,6 +247,7 @@ pub(crate) fn fields(provider: Provider, values: &Values, cancel: &CancellationT
                 get_json(&format!("{QUARKUS}/api/extensions?platformOnly=true"), "application/json", cancel)?;
             Ok(quarkus_fields(&streams, &extensions))
         }
+        Provider::DotnetNew => crate::dotnet_new::fields(values, cancel),
         Provider::Micronaut => {
             let options = get_json(&format!("{MICRONAUT}/select-options"), "application/json", cancel)?;
             let features =
@@ -249,6 +256,8 @@ pub(crate) fn fields(provider: Provider, values: &Values, cancel: &CancellationT
         }
     }
 }
+
+pub(crate) use crate::dotnet_new::{merge_args, template_args, without_defaults as without_default_options};
 
 /// `s` percent-encoded for a URL query or path segment.
 pub(crate) fn encode(s: &str) -> String {
@@ -278,6 +287,8 @@ fn selected(values: &Values) -> Vec<&str> {
 pub(crate) fn download_url(provider: Provider, values: &Values) -> String {
     let v = |k: &str| values.get(k).map(String::as_str).unwrap_or_default();
     match provider {
+        // Created by the generator's `dotnet new` step; nothing to download.
+        Provider::DotnetNew => String::new(),
         Provider::SpringInitializr => {
             let deps = selected(values).join(",");
             format!(

@@ -124,10 +124,7 @@ impl MaskPattern {
             })
             .collect();
 
-        Self::Pattern {
-            pattern: pattern.to_owned().into(),
-            tokens,
-        }
+        Self::Pattern { pattern: pattern.to_owned().into(), tokens }
     }
 
     #[allow(unused)]
@@ -141,17 +138,12 @@ impl MaskPattern {
 
     /// Create a new mask pattern with group separator, e.g. "," or " "
     pub fn number(sep: Option<char>) -> Self {
-        Self::Number {
-            separator: sep,
-            fraction: None,
-        }
+        Self::Number { separator: sep, fraction: None }
     }
 
     pub fn placeholder(&self) -> Option<String> {
         match self {
-            Self::Pattern { tokens, .. } => {
-                Some(tokens.iter().map(|token| token.placeholder()).collect())
-            }
+            Self::Pattern { tokens, .. } => Some(tokens.iter().map(|token| token.placeholder()).collect()),
             Self::Number { .. } => None,
             Self::None => None,
         }
@@ -221,18 +213,17 @@ impl MaskPattern {
                 }
 
                 // check if the integer part is valid
-                if !int_part.chars().enumerate().all(|(i, ch)| {
-                    ch.is_ascii_digit() || is_sign(&ch) && i == 0 || Some(ch) == *separator
-                }) {
+                if !int_part
+                    .chars()
+                    .enumerate()
+                    .all(|(i, ch)| ch.is_ascii_digit() || is_sign(&ch) && i == 0 || Some(ch) == *separator)
+                {
                     return false;
                 }
 
                 // check if the fraction part is valid
                 if let Some(frac) = frac_part {
-                    if !frac
-                        .chars()
-                        .all(|ch| ch.is_ascii_digit() || Some(ch) == *separator)
-                    {
+                    if !frac.chars().all(|ch| ch.is_ascii_digit() || Some(ch) == *separator) {
                         return false;
                     }
                 }
@@ -286,10 +277,7 @@ impl MaskPattern {
         }
 
         match self {
-            Self::Number {
-                separator,
-                fraction,
-            } => {
+            Self::Number { separator, fraction } => {
                 if let Some(sep) = *separator {
                     // Remove the existing group separator
                     let text = text.replace(sep, "");
@@ -298,21 +286,15 @@ impl MaskPattern {
                     let int_part = parts.next().unwrap_or("");
 
                     // Limit the fraction part to the given range, if not enough, pad with 0
-                    let frac_part = parts.next().map(|part| {
-                        part.chars()
-                            .take(fraction.unwrap_or(usize::MAX))
-                            .collect::<String>()
-                    });
+                    let frac_part =
+                        parts.next().map(|part| part.chars().take(fraction.unwrap_or(usize::MAX)).collect::<String>());
 
                     // Reverse the integer part for easier grouping
                     let mut chars: Vec<char> = int_part.chars().rev().collect();
 
                     // Removing the sign from formatting to avoid cases such as: -,123
-                    let maybe_signed = if let Some(pos) = chars.iter().position(is_sign) {
-                        Some(chars.remove(pos))
-                    } else {
-                        None
-                    };
+                    let maybe_signed =
+                        if let Some(pos) = chars.iter().position(is_sign) { Some(chars.remove(pos)) } else { None };
 
                     let mut result = String::new();
                     for (i, ch) in chars.iter().enumerate() {
@@ -324,20 +306,13 @@ impl MaskPattern {
                     let int_with_sep: String = result.chars().rev().collect();
 
                     let final_str = if let Some(frac) = frac_part {
-                        if fraction == &Some(0) {
-                            int_with_sep
-                        } else {
-                            format!("{}.{}", int_with_sep, frac)
-                        }
+                        if fraction == &Some(0) { int_with_sep } else { format!("{}.{}", int_with_sep, frac) }
                     } else {
                         int_with_sep
                     };
 
-                    let final_str = if let Some(sign) = maybe_signed {
-                        format!("{}{}", sign, final_str)
-                    } else {
-                        final_str
-                    };
+                    let final_str =
+                        if let Some(sign) = maybe_signed { format!("{}{}", sign, final_str) } else { final_str };
 
                     return final_str.into();
                 }
@@ -447,11 +422,7 @@ pub(super) fn normalize_number_input(text: &str) -> Cow<'_, str> {
         return Cow::Borrowed(text);
     }
 
-    Cow::Owned(
-        text.chars()
-            .map(|ch| normalize_char(ch).unwrap_or(ch))
-            .collect(),
-    )
+    Cow::Owned(text.chars().map(|ch| normalize_char(ch).unwrap_or(ch)).collect())
 }
 
 #[cfg(test)]
@@ -619,10 +590,7 @@ mod tests {
 
     #[test]
     fn test_number_with_fraction_digits() {
-        let mask = MaskPattern::Number {
-            separator: Some(','),
-            fraction: Some(4),
-        };
+        let mask = MaskPattern::Number { separator: Some(','), fraction: Some(4) };
 
         assert_eq!(mask.mask("1234567"), "1,234,567");
         assert_eq!(mask.unmask("1,234,567"), "1234567");
@@ -632,27 +600,18 @@ mod tests {
         assert_eq!(mask.mask("1234567.891"), "1,234,567.891");
         assert_eq!(mask.mask("1234567.891234"), "1,234,567.8912");
 
-        let mask = MaskPattern::Number {
-            separator: Some(','),
-            fraction: None,
-        };
+        let mask = MaskPattern::Number { separator: Some(','), fraction: None };
 
         assert_eq!(mask.mask("1234567.1234567"), "1,234,567.1234567");
 
-        let mask = MaskPattern::Number {
-            separator: Some(','),
-            fraction: Some(0),
-        };
+        let mask = MaskPattern::Number { separator: Some(','), fraction: Some(0) };
 
         assert_eq!(mask.mask("1234567.1234567"), "1,234,567");
     }
 
     #[test]
     fn test_signed_number_numbers() {
-        let mask = MaskPattern::Number {
-            separator: Some(','),
-            fraction: Some(2),
-        };
+        let mask = MaskPattern::Number { separator: Some(','), fraction: Some(2) };
 
         assert_eq!(mask.is_valid("-"), true);
         assert_eq!(mask.is_valid("-1234567"), true);
@@ -717,10 +676,7 @@ mod tests {
         use super::normalize_number_input;
 
         // Fast path: no allocation when nothing to normalize
-        assert!(matches!(
-            normalize_number_input("-1,234.5"),
-            Cow::Borrowed(_)
-        ));
+        assert!(matches!(normalize_number_input("-1,234.5"), Cow::Borrowed(_)));
 
         // Full-width digits
         assert_eq!(normalize_number_input("0123456789"), "0123456789");

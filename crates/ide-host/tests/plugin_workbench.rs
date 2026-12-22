@@ -46,6 +46,7 @@ async fn window_editor_reports_use_document_language_dirty_state_and_focus() {
         Some(ide_host::mcp::FocusedEditor {
             path: path.clone().into(),
             selection: Range::default(),
+            agent_fallback: false,
             selected_text: String::new(),
         }),
         true,
@@ -172,6 +173,49 @@ async fn problems_come_from_the_host_snapshot_whatever_window_published_them() {
     let files = workspace.problems("main", None).unwrap();
     assert_eq!(files.len(), 1);
     assert_eq!(files[0].source, "build");
+    let files = workspace.problems("main", Some(&path)).unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].source, "build");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn path_filtered_problems_match_the_full_snapshot() {
+    let f = Harness::new();
+    let paths: Vec<PathBuf> = ["a.txt", "b.txt", "c.txt"].iter().map(|name| f.root.join(name)).collect();
+    for path in &paths {
+        std::fs::write(path, "text").unwrap();
+    }
+    let diagnostic = |message: &str| Diagnostic {
+        range: Range::default(),
+        severity: Severity::Warning,
+        message: message.into(),
+        source: None,
+        code: None,
+        unnecessary: false,
+        deprecated: false,
+        server: None,
+    };
+    for path in &paths {
+        for source in ["rust-analyzer", "build"] {
+            f.host.project("main").unwrap().sink.emit(ide_core::IdeEvent::Diagnostics {
+                path: path.clone().into(),
+                source: source.into(),
+                items: vec![diagnostic(source), diagnostic("second")],
+            });
+        }
+    }
+    let workspace = f.workspace();
+    let fields = |files: Vec<ide_plugin::FileProblems>| {
+        files.into_iter().map(|f| (f.path, f.source, f.diagnostics)).collect::<Vec<_>>()
+    };
+    let all = fields(workspace.problems("main", None).unwrap());
+    assert_eq!(all.len(), 6);
+    for path in &paths {
+        let ipc = ide_core::ipc_path::to_ipc(path);
+        let expected: Vec<_> = all.iter().filter(|(file, ..)| *file == ipc).cloned().collect();
+        assert_eq!(fields(workspace.problems("main", Some(path)).unwrap()), expected);
+    }
+    assert!(workspace.problems("main", Some(&f.root.join("missing.txt"))).unwrap().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -239,7 +283,6 @@ async fn plugin_debug_uses_the_source_language_and_revalidates_its_owned_program
 async fn plugin_run_targets_register_prompt_route_revalidate_and_withdraw() {
     use ide_host::plugins::{Consent, PluginEvent, PluginHost, run_targets};
     use ide_plugin::{Invocation, Limits};
-    use std::os::unix::fs::PermissionsExt;
     let f = Harness::new();
     f.host.set_project_trust(&f.root, true, false).await.unwrap();
     let plugins = Arc::new(
@@ -255,8 +298,10 @@ async fn plugin_run_targets_register_prompt_route_revalidate_and_withdraw() {
     let package = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../ide-plugin/tests/fixtures/execution");
     plugins.install_from_dir(&package, &Consent::all()).unwrap();
     let tool = f.root.with_file_name("wrapper");
-    std::fs::write(&tool, "#!/bin/sh\nprintf 'cwd=%s\\n' \"$PWD\"\nprintf '<%s>\\n' \"$@\"\n").unwrap();
-    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::write_executable_script(
+        &tool,
+        "#!/bin/sh\nprintf 'cwd=%s\\n' \"$PWD\"\nprintf '<%s>\\n' \"$@\"\n",
+    );
     let invocation =
         || Invocation { client: Some("main".into()), workspace_root: Some(f.root.clone()), ..Default::default() };
     assert!(plugins.run_command("execution", "target", None, invocation()).is_err());
@@ -508,7 +553,6 @@ async fn plugin_run_output_mode_precedence_and_disallowed_combinations() {
 async fn plugin_run_output_mode_executes_pty_and_pipes_with_input_exit_and_stop() {
     use ide_host::plugins::{Consent, PluginEvent, PluginHost, WindowRequest};
     use ide_plugin::{Invocation, Limits};
-    use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
 
     let f = Harness::new();
@@ -516,7 +560,7 @@ async fn plugin_run_output_mode_executes_pty_and_pipes_with_input_exit_and_stop(
     std::fs::write(f.root.join("execution-output.marker"), "").unwrap();
 
     let tool = f.root.with_file_name("exec-output-tool");
-    std::fs::write(
+    ide_core::script::write_executable_script(
         &tool,
         "#!/bin/sh\n\
          if [ \"$1\" = \"wait\" ]; then\n\
@@ -533,9 +577,7 @@ async fn plugin_run_output_mode_executes_pty_and_pipes_with_input_exit_and_stop(
          printf 'out-line\\n'\n\
          printf 'err-line\\n' >&2\n\
          exit 0\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
     let captured = events.clone();
@@ -730,7 +772,6 @@ async fn plugin_run_output_mode_executes_pty_and_pipes_with_input_exit_and_stop(
 async fn run_target_api15_overrides_and_frozen_api14_registration() {
     use ide_host::plugins::{Consent, PluginHost};
     use ide_plugin::{Invocation, Limits, PluginEngine};
-    use std::os::unix::fs::PermissionsExt;
     let f = Harness::new();
     f.host.set_project_trust(&f.root, true, false).await.unwrap();
     let plugins = Arc::new(
@@ -743,8 +784,7 @@ async fn run_target_api15_overrides_and_frozen_api14_registration() {
     let legacy = engine.compile(&fixtures.join("run-target-api14/dist/plugin.wasm")).unwrap();
     assert_eq!(engine.check_component(&legacy).unwrap().unwrap().to_string(), "1.4.0");
     let tool = f.root.with_file_name("wrapper");
-    std::fs::write(&tool, "#!/bin/sh\nexit 0\n").unwrap();
-    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::write_executable_script(&tool, "#!/bin/sh\nexit 0\n");
     let invocation =
         || Invocation { client: Some("main".into()), workspace_root: Some(f.root.clone()), ..Default::default() };
     let config: ide_run::RunConfig = serde_json::from_value(serde_json::json!({
@@ -816,7 +856,6 @@ async fn run_target_api15_overrides_and_frozen_api14_registration() {
 async fn run_target_validation_gates_launches_and_preserves_selection() {
     use ide_host::plugins::{Consent, PluginHost};
     use ide_plugin::{Invocation, Limits, RunTargetOperation};
-    use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
     let f = Harness::new();
     f.host.set_project_trust(&f.root, true, false).await.unwrap();
@@ -839,8 +878,7 @@ async fn run_target_validation_gates_launches_and_preserves_selection() {
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../ide-plugin/tests/fixtures/execution");
     plugins.install_from_dir(&fixture, &Consent::all()).unwrap();
     let tool = f.root.with_file_name("wrapper");
-    std::fs::write(&tool, "#!/bin/sh\ntouch spawned\n").unwrap();
-    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::write_executable_script(&tool, "#!/bin/sh\ntouch spawned\n");
     plugins.choose_program("execution", "process:execution-tool", Some(&f.root), Some(&tool)).unwrap();
     let invocation =
         || Invocation { client: Some("main".into()), workspace_root: Some(f.root.clone()), ..Default::default() };
@@ -1170,6 +1208,81 @@ debugAdapter = "debugpy"
         plugins.prepare_debug_run("main", ungranted).unwrap_err().kind,
         ide_core::error::ErrorKind::PermissionDenied
     );
+
+    plugins.shutdown();
+}
+
+/// Regression for #10986: a plugin's `run.start` / `run.start-with-options` and host-side
+/// `run_configuration` must resolve dynamic `[[contributes.runConfigurations]]` exports even
+/// before the frontend lists run configurations (including right after plugin reload/restart).
+#[tokio::test(flavor = "multi_thread")]
+async fn start_run_resolves_dynamic_configuration_without_prior_listing() {
+    use ide_host::plugins::{Consent, PluginEvent, PluginHost, WindowRequest};
+    use ide_plugin::{Invocation, Limits};
+
+    let f = Harness::new();
+    f.host.set_project_trust(&f.root, true, false).await.unwrap();
+    std::fs::write(f.root.join("execution-output.marker"), "").unwrap();
+
+    let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let recorded = events.clone();
+    let plugins = Arc::new(
+        PluginHost::new(
+            f._tmp.path().join("plugins"),
+            Arc::new(move |client: Option<&str>, event: PluginEvent| {
+                recorded.lock().push((client.map(str::to_owned), event));
+            }),
+            Limits::default(),
+        )
+        .unwrap(),
+    );
+    plugins.set_workspace(Some(Arc::new(f.workspace())));
+    f.host.set_plugin_host(&plugins);
+
+    let package = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../ide-plugin/tests/fixtures/execution-output");
+    plugins.install_from_dir(&package, &Consent::all()).unwrap();
+    let tool = f.root.with_file_name("execution-tool");
+    std::fs::write(&tool, "").unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&tool, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    plugins.choose_program("test.execution-output", "process:execution-tool", Some(&f.root), Some(&tool)).unwrap();
+
+    let invoke = |cmd: &str, arg: &str| {
+        events.lock().clear();
+        let inv =
+            Invocation { client: Some("main".into()), workspace_root: Some(f.root.clone()), ..Default::default() };
+        let res = plugins.run_command("test.execution-output", cmd, Some(arg), inv);
+        let req = events.lock().iter().find_map(|(client, event)| match event {
+            PluginEvent::WindowRequest { request: WindowRequest::Run { config, .. }, .. } => {
+                assert_eq!(client.as_deref(), Some("main"));
+                Some(config.as_ref().clone())
+            }
+            _ => None,
+        });
+        (res, req)
+    };
+
+    // 1. Fresh install, no prior `ops::run::configs` / `refresh_run_configurations` call.
+    let (res, req) = invoke("start-legacy", "pty-default");
+    assert!(res.is_ok(), "run.start failed before listing: {res:?}");
+    assert_eq!(req.unwrap().id, "plugin:test.execution-output:pty-default");
+
+    // 2. After reload (which clears cached run configurations), `start_run_with_options` still works.
+    plugins.reload("test.execution-output").unwrap();
+    let (res, req) = invoke("start", "pipes-default|default|run");
+    assert!(res.is_ok(), "run.start-with-options failed after reload: {res:?}");
+    assert_eq!(req.unwrap().id, "plugin:test.execution-output:pipes-default");
+
+    // 3. Direct host-side `run_configuration` after reload also refreshes on a cache miss.
+    plugins.reload("test.execution-output").unwrap();
+    let direct = f.workspace().run_configuration("main", "test.execution-output", "pty-default");
+    assert!(direct.is_ok(), "HostWorkspace::run_configuration failed after reload: {direct:?}");
+    assert_eq!(direct.unwrap().id, "plugin:test.execution-output:pty-default");
+
+    // 4. Unknown configuration id still returns NotFound without hanging.
+    let (res, req) = invoke("start-legacy", "no-such-config");
+    assert!(res.unwrap_err().message.contains("no owned run configuration with this id"));
+    assert!(req.is_none());
 
     plugins.shutdown();
 }

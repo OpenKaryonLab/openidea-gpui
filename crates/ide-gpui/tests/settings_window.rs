@@ -268,3 +268,78 @@ fn language_and_region_changes_display_and_only_the_global_profile(cx: &mut Test
         }
     }
 }
+
+#[cfg(unix)]
+#[gpui_kit::test]
+fn the_php_page_shows_the_interpreter_and_writes_the_formatter(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut rig = common::rig_with(cx, &[("a.txt", b"a\n"), ("index.php", b"<?php\n")]);
+    rig.trust();
+    let php = rig.dir.path().join("php");
+    let probe = "#!/bin/sh\nprintf '8.3.7\\n3.4.1\\n'\n";
+    std::fs::write(&php, probe).unwrap();
+    std::fs::set_permissions(&php, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let view = open_with_keys(&mut rig);
+    view.update_in(&mut rig.cx, |v, window, cx| v.search("Laravel Pint", window, cx));
+    rig.cx.run_until_parked();
+    assert_eq!(view.read_with(&rig.cx, |v, cx| v.selected(cx)).as_deref(), Some("languages.php"));
+    // The section is below the visible part of the page: the search shows it alone.
+    view.update_in(&mut rig.cx, |v, window, cx| v.search("CLI Interpreter", window, cx));
+    rig.cx.run_until_parked();
+    let draft = draft(&rig, &view);
+    for key in ["languageLevel", "formatter", "includePaths", "stubs", "composerJson", "phpstanConfig", "pintConfig"] {
+        let key = format!("languages.php.{key}");
+        let value = rig.cx.update(|_, cx| draft.read(cx).get(&key, PageScope::Global));
+        assert!(!value.is_null(), "{key} has a default");
+    }
+    rig.cx.update(|_, cx| {
+        draft.update(cx, |d, cx| {
+            d.set("languages.php.interpreter", json!(php.to_string_lossy()), PageScope::Global, cx);
+            d.set("languages.php.formatter", json!("pint"), PageScope::Global, cx);
+        })
+    });
+    rig.until("the interpreter's version", |cx| {
+        cx.update(|window, _| window.refresh());
+        cx.update(|_, cx| ide_gpui::settings::pages::php::version_for_test(cx))
+            == Some(Ok(("8.3.7".into(), Some("3.4.1".into()))))
+    });
+    assert!(rig.cx.debug_bounds("php-version").is_some());
+    rig.cx.update(|window, cx| Draft::apply(&draft, window, cx).detach());
+    let config = rig.dir.path().join("config/settings.toml");
+    rig.until("the written formatter", |_| {
+        std::fs::read_to_string(&config).is_ok_and(|t| t.contains("formatter = \"pint\""))
+    });
+}
+
+/// Pinning keeps the rest of `global.json` and shows at once that the version it names is missing.
+#[gpui_kit::test]
+fn the_dotnet_page_shows_the_sdk_and_pins_a_version(cx: &mut TestAppContext) {
+    let installed = std::process::Command::new("dotnet").arg("--version").output();
+    let Some(installed) = installed.ok().filter(|o| o.status.success()) else {
+        return common::skipped("dotnet is not installed");
+    };
+    let installed = String::from_utf8_lossy(&installed.stdout).trim().to_owned();
+    let json = b"{\n  // team policy\n  \"sdk\": { \"rollForward\": \"latestMajor\", \"version\": \"1.0.0\" }\n}\n";
+    let mut rig = common::rig_with(cx, &[("a.txt", b"a\n"), ("global.json", json)]);
+    rig.trust();
+    let view = open_with_keys(&mut rig);
+    view.update_in(&mut rig.cx, |v, window, cx| v.search("Installed SDKs", window, cx));
+    rig.cx.run_until_parked();
+    assert_eq!(view.read_with(&rig.cx, |v, cx| v.selected(cx)).as_deref(), Some("languages.dotnet"));
+    use ide_gpui::settings::pages::dotnet;
+    let shown = |cx: &mut gpui_kit::VisualTestContext| {
+        cx.update(|window, _| window.refresh());
+        cx.update(|_, cx| dotnet::shown_for_test(cx))
+    };
+    rig.until("the SDK", |cx| shown(cx).is_some());
+    let (sdk, problems) = shown(&mut rig.cx).unwrap();
+    assert!(sdk.is_some());
+    assert!(problems[0].contains("1.0.0"), "{problems:?}");
+
+    let draft = draft(&rig, &view);
+    rig.cx.update(|_, cx| dotnet::pin_for_test(&draft, &installed, cx));
+    rig.until("the pinned SDK", |cx| shown(cx) == Some((Some(installed.clone()), Vec::new())));
+    let text = std::fs::read_to_string(rig.project().join("global.json")).unwrap();
+    assert!(text.contains("// team policy") && text.contains("latestMajor") && text.contains(&installed), "{text}");
+}

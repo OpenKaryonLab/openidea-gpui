@@ -30,6 +30,8 @@ const TINT: f32 = 0.09;
 pub enum Place {
     EditorTabs,
     ProjectView,
+    /// The Go to choosers: coloured whenever File Colors are on.
+    Popups,
 }
 
 /// The colour a stored value names: a palette name or `#rrggbb`.
@@ -56,7 +58,8 @@ impl Resolver {
         Self { settings: settings.file_colors.clone(), scopes, root, roots }
     }
 
-    fn in_scope(&self, scope: &str, path: &Path) -> bool {
+    /// Whether `path` is in the scope named `scope`: a built-in one or one of the settings.
+    pub(crate) fn in_scope(&self, scope: &str, path: &Path) -> bool {
         let rel = self
             .root
             .as_deref()
@@ -89,6 +92,7 @@ impl Resolver {
         let shown = match place {
             Place::EditorTabs => s.editor_tabs,
             Place::ProjectView => s.project_view,
+            Place::Popups => true,
         };
         if !s.enabled || !shown {
             return None;
@@ -118,8 +122,8 @@ pub fn resolver(backend: &Backend, cx: &mut App) -> Rc<Resolver> {
     }
     let settings = backend.effective();
     let project = backend.host.project(&backend.window).ok();
-    let resolver =
-        Rc::new(Resolver::new(&settings, project.as_ref().map(|p| p.root.clone()), project.map(|p| p.roots())));
+    let root = backend.host.project_root(&backend.window).ok();
+    let resolver = Rc::new(Resolver::new(&settings, root, project.map(|p| p.roots())));
     cx.default_global::<Cache>().0.insert(backend.window.clone(), resolver.clone());
     resolver
 }
@@ -189,6 +193,12 @@ mod tests {
         let r = Resolver::new(&s, Some("/p".into()), None);
         assert_eq!(r.color_name(Path::new("/p/gen/a.rs"), Place::EditorTabs), None, "not in tabs");
         assert!(r.color_name(Path::new("/p/gen/a.rs"), Place::ProjectView).is_some());
+        s.file_colors.project_view = false;
+        let r = Resolver::new(&s, Some("/p".into()), None);
+        assert!(r.color_name(Path::new("/p/gen/a.rs"), Place::Popups).is_some());
+        s.file_colors.enabled = false;
+        let r = Resolver::new(&s, Some("/p".into()), None);
+        assert_eq!(r.color_name(Path::new("/p/gen/a.rs"), Place::Popups), None);
         assert_eq!(css("Gray"), Some(gpui_kit::rgb(0x8c8c8c).into()));
     }
 

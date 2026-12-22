@@ -119,7 +119,7 @@ fn query_command_cancellable(
         .spawn()
         .inspect_err(|error| {
             if cancel.is_some() {
-                tracing::warn!(?cmd, %error, "cannot query external libraries");
+                tracing::warn!(program = ?cmd.get_program(), %error, "cannot query external libraries");
             }
         })
         .ok()?;
@@ -166,7 +166,7 @@ fn query_command_cancellable(
                 let _ = child.kill();
                 let _ = child.wait();
                 if cancel.is_some() {
-                    tracing::warn!(?cmd, "external libraries query timed out or could not be polled");
+                    tracing::warn!(program = ?cmd.get_program(), "external libraries query timed out or could not be polled");
                 }
                 return None;
             }
@@ -198,7 +198,7 @@ fn query_command_cancellable(
     }
     if !status.success() {
         if cancel.is_some() {
-            tracing::warn!(?cmd, %status, stderr = %decode_tool_output(&err), "external libraries query failed");
+            tracing::warn!(program = ?cmd.get_program(), %status, "external libraries query failed");
         }
         return None;
     }

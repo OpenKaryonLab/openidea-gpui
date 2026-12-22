@@ -2,6 +2,7 @@
 //! (IDEA keeps them in `.idea/httpRequests`), newest first, capped.
 
 use crate::exec::{HttpResponse, PreparedRequest};
+use crate::script::{HttpPreScriptResult, HttpScriptResult};
 use ide_core::{IdeError, IdeResult, IpcPath};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -33,13 +34,17 @@ pub struct HistoryEntry {
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct HttpExchange {
-    /// Handler output is session-only. Some(empty) also protects exchanges using globals.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[specta(optional)]
-    pub handler: Option<Vec<String>>,
     pub entry: HistoryEntry,
     pub request: PreparedRequest,
     pub response: Option<HttpResponse>,
+    /// Response-handler script outcome; absent when the request had no handlers
+    /// or when reading history written before scripts existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<HttpScriptResult>,
+    /// Pre-request script logs. Absent when the request had no pre-request script,
+    /// or when reading history written before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_script: Option<HttpPreScriptResult>,
 }
 
 /// What a redacted value reads.
@@ -159,18 +164,18 @@ impl History {
         serde_json::from_str(&text).map_err(|e| IdeError::internal(format!("corrupt history entry: {e}")))
     }
 
-    /// Saves `exchange`, dropping the oldest entries beyond [`MAX_ENTRIES`].
-    /// Records `exchange` with its credentials [redacted](redacted): the history is a plain file.
+    /// Saves `exchange` with its credentials [redacted], dropping the oldest entries beyond [`MAX_ENTRIES`]:
+    /// the history is a plain file. An exchange that ran a script is not kept, since a script can put secrets
+    /// anywhere, including arbitrary response text.
     pub fn add(&self, exchange: &HttpExchange) -> IdeResult<()> {
-        // Handlers and globals can put secrets anywhere, including arbitrary response text.
-        if exchange.handler.is_some() {
+        if exchange.script.is_some() || exchange.pre_script.is_some() {
             return Ok(());
         }
         let _g = self.lock.lock();
-        std::fs::create_dir_all(&self.dir)?;
+        create_private_dir(&self.dir)?;
         let exchange = &redacted(exchange);
         let json = serde_json::to_string(exchange).map_err(|e| IdeError::internal(e.to_string()))?;
-        std::fs::write(self.file(&exchange.entry.id)?, json)?;
+        write_private(&self.file(&exchange.entry.id)?, json.as_bytes())?;
         let mut index = self.read_index();
         index.insert(0, exchange.entry.clone());
         for old in index.drain(MAX_ENTRIES.min(index.len())..) {
@@ -183,7 +188,7 @@ impl History {
 
     fn write_index(&self, index: &[HistoryEntry]) -> IdeResult<()> {
         let json = serde_json::to_string_pretty(index).map_err(|e| IdeError::internal(e.to_string()))?;
-        std::fs::write(self.dir.join(INDEX), json)?;
+        write_private(&self.dir.join(INDEX), json.as_bytes())?;
         Ok(())
     }
 
@@ -200,6 +205,21 @@ impl History {
         Ok(())
     }
 }
+
+/// History holds resolved `Authorization` headers and bodies: keep it owner-only.
+fn create_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)
+    }
+}
+
+use ide_core::private_temp::write_private;
 
 #[cfg(test)]
 mod tests {
@@ -233,7 +253,6 @@ mod tests {
 
     fn exchange(id: &str) -> HttpExchange {
         HttpExchange {
-            handler: None,
             entry: HistoryEntry {
                 id: id.into(),
                 time_ms: 1.0,
@@ -253,7 +272,22 @@ mod tests {
                 body: None,
             },
             response: None,
+            script: None,
+            pre_script: None,
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn history_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("h");
+        History::new(dir.clone()).add(&exchange("a")).unwrap();
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&dir.join("a.json")), 0o600);
+        assert_eq!(mode(&dir.join(INDEX)), 0o600);
     }
 
     #[test]
@@ -270,6 +304,24 @@ mod tests {
         assert_eq!(h.get("e5").unwrap().entry.id, "e5");
         assert!(h.get("../x").is_err());
         h.clear().unwrap();
+        assert!(h.list().is_empty());
+    }
+
+    #[test]
+    fn history_without_pre_script_reads_as_none() {
+        let json = r#"{"entry":{"id":"e1","timeMs":1.0,"name":null,"method":"GET","url":"http://x","status":200,"totalMs":3.0,"file":null,"error":null},"request":{"name":null,"method":"GET","url":"http://x","headers":[],"body":null},"response":null,"script":null}"#;
+        let exchange: HttpExchange = serde_json::from_str(json).unwrap();
+        assert!(exchange.pre_script.is_none());
+        assert!(!serde_json::to_string(&exchange).unwrap().contains("preScript"));
+    }
+
+    #[test]
+    fn an_exchange_that_ran_a_script_is_not_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let h = History::new(tmp.path().join("h"));
+        let mut e = exchange("p1");
+        e.pre_script = Some(HttpPreScriptResult { logs: vec!["signed".into()] });
+        h.add(&e).unwrap();
         assert!(h.list().is_empty());
     }
 }

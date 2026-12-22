@@ -125,7 +125,8 @@ async fn database_calls_enforce_grants_trust_ownership_and_uninstall_lifetime() 
 }
 #[tokio::test(flavor = "multi_thread")]
 async fn database_connect_asks_only_the_invoking_window_and_uses_normal_connection_flow() {
-    let f = Harness::new();
+    let budget = Duration::from_secs(2);
+    let f = Harness::with_timeout(budget);
     f.host.set_project_trust(&f.root, true, false).await.unwrap();
     f.run("upsert", Some(&f.source())).unwrap();
     let (plugins, invocation) = (f.plugins.clone(), f.invocation());
@@ -148,7 +149,7 @@ async fn database_connect_asks_only_the_invoking_window_and_uses_normal_connecti
     .unwrap();
     assert_eq!(window, "main");
     assert!(!f.plugins.answer_command("second", &request, ide_host::plugins::CommandAnswer::Value(None)));
-    tokio::time::sleep(Duration::from_millis(350)).await; // Password entry can outlive the 250 ms command budget.
+    tokio::time::sleep(budget + Duration::from_millis(100)).await; // Password entry can outlive the command budget.
     ops::db::db_connect(&f.host, "main", source.to_string()).await.unwrap();
     f.plugins.answer_command("main", &request, ide_host::plugins::CommandAnswer::Value(None));
     run.await.unwrap().unwrap();
@@ -334,6 +335,7 @@ async fn official_api_examples_install_and_render_real_component_contributions()
         assert!(eventually(|| {
             f.plugins
                 .language_gutter_actions(&doc, Some(&f.root))
+                .0
                 .iter()
                 .any(|(owner, action)| owner == "openidea.test-runner" && action.argument.as_deref() == Some("adds"))
         }));

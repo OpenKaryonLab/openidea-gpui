@@ -119,14 +119,16 @@ def handle(req):
         reply(req, {"capabilities": {
             "textDocumentSync": {"openClose": True, "change": 1, "save": True} if os.environ.get("FAKE_LS_SAVE") else 1,
             "inlayHintProvider": True,
+            "colorProvider": True,
             "codeLensProvider": {"resolveProvider": True},
             "completionProvider": {"resolveProvider": True, "triggerCharacters": ["."]},
-            "semanticTokensProvider": {"legend": {"tokenTypes": os.environ.get("FAKE_LS_LEGEND", "keyword").split(","), "tokenModifiers": []}, "full": True},
+            "semanticTokensProvider": {"legend": {"tokenTypes": os.environ.get("FAKE_LS_LEGEND", "keyword").split(","), "tokenModifiers": []}, "full": True, "range": True},
             "hoverProvider": True,
             "signatureHelpProvider": {"triggerCharacters": ["(", ","]},
             "definitionProvider": True,
             "referencesProvider": True,
             "documentSymbolProvider": True,
+            "implementationProvider": True,
             "typeHierarchyProvider": True,
             "callHierarchyProvider": True,
             "documentHighlightProvider": True,
@@ -139,8 +141,13 @@ def handle(req):
             "workspace": {"fileOperations": {"willRename": {"filters": [
                 {"scheme": "file", "pattern": {"glob": "**/rename-retry.fk", "matches": "file"}}
             ]}}},
-            "executeCommandProvider": {"commands": ["fake.apply"] + (["typescript.tsserverRequest"] if os.environ.get("FAKE_LS_TSSERVER") else [])},
+            # gopls' protocol for commands that ask before they run; the host uses it for a server named gopls.
+            "experimental": {"interactiveResolveProvider": {"kinds": ["command"]}},
+            "executeCommandProvider": {"commands": ["fake.apply", "fake.form"] + (["typescript.tsserverRequest"] if os.environ.get("FAKE_LS_TSSERVER") else [])},
         }})
+    elif method == "textDocument/documentColor":
+        reply(req, [{"range": r, "color": {"red": 1, "green": 0, "blue": 0, "alpha": 1}}
+                    for r in occurrences(params["textDocument"]["uri"], "tw_red")])
     elif method == "workspace/willRenameFiles":
         if not log or not os.path.isfile(log.name + ".ready"):
             send({"jsonrpc": "2.0", "id": req["id"], "error": {"code": -32603, "message": "Index unavailable"}})
@@ -167,11 +174,14 @@ def handle(req):
         publish(uri)
     elif method == "textDocument/inlayHint":
         reply(req, inlay(params["textDocument"]["uri"]))
-    elif method == "textDocument/semanticTokens/full":
+    elif method == "textDocument/semanticTokens/full" and "// too large" in "\n".join(lines_of(params["textDocument"]["uri"])[:1]):
+        send({"jsonrpc": "2.0", "id": req["id"], "error": {"code": 0, "message": "range too large"}})
+    elif method in ("textDocument/semanticTokens/full", "textDocument/semanticTokens/range"):
+        lines = params["range"] if "range" in params else None
         data, prev = [], 0
         for n, line in enumerate(lines_of(params["textDocument"]["uri"])):
             m = re.search(r"\blet\b", line)
-            if m:
+            if m and (not lines or lines["start"]["line"] <= n <= lines["end"]["line"]):
                 data += [n - prev, m.start(), 3, 0, 0]
                 prev = n
         reply(req, {"data": data})
@@ -229,6 +239,9 @@ def handle(req):
             reply(req, [{"title": "Import `lib::%s`" % name, "kind": "quickfix", "diagnostics": bad[:1],
                          "edit": {"changes": {uri: [{"range": at0, "newText": "use lib::%s;\n" % name}]}}}])
             return
+        if uri.endswith("/refused.fk"):
+            reply(req, [{"title": "Refused fix", "kind": "quickfix", "command": {"title": "Refused", "command": "fake.none"}}])
+            return
         at = {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}
         if "source.organizeImports" in params.get("context", {}).get("only", []):
             reply(req, [{"title": "Organize imports", "kind": "source.organizeImports",
@@ -242,7 +255,10 @@ def handle(req):
         reply(req, [{"title": "Prefix with underscore", "kind": "quickfix", "isPreferred": True,
                      "edit": {"changes": {uri: [{"range": at, "newText": "_"}]}}},
                     {"title": "Generate getters", "kind": "source.generate.accessors",
-                     "edit": {"changes": {uri: [{"range": at, "newText": "get()\n"}]}}}])
+                     "edit": {"changes": {uri: [{"range": at, "newText": "get()\n"}]}}}]
+              + ([{"title": "Ask first", "kind": "refactor.rewrite",
+                   "command": {"title": "Ask first", "command": "fake.form", "arguments": [uri]}}]
+                 if lines_of(uri)[0].startswith("ask ") else []))
     elif method == "textDocument/codeLens":
         reply(req, lenses(params["textDocument"]["uri"]))
     elif method == "codeLens/resolve":
@@ -307,7 +323,13 @@ def handle(req):
     elif method in ("textDocument/definition", "textDocument/references"):
         uri = params["textDocument"]["uri"]
         loc = {"uri": uri, "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}}
-        if method.endswith("definition") and "extern" in lines_of(uri)[params["position"]["line"]]:
+        told = re.search(r"//def (\d+):(\d+)", lines_of(uri)[params["position"]["line"]])
+        if method.endswith("definition") and told:
+            at = {"line": int(told.group(1)), "character": int(told.group(2))}
+            reply(req, [{"uri": uri, "range": {"start": at, "end": at}}])
+        elif method.endswith("definition") and "//nodef" in lines_of(uri)[params["position"]["line"]]:
+            reply(req, [])
+        elif method.endswith("definition") and "extern" in lines_of(uri)[params["position"]["line"]]:
             root = os.path.dirname(uri[len("file://"):])
             reply(req, [{"uri": "jar:file://" + root + "/lib.jar!/Lib.java", "range": loc["range"]}])
         elif method.endswith("definition"):
@@ -320,6 +342,9 @@ def handle(req):
         else:
             decl = {"uri": uri, "range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 1}}}
             reply(req, [loc, loc] + ([decl] if params.get("context", {}).get("includeDeclaration") else []))
+    elif method == "$/getComponentReferences":
+        place = {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}
+        reply(req, [{"uri": params[0].replace("Button.svelte", "App.svelte"), "range": place}])
     elif method == "textDocument/signatureHelp":
         reply(req, {"signatures": [{"label": "run(a, b)", "parameters": [{"label": "a"}, {"label": "b"}]}], "activeSignature": 0, "activeParameter": 0})
     elif method == "textDocument/prepareTypeHierarchy":
@@ -329,6 +354,25 @@ def handle(req):
         reply(req, [{"name": name, "kind": 5, "uri": uri, "data": uri,
                      "range": {"start": {"line": n, "character": 0}, "end": {"line": n, "character": 1}},
                      "selectionRange": {"start": {"line": n, "character": 6}, "end": {"line": n, "character": 7}}}])
+    elif method == "command/resolve":
+        given = {a["id"]: a["value"] for a in params.get("formAnswers") or []}
+        fields = [
+            {"id": "style", "description": "Naming", "required": True,
+             "type": {"kind": "enum", "entries": [{"value": "snake", "description": "snake_case"}, {"value": "camel", "description": "camelCase"}]}},
+            {"id": "interface", "description": "Interface", "required": True, "type": {"kind": "lazyEnum", "source": "workspaceSymbol", "config": {"kinds": [11]}}},
+            {"id": "to", "description": "Destination", "required": True, "type": {"kind": "file", "existence": 3, "type": 1, "filters": ["fk"]}},
+            {"id": "name", "description": "New name", "required": True, "type": {"kind": "string"}, "default": "old"},
+        ]
+        if given.get("name") == "taken":
+            fields[3]["error"] = "the name is taken"
+        done = len(given) == len(fields) and given["name"] != "taken"
+        reply(req, {"command": params["command"], "arguments": params.get("arguments"),
+                    "formFields": [] if done else fields, "formAnswers": params.get("formAnswers")})
+    elif method == "interactive/listEnum":
+        names = ["io.Reader", "io.Writer"]
+        reply(req, [{"value": n, "description": "interface " + n} for n in names if params["query"].lower() in n.lower()])
+    elif method == "workspace/executeCommand" and params.get("command") == "fake.form":
+        reply(req, None)
     elif method == "workspace/executeCommand" and params.get("command") == "fake.apply":
         uri, pos = asked["at"]
         at = {"line": pos["line"], "character": pos["character"]}
@@ -368,6 +412,16 @@ def handle(req):
         reply(req, out)
     elif method == "callHierarchy/outgoingCalls":
         reply(req, [])
+    elif method == "textDocument/implementation":
+        # Only of `Shape`, so that the other tests keep their gutters.
+        uri = params["textDocument"]["uri"]
+        ls = lines_of(uri)
+        out = []
+        if re.match(r"class Shape\b", ls[params["position"]["line"]]):
+            for i, l in enumerate(ls):
+                if re.match(r"class \w+ < Shape\b", l):
+                    out.append({"uri": uri, "range": {"start": {"line": i, "character": 6}, "end": {"line": i, "character": 7}}})
+        reply(req, out)
     elif method == "typeHierarchy/subtypes":
         uri = params["item"]["uri"]
         name = params["item"]["name"]

@@ -114,7 +114,7 @@ main methods, or other executable entry points where the IDE shows a Run gutter 
 `runPoints`; use the returned line numbers with `execute_run_configuration` to run from code.
 In OpenIDEA the configurations are the saved ones and those detected from the build files (package.json scripts, \
 Cargo targets, Gradle/Maven tasks, Go, Python, Makefile…); `description` is the configuration type and `commandLine` \
-the whole command. Run points are found in Rust, JavaScript/TypeScript, Python and Go files.",
+the whole command. Run points are found in Rust, JavaScript/TypeScript, Python, Go and PHP (PHPUnit and Pest) files.",
         |call| async move {
             let configs = load_configs(&call).await?;
             if let Some(file) = call.opt_str("filePath")? {
@@ -512,7 +512,8 @@ fn java_main_class(args: &[String]) -> (Option<&str>, Option<bool>) {
             i += 2;
             continue;
         }
-        if !a.starts_with('-') {
+        // `@file` is an argument file of VM options.
+        if !a.starts_with(['-', '@']) {
             return (Some(a), test);
         }
         i += 1;
@@ -606,6 +607,7 @@ pub(crate) async fn resolve_jvm_application(
         test == Some(true),
         false,
         policy,
+        config.kind == "spring-boot" && test == Some(false),
         &cancel,
         None,
     )
@@ -990,6 +992,8 @@ mod tests {
         assert_eq!(java_main_class(&strings(&["-classpath", TEST_CLASSPATH, "T"])), (Some("T"), Some(true)));
         assert_eq!(java_main_class(&strings(&["-cp", "lib/*", "Main"])), (Some("Main"), None));
         assert_eq!(java_main_class(&strings(&["-jar", "app.jar"])), (None, None));
+        let argfile = strings(&["@opts.vmoptions", "-cp", CLASSPATH, "com.example.App"]);
+        assert_eq!(java_main_class(&argfile), (Some("com.example.App"), Some(false)));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Create / rename / delete / copy.
 
-use ide_core::error::ErrorKind;
+use ide_core::error::{ErrorData, ErrorKind};
 use ide_core::{IdeError, IdeResult};
 use std::fs;
 use std::path::Path;
@@ -111,6 +111,19 @@ fn is_same_entry(from: &Path, to: &Path) -> bool {
                 && fs::read_dir(dir).is_ok_and(|mut entries| entries.all(|e| e.is_ok_and(|e| e.file_name() != new))))
 }
 
+/// Whether two paths reach one file or folder: a link and its target do.
+#[cfg(unix)]
+pub(crate) fn reach_same_file(a: &Path, b: &Path) -> IdeResult<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let (a, b) = (fs::metadata(a)?, fs::metadata(b)?);
+    Ok(a.dev() == b.dev() && a.ino() == b.ino())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn reach_same_file(a: &Path, b: &Path) -> IdeResult<bool> {
+    Ok(fs::canonicalize(a)? == fs::canonicalize(b)?)
+}
+
 pub(crate) fn validate_rename(from: &Path, to: &Path) -> IdeResult<()> {
     if !exists(from) {
         return Err(not_found(from));
@@ -153,20 +166,44 @@ pub(crate) fn remove_permanently(path: &Path) -> IdeResult<()> {
     Ok(())
 }
 
+pub(crate) fn has_trash() -> bool {
+    cfg!(not(target_os = "android"))
+}
+
 pub(crate) fn delete(path: &Path, use_trash: bool) -> IdeResult<()> {
+    delete_with(path, use_trash, os_trash)
+}
+
+/// Never falls back to a permanent delete: the caller promised the user a recoverable one.
+pub(crate) fn delete_with(
+    path: &Path,
+    use_trash: bool,
+    trash: impl FnOnce(&Path) -> Result<(), String>,
+) -> IdeResult<()> {
     if !exists(path) {
         return Err(not_found(path));
     }
     if use_trash {
-        match to_trash(path) {
-            Ok(()) => return Ok(()),
-            Err(e) => tracing::warn!("cannot move {} to trash ({e}); deleting permanently", path.display()),
-        }
+        return trash(path).map_err(|reason| {
+            tracing::warn!("cannot move {} to the trash: {reason}", path.display());
+            IdeError { kind: ErrorKind::Unavailable, message: reason, data: Some(ErrorData::TrashUnavailable) }
+        });
     }
     remove_permanently(path)
 }
 
-fn to_trash(path: &Path) -> Result<(), trash::Error> {
+/// Moves `path` to the trash, or fails and leaves it where it is.
+pub(crate) fn move_to_trash(path: &Path) -> IdeResult<()> {
+    delete(path, true)
+}
+
+#[cfg(target_os = "android")]
+fn os_trash(_path: &Path) -> Result<(), String> {
+    Err("this system has no Trash".into())
+}
+
+#[cfg(not(target_os = "android"))]
+fn os_trash(path: &Path) -> Result<(), String> {
     #[allow(unused_mut)]
     let mut ctx = trash::TrashContext::default();
     #[cfg(target_os = "macos")]
@@ -175,19 +212,13 @@ fn to_trash(path: &Path) -> Result<(), trash::Error> {
         // No Finder scripting: no permission prompt, no sound.
         ctx.set_delete_method(DeleteMethod::NsFileManager);
     }
-    ctx.delete(path)
-}
-
-/// Moves `path` to the trash, or fails and leaves it where it is.
-pub(crate) fn move_to_trash(path: &Path) -> IdeResult<()> {
-    trash_with(path, to_trash)
-}
-
-fn trash_with<E: std::fmt::Display>(path: &Path, to_trash: impl FnOnce(&Path) -> Result<(), E>) -> IdeResult<()> {
-    if !exists(path) {
-        return Err(not_found(path));
-    }
-    to_trash(path).map_err(|e| IdeError::unavailable(format!("Cannot move {} to the Trash: {e}", path.display())))
+    ctx.delete(path).map_err(|e| match e {
+        trash::Error::Unknown { description } | trash::Error::Os { description, .. } => description,
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios")))]
+        trash::Error::FileSystem { source, .. } => source.to_string(),
+        trash::Error::TargetedRoot => "a root folder cannot be moved to the Trash".into(),
+        e => e.to_string(),
+    })
 }
 
 pub(crate) fn copy(from: &Path, to: &Path) -> IdeResult<()> {
@@ -252,16 +283,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("DerivedData");
         fs::create_dir_all(data.join("App-abc/Build")).unwrap();
-        let refused = trash_with(&data, |_| Err("no trash on this volume"));
-        assert!(refused.is_err_and(|e| e.message.contains("Trash")));
+        let refused = delete_with(&data, true, |_| Err("no trash on this volume".into())).unwrap_err();
+        assert_eq!(refused.message, "no trash on this volume");
+        assert_eq!(refused.data, Some(ErrorData::TrashUnavailable));
         assert!(data.join("App-abc/Build").is_dir(), "the folder was deleted after all");
         let mut trashed = None;
-        trash_with(&data, |p| {
+        delete_with(&data, true, |p| {
             trashed = Some(p.to_path_buf());
-            Ok::<(), String>(())
+            Ok(())
         })
         .unwrap();
         assert_eq!(trashed.as_deref(), Some(data.as_path()));
-        assert!(trash_with(&dir.path().join("missing"), |_| Ok::<(), String>(())).is_err());
+        assert!(delete_with(&dir.path().join("missing"), true, |_| Ok(())).is_err());
+        delete_with(&data, false, |_| panic!("a permanent delete does not ask the trash")).unwrap();
+        assert!(!data.exists());
     }
 }

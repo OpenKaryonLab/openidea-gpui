@@ -30,8 +30,7 @@ pub use semantic_tokens::*;
 /// the document (e.g. opened a docs window for a virtual/external URI);
 /// return `false` to fall through to the default handling (`external` URIs
 /// open in the browser, anything else jumps within the current document).
-pub type ShowDocumentHandler =
-    Rc<dyn Fn(&lsp_types::ShowDocumentParams, &mut Window, &mut App) -> bool>;
+pub type ShowDocumentHandler = Rc<dyn Fn(&lsp_types::ShowDocumentParams, &mut Window, &mut App) -> bool>;
 
 /// LSP ServerCapabilities
 ///
@@ -136,12 +135,7 @@ impl Lsp {
     }
 
     /// Update the LSP when the text changes.
-    pub(crate) fn update(
-        &mut self,
-        text: &Rope,
-        window: &mut Window,
-        cx: &mut Context<InputBaseState<EditorMode>>,
-    ) {
+    pub(crate) fn update(&mut self, text: &Rope, window: &mut Window, cx: &mut Context<InputBaseState<EditorMode>>) {
         self.update_document_colors(text, window, cx);
         self.update_semantic_tokens(text, window, cx);
     }

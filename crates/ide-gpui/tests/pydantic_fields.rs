@@ -161,7 +161,7 @@ fn a_validator_name_completes_leads_to_its_field_and_a_misspelled_one_is_flagged
     });
     rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
     rig.trust();
-    let root = rig.project().canonicalize().unwrap();
+    let root = dunce::canonicalize(rig.project()).unwrap();
     let (user, models): (PathBuf, PathBuf) = (root.join("user.py"), root.join("models.py"));
     let view = open_focused(&mut rig, &user);
 
