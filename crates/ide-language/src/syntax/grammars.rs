@@ -540,8 +540,8 @@ pub fn editor_grammars() -> impl Iterator<Item = EditorGrammar> {
         if spec.name.starts_with("fsharp") {
             // `(const (_) @constant)` matches before the pattern of the literal inside, wherever it stands.
             highlights = highlights.replace("(const\n  [\n   (_) @constant\n", "(const\n  [\n");
-            // The editor takes the first capture of a node, and `@spell` has no colour.
-            highlights = highlights.replace("@spell @string", "@string");
+            // `@spell` has no colour, and hides the one captured with it.
+            highlights = highlights.replace(" @spell", "");
         }
         Some(EditorGrammar { name: spec.name, language: spec.language.into(), highlights })
     })
