@@ -932,32 +932,33 @@ impl Tree {
                     .child(n.to_string())
             })
         };
-        Some(
-            div()
-                .debug_selector(move || format!("tree-branch-{i}"))
-                .min_w_0()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(4.))
-                .text_size(metrics::fs_small())
-                .text_color(p.fg_muted)
-                .child(div().min_w_0().truncate().child(b.branch.clone()))
-                .children(count("vcs-outgoing", b.outgoing))
-                .children(count("vcs-incoming", b.incoming))
-                .children((b.changed > 0).then(|| {
-                    div()
-                        .id(("tree-branch-changed", i))
-                        .flex_none()
-                        .text_color(p.vcs_modified)
-                        .tooltip(theme::tooltip_raw(crate::locale::message(
-                            "{n} changed files",
-                            "n",
-                            &b.changed.to_string(),
-                        )))
-                        .child("*")
-                })),
-        )
+        let mut label = div()
+            .debug_selector(move || format!("tree-branch-{i}"))
+            .min_w_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.))
+            .text_size(metrics::fs_small())
+            .text_color(p.fg_muted)
+            .child(div().min_w_0().truncate().child(b.branch.clone()))
+            .children(count("vcs-outgoing", b.outgoing))
+            .children(count("vcs-incoming", b.incoming))
+            .children((b.changed > 0).then(|| {
+                div()
+                    .id(("tree-branch-changed", i))
+                    .flex_none()
+                    .text_color(p.vcs_modified)
+                    .tooltip(theme::tooltip_raw(crate::locale::message(
+                        "{n} changed files",
+                        "n",
+                        &b.changed.to_string(),
+                    )))
+                    .child("*")
+            }));
+        // The path after it gives way first.
+        label.style().flex_shrink = Some(0.001);
+        Some(label)
     }
 
     /// Colours the names of the files git reports as changed.
@@ -3235,6 +3236,7 @@ impl Render for Tree {
                                 icons::file_icon(&row.name, metrics::ICON, cx)
                             })
                             .child(name)
+                            .children(this.root_branch(i, &row.path, cx))
                             .when_some(row.detail.clone().filter(|_| this.show_root_paths), |d, text| {
                                 d.child(
                                     div()
@@ -3245,7 +3247,6 @@ impl Render for Tree {
                                         .child(text),
                                 )
                             })
-                            .children(this.root_branch(i, &row.path, cx))
                             .on_drag(
                                 TreeDrag {
                                     paths: if selected { this.selection() } else { vec![row.path.clone()] },
