@@ -483,6 +483,13 @@ mod tests {
 
     #[cfg(windows)]
     fn powershell_script(cwd: &Path, script: &str) -> RunSpec {
+        // The first PowerShell on a machine loads .NET from disk, which alone can outlast the
+        // limits these tests are about.
+        static WARM: std::sync::Once = std::sync::Once::new();
+        WARM.call_once(|| {
+            let status = std::process::Command::new("powershell.exe").args(["-NoProfile", "-Command", "exit"]).status();
+            assert!(status.is_ok_and(|s| s.success()));
+        });
         // Single quotes protect PowerShell variables in both possible outer shells.
         spec(cwd, &format!("powershell.exe -NoProfile -Command '{script}'"))
     }
