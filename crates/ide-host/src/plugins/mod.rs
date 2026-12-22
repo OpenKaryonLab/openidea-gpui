@@ -34,6 +34,7 @@ mod external_watch;
 mod files_changed;
 mod git_actions;
 mod hover;
+mod http_secrets;
 mod http_stream;
 mod icon_extensions;
 mod icon_patterns;

@@ -1040,3 +1040,85 @@ fn a_linked_plugin_waits_until_the_user_allows_it(cx: &mut TestAppContext) {
     assert!(rig.cx.debug_bounds("plugin-review-settings-pages").is_none());
     assert!(rig.cx.debug_bounds("plugin-settings-settings-pages").is_some(), "and its settings are a click away");
 }
+
+/// Runs `command` of the `maven-build` fixture and waits for its notification.
+fn maven_says(rig: &mut Rig, command: &str, arg: Option<&str>, wanted: &str) {
+    let run = RunCommand {
+        plugin: "maven-build".into(),
+        command: command.into(),
+        arg: arg.map(Into::into),
+        ..RunCommand::default()
+    };
+    let ws = rig.ws.clone();
+    rig.cx.update(|_, cx| ws.update(cx, |w, cx| w.run_plugin(run, cx)));
+    let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    rig.until_clocked(wanted, |cx| overlay.read_with(cx, |o, _| o.log().iter().any(|e| e.text == wanted)));
+}
+
+#[cfg(unix)]
+#[gpui_kit::test]
+fn a_plugin_reads_reloads_and_runs_the_maven_build(cx: &mut TestAppContext) {
+    const POM: &[u8] =
+        b"<project><modelVersion>4.0.0</modelVersion><groupId>demo</groupId><artifactId>shop</artifactId>
+<version>1</version><packaging>pom</packaging><modules><module>app</module></modules></project>\n";
+    const APP: &[u8] = b"<project><modelVersion>4.0.0</modelVersion>
+<parent><groupId>demo</groupId><artifactId>shop</artifactId><version>1</version></parent><artifactId>app</artifactId>
+<dependencies><dependency><groupId>junit</groupId><artifactId>junit</artifactId><version>4.13.2</version>
+<scope>test</scope></dependency></dependencies></project>\n";
+    // The wrapper stands in for Maven: a goal prints its arguments, and the reload of the build fails.
+    const WRAPPER: &[u8] = b"#!/bin/sh\necho \"wrapper $*\"\n[ \"$1\" = validate ]\n";
+    let files: &[(&str, &[u8])] = &[("pom.xml", POM), ("app/pom.xml", APP), ("mvnw", WRAPPER)];
+    let mut rig = with_plugin(cx, files, "maven-build");
+    common::make_executable(&rig.project().join("mvnw"));
+    let maven = rig.ws.read_with(&rig.cx, |w, _| w.maven().clone());
+    let m = maven.clone();
+    rig.until("the POMs", |cx| m.read_with(cx, |m, _| m.model().is_some_and(|m| m.projects.len() == 2)));
+
+    maven_says(&mut rig, "modules", None, "modules pom.xml app/pom.xml needs app: junit:test");
+    maven_says(&mut rig, "run", Some("none/pom.xml"), "Maven module not found: none/pom.xml");
+
+    let runs = rig.ws.read_with(&rig.cx, |w, cx| w.run_bar().read(cx).run().clone());
+    maven_says(&mut rig, "save", Some("app/pom.xml"), "saved");
+    let saved = runs.read_with(&rig.cx, |r, _| {
+        r.configs().iter().find(|c| !c.detected && c.name == "Validate from the plugin").cloned()
+    });
+    let saved = saved.expect("the configuration");
+    assert_eq!((saved.kind.as_str(), saved.args.as_slice()), ("maven", ["validate".to_owned()].as_slice()));
+    assert_eq!(saved.cwd.unwrap().0, rig.project().join("app"));
+
+    maven_says(&mut rig, "reload", None, "build-synced {\"tool\":\"maven\",\"ok\":false}");
+
+    let run = RunCommand {
+        plugin: "maven-build".into(),
+        command: "run".into(),
+        arg: Some("app/pom.xml".into()),
+        ..RunCommand::default()
+    };
+    let ws = rig.ws.clone();
+    rig.cx.update(|_, cx| ws.update(cx, |w, cx| w.run_plugin(run, cx)));
+    printed(&mut rig, &runs, "wrapper validate");
+}
+
+#[gpui_kit::test]
+fn a_message_of_a_plugin_has_one_button_and_the_icon_of_its_level(cx: &mut TestAppContext) {
+    let mut rig = with_plugin(cx, &[], "message");
+    let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    // The next one shows only after the last was answered: by Enter, and by Escape.
+    for (command, title, level, key) in [
+        ("message-info", "Run complete", Level::Info, "enter"),
+        ("message-warning", "Check the result", Level::Warning, "escape"),
+        ("message-error", "Run failed", Level::Error, "enter"),
+    ] {
+        let run = RunCommand { plugin: "test.message".into(), command: command.into(), ..RunCommand::default() };
+        let ws = rig.ws.clone();
+        rig.cx.update(|_, cx| ws.update(cx, |w, cx| w.run_plugin(run, cx)));
+        let o = overlay.clone();
+        rig.until("the message", |cx| o.read_with(cx, |o, _| o.title() == Some(title)));
+        let shown = overlay.read_with(&rig.cx, |o, _| (o.labels(), o.level()));
+        assert_eq!(shown, (vec!["OK"], Some(level)));
+        rig.cx.update(|window, _| window.refresh());
+        rig.cx.run_until_parked();
+        rig.cx.simulate_keystrokes(key);
+        assert!(!overlay.read_with(&rig.cx, |o, _| o.is_open()), "{key} closes it");
+    }
+}

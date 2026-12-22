@@ -98,6 +98,8 @@ pub struct Overlay {
     notice: Option<(Level, String)>,
     focus: FocusHandle,
     restore: Option<FocusHandle>,
+    /// The icon before the title.
+    level: Option<Level>,
 }
 
 impl Overlay {
@@ -112,6 +114,7 @@ impl Overlay {
             prompt: None,
             option: None,
             check: None,
+            level: None,
             input: None,
             area: None,
             notice: None,
@@ -134,7 +137,7 @@ impl Overlay {
     }
 
     pub fn ask(&mut self, prompt: Prompt, window: &mut Window, cx: &mut Context<Self>) {
-        (self.area, self.option, self.check) = (None, None, None);
+        (self.area, self.option, self.check, self.level) = (None, None, None, None);
         self.restore = window.focused(cx).filter(|f| *f != self.focus);
         self.input = prompt.input.as_ref().map(|initial| {
             let state = cx.new(|cx| InputState::new(window, cx).default_value(initial.clone()));
@@ -167,13 +170,23 @@ impl Overlay {
         self.check = Some((label, checked));
     }
 
+    /// As [`Self::ask`], with the icon of `level` before the title.
+    pub fn ask_with_level(&mut self, prompt: Prompt, level: Level, window: &mut Window, cx: &mut Context<Self>) {
+        self.ask(prompt, window, cx);
+        self.level = Some(level);
+    }
+
+    pub fn level(&self) -> Option<Level> {
+        self.level
+    }
+
     /// A question whose answer is a message of several lines: Enter adds a line, a button answers.
     pub fn ask_message(&mut self, prompt: Prompt, initial: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.restore = window.focused(cx).filter(|f| *f != self.focus);
         let state = cx.new(|cx| TextareaState::new(window, cx).default_value(initial.to_owned()));
         state.update(cx, |s, cx| s.focus(window, cx));
         self.area = Some(state);
-        (self.input, self.option, self.check) = (None, None, None);
+        (self.input, self.option, self.check, self.level) = (None, None, None, None);
         self.prompt = Some(prompt);
         cx.notify();
     }
@@ -609,8 +622,11 @@ impl Render for Overlay {
                     .track_focus(&self.focus)
                     .occlude()
                     .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                        if event.keystroke.key == "escape" {
-                            this.dismiss(window, cx);
+                        let single = this.prompt.as_ref().is_some_and(|p| p.choices.len() == 1);
+                        match event.keystroke.key.as_str() {
+                            "escape" => this.dismiss(window, cx),
+                            "enter" if single && this.focus.is_focused(window) => this.choose_default(window, cx),
+                            _ => {}
                         }
                     }))
                     .child(
@@ -629,10 +645,26 @@ impl Render for Overlay {
                             .shadow_lg()
                             .child(
                                 div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.fg_strong)
-                                    .whitespace_normal()
-                                    .child(crate::locale::text(&prompt.title)),
+                                    .children(self.level.map(|level| {
+                                        let name = match level {
+                                            Level::Error => "error",
+                                            Level::Warning => "warning",
+                                            Level::Info => "info",
+                                        };
+                                        div().flex_none().child(crate::icons::icon(name, metrics::ICON, cx))
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .whitespace_normal()
+                                            .child(crate::locale::text(&prompt.title)),
+                                    ),
                             )
                             .child(
                                 div()

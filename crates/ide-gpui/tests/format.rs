@@ -183,16 +183,17 @@ fn reformat_formats_the_result_of_a_merge_as_the_file_it_goes_to(cx: &mut TestAp
     let commit = |line: &str| {
         std::fs::write(dir.join("a.fk"), format!("let value = 1;\nlet other = {line};\n")).unwrap();
         assert!(git(&["add", "a.fk"]));
-        assert!(git(&["-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-qm", line]));
+        assert!(git(&["commit", "-qm", line]));
     };
     assert!(git(&["init", "-q", "-b", "main"]));
+    // `git merge` wants a committer even when it stops at a conflict.
+    assert!(git(&["config", "user.name", "T"]) && git(&["config", "user.email", "t@example.com"]));
     commit("2");
     assert!(git(&["checkout", "-q", "-b", "side"]));
     commit("3");
     assert!(git(&["checkout", "-q", "main"]));
     commit("4");
-    // Git asks who merges before it finds the conflict.
-    assert!(!git(&["-c", "user.name=T", "-c", "user.email=t@example.com", "merge", "side"]));
+    assert!(!git(&["merge", "side"]));
     wait_for(&mut rig, "the editor to follow the merge", |r| text(r, &state).contains("<<<<<<<"));
     let model = rig.ws.read_with(&rig.cx, |w, cx| w.git_bar().read(cx).git().clone());
     rig.cx.update(|_, cx| model.update(cx, |g, cx| g.refresh(cx)));

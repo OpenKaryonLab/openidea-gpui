@@ -336,6 +336,8 @@ pub struct AgentPanel {
     /// Thoughts folded while they stream, when the setting keeps those open.
     folded_live: HashSet<(String, usize)>,
     statusline: view::Statusline,
+    /// Display settings being saved, the first one now.
+    display_saves: std::collections::VecDeque<(&'static str, serde_json::Value)>,
     /// The editors whose active file the composer names, the file it last named, and the one the user took off.
     editors: Option<WeakEntity<crate::editor::EditorArea>>,
     _editors: Option<Subscription>,
@@ -545,6 +547,7 @@ impl AgentPanel {
             view_menu: None,
             folded_live: HashSet::new(),
             statusline: view::Statusline::default(),
+            display_saves: Default::default(),
             editors: None,
             _editors: None,
             shown_file: None,

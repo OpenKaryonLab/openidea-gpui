@@ -54,6 +54,26 @@ impl Events {
     }
 }
 
+/// Tells plugins that a reload of the `tool` build ended.
+pub(crate) fn build_synced(workspace: &WeakEntity<Workspace>, tool: &str, ok: bool, cx: &mut App) {
+    let event = WorkbenchEvent::BuildSynced { tool: tool.into(), ok };
+    workspace.update(cx, |w, cx| w.post_plugin_event(event, cx)).ok();
+}
+
+/// Tells plugins which classes the JVMs of the window's Java debug sessions reloaded, one event for each session.
+pub(crate) fn classes_redefined(
+    workspace: &WeakEntity<Workspace>,
+    sessions: Vec<ide_plugin::JavaClassesRedefined>,
+    cx: &mut App,
+) {
+    let post = |w: &mut Workspace, cx: &mut Context<Workspace>| {
+        for session in sessions {
+            w.post_plugin_event(WorkbenchEvent::JavaClassesRedefined(session), cx);
+        }
+    };
+    workspace.update(cx, post).ok();
+}
+
 fn text(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }

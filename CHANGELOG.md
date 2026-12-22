@@ -10,7 +10,7 @@ PHP, .NET and Unity support, remote development in a full window, the Agent wind
 
 ### Languages
 
-- .NET: run, watch, debug and test C#, F# and Visual Basic projects, a Unit Tests window, coverage, profiling, publishing, EF Core migrations, user secrets, T4 templates, CSharpier and `dotnet format`; .NET assemblies open as decompiled C# or IL.
+- .NET: run, watch, debug and test C#, F# and Visual Basic projects, a Unit Tests window, coverage, profiling, publishing, EF Core migrations, user secrets, T4 templates, CSharpier and `dotnet format`, schema completion for `launchSettings.json`; .NET assemblies open as decompiled C# or IL.
 - Unity: attach to and control the Unity Editor, ShaderLab and HLSL completion, USS and UXML, assembly definitions, YAML assets and warnings about missing `.meta` files.
 - PHP: PHPUnit and Pest with coverage, PHPStan, PHP-CS-Fixer and Laravel Pint, also with the interpreter of a container; Blade and Twig.
 - New languages: Odin, WGSL, Assembly, ArkTS, Gleam, CFML, Protocol Buffers text format, ShaderLab and HLSL. Tree-sitter grammars for Scala and F#. Optional JSP server; shuck and markdown-oxide as fallback servers.
@@ -99,6 +99,10 @@ PHP, .NET and Unity support, remote development in a full window, the Agent wind
 - Settings: an invalid value is dropped with a warning instead of the whole file.
 - A debugger stop in a background tab is no longer hidden behind a tool window.
 - The Gradle and Maven windows no longer stay empty after a project is trusted.
+- Open in New Window opens only the chosen file, not the other window's tabs.
+- Agent View Options changed in quick succession keep the last choice.
+- The usages list stays open when a replace finishes, tabs of files missing from a replaced folder close, and the merge resolver no longer shows an error in place of a conflict.
+- A background event that arrives while the app quits no longer crashes it.
 - Agents: imported sessions open with their history, and a hanging version check no longer stops the agents from loading.
 
 ## [0.2.0] - 2026-12-08

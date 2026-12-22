@@ -286,6 +286,15 @@ mod imp {
         wit::ui::confirm(title, body).map_err(error)
     }
 
+    pub fn message(kind: NotificationLevel, title: &str, body: &str) -> Result<(), Error> {
+        let kind = match kind {
+            NotificationLevel::Info => wit::types::NotificationLevel::Info,
+            NotificationLevel::Warning => wit::types::NotificationLevel::Warning,
+            NotificationLevel::Error => wit::types::NotificationLevel::Error,
+        };
+        wit::ui::message(kind, title, body).map_err(error)
+    }
+
     pub fn reveal_view(view: &str) -> Result<(), Error> {
         wit::views::reveal(view).map_err(error)
     }
@@ -791,6 +800,11 @@ mod imp {
         wit::fs::read_bytes(path).map_err(error)
     }
 
+    pub fn fs_read_range(path: &str, offset: u64, max: u32) -> Result<super::fs::ByteRange, Error> {
+        let range = wit::fs::read_range(path, offset, max).map_err(error)?;
+        Ok(super::fs::ByteRange { offset: range.offset, data: range.data, size: range.size })
+    }
+
     pub fn fs_stat(path: &str) -> Result<FileStat, Error> {
         wit::fs::stat(path).map(file_stat).map_err(error)
     }
@@ -930,6 +944,9 @@ mod imp {
     pub type LoopbackRes = wit::auth::Loopback;
     pub fn begin_loopback(path: &str) -> Result<LoopbackRes, Error> {
         wit::auth::begin_loopback(path).map_err(error)
+    }
+    pub fn begin_loopback_port(path: &str, port: u16) -> Result<LoopbackRes, Error> {
+        wit::auth::begin_loopback_port(path, port).map_err(error)
     }
     pub fn loopback_uri(l: &LoopbackRes) -> String {
         l.redirect_uri()
@@ -1294,6 +1311,82 @@ mod imp {
                     .collect()
             })
             .map_err(error)
+    }
+    pub fn build_maven_projects(project: &ProjectRes) -> Result<Vec<MavenProjectInfo>, Error> {
+        wit::build::maven_projects(project)
+            .map(|projects| {
+                projects
+                    .into_iter()
+                    .map(|p| MavenProjectInfo {
+                        pom: p.pom,
+                        dir: p.dir,
+                        group_id: p.group_id,
+                        artifact_id: p.artifact_id,
+                        version: p.version,
+                        packaging: p.packaging,
+                        display_name: p.display_name,
+                        parent: p.parent,
+                        modules: p.modules,
+                        aggregated: p.aggregated,
+                        plugins: p
+                            .plugins
+                            .into_iter()
+                            .map(|pl| MavenPluginInfo {
+                                group_id: pl.group_id,
+                                artifact_id: pl.artifact_id,
+                                version: pl.version,
+                                prefix: pl.prefix,
+                                goals: pl.goals,
+                            })
+                            .collect(),
+                        profiles: p.profiles,
+                        synced: p.synced,
+                        stale: p.stale,
+                    })
+                    .collect()
+            })
+            .map_err(error)
+    }
+    pub fn build_maven_dependencies(project: &ProjectRes, pom: &str) -> Result<Vec<MavenDependencyNode>, Error> {
+        use wit::build::DependencyStatus as S;
+        wit::build::maven_dependencies(project, pom)
+            .map(|nodes| {
+                nodes
+                    .into_iter()
+                    .map(|n| MavenDependencyNode {
+                        group: n.group,
+                        artifact: n.artifact,
+                        version: n.version,
+                        kind: n.kind,
+                        classifier: n.classifier,
+                        scope: n.scope,
+                        optional: n.optional,
+                        status: match n.status {
+                            S::Resolved => DependencyStatus::Resolved,
+                            S::OmittedForConflict => DependencyStatus::OmittedForConflict,
+                            S::OmittedForDuplicate => DependencyStatus::OmittedForDuplicate,
+                            S::VersionManaged => DependencyStatus::VersionManaged,
+                        },
+                        requested_version: n.requested_version,
+                        size_bytes: n.size_bytes,
+                        parent: n.parent,
+                    })
+                    .collect()
+            })
+            .map_err(error)
+    }
+    pub fn reload_maven() -> Result<(), Error> {
+        wit::build::reload_maven().map_err(error)
+    }
+    pub fn run_maven(request: &MavenRunRequest) -> Result<(), Error> {
+        wit::build::run_maven(&wit::build::MavenRunRequest {
+            pom: request.pom.clone(),
+            goals: request.goals.clone(),
+            debug: request.debug,
+            name: request.name.clone(),
+            save_configuration: request.save_configuration,
+        })
+        .map_err(error)
     }
     pub fn mcp_stdio_command() -> Option<Vec<String>> {
         wit::mcp::stdio_command()
@@ -1755,6 +1848,19 @@ impl Project {
         imp::build_artifacts(&self.inner)
     }
 
+    /// Maven modules of this project, from its POMs and last sync (API 1.23).
+    /// Requires `build.read` and a trusted project.
+    pub fn maven_projects(&self) -> Result<Vec<MavenProjectInfo>, Error> {
+        imp::build_maven_projects(&self.inner)
+    }
+
+    /// Full Maven dependency tree for `pom` (project-relative `pom.xml`), including
+    /// classifier, type, optional flag, and local repository artifact size (API 1.23).
+    /// Requires `build.read` and a trusted project.
+    pub fn maven_dependencies(&self, pom: &str) -> Result<Vec<MavenDependencyNode>, Error> {
+        imp::build_maven_dependencies(&self.inner, pom)
+    }
+
     /// Find in Files with unsaved text, project excludes, cancellation and a 10,000 match cap.
     /// Requires project.read; locations use zero-based lines and UTF-16 columns.
     pub fn search_text(&self, query: &TextQuery, limit: u32) -> Result<TextSearch, Error> {
@@ -2046,6 +2152,18 @@ pub fn post_view_message(view: &str, message: &str) -> Result<(), Error> {
 /// interactive sessions (`kubectl exec -it …`).
 pub fn open_terminal(title: &str, program: &str, args: &[String]) -> Result<(), Error> {
     imp::open_terminal(title, program, args)
+}
+
+/// Triggers a Maven reload/sync in the invoking window (API 1.23).
+/// Requires `build.run` and a trusted project.
+pub fn reload_maven() -> Result<(), Error> {
+    imp::reload_maven()
+}
+
+/// Runs, debugs, or saves a Maven goal configuration in the invoking window (API 1.23).
+/// Requires `build.run` and a trusted project.
+pub fn run_maven(request: &MavenRunRequest) -> Result<(), Error> {
+    imp::run_maven(request)
 }
 
 /// Opens (or focuses) the read-only log tab `key` in the invoking window,
@@ -2451,6 +2569,13 @@ pub fn confirm(title: &str, body: &str) -> Result<bool, Error> {
     imp::confirm(title, body)
 }
 
+/// Shows an info, warning or error dialog with an OK button (API 1.23).
+/// OK or Escape completes successfully; cancelling the request or closing its
+/// window returns an error. Same window and budget rules as [`pick`]. Needs no capability.
+pub fn message(kind: NotificationLevel, title: &str, body: &str) -> Result<(), Error> {
+    imp::message(kind, title, body)
+}
+
 /// Brings one of the plugin's declared views to the front in the window the
 /// current command or event came from.
 pub fn reveal_view(view: &str) -> Result<(), Error> {
@@ -2571,6 +2696,23 @@ pub mod fs {
     /// The bytes of a file (images, class files, archives), at most 16 MiB.
     pub fn read_bytes(path: &str) -> Result<Vec<u8>, Error> {
         imp::fs_read_bytes(path)
+    }
+
+    /// A slice of a file on disk, returned by [`read_range`].
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct ByteRange {
+        /// Byte offset of the returned data, clamped to the file size.
+        pub offset: u64,
+        pub data: Vec<u8>,
+        /// Size of the opened file before reading.
+        pub size: u64,
+    }
+
+    /// Reads up to `max` bytes from `offset` using the same grants as
+    /// [`read_bytes`]. Each call returns at most 16 MiB. The file may be larger.
+    /// At or beyond EOF, returns no bytes and clamps the offset to the size.
+    pub fn read_range(path: &str, offset: u64, max: u32) -> Result<ByteRange, Error> {
+        imp::fs_read_range(path, offset, max)
     }
 
     /// Metadata of an existing path; a missing path is [`Error::NotFound`].
@@ -2747,6 +2889,11 @@ impl Loopback {
 /// Begins an OAuth redirect listener in the invoking window (no capability).
 pub fn begin_loopback(path: &str) -> Result<Loopback, Error> {
     imp::begin_loopback(path).map(|inner| Loopback { inner })
+}
+/// Begins an OAuth redirect listener on an explicit unprivileged loopback port (`1024..=65535`,
+/// returning `http://localhost:<port>/<path>`), or an ephemeral port when `port == 0` (API 1.23).
+pub fn begin_loopback_port(path: &str, port: u16) -> Result<Loopback, Error> {
+    imp::begin_loopback_port(path, port).map(|inner| Loopback { inner })
 }
 
 /// Appends to a plugin-owned Output tab's 1 MiB ring buffer.

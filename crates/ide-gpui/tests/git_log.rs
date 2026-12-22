@@ -342,3 +342,23 @@ fn copy_in_the_changed_files_takes_the_names_of_the_selected_rows(cx: &mut TestA
     assert_eq!(all.lines().count(), 4, "{all}");
     assert!(all.lines().any(|l| l == "src/app") && all.contains("a.ts"), "{all}");
 }
+
+#[gpui_kit::test]
+fn every_picked_branch_is_told_from_a_tag_of_the_same_name(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, _, _) = log(&mut rig, |dir| {
+        two_topics(dir);
+        git_cli(dir, &["tag", "two", "main"]);
+    });
+    let both = git.read_with(&rig.cx, |g, _| {
+        let mut filter = g.filter.clone();
+        filter.set_branches(vec!["one".into(), "two".into()]);
+        filter
+    });
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.set_filter(both, cx)));
+    wait(&mut rig, &git, "the commits of both branches", |g| {
+        let mut found: Vec<_> = g.log.iter().map(|c| c.summary.as_str()).collect();
+        found.sort();
+        found == ["base", "only one", "only two"]
+    });
+}

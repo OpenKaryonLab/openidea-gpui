@@ -678,14 +678,18 @@ impl MavenPanel {
             let result = task.await;
             this.update(cx, |this, cx| {
                 this.sync = Sync::Idle;
+                let cancelled = result.as_ref().is_err_and(|e| e.kind == ide_core::error::ErrorKind::Cancelled);
                 match result {
                     Ok(model) => this.set_model(model, cx),
                     Err(e) => {
                         this.publish_stale(cx);
-                        if e.kind != ide_core::error::ErrorKind::Cancelled {
+                        if !cancelled {
                             this.error = Some(e.message);
                         }
                     }
+                }
+                if !cancelled {
+                    crate::plugins::events::build_synced(&this.workspace, "maven", this.error.is_none(), cx);
                 }
                 cx.notify();
             })
@@ -785,6 +789,19 @@ impl MavenPanel {
 
     pub fn config(&self, key: &str, cx: &App) -> Option<RunConfig> {
         self.config_of(key, true, cx)
+    }
+
+    /// The configuration of `goals` in the module whose POM a plugin names, by its path in the project or in full.
+    pub fn goals_of(&self, pom: &str, goals: &[String]) -> Result<RunConfig, String> {
+        let goals: Vec<String> = goals.iter().filter(|g| !g.trim().is_empty()).cloned().collect();
+        if goals.is_empty() {
+            return Err("Maven goals must not be empty".into());
+        }
+        let missing = || format!("Maven module not found: {pom}");
+        let (model, root) = (self.model.as_ref().ok_or_else(missing)?, self.root.as_ref().ok_or_else(missing)?);
+        let wanted: PathBuf = root.join(pom).components().collect();
+        let project = model.projects.iter().find(|p| root.join(&p.pom) == wanted).ok_or_else(missing)?;
+        Ok(goal_config(root, project, &goals, &model.profiles, &self.options))
     }
 
     pub fn run_row(&mut self, key: &str, cx: &mut Context<Self>) {

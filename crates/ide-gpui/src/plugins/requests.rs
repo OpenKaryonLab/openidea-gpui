@@ -163,6 +163,43 @@ impl Workspace {
                 self.open_plugin_content(plugin, tab, window, cx);
                 self.answer_plugin(id, Ok(None));
             }
+            WindowRequest::MavenReload => {
+                let maven = self.maven().clone();
+                let found = maven.read(cx).model().is_some_and(|m| !m.projects.is_empty());
+                if found {
+                    maven.update(cx, |m, cx| m.reload(cx));
+                }
+                // A reload can take minutes; `build-synced` tells how it went.
+                self.answer_plugin(id, if found { Ok(None) } else { Err("The project has no Maven build".into()) });
+            }
+            WindowRequest::MavenRun { pom, goals, debug, name, save_configuration } => {
+                let mut config = match self.maven().read(cx).goals_of(&pom, &goals) {
+                    Ok(config) => config,
+                    Err(message) => return self.answer_plugin(id, Err(message)),
+                };
+                if let Some(name) = name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+                    config.name = name.to_owned();
+                }
+                let run = self.run_bar.read(cx).run().clone();
+                if save_configuration {
+                    config.id = format!("user:{:x}", fresh_id());
+                    let task = run.update(cx, |r, cx| r.save_checked(config, cx));
+                    return self.answer_plugin_with(id.to_owned(), task, |_, _, _, _| Ok(None), window, cx);
+                }
+                if debug {
+                    let (debugger, me) = (self.debugger().clone(), cx.weak_entity());
+                    let failed = Box::new(move |result: Result<Option<DebugSessionId>, String>, cx: &mut App| {
+                        if let Err(message) = result {
+                            me.update(cx, |this, cx| this.notify(Level::Error, message, cx)).ok();
+                        }
+                    });
+                    cx.defer(move |cx| debugger.update(cx, |d, cx| d.start_reporting(config, failed, cx)));
+                } else {
+                    self.show_tool(ToolId::Run, cx);
+                    cx.defer(move |cx| run.update(cx, |r, cx| r.start(config, cx)));
+                }
+                self.answer_plugin(id, Ok(None));
+            }
         }
     }
 

@@ -1118,6 +1118,7 @@ fn pick_mark(rig: &mut Rig, row: &str, id: usize) -> bool {
 #[gpui_kit::test]
 fn mark_as_excluded_leaves_files_and_folders_out_and_cancel_exclusion_brings_them_back(cx: &mut TestAppContext) {
     use ide_gpui::tree::cmd::{MARK, UNMARK};
+    // The last of the roles of Mark as.
     const EXCLUDED: usize = MARK + 4;
     let mut rig = rig(cx);
     let globs = |r: &mut Rig| {
