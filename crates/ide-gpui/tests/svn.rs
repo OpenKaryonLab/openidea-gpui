@@ -159,3 +159,28 @@ fn properties_are_listed_set_and_deleted(cx: &mut TestAppContext) {
     ready(&mut rig, 0);
     assert_eq!(svn(&dir, &["proplist", "a.txt"]), "");
 }
+
+#[gpui_kit::test]
+fn get_from_version_control_checks_out_a_subversion_url(cx: &mut TestAppContext) {
+    let Some((mut rig, _git, _dir, url, server)) = checkout(cx) else { return };
+    let trunk = format!("{url}/trunk");
+    svn(server.path(), &["mkdir", "-q", "-m", "later", &format!("{trunk}/later")]);
+    let ws = rig.ws.clone();
+    let dialog = rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.get_from_vcs(window, cx)));
+    let dest = dunce::canonicalize(server.path()).unwrap().join("copy");
+    rig.cx.update(|window, cx| {
+        dialog.update(cx, |d, cx| {
+            d.set_subversion(true, window, cx);
+            d.set_url(&trunk, window, cx);
+            assert!(d.dir(cx).ends_with("repo"), "{}", d.dir(cx));
+            d.set_dir(&dest.to_string_lossy(), window, cx);
+            d.set_branch("2", window, cx);
+            d.start(cx);
+        })
+    });
+    let probe = dialog.clone();
+    rig.until("the checkout", |cx| probe.read_with(cx, |d, _| !d.running()));
+    dialog.read_with(&rig.cx, |d, _| assert_eq!((d.error(), d.cloned()), (None, Some(dest.as_path()))));
+    assert_eq!(svn(&dest, &["info", "--show-item", "revision"]).trim(), "2");
+    assert!(dest.join("a.txt").is_file() && !dest.join("later").exists(), "the revision asked for");
+}
