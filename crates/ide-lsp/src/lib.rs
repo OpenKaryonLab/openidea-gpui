@@ -15,6 +15,7 @@ mod compose;
 mod convert;
 mod doc_selectors;
 mod expand_macro;
+mod dockerfile;
 mod external_project;
 mod file_ops;
 mod file_watch;

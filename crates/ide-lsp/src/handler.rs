@@ -510,6 +510,15 @@ impl ClientHandler {
         // The answer for a text of a document closed since: the close dropped its problems.
         if params.version.is_some() && !open && !crate::injections::reserved(&path) {
             return;
+        let enc = self.encoding();
+        if self.server.name == crate::dockerfile::LEGACY_SERVER {
+            let doc_text = mgr.text_for_path(&path);
+            crate::dockerfile::sanitize_diagnostics(
+                &self.server.name,
+                doc_text.as_deref(),
+                enc,
+                &mut params.diagnostics,
+            );
         }
         let Some(shown) = self.server.with_live_generation(self.generation, |_| {
             if obsolete {
@@ -520,7 +529,7 @@ impl ClientHandler {
         }) else {
             return;
         };
-        let Some(event) = mgr.diagnostics_event(&self.server, path, shown, self.encoding()) else {
+        let Some(event) = mgr.diagnostics_event(&self.server, path, shown, enc) else {
             return;
         };
         if self
