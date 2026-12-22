@@ -1450,6 +1450,17 @@ async fn granted_agents_fork_reaches_the_core() {
     host.close_project_detached("main");
 }
 
+/// A long-lived plugin that writes to stderr on every call keeps working: the host keeps each
+/// call's stderr, not the plugin's lifetime total, which once filled a fixed-size pipe.
+#[test]
+fn a_plugin_writing_stderr_on_every_call_keeps_working() {
+    let f = fixture(Limits::default());
+    f.install(&misbehave_pkg());
+    for i in 1..=100 {
+        assert_eq!(f.run("misbehave", "stderr", Some("4")), Ok(Some("4".into())), "call {i}");
+    }
+}
+
 /// A trap drops the instance, which restarts on next use after a
 /// backoff that doubles; only consecutive crashes stop the plugin.
 #[test]
@@ -1733,7 +1744,7 @@ fn idle_instances_are_reclaimed_and_schedules_reactivate() {
     assert_eq!(f.host.instances(), 0);
     let info = f.host.info_of("misbehave").unwrap();
     assert_eq!((info.status, info.stats.reclaims), (PluginStatus::Inactive, 1));
-    assert_eq!(f.command_titles("misbehave").len(), 25, "contributions stay");
+    assert_eq!(f.command_titles("misbehave").len(), 26, "contributions stay");
     assert_eq!(f.run("misbehave", "echo", Some("y")).unwrap().as_deref(), Some("y"));
     assert_eq!(f.host.info_of("misbehave").unwrap().stats.activations, 2);
 
