@@ -89,9 +89,12 @@ mod tests {
         names.iter().rev().find(|(r, _)| *r == (at..at + word.len())).map(|(_, n)| n.to_string())
     }
 
+    /// A language, a text in it, and words of the text with the names that colour them.
+    type Case = (&'static str, &'static str, &'static [(&'static str, &'static str)]);
+
     #[test]
     fn bundled_grammars_the_kit_lacks_colour_the_editor() {
-        let cases: &[(&str, &str, &[(&str, &str)])] = &[
+        let cases: &[Case] = &[
             (
                 "dart",
                 "// note\nclass Point { int x = 1; void move() { print('a'); } }\n",
