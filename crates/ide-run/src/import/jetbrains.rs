@@ -28,6 +28,9 @@ use std::path::{Path, PathBuf};
 /// How far below the opened folder the IDEA projects whose run configurations are read can be.
 const NESTED_DEPTH: usize = 2;
 
+/// How many folders below `.run` and `.idea/runConfigurations` are searched.
+const RUN_DIR_DEPTH: usize = 8;
+
 /// Folders never searched for nested IDEA projects: build output and dependencies.
 const SKIPPED_DIRS: &[&str] = &[
     "Pods",
@@ -116,19 +119,12 @@ fn project_files(root: &Path, dir: &Path) -> Vec<RunFile> {
         if !std::fs::symlink_metadata(dir.join(sub)).is_ok_and(|m| m.is_dir()) {
             continue;
         }
-        let mut found: Vec<PathBuf> = std::fs::read_dir(dir.join(sub))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file())
-                    && p.file_name().is_some_and(|n| n.to_string_lossy().ends_with(suffix))
-            })
-            .collect();
+        let base = dir.join(sub);
+        let mut found = Vec::new();
+        collect_run_xml(&base, &base, suffix, 0, &mut found);
+        // The files of the folder itself first, so their names win.
         found.sort();
-        for p in found {
-            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        for (_, name, p) in found {
             out.push(file(format!("{sub}/{name}"), p, false));
         }
     }
@@ -144,6 +140,22 @@ fn project_files(root: &Path, dir: &Path) -> Vec<RunFile> {
         out.push(file(".idea/workspace.xml".into(), workspace, true));
     }
     out
+}
+
+/// Collects the files ending in `suffix` of `dir` and its folders as `(depth, label, path)`, the label relative to
+/// `base`. Hidden folders and links are left out.
+fn collect_run_xml(base: &Path, dir: &Path, suffix: &str, depth: usize, out: &mut Vec<(usize, String, PathBuf)>) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let (path, name) = (entry.path(), entry.file_name());
+        let name = name.to_string_lossy();
+        let Ok(kind) = entry.file_type() else { continue };
+        if kind.is_dir() && depth < RUN_DIR_DEPTH && !name.starts_with('.') {
+            collect_run_xml(base, &path, suffix, depth + 1, out);
+        } else if kind.is_file() && name.ends_with(suffix) {
+            let label = path.strip_prefix(base).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+            out.push((depth, label, path));
+        }
+    }
 }
 
 /// The configurations of `manager` (`RunManager` in workspace.xml), without IDEA's templates for
