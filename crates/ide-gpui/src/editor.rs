@@ -4438,6 +4438,8 @@ pub enum AreaEvent {
     UndoFileMove(u32),
     /// Save As wrote this file.
     Created(PathBuf),
+    /// Rename… on the tab of this agent task.
+    RenameAgentTask(String),
 }
 
 impl EventEmitter<AreaEvent> for EditorArea {}
@@ -4573,8 +4575,20 @@ struct Restoring {
 
 /// The menu being shown: a tab's, or the list of every tab of a group.
 enum Pop {
-    Tab { at: Point<Pixels>, gid: usize, view: Entity<DocView> },
-    Overflow { at: Point<Pixels>, gid: usize },
+    Tab {
+        at: Point<Pixels>,
+        gid: usize,
+        view: Entity<DocView>,
+    },
+    Overflow {
+        at: Point<Pixels>,
+        gid: usize,
+    },
+    /// The tab of an extra view, by its key.
+    Extra {
+        at: Point<Pixels>,
+        key: String,
+    },
 }
 
 mod cmd {
@@ -6592,9 +6606,48 @@ impl EditorArea {
         cx.notify();
     }
 
+    fn extra_menu(&self, at: Point<Pixels>, key: String, cx: &mut Context<Self>) -> AnyElement {
+        const RENAME: usize = 1;
+        let mut rows = vec![Row::item(cmd::CLOSE, "Close").hint("\u{2318}W")];
+        if crate::agent::tab::tab_task(&key).is_some() {
+            rows.extend([Row::Sep, Row::item(RENAME, "Rename\u{2026}")]);
+        }
+        let (pick, close) = (cx.entity(), cx.entity());
+        ctxpop::menu(
+            "extra-tab-menu",
+            at,
+            &rows,
+            move |id| {
+                let (area, key) = (pick.clone(), key.clone());
+                Box::new(move |_, window, cx| {
+                    area.update(cx, |a, cx| {
+                        a.menu = None;
+                        match crate::agent::tab::tab_task(&key) {
+                            Some(task) if id == RENAME => cx.emit(AreaEvent::RenameAgentTask(task.to_owned())),
+                            _ => a.close_extra_asking(&key, window, cx),
+                        }
+                        cx.notify();
+                    })
+                })
+            },
+            move |_, cx| {
+                close.update(cx, |a, cx| {
+                    a.menu = None;
+                    cx.notify()
+                })
+            },
+            cx,
+        )
+        .into_any_element()
+    }
+
     fn menu_view(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let me = cx.entity();
+        if let Some(Pop::Extra { at, key }) = &self.menu {
+            return Some(self.extra_menu(*at, key.clone(), cx));
+        }
         let (at, gid, view, rows, prefix) = match self.menu.as_ref()? {
+            Pop::Extra { .. } => return None,
             Pop::Tab { at, gid, view } => (*at, *gid, Some(view.clone()), self.tab_rows(*gid, view, cx), "tab-menu"),
             Pop::Overflow { at, gid, .. } => {
                 let g = &self.groups[self.at(*gid)?];
@@ -6780,7 +6833,7 @@ impl EditorArea {
     fn render_extra_tab(&self, id: usize, gi: usize, i: usize, extra: ExtraTab, cx: &mut Context<Self>) -> AnyElement {
         let p = *theme::palette(cx);
         let front = self.groups[gi].extra_front == Some(i);
-        let (key, close_key) = (extra.key.clone(), extra.key.clone());
+        let (key, close_key, menu_key) = (extra.key.clone(), extra.key.clone(), extra.key.clone());
         let selector = format!("extra-tab-{}", extra.key);
         let close_selector = format!("extra-tab-close-{}", extra.key);
         div()
@@ -6835,6 +6888,14 @@ impl EditorArea {
                 MouseButton::Middle,
                 cx.listener(move |this, _: &MouseDownEvent, window, cx| {
                     this.close_extra_asking(&extra.key, window, cx)
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.menu = Some(Pop::Extra { at: event.position, key: menu_key.clone() });
+                    this.menu_focus.focus(window, cx);
+                    cx.notify();
                 }),
             )
             .on_click(cx.listener(move |this, _, _, cx| {

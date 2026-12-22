@@ -103,6 +103,8 @@ pub struct AgentSettings {
     pub show_usage_limits: bool,
     /// What the session has cost so far, as the agent reports it.
     pub show_cost: bool,
+    /// Run the statusLine command from Claude Code settings and show its output.
+    pub show_claude_status_line: bool,
     /// Streaming text is revealed at a steady pace rather than chunk by chunk.
     pub smooth_text: bool,
     /// Conversations and the composer expand to the full width of the pane instead of staying in a centred column.
@@ -137,6 +139,8 @@ pub struct AgentSettings {
     #[serde(deserialize_with = "or_default")]
     #[specta(type = WhileRunning)]
     pub while_running: WhileRunning,
+    /// Show the open editor file in the composer and include its path with prompts.
+    pub attach_open_file: bool,
     /// Whether new tasks start in the agent's mode that approves everything (Claude Code's
     /// bypass permissions, Codex's full access) or in one that asks. User settings only.
     #[serde(deserialize_with = "or_default")]
@@ -159,6 +163,11 @@ pub struct AgentSettings {
     #[serde(deserialize_with = "agent_defaults")]
     #[specta(type = BTreeMap<String, BTreeMap<String, String>>)]
     pub defaults: BTreeMap<String, BTreeMap<String, String>>,
+    /// Model IDs typed in for an agent that doesn't list them (relay services): agent id → IDs.
+    /// User settings only.
+    #[serde(deserialize_with = "or_default")]
+    #[specta(type = BTreeMap<String, Vec<String>>)]
+    pub custom_models: BTreeMap<String, Vec<String>>,
     /// MCP servers passed to coding agents in `session/new`, `session/load` and `session/fork`,
     /// keyed by server name (`[agents.mcpServers.<name>]`).
     #[serde(deserialize_with = "or_default")]
@@ -192,6 +201,7 @@ impl Default for AgentSettings {
             show_work_time: true,
             show_usage_limits: true,
             show_cost: false,
+            show_claude_status_line: false,
             smooth_text: true,
             fit_window_width: false,
             chat_use_ui_font: true,
@@ -207,11 +217,13 @@ impl Default for AgentSettings {
             expand_tool_output: false,
             send_with: SendKey::Enter,
             while_running: WhileRunning::Queue,
+            attach_open_file: false,
             new_task_approvals: NewTaskApprovals::Bypass,
             network_retry_window: NetworkRetryWindow::Hour1,
             resume_interrupted: ResumeInterruptedPolicy::Ask,
             confirm_terminate_on_close: true,
             defaults: BTreeMap::new(),
+            custom_models: BTreeMap::new(),
             mcp_servers: BTreeMap::new(),
             skills: BTreeMap::new(),
             memory: AgentMemorySettings::default(),
@@ -2886,6 +2898,19 @@ mod tests {
     }
 
     #[test]
+    fn claude_status_line_default_and_round_trip() {
+        let mut settings: Settings = serde_json::from_str(r#"{"agents":{"showCost":true}}"#).unwrap();
+        assert!(!settings.agents.show_claude_status_line);
+        assert!(!Settings::default().agents.show_claude_status_line);
+
+        settings.agents.show_claude_status_line = true;
+        let json = serde_json::to_value(&settings).unwrap();
+        assert_eq!(json["agents"]["showClaudeStatusLine"], true);
+        let restored: Settings = serde_json::from_value(json).unwrap();
+        assert!(restored.agents.show_claude_status_line);
+    }
+
+    #[test]
     fn agent_meters_default_and_round_trip() {
         let old: Settings = serde_json::from_str(r#"{"agents":{"showCost":true,"foldTurns":true}}"#).unwrap();
         assert!(old.agents.show_cost);
@@ -2907,7 +2932,8 @@ mod tests {
     fn hand_edited_agent_values_it_does_not_know_keep_the_rest() {
         let settings: Settings = serde_json::from_str(
             r#"{"editor":{"fontSize":17},"agents":{"thinking":"open","sendWith":"modEnter",
-                "defaults":{"claude":{"model":"opus","effort":3},"codex":"x"}}}"#,
+                "defaults":{"claude":{"model":"opus","effort":3},"codex":"x"},
+                "customModels":{"codex":["relay/glm-6"]}}}"#,
         )
         .unwrap();
         assert_eq!(settings.editor.font_size, 17.0);
@@ -2917,6 +2943,7 @@ mod tests {
             settings.agents.defaults,
             BTreeMap::from([("claude".into(), BTreeMap::from([("model".into(), "opus".into())]))])
         );
+        assert_eq!(settings.agents.custom_models, BTreeMap::from([("codex".into(), vec!["relay/glm-6".into()])]));
     }
 
     #[test]

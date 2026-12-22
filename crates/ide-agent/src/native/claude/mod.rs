@@ -70,15 +70,15 @@ pub(crate) fn connect(
 }
 
 /// What discovery found: ACP `availableCommands`, `configOptions` for the configured model,
-/// and each model's effort option by model value (`None`: none).
+/// and each model's settings (effort, ultracode) by model value.
 pub(crate) struct Discovered {
     pub commands: Vec<Value>,
     pub options: Value,
-    pub efforts: Vec<(String, Option<Value>)>,
+    pub settings: Vec<(String, Vec<Value>)>,
 }
 
-/// Discover the slash commands and the model, mode and effort options without a prompt,
-/// ACP session, or pending session file.
+/// Discover the slash commands and the model, mode, effort and ultracode options without a
+/// prompt, ACP session, or pending session file.
 pub(crate) async fn discover(spec: ProviderSpec, cwd: PathBuf) -> Result<Discovered, String> {
     tokio::time::timeout(Duration::from_secs(5), async move {
         let spec = tokio::task::spawn_blocking(move || (spec.resolve_for_launch(&cwd), cwd));
@@ -113,7 +113,7 @@ pub(crate) async fn discover(spec: ProviderSpec, cwd: PathBuf) -> Result<Discove
         Ok(Discovered {
             commands: settings.commands.clone(),
             options: settings.options(),
-            efforts: settings.efforts_by_model(),
+            settings: settings.settings_by_model(),
         })
     })
     .await
@@ -209,14 +209,39 @@ struct State {
     titled: bool,
     /// A title is being read or generated.
     titling: bool,
+    /// The CLI reports when a queued message starts (`msg_lifecycle_v1`).
+    tracks_steers: bool,
+    /// The CLI runs a queued message at once when asked (`interrupt_send_now_v1`).
+    sends_now: bool,
 }
 
 struct Turn {
     /// The uuids of its messages: the prompt, then steers.
     uuids: Vec<String>,
+    /// The uuids of the messages the CLI finished.
+    finished: Vec<String>,
+    /// Steers the CLI has not started yet.
+    waiting: Vec<Waiting>,
     done: Option<oneshot::Sender<TurnEnd>>,
     cancelled: bool,
     failure: Option<TurnEnd>,
+}
+
+struct Waiting {
+    uuid: String,
+    /// The client's id for it.
+    id: String,
+    /// The CLI was asked to run it at once.
+    now: bool,
+}
+
+impl Turn {
+    /// Whether the turn is over once message `uuid` is done: every steer started (unless the
+    /// turn was stopped), and the messages sent after it are done too.
+    fn over_after(&self, uuid: &str) -> bool {
+        let Some(i) = self.uuids.iter().position(|u| u == uuid) else { return false };
+        (self.cancelled || self.waiting.is_empty()) && self.uuids[i + 1..].iter().all(|u| self.finished.contains(u))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -301,6 +326,13 @@ impl Shim {
         }
     }
 
+    /// Tells the client that the CLI took (or dropped) the steer it sent as `id`.
+    fn notify_steer(&self, session: &str, taken: bool, id: &str) {
+        let Some(client) = self.client.get() else { return };
+        let method = if taken { crate::STEER_TAKEN_NOTIFICATION } else { crate::STEER_DROPPED_NOTIFICATION };
+        let _ = client.notify(method, json!({ "sessionId": session, "id": id }));
+    }
+
     fn session(&self, params: &Value) -> Result<Arc<Session>, (i64, String, Option<Value>)> {
         let id = params.get("sessionId").and_then(Value::as_str).unwrap_or_default();
         self.sessions.lock().get(id).cloned().ok_or_else(|| invalid(format!("unknown session {id}")))
@@ -347,6 +379,24 @@ impl Shim {
     }
 
     /// The conversation a session started with `start` begins with.
+    /// `start` (a fork's) cut after the source's first `turns` turns; `None` when the
+    /// transcript can't be read or has fewer turns.
+    fn pin_fork(&self, cwd: &Path, start: &Start, id: &str, turns: usize) -> Option<Start> {
+        let chain = match self.base_chain(cwd, start) {
+            Ok(chain) => chain,
+            Err(e) => {
+                tracing::debug!("Claude Code fork {id}: can't read the source transcript: {e}");
+                return None;
+            }
+        };
+        let refs: Vec<&Value> = chain.iter().collect();
+        Some(match (start, history::keep(&refs, turns)?) {
+            (_, None) => Start::New { id: id.to_owned() },
+            (Start::Fork { from, .. }, Some(at)) => Start::Fork { from: from.clone(), id: id.to_owned(), at: Some(at) },
+            _ => return None,
+        })
+    }
+
     fn base_chain(&self, cwd: &Path, start: &Start) -> Result<Vec<Value>, String> {
         let (id, at) = match start {
             Start::New { .. } => return Ok(Vec::new()),
@@ -404,6 +454,8 @@ impl Shim {
                 terminal_only: Vec::new(),
                 titled: false,
                 titling: false,
+                tracks_steers: false,
+                sends_now: false,
             }),
             cwd,
             starting: tokio::sync::Mutex::new(()),
@@ -437,7 +489,7 @@ impl Shim {
                         "promptCapabilities": { "image": true, "embeddedContext": true },
                         "sessionCapabilities": { "fork": {}, "additionalDirectories": {} },
                         "mcpCapabilities": { "stdio": true, "http": true, "sse": true },
-                        "_meta": { "openidea": { "rollback": true, "steer": true, "backgroundTasks": true, "contextUsage": true } },
+                        "_meta": { "openidea": { "rollback": true, "steer": true, "steerWaits": true, "backgroundTasks": true, "contextUsage": true, "documents": true } },
                     },
                     "agentInfo": { "name": "claude", "title": "Claude Code", "version": self.version() },
                     "authMethods": [],
@@ -509,11 +561,28 @@ impl Shim {
                     // from its transcript on disk when the task's first prompt starts it.
                     None => (Start::Fork { from: source_id.to_owned(), id: id.clone(), at: None }, Settings::default()),
                 };
+                // Pinned now: the source may go on (or be running a turn) before the fork starts.
+                let wanted = params.pointer("/_meta/openidea/forkTurns").and_then(Value::as_u64);
+                let mut kept = None;
+                let start = match wanted {
+                    Some(turns) => match self.pin_fork(&cwd, &start, &id, turns as usize) {
+                        Some(pinned) => {
+                            kept = Some(turns);
+                            pinned
+                        }
+                        None => start,
+                    },
+                    None => start,
+                };
                 self.save_pending(&id, Some(&start));
                 let session = self.add_session(&id, cwd, start, true, &params);
                 session.st.lock().settings = settings;
                 let options = session.st.lock().settings.options();
-                Ok(json!({ "sessionId": id, "configOptions": options }))
+                let mut reply = json!({ "sessionId": id, "configOptions": options });
+                if let Some(turns) = kept {
+                    reply["_meta"] = json!({ "openidea": { "forkTurns": turns } });
+                }
+                Ok(reply)
             }
             "session/set_config_option" | "session/set_mode" => {
                 let session = self.session(&params)?;
@@ -524,8 +593,14 @@ impl Shim {
                         params.get("value"),
                     ),
                 };
-                let value = value.and_then(Value::as_str).ok_or_else(|| invalid("no value"))?.to_owned();
-                rt.block_on(session.set(&option, &value)).map_err(internal)?;
+                // A boolean option arrives as a JSON bool (ACP v2), or as its two value strings.
+                let value = match value {
+                    Some(Value::Bool(b)) if option == settings::ULTRACODE => b.to_string(),
+                    Some(Value::String(s)) => s.clone(),
+                    _ => return Err(invalid("no value")),
+                };
+                let unlisted_model = crate::config::asks_for_unlisted_model(&params);
+                rt.block_on(session.set(&option, &value, unlisted_model)).map_err(internal)?;
                 Ok(match method {
                     "session/set_mode" => json!({}),
                     _ => json!({ "configOptions": session.st.lock().settings.options() }),
@@ -541,8 +616,19 @@ impl Shim {
             }
             "_openidea/steer" => {
                 let session = self.session(&params)?;
-                session.steer(params.get("prompt").cloned().unwrap_or_default()).map_err(invalid)?;
-                Ok(json!({}))
+                let id = params.get("id").and_then(Value::as_str).map(str::to_owned);
+                let now = params.get("now").and_then(Value::as_bool) == Some(true);
+                let waits =
+                    session.steer(params.get("prompt").cloned().unwrap_or_default(), id, now).map_err(invalid)?;
+                Ok(json!({ "waits": waits }))
+            }
+            "_openidea/steer_now" => {
+                let session = self.session(&params)?;
+                let id = params.get("id").and_then(Value::as_str).ok_or_else(|| invalid("no id"))?;
+                // Taken, dropped or asked for already: the client hears how it settles.
+                let Some((proc, uuid)) = session.send_now(id).map_err(invalid)? else { return Ok(json!({})) };
+                rt.block_on(proc.control(json!({ "subtype": "interrupt", "send_now": true, "message_uuid": uuid })))
+                    .map_err(internal)
             }
             "_openidea/context_usage" => {
                 let session = self.session(&params)?;
@@ -699,6 +785,13 @@ impl Session {
 
     fn fail_turn(&self, message: &str) {
         let turn = self.st.lock().turn.take();
+        if let Some(t) = &turn
+            && let Some(shim) = self.shim()
+        {
+            for w in &t.waiting {
+                shim.notify_steer(&self.id, false, &w.id);
+            }
+        }
         if let Some(mut t) = turn
             && let Some(done) = t.done.take()
         {
@@ -846,6 +939,10 @@ impl Session {
                 let level = if value == "default" { Value::Null } else { json!(value) };
                 json!({ "subtype": "apply_flag_settings", "settings": { "effortLevel": level } })
             }
+            settings::ULTRACODE => json!({
+                "subtype": "apply_flag_settings",
+                "settings": { settings::ULTRACODE: value == "true" }
+            }),
             _ => return Err(format!("no setting {option}")),
         };
         proc.control(request).await?;
@@ -853,14 +950,20 @@ impl Session {
         match option {
             settings::MODE => st.settings.mode = value.to_owned(),
             settings::MODEL => st.settings.set_model(value),
+            settings::ULTRACODE => {
+                if let Some(u) = st.settings.ultracode.as_mut() {
+                    u.on = value == "true";
+                }
+            }
             _ => st.settings.effort = value.to_owned(),
         }
         Ok(())
     }
 
-    async fn set(self: &Arc<Self>, option: &str, value: &str) -> Result<(), String> {
+    async fn set(self: &Arc<Self>, option: &str, value: &str, unlisted_model: bool) -> Result<(), String> {
         let proc = self.ensure().await?;
-        if !self.st.lock().settings.valid(option, value) {
+        // Claude Code also runs models it doesn't list, and answers for itself when it can't.
+        if !(unlisted_model && option == settings::MODEL) && !self.st.lock().settings.valid(option, value) {
             return Err(format!("{option} has no value {value}"));
         }
         self.apply(&proc, option, value).await?;
@@ -902,6 +1005,13 @@ impl Session {
                         let msg = json!({ "type": "assistant", "message": e.get("message"), "parent_tool_use_id": Value::Null });
                         updates.extend(st.tr.on_message(&msg));
                     }
+                    Some("system") if e.get("subtype").and_then(Value::as_str) == Some("compact_boundary") => {
+                        let n = |k: &str| e.pointer(&format!("/compactMetadata/{k}"));
+                        let msg = json!({ "type": "system", "subtype": "compact_boundary", "uuid": e.get("uuid"),
+                            "compact_metadata": { "pre_tokens": n("preTokens"), "post_tokens": n("postTokens"),
+                                "duration_ms": n("durationMs") } });
+                        updates.extend(st.tr.on_message(&msg));
+                    }
                     _ => {}
                 }
             }
@@ -933,8 +1043,16 @@ impl Session {
             if st.cancel_at.take().is_some_and(|t| t.elapsed() < EARLY_CANCEL) {
                 return Ok(TurnEnd::Stop("cancelled"));
             }
+            st.tr.new_turn();
             let (tx, rx) = oneshot::channel();
-            st.turn = Some(Turn { uuids: vec![uuid], done: Some(tx), cancelled: false, failure: None });
+            st.turn = Some(Turn {
+                uuids: vec![uuid],
+                finished: Vec::new(),
+                waiting: Vec::new(),
+                done: Some(tx),
+                cancelled: false,
+                failure: None,
+            });
             if !proc.send(&message) {
                 st.turn = None;
                 return Err(internal("Claude Code is not running"));
@@ -944,18 +1062,39 @@ impl Session {
         Ok(rx.await.unwrap_or_else(|_| TurnEnd::Fail { message: "Claude Code exited.".into(), data: None }))
     }
 
-    fn steer(&self, prompt: Value) -> Result<(), String> {
+    /// Sends `prompt` into the running turn: at Claude's next step, or `now`. Whether the
+    /// client hears (by `id`) when the CLI takes or drops it.
+    fn steer(&self, prompt: Value, id: Option<String>, now: bool) -> Result<bool, String> {
         let uuid = new_uuid(true);
         let mut message = user_message(&prompt, &uuid, true);
-        message["priority"] = json!("now");
+        message["priority"] = json!(if now { "now" } else { "next" });
         let mut st = self.st.lock();
+        let st = &mut *st;
         let proc = st.proc.clone().ok_or("Claude Code is not running")?;
         let turn = st.turn.as_mut().filter(|t| !t.cancelled).ok_or("no turn is running")?;
-        turn.uuids.push(uuid);
+        let id = id.filter(|_| st.tracks_steers);
+        turn.uuids.push(uuid.clone());
         if !proc.send(&message) {
             return Err("Claude Code is not running".into());
         }
-        Ok(())
+        let waits = id.is_some();
+        turn.waiting.extend(id.map(|id| Waiting { uuid, id, now: false }));
+        Ok(waits)
+    }
+
+    /// The process and the uuid to run steer `id` at once, when it still waits and the CLI
+    /// was not asked yet.
+    fn send_now(&self, id: &str) -> Result<Option<(Arc<Proc>, String)>, String> {
+        let mut st = self.st.lock();
+        if !st.sends_now {
+            return Err("Claude Code can't take a waiting message at once".into());
+        }
+        let proc = st.proc.clone().ok_or("Claude Code is not running")?;
+        let waiting = st.turn.as_mut().and_then(|t| t.waiting.iter_mut().find(|w| w.id == id && !w.now));
+        Ok(waiting.map(|w| {
+            w.now = true;
+            (proc, w.uuid.clone())
+        }))
     }
 
     fn cancel(&self) {
@@ -1027,7 +1166,12 @@ impl Session {
         if proc.kill.is_cancelled() || !current {
             return;
         }
-        let updates = self.st.lock().tr.stop_children();
+        let updates = {
+            let mut st = self.st.lock();
+            let mut updates = st.tr.stop_children();
+            updates.extend(st.tr.stop_compaction());
+            updates
+        };
         let Some(shim) = self.shim() else { return };
         shim.notify(updates);
         self.fail_turn("Claude Code exited.");
@@ -1069,6 +1213,7 @@ impl Session {
             _ => {}
         }
         let mut updates = Vec::new();
+        let mut steers = Vec::new();
         let mut finished = None;
         let mut read_title = false;
         let mut refresh_usage = false;
@@ -1083,8 +1228,13 @@ impl Session {
                     }
                     Some("init") => {
                         st.terminal_only = strings(msg.get("terminal_slash_commands"));
+                        let capabilities = strings(msg.get("capabilities"));
+                        st.tracks_steers = capabilities.iter().any(|c| c == "msg_lifecycle_v1");
+                        st.sends_now = capabilities.iter().any(|c| c == "interrupt_send_now_v1");
                     }
                     Some("status") => {
+                        let cancelled = st.turn.as_ref().is_some_and(|t| t.cancelled);
+                        updates.extend(st.tr.on_compact_status(&msg, cancelled));
                         if let Some(mode) = msg.get("permissionMode").and_then(Value::as_str)
                             && mode != st.settings.mode
                         {
@@ -1124,8 +1274,23 @@ impl Session {
                 "command_lifecycle" => {
                     let uuid = msg.get("command_uuid").and_then(Value::as_str);
                     let state = msg.get("state").and_then(Value::as_str);
-                    let last = st.turn.as_ref().and_then(|t| t.uuids.last()).map(String::as_str);
-                    if uuid.is_some() && uuid == last && matches!(state, Some("completed" | "cancelled")) {
+                    let taken = match state {
+                        Some("started" | "completed") => Some(true),
+                        Some("cancelled") => Some(false),
+                        _ => None,
+                    };
+                    let done = matches!(state, Some("completed" | "cancelled"));
+                    if let (Some(uuid), Some(turn)) = (uuid, st.turn.as_mut()) {
+                        if let Some(taken) = taken
+                            && let Some(i) = turn.waiting.iter().position(|w| w.uuid == uuid)
+                        {
+                            steers.push((taken, turn.waiting.remove(i).id));
+                        }
+                        if done && turn.uuids.iter().any(|u| u == uuid) {
+                            turn.finished.push(uuid.to_owned());
+                        }
+                    }
+                    if done && uuid.is_some_and(|uuid| st.turn.as_ref().is_some_and(|t| t.over_after(uuid))) {
                         let stop = if state == Some("cancelled") || st.turn.as_ref().is_some_and(|t| t.cancelled) {
                             "cancelled"
                         } else {
@@ -1173,8 +1338,22 @@ impl Session {
                 _ => updates.extend(st.tr.on_message(&msg)),
             }
         }
+        // Steers the CLI still holds when the turn ends must not run on their own later.
+        let left = finished.as_mut().map(|(turn, _): &mut (Turn, TurnEnd)| std::mem::take(&mut turn.waiting));
+        for Waiting { uuid, id, .. } in left.into_iter().flatten() {
+            let proc = proc.clone();
+            tokio::spawn(async move {
+                if let Err(e) = proc.control(json!({ "subtype": "cancel_async_message", "message_uuid": uuid })).await {
+                    tracing::debug!("cancelling a steer claude did not take: {e}");
+                }
+            });
+            steers.push((false, id));
+        }
         if let Some(shim) = self.shim() {
             shim.notify(updates);
+            for (taken, id) in steers {
+                shim.notify_steer(&self.id, taken, &id);
+            }
         }
         if let Some((mut turn, end)) = finished
             && let Some(done) = turn.done.take()
@@ -1204,9 +1383,13 @@ impl Session {
             };
             let n = |k: &str| usage.get(k).and_then(Value::as_u64);
             let (Some(used), Some(size)) = (n("totalTokens"), n("maxTokens").filter(|m| *m > 0)) else { return };
-            let update = me.st.lock().tr.on_context_usage(used, size);
+            let updates = {
+                let mut st = me.st.lock();
+                let usage = st.tr.on_context_usage(used, size);
+                std::iter::once(usage).chain(st.tr.on_compacted_usage(used)).collect()
+            };
             if let Some(shim) = me.shim() {
-                shim.notify(vec![update]);
+                shim.notify(updates);
             }
         });
     }
@@ -1419,8 +1602,8 @@ fn join_answers(items: &[&str]) -> String {
         .join(", ")
 }
 
-/// Whether `result` ends `turn`: it answers the turn's last message, or (stopped) any of
-/// its messages, or names none (the CLI's own error before the turn began).
+/// Whether `result` ends `turn`: it answers a message after which the turn is over, or
+/// (stopped) any of its messages, or names none (the CLI's own error before the turn began).
 fn belongs(turn: &Turn, result: &Value) -> bool {
     // Prompts are sent with the origin `human`, and their results echo it.
     if result.get("origin").is_some_and(|o| !o.is_null() && o.get("kind").and_then(Value::as_str) != Some("human")) {
@@ -1431,8 +1614,7 @@ fn belongs(turn: &Turn, result: &Value) -> bool {
     if uuids.is_empty() {
         return true;
     }
-    let last = turn.uuids.last();
-    uuids.iter().any(|u| Some(u) == last) || turn.cancelled && uuids.iter().any(|u| turn.uuids.contains(u))
+    uuids.iter().any(|u| turn.over_after(u)) || turn.cancelled && uuids.iter().any(|u| turn.uuids.contains(u))
 }
 
 /// How `result` ends `turn`.
@@ -1528,11 +1710,27 @@ fn user_message(prompt: &Value, uuid: &str, steer: bool) -> Value {
             "resource" => {
                 let r = block.get("resource").cloned().unwrap_or_default();
                 let uri = r.get("uri").and_then(Value::as_str).unwrap_or_default();
-                if let Some(text) = r.get("text").and_then(Value::as_str) {
+                if let Some(blob) = r.get("blob").and_then(Value::as_str).filter(|b| !b.is_empty())
+                    && r.get("mimeType").and_then(Value::as_str) == Some("application/pdf")
+                {
+                    let mut doc = json!({
+                        "type": "document",
+                        "source": { "type": "base64", "media_type": "application/pdf", "data": blob },
+                    });
+                    let decoded = crate::images::uri_path(uri);
+                    if let Some(title) =
+                        Path::new(&decoded).file_name().and_then(|n| n.to_str()).filter(|t| !t.is_empty())
+                    {
+                        doc["title"] = json!(title);
+                    }
+                    content.push(doc);
+                } else if let Some(text) = r.get("text").and_then(Value::as_str) {
                     content.push(json!({ "type": "text", "text": link(uri) }));
                     context.push(
                         json!({ "type": "text", "text": format!("\n<context ref=\"{uri}\">\n{text}\n</context>") }),
                     );
+                } else if !uri.is_empty() {
+                    content.push(json!({ "type": "text", "text": link(uri) }));
                 }
             }
             "image" if !s("data").is_empty() => content.push(json!({

@@ -1,6 +1,8 @@
 //! Folds ACP `session/update` notifications into a task's entries.
 
-use crate::model::{AgentEntry, AgentImage, AgentPlanItem, AgentSubagentStatus, AgentToolDiff, AgentToolStatus};
+use crate::model::{
+    AgentCompaction, AgentEntry, AgentImage, AgentPlanItem, AgentSubagentStatus, AgentToolDiff, AgentToolStatus,
+};
 use ide_core::IpcPath;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -80,6 +82,12 @@ impl Timeline {
             }
             "tool_call" => {
                 let id = str_field(update, "toolCallId");
+                // A compaction first heard of when it was over: nobody saw it start.
+                let unseen = compaction_meta(update).is_some()
+                    && matches!(
+                        tool_status(update.get("status")),
+                        Some(AgentToolStatus::Completed | AgentToolStatus::Failed)
+                    );
                 let entry = AgentEntry::Tool {
                     id: id.clone(),
                     title: str_field(update, "title"),
@@ -89,9 +97,10 @@ impl Timeline {
                     output: None,
                     images: Vec::new(),
                     diffs: Vec::new(),
-                    started_ms: Some(crate::now_ms()),
+                    started_ms: (!unseen).then(crate::now_ms),
                     ended_ms: None,
                     command: None,
+                    compaction: None,
                 };
                 let index = match self.tools.get(&id) {
                     Some(&i) => {
@@ -112,6 +121,14 @@ impl Timeline {
                 self.merge_tool(index, update);
                 out.changed.push(index);
             }
+            "notice" => {
+                let severity = Some(str_field(update, "severity")).filter(|s| !s.is_empty());
+                out.changed.push(self.push(AgentEntry::Notice {
+                    title: str_field(update, "title"),
+                    description: str_field(update, "description"),
+                    severity: severity.unwrap_or_else(|| "info".to_owned()),
+                }));
+            }
             "plan" => {
                 let items = update
                     .get("entries")
@@ -122,7 +139,13 @@ impl Timeline {
                             .collect()
                     })
                     .unwrap_or_default();
-                let entry = AgentEntry::Plan { items };
+                let explanation = update
+                    .get("explanation")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let entry = AgentEntry::Plan { items, explanation };
                 let index = match self.plan {
                     Some(i) => {
                         self.entries[i] = entry;
@@ -155,8 +178,20 @@ impl Timeline {
     }
 
     fn merge_tool(&mut self, index: usize, update: &Value) {
-        let AgentEntry::Tool { title, kind, status, locations: locs, output, images, diffs, ended_ms, command, .. } =
-            &mut self.entries[index]
+        let AgentEntry::Tool {
+            title,
+            kind,
+            status,
+            locations: locs,
+            output,
+            images,
+            diffs,
+            ended_ms,
+            command,
+            compaction,
+            started_ms,
+            ..
+        } = &mut self.entries[index]
         else {
             return;
         };
@@ -170,6 +205,25 @@ impl Timeline {
             *status = s;
             if matches!(s, AgentToolStatus::Completed | AgentToolStatus::Failed) && ended_ms.is_none() {
                 *ended_ms = Some(crate::now_ms());
+            }
+        }
+        if let Some(meta) = compaction_meta(update) {
+            let tokens = |key: &str| {
+                meta.get(key).and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0)
+            };
+            let known = compaction.get_or_insert_with(Box::<AgentCompaction>::default);
+            known.pre_tokens = tokens("preTokens").or(known.pre_tokens);
+            known.post_tokens = tokens("postTokens").or(known.post_tokens);
+            if update.get("status").is_some() {
+                known.stopped = meta.get("stopped").and_then(Value::as_bool) == Some(true);
+            }
+            if update.get("status").and_then(Value::as_str) == Some("completed") {
+                // Its completion can come after the turn it was thought to be cut off with.
+                let now = crate::now_ms();
+                *ended_ms = Some(now);
+                if started_ms.is_none() {
+                    *started_ms = meta.get("durationMs").and_then(Value::as_f64).map(|took| now - took);
+                }
             }
         }
         if let Some(raw) = update.pointer("/rawInput/command").or_else(|| update.pointer("/rawInput/cmd"))
@@ -319,10 +373,13 @@ impl Timeline {
                     *done_ms = done;
                     changed.push(i);
                 }
-                AgentEntry::Tool { status, .. }
+                AgentEntry::Tool { status, compaction, .. }
                     if matches!(status, AgentToolStatus::Pending | AgentToolStatus::Running) =>
                 {
                     *status = AgentToolStatus::Failed;
+                    if let Some(compaction) = compaction {
+                        compaction.stopped = true;
+                    }
                     changed.push(i);
                 }
                 AgentEntry::Permission { chosen, .. } if chosen.is_none() => {
@@ -357,6 +414,11 @@ fn subagent_status(state: &Value) -> Option<(AgentSubagentStatus, Option<String>
     })
 }
 
+/// What an update says of the compaction its call stands for; present (even empty) on every such call.
+fn compaction_meta(update: &Value) -> Option<&Value> {
+    update.pointer("/_meta/openidea/compaction").filter(|m| m.is_object())
+}
+
 /// Folds a tool update's content into its output, diffs and images.
 fn merge_content(
     content: &[Value],
@@ -366,6 +428,7 @@ fn merge_content(
 ) {
     let mut text = String::new();
     let mut new_diffs = Vec::new();
+    let mut budget = crate::tool_diff::PreviewBudget::default();
     let mut new_images = Vec::new();
     for item in content {
         match item.get("type").and_then(Value::as_str) {
@@ -380,12 +443,7 @@ fn merge_content(
                     text.push_str(&t);
                 }
             }
-            Some("diff") => {
-                let old = item.get("oldText").and_then(Value::as_str).unwrap_or_default();
-                let new = item.get("newText").and_then(Value::as_str).unwrap_or_default();
-                let (added, removed) = line_stats(old, new);
-                new_diffs.push(AgentToolDiff { path: IpcPath(str_field(item, "path").into()), added, removed });
-            }
+            Some("diff") => new_diffs.push(budget.diff(item)),
             _ => {}
         }
     }
@@ -435,10 +493,6 @@ fn locations(v: Option<&Value>) -> Vec<IpcPath> {
     v.and_then(Value::as_array)
         .map(|a| a.iter().filter_map(|l| l.get("path")?.as_str()).map(|p| IpcPath(p.into())).collect())
         .unwrap_or_default()
-}
-
-fn line_stats(old: &str, new: &str) -> (u32, u32) {
-    ide_vcs::diff_hunks(old, new).iter().fold((0, 0), |(a, r), h| (a + h.lines, r + h.old_lines))
 }
 
 fn tail(mut text: String) -> String {
@@ -605,11 +659,33 @@ mod tests {
         assert_eq!(applied.changed, vec![0]);
         let AgentEntry::Tool { status, diffs, output, locations, .. } = &t.entries[0] else { panic!() };
         assert_eq!(*status, AgentToolStatus::Completed);
-        assert_eq!(diffs, &vec![AgentToolDiff { path: IpcPath("/p/a.rs".into()), added: 2, removed: 1 }]);
+        let [diff] = diffs.as_slice() else { panic!() };
+        assert_eq!(diff.path, IpcPath("/p/a.rs".into()));
+        assert_eq!((diff.added, diff.removed), (2, 1));
         assert_eq!(output.as_deref(), Some("done"));
+        let preview = diff.preview.as_ref().unwrap();
+        assert!(!preview.numbered);
+        assert_eq!(preview.patch, "@@ -1,2 +1,3 @@\n a\n-b\n+B\n+c\n");
         assert_eq!(locations, &vec![IpcPath("/p/a.rs".into())]);
         // Unknown calls are ignored.
         assert!(t.apply(&json!({"sessionUpdate": "tool_call_update", "toolCallId": "zz"})).changed.is_empty());
+    }
+
+    #[test]
+    fn a_compaction_its_turn_leaves_running_is_stopped() {
+        let mut t = Timeline::default();
+        t.apply(&json!({"sessionUpdate": "tool_call", "toolCallId": "k", "title": "Compact conversation",
+            "status": "in_progress", "_meta": {"openidea": {"compaction": {}}}}));
+        t.apply(&json!({"sessionUpdate": "tool_call", "toolCallId": "r", "title": "Read", "status": "in_progress"}));
+        t.end_turn(Some(1.0));
+        assert!(matches!(&t.entries[0], AgentEntry::Tool { status: AgentToolStatus::Failed, compaction: Some(c), .. }
+            if c.stopped));
+        assert!(matches!(&t.entries[1], AgentEntry::Tool { compaction: None, .. }));
+        // Conversations saved before compactions were told apart.
+        let mut saved = serde_json::to_value(&t.entries[0]).unwrap();
+        saved.as_object_mut().unwrap().remove("compaction");
+        let entry: AgentEntry = serde_json::from_value(saved).unwrap();
+        assert!(matches!(entry, AgentEntry::Tool { compaction: None, .. }));
     }
 
     #[test]
@@ -637,6 +713,44 @@ mod tests {
     }
 
     #[test]
+    fn plan_carries_its_explanation_and_clears_it_when_the_next_update_has_none() {
+        let mut t = Timeline::default();
+        let plan = |explanation: Value| {
+            json!({
+                "sessionUpdate": "plan",
+                "entries": [{"content": "x", "priority": "medium", "status": "in_progress"}],
+                "explanation": explanation,
+            })
+        };
+        t.apply(&plan(json!("  Ship the goal view  ")));
+        let AgentEntry::Plan { explanation, .. } = &t.entries[0] else { panic!() };
+        assert_eq!(explanation.as_deref(), Some("Ship the goal view"));
+        // A plan saved before explanations existed restores without one.
+        let legacy = serde_json::json!({"type": "plan", "items": [{"content": "x", "status": "pending"}]});
+        let restored: AgentEntry = serde_json::from_value(legacy).unwrap();
+        assert!(matches!(restored, AgentEntry::Plan { explanation: None, .. }));
+        t.apply(&plan(json!(null)));
+        let AgentEntry::Plan { explanation, .. } = &t.entries[0] else { panic!() };
+        assert_eq!(*explanation, None);
+    }
+
+    #[test]
+    fn a_notice_is_an_entry_of_its_own() {
+        let mut t = Timeline::default();
+        assert!(t.apply(&json!({"sessionUpdate": "future_kind", "x": 1})).changed.is_empty());
+        let miss = json!({"sessionUpdate": "notice", "title": "Cache miss", "severity": "warning",
+            "description": "1200 tokens"});
+        assert_eq!(t.apply(&miss).changed, [0]);
+        assert_eq!(t.apply(&json!({"sessionUpdate": "notice", "title": 5})).changed, [1]);
+        let notice = |title: &str, description: &str, severity: &str| AgentEntry::Notice {
+            title: title.into(),
+            description: description.into(),
+            severity: severity.into(),
+        };
+        assert_eq!(t.entries, [notice("Cache miss", "1200 tokens", "warning"), notice("", "", "info")]);
+    }
+
+    #[test]
     fn end_turn_records_when_the_last_message_was_answered() {
         let user = |sent: f64| AgentEntry::User {
             text: "q".into(),
@@ -647,6 +761,7 @@ mod tests {
             steered: false,
             recovery: None,
             retry_attempt: None,
+            turn_summary: None,
         };
         let mut t = Timeline::default();
         t.push(user(1.0));
@@ -670,6 +785,7 @@ mod tests {
             steered,
             recovery: None,
             retry_attempt: None,
+            turn_summary: None,
         };
         let mut t = Timeline::default();
         t.push(user(1.0, false));

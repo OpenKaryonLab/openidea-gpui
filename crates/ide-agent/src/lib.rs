@@ -31,7 +31,9 @@ pub mod security;
 mod shell;
 pub mod skill_installer;
 pub mod skills;
+pub mod statusline;
 mod timeline;
+mod tool_diff;
 mod worktree;
 
 pub use automation::*;
@@ -183,14 +185,29 @@ pub(crate) const LIMITS_UPDATE: &str = "openidea_limits";
 pub(crate) const BACKGROUND_TASKS_UPDATE: &str = "openidea_background_tasks";
 /// A native agent's diagnostic, including warnings emitted before a session exists.
 pub(crate) const WARNING_NOTIFICATION: &str = "_openidea/warning";
-/// Referenced files up to this size are embedded in the prompt (when the agent takes it).
-const MAX_EMBED: u64 = 256 * 1024;
+/// The agent took a steered message (`{ sessionId, id }`) that waited for it into its turn.
+pub(crate) const STEER_TAKEN_NOTIFICATION: &str = "_openidea/steer_taken";
+/// The agent dropped a steered message (`{ sessionId, id }`) that waited for it.
+pub(crate) const STEER_DROPPED_NOTIFICATION: &str = "_openidea/steer_dropped";
+/// Asks the agent to take the steered message `id` that waits for it at once.
+const STEER_NOW_METHOD: &str = "_openidea/steer_now";
+/// Small UTF-8 referenced files up to this size are embedded in the prompt when the agent
+/// requests `embeddedContext`. Larger files (CSVs, Markdown, logs, large sources) are sent as
+/// `resource_link` references with `mimeType` and `size` so coding agents inspect them on demand.
+const MAX_EMBED: u64 = 32 * 1024;
+/// Maximum audio file size inlined as an ACP `audio` block when `promptCapabilities.audio` is advertised.
+const MAX_AUDIO_INLINE_BYTES: u64 = 10 * 1024 * 1024;
+/// Maximum PDF size inlined as an ACP `resource` blob when native document support is advertised;
+/// larger PDFs stay `resource_link` so agent tools can paginate them on disk.
+const MAX_DOCUMENT_INLINE_BYTES: u64 = 10 * 1024 * 1024;
 /// How long a probe waits for the agent to answer `initialize`.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long deleting a task waits for its agent to exit before removing the worktree.
 const EXIT_WAIT: Duration = Duration::from_secs(5);
 /// Change lists can each open several Git pipes; leave room for interactive VCS operations.
 const MAX_CHANGE_READS: usize = 4;
+/// What a turn's summary may read to count its lines.
+const MAX_SUMMARY_BYTES: usize = 4 * 1024 * 1024;
 
 /// The agent tasks of one project.
 pub struct AgentManager {
@@ -471,6 +488,10 @@ impl Shared {
         self.config_for_new_task(config, provider)
     }
 
+    fn accepts_any_model(&self, provider: &str) -> bool {
+        self.spec(provider).is_some_and(|spec| spec.driver.accepts_any_model())
+    }
+
     fn config_for_new_task(&self, mut config: Vec<AgentConfigOption>, provider: &str) -> Vec<AgentConfigOption> {
         // Model-specific options are offered separately, never as provider-wide defaults.
         config.retain(|o| !config::is_per_model_option(o));
@@ -597,6 +618,9 @@ struct TaskFile {
     /// The user named the task: its agent's own title updates no longer replace it.
     #[serde(default, skip_serializing_if = "is_false")]
     title_renamed: bool,
+    /// Title showing before the user named the task, so a blank rename can restore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_title: Option<String>,
     /// [`NewAgentTask::ephemeral`]: the task file is never written, and new sessions ask the
     /// agent not to save their history.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -692,6 +716,9 @@ struct ForkStart {
     source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     target: Option<String>,
+    /// The source's turns the fork keeps; the agent drops the rest as it forks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turns: Option<u32>,
 }
 
 /// A canonical lowercase UUID, the only session id shape either native agent writes.
@@ -848,6 +875,8 @@ struct TaskState {
     pending_rollback: u32,
     /// The user named the task; see `TaskFile::title_renamed`.
     title_renamed: bool,
+    /// See `TaskFile::auto_title`.
+    auto_title: Option<String>,
     /// [`NewAgentTask::ephemeral`].
     ephemeral: bool,
     /// See `TaskFile::pending_native_fork`: cleared once a session is established.
@@ -867,9 +896,46 @@ struct TaskState {
     /// Shell commands the user ran with `!` since the last prompt, as the text block that
     /// goes ahead of the next one.
     shell_context: Vec<String>,
+    /// Steered messages the agent dropped this turn, now first in the queue: that turn's end
+    /// leaves them for the user.
+    steers_requeued: Vec<String>,
+    /// Steered messages whose request the agent has not answered yet: that call settles them.
+    steers_unconfirmed: HashSet<String>,
+    /// The waiting message the user asked to send now when the agent couldn't take it at once.
+    steer_sent_now: Option<String>,
 }
 
 impl TaskState {
+    /// Moves waiting message `index` to the queue, after those moved before it this turn.
+    fn requeue_steered(&mut self, index: usize) {
+        let item = self.task.steering.remove(index);
+        let at = self.task.queue.iter().take_while(|q| self.steers_requeued.contains(&q.id)).count();
+        self.steers_requeued.push(item.id.clone());
+        self.task.queue.insert(at, item);
+    }
+
+    /// Moves the messages still waiting to the queue at the turn's end. Whether the queue
+    /// must wait for the user: it holds messages the agent dropped, unless the user asked to
+    /// send one now (it goes first), or that one was taken meanwhile.
+    fn requeue_steering(&mut self) -> bool {
+        let mut index = 0;
+        while index < self.task.steering.len() {
+            if self.steers_unconfirmed.contains(&self.task.steering[index].id) {
+                index += 1;
+            } else {
+                self.requeue_steered(index);
+            }
+        }
+        let requeued = std::mem::take(&mut self.steers_requeued);
+        let Some(sent_now) = self.steer_sent_now.take() else {
+            return self.task.queue.iter().any(|q| requeued.contains(&q.id));
+        };
+        let Some(index) = self.task.queue.iter().position(|q| q.id == sent_now) else { return true };
+        let item = self.task.queue.remove(index);
+        self.task.queue.insert(0, item);
+        false
+    }
+
     fn change_status(&mut self, status: AgentStatus, error: Option<String>) {
         self.task.retry = None;
         if matches!(status, AgentStatus::Starting | AgentStatus::Running | AgentStatus::Archived) {
@@ -1138,6 +1204,8 @@ impl AgentManager {
                     if !is_remote_live {
                         f.task.retry = None;
                         f.task.background.clear();
+                        let waiting = std::mem::take(&mut f.task.steering);
+                        f.task.queue.splice(0..0, waiting);
                     }
                     // What an archived task's agent offered is only a cache, and a long list
                     // repeated in every archived task: its next session reports its own.
@@ -1594,6 +1662,7 @@ impl AgentManager {
             commands: self.shared.known_commands(&spec.id),
             usage: None,
             queue: Vec::new(),
+            steering: Vec::new(),
             capabilities: self.shared.probes.lock().get(&spec.id).map(|p| p.capabilities).unwrap_or_default(),
             resets_ms: None,
             retry: None,
@@ -1622,6 +1691,7 @@ impl AgentManager {
             subagents: Vec::new(),
             pending_rollback: 0,
             title_renamed: true,
+            auto_title: None,
             ephemeral: provisional,
             pending_native_fork: None,
         };
@@ -1695,6 +1765,7 @@ impl AgentManager {
             commands: self.shared.known_commands(&spec.id),
             usage: None,
             queue: Vec::new(),
+            steering: Vec::new(),
             capabilities: self.shared.probes.lock().get(&spec.id).map(|p| p.capabilities).unwrap_or_default(),
             resets_ms: None,
             retry: None,
@@ -1723,8 +1794,9 @@ impl AgentManager {
             subagents: Vec::new(),
             pending_rollback: 0,
             title_renamed: true,
+            auto_title: None,
             ephemeral: false,
-            pending_native_fork: Some(ForkStart { source: session_id.to_owned(), target }),
+            pending_native_fork: Some(ForkStart { source: session_id.to_owned(), target, turns: None }),
         };
         let handle = Task::restore(file, self.shared.clone());
         let epoch = {
@@ -1828,6 +1900,12 @@ impl AgentManager {
         let mut wanted = req.config;
         for choice in &wanted {
             if let Some(o) = config.iter_mut().find(|o| o.id == choice.id) {
+                if o.category.as_deref() == Some("model")
+                    && !o.values.iter().any(|v| v.value == choice.value)
+                    && self.shared.accepts_any_model(&spec.id)
+                {
+                    o.values.push(config::unlisted_model(&choice.value));
+                }
                 o.current = Some(choice.value.clone());
             }
         }
@@ -1889,6 +1967,7 @@ impl AgentManager {
             commands: self.shared.known_commands(&spec.id),
             usage: None,
             queue: Vec::new(),
+            steering: Vec::new(),
             capabilities: self.shared.probes.lock().get(&spec.id).map(|p| p.capabilities).unwrap_or_default(),
             resets_ms: None,
             retry: None,
@@ -1923,6 +2002,7 @@ impl AgentManager {
             subagents: Vec::new(),
             pending_rollback: 0,
             title_renamed,
+            auto_title: None,
             ephemeral: req.ephemeral,
             pending_native_fork: None,
         };
@@ -1980,7 +2060,7 @@ impl AgentManager {
         // An agent that takes messages mid-turn gets it right away (never for scheduled turns,
         // which must run their own dispatch trust and permission checks).
         let prompt = match now && scheduled.is_none() {
-            true => match task.steer(prompt).await {
+            true => match task.steer(prompt, false).await {
                 Ok(()) => return Ok(()),
                 Err(prompt) => prompt,
             },
@@ -2058,6 +2138,10 @@ impl AgentManager {
     /// messages mid-turn, else next, cancelling the current turn if there is one.
     pub async fn send_queued_now(&self, id: &str, queued: &str) -> IdeResult<()> {
         let task = self.task(id)?;
+        if task.state.lock().task.steering.iter().any(|item| item.id == queued) {
+            task.steer_now(queued).await;
+            return Ok(());
+        }
         let (item, busy, epoch) = task.take_queued(queued, true)?;
         let scheduled = item.scheduled;
         if !busy {
@@ -2068,7 +2152,7 @@ impl AgentManager {
         // Out of the queue while it is steered, so the turn ending meanwhile doesn't send it twice.
         // Scheduled items never steer mid-turn so their dispatch trust & ceiling checks run first.
         let prompt = if scheduled.is_none() {
-            match task.steer(item.prompt).await {
+            match task.steer(item.prompt, true).await {
                 Ok(()) => return Ok(()),
                 Err(prompt) => prompt,
             }
@@ -2140,6 +2224,7 @@ impl AgentManager {
             let target = match session_target {
                 Some(target) => target,
                 None if discovered.is_some() => discovered.unwrap(),
+                None if option == "model" && task.shared.accepts_any_model(&provider) => config::unreported_model(),
                 None => return Err(IdeError::not_found("no such setting")),
             };
             if s.pending_model.is_some() && config::is_per_model_option(&target) {
@@ -2266,16 +2351,21 @@ impl AgentManager {
     }
 
     /// Copies the task's conversation into a new task in the same directory, up to its
-    /// first `turns` turns (all of them when `None`). The copy loads its own session on
+    /// first `turns` turns (all the finished ones when `None`). The copy loads its own session on
     /// its first message.
     pub async fn fork(&self, id: &str, turns: Option<u32>) -> IdeResult<AgentTask> {
         let source = self.task(id)?;
-        {
-            let state = source.state.lock();
-            if state.busy || state.removing_worktree {
+        // While a turn runs, the copy stops before it.
+        let running = {
+            let s = source.state.lock();
+            let turn_runs =
+                matches!(s.task.status, AgentStatus::Starting | AgentStatus::Running | AgentStatus::NeedsInput)
+                    && running_turn(&s.history.conversation.main.entries).is_some();
+            if s.removing_worktree || (s.busy && !turn_runs) {
                 return Err(IdeError::invalid("wait until the agent is done"));
             }
-        }
+            s.busy
+        };
         let epoch = self.shared.shutdown_epoch();
         // A Codex fork must be opened by its own task: the creating app-server owns its writer.
         // It can also fork a recorded thread whose writer is held by another process.
@@ -2289,10 +2379,14 @@ impl AgentManager {
             None
         };
         let total = turn_starts(&source.state.lock().history.conversation.main.entries).len() as u32;
-        let keep = turns.unwrap_or(total).min(total);
+        let done = total - u32::from(running);
+        let keep = turns.unwrap_or(done).min(done);
         let capabilities = live.as_ref().map(|l| l.capabilities).unwrap_or(source.state.lock().task.capabilities);
         if !capabilities.fork || (keep < total && !capabilities.rollback) {
             return Err(IdeError::invalid("this agent can't copy a conversation from there"));
+        }
+        if keep == 0 && running {
+            return Err(IdeError::invalid("wait until the agent finishes its first turn"));
         }
         let session = if let Some(live) = &live {
             let (cwd, provider_id, mcp_overrides, project_root) = {
@@ -2318,19 +2412,19 @@ impl AgentManager {
                             &roots,
                         );
                         params["sessionId"] = json!(live.session);
+                        set_openidea_meta(&mut params, "forkTurns", json!(keep));
                         params
                     },
                     None,
                 )
                 .await
                 .map_err(|e| IdeError::internal(source.describe(e)))?;
-            Some(
-                reply
-                    .get("sessionId")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| IdeError::internal("the agent returned no session"))?
-                    .to_owned(),
-            )
+            let id = reply
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .ok_or_else(|| IdeError::internal("the agent returned no session"))?
+                .to_owned();
+            Some((id, forked_turns(&reply) == Some(keep)))
         } else {
             None
         };
@@ -2350,6 +2444,7 @@ impl AgentManager {
                 updated_ms: now,
                 usage: None,
                 queue: Vec::new(),
+                steering: Vec::new(),
                 resets_ms: None,
                 retry: None,
                 background: Box::default(),
@@ -2357,6 +2452,10 @@ impl AgentManager {
                 interrupted: None,
                 unread: false,
                 ..s.task.clone()
+            };
+            let (session, cut) = match session {
+                Some((id, cut)) => (Some(id), cut),
+                None => (None, false),
             };
             TaskFile {
                 task,
@@ -2372,10 +2471,11 @@ impl AgentManager {
                 turn: None,
                 turns: Vec::new(),
                 subagents: s.history.conversation.saved_subagents(),
-                pending_rollback: total - keep,
+                pending_rollback: if cut { 0 } else { total - keep },
                 title_renamed: s.title_renamed,
+                auto_title: s.auto_title.clone(),
                 ephemeral: s.ephemeral,
-                pending_native_fork: codex_source.map(|source| ForkStart { source, target: None }),
+                pending_native_fork: codex_source.map(|source| ForkStart { source, target: None, turns: Some(keep) }),
             }
         };
         // Copying may have started the source's agent: it stops again once idle.
@@ -2634,7 +2734,7 @@ impl AgentManager {
                     s.history.turns.clear();
                     match popped {
                         Some(AgentEntry::User { text, images, .. }) => {
-                            (AgentPrompt { text, files: Vec::new(), images }, None, true)
+                            (AgentPrompt { text, images, ..Default::default() }, None, true)
                         }
                         _ => (continuation_prompt_for(interrupted.reason), Some(interrupted.reason), false),
                     }
@@ -2961,8 +3061,8 @@ impl AgentManager {
             None => "Skipped".to_owned(),
             Some(answer) => {
                 let (text, record) = async_questions::reply(&questions, &answer)?;
-                let prompt = AgentPrompt { text, files: Vec::new(), images: Vec::new() };
-                if let Err(prompt) = task.steer(prompt).await {
+                let prompt = AgentPrompt { text, ..Default::default() };
+                if let Err(prompt) = task.steer(prompt, false).await {
                     if task.state.lock().busy {
                         return Err(IdeError::unavailable("the reply could not join the running turn; try again"));
                     }
@@ -3016,18 +3116,46 @@ impl AgentManager {
         Ok(())
     }
 
-    /// Renames the task; the agent's own later title updates keep the user's choice.
+    /// The agent's own id for task `id`'s session (what its CLI resumes), once it has one.
+    pub fn session_id(&self, id: &str) -> IdeResult<Option<String>> {
+        Ok(self.task(id)?.state.lock().session_id.clone())
+    }
+
+    /// Renames the task. A blank title clears the custom name: the title from before
+    /// the user named it comes back, and the agent's own later titles apply again.
     pub fn rename(&self, id: &str, title: &str) -> IdeResult<()> {
         let title = title.trim();
+        let task = self.task(id)?;
         if title.is_empty() {
-            return Err(IdeError::invalid("the title is empty"));
+            let changed = {
+                let mut s = task.state.lock();
+                if !s.title_renamed {
+                    false
+                } else if let Some(restored) = automatic_title(&s) {
+                    let changed = s.task.title != restored || s.title_renamed;
+                    s.task.title = restored;
+                    s.title_renamed = false;
+                    s.auto_title = None;
+                    changed
+                } else {
+                    false
+                }
+            };
+            if changed {
+                task.persist();
+                task.emit_task();
+            }
+            return Ok(());
         }
         let title: String = title.chars().take(200).collect();
-        let task = self.task(id)?;
         {
             let mut s = task.state.lock();
             if s.task.title == title && s.title_renamed {
                 return Ok(());
+            }
+            // The title on screen is the automatic one until the user names the task.
+            if !s.title_renamed {
+                s.auto_title = Some(s.task.title.clone());
             }
             s.task.title = title;
             s.title_renamed = true;
@@ -3346,7 +3474,7 @@ impl AgentManager {
                 Some(changed) => changed.clone(),
                 None => worktree::changed_in_turn(&cwd, &turn)?.1,
             };
-            worktree::turn_changes(&cwd, &turn, &dir, &changed)
+            worktree::turn_changes(&cwd, &turn, &dir, &changed, None)
         })
         .await
     }
@@ -3549,7 +3677,7 @@ impl AgentManager {
                 None => worktree::changed_in_turn(&cwd, &turn)?.1,
             };
             let mut restamped = Vec::new();
-            for change in worktree::turn_changes(&cwd, &turn, &dir, &changed)?
+            for change in worktree::turn_changes(&cwd, &turn, &dir, &changed, None)?
                 .iter()
                 .filter(|c| rel_paths.as_ref().is_none_or(|p| p.contains(&c.rel_path)))
             {
@@ -3918,6 +4046,7 @@ impl Task {
                 touched: file.touched.map(Arc::new),
                 pending_rollback: file.pending_rollback,
                 title_renamed: file.title_renamed,
+                auto_title: file.auto_title,
                 ephemeral: file.ephemeral,
                 pending_native_fork: file.pending_native_fork,
                 busy: false,
@@ -3926,6 +4055,9 @@ impl Task {
                 active_scheduled_turn: None,
                 background_tasks: Vec::new(),
                 shell_context: Vec::new(),
+                steers_requeued: Vec::new(),
+                steers_unconfirmed: HashSet::new(),
+                steer_sent_now: None,
             }),
             live: Mutex::new(None),
             connecting_peer: Mutex::new(None),
@@ -4013,14 +4145,24 @@ impl Task {
     }
 
     /// Records the files that changed in the checkout while the turn ran: the turn's, and in
-    /// the project's own checkout also the task's.
+    /// the project's own checkout also the task's, with a summary on the message that started it.
     async fn record_turn_changes(self: &Arc<Self>, epoch: u64) {
-        let (cwd, turn, _) = self.last_turn();
+        let (cwd, turn, dir) = self.last_turn();
         let Some(turn) = turn else { return };
         let start = turn.clone();
-        let Ok((in_worktree, all)) = vcs(&self.shared, move || worktree::changed_in_turn(&cwd, &start)).await else {
-            return;
-        };
+        let read = vcs(&self.shared, move || {
+            let (in_worktree, all) = worktree::changed_in_turn(&cwd, &start)?;
+            let summary = match worktree::turn_changes(&cwd, &start, &dir, &all, Some(MAX_SUMMARY_BYTES)) {
+                Ok(changes) => AgentTurnSummary::of(&changes),
+                Err(e) => {
+                    tracing::warn!("summarizing what a turn changed: {e}");
+                    None
+                }
+            };
+            Ok((in_worktree, all, summary))
+        });
+        let Ok((in_worktree, all, summary)) = read.await else { return };
+        let mut summarized = None;
         {
             let mut s = self.state.lock();
             if self.shared.shut_down_since(epoch) {
@@ -4036,7 +4178,15 @@ impl Task {
             if let Some(last) = s.history.turns.last_mut() {
                 *last = Some(Arc::new(worktree::TurnStart { changed: Some(all), ..(*turn).clone() }));
             }
+            if summary.is_some() {
+                let entries = &mut s.history.conversation.main.entries;
+                summarized = entries.iter().rposition(|e| matches!(e, AgentEntry::User { steered: false, .. }));
+                if let Some(AgentEntry::User { turn_summary, .. }) = summarized.map(|i| &mut entries[i]) {
+                    *turn_summary = summary;
+                }
+            }
         }
+        self.mark_dirty(summarized.map(|i| (None, i)));
         self.persist_soon_for_epoch(epoch);
     }
 
@@ -4065,6 +4215,7 @@ impl Task {
             return Err(IdeError::new(ErrorKind::OutOfSync, "Message is no longer queued"));
         };
         let item = s.task.queue.remove(index);
+        s.steers_requeued.retain(|requeued| requeued != id);
         let was_busy = s.busy;
         let epoch = self.shared.shutdown_epoch();
         s.busy |= for_send;
@@ -4294,6 +4445,7 @@ impl Task {
                 subagents: s.history.conversation.saved_subagents(),
                 pending_rollback: s.pending_rollback,
                 title_renamed: s.title_renamed,
+                auto_title: s.auto_title.clone(),
                 ephemeral: s.ephemeral,
                 pending_native_fork: s.pending_native_fork.clone(),
             }
@@ -4320,6 +4472,7 @@ impl Task {
                     || matches!(s.task.status, AgentStatus::Running | AgentStatus::NeedsInput | AgentStatus::Starting));
             if was_live || s.busy || in_flight {
                 let was_waiting_for_input = s.task.status == AgentStatus::NeedsInput;
+                s.requeue_steering();
                 s.busy = false;
                 if let Some(unsent) = s.pending_prompt.take()
                     && !archived
@@ -4339,6 +4492,7 @@ impl Task {
                         steered: false,
                         recovery: None,
                         retry_attempt: None,
+                        turn_summary: None,
                     });
                 }
                 if in_flight {
@@ -4702,7 +4856,9 @@ impl Task {
                 }
                 let changed = s.history.conversation.end_turn(Some(now_ms()));
                 let archived = s.task.status == AgentStatus::Archived;
+                let held = s.requeue_steering();
                 let go_on = !archived
+                    && !held
                     && match &result {
                         Ok(stop) => stop != "cancelled" || send_now,
                         Err(_) => false,
@@ -4921,6 +5077,7 @@ impl Task {
             let now = now_ms();
             let dirty = s.history.conversation.settle(now);
             let approval_mode = config::approval_fingerprint(&s.task.config);
+            s.requeue_steering();
             s.busy = false;
             s.active_scheduled_turn = None;
             if reason == InterruptionReason::NetworkTimeout {
@@ -4965,15 +5122,39 @@ impl Task {
 
     async fn switch_discovered_model(&self, target: AgentConfigOption, value: String) -> IdeResult<()> {
         let provider = self.state.lock().task.provider.clone();
-        let candidate = self.shared.paths.catalogs.listed_model(&self.shared, &provider, &value).ok_or_else(|| {
-            IdeError::invalid(format!("{} has no value {value} in the current model catalog", target.name))
-        })?;
+        let candidate =
+            self.shared.paths.catalogs.selectable_model(&self.shared, &provider, &value).ok_or_else(|| {
+                IdeError::invalid(format!("{} has no value {value} in the current model catalog", target.name))
+            })?;
+        let unlisted = self.shared.paths.catalogs.is_unlisted(&self.shared, &provider, &value);
+        let no_process = self.live.lock().is_none();
         let selection = {
             let mut s = self.state.lock();
             if s.task.status == AgentStatus::Archived {
                 return Err(IdeError::invalid("the task is archived"));
             }
             s.model_choice += 1;
+            // Nothing to switch or resume yet, as after a failed start: the next message starts on it.
+            if unlisted && !s.busy && s.session_id.is_none() && no_process {
+                s.pending_model = None;
+                s.discovering_model = None;
+                s.task.config.retain(|o| !config::is_per_model_option(o));
+                if !s.task.config.iter().any(|o| o.id == target.id) {
+                    s.task.config.push(target.clone());
+                }
+                let model = s.task.config.iter_mut().find(|o| o.id == target.id).expect("model option");
+                if !model.values.iter().any(|v| v.value == value) {
+                    model.values.push(candidate);
+                }
+                model.current = Some(value.clone());
+                s.task.model = Some(value.clone());
+                s.wanted.retain(|c| c.id != target.id);
+                s.wanted.push(AgentConfigChoice { id: target.id, value });
+                drop(s);
+                self.persist();
+                self.emit_task();
+                return Ok(());
+            }
             s.discovering_model = Some(s.model_choice);
             DiscoveringModel { state: &self.state, generation: s.model_choice }
         };
@@ -4993,6 +5174,9 @@ impl Task {
         let result = if let Some(live) = live.as_ref().filter(|l| !l.peer.is_closed()) {
             let (method, mut params) = config::set_request(&target, &value);
             params["sessionId"] = json!(live.session);
+            if unlisted {
+                set_openidea_meta(&mut params, "unlistedModel", json!(true));
+            }
             match live.peer.request::<_, Value>(method, params, None).await {
                 Ok(reply) if config::accepts_model(&reply, &target.id, &value) => Ok(Some(reply)),
                 Ok(_) => Err(format!("The agent did not switch to model {value}.")),
@@ -5047,6 +5231,11 @@ impl Task {
             let s = self.state.lock();
             if s.model_choice != model_choice {
                 return Ok(());
+            }
+            // Reopening the session helps when its list is older than the catalog. The agent
+            // never listed this model, so its answer stands.
+            if unlisted && let Err(error) = refused {
+                return Err(IdeError::unavailable(error));
             }
             if s.session_id.is_none()
                 || live.as_ref().is_some_and(|l| !l.resumable)
@@ -5166,6 +5355,7 @@ impl Task {
             let i = s.history.conversation.main.push(AgentEntry::Error { message: failure.message.clone() });
             dirty.push((None, i));
             s.task.background.clear();
+            s.requeue_steering();
             s.busy = false;
             match failure.limit {
                 Some(resets) => {
@@ -5186,7 +5376,9 @@ impl Task {
     }
 
     /// Adds `prompt` to the running turn when the agent takes that; gives it back otherwise.
-    async fn steer(self: &Arc<Self>, prompt: AgentPrompt) -> Result<(), AgentPrompt> {
+    /// `now` asks the agent to take it at once instead of at its next step. An agent that
+    /// says the message waits for it keeps it in `steering` until it reports taking it.
+    async fn steer(self: &Arc<Self>, prompt: AgentPrompt, now: bool) -> Result<(), AgentPrompt> {
         let live = self.live.lock().clone().filter(|l| l.capabilities.steer && !l.peer.is_closed());
         let running = {
             let s = self.state.lock();
@@ -5201,22 +5393,117 @@ impl Task {
             return Err(prompt);
         };
         let content = self.content(&live, &prompt).await;
-        let sent: Result<Value, RpcError> =
-            live.peer.request(method, json!({ "sessionId": live.session, "prompt": content }), None).await;
+        let mut params = json!({ "sessionId": live.session, "prompt": content });
+        // In `steering` before the request: the agent may report taking it before it answers.
+        let id = steer_waits(&live.init).then(|| {
+            let item =
+                AgentQueued { id: uuid::Uuid::new_v4().simple().to_string(), prompt: prompt.clone(), scheduled: None };
+            params["id"] = json!(item.id);
+            let id = item.id.clone();
+            let mut s = self.state.lock();
+            s.steers_unconfirmed.insert(id.clone());
+            s.task.steering.push(item);
+            id
+        });
+        if now {
+            params["now"] = json!(true);
+        }
+        let sent: Result<Value, RpcError> = live.peer.request(method, params, None).await;
         // `_session/steering` answers with an outcome: only `injected` joined the turn
         // (`promptRequired`: no turn is running any more).
         let sent = match sent {
             Ok(reply) => match reply.get("outcome").and_then(Value::as_str) {
-                None | Some("injected") => Ok(()),
+                None | Some("injected") => Ok(reply.get("waits").and_then(Value::as_bool) == Some(true)),
                 Some(outcome) => Err(reply.get("reason").and_then(Value::as_str).unwrap_or(outcome).to_owned()),
             },
             Err(e) => Err(e.to_string()),
         };
-        if let Err(e) = sent {
-            // The turn ended meanwhile: the message waits for the next one instead.
-            tracing::debug!("agent task {}: steering failed: {e}", self.id);
-            return Err(prompt);
+        let Some(id) = id else {
+            return match sent {
+                Ok(_) => {
+                    self.push_steered(prompt);
+                    Ok(())
+                }
+                Err(e) => {
+                    // The turn ended meanwhile: the message waits for the next one instead.
+                    tracing::debug!("agent task {}: steering failed: {e}", self.id);
+                    Err(prompt)
+                }
+            };
+        };
+        {
+            let mut s = self.state.lock();
+            s.steers_unconfirmed.remove(&id);
+            // Settled meanwhile: taken, or dropped into the queue.
+            let Some(index) = s.task.steering.iter().position(|item| item.id == id) else { return Ok(()) };
+            if sent == Ok(true) {
+                drop(s);
+                self.persist();
+                self.emit_task();
+                return Ok(());
+            }
+            s.task.steering.remove(index);
         }
+        match sent {
+            Ok(_) => {
+                self.push_steered(prompt);
+                Ok(())
+            }
+            Err(e) => {
+                tracing::debug!("agent task {}: steering failed: {e}", self.id);
+                Err(prompt)
+            }
+        }
+    }
+
+    /// Asks the agent to take waiting message `id` at once. An agent that can't is stopped,
+    /// and the message is sent next unless the agent took it meanwhile.
+    async fn steer_now(self: &Arc<Self>, id: &str) {
+        let live = self.live.lock().clone().filter(|l| !l.peer.is_closed());
+        let taken: Result<Value, String> = match live {
+            Some(live) => live
+                .peer
+                .request(STEER_NOW_METHOD, json!({ "sessionId": live.session, "id": id }), None)
+                .await
+                .map_err(|e| e.to_string()),
+            None => Err("the agent is not running".into()),
+        };
+        let Err(e) = taken else { return };
+        {
+            let mut s = self.state.lock();
+            // Taken or dropped meanwhile.
+            if !s.task.steering.iter().any(|item| item.id == id) {
+                return;
+            }
+            tracing::debug!("agent task {}: sending a steered message now failed: {e}", self.id);
+            s.steer_sent_now = Some(id.to_owned());
+        }
+        self.send_now.store(true, Ordering::Release);
+        self.cancel();
+    }
+
+    /// Settles waiting message `id`: taken, it joins the conversation here; dropped, it
+    /// waits in the queue for the user.
+    fn settle_steer(self: &Arc<Self>, id: &str, taken: bool) -> bool {
+        let prompt = {
+            let mut s = self.state.lock();
+            let Some(index) = s.task.steering.iter().position(|item| item.id == id) else { return false };
+            if taken {
+                Some(s.task.steering.remove(index).prompt)
+            } else {
+                s.requeue_steered(index);
+                None
+            }
+        };
+        if let Some(prompt) = prompt {
+            self.push_steered(prompt);
+        }
+        self.emit_task();
+        true
+    }
+
+    /// Adds a message the agent took into its running turn to the conversation.
+    fn push_steered(self: &Arc<Self>, prompt: AgentPrompt) {
         let attachments = prompt
             .files
             .iter()
@@ -5232,8 +5519,8 @@ impl Task {
             steered: true,
             recovery: None,
             retry_attempt: None,
+            turn_summary: None,
         });
-        Ok(())
     }
 
     /// Adds the user's message to the conversation and shows the task starting.
@@ -5268,6 +5555,7 @@ impl Task {
                 steered: false,
                 recovery,
                 retry_attempt,
+                turn_summary: None,
             });
             s.change_status(if starting { AgentStatus::Starting } else { AgentStatus::Running }, None);
             i
@@ -5353,13 +5641,51 @@ impl Task {
 
     /// The prompt as ACP content blocks for `live`'s agent.
     async fn content(&self, live: &Live, prompt: &AgentPrompt) -> Vec<Value> {
-        let contents = if live.embedded && !prompt.files.is_empty() {
+        let prepared = if !prompt.files.is_empty() {
             let files: Vec<PathBuf> = prompt.files.iter().map(|f| f.0.clone()).collect();
-            tokio::task::spawn_blocking(move || files.iter().map(|f| embeddable(f)).collect()).await.unwrap_or_default()
+            let options = PrepareOptions {
+                embedded: live.embedded,
+                audio: live.capabilities.audio,
+                documents: live.capabilities.documents,
+            };
+            tokio::task::spawn_blocking(move || files.iter().map(|f| prepare_file(f, options)).collect())
+                .await
+                .unwrap_or_default()
         } else {
             Vec::new()
         };
-        blocks(prompt, &contents)
+        blocks(prompt, &prepared, self.editor_note(prompt).await)
+    }
+
+    async fn editor_note(&self, prompt: &AgentPrompt) -> Option<String> {
+        let editor = prompt_editor(prompt)?;
+        // Tasks saved before per-task roots have none: they ran in the backend's project.
+        let (cwd, root) = {
+            let s = self.state.lock();
+            if s.active_scheduled_turn.is_some() || s.task.automation.is_some() {
+                return None;
+            }
+            (
+                s.task.cwd.0.clone(),
+                s.task
+                    .project_root
+                    .as_ref()
+                    .map(|r| r.0.clone())
+                    .unwrap_or_else(|| self.shared.paths.project_root.clone()),
+            )
+        };
+        // Looking up attached projects and checking a worktree can both touch the filesystem.
+        let roots = self.shared.workspace_roots.read().clone();
+        tokio::task::spawn_blocking(move || {
+            let path = &editor.path.0;
+            let known = path.starts_with(&cwd)
+                || path.starts_with(&root)
+                || roots.is_some_and(|hook| hook().iter().any(|r| path.starts_with(r)));
+            known.then(|| editor_context_text(&editor, &cwd, Some(&root)))
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     /// What a failed request means for the user: signed out, out of quota, or the agent's message.
@@ -5635,14 +5961,10 @@ impl Task {
             let mut params = opening_params.clone();
             params["sessionId"] = json!(&fork.source);
             if let Some(target) = &fork.target {
-                match params["_meta"].as_object_mut() {
-                    Some(meta) => {
-                        if let Some(openidea) = meta.entry("openidea").or_insert_with(|| json!({})).as_object_mut() {
-                            openidea.insert("forkSessionId".into(), json!(target));
-                        }
-                    }
-                    None => params["_meta"] = json!({ "openidea": { "forkSessionId": target } }),
-                }
+                set_openidea_meta(&mut params, "forkSessionId", json!(target));
+            }
+            if let Some(turns) = fork.turns {
+                set_openidea_meta(&mut params, "forkTurns", json!(turns));
             }
             let reply = self
                 .request_with_auth(&peer, &init, &mut tried_auth, "session/fork", params)
@@ -5656,6 +5978,9 @@ impl Task {
                     allow_acp_fallback: false,
                 })?
                 .to_owned();
+            if fork.turns.is_some() && forked_turns(&reply) == fork.turns {
+                self.state.lock().pending_rollback = 0;
+            }
             session = Some((id, reply));
         } else {
             let start_fresh = self.start_fresh.load(Ordering::Acquire);
@@ -5837,7 +6162,15 @@ impl Task {
         for choice in &wanted {
             let pending = pending_model.is_some_and(|p| &p.model == choice);
             let explicit = pending_model.is_some_and(|p| p.choices.contains(choice));
+            // The agent decides about a model it doesn't list, and its refusal reaches the user.
+            let unlisted_model = self.shared.paths.catalogs.is_unlisted(&self.shared, provider_id, &choice.value)
+                && options.iter().any(|o| {
+                    o.id == choice.id
+                        && o.category.as_deref() == Some("model")
+                        && !o.values.iter().any(|v| v.value == choice.value)
+                });
             if pending
+                && !unlisted_model
                 && !options.iter().any(|o| {
                     o.id == choice.id
                         && (o.values.iter().any(|v| v.value == choice.value)
@@ -5877,13 +6210,16 @@ impl Task {
             // even when it currently looks the same, so subsequent turns receive the override.
             let already =
                 o.id != "service_tier" && (known || explicit) && o.current.as_deref() == Some(choice.value.as_str());
-            if already || !o.values.iter().any(|v| v.value == choice.value) {
+            if already || (!unlisted_model && !o.values.iter().any(|v| v.value == choice.value)) {
                 continue;
             }
             let required_ceiling_opt = ceiling_active && config::is_approval_option(&o);
             self.config_sent.lock().insert((choice.id.clone(), choice.value.clone()));
             let (method, mut params) = config::set_request(&o, &choice.value);
             params["sessionId"] = json!(session_id);
+            if unlisted_model {
+                set_openidea_meta(&mut params, "unlistedModel", json!(true));
+            }
             match peer.request::<_, Value>(method, params, None).await {
                 Ok(reply) => {
                     let observed = client.take_opening_config();
@@ -5923,7 +6259,7 @@ impl Task {
                         }
                     }
                 }
-                Err(e) if pending || explicit || required_ceiling_opt => {
+                Err(e) if pending || explicit || required_ceiling_opt || unlisted_model => {
                     return Err(SessionOpenError { message: self.describe(e), allow_acp_fallback: false });
                 }
                 Err(e) => tracing::warn!("agent task {}: setting {} to {} failed: {e}", self.id, o.id, choice.value),
@@ -6144,6 +6480,10 @@ impl Task {
                 let mut s = self.state.lock();
                 let user_named = update.get("userNamed").and_then(Value::as_bool) == Some(true);
                 let flag_changed = user_named && !s.title_renamed;
+                // `/rename` names the task the same way the tab does: keep what was showing.
+                if user_named && !s.title_renamed && s.auto_title.is_none() {
+                    s.auto_title = Some(s.task.title.clone());
+                }
                 if user_named {
                     s.title_renamed = true;
                 }
@@ -6269,6 +6609,7 @@ impl Task {
                     steered: false,
                     recovery: None,
                     retry_attempt: None,
+                    turn_summary: None,
                 })
             }
         };
@@ -6628,6 +6969,16 @@ impl Client {
 
 impl Handler for Client {
     fn on_notification(&self, method: &str, params: Value) {
+        if matches!(method, STEER_TAKEN_NOTIFICATION | STEER_DROPPED_NOTIFICATION) {
+            if let Some(task) = self.task.upgrade()
+                && !task.shared.shut_down_since(self.epoch)
+                && let Some(id) = params.get("id").and_then(Value::as_str)
+                && task.settle_steer(id, method == STEER_TAKEN_NOTIFICATION)
+            {
+                task.persist();
+            }
+            return;
+        }
         if method == WARNING_NOTIFICATION {
             if let Some(task) = self.task.upgrade()
                 && !task.shared.shut_down_since(self.epoch)
@@ -6761,9 +7112,33 @@ fn asked_questions(params: &Value) -> (Vec<AgentQuestion>, bool) {
     (Vec::new(), false)
 }
 
+/// Capability flags that govern inline file encoding for a connected agent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PrepareOptions {
+    embedded: bool,
+    audio: bool,
+    documents: bool,
+}
+
+/// Inline representation prepared for a referenced file when the agent supports it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PreparedInline {
+    Text(String),
+    Audio { mime_type: &'static str, data: String },
+    Blob { mime_type: &'static str, data: String },
+}
+
+/// On-disk metadata and optional inline payload gathered for a referenced file.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct PreparedFile {
+    inline: Option<PreparedInline>,
+    mime_type: Option<&'static str>,
+    size: Option<u64>,
+}
+
 /// ACP content blocks, with text and inline images in prompt order. File references and
 /// attachments without an inline label follow the prompt.
-fn blocks(prompt: &AgentPrompt, contents: &[Option<String>]) -> Vec<Value> {
+fn blocks(prompt: &AgentPrompt, prepared: &[PreparedFile], editor: Option<String>) -> Vec<Value> {
     let mut out = Vec::new();
     let mut inline: HashMap<_, _> =
         prompt.images.iter().filter_map(|image| Some((image.inline_number?, image))).collect();
@@ -6791,24 +7166,218 @@ fn blocks(prompt: &AgentPrompt, contents: &[Option<String>]) -> Vec<Value> {
     if start < prompt.text.len() {
         out.push(json!({ "type": "text", "text": &prompt.text[start..] }));
     }
+    // After the message, so the agent reads the question first and the hint as its setting.
+    if let Some(text) = editor {
+        out.push(json!({
+            "type": "text",
+            "text": format!("<ide-context>\n{text}\n</ide-context>"),
+            "_meta": { "openidea": { "editorContext": true } },
+        }));
+    }
     for (i, f) in prompt.files.iter().enumerate() {
         let uri = file_uri(&f.0);
-        out.push(match contents.get(i).cloned().flatten() {
-            Some(text) => json!({ "type": "resource", "resource": { "uri": uri, "text": text } }),
-            None => json!({ "type": "resource_link", "uri": uri, "name": file_name(&f.0) }),
+        let file = prepared.get(i);
+        let mime_type = match file {
+            Some(p) => p.mime_type,
+            None => mime_type_for_path(&f.0),
+        };
+        out.push(match file.and_then(|p| p.inline.as_ref()) {
+            Some(PreparedInline::Text(text)) => {
+                let mut resource = json!({ "uri": uri, "text": text });
+                if let Some(mime) = mime_type {
+                    resource["mimeType"] = json!(mime);
+                }
+                json!({ "type": "resource", "resource": resource })
+            }
+            Some(PreparedInline::Audio { mime_type, data }) => {
+                json!({ "type": "audio", "mimeType": mime_type, "data": data })
+            }
+            Some(PreparedInline::Blob { mime_type, data }) => {
+                json!({ "type": "resource", "resource": { "uri": uri, "mimeType": mime_type, "blob": data } })
+            }
+            None => {
+                let mut link = json!({ "type": "resource_link", "uri": uri, "name": file_name(&f.0) });
+                if let Some(mime) = mime_type {
+                    link["mimeType"] = json!(mime);
+                }
+                if let Some(size) = file.and_then(|p| p.size) {
+                    link["size"] = json!(size);
+                }
+                link
+            }
         });
     }
     out.extend(prompt.images.iter().filter(|i| i.inline_number.is_none()).map(images::content));
     out
 }
 
-/// The text of a referenced file, when it is a small UTF-8 file.
-fn embeddable(path: &Path) -> Option<String> {
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_EMBED {
+/// Leave slash commands alone. A path such as `/tmp/x.rs` is not a command.
+fn prompt_editor(prompt: &AgentPrompt) -> Option<EditorContext> {
+    let editor = prompt.editor.as_ref()?;
+    if editor.path.0.components().any(|c| c == std::path::Component::ParentDir) {
         return None;
     }
-    String::from_utf8(std::fs::read(path).ok()?).ok()
+    let first = prompt.text.split_whitespace().next().unwrap_or_default();
+    let command = first.strip_prefix('/').is_some_and(|word| {
+        word.starts_with(|c: char| c.is_ascii_alphabetic())
+            && word.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '.' | '-'))
+    });
+    (!command).then(|| editor.clone())
+}
+
+/// What the `<ide-context>` block says about the open file. The path is the one the agent
+/// can use from its working folder: a task in a worktree works on a copy of the project, so
+/// the file is named by its place in that copy, and when the copy lacks it the project's
+/// file is named with a note, so the agent doesn't look for it in the worktree.
+fn editor_context_text(editor: &EditorContext, cwd: &Path, project_root: Option<&Path>) -> String {
+    let shown = |p: &Path| ide_core::ipc_path::to_ipc(p);
+    let path = &editor.path.0;
+    let place = if let Ok(rel) = path.strip_prefix(cwd) {
+        shown(rel)
+    } else if let Some(rel) = project_root.and_then(|root| path.strip_prefix(root).ok()) {
+        if cwd.join(rel).is_file() { shown(rel) } else { format!("{} (in the main checkout)", shown(rel)) }
+    } else {
+        shown(path)
+    };
+    // The path is text a repository's author chose: it must not end the block or start a line.
+    let place: String = place
+        .chars()
+        .flat_map(|c| match c {
+            '<' => "&lt;".chars().collect::<Vec<_>>(),
+            '>' => "&gt;".chars().collect(),
+            '&' => "&amp;".chars().collect(),
+            c if c.is_control() => vec!['\u{FFFD}'],
+            c => vec![c],
+        })
+        .collect();
+    let dirty = if editor.dirty { " (unsaved changes)" } else { "" };
+    if editor.visible {
+        format!("The user has {place} open in the editor{dirty}.")
+    } else {
+        format!("The user last had {place} open in the editor{dirty}; another tab is shown now.")
+    }
+}
+
+/// MIME type inferred from a path's extension for ACP `resource_link` / `resource` metadata.
+pub(crate) fn mime_type_for_path(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        // Documents
+        "pdf" => "application/pdf",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "odt" => "application/vnd.oasis.opendocument.text",
+        "rtf" => "application/rtf",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        // Structured & plain text
+        "md" | "markdown" | "mdx" => "text/markdown",
+        "csv" => "text/csv",
+        "tsv" => "text/tab-separated-values",
+        "txt" | "log" => "text/plain",
+        "json" | "jsonc" | "jsonl" => "application/json",
+        "xml" => "application/xml",
+        "yaml" | "yml" => "application/yaml",
+        "toml" => "application/toml",
+        "html" | "htm" => "text/html",
+        "css" => "text/css",
+        "sql" => "application/sql",
+        // Source code
+        "rs" => "text/x-rust",
+        "ts" | "tsx" => "text/typescript",
+        "js" | "jsx" | "mjs" | "cjs" => "text/javascript",
+        "py" => "text/x-python",
+        "java" => "text/x-java-source",
+        "kt" | "kts" => "text/x-kotlin",
+        "go" => "text/x-go",
+        "c" | "h" => "text/x-c",
+        "cpp" | "cc" | "cxx" | "hpp" => "text/x-c++",
+        "cs" => "text/x-csharp",
+        "rb" => "text/x-ruby",
+        "php" => "text/x-php",
+        "swift" => "text/x-swift",
+        "sh" | "bash" | "zsh" => "text/x-shellscript",
+        // Images
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "svg" => "image/svg+xml",
+        "avif" => "image/avif",
+        "heic" => "image/heic",
+        "heif" => "image/heif",
+        "tif" | "tiff" => "image/tiff",
+        "ico" => "image/x-icon",
+        // Audio
+        "wav" => "audio/wav",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "aac" => "audio/aac",
+        "ogg" | "oga" => "audio/ogg",
+        "opus" => "audio/opus",
+        "flac" => "audio/flac",
+        "weba" => "audio/webm",
+        // Video
+        "mp4" | "m4v" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "mkv" => "video/x-matroska",
+        "avi" => "video/x-msvideo",
+        // Archives
+        "zip" => "application/zip",
+        "gz" => "application/gzip",
+        "tar" => "application/x-tar",
+        "7z" => "application/x-7z-compressed",
+        _ => return None,
+    })
+}
+
+fn is_non_text_mime(mime: &str) -> bool {
+    mime == "application/pdf"
+        || mime == "application/msword"
+        || mime == "application/rtf"
+        || mime == "application/zip"
+        || mime == "application/gzip"
+        || mime == "application/x-tar"
+        || mime == "application/x-7z-compressed"
+        || mime.starts_with("application/vnd.")
+        || (mime.starts_with("image/") && mime != "image/svg+xml")
+        || mime.starts_with("audio/")
+        || mime.starts_with("video/")
+}
+
+/// Metadata (MIME type, size) and capability-gated inline representation for a referenced file.
+fn prepare_file(path: &Path, options: PrepareOptions) -> PreparedFile {
+    let mime_type = mime_type_for_path(path);
+    let Ok(meta) = std::fs::metadata(path) else {
+        return PreparedFile { inline: None, mime_type, size: None };
+    };
+    if !meta.is_file() {
+        return PreparedFile { inline: None, mime_type: None, size: None };
+    }
+    let size = Some(meta.len());
+    let inline = if options.audio
+        && let Some(mime) = mime_type.filter(|m| m.starts_with("audio/"))
+        && meta.len() <= MAX_AUDIO_INLINE_BYTES
+    {
+        std::fs::read(path).ok().filter(|b| !b.is_empty()).map(|bytes| PreparedInline::Audio {
+            mime_type: mime,
+            data: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes),
+        })
+    } else if options.documents && mime_type == Some("application/pdf") && meta.len() <= MAX_DOCUMENT_INLINE_BYTES {
+        std::fs::read(path).ok().filter(|b| !b.is_empty()).map(|bytes| PreparedInline::Blob {
+            mime_type: "application/pdf",
+            data: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes),
+        })
+    } else if options.embedded && meta.len() <= MAX_EMBED && !mime_type.is_some_and(is_non_text_mime) {
+        std::fs::read(path).ok().and_then(|bytes| String::from_utf8(bytes).ok()).map(PreparedInline::Text)
+    } else {
+        None
+    };
+    PreparedFile { inline, mime_type, size }
 }
 
 /// A task file from before a field existed, with that field's empty value.
@@ -6972,6 +7541,7 @@ fn continuation_prompt_for(reason: InterruptionReason) -> AgentPrompt {
         ),
         files: Vec::new(),
         images: Vec::new(),
+        editor: None,
     }
 }
 
@@ -7025,6 +7595,12 @@ fn shown_background(tasks: &[Value], known: &[AgentBackgroundTask]) -> Vec<Agent
         .collect()
 }
 
+/// Whether the agent's steer reply may say the message waits for it, with `_openidea/steer_taken`
+/// or `_openidea/steer_dropped` naming the request's `id` later.
+fn steer_waits(init: &acp::Negotiated) -> bool {
+    init.meta("/openidea/steerWaits").and_then(Value::as_bool) == Some(true)
+}
+
 /// The method that adds a message to the running turn: OpenIDEA's own, or the
 /// `_session/steering` extension an agent advertises in the response's top-level `_meta`
 /// (OMP).
@@ -7048,6 +7624,8 @@ fn capabilities_of(init: &acp::Negotiated) -> (AgentCapabilities, bool) {
         steer: steer_method(init).is_some(),
         background_tasks: meta("/openidea/backgroundTasks"),
         context_usage: meta("/openidea/contextUsage"),
+        audio: init.prompt("audio"),
+        documents: init.prompt("documents") || meta("/openidea/documents"),
     };
     (capabilities, init.prompt("embeddedContext"))
 }
@@ -7060,6 +7638,28 @@ fn turn_starts(entries: &[AgentEntry]) -> Vec<usize> {
         .filter(|(_, e)| matches!(e, AgentEntry::User { steered: false, .. }))
         .map(|(i, _)| i)
         .collect()
+}
+
+/// The turn running now: the last message that started one, until the turn ends.
+fn running_turn(entries: &[AgentEntry]) -> Option<usize> {
+    let last = *turn_starts(entries).last()?;
+    matches!(entries[last], AgentEntry::User { done_ms: None, .. }).then_some(last)
+}
+
+/// The source turns a `session/fork` kept, when the agent cut the copy itself.
+fn forked_turns(reply: &Value) -> Option<u32> {
+    reply.pointer("/_meta/openidea/forkTurns").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok())
+}
+
+/// Sets `_meta.openidea.<key>` on request params.
+fn set_openidea_meta(params: &mut Value, key: &str, value: Value) {
+    if !params["_meta"].is_object() {
+        params["_meta"] = json!({});
+    }
+    if !params["_meta"]["openidea"].is_object() {
+        params["_meta"]["openidea"] = json!({});
+    }
+    params["_meta"]["openidea"][key] = value;
 }
 
 /// The MCP servers of a session, and the names of the ones off for it.
@@ -7212,6 +7812,23 @@ fn file_uri(path: &Path) -> String {
         }
     }
     out
+}
+
+/// Title to show once a custom name is cleared: the one captured when the user named the
+/// task, else the first question.
+fn automatic_title(s: &TaskState) -> Option<String> {
+    if let Some(title) = s.auto_title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        return Some(title.to_owned());
+    }
+    let text = s.history.conversation.main.entries.iter().find_map(|entry| match entry {
+        AgentEntry::User { text, steered: false, .. } if !text.trim().is_empty() => Some(text.as_str()),
+        _ => None,
+    })?;
+    Some(title_of_text(text))
+}
+
+fn title_of_text(text: &str) -> String {
+    title_of(&AgentPrompt { text: text.to_owned(), ..Default::default() })
 }
 
 /// The title of a task: the first line of the prompt that says something. Text inside a code
@@ -7431,8 +8048,20 @@ fn tool_event(
     i: usize,
     entry: &AgentEntry,
 ) -> Option<AgentEvent> {
-    let AgentEntry::Tool { id, title, kind, status, locations, images, output, diffs, started_ms, ended_ms, command } =
-        entry
+    let AgentEntry::Tool {
+        id,
+        title,
+        kind,
+        status,
+        locations,
+        images,
+        output,
+        diffs,
+        started_ms,
+        ended_ms,
+        command,
+        compaction,
+    } = entry
     else {
         return None;
     };
@@ -7448,6 +8077,7 @@ fn tool_event(
         started_ms: *started_ms,
         ended_ms: *ended_ms,
         command: command.clone(),
+        compaction: compaction.clone(),
     };
     let text = output.as_deref().unwrap_or_default();
     let key = (subagent, i);

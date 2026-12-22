@@ -87,6 +87,7 @@ pub struct Project {
     pub http_globals: Arc<Mutex<std::collections::HashMap<String, String>>>,
     /// Coding agent tasks (Agents tool window).
     pub agents: Arc<ide_agent::AgentManager>,
+    pub(crate) statuslines: Mutex<HashMap<String, crate::ops::agent::StatuslineSlot>>,
     /// Native notebooks and owned kernels, scoped to this project incarnation.
     pub notebooks: Arc<crate::notebook::NotebookService>,
     /// Flutter's devices; its daemon starts when the UI first asks for them.
@@ -914,6 +915,7 @@ impl Host {
             http_history,
             http_globals: Arc::default(),
             agents,
+            statuslines: Mutex::default(),
             notebooks,
             kotlin_bridge: Some(kotlin_bridge),
             phpstan: Some(phpstan),
@@ -1305,6 +1307,7 @@ impl Host {
             http_history,
             http_globals: Arc::default(),
             agents,
+            statuslines: Mutex::default(),
             notebooks,
             kotlin_bridge: None,
             phpstan: None,

@@ -21,6 +21,7 @@ const ARCHIVE: usize = 4;
 const UNARCHIVE: usize = 5;
 const DELETE: usize = 6;
 const IN_EDITOR: usize = 7;
+const SESSION_ID: usize = 8;
 
 impl AgentPanel {
     /// Whether `task` has a reply the user hasn't seen, or was marked so.
@@ -115,9 +116,7 @@ impl AgentPanel {
             choices: vec![
                 Choice::new("Rename", move |value, _, cx| {
                     let title = value.unwrap_or_default().trim().to_owned();
-                    if title.is_empty() {
-                        return;
-                    }
+                    // Without a name the task goes back to its automatic title.
                     panel.update(cx, |this, cx| {
                         let call = this
                             .backend
@@ -264,6 +263,26 @@ impl AgentPanel {
         self.overlay.update(cx, |o, cx| o.ask(prompt, window, cx));
     }
 
+    /// Copies the agent's own id of `task`'s session, which its CLI resumes it by.
+    pub fn copy_session_id(&mut self, task: &str, cx: &mut Context<Self>) {
+        let task = task.to_owned();
+        let call = self.backend.call(cx, move |host, w| async move { ops::agent::agent_session_id(&host, &w, task) });
+        self.after(
+            call,
+            |this, id, cx| {
+                let text = match id {
+                    Some(id) => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(id.clone()));
+                        crate::locale::message("Copied {text}", "text", &id)
+                    }
+                    None => crate::locale::text("The agent has not started this session yet").to_string(),
+                };
+                this.overlay.update(cx, |o, cx| o.notify_with(crate::prompt::Level::Info, text, Vec::new(), cx));
+            },
+            cx,
+        );
+    }
+
     /// Marks `task` unread, or read when it is.
     pub fn toggle_read(&mut self, task: &str, cx: &mut Context<Self>) {
         let Some(t) = self.task(task).cloned() else { return };
@@ -288,6 +307,7 @@ impl AgentPanel {
         match item {
             OPEN => self.select(Some(task.to_owned()), cx),
             RENAME => self.rename(task, window, cx),
+            SESSION_ID => self.copy_session_id(task, cx),
             FORK => self.fork(task, cx),
             READ => self.toggle_read(task, cx),
             ARCHIVE => self.archive(task, cx),
@@ -306,6 +326,7 @@ impl AgentPanel {
             ctxpop::Row::item(OPEN, "Open"),
             ctxpop::Row::item(IN_EDITOR, "Open in Editor").when(!archived),
             ctxpop::Row::item(RENAME, "Rename\u{2026}").hint("F2"),
+            ctxpop::Row::item(SESSION_ID, "Copy Session ID"),
             ctxpop::Row::item(FORK, "Fork").when(!archived),
             ctxpop::Row::item(READ, if self.is_unread(task) { "Mark as Read" } else { "Mark as Unread" }),
             ctxpop::Row::Sep,

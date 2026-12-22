@@ -573,6 +573,7 @@ impl Workspace {
         let npm_scripts = cx.new(|cx| crate::npmscripts::NpmPanel::new(run.clone(), weak.clone(), cx));
         let endpoints = cx.new(|cx| crate::endpoints::EndpointsPanel::new(backend.clone(), weak.clone(), window, cx));
         let agent = cx.new(|cx| crate::agent::AgentPanel::new(backend.clone(), overlay.clone(), window, cx));
+        agent.update(cx, |a, cx| a.follow_editors(&editors, cx));
         let askpass = cx.new(|cx| crate::askpass::Askpass::new(backend.clone(), window, cx));
         let panels: Vec<(ToolId, AnyView)> = vec![
             (ToolId::Cargo, cargo.clone().into()),
@@ -874,6 +875,7 @@ impl Workspace {
             cx.subscribe(&git, |this, _, event: &crate::git::GitEvent, cx| match event {
                 crate::git::GitEvent::Pushed(target) => this.offer_merge_request(target.clone(), cx),
                 crate::git::GitEvent::RemotesChanged => this.gitlab.update(cx, |g, cx| g.reload(cx)),
+                crate::git::GitEvent::Committed => this.agent_panel().update(cx, |p, cx| p.load_strip(cx)),
                 _ => {}
             }),
             cx.subscribe_in(&gitlab_clone, window, |this, _, event: &crate::gitlab::clone::Cloned, window, cx| {
@@ -1090,6 +1092,9 @@ impl Workspace {
                         cx.defer(move |cx| git.update(cx, |g, cx| g.stage_lines(path, start, lines, cx)));
                     }
                     AreaEvent::Created(path) => this.git_created(vec![path.clone()], true, window, cx),
+                    AreaEvent::RenameAgentTask(task) => {
+                        this.agent_panel().update(cx, |a, cx| a.rename(task, window, cx));
+                    }
                     AreaEvent::Changed => this.schedule_session_save(cx),
                     AreaEvent::UndoFileMove(_) => {}
                 }
@@ -3154,6 +3159,25 @@ impl Workspace {
             E::Counts => cx.notify(),
             E::OpenDiff { path, sides, names } => self.open_texts_diff(path.clone(), sides.clone(), names.clone(), cx),
             E::Recovered { interrupted, resumed } => self.agent_recovered(interrupted.clone(), resumed.clone(), cx),
+            E::PickTurn { panel, task, turns } => {
+                let items = turns.iter().map(|(_, text)| crate::chooser::Item::new(text.as_str())).collect();
+                let (panel, task) = (panel.clone(), task.clone());
+                let at: Vec<usize> = turns.iter().map(|(i, _)| *i).collect();
+                self.chooser.update(cx, |c, cx| {
+                    c.show(
+                        "Go to Turn",
+                        "Message",
+                        items,
+                        false,
+                        move |picked, _, cx| {
+                            let crate::chooser::Picked::Item(i) = picked else { return };
+                            panel.update(cx, |p, cx| p.show_turn(&task, at[i], cx)).ok();
+                        },
+                        window,
+                        cx,
+                    );
+                });
+            }
             E::OpenInEditor { task } => self.open_agent_tab(task.clone(), window, cx),
             E::Removed { task } => {
                 let key = crate::agent::tab::tab_key(task);
@@ -3178,6 +3202,8 @@ impl Workspace {
             let (backend, overlay) = (self.backend.clone(), self.overlay.clone());
             let id = task.clone();
             let panel = cx.new(|cx| crate::agent::AgentPanel::pinned(backend, overlay, id, window, cx));
+            let editors = self.editors.clone();
+            panel.update(cx, |a, cx| a.follow_editors(&editors, cx));
             panel.update(cx, |p, cx| p.attach(window, cx));
             let tab_key = key.clone();
             let subscriptions = vec![

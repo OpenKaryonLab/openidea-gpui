@@ -7,6 +7,7 @@
 
 use super::translate::*;
 use super::*;
+use crate::{AgentEntry, AgentToolStatus};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
@@ -279,6 +280,14 @@ fn settings_follow_the_thread_and_the_models() {
     assert_eq!(config_options(&models, &s).as_array().unwrap().len(), 3);
     assert!(s.set(&models, EFFORT, "low").is_err());
     assert!(s.set(&models, MODEL, "nope").is_err());
+    // A typed model codex doesn't list (a relay's) is sent as written, without another model's effort.
+    let mut relay = Settings::of(&result, &models);
+    relay.set_unlisted_model("relay/glm-6");
+    assert_eq!((relay.effort.as_deref(), relay.model_slug(&models).as_str()), (None, "relay/glm-6"));
+    let options = config_options(&models, &relay);
+    assert_eq!(options[0]["currentValue"], "relay/glm-6");
+    assert_eq!(options[0]["options"][2], json!({"value": "relay/glm-6", "name": "relay/glm-6"}));
+    assert_eq!(options[1]["id"], MODE, "no effort is made up for it");
     s.set(&models, MODE, "full-access").unwrap();
     assert_eq!((s.mode.approval_policy(), s.mode.sandbox_policy()), ("never", json!({"type": "dangerFullAccess"})));
     s.set(&models, COLLABORATION_MODE, PLAN_COLLABORATION_MODE).unwrap();
@@ -309,6 +318,28 @@ fn prompts_become_user_input() {
             json!({"type": "text", "text": "<file path=\"/p/a b.rs\">\nfn x() {}\n</file>"}),
             json!({"type": "text", "text": "/p/big.bin"}),
             json!({"type": "image", "url": "data:image/jpeg;base64,AAA"}),
+        ]
+    );
+
+    // Blob resources fall back to their file path rather than being dropped.
+    let blob_input = user_input(&json!([
+        {"type": "resource", "resource": {"uri": "file:///p/my%20spec.pdf", "mimeType": "application/pdf", "blob": "JVBERi0="}},
+    ]));
+    assert_eq!(blob_input, vec![json!({"type": "text", "text": "/p/my spec.pdf"})]);
+}
+
+#[test]
+fn native_codex_passes_the_editor_context_block_as_text() {
+    let input = user_input(&json!([
+        {"type": "text", "text": "fix it"},
+        {"type": "text", "text": "<ide-context>\nThe user has a.rs open in the editor.\n</ide-context>",
+         "_meta": {"openidea": {"editorContext": true}}},
+    ]));
+    assert_eq!(
+        input,
+        vec![
+            json!({"type": "text", "text": "fix it"}),
+            json!({"type": "text", "text": "<ide-context>\nThe user has a.rs open in the editor.\n</ide-context>"}),
         ]
     );
 }
@@ -380,9 +411,9 @@ fn file_changes_carry_diffs() {
     assert_eq!(
         call["content"],
         json!([
-            {"type": "diff", "path": "/p/new.txt", "oldText": "", "newText": "hello\n"},
-            {"type": "diff", "path": "/p/a.rs", "oldText": "a\nb\nc\nz\n", "newText": "a\nB\nc\ny\nw\n"},
-            {"type": "diff", "path": "/p/old.rs", "oldText": "gone\n", "newText": ""}
+            {"type": "diff", "path": "/p/new.txt", "oldText": "", "newText": "hello\n", "wholeFile": true},
+            {"type": "diff", "path": "/p/a.rs", "oldText": "a\nb\nc\nz\n", "newText": "a\nB\nc\ny\nw\n", "unifiedDiff": item["changes"][1]["diff"]},
+            {"type": "diff", "path": "/p/old.rs", "oldText": "gone\n", "newText": "", "wholeFile": true}
         ])
     );
     let one = json!({"id": "f", "type": "fileChange", "status": "inProgress", "changes": [
@@ -416,8 +447,14 @@ fn other_items() {
     let spawn = json!({"id": "x", "type": "collabAgentToolCall", "tool": "spawnAgent", "status": "completed"});
     assert!(tool_call(&spawn, true, None, None).is_none());
 
-    let plan = plan(&json!({"plan": [{"step": "a", "status": "completed"}, {"step": "b", "status": "inProgress"}]}));
-    assert_eq!(plan["entries"][1], json!({"content": "b", "priority": "medium", "status": "in_progress"}));
+    let update = plan(&json!({"plan": [{"step": "a", "status": "completed"}, {"step": "b", "status": "inProgress"}]}));
+    assert_eq!(update["entries"][1], json!({"content": "b", "priority": "medium", "status": "in_progress"}));
+    assert!(update.get("explanation").is_none());
+    let explained =
+        plan(&json!({"explanation": " Ship the goal view ", "plan": [{"step": "a", "status": "completed"}]}));
+    assert_eq!(explained["explanation"], "Ship the goal view");
+    let blank = plan(&json!({"explanation": "  ", "plan": [{"step": "a", "status": "completed"}]}));
+    assert!(blank.get("explanation").is_none());
     let u = usage(
         &json!({"tokenUsage": {"last": {"totalTokens": 20}, "total": {"totalTokens": 99}, "modelContextWindow": 1000}}),
     );
@@ -628,6 +665,18 @@ fn history_replays_turns() {
         ["user_message_chunk", "agent_thought_chunk", "agent_message_chunk", "tool_call", "tool_call_update"]
     );
     assert_eq!(updates[4]["status"], "completed");
+}
+
+#[test]
+fn a_compaction_in_history_is_one_finished_call_without_a_duration() {
+    let thread =
+        json!({"turns": [{"id": "t", "status": "completed", "items": [{"type": "contextCompaction", "id": "k"}]}]});
+    let updates = history(&thread, None);
+    assert_eq!(updates.len(), 1);
+    let mut timeline = crate::timeline::Timeline::default();
+    timeline.apply(&updates[0]);
+    assert!(matches!(&timeline.entries[..], [AgentEntry::Tool {
+        status: AgentToolStatus::Completed, started_ms: None, compaction: Some(c), .. }] if !c.stopped));
 }
 
 #[test]
@@ -1159,6 +1208,60 @@ impl Handler for TrustServer {
             "skills/list" => Ok(json!({"data": []})),
             _ => Err((codes::METHOD_NOT_FOUND, method.to_owned())),
         }
+    }
+}
+
+/// Forks a thread holding two finished turns and one cut off by the fork.
+#[derive(Default)]
+struct ForkServer {
+    calls: Mutex<Vec<(String, Value)>>,
+}
+
+impl Handler for ForkServer {
+    fn on_notification(&self, _: &str, _: Value) {}
+
+    fn on_request(&self, method: &str, params: Value) -> Result<Value, (i64, String)> {
+        self.calls.lock().push((method.to_owned(), params));
+        match method {
+            "initialize" | "thread/rollback" => Ok(json!({})),
+            "model/list" | "skills/list" => Ok(json!({"data": []})),
+            "config/read" => Ok(json!({"layers": []})),
+            "thread/fork" => Ok(json!({"thread": {"id": "copy", "turns": [
+                {"id": "t1", "status": "completed"},
+                {"id": "t2", "status": "completed"},
+                {"id": "t3", "status": "interrupted"},
+            ]}})),
+            _ => Err((codes::METHOD_NOT_FOUND, method.to_owned())),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fork_keeps_the_asked_turns_of_what_the_fork_holds() {
+    for (turns, rolled_back, kept) in [(Some(2), Some(1), Some(2)), (Some(3), None, Some(3)), (Some(4), None, None)] {
+        let server = Arc::new(ForkServer::default());
+        let (ours, theirs) = tokio::io::duplex(1 << 16);
+        let (read, write) = tokio::io::split(theirs);
+        let native = Peer::connect_framed(read, write, server.clone(), Framing::Lines);
+        let acp = attach(Arc::new(Client::default()), |events| {
+            let (read, write) = tokio::io::split(ours);
+            Ok(Peer::connect_framed(read, write, events, Framing::Lines))
+        })
+        .unwrap();
+        request(&acp, "initialize", json!({})).await.unwrap();
+        let params = json!({"cwd": "/tmp", "sessionId": "source", "mcpServers": [],
+            "_meta": {"openidea": {"forkTurns": turns}}});
+        let reply = request(&acp, "session/fork", params).await.unwrap();
+        assert_eq!(reply["sessionId"], "copy");
+        assert_eq!(reply.pointer("/_meta/openidea/forkTurns").and_then(Value::as_u64), kept);
+        let rollbacks: Vec<Value> =
+            server.calls.lock().iter().filter(|(m, _)| m == "thread/rollback").map(|(_, p)| p.clone()).collect();
+        assert_eq!(
+            rollbacks,
+            rolled_back.map(|n| json!({"threadId": "copy", "numTurns": n})).into_iter().collect::<Vec<_>>()
+        );
+        acp.kill();
+        native.kill();
     }
 }
 
@@ -2211,6 +2314,82 @@ async fn an_ephemeral_session_starts_an_ephemeral_thread() {
         let (_, start) = calls.iter().find(|(m, _)| m == "thread/start").unwrap();
         assert_eq!(start.get("ephemeral"), ephemeral.then_some(&Value::Bool(true)), "{start}");
         drop(calls);
+        acp.kill();
+        native.kill();
+    }
+}
+
+/// A codex that starts thread `s` and nothing else.
+struct PlainServer;
+
+impl Handler for PlainServer {
+    fn on_notification(&self, _: &str, _: Value) {}
+
+    fn on_request(&self, method: &str, _: Value) -> Result<Value, (i64, String)> {
+        match method {
+            "initialize" => Ok(json!({})),
+            "model/list" | "skills/list" => Ok(json!({"data": []})),
+            "config/read" => Ok(json!({"layers": []})),
+            "thread/start" => Ok(json!({"thread": {"id": "s", "turns": []}, "cwd": "/w"})),
+            _ => Err((codes::METHOD_NOT_FOUND, method.to_owned())),
+        }
+    }
+}
+
+/// A session over a codex playing [`PlainServer`]; the codex peer and the ACP peer.
+async fn plain_session(client: Arc<Client>) -> (Peer, Peer) {
+    let (ours, theirs) = tokio::io::duplex(1 << 16);
+    let (read, write) = tokio::io::split(theirs);
+    let native = Peer::connect_framed(read, write, Arc::new(PlainServer), Framing::Lines);
+    let acp = attach(client, |events| {
+        let (read, write) = tokio::io::split(ours);
+        Ok(Peer::connect_framed(read, write, events, Framing::Lines))
+    })
+    .unwrap();
+    request(&acp, "initialize", json!({})).await.unwrap();
+    request(&acp, "session/new", json!({"cwd": "/w", "mcpServers": []})).await.unwrap();
+    (native, acp)
+}
+
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    for _ in 0..200 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+/// How a compaction's row ends when its item completes, and when its turn ends without that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_compaction_ends_with_its_item_or_its_turn() {
+    let failed = json!({"id": "t1", "status": "failed", "error": {"message": "Stream disconnected"}});
+    for (completes, turn, expected) in [
+        (true, json!({"id": "t1", "status": "completed"}), (AgentToolStatus::Completed, false, None)),
+        (false, json!({"id": "t1", "status": "completed"}), (AgentToolStatus::Completed, false, None)),
+        (false, json!({"id": "t1", "status": "interrupted"}), (AgentToolStatus::Failed, true, None)),
+        (false, failed, (AgentToolStatus::Failed, false, Some("Stream disconnected".to_owned()))),
+    ] {
+        let client = Arc::new(Client::default());
+        let (native, acp) = plain_session(client.clone()).await;
+        let item = json!({"threadId": "s", "turnId": "t1", "item": {"type": "contextCompaction", "id": "k"}});
+        native.notify("item/started", item.clone()).unwrap();
+        if completes {
+            native.notify("item/completed", item).unwrap();
+        }
+        native.notify("turn/completed", json!({"threadId": "s", "turn": turn})).unwrap();
+        until("the compaction to end", || client.of("s").iter().any(|u| u["sessionUpdate"] == "tool_call_update"))
+            .await;
+        let mut timeline = crate::timeline::Timeline::default();
+        client.of("s").iter().for_each(|u| drop(timeline.apply(u)));
+        let [AgentEntry::Tool { status, output, compaction: Some(c), started_ms, ended_ms, .. }] =
+            &timeline.entries[..]
+        else {
+            panic!("{:?}", timeline.entries)
+        };
+        assert_eq!((*status, c.stopped, output.clone()), expected, "{turn}");
+        assert!(started_ms.is_some() && ended_ms.is_some());
         acp.kill();
         native.kill();
     }

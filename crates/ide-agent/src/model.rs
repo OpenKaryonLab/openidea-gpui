@@ -47,6 +47,14 @@ pub struct AgentCapabilities {
     pub background_tasks: bool,
     /// The connected agent can report a breakdown of its context window.
     pub context_usage: bool,
+    /// Audio in messages (`promptCapabilities.audio`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    #[specta(optional)]
+    pub audio: bool,
+    /// Native document attachments (e.g. PDF document blocks or document blobs).
+    #[serde(default, skip_serializing_if = "is_false")]
+    #[specta(optional)]
+    pub documents: bool,
 }
 
 /// Why `AgentManager` is shutting down its live tasks.
@@ -166,6 +174,10 @@ pub struct AgentTask {
     pub usage: Option<AgentUsage>,
     /// Messages waiting for the current turn to end, oldest first.
     pub queue: Vec<AgentQueued>,
+    /// Messages sent into the running turn that the agent has not taken yet, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[specta(optional)]
+    pub steering: Vec<AgentQueued>,
     #[serde(default)]
     pub capabilities: AgentCapabilities,
     /// When a [`AgentStatus::Limited`] task's limit resets (ms since the epoch), if the agent said.
@@ -322,7 +334,7 @@ pub enum AgentConfigVia {
     Model,
 }
 
-/// A session setting: an ACP select config option, or the older `modes` / `models`.
+/// A session setting: an ACP select or boolean config option, or the older `modes` / `models`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentConfigOption {
@@ -338,6 +350,11 @@ pub struct AgentConfigOption {
     pub default_value: Option<String>,
     pub values: Vec<AgentConfigValue>,
     pub via: AgentConfigVia,
+    /// An ACP `type: "boolean"` option: `values` are its two states (`"false"`, `"true"`) and
+    /// the setter sends a JSON bool rather than a string.
+    #[serde(default)]
+    #[specta(optional)]
+    pub boolean: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, Type)]
@@ -463,6 +480,22 @@ pub struct AgentPrompt {
     pub text: String,
     pub files: Vec<IpcPath>,
     pub images: Vec<AgentImage>,
+    /// The file open in the editor when the message was sent. Only a hint of where the user
+    /// is looking; unlike `files`, its text is never embedded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[specta(optional)]
+    pub editor: Option<EditorContext>,
+}
+
+/// The editor state the user's message was sent from.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct EditorContext {
+    pub path: IpcPath,
+    /// The file's tab was shown; `false` while another tab (this chat) was.
+    pub visible: bool,
+    /// The editor holds changes that are not saved to the file.
+    pub dirty: bool,
 }
 
 /// Provenance carried with a scheduled turn (`SameTask`, `Send Later`, or `/loop`), including
@@ -513,6 +546,19 @@ pub struct AgentToolDiff {
     pub path: IpcPath,
     pub added: u32,
     pub removed: u32,
+    #[serde(default)]
+    #[specta(optional)]
+    pub preview: Option<AgentDiffPreview>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentDiffPreview {
+    /// Unified hunks from this call, independent of subsequent edits.
+    pub patch: String,
+    /// Fragment comparisons have no reliable file coordinates.
+    pub numbered: bool,
+    pub truncated: bool,
 }
 
 /// What a subagent is doing, as its parent reports it.
@@ -622,6 +668,17 @@ pub struct AgentFormOption {
     pub description: String,
 }
 
+/// What an [`AgentEntry::Tool`] call that compacted the conversation reported.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AgentCompaction {
+    /// Tokens in the context before and after, when the agent reported them.
+    pub pre_tokens: Option<u32>,
+    pub post_tokens: Option<u32>,
+    /// It was cancelled or cut off (the call's status is `Failed`), rather than failing itself.
+    pub stopped: bool,
+}
+
 /// One item of a task's conversation.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
 #[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
@@ -648,6 +705,10 @@ pub enum AgentEntry {
         /// One-based automatic retry number for this continuation.
         #[serde(default)]
         retry_attempt: Option<u32>,
+        /// What the turn this message started changed, recorded when it ended; `None` when it touched no files (and
+        /// in tasks saved before this was kept).
+        #[serde(default)]
+        turn_summary: Option<AgentTurnSummary>,
     },
     Agent {
         text: String,
@@ -687,9 +748,16 @@ pub enum AgentEntry {
         /// The command an `execute` call runs, from its structured input; `None` when the agent gave none.
         #[serde(default)]
         command: Option<String>,
+        /// Set on the call that stands for a compaction of the conversation.
+        #[serde(default)]
+        #[specta(optional)]
+        compaction: Option<Box<AgentCompaction>>,
     },
     Plan {
         items: Vec<AgentPlanItem>,
+        /// What the plan works toward, when the agent states it (Codex's plan explanation).
+        #[serde(default)]
+        explanation: Option<String>,
     },
     /// A subagent the agent started: its own session, whose entries are listed separately.
     Subagent {
@@ -737,6 +805,13 @@ pub enum AgentEntry {
         /// Name of the chosen option, or `None` while pending. Cancelled requests read "Cancelled".
         chosen: Option<String>,
     },
+    /// An informational notice from the agent (ACP `notice` update).
+    Notice {
+        title: String,
+        description: String,
+        /// `info`, `warning` or `error`.
+        severity: String,
+    },
     Error {
         message: String,
     },
@@ -769,6 +844,9 @@ pub struct AgentProvider {
     /// The built-in command can be owned by a global npm package.
     #[serde(default)]
     pub can_check_cli_update: bool,
+    /// It takes model IDs it doesn't list, so one can be typed in.
+    #[serde(default)]
+    pub accepts_any_model: bool,
     /// Environment variables it starts with (from its agent file).
     pub env: BTreeMap<String, String>,
     /// Settings (models, modes…) the agent offered last time it ran; empty before its first session.
@@ -912,6 +990,26 @@ pub struct AgentCommit {
     /// First parent, or `None` for a root commit.
     pub parent: Option<String>,
     pub files: Vec<AgentChange>,
+}
+
+/// What one turn changed: how many files, and the lines it added and removed among them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentTurnSummary {
+    pub files: u32,
+    pub added: u32,
+    pub removed: u32,
+}
+
+impl AgentTurnSummary {
+    /// The sums of `changes`; `None` when there are none.
+    pub(crate) fn of(changes: &[AgentChange]) -> Option<Self> {
+        (!changes.is_empty()).then(|| Self {
+            files: changes.len() as u32,
+            added: changes.iter().map(|c| c.added).sum(),
+            removed: changes.iter().map(|c| c.removed).sum(),
+        })
+    }
 }
 
 /// Which comparison a rollback of the task's changes uses.

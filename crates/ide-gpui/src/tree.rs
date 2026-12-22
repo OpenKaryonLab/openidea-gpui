@@ -212,26 +212,31 @@ enum Pop {
 }
 
 /// What a drag in the tree carries: the rows being moved.
-struct TreeDrag {
-    paths: Vec<PathBuf>,
+pub(crate) struct TreeDrag {
+    pub paths: Vec<PathBuf>,
     label: String,
 }
 
 impl Render for TreeDrag {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = *theme::palette(cx);
-        div()
-            .px_2()
-            .h(metrics::row())
-            .flex()
-            .items_center()
-            .rounded(metrics::control_radius())
-            .bg(p.popup)
-            .border_1()
-            .border_color(p.border_popup)
-            .text_color(p.fg)
-            .child(self.label.clone())
+        drag_label(&self.label, cx)
     }
+}
+
+/// The label under the pointer while files are dragged.
+pub(crate) fn drag_label(label: &str, cx: &App) -> Div {
+    let p = *theme::palette(cx);
+    div()
+        .px_2()
+        .h(metrics::row())
+        .flex()
+        .items_center()
+        .rounded(metrics::control_radius())
+        .bg(p.popup)
+        .border_1()
+        .border_color(p.border_popup)
+        .text_color(p.fg)
+        .child(label.to_owned())
 }
 
 struct Inline {

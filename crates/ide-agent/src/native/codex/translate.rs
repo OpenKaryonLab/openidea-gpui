@@ -255,6 +255,12 @@ impl Settings {
         Ok(())
     }
 
+    /// Runs `model`, which codex doesn't list: the previous model's effort isn't known to fit it.
+    pub fn set_unlisted_model(&mut self, model: &str) {
+        self.model = model.to_owned();
+        self.effort = None;
+    }
+
     /// `turn/start.serviceTier`: omission inherits; "default" explicitly resets Fast.
     pub fn service_tier_override<'a>(&self, models: &'a [ModelInfo]) -> Option<&'a str> {
         match self.fast_override {
@@ -412,8 +418,13 @@ pub(super) fn user_input(prompt: &Value) -> Vec<Value> {
             "resource" => {
                 let r = b.get("resource")?;
                 let path = crate::images::uri_path(r.get("uri").and_then(Value::as_str).unwrap_or_default());
-                let text = r.get("text").and_then(Value::as_str)?;
-                Some(json!({ "type": "text", "text": format!("<file path=\"{path}\">\n{text}\n</file>") }))
+                if let Some(text) = r.get("text").and_then(Value::as_str) {
+                    Some(json!({ "type": "text", "text": format!("<file path=\"{path}\">\n{text}\n</file>") }))
+                } else if !path.is_empty() {
+                    Some(json!({ "type": "text", "text": path }))
+                } else {
+                    None
+                }
             }
             "resource_link" => {
                 Some(json!({ "type": "text", "text": crate::images::uri_path(b.get("uri")?.as_str()?) }))
@@ -543,6 +554,9 @@ pub(super) fn tool_call(item: &Value, done: bool, cwd: Option<&str>, output: Opt
     call.insert("title".into(), json!(title));
     call.insert("kind".into(), json!(kind));
     call.insert("status".into(), json!(tool_status(item, done)));
+    if ty == "contextCompaction" {
+        call.insert("_meta".into(), json!({ "openidea": { "compaction": {} } }));
+    }
     Some(Value::Object(call))
 }
 
@@ -562,6 +576,18 @@ fn generated_image(item: &Value) -> Option<crate::model::AgentImage> {
         return Some(crate::model::AgentImage { mime_type: image.media_type().into(), ..image });
     }
     crate::images::from_file(std::path::Path::new(item.get("savedPath")?.as_str()?))
+}
+
+/// Ends the compaction `id` left open by a turn that ended with `status` and maybe an `error`.
+pub(super) fn compaction_end(id: &str, status: Option<&str>, error: Option<&Value>) -> Value {
+    let stopped = status == Some("interrupted");
+    let ended = if status == Some("completed") && error.is_none() { "completed" } else { "failed" };
+    let mut update = json!({ "sessionUpdate": "tool_call_update", "toolCallId": id, "status": ended,
+        "_meta": { "openidea": { "compaction": { "stopped": stopped } } } });
+    if let Some(error) = error.filter(|_| !stopped) {
+        update["content"] = json!([text_content(&error_message(error))]);
+    }
+    update
 }
 
 /// The output of a running command, as a `tool_call_update`.
@@ -643,7 +669,12 @@ fn file_diff(change: &Value) -> Option<Value> {
             (change.pointer("/kind/move_path").and_then(Value::as_str).unwrap_or(path), old, new)
         }
     };
-    Some(json!({ "type": "diff", "path": path, "oldText": old, "newText": new }))
+    let mut item = json!({ "type": "diff", "path": path, "oldText": old, "newText": new });
+    match change.pointer("/kind/type").and_then(Value::as_str) {
+        Some("add" | "delete") => item["wholeFile"] = json!(true),
+        _ => item["unifiedDiff"] = json!(diff),
+    }
+    Some(item)
 }
 
 /// The old and new text a unified diff's hunks cover (context included).
@@ -700,7 +731,8 @@ fn display_path(path: &str, cwd: Option<&str>) -> String {
         .to_owned()
 }
 
-/// `turn/plan/updated` as an ACP `plan`.
+/// `turn/plan/updated` as an ACP `plan`, with the explanation (the goal the steps work
+/// toward) when the model gave one.
 pub(super) fn plan(params: &Value) -> Value {
     let entries: Vec<Value> = params
         .get("plan")
@@ -716,7 +748,13 @@ pub(super) fn plan(params: &Value) -> Value {
             json!({ "content": s.get("step").and_then(Value::as_str).unwrap_or_default(), "priority": "medium", "status": status })
         })
         .collect();
-    json!({ "sessionUpdate": "plan", "entries": entries })
+    let mut update = json!({ "sessionUpdate": "plan", "entries": entries });
+    if let Some(explanation) =
+        params.get("explanation").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+    {
+        update["explanation"] = json!(explanation);
+    }
+    update
 }
 
 /// `thread/tokenUsage/updated` as an ACP `usage_update`: what the last request put in
@@ -978,6 +1016,11 @@ pub(super) fn history(thread: &Value, cwd: Option<&str>) -> Vec<Value> {
                         out.push(chunk("agent_thought_chunk", &text));
                     }
                 }
+                // When it ran isn't kept: announced as already over, it shows no duration.
+                Some("contextCompaction") => out.extend(tool_call(item, true, cwd, None).map(|mut call| {
+                    call["sessionUpdate"] = json!("tool_call");
+                    call
+                })),
                 _ => {
                     if let Some(call) = tool_call(item, false, cwd, None) {
                         out.push(call);

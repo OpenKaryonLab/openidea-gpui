@@ -102,6 +102,7 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("cmd-l", crate::agent::FocusComposer, Some("AgentPanel")),
         // agents.findInConversation
         KeyBinding::new("cmd-f", crate::agent::FindInConversation, Some("AgentTimeline")),
+        KeyBinding::new("cmd-f12", crate::agent::GoToTurn, Some("AgentPanel")),
         // navigate.findAction
         KeyBinding::new("cmd-shift-a", crate::everywhere::SearchActions, ws),
         // navigate.gotoFile, gotoSymbol, gotoLine
