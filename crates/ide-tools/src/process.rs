@@ -565,16 +565,22 @@ impl Http {
             curl,
             gh,
             explicit_github_token,
-            https_only: false,
+            https_only: true,
             revoke_best_effort,
             accept: None,
             compressed: false,
         })
     }
 
-    /// Refuses every protocol but HTTPS, redirects included.
+    /// Refuses every protocol but HTTPS, redirects included (this is the default).
     pub fn https_only(mut self) -> Self {
         self.https_only = true;
+        self
+    }
+
+    /// Permits non-HTTPS URLs (e.g. loopback development registries or test fixtures).
+    pub fn allow_insecure(mut self) -> Self {
+        self.https_only = false;
         self
     }
 
