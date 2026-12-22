@@ -149,9 +149,10 @@ pub struct StartOptions {
     pub conda_prefix: Option<PathBuf>,
 }
 
-#[derive(Clone, Default)]
+/// Owns the run process trees and kills any remaining processes on drop.
+#[derive(Default)]
 pub struct ProcessManager {
-    runs: Arc<Mutex<BTreeMap<RunId, Arc<Entry>>>>,
+    runs: Mutex<BTreeMap<RunId, Arc<Entry>>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
