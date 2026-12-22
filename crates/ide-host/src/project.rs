@@ -66,6 +66,8 @@ pub struct Project {
     pub detected_roots: Arc<RwLock<Vec<SourceFolder>>>,
     /// The excluded folders of the workspace's other projects; see [`member_excludes`].
     pub(crate) member_excludes: MemberExcludes,
+    /// Entries of the External Libraries archives, for Files with non-project items.
+    pub(crate) library_files: crate::ops::library_files::Cache,
     /// Last reported trust state of attached workspace members, so trust changes on an
     /// attached-only root still emit `ProjectTrustChanged` for the workspace window.
     pub(crate) member_trust: RwLock<BTreeMap<PathBuf, bool>>,
@@ -933,6 +935,7 @@ impl Host {
             syntax,
             detected_roots,
             member_excludes,
+            library_files: Default::default(),
             member_trust: RwLock::new(initial_member_trust),
             cache_dir: self.local_data_dir.join("cache").join(&project_key),
             java_launches: Default::default(),
@@ -1324,6 +1327,7 @@ impl Host {
             syntax,
             detected_roots: Arc::default(),
             member_excludes: Arc::default(),
+            library_files: Default::default(),
             member_trust: RwLock::default(),
             cache_dir: self.local_data_dir.join("cache").join(&project_key),
             java_launches: Default::default(),

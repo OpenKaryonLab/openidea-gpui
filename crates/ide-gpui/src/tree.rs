@@ -860,6 +860,16 @@ impl Tree {
         cx.notify();
     }
 
+    /// The archives under External Libraries, as the folders their entries are listed in.
+    pub fn library_archives(&self) -> Vec<PathBuf> {
+        let archives = self.libs.iter().flatten().filter(|(_, dir)| !dir);
+        archives
+            .map(|(path, _)| path)
+            .filter(|p| ide_vfs::is_archive_file(p))
+            .map(|p| ide_vfs::archive_root(p))
+            .collect()
+    }
+
     /// The name and the path (home as `~`) the root row shows.
     pub fn root_label(&self) -> Option<(String, String)> {
         let root = self.root.as_deref()?;

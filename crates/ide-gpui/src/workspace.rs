@@ -3023,7 +3023,11 @@ impl Workspace {
 
     pub fn search_everywhere(&mut self, tab: crate::everywhere::Tab, window: &mut Window, cx: &mut Context<Self>) {
         let active = self.active_editor(cx).map(|v| v.read(cx).path.clone());
-        self.everywhere.update(cx, |e, cx| e.show(tab, active, window, cx));
+        let libraries = self.tree.read(cx).library_archives();
+        self.everywhere.update(cx, |e, cx| {
+            e.set_libraries(libraries);
+            e.show(tab, active, window, cx)
+        });
     }
 
     pub fn quick_open(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {

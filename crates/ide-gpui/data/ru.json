@@ -725,6 +725,7 @@
   "Import updates incomplete": "Обновление импортов неполное",
   "in the last commit": "в последнем коммите",
   "Include": "Включить",
+  "Include non-project items": "Включая элементы вне проекта",
   "Include Untracked": "Включить неотслеживаемые",
   "Indent": "Отступ",
   "Index the vendor directory when the module vendors": "Индексировать каталог vendor, если модуль его использует",

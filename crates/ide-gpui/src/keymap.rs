@@ -63,6 +63,7 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-alt-shift-o", OpenFolder, ws),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-shift-a", crate::everywhere::SearchActions, ws),
+        KeyBinding::new("alt-n", crate::everywhere::ToggleNonProject, Some("QuickOpen")),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-/", CommentLine, ed),
         #[cfg(not(target_os = "macos"))]
