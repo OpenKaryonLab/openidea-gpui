@@ -3377,7 +3377,6 @@ impl Workspace {
                     .when(building, |b| b.opacity(0.4).cursor_default())
                     .when(!building, |b| {
                         b.on_click(cx.listener(|this, _, _, cx| {
-                            this.show_tool(ToolId::Build, cx);
                             let cmake = this.selected_cmake_build(cx);
                             this.build().update(cx, |b, cx| b.start(ide_build::compile::BuildKind::Build, cmake, cx));
                         }))
