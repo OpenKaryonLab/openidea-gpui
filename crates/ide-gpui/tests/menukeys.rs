@@ -1,4 +1,4 @@
-//! The in-window menus answer the keyboard as the web's: arrows, Right and Left for submenus, a letter, Enter, Escape.
+//! The in-window menus answer the keyboard as the web's: arrows, Right and Left for submenus, typed text filters, Enter, Escape.
 
 use gpui_kit::{AppContext as _, Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext, WindowOptions};
 use ide_gpui::backend::{Backend, Dirs};
@@ -97,8 +97,12 @@ fn a_menu_is_driven_by_arrows_a_letter_enter_and_escape(cx: &mut TestAppContext)
     assert!(!rig.shown("tree-menu-10"), "Escape closes the menu");
 
     rig.open_menu("tree-row-1");
-    rig.keys("j");
-    assert_eq!(rig.query(), "", "a letter jumps in the menu, it is not typed");
+    rig.keys("j u m p");
+    assert_eq!(rig.query(), "", "the menu takes the letters");
+    assert!(rig.shown("tree-menu-query") && !rig.shown("tree-menu-10"), "only the rows with the typed text stay");
+    rig.keys("escape");
+    assert!(!rig.shown("tree-menu-query") && rig.shown("tree-menu-10"), "Escape clears the filter first");
+    rig.keys("j u m p");
     rig.keys("enter");
     assert!(!rig.shown("tree-menu-10"), "Enter runs the row and closes the menu");
     rig.until("the file", |r| r.active().as_deref() == Some("b.txt"));

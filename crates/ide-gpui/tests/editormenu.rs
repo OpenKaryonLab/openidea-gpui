@@ -117,14 +117,14 @@ fn generate_and_refactor_items_list_only_their_own_server_actions(cx: &mut TestA
         })
     };
     right_click_text(&mut rig, &view);
-    rig.cx.simulate_keystrokes("g g enter");
+    rig.cx.simulate_keystrokes("g e n e r a t e enter");
     rig.until("the list", |cx| state.read_with(cx, |s, _| s.code_action_menu_state().open));
     assert_eq!(titles(&rig), ["Generate getters"]);
     rig.cx.simulate_keystrokes("escape");
     rig.cx.run_until_parked();
 
     right_click_text(&mut rig, &view);
-    rig.cx.simulate_keystrokes("r r enter enter");
+    rig.cx.simulate_keystrokes("r e f a c enter enter");
     rig.until("the list", |cx| state.read_with(cx, |s, _| s.code_action_menu_state().open));
     assert_eq!(titles(&rig), ["Extract function"]);
 }
