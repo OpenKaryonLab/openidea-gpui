@@ -189,3 +189,48 @@ fn a_reload_shows_what_maven_printed(cx: &mut TestAppContext) {
     rig.cx.run_until_parked();
     assert!(rig.cx.debug_bounds("sync-output").is_some());
 }
+
+#[gpui_kit::test]
+fn a_separate_pom_is_added_from_the_tree_and_unlinked_again(cx: &mut TestAppContext) {
+    let tool: &[u8] = b"<project><modelVersion>4.0.0</modelVersion><groupId>demo</groupId>
+<artifactId>tool</artifactId><version>1</version></project>\n";
+    let mut files = FILES.to_vec();
+    files.push(("a/b/c/d/e/tool/pom.xml", tool));
+    let mut rig = rig_with(cx, &files);
+    rig.trust();
+    let panel = rig.ws.read_with(&rig.cx, |w, _| w.maven().clone());
+    let count = |rig: &mut common::Rig, n: usize| {
+        let panel = panel.clone();
+        rig.until("the model", move |cx| panel.read_with(cx, |p, _| p.model().is_some_and(|m| m.projects.len() == n)));
+    };
+    count(&mut rig, 2);
+    let root = dunce::canonicalize(rig.project()).unwrap();
+    let (folder, pom) = (root.join("a/b/c/d/e/tool"), root.join("a/b/c/d/e/tool/pom.xml"));
+    let addable = |rig: &common::Rig, path: &std::path::Path| panel.read_with(&rig.cx, |p, _| p.addable(path));
+    assert_eq!(addable(&rig, &folder), Some(pom.clone()));
+    assert_eq!(addable(&rig, &root.join("app")), None, "already a module");
+    assert_eq!(addable(&rig, &root.join("a")), None, "no pom.xml in it");
+
+    let tree = rig.ws.read_with(&rig.cx, |w, _| w.tree().clone());
+    tree.update_in(&mut rig.cx, |t, window, cx| {
+        t.select(folder.clone(), cx);
+        t.run_command(ide_gpui::tree::cmd::ADD_MAVEN, window, cx);
+    });
+    count(&mut rig, 3);
+    assert_eq!(addable(&rig, &folder), None);
+    // Unlinking what was added only takes the link back; a module of the project's own build is remembered as unlinked.
+    rig.cx.update(|_, cx| panel.update(cx, |p, cx| p.set_linked(&pom, false, cx)));
+    count(&mut rig, 2);
+    let app = root.join("app/pom.xml");
+    rig.cx.update(|_, cx| panel.update(cx, |p, cx| p.set_linked(&app, false, cx)));
+    count(&mut rig, 1);
+    let settings = |rig: &common::Rig| {
+        let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+        let maven = backend.host.project(&backend.window).unwrap().settings.effective().languages.java.maven;
+        (maven.linked_projects, maven.unlinked_projects)
+    };
+    assert_eq!(settings(&rig), (vec![], vec!["app/pom.xml".to_owned()]));
+    rig.cx.update(|_, cx| panel.update(cx, |p, cx| p.set_linked(&app, true, cx)));
+    count(&mut rig, 2);
+    assert_eq!(settings(&rig), (vec![], vec![]));
+}

@@ -379,7 +379,8 @@ pub fn goal_config(
 
 /// Whether a change of `path` can change the Maven model.
 fn is_build_file(path: &Path) -> bool {
-    path.file_name().is_some_and(|n| n == "pom.xml") || path.parent().is_some_and(|d| d.ends_with(".mvn"))
+    path.file_name().is_some_and(|n| n == "pom.xml")
+        || path.parent().is_some_and(|d| d.file_name().is_some_and(|n| n == ".mvn"))
 }
 
 const SETTINGS_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -438,6 +439,7 @@ const MENU_SETTINGS: usize = 4;
 const MENU_JUMP: usize = 5;
 const MENU_COPY: usize = 6;
 const MENU_BASIC: usize = 7;
+const MENU_UNLINK: usize = 8;
 
 impl MavenPanel {
     pub fn new(
@@ -557,6 +559,75 @@ impl MavenPanel {
             self.open.extend(m.projects.iter().filter(|p| !p.aggregated).map(project_key));
         }
         self.publish_stale(cx);
+    }
+
+    /// The POM that Add as Maven Project on `path`, a `pom.xml` or a folder with one, adds: one the model lacks.
+    pub fn addable(&self, path: &Path) -> Option<PathBuf> {
+        let (root, model) = (self.root.as_ref()?, self.model.as_ref()?);
+        let pom = if path.is_dir() { path.join("pom.xml") } else { path.to_path_buf() };
+        if pom.file_name()? != "pom.xml" || !pom.is_file() {
+            return None;
+        }
+        let real = dunce::canonicalize(&pom).ok()?;
+        let known = |p: &MavenProject| dunce::canonicalize(root.join(&p.pom)).is_ok_and(|p| p == real);
+        (!model.projects.iter().any(known)).then_some(real)
+    }
+
+    /// Adds the project of `pom` to the model, or takes it and its modules out. The files stay as they are.
+    pub fn set_linked(&mut self, pom: &Path, linked: bool, cx: &mut Context<Self>) {
+        let Some(root) = self.root.clone() else { return };
+        let rel = pom.strip_prefix(&root).unwrap_or(pom).to_string_lossy().replace('\\', "/");
+        let task = self.backend.call(cx, move |host, w| async move {
+            let maven = host.project(&w)?.settings.effective().languages.java.maven;
+            let (mut own, mut hidden) = (maven.linked_projects, maven.unlinked_projects);
+            // Undoing the opposite choice is enough; only otherwise a new entry is needed.
+            let (undo, add) = if linked { (&mut hidden, &mut own) } else { (&mut own, &mut hidden) };
+            let before = undo.len();
+            undo.retain(|p| *p != rel);
+            let undone = undo.len() != before;
+            if !undone && !add.contains(&rel) {
+                add.push(rel);
+            }
+            let (name, list) = match linked == undone {
+                true => ("unlinkedProjects", hidden),
+                false => ("linkedProjects", own),
+            };
+            let key = format!("languages.java.maven.{name}");
+            let value = serde_json::json!(list).to_string();
+            ops::project::settings_set(&host, &w, ide_workspace::SettingsScope::Project, key, value).map(drop)
+        });
+        cx.spawn(async move |this, cx| {
+            let done = task.await;
+            this.update(cx, |this, cx| {
+                match done {
+                    Ok(()) => this.load(cx),
+                    Err(e) => this.error = Some(e.message),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn ask_unlink(&mut self, project: usize, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::prompt::{Choice, Prompt};
+        let Some(ws) = self.workspace.upgrade() else { return };
+        let (Some(root), Some(project)) = (&self.root, self.model.as_ref().and_then(|m| m.projects.get(project)))
+        else {
+            return;
+        };
+        let (pom, this) = (root.join(&project.pom), cx.entity());
+        let prompt = Prompt {
+            title: "Unlink Maven projects?".into(),
+            body: "Remove this project and its modules from Maven? Files will remain in the Project view.".into(),
+            input: None,
+            choices: vec![
+                Choice::new("Unlink", move |_, _, cx| this.update(cx, |t, cx| t.set_linked(&pom, false, cx))).primary(),
+                Choice::cancel(),
+            ],
+        };
+        ws.read(cx).overlay().clone().update(cx, |o, cx| o.ask(prompt, window, cx));
     }
 
     /// Tells the editors which POMs offer Load Maven Changes.
@@ -806,6 +877,7 @@ impl MavenPanel {
             (MENU_OPEN, Some(Node::Project(i))) => self.open_pom(i, window, cx),
             (MENU_RELOAD, _) => self.reload(cx),
             (MENU_SETTINGS, _) => self.open_settings_xml(window, cx),
+            (MENU_UNLINK, Some(Node::Project(i))) => self.ask_unlink(i, window, cx),
             (MENU_JUMP, _) => self.jump_to_dependency(&key, window, cx),
             (MENU_COPY, Some(Node::Dependency { coordinates, .. })) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(coordinates))
@@ -828,6 +900,7 @@ impl MavenPanel {
                 R::item(MENU_SETTINGS, "Open settings.xml"),
                 R::Sep,
                 R::item(MENU_RELOAD, "Reload All Maven Projects"),
+                R::item(MENU_UNLINK, "Unlink Maven Projects\u{2026}"),
             ],
             Node::Folder(_) if key.ends_with(":lifecycle") => {
                 vec![R::item(MENU_BASIC, "Show Basic Phases Only").active(self.options.basic_phases)]
