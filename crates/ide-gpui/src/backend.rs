@@ -291,8 +291,8 @@ async fn watch_settings(core: Arc<Core>, label: Arc<str>, tx: UnboundedSender<Ta
         if after == last {
             continue;
         }
-        let servers = servers_follow(&last, &after);
-        last = after;
+        let before = std::mem::replace(&mut last, after);
+        ide_host::ops::project::apply_file_edit(&core.host, &label, &before, &last);
         if let Some(p) = project {
             let documents = p.clone();
             tokio::task::spawn_blocking(move || documents.documents.reload_properties());

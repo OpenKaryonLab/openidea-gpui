@@ -387,7 +387,6 @@ pub fn set_settings(
     let current = host.project(window).ok();
     // A LightEdit window has no project layer: its values are global.
     let project_scope = matches!(scope, SettingsScope::Project) && current.as_ref().is_some_and(|p| !p.light);
-    let is_proxy = key == "proxy" || key.starts_with("proxy.");
     let sync_url = match key {
         "settingsSync.repository" => value.as_str(),
         "settingsSync" => value.get("repository").and_then(|v| v.as_str()),
@@ -430,6 +429,80 @@ pub fn set_settings(
     if let Some(p) = &current {
         p.documents.set_file_defaults(ide_workspace::FileDefaults::from_settings(&settings, Some(&p.root)));
     }
+    let roots_changed = apply_written(host, current, project_scope, key);
+    Ok(SettingsApplied { settings: host.with_proxy_password(settings), project_scope, roots_changed })
+}
+
+/// The keys two effective settings differ in, one level below the top (`editor.fontSize`, `languages.java`).
+pub fn changed_keys(before: &Settings, after: &Settings) -> Vec<String> {
+    use serde_json::Value;
+    let object = |s: &Settings| serde_json::to_value(s).ok().and_then(|v| v.as_object().cloned()).unwrap_or_default();
+    let (old, new) = (object(before), object(after));
+    let mut keys = Vec::new();
+    for (key, value) in &new {
+        match (old.get(key), value) {
+            (Some(was), now) if was == now => {}
+            (Some(Value::Object(was)), Value::Object(now)) => {
+                let inner: std::collections::BTreeSet<&String> = was.keys().chain(now.keys()).collect();
+                keys.extend(inner.into_iter().filter(|k| was.get(*k) != now.get(*k)).map(|k| format!("{key}.{k}")));
+            }
+            _ => keys.push(key.clone()),
+        }
+    }
+    keys
+}
+
+/// Applies what an edit of a settings file outside the app changed for `window`'s project, as [`set_settings`] does
+/// for its key. The files are already read again.
+pub fn apply_file_edit(host: &Host, window: &str, before: &Settings, after: &Settings) {
+    let current = host.project(window).ok();
+    for key in changed_keys(before, after) {
+        if let Some(root) = apply_written(host, current.clone(), current.is_some(), &key) {
+            host.window_sink(window).emit(IdeEvent::ProjectRootsChanged { root });
+        }
+    }
+}
+
+/// Whether the setting `key` reaches the language servers as code style or another setting of theirs.
+fn styles_servers(key: &str) -> bool {
+    key == "editor"
+        || key == "editor.codeStyle"
+        || key.starts_with("editor.codeStyle.")
+        || key == "editor.inlay"
+        || key.starts_with("editor.inlay.")
+        || key == "inspections"
+        || key.starts_with("inspections.")
+        || key == "files"
+        || key == "files.composeFileOverrides"
+        || key.starts_with("files.composeFileOverrides.")
+        || key == "files.schemaOverrides"
+        || key.starts_with("files.schemaOverrides.")
+        // JSON Schema Mappings reach the JSON and YAML servers as settings.
+        || key == "jsonSchemas"
+        || key.starts_with("jsonSchemas.")
+}
+
+/// Whether `key` holds an interpreter, a toolchain or a server's own settings.
+fn sets_toolchain(key: &str) -> bool {
+    ["languages", "tools", "languageServers", "projectStructure"]
+        .iter()
+        .any(|k| key == *k || key.starts_with(&format!("{k}.")))
+}
+
+/// Whether a change of `key` makes the language servers read their settings again.
+pub fn reaches_servers(key: &str) -> bool {
+    styles_servers(key) || sets_toolchain(key)
+}
+
+/// Applies `key`, just written to `current`'s project file (`project_scope`) or the user file, to the open projects.
+/// The root whose content roots changed, if it did.
+fn apply_written(
+    host: &Host,
+    current: Option<Arc<Project>>,
+    project_scope: bool,
+    key: &str,
+) -> Option<ide_core::IpcPath> {
+    let is_proxy = key == "proxy" || key.starts_with("proxy.");
     // A global value reaches every other open project too.
     if !project_scope {
         for project in host.projects() {
@@ -527,24 +600,7 @@ pub fn set_settings(
     }
     // A new interpreter / toolchain / server executable restarts the language servers it affects.
     // So do inspections that are compiler options (`ide-sdk` `configure_java_compiler`).
-    let code_style = key == "editor"
-        || key == "editor.codeStyle"
-        || key.starts_with("editor.codeStyle.")
-        || key == "editor.inlay"
-        || key.starts_with("editor.inlay.")
-        || key == "inspections"
-        || key.starts_with("inspections.")
-        || key == "files"
-        || key == "files.composeFileOverrides"
-        || key.starts_with("files.composeFileOverrides.")
-        || key == "files.schemaOverrides"
-        || key.starts_with("files.schemaOverrides.")
-        // JSON Schema Mappings reach the JSON and YAML servers as settings.
-        || key == "jsonSchemas"
-        || key.starts_with("jsonSchemas.");
-    let toolchain = ["languages", "tools", "languageServers", "projectStructure"]
-        .iter()
-        .any(|k| key == *k || key.starts_with(&format!("{k}.")));
+    let (code_style, toolchain) = (styles_servers(key), sets_toolchain(key));
     // A run target chosen as the Python interpreter (or changed) needs a snapshot of its libraries.
     if ["languages", "languages.python", "languages.python.interpreter", "runTargets"].contains(&key) {
         for project in affected() {
@@ -583,8 +639,7 @@ pub fn set_settings(
             }
         });
     }
-    let roots_changed = current.as_ref().filter(|_| roots_changed && project_scope).map(|p| p.root.clone().into());
-    Ok(SettingsApplied { settings: host.with_proxy_password(settings), project_scope, roots_changed })
+    current.as_ref().filter(|_| roots_changed && project_scope).map(|p| p.root.clone().into())
 }
 
 /// Reads the GitHub CLI (`gh`) keyring accounts and which account applies to `window`'s project.
