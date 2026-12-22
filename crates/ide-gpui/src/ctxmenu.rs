@@ -49,7 +49,7 @@ pub fn entries(selection: bool, read_only: bool, python: bool) -> Vec<Entry> {
     }
     v.push(Entry::Item("Paste".into(), Box::new(Paste), read_only));
     v.push(Entry::Sub(
-        "Copy / Paste Special",
+        "Copy / Paste Special".into(),
         vec![
             item("Copy Reference", Box::new(CopyReference)),
             item("Copy Path with Line Number", Box::new(CopyPathWithLineNumber)),
@@ -195,7 +195,7 @@ pub fn with_go_items(mut v: Vec<Entry>, read_only: bool) -> Vec<Entry> {
 pub fn with_http_items(mut v: Vec<Entry>) -> Vec<Entry> {
     let at = v.iter().position(|e| e.label() == Some("Paste")).map_or(v.len(), |i| i + 1);
     let curl = Entry::Item("Convert to cURL and Copy".into(), Box::new(crate::httpclient::ConvertToCurl), false);
-    v.insert(at, Entry::Sub("Copy / Paste Special", vec![curl]));
+    v.insert(at, Entry::Sub("Copy / Paste Special".into(), vec![curl]));
     v
 }
 

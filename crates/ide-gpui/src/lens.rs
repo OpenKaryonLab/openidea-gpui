@@ -523,6 +523,7 @@ pub fn later(view: &mut DocView, delay: Duration, cx: &mut Context<DocView>) {
                     at: lens.at,
                     name: String::new(),
                     usages: None,
+                    inheritors: None,
                     author: None,
                     server: vec![lens],
                 });

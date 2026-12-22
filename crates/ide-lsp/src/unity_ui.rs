@@ -38,6 +38,7 @@ fn completion_item(doc: &ui_toolkit::SymbolDoc, range: Range) -> CompletionItem 
         commit_characters: Vec::new(),
         command: None,
         data: None,
+        distance: None,
         server: BUILTIN_SERVER,
     }
 }

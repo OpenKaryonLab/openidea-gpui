@@ -795,7 +795,7 @@ pub async fn agent_context_usage(host: &Host, window: &str, task: String) -> Ide
     host.project(window)?.agents.context_usage(&task).await
 }
 
-#[derive(Debug, Default, PartialEq, Eq, serde::Serialize, specta::Type)]
+#[derive(Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentStatusline {
     pub text: Option<String>,

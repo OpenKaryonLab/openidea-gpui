@@ -5,7 +5,7 @@ mod common;
 use common::{Rig, git_cli, rig};
 use gpui_kit::{Entity, TestAppContext};
 use ide_gpui::git::{Git, RemoteEditing, RemotesDialog, RepoState};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 fn model(rig: &Rig) -> Entity<Git> {
     rig.ws.read_with(&rig.cx, |w, cx| w.git_bar().read(cx).git().clone())

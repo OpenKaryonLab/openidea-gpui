@@ -86,7 +86,7 @@ impl From<SvnDepth> for ide_svn::Depth {
 }
 
 /// Options sent from the Subversion Merge From… dialog.
-#[derive(Deserialize, Type)]
+#[derive(Deserialize, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct SvnMergeOptions {
     pub source_url: String,
@@ -290,7 +290,7 @@ pub struct SvnPropertyDiff {
     pub base_value: Option<String>,
 }
 
-#[derive(Deserialize, Type)]
+#[derive(Deserialize, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct SvnCleanupOptions {
     #[serde(default)]
@@ -303,7 +303,7 @@ pub struct SvnCleanupOptions {
     pub vacuum_pristines: bool,
 }
 
-#[derive(Deserialize, Type)]
+#[derive(Deserialize, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct SvnUpdateOptions {
     #[serde(default)]

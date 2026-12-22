@@ -15,7 +15,7 @@ use std::time::Duration;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 /// What a run target's PHP is.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, specta::Type)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ContainerPhp {
     /// The run target's id and name.
