@@ -66,6 +66,8 @@ pub fn fetch(
     let staging = tempfile_dir(dir)?;
     let result = (|| {
         let http = Http::new(&ide_core::tool_path::search_path())?;
+        // The tests serve a release over `file://`.
+        let http = if cfg!(test) { http.allow_insecure() } else { http };
         if let Some(pubkey) = source.updater_pubkey.as_deref()
             && let Some(archive) =
                 fetch_signed(&http, &[source.base.as_str()], version, &name, pubkey, &staging, cancel, emit)?

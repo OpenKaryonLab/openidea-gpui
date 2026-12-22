@@ -68,9 +68,11 @@ fn paths_under_the_home_directory_are_read_from_it() {
     assert_eq!(git_blamed(&dir).0, first);
     assert_eq!(blamed(&repo(&dir, true), &dir).0, first);
     assert_eq!(blamed(&repo(&dir, false), &dir).0, first);
-    // Ignoring another commit adds it to that list, not to a `~` directory in the worktree.
-    repo(&dir, true).ignore_blame_revision(&first).unwrap();
-    assert_eq!(std::fs::read_to_string(home.join("ignore-revs.txt")).unwrap(), format!("{second}\n{first}\n"));
+    // Ignoring another commit leaves that list alone, as it is outside the repository, and makes no `~` directory
+    // in the worktree.
+    let refused = repo(&dir, true).ignore_blame_revision(&first).unwrap_err();
+    assert!(refused.message.contains("ignore-revs.txt is outside the repository"), "{}", refused.message);
+    assert_eq!(std::fs::read_to_string(home.join("ignore-revs.txt")).unwrap(), format!("{second}\n"));
     assert!(!dir.join("~").exists());
 
     // Git keeps the home directory for `~//`, too.

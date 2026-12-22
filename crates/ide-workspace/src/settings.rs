@@ -62,6 +62,17 @@ fn confine_project_file(file: &Path) -> IdeResult<()> {
     }
 }
 
+/// `file` unless it leads out of the project ([`confine_project_file`]): then it is another file's settings.
+fn readable_project_file(file: &Path) -> Option<&Path> {
+    match confine_project_file(file) {
+        Ok(()) => Some(file),
+        Err(e) => {
+            tracing::warn!("ignoring the project settings: {}", e.message);
+            None
+        }
+    }
+}
+
 /// Layered settings: defaults → `<app-config>/settings.toml` → `<project>/.openidea/settings.toml`.
 /// Writes go through `toml_edit` so user comments survive.
 ///
@@ -404,7 +415,7 @@ fn project_settings(
     warnings: &mut Vec<SettingsWarning>,
 ) -> Settings {
     let below = &user.0;
-    let layer = project_file.and_then(|file| Some((file, read_layer(file)?)));
+    let layer = project_file.and_then(readable_project_file).and_then(|file| Some((file, read_layer(file)?)));
     let merged = layer.and_then(|(file, layer)| load_layer(file, SettingsScope::Project, below, layer, warnings));
     let mut settings = match (merged, user) {
         (Some((_, settings)), _) => settings,
@@ -576,13 +587,7 @@ impl SettingsStore {
     /// project is another file's settings, not the project's.
     fn readable(&self, scope: SettingsScope) -> Option<&Path> {
         let file = self.file(scope)?;
-        if scope == SettingsScope::Project
-            && let Err(e) = confine_project_file(file)
-        {
-            tracing::warn!("ignoring the project settings: {}", e.message);
-            return None;
-        }
-        Some(file)
+        if scope == SettingsScope::Project { readable_project_file(file) } else { Some(file) }
     }
 
     /// The removed built-in theme id (`REMOVED_THEMES`) a settings file still names, if any.
@@ -1920,6 +1925,7 @@ mod tests {
         assert_eq!(theirs(), "[editor]\ntabSize = 8\n");
         assert_ne!(store.effective().editor.tab_size, 8, "the other file's settings are not read either");
         assert_ne!(store.layer(SettingsScope::Project).editor.tab_size, 8);
+        assert_ne!(store.reader().effective(&proj).editor.tab_size, 8, "nor when several projects are read");
 
         // `.openidea` is a link.
         let linked = tmp.path().join("linked");
