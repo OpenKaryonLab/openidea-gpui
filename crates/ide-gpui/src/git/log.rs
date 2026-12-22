@@ -292,13 +292,7 @@ impl LogPanel {
             cx.subscribe(&paths, |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     this.paths_open = false;
-                    this.apply(
-                        |f, _, v| {
-                            f.path = (!v.is_empty()).then(|| v.to_owned());
-                            f.follow = false;
-                        },
-                        cx,
-                    );
+                    this.apply(|f, _, v| f.set_paths((!v.is_empty()).then(|| v.to_owned()).into_iter().collect()), cx);
                 }
             }),
         ];
@@ -399,7 +393,7 @@ impl LogPanel {
         let chosen = id.checked_sub(1).and_then(|i| options.get(i).cloned());
         self.set_filter(
             |f| match kind {
-                FilterKind::Branch => f.branch = chosen,
+                FilterKind::Branch => f.set_branches(chosen.into_iter().collect()),
                 FilterKind::User => f.author = chosen,
                 FilterKind::Date => {
                     let now = std::time::SystemTime::now()
@@ -1270,20 +1264,28 @@ impl LogPanel {
                     .label("Cc")
                     .on_click(cx.listener(|this, _, _, cx| this.apply_toggle(false, cx))),
             )
-            .child(self.filter_button("git-filter-branch", "Branch", f.branch.clone(), FilterKind::Branch, cx))
+            .child(self.filter_button("git-filter-branch", "Branch", f.branch_label(), FilterKind::Branch, cx))
             .child(self.filter_button("git-filter-user", "User", f.author.clone(), FilterKind::User, cx))
             .child(self.filter_button("git-filter-date", "Date", since, FilterKind::Date, cx))
-            .child(div().debug_selector(|| "git-filter-paths".to_owned()).child(
-                Button::new("git-filter-paths").ghost().small().selected(f.path.is_some()).label("Paths").on_click(
-                    cx.listener(|this, _, window, cx| {
-                        this.paths_open = !this.paths_open;
-                        if this.paths_open {
-                            this.paths.update(cx, |i, cx| i.focus(window, cx));
-                        }
-                        cx.notify();
-                    }),
+            .child(
+                div().debug_selector(|| "git-filter-paths".to_owned()).child(
+                    Button::new("git-filter-paths")
+                        .ghost()
+                        .small()
+                        .selected(f.path.is_some())
+                        .label("Paths")
+                        .when_some(f.path.clone(), |b, first| {
+                            b.tooltip(std::iter::once(first).chain(f.more_paths.clone()).collect::<Vec<_>>().join("\n"))
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.paths_open = !this.paths_open;
+                            if this.paths_open {
+                                this.paths.update(cx, |i, cx| i.focus(window, cx));
+                            }
+                            cx.notify();
+                        })),
                 ),
-            ))
+            )
             .when(self.paths_open, |d| d.child(div().w(px(160.)).child(Input::new(&self.paths))))
             .child(div().flex_1())
             .child(
@@ -1637,7 +1639,7 @@ impl LogPanel {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("HEAD (Current Branch)")
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_filter(|f| f.branch = if on { None } else { Some("HEAD".into()) }, cx)
+                        this.set_filter(|f| f.set_branches(if on { Vec::new() } else { vec!["HEAD".into()] }), cx)
                     }))
                     .into_any_element()
             }
@@ -1661,7 +1663,7 @@ impl LogPanel {
                     .child(div().truncate().child(name))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let full = full.clone();
-                        this.set_filter(|f| f.branch = if on { None } else { Some(full) }, cx)
+                        this.set_filter(|f| f.set_branches(if on { Vec::new() } else { vec![full] }), cx)
                     }))
                     .on_mouse_down(
                         MouseButton::Right,

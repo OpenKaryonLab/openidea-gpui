@@ -313,7 +313,9 @@ impl Git {
         self.compare = None;
         self.update_info = None;
         (self.worktrees, self.worktrees_error, self.worktrees_shown) = (Vec::new(), None, false);
-        (self.filter.range, self.filter.branch, self.filter.author, self.filter.path) = (None, None, None, None);
+        (self.filter.range, self.filter.author) = (None, None);
+        self.filter.set_branches(Vec::new());
+        self.filter.set_paths(Vec::new());
         self.info = None;
         self.branches.clear();
         self.roots.clear();
@@ -1586,10 +1588,12 @@ impl Git {
             return;
         }
         self.filter = filter;
-        if let (Some(path), Some(root)) = (self.filter.path.as_mut(), &self.key)
-            && Path::new(path.as_str()).is_relative()
-        {
-            *path = root.join(&*path).to_string_lossy().into_owned();
+        if let Some(root) = &self.key {
+            for path in self.filter.path.iter_mut().chain(&mut self.filter.more_paths) {
+                if Path::new(path.as_str()).is_relative() {
+                    *path = root.join(&*path).to_string_lossy().into_owned();
+                }
+            }
         }
         self.load_log(true, cx);
         cx.notify();
@@ -1638,6 +1642,8 @@ pub struct LogFilter {
     pub regex: bool,
     pub match_case: bool,
     pub branch: Option<String>,
+    /// Branches shown next to `branch`; empty without one.
+    pub more_branches: Vec<String>,
     pub author: Option<String>,
     pub since_ms: Option<f64>,
     /// Exclusive: the day after the chosen "To" date.
@@ -1645,6 +1651,8 @@ pub struct LogFilter {
     /// What the Date button shows.
     pub date_label: Option<String>,
     pub path: Option<String>,
+    /// Paths shown next to `path`; empty without one.
+    pub more_paths: Vec<String>,
     /// File history: `path` is one file and the log follows its renames.
     pub follow: bool,
     /// A revision range such as `main..topic` (branch comparison).
@@ -1656,6 +1664,27 @@ pub struct LogFilter {
 }
 
 impl LogFilter {
+    /// Replaces the Branch filter; an empty list shows every branch.
+    pub fn set_branches(&mut self, branches: Vec<String>) {
+        let mut branches = branches.into_iter();
+        self.branch = branches.next();
+        self.more_branches = branches.collect();
+    }
+
+    /// Replaces the Paths filter; an empty list clears it.
+    pub fn set_paths(&mut self, paths: Vec<String>) {
+        let mut paths = paths.into_iter();
+        self.path = paths.next();
+        self.more_paths = paths.collect();
+        self.follow = false;
+    }
+
+    /// The branches of the Branch filter, as its button shows them.
+    pub fn branch_label(&self) -> Option<String> {
+        let names: Vec<_> = self.branch.iter().chain(&self.more_branches).map(String::as_str).collect();
+        (!names.is_empty()).then(|| names.join(", "))
+    }
+
     pub fn query(&self, skip: u32) -> LogQuery {
         let text = self.text.trim();
         LogQuery {
@@ -1665,11 +1694,12 @@ impl LogFilter {
             text_regex: self.regex,
             text_match_case: self.match_case,
             branch: self.branch.clone(),
+            branches: self.more_branches.clone(),
             author: self.author.clone(),
             since_ms: self.since_ms,
             until_ms: self.until_ms,
             range: self.range.clone(),
-            paths: self.path.iter().map(|p| ide_core::IpcPath(PathBuf::from(p))).collect(),
+            paths: self.path.iter().chain(&self.more_paths).map(|p| ide_core::IpcPath(PathBuf::from(p))).collect(),
             follow: self.follow,
             order: self.order,
             first_parent: self.first_parent,

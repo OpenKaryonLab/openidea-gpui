@@ -4777,10 +4777,10 @@ impl EditorArea {
         self.layout.leaves().into_iter().filter_map(|id| self.at(id)).map(|i| paths(&self.groups[i])).collect()
     }
 
-    /// Open in Right Split: the file shows in the group next to the active one (a new group when there is only one).
-    pub fn open_beside(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    /// The group next to the active one; a new one when there is only one.
+    fn beside(&mut self) -> usize {
         let leaves = self.layout.leaves();
-        let target = if leaves.len() > 1 {
+        if leaves.len() > 1 {
             leaves[(leaves.iter().position(|l| *l == self.focus).unwrap_or(0) + 1) % leaves.len()]
         } else {
             let id = self.next_group;
@@ -4788,7 +4788,12 @@ impl EditorArea {
             self.layout.split(self.focus, Dir::Row, id);
             self.groups.push(Group::new(id));
             id
-        };
+        }
+    }
+
+    /// Open in Right Split: the file shows in the group next to the active one (a new group when there is only one).
+    pub fn open_beside(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let target = self.beside();
         self.focus = target;
         if let Some(view) = self.tabs.iter().find(|t| t.read(cx).path == path).cloned() {
             if let Some(gi) = self.at(target) {
@@ -5332,6 +5337,30 @@ impl EditorArea {
         self.want_preview = (!self.tabs.iter().any(|t| t.read(cx).path == path)).then(|| path.clone());
         let group = self.focus;
         self.open_in(path, None, group, OpenMode::KeepTreeFocus, window, cx);
+    }
+
+    /// Opens `path` for an agent: as the preview tab when `preview` is set, in the next group when `beside` is
+    /// set, and without taking the keyboard unless `focus` is set.
+    pub(crate) fn open_shown(
+        &mut self,
+        path: PathBuf,
+        focus: bool,
+        preview: bool,
+        beside: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let open = self.tabs.iter().any(|t| t.read(cx).path == path);
+        if preview {
+            self.want_preview = (!open).then(|| path.clone());
+        } else {
+            if self.preview_path(cx).as_ref() == Some(&path) {
+                self.preview = None;
+            }
+            self.want_preview.take_if(|p| *p == path);
+        }
+        let group = if beside && !open { self.beside() } else { self.focus };
+        self.open_in(path, None, group, if focus { OpenMode::Focus } else { OpenMode::KeepTreeFocus }, window, cx);
     }
 
     pub(crate) fn peek(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {

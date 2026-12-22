@@ -666,6 +666,35 @@ async fn git_status_and_diff_on_a_temporary_repository() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn git_log_filter_paths_are_resolved_inside_the_project() {
+    let h = Harness::new();
+    h.trust().await;
+    let filter = || {
+        h.events.lock().unwrap().iter().rev().find_map(|(_, e)| match e {
+            IdeEvent::VcsLogFilterChanged { root, branches, paths } => {
+                Some((root.clone(), branches.clone(), paths.clone()))
+            }
+            _ => None,
+        })
+    };
+    let applied =
+        h.json("set_git_log_filter", json!({"branches":["main"],"paths":["src", ".", h.root.join("src/a.txt")]})).await;
+    assert_eq!(applied, json!({"branches":["main"],"paths":["src", "", "src/a.txt"]}));
+    let (root, branches, paths) = filter().unwrap();
+    assert_eq!(root.as_ref(), h.root.as_path());
+    assert_eq!(branches, Some(vec!["main".to_owned()]));
+    let paths: Vec<PathBuf> = paths.unwrap().iter().map(|p| p.to_path_buf()).collect();
+    assert_eq!(paths, vec![h.root.join("src"), h.root.clone(), h.root.join("src/a.txt")]);
+
+    // Clearing one filter leaves the other out of the event.
+    h.json("set_git_log_filter", json!({"paths":[]})).await;
+    assert_eq!(filter().map(|(_, b, p)| (b, p.map(|p| p.len()))), Some((None, Some(0))));
+
+    assert!(h.error("set_git_log_filter", json!({"paths":["../elsewhere"]})).await.contains("outside the project"));
+    assert!(h.error("set_git_log_filter", json!({})).await.contains("pass `branches`, `paths`, or both"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn paths_limit_the_query_tools_to_folders() {
     let h = Harness::new();
     std::fs::create_dir_all(h.root.join("lib")).unwrap();
@@ -3717,4 +3746,200 @@ async fn automation_tools_enforce_trust_mandatory_confirm_even_in_brave_mode_and
     let (del_res, ()) = tokio::join!(del_call, allow_del);
     assert_eq!(del_res["deletedId"], imported_id);
     assert!(h.host.automations.get(&imported_id).is_none());
+}
+
+fn open_file_requests(h: &Harness) -> usize {
+    h.events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, e)| matches!(e, IdeEvent::McpRequest { request: McpUiRequest::OpenFile { .. }, .. }))
+        .count()
+}
+
+/// Calls `open_file_in_editor` while a window answers its request with `value`; returns the
+/// tool's text and the request the window got.
+async fn open_file_answered(h: &Harness, args: Value, value: Option<&str>) -> (String, McpUiRequest) {
+    let call = h.call("open_file_in_editor", args);
+    let window = async {
+        let (id, request) = h.request_in("main").await;
+        h.host.mcp_requests.answer_with("main", id, true, None, value.map(str::to_owned)).unwrap();
+        request
+    };
+    tokio::join!(call, window)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn open_file_in_editor_passes_range_focus_and_preview() {
+    let h = Harness::new();
+    h.trust().await;
+    h.host.mcp_requests.set_ready("main", true);
+    let args =
+        json!({"filePath":"src/a.txt","line":1,"column":2,"endLine":2,"endColumn":3,"focus":false,"preview":true});
+    let (_, request) = open_file_answered(&h, args, None).await;
+    let McpUiRequest::OpenFile { path, line, column, end_line, end_column, focus, preview } = request else {
+        panic!("not an open file request");
+    };
+    assert_eq!(&*path, h.root.join("src/a.txt"));
+    assert_eq!((line, column, end_line, end_column), (Some(1), Some(2), Some(2), Some(3)));
+    assert_eq!((focus, preview), (Some(false), Some(true)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn open_file_in_editor_keeps_success_for_old_calls() {
+    let h = Harness::new();
+    h.trust().await;
+    h.host.mcp_requests.set_ready("main", true);
+    let (text, _) = open_file_answered(&h, json!({"filePath":"src/a.txt","line":99}), None).await;
+    assert_eq!(text, "[success]");
+    h.events.lock().unwrap().clear();
+    // The window's own answer does not change the text of a call without the new parameters.
+    let args = json!({"filePath":"src/a.txt","line":2,"column":4});
+    let (text, request) = open_file_answered(&h, args, Some(r#"{"alreadyOpen":true,"preview":false}"#)).await;
+    assert_eq!(text, "[success]");
+    let McpUiRequest::OpenFile { line, column, end_line, end_column, focus, preview, .. } = request else { panic!() };
+    assert_eq!((line, column, end_line, end_column, focus, preview), (Some(2), Some(4), None, None, None, None));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn open_file_in_editor_answers_json_with_new_parameters() {
+    let h = Harness::new();
+    h.trust().await;
+    h.host.mcp_requests.set_ready("main", true);
+    let args = json!({"filePath":"src/a.txt","line":1,"endLine":3,"preview":true});
+    let (text, _) = open_file_answered(&h, args, Some(r#"{"alreadyOpen":false,"preview":true,"selection":{"startLine":1,"startColumn":1,"endLine":3,"endColumn":1}}"#)).await;
+    let reply: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        reply,
+        json!({
+            "filePath": "src/a.txt",
+            "alreadyOpen": false,
+            "preview": true,
+            "selection": {"startLine":1,"startColumn":1,"endLine":3,"endColumn":1},
+        })
+    );
+    // An old window cannot confirm a selection.
+    h.events.lock().unwrap().clear();
+    let (text, _) =
+        open_file_answered(&h, json!({"filePath":"src/a.txt","line":2,"column":4,"focus":false}), None).await;
+    assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), json!({"filePath":"src/a.txt"}));
+    // No `line`: no selection.
+    h.events.lock().unwrap().clear();
+    let (text, _) = open_file_answered(
+        &h,
+        json!({"filePath":"src/a.txt","preview":true}),
+        Some(r#"{"alreadyOpen":true,"preview":false}"#),
+    )
+    .await;
+    let reply: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(reply, json!({"filePath":"src/a.txt","alreadyOpen":true,"preview":false}));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn open_file_in_editor_rejects_bad_positions_without_asking() {
+    let h = Harness::new();
+    h.trust().await;
+    h.host.mcp_requests.set_ready("main", true);
+    // `src/a.txt` has 3 lines: the last one is empty, after the final newline.
+    for (args, expected) in [
+        (json!({"filePath":"src/a.txt","endLine":2}), "`endLine` needs `line`"),
+        (json!({"filePath":"src/a.txt","endColumn":2}), "`endColumn` needs `endLine`"),
+        (
+            json!({"filePath":"src/a.txt","line":4,"preview":true}),
+            "`line` 4 is past the end of src/a.txt, which has 3 lines",
+        ),
+        (
+            json!({"filePath":"src/a.txt","line":1,"endLine":5}),
+            "`endLine` 5 is past the end of src/a.txt, which has 3 lines",
+        ),
+        (json!({"filePath":"src/a.txt","line":3,"endLine":2}), "ends before it starts"),
+        (json!({"filePath":"src/a.txt","line":2,"column":5,"endLine":2,"endColumn":4}), "ends before it starts"),
+        (
+            json!({"filePath":"src/a.txt","line":1,"endLine":4}),
+            "`endLine` 4 is past the end of src/a.txt, which has 3 lines",
+        ),
+        (json!({"filePath":"src/a.txt","line":1,"focus":"no"}), "focus must be a boolean"),
+        (json!({"filePath":"src/a.txt","line":1,"focus":null}), "focus must be a boolean"),
+        (json!({"filePath":"src/a.txt","line":1,"preview":1}), "preview must be a boolean"),
+    ] {
+        let error = h.error("open_file_in_editor", args.clone()).await;
+        assert!(error.contains(expected), "{args}: {error}");
+    }
+    assert_eq!(open_file_requests(&h), 0, "the window was never asked");
+    // The last line, the end of it and an empty range are valid.
+    for args in [
+        json!({"filePath":"src/a.txt","line":3,"endLine":3,"endColumn":99}),
+        json!({"filePath":"src/a.txt","line":2,"column":3,"endLine":2,"endColumn":3}),
+    ] {
+        h.events.lock().unwrap().clear();
+        open_file_answered(&h, args, None).await;
+    }
+    // Without `line` nothing is counted, and the editor clamps a column past the line itself.
+    h.events.lock().unwrap().clear();
+    open_file_answered(&h, json!({"filePath":"src/a.txt","column":99}), None).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn open_file_in_editor_counts_lines_of_the_unsaved_buffer() {
+    let h = Harness::new();
+    h.trust().await;
+    h.host.mcp_requests.set_ready("main", true);
+    let p = h.host.project("main").unwrap();
+    let doc = p.documents.open(&h.root.join("src/a.txt")).unwrap();
+    p.documents
+        .edit(doc.id, doc.version, ChangeSet { changes: vec![TextChange { from: 0, to: 0, insert: "\n\n\n".into() }] })
+        .unwrap();
+    // Three lines on disk, six in the editor.
+    let (_, request) = open_file_answered(&h, json!({"filePath":"src/a.txt","line":6,"focus":false}), None).await;
+    assert!(matches!(request, McpUiRequest::OpenFile { line: Some(6), .. }));
+    let error = h.error("open_file_in_editor", json!({"filePath":"src/a.txt","line":7,"focus":false})).await;
+    assert!(error.contains("which has 6 lines"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn open_file_in_editor_checks_unsaved_deletions() {
+    let h = Harness::new();
+    h.trust().await;
+    h.host.mcp_requests.set_ready("main", true);
+    let p = h.host.project("main").unwrap();
+    let doc = p.documents.open(&h.root.join("src/a.txt")).unwrap();
+    let len = p.documents.text_of(&h.root.join("src/a.txt")).unwrap().chars().count() as u32;
+    p.documents
+        .edit(doc.id, doc.version, ChangeSet { changes: vec![TextChange { from: 0, to: len, insert: "".into() }] })
+        .unwrap();
+    let error = h.error("open_file_in_editor", json!({"filePath":"src/a.txt","line":3,"focus":false})).await;
+    assert!(error.contains("which has 1 line"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn open_file_in_editor_skips_the_line_check_for_a_file_without_text() {
+    let h = Harness::new();
+    h.trust().await;
+    h.host.mcp_requests.set_ready("main", true);
+    let blob: Vec<u8> = (0..64u8).map(|i| if i % 3 == 0 { 0 } else { 0x90 + i % 7 }).collect();
+    std::fs::write(h.root.join("src/blob.bin"), blob).unwrap();
+    let (_, request) = open_file_answered(&h, json!({"filePath":"src/blob.bin","line":50}), None).await;
+    assert!(matches!(request, McpUiRequest::OpenFile { line: Some(50), .. }));
+    // The viewer decides what is shown, so the answer claims no selection.
+    h.events.lock().unwrap().clear();
+    let (text, _) = open_file_answered(&h, json!({"filePath":"src/blob.bin","line":50,"focus":false}), None).await;
+    let reply: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(reply, json!({"filePath":"src/blob.bin"}));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn open_file_in_editor_description_guides_the_agent() {
+    let h = Harness::new();
+    h.trust().await;
+    let tools = Registry::new(h.host.clone()).tools(&h.root).unwrap();
+    let tool = tools.iter().find(|t| t.name == "open_file_in_editor").expect("open_file_in_editor is registered");
+    for hint in ["links in your reply", "shows it right away", "tell the user"] {
+        assert!(tool.description.contains(hint), "{hint}: {}", tool.description);
+    }
+    let properties = &tool.input_schema["properties"];
+    for name in ["endLine", "endColumn", "focus", "preview"] {
+        assert!(properties.get(name).is_some(), "{name}");
+    }
+    assert_eq!(tool.input_schema["required"], json!(["filePath"]));
+    assert!(!tool.read_only);
 }
