@@ -1323,10 +1323,14 @@ impl DbManager {
     pub async fn schemas(&self, id: &str) -> IdeResult<Vec<String>> {
         let system = self.source(id)?.introspection.show_system;
         let pool = self.pool(id).await?;
-        if let Pool::Snowflake(p) = &*pool {
+        Self::schemas_on(&pool, system).await
+    }
+
+    async fn schemas_on(pool: &Pool, system: bool) -> IdeResult<Vec<String>> {
+        if let Pool::Snowflake(p) = pool {
             return snowflake::meta::schemas(p, system).await;
         }
-        let rows = match &*pool {
+        let rows = match pool {
             Pool::Jdbc(p) => p.metadata(&["schemas"]).await?,
             _ => pool.rows(sql::schemas(pool.driver(), system), MAX_META_ROWS).await?,
         };
@@ -1372,7 +1376,7 @@ impl DbManager {
         table: &str,
     ) -> IdeResult<TableDetails> {
         let pool = self.duckdb_catalog_pool(id).await?;
-        Self::table_details_on(&pool, Some(catalog), schema, table).await
+        Box::pin(Self::table_details_on(&pool, Some(catalog), schema, table)).await
     }
 
     /// Read metadata using an existing connection only. A concurrent disconnect must not
@@ -1391,12 +1395,12 @@ impl DbManager {
             }
         }
         let pool = self.connected_pool(id)?;
-        Self::table_details_on(&pool, catalog, schema, table).await
+        Box::pin(Self::table_details_on(&pool, catalog, schema, table)).await
     }
 
     pub async fn table_details(&self, id: &str, schema: &str, table: &str) -> IdeResult<TableDetails> {
         let pool = self.pool(id).await?;
-        Self::table_details_on(&pool, None, schema, table).await
+        Box::pin(Self::table_details_on(&pool, None, schema, table)).await
     }
 
     async fn table_details_on(
@@ -1969,7 +1973,7 @@ impl DbManager {
     ) -> IdeResult<()> {
         if statements.len() > 1
             && self.source(id).is_ok_and(|s| s.driver == DbDriver::Postgres && s.read_only)
-            && self.connection_cancellable(id, cancel).await?.pool.transaction_read_only()
+            && Box::pin(self.connection_cancellable(id, cancel)).await?.pool.transaction_read_only()
         {
             for statement in statements {
                 if let Err(error) = conn::validate_pg_read_only(&statement.text) {
@@ -2185,7 +2189,7 @@ impl DbManager {
         console: Option<ConsoleId<'_>>,
         paging: bool,
     ) -> IdeResult<QueryResult> {
-        let connection = self.connection_cancellable(id, cancel).await?;
+        let connection = Box::pin(self.connection_cancellable(id, cancel)).await?;
         let pool = connection.pool;
         let expected_manual = console.and_then(|console| console.expected_manual);
         if expected_manual.is_some() && !matches!(&*pool, Pool::Postgres(_)) {
@@ -2351,7 +2355,7 @@ impl DbManager {
         cancel: &CancellationToken,
     ) -> IdeResult<TablePage> {
         let pool = self.pool(id).await?;
-        Self::table_page_on(&pool, None, schema, table, filter, sort, offset, limit, cancel).await
+        Box::pin(Self::table_page_on(&pool, None, schema, table, filter, sort, offset, limit, cancel)).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2368,7 +2372,7 @@ impl DbManager {
         cancel: &CancellationToken,
     ) -> IdeResult<TablePage> {
         let pool = self.duckdb_catalog_pool(id).await?;
-        Self::table_page_on(&pool, Some(catalog), schema, table, filter, sort, offset, limit, cancel).await
+        Box::pin(Self::table_page_on(&pool, Some(catalog), schema, table, filter, sort, offset, limit, cancel)).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2383,7 +2387,7 @@ impl DbManager {
         limit: u64,
         cancel: &CancellationToken,
     ) -> IdeResult<TablePage> {
-        let details = Self::table_details_on(pool, catalog, schema, table).await?;
+        let details = Box::pin(Self::table_details_on(pool, catalog, schema, table)).await?;
         let mut result = if let Pool::Jdbc(p) = pool {
             let q = &p.identifier_quote;
             let names =

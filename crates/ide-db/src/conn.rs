@@ -381,7 +381,7 @@ impl ManageConnection for MssqlConnectionManager {
 
         let tcp = tokio::net::TcpStream::connect(self.0.get_addr()).await?;
         tcp.set_nodelay(true)?;
-        let mut client = match MssqlClient::connect(self.0.clone(), tcp.compat_write()).await {
+        let mut client = match Box::pin(MssqlClient::connect(self.0.clone(), tcp.compat_write())).await {
             // Preserve the single redirect supported by the previous pool adapter.
             Err(tiberius::error::Error::Routing { host, port }) => {
                 let mut config = self.0.clone();
@@ -389,7 +389,7 @@ impl ManageConnection for MssqlConnectionManager {
                 config.port(port);
                 let tcp = tokio::net::TcpStream::connect(config.get_addr()).await?;
                 tcp.set_nodelay(true)?;
-                MssqlClient::connect(config, tcp.compat_write()).await?
+                Box::pin(MssqlClient::connect(config, tcp.compat_write())).await?
             }
             result => result?,
         };
