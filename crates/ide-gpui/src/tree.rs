@@ -2203,6 +2203,8 @@ impl Tree {
         let single = sel.len() == 1;
         let file = single && self.rows.iter().any(|r| Some(&r.path) == sel.first() && !r.dir);
         let dirs = sel.iter().filter(|p| self.rows.iter().any(|r| r.path == **p && r.dir)).count();
+        // An archive is compared as the folder it holds.
+        let folders = dirs + sel.iter().filter(|p| ide_vfs::is_archive_file(p) && p.is_file()).count();
         let inside = self.root.is_some();
         let convert = match sel.as_slice() {
             [one] => self.python_conversion(one),
@@ -2299,9 +2301,10 @@ impl Tree {
                 ],
             }
             .when(inside),
-            MenuRow::item(COMPARE_DIRS, "Compare Directories").when(dirs == 2 && sel.len() == 2),
-            MenuRow::item(COMPARE_FILES, "Compare Files").when(dirs == 0 && matches!(sel.len(), 2 | 3)),
-            MenuRow::item(COMPARE_WITH, "Compare With\u{2026}").when(dirs == 1 && single),
+            MenuRow::item(COMPARE_DIRS, "Compare Directories").when(folders == 2 && sel.len() == 2),
+            MenuRow::item(COMPARE_FILES, "Compare Files")
+                .when(folders < sel.len() && dirs == 0 && matches!(sel.len(), 2 | 3)),
+            MenuRow::item(COMPARE_WITH, "Compare With\u{2026}").when(folders == 1 && single),
             MenuRow::Sub {
                 label: "Local History".into(),
                 rows: vec![MenuRow::item(LOCAL_HISTORY, "Show History"), MenuRow::item(PUT_LABEL, "Put Label\u{2026}")],
@@ -2577,9 +2580,10 @@ impl Tree {
             COMPARE_FILES => cx.emit(TreeEvent::CompareFiles(paths)),
             COMPARE_WITH => {
                 let Some(left) = paths.into_iter().next() else { return };
+                let archive = left.is_file();
                 let chosen = cx.prompt_for_paths(PathPromptOptions {
-                    files: false,
-                    directories: true,
+                    files: archive,
+                    directories: !archive,
                     multiple: false,
                     prompt: Some("Compare".into()),
                 });
