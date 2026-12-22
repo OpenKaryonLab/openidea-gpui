@@ -348,6 +348,17 @@ impl Console {
             }
         })
         .detach();
+        // A transaction, temporary table or setting keeps a connection of its own for the console: let go of it.
+        cx.on_release(|this, cx| {
+            let id = this.source.id.clone();
+            let console = console_key(&id);
+            this.backend
+                .call_trusted(cx, move |host, w| async move {
+                    ops::db::db_release_console(&host, &w, console, Some(id)).await
+                })
+                .detach();
+        })
+        .detach();
         Self {
             backend,
             source,
@@ -402,19 +413,21 @@ impl Console {
         self.running = true;
         (self.error, self.pending) = (None, None);
         cx.notify();
-        let task = self
-            .backend
-            .call_trusted(cx, move |host, w| async move { ops::db::db_statements(&host, &w, id, text, from, to, None).await });
+        let task = self.backend.call_trusted(cx, move |host, w| async move {
+            ops::db::db_statements(&host, &w, id, text, from, to, None).await
+        });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
                 this.running = false;
                 match result {
                     Ok(statements) if statements.is_empty() => {}
-                    Ok(statements) => match statements.iter().find_map(|s| unsafe_statement(&s.text)) {
-                        Some(why) => this.pending = Some((statements, why)),
-                        None => this.run(statements, cx),
-                    },
+                    Ok(statements) => {
+                        match statements.iter().find_map(|s| unsafe_statement(&s.text, this.source.driver)) {
+                            Some(why) => this.pending = Some((statements, why)),
+                            None => this.run(statements, cx),
+                        }
+                    }
                     Err(e) => this.error = Some(e.message),
                 }
                 cx.notify();
