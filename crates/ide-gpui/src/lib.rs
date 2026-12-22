@@ -93,8 +93,8 @@ pub mod importpaste;
 pub mod indent;
 pub mod inspect;
 pub mod inspections;
-#[cfg(unix)]
 pub mod installdeps;
+#[cfg(unix)]
 pub mod instance;
 pub mod introduce;
 pub mod irb;

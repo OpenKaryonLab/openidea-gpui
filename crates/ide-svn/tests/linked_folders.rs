@@ -1,5 +1,7 @@
 //! A link to a folder is one item. What is behind it is not in the working copy, so it is
 //! neither listed nor written or removed through the link.
+//! Not on Windows, where Subversion has no links: it checks a versioned one out as a text file.
+#![cfg(unix)]
 
 mod common;
 
