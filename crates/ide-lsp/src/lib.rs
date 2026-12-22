@@ -3245,8 +3245,12 @@ impl LspManager {
         if let Some(command) = action.command.take() {
             action.command = Some(self.injected_command(doc, command)?.1);
         }
-        let resolved: lsp::CodeAction =
-            self.call(&t, "codeAction/resolve", convert::lsp_code_action(&action), None, DEFAULT_TIMEOUT).await?;
+        // rust-analyzer returns the action without its edit while it loads the project.
+        let nothing = |a: &lsp::CodeAction| a.edit.is_none() && a.command.is_none();
+        let resolved: lsp::CodeAction = loading::while_loading(&t.server, None, loading::LOADING_WAIT, nothing, || {
+            self.call(&t, "codeAction/resolve", convert::lsp_code_action(&action), None, DEFAULT_TIMEOUT)
+        })
+        .await?;
         if doc != host_doc {
             self.check_injected_request(doc, snap.version)?;
         }
