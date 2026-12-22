@@ -79,6 +79,8 @@ pub struct EditorAppearanceSettings {
     /// Gutter numbering: `absolute` | `relative` | `hybrid` (absolute on the caret line, distances elsewhere).
     pub line_number_mode: String,
     pub method_separators: bool,
+    /// Paint color values in style sheets with their own color behind the text.
+    pub color_preview_background: bool,
     /// Sub-options of `editor.showWhitespace`.
     pub whitespace_leading: bool,
     pub whitespace_inner: bool,
@@ -86,6 +88,8 @@ pub struct EditorAppearanceSettings {
     pub indent_guides: bool,
     /// Colour indent guides by depth (`--syn-rainbow-*`), while `indent_guides` is on.
     pub rainbow_indent_guides: bool,
+    /// Also tint each indent level's whitespace in its rainbow colour, while `rainbow_indent_guides` is on.
+    pub rainbow_indent_guides_fill: bool,
     /// Right margin and visual guides from Code Style.
     pub hard_wrap_guides: bool,
     pub intention_bulb: bool,
@@ -109,11 +113,13 @@ impl Default for EditorAppearanceSettings {
             line_numbers: true,
             line_number_mode: "absolute".into(),
             method_separators: false,
+            color_preview_background: false,
             whitespace_leading: true,
             whitespace_inner: true,
             whitespace_trailing: true,
             indent_guides: true,
             rainbow_indent_guides: false,
+            rainbow_indent_guides_fill: false,
             hard_wrap_guides: true,
             intention_bulb: true,
             render_doc_comments: false,
@@ -203,6 +209,8 @@ pub enum ImportsOnPaste {
 #[serde(default, rename_all = "camelCase")]
 pub struct FoldingSettings {
     pub show_outline: bool,
+    /// An arrow at the last line of a block, which collapses the block from there.
+    pub show_bottom_arrows: bool,
     pub outline_visibility: FoldingOutlineVisibility,
     pub file_header: bool,
     pub imports: bool,
@@ -214,6 +222,7 @@ impl Default for FoldingSettings {
     fn default() -> Self {
         Self {
             show_outline: true,
+            show_bottom_arrows: true,
             outline_visibility: FoldingOutlineVisibility::Hover,
             file_header: true,
             imports: true,
@@ -275,7 +284,7 @@ impl Default for EditorTabsSettings {
             show_close_button: true,
             close_button_position: "right".into(),
             sort_alphabetically: false,
-            preview_tab: true,
+            preview_tab: false,
             open_at_end: false,
             tab_limit: 30,
             closing_policy: "lru".into(),
@@ -377,6 +386,8 @@ pub struct CodeEditingSettings {
     pub quick_doc_delay: u32,
     /// Next / previous error goes to errors only (skips warnings).
     pub next_error_errors_only: bool,
+    /// Show the diagnostic producer and rule code beneath each message in editor hover tooltips.
+    pub show_diagnostic_source_on_hover: bool,
     pub sticky_lines_max: u32,
     pub sticky_lines_disabled_languages: Vec<String>,
 }
@@ -390,6 +401,7 @@ impl Default for CodeEditingSettings {
             quick_doc_on_hover: true,
             quick_doc_delay: 500,
             next_error_errors_only: true,
+            show_diagnostic_source_on_hover: true,
             sticky_lines_max: 5,
             sticky_lines_disabled_languages: Vec::new(),
         }
@@ -415,6 +427,8 @@ pub struct InlayHintsSettings {
     pub code_vision_usages: bool,
     /// Code vision: last author of a declaration (VCS blame) beside its usages.
     pub code_vision_author: bool,
+    /// Code vision: how many types or methods implement, extend or override a declaration.
+    pub code_vision_inheritors: bool,
     /// Code vision: "no usages" on declarations nothing uses (IDEA shows it; clicking searches everywhere).
     pub code_vision_no_usages: bool,
     /// Code vision: where the usages go, above the declaration or at the end of its line.
@@ -446,6 +460,7 @@ impl Default for InlayHintsSettings {
             code_vision: true,
             code_vision_usages: true,
             code_vision_author: true,
+            code_vision_inheritors: true,
             code_vision_no_usages: true,
             code_vision_usages_position: CodeVisionPosition::Top,
             code_vision_author_position: CodeVisionPosition::Top,
@@ -740,5 +755,29 @@ mod sticky_lines_tests {
             serde_json::from_value(serde_json::json!({"stickyLinesDisabledLanguages": json})).unwrap();
         assert_eq!(saved.sticky_lines_disabled_languages, ["markdown", "rust"]);
         assert_eq!(serde_json::to_value(saved).unwrap()["stickyLinesDisabledLanguages"], json);
+    }
+
+    #[test]
+    fn diagnostic_source_on_hover_defaults_to_true_and_round_trips() {
+        let legacy: CodeEditingSettings = serde_json::from_value(serde_json::json!({"quickDocOnHover": true})).unwrap();
+        assert!(legacy.show_diagnostic_source_on_hover);
+        let hidden: CodeEditingSettings =
+            serde_json::from_value(serde_json::json!({"showDiagnosticSourceOnHover": false})).unwrap();
+        assert!(!hidden.show_diagnostic_source_on_hover);
+        let serialized = serde_json::to_value(&hidden).unwrap();
+        assert_eq!(serialized["showDiagnosticSourceOnHover"], false);
+    }
+}
+
+#[cfg(test)]
+mod preview_tab_tests {
+    use super::*;
+
+    #[test]
+    fn the_preview_tab_is_off_by_default_and_a_saved_choice_stays() {
+        let read = |json: &str| serde_json::from_str::<EditorTabsSettings>(json).unwrap().preview_tab;
+        assert!(!read("{}"));
+        assert!(read(r#"{"previewTab":true}"#));
+        assert!(!read(r#"{"previewTab":false}"#));
     }
 }

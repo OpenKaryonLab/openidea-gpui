@@ -280,6 +280,7 @@ pub fn completion_list(found: ide_workspace::dependencies::CargoCompletion) -> i
             command: None,
             data: None,
             server: ide_core::ServerId(0),
+            distance: None,
         })
         .collect();
     ide_lsp::types::CompletionList { is_incomplete: true, items }
@@ -325,6 +326,7 @@ pub fn version_list(
             command: None,
             data: None,
             server: ide_core::ServerId(0),
+            distance: None,
         })
         .collect();
     ide_lsp::types::CompletionList { is_incomplete: true, items }

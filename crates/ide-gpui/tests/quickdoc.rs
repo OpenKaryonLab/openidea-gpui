@@ -16,7 +16,7 @@ fn open_source(
 ) -> (Rig, gpui_kit::Entity<ide_gpui::editor::DocView>) {
     let (mut rig, _) = rig_fake(cx, &[("a.fk", source)]);
     rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
-    let file = rig.project().canonicalize().unwrap().join("a.fk");
+    let file = dunce::canonicalize(rig.project()).unwrap().join("a.fk");
     rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(file, None, window, cx)));
     let ws = rig.ws.clone();
     rig.until("the tab", move |cx| ws.read_with(cx, |w, cx| w.editors().read(cx).tabs().len() == 1));

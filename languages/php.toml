@@ -26,7 +26,7 @@ ignored-progress-token-prefixes = ["find_references", "goto_implementation"]
 fallback = true
 command = "phpantom_lsp"
 args = []
-root-markers = ["composer.json", "index.php"]
+root-markers = ["composer.json", ".phpantom.toml", "index.php"]
 install-hint = "Install PHPantom in Settings › Languages & Frameworks › Language Servers"
 
 [[language-servers]]
@@ -47,7 +47,7 @@ args = []
 root-markers = ["composer.json", "artisan", "index.php"]
 # It answers the Laravel strings itself.
 replaces = ["laravel-lsp"]
-install-hint = "Install phoxite-lsp from https://github.com/samehelhawary/phoxite/releases and put it on PATH"
+install-hint = "Install Phoxite in Settings › Languages & Frameworks › Language Servers"
 
 # Alternative whose engine ships as native builds for Windows, macOS and Linux;
 # only the npm launcher needs Node. Some features (refactorings, call and type

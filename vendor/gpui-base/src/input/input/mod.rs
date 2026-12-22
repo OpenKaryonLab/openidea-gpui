@@ -21,10 +21,7 @@ pub struct Input {
 
 impl Input {
     pub fn new(state: &Entity<InputState>) -> Self {
-        Self {
-            state: state.clone(),
-            presentation: Default::default(),
-        }
+        Self { state: state.clone(), presentation: Default::default() }
     }
     /// The element each atomic token renders as; the input keeps editing and history.
     pub fn token<R: IntoElement>(
@@ -54,9 +51,7 @@ impl Input {
 
 impl RenderOnce for Input {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        self.state.update(cx, |state, _| {
-            state.set_token_presentation(self.presentation)
-        });
+        self.state.update(cx, |state, _| state.set_token_presentation(self.presentation));
         self.state
     }
 }

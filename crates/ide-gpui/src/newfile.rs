@@ -19,6 +19,8 @@ pub enum Needs {
     Python,
     Go,
     Cpp,
+    /// A folder of a Unity project.
+    Unity,
     /// A folder of a Node.js or TypeScript project: a `package.json` or `tsconfig.json` in it or above it.
     Node,
 }
@@ -71,6 +73,7 @@ pub const TEMPLATES: &[Template] = &[
             k("Enum", "package $PACKAGE$;\n\npublic enum $NAME$ {\n    $END$\n}\n"),
             k("Record", "package $PACKAGE$;\n\npublic record $NAME$($END$) {\n}\n"),
             k("Annotation", "package $PACKAGE$;\n\npublic @interface $NAME$ {\n    $END$\n}\n"),
+            k("Exception", "package $PACKAGE$;\n\npublic class $NAME$ extends Exception {\n    $END$\n}\n"),
             k(
                 "JUnit 5 Test",
                 "package $PACKAGE$;\n\nimport org.junit.jupiter.api.Test;\n\nimport static org.junit.jupiter.api.Assertions.*;\n\nclass $NAME$ {\n\n    @Test\n    void test() {\n        $END$\n    }\n}\n",
@@ -157,6 +160,22 @@ pub const TEMPLATES: &[Template] = &[
         kinds: &[k("Component", "export function $NAME$() {\n  return <div>$END$</div>;\n}\n")],
     },
     Template {
+        name: "Vue Component",
+        extension: "vue",
+        style: Style::Pascal,
+        needs: Needs::Node,
+        kinds: &[
+            k(
+                "Composition API",
+                "<script setup lang=\"ts\">\n$END$\n</script>\n\n<template>\n  <div></div>\n</template>\n\n<style scoped>\n\n</style>\n",
+            ),
+            k(
+                "Options API",
+                "<script lang=\"ts\">\nimport { defineComponent } from \"vue\";\n\nexport default defineComponent({\n  name: \"$NAME$\",\n});\n</script>\n\n<template>\n  <div>$END$</div>\n</template>\n\n<style scoped>\n\n</style>\n",
+            ),
+        ],
+    },
+    Template {
         name: "tsconfig.json",
         extension: "json",
         style: Style::AsIs,
@@ -234,6 +253,23 @@ pub const TEMPLATES: &[Template] = &[
             Kind { label: "Zsh script", body: "#!/usr/bin/env zsh\n\n$END$\n", extension: Some("zsh") },
         ],
     },
+    Template {
+        name: "Unity Assembly Definition",
+        extension: "asmdef",
+        style: Style::AsIs,
+        needs: Needs::Unity,
+        kinds: &[k(
+            "Assembly Definition",
+            "{\n  \"name\": \"$NAME$\",\n  \"rootNamespace\": \"\",\n  \"references\": [$END$],\n  \"includePlatforms\": [],\n  \"excludePlatforms\": [],\n  \"allowUnsafeCode\": false,\n  \"overrideReferences\": false,\n  \"precompiledReferences\": [],\n  \"autoReferenced\": true,\n  \"defineConstraints\": [],\n  \"versionDefines\": [],\n  \"noEngineReferences\": false\n}\n",
+        )],
+    },
+    Template {
+        name: "Unity Assembly Reference",
+        extension: "asmref",
+        style: Style::AsIs,
+        needs: Needs::Unity,
+        kinds: &[k("Assembly Reference", "{\n  \"reference\": \"$NAME$\"$END$\n}\n")],
+    },
 ];
 
 /// The kind whose file has a fixed name: it is written at once, without asking for a name.
@@ -277,6 +313,7 @@ pub fn offered(dir: &Path, project: &Path, jvm: bool, python: bool) -> Vec<usize
         Needs::Python => python || marks(&["pyproject.toml", "setup.py", "requirements.txt"]),
         Needs::Go => marks(&["go.mod"]),
         Needs::Cpp => marks(&CPP_PROJECT_FILES),
+        Needs::Unity => dir.ancestors().take_while(|d| d.starts_with(project)).any(ide_workspace::unity::is_project),
         Needs::Node => marks(&["package.json", "tsconfig.json"]),
     };
     (0..TEMPLATES.len()).filter(|i| have(TEMPLATES[*i].needs)).collect()
@@ -680,6 +717,16 @@ pub fn target(dir: &Path, subfolders: &[String], file: &str) -> PathBuf {
 mod tests {
     use super::*;
     use core::prelude::v1::test;
+
+    #[test]
+    fn a_java_exception_extends_exception() {
+        let java = TEMPLATES.iter().find(|t| t.name == "Java Class").unwrap();
+        let body = java.kinds.iter().find(|k| k.label == "Exception").expect("the Exception kind").body;
+        assert_eq!(
+            render(body, "CartError", "CartError.java", "shop"),
+            "package shop;\n\npublic class CartError extends Exception {\n    \n}\n"
+        );
+    }
 
     #[test]
     fn includes_expand_by_line_and_inline_and_an_empty_one_leaves_no_line() {

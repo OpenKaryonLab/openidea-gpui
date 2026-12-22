@@ -270,7 +270,15 @@ async fn inherited_members(
             for (from, at) in std::mem::take(&mut level) {
                 let opened = if from == path { None } else { docs::doc_open(host, window, from.clone()).await.ok() };
                 let id = opened.as_ref().map_or(doc, |o| o.id);
-                let supers = lsp::lsp_type_hierarchy(host, window, id, at, HierarchyDirection::Incoming).await;
+                let supers = lsp::lsp_type_hierarchy(
+                    host,
+                    window,
+                    ide_core::RequestId::next(),
+                    id,
+                    at,
+                    HierarchyDirection::Incoming,
+                )
+                .await;
                 if let Some(o) = opened {
                     docs::doc_close(host, window, o.id).await.ok();
                 }

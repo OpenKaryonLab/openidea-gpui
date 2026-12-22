@@ -31,11 +31,7 @@ pub struct RangeDecoration {
 impl RangeDecoration {
     /// Create a frame using the editor foreground color.
     pub fn new(range: Range<usize>) -> Self {
-        Self {
-            range,
-            style: RangeDecorationStyle::default(),
-            color: None,
-        }
+        Self { range, style: RangeDecorationStyle::default(), color: None }
     }
 
     /// The half-open UTF-8 byte range supplied to this decoration.
@@ -87,11 +83,7 @@ pub struct GutterDecoration {
 impl GutterDecoration {
     /// Create a mark with the editor foreground color.
     pub fn new(range: Range<usize>) -> Self {
-        Self {
-            range,
-            color: None,
-            folded_color: None,
-        }
+        Self { range, color: None, folded_color: None }
     }
 
     /// The decoration's half-open range of UTF-8 byte offsets.
@@ -162,11 +154,7 @@ pub struct OverviewRulerDecoration {
 impl OverviewRulerDecoration {
     /// Create a mark in the center lane with the editor foreground color.
     pub fn new(range: Range<usize>) -> Self {
-        Self {
-            range,
-            lane: OverviewRulerLane::default(),
-            color: None,
-        }
+        Self { range, lane: OverviewRulerLane::default(), color: None }
     }
 
     /// The decoration's half-open range of UTF-8 byte offsets.
@@ -329,13 +317,7 @@ impl RangeDecorationCollection {
     /// Release this collection, invalidating all of its cloned handles.
     pub fn dispose(&self, cx: &mut App) {
         let _ = self.state.update(cx, |state, cx| {
-            if state
-                .extras
-                .range_decorations
-                .entries
-                .remove(&self.id)
-                .is_some()
-            {
+            if state.extras.range_decorations.entries.remove(&self.id).is_some() {
                 cx.notify();
             }
         });
@@ -374,10 +356,7 @@ pub struct GutterDecorationCollection {
 /// can stand in for a collection until the editor that owns one exists.
 impl Default for GutterDecorationCollection {
     fn default() -> Self {
-        Self {
-            state: WeakEntity::new_invalid(),
-            id: DecorationCollectionId(0),
-        }
+        Self { state: WeakEntity::new_invalid(), id: DecorationCollectionId(0) }
     }
 }
 
@@ -450,10 +429,7 @@ pub struct OverviewRulerDecorationCollection {
 /// can stand in for a collection until the editor that owns one exists.
 impl Default for OverviewRulerDecorationCollection {
     fn default() -> Self {
-        Self {
-            state: WeakEntity::new_invalid(),
-            id: DecorationCollectionId(0),
-        }
+        Self { state: WeakEntity::new_invalid(), id: DecorationCollectionId(0) }
     }
 }
 
@@ -462,11 +438,7 @@ impl OverviewRulerDecorationCollection {
     pub fn set(&self, decorations: Vec<OverviewRulerDecoration>, cx: &mut App) {
         let _ = self.state.update(cx, |state, cx| {
             let decorations = normalize(&state.text, decorations);
-            if state
-                .extras
-                .overview_ruler_decorations
-                .set(self.id, decorations)
-            {
+            if state.extras.overview_ruler_decorations.set(self.id, decorations) {
                 cx.notify();
             }
         });
@@ -476,11 +448,7 @@ impl OverviewRulerDecorationCollection {
     pub fn append(&self, decorations: Vec<OverviewRulerDecoration>, cx: &mut App) {
         let _ = self.state.update(cx, |state, cx| {
             let decorations = normalize(&state.text, decorations);
-            if state
-                .extras
-                .overview_ruler_decorations
-                .append(self.id, decorations)
-            {
+            if state.extras.overview_ruler_decorations.append(self.id, decorations) {
                 cx.notify();
             }
         });
@@ -580,10 +548,7 @@ impl DecorationIndex {
     fn new<T: TrackedDecoration>(decorations: &[T]) -> Self {
         let mut indices: Vec<_> = (0..decorations.len()).collect();
         indices.sort_unstable_by_key(|&ix| (decorations[ix].range().start, ix));
-        let mut index = Self {
-            max_ends: vec![0; indices.len()],
-            indices,
-        };
+        let mut index = Self { max_ends: vec![0; indices.len()], indices };
         index.build(decorations, 0..decorations.len());
         index
     }
@@ -615,9 +580,7 @@ impl DecorationIndex {
         }
         // An empty decoration that is kept, a line boundary, touches the range
         // when it lies inside it, including at its start.
-        let touches = |end: usize, empty: bool| {
-            end > range.start || (T::KEEPS_EMPTY && empty && end == range.start)
-        };
+        let touches = |end: usize, empty: bool| end > range.start || (T::KEEPS_EMPTY && empty && end == range.start);
         let mid = span.start + span.len() / 2;
         if !touches(self.max_ends[mid], true) {
             return 1;
@@ -661,11 +624,7 @@ pub(crate) struct DecorationCollections<T = TextDecoration> {
 
 impl<T> Default for DecorationCollections<T> {
     fn default() -> Self {
-        Self {
-            entries: BTreeMap::new(),
-            next_id: 0,
-            revision: 0,
-        }
+        Self { entries: BTreeMap::new(), next_id: 0, revision: 0 }
     }
 }
 
@@ -708,9 +667,7 @@ impl<T: TrackedDecoration> DecorationCollections<T> {
     }
 
     fn get(&self, id: DecorationCollectionId) -> Option<&[T]> {
-        self.entries
-            .get(&id)
-            .map(|entry| entry.decorations.as_slice())
+        self.entries.get(&id).map(|entry| entry.decorations.as_slice())
     }
 
     pub(super) fn adjust_for_edit(&mut self, edited_range: &Range<usize>, inserted_len: usize) {
@@ -740,15 +697,8 @@ impl<T: TrackedDecoration> DecorationCollections<T> {
                 *ix = remap[*ix];
                 *ix != usize::MAX
             });
-            if !entry
-                .index
-                .indices
-                .is_sorted_by_key(|&ix| (entry.decorations[ix].range().start, ix))
-            {
-                entry
-                    .index
-                    .indices
-                    .sort_unstable_by_key(|&ix| (entry.decorations[ix].range().start, ix));
+            if !entry.index.indices.is_sorted_by_key(|&ix| (entry.decorations[ix].range().start, ix)) {
+                entry.index.indices.sort_unstable_by_key(|&ix| (entry.decorations[ix].range().start, ix));
             }
             entry.index.max_ends.resize(retained, 0);
             entry.index.build(&entry.decorations, 0..retained);
@@ -768,9 +718,7 @@ impl<T: TrackedDecoration> DecorationCollections<T> {
     }
 
     pub(super) fn iter(&self) -> impl Iterator<Item = &[T]> {
-        self.entries
-            .values()
-            .map(|entry| entry.decorations.as_slice())
+        self.entries.values().map(|entry| entry.decorations.as_slice())
     }
 
     /// Query visible buffer spans (not the intervening folded-away text).
@@ -781,12 +729,7 @@ impl<T: TrackedDecoration> DecorationCollections<T> {
         for entry in self.entries.values() {
             let mut matches = Vec::new();
             for range in ranges {
-                entry.index.query(
-                    &entry.decorations,
-                    0..entry.decorations.len(),
-                    range,
-                    &mut matches,
-                );
+                entry.index.query(&entry.decorations, 0..entry.decorations.len(), range, &mut matches);
             }
             matches.sort_unstable();
             matches.dedup();
@@ -811,16 +754,8 @@ pub(super) fn adjust_range_for_edit(
     };
 
     if edited_range.is_empty() {
-        let start = if range.start < edited_range.start {
-            range.start
-        } else {
-            shift(range.start)
-        };
-        let end = if range.end <= edited_range.start {
-            range.end
-        } else {
-            shift(range.end)
-        };
+        let start = if range.start < edited_range.start { range.start } else { shift(range.start) };
+        let end = if range.end <= edited_range.start { range.end } else { shift(range.end) };
         return start..end;
     }
 
@@ -863,18 +798,11 @@ fn normalize<T: TrackedDecoration>(text: &Rope, decorations: Vec<T>) -> Vec<T> {
             // reversed pair within a multibyte character into a nonempty range, and
             // ranges past the end, which clipping would otherwise turn into a
             // boundary at the end of the document.
-            if range.start > range.end
-                || range.start > text.len()
-                || (range.is_empty() && !T::KEEPS_EMPTY)
-            {
+            if range.start > range.end || range.start > text.len() || (range.is_empty() && !T::KEEPS_EMPTY) {
                 return None;
             }
             let start = text.clip_offset(range.start, Bias::Left);
-            let range = if range.is_empty() {
-                start..start
-            } else {
-                start..text.clip_offset(range.end, Bias::Right)
-            };
+            let range = if range.is_empty() { start..start } else { start..text.clip_offset(range.end, Bias::Right) };
             if range.is_empty() && !T::KEEPS_EMPTY {
                 return None;
             }
@@ -932,15 +860,9 @@ impl InputBaseState<EditorMode> {
         decorations: Vec<RangeDecoration>,
         cx: &mut Context<Self>,
     ) -> RangeDecorationCollection {
-        let id = self
-            .extras
-            .range_decorations
-            .create(normalize(&self.text, decorations));
+        let id = self.extras.range_decorations.create(normalize(&self.text, decorations));
         cx.notify();
-        RangeDecorationCollection {
-            state: cx.entity().downgrade(),
-            id,
-        }
+        RangeDecorationCollection { state: cx.entity().downgrade(), id }
     }
 
     /// Create an independently managed collection of text decorations.
@@ -967,10 +889,7 @@ impl InputBaseState<EditorMode> {
         let decorations = normalize(&self.text, decorations);
         let id = self.extras.decorations.create(decorations);
         cx.notify();
-        TextDecorationCollection {
-            state: cx.entity().downgrade(),
-            id,
-        }
+        TextDecorationCollection { state: cx.entity().downgrade(), id }
     }
 
     /// Create a collection of gutter marks, such as added, modified, and deleted
@@ -995,15 +914,9 @@ impl InputBaseState<EditorMode> {
         decorations: Vec<GutterDecoration>,
         cx: &mut Context<Self>,
     ) -> GutterDecorationCollection {
-        let id = self
-            .extras
-            .gutter_decorations
-            .create(normalize(&self.text, decorations));
+        let id = self.extras.gutter_decorations.create(normalize(&self.text, decorations));
         cx.notify();
-        GutterDecorationCollection {
-            state: cx.entity().downgrade(),
-            id,
-        }
+        GutterDecorationCollection { state: cx.entity().downgrade(), id }
     }
 
     /// Create a collection of marks on the vertical scrollbar track, Monaco's
@@ -1020,15 +933,9 @@ impl InputBaseState<EditorMode> {
         decorations: Vec<OverviewRulerDecoration>,
         cx: &mut Context<Self>,
     ) -> OverviewRulerDecorationCollection {
-        let id = self
-            .extras
-            .overview_ruler_decorations
-            .create(normalize(&self.text, decorations));
+        let id = self.extras.overview_ruler_decorations.create(normalize(&self.text, decorations));
         cx.notify();
-        OverviewRulerDecorationCollection {
-            state: cx.entity().downgrade(),
-            id,
-        }
+        OverviewRulerDecorationCollection { state: cx.entity().downgrade(), id }
     }
 
     /// Set the width of the strip that [gutter decorations](Self::create_gutter_decorations_collection)
@@ -1056,20 +963,12 @@ mod tests {
         use crate::input::InputExtras as _;
 
         cx.update(crate::init);
-        let (state, cx) = cx.add_window_view(|window, cx| {
-            crate::input::TextareaState::new(window, cx).default_value("héllo world")
-        });
-        let bold = HighlightStyle {
-            font_weight: Some(gpui::FontWeight::BOLD),
-            ..Default::default()
-        };
+        let (state, cx) =
+            cx.add_window_view(|window, cx| crate::input::TextareaState::new(window, cx).default_value("héllo world"));
+        let bold = HighlightStyle { font_weight: Some(gpui::FontWeight::BOLD), ..Default::default() };
         let ranges = |cx: &mut gpui::VisualTestContext| {
             state.read_with(cx, |state, _| {
-                state
-                    .decorations()
-                    .iter()
-                    .map(|decoration| decoration.range.clone())
-                    .collect::<Vec<_>>()
+                state.decorations().iter().map(|decoration| decoration.range.clone()).collect::<Vec<_>>()
             })
         };
         state.update(cx, |state, cx| {
@@ -1104,9 +1003,7 @@ mod tests {
         });
         cx.update(|window, cx| window.draw(cx).clear(cx));
         assert!(ranges(cx).is_empty());
-        state.read_with(cx, |state, _| {
-            assert!(state.extras.decoration_layers().is_empty())
-        });
+        state.read_with(cx, |state, _| assert!(state.extras.decoration_layers().is_empty()));
     }
 
     #[gpui::test]
@@ -1114,28 +1011,16 @@ mod tests {
         use crate::input::InputExtras as _;
 
         cx.update(crate::init);
-        let (state, cx) = cx.add_window_view(|window, cx| {
-            crate::input::InputState::new(window, cx).default_value("héllo world")
-        });
-        let red = HighlightStyle {
-            color: Some(gpui::red()),
-            ..Default::default()
-        };
+        let (state, cx) =
+            cx.add_window_view(|window, cx| crate::input::InputState::new(window, cx).default_value("héllo world"));
+        let red = HighlightStyle { color: Some(gpui::red()), ..Default::default() };
         let wavy = HighlightStyle {
-            underline: Some(gpui::UnderlineStyle {
-                thickness: gpui::px(1.),
-                color: Some(gpui::red()),
-                wavy: true,
-            }),
+            underline: Some(gpui::UnderlineStyle { thickness: gpui::px(1.), color: Some(gpui::red()), wavy: true }),
             ..Default::default()
         };
         let ranges = |cx: &mut gpui::VisualTestContext| {
             state.read_with(cx, |state, _| {
-                state
-                    .decorations()
-                    .iter()
-                    .map(|decoration| decoration.range.clone())
-                    .collect::<Vec<_>>()
+                state.decorations().iter().map(|decoration| decoration.range.clone()).collect::<Vec<_>>()
             })
         };
         state.update(cx, |state, cx| {
@@ -1170,9 +1055,7 @@ mod tests {
         });
         cx.update(|window, cx| window.draw(cx).clear(cx));
         assert!(ranges(cx).is_empty());
-        state.read_with(cx, |state, _| {
-            assert!(state.extras.decoration_layers().is_empty())
-        });
+        state.read_with(cx, |state, _| assert!(state.extras.decoration_layers().is_empty()));
     }
 
     #[test]
@@ -1181,11 +1064,7 @@ mod tests {
         let text = Rope::from("héllo world");
         let first = collections.create(normalize(
             &text,
-            vec![
-                RangeDecoration::new(2..4),
-                RangeDecoration::new(2..1),
-                RangeDecoration::new(100..200),
-            ],
+            vec![RangeDecoration::new(2..4), RangeDecoration::new(2..1), RangeDecoration::new(100..200)],
         ));
         let second = collections.create(normalize(&text, vec![RangeDecoration::new(7..12)]));
         assert_eq!(collections.get(first).unwrap()[0].range(), &(1..4));
@@ -1222,12 +1101,7 @@ mod tests {
             ],
         ));
         let ranges = |collections: &DecorationCollections<GutterDecoration>| {
-            collections
-                .get(id)
-                .unwrap()
-                .iter()
-                .map(|decoration| decoration.range().clone())
-                .collect::<Vec<_>>()
+            collections.get(id).unwrap().iter().map(|decoration| decoration.range().clone()).collect::<Vec<_>>()
         };
         // Reversed ranges and ranges past the end are dropped; a boundary at the
         // end of the document is kept.
@@ -1253,11 +1127,7 @@ mod tests {
             GutterDecoration::new(20..20),
         ]);
         let ranges = |query: Range<usize>| {
-            collections
-                .intersecting(&[query])
-                .iter()
-                .map(|decoration| decoration.range().clone())
-                .collect::<Vec<_>>()
+            collections.intersecting(&[query]).iter().map(|decoration| decoration.range().clone()).collect::<Vec<_>>()
         };
         // A boundary at the span's start is inside it; one at its end is not.
         assert_eq!(ranges(4..13), vec![4..4, 8..13]);
@@ -1268,17 +1138,10 @@ mod tests {
     #[test]
     fn gutter_query_keeps_index_order_after_inserting_at_mixed_ranges() {
         let mut collections = DecorationCollections::<GutterDecoration>::default();
-        collections.create(vec![
-            GutterDecoration::new(4..8),
-            GutterDecoration::new(4..8),
-            GutterDecoration::new(4..4),
-        ]);
+        collections.create(vec![GutterDecoration::new(4..8), GutterDecoration::new(4..8), GutterDecoration::new(4..4)]);
         collections.adjust_for_edit(&(4..4), 1);
-        let ranges: Vec<_> = collections
-            .intersecting(&[4..5])
-            .into_iter()
-            .map(|decoration| decoration.range().clone())
-            .collect();
+        let ranges: Vec<_> =
+            collections.intersecting(&[4..5]).into_iter().map(|decoration| decoration.range().clone()).collect();
         assert_eq!(ranges, vec![4..4]);
     }
 
@@ -1293,11 +1156,7 @@ mod tests {
         ]);
         collections.create(vec![RangeDecoration::new(2..4)]);
         let ranges = |collections: &DecorationCollections<RangeDecoration>| {
-            collections
-                .intersecting(&[0..5, 90..100])
-                .iter()
-                .map(|d| d.range().clone())
-                .collect::<Vec<_>>()
+            collections.intersecting(&[0..5, 90..100]).iter().map(|d| d.range().clone()).collect::<Vec<_>>()
         };
         assert_eq!(ranges(&collections), vec![90..100, 0..100, 0..5, 2..4]);
         collections.adjust_for_edit(&(0..0), 1);
@@ -1308,26 +1167,17 @@ mod tests {
 
     #[test]
     fn interval_index_culls_large_collections_even_with_a_spanning_range() {
-        let mut decorations: Vec<_> = (0..100_000)
-            .map(|ix| RangeDecoration::new(ix * 10..ix * 10 + 5))
-            .collect();
+        let mut decorations: Vec<_> = (0..100_000).map(|ix| RangeDecoration::new(ix * 10..ix * 10 + 5)).collect();
         decorations.push(RangeDecoration::new(0..1_000_000));
         let index = DecorationIndex::new(&decorations);
-        for query in [
-            0..1,
-            500_000..500_020,
-            999_990..1_000_001,
-            1_000_000..1_000_010,
-        ] {
+        for query in [0..1, 500_000..500_020, 999_990..1_000_001, 1_000_000..1_000_010] {
             let mut matches = Vec::new();
             let visited = index.query(&decorations, 0..decorations.len(), &query, &mut matches);
             matches.sort_unstable();
             let expected: Vec<_> = decorations
                 .iter()
                 .enumerate()
-                .filter_map(|(ix, d)| {
-                    (d.range.start < query.end && d.range.end > query.start).then_some(ix)
-                })
+                .filter_map(|(ix, d)| (d.range.start < query.end && d.range.end > query.start).then_some(ix))
                 .collect();
             assert_eq!(matches, expected);
             assert!(visited < 100, "visited {visited} nodes for {query:?}");
@@ -1356,11 +1206,7 @@ mod tests {
                     .filter(|d| d.range.start < query.end && d.range.end > query.start)
                     .map(|d| d.range.clone())
                     .collect();
-                let actual: Vec<_> = collections
-                    .intersecting(&[query])
-                    .iter()
-                    .map(|d| d.range.clone())
-                    .collect();
+                let actual: Vec<_> = collections.intersecting(&[query]).iter().map(|d| d.range.clone()).collect();
                 assert_eq!(actual, expected);
             }
         }
@@ -1369,52 +1215,26 @@ mod tests {
     #[test]
     fn collections_are_independent_and_ranges_are_clipped() {
         let text = Rope::from("héllo");
-        let first_style = HighlightStyle {
-            font_weight: Some(gpui::FontWeight::BOLD),
-            ..Default::default()
-        };
-        let second_style = HighlightStyle {
-            background_color: Some(gpui::red()),
-            ..Default::default()
-        };
+        let first_style = HighlightStyle { font_weight: Some(gpui::FontWeight::BOLD), ..Default::default() };
+        let second_style = HighlightStyle { background_color: Some(gpui::red()), ..Default::default() };
         let mut collections = DecorationCollections::default();
 
-        let first = collections.create(normalize(
-            &text,
-            vec![TextDecoration::new(2..4, first_style)],
-        ));
-        let second = collections.create(normalize(
-            &text,
-            vec![TextDecoration::new(5..100, second_style)],
-        ));
+        let first = collections.create(normalize(&text, vec![TextDecoration::new(2..4, first_style)]));
+        let second = collections.create(normalize(&text, vec![TextDecoration::new(5..100, second_style)]));
 
         assert_ne!(first, second);
-        assert_eq!(
-            collections.get(first),
-            Some(&[TextDecoration::new(1..4, first_style)][..])
-        );
-        assert_eq!(
-            collections.get(second),
-            Some(&[TextDecoration::new(5..6, second_style)][..])
-        );
+        assert_eq!(collections.get(first), Some(&[TextDecoration::new(1..4, first_style)][..]));
+        assert_eq!(collections.get(second), Some(&[TextDecoration::new(5..6, second_style)][..]));
 
         assert!(collections.append(first, vec![TextDecoration::new(4..5, second_style)]));
         assert_eq!(
             collections.get(first),
-            Some(
-                &[
-                    TextDecoration::new(1..4, first_style),
-                    TextDecoration::new(4..5, second_style),
-                ][..]
-            )
+            Some(&[TextDecoration::new(1..4, first_style), TextDecoration::new(4..5, second_style),][..])
         );
 
         assert!(collections.set(first, Vec::new()));
         assert_eq!(collections.get(first), Some(&[][..]));
-        assert_eq!(
-            collections.get(second),
-            Some(&[TextDecoration::new(5..6, second_style)][..])
-        );
+        assert_eq!(collections.get(second), Some(&[TextDecoration::new(5..6, second_style)][..]));
     }
 
     #[test]
@@ -1424,22 +1244,13 @@ mod tests {
         let collection = collections.create(vec![TextDecoration::new(2..6, style)]);
 
         collections.adjust_for_edit(&(0..0), 2);
-        assert_eq!(
-            collections.get(collection),
-            Some(&[TextDecoration::new(4..8, style)][..])
-        );
+        assert_eq!(collections.get(collection), Some(&[TextDecoration::new(4..8, style)][..]));
 
         collections.adjust_for_edit(&(6..6), 2);
-        assert_eq!(
-            collections.get(collection),
-            Some(&[TextDecoration::new(4..10, style)][..])
-        );
+        assert_eq!(collections.get(collection), Some(&[TextDecoration::new(4..10, style)][..]));
 
         collections.adjust_for_edit(&(4..10), 3);
-        assert_eq!(
-            collections.get(collection),
-            Some(&[TextDecoration::new(4..7, style)][..])
-        );
+        assert_eq!(collections.get(collection), Some(&[TextDecoration::new(4..7, style)][..]));
 
         assert_eq!(adjust_range_for_edit(&(2..6), &(2..2), 2), 4..8);
         assert_eq!(adjust_range_for_edit(&(2..6), &(6..6), 2), 2..6);

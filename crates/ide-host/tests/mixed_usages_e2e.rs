@@ -186,10 +186,17 @@ async fn java_usages_and_super_method_reach_kotlin() {
         .await
         .map(|r| r.locations.iter().map(|l| format!("{}:{}", l.path.display(), l.range.start.line + 1)).collect())
         .unwrap_or_default();
-        supers = ops::lsp::lsp_type_hierarchy(&host, WINDOW, doc, at, ide_lsp::types::HierarchyDirection::Incoming)
-            .await
-            .map(|v| v.iter().map(|i| format!("{} uri={:?}", i.path.display(), i.uri)).collect())
-            .unwrap_or_default();
+        supers = ops::lsp::lsp_type_hierarchy(
+            &host,
+            WINDOW,
+            ide_core::RequestId::next(),
+            doc,
+            at,
+            ide_lsp::types::HierarchyDirection::Incoming,
+        )
+        .await
+        .map(|v| v.iter().map(|i| format!("{} uri={:?}", i.path.display(), i.uri)).collect())
+        .unwrap_or_default();
         println!("usages {usages:?}\nsupers {supers:?}");
         if usages.iter().any(|u: &String| u.ends_with("Bootstrap.kt:6"))
             && supers.iter().any(|s: &String| s.contains("PaymentGateway.kt"))
@@ -461,10 +468,17 @@ async fn java_sees_kotlin(
             .map(|f| f.to_string())
             .collect();
         let (doc, at) = offset(host, root, JAVA_FILES[1], "class LedgerPaymentGateway", "LedgerPaymentGateway").await;
-        supers = ops::lsp::lsp_type_hierarchy(host, WINDOW, doc, at, ide_lsp::types::HierarchyDirection::Incoming)
-            .await
-            .map(|v| v.iter().map(|i| format!("{} uri={:?}", i.path.display(), i.uri)).collect())
-            .unwrap_or_default();
+        supers = ops::lsp::lsp_type_hierarchy(
+            host,
+            WINDOW,
+            ide_core::RequestId::next(),
+            doc,
+            at,
+            ide_lsp::types::HierarchyDirection::Incoming,
+        )
+        .await
+        .map(|v| v.iter().map(|i| format!("{} uri={:?}", i.path.display(), i.uri)).collect())
+        .unwrap_or_default();
         println!("unresolved {unresolved:?}\nsupers {supers:?}");
         if unresolved.is_empty() && supers.iter().any(|s| s.contains("PaymentGateway.kt") && s.ends_with("uri=None")) {
             break;

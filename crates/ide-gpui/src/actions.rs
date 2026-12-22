@@ -52,6 +52,13 @@ actions!(
         StartNewLine,
         PasteFromHistory,
         CopyReference,
+        CopyPathWithLineNumber,
+        CopyAbsolutePathWithLineNumber,
+        EscapeEntities,
+        TextStart,
+        TextEnd,
+        TextStartWithSelection,
+        TextEndWithSelection,
     ]
 );
 
@@ -1092,6 +1099,16 @@ fn home(view: &mut DocView, select: bool, window: &mut Window, cx: &mut Context<
     true
 }
 
+/// Move Caret to Text Start / End: one caret there, or (`select`) every selection extended to it from its anchor.
+fn text_boundary(view: &mut DocView, end: bool, select: bool, cx: &mut Context<DocView>) {
+    view.state.update(cx, |s, cx| {
+        let head = if end { s.text().len() } else { 0 };
+        let list: Vec<Sel> =
+            if select { selections(s).iter().map(|s| Sel { head, ..*s }).collect() } else { vec![Sel::caret(head)] };
+        set_selections(s, &list, cx)
+    });
+}
+
 fn edit(
     view: &mut DocView,
     window: &mut Window,
@@ -1143,6 +1160,13 @@ fn in_jsx_children(text: &str, sels: &[Sel], language: &str) -> bool {
             })
         })
         .unwrap_or(false)
+}
+
+/// The language whose comments the file at `path` takes: a `.json` file those of JSON with Comments, which many tools
+/// read there; JSON Lines has none.
+fn comment_language<'a>(language: &'a str, path: &std::path::Path) -> &'a str {
+    let json = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("json"));
+    if language == "json" && json { "jsonc" } else { language }
 }
 
 fn comment(text: &str, sels: &[Sel], language: &str, block: bool) -> Option<Out> {
@@ -1526,6 +1550,17 @@ pub fn attach(root: Div, cx: &mut Context<DocView>) -> Div {
     .on_action(cx.listener(|this, _: &CopyReference, _, cx| {
         cx.write_to_clipboard(ClipboardItem::new_string(this.reference(cx)));
     }))
+    .on_action(cx.listener(|this, _: &CopyPathWithLineNumber, _, cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string(this.path_with_line(false, cx)));
+    }))
+    .on_action(cx.listener(|this, _: &CopyAbsolutePathWithLineNumber, _, cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string(this.path_with_line(true, cx)));
+    }))
+    .on_action(cx.listener(|this, _: &EscapeEntities, w, cx| edit(this, w, cx, crate::entities::encode)))
+    .on_action(cx.listener(|this, _: &TextStart, _, cx| text_boundary(this, false, false, cx)))
+    .on_action(cx.listener(|this, _: &TextEnd, _, cx| text_boundary(this, true, false, cx)))
+    .on_action(cx.listener(|this, _: &TextStartWithSelection, _, cx| text_boundary(this, false, true, cx)))
+    .on_action(cx.listener(|this, _: &TextEndWithSelection, _, cx| text_boundary(this, true, true, cx)))
     .on_action(cx.listener(|this, _: &PasteFromHistory, _, cx| {
         if this.read_only {
             return;
@@ -1547,8 +1582,14 @@ pub fn attach(root: Div, cx: &mut Context<DocView>) -> Div {
     .on_action(
         cx.listener(|this, _: &MoveStatementDown, w, cx| edit(this, w, cx, |t, s, _| move_statement(t, s, false))),
     )
-    .on_action(cx.listener(|this, _: &CommentLine, w, cx| edit(this, w, cx, |t, s, l| comment(t, s, l, false))))
-    .on_action(cx.listener(|this, _: &CommentBlock, w, cx| edit(this, w, cx, |t, s, l| comment(t, s, l, true))))
+    .on_action(cx.listener(|this, _: &CommentLine, w, cx| {
+        let path = this.path.clone();
+        edit(this, w, cx, |t, s, l| comment(t, s, comment_language(l, &path), false))
+    }))
+    .on_action(cx.listener(|this, _: &CommentBlock, w, cx| {
+        let path = this.path.clone();
+        edit(this, w, cx, |t, s, l| comment(t, s, comment_language(l, &path), true))
+    }))
     .on_action(cx.listener(|this, _: &ExtendSelection, w, cx| extend(this, true, w, cx)))
     .on_action(cx.listener(|this, _: &ShrinkSelection, w, cx| extend(this, false, w, cx)))
     .on_action(cx.listener(|this, _: &AddNextOccurrence, _, cx| occurrences(this, cx, false)))
@@ -1849,6 +1890,18 @@ mod tests {
         let t2 = run(t, &o);
         let o2 = toggle_line_comment(&t2, &[Sel { anchor: 0, head: 8 }], "//").unwrap();
         assert_eq!(run(&t2, &o2), "a\nb\nc");
+    }
+
+    #[test]
+    fn json_files_take_the_comments_of_json_with_comments_and_json_lines_none() {
+        let t = "{\n  \"a\": 1\n}";
+        let at = |name: &str, block| {
+            let o = comment(t, &[Sel { anchor: 4, head: 10 }], comment_language("json", name.as_ref()), block)?;
+            Some(run(t, &o))
+        };
+        assert_eq!(at("/p/tsconfig.json", false).unwrap(), "{\n//  \"a\": 1\n}");
+        assert_eq!(at("/p/A.JSON", true).unwrap(), "{\n  /* \"a\": 1 */\n}");
+        assert_eq!(at("/p/log.jsonl", false), None);
     }
 
     #[test]

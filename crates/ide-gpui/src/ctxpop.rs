@@ -56,6 +56,8 @@ impl Global for OpenSub {}
 struct Keys {
     root: String,
     trail: Vec<usize>,
+    /// What was typed in each open level, from the top one inward: its rows are filtered by it.
+    queries: Vec<String>,
     active: Option<Active>,
     watch: Option<Subscription>,
 }
@@ -77,6 +79,12 @@ impl Keys {
             .then(|| self.trail[pos.len()])
     }
 
+    /// The filter of the level at `pos`; empty for none.
+    fn query(&self, root: &str, pos: &[usize]) -> &str {
+        let here = self.root == root && self.trail.starts_with(pos);
+        self.queries.get(pos.len()).filter(|_| here).map_or("", String::as_str)
+    }
+
     fn inside(&self, root: &str, pos: &[usize], n: usize) -> bool {
         self.root == root
             && self.trail.len() > pos.len() + 1
@@ -85,12 +93,30 @@ impl Keys {
     }
 }
 
+/// The right button that opened the menu is still held and has left the place of the press: its release runs the row under it.
+struct RightDrag;
+
+impl Global for RightDrag {}
+
+/// How far the held right button moves before it counts as a drag.
+const RIGHT_DRAG: f32 = 4.;
+
+fn end_right_drag(cx: &mut App) -> bool {
+    let on = cx.has_global::<RightDrag>();
+    if on {
+        cx.remove_global::<RightDrag>();
+    }
+    on
+}
+
 /// The menu is gone (a pick, a close, or its owner stopped painting it): no row is highlighted, no submenu is open.
 fn release(cx: &mut App) {
+    end_right_drag(cx);
     cx.set_global(OpenSub::default());
     if cx.has_global::<Keys>() {
         let keys = cx.global_mut::<Keys>();
         keys.trail.clear();
+        keys.queries.clear();
         keys.active = None;
     }
 }
@@ -119,13 +145,56 @@ fn level<'a>(list: &'a [Row], trail: &[usize]) -> &'a [Row] {
     rows
 }
 
-/// The next selectable row from `from` in `step` direction, wrapping; `None` when there is none.
-fn walk(rows: &[Row], from: Option<usize>, step: isize) -> Option<usize> {
+/// The trail's place in a level where no row matches the filter.
+const NONE: usize = usize::MAX;
+
+/// Where `query` matches `text` (byte ranges): as a part of it, or by the starts of its words ("np" in "New Project").
+fn matches(query: &str, text: &str) -> Option<Vec<std::ops::Range<usize>>> {
+    let fold = |c: char| c.to_lowercase().next().unwrap_or(c);
+    let query: Vec<char> = query.chars().map(fold).collect();
+    let text: Vec<(usize, char)> = text.char_indices().collect();
+    let at = |i: usize| fold(text[i].1);
+    let starts = |i: usize| text[i].1.is_alphanumeric() && (i == 0 || !text[i - 1].1.is_alphanumeric());
+    fn by_words(
+        query: &[char],
+        from: usize,
+        n: usize,
+        at: &dyn Fn(usize) -> char,
+        starts: &dyn Fn(usize) -> bool,
+    ) -> Option<Vec<usize>> {
+        if query.is_empty() {
+            return Some(Vec::new());
+        }
+        (from..n).filter(|&i| starts(i)).find_map(|i| {
+            let run = (0..query.len().min(n - i)).take_while(|&k| at(i + k) == query[k]).count();
+            (1..=run).rev().find_map(|k| {
+                let mut hit: Vec<usize> = (i..i + k).collect();
+                hit.extend(by_words(&query[k..], i + k, n, at, starts)?);
+                Some(hit)
+            })
+        })
+    }
+    let part =
+        (0..(text.len() + 1).saturating_sub(query.len())).find(|&i| (0..query.len()).all(|k| at(i + k) == query[k]));
+    let hit = match part {
+        Some(i) => (i..i + query.len()).collect(),
+        None => by_words(&query, 0, text.len(), &at, &starts)?,
+    };
+    Some(hit.into_iter().map(|i| text[i].0..text[i].0 + text[i].1.len_utf8()).collect())
+}
+
+/// Whether the filter `query` keeps `row`; separators show only without one.
+fn kept(row: &Row, query: &str) -> bool {
+    query.is_empty() || !matches!(row, Row::Sep) && matches(query, &label(row)).is_some()
+}
+
+/// The next selectable row `query` keeps from `from` in `step` direction, wrapping; `None` when there is none.
+fn walk(rows: &[Row], query: &str, from: Option<usize>, step: isize) -> Option<usize> {
     let n = rows.len() as isize;
-    let mut i = from.map_or(if step > 0 { -1 } else { 0 }, |i| i as isize);
+    let mut i = from.filter(|&i| i != NONE).map_or(if step > 0 { -1 } else { 0 }, |i| i as isize);
     for _ in 0..n {
         i = (i + step).rem_euclid(n);
-        if selectable(&rows[i as usize]) {
+        if selectable(&rows[i as usize]) && kept(&rows[i as usize], query) {
             return Some(i as usize);
         }
     }
@@ -139,10 +208,19 @@ enum Move {
 }
 
 /// One key of the menu, as the web's `Menu.tsx`: arrows and Home/End move (wrapping), Right opens a submenu, Left closes one,
-/// Enter or Space runs the row, a letter jumps to the next row that starts with it, Escape closes the menu.
-fn step(list: &[Row], trail: &mut Vec<usize>, key: &str, typed: Option<&str>) -> Option<Move> {
+/// Enter or Space runs the row, typed text filters the open level and Backspace edits it, Escape clears the filter, then
+/// closes the menu.
+fn step(
+    list: &[Row],
+    trail: &mut Vec<usize>,
+    queries: &mut Vec<String>,
+    key: &str,
+    typed: Option<&str>,
+) -> Option<Move> {
     let rows = level(list, trail);
     let at = trail.last().copied();
+    queries.resize(trail.len().max(1), String::new());
+    let query = queries.last().cloned().unwrap_or_default();
     let to = |i: Option<usize>, trail: &mut Vec<usize>| {
         if let Some(i) = i {
             match trail.last_mut() {
@@ -152,42 +230,56 @@ fn step(list: &[Row], trail: &mut Vec<usize>, key: &str, typed: Option<&str>) ->
         }
         Some(Move::Stay)
     };
-    let enter = |trail: &mut Vec<usize>, rows: &[Row]| match at.and_then(|i| rows.get(i)) {
+    let enter = |trail: &mut Vec<usize>, queries: &mut Vec<String>| match at.and_then(|i| rows.get(i)) {
         Some(Row::Sub { rows: inner, .. }) => {
-            if let Some(first) = walk(inner, None, 1) {
+            if let Some(first) = walk(inner, "", None, 1) {
                 trail.push(first);
+                queries.push(String::new());
             }
             Some(Move::Stay)
         }
         Some(Row::Item { id, enabled: true, .. }) => Some(Move::Run(*id)),
         _ => Some(Move::Stay),
     };
+    // The first row that starts with the text is highlighted, else the first one it matches.
+    let filter = |query: String, trail: &mut Vec<usize>, queries: &mut Vec<String>| {
+        let typed = query.to_lowercase();
+        let first = rows.iter().position(|r| selectable(r) && label(r).to_lowercase().starts_with(&typed));
+        to(first.or_else(|| walk(rows, &query, None, 1)).or(Some(NONE)), trail);
+        if let Some(last) = queries.last_mut() {
+            *last = query;
+        }
+        Some(Move::Stay)
+    };
     match key {
-        "down" => to(walk(rows, at, 1), trail),
-        "up" => to(walk(rows, at, -1), trail),
-        "home" => to(walk(rows, None, 1), trail),
-        "end" => to(walk(rows, Some(0), -1), trail),
+        "down" => to(walk(rows, &query, at, 1), trail),
+        "up" => to(walk(rows, &query, at, -1), trail),
+        "home" => to(walk(rows, &query, None, 1), trail),
+        "end" => to(walk(rows, &query, Some(0), -1), trail),
         "right" => match at.and_then(|i| rows.get(i)) {
-            Some(Row::Sub { .. }) => enter(trail, rows),
+            Some(Row::Sub { .. }) => enter(trail, queries),
             _ => Some(Move::Stay),
         },
         "left" => {
             if trail.len() > 1 {
                 trail.pop();
+                queries.pop();
             }
             Some(Move::Stay)
         }
-        "enter" | "space" => enter(trail, rows),
+        "enter" => enter(trail, queries),
+        "space" if query.is_empty() => enter(trail, queries),
+        "escape" if !query.is_empty() => filter(String::new(), trail, queries),
         "escape" => Some(Move::Close),
         "tab" => Some(Move::Stay),
+        "backspace" if !query.is_empty() => {
+            let mut query = query;
+            query.pop();
+            filter(query, trail, queries)
+        }
         _ => {
-            let c = typed?.to_lowercase();
-            let n = rows.len();
-            let from = at.unwrap_or(n.saturating_sub(1));
-            let found = (1..=n)
-                .map(|s| (from + s) % n)
-                .find(|&i| selectable(&rows[i]) && label(&rows[i]).to_lowercase().starts_with(&c));
-            to(found, trail)
+            let typed = if key == "space" { " " } else { typed? };
+            filter(query + typed, trail, queries)
         }
     }
 }
@@ -219,85 +311,113 @@ fn rows(
     let keys = cx.try_global::<Keys>();
     let steered = keys.is_some_and(|k| k.root == root && !k.trail.is_empty());
     let marked = keys.and_then(|k| k.here(root, pos));
-    list.iter()
-        .enumerate()
-        .map(|(n, row)| match row {
-            Row::Sep => div().h(px(1.)).mx(px(4.)).my(px(4.)).bg(p.border).into_any_element(),
-            Row::Item { id, hint, enabled, active, .. } => {
-                let key = format!("{prefix}-{id}");
-                let check = format!("{key}-check");
-                let base = div()
-                    .id(SharedString::from(key.clone()))
-                    .debug_selector(move || key.clone())
-                    .on_hover(over(level.to_owned()))
-                    .h(px(28.))
-                    .px(px(8.))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(16.))
-                    .rounded(metrics::control_radius())
-                    .child(div().flex_1().truncate().child(label(row)))
-                    .when(*active, |d| d.child(div().debug_selector(move || check.clone()).child("\u{2713}")))
-                    .children(
-                        hint.clone().map(|h| div().text_color(p.fg_muted).text_size(metrics::fs_small()).child(h)),
-                    );
-                let lit = if steered { marked == Some(n) } else { *active };
-                let base = if lit { base.bg(p.hover) } else { base };
-                if *enabled {
-                    base.cursor_pointer().hover(|d| d.bg(p.hover)).on_click(pick(*id)).into_any_element()
-                } else {
-                    base.text_color(p.fg_muted).into_any_element()
-                }
-            }
-            Row::Sub { label, rows: inner } => {
-                let group = SharedString::from(format!("{prefix}-sub-{n}"));
-                let path = format!("{level}{prefix}-sub-{n}/");
-                let open = opened.starts_with(&path) || keys.is_some_and(|k| k.inside(root, pos, n));
-                let lit = marked == Some(n) && steered;
-                let mut deeper = pos.to_vec();
-                deeper.push(n);
-                div()
-                    .id(group.clone())
-                    .on_hover(over(path.clone()))
-                    .on_mouse_up(MouseButton::Left, {
-                        let path = path.clone();
-                        move |_, window, cx| {
-                            cx.set_global(Hold);
-                            cx.set_global(OpenSub(path.clone()));
-                            window.refresh();
+    let query = keys.map_or("", |k| k.query(root, pos));
+    let none = !list.iter().any(|r| kept(r, query));
+    let text = |row: &Row| {
+        let label = label(row);
+        let hits = if query.is_empty() { None } else { matches(query, &label) };
+        let style = HighlightStyle { background_color: Some(p.search_match), ..Default::default() };
+        StyledText::new(label).with_highlights(hits.unwrap_or_default().into_iter().map(|r| (r, style)))
+    };
+    let typed = (!query.is_empty()).then(|| {
+        let key = format!("{prefix}-query");
+        div()
+            .debug_selector(move || key)
+            .h(px(22.))
+            .px(px(8.))
+            .text_size(metrics::fs_small())
+            .text_color(if none { p.danger } else { p.fg_muted })
+            .child(query.to_owned())
+            .into_any_element()
+    });
+    let rows = list.iter().enumerate().filter(|(_, row)| kept(row, query)).map(|(n, row)| match row {
+        Row::Sep => div().h(px(1.)).mx(px(4.)).my(px(4.)).bg(p.border).into_any_element(),
+        Row::Item { id, hint, enabled, active, .. } => {
+            let key = format!("{prefix}-{id}");
+            let check = format!("{key}-check");
+            let base = div()
+                .id(SharedString::from(key.clone()))
+                .debug_selector(move || key.clone())
+                .on_hover(over(level.to_owned()))
+                .h(px(28.))
+                .px(px(8.))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(16.))
+                .rounded(metrics::control_radius())
+                .child(div().flex_1().truncate().child(text(row)))
+                .when(*active, |d| d.child(div().debug_selector(move || check.clone()).child("\u{2713}")))
+                .children(hint.clone().map(|h| div().text_color(p.fg_muted).text_size(metrics::fs_small()).child(h)));
+            let lit = if steered { marked == Some(n) } else { *active };
+            let base = if lit { base.bg(p.hover) } else { base };
+            if *enabled {
+                let run = pick(*id);
+                base.cursor_pointer()
+                    .hover(|d| d.bg(p.hover))
+                    .on_click(pick(*id))
+                    .on_mouse_up(MouseButton::Right, move |_, window, cx| {
+                        if end_right_drag(cx) {
+                            run(&ClickEvent::default(), window, cx)
                         }
                     })
-                    .debug_selector({
-                        let key = group.to_string();
-                        move || key
-                    })
-                    .relative()
-                    .h(px(28.))
-                    .px(px(8.))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .rounded(metrics::control_radius())
-                    .when(open || lit, |d| d.bg(p.hover))
-                    .hover(|d| d.bg(p.hover))
-                    .child(div().flex_1().child(crate::locale::text(label)))
-                    .child(icons_chevron(cx))
-                    .when(open, |d| {
-                        d.child(
-                            div().absolute().left_full().top(px(-4.)).child(
-                                deferred(anchored().snap_to_window_with_margin(px(8.)).child(frame(
-                                    rows(root, &format!("{prefix}-{n}"), &path, &deeper, inner, pick, cx),
-                                    cx,
-                                )))
-                                .with_priority(3),
-                            ),
-                        )
-                    })
                     .into_any_element()
+            } else {
+                base.text_color(p.fg_muted).into_any_element()
             }
-        })
-        .collect()
+        }
+        Row::Sub { rows: inner, .. } => {
+            let group = SharedString::from(format!("{prefix}-sub-{n}"));
+            let path = format!("{level}{prefix}-sub-{n}/");
+            let open = opened.starts_with(&path) || keys.is_some_and(|k| k.inside(root, pos, n));
+            let lit = marked == Some(n) && steered;
+            let mut deeper = pos.to_vec();
+            deeper.push(n);
+            div()
+                .id(group.clone())
+                .on_hover(over(path.clone()))
+                .on_mouse_up(MouseButton::Left, {
+                    let path = path.clone();
+                    move |_, window, cx| {
+                        cx.set_global(Hold);
+                        cx.set_global(OpenSub(path.clone()));
+                        window.refresh();
+                    }
+                })
+                .debug_selector({
+                    let key = group.to_string();
+                    move || key
+                })
+                .relative()
+                .h(px(28.))
+                .px(px(8.))
+                .flex()
+                .flex_row()
+                .items_center()
+                .rounded(metrics::control_radius())
+                .when(open || lit, |d| d.bg(p.hover))
+                .hover(|d| d.bg(p.hover))
+                .child(div().flex_1().child(text(row)))
+                .child(icons_chevron(cx))
+                .when(open, |d| {
+                    d.child(
+                        div().absolute().left_full().top(px(-4.)).child(
+                            deferred(
+                                anchored().snap_to_window_with_margin(px(8.)).child(
+                                    frame(rows(root, &format!("{prefix}-{n}"), &path, &deeper, inner, pick, cx), cx)
+                                        .on_mouse_up(MouseButton::Right, |_, _, cx| {
+                                            end_right_drag(cx);
+                                        }),
+                                ),
+                            )
+                            .with_priority(3),
+                        ),
+                    )
+                })
+                .into_any_element()
+        }
+    });
+    typed.into_iter().chain(rows).collect()
 }
 
 fn icons_chevron(cx: &App) -> impl IntoElement {
@@ -349,7 +469,7 @@ pub fn menu(
             run(event, window, cx)
         })
     };
-    let on_press = close.clone();
+    let (on_press, on_drop) = (close.clone(), close.clone());
     let (root, rows_now, key_close) = (prefix.to_owned(), list.to_vec(), close.clone());
     let first_lit = list.iter().position(|r| matches!(r, Row::Item { active: true, .. }));
     let scroll = SCROLLS.with(|s| s.borrow_mut().entry(prefix.to_owned()).or_default().clone());
@@ -364,6 +484,18 @@ pub fn menu(
             if event.button != MouseButton::Left {
                 on_press(window, cx)
             }
+        })
+        .on_mouse_up(MouseButton::Right, |_, _, cx| {
+            end_right_drag(cx);
+        })
+        .on_mouse_up_out(MouseButton::Right, move |_, window, cx| {
+            // A submenu lies outside these bounds: its own handlers, which run after this one, end the drag.
+            let close = on_drop.clone();
+            window.defer(cx, move |window, cx| {
+                if end_right_drag(cx) {
+                    close(window, cx)
+                }
+            })
         })
         .on_mouse_up_out(MouseButton::Left, move |_, window, cx| {
             // A click on a submenu row keeps the menu: its own handler, which runs after this one, says so.
@@ -380,6 +512,14 @@ pub fn menu(
             canvas(
                 |_, _, _| (),
                 move |_, _, window, cx| {
+                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                        if phase != DispatchPhase::Capture {
+                        } else if event.pressed_button != Some(MouseButton::Right) {
+                            end_right_drag(cx);
+                        } else if (event.position - at).magnitude() > RIGHT_DRAG.into() {
+                            cx.set_global(RightDrag);
+                        }
+                    });
                     let name = root.clone();
                     let away = key_close.clone();
                     let guard =
@@ -469,7 +609,20 @@ fn on_key(event: &KeystrokeEvent, window: &mut Window, cx: &mut App) {
         return;
     }
     let key = &event.keystroke;
-    if key.modifiers.platform || key.modifiers.control || key.modifiers.alt {
+    let mut trail = if keys.root == active.root { keys.trail.clone() } else { Vec::new() };
+    let mut queries = if trail.is_empty() { Vec::new() } else { keys.queries.clone() };
+    let erase = key.key == "backspace" && queries.last().is_some_and(|q| !q.is_empty());
+    if erase && (key.modifiers.alt || key.modifiers.control) {
+        // The last word goes; the key itself then takes the space before it.
+        if let Some(query) = queries.last_mut() {
+            let first = query.chars().next().map_or(0, char::len_utf8);
+            query.truncate(query.trim_end().rfind(' ').map_or(first, |i| i + 1));
+        }
+    } else if erase && key.modifiers.platform {
+        if let Some(query) = queries.last_mut() {
+            *query = query.chars().take(1).collect();
+        }
+    } else if key.modifiers.platform || key.modifiers.control || key.modifiers.alt {
         // The web's menu holds the focus: shortcuts of the app still run (the menu closes), edits of the text do not.
         let close = active.close.clone();
         if matches!(key.key.as_str(), "x" | "v" | "z" | "y" | "backspace" | "delete") {
@@ -478,7 +631,6 @@ fn on_key(event: &KeystrokeEvent, window: &mut Window, cx: &mut App) {
         return close(window, cx);
     }
     let typed = key.key_char.as_deref().or(Some(key.key.as_str())).filter(|c| c.chars().count() == 1);
-    let mut trail = if keys.root == active.root { keys.trail.clone() } else { Vec::new() };
     if trail.is_empty() {
         let lit = active.rows.iter().position(|r| matches!(r, Row::Item { active: true, .. }));
         trail.extend(lit);
@@ -486,7 +638,7 @@ fn on_key(event: &KeystrokeEvent, window: &mut Window, cx: &mut App) {
     let (root, rows, picks, close) =
         (active.root.clone(), active.rows.clone(), active.picks.clone(), active.close.clone());
     cx.stop_propagation();
-    let Some(next) = step(&rows, &mut trail, &key.key, typed) else { return };
+    let Some(next) = step(&rows, &mut trail, &mut queries, &key.key, typed) else { return };
     match next {
         Move::Close => return close(window, cx),
         Move::Run(id) => {
@@ -505,11 +657,14 @@ fn on_key(event: &KeystrokeEvent, window: &mut Window, cx: &mut App) {
     }
     cx.set_global(OpenSub(level));
     if let ([row], Some(handle)) = (&trail[..], SCROLLS.with(|s| s.borrow().get(&root).cloned())) {
-        handle.scroll_to_item(*row);
+        let query = queries.first().map_or("", String::as_str);
+        let above = rows.iter().take(*row).filter(|r| kept(r, query)).count();
+        handle.scroll_to_item(above + usize::from(!query.is_empty()));
     }
     let keys = cx.global_mut::<Keys>();
     keys.root = root;
     keys.trail = trail;
+    keys.queries = queries;
     window.refresh();
 }
 
@@ -523,9 +678,41 @@ mod tests {
         let rows = [Row::item(1, "Update"), Row::data(2, "Update"), Row::data(3, "Delete")];
         let shown: Vec<_> = rows.iter().map(|r| label(r).to_string()).collect();
         let mut trail = Vec::new();
-        let by_letter = step(&rows, &mut trail, "", Some("u"));
+        let by_letter = step(&rows, &mut trail, &mut Vec::new(), "u", Some("u"));
         crate::locale::set("en");
         assert_eq!(shown, ["Обновить", "Update", "Delete"]);
         assert!(matches!(by_letter, Some(Move::Stay)) && trail == [1]);
+    }
+
+    #[core::prelude::v1::test]
+    fn typing_matches_a_part_or_the_starts_of_words() {
+        assert_eq!(matches("ew", "New Project"), Some(vec![1..2, 2..3]));
+        assert_eq!(matches("np", "New Project"), Some(vec![0..1, 4..5]));
+        assert_eq!(matches("nepr", "New Project"), Some(vec![0..1, 1..2, 4..5, 5..6]));
+        assert_eq!(matches("удл", "Удалить"), None);
+        assert_eq!(matches("УДА", "Удалить").map(|m| m.len()), Some(3));
+        assert_eq!(matches("wj", "New Project"), None);
+    }
+
+    #[core::prelude::v1::test]
+    fn typed_text_filters_the_open_level_and_escape_clears_it_first() {
+        let inner = vec![Row::item(5, "Copy Path"), Row::item(6, "Copy Reference")];
+        let rows =
+            [Row::item(1, "Cut"), Row::Sep, Row::Sub { label: "Copy".into(), rows: inner }, Row::item(3, "Paste")];
+        let (mut trail, mut queries) = (vec![0], Vec::new());
+        let mut press = |key: &str, typed: Option<&str>| {
+            let next = step(&rows, &mut trail, &mut queries, key, typed);
+            (matches!(next, Some(Move::Close)), trail.clone(), queries.clone())
+        };
+        assert_eq!(press("c", Some("c")).1, [0], "the first one that starts with it");
+        assert_eq!(press("o", Some("o")).1, [2]);
+        assert_eq!(press("down", None).1, [2], "the arrows pass over hidden rows");
+        assert_eq!(press("right", None), (false, vec![2, 0], vec!["co".into(), String::new()]));
+        assert_eq!(press("f", Some("f")).1, [2, 1], "a submenu filters its own rows");
+        assert_eq!(press("x", Some("x")).1, [2, NONE]);
+        assert_eq!(press("backspace", None).1, [2, 1]);
+        assert_eq!(press("left", None), (false, vec![2], vec!["co".into()]));
+        assert_eq!(press("escape", None), (false, vec![0], vec![String::new()]));
+        assert!(press("escape", None).0);
     }
 }

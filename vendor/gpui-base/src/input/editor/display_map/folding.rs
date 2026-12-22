@@ -7,13 +7,7 @@ pub struct FoldRange {
 
 impl FoldRange {
     pub fn new(start_line: usize, end_line: usize) -> Self {
-        assert!(
-            start_line <= end_line,
-            "fold start_line must be <= end_line"
-        );
-        Self {
-            start_line,
-            end_line,
-        }
+        assert!(start_line <= end_line, "fold start_line must be <= end_line");
+        Self { start_line, end_line }
     }
 }

@@ -44,6 +44,8 @@ pub fn option_for_key<'a>(options: &'a [AgentPermissionOption], key: &str) -> Op
 pub enum RuleList {
     Allowed,
     Blocked,
+    /// The project's own block list, on top of the user's.
+    ProjectBlocked,
 }
 
 impl RuleList {
@@ -51,6 +53,7 @@ impl RuleList {
         match self {
             Self::Allowed => "allowed",
             Self::Blocked => "blocked",
+            Self::ProjectBlocked => "project-blocked",
         }
     }
 }
@@ -58,8 +61,12 @@ impl RuleList {
 /// The Command Rules page while it is open.
 pub struct Rules {
     pub security: Option<AgentSecuritySettings>,
+    /// What the project's own settings file blocks, or why it can't be read; `None` until it is read
+    /// and without a project.
+    pub project: Option<Result<Vec<String>, String>>,
     pub allowed: Entity<InputState>,
     pub blocked: Entity<InputState>,
+    pub project_blocked: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -196,9 +203,18 @@ impl AgentPanel {
         };
         let (allowed, a) = input("cargo test", RuleList::Allowed, window, cx);
         let (blocked, b) = input("rm -rf *", RuleList::Blocked, window, cx);
-        self.rules = Some(Rules { security: None, allowed, blocked, _subscriptions: vec![a, b] });
-        let call =
-            self.backend.call(cx, |host, _| async move { Ok(ops::project::settings_get_global(&host).agent_security) });
+        let (project_blocked, c) = input("terraform apply*", RuleList::ProjectBlocked, window, cx);
+        let project = None;
+        self.rules =
+            Some(Rules { security: None, project, allowed, blocked, project_blocked, _subscriptions: vec![a, b, c] });
+        let own = self.backend.call(cx, |host, w| async move {
+            if host.project(&w).is_err() {
+                return Ok(None);
+            }
+            Ok(Some(ops::project::settings_project_blocked_commands(&host, &w).await.map_err(|e| e.message)))
+        });
+        self.after(own, |this, own, _| own.into_iter().for_each(|own| this.set_project_rules(own)), cx);
+        let call = self.backend.call(cx, |host, _| async move { Ok(host.global_settings.effective().agent_security) });
         self.after(
             call,
             |this, security, _| {
@@ -211,14 +227,46 @@ impl AgentPanel {
         cx.notify();
     }
 
+    fn set_project_rules(&mut self, own: Result<Vec<String>, String>) {
+        if let Some(rules) = self.rules.as_mut() {
+            rules.project = Some(own);
+        }
+    }
+
+    /// Adds or removes one entry of the project's own block list, from its file as it is now.
+    fn edit_project_rules(&mut self, pattern: String, add: bool, cx: &mut Context<Self>) {
+        let call = self.backend.call(cx, move |host, w| async move {
+            let mut own = ops::project::settings_project_blocked_commands(&host, &w).await?;
+            match add {
+                true if !own.contains(&pattern) => own.push(pattern),
+                true => return Ok(own),
+                false => own.retain(|p| *p != pattern),
+            }
+            let value = serde_json::to_string(&own).map_err(|e| ide_core::IdeError::internal(e.to_string()))?;
+            ops::project::settings_set(
+                &host,
+                &w,
+                SettingsScope::Project,
+                "agentSecurity.blockedCommands".into(),
+                value,
+            )?;
+            Ok(own)
+        });
+        self.after(call, |this, own, _| this.set_project_rules(Ok(own)), cx);
+        cx.notify();
+    }
+
     /// Changes the Global rule list `list` on the host, from the file as it is now (another window may have changed
     /// it), and shows the result.
     fn edit_rules(&mut self, list: RuleList, pattern: String, add: bool, cx: &mut Context<Self>) {
+        if list == RuleList::ProjectBlocked {
+            return self.edit_project_rules(pattern, add, cx);
+        }
         let call = self.backend.call(cx, move |host, w| async move {
-            let mut security = ops::project::settings_get_global(&host).agent_security;
+            let mut security = host.global_settings.effective().agent_security;
             let patterns = match list {
                 RuleList::Allowed => &mut security.allowed_commands,
-                RuleList::Blocked => &mut security.blocked_commands,
+                RuleList::Blocked | RuleList::ProjectBlocked => &mut security.blocked_commands,
             };
             match add {
                 true if !patterns.contains(&pattern) => patterns.push(pattern),
@@ -244,12 +292,13 @@ impl AgentPanel {
     /// Adds the pattern typed under `list`.
     pub fn add_rule(&mut self, list: RuleList, window: &mut Window, cx: &mut Context<Self>) {
         let Some(rules) = self.rules.as_ref() else { return };
-        if rules.security.is_none() {
+        if self.rule_patterns(list).is_none() {
             return;
         }
         let input = match list {
             RuleList::Allowed => rules.allowed.clone(),
             RuleList::Blocked => rules.blocked.clone(),
+            RuleList::ProjectBlocked => rules.project_blocked.clone(),
         };
         let pattern = input.read(cx).value().trim().to_owned();
         if pattern.is_empty() {
@@ -259,13 +308,18 @@ impl AgentPanel {
         self.edit_rules(list, pattern, true, cx);
     }
 
+    /// The entries of `list`; `None` while they are read or when they can't be.
+    fn rule_patterns(&self, list: RuleList) -> Option<&Vec<String>> {
+        let rules = self.rules.as_ref()?;
+        match list {
+            RuleList::Allowed => rules.security.as_ref().map(|s| &s.allowed_commands),
+            RuleList::Blocked => rules.security.as_ref().map(|s| &s.blocked_commands),
+            RuleList::ProjectBlocked => rules.project.as_ref()?.as_ref().ok(),
+        }
+    }
+
     pub fn remove_rule(&mut self, list: RuleList, at: usize, cx: &mut Context<Self>) {
-        let Some(security) = self.rules.as_ref().and_then(|r| r.security.as_ref()) else { return };
-        let patterns = match list {
-            RuleList::Allowed => &security.allowed_commands,
-            RuleList::Blocked => &security.blocked_commands,
-        };
-        if let Some(pattern) = patterns.get(at).cloned() {
+        if let Some(pattern) = self.rule_patterns(list).and_then(|p| p.get(at)).cloned() {
             self.edit_rules(list, pattern, false, cx);
         }
     }
@@ -275,19 +329,24 @@ impl AgentPanel {
         let rules = self.rules.as_ref()?;
         let p = *theme::palette(cx);
         let section = |list: RuleList, title: &str, hint: &str, empty: &str, cx: &mut Context<Self>| {
-            let patterns = rules.security.as_ref().map(|s| match list {
-                RuleList::Allowed => s.allowed_commands.clone(),
-                RuleList::Blocked => s.blocked_commands.clone(),
-            });
+            let patterns = self.rule_patterns(list).cloned();
+            let unreadable = match (list, &rules.project) {
+                (RuleList::ProjectBlocked, Some(Err(e))) => Some(e.clone()),
+                _ => None,
+            };
             let input = match list {
                 RuleList::Allowed => rules.allowed.clone(),
                 RuleList::Blocked => rules.blocked.clone(),
+                RuleList::ProjectBlocked => rules.project_blocked.clone(),
             };
             let id = list.id();
             let rows: Vec<AnyElement> = match &patterns {
+                None if unreadable.is_some() => {
+                    vec![div().text_color(p.danger).children(unreadable).into_any_element()]
+                }
                 None => vec![div().text_color(p.fg_muted).child("Loading\u{2026}").into_any_element()],
                 Some(list_now) if list_now.is_empty() => {
-                    vec![div().text_color(p.fg_muted).child(empty.to_owned()).into_any_element()]
+                    vec![div().text_color(p.fg_muted).child(crate::locale::text(empty)).into_any_element()]
                 }
                 Some(list_now) => list_now
                     .iter()
@@ -332,8 +391,8 @@ impl AgentPanel {
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child(div().text_color(p.fg_strong).child(title.to_owned()))
-                .child(div().text_size(metrics::fs_small()).text_color(p.fg_muted).child(hint.to_owned()))
+                .child(div().text_color(p.fg_strong).child(crate::locale::text(title)))
+                .child(div().text_size(metrics::fs_small()).text_color(p.fg_muted).child(crate::locale::text(hint)))
                 .children(rows)
                 .child(
                     div()
@@ -371,6 +430,15 @@ impl AgentPanel {
             "No blocked commands",
             cx,
         );
+        let own = rules.project.is_some().then(|| {
+            section(
+                RuleList::ProjectBlocked,
+                "Blocked in This Project",
+                "Kept in the project's settings file. Adds to the list above and never removes from it.",
+                "No commands blocked by the project",
+                cx,
+            )
+        });
         Some(
             div()
                 .id("agent-rules")
@@ -384,6 +452,7 @@ impl AgentPanel {
                 .p_3()
                 .child(allowed)
                 .child(blocked)
+                .children(own)
                 .child(
                     div()
                         .text_size(metrics::fs_small())

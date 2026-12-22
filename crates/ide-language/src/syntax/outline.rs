@@ -149,6 +149,8 @@ struct Raw {
     self_type: Option<ide_core::Range>,
     /// Base names of a class definition (empty where the grammar has none).
     bases: Vec<String>,
+    /// Whether the declaration carries its implementation, not just its prototype.
+    definition: bool,
 }
 
 struct Built {
@@ -237,6 +239,7 @@ fn collect(g: &Grammar, q: &OutlineQuery, tree: &Tree, text: &str) -> Vec<Built>
                 .flatten()
                 .map(|t| trait_name(t))
                 .map(|n| idx.range(n.start_byte(), n.end_byte())),
+            definition: is_definition(g, node),
             // The index needs every class's bases; Python is the grammar that has them.
             bases: match kind {
                 ItemKind::Symbol(SymbolKind::Class) if g.spec.name == "python" => {
@@ -255,6 +258,16 @@ fn collect(g: &Grammar, q: &OutlineQuery, tree: &Tree, text: &str) -> Vec<Built>
     let mut raws: Vec<Raw> = by_node.into_values().collect();
     raws.sort_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)).then(a.pattern.cmp(&b.pattern)));
     build_tree(g, raws)
+}
+
+/// Whether a matched declaration carries its implementation. A C/C++ prototype is a
+/// `declaration` or `field_declaration`; every other grammar's outline tag names a
+/// definition, or a construct whose definition the index does not distinguish.
+fn is_definition(g: &Grammar, node: Node) -> bool {
+    if g.spec.name != "c" && g.spec.name != "cpp" {
+        return true;
+    }
+    !matches!(node.kind(), "declaration" | "field_declaration")
 }
 
 fn build_tree(g: &Grammar, raws: Vec<Raw>) -> Vec<Built> {
@@ -333,6 +346,10 @@ pub(crate) fn outline_nested(
     block: &impl Fn(&LanguageId, &str) -> Vec<OutlineItem>,
 ) -> Vec<OutlineItem> {
     let mut items = outline(g, q, tree, text);
+    if g.spec.name == "cfml" {
+        attach_cfml_scripts(&mut items, tree, text, block);
+        return items;
+    }
     if g.spec.name != "html" {
         return items;
     }
@@ -351,6 +368,46 @@ pub(crate) fn outline_nested(
         }
     }
     items
+}
+
+/// Adds the declarations of each `<cfscript>` block and script-style component to `items`,
+/// inside the innermost entry that covers them.
+fn attach_cfml_scripts(
+    items: &mut Vec<OutlineItem>,
+    tree: &Tree,
+    text: &str,
+    block: &impl Fn(&LanguageId, &str) -> Vec<OutlineItem>,
+) {
+    let lines = LineIndex::new(text);
+    for region in super::cfml::script_regions(tree, text) {
+        let mut decls = block(&region.language, &region.text);
+        shift_outline(&mut decls, lines.pos(region.base));
+        for decl in decls {
+            insert_by_range(items, decl);
+        }
+    }
+}
+
+fn insert_by_range(items: &mut Vec<OutlineItem>, decl: OutlineItem) {
+    let encloses = |outer: &ide_core::Range, inner: &ide_core::Range| {
+        (outer.start.line, outer.start.col) <= (inner.start.line, inner.start.col)
+            && (inner.end.line, inner.end.col) <= (outer.end.line, outer.end.col)
+    };
+    match items.iter_mut().find(|item| encloses(&item.range, &decl.range)) {
+        Some(parent) => {
+            let mut decl = decl;
+            if parent.kind == SymbolKind::Class && decl.kind == SymbolKind::Function {
+                decl.kind = SymbolKind::Method;
+            }
+            insert_by_range(&mut parent.children, decl);
+        }
+        None => {
+            let at = items.partition_point(|item| {
+                (item.range.start.line, item.range.start.col) <= (decl.range.start.line, decl.range.start.col)
+            });
+            items.insert(at, decl);
+        }
+    }
 }
 
 /// Recursively shifts region-local positions in `items` to document coordinates.
@@ -394,6 +451,7 @@ pub(crate) fn tags(g: &Grammar, q: &OutlineQuery, tree: &Tree, text: &str) -> Ve
                     kind: b.kind,
                     container: own_container.map(str::to_owned),
                     range: b.raw.sel,
+                    definition: b.raw.definition,
                     bases: b.raw.bases.clone(),
                 });
             }
@@ -435,8 +493,13 @@ fn explicit_visibility(node: &Node, text: &str) -> Option<Visibility> {
             continue;
         }
         let t = node_text(&child, text);
-        if child.kind() == "visibility_modifier" && t.starts_with("pub") {
-            // Rust: `pub` / `pub(crate)` / `pub(super)` / `pub(in path)`.
+        // Rust `pub` / `pub(crate)` / `pub(super)` / `pub(in path)` — not PHP/Java
+        // `public`, which also starts with "pub" and would otherwise be Package.
+        let rust_pub = {
+            let t = t.trim();
+            t == "pub" || t.starts_with("pub(") || t.starts_with("pub ")
+        };
+        if child.kind() == "visibility_modifier" && rust_pub {
             let v = if t.trim() == "pub" { Visibility::Public } else { Visibility::Package };
             found = Some(found.map_or(v, |f| narrower(f, v)));
             continue;
@@ -495,6 +558,8 @@ fn implicit_visibility(
             (name.starts_with('_') && !(name.starts_with("__") && name.ends_with("__"))).then_some(Visibility::Private)
         }
         "dart" => name.starts_with('_').then_some(Visibility::Private),
+        // Labelled fields take their type's visibility, so only declarations default to private.
+        "gleam" => matches!(kind, K::Function | K::Constant | K::Enum | K::TypeAlias).then_some(Visibility::Private),
         "typescript" | "tsx" | "javascript" => name.starts_with('#').then_some(Visibility::Private),
         _ => None,
     }
@@ -604,6 +669,8 @@ fn name_text(n: &Node, text: &str) -> String {
     } else {
         t
     };
+    // F# quoted identifiers: ``has spaces`` -> `has spaces`.
+    let t = t.strip_prefix("``").and_then(|t| t.strip_suffix("``")).unwrap_or(t);
     clean(t, 120)
 }
 

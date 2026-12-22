@@ -136,6 +136,7 @@ impl TreeBuilder {
             methods,
             calls: Vec::new(),
             without_debug_info: Vec::new(),
+            threads: Vec::new(),
         }
     }
 }

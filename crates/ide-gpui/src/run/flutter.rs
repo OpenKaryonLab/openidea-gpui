@@ -51,6 +51,13 @@ impl Run {
         self.flutter.active().map(|d| d.id.as_str()).or(self.flutter.pinned.as_deref())
     }
 
+    /// The device a start of `config` goes to now: its own, else the one of the toolbar. `None` but for Flutter.
+    pub(super) fn device_of(&self, config: &RunConfig) -> Option<String> {
+        let mut config = config.clone();
+        crate::flutter::prepare(&mut config, self.flutter_device());
+        (config.kind == "flutter").then(|| config.extras.params.remove("device")).flatten()
+    }
+
     fn pins(&self) -> (PathBuf, BTreeMap<PathBuf, String>) {
         let path = self.backend.dirs.config.join("flutter-devices.json");
         let pins = std::fs::read(&path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();

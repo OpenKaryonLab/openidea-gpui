@@ -2,24 +2,12 @@
 
 mod common;
 
-use common::{Rig, rig};
+use common::{Rig, git_cli, rig};
 use gpui_kit::{Entity, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, TestAppContext};
 use ide_gpui::git::{CommitPanel, Git, RepoState};
 use ide_gpui::workspace::ToolId;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-
-pub fn git_cli(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-    String::from_utf8_lossy(&out.stdout).into_owned()
-}
 
 pub fn wait(rig: &mut Rig, git: &Entity<Git>, what: &str, mut done: impl FnMut(&Git) -> bool) {
     let git = git.clone();
@@ -246,6 +234,27 @@ fn author_sign_off_hooks_history_and_commit_and_push(cx: &mut TestAppContext) {
     assert_eq!(panel.read_with(&rig.cx, |p, cx| p.message().read(cx).value().to_string()), "msg one");
 }
 
+#[cfg(unix)]
+#[gpui_kit::test]
+fn a_commit_whose_hook_never_returns_can_be_cancelled(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir, panel) = changed(&mut rig);
+    let (hook, started) = (dir.join(".git/hooks/pre-commit"), rig.dir.path().join("started"));
+    std::fs::write(&hook, format!("#!/bin/sh\necho > '{}'\nsleep 120\n", started.display())).unwrap();
+    Command::new("chmod").args(["+x", hook.to_str().unwrap()]).status().unwrap();
+    rig.cx.update(|window, cx| {
+        panel.update(cx, |p, cx| p.message().update(cx, |m, cx| m.set_value("msg one", window, cx)))
+    });
+    let at = bounds(&mut rig, "commit-button").center();
+    rig.cx.simulate_click(at, Modifiers::none());
+    rig.until("the hook to start", |_| started.exists());
+    let at = bounds(&mut rig, "commit-cancel").center();
+    rig.cx.simulate_click(at, Modifiers::none());
+    wait(&mut rig, &git, "the commit to stop", |g| !g.committing() && g.output.is_empty());
+    assert_eq!(git_cli(&dir, &["log", "--format=%s"]).trim(), "first", "nothing is committed");
+    assert!(rig.cx.debug_bounds("commit-cancel").is_none(), "Cancel goes with the commit");
+}
+
 #[gpui_kit::test]
 fn cmd_k_shows_the_commit_window_with_the_cursor_in_the_message(cx: &mut TestAppContext) {
     let mut rig = rig(cx);
@@ -460,6 +469,12 @@ fn the_update_dialog_rebases_and_says_what_it_did(cx: &mut TestAppContext) {
     focus_workspace(&mut rig);
 
     rig.cx.simulate_keystrokes("cmd-t");
+    // The dialog opens once the host has said whether it is wanted.
+    rig.until("the update dialog", |cx| {
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        cx.debug_bounds("update-dialog-rebase").is_some()
+    });
     let at = bounds(&mut rig, "update-dialog-rebase").center();
     rig.cx.simulate_click(at, Modifiers::none());
     let at = bounds(&mut rig, "update-dialog-run").center();
@@ -1321,4 +1336,319 @@ fn unstage_during_another_git_operation_says_why_nothing_happened(cx: &mut TestA
         .read_with(&rig.cx, |w, cx| w.overlay().read(cx).log().iter().map(|e| e.text.clone()).collect::<Vec<_>>());
     assert!(said.iter().any(|t| t.contains("Fetching") && t.contains("Try again")), "{said:?}");
     assert_eq!(git_cli(&dir, &["diff", "--cached", "--name-only"]).trim(), "a.txt");
+}
+
+/// The changelist the change of `rel` is in, by name.
+fn list_name(git: &Entity<Git>, rig: &Rig, rel: &str) -> String {
+    git.read_with(&rig.cx, |g, _| {
+        let id = ide_gpui::git::list_of(&g.lists, rel).to_owned();
+        g.lists.lists.iter().find(|l| l.id == id).unwrap().name.clone()
+    })
+}
+
+#[gpui_kit::test]
+fn unshelve_goes_to_the_changelist_that_was_named_and_adds_a_new_one(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir) = repo(&mut rig);
+    std::fs::write(dir.join("a.txt"), "a changed\n").unwrap();
+    shelve_now(&mut rig, &git, vec![dir.join("a.txt")]);
+    let _panel = panel(&mut rig);
+    for selector in ["commit-tab-shelf", "shelf-unshelve-into"] {
+        let at = bounds(&mut rig, selector).center();
+        rig.cx.simulate_click(at, Modifiers::default());
+    }
+    let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    rig.until("the question", |cx| overlay.read_with(cx, |o, _| o.is_open()));
+    rig.cx.simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-a" } else { "ctrl-a" });
+    rig.cx.simulate_input("Feature");
+    answer(&mut rig, "Unshelve and Delete");
+    wait(&mut rig, &git, "unshelved", |g| touches_a(g) && g.shelves.is_empty());
+    assert_eq!(list_name(&git, &rig, "a.txt"), "Feature");
+
+    // Shelved again as "work": the list of that name is preferred to the active one, whatever list the file was in.
+    rig.cx.update(|_, cx| {
+        git.update(cx, |g, cx| {
+            g.edit_lists(
+                |s| {
+                    ide_gpui::git::add_list(s, "work");
+                },
+                cx,
+            )
+        })
+    });
+    shelve_now(&mut rig, &git, vec![dir.join("a.txt")]);
+    wait(&mut rig, &git, "shelved", |g| !touches_a(g));
+    let id = git.read_with(&rig.cx, |g, _| g.shelves[0].id.clone());
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.unshelve(id, true, cx)));
+    wait(&mut rig, &git, "unshelved again", |g| touches_a(g) && g.shelves.is_empty());
+    assert_eq!(list_name(&git, &rig, "a.txt"), "work");
+    assert_eq!(git.read_with(&rig.cx, |g, _| g.lists.lists.len()), 3, "a known name adds no list");
+}
+
+fn drag(rig: &mut Rig, from: &'static str, to: &'static str) {
+    let (from, to) = (bounds(rig, from).center(), bounds(rig, to).center());
+    rig.cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+    let near = from + gpui_kit::point(gpui_kit::px(6.), gpui_kit::px(3.));
+    rig.cx.simulate_mouse_move(near, MouseButton::Left, Modifiers::none());
+    rig.cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+    rig.cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+    rig.cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn files_are_dragged_between_staged_and_unstaged(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, _, _panel) = changed(&mut rig);
+    apply_settings(&mut rig, &[("vcs.git.stagingArea", serde_json::json!(true))]);
+    let staged = |g: &Git| g.staged().iter().map(|c| c.rel_path.clone()).collect::<Vec<_>>();
+    assert_eq!(git.read_with(&rig.cx, |g, _| staged(g)), ["b.txt"]);
+    drag(&mut rig, "commit-file-a.txt-unstaged", "commit-group-Staged");
+    wait(&mut rig, &git, "a.txt staged", |g| staged(g).len() == 2);
+    drag(&mut rig, "commit-file-b.txt-staged", "commit-file-n.txt-unstaged");
+    wait(&mut rig, &git, "b.txt unstaged", |g| staged(g) == ["a.txt"]);
+    // Dropped where it already is: nothing happens.
+    drag(&mut rig, "commit-file-a.txt-staged", "commit-group-Staged");
+    assert_eq!(git.read_with(&rig.cx, |g, _| (staged(g), g.busy.is_none())), (vec!["a.txt".to_owned()], true));
+}
+
+#[gpui_kit::test]
+fn a_commit_closes_the_diff_of_a_file_it_left_without_changes(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir, panel) = changed(&mut rig);
+    let open = |rig: &mut Rig, name: &str| {
+        let path = dir.join(name);
+        rig.cx.update(|_, cx| rig.ws.update(cx, |w, cx| w.open_diff(path, cx)));
+        rig.cx.run_until_parked();
+    };
+    let commit = |rig: &mut Rig, name: &str| {
+        let (all, one) = (panel.read_with(&rig.cx, |p, _| p.checked()), dir.join(name));
+        rig.cx.update(|window, cx| {
+            panel.update(cx, |p, cx| {
+                p.set_checked(&all, false, cx);
+                p.set_checked(&[one], true, cx);
+                p.message().update(cx, |m, cx| m.set_value(name.to_owned(), window, cx));
+                p.commit(window, cx);
+            })
+        });
+        wait(rig, &git, "the commit", |g| !g.changes.iter().any(|c| c.rel_path == name));
+        rig.cx.run_until_parked();
+    };
+    open(&mut rig, "a.txt");
+    commit(&mut rig, "b.txt");
+    assert!(rig.ws.read_with(&rig.cx, |w, cx| rig_has_diff(&rig.ws, cx) || w.editors().read(cx).diff_tab().is_some()));
+    commit(&mut rig, "a.txt");
+    assert!(rig.ws.read_with(&rig.cx, |w, cx| w.editors().read(cx).diff_tab().is_none()), "nothing left to show");
+}
+
+#[gpui_kit::test]
+fn reformat_wraps_the_body_of_the_message_as_one_undoable_edit(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
+    let (_, _, panel) = changed(&mut rig);
+    apply_settings(
+        &mut rig,
+        &[("vcs.commit.limitBody", serde_json::json!(true)), ("vcs.commit.bodyLimit", serde_json::json!(20))],
+    );
+    let long = "Subject\n\nA body line that is much too long\n\nFixes: #12 stays on its line";
+    rig.cx.update(|window, cx| {
+        panel.update(cx, |p, cx| {
+            p.message().update(cx, |m, cx| m.set_value(long, window, cx));
+            p.focus_message(window, cx);
+        })
+    });
+    let text = |rig: &Rig| panel.read_with(&rig.cx, |p, cx| p.message().read(cx).value().to_string());
+    let at = bounds(&mut rig, "commit-reformat").center();
+    rig.cx.simulate_click(at, Modifiers::default());
+    let wrapped = "Subject\n\nA body line that is\nmuch too long\n\nFixes: #12 stays on its line";
+    assert_eq!(text(&rig), wrapped);
+    rig.cx.simulate_keystrokes(common::UNDO);
+    assert_eq!(text(&rig), long, "one Undo brings the message back");
+    rig.cx.simulate_keystrokes("cmd-alt-l");
+    assert_eq!(text(&rig), wrapped);
+}
+
+#[gpui_kit::test]
+fn the_message_completes_the_committed_files_and_the_authors_of_trailers(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
+    let (git, dir, panel) = changed(&mut rig);
+    std::fs::write(dir.join("parser_core.rs"), "x\n").unwrap();
+    git_cli(&dir, &["add", "parser_core.rs"]);
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.refresh(cx)));
+    wait(&mut rig, &git, "the new file", |g| g.changes.iter().any(|c| c.rel_path == "parser_core.rs"));
+    rig.cx.run_until_parked();
+    rig.cx.update(|window, cx| panel.update(cx, |p, cx| p.focus_message(window, cx)));
+    let shown = |rig: &Rig| panel.read_with(&rig.cx, |p, _| p.completions());
+    let text = |rig: &Rig| panel.read_with(&rig.cx, |p, cx| p.message().read(cx).value().to_string());
+    rig.cx.simulate_input("Fix pars");
+    assert!(shown(&rig).0.is_empty());
+    rig.cx.simulate_input("e");
+    assert_eq!(shown(&rig), (vec!["parser_core.rs".to_owned()], None), "offered, not chosen");
+    rig.cx.simulate_keystrokes("down enter");
+    assert_eq!(text(&rig), "Fix parser_core.rs");
+    assert!(shown(&rig).0.is_empty());
+
+    rig.cx.simulate_keystrokes("enter enter");
+    rig.cx.simulate_input("Co-authored-by: te");
+    wait(&mut rig, &git, "the authors", |g| !g.users.is_empty());
+    rig.cx.simulate_input("s");
+    assert_eq!(shown(&rig), (vec!["Tester <t@example.com>".to_owned()], Some(0)));
+    rig.cx.simulate_keystrokes("escape");
+    assert!(shown(&rig).0.is_empty());
+    rig.cx.simulate_input("t");
+    rig.cx.simulate_keystrokes("enter");
+    assert_eq!(text(&rig), "Fix parser_core.rs\n\nCo-authored-by: Tester <t@example.com>");
+
+    rig.cx.simulate_keystrokes("enter ctrl-space");
+    assert!(shown(&rig).0.contains(&"a.txt".to_owned()) && shown(&rig).1 == Some(0), "{:?}", shown(&rig));
+}
+
+#[gpui_kit::test]
+fn a_row_the_panel_cuts_off_names_its_whole_path(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir, panel) = changed(&mut rig);
+    let long = format!("{}/{}.txt", "folder_with_a_long_name", "file_with_a_very_long_name_".repeat(4));
+    std::fs::create_dir_all(dir.join("folder_with_a_long_name")).unwrap();
+    std::fs::write(dir.join(&long), "x\n").unwrap();
+    git_cli(&dir, &["add", "-A"]);
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.refresh(cx)));
+    wait(&mut rig, &git, "the file", |g| g.changes.iter().any(|c| c.rel_path == long));
+    rig.cx.run_until_parked();
+    rig.cx.update(|window, cx| {
+        panel.read_with(cx, |p, _| {
+            assert_eq!(p.row_tooltip(&long, window), Some(long.clone()));
+            assert_eq!(p.row_tooltip("a.txt", window), None, "a row that fits needs none");
+        })
+    });
+}
+
+#[gpui_kit::test]
+fn the_menu_opens_the_selected_files_in_their_application(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (_, dir, panel) = changed(&mut rig);
+    // A stand-in for the system's opener notes what it was asked to open.
+    let bin = rig.dir.path().join("opener");
+    std::fs::create_dir_all(&bin).unwrap();
+    let (tool, log) = (bin.join(if cfg!(target_os = "macos") { "open" } else { "xdg-open" }), bin.join("log"));
+    std::fs::write(&tool, format!("#!/bin/sh\necho \"$1\" >> '{}'\n", log.display())).unwrap();
+    common::make_executable(&tool);
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let paths = std::iter::once(bin.clone()).chain(std::env::split_paths(&path));
+    // SAFETY: only adds a folder in front; no other test of this file starts the opener.
+    unsafe { std::env::set_var("PATH", std::env::join_paths(paths).unwrap()) };
+    let at = bounds(&mut rig, "commit-file-a.txt").center();
+    rig.cx.simulate_click(at, Modifiers::default());
+    rig.cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+    rig.cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+    assert!(panel.read_with(&rig.cx, |p, _| p.menu_open()));
+    let at = bounds(&mut rig, "commit-menu-14").center();
+    rig.cx.simulate_click(at, Modifiers::default());
+    rig.until("the opener", |_| std::fs::read_to_string(&log).is_ok_and(|t| t.ends_with('\n')));
+    assert_eq!(std::fs::read_to_string(&log).unwrap().trim(), dir.join("a.txt").display().to_string());
+}
+
+#[gpui_kit::test]
+fn a_missing_folder_dialog_is_reported_and_a_chosen_folder_is_returned(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let folder = rig.project();
+    let mut answer = |a: Result<Option<Vec<PathBuf>>, &str>| {
+        rig.cx.update(|_, cx| rig.ws.update(cx, |w, cx| w.chosen_folder(a, cx)))
+    };
+    assert_eq!(answer(Ok(Some(vec![folder.clone()]))), Some(folder));
+    assert_eq!(answer(Ok(None)), None);
+    assert_eq!(answer(Err("no desktop portal")), None);
+    assert_eq!(notice(&rig).as_deref(), Some("Cannot open the folder dialog: no desktop portal"));
+}
+
+#[gpui_kit::test]
+fn saving_a_gitignore_offers_once_to_unstage_the_new_files_it_matches(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir) = repo(&mut rig);
+    std::fs::write(dir.join("local.log"), "data\n").unwrap();
+    std::fs::write(dir.join(".gitignore"), "# rules\n").unwrap();
+    git_cli(&dir, &["add", "local.log"]);
+    let (ws, file) = (rig.ws.clone(), dir.join(".gitignore"));
+    rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_file(file, None, window, cx)));
+    rig.until("the ignore file", |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some()));
+    let view = ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+    let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+    let overlay = ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    let offers = |cx: &mut gpui_kit::VisualTestContext| -> Vec<(u64, String)> {
+        overlay.read_with(cx, |o, _| {
+            o.balloons()
+                .iter()
+                .filter(|e| e.text.starts_with("Unstage the new"))
+                .map(|e| (e.id, e.text.clone()))
+                .collect()
+        })
+    };
+    let save = |rig: &mut Rig, text: &str| {
+        rig.cx.update(|window, cx| state.update(cx, |s, cx| s.insert(text.to_owned(), window, cx)));
+        rig.cx.update(|_, cx| view.update(cx, |v, cx| v.save(cx)));
+        let view = view.clone();
+        rig.until("the save", |cx| view.read_with(cx, |v, _| !v.is_dirty()));
+    };
+    save(&mut rig, "*.log\n");
+    rig.until("the offer", |cx| !offers(cx).is_empty());
+    let (id, text) = offers(&mut rig.cx).remove(0);
+    assert_eq!(
+        text,
+        "Unstage the new files matched by .gitignore? Git will ignore them and keep the local copies.\nlocal.log"
+    );
+    // The same files are not offered again; a newly matched one is, alone.
+    std::fs::write(dir.join("more.tmp"), "data\n").unwrap();
+    git_cli(&dir, &["add", "more.tmp"]);
+    save(&mut rig, "*.tmp\n");
+    rig.until("the second offer", |cx| offers(cx).len() == 2);
+    assert!(offers(&mut rig.cx)[1].1.ends_with("\nmore.tmp"), "{:?}", offers(&mut rig.cx));
+
+    let unstage = overlay.update(&mut rig.cx, |o, _| o.take_action(id, 0)).unwrap();
+    rig.cx.update(|window, cx| unstage(window, cx));
+    rig.until("the file unstaged", |_| !git_cli(&dir, &["ls-files"]).contains("local.log"));
+    wait(&mut rig, &git, "the refresh", |g| !g.changes.iter().any(|c| c.rel_path == "local.log"));
+    assert!(git_cli(&dir, &["ls-files"]).contains("more.tmp"), "only the files of that offer");
+    assert_eq!(std::fs::read_to_string(dir.join("local.log")).unwrap(), "data\n");
+}
+
+#[gpui_kit::test]
+fn the_log_filter_takes_the_branch_and_not_the_tag_of_the_same_name(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir) = repo(&mut rig);
+    git_cli(&dir, &["branch", "release"]);
+    git_cli(&dir, &["commit", "--allow-empty", "-m", "second"]);
+    git_cli(&dir, &["tag", "release"]);
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.refresh(cx)));
+    wait(&mut rig, &git, "the branch", |g| g.branches.iter().any(|b| b.name == "release"));
+    rig.cx.update(|_, cx| {
+        git.update(cx, |g, cx| {
+            let filter = ide_gpui::git::LogFilter { branch: Some("release".into()), ..Default::default() };
+            g.set_filter(filter, cx)
+        })
+    });
+    wait(&mut rig, &git, "the branch's commits", |g| {
+        g.log.iter().map(|c| c.summary.as_str()).collect::<Vec<_>>() == ["first"]
+    });
+}
+
+#[gpui_kit::test]
+fn the_user_filter_lists_a_person_once_and_finds_all_their_commits(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir) = repo(&mut rig);
+    for (author, message) in [
+        ("Ann Lee <ann@old.example>", "old address"),
+        ("ann.lee <ann@new.example>", "new address"),
+        ("Bob Ray <bob@example.com>", "other"),
+    ] {
+        git_cli(&dir, &["commit", "--allow-empty", "--author", author, "-m", message]);
+    }
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.load_users(cx)));
+    wait(&mut rig, &git, "the users", |g| g.people().iter().any(|p| p.starts_with("Bob")));
+    let people = git.read_with(&rig.cx, |g, _| g.people());
+    let ann: Vec<&String> = people.iter().filter(|p| p.to_lowercase().contains("ann")).collect();
+    assert_eq!(ann.len(), 1, "{people:?}");
+    let filter = ide_gpui::git::LogFilter { author: Some(ann[0].clone()), ..Default::default() };
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.set_filter(filter, cx)));
+    wait(&mut rig, &git, "both of Ann's commits", |g| {
+        g.log.iter().map(|c| c.summary.as_str()).collect::<Vec<_>>() == ["new address", "old address"]
+    });
 }

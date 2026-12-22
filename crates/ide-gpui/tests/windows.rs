@@ -664,3 +664,27 @@ fn a_second_launch_puts_a_file_in_the_folder_asked_for_with_it_not_the_window_ar
     assert_eq!(tabs(&sub), Some(1), "the file opens in the window of the folder asked for: {shown:?}");
     assert_eq!(tabs(&pa), Some(0), "{shown:?}");
 }
+
+#[gpui_kit::test]
+fn new_window_opens_a_file_beside_the_window_of_its_project(cx: &mut TestAppContext) {
+    let mut t = two(cx);
+    let args = |files: &[PathBuf]| {
+        let line = std::iter::once(PathBuf::from("--new-window")).chain(files.iter().cloned());
+        ide_gpui::commands::arguments(line)
+    };
+    let file = t.a.root.join("only_a.txt");
+    // The folder is open already: its window comes to the front, no other one opens.
+    cx.update(|cx| ide_gpui::commands::open_forwarded(args(&[t.a.root.clone()]), cx));
+    cx.run_until_parked();
+    assert_eq!(cx.update(|cx| cx.windows().len()), 2);
+    cx.update(|cx| ide_gpui::commands::open_forwarded(args(std::slice::from_ref(&file)), cx));
+    cx.run_until_parked();
+    assert_eq!(cx.update(|cx| cx.windows().len()), 3, "the file has a window of its own");
+    assert_eq!(t.a.tabs(), 0);
+    // Without the flag the file is a tab of the window that holds it.
+    let before = cx.update(|cx| cx.windows().len());
+    cx.update(|cx| ide_gpui::commands::open_forwarded(vec![file], cx));
+    cx.run_until_parked();
+    assert_eq!(cx.update(|cx| cx.windows().len()), before);
+    t.until("nothing left to do", |_| true);
+}

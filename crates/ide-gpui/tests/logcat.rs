@@ -656,3 +656,27 @@ fn the_picker_starts_an_avd_and_watches_its_emulator_once_online(cx: &mut TestAp
 fn an_avd_is_named_as_android_studio_names_it() {
     assert_eq!(ide_gpui::logcat::avd_label("Pixel_7_API_35"), "Pixel 7 API 35");
 }
+
+#[gpui_kit::test]
+fn a_stack_frame_in_a_message_opens_its_source(cx: &mut TestAppContext) {
+    let frame = "\tat com.acme.ui.Cart.total(Cart.kt:3)";
+    let found = ide_gpui::logcat::frames(&format!("Ошибка: boom\n{frame}\nsee Cart.kt"));
+    assert_eq!(found.len(), 1);
+    assert_eq!(&format!("Ошибка: boom\n{frame}")[found[0].0.clone()], "Cart.kt:3");
+
+    let _guard = lock();
+    let mut rig =
+        common::rig_with(cx, &[("app/src/main/java/com/acme/ui/Cart.kt", b"package com.acme.ui\n\nclass Cart\n")]);
+    let panel = open(&mut rig);
+    let link = found[0].1.clone();
+    rig.cx.update(|_, cx| panel.update(cx, |_, cx| cx.emit(ide_gpui::logcat::FrameClicked(link))));
+    let (ws, source) = (rig.ws.clone(), rig.project().join("app/src/main/java/com/acme/ui/Cart.kt"));
+    rig.until("the source", |cx| {
+        ws.read_with(cx, |w, cx| {
+            w.active_editor(cx).is_some_and(|v| {
+                let v = v.read(cx);
+                v.path == source && v.state.read(cx).cursor_position().line == 2
+            })
+        })
+    });
+}

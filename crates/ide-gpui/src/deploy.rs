@@ -3,9 +3,12 @@
 //! missing or wrong password asks for it and tries again, the way the web version's `withSsh` does.
 
 use crate::backend::Backend;
+use crate::ctxpop::Row as MenuRow;
 use crate::dialog;
 use crate::icons;
+use crate::prompt::Level;
 use crate::theme::{self, metrics};
+use crate::workspace::Workspace;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -14,16 +17,27 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use ide_core::error::ErrorKind;
 use ide_core::remote_settings::{
-    DeploymentMapping, DeploymentServer, DeploymentSettings, DeploymentType, SshAuth, SshConfiguration,
+    DeploymentGroup, DeploymentMapping, DeploymentServer, DeploymentSettings, DeploymentType, SshAuth, SshConfiguration,
 };
 use ide_core::{IdeError, IdeResult, IpcPath};
 use ide_host::ops;
 use ide_remote::{SyncAction, SyncEntry, SyncStatus, SyncStep, TransferReport};
 use ide_ssh::{FsConnection, RemoteEntry};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-actions!(deployment, [UploadToDefaultServer, SyncWithDeployed, BrowseRemoteHost, DeploymentConfiguration]);
+actions!(
+    deployment,
+    [
+        UploadToDefaultServer,
+        SyncWithDeployed,
+        CompareWithDeployed,
+        CompareWithDeployedOn,
+        BrowseRemoteHost,
+        DeploymentConfiguration,
+        StartSshSession
+    ]
+);
 
 /// The filesystem a server's files are reached through.
 pub fn connection(server: &DeploymentServer) -> FsConnection {
@@ -47,13 +61,46 @@ pub fn secret_key(server: &DeploymentServer) -> String {
     }
 }
 
-/// The server Upload and Sync use: the default one, or the only one.
+/// The server Upload and Sync use: the default one; without a default no other server takes its place.
 pub fn default_server(settings: &DeploymentSettings) -> Option<&DeploymentServer> {
-    settings
-        .servers
+    settings.servers.iter().find(|s| s.id == settings.default_server)
+}
+
+/// The servers of the Remote Host selector: each group with its servers, then (`None`) those in no group. A server
+/// of two groups is under both.
+pub fn by_group<'a>(
+    servers: &'a [DeploymentServer],
+    groups: &'a [DeploymentGroup],
+) -> Vec<(Option<&'a DeploymentGroup>, Vec<&'a DeploymentServer>)> {
+    let find = |id: &String| servers.iter().find(|s| s.id == *id);
+    let mut out: Vec<_> = groups
         .iter()
-        .find(|s| s.id == settings.default_server)
-        .or_else(|| if settings.servers.len() == 1 { settings.servers.first() } else { None })
+        .map(|g| (Some(g), g.servers.iter().filter_map(find).collect::<Vec<_>>()))
+        .filter(|(_, list)| !list.is_empty())
+        .collect();
+    let loose: Vec<_> = servers.iter().filter(|s| !groups.iter().any(|g| g.servers.contains(&s.id))).collect();
+    if !loose.is_empty() {
+        out.push((None, loose));
+    }
+    out
+}
+
+/// The project path the deepest mapping gives the remote `path`; `None` when no mapping covers it.
+pub fn local_of(path: &str, mappings: &[ide_remote::ResolvedMapping]) -> Option<PathBuf> {
+    let within = |m: &&ide_remote::ResolvedMapping| {
+        let base = m.deployment.trim_end_matches('/');
+        path == m.deployment || path.strip_prefix(base).is_some_and(|rest| rest.starts_with('/'))
+    };
+    let mapping = mappings.iter().filter(within).max_by_key(|m| m.deployment.len())?;
+    let rest = path.get(mapping.deployment.trim_end_matches('/').len()..)?;
+    let mut local = mapping.local.to_path_buf();
+    for part in rest.split('/').filter(|p| !p.is_empty()) {
+        if matches!(part, "." | "..") || part.contains('\\') {
+            return None;
+        }
+        local.push(part);
+    }
+    Some(local)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -186,6 +233,7 @@ pub fn server_from(
         auth: if form.password.is_empty() { SshAuth::OpenSsh } else { SshAuth::Password },
         key_file: String::new(),
         save_secret: form.save_password,
+        start_directory: String::new(),
     };
     let server = DeploymentServer {
         kind: DeploymentType::Sftp,
@@ -292,12 +340,23 @@ impl Render for PasswordPrompt {
 pub enum ConfigEvent {
     Add(ServerForm),
     Remove(String),
+    /// The default server; empty for none.
     SetDefault(String),
+    AddGroup(String),
+    RemoveGroup(String),
+    /// Puts a server into a group or takes it out.
+    Member {
+        group: String,
+        server: String,
+        on: bool,
+    },
     Close,
 }
 
 pub struct ConfigDialog {
     pub servers: Vec<DeploymentServer>,
+    pub groups: Vec<DeploymentGroup>,
+    pub group_name: Entity<InputState>,
     pub default_server: String,
     pub name: Entity<InputState>,
     pub host: Entity<InputState>,
@@ -324,9 +383,12 @@ impl ConfigDialog {
         let user = field("user", window, cx);
         let password = cx.new(|cx| InputState::new(window, cx).masked(true));
         let root = field("/var/www", window, cx);
+        let group_name = field("production", window, cx);
         name.update(cx, |i, cx| i.focus(window, cx));
         Self {
             servers: settings.servers.clone(),
+            groups: settings.groups.clone(),
+            group_name,
             default_server: settings.default_server.clone(),
             name,
             host,
@@ -342,6 +404,7 @@ impl ConfigDialog {
 
     pub fn set_servers(&mut self, settings: &DeploymentSettings, cx: &mut Context<Self>) {
         self.servers = settings.servers.clone();
+        self.groups = settings.groups.clone();
         self.default_server = settings.default_server.clone();
         cx.notify();
     }
@@ -393,6 +456,40 @@ impl ConfigDialog {
         Ok(form)
     }
 
+    pub fn add_group(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.group_name.read(cx).value().trim().to_owned();
+        self.error = name.is_empty().then(|| crate::locale::text("Enter a name for the group").to_string());
+        if !name.is_empty() {
+            self.group_name.update(cx, |i, cx| i.set_value("", window, cx));
+            cx.emit(ConfigEvent::AddGroup(name));
+        }
+        cx.notify();
+    }
+
+    /// The groups of `server` as checkboxes.
+    fn membership(&self, server: &str, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let boxes = self.groups.iter().map(|g| {
+            let (group, member) = (g.id.clone(), server.to_owned());
+            let selector = format!("deploy-member-{server}-{}", g.id);
+            div()
+                .debug_selector({
+                    let selector = selector.clone();
+                    move || selector
+                })
+                .child(
+                    Checkbox::new(SharedString::from(selector))
+                        .label(g.name.clone())
+                        .checked(g.servers.iter().any(|s| s == server))
+                        .on_click(cx.listener(move |_, on: &bool, _, cx| {
+                            let (group, server) = (group.clone(), member.clone());
+                            cx.emit(ConfigEvent::Member { group, server, on: *on })
+                        })),
+                )
+                .into_any_element()
+        });
+        boxes.collect()
+    }
+
     pub fn add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.form(cx) {
             Ok(form) => {
@@ -425,9 +522,10 @@ impl Render for ConfigDialog {
                         move || format!("deploy-default-{id}")
                     })
                     .small()
-                    .label(crate::locale::text("Use as Default"))
-                    .disabled(default)
-                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(ConfigEvent::SetDefault(set.clone()))))
+                    .label(crate::locale::text(if default { "Clear Default" } else { "Use as Default" }))
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(ConfigEvent::SetDefault(if default { String::new() } else { set.clone() }))
+                    }))
                     .into_any_element();
                 let remove = Button::new(SharedString::from(format!("deploy-remove-{}", s.id)))
                     .debug_selector({
@@ -438,13 +536,35 @@ impl Render for ConfigDialog {
                     .label(crate::locale::text("Remove"))
                     .on_click(cx.listener(move |_, _, _, cx| cx.emit(ConfigEvent::Remove(id.clone()))))
                     .into_any_element();
-                dialog::list_row(
+                let groups = self.membership(&s.id, cx);
+                let row = dialog::list_row(
                     SharedString::from(format!("deploy-server-{}", s.id)),
                     text,
                     vec![make_default, remove],
                     cx,
-                )
-                .into_any_element()
+                );
+                div()
+                    .child(row)
+                    .when(!groups.is_empty(), |d| {
+                        d.child(div().pl_4().flex().flex_row().flex_wrap().gap_3().children(groups))
+                    })
+                    .into_any_element()
+            })
+            .collect();
+        let groups: Vec<AnyElement> = self
+            .groups
+            .iter()
+            .map(|g| {
+                let id = g.id.clone();
+                let selector = format!("deploy-remove-group-{}", g.id);
+                let remove = Button::new(SharedString::from(selector.clone()))
+                    .debug_selector(move || selector.clone())
+                    .small()
+                    .label(crate::locale::text("Remove"))
+                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(ConfigEvent::RemoveGroup(id.clone()))))
+                    .into_any_element();
+                let key = SharedString::from(format!("deploy-group-{}", g.id));
+                dialog::list_row(key, g.name.clone(), vec![remove], cx).into_any_element()
             })
             .collect();
         let row = |label: &'static str, input: &Entity<InputState>| {
@@ -463,6 +583,23 @@ impl Render for ConfigDialog {
             .child(dialog::heading("Servers", cx))
             .children(servers)
             .when(self.servers.is_empty(), |d| d.child(dialog::hint("No deployment servers", cx)))
+            .child(dialog::heading("Server Groups", cx))
+            .children(groups)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().child(Input::new(&self.group_name).small()))
+                    .child(
+                        Button::new("deploy-add-group")
+                            .debug_selector(|| "deploy-add-group".into())
+                            .small()
+                            .label(crate::locale::text("Add Group"))
+                            .on_click(cx.listener(|this, _, window, cx| this.add_group(window, cx))),
+                    ),
+            )
             .child(dialog::heading("Add SFTP Server", cx))
             .child(row("Name:", &self.name))
             .child(row("Host:", &self.host))
@@ -676,6 +813,13 @@ pub enum HostTarget {
 }
 
 impl HostTarget {
+    pub fn deployment(&self) -> Option<&DeploymentServer> {
+        match self {
+            Self::Deployment(server) => Some(server),
+            Self::Ssh(_) => None,
+        }
+    }
+
     pub fn id(&self) -> String {
         match self {
             Self::Deployment(server) => server.id.clone(),
@@ -726,9 +870,19 @@ pub enum RemoteHostEvent {
     /// The root of the server, then its listing, through the workspace (which can ask for passwords).
     Load(String),
     Open(String, RemoteEntry),
+    /// The remote file next to the project file its mapping gives.
+    Compare(String, String, PathBuf),
+    /// Sync with Deployed for the project path the remote one is mapped to.
+    Sync(String, PathBuf),
+    /// A terminal on the server, in a remote folder.
+    Terminal(String, String),
 }
 
 pub struct RemoteHostPanel {
+    pub groups: Vec<DeploymentGroup>,
+    pub mappings: Vec<ide_remote::ResolvedMapping>,
+    /// Where the context menu stands, and its entry (`None` for the root).
+    menu: Option<(Point<Pixels>, Option<RemoteEntry>)>,
     pub targets: Vec<HostTarget>,
     pub server: Option<String>,
     pub root: Option<String>,
@@ -757,6 +911,9 @@ struct HostRow {
 impl RemoteHostPanel {
     pub fn new(backend: Backend, cx: &mut Context<Self>) -> Self {
         Self {
+            groups: Vec::new(),
+            mappings: Vec::new(),
+            menu: None,
             targets: Vec::new(),
             server: None,
             root: None,
@@ -786,8 +943,11 @@ impl RemoteHostPanel {
     /// Takes the servers from the settings; a change of server starts over.
     pub fn set_settings(&mut self, settings: &DeploymentSettings, ssh: &[SshConfiguration], cx: &mut Context<Self>) {
         self.targets = host_targets(settings, ssh);
+        self.groups = settings.groups.clone();
         if self.current().is_none() {
-            let next = default_server(settings).map(|s| s.id.clone()).or(self.targets.first().map(HostTarget::id));
+            // Without a default server none is connected to; an SSH configuration is, when there is nothing else.
+            let first = self.targets.first().filter(|_| settings.servers.is_empty());
+            let next = default_server(settings).map(|s| s.id.clone()).or(first.map(HostTarget::id));
             self.choose(next, cx);
         } else if self.started && self.root.is_none() && !self.loading && self.error.is_none() {
             self.refresh(cx);
@@ -810,6 +970,8 @@ impl RemoteHostPanel {
         self.generation += 1;
         self.server = server;
         self.root = None;
+        self.menu = None;
+        self.mappings.clear();
         self.listings.clear();
         self.expanded.clear();
         self.error = None;
@@ -835,7 +997,7 @@ impl RemoteHostPanel {
         &mut self,
         server: &str,
         generation: u64,
-        result: IdeResult<(String, Vec<RemoteEntry>)>,
+        result: IdeResult<(ide_remote::DeploymentRoot, Vec<RemoteEntry>)>,
         cx: &mut Context<Self>,
     ) {
         if self.server.as_deref() != Some(server) || self.generation != generation {
@@ -843,7 +1005,8 @@ impl RemoteHostPanel {
         }
         self.loading = false;
         match result {
-            Ok((root, entries)) => {
+            Ok((ide_remote::DeploymentRoot { root, mappings }, entries)) => {
+                self.mappings = mappings;
                 self.listings.insert(root.clone(), entries);
                 self.root = Some(root);
                 self.error = None;
@@ -892,6 +1055,64 @@ impl RemoteHostPanel {
     /// Every listed entry, wherever it is.
     pub fn entry(&self, path: &str) -> Option<&RemoteEntry> {
         self.listings.values().flatten().find(|e| e.path == path)
+    }
+
+    /// The context menu of an entry, or of the root on empty space.
+    fn context_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (at, entry) = self.menu.clone()?;
+        let (server, root) = (self.current()?.clone(), self.root.clone()?);
+        let path = entry.as_ref().map_or_else(|| root.clone(), |e| e.path.clone());
+        let is_dir = entry.as_ref().is_none_or(|e| e.is_dir);
+        let local = local_of(&path, &self.mappings);
+        let mut rows = Vec::new();
+        if !is_dir {
+            rows.push(MenuRow::item(0, "Open"));
+            if server.deployment().is_some() {
+                rows.push(MenuRow::item(1, "Compare with Local Version").when(local.is_some()));
+            }
+        }
+        if server.deployment().is_some() {
+            rows.push(MenuRow::item(2, "Sync with Local\u{2026}").when(local.is_some()));
+        }
+        if server.deployment().is_none_or(|s| s.kind == DeploymentType::Sftp) {
+            rows.push(MenuRow::Sep);
+            rows.push(MenuRow::item(3, "Start SSH Session in Directory"));
+        }
+        rows.push(MenuRow::Sep);
+        rows.push(MenuRow::item(4, "Copy Remote Path"));
+        let (me, closer) = (cx.entity(), cx.entity());
+        let pick = move |which: usize| -> crate::ctxpop::Pick {
+            let (me, id, entry) = (me.clone(), server.id(), entry.clone());
+            let (path, local) = (path.clone(), local.clone());
+            Box::new(move |_, _, cx| {
+                me.update(cx, |this, cx| {
+                    this.menu = None;
+                    cx.notify();
+                    match (which, &entry, &local) {
+                        (0, Some(e), _) => cx.emit(RemoteHostEvent::Open(id.clone(), e.clone())),
+                        (1, _, Some(l)) => cx.emit(RemoteHostEvent::Compare(id.clone(), path.clone(), l.clone())),
+                        (2, _, Some(l)) => cx.emit(RemoteHostEvent::Sync(id.clone(), l.clone())),
+                        (3, ..) => {
+                            let parent = |p: &str| match p.rsplit_once('/') {
+                                Some(("", _)) | None => "/".to_owned(),
+                                Some((dir, _)) => dir.to_owned(),
+                            };
+                            let dir = if is_dir { path.clone() } else { parent(&path) };
+                            cx.emit(RemoteHostEvent::Terminal(id.clone(), dir))
+                        }
+                        (4, ..) => cx.write_to_clipboard(ClipboardItem::new_string(path.clone())),
+                        _ => {}
+                    }
+                })
+            })
+        };
+        let close = move |_: &mut Window, cx: &mut App| {
+            closer.update(cx, |this, cx| {
+                this.menu = None;
+                cx.notify()
+            })
+        };
+        Some(crate::ctxpop::menu("rh-menu", at, &rows, pick, close, cx).into_any_element())
     }
 
     fn rows(&self) -> Vec<HostRow> {
@@ -1028,25 +1249,62 @@ impl Render for RemoteHostPanel {
             );
         }
         let path_bar = matches!(self.current(), Some(HostTarget::Ssh(_))).then(|| self.path_bar(window, cx));
-        let servers: Vec<AnyElement> = self
-            .targets
-            .iter()
-            .map(|target| {
-                let id = target.id();
-                let chosen = self.server.as_ref() == Some(&id);
-                let selector = format!("rh-server-{id}");
+        let deployments: Vec<DeploymentServer> =
+            self.targets.iter().filter_map(HostTarget::deployment).cloned().collect();
+        let grouped = !self.groups.is_empty();
+        /// A heading, and the id and label of each target under it.
+        type Section = (Option<SharedString>, Vec<(String, String)>);
+        let mut sections: Vec<Section> = Vec::new();
+        if grouped {
+            for (group, servers) in by_group(&deployments, &self.groups) {
+                let heading = group.map_or_else(|| crate::locale::text("Other servers"), |g| g.name.clone().into());
+                sections.push((Some(heading), servers.into_iter().map(|s| (s.id.clone(), s.name.clone())).collect()));
+            }
+        }
+        // SSH configurations are in no group: they follow the servers, under no heading.
+        let ungrouped = self.targets.iter().filter(|t| !grouped || t.deployment().is_none());
+        let ungrouped: Vec<_> = ungrouped.map(|t| (t.id(), t.label())).collect();
+        if !ungrouped.is_empty() {
+            sections.push((None, ungrouped));
+        }
+        let sections: Vec<AnyElement> = sections
+            .into_iter()
+            .enumerate()
+            .map(|(section, (heading, servers))| {
+                let servers: Vec<AnyElement> = servers
+                    .into_iter()
+                    .map(|(id, label)| {
+                        let chosen = self.server.as_ref() == Some(&id);
+                        let selector = format!("rh-server-{id}");
+                        div()
+                            .id(SharedString::from(format!("rh-server-{section}-{id}")))
+                            .debug_selector(move || selector)
+                            .px_2()
+                            .h(px(22.))
+                            .flex()
+                            .items_center()
+                            .rounded(metrics::control_radius())
+                            .when(chosen, |d| d.bg(p.selected).text_color(p.fg_strong))
+                            .when(!chosen, |d| d.hover(|d| d.bg(p.hover)))
+                            .child(label)
+                            .on_click(cx.listener(move |this, _, _, cx| this.choose(Some(id.clone()), cx)))
+                            .into_any_element()
+                    })
+                    .collect();
                 div()
-                    .id(SharedString::from(selector.clone()))
-                    .debug_selector(move || selector)
-                    .px_2()
-                    .h(px(22.))
                     .flex()
-                    .items_center()
-                    .rounded(metrics::control_radius())
-                    .when(chosen, |d| d.bg(p.selected).text_color(p.fg_strong))
-                    .when(!chosen, |d| d.hover(|d| d.bg(p.hover)))
-                    .child(target.label())
-                    .on_click(cx.listener(move |this, _, _, cx| this.choose(Some(id.clone()), cx)))
+                    .flex_col()
+                    .when_some(heading, |d, h: SharedString| {
+                        d.child(
+                            div()
+                                .debug_selector(move || format!("rh-group-{section}"))
+                                .px_2()
+                                .text_color(p.fg_muted)
+                                .text_size(metrics::fs_small())
+                                .child(h),
+                        )
+                    })
+                    .child(div().flex().flex_row().flex_wrap().gap_1().children(servers))
                     .into_any_element()
             })
             .collect();
@@ -1059,7 +1317,7 @@ impl Render for RemoteHostPanel {
             .py_1()
             .border_b_1()
             .border_color(p.border)
-            .child(div().flex_1().min_w_0().flex().flex_row().gap_1().overflow_hidden().children(servers))
+            .child(div().flex_1().min_w_0().flex().flex_col().gap_1().overflow_hidden().children(sections))
             .child(
                 div()
                     .id("rh-refresh")
@@ -1082,7 +1340,8 @@ impl Render for RemoteHostPanel {
                 let e = row.entry;
                 let selected = self.selected.as_deref() == Some(e.path.as_str());
                 let (path, toggle_path) = (e.path.clone(), e.path.clone());
-                let is_dir = e.is_dir;
+                let (is_dir, link) = (e.is_dir, e.is_symlink);
+                let on_menu = e.clone();
                 let open = self.expanded.contains(&e.path);
                 let selector = format!("rh-{}", e.path);
                 let icon = if is_dir { "folder" } else { icons::file_icon_name(&e.name) };
@@ -1103,7 +1362,20 @@ impl Render for RemoteHostPanel {
                     } else {
                         div().w(px(16.)).into_any_element()
                     })
-                    .child(icons::icon(icon, px(16.), cx))
+                    .child(div().relative().size(px(16.)).flex_none().child(icons::icon(icon, px(16.), cx)).when(
+                        link,
+                        |d| {
+                            let selector = format!("rh-link-{}", e.path);
+                            d.child(
+                                div()
+                                    .debug_selector(move || selector)
+                                    .absolute()
+                                    .bottom_0()
+                                    .left_0()
+                                    .child(icons::icon("symlink", px(8.), cx)),
+                            )
+                        },
+                    ))
                     .child(div().whitespace_nowrap().child(e.name.clone()))
                     .when(!is_dir, |d| {
                         d.child(div().text_color(p.fg_muted).whitespace_nowrap().child(size_text(e.size)))
@@ -1120,6 +1392,16 @@ impl Render for RemoteHostPanel {
                         }
                         cx.notify();
                     }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            window.focus(&this.focus, cx);
+                            this.selected = Some(on_menu.path.clone());
+                            this.menu = Some((event.position, Some(on_menu.clone())));
+                            cx.notify();
+                        }),
+                    )
                     .into_any_element()
             })
             .collect();
@@ -1135,7 +1417,235 @@ impl Render for RemoteHostPanel {
             .when_some(self.error.clone(), |d, e| {
                 d.child(div().debug_selector(|| "rh-error".into()).px_2().py_1().text_color(p.danger).child(e))
             })
-            .child(div().id("rh-tree").flex_1().min_h_0().overflow_y_scroll().children(rows))
+            .when(self.server.is_none(), |d| {
+                d.child(
+                    div()
+                        .debug_selector(|| "rh-choose".into())
+                        .px_2()
+                        .py_1()
+                        .text_color(p.fg_muted)
+                        .child(crate::locale::text("Select a server to browse its files")),
+                )
+            })
+            .child(div().id("rh-tree").flex_1().min_h_0().overflow_y_scroll().children(rows).on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    if this.root.is_some() {
+                        window.focus(&this.focus, cx);
+                        this.menu = Some((event.position, None));
+                        cx.notify();
+                    }
+                }),
+            ))
+            .children(self.context_menu(cx))
+    }
+}
+
+/// Larger files are not compared as text.
+const MAX_COMPARED: u64 = 8 * 1024 * 1024;
+
+/// Local and remote text for the diff viewer; a missing local file is empty. Says why a file cannot be shown.
+fn read_sides(local: &Path, remote: &Path) -> Result<(String, String), &'static str> {
+    let read = |path: &Path| -> Result<String, &'static str> {
+        let Ok(meta) = std::fs::metadata(path) else { return Ok(String::new()) };
+        if meta.is_dir() {
+            return Err("Select a file to compare its contents");
+        }
+        if meta.len() > MAX_COMPARED {
+            return Err("This file is too large to compare.");
+        }
+        ide_vfs::load_text(path).map(|t| t.text).map_err(|_| "Binary files cannot be shown as text")
+    };
+    Ok((read(local)?, read(remote)?))
+}
+
+impl Workspace {
+    fn deployment_server(&self, id: &str) -> Option<DeploymentServer> {
+        self.deployment_settings().servers.into_iter().find(|s| s.id == id)
+    }
+
+    /// Opens the project file next to a snapshot of its deployed version (Compare with Local Version, Compare with
+    /// Deployed Version); nothing is written on either side.
+    pub fn compare_deployed(
+        &mut self,
+        server: DeploymentServer,
+        remote: String,
+        local: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let from = connection(&server);
+        let (file, asked) = (remote.clone(), local.clone());
+        let task = self.with_ssh(
+            secret_key(&server),
+            move |backend, cx| {
+                let (from, file, local) = (from.clone(), file.clone(), asked.clone());
+                backend.call_trusted(cx, move |host, _| async move {
+                    let copy = ops::deploy::remote_open(&host, from, file).await?.to_path_buf();
+                    host.blocking(move || Ok(read_sides(&local, &copy))).await
+                })
+            },
+            window,
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| match result {
+                Ok(Ok(sides)) => {
+                    // The text of an open editor is what the user compares, saved or not.
+                    let open = this.editors().read(cx).tabs().iter().find(|t| t.read(cx).path == local).cloned();
+                    let here = open.map_or(sides.0, |v| v.read(cx).text(cx));
+                    let name = local.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                    let names =
+                        (crate::locale::message("Local: {file}", "file", &name), format!("{}: {remote}", server.name));
+                    this.open_texts_diff(local, (here, sides.1), names, cx)
+                }
+                Ok(Err(why)) => this.notify(Level::Info, crate::locale::text(why).to_string(), cx),
+                Err(e) => {
+                    let key = "Cannot open comparison for {server}: {error}";
+                    let text = crate::locale::messages(key, &[("server", &server.name), ("error", &e.message)]);
+                    this.notify(Level::Error, text, cx)
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Compare with Deployed Version of the selected file, on the default server or a chosen one.
+    pub fn compare_with_deployed(&mut self, choose: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let [path] = self.deploy_targets(window, cx).try_into().unwrap_or_default();
+        let path: PathBuf = path;
+        if path.as_os_str().is_empty() || path.is_dir() {
+            let text = crate::locale::text("Select a file to compare its contents").to_string();
+            return self.notify(Level::Info, text, cx);
+        }
+        if !choose {
+            let Some(server) = self.deploy_server(cx) else { return };
+            return self.compare_on(server, path, window, cx);
+        }
+        let servers = self.deployment_settings().servers;
+        let items = servers.iter().map(|s| crate::chooser::Item::new(s.name.clone())).collect();
+        let me = cx.weak_entity();
+        self.chooser().clone().update(cx, |c, cx| {
+            let title = crate::locale::text("Compare with Deployed Version on");
+            let pick = move |picked, window: &mut Window, cx: &mut App| {
+                let crate::chooser::Picked::Item(i) = picked else { return };
+                let (server, path) = (servers[i].clone(), path.clone());
+                me.update(cx, |this, cx| this.compare_on(server, path, window, cx)).ok();
+            };
+            c.show(title, crate::locale::text("Server"), items, false, pick, window, cx)
+        });
+    }
+
+    fn compare_on(&mut self, server: DeploymentServer, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let (id, file) = (server.id.clone(), IpcPath::from(path.as_path()));
+        let task = self.with_ssh(
+            secret_key(&server),
+            move |backend, cx| {
+                let (id, file) = (id.clone(), file.clone());
+                backend.call_trusted(cx, move |host, w| async move {
+                    ops::deploy::deploy_info(&w, &host, file, Some(id)).await
+                })
+            },
+            window,
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let found = task.await;
+            this.update_in(cx, |this, window, cx| match found {
+                Ok(Some(at)) => this.compare_deployed(server, at.remote_path, path, window, cx),
+                Ok(None) => {
+                    let text = crate::locale::message("The file is not mapped to {server}", "server", &server.name);
+                    this.notify(Level::Warning, text, cx)
+                }
+                Err(e) => this.notify(Level::Error, e.message, cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// What the Remote Host context menu asks for besides opening a file.
+    pub(crate) fn remote_host_action(&mut self, event: &RemoteHostEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            RemoteHostEvent::Compare(id, remote, local) => {
+                let Some(server) = self.deployment_server(id) else { return };
+                self.compare_deployed(server, remote.clone(), local.clone(), window, cx)
+            }
+            RemoteHostEvent::Sync(id, local) => {
+                let Some(server) = self.deployment_server(id) else { return };
+                self.sync_paths(server, local.clone(), window, cx)
+            }
+            RemoteHostEvent::Terminal(id, dir) => {
+                let target = self.remote_host_panel().read(cx).targets.iter().find(|t| &t.id() == id).cloned();
+                let (ssh, name) = match target {
+                    Some(HostTarget::Deployment(server)) => (server.ssh_config, server.name),
+                    Some(HostTarget::Ssh(config)) => (config.id.clone(), HostTarget::Ssh(config).label()),
+                    None => return,
+                };
+                self.start_ssh(ssh, name, Some(dir.clone()), window, cx)
+            }
+            _ => {}
+        }
+    }
+
+    /// Tools › Start SSH Session: a terminal on one of the SSH configurations, in its start directory.
+    pub fn choose_ssh_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let configs = ops::project::settings_get_global(&self.backend().host).ssh.configs;
+        if configs.is_empty() {
+            let text = crate::locale::text("Add an SSH configuration in Settings \u{203a} Tools \u{203a} SSH first");
+            return self.notify(Level::Info, text.to_string(), cx);
+        }
+        let name = |c: &SshConfiguration| if c.name.trim().is_empty() { c.label() } else { c.name.clone() };
+        let items = configs.iter().map(|c| crate::chooser::Item::new(name(c)).detail(c.label())).collect();
+        let me = cx.weak_entity();
+        self.chooser().clone().update(cx, |c, cx| {
+            let pick = move |picked, window: &mut Window, cx: &mut App| {
+                let crate::chooser::Picked::Item(i) = picked else { return };
+                let (id, title) = (configs[i].id.clone(), name(&configs[i]));
+                me.update(cx, |this, cx| this.start_ssh(id, title, None, window, cx)).ok();
+            };
+            let title = crate::locale::text("Start SSH Session");
+            c.show(title, crate::locale::text("Server"), items, false, pick, window, cx)
+        });
+    }
+
+    /// Connects first, which may ask for the password or the host key, then opens the terminal on that connection.
+    fn start_ssh(
+        &mut self,
+        id: String,
+        title: String,
+        dir: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let config = id.clone();
+        let task = self.with_ssh(
+            id.clone(),
+            move |backend, cx| {
+                let id = config.clone();
+                backend.call_trusted(cx, move |host, _| async move { host.ssh.session(&id).await.map(drop) })
+            },
+            window,
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let connected = task.await;
+            this.update_in(cx, |this, window, cx| match connected {
+                Ok(()) => {
+                    this.show_tool(crate::workspace::ToolId::Terminal, cx);
+                    this.in_terminal_window(window, cx, move |t, window, cx| t.ssh_tab(id, title, dir, window, cx))
+                }
+                Err(e) => {
+                    let key = "Cannot start an SSH session on {server}: {error}";
+                    let text = crate::locale::messages(key, &[("server", &title), ("error", &e.message)]);
+                    this.notify(Level::Error, text, cx)
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 }
 
@@ -1223,7 +1733,8 @@ mod tests {
 
     #[test]
     fn remote_host_lists_the_ssh_configurations_that_name_a_host() {
-        let deployment = DeploymentSettings { servers: vec![server("a")], ..Default::default() };
+        let server = DeploymentServer { id: "a".into(), ..Default::default() };
+        let deployment = DeploymentSettings { servers: vec![server], ..Default::default() };
         let config = |id: &str, name: &str, host: &str| SshConfiguration {
             id: id.into(),
             name: name.into(),
@@ -1245,14 +1756,45 @@ mod tests {
     }
 
     #[test]
-    fn the_default_server_is_the_chosen_or_the_only_one() {
+    fn no_other_server_takes_the_place_of_a_missing_default() {
         let server = |id: &str| DeploymentServer { id: id.into(), ..Default::default() };
         let mut s = DeploymentSettings { servers: vec![server("a")], ..Default::default() };
-        assert_eq!(default_server(&s).map(|s| s.id.as_str()), Some("a"));
-        s.servers.push(server("b"));
         assert!(default_server(&s).is_none());
-        s.default_server = "b".into();
-        assert_eq!(default_server(&s).map(|s| s.id.as_str()), Some("b"));
+        s.default_server = "a".into();
+        assert_eq!(default_server(&s).map(|s| s.id.as_str()), Some("a"));
+        s.default_server = "gone".into();
+        assert!(default_server(&s).is_none());
+    }
+
+    #[test]
+    fn servers_are_listed_under_each_of_their_groups_then_alone() {
+        let servers = ["a", "b", "c"].map(|id| DeploymentServer { id: id.into(), ..Default::default() });
+        let group = |id: &str, of: &[&str]| DeploymentGroup {
+            id: id.into(),
+            name: id.into(),
+            servers: of.iter().map(|s| s.to_string()).collect(),
+        };
+        let groups = [group("prod", &["b", "a", "gone"]), group("eu", &["a"]), group("empty", &[])];
+        let listed: Vec<(Option<&str>, Vec<&str>)> = by_group(&servers, &groups)
+            .into_iter()
+            .map(|(g, s)| (g.map(|g| g.name.as_str()), s.into_iter().map(|s| s.id.as_str()).collect()))
+            .collect();
+        assert_eq!(listed, [(Some("prod"), vec!["b", "a"]), (Some("eu"), vec!["a"]), (None, vec!["c"])]);
+    }
+
+    #[test]
+    fn a_remote_path_maps_back_through_its_deepest_mapping() {
+        let map = |local: &str, deployment: &str| ide_remote::ResolvedMapping {
+            local: Path::new(local).into(),
+            deployment: deployment.into(),
+        };
+        let maps = [map("/p", "/srv"), map("/p/static", "/srv/cdn")];
+        assert_eq!(local_of("/srv/a/b.txt", &maps), Some("/p/a/b.txt".into()));
+        assert_eq!(local_of("/srv/cdn/x.css", &maps), Some("/p/static/x.css".into()));
+        assert_eq!(local_of("/srv", &maps), Some("/p".into()));
+        assert_eq!(local_of("/srv2/a", &maps), None);
+        assert_eq!(local_of("/srv/../etc", &maps), None);
+        assert_eq!(local_of("/any/x", &[map("/p", "/")]), Some("/p/any/x".into()));
     }
 
     #[test]

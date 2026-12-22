@@ -134,3 +134,23 @@ fn angle_brackets_of_generics_are_coloured_and_comparisons_are_not(cx: &mut Test
     assert!(!coloured.contains(&TEXT.find("->").map(|a| a + 1).unwrap()), "the arrow is not a bracket");
     assert!(!coloured.contains(&TEXT.find(" < ").map(|a| a + 1).unwrap()), "a comparison is not a bracket");
 }
+
+#[gpui_kit::test]
+fn the_indent_levels_are_filled_only_with_the_rainbow_guides(cx: &mut TestAppContext) {
+    let (mut rig, view) = setup(cx);
+    let fills = |rig: &mut Rig| view.read_with(&rig.cx, |v, cx| v.state.read(cx).indent_level_fills().len());
+    let look = rainbow::Look { fill: true, ..rainbow::Look::OFF };
+    let show = |rig: &mut Rig, look| {
+        view.update(&mut rig.cx, |v, cx| {
+            v.decor.look = look;
+            rainbow::tick(v, cx);
+        });
+        rig.cx.update(|window, _| window.refresh());
+        rig.cx.run_until_parked();
+    };
+    show(&mut rig, look);
+    assert_eq!(fills(&mut rig), 0, "the guides are off");
+    show(&mut rig, rainbow::Look { guides: true, ..look });
+    let colours = rig.cx.read(|cx| theme::palette(cx).rainbow().len());
+    assert_eq!(fills(&mut rig), colours);
+}

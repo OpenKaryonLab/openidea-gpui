@@ -111,7 +111,7 @@ OpenIDEA 会从请求文件所在目录开始，逐级向上查找到项目根�
 
 ### 响应处理脚本
 
-请求后以 `> {%` 开头的行会对响应运行到 `%}` 为止的 JavaScript；`> handler.js` 运行请求文件旁边（项目内）的脚本文件。处理脚本需要受信任的项目和 Node.js。
+请求后以 `> {%` 开头的行会对响应运行到 `%}` 为止的 JavaScript；`> handler.js` 运行请求文件旁边（项目内）的脚本文件。处理脚本需要受信任的项目。
 
 ```http
 GET https://example.com/login
@@ -125,6 +125,28 @@ client.test("logged in", () => client.assert(response.status === 200));
 - `response` 有 `status`、`body`（JSON 会被解析）以及 `headers.valueOf(name)` / `headers.valuesOf(name)`。
 - `client.global` 的值会填入后续请求的 `{{name}}` 变量。它们只在本次会话中有效，不会写入磁盘；响应视图中的 **Clear globals** 会清空它们。
 - `client.log`、`client.test` 和 `client.assert` 的输出显示在响应上方。处理脚本最多运行 500 ms。运行过处理脚本或用到其变量的请求不会加入历史记录。
+
+### 请求前脚本
+
+请求行上方的 `< {% … %}` 块（或 `< sign.js`）会在发送请求前运行：
+
+```http
+< {%
+request.variables.set("ts", Math.floor(Date.now() / 1000));
+%}
+
+GET https://example.test/items?timestamp={{ts}}
+```
+
+`request.variables` 只对本次请求有效，`request.environment.get` 读取所选环境，`client.global` 与响应处理脚本共享。脚本抛出异常或运行超过 500 ms 时不会发送请求。
+
+### 导入与运行
+
+文件顶部的 `import ./auth.http` 可引用另一个文件中的命名请求；`run #login` 发送其中一个请求，`run ./auth.http` 发送该文件的全部请求。`run #login (@host=localhost:8080)` 只为这次运行设置变量。导入的文件从磁盘读取，且必须位于项目内；文件缺失、名称重复或循环引用会在发送前报告。
+
+### 复制为 cURL
+
+上下文菜单中的 **Convert to cURL and Copy** 会复制光标处的请求，并填入变量。
 
 ## 连接行为
 
@@ -143,6 +165,8 @@ OpenIDEA 会为 Java 和 Kotlin 中的 Spring Web 端点（带 `@RequestMapping`
 
 - 每个映射方法和控制器旁边都有边栏图标。**在 HTTP 客户端中生成请求** 和 **为控制器生成请求**（也在编辑器右键菜单和意图操作中）会把请求追加到草稿文件 `generated-requests.http` 并打开它。
 - 生成的请求使用 `http://localhost:<server.port>` 加上 `application.properties` 或 `application.yml` 中的上下文路径（端口默认 8080）。路径变量变成 `{{var}}`，并按 `@RequestBody` 类型填好 JSON 骨架。
+- **视图 › 端点** 按模块列出项目中的路由，支持筛选，并显示所选端点的生成请求。
+- 边栏图标还提供 **查找客户端** 和 **复制完整 URL**，可在 **设置 › 编辑器** 的 **边栏图标** 中关闭。
 - 随处搜索中有 **端点** 标签页。
 - 在 `.http` 文件中，方法后面的 URL 补全会提示已知端点。
 
@@ -171,8 +195,7 @@ Flask 和 FastAPI 的路由也会建立索引，来源是导入了这两个框�
 
 ## 暂不支持
 
-- 请求前脚本。
 - 用 `>>` / `>>!` 保存响应，以及 `<>` 引用之前的响应（会跳过）。
 - 在 `.http` 文件中发送 WebSocket、gRPC 和 GraphQL 请求。GraphQL 在 `.graphql` 文件中有单独的支持。
 - 按请求配置 SSL、客户端证书、关闭重定向和 Cookie 存储。
-- 与 cURL 互相转换。
+- 脚本中的 `sleep()`、`setTimeout()`、顶层 `await`，以及网络和文件访问。

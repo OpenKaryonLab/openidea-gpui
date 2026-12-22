@@ -60,10 +60,7 @@ pub(crate) struct Spelling {
 
 impl Spelling {
     fn new(checker: Rc<dyn SpellChecker>) -> Self {
-        Self {
-            checker,
-            found: RefCell::new(None),
-        }
+        Self { checker, found: RefCell::new(None) }
     }
 }
 
@@ -75,11 +72,7 @@ impl<M: InputModeKind> InputBaseState<M> {
     }
 
     /// Check the input's spelling with `checker`, or with `None` not at all.
-    pub fn set_spell_checker(
-        &mut self,
-        checker: Option<Rc<dyn SpellChecker>>,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn set_spell_checker(&mut self, checker: Option<Rc<dyn SpellChecker>>, cx: &mut Context<Self>) {
         self.spelling = checker.map(Spelling::new);
         cx.notify();
     }
@@ -96,10 +89,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         {
             return ranges.clone();
         }
-        let ranges: Rc<[Range<usize>]> = spelling
-            .checker
-            .misspelled_words(&self.text.to_string(), cx)
-            .into();
+        let ranges: Rc<[Range<usize>]> = spelling.checker.misspelled_words(&self.text.to_string(), cx).into();
         *found = Some((self.document_revision, ranges.clone()));
         ranges
     }
@@ -109,28 +99,17 @@ impl<M: InputModeKind> InputBaseState<M> {
     pub(crate) fn misspellings_shown(&self, cx: &App) -> Vec<Range<usize>> {
         let cursor = self.cursor();
         let typing = self.active_selection().is_empty();
-        self.misspelled_words(cx)
-            .iter()
-            .filter(|range| !(typing && range.end == cursor))
-            .cloned()
-            .collect()
+        self.misspelled_words(cx).iter().filter(|range| !(typing && range.end == cursor)).cloned().collect()
     }
 
     /// The misspelled word at the UTF-8 offset `offset`, if one is there.
     pub(crate) fn misspelling_at(&self, offset: usize, cx: &App) -> Option<Misspelling> {
         let spelling = self.spelling.as_ref()?;
-        let range = self
-            .misspelled_words(cx)
-            .iter()
-            .find(|range| range.start <= offset && offset <= range.end)?
-            .clone();
+        let range =
+            self.misspelled_words(cx).iter().find(|range| range.start <= offset && offset <= range.end)?.clone();
         let word: SharedString = self.text.slice(range.clone()).to_string().into();
         let guesses = spelling.checker.guesses(&word, cx);
-        Some(Misspelling {
-            range,
-            word,
-            guesses,
-        })
+        Some(Misspelling { range, word, guesses })
     }
 
     /// The misspelled word the context menu was last opened on, if it was
@@ -145,12 +124,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.misspelling_at(self.context_menu_offset().unwrap_or(self.cursor()), cx)
     }
 
-    pub(super) fn correct_spelling(
-        &mut self,
-        action: &CorrectSpelling,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn correct_spelling(&mut self, action: &CorrectSpelling, window: &mut Window, cx: &mut Context<Self>) {
         if !self.is_editable() {
             return;
         }
@@ -161,12 +135,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.replace(action.replacement.clone(), window, cx);
     }
 
-    pub(super) fn learn_spelling(
-        &mut self,
-        _: &LearnSpelling,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn learn_spelling(&mut self, _: &LearnSpelling, _: &mut Window, cx: &mut Context<Self>) {
         let Some(misspelling) = self.misspelling_acted_on(cx) else {
             return;
         };
@@ -222,13 +191,10 @@ mod tests {
         let known = Rc::new(RefCell::new(vec!["hello".to_owned(), "world".to_owned()]));
         let checker = Words(known.clone());
         let (state, cx) = cx.add_window_view(|window, cx| {
-            TextareaState::new(window, cx)
-                .spell_checker(checker)
-                .default_value("hello wurld zorp")
+            TextareaState::new(window, cx).spell_checker(checker).default_value("hello wurld zorp")
         });
-        let misspelled = |cx: &mut gpui::VisualTestContext| {
-            state.read_with(cx, |state, cx| state.misspelled_words(cx).to_vec())
-        };
+        let misspelled =
+            |cx: &mut gpui::VisualTestContext| state.read_with(cx, |state, cx| state.misspelled_words(cx).to_vec());
         assert_eq!(misspelled(cx), vec![6..11, 12..16]);
 
         // A word is not marked while it is being typed at its end.
@@ -237,24 +203,16 @@ mod tests {
         assert_eq!(shown, vec![6..11]);
 
         let found = state.read_with(cx, |state, cx| state.misspelling_at(8, cx));
-        assert_eq!(
-            found.map(|m| (m.word, m.guesses)),
-            Some(("wurld".into(), vec!["world".into()]))
-        );
+        assert_eq!(found.map(|m| (m.word, m.guesses)), Some(("wurld".into(), vec!["world".into()])));
 
         cx.update(|window, cx| {
             state.update(cx, |state, cx| {
                 state.set_selected_range(8..8, cx);
-                let world = CorrectSpelling {
-                    replacement: "world".into(),
-                };
+                let world = CorrectSpelling { replacement: "world".into() };
                 state.correct_spelling(&world, window, cx);
             })
         });
-        assert_eq!(
-            state.read_with(cx, |state, _| state.value()),
-            "hello world zorp"
-        );
+        assert_eq!(state.read_with(cx, |state, _| state.value()), "hello world zorp");
         assert_eq!(misspelled(cx), vec![12..16]);
 
         cx.update(|window, cx| {

@@ -234,7 +234,7 @@ fn the_conversation_renders_markdown_folds_tools_follows_and_finds(cx: &mut Test
     let thought = index_of(&a, |e| matches!(e, AgentEntry::Thought { .. }));
     click(a.cx(), &format!("agent-thought-{thought}"));
     assert!(a.read(|p, _| p.expanded.iter().any(|(_, i)| *i == thought)));
-    assert!(a.entries().iter().any(|e| matches!(e, AgentEntry::Plan { items } if items.len() == 3)));
+    assert!(a.entries().iter().any(|e| matches!(e, AgentEntry::Plan { items, .. } if items.len() == 3)));
 
     // Keep the stream between ticks 10 and 11 while the test scrolls. A busy UI can
     // otherwise drain all thirty chunks in a single run_until_parked.
@@ -353,10 +353,20 @@ fn the_task_list_filters_groups_and_changes_tasks(cx: &mut TestAppContext) {
     assert!(listed(&mut a, &first));
 
     // Rename from the menu.
+    let automatic = title(&a, &first).unwrap();
     rig::right_click(a.cx(), &format!("agent-task-{first}"));
     click(a.cx(), "agent-task-menu-1");
     a.answer(Some("Renamed task"), "Rename");
     a.wait("the new title", |p| p.task(&first).is_some_and(|t| t.title == "Renamed task"));
+    // A blank name brings the automatic title back.
+    rig::right_click(a.cx(), &format!("agent-task-{first}"));
+    click(a.cx(), "agent-task-menu-1");
+    a.answer(Some(" "), "Rename");
+    a.wait("the automatic title", |p| p.task(&first).is_some_and(|t| t.title == automatic));
+    rig::right_click(a.cx(), &format!("agent-task-{first}"));
+    click(a.cx(), "agent-task-menu-1");
+    a.answer(Some("Renamed task"), "Rename");
+    a.wait("the name again", |p| p.task(&first).is_some_and(|t| t.title == "Renamed task"));
 
     // Fork: a new task with the conversation, shown.
     rig::right_click(a.cx(), &format!("agent-task-{first}"));
@@ -503,6 +513,13 @@ fn the_composer_completes_sets_the_session_runs_commands_and_queues(cx: &mut Tes
     let set = a.received("session/set_config_option");
     assert_eq!(set.last().unwrap()["params"]["value"], "smart", "{set:?}");
     assert!(rig::shown(a.cx(), "agent-config-model"));
+    // A switch flips in place.
+    click(a.cx(), "agent-config-ultracode");
+    a.wait("the switch", |p| {
+        p.selected_task()
+            .is_some_and(|t| t.config.iter().any(|o| o.id == "ultracode" && o.current.as_deref() == Some("true")))
+    });
+    assert_eq!(a.received("session/set_config_option").last().unwrap()["params"]["value"], true);
     a.type_keys("");
     a.cx().simulate_keystrokes("alt-t");
     a.wait("the effort", |p| {
@@ -554,14 +571,83 @@ fn the_composer_completes_sets_the_session_runs_commands_and_queues(cx: &mut Tes
     assert_eq!(a.composer_text(), "echo dropped");
 }
 
+/// The model picker of an agent that takes any model uses a typed ID, finds it again, and keeps it until removed.
+#[gpui_kit::test]
+fn a_model_the_agent_does_not_list_is_typed_in(cx: &mut TestAppContext) {
+    let mut a = agent_rig(cx, &[("README.md", b"# demo\n")], false);
+    // Claude Code takes any model, and needs no CLI for a new task's settings.
+    a.update(|p, _, cx| {
+        assert!(p.providers.iter().any(|p| p.id == "claude" && p.accepts_any_model));
+        p.provider = Some("claude".into());
+        p.catalog.as_mut().unwrap().provider = "claude".into();
+        cx.notify();
+    });
+    let model = |a: &rig::AgentRig| a.read(|p, _| p.new_config.get("model").cloned()).unwrap_or_default();
+    let kept =
+        |p: &ide_gpui::agent::AgentPanel| p.display.custom_models.values().flatten().cloned().collect::<Vec<_>>();
+    click(a.cx(), "agent-config-model");
+    a.cx().simulate_input("relay/glm-6");
+    click(a.cx(), "agent-model-use");
+    assert_eq!(model(&a), "relay/glm-6");
+    assert!(!rig::shown(a.cx(), "agent-model-search"));
+    a.wait("the setting", |p| kept(p) == ["relay/glm-6"]);
+
+    // Enter uses the ID as typed when nothing matches, else the first match.
+    click(a.cx(), "agent-config-model");
+    a.cx().simulate_input("other-model");
+    a.cx().simulate_keystrokes("enter");
+    assert_eq!(model(&a), "other-model");
+    a.wait("both settings", |p| kept(p) == ["relay/glm-6", "other-model"]);
+    click(a.cx(), "agent-config-model");
+    a.cx().simulate_input("GLM");
+    assert!(rig::shown(a.cx(), "agent-config-value-relay/glm-6"));
+    assert!(!rig::shown(a.cx(), "agent-config-value-other-model"));
+    a.cx().simulate_keystrokes("enter");
+    assert_eq!(model(&a), "relay/glm-6");
+
+    // The one in use stays; another can go.
+    click(a.cx(), "agent-config-model");
+    assert!(!rig::shown(a.cx(), "agent-model-remove-relay/glm-6"));
+    click(a.cx(), "agent-model-remove-other-model");
+    a.wait("forgotten", |p| kept(p) == ["relay/glm-6"]);
+    a.cx().simulate_keystrokes("escape");
+    assert!(a.read(|p, _| p.picker.is_none()));
+}
+
+/// A message handed to an agent that takes it only at its next step stays above the composer until then.
+#[gpui_kit::test]
+fn a_steered_message_waits_until_the_agent_takes_it(cx: &mut TestAppContext) {
+    let mut a = agent_rig(cx, &[("README.md", b"# demo\n")], false);
+    a.new_task("echo start");
+    let release = hold_turn(&a);
+    a.send("slow 8");
+    a.wait("the slow turn", |p| p.selected_task().is_some_and(|t| t.status == AgentStatus::Running));
+    a.send("wait for it");
+    a.wait("queued", |p| p.selected_task().is_some_and(|t| t.queue.len() == 1));
+    assert!(!rig::shown(a.cx(), "agent-queued-waiting-0"));
+    click(a.cx(), "agent-queued-now-0");
+    a.wait("waiting", |p| p.selected_task().is_some_and(|t| t.queue.is_empty() && t.steering.len() == 1));
+    assert!(rig::shown(a.cx(), "agent-queued-waiting-0"));
+    assert!(!rig::shown(a.cx(), "agent-queued-remove-0"));
+    let steered = |p: &ide_gpui::agent::AgentPanel| {
+        p.selected.as_ref().and_then(|id| p.entries.get(id)).is_some_and(|e| {
+            e.iter().any(|e| matches!(e, AgentEntry::User { text, steered: true, .. } if text == "wait for it"))
+        })
+    };
+    assert!(!a.read(|p, _| steered(p)));
+    release();
+    a.wait("taken", steered);
+    a.settled("the turn");
+    assert!(!rig::shown(a.cx(), "agent-queued-0"));
+}
+
 /// #247: a Worktree task works in a new `agent/…` worktree started from the chosen branch.
 #[gpui_kit::test]
 fn a_worktree_task_starts_from_the_chosen_branch(cx: &mut TestAppContext) {
     let mut a = agent_rig(cx, &[("README.md", b"# demo\n")], true);
     let project = a.rig.project();
     let git = |args: &[&str]| {
-        let out = std::process::Command::new("git").args(args).current_dir(&project).output().unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        common::git_cli(&project, args);
     };
     git(&["branch", "feature"]);
     a.click_until("agent-isolation", "a worktree task", |p, _| p.isolation == ide_agent::Isolation::Worktree);
@@ -1007,6 +1093,80 @@ fn the_working_row_meters_limits_and_background_tasks_show_what_the_agent_does(c
     assert!(!rig::shown(a.cx(), "agent-background"));
 }
 
+/// A plan and a compaction are one line each: the plan opens to its goal and steps, a failed compaction to its reason.
+#[gpui_kit::test]
+fn plans_and_compactions_are_rows_that_open(cx: &mut TestAppContext) {
+    let mut a = agent_rig(cx, &[("README.md", b"# demo\n")], false);
+    a.turn("plan Ship the goal view");
+    let plan = index_of(&a, |e| matches!(e, AgentEntry::Plan { .. }));
+    assert!(
+        matches!(&a.entries()[plan], AgentEntry::Plan { explanation: Some(g), .. } if g == "Ship the goal view"),
+        "{:?}",
+        a.entries()
+    );
+    let goal = format!("agent-plan-goal-{plan}");
+    assert!(!rig::shown(a.cx(), &goal), "folded at first");
+    click(a.cx(), &format!("agent-plan-{plan}"));
+    assert!(rig::shown(a.cx(), &goal));
+
+    a.turn("compact");
+    let row = index_of(&a, |e| matches!(e, AgentEntry::Tool { compaction: Some(_), .. }));
+    let entries = a.entries();
+    assert!(
+        matches!(&entries[row], AgentEntry::Tool { status: AgentToolStatus::Completed, compaction: Some(c), .. }
+            if c.pre_tokens == Some(120_000) && c.post_tokens == Some(32_000)),
+        "{entries:?}"
+    );
+    assert!(rig::shown(a.cx(), &format!("agent-compaction-{row}")));
+    let failed = format!("agent-compaction-{}", row + 1);
+    click(a.cx(), &failed);
+    assert!(a.read(|p, _| p.expanded.iter().any(|(_, i)| *i == row + 1)), "the reason shows");
+}
+
+/// Several background tasks share one row with their count until it is opened; one alone is listed as it is.
+#[gpui_kit::test]
+fn several_background_tasks_fold_into_one_row(cx: &mut TestAppContext) {
+    let mut a = agent_rig(cx, &[("README.md", b"# demo\n")], false);
+    let task = a.new_task("background two");
+    a.wait("both tasks", |p| p.task(&task).is_some_and(|t| t.background.len() == 2));
+    assert!(rig::shown(a.cx(), "agent-background"));
+    assert!(!rig::shown(a.cx(), "agent-background-stop-bg1"));
+    click(a.cx(), "agent-background-toggle");
+    assert!(rig::shown(a.cx(), "agent-background-stop-bg1") && rig::shown(a.cx(), "agent-background-stop-bg2"));
+    click(a.cx(), "agent-background-stop-bg1");
+    a.wait("one task", |p| p.task(&task).is_some_and(|t| t.background.len() == 1));
+    a.update(|p, _, cx| {
+        p.background_open = false;
+        cx.notify()
+    });
+    assert!(rig::shown(a.cx(), "agent-background-stop-bg2"), "one task is never folded");
+}
+
+/// The task menu copies the agent's session id; a file an edit names has a context menu with its path.
+#[gpui_kit::test]
+fn the_session_id_and_a_files_path_are_copied_from_menus(cx: &mut TestAppContext) {
+    let mut a = agent_rig(cx, &[("README.md", b"# demo\n")], false);
+    let task = a.new_task("edit notes.txt hi");
+    let edit = index_of(&a, |e| matches!(e, AgentEntry::Tool { kind, .. } if kind == "edit"));
+    rig::right_click(a.cx(), &format!("agent-diff-{edit}-0"));
+    let path = a.read(|p, _| p.file_menu.as_ref().map(|(path, _)| path.clone())).expect("the file menu");
+    assert_eq!(path, a.rig.project().join("notes.txt"));
+    click(a.cx(), "agent-file-menu-2");
+    let copied = |a: &mut AgentRig| a.cx().update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()));
+    assert_eq!(copied(&mut a), Some(path.display().to_string()));
+    assert!(a.read(|p, _| p.file_menu.is_none()));
+
+    let host = a.rig.ws.read_with(&a.rig.cx, |w, _| w.backend().clone());
+    let id = ide_host::ops::agent::agent_session_id(&host.host, &host.window, task.clone()).unwrap().expect("an id");
+    a.update(|p, _, cx| p.copy_session_id(&task, cx));
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while copied(&mut a).as_deref() != Some(&id) {
+        assert!(std::time::Instant::now() < end, "the session id was not copied");
+        a.cx().run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 fn changes(a: &AgentRig) -> Vec<(String, u32, u32)> {
     a.read(|p, _| {
         p.changes
@@ -1154,6 +1314,24 @@ fn requests_are_pinned_answered_by_keys_and_follow_command_rules(cx: &mut TestAp
     a.turn("Say hi");
     assert_eq!(last_permission(&a).as_deref(), Some("Blocked by policy (echo *)"));
     assert!(said(&a, "denied"), "{:?}", a.replies());
+
+    // The project's own block list is kept in its settings file and leaves the user's alone.
+    a.update(|p, _, cx| p.select(None, cx));
+    rig::refresh(a.cx());
+    click(a.cx(), "agent-rules-project-blocked-input");
+    a.cx().simulate_input("curl *");
+    click(a.cx(), "agent-rules-project-blocked-add");
+    let own = a.rig.project().join(".openidea/settings.toml");
+    until(a.cx(), "the project's rule", |_| std::fs::read_to_string(&own).is_ok_and(|t| t.contains("curl *")));
+    assert!(!security(&backend).blocked_commands.iter().any(|b| b == "curl *"));
+    a.wait("the shown rule", |p| {
+        p.rules.as_ref().is_some_and(|r| matches!(&r.project, Some(Ok(own)) if *own == ["curl *"]))
+    });
+    rig::refresh(a.cx());
+    click(a.cx(), "agent-rules-project-blocked-remove-0");
+    a.wait("no project rule", |p| {
+        p.rules.as_ref().is_some_and(|r| matches!(&r.project, Some(Ok(own)) if own.is_empty()))
+    });
 
     // Removing the rules leaves the defaults.
     a.update(|p, _, cx| p.select(None, cx));
@@ -1413,6 +1591,19 @@ fn sessions_from_other_apps_are_imported_and_forked(cx: &mut TestAppContext) {
     assert!(a.read(|p, _| p.import.as_ref().is_some_and(|i| i.progress.is_none())), "Import is off for it");
     click(a.cx(), "agent-import-close");
     assert!(a.read(|p, _| p.import.is_none()));
+
+    // Copy Session ID gives the CLI's own id. Deleting the task keeps the transcript unless its option is ticked.
+    let task = a.read(|p, _| p.tasks.iter().find(|t| t.title == "Fix the parser").unwrap().id.clone());
+    a.update(|p, window, cx| p.task_command(&task, 10, window, cx));
+    until(a.cx(), "the copied id", |cx| {
+        cx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text())).as_deref() == Some(older)
+    });
+    a.update(|p, window, cx| p.delete(&task, window, cx));
+    rig::refresh(a.cx());
+    click(a.cx(), "prompt-option");
+    a.answer(None, "Delete");
+    a.wait("the deletion", |p| p.tasks.iter().all(|t| t.id != task));
+    until(a.cx(), "the transcript in the Trash", |_| !old_file.exists());
 }
 
 /// #256: Open in Editor (task menu) shows the task in an editor tab. A message sent from the tab streams there and in
@@ -1435,6 +1626,12 @@ fn a_task_opens_in_an_editor_tab_in_step_with_the_agent_window(cx: &mut TestAppC
     });
     rig::refresh(a.cx());
     assert!(rig::shown(a.cx(), &format!("extra-tab-{key}")));
+
+    // The tab's own menu renames the task.
+    rig::right_click(a.cx(), &format!("extra-tab-{key}"));
+    click(a.cx(), "extra-tab-menu-1");
+    a.answer(Some("Named in the tab"), "Rename");
+    a.wait("the new title", |p| p.task(&task).is_some_and(|t| t.title == "Named in the tab"));
 
     // A message sent from the tab streams in both places, and the dot shows the running turn.
     let release = hold_turn(&a);
@@ -1671,6 +1868,42 @@ fn agents_are_tested_added_configured_removed_and_signed_in(cx: &mut TestAppCont
         let title = term.read_with(&a.rig.cx, |t, _| t.tab_title(t.active_tab()).map(str::to_owned));
         assert_eq!(title.as_deref(), Some("Sign In: Codex"));
     }
+}
+
+/// Duplicate adds a copy of a built-in agent under a free name with its own environment; the copy runs its base's
+/// command, its environment is edited in Configure, and Remove takes only the copy away.
+#[gpui_kit::test]
+fn a_built_in_agent_is_duplicated_with_its_own_environment(cx: &mut TestAppContext) {
+    let mut a = agent_rig(cx, &[], false);
+    click(a.cx(), "agent-settings");
+    a.wait("the agents page", |p| p.agents.is_some() && !p.providers.is_empty());
+    click(a.cx(), "agent-agents-search");
+    a.cx().simulate_input("claude");
+    rig::refresh(a.cx());
+    assert!(!rig::shown(a.cx(), "agent-agents-duplicate-scripted"), "only built-in agents have copies");
+    click(a.cx(), "agent-agents-duplicate-claude");
+    assert!(!rig::shown(a.cx(), "agent-agents-custom-command"), "a copy has no command of its own");
+    click(a.cx(), "agent-agents-custom-env");
+    a.cx().simulate_input("CLAUDE_CONFIG_DIR=/work/claude");
+    click(a.cx(), "agent-agents-custom-save");
+    a.wait("the copy", |p| p.providers.iter().any(|q| q.id == "claude-code-2"));
+    let find = |a: &AgentRig, id: &str| a.read(|p, _| p.providers.iter().find(|q| q.id == id).cloned());
+    let (base, copy) = (find(&a, "claude").unwrap(), find(&a, "claude-code-2").unwrap());
+    assert_eq!((copy.name.as_str(), copy.base.as_deref()), ("Claude Code 2", Some("claude")));
+    assert_eq!((&copy.command, copy.installed), (&base.command, base.installed));
+    assert_eq!(copy.env, [("CLAUDE_CONFIG_DIR".to_owned(), "/work/claude".to_owned())].into());
+    assert!(base.env.is_empty(), "the built-in agent keeps its own environment");
+
+    rig::refresh(a.cx());
+    click(a.cx(), "agent-agents-configure-claude-code-2");
+    click(a.cx(), "agent-agents-details-reset");
+    click(a.cx(), "agent-agents-details-apply");
+    a.wait("the cleared environment", |p| p.providers.iter().any(|q| q.id == "claude-code-2" && q.env.is_empty()));
+
+    click(a.cx(), "agent-agents-remove-claude-code-2");
+    a.answer(None, "Remove");
+    a.wait("the removal", |p| !p.providers.iter().any(|q| q.id == "claude-code-2"));
+    assert!(find(&a, "claude").is_some());
 }
 
 /// #260: with a local ACP Registry index, Agents offers its agent under Available. Install runs npm on the agent's
@@ -2206,6 +2439,13 @@ fn automations_start_marked_tasks_and_session_schedules_send_later(cx: &mut Test
     a.cx().simulate_input("echo automated");
     click(a.cx(), "agent-automation-form-schedule-manual");
     click(a.cx(), "agent-automation-form-local");
+    // The agent's model and effort are offered; its approval mode is not (Unattended permissions sets it).
+    a.wait("the agent's settings", |p| p.automations_page.as_ref().unwrap().form.as_ref().unwrap().catalog.is_some());
+    assert!(rig::shown(a.cx(), "agent-automation-form-config-model"));
+    assert!(rig::shown(a.cx(), "agent-automation-form-config-effort"));
+    assert!(!rig::shown(a.cx(), "agent-automation-form-config-mode"));
+    a.update(|p, _, cx| p.automation_choose_config("effort", Some("high".into()), cx));
+    a.update(|p, _, _| p.automations_page.as_mut().unwrap().form.as_mut().unwrap().allow_agent_schedule = true);
     rig::refresh(a.cx());
     click(a.cx(), "agent-automation-form-save");
     a.wait("the automation", |p| {
@@ -2215,6 +2455,8 @@ fn automations_start_marked_tasks_and_session_schedules_send_later(cx: &mut Test
     let auto = automations(&a).unwrap().automations[0].clone();
     assert_eq!((auto.name.as_str(), auto.prompt.text.as_str()), ("Echo check", "echo automated"));
     assert_eq!(auto.trigger, ide_agent::AutomationTrigger::Manual);
+    assert!(auto.config.iter().any(|c| c.id == "effort" && c.value == "high"), "{:?}", auto.config);
+    assert!(auto.allow_agent_schedule);
     assert!(matches!(
         auto.workspace,
         ide_agent::AutomationWorkspace::Project { isolation: ide_agent::Isolation::Local, .. }
@@ -2245,6 +2487,20 @@ fn automations_start_marked_tasks_and_session_schedules_send_later(cx: &mut Test
     rig::refresh(a.cx());
     assert!(rig::shown(a.cx(), "agent-automation-banner"));
     a.settled("the automated turn");
+
+    // The list keeps the run in its own section, and its menu leads back to the automation.
+    a.update(|p, _, cx| p.select(None, cx));
+    assert!(rig::shown(a.cx(), "agent-group-automations"));
+    assert!(!rig::shown(a.cx(), "agent-group-ready"));
+    a.update(|p, window, cx| p.task_command(&task.id, 9, window, cx));
+    a.wait("the paused schedule", |p| {
+        p.automation_snapshot.as_ref().and_then(|s| s.as_ref().ok()).is_some_and(|s| !s.automations[0].enabled)
+    });
+    a.update(|p, window, cx| p.task_command(&task.id, 8, window, cx));
+    assert!(rig::shown(a.cx(), &format!("agent-automation-{}", auto.id)));
+    click(a.cx(), "agent-automations");
+    a.update(|p, _, cx| p.select(Some(task.id.clone()), cx));
+    rig::refresh(a.cx());
 
     // `/after 10s`: the message waits in the strip above the composer, then is sent, and the schedule goes.
     a.send("/after 10s echo later");
@@ -2483,18 +2739,20 @@ fn provider_history_pages_keep_the_oldest_selection_across_a_failed_import(cx: &
 fn another_scripted_provider(a: &mut AgentRig) -> std::path::PathBuf {
     let backend = a.rig.ws.read_with(&a.rig.cx, |w, _| w.backend().clone());
     let log = a.rig.dir.path().join("alternate.log");
-    ide_host::ops::agent::save_custom_agent(
-        &backend.host,
-        &backend.window,
-        ide_agent::CustomAgentInput {
+    backend
+        .host
+        .project(&backend.window)
+        .unwrap()
+        .agents
+        .save_custom_agent(ide_agent::CustomAgentInput {
             id: "alternate".into(),
+            base: None,
             name: "Alternate".into(),
             command: "python3".into(),
             args: vec![rig::script("fake_acp.py"), log.display().to_string()],
             env: [("FAKE_ACP_NAME".into(), "second-script".into())].into_iter().collect(),
-        },
-    )
-    .unwrap();
+        })
+        .unwrap();
     a.update(|p, _, cx| p.load_providers(cx));
     a.wait("the alternate agent", |p| p.providers.iter().any(|p| p.id == "alternate" && p.installed));
     log
@@ -2612,4 +2870,403 @@ fn handoff_from_a_worktree_task_says_the_new_task_starts_in_the_project_folder(c
     assert!(task.branch.is_some());
     assert_eq!(worktree, task.branch);
     a.click_until("agent-review-cancel", "cancelled handoff", |p, _| p.review.is_none());
+}
+
+/// An edit shows the lines it changed: a few until "Show more", and each opens the file where the line is now.
+#[gpui_kit::test]
+fn an_edit_previews_its_lines_and_opens_them(cx: &mut TestAppContext) {
+    let mut a = agent_rig(cx, &[("README.md", b"# demo\n"), ("n.txt", b"one\ntwo\n")], false);
+    a.turn("edit n.txt one\\nTWO\\n3\\n4\\n5\\n6\\n7\\n8\\n9");
+    let edit = index_of(&a, |e| matches!(e, AgentEntry::Tool { kind, .. } if kind == "edit"));
+    let line = |n: usize| format!("agent-preview-{edit}-0-{n}");
+    assert!(rig::shown(a.cx(), &line(0)), "the line before the change");
+    assert!(!rig::shown(a.cx(), &line(9)), "folded");
+    click(a.cx(), &format!("agent-preview-more-{edit}-0"));
+    assert!(rig::shown(a.cx(), &line(9)), "opened");
+
+    // Lines came in above the edit since: the click finds the line where it is now.
+    let file = a.rig.dir.path().join("project/n.txt");
+    let now = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, format!("above\n{now}")).unwrap();
+    click(a.cx(), &line(2));
+    let ws = a.rig.ws.clone();
+    until(a.cx(), "n.txt at TWO", |cx| {
+        ws.read_with(cx, |w, cx| {
+            w.editors().read(cx).active().is_some_and(|v| {
+                let v = v.read(cx);
+                v.path.ends_with("n.txt") && v.cursor(cx).line == 2
+            })
+        })
+    });
+}
+
+/// A turn says what it changed under its message, and the strip above the composer lists the task's files, reviews
+/// them, puts them all back and, for a worktree task, accepts them all.
+#[gpui_kit::test]
+fn changed_files_show_in_the_session_and_go_back_or_into_the_project_at_once(cx: &mut TestAppContext) {
+    let mut a = agent_rig(cx, &[("a.txt", b"old\n"), ("b.txt", b"b\n")], true);
+    let project = a.rig.project();
+    let read = |name: &str| std::fs::read_to_string(project.join(name)).unwrap();
+    a.new_task("echo nothing yet");
+    assert!(!rig::shown(a.cx(), "agent-strip"), "nothing changed");
+    a.turn("edit a.txt new");
+    a.wait("the first file", |p| p.strip.len() == 1);
+    let users = |a: &AgentRig| -> Vec<usize> {
+        let user = |(i, e): (usize, &AgentEntry)| matches!(e, AgentEntry::User { .. }).then_some(i);
+        a.entries().iter().enumerate().filter_map(user).collect()
+    };
+    let summary = |a: &AgentRig, i: usize| match &a.entries()[i] {
+        AgentEntry::User { turn_summary, .. } => turn_summary.map(|s| (s.files, s.added, s.removed)),
+        _ => None,
+    };
+    let sent = users(&a);
+    a.wait("the summary", |p| {
+        let entries = p.selected.as_ref().and_then(|id| p.entries.get(id));
+        entries.is_some_and(|e| matches!(e[sent[1]], AgentEntry::User { turn_summary: Some(_), .. }))
+    });
+    assert_eq!((summary(&a, sent[0]), summary(&a, sent[1])), (None, Some((1, 1, 1))));
+    assert!(!rig::shown(a.cx(), &format!("agent-turn-summary-{}", sent[0])));
+
+    // The last turn's summary opens the Changes view on that turn.
+    click(a.cx(), &format!("agent-turn-summary-{}", sent[1]));
+    a.wait("the last turn", |p| {
+        p.changes.as_ref().is_some_and(|c| c.view == ide_agent::AgentChangesView::LastTurn && c.files.len() == 1)
+    });
+    assert!(!rig::shown(a.cx(), "agent-strip"), "the view lists them itself");
+    click(a.cx(), "agent-changes-toggle");
+
+    a.turn("edit b.txt newer");
+    a.wait("both files", |p| p.strip.len() == 2);
+    assert!(!rig::shown(a.cx(), "agent-strip-accept"), "a local task has nothing to accept");
+    click(a.cx(), "agent-strip-toggle");
+    click(a.cx(), "agent-strip-file-1");
+    let ws = a.rig.ws.clone();
+    until(a.cx(), "the diff", |cx| {
+        ws.read_with(cx, |w, cx| w.editors().read(cx).diff_tab()).is_some_and(|(tab, _)| {
+            tab.read_with(cx, |t, _| t.sides().is_some_and(|s| s.0 == "b\n" && s.1 == "newer\n"))
+        })
+    });
+    click(a.cx(), "agent-strip-rollback");
+    a.answer(None, "Cancel");
+    assert_eq!((read("a.txt"), read("b.txt")), ("new\n".into(), "newer\n".into()), "it asks first");
+    click(a.cx(), "agent-strip-rollback");
+    a.answer(None, "Roll Back");
+    a.wait("an empty strip", |p| p.strip.is_empty());
+    assert_eq!((read("a.txt"), read("b.txt")), ("old\n".into(), "b\n".into()));
+
+    a.update(|p, _, cx| p.select(None, cx));
+    a.update(|p, _, cx| p.set_isolation(ide_agent::Isolation::Worktree, cx));
+    a.wait("the branches", |p| p.branches.is_some());
+    a.new_task("edit a.txt accepted");
+    a.wait("the worktree's file", |p| p.strip.len() == 1);
+    assert_eq!(read("a.txt"), "old\n");
+    click(a.cx(), "agent-strip-accept");
+    a.answer(None, "Accept");
+    until(a.cx(), "the accepted file", |_| std::fs::read_to_string(project.join("a.txt")).unwrap() == "accepted\n");
+}
+
+/// A notice of the agent is a row of its own, not part of its reply.
+#[gpui_kit::test]
+fn an_agents_notice_is_a_row(cx: &mut TestAppContext) {
+    let mut a = agent_rig(cx, &[], false);
+    a.turn("notice 3 memories");
+    let row = index_of(&a, |e| matches!(e, AgentEntry::Notice { .. }));
+    assert_eq!(
+        a.entries()[row],
+        AgentEntry::Notice {
+            title: "Memory injected".into(),
+            description: "3 memories".into(),
+            severity: "warning".into()
+        }
+    );
+    assert!(rig::shown(a.cx(), &format!("agent-notice-{row}")));
+    assert!(a.replies().is_empty(), "{:?}", a.replies());
+}
+
+/// View Options turns the meters and Claude Code's status line on and off; the line shows under the composer.
+#[gpui_kit::test]
+fn view_options_turn_meters_and_the_status_line_on_and_off(cx: &mut TestAppContext) {
+    let settings = br#"{"statusLine": {"type": "command", "command": "printf '\\033[32mready\\033[0m now\\nmore'"}}"#;
+    let mut a = agent_rig(cx, &[(".claude/settings.local.json", settings)], false);
+    a.new_task("usage 50000 200000");
+    assert!(rig::shown(a.cx(), "agent-context"));
+    click(a.cx(), "agent-view-options");
+    click(a.cx(), "agent-view-menu-0");
+    a.wait("the setting", |p| !p.display.show_context_usage);
+    assert!(!rig::shown(a.cx(), "agent-context"), "the meter is off");
+
+    let backend = a.rig.ws.read_with(&a.rig.cx, |w, _| w.backend().clone());
+    let call = a.update(|_, _, cx| {
+        backend.call_trusted(cx, |host, w| async move {
+            let agents = host.project(&w)?.agents.clone();
+            let prompt = ide_agent::AgentPrompt { text: "status".into(), ..Default::default() };
+            let new = ide_agent::NewAgentTask { prompt, provider: "claude".into(), idle: true, ..Default::default() };
+            agents.create(new).await
+        })
+    });
+    let created = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let slot = created.clone();
+    a.cx().update(|_, cx| cx.spawn(async move |_| *slot.borrow_mut() = Some(call.await)).detach());
+    until(a.cx(), "the Claude Code task", |_| created.borrow().is_some());
+    let task = created.take().unwrap().unwrap().id;
+    a.wait("the task listed", |p| p.task(&task).is_some());
+    a.update(|p, _, cx| p.select(Some(task.clone()), cx));
+    assert!(!rig::shown(a.cx(), "agent-statusline"), "off by default");
+    a.update(|p, _, cx| p.view_command(3, cx));
+    a.wait("the status line", |p| p.statusline_text().is_some());
+    assert_eq!(a.read(|p, _| p.statusline_text()).as_deref(), Some("ready now"));
+    assert!(rig::shown(a.cx(), "agent-statusline"));
+    a.update(|p, _, cx| p.view_command(3, cx));
+    a.wait("the setting", |p| !p.display.show_claude_status_line);
+    assert!(!rig::shown(a.cx(), "agent-statusline"));
+}
+
+/// A task can be forked from a finished turn while its next one runs, and goes on.
+#[gpui_kit::test]
+fn a_running_task_forks_up_to_a_finished_turn(cx: &mut TestAppContext) {
+    let mut a = agent_rig(cx, &[], false);
+    let task = a.new_task("echo first");
+    let reply = index_of(&a, |e| matches!(e, AgentEntry::Agent { .. }));
+    let release = hold_turn(&a);
+    a.send("stream 12");
+    a.wait("the running turn", |p| {
+        let entries = p.selected.as_ref().and_then(|id| p.entries.get(id));
+        entries.is_some_and(|e| matches!(e.last(), Some(AgentEntry::Agent { text }) if text.contains("tick")))
+    });
+    let running = a.entries().len() - 1;
+    let offers = |a: &AgentRig, i: usize| {
+        a.read(|p, _| p.message_actions(i).0.contains(&ide_gpui::agent::replies::MessageAction::Fork))
+    };
+    assert!(offers(&a, reply));
+    assert!(!offers(&a, running), "the running turn has nothing finished to copy");
+    a.update(|p, window, cx| {
+        p.message_action(reply, ide_gpui::agent::replies::MessageAction::Fork, window, cx);
+    });
+    a.wait("the fork", |p| p.selected.as_deref().is_some_and(|s| s != task) && p.error.is_none());
+    a.wait("its conversation", |p| p.selected.as_ref().is_some_and(|id| p.entries.contains_key(id)));
+    assert_eq!(a.replies().len(), 1, "only the finished turn: {:?}", a.entries());
+    let status = a.read(|p, _| p.task(&task).unwrap().status);
+    assert_eq!(status, AgentStatus::Running, "the source goes on");
+    release();
+}
+
+/// With "Attach Open File" on, the file in the editor is a chip in the composer and its path goes with the message,
+/// unless the chip was removed.
+#[gpui_kit::test]
+fn the_open_file_goes_with_a_message(cx: &mut TestAppContext) {
+    let mut a = agent_rig(cx, &[("a.txt", b"a\n"), ("b.txt", b"b\n")], false);
+    let open = |a: &mut AgentRig, name: &'static str| {
+        let (ws, file) = (a.rig.ws.clone(), a.rig.project().join(name));
+        a.cx().update(|window, cx| ws.update(cx, |w, cx| w.open_file(file, None, window, cx)));
+        let ws = a.rig.ws.clone();
+        until(a.cx(), "the file open", |cx| {
+            ws.read_with(cx, |w, cx| w.editors().read(cx).active().is_some_and(|v| v.read(cx).path.ends_with(name)))
+        });
+        a.cx().run_until_parked();
+    };
+    open(&mut a, "a.txt");
+    a.new_task("echo one");
+    let sent = |a: &AgentRig| a.received("session/prompt").last().unwrap()["params"]["prompt"].to_string();
+    assert!(!rig::shown(a.cx(), "agent-open-file"), "off by default");
+    assert!(!sent(&a).contains("ide-context"));
+
+    click(a.cx(), "agent-view-options");
+    click(a.cx(), "agent-view-menu-5");
+    a.wait("the setting", |p| p.display.attach_open_file);
+    assert!(rig::shown(a.cx(), "agent-open-file"));
+    a.turn("echo two");
+    assert!(sent(&a).contains("<ide-context>") && sent(&a).contains("a.txt"), "{}", sent(&a));
+
+    // Removed, it stays off until another file is shown.
+    click(a.cx(), "agent-open-file-remove");
+    a.turn("echo three");
+    assert!(!sent(&a).contains("ide-context"), "{}", sent(&a));
+    assert!(!rig::shown(a.cx(), "agent-open-file"));
+    open(&mut a, "b.txt");
+    assert!(rig::shown(a.cx(), "agent-open-file"));
+    a.turn("echo four");
+    assert!(sent(&a).contains("b.txt"), "{}", sent(&a));
+}
+
+/// Files dropped on the composer and files or pictures pasted into it are attached; copied text is still inserted.
+#[gpui_kit::test]
+fn dropped_and_pasted_files_are_attached(cx: &mut TestAppContext) {
+    use gpui_kit::{ClipboardEntry, ClipboardItem, ExternalPaths, FileDropEvent, Image, ImageFormat};
+    let mut a = agent_rig(cx, &[("a.txt", b"a\n"), ("b.txt", b"b\n")], true);
+    let (one, two) = (a.rig.project().join("a.txt"), a.rig.project().join("b.txt"));
+    let at = a.cx().debug_bounds("agent-composer").unwrap().center();
+    a.cx().simulate_event(FileDropEvent::Entered { position: at, paths: ExternalPaths(vec![one.clone()].into()) });
+    a.cx().simulate_event(FileDropEvent::Submit { position: at });
+    a.cx().run_until_parked();
+    assert_eq!(a.read(|p, _| p.files.clone()), std::slice::from_ref(&one));
+
+    let paste = |a: &mut AgentRig, item: ClipboardItem| {
+        a.cx().update(|_, cx| cx.write_to_clipboard(item));
+        a.cx().dispatch_action(gpui_kit::component::input::Paste);
+        a.cx().run_until_parked();
+    };
+    let paths = ExternalPaths(vec![two.clone()].into());
+    paste(&mut a, ClipboardItem { entries: vec![ClipboardEntry::ExternalPaths(paths)] });
+    assert_eq!(a.read(|p, _| p.files.clone()), [one, two]);
+    paste(&mut a, ClipboardItem::new_image(&Image::from_bytes(ImageFormat::Png, vec![1, 2, 3])));
+    assert_eq!(a.read(|p, _| p.images.iter().map(|i| i.mime_type.clone()).collect::<Vec<_>>()), ["image/png"]);
+    assert_eq!(a.composer_text(), "");
+    paste(&mut a, ClipboardItem::new_string("plain".into()));
+    assert_eq!(a.composer_text(), "plain");
+}
+
+/// A changed file dragged out of the Commit tool window onto the composer is attached.
+#[gpui_kit::test]
+fn a_changed_file_dragged_from_the_commit_window_is_attached(cx: &mut TestAppContext) {
+    use gpui_kit::{Modifiers, MouseButton, point};
+    let mut a = agent_rig(cx, &[("README.md", b"# demo\n")], true);
+    let file = a.rig.project().join("README.md");
+    std::fs::write(&file, "# demo\n\nMore notes.\n").unwrap();
+    let ws = a.rig.ws.clone();
+    let git = ws.read_with(a.cx(), |w, cx| w.git_bar().read(cx).git().clone());
+    a.cx().update(|_, cx| git.update(cx, |g, cx| g.refresh(cx)));
+    until(a.cx(), "the change", |cx| git.read_with(cx, |g, _| g.busy.is_none() && !g.changes.is_empty()));
+    a.cx().update(|window, cx| ws.update(cx, |w, cx| w.open_tool(ToolId::Commit, window, cx)));
+    rig::refresh(a.cx());
+
+    let from = a.cx().debug_bounds("commit-file-README.md").unwrap().center();
+    let to = a.cx().debug_bounds("agent-composer").unwrap().center();
+    a.cx().simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+    for step in 1..=4 {
+        let part = step as f32 / 4.;
+        let at = point(from.x + (to.x - from.x) * part, from.y + (to.y - from.y) * part);
+        a.cx().simulate_mouse_move(at, MouseButton::Left, Modifiers::none());
+    }
+    a.cx().simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+    a.cx().run_until_parked();
+    assert_eq!(a.read(|p, _| p.files.clone()), [file]);
+}
+
+/// A new task's agent settings and Local or Worktree are there again the next time the project is opened.
+#[gpui_kit::test]
+fn new_task_settings_are_remembered(cx: &mut TestAppContext) {
+    let mut a = agent_rig(cx, &[("README.md", b"# demo\n")], true);
+    a.wait("the model picker", |p| p.config_options().iter().any(|o| o.id == "model"));
+    a.update(|p, _, cx| p.choose_config("model", "smart".into(), cx));
+    click(a.cx(), "agent-isolation");
+    assert_eq!(a.read(|p, _| p.isolation), ide_agent::Isolation::Worktree);
+    let provider = a.read(|p, _| p.provider.clone());
+
+    let ws = a.rig.ws.clone();
+    let (backend, overlay) = ws.read_with(a.cx(), |w, _| (w.backend().clone(), w.overlay().clone()));
+    let next = a.cx().update(|window, cx| {
+        let panel = cx.new(|cx| AgentPanel::new(backend, overlay, window, cx));
+        panel.update(cx, |p, cx| p.attach(window, cx));
+        panel
+    });
+    let probe = next.clone();
+    until(a.cx(), "the agents", |cx| probe.read_with(cx, |p, _| !p.providers.is_empty()));
+    next.update(a.cx(), |p, cx| p.load_catalog(cx));
+    until(a.cx(), "the settings", |cx| {
+        probe.read_with(cx, |p, _| {
+            p.config_options().iter().any(|o| o.id == "model" && o.current.as_deref() == Some("smart"))
+        })
+    });
+    assert_eq!(
+        next.read_with(a.cx(), |p, _| (p.isolation, p.provider.clone())),
+        (ide_agent::Isolation::Worktree, provider)
+    );
+}
+
+/// The font size actions change the conversation's text while the Agent window has the focus, and the chat font
+/// settings decide what it starts from.
+#[gpui_kit::test]
+fn the_conversation_text_has_its_own_size(cx: &mut TestAppContext) {
+    use ide_gpui::viewopts::{IncreaseFontSize, ResetFontSize};
+    let mut a = agent_rig(cx, &[("README.md", b"# demo\n")], true);
+    a.new_task("echo some words");
+    let height = |a: &mut AgentRig| {
+        rig::refresh(a.cx());
+        a.cx().debug_bounds("agent-entry-1").unwrap().size.height
+    };
+    let normal = height(&mut a);
+    a.type_keys("");
+    for _ in 0..6 {
+        a.cx().dispatch_action(IncreaseFontSize);
+    }
+    a.cx().run_until_parked();
+    assert!(height(&mut a) > normal);
+    a.cx().dispatch_action(ResetFontSize);
+    a.cx().run_until_parked();
+    assert_eq!(height(&mut a), normal);
+
+    let ws = a.rig.ws.clone();
+    let backend = ws.read_with(a.cx(), |w, _| w.backend().clone());
+    for (key, value) in [("agents.chatUseUiFont", "false"), ("agents.chatFontSize", "24")] {
+        use ide_workspace::SettingsScope::Global;
+        ide_host::ops::project::settings_set(&backend.host, &backend.window, Global, key.into(), value.into()).unwrap();
+    }
+    a.update(|p, _, cx| p.load_display(cx));
+    a.wait("the size", |p| p.chat_size() == gpui_kit::px(24.));
+    assert!(height(&mut a) > normal);
+}
+
+/// Go to Turn lists the messages of the conversation and scrolls to the one picked.
+#[gpui_kit::test]
+fn a_turn_is_picked_from_the_outline(cx: &mut TestAppContext) {
+    let mut a = agent_rig(cx, &[("README.md", b"# demo\n")], true);
+    a.new_task("echo first question");
+    for n in 0..12 {
+        a.turn(&format!("echo question {n}"));
+    }
+    rig::refresh(a.cx());
+    assert!(a.cx().debug_bounds("agent-entry-0").is_none(), "the start is scrolled away");
+    click(a.cx(), "agent-view-options");
+    click(a.cx(), "agent-view-menu-6");
+    let ws = a.rig.ws.clone();
+    let chooser = ws.read_with(a.cx(), |w, _| w.chooser().clone());
+    assert!(chooser.read_with(a.cx(), |c, _| c.is_open()));
+    a.cx().simulate_input("first");
+    assert_eq!(
+        chooser.read_with(a.cx(), |c, _| c.selected_label().map(str::to_owned)).as_deref(),
+        Some("echo first question")
+    );
+    a.cx().simulate_keystrokes("enter");
+    rig::refresh(a.cx());
+    assert!(a.cx().debug_bounds("agent-entry-0").is_some());
+}
+
+#[gpui_kit::test]
+fn a_task_a_plugin_starts_waits_with_its_prompt_in_the_message_field(cx: &mut TestAppContext) {
+    let mut a = agent_rig(cx, &[("README.md", b"# demo\n")], false);
+    // The fixture asks for no permission to start tasks: a copy that does.
+    let from = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../ide-plugin/tests/fixtures/misbehave");
+    let plugin = a.rig.dir.path().join("starter");
+    std::fs::create_dir_all(plugin.join("dist")).unwrap();
+    std::fs::copy(from.join("dist/plugin.wasm"), plugin.join("dist/plugin.wasm")).unwrap();
+    let manifest = std::fs::read_to_string(from.join("plugin.toml")).unwrap();
+    let manifest = manifest
+        .replace("required = [\"project.read\"]", "required = [\"project.read\", \"agents\"]")
+        .replace("engines.openidea = \"^1.0\"", "engines.openidea = \"^1.21\"");
+    std::fs::write(plugin.join("plugin.toml"), manifest).unwrap();
+    let ws = a.rig.ws.clone();
+    a.cx().update(|window, cx| ws.update(cx, |w, cx| w.install_plugin(plugin, window, cx)));
+    let overlay = ws.read_with(a.cx(), |w, _| w.overlay().clone());
+    let o = overlay.clone();
+    until(a.cx(), "the consent question", |cx| o.read_with(cx, |o, _| o.title().is_some()));
+    a.cx().update(|window, cx| overlay.update(cx, |o, cx| o.choose("Install", window, cx)));
+    until(a.cx(), "its commands", |cx| cx.read(|cx| !ide_gpui::plugins::commands(cx).is_empty()));
+
+    a.type_text("a note for no task");
+    let provider = a.read(|p, _| p.provider.clone()).unwrap();
+    let run = ide_gpui::plugins::ui::RunCommand {
+        plugin: "misbehave".into(),
+        command: "start-task".into(),
+        arg: Some(format!("{provider} look at the README")),
+        ..Default::default()
+    };
+    a.cx().update(|_, cx| ws.update(cx, |w, cx| w.run_plugin(run, cx)));
+    a.wait("the plugin's task", |p| p.selected_task().is_some_and(|t| t.title == "look at the README"));
+    a.cx().run_until_parked();
+    assert_eq!(a.composer_text(), "look at the README");
+    assert_eq!(a.status(), Some(AgentStatus::Ready));
+    assert!(a.entries().is_empty(), "nothing is sent before the user does");
+    a.update(|p, _, cx| p.select(None, cx));
+    a.cx().run_until_parked();
+    assert_eq!(a.composer_text(), "a note for no task", "what was being typed is kept");
 }

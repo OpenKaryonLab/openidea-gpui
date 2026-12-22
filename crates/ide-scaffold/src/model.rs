@@ -181,6 +181,9 @@ pub(crate) enum Provider {
     Quarkus,
     /// launch.micronaut.io.
     Micronaut,
+    /// The templates `dotnet new` has installed and their options. Nothing is downloaded: the
+    /// project comes from the generator's `dotnet new` step.
+    DotnetNew,
 }
 
 #[derive(Debug, Deserialize)]
@@ -259,12 +262,18 @@ pub(crate) enum ArgDef {
         if_set: Option<String>,
         args: Vec<String>,
     },
+    /// `--flag value` for each field `opt:<template>:<flag>` of the template chosen in the
+    /// field named here (the options a [`Provider::DotnetNew`] adds); empty values are left out.
+    Options {
+        options: String,
+    },
 }
 
 impl ArgDef {
     /// The argument templates that apply for `values`.
     pub fn applied(&self, values: &Values) -> Vec<&str> {
         match self {
+            Self::Options { .. } => Vec::new(),
             Self::Plain(a) => vec![a.as_str()],
             Self::When { when, if_set, args } => {
                 if is_set(if_set.as_deref(), values) && crate::template::matches(when, values) {
@@ -401,7 +410,7 @@ pub struct CreateRequest {
     pub git: bool,
     pub values: Values,
     /// Folders searched before `PATH` for the generator's programs: the `bin` of the Ruby chosen in Settings for
-    /// the Ruby generators.
+    /// the Ruby generators. `scaffold_create` adds that of the Go for the ones that run `go`.
     #[serde(default)]
     pub tool_dirs: Vec<ide_core::IpcPath>,
 }

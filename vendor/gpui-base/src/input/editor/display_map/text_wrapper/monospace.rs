@@ -57,20 +57,12 @@ impl MonospaceWidths {
 
         // A line measured on its own must be as wide as the same count inside the long run.
         let lengths = (1..=16).chain([31, 64, 100, 255, 256, 1000, 1023, TABLE_CHARS]);
-        let counted = lengths.flat_map(|len| {
-            [
-                "0".repeat(len),
-                printable.chars().cycle().take(len).collect::<String>(),
-            ]
-        });
+        let counted =
+            lengths.flat_map(|len| ["0".repeat(len), printable.chars().cycle().take(len).collect::<String>()]);
         let singles = printable.chars().map(String::from);
         // Every printable character next to every other one, so a kerned pair changes a sum.
-        let pairs = printable.chars().map(|first| {
-            printable
-                .chars()
-                .flat_map(|second| [first, second])
-                .collect::<String>()
-        });
+        let pairs =
+            printable.chars().map(|first| printable.chars().flat_map(|second| [first, second]).collect::<String>());
         let ligatures = LIGATURE_SAMPLES.iter().map(|sample| sample.to_string());
         counted
             .chain(singles)
@@ -93,11 +85,7 @@ impl MonospaceWidths {
     ) -> Option<Rc<Self>> {
         let key = (font.clone(), f32::from(font_size).to_bits());
         let cache = cx.default_global::<MonospaceCache>();
-        cache
-            .0
-            .entry(key)
-            .or_insert_with(|| Self::detect(glyph_starts, measure).map(Rc::new))
-            .clone()
+        cache.0.entry(key).or_insert_with(|| Self::detect(glyph_starts, measure).map(Rc::new)).clone()
     }
 
     /// The width of `chars` printable ASCII characters, or `None` past the table, where the

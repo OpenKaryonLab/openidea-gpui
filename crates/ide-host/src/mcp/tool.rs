@@ -15,6 +15,7 @@ pub(crate) fn project_path() -> Value {
 
 pub struct Call {
     pub client: String,
+    pub caller_session: Option<ide_agent::McpCallerSession>,
     pub tool: String,
     pub host: Arc<Host>,
     pub project: Arc<Project>,
@@ -92,6 +93,13 @@ impl Call {
         if self.host.global_settings.effective().mcp_server.run_without_confirmation {
             return self.project.require_trust();
         }
+        self.confirm_always(subject, detail).await
+    }
+    /// Always asks the user in an open trusted project window, even when brave mode
+    /// (`mcpServer.runWithoutConfirmation`) is enabled. Used for persistent schedule mutations
+    /// and unattended-automation actions so prompt injection cannot silently install schedules.
+    pub async fn confirm_always(&self, subject: &str, detail: Option<String>) -> IdeResult<()> {
+        self.project.require_trust()?;
         self.ask(ide_core::event::McpUiRequest::Confirm {
             client: self.client.clone(),
             tool: self.tool.clone(),
@@ -139,11 +147,14 @@ impl Call {
             .map(|v| v.as_i64().ok_or_else(|| IdeError::invalid(format!("{name} must be an integer"))))
             .transpose()
     }
-    pub fn flag(&self, name: &str, default: bool) -> IdeResult<bool> {
+    pub fn opt_bool(&self, name: &str) -> IdeResult<Option<bool>> {
         self.args
             .get(name)
             .map(|v| v.as_bool().ok_or_else(|| IdeError::invalid(format!("{name} must be a boolean"))))
-            .unwrap_or(Ok(default))
+            .transpose()
+    }
+    pub fn flag(&self, name: &str, default: bool) -> IdeResult<bool> {
+        Ok(self.opt_bool(name)?.unwrap_or(default))
     }
     pub fn str_list(&self, name: &str) -> IdeResult<Vec<String>> {
         match self.args.get(name) {
@@ -164,18 +175,21 @@ impl Call {
     }
     pub async fn resolve_readable(&self, path: &str) -> IdeResult<PathBuf> {
         let root = self.root().to_path_buf();
-        let mut roots = self.project.content_roots();
-        roots.extend(self.host.mcp_reports.libraries(&self.host.mcp_windows(self.root())));
-        roots.extend(
-            self.project
-                .settings
-                .effective()
-                .project_structure
-                .libraries
-                .iter()
-                .flat_map(|l| l.sources.iter().chain(&l.classes).chain(&l.javadocs))
-                .map(|p| self.root().join(p)),
-        );
+        let mut roots = Vec::new();
+        if self.project.is_trusted() {
+            roots = self.project.content_roots();
+            roots.extend(self.host.mcp_reports.libraries(&self.host.mcp_windows(self.root())));
+            roots.extend(
+                self.project
+                    .settings
+                    .effective()
+                    .project_structure
+                    .libraries
+                    .iter()
+                    .flat_map(|l| l.sources.iter().chain(&l.classes).chain(&l.javadocs))
+                    .map(|p| self.root().join(p)),
+            );
+        }
         let path = path.to_owned();
         self.host
             .blocking(move || {
@@ -286,6 +300,13 @@ impl Tool {
         }
         self
     }
+    pub fn schema_param(mut self, name: &'static str, required: bool, schema: Value) -> Self {
+        self.metadata.input_schema["properties"][name] = schema;
+        if required {
+            self.metadata.input_schema["required"].as_array_mut().unwrap().push(name.into());
+        }
+        self
+    }
     pub fn output(mut self, schema: Value) -> Self {
         self.metadata.output_schema = Some(schema);
         self
@@ -319,7 +340,7 @@ pub fn resolve_inside(root: &Path, raw: &str) -> IdeResult<PathBuf> {
         PathBuf::from(raw)
     };
     let path = if path.is_absolute() { path } else { root.join(path) };
-    if path.components().any(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case(".git")) {
+    if ide_core::real_path::names_git_dir(&path) {
         return Err(IdeError::invalid("VCS metadata cannot be changed"));
     }
     let path = normalize(&path);
@@ -336,12 +357,7 @@ pub fn resolve_inside(root: &Path, raw: &str) -> IdeResult<PathBuf> {
             "path is outside the project: these tools change files inside it only; ask the user before touching anything outside it",
         ));
     }
-    if real
-        .strip_prefix(&root)
-        .unwrap()
-        .components()
-        .any(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case(".git"))
-    {
+    if ide_core::real_path::reaches_git_dir(&root, &real) {
         return Err(IdeError::invalid("VCS metadata cannot be changed"));
     }
     Ok(real)

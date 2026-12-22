@@ -155,6 +155,7 @@ fn several_rows_are_selected_and_deleted_together(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn arrow_keys_and_speed_search_move_the_selection(cx: &mut TestAppContext) {
     let mut rig = rig(cx);
+    run_command(&mut rig, ide_gpui::tree::cmd::PREVIEW_TAB);
     rig.click("tree-row-1");
     rig.until("the preview", |r| r.ws.read_with(&r.cx, |w, cx| w.editors().read(cx).active().is_some()));
     rig.focus_tree();
@@ -478,23 +479,66 @@ fn the_options_menu_shows_hidden_files_and_opens_with_a_single_click(cx: &mut Te
 }
 
 #[gpui_kit::test]
-fn the_options_are_kept_and_autoscroll_to_source_opens_the_selected_file(cx: &mut TestAppContext) {
+fn the_options_are_kept(cx: &mut TestAppContext) {
     let mut rig = rig(cx);
     rig.click("tree-options-button");
-    rig.click("tree-options-30");
+    rig.click("tree-options-29");
     rig.click("tree-options-button");
     rig.click("tree-options-31");
-    let data = Dirs::under(rig._dir.path()).data;
-    let kept: serde_json::Value = ide_gpui::session::ui_load(&data, "tree").expect("the options file");
-    assert_eq!(kept["autoscroll_to_source"], true);
+    let kept = kept_options(&rig);
+    assert_eq!(kept["single_click_open"], true);
+    assert_eq!(kept["preview_tab"], false);
     assert_eq!(kept["show_root_paths"], false);
     assert!(rig.cx.debug_bounds("tree-root").is_some());
-    let name = rig.visible().iter().position(|n| n == "a.txt").unwrap();
-    rig.click(["tree-row-0", "tree-row-1", "tree-row-2", "tree-row-3", "tree-row-4"][name]);
-    let ws = rig.ws.clone();
-    rig.until("the file shown by one click", |r| {
-        ws.read_with(&r.cx, |w, cx| w.editors().read(cx).active().is_some_and(|v| v.read(cx).path.ends_with("a.txt")))
-    });
+}
+
+fn kept_options(rig: &Rig) -> serde_json::Value {
+    let data = Dirs::under(rig._dir.path()).data;
+    ide_gpui::session::ui_load(&data, "tree").expect("the options file")
+}
+
+fn click_file(rig: &mut Rig, name: &str) {
+    let at = rig.visible().iter().position(|n| n == name).unwrap();
+    rig.click(["tree-row-0", "tree-row-1", "tree-row-2", "tree-row-3", "tree-row-4"][at]);
+}
+
+fn active_is(rig: &Rig, name: &str) -> bool {
+    rig.ws.read_with(&rig.cx, |w, cx| {
+        w.editors().read(cx).active().is_some_and(|v| v.read(cx).path.file_name().is_some_and(|n| n == name))
+    })
+}
+
+fn preview_is(rig: &Rig, name: &str) -> bool {
+    rig.ws.read_with(&rig.cx, |w, cx| w.editors().read(cx).preview_path(cx)).is_some_and(|p| p.ends_with(name))
+}
+
+/// The options file of an earlier version, there before the window opens.
+fn save_options(root: &std::path::Path, options: &serde_json::Value) {
+    let data = Dirs::under(root.parent().unwrap()).data;
+    std::fs::create_dir_all(&data).unwrap();
+    ide_gpui::session::ui_store(&data, "tree", options);
+}
+
+#[gpui_kit::test]
+fn a_saved_autoscroll_to_source_becomes_open_files_with_a_single_click(cx: &mut TestAppContext) {
+    let saved = serde_json::json!({"autoscroll_to_source": true, "single_click_open": false, "preview_tab": false});
+    let mut rig = rig_with(cx, |root| save_options(root, &saved));
+    click_file(&mut rig, "a.txt");
+    rig.until("the file shown by one click", |r| active_is(r, "a.txt"));
+    assert!(!preview_is(&rig, "a.txt"), "a tab of its own");
+    rig.click("tree-options-button");
+    assert!(rig.cx.debug_bounds("tree-options-30").is_none(), "one option is left");
+    rig.click("tree-options-29");
+    let kept = kept_options(&rig);
+    assert_eq!(kept["single_click_open"], false);
+    assert!(kept.get("autoscroll_to_source").is_none(), "switching it off is not undone at the next start");
+}
+
+#[gpui_kit::test]
+fn a_saved_preview_tab_stays_on(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, |root| save_options(root, &serde_json::json!({"preview_tab": true})));
+    click_file(&mut rig, "a.txt");
+    rig.until("the preview", |r| preview_is(r, "a.txt"));
 }
 
 #[gpui_kit::test]
@@ -763,35 +807,34 @@ fn the_external_libraries_node_lists_the_node_packages_of_ts_app(cx: &mut TestAp
 }
 
 #[gpui_kit::test]
-fn a_single_click_opens_a_preview_unless_the_preview_tab_is_off(cx: &mut TestAppContext) {
+fn a_single_click_only_selects_until_the_preview_tab_is_on(cx: &mut TestAppContext) {
     let mut rig = rig(cx);
-    let name = rig.visible().iter().position(|n| n == "a.txt").unwrap();
-    let row = ["tree-row-0", "tree-row-1", "tree-row-2", "tree-row-3", "tree-row-4"][name];
-    let preview = |r: &Rig| r.ws.read_with(&r.cx, |w, cx| w.editors().read(cx).preview_path(cx));
-    rig.click(row);
-    rig.until("the preview", |r| preview(r).is_some_and(|p| p.ends_with("a.txt")));
+    let nothing_open = |r: &Rig| r.ws.read_with(&r.cx, |w, cx| w.editors().read(cx).active().is_none());
+    click_file(&mut rig, "a.txt");
+    rig.cx.simulate_keystrokes("down");
+    rig.cx.run_until_parked();
+    assert_eq!(rig.selection(), ["b.txt"]);
+    assert!(nothing_open(&rig), "the preview tab is off by default");
 
     rig.click("tree-options-button");
     rig.click("tree-options-42");
-    let data = Dirs::under(rig._dir.path()).data;
-    let kept: serde_json::Value = ide_gpui::session::ui_load(&data, "tree").expect("the options file");
-    assert_eq!(kept["preview_tab"], false);
-    let b = rig.visible().iter().position(|n| n == "b.txt").unwrap();
-    rig.click(["tree-row-0", "tree-row-1", "tree-row-2", "tree-row-3", "tree-row-4"][b]);
-    rig.cx.run_until_parked();
-    assert!(preview(&rig).is_some_and(|p| p.ends_with("a.txt")), "no new preview with the option off");
-    assert!(
-        rig.ws.read_with(&rig.cx, |w, cx| w
-            .editors()
-            .read(cx)
-            .active()
-            .is_some_and(|v| v.read(cx).path.ends_with("a.txt")))
-    );
+    assert_eq!(kept_options(&rig)["preview_tab"], true);
+    click_file(&mut rig, "a.txt");
+    rig.until("the preview", |r| preview_is(r, "a.txt"));
+    rig.cx.simulate_keystrokes("down");
+    rig.until("the preview follows the arrows", |r| preview_is(r, "b.txt"));
+
+    // With both options on, one click still opens the preview.
+    rig.click("tree-options-button");
+    rig.click("tree-options-29");
+    click_file(&mut rig, "bee.txt");
+    rig.until("the preview of the other file", |r| preview_is(r, "bee.txt"));
 }
 
 #[gpui_kit::test]
 fn a_file_preview_keeps_typing_in_tree_search_and_arrows_cycle_only_matches(cx: &mut TestAppContext) {
     let mut rig = rig(cx);
+    run_command(&mut rig, ide_gpui::tree::cmd::PREVIEW_TAB);
     rig.click("tree-row-1");
     rig.until("preview loaded", |r| r.ws.read_with(&r.cx, |w, cx| w.active_editor(cx).is_some()));
     rig.cx.update(|window, _| window.refresh());
@@ -1050,4 +1093,107 @@ fn converting_a_python_module_leaves_unsaved_edits_alone(cx: &mut TestAppContext
     rig.cx.run_until_parked();
     assert_eq!(rig.prompt(), None, "unsaved text blocks the conversion, as it does a rename");
     assert!(job.is_file() && !rig.project.join("sub/job").exists());
+}
+
+/// Opens the Mark as submenu of the row by typing and picks its entry `id`; false when it is not offered.
+fn pick_mark(rig: &mut Rig, row: &str, id: usize) -> bool {
+    let name = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+    let at = rig.visible().iter().position(|n| n == row).unwrap();
+    right_click(rig, name(format!("tree-row-{at}")));
+    assert_eq!(rig.selection(), [row]);
+    rig.cx.simulate_keystrokes("m enter");
+    rig.cx.run_until_parked();
+    rig.cx.update(|window, _| window.refresh());
+    rig.cx.run_until_parked();
+    if !(0..60).any(|sub| rig.cx.debug_bounds(name(format!("tree-menu-{sub}-{id}"))).is_some()) {
+        rig.cx.simulate_keystrokes("escape");
+        rig.cx.run_until_parked();
+        return false;
+    }
+    rig.cx.simulate_keystrokes("escape");
+    run_command(rig, id);
+    true
+}
+
+#[gpui_kit::test]
+fn mark_as_excluded_leaves_files_and_folders_out_and_cancel_exclusion_brings_them_back(cx: &mut TestAppContext) {
+    const EXCLUDED: usize = 68;
+    const UNMARK: usize = 69;
+    let mut rig = rig(cx);
+    let globs = |r: &mut Rig| {
+        let project = r.ws.read_with(&r.cx, |w, _| w.backend().host.project(&w.backend().window)).unwrap();
+        project.search_excludes()
+    };
+    let has = |r: &mut Rig, glob: &str| globs(r).iter().any(|g| g == glob);
+    assert!(pick_mark(&mut rig, "a.txt", EXCLUDED));
+    rig.until("the excluded file", |r| has(r, "/a.txt"));
+    assert!(!has(&mut rig, "/b.txt"));
+    // The settings the mark is stored in are a new row at the top.
+    rig.until("the settings folder", |r| r.visible().iter().any(|n| n == ".openidea"));
+    assert!(pick_mark(&mut rig, "sub", EXCLUDED));
+    rig.until("the excluded folder", |r| has(r, "/sub"));
+    // Find in Files from the excluded folder searches it; elsewhere it stays out.
+    rig.focus_tree();
+    let tree = rig.tree();
+    rig.until("the tree has the new roots", |r| {
+        r.cx.update(|window, cx| tree.read(cx).excluded_folder(window, cx).is_some())
+    });
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.find_in_files(false, window, cx)));
+    let popup = rig.ws.read_with(&rig.cx, |w, _| w.find_popup().clone());
+    let asked = popup.read_with(&rig.cx, |p, cx| p.panel().read(cx).directory_input().read(cx).value().to_string());
+    assert_eq!(asked, rig.project.join("sub").display().to_string());
+    rig.cx.update(|window, cx| popup.update(cx, |p, cx| p.close(window, cx)));
+    // The row offers Cancel Exclusion once the tree has read the new roots.
+    rig.until("Cancel Exclusion", |r| pick_mark(r, "sub", UNMARK));
+    rig.until("the folder is back", |r| !has(r, "/sub"));
+    assert!(has(&mut rig, "/a.txt"), "the other mark stays");
+}
+
+#[gpui_kit::test]
+fn sticky_folders_stay_over_the_scrolled_list_and_scroll_back_on_a_click(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, |project| {
+        std::fs::create_dir_all(project.join("big")).unwrap();
+        for i in 0..120 {
+            std::fs::write(project.join(format!("big/f{i:03}.txt")), "").unwrap();
+        }
+    });
+    let big = rig.project.join("big");
+    let tree = rig.tree();
+    rig.cx.update(|window, cx| tree.update(cx, |t, cx| t.open_folder(&big, window, cx)));
+    rig.until("the big folder", |r| r.visible().iter().any(|n| n == "f119.txt"));
+    let scroll = |rig: &mut Rig, lines: f32| {
+        let at = rig.bounds("tree-row-1").center();
+        rig.cx.simulate_event(gpui_kit::ScrollEvent {
+            position: at,
+            delta: gpui_kit::ScrollDelta::Lines(point(0., lines)),
+            ..Default::default()
+        });
+        rig.cx.run_until_parked();
+    };
+    scroll(&mut rig, -40.);
+    rig.cx.update(|window, _| window.refresh());
+    rig.cx.run_until_parked();
+    assert!(rig.cx.debug_bounds("tree-sticky-0").is_none(), "off by default");
+    scroll_top(&mut rig);
+
+    run_command(&mut rig, 70);
+    let store = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    rig.until("the setting", |_| {
+        ide_host::ops::project::settings_get_global(&store.host).appearance.tree_sticky_scroll
+    });
+    scroll(&mut rig, -40.);
+    let pinned = rig.bounds("tree-sticky-0");
+    rig.click("tree-sticky-0");
+    assert_eq!(rig.selection(), ["big"]);
+    assert!(rig.cx.debug_bounds("tree-sticky-0").is_none(), "the folder is back in its own place");
+    assert_eq!(rig.bounds("tree-row-0").top(), pinned.top());
+
+    scroll(&mut rig, -40.);
+    rig.click("tree-sticky-toggle-0");
+    assert!(!rig.visible().iter().any(|n| n == "f119.txt"), "the chevron folds it");
+}
+
+fn scroll_top(rig: &mut Rig) {
+    rig.focus_tree();
+    rig.cx.simulate_keystrokes("home");
 }

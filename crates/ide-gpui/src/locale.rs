@@ -135,6 +135,34 @@ mod tests {
     }
 
     #[test]
+    fn every_main_menu_entry_has_a_russian_text() {
+        /// Names that read the same in Russian.
+        #[rustfmt::skip]
+        const SAME_IN_RUSSIAN: &[&str] = &[
+            ".NET", "Subversion", "OpenIDEA GPUI", "CMake", "Flutter", "Flutter Doctor", "Git", "GitHub Actions", "GitLab", "Logcat",
+            "Pub Get", "Pub Outdated", "Pub Upgrade", "TODO", "Vim",
+        ];
+        fn labels(menu: &Menu, out: &mut Vec<String>) {
+            out.push(menu.name.to_string());
+            for item in &menu.items {
+                match item {
+                    MenuItem::Action { name, .. } => out.push(name.to_string()),
+                    MenuItem::Submenu(menu) => labels(menu, out),
+                    _ => {}
+                }
+            }
+        }
+        set("en");
+        let mut all = Vec::new();
+        crate::menus::menus().iter().for_each(|m| labels(m, &mut all));
+        set("ru");
+        let missing: Vec<_> =
+            all.iter().filter(|t| text(t).as_ref() == t.as_str() && !SAME_IN_RUSSIAN.contains(&t.as_str())).collect();
+        set("en");
+        assert!(missing.is_empty(), "add these to data/ru.json: {missing:?}");
+    }
+
+    #[test]
     fn several_placeholders_are_filled_in_one_pass() {
         set("en");
         assert_eq!(

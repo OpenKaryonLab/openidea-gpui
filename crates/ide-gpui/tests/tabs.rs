@@ -294,7 +294,7 @@ fn the_empty_editor_hints_find_their_shortcuts_with_nothing_focused(cx: &mut Tes
         rig.cx.update(|window, _| ide_gpui::ctxmenu::shortcut(window, action, None))
     };
     let (recent, nav, open_file) =
-        if cfg!(target_os = "macos") { ("⌘E", "⌘↑", "⇧⌘O") } else { ("Ctrl+E", "Alt+Home", "Ctrl+Shift+O") };
+        if cfg!(target_os = "macos") { ("⌘E", "⌘↑", "⇧⌘O") } else { ("Ctrl+E", "Alt+Home", "Ctrl+Shift+N") };
     assert_eq!(label(&mut rig, &ide_gpui::quick::RecentFiles).as_deref(), Some(recent));
     assert_eq!(label(&mut rig, &ide_gpui::quick::NavigationBar).as_deref(), Some(nav));
     assert_eq!(label(&mut rig, &ide_gpui::quick::OpenFile).as_deref(), Some(open_file));
@@ -498,9 +498,25 @@ fn deleted_files_keep_dirty_tabs_and_recreated_ones_keep_theirs(cx: &mut TestApp
     let dir = rig.project.join("d");
     std::fs::remove_file(dir.join("lost.txt")).unwrap();
     fs_removed(&mut rig, &[&dir], &[&dir]);
-    rig.until("the missing file's tab closed", |r| r.tabs() == 4);
+    assert_eq!(rig.tabs(), 4, "the missing file's tab closed on this event, without one for the file itself");
     let names: Vec<String> = (0..4).map(|i| view(&rig, i).read_with(&rig.cx, |v, _| v.name())).collect();
     assert!(names.contains(&"kept.txt".to_owned()) && !names.contains(&"lost.txt".to_owned()), "{names:?}");
+}
+
+/// Another program made an open file read-only, then writable again: the editor follows without a reload.
+#[gpui_kit::test]
+fn an_open_file_follows_the_write_permission_of_the_file(cx: &mut TestAppContext) {
+    let all = names(1);
+    let mut rig = rig(cx, &all);
+    let view = rig.ws.read_with(&rig.cx, |w, cx| w.editors().read(cx).tabs()[0].clone());
+    let doc = view.read_with(&rig.cx, |v, _| v.doc);
+    let events = rig.ws.read_with(&rig.cx, |w, _| w.backend().events.clone());
+    assert!(!view.read_with(&rig.cx, |v, _| v.read_only));
+    for read_only in [true, false] {
+        let event = ide_core::IdeEvent::DocReadOnly { doc, read_only };
+        rig.cx.update(|_, cx| events.update(cx, |_, cx| cx.emit(ide_gpui::backend::BackendEvent::Ide(event))));
+        rig.until("the editor to follow", |r| view.read_with(&r.cx, |v, _| v.read_only == read_only));
+    }
 }
 
 #[gpui_kit::test]

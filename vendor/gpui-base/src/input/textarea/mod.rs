@@ -18,10 +18,7 @@ pub struct Textarea {
 
 impl Textarea {
     pub fn new(state: &Entity<TextareaState>) -> Self {
-        Self {
-            state: state.clone(),
-            presentation: Default::default(),
-        }
+        Self { state: state.clone(), presentation: Default::default() }
     }
     /// The element each atomic token renders as; the input keeps editing and history.
     pub fn token<R: IntoElement>(
@@ -51,9 +48,7 @@ impl Textarea {
 
 impl RenderOnce for Textarea {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        self.state.update(cx, |state, _| {
-            state.set_token_presentation(self.presentation)
-        });
+        self.state.update(cx, |state, _| state.set_token_presentation(self.presentation));
         self.state
     }
 }

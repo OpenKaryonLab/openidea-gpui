@@ -1,0 +1,18 @@
+name: .NET tools
+description: The .NET SDK and the tools the .NET tests run. With CI set those tests fail, not skip, when one is missing.
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+      with:
+        dotnet-version: 10.0.x
+    - shell: bash
+      run: |
+        ext=; [ "$RUNNER_OS" = Windows ] && ext=.exe
+        for tool in dotnet-trace dotnet-counters dotnet-gcdump; do
+          dotnet tool install --tool-path "$RUNNER_TEMP/$tool" --version 10.0.750501 "$tool"
+          var=$(echo "$tool" | tr 'a-z-' 'A-Z_')
+          echo "$var=$RUNNER_TEMP/$tool/$tool$ext" >> "$GITHUB_ENV"
+        done
+        dotnet tool install --tool-path "$RUNNER_TEMP/dotnet-t4" --version 3.0.0 dotnet-t4
+        echo "T4=$RUNNER_TEMP/dotnet-t4/t4$ext" >> "$GITHUB_ENV"

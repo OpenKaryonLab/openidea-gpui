@@ -185,6 +185,8 @@ fn python_goes_to_its_test_and_back_and_create_test_extends_the_test_file(cx: &m
     );
     rig.trust();
     rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
+    wait_indexed(&mut rig, "models.py");
+    wait_indexed(&mut rig, "test_models.py");
     open(&mut rig, "src/tasks/models.py");
 
     rig.cx.simulate_keystrokes("cmd-shift-t");
@@ -239,6 +241,8 @@ fn ruby_goes_between_classes_and_tests_and_create_test_writes_a_minitest_test(cx
     );
     rig.trust();
     rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
+    wait_indexed(&mut rig, "library.rb");
+    wait_indexed(&mut rig, "library_test.rb");
     open(&mut rig, "lib/shelf/library.rb");
     rig.cx.simulate_keystrokes("cmd-shift-t");
     let test = rig.project().join("test/shelf/library_test.rb");
@@ -293,4 +297,25 @@ fn ruby_fixture_opens_its_only_spec_and_goes_back_from_its_minitest_test(cx: &mu
     rig.cx.simulate_keystrokes("cmd-shift-t");
     let library = rig.project().join("lib/shelf/library.rb");
     wait_active(&mut rig, &library);
+}
+
+#[gpui_kit::test]
+fn a_go_to_chooser_shows_the_file_color_of_tests(cx: &mut TestAppContext) {
+    use ide_gpui::quick::Item;
+    let mut rig = common::rig_with(cx, &[("src/a.go", b"package a\n"), ("src/a_test.go", b"package a\n")]);
+    let item = |name: &str| Item {
+        label: name.into(),
+        detail: String::new(),
+        path: rig.project().join(name),
+        pos: Some(ide_core::Pos::new(0, 0)),
+        find: None,
+        run: None,
+        pinned: false,
+    };
+    let items = vec![item("src/a.go"), item("src/a_test.go")];
+    let quick = rig.ws.read_with(&rig.cx, |w, _| w.quick().clone());
+    rig.cx.update(|window, cx| quick.update(cx, |q, cx| q.pick("Choose Implementation".into(), items, window, cx)));
+    rig.cx.run_until_parked();
+    let tints = rig.cx.update(|_, cx| quick.update(cx, |q, cx| q.row_tints(cx)));
+    assert!(tints[0].is_none() && tints[1].is_some(), "{tints:?}");
 }

@@ -40,7 +40,7 @@ pub struct FileMatch {
     /// Path relative to the project root, as displayed.
     pub rel_path: String,
     pub score: u32,
-    /// Matched char indices within `rel_path`.
+    /// Matched UTF-16 indices within `rel_path`.
     pub indices: MatchIndices,
 }
 
@@ -53,8 +53,10 @@ pub struct SymbolMatch {
     pub path: ide_core::IpcPath,
     pub rel_path: String,
     pub range: Range,
+    /// Whether the declaration carries its implementation (not a C/C++ prototype).
+    pub definition: bool,
     pub score: u32,
-    /// Matched char indices within `name`.
+    /// Matched UTF-16 indices within `name`.
     pub indices: MatchIndices,
 }
 
@@ -93,6 +95,18 @@ pub struct ExtensionCount {
     pub files: u32,
 }
 
+/// Outcome of a cooperatively interruptible [`ProjectIndex::files_matching_until`] query.
+#[derive(Debug, PartialEq, Eq)]
+pub enum FilesMatch {
+    /// Matching files (up to `limit`).
+    Found(Vec<PathBuf>),
+    /// The index currently holds no files (`file_count == 0`, either before initial indexing or in
+    /// an empty project); callers may fall back to walking the disk.
+    Empty,
+    /// Cooperative `stopped` predicate tripped before completion.
+    Interrupted,
+}
+
 pub struct ProjectIndex {
     shared: Arc<Shared>,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -113,6 +127,21 @@ impl From<Vec<PathBuf>> for IndexRoots {
     fn from(folders: Vec<PathBuf>) -> Self {
         Self { include_root: true, folders, ..Default::default() }
     }
+}
+
+/// The work that takes the index from `previous`'s scope to `next`'s.
+pub(crate) fn scope_jobs(previous: &filter::PathFilter, next: &filter::PathFilter) -> Vec<Job> {
+    let Some((paths, narrowed)) = previous.reopened(next) else { return vec![Job::Rescan] };
+    let mut jobs = Vec::new();
+    if narrowed {
+        jobs.push(Job::PruneExcluded);
+    }
+    // Only the folders that left the excludes can bring files back: walk those alone, as
+    // removed paths are (walked when there, dropped from the index when gone meanwhile).
+    if !paths.is_empty() {
+        jobs.push(Job::Removed(paths));
+    }
+    jobs
 }
 
 impl ProjectIndex {
@@ -166,14 +195,23 @@ impl ProjectIndex {
 
     /// Changes what is indexed besides the root (content roots) and the exclude
     /// globs, rescanning in the background (unchanged files are not re-read).
+    /// When the walked roots stay and exclusions only tighten, or drop excludes
+    /// naming one path, already-indexed paths are pruned and those paths walked
+    /// in place of re-walking the whole project.
     /// Returns whether anything changed.
     pub fn set_scope(&self, content_roots: impl Into<IndexRoots>, excludes: Vec<String>) -> bool {
         let content_roots = content_roots.into();
-        if self.shared.filter().same_config(&content_roots, &excludes) {
+        let current = self.shared.filter();
+        if current.same_config(&content_roots, &excludes) {
             return false;
         }
-        self.shared.set_filter(filter::PathFilter::new(&self.root, &content_roots, &excludes));
-        self.shared.enqueue(Job::Rescan);
+        let next = std::sync::Arc::new(filter::PathFilter::new(&self.root, &content_roots, &excludes));
+        // Compared with the filter this one actually replaces: another scope change may have
+        // landed since `current` was read, and the jobs must answer for this step.
+        let previous = self.shared.replace_filter(next.clone());
+        for job in scope_jobs(&previous, &next) {
+            self.shared.enqueue(job);
+        }
         true
     }
 
@@ -234,6 +272,7 @@ impl ProjectIndex {
                     kind: s.kind,
                     container: s.container.map(ToString::to_string),
                     range: s.range,
+                    definition: s.definition,
                     bases: s.bases.split('\0').filter(|b| !b.is_empty()).map(str::to_owned).collect(),
                 })
                 .collect(),
@@ -245,17 +284,23 @@ impl ProjectIndex {
     /// graph from it, so it needs no language server's type hierarchy.
     pub fn inheritance(&self) -> Vec<ClassDecl> {
         let data = self.shared.data.read();
-        let mut out = Vec::new();
+        let classes: usize = data
+            .files
+            .iter()
+            .flatten()
+            .map(|e| (e.sym_start..e.sym_start + e.sym_len).filter(|&i| data.syms.kind(i) == SymbolKind::Class).count())
+            .sum();
+        let mut out = Vec::with_capacity(classes);
         for entry in data.files.iter().flatten() {
-            for s in data.symbols_of(entry) {
-                if s.kind != SymbolKind::Class {
+            for i in entry.sym_start..entry.sym_start + entry.sym_len {
+                if data.syms.kind(i) != SymbolKind::Class {
                     continue;
                 }
                 out.push(ClassDecl {
-                    path: entry.path.clone(),
-                    name: s.name.to_owned(),
-                    range: s.range,
-                    bases: s.bases.split('\0').filter(|b| !b.is_empty()).map(str::to_owned).collect(),
+                    path: entry.path.to_path_buf(),
+                    name: data.syms.name(i).to_owned(),
+                    range: data.syms.range(i),
+                    bases: data.syms.bases(i).split('\0').filter(|b| !b.is_empty()).map(str::to_owned).collect(),
                 });
             }
         }
@@ -275,7 +320,7 @@ impl ProjectIndex {
             .filter(|f| !f.ignored)
             .filter(|f| f.path.extension().and_then(|e| e.to_str()).is_some_and(|e| extensions.iter().any(|x| x == e)))
             .take(limit)
-            .map(|f| f.path.clone())
+            .map(|f| f.path.to_path_buf())
             .collect()
     }
 
@@ -284,32 +329,48 @@ impl ProjectIndex {
     pub fn find_files(&self, query: &str, limit: usize) -> Vec<FileMatch> {
         let recent = self.shared.recent.lock().clone();
         let d = self.shared.data.read();
-        matching::find_files(&d, &matching::Recents::new(&recent), query, Some(&self.root), limit)
+        let recents = matching::Recents::new(&recent);
+        matching::with_wildcards(query, Some(&self.root), |q| {
+            matching::find_files(&d, &recents, q, Some(&self.root), limit)
+        })
     }
 
     /// All indexed files with this exact basename, for resolving printed source locations.
     /// Unlike interactive fuzzy search, this must not truncate candidates before package matching.
     pub fn files_named(&self, name: &str) -> Vec<PathBuf> {
         let data = self.shared.data.read();
-        let mut files: Vec<_> = data.files.iter().flatten().filter(|file| file.name() == name).collect();
+        let mut files: Vec<_> =
+            data.slots_named(name).iter().filter_map(|&slot| data.files[slot as usize].as_ref()).collect();
         files.sort_by(|a, b| a.rel.len().cmp(&b.rel.len()).then_with(|| a.rel.cmp(&b.rel)));
-        files.into_iter().map(|file| file.path.clone()).collect()
+        files.into_iter().map(|file| file.path.to_path_buf()).collect()
     }
 
-    /// Find exact basenames across the indexed workspace in a single pass.
+    /// Find exact basenames across the indexed workspace in O(matches) via the basename index.
     pub fn files_with_names(&self, names: &HashSet<&OsStr>) -> Vec<PathBuf> {
         if names.is_empty() {
             return Vec::new();
         }
-        self.shared
-            .data
-            .read()
-            .files
-            .iter()
-            .flatten()
-            .filter(|file| !file.ignored && file.path.file_name().is_some_and(|name| names.contains(name)))
-            .map(|file| file.path.clone())
-            .collect()
+        let data = self.shared.data.read();
+        let mut out = Vec::new();
+        for &name in names {
+            let Some(name_str) = name.to_str() else {
+                return data
+                    .files
+                    .iter()
+                    .flatten()
+                    .filter(|file| !file.ignored && file.path.file_name().is_some_and(|n| names.contains(n)))
+                    .map(|file| file.path.to_path_buf())
+                    .collect();
+            };
+            for &slot in data.slots_named(name_str) {
+                if let Some(file) = data.files[slot as usize].as_ref()
+                    && !file.ignored
+                {
+                    out.push(file.path.to_path_buf());
+                }
+            }
+        }
+        out
     }
 
     /// Exact folder names in the project scope, including empty folders absent from file search.
@@ -322,34 +383,84 @@ impl ProjectIndex {
     /// `dir` satisfies `matches`: a file list without walking the disk. `None` while nothing is
     /// indexed yet (first scan without a cache).
     pub fn files_matching(&self, dir: &Path, matches: impl Fn(&Path) -> bool, limit: usize) -> Option<Vec<PathBuf>> {
-        let d = self.shared.data.read();
-        if d.file_count == 0 {
-            return None;
+        match self.files_matching_until(dir, |_| true, matches, limit, &|| false) {
+            FilesMatch::Found(files) => Some(files),
+            FilesMatch::Empty | FilesMatch::Interrupted => None,
         }
+    }
+
+    /// Like [`Self::files_matching`], scanning contiguous [`HotFiles`] with an optional basename
+    /// pre-filter for UTF-8 names and cooperative interruption (`stopped`), including lock waits.
+    pub fn files_matching_until(
+        &self,
+        dir: &Path,
+        name_matches: impl Fn(&str) -> bool,
+        matches: impl Fn(&Path) -> bool,
+        limit: usize,
+        stopped: &impl Fn() -> bool,
+    ) -> FilesMatch {
+        let d = loop {
+            if stopped() {
+                return FilesMatch::Interrupted;
+            }
+            if let Some(data) = self.shared.data.try_read_for(Duration::from_millis(1)) {
+                break data;
+            }
+        };
+        if d.file_count == 0 {
+            return FilesMatch::Empty;
+        }
+        if limit == 0 {
+            return FilesMatch::Found(Vec::new());
+        }
+
+        let arena = d.hot.text();
         let mut out = Vec::new();
-        for file in d.files.iter().flatten().filter(|f| !f.ignored) {
-            if out.len() >= limit {
-                break;
+        for (slot, row) in d.hot.rows.iter().enumerate() {
+            if slot & 0xfff == 0 && stopped() {
+                return FilesMatch::Interrupted;
+            }
+            if !row.live || row.ignored {
+                continue;
+            }
+            let name = row.name(arena);
+            let name_matched = name_matches(name);
+            // A rejected display name might contain replacement characters for invalid UTF-8.
+            if !name_matched && (row.ascii || !name.contains('\u{fffd}')) {
+                continue;
+            }
+            let Some(file) = &d.files[slot] else { continue };
+            debug_assert_eq!(file.ignored, row.ignored);
+            if !name_matched && file.path.file_name().and_then(OsStr::to_str).is_some() {
+                continue;
             }
             if let Ok(rel) = file.path.strip_prefix(dir)
                 && matches(rel)
             {
-                out.push(file.path.clone());
+                out.push(file.path.to_path_buf());
+                if out.len() >= limit {
+                    break;
+                }
             }
         }
-        Some(out)
+        if stopped() {
+            return FilesMatch::Interrupted;
+        }
+        FilesMatch::Found(out)
     }
 
     /// Fuzzy search for folders that hold indexed files; `rel_path` ends in `/`.
     pub fn find_dirs(&self, query: &str, limit: usize) -> Vec<FileMatch> {
-        matching::find_dirs(&self.shared.data.read(), query, Some(&self.root), limit)
+        let d = self.shared.data.read();
+        matching::with_wildcards(query, Some(&self.root), |q| matching::find_dirs(&d, q, Some(&self.root), limit))
     }
 
     /// Fuzzy symbol search; CamelHump aware (`OCo` → `OrderController`).
     pub fn find_symbols(&self, query: &str, filter: SymbolFilter, limit: usize) -> Vec<SymbolMatch> {
         let recent = self.shared.recent.lock().clone();
         let d = self.shared.data.read();
-        matching::find_symbols(&d, &matching::Recents::new(&recent), query, filter, limit)
+        let recents = matching::Recents::new(&recent);
+        matching::with_wildcards(query, None, |q| matching::find_symbols(&d, &recents, q, filter, limit))
     }
 
     /// Scoped symbol search with cooperative interruption, including lock waits.
@@ -406,7 +517,9 @@ impl ProjectIndex {
 
     /// Symbols named exactly one of `names` whose file is inside `root`, at most `limit` per name.
     pub fn symbols_named_any(&self, names: &[String], root: &Path, limit: usize) -> Vec<SymbolMatch> {
-        matching::symbols_named_any(&self.shared.data.read(), names, root, limit)
+        // The index uses filesystem spelling, while a saved session may use a path alias.
+        let canonical = dunce::canonicalize(root).ok();
+        matching::symbols_named_any(&self.shared.data.read(), names, canonical.as_deref().unwrap_or(root), limit)
     }
 
     /// Incrementally re-indexes changed paths (called from the vfs watcher).
@@ -497,10 +610,11 @@ impl ProjectIndex {
     /// Blocking; call off the UI thread.
     pub fn compact(&self) {
         self.shared.data.write().shrink();
-        if let Some(store) = &self.shared.store
-            && let Err(e) = store.compact()
-        {
-            tracing::debug!("index compact: {e}");
+        if let Some(store) = &self.shared.store {
+            if let Err(e) = store.compact() {
+                tracing::debug!("index compact: {e}");
+            }
+            store.release_db();
         }
     }
 
@@ -540,6 +654,27 @@ impl ProjectIndex {
             }
         };
         (filter.contains(&path) && filter.rel(&path).is_some()).then_some(path)
+    }
+}
+
+/// Files outside the project index, such as the entries of library archives, matched and scored
+/// like the index's own files.
+pub struct FileList {
+    data: data::IndexData,
+}
+
+impl FileList {
+    /// `files` as (path, the path matched and shown); their order breaks ties between equal matches.
+    pub fn new(files: impl IntoIterator<Item = (PathBuf, String)>) -> Self {
+        let mut data = data::IndexData::default();
+        for (path, rel) in files {
+            data.insert(data::FileEntry::new(path, rel, data::FileRecord::default()).0, Vec::new());
+        }
+        Self { data }
+    }
+
+    pub fn find_files(&self, query: &str, limit: usize) -> Vec<FileMatch> {
+        matching::find_files(&self.data, &matching::Recents::new(&[]), query, None, limit)
     }
 }
 
@@ -600,6 +735,7 @@ pub mod bench_support {
                         kind: if k % 3 == 0 { SymbolKind::Class } else { SymbolKind::Method },
                         container: (k % 3 != 0).then(|| format!("{w}{s}")),
                         range: Range::default(),
+                        definition: true,
                         bases: Vec::new(),
                     })
                     .collect();
@@ -607,7 +743,7 @@ pub mod bench_support {
                 let (entry, symbols) = FileEntry::new(PathBuf::from("/bench").join(&rel), rel, record);
                 data.insert(entry, symbols);
             }
-            let recent = data.paths().take(MAX_RECENT).cloned().collect();
+            let recent = data.paths().take(MAX_RECENT).map(Path::to_path_buf).collect();
             Self { data, recent }
         }
 

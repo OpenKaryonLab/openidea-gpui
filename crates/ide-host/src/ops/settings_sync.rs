@@ -73,7 +73,7 @@ fn repository(host: &Host, prompts: bool) -> IdeResult<Option<(SettingsRepo, Vec
     if let Some(problem) = repository_problem(url) {
         return Err(IdeError::invalid(problem));
     }
-    let repo = SettingsRepo::open(&host.data_dir.join("settings-sync"), url, prompts)?;
+    let repo = SettingsRepo::open(&host.data_dir.join("settings-sync"), url, &config.repository_folder, prompts)?;
     Ok(Some((repo, CATEGORIES.into_iter().filter(|c| sync::enabled(&config, c)).collect())))
 }
 
@@ -220,7 +220,11 @@ pub fn destination(config: &ide_core::settings::SettingsSyncSettings) -> String 
         }
         format!("webdav:{}:{}", config.webdav_url.trim(), config.webdav_login.trim())
     } else {
-        config.repository.trim().to_owned()
+        let (repository, folder) = (config.repository.trim(), config.repository_folder.trim());
+        if repository.is_empty() || folder.is_empty() {
+            return repository.to_owned();
+        }
+        format!("{repository}\n{folder}")
     }
 }
 

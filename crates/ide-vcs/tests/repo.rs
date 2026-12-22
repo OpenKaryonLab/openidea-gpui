@@ -666,6 +666,93 @@ fn blame_against_another_revision() {
     assert!(repo.blame(&fx.path("b.txt"), Some(text), Some("no-such-ref"), encoding_rs::UTF_8).is_err());
 }
 
+/// A staged rename (`git mv`) leaves the file's history under the name HEAD has, which status
+/// reports as `renamed_from`: Annotate, the gutter and file history read it from there.
+#[test]
+fn a_staged_rename_keeps_the_history_of_its_committed_name() {
+    let fx = Fixture::new();
+    fx.write("old.txt", "one\ntwo\nthree\n");
+    let first = fx.commit_all("first");
+    fx.write("old.txt", "one\ntwo\nthree\nfour\n");
+    let second = fx.commit_all("second");
+    fx.git(&["mv", "old.txt", "new.txt"]);
+    let edited = "one\nTWO\nthree\nfour\n";
+    fx.write("new.txt", edited);
+    fx.write("added.txt", "one\ntwo\n");
+    fx.git(&["add", "added.txt"]);
+    let repo = fx.repo();
+    let (new, utf8) = (fx.path("new.txt"), encoding_rs::UTF_8);
+    assert_eq!(status_of(&repo.status().unwrap(), "new.txt").renamed_from.as_deref(), Some("old.txt"));
+
+    let blamed: Vec<_> =
+        repo.blame(&new, None, None, utf8).unwrap().into_iter().map(|l| (l.commit, l.origin_path)).collect();
+    let old = Some(ide_core::IpcPath(fx.path("old.txt")));
+    let uncommitted = ("0".repeat(40), None);
+    assert_eq!(
+        blamed,
+        [(first.clone(), old.clone()), uncommitted, (first.clone(), old.clone()), (second.clone(), old)]
+    );
+
+    let hunks = repo.line_hunks(&new, edited, false, utf8).unwrap();
+    let hunks: Vec<_> = hunks.iter().map(|h| (h.kind, h.start, h.lines, h.old_text.as_str())).collect();
+    assert_eq!(hunks, [(HunkKind::Modified, 1, 1, "two\n")]);
+    let staging = repo.staging_line_hunks(&new, Some(&fx.path("old.txt")), edited, 1 << 20, |_, _| utf8.into());
+    assert_eq!(staging.unwrap().map(|s| s.hunks.len()), Some(1), "the staging-area gutter is given the old name");
+
+    let history = |follow| {
+        let query = LogQuery { path: Some(new.clone().into()), follow, limit: 10, ..Default::default() };
+        repo.log(&query).unwrap().into_iter().map(|c| (c.id, c.history_path)).collect::<Vec<_>>()
+    };
+    let old = Some("old.txt".to_owned());
+    assert_eq!(history(true), [(second.clone(), old.clone()), (first.clone(), old)]);
+    assert_eq!(history(false).first().map(|c| &c.0), Some(&second), "Annotate's current revision");
+
+    // A staged addition has no committed name.
+    let added = fx.path("added.txt");
+    let hunks = repo.line_hunks(&added, "one\ntwo\n", false, utf8).unwrap();
+    assert_eq!(hunks.iter().map(|h| (h.kind, h.start, h.lines)).collect::<Vec<_>>(), [(HunkKind::Added, 0, 2)]);
+    assert!(repo.blame(&added, None, None, utf8).unwrap().iter().all(|l| l.author == "Not Committed Yet"));
+}
+
+/// On a case-insensitive worktree the IDE may name a file otherwise than the index does. The
+/// lines' origin then gives Git's spelling, which the file's commits know it by: history may hold
+/// another file under the IDE's spelling.
+#[test]
+fn blame_gives_the_origin_in_gits_spelling_when_the_path_is_spelt_otherwise() {
+    let fx = Fixture::new();
+    fx.write("Name.txt", "one\ntwo\n");
+    let first = fx.commit_all("first");
+    fx.git(&["config", "core.ignorecase", "true"]);
+    let repo = fx.repo();
+    let utf8 = encoding_rs::UTF_8;
+    let blamed: Vec<_> = repo
+        .blame(&fx.path("name.txt"), None, None, utf8)
+        .unwrap()
+        .into_iter()
+        .map(|l| (l.commit, l.origin_path))
+        .collect();
+    let named = Some(ide_core::IpcPath(fx.path("Name.txt")));
+    assert_eq!(blamed, [(first.clone(), named.clone()), (first, named.clone())]);
+    let relative = repo.blame(Path::new("name.txt"), None, None, utf8).unwrap();
+    assert_eq!(relative.into_iter().map(|l| l.origin_path).collect::<Vec<_>>(), [named.clone(), named]);
+    let blamed: Vec<_> =
+        repo.blame(&fx.path("Name.txt"), None, None, utf8).unwrap().into_iter().map(|l| l.origin_path).collect();
+    assert_eq!(blamed, [None, None], "no origin when the path is spelt as Git spells it");
+}
+
+/// A backslash is part of a POSIX file name, not a separator: `a\b.txt` is not `a/b.txt`.
+#[cfg(not(windows))]
+#[test]
+fn blame_reads_a_backslash_in_a_file_name_as_part_of_it() {
+    let fx = Fixture::new();
+    fx.write("a/b.txt", "other\n");
+    fx.write("a\\b.txt", "one\n");
+    fx.commit_all("first");
+    let repo = fx.repo();
+    let blamed = repo.blame(&fx.path("a\\b.txt"), None, None, encoding_rs::UTF_8).unwrap();
+    assert_eq!(blamed.into_iter().map(|l| l.origin_path).collect::<Vec<_>>(), [None]);
+}
+
 #[test]
 fn log_filters_pagination_and_refs() {
     let fx = Fixture::new();
@@ -3005,6 +3092,75 @@ fn reword_keeps_local_changes_and_can_be_undone() {
 }
 
 #[test]
+fn reword_merge_commit_at_head_preserves_parents_and_local_changes() {
+    let fx = Fixture::new();
+    fx.write("base.txt", "base\n");
+    fx.commit_all("base");
+    fx.git(&["checkout", "-q", "-b", "topic"]);
+    fx.write("topic.txt", "topic\n");
+    let topic = fx.commit_all("topic work");
+    fx.git(&["checkout", "-q", "main"]);
+    fx.write("main.txt", "main\n");
+    let main_tip = fx.commit_all("main work");
+    fx.git(&["merge", "-q", "--no-ff", "-m", "Merge branch 'topic'", "topic"]);
+    let merge = fx.git(&["rev-parse", "HEAD"]);
+    let merge_tree = fx.git(&["rev-parse", "HEAD^{tree}"]);
+    fx.write("main.txt", "local\n");
+    fx.write("staged.txt", "s\n");
+    fx.git(&["add", "staged.txt"]);
+
+    let repo = fx.repo();
+    let change = repo.reword(&merge, "Custom merge summary\n\nDetails").unwrap();
+    assert_eq!(change.before, merge);
+    assert_ne!(change.after, merge);
+    assert_eq!(fx.git(&["rev-parse", "HEAD"]), change.after);
+    assert_eq!(fx.git(&["log", "-1", "--format=%B", "HEAD"]), "Custom merge summary\n\nDetails");
+    assert_eq!(fx.git(&["rev-parse", "HEAD^1"]), main_tip);
+    assert_eq!(fx.git(&["rev-parse", "HEAD^2"]), topic);
+    assert_eq!(fx.git(&["rev-parse", "HEAD^{tree}"]), merge_tree);
+    assert_eq!(fx.read("main.txt"), "local\n");
+    assert_eq!(fx.git(&["diff", "--cached", "--name-only"]), "staged.txt");
+
+    repo.restore_head(&change.before, &change.after).unwrap();
+    assert_eq!(fx.git(&["rev-parse", "HEAD"]), merge);
+    assert_eq!(fx.git(&["log", "-1", "--format=%s", "HEAD"]), "Merge branch 'topic'");
+}
+
+#[test]
+fn reword_merge_commit_with_descendants_and_later_merge_preserves_dag() {
+    let fx = Fixture::new();
+    fx.write("base.txt", "base\n");
+    fx.commit_all("base");
+    fx.git(&["checkout", "-q", "-b", "topic"]);
+    fx.write("topic.txt", "topic\n");
+    let topic = fx.commit_all("topic work");
+    fx.git(&["checkout", "-q", "main"]);
+    fx.git(&["checkout", "-q", "-b", "other"]);
+    fx.write("other.txt", "other\n");
+    let other = fx.commit_all("other work");
+    fx.git(&["checkout", "-q", "main"]);
+    fx.write("main.txt", "main\n");
+    let main_tip = fx.commit_all("main work");
+    fx.git(&["merge", "-q", "--no-ff", "-m", "Merge branch 'topic'", "topic"]);
+    let first_merge = fx.git(&["rev-parse", "HEAD"]);
+    fx.write("after.txt", "after\n");
+    fx.commit_all("after merge");
+    fx.git(&["merge", "-q", "--no-ff", "-m", "Merge branch 'other'", "other"]);
+    let final_tree = fx.git(&["rev-parse", "HEAD^{tree}"]);
+
+    let repo = fx.repo();
+    let change = repo.reword(&first_merge, "Reworded topic merge").unwrap();
+    assert_eq!(fx.git(&["rev-parse", "HEAD"]), change.after);
+    assert_eq!(fx.git(&["rev-parse", "HEAD^{tree}"]), final_tree);
+    assert_eq!(fx.git(&["log", "-1", "--format=%s", "HEAD"]), "Merge branch 'other'");
+    assert_eq!(fx.git(&["rev-parse", "HEAD^2"]), other, "second merge keeps side branch parent");
+    assert_eq!(fx.git(&["log", "-1", "--format=%s", "HEAD^1"]), "after merge");
+    assert_eq!(fx.git(&["log", "-1", "--format=%s", "HEAD^1^1"]), "Reworded topic merge");
+    assert_eq!(fx.git(&["rev-parse", "HEAD^1^1^1"]), main_tip);
+    assert_eq!(fx.git(&["rev-parse", "HEAD^1^1^2"]), topic);
+}
+
+#[test]
 fn amend_earlier_commit_replays_descendants_and_preserves_the_remaining_index() {
     let fx = Fixture::new();
     fx.write("target.txt", "original\n");
@@ -3436,18 +3592,74 @@ fn a_case_only_directory_rename_keeps_status_and_head_content() {
     assert_eq!(fx.git(&["diff", "--cached", "--name-only"]), "src/financial/table/index.vue");
 }
 
+/// Finder and the other macOS file APIs write names decomposed (NFD), while Git there stores them
+/// precomposed (`core.precomposeUnicode`, which `git init` turns on). The tree and editors name a
+/// file as the disk does, and that name must reach the file's Git state.
+#[test]
+fn decomposed_file_names_keep_status_history_and_rollback() {
+    let fx = Fixture::new();
+    let (committed, edited) = ("one\ntwo\nthree\n", "one\nTWO\nthree\n");
+    let names = [
+        "cafe\u{301}.txt",
+        "\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}.md",
+        "\u{304b}\u{3099}\u{3063}\u{3053}\u{3046}.md",
+        "Re\u{301}sume\u{301}/notes.txt",
+    ];
+    for name in names {
+        fx.write(name, committed);
+    }
+    let commit = fx.commit_all("base");
+    for name in names {
+        fx.write(name, edited);
+    }
+    fx.write("ne\u{301}w.txt", "new\n");
+    let repo = fx.repo();
+    let utf8 = encoding_rs::UTF_8;
+
+    let status = repo.status().unwrap();
+    for name in names {
+        let path = fx.path(name);
+        let entry = status.iter().find(|f| f.path.0 == path);
+        assert_eq!(entry.and_then(|f| f.unstaged), Some(ChangeKind::Modified), "{name}: {status:#?}");
+        let hunks = repo.line_hunks(&path, edited, false, utf8).unwrap();
+        let hunks: Vec<_> = hunks.iter().map(|h| (h.kind, h.start, h.lines)).collect();
+        assert_eq!(hunks, [(HunkKind::Modified, 1, 1)], "{name}");
+        assert_eq!(repo.file_at(&path, None, utf8).unwrap().as_deref(), Some(committed), "{name}");
+        assert!(repo.diff_entry_at(&path, "HEAD").unwrap().is_some(), "{name}");
+        let blamed: Vec<_> = repo.blame(&path, None, None, utf8).unwrap().into_iter().map(|l| l.commit).collect();
+        assert_eq!(blamed, [commit.clone(), "0".repeat(40), commit.clone()], "{name}");
+    }
+    let untracked = fx.path("ne\u{301}w.txt");
+    assert!(status.iter().any(|f| f.path.0 == untracked && f.unstaged == Some(ChangeKind::Untracked)), "{status:#?}");
+
+    // Not taken for an untracked file and deleted: Rollback restores the committed text.
+    repo.discard(&[fx.path(names[0])]).unwrap();
+    assert_eq!(fx.read(names[0]), committed);
+}
+
 #[test]
 fn status_paths_reads_only_the_named_paths() {
     // The dirty-scope refresh: a watcher batch names a few paths, and git's pathspec
     // filtering keeps the answer proportional to the batch instead of the whole tree.
     let fx = Fixture::new();
+    fx.git(&["config", "core.checkStat", "minimal"]);
+    fx.git(&["config", "core.trustctime", "false"]);
+    let same_tick = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    let set_mtime =
+        |path| std::fs::File::options().write(true).open(fx.path(path)).unwrap().set_modified(same_tick).unwrap();
     fx.write("a.txt", "a\n");
     fx.write("b.txt", "a\n");
     fx.write("dir/c.txt", "a\n");
+    for path in ["a.txt", "b.txt", "dir/c.txt"] {
+        set_mtime(path);
+    }
     fx.commit_all("base");
-    fx.write("a.txt", "b\n");
-    fx.write("b.txt", "b\n");
-    fx.write("dir/c.txt", "b\n");
+    // Same-size edits on the index's clock tick still need content checks on later batches.
+    for path in ["a.txt", "b.txt", "dir/c.txt"] {
+        fx.write(path, "b\n");
+        set_mtime(path);
+    }
+    set_mtime(".git/index");
     fx.write("new.txt", "n\n");
     let repo = fx.repo();
     repo.set_ignored_names(ide_core::settings::Settings::default().ignored_names());
@@ -3465,6 +3677,7 @@ fn status_paths_reads_only_the_named_paths() {
     // needs `/` whatever the platform's separator is.
     let nested = repo.status_paths(&[fx.path("dir").join("c.txt")]).unwrap();
     assert_eq!(nested.iter().map(|s| s.rel_path.as_str()).collect::<Vec<_>>(), ["dir/c.txt"]);
+    assert_eq!(std::fs::metadata(fx.path(".git/index")).unwrap().modified().unwrap(), same_tick);
 
     // The repository root itself names everything, not a path called "".
     assert_eq!(repo.status_paths(&[fx.path("")]).unwrap().len(), 4);

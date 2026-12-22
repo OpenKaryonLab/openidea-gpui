@@ -181,7 +181,12 @@ def search_issues(state, me, endpoint):
     state.setdefault("searches", []).append(params.get("q", ""))
     save(state)
     wanted = qualifiers.get("state")
+    person = {"@me": me}
+    author = person.get(qualifiers.get("author"), qualifiers.get("author"))
+    assignee = person.get(qualifiers.get("assignee"), qualifiers.get("assignee"))
     found = [i for i in state.get("issues", {}).get(full, []) if "pull_request" not in i
+             and (author is None or i.get("user", {}).get("login") == author)
+             and (assignee is None or assignee in [a["login"] for a in i.get("assignees", [])])
              and (wanted is None or i.get("state", "open") == wanted)
              and all(t in (i.get("title", "") + " " + i.get("body", "")).lower() for t in terms)]
     page = int(params.get("page", 1))

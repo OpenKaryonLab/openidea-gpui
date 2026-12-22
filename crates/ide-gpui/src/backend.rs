@@ -188,8 +188,7 @@ impl Core {
 fn start_askpass(tx: UnboundedSender<Tagged>) -> Option<ide_ssh::askpass::AskpassServer> {
     let exe = std::env::current_exe().ok()?;
     let on_prompt = Arc::new(move |p: ide_ssh::askpass::AskpassPrompt| {
-        let remember = ide_ssh::askpass::remembers(&p.prompt);
-        let event = IdeEvent::Askpass { id: p.id, prompt: p.prompt, kind: p.kind, remember };
+        let event = IdeEvent::Askpass { id: p.id, prompt: p.prompt, kind: p.kind, remember: p.remember };
         tx.unbounded_send((EVERY_WINDOW.into(), BackendEvent::Ide(event))).ok();
     });
     match ide_ssh::askpass::AskpassServer::start(exe, on_prompt) {
@@ -292,12 +291,9 @@ async fn watch_settings(core: Arc<Core>, host: Arc<Host>, label: Arc<str>, tx: U
         if after == last {
             continue;
         }
-        let servers = servers_follow(&last, &after);
-        last = after;
+        let before = std::mem::replace(&mut last, after);
+        ide_host::ops::project::apply_file_edit(&core.host, &label, &before, &last);
         if let Some(p) = project {
-            if servers {
-                p.lsp.reconfigure_soon();
-            }
             let documents = p.clone();
             tokio::task::spawn_blocking(move || documents.documents.reload_properties());
         }
@@ -310,17 +306,6 @@ async fn watch_settings(core: Arc<Core>, host: Arc<Host>, label: Arc<str>, tx: U
         ))
         .ok();
     }
-}
-
-/// Whether a hand edit changed what the language servers are sent as settings: JSON Schema mappings,
-/// Compose file overrides, per-server settings and gopls' Go settings (`ide_host::ops::project::settings_set`
-/// does the same).
-pub fn servers_follow(before: &ide_core::settings::Settings, after: &ide_core::settings::Settings) -> bool {
-    before.json_schemas != after.json_schemas
-        || before.files.schema_overrides != after.files.schema_overrides
-        || before.files.compose_file_overrides != after.files.compose_file_overrides
-        || before.language_servers != after.language_servers
-        || before.languages.go != after.languages.go
 }
 
 /// A settings file that is missing is fine (defaults); an empty or unparsable one is not.
@@ -350,6 +335,7 @@ impl Backend {
         for dir in [&dirs.config, &dirs.data] {
             std::fs::create_dir_all(dir)?;
         }
+        ide_host::set_language_server_log_dir(dirs.data.join("logs").join("lsp"));
         ide_sdk::java::add_jdk_root(&ide_tools::jdk::jdks_dir(&dirs.data));
         let languages = Arc::new(ide_language::LanguageRegistry::load(Some(&dirs.config.join("languages")))?);
         let (tx, mut rx) = unbounded::<Tagged>();
@@ -371,7 +357,8 @@ impl Backend {
                 runtime: runtime.handle().clone(),
                 project_environment: false,
             })
-            .with_home_dir(dirs.home.clone()),
+            .with_home_dir(dirs.home.clone())
+            .with_subversion(true),
         );
         // Agent automations and session schedules fire while the app runs. The app has no headless
         // `--scheduler` worker, so the login-service file stays in its data folder instead of the OS's.
@@ -387,6 +374,10 @@ impl Backend {
         // Saved git HTTPS credentials: askpass answers them without asking.
         ide_ssh::git_creds::init(dirs.data.join("git-credentials.json"));
         let askpass = start_askpass(tx.clone());
+        if let Some(server) = &askpass {
+            // An encrypted SSH key's passphrase is asked for in the same dialog as `ssh`'s.
+            host.ssh.set_auth_prompt(server.prompter());
+        }
         let core = Arc::new(Core {
             host,
             plugins,
@@ -397,7 +388,7 @@ impl Backend {
         });
         let routes: Rc<RefCell<HashMap<Arc<str>, WeakEntity<Events>>>> = Rc::default();
         let router = routes.clone();
-        cx.spawn(async move |cx| {
+        let mut routing = Some(cx.spawn(async move |cx| {
             while let Some(first) = rx.next().await {
                 let mut batch = vec![first];
                 while let Ok(next) = rx.try_recv() {
@@ -422,10 +413,11 @@ impl Backend {
                     }
                 }
             }
-        })
-        .detach();
+        }));
         let on_quit = core.clone();
         cx.on_app_quit(move |_| {
+            // The host's threads still send while they stop; the app those events were for may be gone by then.
+            routing.take();
             let core = on_quit.clone();
             async move {
                 if !core.quitting() {
@@ -552,7 +544,11 @@ impl Backend {
             labels.insert(label.clone());
         }
         core.runtime.spawn(watch_settings(core.clone(), host.clone(), label.clone(), tx.clone()));
-        Backend { host, recent, dirs, window: label, events, core, store, tx }
+        let backend = Backend { host, recent, dirs, window: label, events, core, store, tx };
+        if !backend.is_remote() {
+            backend.apply_recent_limit();
+        }
+        backend
     }
 
     /// The plugin host every window shares; `None` when it could not start.
@@ -568,16 +564,31 @@ impl Backend {
         cx.global::<Shared>().core.clone()
     }
 
+    pub fn recent_projects(cx: &App) -> Arc<RecentProjects> {
+        cx.global::<Shared>().recent.clone()
+    }
+
+    /// Applies Settings › System Settings › Keep recent projects to the list every window shares.
+    pub fn apply_recent_limit(&self) {
+        let limit = ide_host::ops::project::settings_get_global(&self.host).general.recent_projects_limit as usize;
+        let max = if limit == 0 { ide_workspace::recent::MAX_RECENT_PROJECTS } else { limit };
+        if self.recent.max() != max
+            && let Err(e) = self.recent.set_max(max)
+        {
+            tracing::warn!("recent projects: {e}");
+        }
+    }
+
     /// The global appearance settings, or `None` before [`Backend::init`].
     pub fn appearance(cx: &App) -> Option<ide_core::settings::AppearanceSettings> {
         let shared = cx.try_global::<Shared>()?;
-        Some(ide_host::ops::project::settings_get_global(&shared.core.host).appearance)
+        Some(shared.core.host.global_settings.effective().appearance)
     }
 
     /// The user settings in effect (defaults, then the app's `settings.toml`).
     pub fn settings(cx: &App) -> Option<ide_core::settings::Settings> {
         let shared = cx.try_global::<Shared>()?;
-        Some(ide_host::ops::project::settings_get_global(&shared.core.host))
+        Some(shared.core.host.global_settings.effective())
     }
 
     /// The effective settings of the window's project, the user settings without one. Unlike

@@ -1,0 +1,42 @@
+id = "test.project-view"
+name = "Project view fixture"
+version = "0.1.0"
+engines.openidea = "^1.21"
+wasm = "dist/plugin.wasm"
+
+[capabilities]
+required = ["project.read", "vcs.read"]
+
+[[contributes.projectViewPanes]]
+id = "grouped"
+title = "Grouped"
+
+[[contributes.commands]]
+id = "branch"
+title = "Show Branch"
+
+[[contributes.commands]]
+id = "compare"
+title = "Compare Commits"
+
+[[contributes.menus]]
+menu = "git.branch.context"
+command = "branch"
+
+[[contributes.commands]]
+id = "regroup"
+title = "Group Everything"
+
+[[contributes.commands]]
+id = "locate"
+title = "Locate"
+
+[[contributes.commands]]
+id = "where"
+title = "Tell Where"
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "where"
+when = "projectViewId == 'plugin:test.project-view:grouped'"
+projectViewContext = true

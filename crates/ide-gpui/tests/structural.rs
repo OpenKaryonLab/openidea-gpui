@@ -147,6 +147,14 @@ fn duplicate_scan_replaces_cancelled_results_and_navigates_both_fragments(cx: &m
     assert_eq!(panel.read_with(&rig.cx, |p, _| p.hits().len()), 2);
     open(&mut rig, &panel, 0, a);
     open(&mut rig, &panel, 1, b);
+
+    // Show Diff compares the selected copy with the first one.
+    let names = panel.read_with(&rig.cx, |p, _| p.duplicate_pair().map(|(x, y)| (x.label.clone(), y.label.clone())));
+    assert_eq!(names, Some(("a.rs".to_owned(), "b.rs".to_owned())));
+    panel.update(&mut rig.cx, |p, cx| p.show_diff(cx));
+    rig.cx.run_until_parked();
+    let shown = rig.ws.read_with(&rig.cx, |w, cx| w.editors().read(cx).diff_tab().map(|(t, _)| t));
+    assert!(shown.is_some_and(|t| t.read_with(&rig.cx, |t, _| t.path.ends_with("b.rs"))));
 }
 
 fn inspect(rig: &mut Rig) {

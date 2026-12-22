@@ -98,11 +98,14 @@ fn node<'a>(roots: &'a [GradleDependency], path: &[usize]) -> Option<&'a GradleD
     Some(d)
 }
 
-pub fn label(d: &GradleDependency) -> String {
+const SHOW_GROUP_ID_KEY: &str = "dependency-analyzer-show-group-id";
+
+/// The row of `d`; without `group_id` a library is named by its artifact alone.
+pub fn label(d: &GradleDependency, group_id: bool) -> String {
     if d.project {
         return format!("project {}", d.name);
     }
-    let mut out = artifact_key(d);
+    let mut out = if group_id { artifact_key(d) } else { d.name.clone() };
     match (&d.requested, &d.selected) {
         (Some(r), Some(s)) if r != s => out.push_str(&format!(":{r} \u{2192} {s}")),
         (_, Some(v)) | (Some(v), None) => out.push_str(&format!(":{v}")),
@@ -127,16 +130,24 @@ fn matches(
     conflicts_only: bool,
     conflicted: &BTreeMap<String, BTreeSet<String>>,
 ) -> bool {
-    let me = (query.is_empty() || label(d).to_lowercase().contains(query))
+    let me = (query.is_empty() || label(d, true).to_lowercase().contains(query))
         && (!conflicts_only || conflicted.contains_key(&artifact_key(d)));
     me || d.children.iter().any(|c| matches(c, query, conflicts_only, conflicted))
 }
 
 /// The rows on screen. While a filter narrows the tree every matching branch is open; otherwise the open set decides.
-pub fn rows(roots: &[GradleDependency], open: &HashSet<Vec<usize>>, query: &str, conflicts_only: bool) -> Vec<Row> {
+/// A search also finds a group that is not shown.
+pub fn rows(
+    roots: &[GradleDependency],
+    open: &HashSet<Vec<usize>>,
+    query: &str,
+    conflicts_only: bool,
+    group_id: bool,
+) -> Vec<Row> {
     let conflicted = conflicts(roots);
     let query = query.trim().to_lowercase();
     let mut out = Vec::new();
+    #[allow(clippy::too_many_arguments)]
     fn walk(
         out: &mut Vec<Row>,
         list: &[GradleDependency],
@@ -144,6 +155,7 @@ pub fn rows(roots: &[GradleDependency], open: &HashSet<Vec<usize>>, query: &str,
         open: &HashSet<Vec<usize>>,
         query: &str,
         conflicts_only: bool,
+        group_id: bool,
         conflicted: &BTreeMap<String, BTreeSet<String>>,
     ) {
         let narrowing = conflicts_only || !query.is_empty();
@@ -155,17 +167,17 @@ pub fn rows(roots: &[GradleDependency], open: &HashSet<Vec<usize>>, query: &str,
             out.push(Row {
                 path: path.clone(),
                 depth: path.len() - 1,
-                label: label(d),
+                label: label(d, group_id),
                 conflict: conflicted.contains_key(&artifact_key(d)),
                 expandable: !d.children.is_empty(),
             });
             if narrowing || open.contains(path) {
-                walk(out, &d.children, path, open, query, conflicts_only, conflicted);
+                walk(out, &d.children, path, open, query, conflicts_only, group_id, conflicted);
             }
             path.pop();
         }
     }
-    walk(&mut out, roots, &mut Vec::new(), open, &query, conflicts_only, &conflicted);
+    walk(&mut out, roots, &mut Vec::new(), open, &query, conflicts_only, group_id, &conflicted);
     out
 }
 
@@ -248,6 +260,7 @@ pub struct DepAnalyzer {
     open: HashSet<Vec<usize>>,
     selected: Option<Vec<usize>>,
     conflicts_only: bool,
+    show_group_id: bool,
     search: Entity<InputState>,
     menu: Option<Point<Pixels>>,
     _subscriptions: Vec<Subscription>,
@@ -276,6 +289,7 @@ impl DepAnalyzer {
             }
         })
         .detach();
+        let show_group_id = crate::session::ui_load(&backend.dirs.data, SHOW_GROUP_ID_KEY).unwrap_or(true);
         let mut this = Self {
             workspace,
             backend,
@@ -287,6 +301,7 @@ impl DepAnalyzer {
             open: HashSet::new(),
             selected: None,
             conflicts_only: false,
+            show_group_id,
             search,
             menu: None,
             _subscriptions: subscriptions,
@@ -330,6 +345,13 @@ impl DepAnalyzer {
         cx.notify();
     }
 
+    /// Show GroupId, on by default: off, the rows leave out the group. Kept for every analyzer.
+    pub fn set_show_group_id(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.show_group_id = on;
+        crate::session::ui_store(&self.backend.dirs.data, SHOW_GROUP_ID_KEY, &on);
+        cx.notify();
+    }
+
     pub fn set_query(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.search.update(cx, |s, cx| s.set_value(text.to_owned(), window, cx));
         cx.notify();
@@ -337,7 +359,7 @@ impl DepAnalyzer {
 
     pub fn visible_rows(&self, cx: &App) -> Vec<Row> {
         let query = self.search.read(cx).value().to_string();
-        rows(&self.roots, &self.open, &query, self.conflicts_only)
+        rows(&self.roots, &self.open, &query, self.conflicts_only, self.show_group_id)
     }
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
@@ -479,6 +501,10 @@ impl Render for DepAnalyzer {
             .child(
                 button("deps-conflicts", "warning", "Show Conflicts Only", conflicts_only)
                     .on_click(cx.listener(move |this, _, _, cx| this.set_conflicts_only(!conflicts_only, cx))),
+            )
+            .child(
+                button("deps-group-id", "eye", "Show GroupId", self.show_group_id)
+                    .on_click(cx.listener(|this, _, _, cx| this.set_show_group_id(!this.show_group_id, cx))),
             )
             .child(
                 button("deps-reload", "refresh", "Reload", false)
@@ -634,17 +660,26 @@ mod tests {
         let c = conflicts(&tree());
         assert_eq!(c.keys().collect::<Vec<_>>(), ["com.squareup.okio:okio"]);
         assert_eq!(c["com.squareup.okio:okio"].iter().collect::<Vec<_>>(), ["3.2.0", "3.6.0"]);
-        assert_eq!(label(&tree()[1]), "com.squareup.okio:okio:3.2.0 \u{2192} 3.6.0");
+        assert_eq!(label(&tree()[1], true), "com.squareup.okio:okio:3.2.0 \u{2192} 3.6.0");
+    }
+
+    #[test]
+    fn without_the_group_a_row_names_the_artifact_and_a_search_still_finds_the_group() {
+        let labels = |query| -> Vec<String> {
+            rows(&tree(), &HashSet::new(), query, false, false).into_iter().map(|r| r.label).collect()
+        };
+        assert_eq!(labels(""), ["okhttp:4.12.0", "okio:3.2.0 \u{2192} 3.6.0", "slf4j-api:2.0.9"]);
+        assert_eq!(labels("org.slf4j"), ["slf4j-api:2.0.9"]);
     }
 
     #[test]
     fn the_filter_keeps_matching_branches_open() {
-        let all = rows(&tree(), &HashSet::new(), "", false);
+        let all = rows(&tree(), &HashSet::new(), "", false, true);
         assert_eq!(all.len(), 3);
-        let open = rows(&tree(), &HashSet::from([vec![0]]), "", false);
+        let open = rows(&tree(), &HashSet::from([vec![0]]), "", false, true);
         assert_eq!(open.len(), 4);
         let conflicts_only: Vec<String> =
-            rows(&tree(), &HashSet::new(), "", true).into_iter().map(|r| r.label).collect();
+            rows(&tree(), &HashSet::new(), "", true, true).into_iter().map(|r| r.label).collect();
         assert_eq!(
             conflicts_only,
             [
@@ -653,7 +688,8 @@ mod tests {
                 "com.squareup.okio:okio:3.2.0 \u{2192} 3.6.0"
             ]
         );
-        let search: Vec<String> = rows(&tree(), &HashSet::new(), "SLF4J", false).into_iter().map(|r| r.label).collect();
+        let search: Vec<String> =
+            rows(&tree(), &HashSet::new(), "SLF4J", false, true).into_iter().map(|r| r.label).collect();
         assert_eq!(search, ["org.slf4j:slf4j-api:2.0.9"]);
     }
 

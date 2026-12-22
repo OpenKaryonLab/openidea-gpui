@@ -755,7 +755,10 @@ fn a_package_without_node_modules_offers_npm_install_and_install_runs_it(cx: &mu
         let entry = w.overlay().read(cx).log().iter().find(|e| e.text == text).unwrap();
         entry.actions.iter().map(|(label, f)| (*label, f.clone())).collect::<Vec<_>>()
     });
-    assert_eq!(actions.iter().map(|(l, _)| *l).collect::<Vec<_>>(), ["Install", "Ignore"]);
+    assert_eq!(
+        actions.iter().map(|(l, _)| *l).collect::<Vec<_>>(),
+        ["Install", "Ignore", "Don't Show Again", "Don't Show Again for This Project"]
+    );
     let install = actions[0].1.clone();
     rig.cx.update(|window, cx| install(window, cx));
     let modules = rig.project().join("node_modules/local");
@@ -961,7 +964,7 @@ mod js_debug {
             loop {
                 let until = grace.unwrap_or(deadline);
                 match tokio::time::timeout_at(until, self.ends.recv()).await {
-                    Ok(Some((_, DebugEvent::Exited { code }))) => assert_eq!(code, 0, "the program's exit code"),
+                    Ok(Some((_, DebugEvent::Exited { code, .. }))) => assert_eq!(code, 0, "the program's exit code"),
                     Ok(Some((_, DebugEvent::Output { category, output }))) if category == "stdout" => {
                         printed.push_str(&output);
                     }
@@ -1083,6 +1086,26 @@ mod js_debug {
         let mut d = Debug::start(&root, script(&root, "dist/index.js"), &[("src/cart.ts", 21)]).await;
         assert_eq!(d.hit(&root.join("src/cart.ts"), 21, "product.price", false).await, "8999");
         d.stop().await;
+    }
+
+    /// Debug 'index.ts' runs the source itself, its types stripped by Node; no `npm install` is needed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs js-debug-adapter and Node 22.6+"]
+    async fn the_fixtures_index_ts_debugged_directly_stops_in_cart_ts() {
+        let root = fixture("ts-app");
+        let file = root.join("src/index.ts");
+        let dir = targets::script_dir(&file, "src/index.ts").unwrap().to_path_buf();
+        targets::warm_node_version(&dir);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while targets::node_version_of(&dir).is_none() {
+            assert!(tokio::time::Instant::now() < deadline, "node --version did not answer");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let config = script(&root, "src/index.ts");
+        assert_eq!(config.command, "node", "{config:?}");
+        let mut d = Debug::start(&root, config, &[("src/cart.ts", 52)]).await;
+        assert_eq!(d.hit(&root.join("src/cart.ts"), 52, "subtotal", true).await, "14997");
+        d.ends_with_the_program("Total:").await;
     }
 
     /// A process watcher starts a replacement with the same inspector address. Only the first attach is manual.

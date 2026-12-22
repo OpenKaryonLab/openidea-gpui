@@ -125,7 +125,8 @@ async fn database_calls_enforce_grants_trust_ownership_and_uninstall_lifetime() 
 }
 #[tokio::test(flavor = "multi_thread")]
 async fn database_connect_asks_only_the_invoking_window_and_uses_normal_connection_flow() {
-    let f = Harness::new();
+    let budget = Duration::from_secs(2);
+    let f = Harness::with_timeout(budget);
     f.host.set_project_trust(&f.root, true, false).await.unwrap();
     f.run("upsert", Some(&f.source())).unwrap();
     let (plugins, invocation) = (f.plugins.clone(), f.invocation());
@@ -148,7 +149,7 @@ async fn database_connect_asks_only_the_invoking_window_and_uses_normal_connecti
     .unwrap();
     assert_eq!(window, "main");
     assert!(!f.plugins.answer_command("second", &request, ide_host::plugins::CommandAnswer::Value(None)));
-    tokio::time::sleep(Duration::from_millis(350)).await; // Password entry can outlive the 250 ms command budget.
+    tokio::time::sleep(budget + Duration::from_millis(100)).await; // Password entry can outlive the command budget.
     ops::db::db_connect(&f.host, "main", source.to_string()).await.unwrap();
     f.plugins.answer_command("main", &request, ide_host::plugins::CommandAnswer::Value(None));
     run.await.unwrap().unwrap();
@@ -334,6 +335,7 @@ async fn official_api_examples_install_and_render_real_component_contributions()
         assert!(eventually(|| {
             f.plugins
                 .language_gutter_actions(&doc, Some(&f.root))
+                .0
                 .iter()
                 .any(|(owner, action)| owner == "openidea.test-runner" && action.argument.as_deref() == Some("adds"))
         }));
@@ -421,4 +423,282 @@ async fn schema_reads_user_tables_without_rows_or_credentials_and_enforces_grant
     db.disconnect("user-source").await;
     assert!(db.connected_table_details("user-source", None, "main", "users").await.is_err());
     assert!(!db.is_connected("user-source"), "schema reads cannot reconnect a disconnected source");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn schema_discovery_and_query_execution_enforce_grants_trust_and_connection_isolation() {
+    let f = Harness::with_timeout(Duration::from_secs(10));
+    f.host.set_project_trust(&f.root, true, false).await.unwrap();
+    let db = f.host.project("main").unwrap().db.clone();
+    db.save_sources(vec![ide_db::DataSource {
+        id: "user-source".into(),
+        name: "User SQLite".into(),
+        driver: ide_db::DbDriver::Sqlite,
+        file: Some(f.root.join("db.sqlite").into()),
+        ..Default::default()
+    }])
+    .await
+    .unwrap();
+
+    // Disconnected sources are never listed or queried implicitly.
+    let initial_sources: Vec<serde_json::Value> =
+        serde_json::from_str(&f.run("connected-sources", None).unwrap().unwrap()).unwrap();
+    assert!(initial_sources.is_empty());
+    assert!(f.run("list-schemas", Some("user-source")).is_err());
+    assert!(!db.is_connected("user-source"));
+    let q_req = serde_json::json!({
+        "sourceId": "user-source",
+        "sql": "SELECT id, name FROM users ORDER BY id",
+        "maxRows": 1
+    })
+    .to_string();
+    assert!(f.run("execute-query", Some(&q_req)).is_err(), "query execution never connects implicitly");
+    assert!(!db.is_connected("user-source"));
+
+    let cancel = CancellationToken::new();
+    for sql in [
+        "CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT NOT NULL)",
+        "INSERT INTO users(name) VALUES ('alice'), ('bob')",
+    ] {
+        db.execute("user-source", sql, 100, &cancel).await.unwrap();
+    }
+
+    // Window isolation: second window has no connection of its own for discovery or queries.
+    let second_inv = Invocation { client: Some("second".into()), ..f.invocation() };
+    let second_sources: Vec<serde_json::Value> = serde_json::from_str(
+        &f.plugins.run_command(ID, "connected-sources", None, second_inv.clone()).unwrap().unwrap(),
+    )
+    .unwrap();
+    assert!(second_sources.is_empty(), "a disconnected window cannot see another window's connections");
+    assert!(f.plugins.run_command(ID, "list-schemas", Some("user-source"), second_inv.clone()).is_err());
+    assert!(
+        f.plugins
+            .run_command(ID, "list-tables", Some(r#"{"sourceId":"user-source","schema":"main"}"#), second_inv.clone())
+            .is_err()
+    );
+    assert!(f.plugins.run_command(ID, "execute-query", Some(&q_req), second_inv).is_err());
+
+    // Schema discovery returns only non-secret identity + schemas/tables (never credentials or row data).
+    let sources_json = f.run("connected-sources", None).unwrap().unwrap();
+    let sources: Vec<serde_json::Value> = serde_json::from_str(&sources_json).unwrap();
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0]["sourceId"], "user-source");
+    assert_eq!(sources[0]["driver"], "sqlite");
+    assert!(!sources_json.contains("password") && !sources_json.contains("alice"));
+
+    let schemas: Vec<String> =
+        serde_json::from_str(&f.run("list-schemas", Some("user-source")).unwrap().unwrap()).unwrap();
+    assert!(schemas.iter().any(|s| s == "main"));
+
+    let tables: Vec<serde_json::Value> = serde_json::from_str(
+        &f.run("list-tables", Some(r#"{"sourceId":"user-source","schema":"main"}"#)).unwrap().unwrap(),
+    )
+    .unwrap();
+    assert!(tables.iter().any(|t| t["name"] == "users" && t["kind"] == "table"));
+
+    // Query execution respects max_rows & has_more and returns rows.
+    let q_res: serde_json::Value =
+        serde_json::from_str(&f.run("execute-query", Some(&q_req)).unwrap().unwrap()).unwrap();
+    assert_eq!(q_res["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(q_res["rows"][0][1], "alice");
+    assert_eq!(q_res["hasMore"], true);
+
+    // Large cells are capped at 8192 UTF-16 code units.
+    let wide_req = serde_json::json!({
+        "sourceId": "user-source",
+        "sql": "SELECT replace(hex(zeroblob(5000)), '0', 'a')",
+    })
+    .to_string();
+    let wide_res: serde_json::Value =
+        serde_json::from_str(&f.run("execute-query", Some(&wide_req)).unwrap().unwrap()).unwrap();
+    assert_eq!(wide_res["rows"][0][0].as_str().unwrap().encode_utf16().count(), 8192);
+
+    // Invalid inputs (empty SQL, NUL bytes) are rejected cleanly.
+    for bad in [
+        serde_json::json!({ "sourceId": "user-source", "sql": "   " }),
+        serde_json::json!({ "sourceId": "user-source", "sql": "SELECT 1\0" }),
+        serde_json::json!({ "sourceId": "user\0source", "sql": "SELECT 1" }),
+    ] {
+        assert!(f.run("execute-query", Some(&bad.to_string())).is_err(), "{bad}");
+    }
+
+    // DDL/DML affected count works under database.query.
+    let dml_req = serde_json::json!({
+        "sourceId": "user-source",
+        "sql": "UPDATE users SET name = 'charlie' WHERE id = 2",
+    })
+    .to_string();
+    let dml_res: serde_json::Value =
+        serde_json::from_str(&f.run("execute-query", Some(&dml_req)).unwrap().unwrap()).unwrap();
+    assert_eq!(dml_res["affected"], 1);
+
+    // Background calls (client: None) see sources connected in any window of the project.
+    db.disconnect("user-source").await;
+    let second_db = f.host.project("second").unwrap().db.clone();
+    second_db.execute("user-source", "SELECT 1", 1, &cancel).await.unwrap();
+    let bg_sources: Vec<serde_json::Value> = serde_json::from_str(
+        &f.plugins
+            .run_command(ID, "connected-sources", None, Invocation { client: None, ..f.invocation() })
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(bg_sources.len(), 1);
+    assert_eq!(bg_sources[0]["sourceId"], "user-source");
+    second_db.disconnect("user-source").await;
+
+    // Read-only sources allow SELECT but refuse writes even with database.query granted.
+    db.save_sources(vec![ide_db::DataSource {
+        id: "ro-source".into(),
+        name: "Read-only SQLite".into(),
+        driver: ide_db::DbDriver::Sqlite,
+        file: Some(f.root.join("db.sqlite").into()),
+        read_only: true,
+        ..Default::default()
+    }])
+    .await
+    .unwrap();
+    db.execute("ro-source", "SELECT 1", 1, &cancel).await.unwrap();
+    let ro_select = serde_json::json!({ "sourceId": "ro-source", "sql": "SELECT count(*) FROM users" }).to_string();
+    let ro_update =
+        serde_json::json!({ "sourceId": "ro-source", "sql": "UPDATE users SET name = 'blocked'" }).to_string();
+    assert!(f.run("execute-query", Some(&ro_select)).is_ok());
+    assert!(f.run("execute-query", Some(&ro_update)).is_err(), "read-only sources must reject writes");
+
+    // Revoking `database.query` blocks queries while leaving `database.schema` discovery intact.
+    f.plugins.set_capability(ID, "database.query", false).unwrap();
+    let err = f.run("execute-query", Some(&ro_select)).unwrap_err();
+    assert!(err.message.contains("database.query"));
+    assert!(f.run("connected-sources", None).is_ok());
+
+    // Revoking project trust blocks both.
+    f.plugins.set_capability(ID, "database.query", true).unwrap();
+    f.host.set_project_trust(&f.root, false, false).await.unwrap();
+    assert!(f.run("connected-sources", None).is_err());
+    assert!(f.run("execute-query", Some(&ro_select)).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_tool_presentation_allows_non_modal_window_ui_and_blocks_dialogs_prompts_and_background() {
+    let f = Harness::with_timeout(Duration::from_secs(10));
+    f.host.set_project_trust(&f.root, true, false).await.unwrap();
+    let registry = Arc::new(Registry::new(f.host.clone()));
+    let present = |root: &Path, action: &str| {
+        let args = serde_json::json!({ "text": action }).to_string();
+        registry.call(root, "test_data_tools__present", &args, CancellationToken::new())
+    };
+
+    // Non-modal UI presentation APIs succeed in an open project window and target that window.
+    for action in ["reveal-view", "post-message", "open-diff", "open-location", "output-reveal"] {
+        assert_eq!(present(&f.root, action).unwrap(), format!("ok:{action}"), "{action}");
+    }
+    let emitted = f.requests.lock().unwrap().clone();
+    assert!(emitted.iter().any(|(w, e)| w == "main"
+        && matches!(e, PluginEvent::RevealView { plugin_id, view } if plugin_id == ID && view == "panel")));
+    assert!(emitted.iter().any(|(w, e)| w == "main"
+        && matches!(e, PluginEvent::ViewMessage { plugin_id, view, message } if plugin_id == ID && view == "panel" && message == "hello")));
+    assert!(
+        emitted
+            .iter()
+            .any(|(w, e)| w == "main" && matches!(e, PluginEvent::OpenDiff { plugin_id, .. } if plugin_id == ID))
+    );
+    assert!(
+        emitted
+            .iter()
+            .any(|(w, e)| w == "main" && matches!(e, PluginEvent::OpenLocation { plugin_id, .. } if plugin_id == ID))
+    );
+    assert!(emitted.iter().any(|(w, e)| w == "main"
+        && matches!(e, PluginEvent::RevealOutput { plugin_id, channel, .. } if plugin_id == ID && channel == "mcp-out")));
+
+    // `open_content_tab` round-trips through the open project window.
+    let (r, root) = (registry.clone(), f.root.clone());
+    let tab_call = tokio::task::spawn_blocking(move || {
+        r.call(&root, "test_data_tools__present", r#"{"text":"open-content-tab"}"#, CancellationToken::new())
+    });
+    let (window, request_id) = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let found = f.requests.lock().unwrap().iter().find_map(|(w, e)| match e {
+                PluginEvent::WindowRequest { request_id, request: WindowRequest::ContentTab { tab }, .. }
+                    if tab.key == "mcp-tab" =>
+                {
+                    Some((w.clone(), request_id.clone()))
+                }
+                _ => None,
+            });
+            if let Some(v) = found {
+                break v;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(window, "main");
+    f.plugins.answer_command("main", &request_id, ide_host::plugins::CommandAnswer::Value(None));
+    assert_eq!(tab_call.await.unwrap().unwrap(), "ok:open-content-tab");
+
+    // Plugin dialogs, modal prompts, and arbitrary command execution stay blocked from MCP.
+    for blocked in ["reveal-dialog", "confirm", "exec-cmd"] {
+        assert!(present(&f.root, blocked).is_err(), "{blocked} must stay blocked during mcp_call");
+    }
+
+    // On a background project (no open window), all UI presentation APIs are rejected cleanly.
+    let inventory = f.serve_inventory();
+    f.host.trust.decide(&inventory, true, false).unwrap();
+    for action in ["reveal-view", "post-message", "open-diff", "open-location", "output-reveal", "open-content-tab"] {
+        assert!(present(&inventory, action).is_err(), "{action} must fail on a background project");
+    }
+    f.host.close_project(&ide_host::mcp::BackgroundProjects::key(&inventory));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn core_plugin_view_mcp_tools_list_and_reveal_tool_windows_only() {
+    let f = Harness::with_timeout(Duration::from_secs(10));
+    let registry = Arc::new(Registry::new(f.host.clone()));
+    let call = |root: &Path, name: &str, args: serde_json::Value| {
+        let (registry, root, name) = (registry.clone(), root.to_owned(), name.to_owned());
+        async move {
+            tokio::task::spawn_blocking(move || {
+                registry.call(&root, &name, &args.to_string(), CancellationToken::new())
+            })
+            .await
+            .unwrap()
+        }
+    };
+
+    // `list_plugin_views` is read-only and lists declared tool windows (excluding dialogs).
+    let raw = call(&f.root, "list_plugin_views", serde_json::json!({})).await.unwrap();
+    let listed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let views = listed["views"].as_array().unwrap();
+    assert!(views.iter().any(|v| v["pluginId"] == ID && v["viewId"] == "panel" && v["isWeb"] == true));
+    assert!(!views.iter().any(|v| v["viewId"] == "popup"), "dialogs must not be listed as tool windows");
+
+    // `reveal_plugin_view` emits RevealView to the open window, and refuses dialogs or unknown views.
+    f.requests.lock().unwrap().clear();
+    let revealed =
+        call(&f.root, "reveal_plugin_view", serde_json::json!({ "pluginId": ID, "viewId": "panel" })).await.unwrap();
+    assert!(revealed.contains("\"panel\""), "{revealed}");
+    assert!(f.requests.lock().unwrap().iter().any(|(w, e)| w == "main"
+        && matches!(e, PluginEvent::RevealView { plugin_id, view } if plugin_id == ID && view == "panel")));
+    assert!(
+        call(&f.root, "reveal_plugin_view", serde_json::json!({ "pluginId": ID, "viewId": "popup" })).await.is_err()
+    );
+
+    // Disabling the plugin immediately withdraws its views from listing and reveal.
+    f.plugins.set_enabled(ID, false).unwrap();
+    let after_disable: serde_json::Value =
+        serde_json::from_str(&call(&f.root, "list_plugin_views", serde_json::json!({ "pluginId": ID })).await.unwrap())
+            .unwrap();
+    assert!(after_disable["views"].as_array().unwrap().is_empty());
+    assert!(
+        call(&f.root, "reveal_plugin_view", serde_json::json!({ "pluginId": ID, "viewId": "panel" })).await.is_err()
+    );
+    f.plugins.set_enabled(ID, true).unwrap();
+
+    // Background projects without a window cannot reveal views.
+    let inventory = f.serve_inventory();
+    assert!(
+        call(&inventory, "reveal_plugin_view", serde_json::json!({ "pluginId": ID, "viewId": "panel" })).await.is_err()
+    );
+    f.host.close_project(&ide_host::mcp::BackgroundProjects::key(&inventory));
 }

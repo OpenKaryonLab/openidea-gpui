@@ -40,6 +40,9 @@ pub(crate) fn server(name: &str) -> LanguageServerConfig {
         fallback: false,
         replaces: Vec::new(),
         dynamic_documents: false,
+        language_id: None,
+        joins: None,
+        files: Vec::new(),
         features: Vec::new(),
         code_action_kinds: Vec::new(),
         max_java: None,
@@ -396,6 +399,47 @@ fn java_analyzer_gets_the_project_jdk_and_maven_local_repository() {
 }
 
 #[test]
+fn java_analyzer_gets_a_project_encoding_other_than_utf8() {
+    let tmp = tempfile::tempdir().unwrap();
+    let configured = |s: &Settings| {
+        let mut cfg = server("java-analyzer");
+        configure_server(&mut cfg, tmp.path(), tmp.path(), s);
+        server_protocol_overrides(&mut cfg, s);
+        cfg
+    };
+    let mut s = Settings::default();
+    for utf8 in ["utf-8", "UTF-8", "utf8", ""] {
+        s.editor.encodings.project = utf8.into();
+        assert_eq!(configured(&s).initialization_options, None, "{utf8:?}");
+    }
+    // Only the project encoding counts: the other two are for files outside it and `.properties`.
+    s.editor.encodings.global = "gbk".into();
+    s.editor.encodings.properties = "gbk".into();
+    assert_eq!(configured(&s).initialization_options, None);
+    for (project, sent) in [
+        (" GBK ", "gbk"),
+        ("gb18030", "gb18030"),
+        ("shift_jis", "shift_jis"),
+        ("big5", "big5"),
+        ("windows-1252", "windows-1252"),
+    ] {
+        s.editor.encodings.project = project.into();
+        let options = serde_json::to_value(configured(&s).initialization_options).unwrap();
+        assert_eq!(options, serde_json::json!({ "encoding": sent }));
+    }
+    // An `encoding` in the server's own settings wins.
+    s.language_servers.insert(
+        "java-analyzer".into(),
+        ide_core::settings::LanguageServerSettings {
+            initialization_options: Some(serde_json::json!({ "encoding": "EUC-KR" })),
+            ..Default::default()
+        },
+    );
+    let options = serde_json::to_value(configured(&s).initialization_options).unwrap();
+    assert_eq!(options, serde_json::json!({ "encoding": "EUC-KR" }));
+}
+
+#[test]
 fn jdtls_m2e_gets_effective_settings_with_local_repository() {
     fn user_settings(cfg: &LanguageServerConfig) -> Option<std::path::PathBuf> {
         let opts = serde_json::to_value(cfg.initialization_options.clone()?).ok()?;
@@ -469,6 +513,83 @@ fn jdtls_m2e_gets_effective_settings_with_local_repository() {
     let mut cfg = server("jdtls");
     configure_server(&mut cfg, tmp.path(), tmp.path(), &Settings::default());
     assert_eq!(user_settings(&cfg), None);
+}
+
+#[test]
+fn maven_config_settings_name_the_local_repository_and_jdtls_user_settings() {
+    fn user_settings(cfg: &LanguageServerConfig) -> Option<std::path::PathBuf> {
+        let opts = serde_json::to_value(cfg.initialization_options.clone()?).ok()?;
+        opts.pointer("/settings/java/configuration/maven/userSettings")?.as_str().map(std::path::PathBuf::from)
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let module = root.join("app");
+    std::fs::create_dir_all(root.join(".mvn")).unwrap();
+    std::fs::create_dir_all(&module).unwrap();
+    let shared = root.join(".mvn/settings.xml");
+    let repo = root.join("shared-repo");
+    std::fs::write(
+        &shared,
+        format!(
+            "<settings><localRepository>{}</localRepository><mirrors><mirror><id>corp</id></mirror></mirrors></settings>",
+            repo.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    let with_config = |text: &str| std::fs::write(root.join(".mvn/maven.config"), text).unwrap();
+    let s = Settings::default();
+
+    // Nothing in Settings › Maven: the build's `-s` settings decide, as for `mvn`.
+    with_config("-B\n--settings=.mvn/settings.xml\n");
+    assert_eq!(crate::apply::maven_local_repository(root, &s), Some(repo.clone()));
+    // A module folder opened on its own reads the `.mvn` of its build.
+    assert_eq!(crate::apply::maven_local_repository(&module, &s), Some(repo.clone()));
+    let mut cfg = server("jdtls");
+    configure_server(&mut cfg, root, root, &s);
+    assert_eq!(user_settings(&cfg), Some(shared.clone()));
+    assert_eq!(cfg.args, [format!("--jvm-arg=-Dmaven.repo.local={}", repo.to_string_lossy())]);
+    let mut cfg = server("java-analyzer");
+    configure_server(&mut cfg, root, root, &s);
+    server_protocol_overrides(&mut cfg, &s);
+    let options = serde_json::to_value(cfg.initialization_options).unwrap();
+    assert_eq!(options["maven"]["localRepository"], repo.to_string_lossy().as_ref());
+
+    // A configured local repository wins; m2e's derived copy keeps the build's mirrors.
+    let mut own_repo = Settings::default();
+    let other = root.join("other-repo");
+    own_repo.languages.java.maven.local_repository = other.to_string_lossy().into_owned();
+    assert_eq!(crate::apply::maven_local_repository(root, &own_repo), Some(other.clone()));
+    let file = crate::apply::maven_user_settings_for_m2e_in(root, &own_repo, &root.join("home")).unwrap();
+    let text = std::fs::read_to_string(file).unwrap();
+    assert!(text.contains("<mirror><id>corp</id></mirror>"), "{text}");
+    assert!(text.contains(&format!("<localRepository>{}</localRepository>", other.to_string_lossy())), "{text}");
+
+    // Configured user settings win over the build's. Without their own `<localRepository>`, Maven
+    // reads no other user settings: `~/.m2/repository`, not `~/.m2/settings.xml`'s.
+    let default_repo = crate::home_dir().unwrap().join(".m2").join("repository");
+    let mine = root.join("mine.xml");
+    std::fs::write(&mine, "<settings/>").unwrap();
+    let mut own_settings = Settings::default();
+    own_settings.languages.java.maven.user_settings = mine.to_string_lossy().into_owned();
+    assert_eq!(crate::apply::maven_local_repository(root, &own_settings), Some(default_repo.clone()));
+    let mut cfg = server("jdtls");
+    configure_server(&mut cfg, root, root, &own_settings);
+    assert_eq!(user_settings(&cfg), Some(mine));
+
+    // The same for the build's `-s` settings.
+    std::fs::write(root.join(".mvn/mirrors.xml"), "<settings><mirrors/></settings>").unwrap();
+    with_config("-s .mvn/mirrors.xml\n");
+    assert_eq!(crate::apply::maven_local_repository(root, &s), Some(default_repo));
+
+    // A missing file and global settings leave Maven's default.
+    for config in ["-s missing.xml\n", "-gs .mvn/settings.xml\n--global-settings=.mvn/settings.xml\n"] {
+        with_config(config);
+        assert_eq!(crate::apply::maven_local_repository(root, &s), None, "{config}");
+        let mut cfg = server("jdtls");
+        configure_server(&mut cfg, root, root, &s);
+        assert_eq!(user_settings(&cfg), None, "{config}");
+        assert!(cfg.args.is_empty(), "{config}");
+    }
 }
 
 #[test]
@@ -591,6 +712,8 @@ fn typescript_workspace_version() {
     std::fs::create_dir_all(&lib).unwrap();
     std::fs::write(lib.join("tsserver.js"), "").unwrap();
     let mut s = Settings::default();
+    assert_eq!(tsdk(tmp.path(), &s), Some(lib.clone()));
+    s.languages.typescript.version = "bundled".into();
     assert_eq!(tsdk(tmp.path(), &s), None);
     s.languages.typescript.version = "workspace".into();
     assert_eq!(tsdk(tmp.path(), &s), Some(lib.clone()));
@@ -650,6 +773,31 @@ fn run_configs_use_selected_interpreter_and_package_manager() {
     assert_eq!(configs[8].args, ["-m", "unittest", "tests"]);
     assert_eq!(configs[9].command, python);
     assert_eq!(configs[9].args, ["-m", "celery", "-A", "proj", "worker"]);
+}
+
+#[test]
+fn package_manager_override_updates_detected_npm_config_names() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut s = Settings::default();
+    s.languages.node.package_manager = "npm".into();
+
+    let mut install = run("npm", "bun", &["install"]);
+    install.name = "bun install".into();
+    let mut dev = run("npm", "bun", &["run", "dev"]);
+    dev.name = "bun run dev".into();
+    let mut workspace = run("npm", "bun", &["run", "build"]);
+    workspace.name = "packages/web: bun run build".into();
+    let mut user = run("npm", "bun", &["run", "custom"]);
+    user.name = "bun run custom".into();
+    user.detected = false;
+
+    let mut configs = vec![install, dev, workspace, user];
+    apply_to_run_configs(&mut configs, tmp.path(), &s);
+
+    assert_eq!((configs[0].command.as_str(), configs[0].name.as_str()), ("npm", "npm install"));
+    assert_eq!((configs[1].command.as_str(), configs[1].name.as_str()), ("npm", "npm run dev"));
+    assert_eq!((configs[2].command.as_str(), configs[2].name.as_str()), ("npm", "packages/web: npm run build"));
+    assert_eq!((configs[3].command.as_str(), configs[3].name.as_str()), ("bun", "bun run custom"));
 }
 
 #[test]
@@ -2131,6 +2279,46 @@ fn relative_requirements_resolve_against_the_project() {
 }
 
 #[test]
+fn uv_packages_use_the_selected_venv_even_when_uv_is_off_path() {
+    use crate::python::{installer_with, pip_command};
+    let tmp = tempfile::tempdir().unwrap();
+    let python = fake_venv(tmp.path(), "my env");
+    std::fs::write(tmp.path().join("my env/pyvenv.cfg"), "uv = 0.9.0\r\nversion_info = 3.13\r\n").unwrap();
+    let bin = tmp.path().join("uv tools");
+    std::fs::create_dir(&bin).unwrap();
+    let uv = bin.join(exe("uv"));
+    std::fs::write(&uv, "").unwrap();
+    #[cfg(unix)]
+    working_python(&uv);
+
+    let installer = installer_with(&python, None, [bin]).unwrap();
+    for sub in ["list", "install", "uninstall"] {
+        let (program, args) = pip_command(&python, &installer, &[sub]);
+        assert_eq!(program, uv);
+        assert_eq!(args, ["pip", sub, "--python", python.to_str().unwrap()]);
+    }
+    assert!(installer_with(&python, None, []).is_err());
+}
+
+#[test]
+#[cfg(unix)]
+fn uv_created_venvs_use_uv_and_others_keep_pip() {
+    use crate::python::{Installer, installer_with};
+    let tmp = tempfile::tempdir().unwrap();
+    let python = fake_venv(tmp.path(), ".venv");
+    working_python(&python);
+    std::fs::write(&python, "#!/bin/sh\necho pip\n").unwrap();
+    let uv = tmp.path().join("uv");
+    // uv on PATH does not replace the pip of a venv uv did not create.
+    assert!(matches!(installer_with(&python, Some(uv.clone()), []), Ok(Installer::Pip)));
+    assert!(matches!(installer_with(&python, None, []), Ok(Installer::Pip)));
+    std::fs::write(tmp.path().join(".venv/pyvenv.cfg"), "uv = 0.9.0\n").unwrap();
+    working_python(&uv);
+    assert!(matches!(installer_with(&python, None, [tmp.path().to_owned()]), Ok(Installer::Uv(_))));
+    assert!(matches!(installer_with(&python, Some(uv.clone()), []), Ok(Installer::Uv(_))));
+}
+
+#[test]
 fn editable_installs_put_e_right_before_the_path() {
     use crate::python::{Installer, install_args, pip_command};
     let python = Path::new("/env/bin/python");
@@ -2315,6 +2503,59 @@ fn typescript_7_runs_its_own_language_server() {
     let mut cfg = server("vtsls");
     configure_server(&mut cfg, tmp.path(), tmp.path(), &s);
     assert_eq!(cfg.command, "vtsls");
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn typescript_7_runs_its_own_language_server_from_a_linked_install() {
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace = tmp.path().join("workspace");
+    let workspace_modules = workspace.join("node_modules");
+    let store_modules = tmp.path().join("store/node_modules");
+    let package = store_modules.join("typescript");
+    std::fs::create_dir_all(&workspace_modules).unwrap();
+    std::fs::create_dir_all(package.join("lib")).unwrap();
+    std::fs::write(package.join("package.json"), r#"{"name":"typescript","version":"7.0.2"}"#).unwrap();
+    let link = workspace_modules.join("typescript");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&package, &link).unwrap();
+    #[cfg(windows)]
+    {
+        // pnpm uses a junction on Windows, which does not require symlink privileges.
+        let output = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "New-Item -ItemType Junction -Path $env:OPENIDEA_TEST_JUNCTION -Target $env:OPENIDEA_TEST_TARGET -ErrorAction Stop | Out-Null",
+            ])
+            .env("OPENIDEA_TEST_JUNCTION", &link)
+            .env("OPENIDEA_TEST_TARGET", &package)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
+
+    let os = match std::env::consts::OS {
+        "macos" => "darwin",
+        "windows" => "win32",
+        os => os,
+    };
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "x64",
+        arch => arch,
+    };
+    let native = store_modules.join(format!("@typescript/typescript-{os}-{arch}/lib")).join(exe("tsc"));
+    std::fs::create_dir_all(native.parent().unwrap()).unwrap();
+    std::fs::write(&native, "").unwrap();
+
+    let mut s = Settings::default();
+    s.languages.typescript.version = "workspace".into();
+    let mut cfg = server("vtsls");
+    configure_server(&mut cfg, &workspace, &workspace, &s);
+    assert_eq!(Path::new(&cfg.command), dunce::canonicalize(&native).unwrap());
+    assert_eq!(cfg.args, ["--lsp", "--stdio"]);
 }
 
 #[test]
@@ -2774,11 +3015,12 @@ fn vue_setup(tmp: &Path, tools_ts: &str, project_ts: &str) -> (std::path::PathBu
 #[test]
 fn vue_language_server_gets_a_typescript_with_the_language_service_api() {
     // Issue #25: `typescript@latest` (7.x) in the tools dir has no `ts.server`.
-    let s = Settings::default();
+    let mut bundled = Settings::default();
+    bundled.languages.typescript.version = "bundled".into();
     let cases = [
         // (tools TypeScript, project TypeScript, expected --tsdk = project lib, launch error)
         ("typescript.js", "typescript.js", false, false), // own TypeScript 5/6 works
-        ("tsc.js", "typescript.js", true, false),         // own TS 7: the project's
+        ("tsc.js", "typescript.js", true, false),         // own TS 7: falls back to project's
         ("tsc.js", "tsc.js", false, true),                // nothing usable: clear error
     ];
     for (tools_ts, project_ts, uses_project, error) in cases {
@@ -2786,22 +3028,39 @@ fn vue_language_server_gets_a_typescript_with_the_language_service_api() {
         let (tools, project) = vue_setup(tmp.path(), tools_ts, project_ts);
         let mut cfg = server("vue-language-server");
         cfg.command = tools.join(".bin/vue-language-server").to_string_lossy().into_owned();
-        configure_server(&mut cfg, &project, &project, &s);
+        configure_server(&mut cfg, &project, &project, &bundled);
         let tsdk = cfg.args.iter().find_map(|a| a.strip_prefix("--tsdk=")).map(std::path::PathBuf::from);
         let project_lib = project.join("node_modules/typescript/lib");
         assert_eq!(tsdk, uses_project.then_some(project_lib), "{tools_ts} / {project_ts}");
         assert_eq!(cfg.launch_error.is_some(), error, "{tools_ts} / {project_ts}");
     }
 
-    // A selected version wins over the server's own.
+    // Default (`auto`) in a trusted project prefers the project's TypeScript; untrusted keeps own.
     let tmp = tempfile::tempdir().unwrap();
     let (tools, project) = vue_setup(tmp.path(), "typescript.js", "typescript.js");
+    let lib = project.join("node_modules/typescript/lib");
+    let mut cfg = server("vue-language-server");
+    cfg.command = tools.join(".bin/vue-language-server").to_string_lossy().into_owned();
+    configure_server(&mut cfg, &project, &project, &Settings::default());
+    assert_eq!(cfg.args, [format!("--tsdk={}", lib.to_string_lossy())]);
+
+    let mut untrusted = server("vue-language-server");
+    untrusted.command = tools.join(".bin/vue-language-server").to_string_lossy().into_owned();
+    crate::apply::configure_server_with_trust(
+        &mut untrusted,
+        &project,
+        &project,
+        &Settings::default(),
+        crate::apply::WorkspaceTrust::Untrusted,
+    );
+    assert!(untrusted.args.is_empty());
+
+    // Explicit `workspace` wins over the server's own too.
     let mut s = Settings::default();
     s.languages.typescript.version = "workspace".into();
     let mut cfg = server("vue-language-server");
     cfg.command = tools.join(".bin/vue-language-server").to_string_lossy().into_owned();
     configure_server(&mut cfg, &project, &project, &s);
-    let lib = project.join("node_modules/typescript/lib");
     assert_eq!(cfg.args, [format!("--tsdk={}", lib.to_string_lossy())]);
 }
 
@@ -2819,7 +3078,7 @@ fn npm_shim(dir: &Path, name: &str) -> std::path::PathBuf {
 fn angular_language_server_probes_its_own_package_then_the_project() {
     let tmp = tempfile::tempdir().unwrap();
     let tools = tmp.path().join("tools/node_modules");
-    let project = tmp.path().join("app");
+    let project = tmp.path().canonicalize().unwrap().join("app");
     let ngserver = npm_shim(&tools.join(".bin"), "ngserver");
     for (p, content) in [
         (tools.join("@angular/language-server/package.json"), "{}"),
@@ -2837,7 +3096,30 @@ fn angular_language_server_probes_its_own_package_then_the_project() {
         cfg
     };
     let probes = format!("{},{}", tools.join("@angular/language-server").to_string_lossy(), project.to_string_lossy());
+    let project_lib = project.join("node_modules/typescript/lib").to_string_lossy().into_owned();
+    // Default (`auto`) in a trusted project passes `--tsdk` for the project's TypeScript.
     let cfg = configured(&ngserver.to_string_lossy(), &Settings::default());
+    assert_eq!(
+        cfg.args,
+        [
+            "--stdio",
+            "--ngProbeLocations",
+            &probes,
+            "--tsProbeLocations",
+            &probes,
+            "--tsdk",
+            &project_lib,
+            "--angularCoreVersion",
+            "17.3.0",
+            "--disableLetSyntax"
+        ]
+    );
+    assert_eq!(cfg.launch_error, None);
+
+    // Explicit `bundled` omits `--tsdk` and lets ngserver probe its own package first.
+    let mut bundled = Settings::default();
+    bundled.languages.typescript.version = "bundled".into();
+    let cfg = configured(&ngserver.to_string_lossy(), &bundled);
     assert_eq!(
         cfg.args,
         [
@@ -2853,12 +3135,38 @@ fn angular_language_server_probes_its_own_package_then_the_project() {
     );
     assert_eq!(cfg.launch_error, None);
 
-    // The project's TypeScript when selected.
+    // Untrusted projects omit both `--tsdk` and the project directory from probe locations.
+    let mut untrusted = server("angular-language-server");
+    untrusted.command = ngserver.to_string_lossy().into_owned();
+    untrusted.args = vec!["--stdio".into()];
+    crate::apply::configure_server_with_trust(
+        &mut untrusted,
+        &project,
+        &project,
+        &Settings::default(),
+        crate::apply::WorkspaceTrust::Untrusted,
+    );
+    let own_only = tools.join("@angular/language-server").to_string_lossy().into_owned();
+    assert_eq!(
+        untrusted.args,
+        [
+            "--stdio",
+            "--ngProbeLocations",
+            &own_only,
+            "--tsProbeLocations",
+            &own_only,
+            "--angularCoreVersion",
+            "17.3.0",
+            "--disableLetSyntax"
+        ]
+    );
+
+    // The project's TypeScript when selected explicitly too.
     let mut s = Settings::default();
     s.languages.typescript.version = "workspace".into();
     let args = configured(&ngserver.to_string_lossy(), &s).args;
     let tsdk = args.iter().position(|a| a == "--tsdk").map(|i| args[i + 1].clone());
-    assert_eq!(tsdk, Some(project.join("node_modules/typescript/lib").to_string_lossy().into_owned()));
+    assert_eq!(tsdk, Some(project_lib));
 
     // Found on the selected Node.js's PATH like the launcher finds it, and
     // launched from there.
@@ -2880,7 +3188,7 @@ fn angular_language_server_probes_its_own_package_then_the_project() {
 #[test]
 fn angular_language_server_is_found_behind_version_manager_shims() {
     let tmp = tempfile::tempdir().unwrap();
-    let project = tmp.path().join("app");
+    let project = tmp.path().canonicalize().unwrap().join("app");
     std::fs::create_dir_all(&project).unwrap();
     let install = |node_modules: &Path| {
         let package = node_modules.join("@angular/language-server");
@@ -3172,6 +3480,44 @@ fn node_on_the_search_path_keeps_its_version_manager_as_source() {
 }
 
 #[test]
+fn nvm_windows_discovers_inactive_versions_in_the_configured_root() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("nvm home");
+    let root = tmp.path().join("Node Versions");
+    let symlink_location = tmp.path().join("nodejs");
+    for version in [home.join("v16.20.2"), root.join("v20.18.2"), root.join("v22.20.0"), root.join("not-a-version")] {
+        std::fs::create_dir_all(&version).unwrap();
+        std::fs::write(version.join("node.exe"), "").unwrap();
+    }
+    std::fs::create_dir(root.join("v24.1.0")).unwrap();
+    std::fs::create_dir(&symlink_location).unwrap();
+    let settings = format!("\u{feff}path: {}\r\nroot: {}\r\n", symlink_location.display(), root.display());
+    std::fs::write(home.join("settings.txt"), &settings).unwrap();
+    std::fs::write(symlink_location.join("settings.txt"), &settings).unwrap();
+    let found = crate::discover::nvm_windows_nodes(Some(&home), Some(&symlink_location), None);
+    assert_eq!(found, [home.join("v16.20.2/node.exe"), root.join("v20.18.2/node.exe"), root.join("v22.20.0/node.exe")]);
+    let found = crate::discover::nvm_windows_nodes(None, Some(&symlink_location), None);
+    assert_eq!(found, [root.join("v20.18.2/node.exe"), root.join("v22.20.0/node.exe")]);
+}
+
+#[cfg(unix)]
+#[test]
+fn nvm_windows_finds_other_versions_from_the_active_symlink() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = dunce::canonicalize(tmp.path()).unwrap().join("nvm");
+    let link = tmp.path().join("nodejs");
+    for version in ["v16.20.2", "v22.20.0"] {
+        std::fs::create_dir_all(root.join(version)).unwrap();
+        std::fs::write(root.join(version).join("node.exe"), "").unwrap();
+    }
+    std::os::unix::fs::symlink(root.join("v16.20.2"), &link).unwrap();
+    assert_eq!(
+        crate::discover::nvm_windows_nodes(None, Some(&link), None),
+        [root.join("v16.20.2/node.exe"), root.join("v22.20.0/node.exe")]
+    );
+}
+
+#[test]
 fn php_sources_and_selected_interpreter() {
     let home = Path::new("/home/me");
     let source = |p: &str| crate::discover::php_source(Path::new(p), Some(home));
@@ -3298,6 +3644,59 @@ fn intelephense_gets_the_required_stubs_and_include_paths() {
     let mut other = server("phpactor");
     configure_server(&mut other, tmp.path(), tmp.path(), &s);
     assert_eq!(other.initialization_options, None);
+}
+
+#[test]
+fn phoxite_gets_the_php_settings_at_startup_and_on_every_configuration_change() {
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    // Auto: Phoxite reads the version and the `ext-*` stubs from composer.json itself.
+    std::fs::write(tmp.path().join("composer.json"), r#"{"require": {"php": "^8.1", "ext-redis": "*"}}"#).unwrap();
+    let mut cfg = server("phoxite");
+    configure_server(&mut cfg, tmp.path(), tmp.path(), &Settings::default());
+    assert_eq!((cfg.initialization_options, cfg.settings), (None, None));
+
+    let mut s = Settings::default();
+    s.languages.php.language_level = "8.3".into();
+    s.languages.php.stubs = vec!["wordpress".into(), " ".into()];
+    s.languages.php.include_paths = vec!["../platform".into()];
+    s.languages.php.interpreter = "/opt/php83/bin/php".into();
+    // As the settings resolve it (a drive is added on Windows).
+    let interpreter = crate::apply::setting_path(tmp.path(), "/opt/php83/bin/php").unwrap();
+    let own = json!({
+        "phpVersion": "8.3",
+        "includePaths": [tmp.path().join("../platform").to_string_lossy()],
+        "stubs": ["wordpress"],
+        "analyzers": {"phpPath": interpreter.to_string_lossy()},
+    });
+    let mut cfg = server("phoxite");
+    cfg.initialization_options = Some(toml::Value::try_from(json!({"cacheDir": "/cache"})).unwrap());
+    configure_server(&mut cfg, tmp.path(), tmp.path(), &s);
+    assert_eq!(
+        serde_json::to_value(&cfg.initialization_options).unwrap(),
+        json!({"cacheDir": "/cache", "settings": own})
+    );
+    // What `workspace/didChangeConfiguration` carries: Phoxite reads the `phoxite` section.
+    assert_eq!(cfg.settings, Some(json!({"phoxite": own})));
+
+    // The server's own settings in Settings › Language Servers go on top, wrapped or not.
+    for user in [
+        json!({"frameworks": {"wordpress": "enabled"}, "phpVersion": "8.4"}),
+        json!({"phoxite": {"frameworks": {"wordpress": "enabled"}, "phpVersion": "8.4"}}),
+    ] {
+        let mut s = s.clone();
+        s.language_servers.entry("phoxite".into()).or_default().settings = Some(user);
+        let mut cfg = server("phoxite");
+        configure_server(&mut cfg, tmp.path(), tmp.path(), &s);
+        let sent = &cfg.settings.as_ref().unwrap()["phoxite"];
+        assert_eq!(sent["frameworks"], json!({"wordpress": "enabled"}));
+        assert_eq!((&sent["phpVersion"], &sent["stubs"]), (&json!("8.4"), &json!(["wordpress"])));
+        assert_eq!(&serde_json::to_value(&cfg.initialization_options).unwrap()["settings"], sent);
+    }
+
+    let mut other = server("intelephense");
+    configure_server(&mut other, tmp.path(), tmp.path(), &s);
+    assert_eq!(other.settings, None);
 }
 
 #[test]
@@ -4352,4 +4751,193 @@ fn the_styled_plugin_stays_one_ides_copy_when_the_tsconfig_declares_it() {
     assert_eq!(plugins.len(), 1);
     assert_eq!(plugins[0]["location"], tools.to_string_lossy().as_ref());
     assert!(init.pointer("/typescript/tsserver/pluginPaths").is_none());
+}
+
+#[test]
+#[cfg(unix)]
+fn missing_imports_install_with_uv_add_in_a_uv_project_and_with_pip_elsewhere() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let script = |path: &Path, body: String| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let log = |p: &Path| std::fs::read_to_string(p).unwrap_or_default();
+    let cancel = Default::default();
+    let uv_log = tmp.path().join("uv.log");
+    let uv = tmp.path().join("tools/uv");
+    script(&uv, format!("#!/bin/sh\necho \"$PWD $@\" >> '{}'\n", uv_log.display()));
+
+    // A uv project with its `.venv`; the file is in a subfolder.
+    let project = tmp.path().canonicalize().unwrap().join("app");
+    let pip_log = tmp.path().join("pip.log");
+    let python = project.join(".venv/bin/python");
+    script(&python, format!("#!/bin/sh\necho \"$@\" >> '{}'\n", pip_log.display()));
+    std::fs::write(project.join(".venv/pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+    std::fs::write(project.join("pyproject.toml"), "[project]\nname = \"app\"\n").unwrap();
+    std::fs::create_dir_all(project.join("pkg")).unwrap();
+    let add = |python: &Path, package: &str, uv: Option<std::path::PathBuf>| {
+        crate::python::add_package_with(python, package, &project.join("pkg"), &project, uv, &cancel, &|_| {})
+    };
+    // Without `uv.lock` or `[tool.uv]` it is not a uv project: uv only as pip's stand-in.
+    assert_eq!(crate::python::uv_project(&python, &project.join("pkg"), &project), None);
+    std::fs::write(project.join("uv.lock"), "").unwrap();
+    assert_eq!(crate::python::uv_project(&python, &project.join("pkg"), &project), Some(project.clone()));
+    add(&python, "requests", Some(uv.clone())).unwrap();
+    assert_eq!(log(&uv_log).trim(), format!("{} add requests", project.display()));
+    assert!(log(&pip_log).is_empty());
+
+    // Not a package name: nothing runs.
+    for bad in ["", "-r", "a b", "x;rm", "../x"] {
+        assert!(add(&python, bad, Some(uv.clone())).is_err(), "{bad}");
+    }
+
+    // An interpreter outside the project's `.venv` is installed into with pip, not `uv add`.
+    let other = tmp.path().join("other/bin/python");
+    let other_log = tmp.path().join("other.log");
+    script(&other, format!("#!/bin/sh\necho \"$@\" >> '{}'\n", other_log.display()));
+    std::fs::write(tmp.path().join("other/pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+    assert_eq!(crate::python::uv_project(&other, &project.join("pkg"), &project), None);
+    add(&other, "PyYAML", Some(uv.clone())).unwrap();
+    assert!(log(&other_log).contains("-m pip install PyYAML"), "{}", log(&other_log));
+    assert_eq!(log(&uv_log).lines().count(), 1);
+
+    // `[tool.uv]` marks a uv project too; without uv installed it falls back to the installer.
+    std::fs::remove_file(project.join("uv.lock")).unwrap();
+    std::fs::write(project.join("pyproject.toml"), "[project]\nname = \"app\"\n\n[tool.uv]\ndev-dependencies = []\n")
+        .unwrap();
+    assert_eq!(crate::python::uv_project(&python, &project.join("pkg"), &project), Some(project.clone()));
+    add(&python, "Pillow", None).unwrap();
+    assert!(log(&pip_log).contains("-m pip install Pillow"), "{}", log(&pip_log));
+
+    // A failing `uv add` is an error carrying its output.
+    script(&uv, "#!/bin/sh\necho 'No solution found when resolving dependencies' >&2\nexit 1\n".to_owned());
+    let err = add(&python, "nope-not-a-package", Some(uv)).unwrap_err();
+    assert!(err.to_string().contains("No solution found"), "{err}");
+}
+
+#[test]
+fn gleam_runs_use_the_pinned_gleam_erlang_and_rebar3() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = |path: std::path::PathBuf| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "").unwrap();
+    };
+    let tools = tmp.path().join("tools");
+    let (gleam, erlang, erlang_26, rebar3) =
+        (tools.join("gleam"), tools.join("erlang-27"), tools.join("erlang-26"), tools.join("rebar3"));
+    file(gleam.join(exe("gleam")));
+    file(erlang.join("bin").join(exe("erl")));
+    file(erlang_26.join("bin").join(exe("erl")));
+    file(rebar3.join("rebar3"));
+    let workspace = tmp.path().join("exercism");
+    let pins = format!(
+        "[tools]\n\"aqua:gleam-lang/gleam\" = 'path:{}'\nerlang = 'path:{}'\n\"github:erlang/rebar3\" = 'path:{}'\n",
+        gleam.display(),
+        erlang.display(),
+        rebar3.display()
+    );
+    std::fs::create_dir_all(workspace.join("lasagna")).unwrap();
+    std::fs::create_dir_all(workspace.join("accumulate")).unwrap();
+    std::fs::write(workspace.join("mise.toml"), pins).unwrap();
+    std::fs::write(
+        workspace.join("accumulate/mise.toml"),
+        format!("[tools]\nerlang = 'path:{}'\n", erlang_26.display()),
+    )
+    .unwrap();
+    let nested = |name: &str| {
+        let mut c = run("gleam", "gleam", &["test"]);
+        c.cwd = Some(Path::new(name).into());
+        c.extras.module = Some(name.into());
+        c
+    };
+    let mut own = run("gleam", "gleam", &["run"]);
+    own.env.insert("PATH".into(), "/usr/bin".into());
+    let s = Settings::default();
+    let mut configs = vec![
+        nested("lasagna"),
+        nested("accumulate"),
+        own,
+        run("rebar3", "rebar3", &["eunit"]),
+        run("mix", "mix", &["test"]),
+    ];
+    apply_to_run_configs(&mut configs, &workspace, &s);
+    let leading =
+        |c: &RunConfig| -> Vec<std::path::PathBuf> { std::env::split_paths(&c.env["PATH"]).take(3).collect() };
+    assert_eq!(leading(&configs[0]), [gleam.clone(), erlang.join("bin"), rebar3.clone()]);
+    assert_eq!(configs[0].command, "gleam");
+    assert_eq!(leading(&configs[1]), [gleam, erlang_26.join("bin"), rebar3], "the exercise's own pin wins");
+    assert_eq!(configs[2].env["PATH"], "/usr/bin", "the configuration's own PATH");
+    assert!(!configs[3].env.contains_key("PATH") && !configs[4].env.contains_key("PATH"));
+
+    let saved = without_derived(&configs[0], &workspace, &s);
+    assert!(!saved.env.contains_key("PATH"));
+    let mut reloaded = [saved];
+    apply_to_run_configs(&mut reloaded, &workspace, &s);
+    assert_eq!(reloaded[0].env["PATH"], configs[0].env["PATH"]);
+}
+
+#[test]
+fn gleam_lsp_runs_on_the_pinned_gleam_of_a_trusted_project() {
+    let tmp = tempfile::tempdir().unwrap();
+    let gleam = tmp.path().join("gleam-1.10.0");
+    std::fs::create_dir_all(&gleam).unwrap();
+    std::fs::write(gleam.join(exe("gleam")), "").unwrap();
+    let project = tmp.path().join("exercise");
+    std::fs::create_dir_all(&project).unwrap();
+    let pin = format!("[tools]\n\"aqua:gleam-lang/gleam\" = 'path:{}'\n", gleam.display());
+    std::fs::write(project.join("mise.toml"), pin).unwrap();
+    let first_on_path = |cfg: &LanguageServerConfig| cfg.env.get("PATH").and_then(|p| std::env::split_paths(p).next());
+
+    let mut cfg = server("gleam");
+    configure_server(&mut cfg, &project, &project, &Settings::default());
+    assert_eq!(first_on_path(&cfg), Some(gleam.clone()));
+
+    let mut untrusted = server("gleam");
+    crate::apply::configure_server_with_trust(
+        &mut untrusted,
+        &project,
+        &project,
+        &Settings::default(),
+        crate::apply::WorkspaceTrust::Untrusted,
+    );
+    assert_ne!(first_on_path(&untrusted), Some(gleam));
+}
+
+#[test]
+fn phpantom_is_trusted_and_gets_the_file_filters_at_startup_and_on_every_configuration_change() {
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut s = Settings::default();
+    s.project_structure.excluded = vec!["storage/".into()];
+    s.files.file_types.insert(
+        "php".into(),
+        ide_core::settings::FileTypeAssociation {
+            // Only the patterns that name an extension: `inc`, `module`.
+            patterns: vec![
+                "*.inc".into(),
+                " *.module ".into(),
+                "*.blade.php".into(),
+                "Jenkinsfile".into(),
+                "*.".into(),
+            ],
+            ..Default::default()
+        },
+    );
+    let mut cfg = server("phpantom");
+    configure_server(&mut cfg, tmp.path(), tmp.path(), &s);
+    let options = serde_json::to_value(&cfg.initialization_options).unwrap();
+    assert_eq!(options["workspaceTrusted"], json!(true));
+    let indexing = &options["indexing"];
+    assert_eq!(indexing["extensions"], json!(["inc", "module"]));
+    assert_eq!(indexing["exclude"], json!(s.exclude_globs()));
+    assert!(s.exclude_globs().contains(&"/storage".to_owned()));
+    // What `workspace/didChangeConfiguration` carries: PHPantom reads the `phpantom` section.
+    assert_eq!(cfg.settings, Some(json!({"phpantom": {"indexing": indexing}})));
+
+    // An empty list is sent too: it clears what an earlier notification set.
+    let mut cfg = server("phpantom");
+    configure_server(&mut cfg, tmp.path(), tmp.path(), &Settings::default());
+    assert_eq!(cfg.settings.unwrap()["phpantom"]["indexing"]["extensions"], json!([]));
 }
