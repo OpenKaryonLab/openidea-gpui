@@ -2098,6 +2098,7 @@ impl LspManager {
         let fut = async {
             let mut value = t.run.peer.request::<Value, Value>(method, params, cancel).await?;
             virtual_doc::normalize_uris(&mut value);
+            convert::clamp_positions(&mut value);
             serde_json::from_value(value).map_err(|e| RpcError::Protocol(format!("{method}: {e}")))
         };
         let result = match t.run.trace.timed_if(traced, label, timeout, fut).await {
