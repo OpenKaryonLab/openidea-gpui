@@ -1600,7 +1600,8 @@ impl DocView {
         let mut found = crate::targets::find_as(&rel, &text, loose);
         found.retain(|t| !crate::targets::kotlin_main_runs_nothing(t, &self.path));
         let row = state.cursor_position().line;
-        let kinds = [crate::targets::Kind::Test, crate::targets::Kind::Suite, crate::targets::Kind::Script];
+        use crate::targets::Kind;
+        let kinds = [Kind::Test, Kind::Suite, Kind::Script, Kind::Make];
         let found_at = |kind| found.iter().find(|t| t.kind == kind);
         let target = found
             .iter()

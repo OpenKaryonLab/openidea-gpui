@@ -1841,3 +1841,40 @@ fn clear_all_in_console_clears_the_run_console_that_has_the_focus(cx: &mut TestA
     rig.cx.dispatch_action(ide_gpui::run::ClearConsole);
     assert!(!text(&rig, &run, 0).contains("something"));
 }
+
+/// The icon of a Makefile rule offers each of its goals. Skipped without `make`.
+#[cfg(unix)]
+#[gpui_kit::test]
+fn a_makefile_rule_runs_from_its_gutter_icon(cx: &mut TestAppContext) {
+    if !std::process::Command::new("make").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        return eprintln!("skipped: no make on PATH");
+    }
+    let mut rig = common::rig_with(cx, &[("tools/tasks.mk", b".PHONY: all\n\nclean lint:\n\t@echo made $@\n")]);
+    rig.trust();
+    let file = rig.project().join("tools/tasks.mk");
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(file, None, window, cx)));
+    let ws = rig.ws.clone();
+    rig.until("the tab", |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some()));
+    let view = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+    let executor = rig.cx.executor();
+    rig.until("the run icon", |cx| {
+        executor.advance_clock(std::time::Duration::from_millis(100));
+        cx.update(|window, _| window.refresh());
+        view.read_with(cx, |v, _| v.decor.marks.run_rows() == [2])
+    });
+    rig.cx.update(|_, cx| view.update(cx, |v, cx| ide_gpui::decor::icon_click(v, 2, 0, cx)));
+    rig.cx.run_until_parked();
+    assert!(rig.cx.debug_bounds("run-item").is_some());
+    assert!(rig.cx.debug_bounds("debug-item").is_none(), "make has no debugger");
+    let lint = rig.cx.debug_bounds("run-item-lint").expect("the second goal").center();
+    let config = view.read_with(&rig.cx, |v, cx| {
+        let target = v.decor.run_menu.clone().unwrap().1;
+        ide_gpui::decor::target_config(v, 2, &target, cx).unwrap()
+    });
+    assert_eq!((config.command.as_str(), config.args.join(" ")), ("make", "-f tasks.mk clean".to_owned()));
+    rig.cx.simulate_click(lint, gpui_kit::Modifiers::none());
+    let run = rig.ws.read_with(&rig.cx, |w, cx| w.run_bar().read(cx).run().clone());
+    rig.until("the rule's output", |cx| {
+        run.read_with(cx, |r, cx| r.view(0).is_some_and(|v| v.read(cx).text().contains("made lint")))
+    });
+}

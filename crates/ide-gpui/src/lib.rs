@@ -113,6 +113,7 @@ pub mod look;
 pub mod lsp;
 pub mod lspconsole;
 pub mod macroexp;
+pub mod makefile;
 pub mod manifest;
 pub mod mcp;
 pub mod memberchooser;
