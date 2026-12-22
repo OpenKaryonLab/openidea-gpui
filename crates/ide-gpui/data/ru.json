@@ -1885,5 +1885,6 @@
   "{text}, {count} skipped": "{text}, пропущено: {count}",
   "{tool} is not installed": "{tool} не установлен",
   "“{name}” comes from this project's files and has not been approved.\n": "«{name}» взят из файлов проекта и не был одобрен.\n",
-  "“{port}” is not a port number": "«{port}» — не номер порта"
+  "“{port}” is not a port number": "«{port}» — не номер порта",
+  "user@host or SSH alias": "пользователь@сервер или псевдоним SSH"
 }
