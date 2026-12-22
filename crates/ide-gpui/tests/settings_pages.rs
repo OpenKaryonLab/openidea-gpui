@@ -424,6 +424,39 @@ fn an_edited_live_template_expands_with_its_new_text_after_apply(cx: &mut TestAp
 }
 
 #[gpui_kit::test]
+fn a_postfix_template_of_the_user_is_added_edited_and_deleted(cx: &mut TestAppContext) {
+    use ide_gpui::settings::pages::postfix::PostfixView;
+    use ide_gpui::templates::CustomPostfix;
+    let mut rig = common::rig_with(cx, &[("a.txt", b"a\n")]);
+    let draft = draft(&mut rig);
+    let view = rig.cx.update(|window, cx| cx.new(|cx| PostfixView::new(draft.clone(), window, cx)));
+    let own = CustomPostfix { key: "tap".into(), body: "tap($EXPR$)$END$".into(), ..Default::default() };
+    rig.cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.show_group("rust", window, cx);
+            v.fill(&CustomPostfix { key: "not a key".into(), ..own.clone() }, window, cx);
+            v.store(true, cx);
+            assert!(v.options(cx).custom.is_empty(), "a key with spaces cannot be typed after a dot");
+            v.fill(&own, window, cx);
+            v.store(true, cx);
+        })
+    });
+    let custom = |rig: &common::Rig| view.read_with(&rig.cx, |v, cx| v.options(cx).custom);
+    let [added] = custom(&rig).try_into().unwrap();
+    assert_eq!((added.group.as_str(), added.key.as_str()), ("rust", "tap"));
+    assert!(rig.cx.update(|_, cx| draft.read(cx).modified()), "the edit waits for Apply");
+    rig.cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.fill(&CustomPostfix { key: "tap2".into(), statement: true, ..added.clone() }, window, cx);
+            v.store(false, cx);
+        })
+    });
+    assert_eq!(custom(&rig), [CustomPostfix { key: "tap2".into(), statement: true, ..added }]);
+    rig.cx.update(|window, cx| view.update(cx, |v, cx| v.delete(window, cx)));
+    assert!(custom(&rig).is_empty());
+}
+
+#[gpui_kit::test]
 fn switching_tabs_saves_the_edited_file_only_with_save_on_tab_switch(cx: &mut TestAppContext) {
     let mut rig = common::rig_with(cx, &[("a.txt", b"a\n"), ("b.txt", b"b\n"), ("c.txt", b"c\n")]);
     let edit = |rig: &mut common::Rig, view: &Entity<ide_gpui::editor::DocView>| {
