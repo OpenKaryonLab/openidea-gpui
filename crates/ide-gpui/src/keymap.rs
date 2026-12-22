@@ -391,6 +391,10 @@ pub fn bind(cx: &mut App) {
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-c", crate::logcat::CopyLines, Some("Logcat")),
         #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-c", crate::git::CopyFiles, Some("GitLogFiles")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-c", crate::git::CopyFiles, Some("GitLogFiles")),
+        #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-a", crate::logcat::SelectAllLines, Some("Logcat")),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-a", crate::logcat::SelectAllLines, Some("Logcat")),

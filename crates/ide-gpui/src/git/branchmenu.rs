@@ -20,6 +20,7 @@ pub const UPDATE: usize = 7;
 pub const COMPARE: usize = 8;
 pub const FAVORITE: usize = 9;
 pub const NEW_WORKTREE: usize = 10;
+pub const COPY_NAME: usize = 11;
 
 /// Entries of the web's branch menu that have a host operation.
 pub fn rows(b: &Branch, current: Option<&str>, favorite: bool) -> Vec<Row> {
@@ -50,6 +51,7 @@ pub fn rows(b: &Branch, current: Option<&str>, favorite: bool) -> Vec<Row> {
         rows.push(Row::item(UPDATE, "Update").when(b.upstream.is_some()));
         rows.push(Row::item(RENAME, "Rename\u{2026}"));
     }
+    rows.push(Row::item(COPY_NAME, "Copy Branch Name"));
     rows.push(Row::item(FAVORITE, if favorite { "Remove from Favorites" } else { "Add to Favorites" }));
     if b.current {
         rows.push(Row::item(PUSH, "Push\u{2026}"));
@@ -174,8 +176,13 @@ impl Git {
     /// Compare with Current: the log of what `name` has that the current branch lacks, and the other way round.
     pub fn compare_with(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(current) = self.branch_name().map(str::to_owned) else { return };
+        self.compare_branches(name, current, window, cx);
+    }
+
+    /// The log of what `other` has that `base` lacks, and the other way round.
+    pub fn compare_branches(&mut self, other: String, base: String, window: &mut Window, cx: &mut Context<Self>) {
         self.update_info = None;
-        self.compare = Some((name, current));
+        self.compare = Some((other, base));
         self.compare_side(true, cx);
         let workspace = self.workspace.clone();
         window.defer(cx, move |_, cx| {
@@ -277,6 +284,7 @@ impl Git {
             DELETE => self.confirm_delete_branch(b.name, window, cx),
             UPDATE => self.update_branch(b.name, cx),
             COMPARE => self.compare_with(b.name, window, cx),
+            COPY_NAME => cx.write_to_clipboard(ClipboardItem::new_string(b.name)),
             FAVORITE => self.toggle_favorite(&b, cx),
             PUSH => {
                 let workspace = self.workspace.clone();

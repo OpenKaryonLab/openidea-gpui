@@ -32,7 +32,7 @@ pub use checks::{Check, Sender as ChecksSender};
 pub use commit::{CommitAndPush, CommitPanel, CommitTab, ShowHistory, ToggleAmend, TreeRow, build as build_tree};
 pub use graph::{GraphRow, RefKind, lane_color};
 pub use history::{HistoryRow, HistoryTab};
-pub use log::LogPanel;
+pub use log::{CopyFiles, LogPanel};
 pub use merge::{ConflictsDialog, How};
 pub use panel::{ExtraAction, GitBar};
 pub use patch::{ApplyPatchDialog, open_apply_patch};
@@ -180,6 +180,8 @@ pub struct Git {
     pub selected: Option<String>,
     /// The files the selected commit changed.
     pub commit_files: Vec<ide_vcs::ChangedFile>,
+    /// The branches that contain the selected commit; `None` until they are read.
+    pub containing: Option<Vec<String>>,
     pub users: Vec<String>,
     log_wanted: bool,
     log_gate: LogGate,
@@ -278,6 +280,7 @@ impl Git {
             graph_busy: false,
             selected: None,
             commit_files: Vec::new(),
+            containing: None,
             users: Vec::new(),
             log_wanted: false,
             log_gate: LogGate::default(),
@@ -314,6 +317,8 @@ impl Git {
         self.update_info = None;
         (self.worktrees, self.worktrees_error, self.worktrees_shown) = (Vec::new(), None, false);
         (self.filter.range, self.filter.branch, self.filter.author, self.filter.path) = (None, None, None, None);
+        self.filter.more_branches.clear();
+        self.filter.more_authors.clear();
         self.info = None;
         self.branches.clear();
         self.roots.clear();
@@ -1604,6 +1609,13 @@ impl Git {
     }
 
     /// The authors of the repository, for the User filter.
+    /// Loads the authors when none are known yet, as before the first commit.
+    pub fn want_users(&mut self, cx: &mut Context<Self>) {
+        if self.users.is_empty() {
+            self.load_users(cx);
+        }
+    }
+
     pub fn load_users(&mut self, cx: &mut Context<Self>) {
         let task = self.backend.call(cx, move |host, w| async move { vcs::vcs_log_users(&host, &w, None).await });
         cx.spawn(async move |this, cx| {
@@ -1617,9 +1629,60 @@ impl Git {
         .detach();
     }
 
+    /// Copy Commit Message: the whole messages of `ids`, the newest first, with an empty line between them.
+    pub fn copy_messages(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
+        let known: Vec<(String, Option<String>)> = self
+            .log
+            .iter()
+            .filter(|c| ids.contains(&c.id))
+            .map(|c| (c.id.clone(), (!c.message_truncated).then(|| c.message.clone())))
+            .collect();
+        let task = self.backend.call(cx, move |host, w| async move {
+            let mut texts = Vec::new();
+            for (id, message) in known {
+                let message = match message {
+                    Some(message) => message,
+                    None => vcs::vcs_log_details(&host, &w, None, id).await?.message,
+                };
+                texts.push(message.trim().to_owned());
+            }
+            Ok(texts.join("\n\n"))
+        });
+        cx.spawn(async move |this, cx| {
+            let text = task.await;
+            this.update(cx, |this, cx| match text {
+                Ok(text) if text.is_empty() => {}
+                Ok(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+                Err(e) => this.fail(e.message, cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn load_containing(&mut self, id: String, cx: &mut Context<Self>) {
+        self.containing = None;
+        let ask = vec![id.clone()];
+        let task = self.backend.call(cx, move |host, w| async move {
+            vcs::vcs_log_details_batch(&host, &w, None, ask, RequestId::next()).await
+        });
+        cx.spawn(async move |this, cx| {
+            let found = task.await.ok().and_then(|mut d| d.pop()).map(|d| d.containing_branches);
+            this.update(cx, |this, cx| {
+                if this.selected.as_ref() == Some(&id) {
+                    this.containing = found;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     pub fn show_commit(&mut self, id: String, cx: &mut Context<Self>) {
         self.selected = Some(id.clone());
         self.commit_files.clear();
+        self.load_containing(id.clone(), cx);
         let files = self.backend.call(cx, {
             let id = id.clone();
             move |host, w| async move { vcs::vcs_commit_files(&host, &w, None, id).await }
@@ -1647,6 +1710,9 @@ pub struct LogFilter {
     pub match_case: bool,
     pub branch: Option<String>,
     pub author: Option<String>,
+    /// More branches and authors next to the first, picked in Select… of their filters.
+    pub more_branches: Vec<String>,
+    pub more_authors: Vec<String>,
     pub since_ms: Option<f64>,
     /// Exclusive: the day after the chosen "To" date.
     pub until_ms: Option<f64>,
@@ -1674,6 +1740,9 @@ impl LogFilter {
             text_match_case: self.match_case,
             branch: self.branch.clone(),
             author: self.author.clone(),
+            branches: self.more_branches.clone(),
+            authors: self.more_authors.clone(),
+            authors_exact: true,
             since_ms: self.since_ms,
             until_ms: self.until_ms,
             range: self.range.clone(),
@@ -1684,6 +1753,25 @@ impl LogFilter {
             no_merges: self.no_merges,
             ..Default::default()
         }
+    }
+
+    /// Every branch the filter names, the first one first.
+    pub fn branches(&self) -> Vec<String> {
+        self.branch.iter().chain(&self.more_branches).cloned().collect()
+    }
+
+    pub fn authors(&self) -> Vec<String> {
+        self.author.iter().chain(&self.more_authors).cloned().collect()
+    }
+
+    pub fn set_branches(&mut self, mut names: Vec<String>) {
+        self.more_branches = names.split_off(names.len().min(1));
+        self.branch = names.pop();
+    }
+
+    pub fn set_authors(&mut self, mut names: Vec<String>) {
+        self.more_authors = names.split_off(names.len().min(1));
+        self.author = names.pop();
     }
 
     pub fn is_empty(&self) -> bool {
