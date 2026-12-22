@@ -5405,13 +5405,9 @@ async fn agents_without_an_approving_setting_follow_the_client_approval_choice()
                 // A second request in a later turn is answered too.
                 mgr.prompt(&task.id, text("Fix again"), false).await.unwrap();
                 wait_for(&mgr, &task.id, AgentStatus::Ready).await;
-                let allowed = mgr
-                    .entries(&task.id, None)
-                    .unwrap()
-                    .iter()
-                    .filter(|e| matches!(e, AgentEntry::Permission { chosen: Some(name), .. } if name == "Allow"))
-                    .count();
-                assert_eq!(allowed, 2, "{provider}");
+                // What a bypass answers is not shown.
+                let entries = mgr.entries(&task.id, None).unwrap();
+                assert!(!entries.iter().any(|e| matches!(e, AgentEntry::Permission { .. })), "{provider}");
             } else {
                 mgr.cancel(&task.id, None).unwrap();
                 wait_for(&mgr, &task.id, AgentStatus::Ready).await;
@@ -5450,7 +5446,8 @@ async fn new_acp_client_approvals_ask_until_the_user_chooses_bypass() {
             .iter()
             .filter(|e| matches!(e, AgentEntry::Permission { chosen: Some(name), .. } if name == "Allow"))
             .count(),
-        2
+        1,
+        "only the request that was open when the bypass was chosen is shown"
     );
     mgr.shutdown();
 }

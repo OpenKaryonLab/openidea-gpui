@@ -4136,7 +4136,7 @@ impl Task {
     /// The task from the parts of `file` other than its history, which `history` holds.
     fn assemble(file: TaskFile, history: StoredHistory, adopt: bool, shared: Arc<Shared>) -> Arc<Self> {
         let mut task = file.task;
-        if let Some(spec) = shared.spec(&task.provider) {
+        if let Some(spec) = shared.provider_metadata(&task.provider) {
             config::add_client_options(&spec, &mut task.config);
         }
         let mut wanted = file.wanted;
