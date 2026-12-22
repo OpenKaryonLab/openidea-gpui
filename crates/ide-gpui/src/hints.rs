@@ -802,6 +802,8 @@ pub struct Hints {
     values: Vec<InlayHint>,
     /// The colours of Tailwind classes, before the class.
     swatches: Vec<InlayHint>,
+    /// What plugins wrote after line ends.
+    plugins: Vec<InlayHint>,
     shown: Option<Shown>,
 }
 
@@ -857,6 +859,7 @@ impl Hints {
             lsp: Vec::new(),
             values: Vec::new(),
             swatches: Vec::new(),
+            plugins: Vec::new(),
             shown: None,
         }
     }
@@ -1081,10 +1084,33 @@ impl Hints {
         }
     }
 
+    pub fn has_plugins(&self) -> bool {
+        !self.plugins.is_empty()
+    }
+
+    pub fn set_plugins(&mut self, messages: Vec<InlayHint>, state: &Entity<EditorState>, cx: &mut App) {
+        if self.plugins.is_empty() && messages.is_empty() {
+            return;
+        }
+        self.plugins = messages;
+        self.push(state, cx);
+    }
+
+    /// Moves the hints through an edit the way the kit moves the ones on screen.
+    pub fn edited(&mut self, start: usize, old_end: usize, new_end: usize) {
+        for list in [&mut self.lsp, &mut self.values, &mut self.swatches] {
+            list.retain(|h| h.offset <= start || h.offset >= old_end);
+            for h in list.iter_mut().filter(|h| h.offset >= old_end && h.offset > start) {
+                h.offset = h.offset - old_end + new_end;
+            }
+        }
+    }
+
     fn push(&self, state: &Entity<EditorState>, cx: &mut App) {
         let mut all = self.lsp.clone();
         all.extend(self.swatches.iter().cloned());
         all.extend(self.values.iter().cloned());
+        all.extend(self.plugins.iter().cloned());
         all.sort_by_key(|h| h.offset);
         state.update(cx, |s, cx| s.set_inlay_hints(all, cx));
     }

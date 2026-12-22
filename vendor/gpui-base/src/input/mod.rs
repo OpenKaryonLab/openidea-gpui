@@ -96,26 +96,25 @@ pub use base::{InputBase, InputContextMenuCapabilities, InputStyles};
 pub use blink_cursor::CursorBlink;
 pub use cursor::Selection;
 pub use decorations::{
-    GutterDecoration, GutterDecorationCollection, OverviewRulerDecoration,
-    OverviewRulerDecorationCollection, OverviewRulerLane, RangeDecoration,
-    RangeDecorationCollection, RangeDecorationStyle, TextDecoration, TextDecorationCollection,
+    GutterDecoration, GutterDecorationCollection, OverviewRulerDecoration, OverviewRulerDecorationCollection,
+    OverviewRulerLane, RangeDecoration, RangeDecorationCollection, RangeDecorationStyle, TextDecoration,
+    TextDecorationCollection,
 };
 pub use diagnostics::{
-    Diagnostic, DiagnosticEntry, DiagnosticRelatedInformation, DiagnosticSet, DiagnosticSeverity,
-    DiagnosticSummary, DiagnosticTag, RelatedInformation,
+    Diagnostic, DiagnosticEntry, DiagnosticRelatedInformation, DiagnosticSet, DiagnosticSeverity, DiagnosticSummary,
+    DiagnosticTag, RelatedInformation,
 };
 pub use display_map::{BufferPoint, DisplayMap, DisplayPoint, FoldRange, WrappingIndent};
 pub use editor::{Editor, EditorLineNumberRenderer, EditorState};
 pub use highlighting::{
-    DiagnosticColors, FoldIconRenderer, FoldPlaceholderRenderer, HighlightStyleResolver,
-    InputEditorStyle, InputHighlighter, InputHighlighterFactory, SharedHighlightStyleResolver,
-    SyntaxContext, SyntaxContextProvider,
+    DiagnosticColors, FoldIconRenderer, FoldPlaceholderRenderer, HighlightStyleResolver, InputEditorStyle,
+    InputHighlighter, InputHighlighterFactory, SharedHighlightStyleResolver, SyntaxContext, SyntaxContextProvider,
+    SyntaxNode,
 };
 pub use indent::TabSize;
 pub use input::{Input, InputState};
 pub use kind::{
-    EditorExtras, EditorMode, InputExtras, InputMode, InputModeKind, MultiLineMode, TextareaExtras,
-    TextareaMode,
+    EditorExtras, EditorMode, InputExtras, InputMode, InputModeKind, MultiLineMode, TextareaExtras, TextareaMode,
 };
 pub(crate) use language::EditorLanguage;
 pub use language::{LanguageProvider, set_language_config, set_language_provider};
@@ -125,10 +124,9 @@ pub use layout::{GutterColumn, InputHit, InputHitArea};
 pub use line_decorations::{LineDecoration, LineDecorationCollection, LineDecorationProvider};
 pub use lsp::{
     CodeActionItem, CodeActionMenuOptions, CodeActionMenuState, CodeActionProvider, CompletionHighlighter,
-    CompletionMenuOptions, CompletionMenuState, CompletionProvider, DefinitionProvider,
-    DocumentColorProvider, DocumentRangeSemanticTokensProvider, HoverPopoverState, HoverProvider,
-    InputOverlayKind, Lsp, ShowDocumentHandler, highlight_characters, highlight_contains,
-    highlight_prefix,
+    CompletionMenuOptions, CompletionMenuState, CompletionProvider, DefinitionProvider, DocumentColorProvider,
+    DocumentRangeSemanticTokensProvider, HoverCard, HoverPopoverState, HoverProvider, InputOverlayKind, Lsp,
+    ShowDocumentHandler, highlight_characters, highlight_contains, highlight_prefix,
 };
 pub use lsp_types::Position;
 pub use mask_pattern::MaskPattern;

@@ -25,18 +25,14 @@ mod macos {
         };
 
         INSTALL_TEXT_CONTENT.call_once(|| install_text_content(view));
-        if view
-            .class()
-            .instance_method(sel!(setContentType:))
-            .is_none()
-        {
+        if view.class().instance_method(sel!(setContentType:)).is_none() {
             return;
         }
 
         let ns_content_type = content_type.map(NSString::from_str);
-        let ns_content_type = ns_content_type.as_ref().map_or(ptr::null_mut(), |value| {
-            Retained::as_ptr(value).cast_mut().cast::<AnyObject>()
-        });
+        let ns_content_type = ns_content_type
+            .as_ref()
+            .map_or(ptr::null_mut(), |value| Retained::as_ptr(value).cast_mut().cast::<AnyObject>());
 
         unsafe {
             let _: () = msg_send![view, setContentType: ns_content_type];
@@ -62,20 +58,13 @@ mod macos {
                 ffi::class_addProtocol(class, protocol);
             }
 
-            let content_type_imp: Imp = mem::transmute(
-                content_type as unsafe extern "C-unwind" fn(&AnyObject, Sel) -> *mut AnyObject,
-            );
-            let set_content_type_imp: Imp = mem::transmute(
-                set_content_type as unsafe extern "C-unwind" fn(&AnyObject, Sel, *mut AnyObject),
-            );
+            let content_type_imp: Imp =
+                mem::transmute(content_type as unsafe extern "C-unwind" fn(&AnyObject, Sel) -> *mut AnyObject);
+            let set_content_type_imp: Imp =
+                mem::transmute(set_content_type as unsafe extern "C-unwind" fn(&AnyObject, Sel, *mut AnyObject));
 
             ffi::class_addMethod(class, sel!(contentType), content_type_imp, c"@@:".as_ptr());
-            ffi::class_addMethod(
-                class,
-                sel!(setContentType:),
-                set_content_type_imp,
-                c"v@:@".as_ptr(),
-            );
+            ffi::class_addMethod(class, sel!(setContentType:), set_content_type_imp, c"v@:@".as_ptr());
         }
     }
 
@@ -85,9 +74,7 @@ mod macos {
             content_types
                 .borrow()
                 .get(&key)
-                .map_or(ptr::null_mut(), |value| {
-                    Retained::as_ptr(value).cast_mut().cast::<AnyObject>()
-                })
+                .map_or(ptr::null_mut(), |value| Retained::as_ptr(value).cast_mut().cast::<AnyObject>())
         })
     }
 
@@ -117,11 +104,7 @@ pub struct NativeMenu {
 
 pub enum NativeMenuItem {
     Separator,
-    Action {
-        label: SharedString,
-        disabled: bool,
-        action: Box<dyn gpui::Action>,
-    },
+    Action { label: SharedString, disabled: bool, action: Box<dyn gpui::Action> },
 }
 
 impl NativeMenu {
@@ -139,11 +122,7 @@ impl NativeMenu {
         disabled: bool,
         action: Box<dyn gpui::Action>,
     ) -> Self {
-        self.items.push(NativeMenuItem::Action {
-            label: label.into(),
-            disabled,
-            action,
-        });
+        self.items.push(NativeMenuItem::Action { label: label.into(), disabled, action });
         self
     }
 

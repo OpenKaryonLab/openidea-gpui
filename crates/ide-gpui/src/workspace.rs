@@ -5,6 +5,7 @@
 
 mod contexts;
 mod detached;
+mod plugintools;
 mod windowing;
 
 pub use windowing::{Side, is_linked_worktree};
@@ -163,6 +164,7 @@ pub enum ToolId {
     UnitTests,
     /// The ports open on a remote project's machine.
     Ports,
+    Plugin(&'static crate::plugins::view::PluginTool),
 }
 
 impl ToolId {
@@ -246,19 +248,37 @@ impl ToolId {
             ToolId::LspConsole => "LSP Console",
             ToolId::FlutterProperties => "Flutter Property Editor",
             ToolId::Ports => "Ports",
+            ToolId::Plugin(t) => &t.title,
+        }
+    }
+
+    /// What tells the tool window from the others: the title of a plugin's may be that of another one.
+    pub fn name(self) -> &'static str {
+        match self {
+            ToolId::Plugin(t) => &t.key,
+            _ => self.label(),
         }
     }
 
     /// Structure stands below Project, in the lower half of the left side.
     pub fn is_left_low(self) -> bool {
-        matches!(self, ToolId::Structure | ToolId::Bookmarks)
+        match self {
+            ToolId::Plugin(t) => t.location == "left" && t.secondary,
+            _ => matches!(self, ToolId::Structure | ToolId::Bookmarks),
+        }
     }
 
     pub fn is_left(self) -> bool {
+        if let ToolId::Plugin(t) = self {
+            return t.location == "left";
+        }
         matches!(self, ToolId::Project | ToolId::Commit | ToolId::PullRequests | ToolId::Structure | ToolId::Bookmarks)
     }
 
     pub fn is_right(self) -> bool {
+        if let ToolId::Plugin(t) = self {
+            return t.location == "right";
+        }
         matches!(
             self,
             ToolId::Hierarchy
@@ -316,6 +336,7 @@ impl ToolId {
             ToolId::LspConsole => "toolwindow-logcat",
             ToolId::FlutterProperties => "file-dart",
             ToolId::Ports => "toolwindow-remote-host",
+            ToolId::Plugin(_) => "plugin",
         }
     }
 
@@ -361,7 +382,8 @@ impl ToolId {
             | ToolId::FlutterProperties
             | ToolId::Logcat
             | ToolId::LspConsole
-            | ToolId::Ports => None,
+            | ToolId::Ports
+            | ToolId::Plugin(_) => None,
         }
     }
 }
@@ -466,6 +488,13 @@ pub struct Workspace {
     bookmarks: Entity<crate::bookmarks::Bookmarks>,
     /// Tools whose stripe button stays; the others are under More Tool Windows until opened.
     pinned: std::collections::HashSet<ToolId>,
+    plugin_tools: Vec<ToolId>,
+    pub(crate) plugin_panels: HashMap<String, Entity<crate::plugins::view::PluginViewPanel>>,
+    pub(crate) view_badges: HashMap<(String, String), String>,
+    /// The plugins' tool windows whose stripe button was hidden, and those of the left, its lower half, the bottom and
+    /// the right that open once their plugin is there.
+    hidden_tools: std::collections::HashSet<String>,
+    absent_tools: [Option<String>; 4],
     more: Option<Point<Pixels>>,
     stripe_menu: Option<(ToolId, Point<Pixels>)>,
     pub(crate) gear: Option<Point<Pixels>>,
@@ -1324,6 +1353,11 @@ impl Workspace {
             bookmarks_popup: None,
             bookmarks: bookmarks.clone(),
             pinned: ToolId::PINNED.into_iter().collect(),
+            plugin_tools: Vec::new(),
+            plugin_panels: HashMap::new(),
+            view_badges: HashMap::new(),
+            hidden_tools: Default::default(),
+            absent_tools: Default::default(),
             more: None,
             stripe_menu: None,
             gear: None,
@@ -3700,15 +3734,20 @@ impl Workspace {
         let sizes = self.sizes;
         let session = self.editors.read(cx).snapshot(cx).map(|mut s| {
             s.tools = Some(crate::session::Tools {
-                left: self.left.map(|t| t.label().to_owned()),
-                left_low: self.left_low.map(|t| t.label().to_owned()),
-                bottom: self.bottom.map(|t| t.label().to_owned()),
+                left: self.left.map(|t| t.name().to_owned()).or_else(|| self.absent_tools[0].clone()),
+                left_low: self.left_low.map(|t| t.name().to_owned()).or_else(|| self.absent_tools[1].clone()),
+                bottom: self.bottom.map(|t| t.name().to_owned()).or_else(|| self.absent_tools[2].clone()),
                 left_size: sizes.0,
                 bottom_size: sizes.1,
                 window: self.window_place,
                 pinned: Some(
                     ToolId::ALL.into_iter().filter(|t| self.pinned.contains(t)).map(|t| t.label().to_owned()).collect(),
                 ),
+                hidden: {
+                    let mut hidden: Vec<String> = self.hidden_tools.iter().cloned().collect();
+                    hidden.sort();
+                    hidden
+                },
             });
             s
         });
@@ -3722,24 +3761,40 @@ impl Workspace {
         }
         let Some(session) = crate::session::load(&self.backend.dirs.data, root) else { return };
         if let Some(tools) = &session.tools {
-            let find = |name: &Option<String>| ToolId::ALL.into_iter().find(|t| Some(t.label()) == name.as_deref());
+            let all = self.tools();
+            let find = |name: &Option<String>| all.iter().copied().find(|t| Some(t.name()) == name.as_deref());
             self.sizes = (tools.left_size, tools.bottom_size);
             self.sizes_pending = self.sizes != (None, None);
             let left = find(&tools.left).filter(|t| t.is_left());
             self.left = left.filter(|t| !t.is_left_low());
             self.left_low = find(&tools.left_low).or(left).filter(|t| t.is_left_low());
             self.bottom = find(&tools.bottom).filter(|t| !t.is_left());
+            let absent = |name: &Option<String>| {
+                name.clone().filter(|n| n.starts_with("plugin.") && !all.iter().any(|t| t.name() == n))
+            };
+            self.absent_tools = [absent(&tools.left), absent(&tools.left_low), absent(&tools.bottom), None];
+            self.hidden_tools = tools.hidden.iter().cloned().collect();
             if let Some(names) = &tools.pinned {
                 self.pinned = ToolId::ALL.into_iter().filter(|t| names.iter().any(|n| n == t.label())).collect();
             }
+            let shown = self.plugin_tools.iter().filter(|t| !self.hidden_tools.contains(t.name()));
+            self.pinned.extend(shown.copied());
+            self.pinned.retain(|t| !self.hidden_tools.contains(t.name()));
         }
         self.editors.update(cx, |a, cx| a.restore(&session, window, cx));
+    }
+
+    fn note_shown(&mut self, tool: ToolId) {
+        self.hidden_tools.remove(tool.name());
+        let at = [tool.is_left_low(), tool.is_left(), tool.is_right(), true].iter().position(|on| *on).unwrap_or(3);
+        self.absent_tools[[1, 0, 3, 2][at]] = None;
     }
 
     pub fn show_tool(&mut self, tool: ToolId, cx: &mut Context<Self>) {
         if self.focus_detached_terminal(tool, cx) {
             return;
         }
+        self.note_shown(tool);
         *self.slot(tool) = Some(tool);
         self.pinned.insert(tool);
         if tool == ToolId::LspConsole {
@@ -3997,6 +4052,10 @@ impl Workspace {
             ToolId::UnitTests => self.unit_tests().read(cx).focus_handle().clone(),
             ToolId::LspConsole => self.lsp_console().read(cx).focus_handle().clone(),
             ToolId::Endpoints => self.endpoints().read(cx).focus_handle(cx),
+            ToolId::Plugin(t) => match self.plugin_panels.get(&t.key) {
+                Some(panel) => panel.read(cx).focus_handle(cx),
+                None => self.focus.clone(),
+            },
             _ => self.tool_focus[&tool].clone(),
         };
         window.focus(&focus, cx);
@@ -4020,6 +4079,9 @@ impl Workspace {
     /// The stripe button menu's Hide: the button goes under More Tool Windows and the window closes.
     pub fn hide_stripe_button(&mut self, tool: ToolId, cx: &mut Context<Self>) {
         self.pinned.remove(&tool);
+        if matches!(tool, ToolId::Plugin(_)) {
+            self.hidden_tools.insert(tool.name().to_owned());
+        }
         let slot = self.slot(tool);
         if *slot == Some(tool) {
             *slot = None;
@@ -4040,6 +4102,7 @@ impl Workspace {
         let slot = self.slot(tool);
         *slot = if *slot == Some(tool) { None } else { Some(tool) };
         if *slot == Some(tool) {
+            self.note_shown(tool);
             self.pinned.insert(tool);
             if tool == ToolId::LspConsole {
                 self.lsp_console().update(cx, |p, cx| p.reload(cx));
@@ -5651,6 +5714,9 @@ impl Workspace {
 
     /// The count on a stripe button: errors on Problems, changed files on Git.
     pub fn badge(&self, tool: ToolId, cx: &App) -> Option<String> {
+        if let ToolId::Plugin(t) = tool {
+            return self.plugin_tool_badge(t, cx);
+        }
         let n = match tool {
             ToolId::Problems => crate::problems::counts(self.intel.read(cx)).0,
             ToolId::Agent => self.agent_panel().read(cx).badge_count(),
@@ -5671,8 +5737,8 @@ impl Workspace {
             None => tool.label().to_string(),
         };
         div()
-            .id(tool.label())
-            .debug_selector(move || format!("stripe-{}", tool.label()))
+            .id(tool.name())
+            .debug_selector(move || format!("stripe-{}", tool.name()))
             .size(metrics::stripe_button())
             .flex_none()
             .flex()
@@ -5683,7 +5749,10 @@ impl Workspace {
             .when(active, |d| d.bg(p.stripe_selected))
             .when(!active, |d| d.hover(|d| d.bg(p.stripe_hover)))
             .relative()
-            .child(icons::icon(tool.icon(), metrics::ICON_STRIPE, cx))
+            .child(match tool {
+                ToolId::Plugin(t) => crate::plugins::view::icon(t, metrics::ICON_STRIPE, &self.backend, cx),
+                _ => icons::icon(tool.icon(), metrics::ICON_STRIPE, cx),
+            })
             .children(self.badge(tool, cx).map(|text| {
                 div()
                     .absolute()
@@ -5775,14 +5844,14 @@ impl Workspace {
                         .on_click(move |e, _, cx| options.update(cx, |t, cx| t.open_options(e.position(), cx))),
                 )
             })
-            .child(button(format!("options-{}", tool.label()).into(), "more", "Options", cx).on_click(cx.listener(
+            .child(button(format!("options-{}", tool.name()).into(), "more", "Options", cx).on_click(cx.listener(
                 move |this, e: &ClickEvent, _, cx| {
                     this.options_menu = Some((tool, e.position()));
                     cx.notify();
                 },
             )))
             .child(
-                button(format!("hide-{}", tool.label()).into(), "hide", "Hide", cx)
+                button(format!("hide-{}", tool.name()).into(), "hide", "Hide", cx)
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_tool(tool, cx))),
             )
             .when(project, |d| d.opacity(0.).group_hover("island", |s| s.opacity(1.)));
@@ -5816,8 +5885,8 @@ impl Workspace {
     fn island(&self, tool: ToolId, cx: &mut Context<Self>) -> Div {
         let p = *theme::palette(cx);
         div()
-            .debug_selector(move || format!("island-{}", tool.label()))
-            .track_focus(&self.tool_focus[&tool])
+            .debug_selector(move || format!("island-{}", tool.name()))
+            .when_some(self.tool_focus.get(&tool), |d, focus| d.track_focus(focus))
             .group("island")
             .size_full()
             .flex()
@@ -5898,6 +5967,9 @@ impl Workspace {
     }
 
     pub(crate) fn panel(&self, tool: ToolId) -> AnyView {
+        if let Some(panel) = self.plugin_panels.get(tool.name()) {
+            return panel.clone().into();
+        }
         self.panels.iter().find(|(id, _)| *id == tool).map(|(_, v)| v.clone()).expect("every tool has a panel")
     }
 }
@@ -5928,6 +6000,7 @@ impl Render for Workspace {
         let hidden = *self.slot(ToolId::Project) != Some(ToolId::Project);
         self.editors.update(cx, |a, _| a.project_hidden = hidden);
         self.publish_plugin_facts(cx);
+        self.update_plugin_tools(cx);
         let p = *theme::palette(cx);
         let root = div()
             .key_context("Workspace")
@@ -6246,10 +6319,11 @@ impl Render for Workspace {
         let shown = |t: &ToolId| {
             self.pinned.contains(t) || [self.left, self.left_low, self.right, self.bottom].contains(&Some(*t))
         };
-        let more_tools: Vec<ToolId> =
-            ToolId::ALL.into_iter().filter(|t| !shown(t) && (*t != ToolId::Ports || self.remote.is_some())).collect();
+        let tools = self.tools();
+        let listed = |t: &ToolId| !shown(t) && (*t != ToolId::Ports || self.remote.is_some());
+        let more_tools: Vec<ToolId> = tools.iter().copied().filter(listed).collect();
         let mut top: Vec<_> =
-            ToolId::ALL.into_iter().filter(|t| t.is_left() && shown(t)).map(|t| self.stripe_button(t, cx)).collect();
+            tools.iter().copied().filter(|t| t.is_left() && shown(t)).map(|t| self.stripe_button(t, cx)).collect();
         if !more_tools.is_empty() {
             top.push(
                 self.title_button("stripe-more", "more", "More Tool Windows", cx)
@@ -6266,21 +6340,21 @@ impl Render for Workspace {
             let rows: Vec<_> = more_tools
                 .iter()
                 .map(|t| {
-                    let at = ToolId::ALL.iter().position(|x| x == t).unwrap_or(0);
+                    let at = tools.iter().position(|x| x == t).unwrap_or(0);
                     crate::ctxpop::Row::item(at, t.label())
                 })
                 .collect();
-            let (pick, close) = (me.clone(), me.clone());
+            let (pick, close, listed) = (me.clone(), me.clone(), tools.clone());
             crate::ctxpop::menu(
                 "stripe-more-menu",
                 at,
                 &rows,
                 move |id| {
-                    let ws = pick.clone();
+                    let (ws, tool) = (pick.clone(), listed[id]);
                     Box::new(move |_, _, cx| {
                         ws.update(cx, |w, cx| {
                             w.more = None;
-                            w.show_tool(ToolId::ALL[id], cx);
+                            w.show_tool(tool, cx);
                         })
                     })
                 },
@@ -6512,13 +6586,14 @@ impl Render for Workspace {
             )
             .into_any_element()
         });
-        let low: Vec<_> = ToolId::ALL
-            .into_iter()
+        let low: Vec<_> = tools
+            .iter()
+            .copied()
             .filter(|t| !t.is_left() && !t.is_right() && shown(t))
             .map(|t| self.stripe_button(t, cx))
             .collect();
         let right_buttons: Vec<_> =
-            ToolId::ALL.into_iter().filter(|t| t.is_right() && shown(t)).map(|t| self.stripe_button(t, cx)).collect();
+            tools.iter().copied().filter(|t| t.is_right() && shown(t)).map(|t| self.stripe_button(t, cx)).collect();
         let right_strip = (!right_buttons.is_empty()).then(|| {
             div()
                 .flex_none()

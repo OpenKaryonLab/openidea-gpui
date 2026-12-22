@@ -447,6 +447,11 @@ fn libraries_node() -> &'static Path {
     Path::new("External Libraries")
 }
 
+fn tip(marks: &[(String, ide_plugin::FileDecoration)]) -> Option<String> {
+    let lines: Vec<&str> = marks.iter().filter_map(|(_, m)| m.tooltip.as_deref()).collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
 pub(crate) fn status_colour(kind: ChangeKind, p: &theme::Palette) -> Hsla {
     match kind {
         ChangeKind::Added => p.vcs_added,
@@ -740,6 +745,7 @@ pub struct Tree {
     sticky: Option<usize>,
     /// The last rename (`refactor_move_files`), which Undo takes back with the references it updated.
     renamed: Option<Renamed>,
+    _plugin_marks: Subscription,
     _subscription: Subscription,
     _area: Subscription,
 }
@@ -879,6 +885,7 @@ impl Tree {
             sticky: sticky_setting(cx),
             renamed: None,
             _subscription: subscription,
+            _plugin_marks: crate::plugins::decorations::observe(cx, |_, cx| cx.notify()),
             _area: area,
         }
     }
@@ -3752,6 +3759,14 @@ impl Render for Tree {
                             .get(&row.path)
                             .or_else(|| this.dirs.get(&row.path))
                             .map(|k| status_colour(*k, &p));
+                        let marks = match &this.root {
+                            Some(root) => crate::plugins::decorations::of_file(root, &row.path, cx),
+                            None => Vec::new(),
+                        };
+                        let colour = marks
+                            .iter()
+                            .find_map(|(_, m)| crate::plugins::decorations::style_color(&m.style, &p))
+                            .or(colour);
                         let details = (this.file_details && !row.dir)
                             .then(|| {
                                 let entry =
@@ -3829,6 +3844,9 @@ impl Render for Tree {
                             )
                             .child(if let Some(icon) = this.virtual_icon(&row.path) {
                                 icons::icon(icon, metrics::ICON, cx)
+                            } else if let Some(icon) = crate::plugins::decorations::file_icon(&marks, &this.backend, cx)
+                            {
+                                icon
                             } else if row.dir {
                                 icons::folder_icon(row.kind, metrics::ICON, cx)
                             } else {
@@ -3846,6 +3864,22 @@ impl Render for Tree {
                                         .child(text),
                                 )
                             })
+                            .children(marks.iter().filter_map(|(_, m)| m.note.clone()).map(|note| {
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(metrics::fs_small())
+                                    .text_color(p.fg_subtle)
+                                    .child(note)
+                            }))
+                            .children(marks.iter().filter_map(|(_, m)| m.badge.clone()).map(|badge| {
+                                div()
+                                    .flex_none()
+                                    .debug_selector(move || format!("tree-badge-{i}"))
+                                    .text_size(metrics::fs_small())
+                                    .child(badge)
+                            }))
+                            .when_some(tip(&marks), |d, tip| d.tooltip(theme::tooltip_raw(tip)))
                             .on_drag(
                                 TreeDrag {
                                     paths: if selected { this.selection() } else { vec![row.path.clone()] },

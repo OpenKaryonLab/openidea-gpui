@@ -123,7 +123,12 @@ impl Workspace {
 
     /// The tool window that has the focus.
     pub fn focused_tool(&self, window: &Window, cx: &App) -> Option<ToolId> {
-        self.shown_tools().into_iter().find(|t| self.tool_focus[t].contains_focused(window, cx))
+        self.shown_tools().into_iter().find(|t| match t {
+            ToolId::Plugin(p) => {
+                self.plugin_panels.get(&p.key).is_some_and(|v| v.read(cx).focus_handle(cx).contains_focused(window, cx))
+            }
+            _ => self.tool_focus[t].contains_focused(window, cx),
+        })
     }
 
     /// Closes `tools`; the editor gets the focus one of them had.

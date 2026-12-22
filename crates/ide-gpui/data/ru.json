@@ -2943,5 +2943,11 @@
   "The destination must be a .py file": "Место назначения должно быть файлом .py",
   "The file has no top-level elements to move": "В файле нет элементов верхнего уровня для перемещения",
   "To file:": "В файл:",
-  "Unmark Object": "Снять пометку с объекта"
+  "Unmark Object": "Снять пометку с объекта",
+  "Delete Row": "Удалить строку",
+  "Delete {count} Rows": "Удалить строки ({count})",
+  "Insert Row Above": "Вставить строку выше",
+  "Insert Row Below": "Вставить строку ниже",
+  "The plugin could not show this view": "Плагин не смог показать это представление",
+  "This view is a web page, which cannot be shown here.": "Это представление — веб-страница, её нельзя показать здесь."
 }

@@ -29,34 +29,24 @@ const MAX_ACCESSIBILITY_EXCERPT_BYTES: usize = 4 * 1024;
 
 impl<M: InputModeKind> InputBaseState<M> {
     fn accessibility_text_limit(&self) -> Option<usize> {
-        self.is_multi_line()
-            .then_some(FULL_ACCESSIBILITY_TEXT_LIMIT)
+        self.is_multi_line().then_some(FULL_ACCESSIBILITY_TEXT_LIMIT)
     }
 
     pub(super) fn exposes_full_accessibility_text(&self) -> bool {
-        self.accessibility_text_limit()
-            .is_none_or(|limit| self.text.len() <= limit)
+        self.accessibility_text_limit().is_none_or(|limit| self.text.len() <= limit)
     }
 
     /// The runs for this frame, or None where the field gives no text: no accessibility
     /// client, or a masked or unexposed value.
     /// `full_text` shares the copy made for the accessible value. Large bounded
     /// fields copy only their excerpt and leave the full value absent.
-    pub(super) fn accessibility_text_runs(
-        &self,
-        full_text: Option<&str>,
-        window: &Window,
-    ) -> Option<A11yTextRuns> {
+    pub(super) fn accessibility_text_runs(&self, full_text: Option<&str>, window: &Window) -> Option<A11yTextRuns> {
         let accessibility = self.accessibility.as_ref()?;
         if !window.is_a11y_active() || !accessibility.value_exposed() || self.masked {
             return None;
         }
         let range = self.selected_range();
-        let selection = if self.is_selection_reversed() {
-            (range.end, range.start)
-        } else {
-            (range.start, range.end)
-        };
+        let selection = if self.is_selection_reversed() { (range.end, range.start) } else { (range.start, range.end) };
         let scale = window.scale_factor();
         let Some(text) = full_text else {
             let limit = self.accessibility_text_limit()?;
@@ -76,12 +66,7 @@ impl<M: InputModeKind> InputBaseState<M> {
     }
 }
 
-fn capture_excerpt(
-    text: &Rope,
-    (anchor, focus): (usize, usize),
-    limit: usize,
-    scale: f32,
-) -> Option<A11yTextRuns> {
+fn capture_excerpt(text: &Rope, (anchor, focus): (usize, usize), limit: usize, scale: f32) -> Option<A11yTextRuns> {
     let budget = limit.min(MAX_ACCESSIBILITY_EXCERPT_BYTES);
     let before = budget / 2;
     let focus = text.clip_offset(focus, Bias::Left);
@@ -165,11 +150,7 @@ impl A11yTextRuns {
             let is_space = grapheme.chars().all(char::is_whitespace);
             let is_word_start = was_space && !is_space && offset != 0;
             was_space = is_space;
-            line.push(Grapheme {
-                text: grapheme,
-                is_word_start,
-                bounds: bounds_of(offset..offset + grapheme.len()),
-            });
+            line.push(Grapheme { text: grapheme, is_word_start, bounds: bounds_of(offset..offset + grapheme.len()) });
             if is_line_break(grapheme) {
                 flush(&mut line, &mut runs, &mut start);
             }
@@ -184,9 +165,7 @@ impl A11yTextRuns {
         }
         Some(Self {
             runs,
-            selection: selection.map(|(anchor, focus)| {
-                (character_index(text, anchor), character_index(text, focus))
-            }),
+            selection: selection.map(|(anchor, focus)| (character_index(text, anchor), character_index(text, focus))),
         })
     }
 
@@ -203,15 +182,11 @@ impl A11yTextRuns {
     }
 
     pub(crate) fn push(&self, builder: &mut gpui::A11ySubtreeBuilder) {
-        let ids: Vec<_> = (0..self.runs.len())
-            .map(|index| builder.synthetic_node_id(("text-run", index)))
-            .collect();
-        let selection = self
-            .selection
-            .map(|(anchor, focus)| accesskit::TextSelection {
-                anchor: position(&self.runs, &ids, anchor),
-                focus: position(&self.runs, &ids, focus),
-            });
+        let ids: Vec<_> = (0..self.runs.len()).map(|index| builder.synthetic_node_id(("text-run", index))).collect();
+        let selection = self.selection.map(|(anchor, focus)| accesskit::TextSelection {
+            anchor: position(&self.runs, &ids, anchor),
+            focus: position(&self.runs, &ids, focus),
+        });
         let mut previous_continues = false;
         for (index, run) in self.runs.iter().enumerate() {
             let id = ids[index];
@@ -245,35 +220,16 @@ impl Run {
     fn new(chunk: &[Grapheme<'_>], has_geometry: bool, scale: f32) -> Self {
         let text: String = chunk.iter().map(|g| g.text).collect();
         let character_lengths = chunk.iter().map(|g| g.text.len() as u8).collect();
-        let word_starts = chunk
-            .iter()
-            .enumerate()
-            .filter(|(_, g)| g.is_word_start)
-            .map(|(index, _)| index as u8)
-            .collect();
-        let bounds: Option<Vec<Bounds<Pixels>>> =
-            has_geometry.then(|| chunk.iter().filter_map(|g| g.bounds).collect());
+        let word_starts =
+            chunk.iter().enumerate().filter(|(_, g)| g.is_word_start).map(|(index, _)| index as u8).collect();
+        let bounds: Option<Vec<Bounds<Pixels>>> = has_geometry.then(|| chunk.iter().filter_map(|g| g.bounds).collect());
         let run_bounds = bounds.as_ref().and_then(|all| union(all, scale));
         let geometry = bounds.zip(run_bounds).map(|(all, run)| {
-            let positions = all
-                .iter()
-                .map(|b| f32::from(b.origin.x) * scale - run.x0 as f32)
-                .collect();
-            let widths = all
-                .iter()
-                .map(|b| f32::from(b.size.width) * scale)
-                .collect();
+            let positions = all.iter().map(|b| f32::from(b.origin.x) * scale - run.x0 as f32).collect();
+            let widths = all.iter().map(|b| f32::from(b.size.width) * scale).collect();
             (positions, widths)
         });
-        Self {
-            text,
-            character_lengths,
-            word_starts,
-            geometry,
-            bounds: run_bounds,
-            start: 0,
-            continues: false,
-        }
+        Self { text, character_lengths, word_starts, geometry, bounds: run_bounds, start: 0, continues: false }
     }
 
     fn len(&self) -> usize {
@@ -292,9 +248,7 @@ fn is_line_break(grapheme: &str) -> bool {
 
 /// The grapheme index at byte `offset`, counting a grapheme the offset falls inside as before it.
 fn character_index(text: &str, offset: usize) -> usize {
-    text.grapheme_indices(true)
-        .take_while(|(start, _)| *start < offset)
-        .count()
+    text.grapheme_indices(true).take_while(|(start, _)| *start < offset).count()
 }
 
 /// The position of the `index`-th character of the whole text, in its run. An index at the

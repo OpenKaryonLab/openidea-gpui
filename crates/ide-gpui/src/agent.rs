@@ -962,6 +962,16 @@ impl AgentPanel {
         cx.notify();
     }
 
+    /// Shows `task` with `prompt` in its message field, for the user to read and send.
+    pub fn open_with_prompt(&mut self, task: String, prompt: String, cx: &mut Context<Self>) {
+        // Leaving and coming back lets `switch_composer` put the text in, whichever task is shown.
+        if self.selected.as_ref() == Some(&task) {
+            self.select(None, cx);
+        }
+        self.composers.entry(Some(task.clone())).or_default().text = prompt;
+        self.select(Some(task), cx);
+    }
+
     /// Keeps what the composer holds for the task left, and puts back what it held for `next`: a draft, its file
     /// references and images never go to another task.
     fn switch_composer(&mut self, next: &Option<String>, cx: &mut Context<Self>) {

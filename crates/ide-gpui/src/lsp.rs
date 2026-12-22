@@ -1247,14 +1247,36 @@ impl HoverProvider for Provider {
         &self,
         text: &Rope,
         offset: usize,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut App,
     ) -> Task<Result<Option<lsp_types::Hover>>> {
+        let marked = self.view.upgrade().map(|v| v.read(cx)).filter(|v| !v.plugin_marks.is_empty());
+        if let Some(this) = marked.and_then(DocView::provider) {
+            let text = text.clone();
+            // The editor asks from inside its own update: what is drawn at the pointer is read after it.
+            return window.spawn(cx, async move |cx| {
+                if let Some(card) = cx.update(|window, cx| this.plugin_card(&text, offset, window, cx))? {
+                    return Ok(Some(card));
+                }
+                cx.update(|_, cx| this.hover_in(&this.hover, &text, offset, cx))?.await
+            });
+        }
         self.hover_in(&self.hover, text, offset, cx)
     }
 }
 
 impl Provider {
+    /// The card a plugin put at the pointer.
+    fn plugin_card(&self, text: &Rope, offset: usize, window: &Window, cx: &App) -> Option<lsp_types::Hover> {
+        let view = self.view.upgrade()?.read(cx);
+        // The kit resolves a point beside the text to the end of the line; a message is drawn there.
+        let end = text.line_end_offset(text.offset_to_point(offset).row);
+        let bounds = view.state.read(cx).range_to_bounds(&(end..end))?;
+        let mouse = window.mouse_position();
+        let past_end = offset == end && mouse.x <= bounds.right();
+        view.plugin_marks.hover(offset, past_end, text)
+    }
+
     pub fn hover_in(
         &self,
         slot: &Slot,

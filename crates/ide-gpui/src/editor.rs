@@ -212,7 +212,7 @@ pub struct DocView {
     /// A Gemfile: its bundle's check and the locked versions (`bundler.rs`).
     pub bundle: Option<Entity<crate::bundler::Bundle>>,
     /// Counts edit events, so an answer to a question asked before an edit can tell the text moved.
-    edits: u64,
+    pub(crate) edits: u64,
     /// `edits` at the last save: a `go.mod` saved with edits since then may need `go mod tidy`.
     edits_at_save: u64,
     /// A `go.mod` was edited and saved since the last `go mod tidy`: its banner offers to run it.
@@ -295,6 +295,7 @@ pub struct DocView {
     /// The import block folds once, when the parser has found the folds.
     fold_open: bool,
     pub decor: Decor,
+    pub(crate) plugin_marks: crate::plugins::decorations::Marks,
     pub lens: Lens,
     jumped: bool,
     pub(crate) menu: Option<crate::ctxmenu::Menu>,
@@ -509,6 +510,7 @@ impl DocView {
         let mut decor = state.update(cx, Decor::new);
         Self::fold_chip(&state, &decor.fold_tints, cx);
         decor.look = crate::rainbow::Look::of(&settings);
+        let plugin_marks = state.update(cx, crate::plugins::decorations::Marks::new);
         let lens = Lens::default();
         if provider.is_some() {
             state.update(cx, |state, cx| lens.install(state, cx));
@@ -574,8 +576,11 @@ impl DocView {
                 cx.notify()
             }),
             cx.observe_global::<gpui_kit::component::Theme>(|this, cx| {
-                Self::fold_chip(&this.state, &this.decor.fold_tints, cx)
+                Self::fold_chip(&this.state, &this.decor.fold_tints, cx);
+                this.plugin_marks.paint(cx);
+                this.show_plugin_messages(cx);
             }),
+            crate::plugins::decorations::observe(cx, |this, cx| this.load_plugin_marks(cx)),
         ];
         let load_changes = crate::loadchanges::applies(&info.path).then_some(load_changes);
         subscriptions.extend(load_changes.as_ref().map(|l| cx.observe(l, |_, _, cx| cx.notify())));
@@ -599,6 +604,7 @@ impl DocView {
             cx.new(|cx| crate::blame::Blame::new(info.path.to_path_buf(), info.id, state.clone(), backend.clone(), cx));
         let mut this = Self {
             blame,
+            plugin_marks,
             delimited: delimited::State::load(&info.path, &backend.dirs.data),
             path: info.path.to_path_buf(),
             root: None,
@@ -723,6 +729,7 @@ impl DocView {
             _subscriptions: subscriptions,
         };
         this.refresh_diags(cx);
+        this.load_plugin_marks(cx);
         decor::open(&mut this, cx);
         crate::depupdates::schedule(&mut this, true, cx);
         crate::pydantic::schedule(&mut this, true, cx);
@@ -825,6 +832,28 @@ impl DocView {
                 })
                 .collect();
         self.hints_mut().set_values(values, &state, cx);
+    }
+
+    fn load_plugin_marks(&mut self, cx: &mut Context<Self>) {
+        let (path, state) = (self.path.clone(), self.state.clone());
+        self.plugin_marks.load(&path, &state, cx);
+        self.show_plugin_messages(cx);
+    }
+
+    /// The byte ranges plugins marked.
+    pub fn plugin_marked(&self) -> Vec<std::ops::Range<usize>> {
+        self.plugin_marks.ranges()
+    }
+
+    /// The byte ranges plugins coloured from the syntax tree.
+    pub fn plugin_coloured(&self, cx: &App) -> Vec<std::ops::Range<usize>> {
+        self.plugin_marks.coloured(cx)
+    }
+
+    fn show_plugin_messages(&mut self, cx: &mut Context<Self>) {
+        let state = self.state.clone();
+        let messages = self.plugin_marks.messages(state.read(cx).text(), cx);
+        self.hints.set_plugins(messages, &state, cx);
     }
 
     pub fn hints(&self) -> &Hints {
@@ -2517,6 +2546,8 @@ impl DocView {
             let path = self.path.clone();
             crate::rename::edited(self, edit.start_byte, edit.old_end_byte, edit.new_end_byte);
             decor::shifted(self, row_edit);
+            self.hints.edited(edit.start_byte, edit.old_end_byte, edit.new_end_byte);
+            self.plugin_marks.edited(edit.start_byte, edit.old_end_byte, edit.new_end_byte);
             self.blame.update(cx, |b, cx| b.edited(row_edit.start.0, row_edit.old_end.0, row_edit.new_end.0, cx));
             breakpoints.update(cx, |b, cx| b.shift(&path, row_edit, cx));
             bookmarks.update(cx, |b, cx| b.shift(&path, row_edit, cx));
@@ -2637,6 +2668,10 @@ impl DocView {
             p.menu_is_open(self.state.read(cx).completion_menu_state().open);
         }
         decor::edited(self, cx);
+        if !self.plugin_marks.is_empty() || self.hints.has_plugins() {
+            self.plugin_marks.paint(cx);
+            self.show_plugin_messages(cx);
+        }
         self.recovery_touch(cx);
         if typed_here && !std::mem::take(&mut self.idle_skip) {
             self.schedule_idle_save(cx);
@@ -3280,6 +3315,7 @@ impl DocView {
             cx.notify();
         }
         if matches!(event, BackendEvent::Ide(IdeEvent::SettingsChanged { .. })) {
+            self.plugin_marks.ask_again();
             let settings = ide_host::ops::project::settings_get(&self.backend.host, &self.backend.window);
             self.features = theme::code_features(settings.editor.ligatures);
             let (known, editorconfig, detected) = &self.format_inputs;
@@ -3956,6 +3992,7 @@ impl Render for DocView {
         crate::rename::tick(self, window, cx);
         decor::tick(self, cx);
         crate::rainbow::tick(self, cx);
+        crate::plugins::decorations::tick(self, cx);
         crate::vim::tick(self, cx);
         lens::tick(self, cx);
         crate::find::tick(self, cx);
