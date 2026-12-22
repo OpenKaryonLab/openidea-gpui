@@ -6,9 +6,13 @@ mod common;
 
 use common::{Rig, rig_fake};
 use gpui_kit::{Entity, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, TestAppContext};
+use ide_core::{FileEdit, IpcPath, Pos, Range, TextEdit, WorkspaceEdit};
 use ide_gpui::editor::DocView;
 use ide_gpui::javadlg::{InterfaceCard, IntroduceCard, SignatureCard};
-use ide_lsp::types::{ExtractInterfaceInfo, InterfaceMember, KotlinIntroduceInfo, MethodSignature, SignatureParameter};
+use ide_lsp::types::{
+    ExtractInterfaceInfo, InterfaceMember, KotlinIntroduceInfo, MethodSignature, ProblemSeverity, RefactoringProblem,
+    ServerRefactored, SignatureParameter,
+};
 
 fn view(cx: &mut TestAppContext) -> (Rig, Entity<DocView>) {
     let (mut rig, _) = rig_fake(cx, &[("a.fk", b"let value = 1;\n")]);
@@ -348,4 +352,351 @@ fn pasting_a_one_line_java_method_into_kotlin_offers_conversion(cx: &mut TestApp
     rig.cx.update(|window, cx| overlay.update(cx, |o, cx| o.choose("Convert", window, cx)));
     let kotlin = view.read_with(&rig.cx, |v, cx| v.text(cx));
     assert_eq!(kotlin, "class Box {\n    fun twice(x: Int): Int {\n        return x * 2\n    }\n}\n");
+}
+
+fn python_info() -> MethodSignature {
+    let row = |name: &str, default: &str, annotation: &str, index| SignatureParameter {
+        type_name: annotation.into(),
+        name: name.into(),
+        default_value: default.into(),
+        original_index: index,
+    };
+    MethodSignature {
+        method_identifier: "python".into(),
+        modifier: String::new(),
+        return_type: "None".into(),
+        method_name: "m".into(),
+        parameters: vec![
+            row("self", "", "", 0),
+            row("a", "", "", 1),
+            row("/", "", "", 2),
+            row("*", "", "", 3),
+            row("key", "3", "int", 4),
+        ],
+        exceptions: Vec::new(),
+    }
+}
+
+#[gpui_kit::test]
+fn the_python_card_has_name_and_default_rows_and_a_preview_button(cx: &mut TestAppContext) {
+    let (mut rig, view) = view(cx);
+    rig.cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.sig = Some(SignatureCard::new(python_info(), 0, window, cx));
+            cx.notify();
+        })
+    });
+    let preview = |rig: &mut Rig| view.read_with(&rig.cx, |v, cx| v.sig.as_ref().unwrap().preview(cx));
+    assert_eq!(preview(&mut rig), "def m(self, a, /, *, key: int = 3) -> None:");
+    rig.cx.update(|window, _| window.refresh());
+    rig.cx.run_until_parked();
+    assert!(rig.cx.debug_bounds("sig-delegate").is_none(), "Python has no delegate");
+    assert!(rig.cx.debug_bounds("sig-ok").is_some() && rig.cx.debug_bounds("py-apply").is_none());
+    click(&mut rig, "sig-up-4");
+    assert_eq!(preview(&mut rig), "def m(self, a, /, key: int = 3, *) -> None:");
+    let sent = view.read_with(&rig.cx, |v, cx| v.sig.as_ref().unwrap().signature(cx).unwrap());
+    let names: Vec<_> = sent.parameters.iter().map(|p| (p.name.as_str(), p.original_index)).collect();
+    assert_eq!(names, [("self", 0), ("a", 1), ("/", 2), ("key", 4), ("*", 3)], "markers are rows");
+    click(&mut rig, "sig-add");
+    click(&mut rig, "sig-ok");
+    let e = error(&mut rig, &view, |v| v.sig.as_ref().and_then(|c| c.error.clone()));
+    assert_eq!(e.as_deref(), Some("Parameter name is not specified"), "the new row is empty");
+}
+
+#[gpui_kit::test]
+fn the_python_rows_reorder_from_the_keyboard_and_the_preview_shows_the_new_order(cx: &mut TestAppContext) {
+    let (mut rig, _) = rig_fake(cx, &[("a.fk", b"let value = 1;\n"), ("b.fk", b"let value = 2;\n")]);
+    let a = rig.project().join("a.fk");
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(a.clone(), None, window, cx)));
+    let ws = rig.ws.clone();
+    rig.until("the tab", |cx| ws.read_with(cx, |w, cx| w.editors().read(cx).tabs().len() == 1));
+    let view = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+    rig.cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.sig = Some(SignatureCard::new(python_info(), 0, window, cx));
+            cx.notify();
+        })
+    });
+    rig.cx.update(|window, _| window.refresh());
+    rig.cx.run_until_parked();
+    let up_focused = |rig: &mut Rig, row: usize| {
+        let handle = view.read_with(&rig.cx, |v, _| v.sig.as_ref().unwrap().params[row].up.clone());
+        rig.cx.update(|window, _| handle.is_focused(window))
+    };
+    for _ in 0..40 {
+        if up_focused(&mut rig, 4) {
+            break;
+        }
+        rig.cx.simulate_keystrokes("tab");
+    }
+    assert!(up_focused(&mut rig, 4), "Tab reaches the Move Up arrow of the last row");
+    let keystroke = Keystroke::parse("enter").unwrap();
+    rig.cx.simulate_event(KeyDownEvent { keystroke: keystroke.clone(), is_held: false, prefer_character_input: false });
+    rig.cx.simulate_event(KeyUpEvent { keystroke });
+    let declaration = |rig: &mut Rig| view.read_with(&rig.cx, |v, cx| v.sig.as_ref().unwrap().preview(cx));
+    assert_eq!(declaration(&mut rig), "def m(self, a, /, key: int = 3, *) -> None:");
+    assert!(up_focused(&mut rig, 3), "the focus follows the parameter");
+
+    show_preview(&mut rig, &view, rename_edit(&[(a.as_path(), "total")]), &[]);
+    rig.cx.update(|window, _| window.refresh());
+    rig.cx.run_until_parked();
+    assert!(rig.cx.debug_bounds("sig-up-3").is_none(), "no reordering while the preview step is shown");
+    assert!(rig.cx.debug_bounds("py-file-0").is_some());
+    let sent = view.read_with(&rig.cx, |v, cx| v.sig.as_ref().unwrap().signature(cx).unwrap());
+    assert_eq!(sent.parameters.iter().map(|p| p.original_index).collect::<Vec<_>>(), [0, 1, 2, 4, 3]);
+}
+
+fn warning(message: &str) -> RefactoringProblem {
+    RefactoringProblem { severity: ProblemSeverity::Warning, message: message.into() }
+}
+
+fn rename_edit(files: &[(&std::path::Path, &str)]) -> WorkspaceEdit {
+    WorkspaceEdit {
+        files: files
+            .iter()
+            .map(|(path, text)| FileEdit::Edit {
+                path: IpcPath(path.to_path_buf()),
+                edits: vec![TextEdit {
+                    range: Range { start: Pos::new(0, 4), end: Pos::new(0, 9) },
+                    new_text: (*text).into(),
+                }],
+                version: None,
+            })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+/// Fills the preview of the Python card from an edit prepared by the host, as its answer to Preview would.
+fn show_preview(rig: &mut Rig, view: &Entity<DocView>, edit: WorkspaceEdit, notes: &[&str]) {
+    let (host, window) = rig.ws.read_with(&rig.cx, |w, _| (w.backend().host.clone(), w.backend().window.clone()));
+    let mut edit = edit;
+    host.project(&window).unwrap().documents.prepare_workspace_edit(&mut edit).unwrap();
+    let answer =
+        ServerRefactored { problems: notes.iter().map(|n| warning(n)).collect(), edit: Some(edit), confirmation: None };
+    rig.cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            if v.sig.is_none() {
+                v.sig = Some(SignatureCard::new(python_info(), 0, window, cx));
+            }
+            v.sig.as_mut().unwrap().busy = true;
+            v.signature_answer(Ok(answer), window, cx);
+        })
+    });
+    let v = view.clone();
+    rig.until("the preview", move |cx| v.read_with(cx, |v, _| v.sig.as_ref().is_some_and(|c| c.preview.is_some())));
+}
+
+#[gpui_kit::test]
+fn the_python_preview_lists_changes_and_what_is_left_and_cancel_writes_nothing(cx: &mut TestAppContext) {
+    let (mut rig, _) = rig_fake(cx, &[("a.fk", b"let value = 1;\n"), ("b.fk", b"let value = 2;\n")]);
+    let (a, b) = (rig.project().join("a.fk"), rig.project().join("b.fk"));
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(a.clone(), None, window, cx)));
+    let ws = rig.ws.clone();
+    rig.until("the tab", |cx| ws.read_with(cx, |w, cx| w.editors().read(cx).tabs().len() == 1));
+    let view = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+
+    let edit = rename_edit(&[(a.as_path(), "total"), (b.as_path(), "total")]);
+    show_preview(&mut rig, &view, edit, &["use.py:8: thing.run(3, 4)"]);
+    let shown = view.read_with(&rig.cx, |v, _| {
+        let p = v.sig.as_ref().unwrap().preview.as_ref().unwrap();
+        let files: Vec<_> = p
+            .files
+            .iter()
+            .map(|f| (f.path.clone(), f.lines.iter().map(|l| (l.old.clone(), l.new.clone())).collect::<Vec<_>>()))
+            .collect();
+        (files, p.notes.clone(), v.sig.as_ref().unwrap().busy)
+    });
+    assert_eq!(
+        shown,
+        (
+            vec![
+                ("a.fk".to_owned(), vec![("let value = 1;".to_owned(), "let total = 1;".to_owned())]),
+                ("b.fk".to_owned(), vec![("let value = 2;".to_owned(), "let total = 2;".to_owned())]),
+            ],
+            vec!["use.py:8: thing.run(3, 4)".to_owned()],
+            false
+        )
+    );
+    rig.cx.update(|window, _| window.refresh());
+    rig.cx.run_until_parked();
+    for selector in ["py-preview", "py-file-0", "py-file-1", "py-notes", "py-apply", "py-back"] {
+        assert!(rig.cx.debug_bounds(selector).is_some(), "{selector} is drawn");
+    }
+    click(&mut rig, "py-back");
+    assert!(view.read_with(&rig.cx, |v, _| v.sig.as_ref().is_some_and(|c| c.preview.is_none())), "back is the form");
+    show_preview(&mut rig, &view, rename_edit(&[(a.as_path(), "total"), (b.as_path(), "total")]), &[]);
+    click(&mut rig, "sig-cancel");
+    assert!(view.read_with(&rig.cx, |v, _| v.sig.is_none()));
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "let value = 1;\n");
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "let value = 2;\n");
+}
+
+#[gpui_kit::test]
+fn a_python_preview_of_a_changed_file_is_refused_then_apply_and_one_undo_restore_both_files(cx: &mut TestAppContext) {
+    let (mut rig, _) = rig_fake(cx, &[("a.fk", b"let value = 1;\n"), ("b.fk", b"let value = 2;\n")]);
+    rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
+    let (a, b) = (rig.project().join("a.fk"), rig.project().join("b.fk"));
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(a.clone(), None, window, cx)));
+    let ws = rig.ws.clone();
+    rig.until("the tab", |cx| ws.read_with(cx, |w, cx| w.editors().read(cx).tabs().len() == 1));
+    rig.cx.run_until_parked();
+    let view = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+    let edit = || rename_edit(&[(a.as_path(), "total"), (b.as_path(), "total")]);
+
+    show_preview(&mut rig, &view, edit(), &[]);
+    std::fs::write(&b, "let value = 3;\n").unwrap();
+    click(&mut rig, "py-apply");
+    let refused = error(&mut rig, &view, |v| v.sig.as_ref().and_then(|c| c.error.clone()));
+    assert!(refused.is_some(), "the host refuses an edit computed from an older file");
+    assert!(view.read_with(&rig.cx, |v, _| v.sig.as_ref().unwrap().preview.is_none()), "back to the form");
+    assert_eq!(view.read_with(&rig.cx, |v, cx| v.text(cx)), "let value = 1;\n");
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "let value = 3;\n");
+
+    show_preview(&mut rig, &view, edit(), &[]);
+    click(&mut rig, "py-apply");
+    let v = view.clone();
+    rig.until("the rename", move |cx| v.read_with(cx, |v, cx| v.text(cx)) == "let total = 1;\n");
+    assert!(view.read_with(&rig.cx, |v, _| v.sig.is_none()), "the card closes");
+    let written = b.clone();
+    rig.until("the closed file written", move |_| {
+        std::fs::read_to_string(&written).is_ok_and(|t| t == "let total = 3;\n")
+    });
+
+    let announced = view.clone();
+    rig.until("the host to announce it", move |cx| announced.read_with(cx, |v, _| v.refactoring()));
+    let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+    rig.cx.update(|window, cx| state.update(cx, |s, cx| s.focus(window, cx)));
+    rig.cx.simulate_keystrokes(common::UNDO);
+    let v = view.clone();
+    rig.until("the undo", move |cx| v.read_with(cx, |v, cx| v.text(cx)) == "let value = 1;\n");
+    let closed = b.clone();
+    rig.until("the closed file restored too", move |_| {
+        std::fs::read_to_string(&closed).is_ok_and(|t| t == "let value = 3;\n")
+    });
+}
+
+#[gpui_kit::test]
+fn enter_applies_the_python_preview_and_escape_closes_it_and_a_late_answer_is_ignored(cx: &mut TestAppContext) {
+    let (mut rig, _) = rig_fake(cx, &[("a.fk", b"let value = 1;\n"), ("b.fk", b"let value = 2;\n")]);
+    rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
+    let (a, b) = (rig.project().join("a.fk"), rig.project().join("b.fk"));
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(a.clone(), None, window, cx)));
+    let ws = rig.ws.clone();
+    rig.until("the tab", |cx| ws.read_with(cx, |w, cx| w.editors().read(cx).tabs().len() == 1));
+    rig.cx.run_until_parked();
+    let view = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+    let edit = || rename_edit(&[(a.as_path(), "total"), (b.as_path(), "total")]);
+    let focused = |rig: &mut Rig| {
+        rig.cx.update(|window, cx| view.read(cx).sig.as_ref().is_some_and(|c| c.focus.is_focused(window)))
+    };
+
+    show_preview(&mut rig, &view, edit(), &[]);
+    rig.cx.run_until_parked();
+    assert!(focused(&mut rig), "the preview has the keyboard");
+    rig.cx.simulate_keystrokes("escape");
+    assert!(view.read_with(&rig.cx, |v, _| v.sig.is_none()), "escape closes it");
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "let value = 2;\n");
+    assert_eq!(view.read_with(&rig.cx, |v, cx| v.text(cx)), "let value = 1;\n");
+
+    // An answer that arrives after Cancel opens nothing.
+    let late = ServerRefactored { problems: Vec::new(), edit: Some(edit()), confirmation: None };
+    rig.cx.update(|window, cx| view.update(cx, |v, cx| v.signature_answer(Ok(late), window, cx)));
+    rig.cx.run_until_parked();
+    assert!(view.read_with(&rig.cx, |v, _| v.sig.is_none()));
+
+    show_preview(&mut rig, &view, edit(), &[]);
+    rig.cx.run_until_parked();
+    rig.cx.simulate_keystrokes("enter");
+    let v = view.clone();
+    rig.until("the rename", move |cx| v.read_with(cx, |v, cx| v.text(cx)) == "let total = 1;\n");
+    let written = b.clone();
+    rig.until("the closed file written", move |_| {
+        std::fs::read_to_string(&written).is_ok_and(|t| t == "let total = 2;\n")
+    });
+}
+
+#[gpui_kit::test]
+fn after_back_and_after_a_refused_edit_enter_stays_out_of_the_source_file(cx: &mut TestAppContext) {
+    let (mut rig, _) = rig_fake(cx, &[("a.fk", b"let value = 1;\n"), ("b.fk", b"let value = 2;\n")]);
+    rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
+    let (a, b) = (rig.project().join("a.fk"), rig.project().join("b.fk"));
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(a.clone(), None, window, cx)));
+    let ws = rig.ws.clone();
+    rig.until("the tab", |cx| ws.read_with(cx, |w, cx| w.editors().read(cx).tabs().len() == 1));
+    rig.cx.run_until_parked();
+    let view = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+    let edit = || rename_edit(&[(a.as_path(), "total"), (b.as_path(), "total")]);
+    let source = |rig: &Rig| view.read_with(&rig.cx, |v, cx| v.text(cx));
+
+    show_preview(&mut rig, &view, edit(), &[]);
+    click(&mut rig, "py-back");
+    rig.cx.simulate_keystrokes("enter");
+    rig.cx.run_until_parked();
+    assert_eq!(source(&rig), "let value = 1;\n", "enter did not reach the source");
+    assert!(view.read_with(&rig.cx, |v, _| v.sig.as_ref().is_some_and(|c| c.preview.is_none())));
+
+    show_preview(&mut rig, &view, edit(), &[]);
+    std::fs::write(&b, "let value = 3;\n").unwrap();
+    click(&mut rig, "py-apply");
+    let refused = error(&mut rig, &view, |v| v.sig.as_ref().and_then(|c| c.error.clone()));
+    assert!(refused.is_some());
+    rig.cx.simulate_keystrokes("enter");
+    rig.cx.run_until_parked();
+    assert_eq!(source(&rig), "let value = 1;\n", "enter did not reach the source");
+}
+
+#[gpui_kit::test]
+fn enter_on_a_focused_preview_button_does_not_apply_the_edit(cx: &mut TestAppContext) {
+    let (mut rig, _) = rig_fake(cx, &[("a.fk", b"let value = 1;\n"), ("b.fk", b"let value = 2;\n")]);
+    rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
+    let (a, b) = (rig.project().join("a.fk"), rig.project().join("b.fk"));
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(a.clone(), None, window, cx)));
+    let ws = rig.ws.clone();
+    rig.until("the tab", |cx| ws.read_with(cx, |w, cx| w.editors().read(cx).tabs().len() == 1));
+    rig.cx.run_until_parked();
+    let view = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+
+    show_preview(&mut rig, &view, rename_edit(&[(a.as_path(), "total"), (b.as_path(), "total")]), &[]);
+    rig.cx.run_until_parked();
+    rig.cx.simulate_keystrokes("tab");
+    let own = rig.cx.update(|window, cx| view.read(cx).sig.as_ref().is_some_and(|c| c.focus.is_focused(window)));
+    assert!(!own, "tab moved the focus to a button");
+    rig.cx.simulate_keystrokes("enter");
+    rig.cx.run_until_parked();
+    let (busy, preview) = view.read_with(&rig.cx, |v, _| {
+        let card = v.sig.as_ref().unwrap();
+        (card.busy, card.preview.is_some())
+    });
+    assert!(!busy && preview, "enter on a button did not start the apply");
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "let value = 2;\n");
+}
+
+#[gpui_kit::test]
+fn a_failed_apply_gives_the_card_back_to_the_user(cx: &mut TestAppContext) {
+    let (mut rig, _) = rig_fake(cx, &[("a.fk", b"let value = 1;\n"), ("b.fk", b"let value = 2;\n")]);
+    rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
+    let (a, b) = (rig.project().join("a.fk"), rig.project().join("b.fk"));
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(a.clone(), None, window, cx)));
+    let ws = rig.ws.clone();
+    rig.until("the tab", |cx| ws.read_with(cx, |w, cx| w.editors().read(cx).tabs().len() == 1));
+    rig.cx.run_until_parked();
+    let view = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+
+    show_preview(&mut rig, &view, rename_edit(&[(a.as_path(), "total"), (b.as_path(), "total")]), &[]);
+    let (backend, root) = (rig.ws.read_with(&rig.cx, |w, _| w.backend().clone()), rig.project());
+    let revoked = rig.cx.update(|_, cx| {
+        backend.call(cx, move |host, _| async move {
+            ide_host::ops::project::project_trust_set(&host, root, false, false).await
+        })
+    });
+    rig.cx.update(|_, cx| cx.spawn(async move |_| drop(revoked.await)).detach());
+    let (host, window) = rig.ws.read_with(&rig.cx, |w, _| (w.backend().host.clone(), w.backend().window.clone()));
+    rig.until("trust revoked", move |_| host.project(&window).is_ok_and(|p| !p.is_trusted()));
+    click(&mut rig, "py-apply");
+    let v = view.clone();
+    rig.until("the card to be free", move |cx| v.read_with(cx, |v, _| v.sig.as_ref().is_some_and(|c| !c.busy)));
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "let value = 2;\n");
+    rig.cx.simulate_keystrokes("escape");
+    assert!(view.read_with(&rig.cx, |v, _| v.sig.is_none()), "escape closes the card");
 }

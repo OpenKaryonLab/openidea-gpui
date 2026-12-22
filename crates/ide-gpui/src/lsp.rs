@@ -262,6 +262,12 @@ struct Guard {
 }
 
 impl Slot {
+    fn cancel(&self, host: &Arc<Host>) {
+        if let Some(id) = self.0.take() {
+            host.cancel_request(id);
+        }
+    }
+
     fn begin(&self, host: &Arc<Host>) -> Guard {
         let id = RequestId::next();
         if let Some(previous) = self.0.replace(Some(id)) {
@@ -334,6 +340,11 @@ struct Listed {
 }
 
 impl Provider {
+    /// Cancels the request of the code action slot, which a refactoring card is waiting for.
+    pub fn cancel_action(&self) {
+        self.action.cancel(&self.backend.host);
+    }
+
     /// The tab the provider answers for.
     pub fn view(&self) -> WeakEntity<DocView> {
         self.view.clone()

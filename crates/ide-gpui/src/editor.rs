@@ -886,7 +886,13 @@ impl DocView {
                 this.update_in(cx, |this, window, cx| done(this, value, window, cx)).ok();
             }
             Err(e) => {
-                this.update(cx, |this, cx| this.say(Level::Error, e.to_string(), cx)).ok();
+                this.update(cx, |this, cx| {
+                    if let Some(card) = this.sig.as_mut() {
+                        card.busy = false;
+                    }
+                    this.say(Level::Error, e.to_string(), cx)
+                })
+                .ok();
             }
         })
         .detach();
@@ -3797,7 +3803,7 @@ impl Render for DocView {
                 }
             }))
             .on_action(cx.listener(|this, _: &RefactorSignature, w, cx| {
-                if matches!(this.language.as_str(), "java" | "kotlin") {
+                if matches!(this.language.as_str(), "java" | "kotlin" | "python") {
                     this.start_signature(w, cx)
                 } else {
                     this.actions_only(Only::Signature, w, cx)
@@ -3950,6 +3956,10 @@ impl Render for DocView {
                     if menu {
                         cx.stop_propagation();
                         cx.notify();
+                    }
+                    if this.sig.as_ref().is_some_and(|c| c.python) {
+                        this.close_python_card(window, cx);
+                        cx.stop_propagation();
                     }
                     let closed = this.hints.close_signature() | this.quick.close_unpinned() | this.macros.close();
                     let editing = this.state.read(cx).focus_handle(cx).is_focused(window);
