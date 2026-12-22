@@ -38,6 +38,7 @@ pub fn with_typed(config: &mut Vec<AgentConfigOption>, models: &[String]) {
             default_value: None,
             values: Vec::new(),
             via: AgentConfigVia::Option,
+            boolean: None,
         });
     }
     for option in config.iter_mut().filter(|o| is_model(o)) {

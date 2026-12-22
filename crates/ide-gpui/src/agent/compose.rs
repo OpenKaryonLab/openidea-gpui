@@ -6,7 +6,7 @@ use super::composer::{self, token_at};
 use super::{AgentPanel, Picker};
 use crate::theme::{self, metrics};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Disableable as _, Sizable as _};
+use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use ide_agent::{
@@ -235,7 +235,11 @@ impl AgentPanel {
             }
         }
         let takes_id = self.typed_models().is_some();
-        let rank = |o: &AgentConfigOption| SETTINGS.iter().position(|c| o.category.as_deref() == Some(c));
+        let rank = |o: &AgentConfigOption| {
+            // Switches follow the lists.
+            let switch = (o.boolean == Some(true)).then_some(SETTINGS.len());
+            SETTINGS.iter().position(|c| o.category.as_deref() == Some(c)).or(switch)
+        };
         let mut shown: Vec<_> = options
             .into_iter()
             .filter(|o| {
@@ -550,6 +554,21 @@ impl AgentPanel {
                     .iter()
                     .find(|v| Some(v.value.as_str()) == current)
                     .map_or_else(|| current.unwrap_or(&o.name).to_owned(), |v| v.name.clone());
+                if o.boolean == Some(true) {
+                    let on = current == Some("true");
+                    let selector = format!("agent-config-{}", o.id);
+                    let state = crate::locale::text(if on { "On" } else { "Off" });
+                    let id = o.id.clone();
+                    return Button::new(SharedString::from(selector.clone()))
+                        .debug_selector(move || selector)
+                        .small()
+                        .ghost()
+                        .selected(on)
+                        .label(format!("{}: {state}", crate::locale::text(&o.name)))
+                        .tooltip(crate::locale::text(o.description.as_deref().unwrap_or(&o.name)))
+                        .on_click(cx.listener(move |this, _, _, cx| this.choose_config(&id, (!on).to_string(), cx)))
+                        .into_any_element();
+                }
                 let category = o.category.clone().unwrap_or_default();
                 Button::new(SharedString::from(format!("agent-config-{category}")))
                     .debug_selector(move || format!("agent-config-{category}"))

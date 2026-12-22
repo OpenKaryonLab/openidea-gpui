@@ -8340,6 +8340,7 @@ async fn reconcile_interrupted_enforces_policies_one_shot_flag_and_all_safety_gu
                     default_value: None,
                     via: AgentConfigVia::Mode,
                     values: Vec::new(),
+                    boolean: None,
                 });
             }
         }

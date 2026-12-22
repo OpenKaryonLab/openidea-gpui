@@ -24,8 +24,8 @@ The first word of a prompt picks what the agent does:
 - The continuation prompt a resumed task sends (it opens with "The previous turn was interrupted") is answered
   "Picked up where I left off.".
 
-Every session offers slash commands (`/review`, `/explain <topic>`) and three settings (model,
-mode, effort). It can fork a session, roll back turns, and take messages into a running turn (an
+Every session offers slash commands (`/review`, `/explain <topic>`) and four settings (model,
+mode, effort and the ultracode switch). It can fork a session, roll back turns, and take messages into a running turn (an
 `echo` one is answered there; a `wait` one waits for the next tick of `slow`). Every message it receives goes to the file named by its first argument (or FAKE_ACP_LOG) when given.
 """
 import glob
@@ -41,7 +41,7 @@ NAME = os.environ.get("FAKE_ACP_NAME", "fake-acp")
 next_id = 1000
 cancelled = set()
 waiting = []  # steered messages not taken yet
-config = {"model": "fast", "mode": "default", "effort": "medium"}
+config = {"model": "fast", "mode": "default", "effort": "medium", "ultracode": False}
 COMMANDS = [
     {"name": "review", "description": "Review the current changes"},
     {"name": "explain", "description": "Explain a topic", "input": {"hint": "topic"}},
@@ -110,6 +110,8 @@ def config_options():
         select_option("model", "Model", "model", [("fast", "Fast Model"), ("smart", "Smart Model")]),
         select_option("mode", "Mode", "mode", [("default", "Default"), ("plan", "Plan")]),
         select_option("effort", "Effort", "thought_level", [("low", "Low"), ("medium", "Medium"), ("high", "High")]),
+        {"id": "ultracode", "name": "Ultracode", "category": "model_config", "type": "boolean",
+         "currentValue": config["ultracode"], "description": "Run a dynamic workflow on every task, at any effort level"},
     ]
 
 

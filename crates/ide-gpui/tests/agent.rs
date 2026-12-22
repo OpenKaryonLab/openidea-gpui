@@ -509,6 +509,13 @@ fn the_composer_completes_sets_the_session_runs_commands_and_queues(cx: &mut Tes
     let set = a.received("session/set_config_option");
     assert_eq!(set.last().unwrap()["params"]["value"], "smart", "{set:?}");
     assert!(rig::shown(a.cx(), "agent-config-model"));
+    // A switch flips in place.
+    click(a.cx(), "agent-config-ultracode");
+    a.wait("the switch", |p| {
+        p.selected_task()
+            .is_some_and(|t| t.config.iter().any(|o| o.id == "ultracode" && o.current.as_deref() == Some("true")))
+    });
+    assert_eq!(a.received("session/set_config_option").last().unwrap()["params"]["value"], true);
     a.type_keys("");
     a.cx().simulate_keystrokes("alt-t");
     a.wait("the effort", |p| {
