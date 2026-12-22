@@ -435,7 +435,10 @@ impl TargetsView {
                     if mask == SSH {
                         let ssh = self.ssh(cx);
                         if ssh.is_empty() {
-                            col = col.child(note(tr("There are no SSH configurations yet."), cx));
+                            col = col.child(note(
+                                tr("Add SSH configurations in Settings › Tools › SSH Configurations."),
+                                cx,
+                            ));
                         }
                         let current = text(&target, "sshConfig");
                         let pick =

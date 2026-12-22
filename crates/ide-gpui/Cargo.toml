@@ -1,7 +1,7 @@
 [package]
 name = "ide-gpui"
 description = "Native GPUI front end for the IDE backend"
-version = "0.2.0"
+version = "0.3.0"
 edition.workspace = true
 license.workspace = true
 

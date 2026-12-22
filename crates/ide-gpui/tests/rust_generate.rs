@@ -91,8 +91,14 @@ fn generate_implements_missing_members_and_adds_derives_and_accessors(cx: &mut T
     let t = list_at(&mut rig, &view, 10, 16, "generate", "Implement missing members");
     assert!(!t.iter().any(|t| t.starts_with("Derive")), "no derive on an impl: {t:?}");
     pick(&mut rig, &view, "Implement missing members");
+    let mut shown = Instant::now();
     rig.until_clocked("the stubs", |cx| {
         let t = text(cx);
+        // Without the stubs, the log says what was picked and what came of it.
+        if shown.elapsed() > Duration::from_secs(30) {
+            println!("no stubs; the list has {:?} and the text is\n{t}", titles(&view, cx));
+            shown = Instant::now();
+        }
         t.contains("fn area(&self) -> f64 {") && t.contains("fn name(&self) -> String {")
     });
 

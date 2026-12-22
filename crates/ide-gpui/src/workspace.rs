@@ -541,6 +541,8 @@ pub struct Workspace {
     mcp_reported: Option<String>,
     mcp_report: Option<Task<()>>,
     mcp_watch: Option<(EntityId, Subscription)>,
+    /// The text tab used last: the view that showed it and the tab it belongs to.
+    mcp_last_text: Option<(WeakEntity<DocView>, WeakEntity<DocView>)>,
     /// File › New Project, while open.
     new_project: Option<Entity<crate::newproject::NewProjectDialog>>,
     _subscriptions: Vec<Subscription>,
@@ -658,8 +660,8 @@ impl Workspace {
         let find_popup = cx.new(|cx| FindPopup::new(overlay.clone(), backend.clone(), intel.clone(), window, cx));
         let chooser = cx.new(|cx| crate::chooser::Chooser::new(window, cx));
         let database = cx.new(|cx| crate::db::DatabasePanel::new(backend.clone(), overlay.clone(), cx));
-        let services = cx.new(|cx| crate::services::ServicesPanel::new(backend.clone(), cx));
         let remote_host = cx.new(|cx| crate::deploy::RemoteHostPanel::new(backend.clone(), cx));
+        let services = cx.new(|cx| crate::services::ServicesPanel::new(backend.clone(), cx));
         let cargo = cx.new(|cx| crate::cargo::CargoPanel::new(backend.clone(), window, cx));
         let npm_scripts = cx.new(|cx| crate::npmscripts::NpmPanel::new(run.clone(), weak.clone(), cx));
         let endpoints = cx.new(|cx| crate::endpoints::EndpointsPanel::new(backend.clone(), weak.clone(), window, cx));
@@ -1391,6 +1393,7 @@ impl Workspace {
             mcp_reported: None,
             mcp_report: None,
             mcp_watch: None,
+            mcp_last_text: None,
             whats_new_pending: false,
             welcome_plugins: None,
             plugins_subscription: None,
@@ -1924,10 +1927,23 @@ impl Workspace {
 
     /// Tells the MCP server the open editors and the focused one's selection, once edits settle.
     fn schedule_mcp_report(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let area = self.editors.read(cx);
+        if let Some(view) = area.active() {
+            self.mcp_last_text = Some((view.downgrade(), area.tab_of(view, cx).downgrade()));
+        }
         self.mcp_report = Some(cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(300)).await;
             this.update_in(cx, |this, window, cx| this.report_mcp_editors(window, cx)).ok();
         }));
+    }
+
+    /// The text tab used last, while an agent's tab is in front of it and it is still open.
+    fn text_behind_agent(&self, cx: &App) -> Option<Entity<DocView>> {
+        let area = self.editors.read(cx);
+        crate::agent::tab::tab_task(&area.front_extra()?)?;
+        let (view, tab) = self.mcp_last_text.as_ref()?;
+        let tab = tab.upgrade().filter(|t| area.tabs().contains(t))?;
+        Some(view.upgrade().unwrap_or(tab))
     }
 
     fn report_mcp_editors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1944,12 +1960,14 @@ impl Workspace {
             }
         }
         let active = area.active().cloned();
+        let agent_fallback = active.is_none();
+        let active = active.or_else(|| self.text_behind_agent(cx));
         let focused = active.as_ref().map(|view| {
             let v = view.read(cx);
             let state = v.state.read(cx);
             let text = state.text().to_string();
             let sel = crate::actions::selections(state).first().map_or(0..0, |s| s.range());
-            crate::mcp::focused_editor(&v.path, &text, sel)
+            ide_host::mcp::FocusedEditor { agent_fallback, ..crate::mcp::focused_editor(&v.path, &text, sel) }
         });
         match &active {
             Some(view) => {
@@ -2076,6 +2094,7 @@ impl Workspace {
     fn services_event(&mut self, event: &crate::services::ServicesEvent, window: &mut Window, cx: &mut Context<Self>) {
         use crate::services::ServicesEvent as E;
         match event.clone() {
+            E::ChangeLimits(container) => self.change_container_limits(container, window, cx),
             E::Terminal { title, program, args } => {
                 self.show_tool(ToolId::Terminal, cx);
                 self.in_terminal_window(window, cx, move |t, window, cx| {
@@ -2541,6 +2560,20 @@ impl Workspace {
             .ok();
         })
         .detach();
+    }
+
+    fn change_container_limits(
+        &mut self,
+        container: crate::services::limits::DevContainer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::services::limits::{Closed, LimitsDialog};
+        let restore = window.focused(cx);
+        let view = cx.new(|cx| LimitsDialog::new(self.backend.clone(), container, window, cx));
+        cx.subscribe_in(&view, window, |this, _, _: &Closed, window, cx| this.close_dialog(window, cx)).detach();
+        self.show_dialog(view.into(), None, window, cx);
+        self.deploy_restore = restore;
     }
 
     pub fn deployment_configuration(&mut self, window: &mut Window, cx: &mut Context<Self>) {

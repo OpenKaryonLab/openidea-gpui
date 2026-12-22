@@ -506,11 +506,10 @@ impl PluginSettings {
         make: impl FnOnce(&Json, &mut Window, &mut Context<Self>) -> (Control, Subscription),
     ) -> &Control {
         let value = self.value_at(path, cx);
-        if !self.held.contains_key(&path) {
+        let held = self.held.entry(path).or_insert_with(|| {
             let (control, subscription) = make(&value, window, cx);
-            self.held.insert(path, Held { control, given: value.clone(), _subscription: subscription });
-        }
-        let held = self.held.get_mut(&path).expect("made above");
+            Held { control, given: value.clone(), _subscription: subscription }
+        });
         if held.given != value {
             let text = as_text(&value);
             match &held.control {
