@@ -558,13 +558,13 @@ mod tests {
     /// Names, samples and units that read the same in Russian.
     #[rustfmt::skip]
     const SAME_IN_RUSSIAN: &[&str] = &[
-        "Cargo Check", "C/C++", "CMake", "Classic Mac OS (\\r)", "Clippy", "Detekt", "English", "Epytext",
+        ".NET", "Cargo Check", "C/C++", "CMake", "Classic Mac OS (\\r)", "Clippy", "Composer", "Detekt", "English", "Epytext",
         "GOEXPERIMENT", "GOPATH", "GOROOT", "Git", "Go", "Go SDK", "Google", "Gradle", "Gradle JVM", "HTTP",
-        "HotSwap", "IntelliJ IDEA", "JDKs", "Java", "NAME=value; NAME2=value", "NumPy", "OS", "OpenIDEA",
-        "Python", "Python › Black", "Python › Ruff", "RuboCop", "Ruby", "Ruby SDK", "Rust", "Rustfmt", "SDK",
-        "SDKs", "SOCKS", "Swift", "TODO", "TypeScript", "Unittests", "Windows (\\r\\n)", "Wrapper", "Xcode",
-        "amd64", "android", "arm", "arm64", "cProfile", "cgo", "darwin", "freebsd", "ios", "js", "linux",
-        "py-spy", "pytest", "reStructuredText", "riscv64", "wasip1", "wasm", "windows", "Русский",
+        "HotSwap", "IntelliJ IDEA", "JDKs", "JRE", "Java", "Laravel Pint", "Maven", "NAME=value; NAME2=value", "NumPy", "OS", "OpenIDEA",
+        "PHP", "PHP-CS-Fixer", "Python", "Python › Black", "Python › Ruff", "RuboCop", "Ruby", "Ruby SDK", "Rust", "Rustfmt", "SDK",
+        "SDKs", "SOCKS", "Swift", "TODO", "TypeScript", "Unittests", "Unity", "Windows (\\r\\n)", "Wrapper", "Xcode",
+        "amd64", "android", "arm", "arm64", "cProfile", "cgo", "composer.json", "darwin", "freebsd", "ios", "js", "linux",
+        "py-spy", "pytest", "reStructuredText", "riscv64", "wasip1", "wasm", "windows", "yappi", "Русский",
     ];
 
     /// Every text of the registered pages as the window shows it now.
