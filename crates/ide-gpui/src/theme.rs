@@ -652,7 +652,7 @@ fn high_contrast() -> Palette {
         fold_placeholder: h(0x33353b),
         inlay_fg: h(0xccced3),
         inlay_bg: h(0x33353b),
-        debug_line: h(0x1b2c52),
+        debug_line: h(0x002673),
         breakpoint_line: h(0x4d1f28),
         wave_error: h(0xff6b78),
         wave_warning: h(0xffd36b),

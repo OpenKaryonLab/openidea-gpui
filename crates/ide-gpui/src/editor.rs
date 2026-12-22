@@ -469,6 +469,7 @@ impl DocView {
                 bookmarks.clone(),
                 debugger.clone(),
                 decor.marks.clone(),
+                &language,
                 cx,
             )
         });

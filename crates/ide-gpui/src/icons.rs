@@ -76,6 +76,8 @@ pub const GUTTER_OVERRIDING: &str = "ui-icons/expui/gutter/overridingMethod.svg"
 pub const GUTTER_STUB: &str = "ui-icons/expui/general/autoscrollToSource.svg";
 pub const GUTTER_BREAKPOINT: &str = "ui-icons/expui/breakpoints/breakpoint.svg";
 pub const GUTTER_BULB: &str = "ui-icons/expui/codeInsight/intentionBulb.svg";
+/// The execution point of the languages CLion, RustRover and Rider debug.
+pub const GUTTER_NEXT_STATEMENT: &str = "ui-icons/expui/debugger/nextStatement.svg";
 pub const GUTTER_BP_DISABLED: &str = "ui-icons/expui/breakpoints/breakpointDisabled.svg";
 pub const GUTTER_BOOKMARK: &str = "ui-icons/expui/toolwindows/bookmarks.svg";
 pub const GUTTER_BP_INVALID: &str = "ui-icons/expui/breakpoints/breakpointInvalid.svg";
@@ -362,7 +364,14 @@ mod tests {
             let text = std::fs::read_to_string(&path).unwrap();
             assert!(!text.contains("\"icons/"), "{name} uses a kit icon");
         }
-        for path in [GUTTER_IMPLEMENTED, GUTTER_OVERRIDING, GUTTER_BULB, GUTTER_BP_DISABLED, GUTTER_BP_INVALID] {
+        for path in [
+            GUTTER_IMPLEMENTED,
+            GUTTER_OVERRIDING,
+            GUTTER_BULB,
+            GUTTER_BP_DISABLED,
+            GUTTER_BP_INVALID,
+            GUTTER_NEXT_STATEMENT,
+        ] {
             assert!(Embedded::get(path).is_some(), "{path}");
         }
     }

@@ -3289,6 +3289,21 @@ struct Gutter {
     has_bookmarks: std::cell::Cell<bool>,
     debugger: Entity<Debugger>,
     marks: Rc<crate::decor::Marks>,
+    /// The execution point has an arrow in the gutter, over a breakpoint there.
+    arrow: bool,
+}
+
+/// The languages whose gutter shows the next statement's arrow, as CLion, RustRover and Rider do.
+fn draws_arrow(language: &str) -> bool {
+    matches!(language, "c" | "cpp" | "objective-c" | "objective-cpp" | "rust" | "csharp" | "fsharp" | "vb")
+}
+
+fn execution_point(line: usize, arrow: bool, slot: usize, look: &theme::Palette) -> LineDecoration {
+    let point = LineDecoration::new(line).with_background(look.debug_line);
+    if !arrow {
+        return point;
+    }
+    point.with_gutter_icon(crate::icons::GUTTER_NEXT_STATEMENT, look.wave_warning).with_slot(slot)
 }
 
 impl Gutter {
@@ -3349,7 +3364,7 @@ impl LineDecorationProvider for Gutter {
             );
         }
         if let Some(line) = stopped.filter(|line| rows.contains(line)) {
-            out.push(LineDecoration::new(line).with_background(look.debug_line));
+            out.push(execution_point(line, self.arrow, area, &look));
         }
         out
     }
@@ -3371,9 +3386,12 @@ pub fn install_gutter(
     bookmarks: Entity<crate::bookmarks::Bookmarks>,
     debugger: Entity<Debugger>,
     marks: Rc<crate::decor::Marks>,
+    language: &str,
     cx: &mut Context<EditorState>,
 ) {
-    let provider = Rc::new(Gutter { path, breakpoints, bookmarks, has_bookmarks: Default::default(), debugger, marks });
+    let arrow = draws_arrow(language);
+    let provider =
+        Rc::new(Gutter { path, breakpoints, bookmarks, has_bookmarks: Default::default(), debugger, marks, arrow });
     state.create_line_decorations_collection(provider, cx);
 }
 
@@ -4769,6 +4787,16 @@ mod tests {
         super::sort_by_name(&mut nodes);
         let names: Vec<&str> = nodes.iter().map(|n| n.name.as_str()).collect();
         assert_eq!(names, ["[2]", "[10]", "A", "a1", "a2", "a10", "b"]);
+    }
+
+    #[test]
+    fn the_execution_point_has_an_arrow_only_in_the_languages_clion_and_rider_debug() {
+        let look = crate::theme::Palette::of(true);
+        for (language, icon) in [("rust", true), ("cpp", true), ("csharp", true), ("python", false), ("java", false)] {
+            let point = super::execution_point(4, super::draws_arrow(language), 1, &look);
+            assert_eq!((point.row(), point.background()), (4, Some(look.debug_line)), "{language}");
+            assert_eq!(point.gutter_icon().is_some(), icon, "{language}");
+        }
     }
 
     #[test]
