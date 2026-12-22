@@ -376,6 +376,18 @@ impl Git {
         self.info.as_ref().is_some_and(|i| i.operation.as_deref() == Some("merge"))
     }
 
+    /// Refresh pressed by the user: also drops the linked worktrees Git removed meanwhile.
+    pub fn refresh_roots(&mut self, cx: &mut Context<Self>) {
+        let task = self.backend.call(cx, |host, w| async move { vcs::vcs_refresh_roots(&host, &w).await });
+        cx.spawn(async move |this, cx| {
+            if let Err(e) = task.await {
+                tracing::debug!("cannot refresh the repositories: {e}");
+            }
+            this.update(cx, |this, cx| this.refresh(cx)).ok();
+        })
+        .detach();
+    }
+
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         if self.key.is_none() {
             return;

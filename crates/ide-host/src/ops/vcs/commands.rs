@@ -608,6 +608,18 @@ fn unavailable_vcs_root(root: &Path) -> VcsRoot {
     }
 }
 
+/// Retry for unavailable repositories: drops the linked worktrees Git removed while the project
+/// knew them; a repository that is only unreachable stays and comes back by itself.
+#[command(trust = always)]
+pub async fn vcs_refresh_roots(host: &Host, window: &str) -> IdeResult<()> {
+    let project = host.project(window)?;
+    blocking(move || {
+        project.retry_repositories();
+        Ok(())
+    })
+    .await
+}
+
 /// The project's repositories, the primary one first.
 #[command(trust = always)]
 pub async fn vcs_roots(host: &Host, window: &str) -> IdeResult<Vec<VcsRoot>> {
@@ -3847,6 +3859,7 @@ ide_command::domain!(
     vcs_reword,
     vcs_extract_commit_changes,
     vcs_roots,
+    vcs_refresh_roots,
     vcs_detected_roots,
     vcs_shelf_delete,
     vcs_shelf_diff,

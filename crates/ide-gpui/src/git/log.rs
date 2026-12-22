@@ -1439,7 +1439,7 @@ impl LogPanel {
     /// Reloads the status, the branches and the log.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         self.git.update(cx, |g, cx| {
-            g.refresh(cx);
+            g.refresh_roots(cx);
             g.reload_log(cx);
         });
         if self.cherry_on {
