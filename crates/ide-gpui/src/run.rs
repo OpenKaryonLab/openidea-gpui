@@ -3028,7 +3028,7 @@ impl Run {
             Row::item(CLEAR, "Clear All"),
         ];
         let (run, close) = (cx.entity(), cx.entity());
-        let pick = move |id: usize| -> Box<dyn Fn(&ClickEvent, &mut Window, &mut App)> {
+        let pick = move |id: usize| -> crate::ctxpop::Pick {
             let (run, view, selection) = (run.clone(), view.clone(), selection.clone());
             Box::new(move |_, window, cx| {
                 let workspace = run.update(cx, |r, cx| {
