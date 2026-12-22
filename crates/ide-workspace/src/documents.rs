@@ -412,6 +412,8 @@ impl Documents {
             defaults.pom_encodings = encodings;
             changed
         };
+        // An open that read the old encodings registers its document first, so the pass below finds it.
+        let _operation = self.operations.lock();
         self.reload_encodings_under(&changed);
     }
 
