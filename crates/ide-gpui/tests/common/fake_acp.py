@@ -26,7 +26,7 @@ The first word of a prompt picks what the agent does:
 
 Every session offers slash commands (`/review`, `/explain <topic>`) and three settings (model,
 mode, effort). It can fork a session, roll back turns, and take messages into a running turn (an
-`echo` one is answered there). Every message it receives goes to the file named by its first argument (or FAKE_ACP_LOG) when given.
+`echo` one is answered there; a `wait` one waits for the next tick of `slow`). Every message it receives goes to the file named by its first argument (or FAKE_ACP_LOG) when given.
 """
 import glob
 import json
@@ -40,6 +40,7 @@ LOG = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("FAKE_ACP_LOG")
 NAME = os.environ.get("FAKE_ACP_NAME", "fake-acp")
 next_id = 1000
 cancelled = set()
+waiting = []  # steered messages not taken yet
 config = {"model": "fast", "mode": "default", "effort": "medium"}
 COMMANDS = [
     {"name": "review", "description": "Review the current changes"},
@@ -127,7 +128,7 @@ def answer(message):
                 "loadSession": True,
                 "promptCapabilities": {"image": True, "embeddedContext": True},
                 "sessionCapabilities": {"fork": {}, "list": {}},
-                "_meta": {"openidea": {"rollback": True, "steer": True, "backgroundTasks": True, "contextUsage": True}},
+                "_meta": {"openidea": {"rollback": True, "steer": True, "steerWaits": True, "backgroundTasks": True, "contextUsage": True}},
             },
             "agentInfo": {"name": NAME, "version": "1.2.3"},
             "authMethods": [],
@@ -157,8 +158,13 @@ def answer(message):
     elif method == "_openidea/steer":
         params = message["params"]
         texts = [b.get("text", "") for b in params.get("prompt") or [] if b.get("type") == "text"]
-        reply_to(params["sessionId"], texts[-1].strip() if texts else "")
-        result = {}
+        text = texts[-1].strip() if texts else ""
+        if text.startswith("wait "):
+            waiting.append(params["id"])
+            result = {"waits": True}
+        else:
+            reply_to(params["sessionId"], text)
+            result = {}
     elif method == "_openidea/context_usage":
         result = {
             "categories": [
@@ -284,6 +290,8 @@ def slow(session, rest, pause_at=4):
                 answer(message)
             if session in cancelled:
                 return "cancelled"
+        while n >= pause_at and waiting:
+            send({"jsonrpc": "2.0", "method": "_openidea/steer_taken", "params": {"sessionId": session, "id": waiting.pop(0)}})
         message = reader.poll(0.1)
         while message is not None:
             answer(message)

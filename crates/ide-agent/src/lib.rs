@@ -185,6 +185,12 @@ pub(crate) const LIMITS_UPDATE: &str = "openidea_limits";
 pub(crate) const BACKGROUND_TASKS_UPDATE: &str = "openidea_background_tasks";
 /// A native agent's diagnostic, including warnings emitted before a session exists.
 pub(crate) const WARNING_NOTIFICATION: &str = "_openidea/warning";
+/// The agent took a steered message (`{ sessionId, id }`) that waited for it into its turn.
+pub(crate) const STEER_TAKEN_NOTIFICATION: &str = "_openidea/steer_taken";
+/// The agent dropped a steered message (`{ sessionId, id }`) that waited for it.
+pub(crate) const STEER_DROPPED_NOTIFICATION: &str = "_openidea/steer_dropped";
+/// Asks the agent to take the steered message `id` that waits for it at once.
+const STEER_NOW_METHOD: &str = "_openidea/steer_now";
 /// Small UTF-8 referenced files up to this size are embedded in the prompt when the agent
 /// requests `embeddedContext`. Larger files (CSVs, Markdown, logs, large sources) are sent as
 /// `resource_link` references with `mimeType` and `size` so coding agents inspect them on demand.
@@ -886,9 +892,46 @@ struct TaskState {
     /// Shell commands the user ran with `!` since the last prompt, as the text block that
     /// goes ahead of the next one.
     shell_context: Vec<String>,
+    /// Steered messages the agent dropped this turn, now first in the queue: that turn's end
+    /// leaves them for the user.
+    steers_requeued: Vec<String>,
+    /// Steered messages whose request the agent has not answered yet: that call settles them.
+    steers_unconfirmed: HashSet<String>,
+    /// The waiting message the user asked to send now when the agent couldn't take it at once.
+    steer_sent_now: Option<String>,
 }
 
 impl TaskState {
+    /// Moves waiting message `index` to the queue, after those moved before it this turn.
+    fn requeue_steered(&mut self, index: usize) {
+        let item = self.task.steering.remove(index);
+        let at = self.task.queue.iter().take_while(|q| self.steers_requeued.contains(&q.id)).count();
+        self.steers_requeued.push(item.id.clone());
+        self.task.queue.insert(at, item);
+    }
+
+    /// Moves the messages still waiting to the queue at the turn's end. Whether the queue
+    /// must wait for the user: it holds messages the agent dropped, unless the user asked to
+    /// send one now (it goes first), or that one was taken meanwhile.
+    fn requeue_steering(&mut self) -> bool {
+        let mut index = 0;
+        while index < self.task.steering.len() {
+            if self.steers_unconfirmed.contains(&self.task.steering[index].id) {
+                index += 1;
+            } else {
+                self.requeue_steered(index);
+            }
+        }
+        let requeued = std::mem::take(&mut self.steers_requeued);
+        let Some(sent_now) = self.steer_sent_now.take() else {
+            return self.task.queue.iter().any(|q| requeued.contains(&q.id));
+        };
+        let Some(index) = self.task.queue.iter().position(|q| q.id == sent_now) else { return true };
+        let item = self.task.queue.remove(index);
+        self.task.queue.insert(0, item);
+        false
+    }
+
     fn change_status(&mut self, status: AgentStatus, error: Option<String>) {
         self.task.retry = None;
         if matches!(status, AgentStatus::Starting | AgentStatus::Running | AgentStatus::Archived) {
@@ -1157,6 +1200,8 @@ impl AgentManager {
                     if !is_remote_live {
                         f.task.retry = None;
                         f.task.background.clear();
+                        let waiting = std::mem::take(&mut f.task.steering);
+                        f.task.queue.splice(0..0, waiting);
                     }
                     // What an archived task's agent offered is only a cache, and a long list
                     // repeated in every archived task: its next session reports its own.
@@ -1613,6 +1658,7 @@ impl AgentManager {
             commands: self.shared.known_commands(&spec.id),
             usage: None,
             queue: Vec::new(),
+            steering: Vec::new(),
             capabilities: self.shared.probes.lock().get(&spec.id).map(|p| p.capabilities).unwrap_or_default(),
             resets_ms: None,
             retry: None,
@@ -1715,6 +1761,7 @@ impl AgentManager {
             commands: self.shared.known_commands(&spec.id),
             usage: None,
             queue: Vec::new(),
+            steering: Vec::new(),
             capabilities: self.shared.probes.lock().get(&spec.id).map(|p| p.capabilities).unwrap_or_default(),
             resets_ms: None,
             retry: None,
@@ -1910,6 +1957,7 @@ impl AgentManager {
             commands: self.shared.known_commands(&spec.id),
             usage: None,
             queue: Vec::new(),
+            steering: Vec::new(),
             capabilities: self.shared.probes.lock().get(&spec.id).map(|p| p.capabilities).unwrap_or_default(),
             resets_ms: None,
             retry: None,
@@ -2002,7 +2050,7 @@ impl AgentManager {
         // An agent that takes messages mid-turn gets it right away (never for scheduled turns,
         // which must run their own dispatch trust and permission checks).
         let prompt = match now && scheduled.is_none() {
-            true => match task.steer(prompt).await {
+            true => match task.steer(prompt, false).await {
                 Ok(()) => return Ok(()),
                 Err(prompt) => prompt,
             },
@@ -2080,6 +2128,10 @@ impl AgentManager {
     /// messages mid-turn, else next, cancelling the current turn if there is one.
     pub async fn send_queued_now(&self, id: &str, queued: &str) -> IdeResult<()> {
         let task = self.task(id)?;
+        if task.state.lock().task.steering.iter().any(|item| item.id == queued) {
+            task.steer_now(queued).await;
+            return Ok(());
+        }
         let (item, busy, epoch) = task.take_queued(queued, true)?;
         let scheduled = item.scheduled;
         if !busy {
@@ -2090,7 +2142,7 @@ impl AgentManager {
         // Out of the queue while it is steered, so the turn ending meanwhile doesn't send it twice.
         // Scheduled items never steer mid-turn so their dispatch trust & ceiling checks run first.
         let prompt = if scheduled.is_none() {
-            match task.steer(item.prompt).await {
+            match task.steer(item.prompt, true).await {
                 Ok(()) => return Ok(()),
                 Err(prompt) => prompt,
             }
@@ -2381,6 +2433,7 @@ impl AgentManager {
                 updated_ms: now,
                 usage: None,
                 queue: Vec::new(),
+                steering: Vec::new(),
                 resets_ms: None,
                 retry: None,
                 background: Box::default(),
@@ -2998,7 +3051,7 @@ impl AgentManager {
             Some(answer) => {
                 let (text, record) = async_questions::reply(&questions, &answer)?;
                 let prompt = AgentPrompt { text, ..Default::default() };
-                if let Err(prompt) = task.steer(prompt).await {
+                if let Err(prompt) = task.steer(prompt, false).await {
                     if task.state.lock().busy {
                         return Err(IdeError::unavailable("the reply could not join the running turn; try again"));
                     }
@@ -3991,6 +4044,9 @@ impl Task {
                 active_scheduled_turn: None,
                 background_tasks: Vec::new(),
                 shell_context: Vec::new(),
+                steers_requeued: Vec::new(),
+                steers_unconfirmed: HashSet::new(),
+                steer_sent_now: None,
             }),
             live: Mutex::new(None),
             connecting_peer: Mutex::new(None),
@@ -4148,6 +4204,7 @@ impl Task {
             return Err(IdeError::new(ErrorKind::OutOfSync, "Message is no longer queued"));
         };
         let item = s.task.queue.remove(index);
+        s.steers_requeued.retain(|requeued| requeued != id);
         let was_busy = s.busy;
         let epoch = self.shared.shutdown_epoch();
         s.busy |= for_send;
@@ -4404,6 +4461,7 @@ impl Task {
                     || matches!(s.task.status, AgentStatus::Running | AgentStatus::NeedsInput | AgentStatus::Starting));
             if was_live || s.busy || in_flight {
                 let was_waiting_for_input = s.task.status == AgentStatus::NeedsInput;
+                s.requeue_steering();
                 s.busy = false;
                 if let Some(unsent) = s.pending_prompt.take()
                     && !archived
@@ -4787,7 +4845,9 @@ impl Task {
                 }
                 let changed = s.history.conversation.end_turn(Some(now_ms()));
                 let archived = s.task.status == AgentStatus::Archived;
+                let held = s.requeue_steering();
                 let go_on = !archived
+                    && !held
                     && match &result {
                         Ok(stop) => stop != "cancelled" || send_now,
                         Err(_) => false,
@@ -5006,6 +5066,7 @@ impl Task {
             let now = now_ms();
             let dirty = s.history.conversation.settle(now);
             let approval_mode = config::approval_fingerprint(&s.task.config);
+            s.requeue_steering();
             s.busy = false;
             s.active_scheduled_turn = None;
             if reason == InterruptionReason::NetworkTimeout {
@@ -5251,6 +5312,7 @@ impl Task {
             let i = s.history.conversation.main.push(AgentEntry::Error { message: failure.message.clone() });
             dirty.push((None, i));
             s.task.background.clear();
+            s.requeue_steering();
             s.busy = false;
             match failure.limit {
                 Some(resets) => {
@@ -5271,7 +5333,9 @@ impl Task {
     }
 
     /// Adds `prompt` to the running turn when the agent takes that; gives it back otherwise.
-    async fn steer(self: &Arc<Self>, prompt: AgentPrompt) -> Result<(), AgentPrompt> {
+    /// `now` asks the agent to take it at once instead of at its next step. An agent that
+    /// says the message waits for it keeps it in `steering` until it reports taking it.
+    async fn steer(self: &Arc<Self>, prompt: AgentPrompt, now: bool) -> Result<(), AgentPrompt> {
         let live = self.live.lock().clone().filter(|l| l.capabilities.steer && !l.peer.is_closed());
         let running = {
             let s = self.state.lock();
@@ -5286,22 +5350,117 @@ impl Task {
             return Err(prompt);
         };
         let content = self.content(&live, &prompt).await;
-        let sent: Result<Value, RpcError> =
-            live.peer.request(method, json!({ "sessionId": live.session, "prompt": content }), None).await;
+        let mut params = json!({ "sessionId": live.session, "prompt": content });
+        // In `steering` before the request: the agent may report taking it before it answers.
+        let id = steer_waits(&live.init).then(|| {
+            let item =
+                AgentQueued { id: uuid::Uuid::new_v4().simple().to_string(), prompt: prompt.clone(), scheduled: None };
+            params["id"] = json!(item.id);
+            let id = item.id.clone();
+            let mut s = self.state.lock();
+            s.steers_unconfirmed.insert(id.clone());
+            s.task.steering.push(item);
+            id
+        });
+        if now {
+            params["now"] = json!(true);
+        }
+        let sent: Result<Value, RpcError> = live.peer.request(method, params, None).await;
         // `_session/steering` answers with an outcome: only `injected` joined the turn
         // (`promptRequired`: no turn is running any more).
         let sent = match sent {
             Ok(reply) => match reply.get("outcome").and_then(Value::as_str) {
-                None | Some("injected") => Ok(()),
+                None | Some("injected") => Ok(reply.get("waits").and_then(Value::as_bool) == Some(true)),
                 Some(outcome) => Err(reply.get("reason").and_then(Value::as_str).unwrap_or(outcome).to_owned()),
             },
             Err(e) => Err(e.to_string()),
         };
-        if let Err(e) = sent {
-            // The turn ended meanwhile: the message waits for the next one instead.
-            tracing::debug!("agent task {}: steering failed: {e}", self.id);
-            return Err(prompt);
+        let Some(id) = id else {
+            return match sent {
+                Ok(_) => {
+                    self.push_steered(prompt);
+                    Ok(())
+                }
+                Err(e) => {
+                    // The turn ended meanwhile: the message waits for the next one instead.
+                    tracing::debug!("agent task {}: steering failed: {e}", self.id);
+                    Err(prompt)
+                }
+            };
+        };
+        {
+            let mut s = self.state.lock();
+            s.steers_unconfirmed.remove(&id);
+            // Settled meanwhile: taken, or dropped into the queue.
+            let Some(index) = s.task.steering.iter().position(|item| item.id == id) else { return Ok(()) };
+            if sent == Ok(true) {
+                drop(s);
+                self.persist();
+                self.emit_task();
+                return Ok(());
+            }
+            s.task.steering.remove(index);
         }
+        match sent {
+            Ok(_) => {
+                self.push_steered(prompt);
+                Ok(())
+            }
+            Err(e) => {
+                tracing::debug!("agent task {}: steering failed: {e}", self.id);
+                Err(prompt)
+            }
+        }
+    }
+
+    /// Asks the agent to take waiting message `id` at once. An agent that can't is stopped,
+    /// and the message is sent next unless the agent took it meanwhile.
+    async fn steer_now(self: &Arc<Self>, id: &str) {
+        let live = self.live.lock().clone().filter(|l| !l.peer.is_closed());
+        let taken: Result<Value, String> = match live {
+            Some(live) => live
+                .peer
+                .request(STEER_NOW_METHOD, json!({ "sessionId": live.session, "id": id }), None)
+                .await
+                .map_err(|e| e.to_string()),
+            None => Err("the agent is not running".into()),
+        };
+        let Err(e) = taken else { return };
+        {
+            let mut s = self.state.lock();
+            // Taken or dropped meanwhile.
+            if !s.task.steering.iter().any(|item| item.id == id) {
+                return;
+            }
+            tracing::debug!("agent task {}: sending a steered message now failed: {e}", self.id);
+            s.steer_sent_now = Some(id.to_owned());
+        }
+        self.send_now.store(true, Ordering::Release);
+        self.cancel();
+    }
+
+    /// Settles waiting message `id`: taken, it joins the conversation here; dropped, it
+    /// waits in the queue for the user.
+    fn settle_steer(self: &Arc<Self>, id: &str, taken: bool) -> bool {
+        let prompt = {
+            let mut s = self.state.lock();
+            let Some(index) = s.task.steering.iter().position(|item| item.id == id) else { return false };
+            if taken {
+                Some(s.task.steering.remove(index).prompt)
+            } else {
+                s.requeue_steered(index);
+                None
+            }
+        };
+        if let Some(prompt) = prompt {
+            self.push_steered(prompt);
+        }
+        self.emit_task();
+        true
+    }
+
+    /// Adds a message the agent took into its running turn to the conversation.
+    fn push_steered(self: &Arc<Self>, prompt: AgentPrompt) {
         let attachments = prompt
             .files
             .iter()
@@ -5319,7 +5478,6 @@ impl Task {
             retry_attempt: None,
             turn_summary: None,
         });
-        Ok(())
     }
 
     /// Adds the user's message to the conversation and shows the task starting.
@@ -6757,6 +6915,16 @@ impl Client {
 
 impl Handler for Client {
     fn on_notification(&self, method: &str, params: Value) {
+        if matches!(method, STEER_TAKEN_NOTIFICATION | STEER_DROPPED_NOTIFICATION) {
+            if let Some(task) = self.task.upgrade()
+                && !task.shared.shut_down_since(self.epoch)
+                && let Some(id) = params.get("id").and_then(Value::as_str)
+                && task.settle_steer(id, method == STEER_TAKEN_NOTIFICATION)
+            {
+                task.persist();
+            }
+            return;
+        }
         if method == WARNING_NOTIFICATION {
             if let Some(task) = self.task.upgrade()
                 && !task.shared.shut_down_since(self.epoch)
@@ -7371,6 +7539,12 @@ fn shown_background(tasks: &[Value], known: &[AgentBackgroundTask]) -> Vec<Agent
             Some(AgentBackgroundTask { id, kind: text("task_type"), description: text("description"), started_ms })
         })
         .collect()
+}
+
+/// Whether the agent's steer reply may say the message waits for it, with `_openidea/steer_taken`
+/// or `_openidea/steer_dropped` naming the request's `id` later.
+fn steer_waits(init: &acp::Negotiated) -> bool {
+    init.meta("/openidea/steerWaits").and_then(Value::as_bool) == Some(true)
 }
 
 /// The method that adds a message to the running turn: OpenIDEA's own, or the

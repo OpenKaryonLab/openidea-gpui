@@ -468,14 +468,15 @@ impl AgentPanel {
         )
     }
 
-    /// Messages sent during the turn, waiting for it to end.
+    /// Messages sent during the turn: those the agent has yet to take into it, then those waiting for it to end.
     pub(super) fn queue_rows(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let task = self.selected_task()?;
-        if task.queue.is_empty() {
+        if task.queue.is_empty() && task.steering.is_empty() {
             return None;
         }
         let p = *theme::palette(cx);
-        let rows = task.queue.iter().enumerate().map(|(i, q)| {
+        let rows = task.steering.iter().chain(&task.queue).enumerate().map(|(i, q)| {
+            let waiting = i < task.steering.len();
             let (now, remove) = (q.id.clone(), q.id.clone());
             div()
                 .debug_selector(move || format!("agent-queued-{i}"))
@@ -483,6 +484,19 @@ impl AgentPanel {
                 .flex_row()
                 .items_center()
                 .gap_1()
+                .when(waiting, |d| {
+                    d.child(
+                        div()
+                            .id(SharedString::from(format!("agent-queued-waiting-{i}")))
+                            .debug_selector(move || format!("agent-queued-waiting-{i}"))
+                            .flex_none()
+                            .child(crate::icons::icon("clock", metrics::fs_small(), cx))
+                            .tooltip(|window, cx| {
+                                Tooltip::new(crate::locale::text("Waiting for the agent to pick it up"))
+                                    .build(window, cx)
+                            }),
+                    )
+                })
                 .child(div().flex_1().min_w_0().truncate().text_color(p.fg).child(q.prompt.text.clone()))
                 .child(
                     Button::new(SharedString::from(format!("agent-queued-now-{i}")))
@@ -492,14 +506,16 @@ impl AgentPanel {
                         .label("Send Now")
                         .on_click(cx.listener(move |this, _, _, cx| this.send_queued_now(now.clone(), cx))),
                 )
-                .child(
-                    Button::new(SharedString::from(format!("agent-queued-remove-{i}")))
-                        .debug_selector(move || format!("agent-queued-remove-{i}"))
-                        .xsmall()
-                        .ghost()
-                        .label("Remove")
-                        .on_click(cx.listener(move |this, _, _, cx| this.unqueue(remove.clone(), cx))),
-                )
+                .when(!waiting, |d| {
+                    d.child(
+                        Button::new(SharedString::from(format!("agent-queued-remove-{i}")))
+                            .debug_selector(move || format!("agent-queued-remove-{i}"))
+                            .xsmall()
+                            .ghost()
+                            .label("Remove")
+                            .on_click(cx.listener(move |this, _, _, cx| this.unqueue(remove.clone(), cx))),
+                    )
+                })
         });
         Some(
             div()

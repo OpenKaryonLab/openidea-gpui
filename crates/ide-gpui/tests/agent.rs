@@ -560,6 +560,33 @@ fn the_composer_completes_sets_the_session_runs_commands_and_queues(cx: &mut Tes
     assert_eq!(a.composer_text(), "echo dropped");
 }
 
+/// A message handed to an agent that takes it only at its next step stays above the composer until then.
+#[gpui_kit::test]
+fn a_steered_message_waits_until_the_agent_takes_it(cx: &mut TestAppContext) {
+    let mut a = agent_rig(cx, &[("README.md", b"# demo\n")], false);
+    a.new_task("echo start");
+    let release = hold_turn(&a);
+    a.send("slow 8");
+    a.wait("the slow turn", |p| p.selected_task().is_some_and(|t| t.status == AgentStatus::Running));
+    a.send("wait for it");
+    a.wait("queued", |p| p.selected_task().is_some_and(|t| t.queue.len() == 1));
+    assert!(!rig::shown(a.cx(), "agent-queued-waiting-0"));
+    click(a.cx(), "agent-queued-now-0");
+    a.wait("waiting", |p| p.selected_task().is_some_and(|t| t.queue.is_empty() && t.steering.len() == 1));
+    assert!(rig::shown(a.cx(), "agent-queued-waiting-0"));
+    assert!(!rig::shown(a.cx(), "agent-queued-remove-0"));
+    let steered = |p: &ide_gpui::agent::AgentPanel| {
+        p.selected.as_ref().and_then(|id| p.entries.get(id)).is_some_and(|e| {
+            e.iter().any(|e| matches!(e, AgentEntry::User { text, steered: true, .. } if text == "wait for it"))
+        })
+    };
+    assert!(!a.read(|p, _| steered(p)));
+    release();
+    a.wait("taken", steered);
+    a.settled("the turn");
+    assert!(!rig::shown(a.cx(), "agent-queued-0"));
+}
+
 /// #247: a Worktree task works in a new `agent/…` worktree started from the chosen branch.
 #[gpui_kit::test]
 fn a_worktree_task_starts_from_the_chosen_branch(cx: &mut TestAppContext) {
