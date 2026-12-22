@@ -1393,3 +1393,23 @@ fn saving_a_gitignore_offers_once_to_unstage_the_new_files_it_matches(cx: &mut T
     assert!(git_cli(&dir, &["ls-files"]).contains("more.tmp"), "only the files of that offer");
     assert_eq!(std::fs::read_to_string(dir.join("local.log")).unwrap(), "data\n");
 }
+
+#[gpui_kit::test]
+fn the_log_filter_takes_the_branch_and_not_the_tag_of_the_same_name(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir) = repo(&mut rig);
+    git_cli(&dir, &["branch", "release"]);
+    git_cli(&dir, &["commit", "--allow-empty", "-m", "second"]);
+    git_cli(&dir, &["tag", "release"]);
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.refresh(cx)));
+    wait(&mut rig, &git, "the branch", |g| g.branches.iter().any(|b| b.name == "release"));
+    rig.cx.update(|_, cx| {
+        git.update(cx, |g, cx| {
+            let filter = ide_gpui::git::LogFilter { branch: Some("release".into()), ..Default::default() };
+            g.set_filter(filter, cx)
+        })
+    });
+    wait(&mut rig, &git, "the branch's commits", |g| {
+        g.log.iter().map(|c| c.summary.as_str()).collect::<Vec<_>>() == ["first"]
+    });
+}
