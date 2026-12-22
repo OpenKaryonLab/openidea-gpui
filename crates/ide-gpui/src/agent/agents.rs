@@ -559,7 +559,7 @@ impl AgentPanel {
                 return;
             }
         };
-        let input = CustomAgentInput { id: slug(&name), name: name.clone(), command, args, env };
+        let input = CustomAgentInput { id: slug(&name), base: None, name: name.clone(), command, args, env };
         let call = self.backend.call(cx, move |host, w| async move { ops::agent::agent_custom_save(&host, &w, input).await });
         cx.spawn(async move |this, cx| {
             let result = call.await;
@@ -646,7 +646,7 @@ impl AgentPanel {
     pub fn agent_import(&mut self, cx: &mut Context<Self>) {
         let Some(text) = self.agents.as_ref().and_then(|p| p.import.as_ref()) else { return };
         let text = text.read(cx).value().to_string();
-        let call = self.backend.call(cx, move |host, w| async move { ops::agent::agent_custom_import_acp(&host, &w, text).await });
+        let call = self.backend.call(cx, move |host, w| async move { ops::agent::agent_custom_import(&host, &w, text).await });
         self.agents_change(
             call,
             |this, outcomes, _| {
