@@ -53,7 +53,7 @@ actions!(run, [ClearConsole]);
 /// The files the detected configurations come from (`CONFIG_FILES` of the web's `features/run/index.ts`).
 static CONFIG_FILES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
     regex::Regex::new(
-        r"(?:^|/)(?:\.openidea/run(?:\.local)?\.toml|Package\.swift|project\.pbxproj|[^/]+\.xcscheme|pubspec\.yaml|lib/main\.dart|package\.json|deno\.jsonc?|Cargo\.toml|gleam\.toml|build\.gradle(?:\.kts)?|pom\.xml|go\.(?:mod|work)|pyproject\.toml|setup\.cfg|pytest\.ini|manage\.py|(?:GNU)?[Mm]akefile|justfile|CMakeLists\.txt|CMakeCache\.txt|index-[^/]+\.json|meson\.build|intro-targets\.json)$",
+        r"(?:^|/)(?:\.openidea/run(?:\.local)?\.toml|Package\.swift|project\.pbxproj|[^/]+\.xcscheme|pubspec\.yaml|lib/main\.dart|package\.json|deno\.jsonc?|Cargo\.toml|gleam\.toml|build\.gradle(?:\.kts)?|pom\.xml|go\.(?:mod|work)|launchSettings\.json|[^/]+\.(?:cs|fs|vb)proj|pyproject\.toml|setup\.cfg|pytest\.ini|manage\.py|(?:GNU)?[Mm]akefile|justfile|CMakeLists\.txt|CMakeCache\.txt|index-[^/]+\.json|meson\.build|intro-targets\.json)$",
     )
     .unwrap()
 });
@@ -196,7 +196,11 @@ enum OutputWatch {
     Jvm(futures::channel::mpsc::UnboundedSender<u16>, crate::jvmagent::PortWatch),
     Xcode(xcode_debug::Watch),
     Delve(Box<crate::godebugtarget::Watch>),
+    /// A debug run of .NET tests: its listener gets the process id of each test host.
+    Dotnet(futures::channel::mpsc::UnboundedSender<u32>, crate::dotnettests::HostWatch),
 }
+
+type AfterSteps = Box<dyn FnOnce(&mut Run, RunConfig, &mut Context<Run>)>;
 
 /// What a start carries along: the configurations already launching (a cycle is refused) and who waits for the exit.
 #[derive(Default)]
@@ -215,6 +219,8 @@ struct Job {
     android_serial: Option<Rc<Cell<Option<usize>>>>,
     /// The steps end in a debug session of the configuration, not a run.
     debug: bool,
+    /// What the steps end in, instead of a run.
+    then: Option<AfterSteps>,
     started: Option<Started>,
     /// Started by the IDE itself (a CMake project's first configure): its tab does not take over the tool window.
     quiet: bool,
@@ -321,6 +327,14 @@ pub struct Run {
 }
 
 impl EventEmitter<()> for Run {}
+
+/// A run of .NET tests ended and its results are in `feed` (none, when it wrote no report).
+pub struct TestsEnded {
+    pub config: RunConfig,
+    pub feed: testtree::Feed,
+}
+
+impl EventEmitter<TestsEnded> for Run {}
 
 #[derive(Clone)]
 struct DraggedTab(usize, String);
@@ -742,6 +756,12 @@ impl Run {
     /// How many processes this window launched (each tab's run and every restart count).
     pub fn launches(&self) -> usize {
         self.serial
+    }
+
+    /// The active tab's run while it is a running .NET program, and its name.
+    pub fn dotnet_running(&self) -> Option<(RunId, String)> {
+        let t = self.tabs.get(self.active).filter(|t| t.exit.is_none() && crate::dotnetdiag::supports(&t.config))?;
+        Some((t.id.get()?, t.config.name.clone()))
     }
 
     pub fn run_id(&self, tab: usize) -> Option<RunId> {
@@ -1437,6 +1457,17 @@ impl Run {
         self.start_job(config, Job { done: Some(done), ..Job::default() }, cx);
     }
 
+    /// Starts `configs` one after the other, until one is stopped.
+    pub fn start_each(&mut self, mut configs: std::collections::VecDeque<RunConfig>, cx: &mut Context<Self>) {
+        let Some(config) = configs.pop_front() else { return };
+        let next = move |run: &mut Self, exit: Option<Exit>, cx: &mut Context<Self>| {
+            if exit.is_none_or(|e| !e.stopped) {
+                run.start_each(configs, cx);
+            }
+        };
+        self.start_then(config, next, cx);
+    }
+
     /// Starts `runs` one after the other, each in a tab of its own (`n` numbers the first), until one is stopped.
     fn start_in_turn(
         &mut self,
@@ -1496,6 +1527,20 @@ impl Run {
             Job { watch, done: Some(done), android_serial: Some(owner.clone()), ..Job::default() },
             cx,
         );
+        self.stop_launch(owner, cx)
+    }
+
+    /// Starts the .NET test run `config` with test hosts that wait for a debugger, and sends their process ids to
+    /// `hosts`. The returned action stops exactly this launch.
+    pub fn start_dotnet_tests(
+        &mut self,
+        config: RunConfig,
+        hosts: futures::channel::mpsc::UnboundedSender<u32>,
+        cx: &mut Context<Self>,
+    ) -> StopAndroidRun {
+        let owner = Rc::new(Cell::new(None));
+        let watch = Some(OutputWatch::Dotnet(hosts, Default::default()));
+        self.start_job(config, Job { watch, android_serial: Some(owner.clone()), ..Job::default() }, cx);
         self.stop_launch(owner, cx)
     }
 
@@ -1662,8 +1707,8 @@ impl Run {
                 cx,
             );
         }
-        // A Go debug run on a target starts after Debug ran the steps.
-        let debugger_ran_them = matches!(job.watch, Some(OutputWatch::Delve(_)));
+        // These start after Debug ran the steps.
+        let debugger_ran_them = matches!(job.watch, Some(OutputWatch::Delve(_) | OutputWatch::Dotnet(..)));
         let Some(task) = config.extras.before_launch.get(at).filter(|_| !debugger_ran_them).cloned() else {
             return self.proceed(config, job, cx);
         };
@@ -1672,12 +1717,19 @@ impl Run {
         let target = task.target.clone();
         let sub = match task.kind.as_str() {
             "run" if self.configs.iter().any(|c| c.id == target && cmake::is_build(c)) => {
-                return self.build_step(config, at, Some(target), label, job, cx);
+                let build =
+                    crate::build::Job::Project { kind: ide_build::compile::BuildKind::Build, cmake: Some(target) };
+                return self.build_step(config, at, build, label, job, cx);
             }
             "build" => {
                 let cmake = Some(target).filter(|t| !t.is_empty());
-                return self.build_step(config, at, cmake, label, job, cx);
+                let build = crate::build::Job::Project { kind: ide_build::compile::BuildKind::Build, cmake };
+                return self.build_step(config, at, build, label, job, cx);
             }
+            "dotnetBuild" => match dotnet_build(&config, &root, job.debug) {
+                Some(build) => return self.build_step(config, at, build, label, job, cx),
+                None => Err("Select a .NET project".to_owned()),
+            },
             "run" => match self.configs.iter().find(|c| c.id == target).cloned() {
                 _ if job.chain.contains(&target) => Err("The before launch tasks run in a cycle".to_owned()),
                 Some(other) => Ok(other),
@@ -1743,13 +1795,12 @@ impl Run {
         }
     }
 
-    /// A before launch build in the Build tool window: the CMake build configuration `cmake` (a target's) or the
-    /// whole project; the next step starts when it succeeds.
+    /// A before launch build in the Build tool window; the next step starts when it succeeds.
     fn build_step(
         &mut self,
         config: RunConfig,
         at: usize,
-        cmake: Option<String>,
+        build: crate::build::Job,
         label: String,
         job: Job,
         cx: &mut Context<Self>,
@@ -1763,11 +1814,11 @@ impl Run {
             }
         };
         let run = cx.entity();
-        let Ok(build) = self.workspace.read_with(cx, |w, _| w.build().clone()) else { return };
+        let Ok(panel) = self.workspace.read_with(cx, |w, _| w.build().clone()) else { return };
         let then = move |ok: bool, cx: &mut Context<crate::build::BuildPanel>| {
             cx.defer(move |cx| run.update(cx, |r, cx| then(r, ok, cx)))
         };
-        build.update(cx, |b, cx| b.start_then(ide_build::compile::BuildKind::Build, cmake, Box::new(then), cx));
+        panel.update(cx, |b, cx| b.run_job(build, Box::new(then), cx));
     }
 
     fn step_failed(&mut self, name: &str, label: &str, why: &str, job: Job, cx: &mut Context<Self>) {
@@ -1782,7 +1833,21 @@ impl Run {
         self.start_job(config, Job { debug: true, done: Some(done), ..Job::default() }, cx);
     }
 
+    /// Runs the before launch steps of `config`, then `then` instead of the configuration itself.
+    pub fn after_steps(
+        &mut self,
+        config: RunConfig,
+        then: impl FnOnce(&mut Run, RunConfig, &mut Context<Run>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_job(config, Job { then: Some(Box::new(then)), ..Job::default() }, cx);
+    }
+
     fn proceed(&mut self, config: RunConfig, mut job: Job, cx: &mut Context<Self>) {
+        if let Some(then) = job.then.take() {
+            then(self, config, cx);
+            return job.finish(self, true, cx);
+        }
         if job.debug {
             // The steps have run: the session starts without running them again.
             let rundir = job.rundir.take();
@@ -1790,6 +1855,24 @@ impl Run {
                 cx.defer(move |cx| debugger.update(cx, |d, cx| d.start_after_steps(config, rundir, cx)));
             }
             return job.finish(self, true, cx);
+        }
+        if is_local_dotnet(&config) {
+            let task = self.backend.call_trusted(cx, move |host, w| async move {
+                ops::run::run_dotnet_resolve(&host, &w, config, false).await
+            });
+            cx.spawn(async move |this, cx| {
+                let result = task.await;
+                this.update(cx, |this, cx| match result {
+                    Ok(config) => this.ready(runtypes::dotnet_resolved(config), job, cx),
+                    Err(e) => {
+                        this.tell(e.message.clone(), cx);
+                        job.fail(this, e.message, cx);
+                    }
+                })
+                .ok();
+            })
+            .detach();
+            return;
         }
         if !crate::javarun::needs_resolve(&config) {
             return self.ready(config, job, cx);
@@ -1930,7 +2013,7 @@ impl Run {
             return job.finish(self, false, cx);
         }
         let root = self.workspace.read_with(cx, |w, _| w.project().map(|p| p.root.clone())).ok().flatten();
-        let config = testtree::with_js_report(config, root.as_deref());
+        let config = testtree::with_report(config, root.as_deref());
         let config = sanitizers::with_defaults(testtree::with_reporting(config));
         let mut launch = config.clone();
         let xcresult = match xcresult::Bundle::prepare(&mut launch) {
@@ -2073,6 +2156,11 @@ impl Run {
         if let Some(OutputWatch::Delve(w)) = &job.watch {
             config = testtree::with_reporting(w.launch().clone());
         }
+        if matches!(job.watch, Some(OutputWatch::Dotnet(..))) {
+            let root = self.key.as_ref().map(|k| k.0.clone()).unwrap_or_default();
+            let dir = config.cwd.as_ref().map_or(root.clone(), |d| root.join(&d.0));
+            config = crate::dotnettests::debug_launch(config, Some(&dir));
+        }
         if matches!(job.watch, Some(OutputWatch::Xcode(_))) {
             config.extras.params.insert(ide_run::xcode::WAIT_FOR_DEBUGGER_PARAM.into(), "true".into());
         }
@@ -2112,6 +2200,10 @@ impl Run {
         let js_records = testtree::records_runner(&config)
             .map(|_| JsRecordFilter::default())
             .or_else(|| testtree::js_report(&config).map(JsRecordFilter::with_mark))
+            .or_else(|| {
+                let php = testtree::framework_of(&config) == Some(testtree::Framework::Php);
+                php.then(|| JsRecordFilter::with_mark(crate::phptests::MARK))
+            })
             .map(std::sync::Mutex::new);
         let started = self.backend.call_trusted(cx, move |host, w| async move {
             #[cfg(windows)]
@@ -2196,6 +2288,11 @@ impl Run {
                         OutputWatch::Jvm(tx, ports) => {
                             if let OutputChunk::Stdout { text } | OutputChunk::Stderr { text } = &chunk {
                                 ports.push(text).into_iter().for_each(|p| tx.unbounded_send(p).unwrap_or_default());
+                            }
+                        }
+                        OutputWatch::Dotnet(tx, hosts) => {
+                            if let OutputChunk::Stdout { text } = &chunk {
+                                hosts.push(text).into_iter().for_each(|p| tx.unbounded_send(p).unwrap_or_default());
                             }
                         }
                         OutputWatch::Xcode(w) => w.push(&chunk),
@@ -2398,6 +2495,9 @@ impl Run {
             } else {
                 feed.lock().unwrap().finish(code);
             }
+            if crate::dotnettests::is_test_run(&tab.config) {
+                cx.emit(TestsEnded { config: tab.config.clone(), feed: feed.clone() });
+            }
             let cwd = tab.config.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
             let modules = testtree::gradle_test_modules(&tab.config, &cwd);
             let since_ms =
@@ -2583,7 +2683,7 @@ fn tab_icon(exit: Option<Option<i32>>, stopping: bool, is_test: bool) -> &'stati
     }
 }
 
-const STEPS: [&str; 5] = ["build", "run", "command", "maven", "gradle"];
+const STEPS: [&str; 6] = ["build", "run", "command", "maven", "gradle", "dotnetBuild"];
 
 fn step_label(task: &ide_run::BeforeLaunchTask, configs: &[RunConfig]) -> String {
     let name = |id: &str| configs.iter().find(|c| c.id == id).map_or(id.to_owned(), |c| c.name.clone());
@@ -2592,10 +2692,31 @@ fn step_label(task: &ide_run::BeforeLaunchTask, configs: &[RunConfig]) -> String
         "build" if !task.target.is_empty() => name(&task.target),
         "build" => "Build Project".to_owned(),
         "command" => format!("Run '{}'", task.target),
+        "dotnetBuild" => "Build Project".to_owned(),
         "maven" => format!("Run Maven Goal: {}", task.target),
         "gradle" => format!("Run Gradle Task: {}", task.target),
         other => other.to_owned(),
     }
+}
+
+/// The Build window's part of a .NET configuration: `dotnet build` of its own project. The debugger starts the Debug output.
+fn dotnet_build(config: &RunConfig, root: &Path, debug: bool) -> Option<crate::build::Job> {
+    let get = |key: &str| config.extras.params.get(key).map(|v| v.trim()).filter(|v| !v.is_empty());
+    let mut options = Vec::new();
+    if let Some(framework) = get("framework") {
+        options.extend(["--framework".to_owned(), framework.to_owned()]);
+    }
+    if let Some(configuration) = if debug { Some("Debug") } else { get("configuration") } {
+        options.extend(["--configuration".to_owned(), configuration.to_owned()]);
+    }
+    Some(crate::build::Job::DotnetBuild { file: root.join(get("project")?), options })
+}
+
+/// A .NET project that runs on this machine: its launch profile is applied before it starts.
+pub(crate) fn is_local_dotnet(config: &RunConfig) -> bool {
+    config.kind == "dotnet"
+        && config.extras.target.as_deref().is_none_or(str::is_empty)
+        && config.extras.params.get("project").is_some_and(|p| !p.trim().is_empty())
 }
 
 /// The program of a Maven or Gradle step: the build's wrapper as `./mvnw` / `./gradlew` in `dir` (the
@@ -2981,6 +3102,19 @@ impl Render for Run {
                 self.tool("run-stop", "stop", "Stop", false, running, running.then_some(p.danger), cx)
                     .when(running, |d| d.on_click(cx.listener(|this, _, _, cx| this.stop(this.active, cx)))),
             )
+            .when(self.dotnet_running().is_some(), |d| {
+                let (counters, heap) = ("Show .NET Counters", "Capture .NET Heap Snapshot");
+                d.child(self.tool("run-dotnet-counters", "counters", counters, false, true, None, cx).on_click(
+                    |_, window, cx| window.dispatch_action(crate::dotnetdiag::ShowDotnetCounters.boxed_clone(), cx),
+                ))
+                .child(
+                    self.tool("run-dotnet-heap", "heap-snapshot", heap, false, true, None, cx).on_click(
+                        |_, window, cx| {
+                            window.dispatch_action(crate::dotnetdiag::CaptureDotnetHeapSnapshot.boxed_clone(), cx)
+                        },
+                    ),
+                )
+            })
             .child(div().w(px(16.)).h(px(1.)).my(px(3.)).bg(p.border))
             .child(
                 self.tool("run-trace-up", "arrow-up", "Up the Stack Trace", false, has, None, cx)
@@ -4344,6 +4478,17 @@ impl ConfigForm {
                         s.set_items(adapter_items("rdbg", &languages), window, cx);
                         s.set_selected_value(&"rdbg".to_owned(), window, cx)
                     });
+                }
+                // `dotnet run` builds by itself; the debugger starts what this step built.
+                if kind == "dotnet" {
+                    self.adapter.update(cx, |s, cx| {
+                        s.set_items(adapter_items("netcoredbg"), window, cx);
+                        s.set_selected_value(&"netcoredbg".to_owned(), window, cx)
+                    });
+                    if self.before_launch.is_empty() {
+                        self.before_launch
+                            .push(ide_run::BeforeLaunchTask { kind: "dotnetBuild".into(), ..Default::default() });
+                    }
                 }
                 // An RSpec run is a test run: its results fill the test tree, as a detected one's do.
                 if kind == "rspec" {

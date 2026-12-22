@@ -950,6 +950,12 @@ pub fn launch_config(rc: &RunConfig, root: &str) -> Result<LaunchConfig, String>
         "js-debug" => js_debug_launch(rc, &cwd),
         "delve" => delve_launch(rc, &cwd),
         "rdbg" => rdbg_launch(rc, &cwd)?,
+        "netcoredbg" if rc.extras.params.contains_key("targetPath") => {
+            let mut out = base(rc, adapter, &cwd);
+            out.program = rc.extras.params.get("targetPath").cloned();
+            out.args = crate::runtypes::dotnet_program_args(&rc.extras.params);
+            out
+        }
         other if crate::run::has_template(other) => {
             return Err(format!("Debugging with {other} is not supported yet in this editor."));
         }

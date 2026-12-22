@@ -5,16 +5,26 @@
 
 use ide_core::CancellationToken;
 use ide_scaffold::{CreateRequest, ScaffoldEvent, create};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn smoke(generator: &str, values: &[(&str, &str)], build: &[&str]) {
+    let (_tmp, dir) = create_project(generator, true, values);
+    assert!(dir.join(".git").is_dir(), "{generator}: no repository");
+    if build.is_empty() {
+        return;
+    }
+    run(&dir, build);
+}
+
+/// Creates `smoke-app` in a temporary folder that lasts as long as the returned guard.
+fn create_project(generator: &str, git: bool, values: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
     let tmp = tempfile::tempdir().unwrap();
     let req = CreateRequest {
         generator: generator.into(),
         location: tmp.path().to_path_buf().into(),
         name: "smoke-app".into(),
-        git: true,
+        git,
         values: values.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
         tool_dirs: Vec::new(),
     };
@@ -23,11 +33,7 @@ fn smoke(generator: &str, values: &[(&str, &str)], build: &[&str]) {
         ScaffoldEvent::Line { text } => eprintln!("   {text}"),
     })
     .unwrap_or_else(|e| panic!("{generator}: {}", e.message));
-    assert!(dir.join(".git").is_dir(), "{generator}: no repository");
-    if build.is_empty() {
-        return;
-    }
-    run(&dir, build);
+    (tmp, dir)
 }
 
 fn run(dir: &Path, argv: &[&str]) {
@@ -55,6 +61,7 @@ smoke! {
     java_gradle: "java", [("build", "gradle")], ["./gradlew", "-q", "compileJava"];
     kotlin: "kotlin", [], ["./gradlew", "-q", "compileKotlin"];
     kotlin_maven: "kotlin", [("build", "maven")], ["mvn", "-q", "compile"];
+    android: "android", [], ["./gradlew", "-q", "assembleDebug"];
     ktor: "ktor", [], ["./gradlew", "-q", "compileKotlin"];
     spring_boot: "spring-boot", [("type", "maven-project"), ("language", "java"), ("dependencies", "web")], ["./mvnw", "-q", "compile"];
     quarkus: "quarkus", [("dependencies", "io.quarkus:quarkus-rest")], ["./mvnw", "-q", "compile"];
@@ -76,6 +83,9 @@ smoke! {
     astro: "astro", [], ["npm", "run", "build"];
     nestjs: "nestjs", [], ["npm", "run", "build"];
     express: "express", [], ["node", "--check", "index.js"];
+    fastify: "fastify", [], ["npm", "test"];
+    hono: "hono", [], ["npm", "run", "build"];
+    elysia: "elysia", [], ["bun", "build", "src/index.ts", "--target", "bun", "--outdir", "dist"];
     vue: "vue", [("router", "true"), ("pinia", "true"), ("vitest", "true"), ("eslint", "true")], ["npm", "run", "build"];
     expo: "expo", [], ["npx", "tsc", "--noEmit"];
     electron: "electron", [], ["npx", "tsc", "--noEmit"];
@@ -88,10 +98,13 @@ smoke! {
     cpp_static_library: "cpp", [("kind", "library")], ["cmake", "-S", ".", "-B", "build"];
     cpp_c_shared_library: "cpp", [("lang", "c"), ("kind", "library"), ("libtype", "shared")], ["cmake", "-S", ".", "-B", "build"];
     zig: "zig", [], ["zig", "build"];
+    odin: "odin", [], ["odin", "build", ".", "-o:minimal"];
     dotnet: "dotnet", [], ["dotnet", "build"];
     php: "php", [], ["php", "public/index.php"];
     laravel: "laravel", [], ["php", "artisan", "--version"];
     symfony: "symfony", [], ["php", "bin/console", "about"];
+    codeigniter: "codeigniter", [], ["php", "spark", "--version"];
+    cakephp: "cakephp", [], ["bin/cake", "--version"];
     ruby: "ruby", [], ["ruby", "main.rb"];
     ruby_gem_rspec: "ruby", [("kind", "gem"), ("test", "rspec")], ["bundle", "exec", "rspec"];
     ruby_gem_minitest: "ruby", [("kind", "gem"), ("test", "minitest")], ["bundle", "exec", "rake", "test"];
@@ -104,7 +117,10 @@ smoke! {
     apple_framework: "apple-framework", [("platform", "ios")], ["xcodebuild", "-scheme", "smoke-app", "-destination", "generic/platform=iOS Simulator", "build"];
     elixir: "elixir", [], ["mix", "compile"];
     phoenix: "phoenix", [("database", "none")], [];
+    gleam: "gleam", [], ["gleam", "test"];
     haskell: "haskell", [], ["cabal", "build"];
+    openidea_plugin_theme: "openidea-plugin", [("template", "theme")], ["openidea-plugin", "check", "."];
+    openidea_plugin_language: "openidea-plugin", [("template", "language"), ("id", "acme.smoke")], ["openidea-plugin", "check", "."];
 }
 
 /// What `argv` prints in `dir`; panics when it fails.
@@ -176,6 +192,22 @@ fn python_environments_run_the_sample_from_the_project_folder() {
         assert!(activate.contains(venv.to_str().unwrap()), "{environment}: activate names {}", venv.display());
         assert!(!activate.contains(".openidea-new-"), "{environment}: activate names the staging folder");
     }
+}
+
+/// A JavaScript project without Git keeps the edited package name and Gleam's starter files.
+#[test]
+#[ignore]
+fn gleam_javascript() {
+    let (_tmp, dir) = create_project("gleam", false, &[("target", "javascript"), ("package", "web_demo")]);
+    assert_eq!(dir.file_name().unwrap(), "smoke-app");
+    let manifest = std::fs::read_to_string(dir.join("gleam.toml")).unwrap();
+    assert!(manifest.contains("name = \"web_demo\""), "{manifest}");
+    assert!(manifest.contains("target = \"javascript\""), "{manifest}");
+    assert!(dir.join(".gitignore").is_file(), "no .gitignore");
+    let workflows = std::fs::read_dir(dir.join(".github/workflows")).map(|d| d.count()).unwrap_or(0);
+    assert!(workflows > 0, "no GitHub Actions workflow");
+    assert!(!dir.join(".git").exists(), "a repository was created");
+    run(&dir, &["gleam", "test"]);
 }
 
 /// Every generator has a smoke test.

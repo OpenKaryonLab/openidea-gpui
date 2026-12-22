@@ -1961,10 +1961,33 @@ pub struct PhpSettings {
     /// Intelephense stub sets loaded on top of its defaults and the `ext-*` entries of
     /// `composer.json` (`wordpress`).
     pub stubs: Vec<String>,
+    /// `composer.json` file (or its folder) used for the Composer install check, Auto PHP
+    /// language level, and Intelephense `ext-*` stubs; empty = automatic discovery. Absolute,
+    /// `~/`, or relative to the project.
+    pub composer_json: String,
     /// PHPStan configuration file for checking saved files; empty = the `phpstan.neon`,
     /// `phpstan.neon.dist` or `phpstan.dist.neon` PHPStan finds in the project root. Absolute,
     /// `~/`, or relative to the project.
     pub phpstan_config: String,
+    /// Laravel Pint configuration file for Reformat Code; empty = the `pint.json` beside the
+    /// `vendor` folder of `vendor/bin/pint`. Absolute, `~/`, or relative to the project.
+    pub pint_config: String,
+    /// What Reformat Code formats PHP files with.
+    #[serde(deserialize_with = "or_default")]
+    #[specta(type = PhpFormatterChoice)]
+    pub formatter: PhpFormatterChoice,
+}
+
+/// The formatter of PHP files. `Auto`: PHP-CS-Fixer when the project has its configuration, else
+/// Laravel Pint when it has `pint.json`, else the language server.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum PhpFormatterChoice {
+    #[default]
+    Auto,
+    PhpCsFixer,
+    Pint,
+    LanguageServer,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, Type)]
@@ -2628,6 +2651,44 @@ mod tests {
         assert!(on(&off).is_empty());
         let saved = serde_json::to_value(&partial).unwrap();
         assert_eq!(saved["languages"]["go"]["inlayHints"]["rangeVariableTypes"], true);
+    }
+
+    #[test]
+    fn php_formatter_choice_defaults_to_auto_and_an_unknown_one_keeps_the_other_php_settings() {
+        let old: Settings =
+            serde_json::from_str(r#"{"languages":{"php":{"phpstanConfig":"build/phpstan.neon"}}}"#).unwrap();
+        assert_eq!(old.languages.php.formatter, PhpFormatterChoice::Auto);
+        assert_eq!(old.languages.php.pint_config, "");
+        assert_eq!(old.languages.php.composer_json, "");
+        let composer: Settings =
+            serde_json::from_str(r#"{"languages":{"php":{"composerJson":"www/local/composer.json"}}}"#).unwrap();
+        assert_eq!(composer.languages.php.composer_json, "www/local/composer.json");
+        assert_eq!(
+            serde_json::to_value(&composer).unwrap()["languages"]["php"]["composerJson"],
+            "www/local/composer.json"
+        );
+        let pint: Settings =
+            serde_json::from_str(r#"{"languages":{"php":{"formatter":"pint","pintConfig":"build/pint.json"}}}"#)
+                .unwrap();
+        assert_eq!(pint.languages.php.formatter, PhpFormatterChoice::Pint);
+        assert_eq!(pint.languages.php.pint_config, "build/pint.json");
+        assert_eq!(serde_json::to_value(&pint).unwrap()["languages"]["php"]["pintConfig"], "build/pint.json");
+        let unknown: Settings = serde_json::from_str(
+            r#"{"languages":{"php":{"formatter":"tidy","pintConfig":"pint.json","phpstanConfig":"phpstan.neon"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(unknown.languages.php.formatter, PhpFormatterChoice::Auto);
+        assert_eq!(unknown.languages.php.pint_config, "pint.json");
+        assert_eq!(unknown.languages.php.phpstan_config, "phpstan.neon");
+        for (choice, name) in [
+            (PhpFormatterChoice::Auto, "auto"),
+            (PhpFormatterChoice::PhpCsFixer, "phpCsFixer"),
+            (PhpFormatterChoice::Pint, "pint"),
+            (PhpFormatterChoice::LanguageServer, "languageServer"),
+        ] {
+            assert_eq!(serde_json::to_value(choice).unwrap(), name);
+            assert_eq!(serde_json::from_value::<PhpFormatterChoice>(name.into()).unwrap(), choice);
+        }
     }
 
     #[test]

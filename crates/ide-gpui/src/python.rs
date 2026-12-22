@@ -1029,6 +1029,13 @@ pub fn apply_debugger_settings(launch: &mut LaunchConfig, settings: &DebuggerSet
     match launch.adapter.as_str() {
         crate::javadebug::JAVA_ADAPTER => return crate::javadebug::apply_step_filters(launch, &settings.stepping),
         "js-debug" => return skip_library_files(launch, settings.skip_library_code),
+        "netcoredbg" => {
+            let extra = launch.extra_json.as_deref().and_then(|e| serde_json::from_str(e).ok());
+            let mut extra: serde_json::Map<String, serde_json::Value> = extra.unwrap_or_default();
+            extra.insert("justMyCode".into(), settings.skip_library_code.into());
+            launch.extra_json = Some(serde_json::Value::Object(extra).to_string());
+            return;
+        }
         "debugpy" => {}
         _ => return,
     }

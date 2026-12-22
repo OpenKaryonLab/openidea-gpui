@@ -146,6 +146,7 @@ pub enum ToolId {
     LspConsole,
     FlutterProperties,
     Endpoints,
+    UnitTests,
 }
 
 impl ToolId {
@@ -163,6 +164,7 @@ impl ToolId {
         ToolId::Problems,
         ToolId::Todo,
         ToolId::Inspection,
+        ToolId::UnitTests,
         ToolId::Services,
         ToolId::PythonPackages,
         ToolId::PythonConsole,
@@ -214,6 +216,7 @@ impl ToolId {
             ToolId::Maven => "Maven",
             ToolId::Inspection => "Inspection Results",
             ToolId::Coverage => "Coverage",
+            ToolId::UnitTests => "Unit Tests",
             ToolId::Database => "Database",
             ToolId::RemoteHost => "Remote Host",
             ToolId::Services => "Services",
@@ -282,6 +285,7 @@ impl ToolId {
             ToolId::Maven => "toolwindow-maven",
             ToolId::Inspection => "toolwindow-inspection",
             ToolId::Coverage => "toolwindow-coverage",
+            ToolId::UnitTests => "toolwindow-unit-tests",
             ToolId::Database => "toolwindow-database",
             ToolId::RemoteHost => "toolwindow-remote-host",
             ToolId::Services => "toolwindow-services",
@@ -334,6 +338,7 @@ impl ToolId {
             | ToolId::Maven
             | ToolId::Inspection
             | ToolId::Coverage
+            | ToolId::UnitTests
             | ToolId::FlutterProperties
             | ToolId::Logcat
             | ToolId::LspConsole => None,
@@ -397,6 +402,7 @@ pub struct Workspace {
     pub(crate) clients_pending: Option<crate::endpoints::Clients>,
     /// A notebook the editor area was asked to open; it opens in the next frame, which has a window.
     notebook_pending: Option<PathBuf>,
+    assembly_pending: Option<PathBuf>,
     /// Ids of the script configurations whose start waits for their Node.js version.
     scripts_waiting: HashSet<String>,
     /// The pick list of New Scratch File, Run Anything and New from Template.
@@ -587,6 +593,7 @@ impl Workspace {
         let cargo = cx.new(|cx| crate::cargo::CargoPanel::new(backend.clone(), window, cx));
         let npm_scripts = cx.new(|cx| crate::npmscripts::NpmPanel::new(run.clone(), weak.clone(), cx));
         let endpoints = cx.new(|cx| crate::endpoints::EndpointsPanel::new(backend.clone(), weak.clone(), window, cx));
+        let unit_tests = cx.new(|cx| crate::unittests::UnitTestsPanel::new(backend.clone(), run.clone(), cx));
         let agent = cx.new(|cx| crate::agent::AgentPanel::new(backend.clone(), overlay.clone(), window, cx));
         agent.update(cx, |a, cx| a.follow_editors(&editors, cx));
         let askpass = cx.new(|cx| crate::askpass::Askpass::new(backend.clone(), window, cx));
@@ -594,6 +601,7 @@ impl Workspace {
             (ToolId::Cargo, cargo.clone().into()),
             (ToolId::NpmScripts, npm_scripts.clone().into()),
             (ToolId::Endpoints, endpoints.clone().into()),
+            (ToolId::UnitTests, unit_tests.clone().into()),
             (ToolId::Project, tree.clone().into()),
             (ToolId::Structure, cx.new(|cx| crate::structure::StructurePanel::new(editors.clone(), window, cx)).into()),
             (
@@ -832,6 +840,9 @@ impl Workspace {
                 }
                 TreeEvent::SwiftPackage(operation, path) => this.swift_package(*operation, Some(path.clone()), cx),
                 TreeEvent::InstallDependencies(path) => crate::installdeps::start(this, Some(path.clone()), cx),
+                TreeEvent::Dotnet(command, path) => {
+                    crate::dotnetcmds::run(this, *command, Some(path.clone()), window, cx)
+                }
                 TreeEvent::SyncRequirements(path) => crate::reqsync::start(this, Some(path.clone()), window, cx),
                 TreeEvent::XcodeContainer { path, delete_derived_data } => {
                     use crate::run::xcode::Operation;
@@ -882,6 +893,24 @@ impl Workspace {
                 crate::npmscripts::NpmEvent::Open(path, at) => {
                     let (path, at) = (path.clone(), *at);
                     this.intel.update(cx, |i, cx| i.open(path, at, cx));
+                }
+            }),
+            cx.subscribe(&unit_tests, |this, _, event: &crate::unittests::UnitTestsEvent, cx| {
+                use crate::unittests::UnitTestsEvent as Event;
+                match event {
+                    Event::Run(configs) => {
+                        let run = this.run_bar.read(cx).run().clone();
+                        this.show_tool(ToolId::Run, cx);
+                        let configs = configs.clone();
+                        cx.defer(move |cx| run.update(cx, |r, cx| r.start_each(configs, cx)));
+                    }
+                    Event::Debug(config) => this.debug_config((**config).clone(), cx),
+                    Event::Coverage(config) => crate::coverage::run(this, (**config).clone(), cx),
+                    Event::Open(path, at) => {
+                        let (path, at) = (path.clone(), *at);
+                        this.intel.update(cx, |i, cx| i.open(path, at, cx));
+                    }
+                    Event::Tell(text) => this.notify(Level::Info, text.clone(), cx),
                 }
             }),
             cx.subscribe(&gitlab_share, |this, _, event: &crate::gitlab::share::Shared, cx| {
@@ -1108,6 +1137,7 @@ impl Workspace {
                         this.http.pending = Some(source);
                     }
                     AreaEvent::Endpoint(endpoint) => this.url_actions((**endpoint).clone(), window, cx),
+                    AreaEvent::Assembly(path) => this.assembly_pending = Some(path.clone()),
                     AreaEvent::Notebook(path) => this.notebook_pending = Some(path.clone()),
                     AreaEvent::Run(config) => {
                         let config = this.listed(config, cx);
@@ -1195,6 +1225,7 @@ impl Workspace {
             http: Default::default(),
             clients_pending: None,
             notebook_pending: None,
+            assembly_pending: None,
             scripts_waiting: HashSet::new(),
             search_panel: search_panel.clone(),
             double_shift: Default::default(),
@@ -1900,6 +1931,21 @@ impl Workspace {
     }
 
     /// Opens `path` in the notebook editor: a tab of its cells, whose runs the Jupyter Variables tool window follows.
+    pub fn open_assembly(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let (key, backend, weak) = (crate::assembly::tab_key(&path), self.backend.clone(), cx.weak_entity());
+        let prompts = self.tool_prompts.clone();
+        let view = self.editors.update(cx, |a, cx| {
+            let make = |cx: &mut Context<EditorArea>| {
+                cx.new(|cx| crate::assembly::AssemblyView::new(weak, prompts, backend, path, cx)).into()
+            };
+            a.open_extra(&key, title, "file-binary", make, cx)
+        });
+        if let Ok(view) = view.downcast::<crate::assembly::AssemblyView>() {
+            window.focus(&view.focus_handle(cx), cx);
+        }
+    }
+
     pub fn open_notebook(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let key = crate::notebook::tab_key(&path);
         let title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -3750,6 +3796,7 @@ impl Workspace {
                 cx.defer(move |cx| later.update(cx, |p, cx| p.select_first(cx)));
                 panel.read(cx).focus_handle(cx)
             }
+            ToolId::UnitTests => self.unit_tests().read(cx).focus_handle().clone(),
             ToolId::LspConsole => self.lsp_console().read(cx).focus_handle().clone(),
             ToolId::Endpoints => self.endpoints().read(cx).focus_handle(cx),
             _ => self.focus.clone(),
@@ -5465,6 +5512,10 @@ impl Workspace {
         self.panel(ToolId::Inspection).downcast().expect("the inspection panel")
     }
 
+    pub fn unit_tests(&self) -> Entity<crate::unittests::UnitTestsPanel> {
+        self.panel(ToolId::UnitTests).downcast().expect("the Unit Tests panel")
+    }
+
     pub fn npm_scripts(&self) -> Entity<crate::npmscripts::NpmPanel> {
         self.panel(ToolId::NpmScripts).downcast().expect("the npm Scripts panel")
     }
@@ -5521,6 +5572,10 @@ impl Render for Workspace {
         if let Some(path) = self.notebook_pending.take() {
             let me = cx.entity();
             window.defer(cx, move |window, cx| me.update(cx, |this, cx| this.open_notebook(path, window, cx)));
+        }
+        if let Some(path) = self.assembly_pending.take() {
+            let me = cx.entity();
+            window.defer(cx, move |window, cx| me.update(cx, |this, cx| this.open_assembly(path, window, cx)));
         }
         self.http_pending(window, cx);
         self.show_clients(window, cx);

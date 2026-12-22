@@ -1,7 +1,7 @@
 //! Run with Profiler: runs a configuration under the sampling profiler of its runtime (async-profiler for JVM programs
 //! and Gradle `run` / test tasks, Java Flight Recorder without it, `node --cpu-prof`, cProfile, py-spy, yappi or
-//! memray, perf) and opens what it recorded in a Profiler tab: a flame graph, the call tree and the method list. Saved
-//! snapshots (`.cpuprofile`, `pstats`, `.jfr`) open there too.
+//! memray, dotnet-trace, perf) and opens what it recorded in a Profiler tab: a flame graph, the call tree and the
+//! method list. Saved snapshots (`.cpuprofile`, `pstats`, `.jfr`) open there too.
 
 use crate::jvmagent;
 use crate::lsp::Intel;
@@ -11,7 +11,7 @@ use crate::workspace::{ToolId, Workspace};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use ide_core::{IdeResult, IpcPath, Pos};
+use ide_core::{IdeError, IdeResult, IpcPath, Pos};
 use ide_host::Host;
 use ide_profiler::{Profile, ProfileFrameKind, ProfileMode, ProfilePrepared, ProfileSpec};
 use ide_run::RunConfig;
@@ -40,6 +40,10 @@ fn program(command: &str) -> String {
 pub fn supports(config: &RunConfig) -> bool {
     if jvmagent::is_gradle(config) {
         return config.is_test || config.args.iter().any(|a| jvmagent::is_gradle_jvm_task(a));
+    }
+    if config.kind == "dotnet" {
+        // dotnet-trace runs on this machine only.
+        return config.extras.target.as_ref().is_none_or(|t| t.is_empty());
     }
     let p = program(&config.command);
     let manager_run = matches!(p.as_str(), "uv" | "poetry" | "pdm" | "pipenv" | "hatch" | "rye")
@@ -187,6 +191,11 @@ pub async fn prepare(
     let project = host.project(window)?;
     let (root, cache) = (project.root.clone(), project.cache_dir.join("profiles"));
     let python = project.settings.effective().languages.python.profiler.clone();
+    let config = if config.kind == "dotnet" && mode == ProfileMode::Cpu {
+        dotnet_config(host, root.clone(), config).await?
+    } else {
+        config
+    };
     host.blocking(move || {
         let out = ide_run::wrap::new_output_dir(&cache, KEEP_RUNS)?;
         if jvmagent::is_gradle(&config) {
@@ -197,14 +206,67 @@ pub async fn prepare(
     .await
 }
 
+const DOTNET_TRACE: &str = "dotnet-trace";
+
+/// A .NET Project configuration with its launch profile applied and, in its fields, the built program (`targetPath`)
+/// and `dotnetTrace`: the dotnet-trace the IDE installed or the one on `PATH`.
+async fn dotnet_config(host: &Arc<Host>, root: PathBuf, config: RunConfig) -> IdeResult<RunConfig> {
+    if config.extras.target.as_ref().is_some_and(|t| !t.is_empty()) {
+        return Err(IdeError::invalid("Profiling a .NET project runs on this machine only, not on a run target."));
+    }
+    let data = host.local_data_dir.clone();
+    let find = move || {
+        let info = ide_tools::Tools::new(&data).info(DOTNET_TRACE, &[])?;
+        let path = info.path.ok_or_else(|| IdeError::missing_tool(DOTNET_TRACE))?;
+        // An older one on PATH rejects the profiles the run asks for.
+        if let Some(version) = info.version.filter(|v| !ide_profiler::dotnet_trace_supported(v)) {
+            return Err(IdeError::unavailable(format!(
+                "dotnet-trace {version} is older than {}, the first version Profile works with. Update it \
+                 with `dotnet tool update --global dotnet-trace`.",
+                ide_profiler::DOTNET_TRACE_MIN
+            )));
+        }
+        Ok(path)
+    };
+    let trace = host.blocking(find).await?;
+    let resolve_root = root.clone();
+    let mut config = host.blocking(move || ide_run::dotnet::resolve(&resolve_root, config)).await?;
+    let target = ide_run::dotnet::target_path(&root, &config).await?;
+    config.extras.params.insert("targetPath".into(), target);
+    config.extras.params.insert("dotnetTrace".into(), trace.to_string_lossy().into_owned());
+    config.extras.before_launch.clear();
+    Ok(config)
+}
+
 /// Run with Profiler on `config`: the plan runs in the Run tool window; once it ends, its profile opens in a tab.
 pub fn run(ws: &mut Workspace, config: RunConfig, mode: ProfileMode, cx: &mut Context<Workspace>) {
+    // The trace starts the built program itself, so the build comes first.
+    if config.kind == "dotnet" && mode == ProfileMode::Cpu && supports(&config) {
+        let (run, weak, steps) = (ws.run_bar().read(cx).run().clone(), cx.entity().downgrade(), config.clone());
+        cx.defer(move |cx| {
+            let then = move |_: &mut crate::run::Run, _: RunConfig, cx: &mut Context<crate::run::Run>| {
+                let start = move |cx: &mut App| drop(weak.update(cx, |w, cx| start(w, config, mode, cx)));
+                cx.defer(start);
+            };
+            run.update(cx, |r, cx| r.after_steps(steps, then, cx))
+        });
+        return;
+    }
+    start(ws, config, mode, cx)
+}
+
+fn start(ws: &mut Workspace, config: RunConfig, mode: ProfileMode, cx: &mut Context<Workspace>) {
     let backend = ws.backend().clone();
     let plan_config = config.clone();
     let plan = backend.call_trusted(cx, move |host, w| async move { prepare(&host, &w, plan_config, mode).await });
     cx.spawn(async move |ws, cx| {
         let plan = plan.await;
         ws.update(cx, |w, cx| match plan {
+            Err(e) if matches!(&e.data, Some(ide_core::error::ErrorData::Tool { missing: true, .. })) => {
+                let text = "Profiling needs the .NET tool dotnet-trace.";
+                let text = crate::locale::text(text).to_string();
+                w.tool_prompts().clone().update(cx, |t, cx| t.offer_tool(DOTNET_TRACE, Level::Warning, text, cx));
+            }
             Err(e) => w.notify(Level::Error, format!("Cannot profile '{}': {}", config.name, e.message), cx),
             Ok(ProfilePrepared::Unsupported { reason }) => {
                 w.notify(Level::Info, format!("Cannot profile '{}'. {reason}", config.name), cx)

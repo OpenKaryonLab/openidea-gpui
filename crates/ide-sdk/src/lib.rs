@@ -14,6 +14,7 @@ pub mod cargo_crate;
 pub mod container_python;
 mod css_modules;
 mod discover;
+pub mod dotnet;
 mod exec;
 pub mod flutter;
 pub mod go;

@@ -1818,6 +1818,10 @@ pub fn configure_server(cfg: &mut LanguageServerConfig, root: &Path, server_root
         }
     }
 
+    if name == "phoxite" {
+        crate::php::configure_phoxite(cfg, root, s);
+    }
+
     // Node-based servers (`#!/usr/bin/env node`) run on the selected Node.js.
     if let Some(dir) = node_dir(root, s) {
         path_dirs.push(dir);
@@ -2077,6 +2081,9 @@ fn custom_server(name: &str, ls: &LanguageServerSettings) -> LanguageServerConfi
         fallback: false,
         replaces: Vec::new(),
         dynamic_documents: false,
+        language_id: None,
+        joins: None,
+        files: Vec::new(),
         features: Vec::new(),
         code_action_kinds: Vec::new(),
         max_java: None,
@@ -2467,7 +2474,7 @@ pub fn apply_to_run_configs_in(configs: &mut [RunConfig], root: &Path, fallback:
             }
             "php" | "phpunit" | "composer" => {
                 if let Some(php) = &php {
-                    if c.kind == "php" && c.detected && c.command == "php" {
+                    if (c.kind == "php" && c.detected || c.kind == "phpunit") && c.command == "php" {
                         c.command = php.to_string_lossy().into_owned();
                     }
                     path_dirs.extend(php.parent().map(Path::to_path_buf));

@@ -433,6 +433,12 @@ fn js(text: &str) -> Vec<Target> {
 }
 
 fn php(text: &str) -> Vec<Target> {
+    // Classes go by their full name, as the results name them.
+    let namespace = text
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("namespace "))
+        .map(|n| n.trim_end_matches([';', '{', ' ']))
+        .filter(|n| !n.is_empty());
     let (mut out, mut class, mut marked) = (Vec::new(), None::<String>, false);
     for (row, line) in text.lines().enumerate() {
         let row = row as u32;
@@ -443,7 +449,8 @@ fn php(text: &str) -> Vec<Target> {
                 name.ends_with("Test") || name.ends_with("TestCase") || parent.is_some_and(|p| p.ends_with("TestCase"));
             class = (test && !line.trim_start().starts_with("abstract")).then(|| name.to_owned());
             if let Some(c) = &class {
-                out.push(Target { row, kind: Kind::Suite, name: c.clone(), path: vec![c.clone()] });
+                let full = namespace.map_or_else(|| c.clone(), |n| format!("{n}\\{c}"));
+                out.push(Target { row, kind: Kind::Suite, name: c.clone(), path: vec![full] });
             }
             marked = false;
             continue;
@@ -460,7 +467,8 @@ fn php(text: &str) -> Vec<Target> {
             .map(|r| r.trim_start().strip_prefix("static ").unwrap_or(r.trim_start()));
         let name = method.and_then(|m| m.strip_prefix("function ")).and_then(ident);
         if let Some(n) = name.filter(|n| marked || n.starts_with("test")) {
-            out.push(Target { row, kind: Kind::Test, name: format!("{c}::{n}"), path: vec![c.clone(), n.into()] });
+            let full = namespace.map_or_else(|| c.clone(), |ns| format!("{ns}\\{c}"));
+            out.push(Target { row, kind: Kind::Test, name: format!("{c}::{n}"), path: vec![full, n.into()] });
         }
         if name.is_some() || ["public", "private", "protected"].iter().any(|w| line.trim_start().starts_with(w)) {
             marked = false;
@@ -2478,11 +2486,13 @@ pub fn config_in(target: &Target, file: &Path, rel: &str, text: Option<&str>) ->
             }
             "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts" => return js_test_config(target, file, rel),
             "php" => {
-                let mut args = vec!["vendor/bin/phpunit".to_owned(), rel.to_owned()];
+                // PHPUnit reads its options up to the first path.
+                let mut args = vec!["vendor/bin/phpunit".to_owned()];
                 if target.kind == Kind::Test {
-                    args.extend(["--filter".into(), format!("::{}$", target.path[1])]);
+                    args.extend(["--filter".into(), crate::phptests::method_filter(&target.path[0], &target.path[1])]);
                 }
-                ("php", "php", args, true, None)
+                args.push(rel.to_owned());
+                ("phpunit", "php", args, true, None)
             }
             "rb" | "" | "rake" => {
                 let (kind, command, args, test, root) = ruby_config(target, file, rel)?;
@@ -2575,6 +2585,7 @@ pub fn config_in(target: &Target, file: &Path, rel: &str, text: Option<&str>) ->
         debug_adapter: match kind {
             "go" => Some("delve".to_owned()),
             "cargo" => Some("codelldb".to_owned()),
+            "dotnet" => Some("netcoredbg".to_owned()),
             "ruby" | "rake" | "rspec" => Some("rdbg".to_owned()),
             _ => None,
         },

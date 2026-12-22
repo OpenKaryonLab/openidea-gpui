@@ -128,6 +128,8 @@ pub mod cmd {
     pub const SYNC_REQUIREMENTS: usize = 63;
     pub const INSTALL_DEPENDENCIES: usize = 64;
     pub const ADD_MAVEN: usize = 65;
+    /// `DOTNET + i`: the `i`-th of `dotnetcmds::COMMANDS`.
+    pub const DOTNET: usize = 70;
     pub const LOCAL_HISTORY: usize = 38;
     pub const PUT_LABEL: usize = 39;
     pub const NEW_PACKAGE: usize = 100;
@@ -286,6 +288,8 @@ pub enum TreeEvent {
     GoModule(crate::golang::ModOp, PathBuf),
     /// Resolve or Update Swift Packages on this `Package.swift`.
     SwiftPackage(crate::swift::PackageOperation, PathBuf),
+    /// A .NET command on this solution, project or T4 template.
+    Dotnet(crate::dotnetcmds::Command, PathBuf),
     /// Sync Requirements from Imports on this requirements file.
     SyncRequirements(PathBuf),
     /// Install the dependencies of this package manifest.
@@ -2483,6 +2487,14 @@ impl Tree {
                 rows.iter().position(|r| matches!(r, MenuRow::Item { id, .. } if *id == BESIDE)).unwrap_or(rows.len());
             rows.splice(at..at, [MenuRow::item(INSTALL_DEPENDENCIES, manifest.title()), MenuRow::Sep]);
         }
+        let mut dotnet =
+            sel.first().filter(|_| file).map_or_else(Vec::new, |p| crate::dotnetcmds::menu_rows(p, DOTNET));
+        if !dotnet.is_empty() {
+            let at =
+                rows.iter().position(|r| matches!(r, MenuRow::Item { id, .. } if *id == BESIDE)).unwrap_or(rows.len());
+            dotnet.push(MenuRow::Sep);
+            rows.splice(at..at, dotnet);
+        }
         let name = sel.first().and_then(|p| p.file_name()?.to_str());
         if file && name.is_some_and(ide_workspace::dependencies::python::is_requirements_file) {
             let at =
@@ -2845,6 +2857,11 @@ impl Tree {
             INSTALL_DEPENDENCIES => {
                 if let Some(path) = paths.first() {
                     cx.emit(TreeEvent::InstallDependencies(path.clone()));
+                }
+            }
+            id if (DOTNET..DOTNET + crate::dotnetcmds::COMMANDS.len()).contains(&id) => {
+                if let Some(path) = paths.first() {
+                    cx.emit(TreeEvent::Dotnet(crate::dotnetcmds::COMMANDS[id - DOTNET], path.clone()));
                 }
             }
             SYNC_REQUIREMENTS => {

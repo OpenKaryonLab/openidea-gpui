@@ -1451,6 +1451,78 @@ pub static TOOLS: &[ToolSpec] = &[
         homepage: "https://github.com/razzmatazz/csharp-language-server",
         needs: &[],
     },
+    // Reformat Code for C# in projects that use it; a local `dotnet` tool wins over this one.
+    ToolSpec {
+        name: "csharpier",
+        display: "CSharpier",
+        kind: Formatter,
+        commands: &["csharpier"],
+        method: Method::DotnetTool { package: "csharpier", prerelease: false, min_sdk: 8 },
+        fallback: None,
+        version: V,
+        homepage: "https://csharpier.com",
+        needs: &[],
+    },
+    // Runs T4 templates (`.tt`) in the Build window (the IDE runs it, not a server).
+    ToolSpec {
+        name: "t4",
+        display: "T4 (dotnet-t4)",
+        kind: Cli,
+        commands: &["t4"],
+        method: Method::DotnetTool { package: "dotnet-t4", prerelease: false, min_sdk: 0 },
+        fallback: None,
+        version: V,
+        homepage: "https://github.com/mono/t4",
+        needs: &[],
+    },
+    // Opens .NET assemblies: their types, decompiled C# and IL (the IDE runs it, not a server).
+    ToolSpec {
+        name: "ilspycmd",
+        display: "ILSpy (ilspycmd)",
+        kind: Cli,
+        commands: &["ilspycmd"],
+        method: Method::DotnetTool { package: "ilspycmd", prerelease: false, min_sdk: 10 },
+        fallback: None,
+        version: V,
+        homepage: "https://github.com/icsharpcode/ILSpy",
+        needs: &[],
+    },
+    // Run with Profiler for .NET projects: CPU samples as a speedscope file.
+    ToolSpec {
+        name: "dotnet-trace",
+        display: "dotnet-trace",
+        kind: Cli,
+        commands: &["dotnet-trace"],
+        method: Method::DotnetTool { package: "dotnet-trace", prerelease: false, min_sdk: 8 },
+        fallback: None,
+        version: Some(("dotnet-trace", &["--version"])),
+        homepage: "https://github.com/dotnet/diagnostics",
+        needs: &[],
+    },
+    // .NET Counters of a running .NET program.
+    ToolSpec {
+        name: "dotnet-counters",
+        display: "dotnet-counters",
+        kind: Cli,
+        commands: &["dotnet-counters"],
+        method: Method::DotnetTool { package: "dotnet-counters", prerelease: false, min_sdk: 8 },
+        fallback: None,
+        version: V,
+        homepage: "https://github.com/dotnet/diagnostics",
+        needs: &[],
+    },
+    // Heap snapshots of a running .NET program.
+    ToolSpec {
+        name: "dotnet-gcdump",
+        display: "dotnet-gcdump",
+        kind: Cli,
+        commands: &["dotnet-gcdump"],
+        method: Method::DotnetTool { package: "dotnet-gcdump", prerelease: false, min_sdk: 8 },
+        fallback: None,
+        version: V,
+        homepage: "https://github.com/dotnet/diagnostics",
+        needs: &[],
+    },
     ToolSpec {
         name: "fsautocomplete",
         display: "FsAutoComplete (F#)",
@@ -1468,8 +1540,17 @@ pub static TOOLS: &[ToolSpec] = &[
 pub const PLUGIN_HOSTS: &[(&str, &str)] =
     &[("lombok", "jdtls"), ("css-modules-kit", "vtsls"), ("typescript-styled-plugin", "vtsls")];
 
-/// Command-line tools the IDE runs on one language's files, listed with that language.
-pub const LANGUAGE_CLIS: &[(&str, &str)] = &[("swiftlint", "Swift")];
+/// Command-line tools the IDE runs on one language's files or programs (dotnet-trace,
+/// dotnet-counters and dotnet-gcdump inspect a .NET program), listed with that language.
+pub const LANGUAGE_CLIS: &[(&str, &str)] = &[
+    ("swiftlint", "Swift"),
+    ("csharpier", "C#"),
+    ("ilspycmd", "C#"),
+    ("dotnet-trace", "C#"),
+    ("dotnet-counters", "C#"),
+    ("dotnet-gcdump", "C#"),
+    ("t4", "T4 Template"),
+];
 
 pub fn find(name: &str) -> Option<&'static ToolSpec> {
     TOOLS.iter().find(|t| t.name == name)

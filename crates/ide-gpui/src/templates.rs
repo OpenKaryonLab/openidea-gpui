@@ -219,13 +219,27 @@ impl User {
     }
 }
 
+/// What a Unity project adds to `language`'s templates: the messages of its C# scripts, the text of an assembly
+/// definition or reference.
+fn unity_context(language: &str, path: &Path) -> Option<&'static str> {
+    let ext = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+    let context = match (language, ext.as_deref()) {
+        ("csharp", _) => "unity-csharp",
+        ("jsonc", Some("asmdef")) => "unity-asmdef",
+        ("jsonc", Some("asmref")) => "unity-asmref",
+        _ => return None,
+    };
+    path.ancestors().skip(1).any(ide_workspace::unity::is_project).then_some(context)
+}
+
 /// The web's `applicableTemplates`.
-pub fn applicable(user: &User, language: &str, in_code: bool) -> Vec<Live> {
+pub fn applicable(user: &User, language: &str, path: &Path, in_code: bool) -> Vec<Live> {
+    let unity = unity_context(language, path);
     user.live()
         .into_iter()
         .filter(|t| {
             t.enabled != Some(false)
-                && t.contexts.iter().any(|c| c == "any" || c == language)
+                && t.contexts.iter().any(|c| c == "any" || c == language || Some(c.as_str()) == unity)
                 && (in_code || t.scope.as_deref() == Some("any"))
         })
         .collect()
@@ -868,7 +882,7 @@ pub fn live_rows(site: &Site, user: &User, only_exact: bool) -> Vec<Row> {
     let (typed, from) = word.map_or(("", 0), |w| (w, w.len()));
     let env = env_of(site);
     let base: String = line.chars().take_while(|c| *c == ' ' || *c == '\t').collect();
-    applicable(user, site.language, site.in_code)
+    applicable(user, site.language, Path::new(site.path), site.in_code)
         .into_iter()
         .filter(|t| !uses_selection(&t.body) && (!only_exact || t.abbrev == typed))
         .map(|t| {
@@ -1319,7 +1333,7 @@ pub fn surround_entries(user: &User, language: &str, lines: bool, inline: bool, 
             template: false,
         });
     }
-    for t in applicable(user, language, true).into_iter().filter(|t| uses_selection(&t.body)) {
+    for t in applicable(user, language, Path::new(""), true).into_iter().filter(|t| uses_selection(&t.body)) {
         let at = t.abbrev.chars().position(|c| used.insert(c.to_ascii_uppercase()));
         let mnemonic = at.and_then(|i| t.abbrev.chars().nth(i).map(|c| (c, Some(i))));
         out.push(Entry {
@@ -1379,6 +1393,36 @@ mod tests {
 
     fn site<'a>(before: &'a str, language: &'a str) -> Site<'a> {
         Site { before, language, path: "src/main.rs", in_code: true, unit: "    " }
+    }
+
+    #[test]
+    fn unity_templates_are_offered_in_a_unity_project_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        for dir in ["Game/Assets/Core", "Game/ProjectSettings", "Other"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(root.join("Game").join(ide_workspace::unity::VERSION_FILE), "m_EditorVersion: 6000.0.1f1\n")
+            .unwrap();
+        let rows = |file: &str, language: &str, typed: &str| {
+            let path = root.join(file).display().to_string();
+            let site = Site { path: &path, ..site(typed, language) };
+            live_rows(&site, &User::default(), true).into_iter().map(|r| r.snippet).collect::<Vec<_>>()
+        };
+        let trigger = rows("Game/Assets/Player.cs", "csharp", "ontriggerenter");
+        assert_eq!(trigger.len(), 1);
+        assert!(trigger[0].contains("void OnTriggerEnter(Collider "), "{trigger:?}");
+        assert!(rows("Other/Player.cs", "csharp", "ontriggerenter").is_empty());
+        let definition = rows("Game/Assets/Core/Game.Core.asmdef", "jsonc", "asmdef");
+        assert!(definition.len() == 1 && definition[0].contains("Game.Core"), "{definition:?}");
+        assert!(rows("Game/Assets/Core/Game.asmref", "jsonc", "asmdef").is_empty());
+        let offers = |dir: &str| {
+            let dir = root.join(dir);
+            crate::newfile::offered(&dir, root, false, false)
+                .into_iter()
+                .any(|i| crate::newfile::TEMPLATES[i].extension == "asmdef")
+        };
+        assert!(offers("Game/Assets/Core") && !offers("Other"));
     }
 
     #[test]

@@ -19,6 +19,7 @@ pub(crate) mod lines;
 mod literals;
 mod outline;
 mod php_align;
+mod php_quotes;
 mod python_exports;
 mod python_facts;
 mod python_fixtures;
@@ -31,16 +32,18 @@ mod rst;
 mod script_tests;
 mod selection;
 mod sfc;
+mod unity_yaml;
 mod vue;
 mod web;
 mod yaml;
 mod yaml_names;
 
-use crate::{FoldRange, LanguageConfig, LanguageRegistry, ScriptRegion, SymbolTag};
+use crate::{FoldRange, LanguageConfig, LanguageRegistry, ScriptRegion, SymbolTag, shader_languages, ui_toolkit};
 pub use bundler_aliases::bundler_aliases;
 pub use cache::{MAX_CACHED_TREES, SyntaxCache, SyntaxCacheStats};
 pub use configuration::ConfigurationKey;
 pub use external::{ExternalFold, ExternalSymbol, ExternalSyntax, ExternalToken, set_external_syntax};
+pub use grammars::{EditorGrammar, editor_grammars};
 use grammars::{SPECS, Spec};
 pub use highlight::{SyntaxHighlightKind, SyntaxHighlights};
 use ide_core::{LanguageId, OutlineItem, Pos, Range};
@@ -221,7 +224,27 @@ impl Syntax {
 
     /// Outline for languages without a grammar that have a built-in parser.
     fn builtin_outline(&self, lang: &LanguageId, text: &str) -> Option<Vec<OutlineItem>> {
-        (lang.as_str() == "restructuredtext" && text.len() <= MAX_PARSE_BYTES).then(|| rst::outline(text))
+        if text.len() > MAX_PARSE_BYTES {
+            return None;
+        }
+        match lang.as_str() {
+            "restructuredtext" => Some(rst::outline(text)),
+            "shaderlab" | "hlsl" => Some(shader_languages::outline(lang.as_str(), text)),
+            "uss" => Some(ui_toolkit::outline("uss", text)),
+            "unity-yaml" => Some(unity_yaml::outline(text)),
+            _ => None,
+        }
+    }
+
+    /// Highlighting for languages without a grammar that have a built-in parser.
+    fn builtin_highlights(&self, lang: &LanguageId, text: &str) -> Option<Vec<u32>> {
+        if text.len() > MAX_PARSE_BYTES {
+            return None;
+        }
+        match lang.as_str() {
+            "unity-yaml" => Some(unity_yaml::highlights(text)),
+            _ => None,
+        }
     }
 
     /// Outline of an HTML container document (html, vue, svelte, jsp): `None`
@@ -354,11 +377,18 @@ impl Syntax {
         sfc::script_regions(tree, text)
     }
 
-    /// Highlighting from the grammar's own query; `None` without one.
+    /// Highlighting from the grammar's own query, or the built-in parser for
+    /// languages without a grammar; `None` without either.
     pub fn highlights(&self, lang: &LanguageId, text: &str) -> Option<SyntaxHighlights> {
-        self.analyze(lang, text, |g, tree, text| {
-            Some(SyntaxHighlights::new(highlight::highlights(g.highlight_query()?, tree, text)))
-        })
+        self.analyze(lang, text, |g, tree, text| Some(highlight::highlights(g.highlight_query()?, tree, text)))
+            .or_else(|| self.builtin_highlights(lang, text))
+            .map(SyntaxHighlights::new)
+    }
+
+    /// The edits that swap the quotes of the PHP string literal at `caret` and keep its value; `None` when there is
+    /// none or it can't be swapped.
+    pub fn php_replace_quotes(&self, text: &str, caret: usize) -> Option<Vec<(std::ops::Range<usize>, String)>> {
+        self.analyze(&LanguageId::new("php"), text, |_, tree, text| php_quotes::replace(tree, text, caret))
     }
 
     /// Comments and string literals of `text` (byte ranges, document order);

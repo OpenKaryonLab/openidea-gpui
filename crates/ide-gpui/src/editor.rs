@@ -379,8 +379,8 @@ impl DocView {
                 .default_value(info.text.clone());
             if !plain {
                 state = state.language(crate::syntax::grammar_of(&backend.host, &language));
-                if language == crate::helm::LANGUAGE {
-                    state.set_highlighter_factory(crate::helm::highlighter_factory(), cx);
+                if let Some(factory) = crate::templatehl::factory(&language) {
+                    state.set_highlighter_factory(factory, cx);
                 }
             }
             state
@@ -445,6 +445,10 @@ impl DocView {
         if provider.is_some() && crate::javaintent::applies(&info.path) {
             let copy = crate::javaintent::CopyString { backend: backend.clone() };
             state.update(cx, |state, _| state.lsp_mut().code_action_providers.push(Rc::new(copy)));
+        }
+        if provider.is_some() && language == "php" {
+            let intentions = crate::phpintent::Intentions { backend: backend.clone() };
+            state.update(cx, |state, _| state.lsp_mut().code_action_providers.push(Rc::new(intentions)));
         }
         if let Some(provider) = provider.as_ref().filter(|_| crate::manifest::is_manifest(&info.path)) {
             provider.cargo_manifest.set(!info.read_only);
@@ -515,6 +519,9 @@ impl DocView {
                     }
                 {
                     this.format_typed(ch, window, cx);
+                }
+                if matches!(event, InputEvent::Typed(text) if text.as_str() == "/") {
+                    this.document_typed(window, cx);
                 }
                 if let (InputEvent::CompletionAccepted(data), Some(p)) = (event, &this.provider) {
                     let calls = p.accepted(data.as_ref().and_then(|d| d.as_u64()).map(|n| n as usize), cx);
@@ -2596,6 +2603,50 @@ impl DocView {
         self.typed = Some(TypedFormat { text, caret, saves, _task: task });
     }
 
+    /// The third `/` of `///` typed above a C# declaration asks the language server for its XML documentation stub
+    /// (Smart Keys › Insert documentation comment stub). Only Roslyn has one: with another server the `///` stays.
+    fn document_typed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.drop_stale_typed(cx);
+        let (saves, saving) = self.save_state(cx);
+        if self.read_only || self.snippet.is_some() || self.rename_active() || saving || self.language != "csharp" {
+            return;
+        }
+        let Some(provider) = self.provider.clone() else { return };
+        let (text, caret, pos) = {
+            let s = self.state.read(cx);
+            let sels = crate::actions::selections(s);
+            if sels.len() != 1 || sels[0].anchor != sels[0].head {
+                return;
+            }
+            (s.text().clone(), s.selected_range(), lsp::pos_at(s.text(), sels[0].head))
+        };
+        if !crate::doccomment::opens_xml_doc(&text.to_string(), caret.start) || !crate::doccomment::stubs_on(self) {
+            return;
+        }
+        let format = self.format_indent;
+        let tab = if format.insert_spaces { format.width() } else { format.tab_size } as u32;
+        let call = move |host: std::sync::Arc<ide_host::Host>, w: std::sync::Arc<str>, _id, doc| async move {
+            ops::lsp::lsp_doc_comment_stub(&host, &w, doc, pos, tab, format.insert_spaces).await
+        };
+        let answer = provider.ask(&provider.typing, text.len(), cx, call);
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let answer = answer.await;
+            this.update_in(cx, |this, window, cx| {
+                this.drop_stale_typed(cx);
+                let Some(asked) = this.typed.take() else { return };
+                if this.read_only || this.save_state(cx).1 || this.snippet.is_some() {
+                    return;
+                }
+                if let Ok(Some(edit)) = answer {
+                    let out = crate::doccomment::stub_edit(&asked.text, &edit);
+                    this.state.update(cx, |s, cx| crate::actions::apply(s, out, window, cx));
+                }
+            })
+            .ok();
+        });
+        self.typed = Some(TypedFormat { text, caret, saves, _task: task });
+    }
+
     fn apply_typed(&mut self, edits: Vec<ide_core::TextEdit>, window: &mut Window, cx: &mut Context<Self>) {
         self.drop_stale_typed(cx);
         let Some(_asked) = self.typed.take() else { return };
@@ -4419,6 +4470,8 @@ enum DocOp {
 type Then = Box<dyn FnOnce(&mut Window, &mut App)>;
 
 pub enum AreaEvent {
+    /// A .NET assembly: it opens as its types.
+    Assembly(PathBuf),
     DartSaved(PathBuf),
     Changed,
     Diff(PathBuf),
@@ -5590,6 +5643,13 @@ impl EditorArea {
                 self.restored_one(&path, None, cx);
             }
             cx.emit(AreaEvent::Notebook(path));
+            return;
+        }
+        if (activate || restore) && crate::assembly::opens(&path) {
+            if restore {
+                self.restored_one(&path, None, cx);
+            }
+            cx.emit(AreaEvent::Assembly(path));
             return;
         }
         if activate {

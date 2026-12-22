@@ -17,7 +17,9 @@ pub const COMPOSE_SCHEMA_URL: &str =
 mod markers;
 pub mod plugin_point;
 mod registry;
+pub mod shader_languages;
 mod syntax;
+pub mod ui_toolkit;
 pub use markers::{arduino_sketch_root, is_arduino_sketch_dir, marked_root, project_spelling};
 pub use plugin_point::PluginLanguages;
 pub use registry::{FileTypes, LanguageRegistry};
@@ -35,6 +37,7 @@ pub use syntax::{
     merge_visibility, set_external_syntax, shift_pos, shift_range,
 };
 pub use syntax::{DeprecatedKind, KotlinDeprecated, KotlinReplacement, ReceiverKind, ReplaceOutcome, ReplaceParam};
+pub use syntax::{EditorGrammar, editor_grammars};
 pub use syntax::{
     KotlinHandler, KotlinUnit, TsClient, TsDeclared, TsItemKind, TsItemState, TsPlanItem, insertion_text,
     kotlin_ts_client, plan_insertion,
@@ -219,6 +222,20 @@ pub struct LanguageServerConfig {
     /// Opt into file-scoped dynamic registrations for documents of other languages within the server root.
     #[serde(default)]
     pub dynamic_documents: bool,
+    /// The `languageId` this server is told for the language's documents, when it
+    /// knows them under another one (`php` for a PHP server on a Blade view).
+    #[serde(default)]
+    pub language_id: Option<String>,
+    /// Another language whose server of this name also reads this language's files
+    /// (the PHP server on the project's Twig templates and `.env`). The server is
+    /// used only below one of its root markers, and only while it is the one that
+    /// language uses there. Joins use the other language's direct server definitions.
+    #[serde(default)]
+    pub joins: Option<String>,
+    /// Glob patterns of the files of the language the server reads (`**/lang/**/*.json`);
+    /// empty means every one. `*` stays within a path segment.
+    #[serde(default)]
+    pub files: Vec<String>,
     /// What the server is used for (`completion`, `code-action`, `diagnostics`,
     /// … `FEATURES` in `ide-lsp/src/caps.rs`); empty means everything. The other
     /// capabilities it announces are ignored, so a refactoring-only server next

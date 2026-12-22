@@ -256,6 +256,31 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
     on!(project == Some(true), crate::installdeps::InstallDependencies, |this, _, cx| {
         crate::installdeps::start(this, None, cx)
     });
+    on!(project.is_some(), crate::unittests::ShowUnitTests, |this, window, cx| {
+        this.open_tool(ToolId::UnitTests, window, cx)
+    });
+    {
+        use crate::unittests::{self as unit, Mode};
+        let listed = {
+            let panel = ws.unit_tests();
+            let panel = panel.read(cx);
+            (!panel.projects().is_empty(), panel.discovering())
+        };
+        macro_rules! unit_tests {
+            ($action:ty, $mode:ident) => {
+                on!(project == Some(true) && listed.0, $action, |this, _, cx| {
+                    this.unit_tests().update(cx, |p, cx| p.start(Mode::$mode, cx))
+                });
+            };
+        }
+        unit_tests!(unit::RunUnitTests, Run);
+        unit_tests!(unit::DebugUnitTests, Debug);
+        unit_tests!(unit::RunUnitTestsWithCoverage, Coverage);
+        on!(project == Some(true), unit::RefreshUnitTests, |this, _, cx| {
+            this.unit_tests().update(cx, |p, cx| p.discover(true, cx))
+        });
+        on!(listed.1, unit::StopTestDiscovery, |this, _, cx| this.unit_tests().update(cx, |p, cx| p.stop(cx)));
+    }
     on!(project == Some(true), crate::reqsync::SyncRequirements, |this, window, cx| {
         crate::reqsync::start(this, None, window, cx)
     });
@@ -451,6 +476,17 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
     on!(configured, crate::profiler::ProfileAllocations, |this, _, cx| {
         crate::profiler::run_selected(this, ide_profiler::ProfileMode::Allocations, cx)
     });
+    let dotnet = crate::dotnetdiag::target(ws, cx).is_some();
+    on!(dotnet, crate::dotnetdiag::ShowDotnetCounters, |this, _, cx| {
+        if let Some((target, name)) = crate::dotnetdiag::target(this, cx) {
+            crate::dotnetdiag::show_counters(this, target, &name, cx)
+        }
+    });
+    on!(dotnet, crate::dotnetdiag::CaptureDotnetHeapSnapshot, |this, window, cx| {
+        if let Some((target, name)) = crate::dotnetdiag::target(this, cx) {
+            crate::dotnetdiag::capture_heap(this, target, &name, window, cx)
+        }
+    });
     on!(project.is_some(), crate::profiler::OpenProfilerSnapshot, |this, window, cx| {
         crate::profiler::pick_snapshot(this, window, cx)
     });
@@ -497,6 +533,22 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
     on!(project == Some(true), SwiftUpdatePackages, |this, _, cx| {
         this.swift_package(crate::swift::PackageOperation::Update, None, cx)
     });
+    macro_rules! dotnet_action {
+        ($action:ident, $command:ident) => {
+            on!(project == Some(true), crate::dotnetcmds::$action, |this, window, cx| {
+                crate::dotnetcmds::run(this, crate::dotnetcmds::Command::$command, None, window, cx)
+            });
+        };
+    }
+    dotnet_action!(DotnetFormat, Format);
+    dotnet_action!(DotnetFormatVerify, Verify);
+    dotnet_action!(DotnetPublish, Publish);
+    dotnet_action!(RunT4Template, T4);
+    dotnet_action!(AddMigration, AddMigration);
+    dotnet_action!(RemoveMigration, RemoveMigration);
+    dotnet_action!(ListMigrations, ListMigrations);
+    dotnet_action!(UpdateDatabase, UpdateDatabase);
+    dotnet_action!(ManageUserSecrets, Secrets);
     let cmake = project == Some(true) && ws.run_bar().read(cx).run().read(cx).has_cmake();
     on!(cmake, InstallCMake, |this, window, cx| {
         this.show_tool(ToolId::Run, cx);
@@ -767,6 +819,7 @@ fn tools() -> Vec<MenuItem> {
         MenuItem::action("Agent", crate::agent::ShowAgent),
         MenuItem::action("npm Scripts", crate::npmscripts::ShowNpmScripts),
         MenuItem::action("Endpoints", crate::endpoints::ViewEndpoints),
+        MenuItem::action("Unit Tests", crate::unittests::ShowUnitTests),
         MenuItem::action("Python Packages", crate::pypackages::ShowPythonPackages),
         MenuItem::action("Python Console", crate::pyconsole::ShowPythonConsole),
         MenuItem::action("Plots", crate::plots::ShowPlots),
@@ -881,6 +934,8 @@ pub fn menus() -> Vec<Menu> {
         MenuItem::action("Run with Coverage", crate::coverage::RunWithCoverage),
         MenuItem::action("Profile", crate::profiler::RunWithProfiler),
         MenuItem::action("Profile Allocations", crate::profiler::ProfileAllocations),
+        MenuItem::action("Show .NET Counters", crate::dotnetdiag::ShowDotnetCounters),
+        MenuItem::action("Capture .NET Heap Snapshot", crate::dotnetdiag::CaptureDotnetHeapSnapshot),
         MenuItem::action("Stop", StopSelected),
         MenuItem::action("Build Project", BuildProject),
         MenuItem::action("Rebuild Project", RebuildProject),
@@ -903,6 +958,25 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action(crate::swift::PackageOperation::Resolve.title(), SwiftResolvePackages),
                 MenuItem::action(crate::swift::PackageOperation::Update.title(), SwiftUpdatePackages),
             ],
+            disabled: false,
+        }),
+        MenuItem::Submenu(Menu {
+            name: ".NET".into(),
+            items: {
+                use crate::dotnetcmds::{self as dotnet, Command};
+                vec![
+                    MenuItem::action(Command::Format.title(), dotnet::DotnetFormat),
+                    MenuItem::action(Command::Verify.title(), dotnet::DotnetFormatVerify),
+                    MenuItem::action(Command::Publish.title(), dotnet::DotnetPublish),
+                    MenuItem::action(Command::T4.title(), dotnet::RunT4Template),
+                    MenuItem::action(Command::Secrets.title(), dotnet::ManageUserSecrets),
+                    MenuItem::separator(),
+                    MenuItem::action(Command::AddMigration.title(), dotnet::AddMigration),
+                    MenuItem::action(Command::RemoveMigration.title(), dotnet::RemoveMigration),
+                    MenuItem::action(Command::ListMigrations.title(), dotnet::ListMigrations),
+                    MenuItem::action(Command::UpdateDatabase.title(), dotnet::UpdateDatabase),
+                ]
+            },
             disabled: false,
         }),
         MenuItem::Submenu(Menu {
