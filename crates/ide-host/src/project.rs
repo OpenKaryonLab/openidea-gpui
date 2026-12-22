@@ -306,7 +306,6 @@ impl Host {
         {
             let settings = settings.clone();
             let root = root.clone();
-            let detected_roots = detected_roots.clone();
             let data_dir = self.local_data_dir.clone();
             let config_dir = self.config_dir.clone();
             let build_cache = self.local_data_dir.join("cache").join(&project_key).join("build");

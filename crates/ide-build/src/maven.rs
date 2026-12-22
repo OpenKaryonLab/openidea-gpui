@@ -2868,9 +2868,9 @@ fn module_target(module: &Element, path: &Path, text: &str, options: &PomNavigat
         return None; // Not the POM itself.
     }
     let name = if name.contains("${") {
-        let mut resolver = Resolver::new_with_jdk(options.local_repo.clone(), &options.profiles, options.jdk_version);
+        let mut resolver = options.resolver();
         let chain = parent_chain(path, text, options.local_repo.clone());
-        interpolate(name, &properties_at(&mut resolver, &chain, 0))
+        interpolate(name, &properties_at(&mut resolver, &chain, 0, None))
     } else {
         name.to_owned()
     };
