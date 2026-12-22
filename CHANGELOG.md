@@ -105,6 +105,11 @@ PHP, .NET and Unity support, remote development in a full window, the Agent wind
 - A background event that arrives while the app quits no longer crashes it.
 - Agents: imported sessions open with their history, and a hanging version check no longer stops the agents from loading.
 - Agents: the settings list of an agent no longer stays marked as refreshing when its answer arrives late.
+- Agents: a rollback never writes through a symlink.
+- Database: scripts are split correctly around literals and routine bodies, a console keeps its transaction and temporary tables, and Stop cancels at once.
+- Notebooks: a long output no longer stops the kernel, and a notebook changed on disk is reloaded.
+- Switching the GitHub account of a project twice in a row keeps the last choice.
+- Security: plugins run on wasmtime 51.0.2, with the fixes of RUSTSEC-2026-0633 to 0648.
 - Files the IDE compiles and scripts it writes are in a temporary folder only the current user can open; downloaded tools need HTTPS and a checksum.
 - Windows: Stop sends Ctrl+C before ending a console program, a cancelled Git command also ends what its hooks started, and Open in Associated Application works.
 
