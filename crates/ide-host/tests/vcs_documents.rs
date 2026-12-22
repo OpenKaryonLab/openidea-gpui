@@ -267,3 +267,22 @@ async fn worktree_checkout_hook_reloads_clean_open_documents() {
     vcs::vcs_add_worktree(&f.host, "main", None, linked, "other".into(), None, None, None).await.unwrap();
     f.assert_clean("SELECT hook;");
 }
+
+/// The merge resolver opens a file for a moment while another request asks for its encoding.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_document_closing_meanwhile_still_has_an_encoding() {
+    let f = Fixture::new().await;
+    f.project.documents.close(f.doc);
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                let doc = f.project.documents.open(&f.path).unwrap().id;
+                f.project.documents.close(doc);
+            }
+        });
+        let failed = (0..5000).find_map(|_| f.project.vcs_encoding(&f.path, None).err());
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(failed.is_none(), "{failed:?}");
+    });
+}
