@@ -1178,6 +1178,9 @@ impl SearchPanel {
             return self.overlay.update(cx, |o, cx| o.notify(Level::Warning, text, cx));
         }
         let with = self.replace.read(cx).value().to_string();
+        if let Some(Err(e)) = self.listed.as_ref().map(|q| ide_search::validate_replacement(q, &with)) {
+            return self.overlay.update(cx, |o, cx| o.notify(Level::Error, e.message, cx));
+        }
         let (matches, files) = self.kept();
         if matches == 0 {
             return;
