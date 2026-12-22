@@ -91,6 +91,20 @@ fn stage_unstage_and_commit(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn an_error_from_a_refresh_goes_away_with_the_next_good_refresh(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir) = repo(&mut rig);
+    let index = dir.join(".git").join("index");
+    let good = std::fs::read(&index).unwrap();
+    std::fs::write(&index, b"not an index").unwrap();
+    refresh(&mut rig, &git);
+    wait(&mut rig, &git, "the error", |g| !g.output.is_empty());
+    std::fs::write(&index, good).unwrap();
+    refresh(&mut rig, &git);
+    wait(&mut rig, &git, "the error gone", |g| g.output.is_empty());
+}
+
+#[gpui_kit::test]
 fn a_failing_hook_is_shown_in_full(cx: &mut TestAppContext) {
     let mut rig = rig(cx);
     let (git, dir) = repo(&mut rig);

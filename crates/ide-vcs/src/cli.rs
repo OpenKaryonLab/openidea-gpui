@@ -377,6 +377,7 @@ pub(crate) fn run_raw_env(
     stdin: Option<&[u8]>,
     env: &[(&str, &std::ffi::OsStr)],
 ) -> IdeResult<Output> {
+    let _command = gate(root, writes_index_unretried(args));
     let first = run_raw_env_once(root, args, stdin, env)?;
     if !retryable_index_conflict(args, &first) {
         return Ok(first);
@@ -404,6 +405,36 @@ pub(crate) const INDEX_LOCK_WAIT: Duration = Duration::from_secs(2);
 /// git reporting that it could not replace `.git/index`: on Windows the file cannot be
 /// renamed over while another process still has it open, which is no `index.lock` conflict.
 const INDEX_WRITE_BLOCKED: &str = "fatal: Could not write new index file.";
+
+/// The builtins that `retryable_index_conflict` leaves out because they may have done work when the lock fails.
+fn writes_index_unretried(args: &[&str]) -> bool {
+    matches!(
+        subcommand(args),
+        "commit"
+            | "update-index"
+            | "merge"
+            | "rebase"
+            | "stash"
+            | "cherry-pick"
+            | "revert"
+            | "am"
+            | "pull"
+            | "restore"
+            | "checkout"
+            | "apply"
+            | "read-tree"
+    )
+}
+
+/// Streaming commands are never retried, so every one that takes `index.lock` waits for a write-back of ours.
+fn writes_index_streaming(args: &[&str]) -> bool {
+    writes_index_unretried(args) || matches!(subcommand(args), "reset" | "switch" | "add" | "rm")
+}
+
+fn gate(root: &Path, writes: bool) -> Option<crate::index_writes::IndexCommand> {
+    let index = index_file(root).filter(|_| writes)?;
+    Some(crate::index_writes::IndexCommand::begin(&index))
+}
 
 fn retryable_index_conflict(args: &[&str], out: &Output) -> bool {
     // These builtins take the index lock before changing the index, worktree or refs.
@@ -1007,6 +1038,7 @@ fn run_streaming_command(
     if should_cancel() {
         return Err(IdeError::cancelled());
     }
+    let _command = gate(root, writes_index_streaming(args));
     let mut cmd = command(root)?;
     for (k, v) in env {
         cmd.env(k, v);

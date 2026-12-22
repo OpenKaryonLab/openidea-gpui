@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::SystemTime;
 
 #[derive(PartialEq, Eq, Clone)]
@@ -50,6 +50,86 @@ impl IndexWrites {
         if let Some(identity) = identity(&path) {
             self.0.insert(path, identity);
         }
+    }
+}
+
+#[derive(Default)]
+struct Exclusion {
+    writing: bool,
+    commands: usize,
+}
+
+type Exclusions = (Mutex<HashMap<PathBuf, Exclusion>>, Condvar);
+
+fn exclusions() -> &'static Exclusions {
+    static EXCLUSIONS: OnceLock<Exclusions> = OnceLock::new();
+    EXCLUSIONS.get_or_init(Default::default)
+}
+
+/// The exclusion is per index file: worktrees and submodules have their own, and repositories do not wait for each other.
+fn key(index: &Path) -> PathBuf {
+    index
+        .canonicalize()
+        .ok()
+        .or_else(|| Some(index.parent()?.canonicalize().ok()?.join(index.file_name()?)))
+        .unwrap_or_else(|| index.to_path_buf())
+}
+
+fn change(key: &Path, update: impl FnOnce(&mut Exclusion)) {
+    let (states, changed) = exclusions();
+    let mut states = states.lock().unwrap_or_else(|p| p.into_inner());
+    let state = states.entry(key.to_path_buf()).or_default();
+    update(state);
+    if !state.writing && state.commands == 0 {
+        states.remove(key);
+    }
+    changed.notify_all();
+}
+
+/// Held by status while it writes the refreshed index back under `index.lock`.
+pub(crate) struct WriteBack(PathBuf);
+
+impl WriteBack {
+    /// `None` while one of our own index-writing commands runs on this index: the write-back is skipped, never
+    /// waited for, so a long hook cannot hold up status.
+    pub(crate) fn begin(index: &Path) -> Option<Self> {
+        let key = key(index);
+        let mut states = exclusions().0.lock().unwrap_or_else(|p| p.into_inner());
+        let state = states.entry(key.clone()).or_default();
+        if state.commands > 0 || state.writing {
+            return None;
+        }
+        state.writing = true;
+        Some(Self(key))
+    }
+}
+
+impl Drop for WriteBack {
+    fn drop(&mut self) {
+        change(&self.0, |state| state.writing = false);
+    }
+}
+
+/// Held for the run of a git command we start that takes `index.lock` and is not retried (commit, merge, ...).
+pub(crate) struct IndexCommand(PathBuf);
+
+impl IndexCommand {
+    /// Waits for a write-back of ours in progress on this index, which lasts for one index write.
+    pub(crate) fn begin(index: &Path) -> Self {
+        let key = key(index);
+        let (states, changed) = exclusions();
+        let mut states = states.lock().unwrap_or_else(|p| p.into_inner());
+        while states.get(&key).is_some_and(|state| state.writing) {
+            states = changed.wait(states).unwrap_or_else(|p| p.into_inner());
+        }
+        states.entry(key.clone()).or_default().commands += 1;
+        Self(key)
+    }
+}
+
+impl Drop for IndexCommand {
+    fn drop(&mut self) {
+        change(&self.0, |state| state.commands -= 1);
     }
 }
 

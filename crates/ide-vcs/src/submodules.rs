@@ -221,6 +221,8 @@ impl Repo {
                     "The submodule is now on a branch. Update it again to use its upstream.",
                 ));
             }
+            // The update writes this submodule's own index, which the status write-back may hold.
+            let _command = crate::index_writes::IndexCommand::begin(&self.gix()?.index_path());
             cli::run_streaming(
                 parent.root(),
                 &["-c", "submodule.recurse=false", "--literal-pathspecs", "submodule", "update", "--", &path],
