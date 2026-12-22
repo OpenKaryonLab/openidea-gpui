@@ -1366,7 +1366,7 @@ fn saving_a_gitignore_offers_once_to_unstage_the_new_files_it_matches(cx: &mut T
                 .collect()
         })
     };
-    let mut save = |rig: &mut Rig, text: &str| {
+    let save = |rig: &mut Rig, text: &str| {
         rig.cx.update(|window, cx| state.update(cx, |s, cx| s.insert(text.to_owned(), window, cx)));
         rig.cx.update(|_, cx| view.update(cx, |v, cx| v.save(cx)));
         let view = view.clone();
