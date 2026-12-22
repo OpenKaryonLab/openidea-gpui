@@ -166,6 +166,7 @@ pub mod serial;
 pub mod services;
 pub mod session;
 pub mod settings;
+pub mod settingswarn;
 pub mod settingsync;
 #[cfg(unix)]
 pub mod signals;

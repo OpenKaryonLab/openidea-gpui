@@ -4365,6 +4365,7 @@ impl Workspace {
                         }
                         this.offer_recovery(window, cx);
                         this.check_npm_install(None, cx);
+                        this.warn_invalid_settings(cx);
                         if !info.trusted {
                             this.ask_trust(root_for_trust.clone(), window, cx);
                         }
