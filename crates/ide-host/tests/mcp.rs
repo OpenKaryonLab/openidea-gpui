@@ -303,6 +303,36 @@ async fn window_reports_supply_editor_selection_and_problems_then_disappear_on_c
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn editor_tools_answer_for_the_window_of_the_project_used_last() {
+    let h = Harness::new();
+    h.host.open_project("twin", &h.root).unwrap();
+    let report = |window: &str, file: &str| {
+        h.host.mcp_reports.set_focused_editor(
+            window,
+            Some(FocusedEditor {
+                path: h.root.join(file).into(),
+                selection: Range::new(Pos::new(0, 0), Pos::new(0, 0)),
+                selected_text: String::new(),
+            }),
+            true,
+        );
+    };
+    report("main", "src/a.txt");
+    report("twin", "src/b.txt");
+    // The user moves on to another project's window; the project keeps its last window.
+    h.open_second();
+    h.focus("second");
+    assert_eq!(h.json("get_current_file", json!({})).await["filePath"], "src/b.txt");
+    report("main", "src/a.txt");
+    h.focus("second");
+    assert_eq!(h.json("get_current_file", json!({})).await["filePath"], "src/a.txt");
+    // Closing it hands over to the other window of the project.
+    h.host.close_project("main");
+    assert_eq!(h.json("get_current_file", json!({})).await["filePath"], "src/b.txt");
+    h.host.close_project("twin");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn restricted_projects_have_only_read_tools_and_remote_projects_explain_the_limitation() {
     let h = Harness::new();
     assert!(!h.host.project("main").unwrap().is_trusted());
