@@ -2262,11 +2262,12 @@ mod tests {
         // Use a deeper queue than production so Exited can sit ahead of a flood of output.
         let (tx, rx) = mpsc::sync_channel(10_000);
         let chunk = vec![b'y'; READ_BUF];
+        // Before the clock starts: starting a program can take seconds on a busy machine.
+        let status = successful_child_status();
         std::thread::spawn(move || {
             for _ in 0..5_000 {
                 tx.send(Msg::Data(Stream::Stdout, chunk.clone())).expect("data");
             }
-            let status = successful_child_status();
             tx.send(Msg::Exited(Exit::Pipes(Ok(status)))).expect("exited");
             loop {
                 let _ = tx.send(Msg::Data(Stream::Stdout, chunk.clone()));
