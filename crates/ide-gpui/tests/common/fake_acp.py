@@ -261,7 +261,7 @@ def edit(session, cwd, rest):
     full = path if os.path.isabs(path) else os.path.join(cwd, path)
     # As written, without the platform's line endings: the diff and the file say the same.
     old = open(full, newline="").read() if os.path.exists(full) else None
-    new = text + "\n"
+    new = text.replace("\\n", "\n") + "\n"
     update(session, {"sessionUpdate": "tool_call", "toolCallId": "e1", "title": f"Edit {path}", "kind": "edit",
                      "status": "in_progress", "locations": [{"path": full}]})
     os.makedirs(os.path.dirname(full) or ".", exist_ok=True)

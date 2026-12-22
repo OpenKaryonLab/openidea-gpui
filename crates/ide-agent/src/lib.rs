@@ -32,6 +32,7 @@ mod shell;
 pub mod skill_installer;
 pub mod skills;
 mod timeline;
+mod tool_diff;
 mod worktree;
 
 pub use automation::*;

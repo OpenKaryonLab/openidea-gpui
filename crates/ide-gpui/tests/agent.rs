@@ -2687,3 +2687,31 @@ fn handoff_from_a_worktree_task_says_the_new_task_starts_in_the_project_folder(c
     assert_eq!(worktree, task.branch);
     a.click_until("agent-review-cancel", "cancelled handoff", |p, _| p.review.is_none());
 }
+/// An edit shows the lines it changed: a few until "Show more", and each opens the file where the line is now.
+#[gpui_kit::test]
+fn an_edit_previews_its_lines_and_opens_them(cx: &mut TestAppContext) {
+    let mut a = agent_rig(cx, &[("README.md", b"# demo\n"), ("n.txt", b"one\ntwo\n")], false);
+    a.turn("edit n.txt one\\nTWO\\n3\\n4\\n5\\n6\\n7\\n8\\n9");
+    let edit = index_of(&a, |e| matches!(e, AgentEntry::Tool { kind, .. } if kind == "edit"));
+    let line = |n: usize| format!("agent-preview-{edit}-0-{n}");
+    assert!(rig::shown(a.cx(), &line(0)), "the line before the change");
+    assert!(!rig::shown(a.cx(), &line(9)), "folded");
+    click(a.cx(), &format!("agent-preview-more-{edit}-0"));
+    assert!(rig::shown(a.cx(), &line(9)), "opened");
+
+    // Lines came in above the edit since: the click finds the line where it is now.
+    let file = a.rig.dir.path().join("project/n.txt");
+    let now = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, format!("above\n{now}")).unwrap();
+    click(a.cx(), &line(2));
+    let ws = a.rig.ws.clone();
+    until(a.cx(), "n.txt at TWO", |cx| {
+        ws.read_with(cx, |w, cx| {
+            w.editors().read(cx).active().is_some_and(|v| {
+                let v = v.read(cx);
+                v.path.ends_with("n.txt") && v.cursor(cx).line == 2
+            })
+        })
+    });
+}
+

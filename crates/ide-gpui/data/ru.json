@@ -17,6 +17,8 @@
   "Copy Session ID": "Копировать ID сеанса",
   "Plan {done}/{total}": "План {done}/{total}",
   "Reveal in Finder": "Показать в файловом менеджере",
+  "Show less": "Показать меньше",
+  "Show more": "Показать больше",
   "The agent has not started this session yet": "Агент ещё не начал этот сеанс",
   "`{name}` already exists": "`{name}` уже существует",
   "`{name}` no longer exists": "`{name}` больше не существует",

@@ -16,6 +16,7 @@ pub mod mcp_catalog;
 pub mod memory;
 pub mod organize;
 pub mod plugins;
+pub mod preview;
 pub mod recovery;
 pub mod replies;
 pub mod rows;
@@ -329,6 +330,9 @@ pub struct AgentPanel {
     pub file_menu: Option<(PathBuf, Point<Pixels>)>,
     /// Several background tasks are listed one by one rather than counted.
     pub background_open: bool,
+    /// The parsed edit previews drawn so far, and those opened to show every line, by task, entry and diff.
+    previews: HashMap<(String, usize, usize), std::rc::Rc<preview::Parsed>>,
+    previews_open: HashSet<(String, usize, usize)>,
     /// The message just copied, shown with a check for a moment.
     copied: Option<usize>,
     _copied: Option<Task<()>>,
@@ -514,6 +518,8 @@ impl AgentPanel {
             message_menu: None,
             file_menu: None,
             background_open: false,
+            previews: HashMap::new(),
+            previews_open: HashSet::new(),
             copied: None,
             _copied: None,
             limits: HashMap::new(),
@@ -663,6 +669,8 @@ impl AgentPanel {
         self.utf16_len.clear();
         self.drafts.clear();
         self.expanded.clear();
+        self.previews.clear();
+        self.previews_open.clear();
         self.files_seen.clear();
         self.marked_unread.clear();
         self.branches = None;
@@ -755,6 +763,7 @@ impl AgentPanel {
                 self.utf16_len.retain(|(t, i), _| *t != task || *i < length);
                 self.drafts.retain(|(t, i), _| *t != task || *i < length as usize);
                 self.expanded.retain(|(t, i)| *t != task || *i < length as usize);
+                self.previews_open.retain(|(t, i, _)| *t != task || *i < length as usize);
                 if self.selected.as_deref() == Some(&task) {
                     self.find = None;
                     self.message_menu = None;
@@ -1764,6 +1773,9 @@ impl AgentPanel {
                 });
                 let cwd = self.cwd();
                 let header = format!("agent-tool-{index}");
+                let previews: Vec<Option<AnyElement>> = diffs
+                        let preview = d.preview.as_ref()?;
+                        Some(self.edit_preview((index, j), &d.path.0, preview, deleted, cx))
                 base.child(
                     div()
                         .flex()
@@ -1798,7 +1810,7 @@ impl AgentPanel {
                                 .text_color(p.fg_secondary)
                                 .child(format!("$ {c}"))
                         }))
-                        .children(diffs.iter().enumerate().map(|(j, d)| {
+                        .children(diffs.iter().zip(previews).enumerate().map(|(j, (d, preview))| {
                             let path = d.path.0.clone();
                             let shown = cwd
                                 .as_deref()
@@ -1830,6 +1842,7 @@ impl AgentPanel {
                                         cx.stop_propagation();
                                         this.open_file_menu(menu_path.clone(), e.position, cx)
                                     }),
+                            div().flex().flex_col().gap_1().child(row).children(preview)
                         }))
                         .children(output.map(|(o, lines)| {
                             let toggle = format!("agent-tool-output-{index}");
