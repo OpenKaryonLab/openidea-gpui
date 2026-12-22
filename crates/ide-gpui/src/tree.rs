@@ -1098,8 +1098,9 @@ impl Tree {
     }
 
     /// The branch after the name of a repository root, with its commits to push and pull and a mark for local changes.
-    fn root_branch(&self, i: usize, path: &Path, cx: &App) -> Option<Div> {
+    fn root_branch(&self, row: &str, path: &Path, cx: &App) -> Option<Div> {
         let b = self.root_branches.get(path)?;
+        let selector = format!("tree-branch-{row}");
         let p = *theme::palette(cx);
         let count = |icon: &str, n: u32| {
             (n > 0).then(|| {
@@ -1111,32 +1112,33 @@ impl Tree {
                     .child(n.to_string())
             })
         };
-        Some(
-            div()
-                .debug_selector(move || format!("tree-branch-{i}"))
-                .min_w_0()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(4.))
-                .text_size(metrics::fs_small())
-                .text_color(p.fg_muted)
-                .child(div().min_w_0().truncate().child(b.branch.clone()))
-                .children(count("vcs-outgoing", b.outgoing))
-                .children(count("vcs-incoming", b.incoming))
-                .children((b.changed > 0).then(|| {
-                    div()
-                        .id(("tree-branch-changed", i))
-                        .flex_none()
-                        .text_color(p.vcs_modified)
-                        .tooltip(theme::tooltip_raw(crate::locale::message(
-                            "{n} changed files",
-                            "n",
-                            &b.changed.to_string(),
-                        )))
-                        .child("*")
-                })),
-        )
+        // The path after it gives way first.
+        let label = div()
+            .debug_selector(move || selector)
+            .flex_none()
+            .max_w(relative(0.6))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.))
+            .text_size(metrics::fs_small())
+            .text_color(p.fg_muted)
+            .child(div().min_w_0().truncate().child(b.branch.clone()))
+            .children(count("vcs-outgoing", b.outgoing))
+            .children(count("vcs-incoming", b.incoming))
+            .children((b.changed > 0).then(|| {
+                div()
+                    .id(SharedString::from(format!("tree-branch-changed-{row}")))
+                    .flex_none()
+                    .text_color(p.vcs_modified)
+                    .tooltip(theme::tooltip_raw(crate::locale::message(
+                        "{n} changed files",
+                        "n",
+                        &b.changed.to_string(),
+                    )))
+                    .child("*")
+            }));
+        Some(label)
     }
 
     pub fn set_svn_roots(&mut self, roots: Vec<PathBuf>) {
@@ -3684,6 +3686,7 @@ impl Render for Tree {
                 .child(icons::icon(if open { "chevron-down" } else { "chevron-right" }, metrics::ICON, cx))
                 .child(icons::folder_icon(icons::FolderKind::Plain, metrics::ICON, cx))
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(name))
+                .children(self.root_branch("root", &root, cx))
                 .when(show_root_paths, |d| {
                     d.child(
                         div().min_w_0().truncate().text_size(metrics::fs_small()).text_color(p.fg_subtle).child(path),
@@ -3832,6 +3835,7 @@ impl Render for Tree {
                                 icons::file_icon(&row.name, metrics::ICON, cx)
                             })
                             .child(name)
+                            .children(this.root_branch(&i.to_string(), &row.path, cx))
                             .when_some(row.detail.clone().filter(|_| this.show_root_paths), |d, text| {
                                 d.child(
                                     div()
@@ -3842,7 +3846,6 @@ impl Render for Tree {
                                         .child(text),
                                 )
                             })
-                            .children(this.root_branch(i, &row.path, cx))
                             .on_drag(
                                 TreeDrag {
                                     paths: if selected { this.selection() } else { vec![row.path.clone()] },

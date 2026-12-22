@@ -2925,5 +2925,12 @@
   "{host}: opened elsewhere": "{host}: открыт в другом месте",
   "{reason} Enter the key passphrase for {host}.": "{reason} Введите парольную фразу ключа для {host}.",
   "{reason} Enter the password of {host}.": "{reason} Введите пароль для {host}.",
-  "Output truncated: this cell printed more than the notebook keeps. The kernel keeps running and its variables are intact.": "Вывод обрезан: ячейка вывела больше, чем хранит блокнот. Ядро продолжает работать, его переменные сохранены."
+  "Output truncated: this cell printed more than the notebook keeps. The kernel keeps running and its variables are intact.": "Вывод обрезан: ячейка вывела больше, чем хранит блокнот. Ядро продолжает работать, его переменные сохранены.",
+  "Assigned to {names}": "Назначено: {names}",
+  "Assigned to you": "Назначены вам",
+  "Copy URL": "Копировать URL",
+  "{n} comments": "Комментариев: {n}",
+  "New Branch from Issue": "Новая ветка из задачи",
+  "#{number} · created {date}, by {login}": "#{number} · создано {date}, автор {login}",
+  "Your issues": "Ваши задачи"
 }

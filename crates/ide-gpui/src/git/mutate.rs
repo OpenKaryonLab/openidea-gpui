@@ -296,13 +296,24 @@ impl Git {
     }
 
     pub fn ask_new_branch(&mut self, start: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.ask_new_branch_named(start, String::new(), window, cx);
+    }
+
+    /// [`Self::ask_new_branch`] with `name` in the field.
+    pub fn ask_new_branch_named(
+        &mut self,
+        start: Option<String>,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let git = cx.entity();
         let prompt = Prompt {
             title: start
                 .as_ref()
                 .map_or_else(|| "New branch".into(), |s| crate::locale::message("New branch from {start}", "start", s)),
             body: "Name of the new branch; it is checked out.".into(),
-            input: Some(String::new()),
+            input: Some(name),
             choices: vec![
                 Choice::new("Create", move |name, _, cx| {
                     let name = name.unwrap_or_default();
