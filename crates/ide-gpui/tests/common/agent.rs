@@ -54,16 +54,16 @@ pub fn agent_rig(cx: &mut TestAppContext, files: &[(&str, &[u8])], git: bool) ->
         .host
         .runtime
         .block_on(ide_host::ops::agent::agent_custom_save(
-        &backend.host,
-        &backend.window,
-        CustomAgentInput {
-            id: "scripted".into(),
-            base: None,
-            name: AGENT.into(),
-            command: "python3".into(),
-            args: vec![script("fake_acp.py"), log.display().to_string()],
-            env: Default::default(),
-        },
+            &backend.host,
+            &backend.window,
+            CustomAgentInput {
+                id: "scripted".into(),
+                base: None,
+                name: AGENT.into(),
+                command: "python3".into(),
+                args: vec![script("fake_acp.py"), log.display().to_string()],
+                env: Default::default(),
+            },
         ))
         .unwrap();
     let ws = rig.ws.clone();

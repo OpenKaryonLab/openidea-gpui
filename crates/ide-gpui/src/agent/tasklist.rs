@@ -21,6 +21,8 @@ const ARCHIVE: usize = 4;
 const UNARCHIVE: usize = 5;
 const DELETE: usize = 6;
 const IN_EDITOR: usize = 7;
+const AUTOMATION: usize = 8;
+const TOGGLE_SCHEDULE: usize = 9;
 
 impl AgentPanel {
     /// Whether `task` has a reply the user hasn't seen, or was marked so.
@@ -294,6 +296,17 @@ impl AgentPanel {
             UNARCHIVE => self.unarchive(task, cx),
             DELETE => self.delete(task, window, cx),
             IN_EDITOR => cx.emit(AgentPanelEvent::OpenInEditor { task: task.to_owned() }),
+            AUTOMATION | TOGGLE_SCHEDULE => {
+                let Some(id) = self.task(task).and_then(|t| t.automation.as_ref()).map(|a| a.automation_id.clone())
+                else {
+                    return;
+                };
+                match self.automation_active(&id) {
+                    Some(active) if item == TOGGLE_SCHEDULE => self.automation_set_enabled(&id, !active, cx),
+                    Some(_) => self.automation_show(&id, window, cx),
+                    None => {}
+                }
+            }
             _ => {}
         }
         cx.notify();
@@ -302,7 +315,7 @@ impl AgentPanel {
     fn menu_rows(&self, task: &AgentTask) -> Vec<ctxpop::Row> {
         let archived = task.status == AgentStatus::Archived;
         let idle = !matches!(task.status, AgentStatus::Starting | AgentStatus::Running | AgentStatus::NeedsInput);
-        vec![
+        let mut rows = vec![
             ctxpop::Row::item(OPEN, "Open"),
             ctxpop::Row::item(IN_EDITOR, "Open in Editor").when(!archived),
             ctxpop::Row::item(RENAME, "Rename\u{2026}").hint("F2"),
@@ -315,7 +328,18 @@ impl AgentPanel {
                 ctxpop::Row::item(ARCHIVE, "Archive").when(idle)
             },
             ctxpop::Row::item(DELETE, "Delete\u{2026}").hint("Delete").when(idle),
-        ]
+        ];
+        // The automation this run belongs to, while it exists.
+        if let Some(active) = task.automation.as_ref().and_then(|a| self.automation_active(&a.automation_id)) {
+            let toggle = if active { "Pause Schedule" } else { "Resume Schedule" };
+            let own = [
+                ctxpop::Row::item(AUTOMATION, "Open Automation"),
+                ctxpop::Row::item(TOGGLE_SCHEDULE, toggle),
+                ctxpop::Row::Sep,
+            ];
+            rows.splice(2..2, own);
+        }
+        rows
     }
 
     fn task_row(&self, task: &AgentTask, cx: &mut Context<Self>) -> AnyElement {
@@ -354,9 +378,25 @@ impl AgentPanel {
                     .flex_row()
                     .items_center()
                     .gap_2()
-                    .child(div().flex_1().min_w_0().truncate().text_color(p.fg_strong).child(task.title.clone()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(p.fg_strong)
+                            .child(organize::display_title(task).to_owned()),
+                    )
                     .when_some(task.automation.as_ref(), |d, meta| {
                         let marker = format!("agent-task-automation-{}", task.id);
+                        // The snapshot is read on its own: until then nothing is known to be deleted.
+                        let detached = matches!(self.automation_snapshot, Some(Ok(_)))
+                            && self.automation_active(&meta.automation_id).is_none();
+                        let named = organize::display_title(task) != meta.automation_name;
+                        let run = if named {
+                            format!("{} #{}", meta.automation_name, meta.run_number)
+                        } else {
+                            format!("#{}", meta.run_number)
+                        };
                         d.child(
                             div()
                                 .debug_selector(move || marker)
@@ -368,13 +408,11 @@ impl AgentPanel {
                                 .gap_1()
                                 .text_size(metrics::fs_small())
                                 .text_color(p.fg_secondary)
-                                .child(crate::icons::icon("clock", px(12.), cx))
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .child(format!("{} #{}", meta.automation_name, meta.run_number)),
-                                ),
+                                .when(organize::section_of(task) != Group::Automated, |d| {
+                                    d.child(crate::icons::icon("clock", px(12.), cx))
+                                })
+                                .child(div().min_w_0().truncate().child(run))
+                                .when(detached, |d| d.child(div().flex_none().child(crate::locale::text("Detached")))),
                         )
                     })
                     .when(unread, |d| {
@@ -442,7 +480,8 @@ impl AgentPanel {
                                 cx.notify();
                             }))
                     })
-                    .child(format!("{} \u{b7} {}", group.label(), members.len()))
+                    .when(*group == Group::Automated, |d| d.child(crate::icons::icon("clock", px(12.), cx)))
+                    .child(format!("{} \u{b7} {}", crate::locale::text(group.label()), members.len()))
                     .when(*group == Group::Interrupted, |d| {
                         d.child(div().flex_1()).child(
                             Button::new("agent-resume-all")

@@ -283,6 +283,7 @@ impl AgentPanel {
     }
 
     pub(super) fn set_catalog(&mut self, catalog: AgentModelCatalog, cx: &mut Context<Self>) {
+        self.automation_catalog(&catalog, cx);
         if self.provider.as_ref() == Some(&catalog.provider) {
             if self.catalog.as_ref().is_none_or(|c| c.provider != catalog.provider) {
                 self.new_config.clear();
