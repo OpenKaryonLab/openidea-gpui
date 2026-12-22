@@ -71,6 +71,7 @@ pub const TEMPLATES: &[Template] = &[
             k("Enum", "package $PACKAGE$;\n\npublic enum $NAME$ {\n    $END$\n}\n"),
             k("Record", "package $PACKAGE$;\n\npublic record $NAME$($END$) {\n}\n"),
             k("Annotation", "package $PACKAGE$;\n\npublic @interface $NAME$ {\n    $END$\n}\n"),
+            k("Exception", "package $PACKAGE$;\n\npublic class $NAME$ extends Exception {\n    $END$\n}\n"),
             k(
                 "JUnit 5 Test",
                 "package $PACKAGE$;\n\nimport org.junit.jupiter.api.Test;\n\nimport static org.junit.jupiter.api.Assertions.*;\n\nclass $NAME$ {\n\n    @Test\n    void test() {\n        $END$\n    }\n}\n",
@@ -680,6 +681,16 @@ pub fn target(dir: &Path, subfolders: &[String], file: &str) -> PathBuf {
 mod tests {
     use super::*;
     use core::prelude::v1::test;
+
+    #[test]
+    fn a_java_exception_extends_exception() {
+        let java = TEMPLATES.iter().find(|t| t.name == "Java Class").unwrap();
+        let body = java.kinds.iter().find(|k| k.label == "Exception").expect("the Exception kind").body;
+        assert_eq!(
+            render(body, "CartError", "CartError.java", "shop"),
+            "package shop;\n\npublic class CartError extends Exception {\n    \n}\n"
+        );
+    }
 
     #[test]
     fn includes_expand_by_line_and_inline_and_an_empty_one_leaves_no_line() {

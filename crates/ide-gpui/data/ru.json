@@ -566,6 +566,7 @@
   "Every project inside a trusted location opens trusted, unless it is a restricted project.": "Каждый проект внутри доверенного каталога открывается как доверенный, если он не в списке ограниченных.",
   "Every reference is renamed.": "Все ссылки будут переименованы.",
   "Every target has an actual for '{name}', as of the last Gradle sync.": "У каждой цели есть actual для '{name}' (по последней синхронизации Gradle).",
+  "Exception": "Исключение",
   "Exception breakpoints": "Точки останова на исключениях",
   "Exception class, e.g. java.lang.NullPointerException": "Класс исключения, например java.lang.NullPointerException",
   "Excluded repositories": "Исключённые репозитории",
