@@ -4776,6 +4776,7 @@ impl Workspace {
                 crate::plugins::PluginsEvent::Install(path) => this.install_plugin(path.clone(), window, cx),
                 crate::plugins::PluginsEvent::Changed => this.refresh_plugins(cx),
                 crate::plugins::PluginsEvent::Pick { theme } => this.pick_plugin_source(*theme, window, cx),
+                crate::plugins::PluginsEvent::Review(plugin) => this.review_plugin(plugin, window, cx),
             });
             self.plugins_subscription = Some((page.entity_id(), subscription));
         }
