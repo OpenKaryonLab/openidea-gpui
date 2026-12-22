@@ -107,7 +107,20 @@ pub(crate) async fn discover(
         peer.notify("initialized", Value::Null).map_err(|e| e.to_string())?;
         let mut models = list_models(&peer).await.map_err(|e| e.message)?;
         models.retain(|model| !model.hidden);
-        let mut settings = Settings::of(&json!({}), &models);
+        // What the user configured, as `config/read` reports it, so the options show it
+        // instead of catalog defaults. Old app-servers without the method, or a slow one,
+        // keep the defaults.
+        let configured = tokio::time::timeout(
+            Duration::from_secs(3),
+            peer.request::<Value, Value>("config/read", json!({ "cwd": &cwd }), None),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .and_then(|result| result.get("config").cloned())
+        .unwrap_or(Value::Null);
+        let result = translate::config_as_thread_result(&configured);
+        let mut settings = Settings::of(&result, &models);
         if settings.model.is_empty()
             && let Some(model) = models.first()
         {
