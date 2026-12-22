@@ -15,6 +15,7 @@ use alacritty_terminal::vte::ansi::{Color, NamedColor};
 use common::{Rig, rig_prepared};
 use gpui_kit::{Entity, Focusable as _, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, TestAppContext};
 use ide_gpui::debug::Debugger;
+use ide_gpui::editor::DocView;
 use ide_gpui::python::Interpreters;
 use ide_gpui::run::Run;
 use ide_gpui::targets::{self, Kind};
@@ -2467,4 +2468,100 @@ fn a_python_file_without_a_valid_interpreter_offers_to_choose_one(cx: &mut TestA
     rig.cx.run_until_parked();
     let bar = rig.ws.read_with(&rig.cx, |w, _| w.status_bar().clone());
     assert_eq!(bar.read_with(&rig.cx, |b, _| b.open_item()), Some(ide_gpui::statusbar::Item::Interpreter));
+}
+
+/// A Python file open at `caret`, as F6 finds it.
+fn python_file(cx: &mut TestAppContext, files: &[(&str, &[u8])], caret: &str) -> (Rig, Entity<DocView>) {
+    let mut rig = rig_prepared(cx, files, false, |_| {});
+    rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
+    rig.trust();
+    let file = rig.project().join(files[0].0);
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(file, None, window, cx)));
+    let ws = rig.ws.clone();
+    rig.until("the file", |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some()));
+    rig.cx.run_until_parked();
+    let view = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+    let text = std::str::from_utf8(files[0].1).unwrap();
+    let row = text[..text.find(caret).unwrap()].matches('\n').count() as u32;
+    rig.cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.state.update(cx, |s, cx| {
+                s.focus(window, cx);
+                s.set_cursor_position(gpui_kit::component::input::Position::new(row, 0), window, cx)
+            })
+        })
+    });
+    rig.cx.run_until_parked();
+    (rig, view)
+}
+
+const PRICES: &[u8] =
+    b"import math\n\nRATE = 2\n\n\ndef total(n):\n    return math.ceil(n * RATE)\n\n\ndef other():\n    return 1\n";
+
+#[gpui_kit::test]
+#[ignore = "needs python3"]
+fn f6_moves_the_function_at_the_caret_to_a_new_module_and_its_importers_follow(cx: &mut TestAppContext) {
+    let app = b"from prices import other, total\n\nprint(total(3), other())\n";
+    let (mut rig, view) = python_file(cx, &[("prices.py", PRICES), ("app.py", app)], "total");
+    rig.cx.simulate_keystrokes("f6");
+    let v = view.clone();
+    rig.until("the card", |cx| v.read_with(cx, |v, _| v.moving.is_some()));
+    let names = view.read_with(&rig.cx, |v, _| {
+        v.moving.as_ref().unwrap().symbols.iter().map(|s| (s.name.clone(), s.selected)).collect::<Vec<_>>()
+    });
+    assert_eq!(names, [("RATE".into(), false), ("total".into(), true), ("other".into(), false)]);
+
+    // The other function goes along: its box is clicked.
+    rig.cx.run_until_parked();
+    let at = rig.cx.debug_bounds("move-element-2").unwrap();
+    rig.cx.simulate_click(at.left_center() + gpui_kit::point(gpui_kit::px(8.), gpui_kit::px(0.)), Modifiers::none());
+    let target = view.read_with(&rig.cx, |v, _| v.moving.as_ref().unwrap().target.clone());
+    rig.cx.update(|window, cx| target.update(cx, |s, cx| s.set_value("lib/money.py", window, cx)));
+    rig.cx.run_until_parked();
+    let at = rig.cx.debug_bounds("move-preview").unwrap().center();
+    rig.cx.simulate_click(at, Modifiers::none());
+    let v = view.clone();
+    rig.until("the preview or a question", |cx| {
+        v.read_with(cx, |v, _| v.moving.as_ref().is_some_and(|c| c.preview.is_some() || c.error.is_some()))
+    });
+    let root = rig.project();
+    view.read_with(&rig.cx, |v, _| {
+        let card = v.moving.as_ref().unwrap();
+        assert_eq!(card.error, None);
+        let files: Vec<_> = card.preview.as_ref().unwrap().files.iter().map(|f| f.path.as_str()).collect();
+        assert!(files.contains(&"app.py") && files.contains(&"prices.py"), "{files:?}");
+    });
+    assert!(!root.join("lib/money.py").exists(), "a preview writes nothing");
+    rig.cx.simulate_keystrokes("enter");
+    let v = view.clone();
+    rig.until("the move", |cx| v.read_with(cx, |v, _| v.moving.is_none()));
+    let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    let project = backend.host.project(&backend.window).unwrap();
+    let text = |name: &str| ide_workspace::file_moves::read_text(&project.documents, &root.join(name)).unwrap();
+    assert!(text("app.py").contains("from lib.money import"), "{}", text("app.py"));
+    assert!(text("lib/money.py").contains("def total(n):") && text("lib/money.py").contains("def other"));
+    assert!(text("lib/money.py").contains("from prices import RATE"), "{}", text("lib/money.py"));
+    assert!(!text("prices.py").contains("def "), "{}", text("prices.py"));
+}
+
+#[gpui_kit::test]
+#[ignore = "needs python3"]
+fn a_refused_python_move_says_why_and_escape_returns_to_the_editor(cx: &mut TestAppContext) {
+    let (mut rig, view) = python_file(cx, &[("prices.py", PRICES), ("taken.py", b"def total():\n    pass\n")], "total");
+    rig.cx.simulate_keystrokes("f6");
+    let v = view.clone();
+    rig.until("the card", |cx| v.read_with(cx, |v, _| v.moving.is_some()));
+    let target = view.read_with(&rig.cx, |v, _| v.moving.as_ref().unwrap().target.clone());
+    rig.cx.update(|window, cx| target.update(cx, |s, cx| s.set_value("taken.py", window, cx)));
+    rig.cx.run_until_parked();
+    rig.cx.simulate_keystrokes("enter");
+    let v = view.clone();
+    rig.until("the refusal", |cx| v.read_with(cx, |v, _| v.moving.as_ref().is_some_and(|c| c.error.is_some())));
+    rig.cx.run_until_parked();
+    assert!(rig.cx.debug_bounds("move-error").is_some());
+    rig.cx.simulate_keystrokes("escape");
+    rig.cx.run_until_parked();
+    assert!(view.read_with(&rig.cx, |v, _| v.moving.is_none()));
+    let focused = rig.cx.update(|window, cx| view.read(cx).state.read(cx).focus_handle(cx).is_focused(window));
+    assert!(focused);
 }

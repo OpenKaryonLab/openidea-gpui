@@ -198,6 +198,8 @@ pub struct DocView {
     pub hier: Option<crate::pullup::Dialog>,
     pub sig: Option<crate::javadlg::SignatureCard>,
     pub iface: Option<crate::javadlg::InterfaceCard>,
+    /// Move of a Python module's top-level elements (`pymove.rs`).
+    pub moving: Option<crate::pymove::MoveCard>,
     pub intro: Option<crate::javadlg::IntroduceCard>,
     pub chooser: Option<crate::memberchooser::Chooser>,
     pub(crate) cpp: crate::cppcode::State,
@@ -562,6 +564,7 @@ impl DocView {
             sig: None,
             intro: None,
             iface: None,
+            moving: None,
             chooser: None,
             note: if info.too_large {
                 Some("The file is too large: editing and code insight are disabled.")
@@ -2355,6 +2358,7 @@ impl DocView {
         self.edits += 1;
         // The cards hold a caret offset and the host's answer was computed on the text before this edit.
         (self.hier, self.sig, self.iface, self.intro) = (None, None, None, None);
+        self.moving = None;
         if self.chooser.as_ref().is_some_and(|c| !c.busy) {
             self.close_chooser(window, cx);
         }
@@ -3809,7 +3813,13 @@ impl Render for DocView {
                 }
             }))
             .on_action(cx.listener(|this, _: &RefactorThis, w, cx| this.actions_only(Only::Refactor, w, cx)))
-            .on_action(cx.listener(|this, _: &RefactorMove, w, cx| this.actions_only(Only::Move, w, cx)))
+            .on_action(cx.listener(|this, _: &RefactorMove, w, cx| {
+                if this.language == "python" {
+                    this.start_python_move(w, cx)
+                } else {
+                    this.actions_only(Only::Move, w, cx)
+                }
+            }))
             .on_action(cx.listener(|this, _: &RefactorVariable, w, cx| this.actions_only(Only::Variable, w, cx)))
             .on_action(cx.listener(|this, _: &RefactorConstant, w, cx| this.actions_only(Only::Constant, w, cx)))
             .on_action(cx.listener(|this, _: &RefactorMethod, w, cx| this.actions_only(Only::Method, w, cx)))
@@ -3987,6 +3997,10 @@ impl Render for DocView {
                         this.close_python_card(window, cx);
                         cx.stop_propagation();
                     }
+                    if this.moving.is_some() {
+                        this.close_move_card(window, cx);
+                        cx.stop_propagation();
+                    }
                     let closed = this.hints.close_signature() | this.quick.close_unpinned() | this.macros.close();
                     let editing = this.state.read(cx).focus_handle(cx).is_focused(window);
                     if closed
@@ -4050,6 +4064,7 @@ impl Render for DocView {
                                 .children(token_panel)
                                 .children(self.hierarchy_view(cx))
                                 .children(self.java_card_view(cx))
+                                .children(self.move_card_view(cx))
                                 .children(self.chooser_view(cx))
                                 .children(crate::cppcode::chooser_view(self, cx))
                                 .children(deco_ui::overlays(self, cx))

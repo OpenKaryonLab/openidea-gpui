@@ -146,6 +146,7 @@ pub mod pyconsole;
 pub mod pydantic;
 pub mod pyinstall;
 pub mod pyintent;
+pub mod pymove;
 pub mod pypackages;
 pub mod python;
 pub mod quick;

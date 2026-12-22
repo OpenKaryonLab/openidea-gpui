@@ -391,7 +391,7 @@ pub fn excerpt(old: &str, new: &str) -> (String, String) {
 }
 
 /// The files of `edit` with their changed lines (at most `SHOWN_LINES`, the rest counted), paths relative to the project.
-async fn preview_files(
+pub(crate) async fn preview_files(
     host: &ide_host::Host,
     window: &str,
     edit: &WorkspaceEdit,
@@ -417,13 +417,13 @@ async fn preview_files(
     .await
 }
 
-enum Next {
+pub(crate) enum Next {
     Fail(String),
     Confirm(Vec<String>, String),
     Apply(ide_core::WorkspaceEdit),
 }
 
-fn next(refactored: ServerRefactored) -> Next {
+pub(crate) fn next(refactored: ServerRefactored) -> Next {
     if let Some(text) = fatal(&refactored.problems) {
         return Next::Fail(text.to_owned());
     }
@@ -724,36 +724,6 @@ impl DocView {
             div().overflow_hidden().text_ellipsis().whitespace_nowrap().font_family(theme::CODE_FONT).child(text)
         };
         if let Some(v) = c.preview.as_ref() {
-            let changes: usize = v.files.iter().map(|f| f.lines.len()).sum();
-            let files = v.files.iter().enumerate().map(|(i, f)| {
-                div()
-                    .debug_selector(move || format!("py-file-{i}"))
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(f.path.clone()))
-                    .children(f.lines.iter().enumerate().map(|(j, l)| {
-                        let (old, new) = excerpt(&l.old, &l.new);
-                        let tip = format!("{}\n->\n{}", l.old.trim(), l.new.trim());
-                        div()
-                            .id(("py-line", i * 100_000 + j))
-                            .tooltip(theme::tooltip(tip))
-                            .flex()
-                            .flex_row()
-                            .gap_2()
-                            .pl_2()
-                            .child(div().w(px(36.)).flex_none().text_color(p.fg_secondary).child(l.line.to_string()))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .child(one_line(old).text_color(p.fg_secondary))
-                                    .child(one_line(format!("-> {new}"))),
-                            )
-                    }))
-            });
             let notes = (!v.notes.is_empty()).then(|| {
                 div()
                     .flex()
@@ -787,26 +757,7 @@ impl DocView {
                         cx.stop_propagation();
                     }))
                     .child(title)
-                    .child(div().text_color(p.fg_secondary).child(format!(
-                        "{changes} {} in {} {}",
-                        if changes == 1 { "change" } else { "changes" },
-                        v.files.len(),
-                        if v.files.len() == 1 { "file" } else { "files" }
-                    )))
-                    .child(
-                        div()
-                            .id("py-preview")
-                            .debug_selector(|| "py-preview".to_owned())
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .max_h(px(240.))
-                            .overflow_y_scroll()
-                            .children(files)
-                            .when(v.more > 0, |d| {
-                                d.child(div().text_color(p.fg_secondary).child(format!("and {} more", v.more)))
-                            }),
-                    )
+                    .children(preview_list(v, &p))
                     .children(notes)
                     .children(error)
                     .child(
@@ -1271,7 +1222,62 @@ impl DocView {
     }
 }
 
-fn card_shell(id: &'static str, p: &theme::Palette) -> Stateful<Div> {
+/// How much a preview changes, and every changed line under its file.
+pub(crate) fn preview_list(v: &Preview, p: &theme::Palette) -> [AnyElement; 2] {
+    let p = *p;
+    let one_line = |text: String| {
+        div().overflow_hidden().text_ellipsis().whitespace_nowrap().font_family(theme::CODE_FONT).child(text)
+    };
+    let changes: usize = v.files.iter().map(|f| f.lines.len()).sum();
+    let files = v.files.iter().enumerate().map(|(i, f)| {
+        div()
+            .debug_selector(move || format!("py-file-{i}"))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(f.path.clone()))
+            .children(f.lines.iter().enumerate().map(|(j, l)| {
+                let (old, new) = excerpt(&l.old, &l.new);
+                let tip = format!("{}\n->\n{}", l.old.trim(), l.new.trim());
+                div()
+                    .id(("py-line", i * 100_000 + j))
+                    .tooltip(theme::tooltip(tip))
+                    .flex()
+                    .flex_row()
+                    .gap_2()
+                    .pl_2()
+                    .child(div().w(px(36.)).flex_none().text_color(p.fg_secondary).child(l.line.to_string()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(one_line(old).text_color(p.fg_secondary))
+                            .child(one_line(format!("-> {new}"))),
+                    )
+            }))
+    });
+    let summary = div().text_color(p.fg_secondary).child(format!(
+        "{changes} {} in {} {}",
+        if changes == 1 { "change" } else { "changes" },
+        v.files.len(),
+        if v.files.len() == 1 { "file" } else { "files" }
+    ));
+    let list = div()
+        .id("py-preview")
+        .debug_selector(|| "py-preview".to_owned())
+        .flex()
+        .flex_col()
+        .gap_2()
+        .max_h(px(240.))
+        .overflow_y_scroll()
+        .children(files)
+        .when(v.more > 0, |d| d.child(div().text_color(p.fg_secondary).child(format!("and {} more", v.more))));
+    [summary.into_any_element(), list.into_any_element()]
+}
+
+pub(crate) fn card_shell(id: &'static str, p: &theme::Palette) -> Stateful<Div> {
     div()
         .id(id)
         .debug_selector(move || id.to_owned())
