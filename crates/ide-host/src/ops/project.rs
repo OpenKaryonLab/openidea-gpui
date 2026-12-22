@@ -805,7 +805,7 @@ pub async fn workspace_discover_projects(
 }
 
 /// How New Workspace… ended.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(untagged)]
 pub enum WorkspaceCreated {
     /// `workspace` is already stored there and was left as it is. `open`: a window has it, so it

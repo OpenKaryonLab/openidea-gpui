@@ -776,32 +776,6 @@ async fn start_inner(
     if cancel.is_cancelled() {
         return Err(IdeError::cancelled());
     }
-    let junit_report_snapshot = if config.is_test && config.extras.test_runner.as_deref() == Some("jvm") {
-        let tool = match config.kind.as_str() {
-            "maven" => Some(ide_build::BuildTool::Maven),
-            "gradle" => Some(ide_build::BuildTool::Gradle),
-            _ => None,
-        };
-        let project = project.clone();
-        let dir = run_dir.clone();
-        Some(
-            host.blocking(move || {
-                let modules = if let Some(tool) = tool {
-                    let scope = super::build::workspace::scope_for(&project, &dir)?;
-                    super::build::junit_report_modules(&scope, &dir, tool)
-                } else {
-                    Vec::new()
-                };
-                Ok(Arc::new(ide_run::junit::ReportSnapshot::capture(&dir, &modules)))
-            })
-            .await?,
-        )
-    } else {
-        None
-    };
-    if cancel.is_cancelled() {
-        return Err(IdeError::cancelled());
-    }
     let encoding = settings.console.encoding;
     let options = StartOptions {
         encoding: Some(encoding).filter(|e| !e.trim().is_empty()),

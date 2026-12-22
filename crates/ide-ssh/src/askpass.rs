@@ -308,9 +308,15 @@ impl AskpassServer {
         Arc::new(move |prompt: String, remember: bool| {
             let id = next.fetch_add(1, Ordering::Relaxed);
             let (tx, rx) = tokio::sync::oneshot::channel();
-            pending
-                .lock()
-                .insert(id, PendingPrompt { command_id: None, prompt: prompt.clone(), reply: Reply::InProcess(tx) });
+            pending.lock().insert(
+                id,
+                PendingPrompt {
+                    command_id: None,
+                    source: AskpassSource::Ssh,
+                    prompt: prompt.clone(),
+                    reply: Reply::InProcess(tx),
+                },
+            );
             on_prompt(AskpassPrompt { id, kind: classify(&prompt), remember, prompt });
             let pending = pending.clone();
             Box::pin(async move {
@@ -457,17 +463,8 @@ pub fn run_helper() -> Option<i32> {
     let scope = std::env::var(ASKPASS_SCOPE_ENV).ok();
     // Set for git's children, `ssh` included: its key passphrase prompt belongs to that command.
     let command_id = std::env::var(COMMAND_ENV).ok().and_then(|id| id.parse().ok());
-    let mut args = std::env::args().skip(1);
-    let first = args.next().unwrap_or_else(|| "Password:".into());
-    // SSH supplies one prompt argument, including for keyboard-interactive authentication: only a key
-    // passphrase of its own may be answered from what was saved.
-    let (prompt, command_id) = match (first.as_str(), args.next()) {
-        ("--openidea-git-askpass", Some(prompt)) => (prompt, command_id),
-        _ => {
-            let command_id = command_id.filter(|_| crate::git_creds::is_key_prompt(&first));
-            (first, command_id)
-        }
-    };
+    // An ssh prompt other than a key passphrase of its own is never answered from what was saved.
+    let command_id = command_id.filter(|_| source == AskpassSource::Git || crate::git_creds::is_key_prompt(&prompt));
     let silent = std::env::var(ASKPASS_SILENT_ENV).is_ok_and(|value| value == "1");
     let ask = || -> std::io::Result<Option<String>> {
         #[cfg(target_os = "linux")]

@@ -2663,6 +2663,7 @@ fn parallel_compilation_matches_sequential_outputs_byte_for_byte() {
             ignored_maven_compile_goals: &[],
             service: &service,
             jdk: &jdk,
+            javac_heap_mb: None,
             fallback_encoding: None,
         };
         let force = BTreeSet::new();
@@ -2808,6 +2809,7 @@ fn relevant_maven_reactors_skips_unrelated_sibling_services() {
         ignored_maven_compile_goals: &[],
         service: &service,
         jdk: &jdk,
+        javac_heap_mb: None,
         fallback_encoding: None,
     };
     let m = model.maven.as_ref().unwrap();

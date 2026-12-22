@@ -510,10 +510,6 @@ mod tests {
         assert!(!invocations[0].contains("TieredStopAtLevel=1"), "{}", invocations[0]);
     }
 
-    fn strings(args: &[&str]) -> Vec<String> {
-        args.iter().map(|s| s.to_string()).collect()
-    }
-
     #[test]
     fn the_heap_setting_replaces_the_limits_of_the_project() {
         let project = strings(&["-Xms128m", "-Xmx2g", "-XX:MaxHeapSize=2g", "-XX:MaxRAMPercentage=40", "-Dfoo=bar"]);

@@ -2124,6 +2124,7 @@ mod tests {
             language_level: &level,
             cache: &cache,
             jar: Path::new(JAVA_BUILD_JAR),
+            javac_heap_mb: None,
             service: &service,
         };
         let res = structure_build(&ctx, BuildKind::Build, &CancellationToken::new(), &|_| {}).unwrap().unwrap();

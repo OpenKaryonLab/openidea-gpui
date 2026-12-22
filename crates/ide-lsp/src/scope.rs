@@ -691,8 +691,7 @@ impl TransientFiles<'_> {
     /// server sees: not held by another request (which may have sent other text) nor opened
     /// by an editor. False when it was left alone.
     pub(crate) fn hold_alone(&mut self, path: &Path, language: &LanguageId, text: &str) -> bool {
-        let prepared =
-            prepare_hold_open(path, &self.mgr.languages.server_language_id(language, &self.server.name), text);
+        let prepared = prepare_hold_open(self, path, language, text);
         let docs = self.mgr.docs.lock();
         let opened = docs.values().any(|d| {
             d.path == path && d.servers.iter().any(|a| a.server.id == self.server.id && a.opened_gen.is_some())

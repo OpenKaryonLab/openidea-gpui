@@ -289,14 +289,14 @@ fn merged_onto(below: &Json, layer: &Json) -> Result<(Json, Settings), String> {
 }
 
 /// A value of a settings layer that doesn't deserialize: its key path and serde's message.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, specta::Type)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type)]
 pub struct InvalidSetting {
     /// Empty when the entire layer was ignored.
     pub path: Vec<String>,
     pub message: String,
 }
 
-#[derive(Clone, Debug, serde::Serialize, specta::Type)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, specta::Type)]
 pub struct SettingsWarning {
     pub file: ide_core::IpcPath,
     pub scope: SettingsScope,

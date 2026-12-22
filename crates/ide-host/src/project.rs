@@ -363,6 +363,7 @@ impl Host {
             let sink = sink.clone();
             let trusted = trusted.clone();
             let trust_store = self.trust.clone();
+            let detected_roots = detected_roots.clone();
             let formatter_problem = std::sync::Mutex::new(None);
             lsp.set_config_hook(Box::new(move |cfg, server_root| {
                 let member = ide_workspace::workspace::Workspace::load(&root).ok().flatten().and_then(|w| {
@@ -3740,7 +3741,7 @@ struct UnityObserver {
 }
 
 impl DocumentObserver for UnityObserver {
-    fn saved(&self, _doc: ide_core::DocId, path: &Path, _text: &str) {
+    fn saved(&self, _doc: ide_core::DocId, path: &Path, _text: &str, _bytes: &[u8]) {
         if self.editor.imports(path) && self.settings.effective().languages.unity.refresh_on_save {
             self.editor.refresh_soon();
         }
