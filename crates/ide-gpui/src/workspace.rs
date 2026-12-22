@@ -3740,6 +3740,9 @@ impl Workspace {
             BackendEvent::Ide(IdeEvent::UnityEditor { state }) => {
                 self.unity.update(cx, |u, cx| u.set_state(*state, cx));
             }
+            BackendEvent::Ide(IdeEvent::UnityPipeline { state }) => {
+                self.unity.update(cx, |u, cx| u.set_pipeline(*state, cx));
+            }
             BackendEvent::Ide(IdeEvent::McpRequest { id, request }) => {
                 self.mcp_request(*id, request.clone(), window, cx)
             }

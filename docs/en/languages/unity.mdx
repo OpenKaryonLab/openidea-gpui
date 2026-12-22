@@ -121,6 +121,8 @@ After you save a file under `Assets` or `Packages`, the IDE has Unity refresh. U
 
 The package listens on the loopback interface only, so other computers cannot control Unity.
 
+When the running Editor also has Unity's `com.unity.pipeline` service, the Unity icon's menu and tooltip say what the Editor does (Play mode, compiling, reloading scripts), and **Recompile Scripts** saves all files, has Unity compile the scripts and lists the compiler errors in the Problems tool window. You can cancel it in the status bar. The IDE reaches the service on the loopback interface with the token Unity writes to `Library/Pipeline`, and only in a trusted project.
+
 ## Debugging
 
 OpenIDEA picks the debugger from the editor version in `ProjectSettings/ProjectVersion.txt`:

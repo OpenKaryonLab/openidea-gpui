@@ -13,6 +13,7 @@ use ide_vcs::{Backend, BackendProvider, FileStatus, Repo, Repos};
 use ide_vfs::Watcher;
 use ide_workspace::documents::DocumentObserver;
 use ide_workspace::unity::editor::UnityEditor;
+use ide_workspace::unity::pipeline::UnityPipeline;
 use ide_workspace::{DocumentInfo, Documents, FileMoves, LocalHistory, ProjectRoots, SettingsStore, SourceFolder};
 use parking_lot::{Mutex, RwLock};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -91,6 +92,8 @@ pub struct Project {
     pub agents: Arc<ide_agent::AgentManager>,
     /// Native notebooks and owned kernels, scoped to this project incarnation.
     pub notebooks: Arc<crate::notebook::NotebookService>,
+    /// The Unity Editor's com.unity.pipeline service; polled once the UI first asks for its state.
+    pub(crate) unity_pipeline: Arc<UnityPipeline>,
     /// Flutter's devices; its daemon starts when the UI first asks for them.
     pub(crate) flutter: ide_flutter::FlutterDaemon,
     /// Flutter DevTools; its server starts when the UI first asks for it.
@@ -498,6 +501,7 @@ impl Host {
         documents.add_observer(Arc::new(HistoryObserver::new(history.clone())));
         let closed = CancellationToken::new();
         let unity_editor = UnityEditor::new(root.clone(), sink.clone(), trusted.clone(), closed.clone());
+        let unity_pipeline = UnityPipeline::new(root.clone(), sink.clone(), trusted.clone(), closed.clone());
         documents.add_observer(Arc::new(UnityObserver { editor: unity_editor.clone(), settings: settings.clone() }));
         documents.add_observer(Arc::new(DeployObserver {
             remote: self.remote.clone(),
@@ -881,6 +885,7 @@ impl Host {
             trusted,
             closed,
             unity_editor,
+            unity_pipeline,
             flutter: ide_flutter::FlutterDaemon::new(
                 root.clone(),
                 sink.clone(),
@@ -1273,6 +1278,7 @@ impl Host {
         let project = Arc::new(Project {
             plugin_diagnostics,
             unity_editor: UnityEditor::new(dir.clone(), sink.clone(), trusted.clone(), closed.clone()),
+            unity_pipeline: UnityPipeline::new(dir.clone(), sink.clone(), trusted.clone(), closed.clone()),
             trusted,
             closed,
             flutter: ide_flutter::FlutterDaemon::new(

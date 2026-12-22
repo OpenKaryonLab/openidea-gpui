@@ -465,6 +465,9 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
         on!(refresh, RefreshUnityAssets, |this, _, cx| {
             this.unity().clone().update(cx, |u, cx| u.run(&RefreshUnityAssets, cx))
         });
+        on!(bar.can_recompile(), crate::unity::RecompileUnityScripts, |this, _, cx| {
+            this.unity().clone().update(cx, |u, cx| u.recompile(cx))
+        });
         on!(bar.is_unity(), crate::unitymodel::ShowUnityProjectModel, |this, _, cx| {
             crate::unitymodel::show(this, cx);
         });
@@ -940,6 +943,7 @@ pub fn menus() -> Vec<Menu> {
                     MenuItem::action("Pause or Resume in Unity", PauseInUnity),
                     MenuItem::action("Step One Frame in Unity", StepInUnity),
                     MenuItem::action("Refresh Unity Assets", RefreshUnityAssets),
+                    MenuItem::action("Recompile Scripts", crate::unity::RecompileUnityScripts),
                     MenuItem::separator(),
                     MenuItem::action("Show Unity Project Model", crate::unitymodel::ShowUnityProjectModel),
                     MenuItem::action("Add or Update OpenIDEA Package", AddUnityPackage),

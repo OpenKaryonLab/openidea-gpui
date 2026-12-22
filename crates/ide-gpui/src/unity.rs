@@ -10,19 +10,23 @@ use crate::theme::{self, metrics};
 use crate::workspace::Workspace;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use ide_core::event::UnityEditorState;
+use ide_core::error::ErrorKind;
+use ide_core::event::{UnityEditorState, UnityPipelineState, UnityPlayMode, UnityRecompileResult};
+use ide_core::{IdeEvent, RequestId};
 use ide_host::ops;
 use ide_workspace::unity::editor::UnityCommand;
 use ide_workspace::unity::package::UnityPackage;
 use std::path::PathBuf;
 
-actions!(unity, [PlayInUnity, PauseInUnity, StepInUnity, RefreshUnityAssets, AddUnityPackage]);
+actions!(unity, [PlayInUnity, PauseInUnity, StepInUnity, RefreshUnityAssets, RecompileUnityScripts, AddUnityPackage]);
 
 const REFRESH: usize = 0;
 const ATTACH: usize = 1;
 const PACKAGE: usize = 2;
 const SETTINGS: usize = 3;
 const MODEL: usize = 4;
+const RECOMPILE: usize = 5;
+const STATUS: usize = 6;
 
 pub struct UnityBar {
     backend: Backend,
@@ -31,6 +35,9 @@ pub struct UnityBar {
     project: Option<(PathBuf, bool)>,
     package: UnityPackage,
     state: UnityEditorState,
+    /// The Editor's com.unity.pipeline service, which recompiles scripts and says what the Editor does.
+    pipeline: UnityPipelineState,
+    recompiling: Option<RequestId>,
     menu: Option<Point<Pixels>>,
 }
 
@@ -50,15 +57,43 @@ fn off(state: UnityEditorState, trusted: bool) -> Option<&'static str> {
     }
 }
 
+/// What the Editor does, as its pipeline service says.
+fn pipeline_lines(state: UnityPipelineState) -> Vec<&'static str> {
+    match state {
+        UnityPipelineState::NotConnected => Vec::new(),
+        UnityPipelineState::Reconnecting => vec!["Reconnecting to Unity\u{2026}"],
+        UnityPipelineState::Connected { play_mode, compiling, domain_reload } => {
+            let mode = match play_mode {
+                UnityPlayMode::Stopped => "Edit mode",
+                UnityPlayMode::Playing => "Playing",
+                UnityPlayMode::Paused => "Paused",
+            };
+            let compiling = compiling.then_some("Compiling scripts\u{2026}");
+            let reload = domain_reload.then_some("Reloading scripts\u{2026}");
+            [Some(mode), compiling, reload].into_iter().flatten().collect()
+        }
+    }
+}
+
 impl UnityBar {
     pub fn new(backend: Backend, workspace: WeakEntity<Workspace>) -> Self {
         let (package, state) = (UnityPackage::Installed, UnityEditorState::NotRunning);
-        Self { backend, workspace, project: None, package, state, menu: None }
+        Self {
+            backend,
+            workspace,
+            project: None,
+            package,
+            state,
+            pipeline: UnityPipelineState::NotConnected,
+            recompiling: None,
+            menu: None,
+        }
     }
 
     /// Follows the Unity Editor of `project` (its folder, trust and package); `None` for any other project.
     pub fn set_project(&mut self, project: Option<(PathBuf, bool, UnityPackage)>, cx: &mut Context<Self>) {
         (self.state, self.menu) = (UnityEditorState::NotRunning, None);
+        self.stop_recompile();
         self.package = project.as_ref().map_or(UnityPackage::Installed, |p| p.2);
         self.project = project.map(|(root, trusted, _)| (root, trusted));
         self.follow(cx);
@@ -69,6 +104,7 @@ impl UnityBar {
         let Some(project) = self.project.as_mut() else { return };
         project.1 = trusted;
         self.state = UnityEditorState::NotRunning;
+        self.stop_recompile();
         self.follow(cx);
         cx.notify();
     }
@@ -88,6 +124,106 @@ impl UnityBar {
             .ok();
         })
         .detach();
+        let (task, of) = (
+            self.backend.call_trusted(cx, |host, w| async move { ops::unity::unity_pipeline_state(&host, &w).await }),
+            self.project.clone(),
+        );
+        cx.spawn(async move |this, cx| {
+            let Ok(state) = task.await else { return };
+            this.update(cx, |this, cx| {
+                if this.pipeline == UnityPipelineState::NotConnected && this.project == of {
+                    this.set_pipeline(state, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Forgets the service of the Editor and cancels a recompile it runs.
+    fn stop_recompile(&mut self) {
+        self.pipeline = UnityPipelineState::NotConnected;
+        if let Some(request) = self.recompiling.take() {
+            self.backend.host.cancel_request(request);
+        }
+    }
+
+    pub fn set_pipeline(&mut self, state: UnityPipelineState, cx: &mut Context<Self>) {
+        if self.trusted() && self.pipeline != state {
+            self.pipeline = state;
+            cx.notify();
+        }
+    }
+
+    pub fn can_recompile(&self) -> bool {
+        self.trusted() && self.recompiling.is_none() && matches!(self.pipeline, UnityPipelineState::Connected { .. })
+    }
+
+    /// Runs `then` once the files are saved: Unity reads them on disk.
+    fn saved_then(&self, then: impl FnOnce(&mut Self, &mut Context<Self>) + 'static, cx: &mut Context<Self>) {
+        let (this, workspace) = (cx.weak_entity(), self.workspace.clone());
+        cx.defer(move |cx| {
+            let Ok(editors) = workspace.read_with(cx, |w, _| w.editors().clone()) else { return };
+            if editors.read(cx).to_save(cx).is_empty() {
+                this.update(cx, then).ok();
+                return;
+            }
+            let then = move |_: &mut Window, cx: &mut App| drop(this.update(cx, then));
+            editors.update(cx, |e, cx| e.save_all_then(then, cx));
+        });
+    }
+
+    /// Saves all files, then has Unity compile the scripts; its compiler errors go to Problems.
+    pub fn recompile(&mut self, cx: &mut Context<Self>) {
+        self.saved_then(Self::recompile_saved, cx);
+    }
+
+    fn recompile_saved(&mut self, cx: &mut Context<Self>) {
+        if !self.can_recompile() {
+            return;
+        }
+        let Ok(project) = self.backend.host.project(&self.backend.window) else { return };
+        let request = RequestId::next();
+        self.recompiling = Some(request);
+        let (sink, id, host) = (project.sink.clone(), ide_core::TaskId::next(), self.backend.host.clone());
+        let event = move |done| IdeEvent::Task {
+            id,
+            title: "Recompile Scripts".into(),
+            message: None,
+            fraction: None,
+            done,
+            cancellable: !done,
+        };
+        sink.emit(event(false));
+        let handle = ide_core::task::on_cancel(id, move || host.cancel_request(request));
+        let task = self.backend.call_trusted(cx, move |host, w| async move {
+            ops::unity::unity_recompile_scripts(&host, &w, request).await
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            drop(handle);
+            sink.emit(event(true));
+            this.update(cx, |this, cx| {
+                if this.recompiling != Some(request) {
+                    return;
+                }
+                this.recompiling = None;
+                cx.notify();
+                let body = match result {
+                    Ok(UnityRecompileResult::Failed { .. }) => {
+                        text("Unity scripts failed to compile. Compiler errors are listed in Problems.").to_string()
+                    }
+                    Err(e) if e.kind != ErrorKind::Cancelled => {
+                        message("Unity did not recompile scripts: {error}", "error", &text(&e.message))
+                    }
+                    _ => return,
+                };
+                this.tell(Level::Warning, body, cx);
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
     }
 
     pub fn set_state(&mut self, state: UnityEditorState, cx: &mut Context<Self>) {
@@ -163,16 +299,7 @@ impl UnityBar {
         match self.command(action) {
             Err(why) => self.tell(Level::Info, text(why).to_string(), cx),
             Ok(UnityCommand::Refresh) => {
-                // Unity reads the files on disk.
-                let this = cx.weak_entity();
-                let workspace = self.workspace.clone();
-                cx.defer(move |cx| {
-                    let Ok(editors) = workspace.read_with(cx, |w, _| w.editors().clone()) else { return };
-                    let send = move |_: &mut Window, cx: &mut App| {
-                        this.update(cx, |this, cx| this.send(UnityCommand::Refresh, cx)).ok();
-                    };
-                    editors.update(cx, |e, cx| e.save_all_then(send, cx));
-                });
+                self.saved_then(|this, cx| this.send(UnityCommand::Refresh, cx), cx);
             }
             Ok(command) => self.send(command, cx),
         }
@@ -261,8 +388,17 @@ impl Render for UnityBar {
             None => text(label).to_string(),
         };
         let (play, pause, step) = (self.play_off(), self.off(), self.step_off());
-        let status = if self.connected() { "Connected to Unity Editor" } else { "Not Connected to Unity Editor" };
-        let icon = if self.connected() { "unity-connected" } else { "unity-disconnected" };
+        let lines = if self.trusted() { pipeline_lines(self.pipeline) } else { Vec::new() };
+        let connected = self.connected() || self.can_recompile() || self.recompiling.is_some();
+        let status = if connected { "Connected to Unity Editor" } else { "Not Connected to Unity Editor" };
+        let icon = if connected { "unity-connected" } else { "unity-disconnected" };
+        let title = match lines.as_slice() {
+            [] => tip(status, self.off()),
+            lines => {
+                let lines: Vec<_> = lines.iter().map(|l| text(l)).collect();
+                format!("{}: {}", text(status), lines.join(" \u{b7} "))
+            }
+        };
         let rows = [
             ("unity-play", "run", "Play or Stop in Unity", play, self.playing()),
             ("unity-pause", "pause", "Pause or Resume in Unity", pause, self.paused()),
@@ -280,21 +416,26 @@ impl Render for UnityBar {
                 },
             ))
         });
-        let connection = self
-            .button("unity-connection", icon, tip(status, self.off()), true, self.menu.is_some(), cx)
-            .on_click(cx.listener(|this, e: &ClickEvent, _, cx| {
+        let connection = self.button("unity-connection", icon, title, true, self.menu.is_some(), cx).on_click(
+            cx.listener(|this, e: &ClickEvent, _, cx| {
                 this.menu = Some(e.position() + point(px(0.), px(12.)));
                 cx.notify();
-            }));
+            }),
+        );
         let menu = self.menu.map(|at| {
-            let rows = [
+            let mut rows: Vec<Row> = lines.iter().map(|line| Row::item(STATUS, *line).when(false)).collect();
+            if !rows.is_empty() {
+                rows.push(Row::Sep);
+            }
+            rows.extend([
+                Row::item(RECOMPILE, "Recompile Scripts").when(self.can_recompile()),
                 Row::item(REFRESH, "Refresh Unity Assets").when(self.connected()),
                 Row::item(ATTACH, "Attach to Process\u{2026}").when(self.trusted()),
                 Row::item(PACKAGE, "Add or Update OpenIDEA Package").when(self.can_add_package()),
                 Row::item(MODEL, "Show Unity Project Model"),
                 Row::Sep,
                 Row::item(SETTINGS, "Unity Settings\u{2026}"),
-            ];
+            ]);
             let (pick, close) = (cx.entity(), cx.entity());
             ctxpop::menu(
                 "unity-menu",
@@ -307,15 +448,14 @@ impl Render for UnityBar {
                             this.menu = None;
                             cx.notify();
                             match id {
+                                RECOMPILE => this.recompile(cx),
                                 REFRESH => this.run(&RefreshUnityAssets, cx),
                                 PACKAGE => this.add_package(cx),
                                 _ => {}
                             }
                         });
                         match id {
-                            MODEL => {
-                                window.dispatch_action(crate::unitymodel::ShowUnityProjectModel.boxed_clone(), cx)
-                            }
+                            MODEL => window.dispatch_action(crate::unitymodel::ShowUnityProjectModel.boxed_clone(), cx),
                             ATTACH => window.dispatch_action(crate::debug::AttachToProcess.boxed_clone(), cx),
                             SETTINGS => {
                                 let backend = bar.read(cx).backend.clone();

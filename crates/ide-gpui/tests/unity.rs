@@ -79,6 +79,10 @@ fn the_title_bar_controls_the_unity_editor(cx: &mut TestAppContext) {
         assert_eq!(got, Some(kind), "{button}: 4 leaves Play mode, 5 pauses, 1000 steps");
     }
 
+    // Nothing is unsaved: the refresh is sent at once.
+    rig.cx.update(|window, cx| window.dispatch_action(Box::new(ide_gpui::unity::RefreshUnityAssets), cx));
+    rig.until("the refresh", |_| received.recv_timeout(Duration::from_millis(10)) == Ok(8));
+
     assert!(bar.read_with(&rig.cx, |b, _| b.can_add_package()));
     rig.cx.update(|window, cx| window.dispatch_action(Box::new(ide_gpui::unity::AddUnityPackage), cx));
     let manifest = root.join("Packages/manifest.json");
@@ -130,4 +134,84 @@ fn the_tree_and_the_project_model_show_assemblies_and_missing_meta_files(cx: &mu
     });
     assert_eq!((version.as_deref(), name.as_str()), (Some("6000.7.0f1"), "My.Game"));
     assert_eq!(wrong, ["Unresolved reference \"Missing\" in Assets/Core/Game.asmdef"]);
+}
+
+/// The Editor's com.unity.pipeline service: it is in Play mode, and the scripts have one error.
+fn fake_pipeline(root: std::path::PathBuf) {
+    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::fs::create_dir_all(root.join("Library/Pipeline")).unwrap();
+    let descriptor = serde_json::json!({
+        "pid": std::process::id(), "port": port, "projectPath": root, "evalToken": "secret", "mode": "editor",
+    });
+    std::fs::write(root.join("Library/Pipeline/.unity-pipeline-port"), descriptor.to_string()).unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = BufReader::new(stream.unwrap());
+            let (mut request, mut length, mut allowed) = (String::new(), 0, false);
+            stream.read_line(&mut request).unwrap();
+            loop {
+                let mut line = String::new();
+                stream.read_line(&mut line).unwrap();
+                let line = line.trim().to_ascii_lowercase();
+                match line.split_once(": ") {
+                    Some(("content-length", n)) => length = n.parse().unwrap(),
+                    Some(("authorization", token)) => allowed = token == "bearer secret",
+                    _ if line.is_empty() => break,
+                    _ => {}
+                }
+            }
+            let mut body = vec![0; length];
+            stream.read_exact(&mut body).unwrap();
+            let status = serde_json::json!({
+                "status": "ready", "compiling": false, "domainReloadInProgress": false, "playMode": "playing",
+                "projectPath": root,
+            });
+            let error = format!("{}/Assets/Player.cs(1,7): error CS1002: ; expected", root.display());
+            let answer = match String::from_utf8(body).unwrap() {
+                _ if !allowed => serde_json::json!({ "error": "Unauthorized" }),
+                _ if request.contains("/api/editor_status") => status,
+                body if body.contains("recompile_status") => serde_json::json!({ "success": true, "result": {
+                    "status": "completed", "failed": true, "errors": [error], "compilationFailed": true,
+                }}),
+                _ => serde_json::json!({ "success": true, "result": { "status": "compiling" } }),
+            };
+            let (code, answer) = (if allowed { 200 } else { 401 }, answer.to_string());
+            let head = format!("HTTP/1.1 {code} OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", answer.len());
+            stream.get_mut().write_all((head + &answer).as_bytes()).ok();
+        }
+    });
+}
+
+#[gpui_kit::test]
+fn recompiling_scripts_lists_the_compiler_errors(cx: &mut TestAppContext) {
+    let mut rig = rig_with(
+        cx,
+        &[
+            ("Assets/Player.cs", b"class Player {}\n"),
+            ("ProjectSettings/ProjectVersion.txt", b"m_EditorVersion: 6000.7.0f1\n"),
+        ],
+    );
+    fake_pipeline(rig.project());
+    let bar = rig.ws.read_with(&rig.cx, |w, _| w.unity().clone());
+    assert!(!bar.read_with(&rig.cx, |b, _| b.can_recompile()), "a Restricted project does not reach the Editor");
+    rig.trust();
+    let b = bar.clone();
+    rig.until("the pipeline service", |cx| b.read_with(cx, |b, _| b.can_recompile()));
+    let found = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let (sink, events) = (found.clone(), rig.ws.read_with(&rig.cx, |w, _| w.backend().events.clone()));
+    let _events = rig.cx.update(|_, cx| {
+        cx.subscribe(&events, move |_, event: &ide_gpui::backend::BackendEvent, _| {
+            if let ide_gpui::backend::BackendEvent::Ide(ide_core::IdeEvent::Diagnostics { path, items, .. }) = event {
+                sink.borrow_mut().extend(items.iter().map(|d| (path.to_path_buf(), d.message.clone())));
+            }
+        })
+    });
+    rig.cx.update(|window, cx| window.dispatch_action(Box::new(ide_gpui::unity::RecompileUnityScripts), cx));
+    rig.until("the compiler error", |_| !found.borrow().is_empty());
+    let (path, message) = found.borrow()[0].clone();
+    assert!(path.ends_with("Assets/Player.cs"), "{path:?}");
+    assert!(message.contains("; expected"), "{message}");
+    rig.until("the end of the recompile", |cx| bar.read_with(cx, |b, _| b.can_recompile()));
 }
