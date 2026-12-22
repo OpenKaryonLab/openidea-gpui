@@ -292,7 +292,16 @@ impl AgentPanel {
         let call = self.backend.call_trusted(cx, move |host, w| async move {
             ops::agent::agent_refresh_models(&host, &w, provider, false, None).await
         });
-        self.after(call, |this, catalog: AgentModelCatalog, cx| this.set_catalog(catalog, cx), cx);
+        self.after(
+            call,
+            |this, catalog: AgentModelCatalog, cx| {
+                // The event with the finished catalog can overtake this answer, which would undo it.
+                if this.catalog.as_ref().is_none_or(|c| c.provider != catalog.provider) {
+                    this.set_catalog(catalog, cx)
+                }
+            },
+            cx,
+        );
     }
 
     pub(super) fn set_catalog(&mut self, catalog: AgentModelCatalog, cx: &mut Context<Self>) {
