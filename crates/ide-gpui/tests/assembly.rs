@@ -22,7 +22,7 @@ fn assembly() -> Option<PathBuf> {
 fn view(rig: &common::Rig) -> gpui_kit::Entity<AssemblyView> {
     let tabs = rig.ws.read_with(&rig.cx, |w, cx| w.editors().read(cx).view_tabs());
     let tab = tabs.into_iter().find(|t| t.key.starts_with("assembly:")).expect("an assembly tab");
-    tab.view.downcast().ok().expect("an assembly view")
+    tab.view.downcast().expect("an assembly view")
 }
 
 #[gpui_kit::test]

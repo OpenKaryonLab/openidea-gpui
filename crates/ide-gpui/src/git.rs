@@ -1694,7 +1694,8 @@ impl Git {
         let epoch = self.graph_epoch;
         let state = self.graph_state.clone();
         let remotes: Vec<String> = self.remotes.iter().map(|r| r.name.clone()).collect();
-        let tail: Vec<(String, Vec<String>, Vec<bool>, Option<String>)> = self.log[self.graph.len()..]
+        type Commit = (String, Vec<String>, Vec<bool>, Option<String>);
+        let tail: Vec<Commit> = self.log[self.graph.len()..]
             .iter()
             .map(|c| {
                 (
