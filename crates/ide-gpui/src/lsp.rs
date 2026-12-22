@@ -483,7 +483,11 @@ impl Provider {
             let items: Vec<(String, PathBuf, Pos)> = several
                 .iter()
                 .map(|l| {
-                    (format!("{}:{}", l.path.display(), l.range.start.line + 1), l.path.to_path_buf(), l.range.start)
+                    let label = match l.path.is_dir() {
+                        true => l.path.display().to_string(),
+                        false => format!("{}:{}", l.path.display(), l.range.start.line + 1),
+                    };
+                    (label, l.path.to_path_buf(), l.range.start)
                 })
                 .collect();
             me.intel.update(cx, |intel, cx| match (items.len() > 1, at) {
@@ -1467,7 +1471,17 @@ impl Provider {
         if let Some(link) = self.go_mod_folder(&text, offset, cx) {
             return Task::ready(Ok(vec![link]));
         }
+        let path = self.view.upgrade().map(|v| v.read(cx).path.clone()).unwrap_or_default();
+        let java = path
+            .extension()
+            .is_some_and(|e| e == "xml")
+            .then(|| crate::xmljava::segment_at(&text.to_string(), offset))
+            .flatten();
+        let segment = java.as_ref().map(|s| s.range.clone());
         let ask = self.ask(&self.definition, text.len(), cx, move |host, w, _, doc| async move {
+            if let Some(segment) = java {
+                return crate::xmljava::targets(&host, &w, path, segment).await;
+            }
             // A pytest fixture's name leads to the fixture pytest uses; the server sees a parameter.
             if python && let Some((_, fixture)) = crate::python::fixture_definition(&host, &w, doc, pos, pydantic).await
             {
@@ -1498,6 +1512,7 @@ impl Provider {
             let include =
                 c_family.then(|| include_span(&line)).flatten().map(|s| line_start + s.start..line_start + s.end);
             let word = include
+                .or(segment)
                 .or_else(|| text.word_range(offset))
                 .map(|r| lsp_types::Range::new(text.offset_to_position(r.start), text.offset_to_position(r.end)));
             let links = found
