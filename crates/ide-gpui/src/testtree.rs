@@ -3,7 +3,8 @@
 //! model, fed from the host thread that delivers the output, plus the tool window part ([`TestPanel`]).
 //! Parsed here: `cargo test` (libtest) and `cargo nextest`, `go test` (plain), pytest, Gradle and Maven, Jest and Vitest,
 //! and Ruby (the host's Minitest reporter, Minitest's verbose output).
-//! `swift test` (XCTest and Swift Testing, in `swifttest`).
+//! `swift test` (XCTest and Swift Testing, in `swifttest`), PHPUnit and Pest (`phptests`), `dotnet test`
+//! (`dotnettests`).
 
 use crate::icons;
 use crate::jsrecords;
@@ -496,6 +497,9 @@ pub enum Framework {
     Swift,
     Xcode,
     Cpp(crate::cpptests::CppFramework),
+    /// PHPUnit and Pest.
+    Php,
+    Dotnet,
 }
 
 static GO_TEST: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bgo\s+test\b").unwrap());
@@ -519,6 +523,12 @@ pub fn framework_of(config: &RunConfig) -> Option<Framework> {
     }
     if crate::swifttest::is_test_run(config) {
         return Some(Framework::Swift);
+    }
+    if crate::phptests::is_test_run(config) {
+        return Some(Framework::Php);
+    }
+    if crate::dotnettests::is_test_run(config) {
+        return Some(Framework::Dotnet);
     }
     let runner = config.extras.test_runner.as_deref().and_then(crate::cpptests::CppFramework::from_runner);
     let ctest = std::path::Path::new(&config.command).file_stem().is_some_and(|s| s == "ctest");
@@ -577,6 +587,7 @@ pub fn with_reporting(mut config: RunConfig) -> RunConfig {
         Some(Framework::Pytest) => return crate::python::pytest_verbose(config),
         Some(Framework::Records) => return crate::python::with_reporter(config),
         Some(Framework::Ruby) if config.is_test && !is_rspec(&config) => return ruby_verbose(config),
+        Some(Framework::Php) => return crate::phptests::with_teamcity(config),
         _ => {}
     }
     if framework_of(&config) == Some(Framework::Swift) {
@@ -650,7 +661,7 @@ pub fn recognised(config: &RunConfig) -> bool {
     }
 }
 
-/// What starts the runner's JSON report line on stdout, which the console hides ([`with_js_report`]).
+/// What starts the runner's JSON report line on stdout, which the console hides ([`with_report`]).
 pub fn js_report(config: &RunConfig) -> Option<&'static str> {
     if framework_of(config) != Some(Framework::Js) {
         return None;
@@ -697,8 +708,13 @@ fn js_runner(config: &RunConfig, root: Option<&Path>) -> Option<JsTestRunner> {
 
 /// A Jest or Vitest run prints its own JSON report on stdout for the test tree, the console keeping its usual output:
 /// `--json --testLocationInResults` (Jest prints the rest to stderr), `--reporter=default --reporter=json` (Vitest);
-/// after `--` for a `package.json` script. `root` is the project's, for a script's package.
-pub fn with_js_report(mut config: RunConfig, root: Option<&std::path::Path>) -> RunConfig {
+/// after `--` for a `package.json` script. `dotnet test` writes a TRX report. `root` is the project's, for a script's
+/// package and `global.json`.
+pub fn with_report(mut config: RunConfig, root: Option<&std::path::Path>) -> RunConfig {
+    if framework_of(&config) == Some(Framework::Dotnet) {
+        let dir = run_dir(config.cwd.as_deref(), root);
+        return crate::dotnettests::with_report(config, dir.as_deref());
+    }
     if framework_of(&config) != Some(Framework::Js) || js_report(&config).is_some() {
         return config;
     }
@@ -763,6 +779,8 @@ pub fn parser_in(config: &RunConfig, dir: Option<PathBuf>) -> Box<dyn LineParser
         Some(Framework::Xcode) => Box::new(crate::run::xcresult::Console),
         Some(Framework::Swift) => Box::new(crate::swifttest::TestParser::new(dir)),
         Some(Framework::Cpp(f)) => crate::cpptests::parser(f),
+        Some(Framework::Php) => Box::<crate::phptests::PhpParser>::default(),
+        Some(Framework::Dotnet) => Box::<crate::dotnettests::TrxParser>::default(),
         _ => Box::<CargoParser>::default(),
     }
 }
@@ -1723,7 +1741,7 @@ impl LineParser for RubyParser {
 
 // --- rerun failed ---
 
-fn drop_flag(args: &[String], flags: &[&str]) -> Vec<String> {
+pub(crate) fn drop_flag(args: &[String], flags: &[&str]) -> Vec<String> {
     let mut out = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -1840,6 +1858,8 @@ fn rerun_failed_once(
         Framework::Xcode => crate::run::xcresult::rerun_args(&config.args, &failed)?,
         Framework::Swift => crate::swifttest::rerun_args(&config.args, &failed)?,
         Framework::Cpp(f) => crate::cpptests::rerun_args(f, &config.args, &failed)?,
+        Framework::Php => crate::phptests::rerun_args(&config.args, &failed)?,
+        Framework::Dotnet => crate::dotnettests::rerun_args(&config.args, &failed)?,
     };
     Some(RunConfig { args, ..config.clone() })
 }
@@ -3301,7 +3321,7 @@ mod tests {
         let in_web = |args: &[&str]| {
             let mut c = cfg("npm", "npm", args);
             c.cwd = Some(std::path::PathBuf::from("web").into());
-            with_js_report(c, root).args
+            with_report(c, root).args
         };
         assert_eq!(in_web(&["run", "test"]), ["run", "test", "--", "--json", "--testLocationInResults"]);
         assert_eq!(in_web(&["test"]), ["test", "--", "--json", "--testLocationInResults"]);
@@ -3313,27 +3333,27 @@ mod tests {
         let bun = |args: &[&str]| {
             let mut c = cfg("bun", "bun", args);
             c.cwd = Some(std::path::PathBuf::from("web").into());
-            with_js_report(c, root).args
+            with_report(c, root).args
         };
         assert_eq!(bun(&["test"]), ["test"], "bun test is bun's own runner, not the script");
         assert_eq!(bun(&["run", "test"]).last().unwrap(), "--testLocationInResults");
 
         let mut gutter = cfg("node", "npx", &["vitest", "run", "test/a.test.js", "-t", "a b"]);
         gutter.extras.test_runner = Some("vitest".into());
-        let gutter = with_js_report(gutter, None);
+        let gutter = with_report(gutter, None);
         assert_eq!(gutter.args[5..], ["--reporter=default", "--reporter=json"]);
         assert_eq!(js_report(&gutter), Some(jsrecords::VITEST_REPORT));
-        assert_eq!(with_js_report(gutter.clone(), None).args, gutter.args, "added once");
-        let jest = with_js_report(cfg("node", "npx", &["jest", "a.test.js"]), None);
+        assert_eq!(with_report(gutter.clone(), None).args, gutter.args, "added once");
+        let jest = with_report(cfg("node", "npx", &["jest", "a.test.js"]), None);
         assert_eq!(jest.args, ["jest", "a.test.js", "--json", "--testLocationInResults"]);
-        assert!(with_js_report(cfg("node", "node", &["main.js"]), None).args == ["main.js"]);
+        assert!(with_report(cfg("node", "node", &["main.js"]), None).args == ["main.js"]);
 
         // A rerun keeps the report and selects the failed tests.
         let mut c = cfg("npm", "npm", &["run", "test"]);
         c.cwd = Some(std::path::PathBuf::from("web").into());
-        let c = with_js_report(c, root);
+        let c = with_report(c, root);
         let failed = vec!["test/a.test.js".to_owned(), "Ledger".into(), "fails (1)".into()];
-        let rerun = with_js_report(rerun_failed(&c, &[failed]).unwrap(), root);
+        let rerun = with_report(rerun_failed(&c, &[failed]).unwrap(), root);
         let expected = ["run", "test", "--", "--json", "--testLocationInResults", "test/a.test.js", "-t"];
         assert_eq!(rerun.args[..7], expected);
         assert_eq!(rerun.args[7], r"^(?:Ledger fails \(1\))$");
@@ -3358,14 +3378,14 @@ mod tests {
             let json = serde_json::json!({"scripts": {"test": script}});
             std::fs::write(dir.path().join("package.json"), json.to_string()).unwrap();
             assert_eq!(crate::targets::js_runner(&file), Some(runner), "{script}");
-            let reported = with_js_report(run.clone(), Some(dir.path()));
+            let reported = with_report(run.clone(), Some(dir.path()));
             assert_eq!(js_report(&reported), mark, "{script}");
         }
     }
 
     #[test]
     fn update_snapshots_targets_only_failed_snapshot_assertions_in_each_file() {
-        let config = with_js_report(cfg("node", "npx", &["jest"]), None);
+        let config = with_report(cfg("node", "npx", &["jest"]), None);
         let report = serde_json::json!({"testResults": [
             {"name": "a.test.js", "assertionResults": [
                 {"title":"a (snap)", "status":"failed", "failureMessages":["Error: expect(received).toMatchSnapshot()\n\nSnapshot name: `a (snap) 1`"]},
@@ -3401,7 +3421,7 @@ mod tests {
             r.finish(Some(1));
             r.snapshot_runs(&config).unwrap().pop_front().unwrap().args
         };
-        let jest = with_js_report(cfg("node", "npx", &["jest", "--config", "jest.config.js", "src", "-t", "x"]), None);
+        let jest = with_report(cfg("node", "npx", &["jest", "--config", "jest.config.js", "src", "-t", "x"]), None);
         assert_eq!(
             snapshot_args(jest, jsrecords::JEST_REPORT),
             ["jest", "--config", "jest.config.js", "--json", "--testLocationInResults", "--runTestsByPath"]
@@ -3411,12 +3431,12 @@ mod tests {
         );
         let mut script = cfg("npm", "npm", &["test", "--", "src", "lib"]);
         script.extras.test_runner = Some("jest".into());
-        let script = with_js_report(script, None);
+        let script = with_report(script, None);
         assert_eq!(
             snapshot_args(script, jsrecords::JEST_REPORT),
             ["test", "--", "--json", "--testLocationInResults", "--runTestsByPath", "src/a.test.js", "-t", "^(?:a)$"]
         );
-        let vitest = with_js_report(cfg("node", "npx", &["vitest", "run", "src", "--reporter", "dot"]), None);
+        let vitest = with_report(cfg("node", "npx", &["vitest", "run", "src", "--reporter", "dot"]), None);
         assert_eq!(
             snapshot_args(vitest, jsrecords::VITEST_REPORT),
             ["vitest", "run", "--reporter", "dot", "--reporter=default", "--reporter=json", "src/a.test.js", "-t"]
@@ -3431,7 +3451,7 @@ mod tests {
     #[test]
     fn update_snapshots_keeps_the_values_of_every_option_that_takes_one() {
         let failed = vec!["src/a.test.js".to_owned(), "a".to_owned()];
-        let args = |args: &[&str]| js_file_args(&with_js_report(cfg("node", "npx", args), None), &[&failed]).unwrap();
+        let args = |args: &[&str]| js_file_args(&with_report(cfg("node", "npx", args), None), &[&failed]).unwrap();
         let kept = |args: &[&str], report: &[&str]| -> Vec<String> {
             let filters = args.iter().filter(|a| !matches!(**a, "src" | "lib"));
             filters.chain(report).map(|a| (*a).to_owned()).collect()
@@ -3461,7 +3481,7 @@ mod tests {
                     serde_json::json!({"name": f, "assertionResults": [test]})
                 })
                 .collect();
-            let config = with_js_report(cfg("node", "npx", &[runner, "run"]), None);
+            let config = with_report(cfg("node", "npx", &[runner, "run"]), None);
             let report = serde_json::json!({"testResults": results}).to_string();
             let mut r = parse(&config, &format!("{}1,{}", js_report(&config).unwrap(), &report[1..]));
             r.finish(Some(1));
@@ -3475,7 +3495,7 @@ mod tests {
 
     #[test]
     fn pnpm_exec_forwards_the_report_and_rerun_flags_directly() {
-        let c = with_js_report(cfg("node", "pnpm", &["exec", "vitest", "run", "order.test.ts"]), None);
+        let c = with_report(cfg("node", "pnpm", &["exec", "vitest", "run", "order.test.ts"]), None);
         assert_eq!(c.args, ["exec", "vitest", "run", "order.test.ts", "--reporter=default", "--reporter=json"]);
         let again = rerun_failed(&c, &[vec!["order.test.ts".into(), "creates".into()]]).unwrap();
         assert_eq!(

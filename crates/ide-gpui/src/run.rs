@@ -1848,7 +1848,7 @@ impl Run {
             return job.finish(self, false, cx);
         }
         let root = self.workspace.read_with(cx, |w, _| w.project().map(|p| p.root.clone())).ok().flatten();
-        let config = testtree::with_js_report(config, root.as_deref());
+        let config = testtree::with_report(config, root.as_deref());
         let config = sanitizers::with_defaults(testtree::with_reporting(config));
         let mut launch = config.clone();
         let xcresult = match xcresult::Bundle::prepare(&mut launch) {
@@ -2069,6 +2069,10 @@ impl Run {
                             if !rest.is_empty() {
                                 output.send(render_chunk(OutputChunk::Stdout { text: rest }, pty));
                             }
+            .or_else(|| {
+                let php = testtree::framework_of(&config) == Some(testtree::Framework::Php);
+                php.then(|| JsRecordFilter::with_mark(crate::phptests::MARK))
+            })
                         }
                         _ => {}
                     }

@@ -2449,7 +2449,7 @@ pub fn apply_to_run_configs_in(configs: &mut [RunConfig], root: &Path, fallback:
             }
             "php" | "phpunit" | "composer" => {
                 if let Some(php) = &php {
-                    if c.kind == "php" && c.detected && c.command == "php" {
+                    if (c.kind == "php" && c.detected || c.kind == "phpunit") && c.command == "php" {
                         c.command = php.to_string_lossy().into_owned();
                     }
                     path_dirs.extend(php.parent().map(Path::to_path_buf));

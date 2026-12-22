@@ -58,6 +58,9 @@ pub fn supports(config: &RunConfig) -> bool {
     if config.kind == "xcode-test" {
         return true;
     }
+    if ide_coverage::is_php_test(config) {
+        return true;
+    }
     let args = &config.args;
     let jvm_tests = || {
         args.iter().any(|a| {
@@ -1029,6 +1032,12 @@ mod tests {
         assert!(supports(&config("python3.12", &["main.py"])));
         assert!(supports(&config("mvnw.cmd", &["verify"])));
         assert!(!supports(&config("make", &["all"])));
+        assert!(supports(&config("dotnet", &["test", "a.csproj"])));
+        assert!(!supports(&config("dotnet", &["run"])));
+        let phpunit = |command: &str, args: &[&str]| RunConfig { kind: "phpunit".into(), ..config(command, args) };
+        assert!(supports(&phpunit("vendor/bin/pest", &[])));
+        assert!(supports(&phpunit("php", &["vendor/bin/phpunit", "tests/ATest.php"])));
+        assert!(!supports(&phpunit("composer", &["test"])));
     }
 
     #[test]

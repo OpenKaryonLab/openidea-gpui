@@ -20,6 +20,7 @@ pub mod ruby_reporter;
 pub mod scope;
 pub mod simulator;
 pub mod tomcat;
+pub mod trx;
 mod utf8;
 pub mod wrap;
 pub mod xcode;
