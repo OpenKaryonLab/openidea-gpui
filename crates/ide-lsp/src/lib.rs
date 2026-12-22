@@ -44,6 +44,7 @@ mod roslyn;
 mod scope;
 mod server;
 mod source_actions;
+mod svelte;
 mod switch_source_header;
 mod tcp;
 mod text;
@@ -1915,6 +1916,8 @@ impl LspManager {
                 tracing::debug!("{}: didChange: {e}", server.name);
             }
         }
+        // svelte-language-server reads TypeScript and JavaScript files from disk otherwise.
+        self.notify_svelte_ts_or_js(&d.language, &d.canonical, Some(text.as_str()));
         let compose_changed = if d.language.as_str() == "yaml" && !compose::is_named_compose_file(&d.path) {
             let now = compose::detected_schema_with(&d.path, d.helm_schema.as_deref(), text.as_str());
             let was = std::mem::replace(&mut d.detected_schema, now.clone());
@@ -2028,12 +2031,13 @@ impl LspManager {
 
     fn close_document(&self, doc: DocId) {
         self.go_mod_queries.lock().cancel(doc);
-        let (d, compose_removed) = {
+        let (d, compose_removed, path_closed) = {
             let mut docs = self.docs.lock();
             let Some(d) = docs.remove(&doc) else { return };
             let removed = d.detected_schema.is_some()
                 && !docs.values().any(|other| other.detected_schema == d.detected_schema && other.path == d.path);
-            (d, removed)
+            let path_closed = !docs.values().any(|other| other.path == d.path);
+            (d, removed, path_closed)
         };
         if compose_removed && let Some(me) = self.me.upgrade() {
             me.reconfigure_soon();
@@ -2041,6 +2045,10 @@ impl LspManager {
         if d.language.as_str() == "razor" {
             let servers: Vec<Arc<Server>> = d.servers.iter().map(|a| a.server.clone()).collect();
             self.close_razor_document(d.uri.as_str(), &servers);
+        }
+        if path_closed {
+            // Unsaved text it was sent goes with the file's last document: it reads the file again.
+            self.notify_svelte_ts_or_js(&d.language, &d.canonical, None);
         }
         for a in &d.servers {
             // A server that never answered the last text need not report the closed one: what it pushed is dropped.
