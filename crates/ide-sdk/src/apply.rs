@@ -742,7 +742,7 @@ fn gradle_import_env(root: &Path, build_dir: &Path, s: &Settings) -> std::collec
         .iter()
         .any(|f| build_dir.join(f).is_file());
     if gradle_build {
-        let command = gradle_command(root, build_dir, s);
+        let command = jdtls_gradle_command(root, build_dir, s);
         let command = command.to_string_lossy();
         let mut env = gradle_build_env(root, build_dir, &command, s, None);
         let gradle = gradle_distribution_version(build_dir, &command);
@@ -800,6 +800,20 @@ fn kotlin_gradle_jvm(
     if let Some(home) = gradle_import_env(root, build_dir, s).remove("JAVA_HOME") {
         cfg.env.entry("JAVA_HOME".into()).or_insert(home);
     }
+}
+
+/// The Gradle jdtls's import runs, to choose the JDK for: with the wrapper on, Buildship runs the
+/// distribution `gradle-wrapper.properties` names even when the `gradlew` scripts are missing, while
+/// the IDE's own runs then fall back to another Gradle ([`gradle_command`]). A JDK chosen for that
+/// one (Java 17+ for Gradle 9) fails an older wrapper Gradle's import, which then drops dependencies
+/// without an error.
+fn jdtls_gradle_command(root: &Path, build_dir: &Path, s: &Settings) -> PathBuf {
+    let local = s.languages.java.gradle.distribution == ide_core::settings::GradleDistribution::Local
+        && setting_path(root, &s.languages.java.gradle.home).is_some();
+    if !local && build_dir.join("gradle/wrapper/gradle-wrapper.properties").is_file() {
+        return build_dir.join(if cfg!(windows) { "gradlew.bat" } else { "gradlew" });
+    }
+    gradle_command(root, build_dir, s)
 }
 
 /// Gradle's Eclipse model, which jdtls imports the build through, leaves out project dependencies
@@ -3565,6 +3579,28 @@ mod maven_linkage_tests {
             "{text}"
         );
         assert!(text.ends_with("\nauto.sync=true\n"), "{text}");
+    }
+
+    fn gradle_import_chooses_the_jdk_for_the_wrapper_gradle_even_without_the_gradlew_scripts() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::write(root.join("build.gradle"), "plugins { id 'java' }").unwrap();
+        std::fs::create_dir_all(root.join("gradle/wrapper")).unwrap();
+        std::fs::write(
+            root.join("gradle/wrapper/gradle-wrapper.properties"),
+            "distributionUrl=https\\://services.gradle.org/distributions/gradle-7.5.1-bin.zip\n",
+        )
+        .unwrap();
+        let mut settings = Settings::default();
+        let command = jdtls_gradle_command(root, root, &settings);
+        assert_eq!(gradle_distribution_version(root, &command.to_string_lossy()), Some((7, 5)));
+        // The IDE's own runs have no script to run: they fall back to another Gradle.
+        assert_ne!(gradle_command(root, root, &settings), command);
+
+        // A local distribution is what jdtls runs then.
+        settings.languages.java.gradle.distribution = ide_core::settings::GradleDistribution::Local;
+        settings.languages.java.gradle.home = "/opt/gradle-8.5".into();
+        assert_eq!(jdtls_gradle_command(root, root, &settings), gradle_command(root, root, &settings));
     }
 
     #[test]
