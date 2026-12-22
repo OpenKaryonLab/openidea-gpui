@@ -53,8 +53,8 @@ Other facts:
 
 ## Evidence on Hand
 
-- Benchmark table and method: `README.md`. The conditions are stated with it: freqtrade, warm caches, median of 5 runs, Windows 11, 32-core AMD.
-- Demo video linked from `README.md`.
+- Start-up time, memory, download size and other figures: "In numbers" in `README.md`, with the conditions of the measurement.
+- Screenshots of both themes: `.github/screenshot.png` and `.github/screenshot-dark.png`.
 - No testimonials, customer logos or user counts exist. Do not fabricate them.
 
 ## Product Principles
