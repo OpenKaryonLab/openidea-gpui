@@ -27,6 +27,7 @@ pub const SERVER_WINDOW: &str = "main";
 
 /// How long a thread that has no runtime (the UI's) waits for a command that isn't async.
 const UI_WAIT: Duration = Duration::from_secs(5);
+const STOP_WAIT: Duration = Duration::from_secs(10);
 const HELLO_WAIT: Duration = Duration::from_secs(30);
 
 type Receiver = Arc<dyn Fn(Value) + Send + Sync>;
@@ -149,6 +150,19 @@ impl RemoteLink {
     pub fn disconnect(&self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
         self.drop_peer(None);
+    }
+
+    /// Ends the server with its terminals, runs and agents, then the connection.
+    pub async fn stop_server(&self) -> IdeResult<()> {
+        let peer = self.peer.read().as_ref().map(|(_, p)| p.clone());
+        let peer = peer.ok_or_else(|| IdeError::unavailable("The remote project is not connected."))?;
+        let asked = peer.request::<_, Value>("shutdown", Value::Null, None);
+        tokio::time::timeout(STOP_WAIT, asked)
+            .await
+            .map_err(|_| IdeError::unavailable("The remote server did not answer."))?
+            .map_err(rpc::error_from_reply)?;
+        self.disconnect();
+        Ok(())
     }
 
     pub fn connected(&self) -> bool {

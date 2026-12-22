@@ -111,6 +111,13 @@ pub(super) fn pages(cx: &App) -> Vec<PageSpec> {
                         .into_any_element()
                 }),
             ])),
+        PageSpec::new("tools.remoteDevelopment", groups::TOOLS, "Remote Development")
+            .keywords(&["ssh", "container", "backend"])
+            .section(Section::plain(vec![Opt::select(
+                "general.closeRemoteWindow",
+                "When closing a remote window",
+                &[("ask", "Ask"), ("keep", "Keep backend running"), ("stop", "Stop backend")],
+            )])),
         PageSpec::new("tools.settingsSync", groups::TOOLS, "Settings Sync")
             .order(90)
             .keywords(&["sync", "repository", "backup settings", "share settings", "WebDAV"])

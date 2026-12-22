@@ -4188,15 +4188,90 @@ impl Workspace {
 
     /// Closes this window after the unsaved work was dealt with.
     pub fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.guard_unsaved(|window, _| window.remove_window(), window, cx);
+        let this = cx.weak_entity();
+        self.guard_unsaved(
+            move |window, cx| {
+                this.update(cx, |this, cx| this.leave(window, cx)).ok();
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// What closing does with a running remote server: `None` when there is none, or it is kept without asking.
+    fn server_on_close(&self, cx: &App) -> Option<String> {
+        self.remote.as_ref().filter(|s| s.read(cx).is_connected())?;
+        let choice = self.backend.host.global_settings.effective().general.close_remote_window;
+        (choice != "keep").then_some(choice)
+    }
+
+    /// Closes the window for good, once it is settled what happens to the server of a remote project.
+    fn leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(choice) = self.server_on_close(cx) else { return window.remove_window() };
+        if choice == "stop" {
+            return self.stop_server_and_close(window, cx);
+        }
+        let host = self.remote.as_ref().map(|s| s.read(cx).label()).unwrap_or_default();
+        let remember = std::rc::Rc::new(std::cell::Cell::new(false));
+        let save = |choice: &'static str, remember: &std::rc::Rc<std::cell::Cell<bool>>, backend: &Backend| {
+            if remember.get() {
+                let (key, value) = ("general.closeRemoteWindow".into(), format!("\"{choice}\""));
+                let scope = ide_workspace::SettingsScope::Global;
+                if let Err(e) = ops::project::settings_set(&backend.host, &backend.window, scope, key, value) {
+                    tracing::warn!("cannot remember what closing a remote window does: {}", e.message);
+                }
+            }
+        };
+        let (keep, stop, this) = (remember.clone(), remember.clone(), cx.weak_entity());
+        let (keeping, stopping) = (self.backend.clone(), self.backend.clone());
+        let prompt = Prompt {
+            title: "Close Remote Development Window".into(),
+            body: crate::locale::message(
+                "Keep the IDE backend on {host} running so you can reconnect later, or stop it and end its terminals, runs and agent tasks.",
+                "host",
+                &host,
+            ),
+            input: None,
+            choices: vec![
+                Choice::new("Keep Backend Running", move |_, window, _| {
+                    save("keep", &keep, &keeping);
+                    window.remove_window();
+                })
+                .primary(),
+                Choice::new("Stop Backend", move |_, window, cx| {
+                    save("stop", &stop, &stopping);
+                    this.update(cx, |this, cx| this.stop_server_and_close(window, cx)).ok();
+                })
+                .danger(),
+                Choice::cancel(),
+            ],
+        };
+        self.overlay.update(cx, |o, cx| o.ask_with_check(prompt, "Don't ask again", remember, window, cx));
+    }
+
+    fn stop_server_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(link) = self.backend.host.remote_link().cloned() else { return window.remove_window() };
+        let task = self.backend.call(cx, move |_, _| async move { link.stop_server().await });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            this.update_in(cx, |this, window, cx| match result {
+                Ok(()) => window.remove_window(),
+                Err(e) => {
+                    let text = format!("{}: {}", crate::locale::text("Could not stop the remote backend"), e.message);
+                    this.overlay.update(cx, |o, cx| o.notify(Level::Error, text, cx));
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.save_session(cx);
-        if self.editors.read(cx).unsaved(cx) == 0 {
+        if self.editors.read(cx).unsaved(cx) == 0 && self.server_on_close(cx).is_none() {
             return true;
         }
-        self.guard_unsaved(|window, _| window.remove_window(), window, cx);
+        self.close_window(window, cx);
         false
     }
 

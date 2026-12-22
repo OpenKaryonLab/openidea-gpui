@@ -380,8 +380,34 @@ fn a_project_over_ssh_is_edited_and_survives_lost_connections(cx: &mut TestAppCo
     rig.until("the takeover", |cx| ws.read_with(cx, |w, cx| *w.remote().unwrap().read(cx).state() == State::TakenOver));
     rig.settle(Duration::from_millis(500));
     assert_eq!(state(&mut rig), State::TakenOver, "it does not take the project back by itself");
-    rig.cx.update(|window, _| window.remove_window());
-    rig.cx.run_until_parked();
+    click(&mut rig.cx, "remote-reconnect");
+    rig.until("the project back", |cx| ws.read_with(cx, |w, cx| w.remote().unwrap().read(cx).is_connected()));
+
+    // Closing asks what becomes of the server, and remembers the answer when told to.
+    let overlay = ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    let close = |rig: &mut Rig| {
+        rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.close_window(window, cx)));
+        rig.cx.run_until_parked();
+    };
+    let choose = |rig: &mut Rig, label: &str| {
+        rig.cx.update(|window, cx| overlay.update(cx, |o, cx| o.choose(label, window, cx)));
+        rig.cx.run_until_parked();
+    };
+    close(&mut rig);
+    overlay.read_with(&rig.cx, |o, _| {
+        assert_eq!(o.title(), Some("Close Remote Development Window"));
+        assert_eq!(o.labels(), ["Keep Backend Running", "Stop Backend", "Cancel"]);
+    });
+    choose(&mut rig, "Cancel");
+    let config = rig.dir.path().join("local/config/settings.toml");
+    let remembered = || std::fs::read_to_string(&config).unwrap_or_default().contains("closeRemoteWindow = \"stop\"");
+    close(&mut rig);
+    click(&mut rig.cx, "prompt-check");
+    assert!(!remembered());
+    choose(&mut rig, "Stop Backend");
+    wait(cx, "the closed window", |cx| cx.windows().is_empty().then_some(()));
+    assert!(remembered());
+    assert!(machine.connections.lock().unwrap().last().unwrap().is_finished(), "the server let go");
     machine.runtime.shutdown_background();
 }
 
@@ -473,7 +499,11 @@ fn a_project_on_a_real_ssh_host(cx: &mut TestAppContext) {
     rig.until_clocked("the new server", |cx| ws.read_with(cx, |w, cx| w.remote().unwrap().read(cx).is_connected()));
     save(&mut rig, &view, &file, "kept two one text\n");
     rig.until("the end of the shell", |cx| term.read_with(cx, |t, _| t.exit_code(0).is_some()));
-    // Nobody starts another server once the host is gone.
+    let settings = ws.read_with(&rig.cx, |w, _| w.backend().host.clone());
+    let scope = ide_workspace::SettingsScope::Global;
+    settings.global_settings.set(scope, "general.closeRemoteWindow", "stop".into()).unwrap();
+    rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.close_window(window, cx)));
+    wait(cx, "the end of the server", |cx| (cx.windows().is_empty() && !server.running()).then_some(()));
     drop(sshd);
 }
 
@@ -481,11 +511,20 @@ fn a_project_on_a_real_ssh_host(cx: &mut TestAppContext) {
 struct Daemon(PathBuf);
 
 impl Daemon {
-    fn stop(&self) {
+    fn running(&self) -> bool {
+        !self.pids().is_empty()
+    }
+
+    fn pids(&self) -> Vec<i32> {
         let list = std::process::Command::new("ps").args(["-eo", "pid=,args="]).output().unwrap().stdout;
         let home = self.0.to_str().unwrap();
-        for line in String::from_utf8_lossy(&list).lines().filter(|l| l.contains("--daemon") && l.contains(home)) {
-            let pid = line.split_whitespace().next().unwrap().parse().unwrap();
+        let list = String::from_utf8_lossy(&list);
+        let daemons = list.lines().filter(|l| l.contains("--daemon") && l.contains(home));
+        daemons.map(|l| l.split_whitespace().next().unwrap().parse().unwrap()).collect()
+    }
+
+    fn stop(&self) {
+        for pid in self.pids() {
             // SAFETY: a process of this test: its folder is in the arguments.
             unsafe { libc::kill(pid, libc::SIGKILL) };
         }
