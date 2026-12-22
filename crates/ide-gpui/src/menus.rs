@@ -237,6 +237,12 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
     on!(project == Some(true), crate::reqsync::SyncRequirements, |this, window, cx| {
         crate::reqsync::start(this, None, window, cx)
     });
+    on!(project.is_some(), crate::python::ConfigurePythonInterpreter, |this, _, cx| {
+        this.status_bar().clone().update(cx, |s, cx| s.show_interpreters(cx))
+    });
+    on!(project.is_some(), crate::python::PythonInterpreterSettings, |this, window, cx| {
+        this.status_bar().clone().update(cx, |s, cx| s.interpreter_settings(window, cx))
+    });
     on!(project.is_some(), crate::pyconsole::ShowPythonConsole, |this, window, cx| {
         this.open_tool(ToolId::PythonConsole, window, cx)
     });

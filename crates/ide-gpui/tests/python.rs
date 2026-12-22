@@ -2447,3 +2447,24 @@ fn an_unresolved_import_offers_to_install_its_package(cx: &mut TestAppContext) {
     let probe = Command::new(root.join(".venv/bin/python")).args(["-c", "import tinypkg"]).status().unwrap();
     assert!(probe.success(), "the package is in the project's environment");
 }
+
+#[gpui_kit::test]
+fn a_python_file_without_a_valid_interpreter_offers_to_choose_one(cx: &mut TestAppContext) {
+    let gone: &[u8] = b"[languages.python]\ninterpreter = \"/gone/bin/python\"\n";
+    let mut rig = rig_prepared(cx, &[("app.py", b"x = 1\n"), (".openidea/settings.toml", gone)], false, |_| {});
+    rig.trust();
+    let (python, root) = (interpreters(&rig), rig.project());
+    let file = root.join("app.py");
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(file, None, window, cx)));
+    let ws = rig.ws.clone();
+    rig.until("the file", |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some()));
+    rig.cx.update(|_, cx| python.update(cx, |p, cx| p.sync(Some(&root), true, cx)));
+    settle(&mut rig, &python);
+    rig.cx.run_until_parked();
+    assert!(rig.cx.debug_bounds("python-interpreter-banner").is_some());
+    let at = rig.cx.debug_bounds("python-interpreter-configure").unwrap().center();
+    rig.cx.simulate_click(at, Modifiers::none());
+    rig.cx.run_until_parked();
+    let bar = rig.ws.read_with(&rig.cx, |w, _| w.status_bar().clone());
+    assert_eq!(bar.read_with(&rig.cx, |b, _| b.open_item()), Some(ide_gpui::statusbar::Item::Interpreter));
+}

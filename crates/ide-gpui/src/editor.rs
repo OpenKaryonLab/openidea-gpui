@@ -523,6 +523,10 @@ impl DocView {
             );
             subscriptions.push(cx.observe(r, |_, _, cx| cx.notify()));
         }
+        let interpreters = intel.read(cx).interpreters.clone().filter(|_| crate::pyintent::applies(&info.path));
+        if let Some(python) = interpreters.and_then(|p| p.upgrade()) {
+            subscriptions.push(cx.observe(&python, |_, _, cx| cx.notify()));
+        }
         if let Some(b) = &bundle {
             subscriptions.push(cx.observe(b, |this, _, cx| this.show_locked_versions(cx)));
             subscriptions.push(cx.subscribe(b, |this, _, event: &crate::bundler::BundleEvent, cx| match event {
@@ -917,6 +921,11 @@ impl DocView {
         let text = self.state.read(cx).text().to_string();
         let path = self.path.clone();
         r.update(cx, |r, cx| r.check(path, &provider, text, cx));
+    }
+
+    fn missing_interpreter(&self, cx: &App) -> Option<&'static str> {
+        let python = self.intel.read(cx).interpreters.as_ref()?.upgrade()?;
+        crate::python::missing_interpreter(python.read(cx).status()?, self.root.as_deref()?, &self.path)
     }
 
     /// Installs requirements of this manifest into `python`; failures end in one notification.
@@ -3998,6 +4007,7 @@ impl Render for DocView {
                 .then(|| crate::flutter::banner(cx)),
             )
             .children(self.requirements.clone().and_then(|r| crate::requirements::banner(&r, &self.path, cx)))
+            .children(self.missing_interpreter(cx).map(|text| crate::python::banner(text, cx)))
             .children(gone)
             .children(self.bundle.clone().and_then(|b| crate::bundler::banner(&b, cx)))
             .children(bar)

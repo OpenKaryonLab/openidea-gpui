@@ -680,6 +680,8 @@ impl Workspace {
                 cx.new(|cx| DebugPanel::new(weak.clone(), debugger.clone(), breakpoints.clone(), window, cx)).into(),
             ),
         ];
+        let interpreters = status_bar.read(cx).interpreters().downgrade();
+        intel.update(cx, |i, _| i.interpreters = Some(interpreters));
         let rubies = status_bar.read(cx).rubies().clone();
         let subscriptions = vec![
             cx.subscribe_in(&agent, window, |this, _, event, window, cx| this.agent_event(event, window, cx)),

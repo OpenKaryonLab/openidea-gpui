@@ -87,6 +87,53 @@ fn home_relative(path: &Path) -> String {
     }
 }
 
+actions!(python, [ConfigurePythonInterpreter, PythonInterpreterSettings]);
+
+/// The warning above every Python file of a project no interpreter resolves for, as PyCharm shows it. It follows the
+/// status bar's lookup, so it appears only once that has answered.
+pub fn missing_interpreter(status: &Status, root: &Path, path: &Path) -> Option<&'static str> {
+    let python = matches!(path.extension().and_then(|e| e.to_str()), Some("py" | "pyi"));
+    if !python || !path.starts_with(root) || !status.warns() {
+        return None;
+    }
+    Some(match status.invalid() {
+        false => "No Python interpreter configured for the project",
+        true => "Invalid Python interpreter selected for the project",
+    })
+}
+
+pub fn banner(text: &'static str, cx: &mut Context<crate::editor::DocView>) -> AnyElement {
+    use gpui_kit::component::Sizable as _;
+    use gpui_kit::component::button::Button;
+    let p = *crate::theme::palette(cx);
+    div()
+        .debug_selector(|| "python-interpreter-banner".into())
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .px_3()
+        .py_1()
+        .bg(p.feedback_warning)
+        .child(crate::icons::icon("warning", px(16.), cx))
+        .child(div().flex_1().min_w_0().truncate().child(text))
+        .child(
+            div().debug_selector(|| "python-interpreter-configure".into()).child(
+                Button::new("python-interpreter-configure")
+                    .small()
+                    .label("Configure Python Interpreter")
+                    .on_click(|_, window, cx| window.dispatch_action(Box::new(ConfigurePythonInterpreter), cx)),
+            ),
+        )
+        .child(
+            Button::new("python-interpreter-settings")
+                .small()
+                .label("Interpreter Settings")
+                .on_click(|_, window, cx| window.dispatch_action(Box::new(PythonInterpreterSettings), cx)),
+        )
+        .into_any_element()
+}
+
 impl Status {
     /// Shown when the project has Python files or names an interpreter.
     pub fn shown(&self) -> bool {
@@ -1732,12 +1779,16 @@ mod tests {
         s.python = None;
         assert_eq!(s.label(&[]), "No interpreter");
         assert!(s.warns());
+        let banner = |s: &Status, path: &str| missing_interpreter(s, Path::new("/p"), Path::new(path));
+        assert_eq!(banner(&s, "/p/src/a.py"), Some("No Python interpreter configured for the project"));
+        assert_eq!((banner(&s, "/p/README.md"), banner(&s, "/q/a.py")), (None, None));
         s.configured = "/gone/bin/python".into();
         s.missing = true;
         assert!(s.invalid());
         assert_eq!(s.label(&[]), "Invalid interpreter");
+        assert_eq!(banner(&s, "/p/a.pyi"), Some("Invalid Python interpreter selected for the project"));
         s.configured = "target:web".into();
-        assert!(!s.invalid() && !s.warns());
+        assert!(!s.invalid() && !s.warns() && banner(&s, "/p/a.py").is_none());
         assert_eq!(s.label(&[]), "Python (web)");
         assert!(!Status { visible: false, ..Default::default() }.shown());
         assert!(Status { configured: "x".into(), ..Default::default() }.shown());

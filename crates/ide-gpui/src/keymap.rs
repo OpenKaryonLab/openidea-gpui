@@ -647,6 +647,12 @@ pub fn keymap_actions() -> Vec<KeymapAction> {
         ),
         a::<AutoRerunTests>("Run", "run.autoRerunTests", "Rerun Automatically…"),
         a::<crate::run::ClearConsole>("Run", "console.clearAll", "Clear All in Console"),
+        a::<crate::python::ConfigurePythonInterpreter>(
+            "Tools",
+            "python.interpreterPopup",
+            "Configure Python Interpreter",
+        ),
+        a::<crate::python::PythonInterpreterSettings>("Tools", "python.interpreterSettings", "Interpreter Settings"),
         a::<crate::pyconsole::ClearPythonConsole>("Tools", "python.console.clear", "Clear Console"),
         a::<crate::pyconsole::ShowVariables>("Tools", "python.console.showVariables", "Show Variables"),
         a::<FlutterChooseDevice>("Flutter", "run.flutterChooseDevice", "Choose Flutter Device"),
