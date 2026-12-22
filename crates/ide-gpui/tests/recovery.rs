@@ -348,7 +348,7 @@ fn save_as_on_a_gone_file_writes_the_text_and_moves_the_tab(first: &mut TestAppC
 fn an_event_raised_after_the_app_quit_goes_nowhere(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     cx.executor().allow_parking();
-    let mut app = cx.new_app();
+    let app = cx.new_app();
     // As the test macro holds them for each of its apps: the window's events can still be found then.
     let counts = app.update(|cx| cx.ref_counts_drop_handle());
     let backend = app.update(|cx| {
