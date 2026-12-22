@@ -11,6 +11,7 @@ use ide_core::{IdeEvent, Pos};
 use ide_host::ops;
 use ide_index::SymbolFilter;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 actions!(
     quick,
@@ -86,15 +87,23 @@ fn listed(i: &Item, q: &str) -> bool {
     i.find.is_some() || i.pinned || i.label.to_lowercase().contains(q) || i.detail.to_lowercase().contains(q)
 }
 
-/// `name:12` is the file `name` at line 12.
-pub fn split_line(query: &str) -> (&str, Option<u32>) {
-    match query.rsplit_once(':') {
-        Some((name, line)) if !line.is_empty() => match line.parse::<u32>() {
-            Ok(n) => (name, Some(n.saturating_sub(1))),
-            Err(_) => (query, None),
-        },
-        _ => (query, None),
-    }
+static LOCATION: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"^(.*?)(?::(\d+)(?::(\d+))?|\((\d+)(?:[,:](\d+))?\)):?$").unwrap());
+
+/// The file name of a query and the place it asks for: `name:12`, `name:12:3`, `name(12,3)`. The name, or all of it,
+/// may stand in quotes, as programs print it.
+pub fn split_location(query: &str) -> (&str, Option<Pos>) {
+    let strip = |s: &str| {
+        let quoted = s.len() > 1 && ['"', '\''].iter().any(|&q| s.starts_with(q) && s.ends_with(q));
+        usize::from(quoted)..s.len() - usize::from(quoted)
+    };
+    let query = &query[strip(query)];
+    let Some(found) = LOCATION.captures(query) else { return (query, None) };
+    let number = |a: usize, b: usize| found.get(a).or(found.get(b)).and_then(|m| m.as_str().parse::<u32>().ok());
+    let Some(line) = number(2, 4) else { return (query, None) };
+    let name = found.get(1).map_or("", |m| m.as_str());
+    let at = Pos::new(line.saturating_sub(1), number(3, 5).unwrap_or(1).saturating_sub(1));
+    (&name[strip(name)], Some(at))
 }
 
 /// The usages popup's "Show Preview" option, kept for the next popup (web: `openidea.usages.popupPreview.v1`, off).
@@ -352,9 +361,9 @@ impl QuickOpen {
         let (root, call) = match self.mode {
             Mode::Files | Mode::Recent => {
                 let recent = self.mode == Mode::Recent;
-                let (name, line) = if recent { ("", None) } else { split_line(&query) };
+                let (name, pos) = if recent { ("", None) } else { split_location(&query) };
                 let filter = recent.then(|| query.to_lowercase());
-                let (name, pos) = (name.to_owned(), line.map(|l| Pos::new(l, 0)));
+                let name = name.to_owned();
                 let call = backend.call(cx, move |host, w| async move {
                     let root = host.project(&w)?.root.clone();
                     let found = if name.is_empty() {
@@ -679,7 +688,7 @@ impl Render for QuickOpen {
 
 #[cfg(test)]
 mod tests {
-    use super::{Item, ItemRun, listed, preview_lines, split_line};
+    use super::{Item, ItemRun, listed, preview_lines, split_location};
     use core::prelude::v1::test;
 
     #[test]
@@ -714,11 +723,18 @@ mod tests {
     }
 
     #[test]
-    fn a_line_follows_the_name() {
-        assert_eq!(split_line("main.rs:12"), ("main.rs", Some(11)));
-        assert_eq!(split_line("main.rs"), ("main.rs", None));
-        assert_eq!(split_line("main.rs:"), ("main.rs:", None));
-        assert_eq!(split_line("a:b"), ("a:b", None));
-        assert_eq!(split_line(":3"), ("", Some(2)));
+    fn a_line_and_column_follow_the_name() {
+        let at = |line, column| Some(ide_core::Pos::new(line, column));
+        assert_eq!(split_location("main.rs:12"), ("main.rs", at(11, 0)));
+        assert_eq!(split_location("main.rs:12:3"), ("main.rs", at(11, 2)));
+        assert_eq!(split_location("main.rs(12,5)"), ("main.rs", at(11, 4)));
+        assert_eq!(split_location("\"README.md\":2:3"), ("README.md", at(1, 2)));
+        assert_eq!(split_location("'src/My File.ts'(12)"), ("src/My File.ts", at(11, 0)));
+        assert_eq!(split_location("'src/My File.ts:4'"), ("src/My File.ts", at(3, 0)));
+        assert_eq!(split_location("main.rs"), ("main.rs", None));
+        assert_eq!(split_location("main.rs:"), ("main.rs:", None));
+        assert_eq!(split_location("a:b"), ("a:b", None));
+        assert_eq!(split_location("\""), ("\"", None));
+        assert_eq!(split_location(":3"), ("", at(2, 0)));
     }
 }

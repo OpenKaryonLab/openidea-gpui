@@ -877,6 +877,13 @@ impl Everywhere {
             Sec::Recent | Sec::Files | Sec::Classes | Sec::Symbols => {
                 let outside = sec == Sec::Files && self.tab == Tab::Files && self.non_project && !query.is_empty();
                 let libraries = if outside { self.libraries.clone() } else { Vec::new() };
+                let (query, pos) = match sec {
+                    Sec::Files => {
+                        let (name, pos) = crate::quick::split_location(&query);
+                        (name.to_owned(), pos)
+                    }
+                    _ => (query, None),
+                };
                 let call = backend.call(cx, move |host, w| async move {
                     let root = host.project(&w)?.root.clone();
                     let want = limit as usize + 1;
@@ -898,7 +905,7 @@ impl Everywhere {
                             found
                         }
                         .into_iter()
-                        .map(|m| file_entry(m.path.to_path_buf(), m.rel_path, &m.indices, &root))
+                        .map(|m| Entry { pos, ..file_entry(m.path.to_path_buf(), m.rel_path, &m.indices, &root) })
                         .collect(),
                         _ => {
                             let filter = if sec == Sec::Classes { SymbolFilter::Types } else { SymbolFilter::All };

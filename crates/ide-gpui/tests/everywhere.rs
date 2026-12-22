@@ -245,3 +245,20 @@ fn files_with_non_project_items_list_the_entries_of_library_archives(cx: &mut Te
     let probe = e.clone();
     rig.until("the project only", |cx| probe.read_with(cx, |e, _| labels(e) == ["gadget.txt"]));
 }
+
+#[gpui_kit::test]
+fn a_file_with_a_line_and_column_opens_there(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("needle.txt", b"one\ntwo\nthree\n")]);
+    let e = show(&mut rig);
+    rig.cx.simulate_input("\"needle.txt\":2:3");
+    let probe = e.clone();
+    rig.until("the file", |cx| probe.read_with(cx, |e, _| !e.entries(Sec::Files).is_empty()));
+    let at = e.read_with(&rig.cx, |e, _| e.entries(Sec::Files)[0].pos);
+    assert_eq!(at, Some(ide_core::Pos::new(1, 2)));
+    rig.cx.simulate_keystrokes("enter");
+    let ws = rig.ws.clone();
+    rig.until("the caret", |cx| {
+        let at = ws.read_with(cx, |w, cx| w.active_editor(cx).map(|v| v.read(cx).cursor(cx)));
+        at.is_some_and(|p| (p.line, p.character) == (1, 2))
+    });
+}
