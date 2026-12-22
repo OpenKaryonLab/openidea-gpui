@@ -486,7 +486,7 @@ impl SearchPanel {
     }
 
     /// Keeps the list as a tab of its own; the next result fills a new one.
-    fn open_tab(&mut self) {
+    pub fn open_tab(&mut self) {
         self.cancel();
         let label = self.title.clone().unwrap_or_else(|| "Find".into());
         if self.tabs.is_empty() {
@@ -497,6 +497,19 @@ impl SearchPanel {
         self.tabs[self.live] = Tab { label, results };
         self.tabs.push(Tab { label: String::new(), results: Results::default() });
         self.live = self.tabs.len() - 1;
+    }
+
+    /// Selects the results tab `step` places after the shown one, wrapping; `false` with fewer than two tabs.
+    pub fn cycle_tab(&mut self, step: isize, cx: &mut Context<Self>) -> bool {
+        if self.tabs.len() < 2 {
+            return false;
+        }
+        self.select_tab((self.live as isize + step).rem_euclid(self.tabs.len() as isize) as usize, cx);
+        true
+    }
+
+    pub fn live_tab(&self) -> usize {
+        self.live
     }
 
     pub fn select_tab(&mut self, i: usize, cx: &mut Context<Self>) {
