@@ -76,6 +76,7 @@ pub mod hierarchy;
 pub mod hints;
 pub mod httpclient;
 pub mod icons;
+pub mod ignoredadd;
 pub mod importpaste;
 pub mod indent;
 pub mod inspect;

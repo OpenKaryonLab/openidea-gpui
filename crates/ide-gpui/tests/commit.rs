@@ -1343,3 +1343,53 @@ fn unstage_during_another_git_operation_says_why_nothing_happened(cx: &mut TestA
     assert!(said.iter().any(|t| t.contains("Fetching") && t.contains("Try again")), "{said:?}");
     assert_eq!(git_cli(&dir, &["diff", "--cached", "--name-only"]).trim(), "a.txt");
 }
+
+#[gpui_kit::test]
+fn saving_a_gitignore_offers_once_to_unstage_the_new_files_it_matches(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir) = repo(&mut rig);
+    std::fs::write(dir.join("local.log"), "data\n").unwrap();
+    std::fs::write(dir.join(".gitignore"), "# rules\n").unwrap();
+    git_cli(&dir, &["add", "local.log"]);
+    let (ws, file) = (rig.ws.clone(), dir.join(".gitignore"));
+    rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_file(file, None, window, cx)));
+    rig.until("the ignore file", |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some()));
+    let view = ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+    let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+    let overlay = ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    let offers = |cx: &mut gpui_kit::VisualTestContext| -> Vec<(u64, String)> {
+        overlay.read_with(cx, |o, _| {
+            o.balloons()
+                .iter()
+                .filter(|e| e.text.starts_with("Unstage the new"))
+                .map(|e| (e.id, e.text.clone()))
+                .collect()
+        })
+    };
+    let mut save = |rig: &mut Rig, text: &str| {
+        rig.cx.update(|window, cx| state.update(cx, |s, cx| s.insert(text.to_owned(), window, cx)));
+        rig.cx.update(|_, cx| view.update(cx, |v, cx| v.save(cx)));
+        let view = view.clone();
+        rig.until("the save", |cx| view.read_with(cx, |v, _| !v.is_dirty()));
+    };
+    save(&mut rig, "*.log\n");
+    rig.until("the offer", |cx| !offers(cx).is_empty());
+    let (id, text) = offers(&mut rig.cx).remove(0);
+    assert_eq!(
+        text,
+        "Unstage the new files matched by .gitignore? Git will ignore them and keep the local copies.\nlocal.log"
+    );
+    // The same files are not offered again; a newly matched one is, alone.
+    std::fs::write(dir.join("more.tmp"), "data\n").unwrap();
+    git_cli(&dir, &["add", "more.tmp"]);
+    save(&mut rig, "*.tmp\n");
+    rig.until("the second offer", |cx| offers(cx).len() == 2);
+    assert!(offers(&mut rig.cx)[1].1.ends_with("\nmore.tmp"), "{:?}", offers(&mut rig.cx));
+
+    let unstage = overlay.update(&mut rig.cx, |o, _| o.take_action(id, 0)).unwrap();
+    rig.cx.update(|window, cx| unstage(window, cx));
+    rig.until("the file unstaged", |_| !git_cli(&dir, &["ls-files"]).contains("local.log"));
+    wait(&mut rig, &git, "the refresh", |g| !g.changes.iter().any(|c| c.rel_path == "local.log"));
+    assert!(git_cli(&dir, &["ls-files"]).contains("more.tmp"), "only the files of that offer");
+    assert_eq!(std::fs::read_to_string(dir.join("local.log")).unwrap(), "data\n");
+}

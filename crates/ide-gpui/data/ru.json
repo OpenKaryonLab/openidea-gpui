@@ -1692,6 +1692,7 @@
   "Unshelved with conflicts": "Возвращено из отложенных с конфликтами",
   "Unshelving": "Возвращение из отложенных",
   "Unstage": "Убрать из индекса",
+  "Unstage the new files matched by {rule}? Git will ignore them and keep the local copies.": "Убрать из индекса новые файлы, подпадающие под {rule}? Git будет их игнорировать, а сами файлы останутся.",
   "Unstaged": "Не в индексе",
   "Unterminated string": "Строка не закрыта",
   "Unversioned Files": "Неотслеживаемые файлы",

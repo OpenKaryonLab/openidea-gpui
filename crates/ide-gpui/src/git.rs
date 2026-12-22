@@ -186,6 +186,8 @@ pub struct Git {
     pub busy: Option<String>,
     /// The commit being made, which [`Self::cancel_commit`] stops with its hooks.
     committing: Option<RequestId>,
+    /// Per `.gitignore`, the staged files it was last offered to unstage ([`crate::ignoredadd`]).
+    pub(crate) ignored_offered: std::collections::HashMap<PathBuf, std::collections::HashSet<PathBuf>>,
     /// The last line git printed during a remote operation.
     pub progress: String,
     /// What the last failed or blocked operation said, in full.
@@ -285,6 +287,7 @@ impl Git {
             log_gate: LogGate::default(),
             busy: None,
             committing: None,
+            ignored_offered: Default::default(),
             progress: String::new(),
             output: String::new(),
             refresh_error: None,
@@ -538,6 +541,14 @@ impl Git {
         paths.extend(old);
         let task =
             self.backend.call_trusted(cx, move |host, w| async move { vcs::vcs_unstage(&host, &w, paths).await });
+        self.exec("Unstaging\u{2026}", task, cx, |_, (), _| {});
+    }
+
+    /// Takes the staged additions among `paths` that `ignore_file` covers out of the index; the files stay.
+    pub(crate) fn unstage_ignored(&mut self, ignore_file: PathBuf, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let task = self.backend.call_trusted(cx, move |host, w| async move {
+            vcs::vcs_unstage_ignored_additions(&host, &w, ignore_file, paths).await
+        });
         self.exec("Unstaging\u{2026}", task, cx, |_, (), _| {});
     }
 

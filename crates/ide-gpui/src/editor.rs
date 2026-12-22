@@ -4381,6 +4381,7 @@ type Then = Box<dyn FnOnce(&mut Window, &mut App)>;
 
 pub enum AreaEvent {
     DartSaved(PathBuf),
+    IgnoreSaved(PathBuf),
     Changed,
     Diff(PathBuf),
     StageHunk(PathBuf, u32, u32),
@@ -5705,6 +5706,8 @@ impl EditorArea {
                     self.close_when_clean.retain(|v| v != view);
                 } else if view.read(cx).path.extension().is_some_and(|e| e == "dart") {
                     cx.emit(AreaEvent::DartSaved(view.read(cx).path.clone()));
+                } else if view.read(cx).path.file_name().is_some_and(|n| n == ".gitignore") {
+                    cx.emit(AreaEvent::IgnoreSaved(view.read(cx).path.clone()));
                 }
                 self.after_save(window, cx)
             }

@@ -1056,6 +1056,7 @@ impl Workspace {
                             this.debugger().update(cx, |d, cx| d.flutter_restart(false, true, cx));
                         }
                     }
+                    AreaEvent::IgnoreSaved(path) => this.offer_unstage_ignored(path.clone(), cx),
                     AreaEvent::SwiftPackage(operation, path) => this.swift_package(*operation, Some(path.clone()), cx),
                     AreaEvent::SyncRequirements(path) => crate::reqsync::start(this, Some(path.clone()), window, cx),
                     AreaEvent::Diff(path) => this.open_diff(path.clone(), cx),
