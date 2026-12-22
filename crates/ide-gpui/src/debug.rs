@@ -889,10 +889,10 @@ impl Debugger {
                 let path = path.to_path_buf();
                 self.breakpoints.update(cx, |b, cx| b.refresh_states(path, cx));
             }
-            E::Exited { code } => {
+            E::Exited { code, signal } => {
                 let s = self.session_mut(id);
                 s.exit = Some(*code);
-                s.say(Kind::Info, &format!("Process finished with exit code {code}\n"));
+                s.say(Kind::Info, &exit_line(*code, *signal));
             }
             E::Terminated => self.end(id, cx),
             _ => return,
@@ -4598,8 +4598,33 @@ fn first_frame(frames: &[StackFrame], crashed: bool) -> usize {
         .unwrap_or(0)
 }
 
+/// The console's last line; `signal` is the one a Stop ended the program with.
+fn exit_line(code: i32, signal: Option<i32>) -> String {
+    let Some(signal) = signal else { return format!("Process finished with exit code {code}\n") };
+    let name = match signal {
+        2 => "SIGINT",
+        9 => "SIGKILL",
+        15 => "SIGTERM",
+        _ => "signal",
+    };
+    format!("Process finished with exit code {code} (interrupted by signal {signal}:{name})\n")
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_exit_line_names_the_signal_a_stop_sent() {
+        assert_eq!(super::exit_line(0, None), "Process finished with exit code 0\n");
+        assert_eq!(
+            super::exit_line(143, Some(15)),
+            "Process finished with exit code 143 (interrupted by signal 15:SIGTERM)\n"
+        );
+        assert_eq!(
+            super::exit_line(137, Some(9)),
+            "Process finished with exit code 137 (interrupted by signal 9:SIGKILL)\n"
+        );
+    }
+
     #[test]
     fn sorted_values_go_by_name_and_numbers_by_their_value() {
         let mut nodes: Vec<super::Node> =
