@@ -1260,6 +1260,10 @@ pub struct AppearanceSettings {
     pub compact_mode: bool,
     /// IDEA "Use smaller indents in trees": tool window trees indent less per level.
     pub small_tree_indents: bool,
+    /// Trees that opt in (the Project view) keep the folders containing the top row pinned while scrolling.
+    pub tree_sticky_scroll: bool,
+    /// Most folders the sticky stack holds (1-20).
+    pub tree_sticky_scroll_max_rows: u8,
     /// Linux: WebKit animates each mouse wheel step
     pub smooth_scrolling: bool,
     pub full_path_in_title: bool,
@@ -1404,6 +1408,8 @@ impl Default for AppearanceSettings {
             different_tool_window_background: false,
             compact_mode: false,
             small_tree_indents: false,
+            tree_sticky_scroll: false,
+            tree_sticky_scroll_max_rows: 5,
             smooth_scrolling: true,
             full_path_in_title: false,
             project_colors_in_toolbar: true,
@@ -2865,6 +2871,19 @@ mod tests {
             let restored: Settings = serde_json::from_value(json).unwrap();
             assert_eq!(restored.appearance.toggle_tool_windows_on_shortcut, enabled);
         }
+    }
+
+    #[test]
+    fn tree_sticky_scroll_defaults_off_and_loads_from_old_settings() {
+        let defaults = AppearanceSettings::default();
+        assert!(!defaults.tree_sticky_scroll);
+        assert_eq!(defaults.tree_sticky_scroll_max_rows, 5);
+        let old: Settings = serde_json::from_str(r#"{"appearance":{"smallTreeIndents":true}}"#).unwrap();
+        assert!(!old.appearance.tree_sticky_scroll);
+        assert_eq!(old.appearance.tree_sticky_scroll_max_rows, 5);
+        let json = serde_json::to_value(Settings::default()).unwrap();
+        assert_eq!(json["appearance"]["treeStickyScroll"], false);
+        assert_eq!(json["appearance"]["treeStickyScrollMaxRows"], 5);
     }
 
     #[test]

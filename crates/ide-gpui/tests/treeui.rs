@@ -1094,3 +1094,52 @@ fn mark_as_excluded_leaves_files_and_folders_out_and_cancel_exclusion_brings_the
     rig.until("the folder is back", |r| !has(r, "/sub"));
     assert!(has(&mut rig, "/a.txt"), "the other mark stays");
 }
+
+#[gpui_kit::test]
+fn sticky_folders_stay_over_the_scrolled_list_and_scroll_back_on_a_click(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, |project| {
+        std::fs::create_dir_all(project.join("big")).unwrap();
+        for i in 0..120 {
+            std::fs::write(project.join(format!("big/f{i:03}.txt")), "").unwrap();
+        }
+    });
+    let big = rig.project.join("big");
+    let tree = rig.tree();
+    rig.cx.update(|window, cx| tree.update(cx, |t, cx| t.open_folder(&big, window, cx)));
+    rig.until("the big folder", |r| r.visible().iter().any(|n| n == "f119.txt"));
+    let scroll = |rig: &mut Rig, lines: f32| {
+        let at = rig.bounds("tree-row-1").center();
+        rig.cx.simulate_event(gpui_kit::ScrollWheelEvent {
+            position: at,
+            delta: gpui_kit::ScrollDelta::Lines(point(0., lines)),
+            ..Default::default()
+        });
+        rig.cx.run_until_parked();
+    };
+    scroll(&mut rig, -40.);
+    rig.cx.update(|window, _| window.refresh());
+    rig.cx.run_until_parked();
+    assert!(rig.cx.debug_bounds("tree-sticky-0").is_none(), "off by default");
+    scroll_top(&mut rig);
+
+    run_command(&mut rig, 70);
+    let store = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    rig.until("the setting", |_| {
+        ide_host::ops::project::settings_get_global(&store.host).appearance.tree_sticky_scroll
+    });
+    scroll(&mut rig, -40.);
+    let pinned = rig.bounds("tree-sticky-0");
+    rig.click("tree-sticky-0");
+    assert_eq!(rig.selection(), ["big"]);
+    assert!(rig.cx.debug_bounds("tree-sticky-0").is_none(), "the folder is back in its own place");
+    assert_eq!(rig.bounds("tree-row-0").top(), pinned.top());
+
+    scroll(&mut rig, -40.);
+    rig.click("tree-sticky-toggle-0");
+    assert!(!rig.visible().iter().any(|n| n == "f119.txt"), "the chevron folds it");
+}
+
+fn scroll_top(rig: &mut Rig) {
+    rig.focus_tree();
+    rig.cx.simulate_keystrokes("home");
+}

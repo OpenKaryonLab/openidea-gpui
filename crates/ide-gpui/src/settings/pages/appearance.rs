@@ -78,6 +78,9 @@ pub(super) fn pages(cx: &App) -> Vec<PageSpec> {
                             .into_any_element()
                     }),
                     Opt::toggle("appearance.showStatusBar", "Show status bar"),
+                    Opt::toggle("appearance.treeStickyScroll", "Show sticky folders while scrolling")
+                        .hint("Folders that contain the top row stay pinned in the Project view."),
+                    Opt::int("appearance.treeStickyScrollMaxRows", "Maximum number of sticky folders", 1, 20),
                 ],
             )),
         PageSpec::new("general", groups::APPEARANCE, "System Settings")

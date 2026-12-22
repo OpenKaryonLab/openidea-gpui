@@ -119,6 +119,7 @@ pub mod cmd {
     /// `MARK + i`: the `i`-th entry of [`super::ROLES`].
     pub const MARK: usize = 64;
     pub const UNMARK: usize = 69;
+    pub const STICKY: usize = 70;
     pub const LOCAL_HISTORY: usize = 38;
     pub const PUT_LABEL: usize = 39;
     pub const NEW_PACKAGE: usize = 100;
@@ -301,6 +302,52 @@ pub enum FileCommand {
 fn rearrangeable(path: &Path) -> bool {
     let ext = path.extension().and_then(|e| e.to_str());
     matches!(ext, Some("py" | "pyi" | "pyw" | "ts" | "mts" | "cts" | "tsx" | "js" | "mjs" | "cjs" | "jsx"))
+}
+
+fn sticky_setting(cx: &App) -> Option<usize> {
+    let appearance = Backend::appearance(cx)?;
+    appearance.tree_sticky_scroll.then(|| usize::from(appearance.tree_sticky_scroll_max_rows.clamp(1, 20)))
+}
+
+/// The folders pinned over the top of the list, as row index and top edge: those holding the row under each slot.
+/// `rows` are depth and whether the row is a folder. The last one is pushed up while its contents scroll out.
+fn sticky_rows(rows: &[(usize, bool)], scroll: f32, height: f32, max: usize) -> Vec<(usize, f32)> {
+    let mut pinned: Vec<(usize, f32)> = Vec::new();
+    while pinned.len() < max {
+        let slot = pinned.len();
+        let top = scroll + slot as f32 * height;
+        let probe = (top / height).max(0.) as usize;
+        let Some(&(mut depth, dir)) = rows.get(probe) else { break };
+        let mut chain = Vec::new();
+        // The row itself, partly under the slot already.
+        if dir && probe as f32 * height < top && rows.get(probe + 1).is_some_and(|next| next.0 > depth) {
+            chain.push(probe);
+        }
+        for i in (0..probe).rev() {
+            if depth == 0 {
+                break;
+            }
+            if rows[i].0 < depth {
+                depth = rows[i].0;
+                if rows[i].1 {
+                    chain.push(i);
+                }
+            }
+        }
+        chain.reverse();
+        let Some(&row) = chain.get(slot) else { break };
+        if slot > 0 && chain[slot - 1] != pinned[slot - 1].0 {
+            break;
+        }
+        let end = (row + 1..rows.len()).find(|&i| rows[i].0 <= rows[row].0).unwrap_or(rows.len());
+        let rest = slot as f32 * height;
+        let y = rest.min((end as f32 - 1.) * height - scroll);
+        pinned.push((row, y));
+        if y < rest {
+            break;
+        }
+    }
+    pinned
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -624,6 +671,8 @@ pub struct Tree {
     editors: Entity<EditorArea>,
     backend: Backend,
     scroll: UniformListScrollHandle,
+    /// The most folders kept pinned over the list while it scrolls; `None` with Sticky Folders off.
+    sticky: Option<usize>,
     /// The last rename (`refactor_move_files`), which Undo takes back with the references it updated.
     renamed: Option<Renamed>,
     _subscription: Subscription,
@@ -664,6 +713,10 @@ impl Tree {
                     .cloned()
                     .collect();
                 this.load_all(shown, window, cx);
+            }
+            if matches!(event, BackendEvent::Ide(IdeEvent::SettingsChanged { .. })) {
+                this.sticky = sticky_setting(cx);
+                cx.notify();
             }
             if let BackendEvent::Ide(IdeEvent::FsChanged { created, modified, removed, .. }) = event {
                 // `go work use` and `go mod tidy`: the module folders and libraries are read again.
@@ -754,6 +807,7 @@ impl Tree {
             editors,
             backend,
             scroll: UniformListScrollHandle::new(),
+            sticky: sticky_setting(cx),
             renamed: None,
             _subscription: subscription,
             _area: area,
@@ -1395,8 +1449,154 @@ impl Tree {
             self.select(path, cx);
             self.peek(cx);
         }
-        self.scroll.scroll_to_item(to, ScrollStrategy::Nearest);
+        self.show_row(to);
         cx.notify();
+    }
+
+    /// Scrolls to the row when it is out of sight or under the pinned folders.
+    fn show_row(&self, i: usize) {
+        let holders = self.holders(i);
+        let slots = self.sticky.map_or(0, |max| holders.min(max));
+        let (scroll, height) = self.scrolled();
+        if slots > 0 && (i as f32) * height < scroll + slots as f32 * height {
+            self.scroll.scroll_to_item_strict_with_offset(i, ScrollStrategy::Top, slots);
+        } else {
+            self.scroll.scroll_to_item(i, ScrollStrategy::Nearest);
+        }
+    }
+
+    /// How many folders above row `i` hold it.
+    fn holders(&self, i: usize) -> usize {
+        let Some(mut depth) = self.rows.get(i).map(|r| r.depth) else { return 0 };
+        let mut found = 0;
+        for row in self.rows[..i].iter().rev() {
+            if depth == 0 {
+                break;
+            }
+            if row.depth < depth {
+                depth = row.depth;
+                found += usize::from(row.dir);
+            }
+        }
+        found
+    }
+
+    /// How far the list is scrolled, and the height of a row.
+    fn scrolled(&self) -> (f32, f32) {
+        (-f32::from(self.scroll.0.borrow().base_handle.offset().y), f32::from(metrics::row()))
+    }
+
+    /// The pinned folders over the list: a click selects the folder and scrolls back to it, the chevron folds it.
+    fn sticky_view(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let max = self.sticky?;
+        let p = *theme::palette(cx);
+        let (scroll, height) = self.scrolled();
+        let shape: Vec<(usize, bool)> = self.rows.iter().map(|r| (r.depth, r.dir)).collect();
+        let pinned = sticky_rows(&shape, scroll, height, max);
+        let bottom = pinned.last()?.1 + height;
+        // The first ones last: a pushed folder slides under the one that holds it.
+        let rows = pinned.into_iter().enumerate().rev().filter_map(|(slot, (i, y))| {
+            let row = self.rows.get(i)?;
+            let selected = self.is_selected(&row.path);
+            Some(
+                div()
+                    .id(("sticky", i))
+                    .debug_selector(move || format!("tree-sticky-{slot}"))
+                    .absolute()
+                    .top(px(y))
+                    .left_0()
+                    .right_0()
+                    .h(metrics::row())
+                    .px(px(6.))
+                    .bg(p.island)
+                    .child(
+                        div()
+                            .size_full()
+                            .pl(px(4.) + metrics::TREE_INDENT * row.depth as f32)
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.))
+                            .cursor_pointer()
+                            .rounded(metrics::control_radius())
+                            .when(selected, |d| d.bg(p.selected))
+                            .when(!selected, |d| d.hover(|d| d.bg(p.hover)))
+                            .text_color(if row.dimmed { p.fg_subtle } else { p.fg })
+                            .child(
+                                div()
+                                    .id(("sticky-toggle", i))
+                                    .debug_selector(move || format!("tree-sticky-toggle-{slot}"))
+                                    .size(metrics::ICON)
+                                    .flex_none()
+                                    .child(icons::icon("chevron-down", metrics::ICON, cx))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        window.focus(&this.focus, cx);
+                                        this.scroll_to_slot(i, slot);
+                                        this.activate(i, window, cx);
+                                    })),
+                            )
+                            .child(icons::folder_icon(row.kind, metrics::ICON, cx))
+                            .child(div().min_w_0().truncate().child(row.name.clone())),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            if this.rows.get(i).is_some_and(|r| !this.is_selected(&r.path)) {
+                                this.click_select(i, Modifiers::none());
+                            }
+                            this.open_menu(Pop::Item(event.position), cx);
+                        }),
+                    )
+                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                        window.focus(&this.focus, cx);
+                        this.click_select(i, event.modifiers());
+                        this.scroll_to_slot(i, slot);
+                        cx.notify();
+                    })),
+            )
+        });
+        Some(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(px(bottom))
+                .overflow_hidden()
+                .block_mouse_except_scroll()
+                .border_b_1()
+                .border_color(p.border)
+                .children(rows)
+                .into_any_element(),
+        )
+    }
+
+    /// Scrolls the row to the pinned slot at once, so the folders pinned in the next frame are the right ones.
+    fn scroll_to_slot(&self, row: usize, slot: usize) {
+        let handle = self.scroll.0.borrow().base_handle.clone();
+        let y = metrics::row() * row.saturating_sub(slot) as f32;
+        handle.set_offset(point(handle.offset().x, -y.min(handle.max_offset().y)));
+    }
+
+    fn toggle_sticky(&mut self, cx: &mut Context<Self>) {
+        let on = self.sticky.is_none();
+        let task = self.backend.call(cx, move |host, w| async move {
+            let scope = ide_workspace::SettingsScope::Global;
+            ops::project::settings_set(&host, &w, scope, "appearance.treeStickyScroll".into(), on.to_string())
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                if let Err(e) = result {
+                    this.overlay.update(cx, |o, cx| o.notify(Level::Error, e.message, cx));
+                }
+                this.sticky = sticky_setting(cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn peek(&self, cx: &mut Context<Self>) {
@@ -2509,6 +2709,7 @@ impl Tree {
             MenuRow::item(COMPACT, "Compact Middle Packages").hint(mark(self.compact)),
             MenuRow::item(FILE_NESTING, "File Nesting").hint(mark(self.nesting)),
             MenuRow::item(NESTING_RULES, "File Nesting Rules…"),
+            MenuRow::item(STICKY, "Sticky Folders").hint(mark(self.sticky.is_some())),
             MenuRow::Sep,
             MenuRow::item(SORT_NAME, "Sort by Name").hint(mark(self.sort == Sort::Name)),
             MenuRow::item(SORT_TYPE, "Sort by Type").hint(mark(self.sort == Sort::Type)),
@@ -2799,6 +3000,7 @@ impl Tree {
                 }
             }
             BOOKMARK => self.toggle_bookmark(cx),
+            STICKY => self.toggle_sticky(cx),
             UNMARK => self.mark_as(None, &paths, cx),
             id if (MARK..MARK + ROLES.len()).contains(&id) => self.mark_as(Some(ROLES[id - MARK].0), &paths, cx),
             MOVE | COPY_TO => self.ask_destination(command == MOVE, window, cx),
@@ -3368,6 +3570,11 @@ impl Render for Tree {
         .track_scroll(&self.scroll)
         .px(px(6.))
         .flex_1();
+        let sticky = self.sticky_view(cx);
+        // The list scrolls to a row while it is laid out: the folders pinned over it follow in the next frame.
+        if self.sticky.is_some() && self.scroll.0.borrow().deferred_scroll_to_item.is_some() {
+            cx.on_next_frame(window, |_, _, cx| cx.notify());
+        }
         let menu = self.menu_view(cx);
         div()
             .key_context("Tree")
@@ -3424,7 +3631,7 @@ impl Render for Tree {
             .flex_col()
             .children(root)
             .children(query)
-            .child(list)
+            .child(div().relative().flex_1().min_h_0().flex().flex_col().child(list).children(sticky))
             .children(menu)
     }
 }
@@ -3435,6 +3642,23 @@ mod folder_tests {
     use core::prelude::v1::test;
     use icons::FolderKind;
     use ide_workspace::roots::RootKind;
+
+    #[test]
+    fn sticky_folders_hold_the_top_row_and_slide_out_with_their_contents() {
+        // a/ (b/ (1 2) 3) c/ (4)
+        let rows = [(0, true), (1, true), (2, false), (2, false), (1, false), (0, true), (1, false)];
+        let at = |scroll| sticky_rows(&rows, scroll, 10., 5);
+        assert_eq!(at(0.), [], "nothing is hidden yet");
+        assert_eq!(at(5.), [(0, 0.), (1, 10.)]);
+        assert_eq!(at(10.), [(0, 0.), (1, 10.)]);
+        // The last file of b/ leaves: b/ moves up under a/.
+        assert_eq!(at(25.), [(0, 0.), (1, 5.)]);
+        assert_eq!(at(30.), [(0, 0.)]);
+        // a/ goes the same way, and c/ is not pinned before its own row is.
+        assert_eq!(at(45.), [(0, -5.)]);
+        assert_eq!(at(55.), [(5, 0.)]);
+        assert_eq!(sticky_rows(&rows, 10., 10., 1), [(0, 0.)], "no more than the limit");
+    }
 
     fn root(path: &str, kind: RootKind, from: Option<&str>) -> SourceFolder {
         SourceFolder { path: path.into(), kind, detected_from: from.map(str::to_owned) }
