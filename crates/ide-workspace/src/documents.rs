@@ -1845,9 +1845,11 @@ impl Documents {
     }
 
     /// Another program can make the file read-only or writable without touching its text or
-    /// stamp (`chmod`, a VCS sync). Binary, too large and archive documents stay read-only.
+    /// stamp (`chmod`, a VCS sync). Binary, too large and archive documents stay read-only, and so do
+    /// the external libraries' files, whose lock is not the file's.
     fn follow_read_only(&self, doc: DocId, st: &mut DocState, meta: &std::fs::Metadata) {
-        let read_only = !st.observed || meta.permissions().readonly();
+        let locked = st.library && st.read_only;
+        let read_only = locked || !st.observed || meta.permissions().readonly();
         if read_only != st.read_only {
             st.read_only = read_only;
             self.sink.emit(IdeEvent::DocReadOnly { doc, read_only });

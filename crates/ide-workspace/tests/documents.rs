@@ -3081,6 +3081,24 @@ fn open_documents_of_a_library_turn_read_only_unless_they_have_unsaved_changes()
 
 #[cfg(unix)]
 #[test]
+fn a_library_file_stays_locked_when_it_is_read_from_disk_again() {
+    let f = fixture();
+    let libraries = with_libraries(&f);
+    f.docs.set_libraries(1, libraries);
+    let path = f.root.join("node_modules/lib/index.d.ts");
+    let lib = f.docs.open(&path).unwrap();
+
+    // The window regains focus, then an install rewrites the file.
+    f.docs.sync_from_disk();
+    assert!(f.docs.is_read_only(lib.id).unwrap());
+    fs::write(&path, "export const b = 1;\n").unwrap();
+    f.docs.on_disk_changed(std::slice::from_ref(&path));
+    let snapshot = f.docs.snapshot(lib.id).unwrap();
+    assert_eq!((snapshot.text.as_str(), snapshot.read_only), ("export const b = 1;\n", true));
+}
+
+#[cfg(unix)]
+#[test]
 fn a_removed_library_lifts_the_lock_unless_the_file_is_read_only_on_disk() {
     let f = fixture();
     let libraries = with_libraries(&f);
