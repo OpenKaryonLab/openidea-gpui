@@ -1,5 +1,5 @@
 //! Typo inspection of an open document.
-use crate::common;
+mod common;
 
 use ide_core::{ChangeSet, RequestId, TextChange};
 use ide_host::{Host, ops};

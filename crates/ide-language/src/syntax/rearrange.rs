@@ -571,15 +571,6 @@ fn script_class_change(body: Node, text: &str) -> Option<Change> {
     {
         return None;
     }
-    // Whole lines move: what shares the last method's last line (the closing brace, a comment
-    // running on below it) stays at the end, so the last method must too.
-    let end = ranges.last()?.end;
-    if order.last() != Some(&(ranges.len() - 1))
-        && (end >= body.end_byte()
-            || body.children(&mut body.walk()).any(|n| n.start_byte() < end && n.end_byte() > end))
-    {
-        return None;
-    }
     let mut gaps = Vec::new();
     for pair in ranges.windows(2) {
         // Only blank lines between methods; anything else stays with the class.
@@ -844,12 +835,14 @@ mod tests {
     }
 
     #[test]
-    fn a_last_method_sharing_its_line_stays_last() {
-        let text = "class A {\n  b() {}\n  static of() {}\n  c() {} }";
-        assert_eq!(script("typescript", text).as_deref(), Some("class A {\n  static of() {}\n  b() {}\n  c() {} }"));
-        let text = "class A {\n  b() {}\n  static of() {}\n  c() {} /* note\n  */\n}\n";
-        let expected = "class A {\n  static of() {}\n  b() {}\n  c() {} /* note\n  */\n}\n";
-        assert_eq!(script("javascript", text).as_deref(), Some(expected));
+    fn a_last_method_sharing_its_line_leaves_the_class_alone() {
+        for text in [
+            "class A {\n  b() {}\n  static of() {}\n  c() {} }",
+            "class A {\n  b() {}\n  static of() {}\n  c() {} /* note\n  */\n}\n",
+        ] {
+            assert_eq!(script("javascript", text), None);
+            assert_eq!(script("typescript", text), None);
+        }
         // Below the last method's line: an empty class element, or a space only JavaScript knows.
         let text = "class A {\n  b() {}\n  constructor() {}\n  ;\n}\n";
         assert_eq!(script("typescript", text).as_deref(), Some("class A {\n  constructor() {}\n  b() {}\n  ;\n}\n"));

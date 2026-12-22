@@ -3690,6 +3690,7 @@ mod maven_linkage_tests {
         assert!(text.ends_with("\nauto.sync=true\n"), "{text}");
     }
 
+    #[test]
     fn gradle_import_chooses_the_jdk_for_the_wrapper_gradle_even_without_the_gradlew_scripts() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();

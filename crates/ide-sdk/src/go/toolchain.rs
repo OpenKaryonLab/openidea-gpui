@@ -62,7 +62,7 @@ fn read(file: &Path) -> Option<String> {
 }
 
 fn sdk_version(dir: &Path, go: &Path, env: &Env) -> Option<String> {
-    let real = ide_core::canonicalize(go).ok()?;
+    let real = dunce::canonicalize(go).ok()?;
     if let Some(root) = real.parent()?.parent()
         && let Some(text) = read(&root.join("VERSION"))
         && let Some(v) = text.lines().next()?.strip_prefix("go")

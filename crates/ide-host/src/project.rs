@@ -3134,9 +3134,6 @@ mod maven_linkage_tests {
         let uri = |path: &str| ide_lsp::path_to_uri_string(&root.join(path));
         settings.languages.java.gradle.linked_projects = Some(vec![]);
         assert_eq!(super::jdtls_maven_import(root, &settings).1.unwrap(), [uri("app/pom.xml")]);
-        settings.languages.java.gradle.linked_projects = None;
-        settings.languages.java.maven.auto_discover = false;
-        assert_eq!(super::jdtls_maven_import(root, &settings).1.unwrap(), [uri("app/settings.gradle")]);
     }
 
     #[test]

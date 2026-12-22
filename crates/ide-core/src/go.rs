@@ -468,6 +468,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[test]
     fn bounded_walk_preserves_shallow_modules_and_exclusions() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();

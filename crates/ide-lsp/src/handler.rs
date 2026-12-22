@@ -527,6 +527,7 @@ impl ClientHandler {
         // The answer for a text of a document closed since: the close dropped its problems.
         if params.version.is_some() && !open && !crate::injections::reserved(&path) {
             return;
+        }
         let enc = self.encoding();
         if self.server.name == crate::dockerfile::LEGACY_SERVER {
             let doc_text = mgr.text_for_path(&path);

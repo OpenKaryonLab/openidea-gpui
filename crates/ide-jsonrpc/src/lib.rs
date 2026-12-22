@@ -766,8 +766,8 @@ impl Peer {
         if self.inner.transport_closed.load(Ordering::Acquire) {
             return Err(RpcError::Closed);
         }
-        self.inner.trace_message("-->", &prepared.body);
-        self.inner.enqueue(Outgoing::Message(prepared.body))
+        tracing::trace!(target: "ide_jsonrpc::wire", "--> {}", String::from_utf8_lossy(&prepared.body));
+        self.inner.out.send(Outgoing::Message(prepared.body)).map_err(|_| RpcError::Closed)
     }
 
     /// Waits until previously queued messages have been written.

@@ -2659,7 +2659,6 @@ fn parallel_compilation_matches_sequential_outputs_byte_for_byte() {
             jar_version: "test",
             local_repo: None,
             ignored_maven_compile_goals: &[],
-            javac_heap_mb: None,
             service: &service,
             jdk: &jdk,
             fallback_encoding: None,
@@ -2794,7 +2793,7 @@ fn relevant_maven_reactors_skips_unrelated_sibling_services() {
         linked_projects: projects.iter().map(|(dir, _)| format!("{dir}/pom.xml")).collect(),
         ..Default::default()
     };
-    let model = crate::load_linked(root, &cache, None, &settings, &Default::default(), &Default::default());
+    let model = crate::load_linked(root, &cache, None, &settings, &Default::default());
     let service = JavaBuildService::default();
     let jdk = |_: Option<u32>| None;
     let build = JavaBuild {
@@ -2805,7 +2804,6 @@ fn relevant_maven_reactors_skips_unrelated_sibling_services() {
         jar_version: "test",
         local_repo: None,
         ignored_maven_compile_goals: &[],
-        javac_heap_mb: None,
         service: &service,
         jdk: &jdk,
         fallback_encoding: None,

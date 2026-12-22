@@ -178,9 +178,21 @@ pub fn shorten(
     if !is_java_launcher(program) || !too_long(&program.to_string_lossy(), args, windows) {
         return Ok(None);
     }
+    let Some(cp) = path_options(args).0 else { return Ok(None) };
+    let how = choose(true, java_feature_version(program), &args[cp]);
+    shorten_as(args, cwd, windows, temp_dir, how)
+}
+
+/// [`shorten`] of a `java` command line by the given method.
+fn shorten_as(
+    args: &[String],
+    cwd: &Path,
+    windows: bool,
+    temp_dir: &Path,
+    how: Shortening,
+) -> std::io::Result<Option<Shortened>> {
     let (cp, mp) = path_options(args);
     let Some(cp) = cp else { return Ok(None) };
-    let how = choose(true, java_feature_version(program), &args[cp]);
     std::fs::create_dir_all(temp_dir)?;
     let mut out = args.to_vec();
     let file = match how {
@@ -441,8 +453,7 @@ mod tests {
         let main = strings(&["--module=demo/hello.Main", "-cp", "user.txt", "--module-path", "user-libs"]);
         args.extend_from_slice(&main);
         for method in [Shortening::JarManifest, Shortening::ArgFile] {
-            let launch =
-                shorten_as(Path::new("java"), &args, dir.path(), false, dir.path(), Some(method)).unwrap().unwrap();
+            let launch = shorten_as(&args, dir.path(), false, dir.path(), method).unwrap().unwrap();
             assert!(launch.args.ends_with(&main), "{:?}", launch.args);
         }
         assert_eq!(path_options(&main), (None, None));

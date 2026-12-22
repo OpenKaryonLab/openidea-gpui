@@ -77,8 +77,7 @@ impl LspManager {
             if !d.servers.iter().any(|a| a.server.id == t.server.id && a.opened_gen == Some(t.run.generation)) {
                 continue;
             }
-            let language_id = self.languages.server_language_id(&d.language, &t.server.name);
-            if let Err(e) = t.run.peer.notify("textDocument/didOpen", d.did_open_params(&language_id)) {
+            if let Err(e) = t.run.peer.notify("textDocument/didOpen", d.did_open_params()) {
                 tracing::debug!("{}: didOpen: {e}", t.server.name);
             }
         }

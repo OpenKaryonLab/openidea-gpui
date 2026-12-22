@@ -2796,6 +2796,7 @@ fn an_older_library_scan_changes_nothing() {
     assert_eq!(f.docs.set_libraries(6, ide_workspace::LibraryRoots::default()), [lib.id]);
 }
 
+#[test]
 fn pom_encodings_that_arrive_later_decode_clean_open_files_again() {
     let f = fixture();
     let src = f.root.join("app/src");

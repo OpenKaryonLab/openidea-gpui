@@ -1685,6 +1685,23 @@ impl LspManager {
     }
 }
 
+/// The servers of a user who puts java-analyzer before jdtls.
+#[cfg(test)]
+pub(crate) fn analyzer_first() -> Box<crate::ServersFn> {
+    Box::new(|_, servers| {
+        let mut servers = servers.to_vec();
+        for s in &mut servers {
+            match s.name.as_str() {
+                "java-analyzer" => s.fallback = false,
+                JDTLS => s.fallback = true,
+                _ => {}
+            }
+        }
+        servers.sort_by_key(|s| s.name == JDTLS);
+        servers
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1889,8 +1906,8 @@ mod tests {
         std::fs::create_dir_all(&module).unwrap();
         std::fs::write(module.join("pom.xml"), "<project/>").unwrap();
         let file = module.join("A.kt");
-        // Default order: the java-analyzer route stands before jdtls, so the `fallback`
-        // rule hides jdtls even before anything was launched.
+        // With java-analyzer first, the `fallback` rule hides jdtls even before anything was launched.
+        manager.set_servers_hook(analyzer_first());
         assert!(!manager.jdtls_serves(&file), "jdtls is a fallback behind java-analyzer");
         manager.set_servers_hook(Box::new(|language, servers| {
             servers
@@ -2479,6 +2496,7 @@ mod tests {
             watchers: Default::default(),
             documents: Default::default(),
             opened_projects: Default::default(),
+            trace: Default::default(),
         };
         assert!(server.mark_ready(generation, run.clone()));
         RefreshHarness { _dir: dir, mgr, server, generation, run, recorder, _server_peer: server_peer }

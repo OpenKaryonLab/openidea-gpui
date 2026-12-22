@@ -4,7 +4,7 @@ use ide_core::{IdeEvent, RunId, SharedSink};
 #[cfg(unix)]
 use ide_run::CondaEnvironment;
 use ide_run::junit::ReportSnapshot;
-use ide_run::{OutputChunk, ProcessManager, RunConfig, StartOptions};
+use ide_run::{OutputChunk, ProcessManager, RunConfig, RunInfo, StartOptions};
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -53,15 +53,26 @@ fn cfg(id: &str, command: &str, args: &[&str]) -> RunConfig {
 type Chunks = Arc<Mutex<Vec<OutputChunk>>>;
 
 fn start(h: &Harness, config: &RunConfig) -> (RunId, Chunks) {
+    let (info, chunks) = launch(h, config);
+    assert!(info.running);
+    (info.id, chunks)
+}
+
+/// [`start`] of a program that may have ended already.
+fn start_short(h: &Harness, config: &RunConfig) -> (RunId, Chunks) {
+    let (info, chunks) = launch(h, config);
+    (info.id, chunks)
+}
+
+fn launch(h: &Harness, config: &RunConfig) -> (RunInfo, Chunks) {
     let chunks: Chunks = Arc::default();
     let sink = chunks.clone();
     let info = h
         .pm
         .start(h.root.path(), config, &StartOptions::default(), h.sink.clone(), Box::new(move |c| sink.lock().push(c)))
         .expect("start");
-    assert!(info.running);
     assert_eq!(info.config_id, config.id);
-    (info.id, chunks)
+    (info, chunks)
 }
 
 fn wait_exit(h: &Harness, id: RunId, timeout: Duration) -> Option<i32> {

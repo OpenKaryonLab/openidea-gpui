@@ -219,18 +219,18 @@ fn pom_navigation_options(project: &Project, settings: &Settings) -> PomNavigati
 }
 
 /// Build and Run use the same selected toolchain and module-local runtime discovery.
-fn prepare_plan(mut plan: compile::BuildPlan, root: &Path, settings: &Settings) -> compile::BuildPlan {
+fn prepare_plan(mut plan: compile::BuildPlan, root: &Path, settings: &Settings) -> IdeResult<compile::BuildPlan> {
     if plan.system == compile::BuildSystem::Gradle {
         for step in &mut plan.steps {
             ide_sdk::kotlin_compiler::add_gradle_args(&mut step.args, root, settings);
         }
-        return plan;
+        return Ok(plan);
     }
     let kind = match plan.system {
         compile::BuildSystem::Cargo => "cargo",
         compile::BuildSystem::Go => "go",
         compile::BuildSystem::TypeScript => "npm",
-        _ => return plan,
+        _ => return Ok(plan),
     };
     for step in &mut plan.steps {
         let mut config = ide_run::RunConfig {
@@ -266,7 +266,7 @@ fn prepare_plan(mut plan: compile::BuildPlan, root: &Path, settings: &Settings) 
         step.args = config.args;
         step.env = config.env;
     }
-    plan
+    Ok(plan)
 }
 
 /// `model` building with the Maven profiles of the last sync (`-P`), as Maven runs from
@@ -1004,8 +1004,6 @@ pub async fn gradle_dependencies(
         let cache = ide_build::gradle::cache_dir(&scope.cache, &gradle.dir);
         if let Err(e) = ide_build::save_gradle_report(&scope.root, &cache, gradle, &report) {
             tracing::debug!("keeping the dependencies report of {}: {e}", report.project);
-        } else {
-            project.libraries_flight.invalidate();
         }
         Ok(report.dependencies)
     })
@@ -1346,7 +1344,6 @@ pub(crate) fn structure_launch_build(
         roots: &roots,
         jdk: &jdk,
         language_level: &settings.languages.java.language_level,
-        javac_heap_mb: settings.build.javac_heap_mb,
         cache,
         jar: &jar,
         service,
@@ -1465,7 +1462,7 @@ pub async fn build_run(
                     )?,
                     &root,
                     &settings,
-                );
+                )?;
                 let _ = on_event.send(BuildEvent::Started { system: plan.system, title: plan.title.clone() });
                 let _ = on_event.send(BuildEvent::Output {
                     text: "Up to date: no changes, build skipped.\n".into(),
@@ -1521,7 +1518,7 @@ pub async fn build_run(
                     )?,
                     member,
                     &settings,
-                );
+                )?;
                 match &mut combined {
                     Some(combined) => combined.steps.extend(plan.steps),
                     None => combined = Some(plan),
@@ -1542,7 +1539,7 @@ pub async fn build_run(
                 Some(&cache),
                 &token,
             ) {
-                Ok(plan) => prepare_plan(plan, &root, &settings),
+                Ok(plan) => prepare_plan(plan, &root, &settings)?,
                 // No build tool: a Java project builds from its Project Structure.
                 Err(e) if e.kind == ide_core::error::ErrorKind::NotFound => {
                     let (ps, roots, jdk) = structure_inputs(&root, &settings, &detected);
@@ -1612,8 +1609,11 @@ pub async fn build_run(
                     match java {
                         Some(plan) => plan,
                         None if file.is_none() => {
-                            let (_, excludes) = launch_project.excluded_dirs(&settings);
-                            let skip = |dir: &Path| crate::project::is_excluded_dir(&root, &excludes, dir);
+                            let excludes = crate::project::excluded_dir_matcher(&root, &settings);
+                            let skip = |dir: &Path| {
+                                dir.strip_prefix(&root)
+                                    .is_ok_and(|rel| !rel.as_os_str().is_empty() && excludes.is_match(rel))
+                            };
                             let plan = compile::go_modules_plan(&root, kind, &skip, &token)?.ok_or(e)?;
                             prepare_plan(plan, &root, &settings)?
                         }
@@ -2010,7 +2010,7 @@ mod build_tool_settings_tests {
             return;
         }
         let tmp = tempfile::tempdir().unwrap();
-        let base = ide_core::canonicalize(tmp.path()).unwrap();
+        let base = dunce::canonicalize(tmp.path()).unwrap();
         let root = base.join("project");
         for name in ["services/team/notes/api", "shared"] {
             let dir = root.join(name);
@@ -2108,7 +2108,8 @@ mod build_tool_settings_tests {
                 .unwrap(),
                 root,
                 &settings,
-            );
+            )
+            .unwrap();
             assert_eq!(plan.steps[0].program, program);
             assert_eq!(plan.steps[0].cwd, dir);
             if marker == "go.mod" {

@@ -135,7 +135,6 @@ pub(crate) fn parse(xml: &str, base: &Path) -> IdeResult<Accumulator> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ide_core::error::ErrorKind;
 
     fn report_with_conditions(conditions: &str) -> String {
         format!(
@@ -169,25 +168,9 @@ mod tests {
     fn rejects_invalid_branch_counts() {
         for conditions in ["3% (3/2)", "0% (0/65536)", "0% (0/4000000000)"] {
             let xml = report_with_conditions(conditions);
-            let mut acc = Accumulator::default();
-            let err = parse_into(&xml, Path::new("/p"), &mut acc).unwrap_err();
+            let err = parse(&xml, Path::new("/p")).err().unwrap();
             assert_eq!(err.message, crate::INCOMPLETE);
         }
-    }
-
-    #[test]
-    fn shares_budget_across_reports_without_partial_updates() {
-        let mut acc = Accumulator { limit: 5, ..Default::default() };
-        let xml = report_with_conditions("50% (1/2)");
-        let base = Path::new("/p");
-        parse_into(&xml, base, &mut acc).unwrap();
-        let err = parse_into(&xml, base, &mut acc).unwrap_err();
-        assert_eq!(err.kind, ErrorKind::InvalidInput);
-        assert_eq!(acc.spent, 5);
-        let suite = acc.finish("Cobertura");
-        assert!(suite.has_branches);
-        let line = &suite.files[0].lines[0];
-        assert_eq!((line.hits, line.branches_total, line.branches_covered), (5, 2, 1));
     }
 
     #[test]

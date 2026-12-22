@@ -1265,6 +1265,7 @@ mod tests {
             resolvable_configurations: None,
             build: build.map(Into::into),
             kotlin: None,
+            test_tasks: None,
         }
     }
 

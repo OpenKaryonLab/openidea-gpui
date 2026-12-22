@@ -760,7 +760,7 @@ fn parent_build(module: &Path) -> Option<PathBuf> {
         if file.is_dir() {
             file.push("pom.xml");
         }
-        let file = ide_core::canonicalize(&file).ok()?;
+        let file = dunce::canonicalize(&file).ok()?;
         // `spring-boot-starter-parent` from the repository isn't the pom that happens to be there.
         let found = read(&file)?;
         let own = found.replacen(&block(&found).unwrap_or_default(), "", 1);

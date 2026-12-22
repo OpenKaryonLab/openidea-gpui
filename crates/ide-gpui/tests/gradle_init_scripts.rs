@@ -1,20 +1,16 @@
-//! The init scripts of Gradle run, debug and test launches on a real Gradle, with and without
+//! The init scripts of Gradle run, debug, test and profile launches on a real Gradle, with and without
 //! Isolated Projects (#8261). Needs `JAVA_HOME` and Gradle (`OPENIDEA_TEST_GRADLE`, else
 //! `gradle` on the search path); skipped without them, like ide-build's Gradle tests.
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const RUN: &str = include_str!("../../../../src/features/run/gradleRun.gradle");
-const BOOT: &str = include_str!("../../../../src/features/run/gradleBoot.gradle");
-const TESTS: &str = include_str!("../../../../src/features/run/gradleTests.gradle");
-
 const MAIN: &str = r#"package a;
 public class Main {
     public static void main(String[] args) {
-        String token = "";
+        String own = "";
         for (String a : java.lang.management.ManagementFactory.getRuntimeMXBean().getInputArguments())
-            if (a.startsWith("-Dopenidea.")) token += " " + a;
-        System.out.println("APP " + String.join(",", args) + " enc=" + System.getProperty("file.encoding") + " vm=" + System.getProperty("openidea.vm") + token);
+            if (a.startsWith("-Dopenidea.") || a.startsWith("-agentlib:jdwp")) own += " " + a.replaceAll("=transport.*", "");
+        System.out.println("APP " + String.join(",", args) + " enc=" + System.getProperty("file.encoding") + " vm=" + System.getProperty("openidea.vm") + own);
     }
 }
 "#;
@@ -23,7 +19,7 @@ const TEST: &str = r#"package l;
 class LTest {
     @org.junit.jupiter.api.Test
     void ok() {
-        System.out.println("TEST vm=" + System.getProperty("openidea.vm") + " late=" + System.getProperty("openidea.late"));
+        System.out.println("TEST vm=" + System.getProperty("openidea.vm") + " late=" + System.getProperty("openidea.late") + " profile=" + System.getProperty("openidea.profile"));
     }
 }
 "#;
@@ -49,33 +45,20 @@ fn write(root: &Path, files: &[(&str, &str)]) {
 fn run(gradle: &Path, root: &Path, tasks: &[&str]) -> Result<String, String> {
     let scripts = root.parent().unwrap().join("scripts");
     let mut args = vec!["--console=plain".to_owned()];
-    for name in ["jvm", "encoding", "run", "boot", "tests"] {
+    for name in ["jvm", "encoding", "debug", "profile"] {
         args.extend(["--init-script".to_owned(), scripts.join(format!("{name}.init.gradle")).display().to_string()]);
     }
-    args.extend(
-        [
-            "-Dopenidea.run.project=:app",
-            "-Dopenidea.run.main=a.Main",
-            r#"-Dopenidea.run.args=["openidea"]"#,
-            "-Dopenidea.run.token=t1",
-        ]
-        .map(String::from),
-    );
+    args.push("--info".to_owned());
     args.extend(tasks.iter().map(|t| t.to_string()));
     let out = Command::new(gradle).args(&args).current_dir(root).output().unwrap();
     let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     if out.status.success() { Ok(text) } else { Err(text) }
 }
 
-/// The test-events script reported the test, with its output, from a test JVM given the VM options.
-fn assert_test_events(out: &str) {
-    for event in [
-        "##teamcity[testStarted name='ok()' className='l.LTest'",
-        "##teamcity[testStdOut name='ok()' className='l.LTest' reportName='ok()' out='TEST vm=1",
-        "##teamcity[testFinished name='ok()' className='l.LTest'",
-    ] {
-        assert!(out.contains(event), "no `{event}`:\n{out}");
-    }
+/// The test JVM got the VM options, the profiler's among them, and the debug agent.
+fn assert_test_jvm(out: &str, late: &str) {
+    assert!(out.contains(&format!("TEST vm=1 late={late} profile=1")), "{out}");
+    assert!(out.lines().filter(|l| l.contains("Listening for transport dt_socket")).count() >= 3, "{out}");
 }
 
 fn app_line<'a>(out: &'a str, arg: &str) -> &'a str {
@@ -101,14 +84,15 @@ fn run_debug_and_test_scripts_configure_each_project() {
     let temp = tempfile::tempdir().unwrap();
     let base = dunce::canonicalize(temp.path()).unwrap();
     let jvm = ide_run::gradle_jvm::init_script(&["-Dopenidea.vm=1".to_owned()]);
+    // The JVMs do not wait here: no debugger attaches.
+    let debug = ide_gpui::jvmagent::gradle_script().replace("suspend=y", "suspend=n");
     write(
         &base,
         &[
             ("scripts/jvm.init.gradle", &jvm),
             ("scripts/encoding.init.gradle", ide_core::output_encoding::GRADLE_FILE_ENCODING_SCRIPT),
-            ("scripts/run.init.gradle", RUN),
-            ("scripts/boot.init.gradle", BOOT),
-            ("scripts/tests.init.gradle", TESTS),
+            ("scripts/debug.init.gradle", &debug),
+            ("scripts/profile.init.gradle", &ide_gpui::profiler::gradle_script(&["-Dopenidea.profile=1".to_owned()])),
         ],
     );
 
@@ -141,11 +125,16 @@ fn run_debug_and_test_scripts_configure_each_project() {
             ("lib/src/test/java/l/LTest.java", TEST),
         ],
     );
-    let out = run(&gradle, &plain, &[":app:run", ":app:bootRun", ":app:openideaRun", ":lib:test"]).unwrap();
-    assert_eq!(app_line(&out, "run"), "APP run enc=ISO-8859-1 vm=1 -Dopenidea.vm=1");
-    assert_eq!(app_line(&out, "boot"), "APP boot enc=ISO-8859-1 vm=1 -Dopenidea.run.token=t1 -Dopenidea.vm=1");
-    assert_eq!(app_line(&out, "openidea"), "APP openidea enc=ISO-8859-1 vm=1 -Dopenidea.run.token=t1 -Dopenidea.vm=1");
-    assert_test_events(&out);
+    let out = run(&gradle, &plain, &[":app:run", ":app:bootRun", ":lib:test"]).unwrap();
+    assert_eq!(
+        app_line(&out, "run"),
+        "APP run enc=ISO-8859-1 vm=1 -Dopenidea.vm=1 -agentlib:jdwp -Dopenidea.profile=1"
+    );
+    assert_eq!(
+        app_line(&out, "boot"),
+        "APP boot enc=ISO-8859-1 vm=1 -Dopenidea.vm=1 -agentlib:jdwp -Dopenidea.profile=1"
+    );
+    assert_test_jvm(&out, "null");
 
     // With Isolated Projects, in the Kotlin DSL, on a configuration cache miss and then a hit.
     let isolated = base.join("isolated");
@@ -179,7 +168,7 @@ fn run_debug_and_test_scripts_configure_each_project() {
             ("lib/src/test/java/l/LTest.java", TEST),
         ],
     );
-    let tasks = [":app:run", ":app:bootRun", ":app:openideaRun", ":lib:test"];
+    let tasks = [":app:run", ":app:bootRun", ":lib:test"];
     if version(&gradle) < (8, 8) {
         // Before Gradle 8.8 the scripts keep reading every project, as the build above checked.
         return;
@@ -190,12 +179,12 @@ fn run_debug_and_test_scripts_configure_each_project() {
         // The build's own charset and VM option win over the scripts' values.
         let run = app_line(&out, "run");
         assert!(run.starts_with("APP run enc=ISO-8859-1 vm=build "), "{run}");
-        // The token comes after the build's own `afterEvaluate`, which replaced the JVM arguments.
-        assert_eq!(app_line(&out, "boot"), "APP boot enc=UTF-8 vm=null -Dopenidea.late=1 -Dopenidea.run.token=t1");
-        assert_eq!(app_line(&out, "openidea"), "APP openidea enc=UTF-8 vm=1 -Dopenidea.run.token=t1 -Dopenidea.vm=1");
-        // Test tasks always run, also on a cache hit.
-        assert_test_events(&out);
-        // The test task the build configures in its own `afterEvaluate` ran with that setting.
-        assert!(out.contains("out='TEST vm=1 late=1"), "{out}");
+        // The agents come after the build's own `afterEvaluate`, which replaced the JVM arguments.
+        assert_eq!(
+            app_line(&out, "boot"),
+            "APP boot enc=UTF-8 vm=null -Dopenidea.late=1 -agentlib:jdwp -Dopenidea.profile=1"
+        );
+        // Test tasks always run, also on a cache hit, with what the build's own `afterEvaluate` sets.
+        assert_test_jvm(&out, "1");
     }
 }

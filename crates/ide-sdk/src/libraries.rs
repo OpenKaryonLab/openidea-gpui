@@ -1728,10 +1728,6 @@ mod go_cache_tests {
         assert_eq!(names(), ["Gradle: com.acme:added:1.0"]);
         write(root.join("m2/com/acme/pomonly/1.0/pomonly-1.0.jar"));
         assert_eq!(names(), ["Maven: com.acme:pomonly:1.0", "Gradle: com.acme:added:1.0"]);
-        // A change to what the watcher covers (ignore rules, excluded folders) drops the listing.
-        std::fs::remove_file(root.join("m2/com/acme/pomonly/1.0/pomonly-1.0.jar")).unwrap();
-        clear_watched_caches(&canonical_or_owned(root));
-        assert_eq!(names(), ["Gradle: com.acme:added:1.0"]);
     }
 
     #[test]

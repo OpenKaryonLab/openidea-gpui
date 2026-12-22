@@ -736,6 +736,7 @@ pub(crate) fn frame_from(f: &Value) -> StackFrame {
             .and_then(Value::as_str)
             .filter(|r| !r.is_empty())
             .map(str::to_owned),
+        adapter_source: false,
     }
 }
 

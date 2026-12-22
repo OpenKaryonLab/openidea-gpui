@@ -583,7 +583,11 @@ async fn resolve_launch_without_jdtls(
                     &on_event,
                 ) {
                     Ok(Some(outputs)) => {
-                        let built = compile::LaunchBuild { class_dirs: outputs.class_paths, failure: outputs.failure };
+                        let built = compile::LaunchBuild {
+                            class_dirs: outputs.class_paths,
+                            failure: outputs.failure,
+                            written_classes: outputs.written_classes,
+                        };
                         return (model, Some(Ok(built)), true);
                     }
                     Ok(None) => {}

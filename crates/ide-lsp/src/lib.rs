@@ -14,8 +14,8 @@ mod closing_labels;
 mod compose;
 mod convert;
 mod doc_selectors;
-mod expand_macro;
 mod dockerfile;
+mod expand_macro;
 mod external_project;
 mod file_ops;
 mod file_watch;
@@ -2025,8 +2025,7 @@ impl LspManager {
                 tracing::debug!("{}: didClose: {e}", server.name);
                 continue;
             }
-            let language_id = self.languages.server_language_id(&d.language, &server.name);
-            if let Err(e) = run.peer.notify("textDocument/didOpen", d.did_open_params(&language_id)) {
+            if let Err(e) = run.peer.notify("textDocument/didOpen", d.did_open_params()) {
                 tracing::debug!("{}: didOpen: {e}", server.name);
             }
         }
@@ -2725,8 +2724,7 @@ impl LspManager {
             .await?;
         let mut out = Vec::with_capacity(positions.len());
         for locations in found {
-            let mut locs = convert::goto_response(&self.conv(t.enc()), lsp::GotoDefinitionResponse::Array(locations));
-            locs.iter_mut().for_each(|l| self.use_open_jdt_source(&snap, l));
+            let locs = convert::goto_response(&self.conv(t.enc()), lsp::GotoDefinitionResponse::Array(locations));
             self.note_virtual(&t.server, locs.iter().map(|l| l.uri.as_deref()));
             out.push(locs);
         }
@@ -6488,6 +6486,7 @@ mod stale_generation_state_tests {
             watchers: Default::default(),
             documents: Default::default(),
             opened_projects: Default::default(),
+            trace: Default::default(),
         };
         assert!(server.mark_ready(generation, run));
         generation
@@ -6505,7 +6504,6 @@ mod stale_generation_state_tests {
             visibility: None,
             implements: None,
             self_type: None,
-            flavor: None,
         }
     }
 

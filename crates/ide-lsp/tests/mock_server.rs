@@ -531,8 +531,8 @@ async fn java_files_open_before_the_import_are_reopened_when_it_finishes() {
         || s.notified("textDocument/didClose").iter().filter(|v| v["textDocument"]["uri"] == uri_of(&main)).count();
     let opened =
         || s.notified("textDocument/didOpen").iter().filter(|v| v["textDocument"]["uri"] == uri_of(&main)).count();
+    eventually(|| opened() == 1).await;
     assert_eq!(closed(), 0);
-    assert_eq!(opened(), 1);
     s.peer().notify("language/status", json!({"type": "ServiceReady", "message": "ServiceReady"})).unwrap();
     eventually(|| closed() == 1 && opened() == 2).await;
     // The reopen carries the buffer's current text and version.
@@ -7780,7 +7780,7 @@ async fn references_stream_only_the_retry_when_indexing_replaces_virtual_results
     peer.notify("$/progress", json!({ "token": "idx", "value": { "kind": "begin", "title": "Indexing" } })).unwrap();
     h.wait_status("mock", ServerStatus::Busy).await;
     // A virtual location is displayable but doesn't cover any workspace file, so the query retries.
-    let first = AtomicBool::new(true);
+    let first = std::sync::atomic::AtomicBool::new(true);
     *s.responder.lock() = Some(Arc::new(move |_, method, _| {
         if method != "textDocument/references" {
             return None;
@@ -11034,6 +11034,16 @@ async fn kotlin_lsp_roots_at_a_workspace_json() {
     assert_eq!(inits[0]["rootUri"], uri_of(&h.root));
     assert_eq!(h.mgr.servers().iter().map(|s| s.root.clone()).collect::<Vec<_>>(), std::slice::from_ref(&h.root));
     h.mgr.shutdown_all().await;
+
+    // Without a workspace.json, the nested pom.xml roots its own server, as before.
+    let h = harness_configured("kotlin", "kt", &servers, as_shipped);
+    open_nested_kotlin_file(&h);
+    h.wait_status("kotlin-lsp", ServerStatus::Ready).await;
+    let inits = h.launcher.state("kotlin-lsp").requested("initialize");
+    assert_eq!(inits.len(), 1, "{inits:?}");
+    assert_eq!(inits[0]["rootUri"], uri_of(&h.root.join("plugins/a")));
+    h.mgr.shutdown_all().await;
+}
 
 // ------------------------------------------------------------------ Razor
 

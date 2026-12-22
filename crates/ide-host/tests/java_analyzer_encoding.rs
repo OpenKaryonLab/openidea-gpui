@@ -1,6 +1,6 @@
 //! java-analyzer is started with the project encoding of File Encodings, and started again when
 //! that encoding changes.
-use crate::common;
+mod common;
 
 use ide_core::{IdeEvent, RequestId, event::ServerStatus};
 use ide_host::{Host, HostConfig, ops};

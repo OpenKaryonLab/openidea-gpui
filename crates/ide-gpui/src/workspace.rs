@@ -979,6 +979,17 @@ impl Workspace {
             cx.subscribe_in(&intel, window, |this, _, event: &IntelEvent, window, cx| match event {
                 IntelEvent::Open(path, _) if path.is_dir() => this.open_folder(path.clone(), window, cx),
                 IntelEvent::Open(path, pos) => this.open_file(path.clone(), *pos, window, cx),
+                IntelEvent::OpenReadOnly(path, pos) => {
+                    this.open_file(path.clone(), *pos, window, cx);
+                    this.with_synced_view(
+                        path.clone(),
+                        true,
+                        window,
+                        cx,
+                        |view, _, cx| view.update(cx, |v, cx| v.set_read_only(true, cx)),
+                        |_| {},
+                    );
+                }
                 IntelEvent::Show(tool) => this.show_tool(*tool, cx),
                 IntelEvent::QuickFixes(path, pos) => {
                     this.open_file(path.clone(), Some(*pos), window, cx);
@@ -4399,9 +4410,14 @@ impl Workspace {
     /// `changed` limits the check to the packages of the changed manifests and lockfiles.
     fn check_npm_install(&mut self, changed: Option<Vec<PathBuf>>, cx: &mut Context<Self>) {
         let Some(root) = self.project.as_ref().filter(|p| p.trusted).map(|p| p.root.clone()) else { return };
+        let project = self.backend.host.project(&self.backend.window).ok();
+        let manager = project.map(|p| p.settings.read_effective(|s| s.languages.node.package_manager.clone()));
         let task = cx.background_spawn({
             let root = root.clone();
-            async move { crate::npminstall::check(&root, changed.as_deref()) }
+            async move {
+                let found = crate::npminstall::check(&root, changed.as_deref());
+                crate::npminstall::with_manager(found, manager.as_deref().unwrap_or_default())
+            }
         });
         cx.spawn(async move |this, cx| {
             let found = task.await;

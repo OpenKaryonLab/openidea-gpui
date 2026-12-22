@@ -751,6 +751,7 @@ fn overrides_later(view: &mut DocView, cx: &mut Context<DocView>) {
                 let Ok(supers) = ide_host::ops::lsp::lsp_type_hierarchy(
                     &host,
                     &w,
+                    ide_core::RequestId::next(),
                     doc,
                     at,
                     ide_lsp::types::HierarchyDirection::Incoming,

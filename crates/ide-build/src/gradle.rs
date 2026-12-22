@@ -127,6 +127,10 @@ pub struct GradleProject {
     #[serde(default)]
     #[specta(optional)]
     pub kotlin: Option<KotlinProject>,
+    /// The project's `Test` tasks, or null before Gradle reports the project.
+    #[serde(default)]
+    #[specta(optional)]
+    pub test_tasks: Option<Vec<GradleTestTask>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, Type)]
@@ -181,10 +185,6 @@ pub struct NativeBinary {
     /// The Gradle task running it; null where the plugin makes none.
     pub task: Option<String>,
     pub entry_point: Option<String>,
-    /// The project's `Test` tasks, or null before Gradle reports the project.
-    #[serde(default)]
-    #[specta(optional)]
-    pub test_tasks: Option<Vec<GradleTestTask>>,
 }
 
 /// A `Test` task and the source folders of the source sets whose test classes it runs.

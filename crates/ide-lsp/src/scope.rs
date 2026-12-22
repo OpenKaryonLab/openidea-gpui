@@ -556,7 +556,7 @@ impl LspManager {
             let mut bytes = 0usize;
             for (path, canonical, text) in rest.by_ref() {
                 bytes = bytes.saturating_add(text.len());
-                batch.push(prepare_transient_open(self, t, path, canonical, text));
+                batch.push(prepare_transient_open(self, path, canonical, text));
                 if bytes >= TRANSIENT_OPEN_BATCH_BYTES {
                     break;
                 }
@@ -601,18 +601,11 @@ struct PreparedTransientOpen {
     message: Result<PreparedNotify, ide_jsonrpc::RpcError>,
 }
 
-fn prepare_transient_open(
-    mgr: &LspManager,
-    t: &Target,
-    path: PathBuf,
-    canonical: PathBuf,
-    text: String,
-) -> PreparedTransientOpen {
+fn prepare_transient_open(mgr: &LspManager, path: PathBuf, canonical: PathBuf, text: String) -> PreparedTransientOpen {
     let uri = crate::uri::path_to_uri(&path);
     let language = mgr.languages.detect(&path, text.lines().next());
-    let language_id = language.as_str();
     let params = json!({
-        "textDocument": { "uri": uri, "languageId": language_id, "version": 0, "text": text }
+        "textDocument": { "uri": uri, "languageId": language.as_str(), "version": 0, "text": text }
     });
     PreparedTransientOpen {
         path,
@@ -630,15 +623,9 @@ fn send_prepared_did_open(peer: &Peer, server: &str, message: Result<PreparedNot
     }
 }
 
-fn prepare_hold_open(
-    files: &TransientFiles<'_>,
-    path: &Path,
-    language: &LanguageId,
-    text: &str,
-) -> Result<PreparedNotify, ide_jsonrpc::RpcError> {
+fn prepare_hold_open(path: &Path, language: &LanguageId, text: &str) -> Result<PreparedNotify, ide_jsonrpc::RpcError> {
     let uri = crate::uri::path_to_uri(path);
-    let language_id = language.as_str();
-    let params = json!({ "textDocument": { "uri": uri, "languageId": language_id, "version": 0, "text": text } });
+    let params = json!({ "textDocument": { "uri": uri, "languageId": language.as_str(), "version": 0, "text": text } });
     Peer::prepare_notify("textDocument/didOpen", params)
 }
 
@@ -691,7 +678,7 @@ impl TransientFiles<'_> {
     /// server sees: not held by another request (which may have sent other text) nor opened
     /// by an editor. False when it was left alone.
     pub(crate) fn hold_alone(&mut self, path: &Path, language: &LanguageId, text: &str) -> bool {
-        let prepared = prepare_hold_open(self, path, language, text);
+        let prepared = prepare_hold_open(path, language, text);
         let docs = self.mgr.docs.lock();
         let opened = docs.values().any(|d| {
             d.path == path && d.servers.iter().any(|a| a.server.id == self.server.id && a.opened_gen.is_some())
@@ -713,7 +700,7 @@ impl TransientFiles<'_> {
         text: &str,
         diagnostics: bool,
     ) -> Option<tokio::sync::watch::Receiver<Vec<lsp::Diagnostic>>> {
-        let prepared = prepare_hold_open(self, path, language, text);
+        let prepared = prepare_hold_open(path, language, text);
         let _docs = self.mgr.docs.lock();
         self.hold_locked(path, language, prepared, diagnostics)
     }

@@ -1124,7 +1124,7 @@ done
         use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
-        let root_buf = ide_core::canonicalize(dir.path()).unwrap();
+        let root_buf = dunce::canonicalize(dir.path()).unwrap();
         let root = root_buf.as_path();
         fixture(root);
         // `app` consumes `lib` only through a `persistence` classified artifact, as a
@@ -1937,7 +1937,7 @@ esac
         use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
-        let root = ide_core::canonicalize(dir.path()).unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
         write(
             &root,
             "pom.xml",
@@ -1997,7 +1997,7 @@ esac
     #[test]
     fn maven_system_classpath_finds_static_jars_of_upstream_modules() {
         let dir = tempfile::tempdir().unwrap();
-        let root = ide_core::canonicalize(dir.path()).unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
         write(
             &root,
             "pom.xml",
@@ -2034,7 +2034,7 @@ esac
         use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
-        let root_buf = ide_core::canonicalize(dir.path()).unwrap();
+        let root_buf = dunce::canonicalize(dir.path()).unwrap();
         let root = root_buf.as_path();
         let module = |name: &str, dependencies: &str| {
             let pom = format!(

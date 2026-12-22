@@ -1365,7 +1365,10 @@ mod tests {
         let sink: SharedSink = Arc::new(move |e: IdeEvent| {
             let _ = events_tx.send(e);
         });
-        let output = Arc::new(Mutex::new(OutputState::new(String::new(), "test".into(), Box::new(|_| {}))));
+        let output = Arc::new(Mutex::new(OutputState {
+            scrollback: scrollback::Scrollback::new(String::new()),
+            on_output: Box::new(|_| {}),
+        }));
         let exited = Arc::new(AtomicBool::new(false));
         let sessions: Sessions = Arc::new(Mutex::new(HashMap::new()));
         let (feed, feed_receiver) = feed();

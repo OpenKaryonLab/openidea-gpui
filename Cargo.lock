@@ -5884,6 +5884,7 @@ dependencies = [
  "dunce",
  "encoding_rs",
  "ide-core",
+ "roxmltree 0.21.2",
  "serde",
  "serde_json",
  "simd_cesu8",
@@ -5908,6 +5909,7 @@ dependencies = [
 name = "ide-core"
 version = "0.1.56"
 dependencies = [
+ "anyhow",
  "base64 0.22.1",
  "dirs 6.0.0",
  "dunce",
@@ -6443,6 +6445,7 @@ dependencies = [
  "memchr",
  "parking_lot 0.12.5",
  "percent-encoding",
+ "roxmltree 0.21.2",
  "serde",
  "serde_json",
  "specta",

@@ -502,7 +502,6 @@ impl ProcessManager {
             return Err(IdeError::not_found(format!("working directory does not exist: {}", cwd.display())));
         }
         crate::detect::cmake::prepare(config, &cwd)?;
-        let mut inv = invocation(config, &cwd);
         let extras = &config.extras;
         if extras.emulate_terminal && extras.stdin_file.is_some() {
             return Err(IdeError::invalid("input cannot be redirected from a file when emulating a terminal"));
@@ -1095,7 +1094,7 @@ impl DetachedProcessKills {
     /// process tree (a device's port forward, a container) is undone though the run itself gets no chance to.
     pub fn stop_and_kill(self) {
         std::thread::scope(|scope| {
-            for (entry, _) in &self.0 {
+            for entry in &self.0 {
                 if let Some(stop) = entry.stop.as_ref().filter(|_| !entry.exited.load(Ordering::Acquire)) {
                     scope.spawn(move || run_stop_command(stop, entry));
                 }
@@ -1234,7 +1233,8 @@ pub(crate) fn env_file_vars(root: &Path, config: &RunConfig) -> IdeResult<BTreeM
     }
     let base: BTreeMap<String, String> =
         if extras.include_system_env { crate::system_env_in(root) } else { BTreeMap::new() };
-    crate::envfile::load_for_launch(&paths, &base).map_err(|e| IdeError::not_found(format!("cannot load environment file: {e}")))
+    crate::envfile::load_for_launch(&paths, &base)
+        .map_err(|e| IdeError::not_found(format!("cannot load environment file: {e}")))
 }
 
 fn launch_env(root: &Path, config: &RunConfig) -> IdeResult<LaunchEnv> {

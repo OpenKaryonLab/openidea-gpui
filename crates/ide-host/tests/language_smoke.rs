@@ -175,10 +175,14 @@ fn find_word(line: &str, word: &str) -> Option<usize> {
 
 impl Smoke {
     async fn start(language: &'static str, checks: &Checks) -> Self {
+        Self::open(language, checks.fixture, checks.files, checks.warm_up)
+    }
+
+    fn open(language: &'static str, fixture: &str, files: &[(&'static str, &'static str)], warm_up: Duration) -> Self {
         let tmp = tempfile::tempdir().unwrap();
-        let root = dunce::canonicalize(tmp.path()).unwrap().join(checks.fixture);
-        copy_dir(&fixture_dir(checks.fixture), &root);
-        for (path, text) in checks.files {
+        let root = dunce::canonicalize(tmp.path()).unwrap().join(fixture);
+        copy_dir(&fixture_dir(fixture), &root);
+        for (path, text) in files {
             let path = root.join(path);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, text).unwrap();
@@ -197,7 +201,7 @@ impl Smoke {
         }));
         host.trust.decide(&root, true, false).unwrap();
         host.open_project(WINDOW, &root).unwrap();
-        Smoke { language, host, root, events, warm_up: checks.warm_up, _tmp: tmp }
+        Smoke { language, host, root, events, warm_up, _tmp: tmp }
     }
 
     fn fail(&self, check: &str, message: impl std::fmt::Display) -> ! {
@@ -1606,8 +1610,7 @@ async fn ruby() {
 #[ignore = "language smoke: needs jdtls, JDK 21 and Maven"]
 async fn java_overlapping_windows() {
     const CHILD: &str = "child";
-    let smoke =
-        Smoke::open("java", "java-multimodule", &[], Duration::from_secs(300)).await.named("java_overlapping_windows");
+    let smoke = Smoke::open("java", "java-multimodule", &[], Duration::from_secs(300));
     let core = smoke.root.join("core");
     let file = core.join("src/main/java/com/example/core/Greeter.java");
     let class = core.join("target/classes/com/example/core/Greeter.class");

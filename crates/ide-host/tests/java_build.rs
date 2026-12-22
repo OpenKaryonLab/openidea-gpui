@@ -224,7 +224,7 @@ async fn maven_launch_runs_process_classes_and_reuses_an_unchanged_build() {
     let temp = tempfile::tempdir().unwrap();
     let base = dunce::canonicalize(temp.path()).unwrap();
     let root = base.join("project");
-    write(&root, "pom.xml", include_str!("../../../ide-build/tests/fixtures/jbuild-maven/pom.xml"));
+    write(&root, "pom.xml", include_str!("../../ide-build/tests/fixtures/jbuild-maven/pom.xml"));
     write(
         &root,
         "lib/pom.xml",
@@ -240,7 +240,7 @@ async fn maven_launch_runs_process_classes_and_reuses_an_unchanged_build() {
   </plugin></plugins></build>
 </project>"#,
     );
-    write(&root, "app/pom.xml", include_str!("../../../ide-build/tests/fixtures/jbuild-maven/app/pom.xml"));
+    write(&root, "app/pom.xml", include_str!("../../ide-build/tests/fixtures/jbuild-maven/app/pom.xml"));
     write(
         &root,
         "lib/src/main/java/l/L.java",

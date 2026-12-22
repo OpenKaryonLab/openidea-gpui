@@ -370,6 +370,8 @@ pub struct Caches {
     pub gradle_home: Option<PathBuf>,
     /// The `PATH` the project's tools see; the host's when unset.
     pub path: Option<std::ffi::OsString>,
+    /// Where the project's last Gradle dependency reports are kept.
+    pub build_cache: Option<PathBuf>,
 }
 
 impl Caches {
@@ -383,6 +385,7 @@ impl Caches {
                 .or_else(|| dirs::home_dir().map(|h| h.join("go/pkg/mod"))),
             gradle_home: env_dir("GRADLE_USER_HOME", ".gradle"),
             path: None,
+            build_cache: None,
         }
     }
 }
@@ -424,7 +427,8 @@ pub fn libraries(
         libs.extend(caches.go_mod_cache.iter().flat_map(|c| go_module_dirs(c, &sum)));
     }
     if let Some(build) = build {
-        let deps = ide_build::dependency_coordinates(root, build);
+        let deps =
+            ide_build::dependency_coordinates(root, build, caches.build_cache.as_deref().unwrap_or(Path::new("")));
         let maven = ide_build::maven::local_repository_for(&[]);
         libs.extend(dependency_jars(
             &deps,

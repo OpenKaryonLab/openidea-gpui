@@ -2109,11 +2109,6 @@ pub(crate) fn load_from_poms(
             levels.push(props.get("java.version").cloned());
         }
         let jv = levels.into_iter().flatten().find_map(|v| java_version(&i(&v)));
-        let jv = ["maven.compiler.release", "java.version", "maven.compiler.source", "maven.compiler.target"]
-            .iter()
-            .find_map(|k| props.get(*k).map(|v| i(v)))
-            .or_else(|| ctx.compiler_release.as_deref().map(i))
-            .and_then(|v| java_version(&v));
         let source_encoding = props
             .get("project.build.sourceEncoding")
             .map(|v| i(v).trim().to_owned())
@@ -4169,6 +4164,7 @@ mod tests {
         assert_eq!(build_files(&alias, &load_with_repo(&alias, None)).len(), 2);
     }
 
+    #[test]
     fn source_encoding_comes_from_the_pom_properties_and_is_inherited() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();

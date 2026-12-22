@@ -102,7 +102,7 @@ async fn query(
         Mode::Type if python::is_python(path) => python::query(host, w, doc, path, at, direction).await,
         Mode::Type => {
             let root = lsp::lsp_prepare_type_hierarchy(host, w, doc, at).await?;
-            Ok((root, lsp::lsp_type_hierarchy(host, w, doc, at, direction).await?))
+            Ok((root, lsp::lsp_type_hierarchy(host, w, ide_core::RequestId::next(), doc, at, direction).await?))
         }
     }
 }
@@ -218,7 +218,8 @@ mod python {
         let classes = nav::nav_inheritance(host, w).await?;
         let class = classes.iter().find(|c| &*c.path == path && c.line == at.line && c.name == decl.name);
         let Some(class) = class else { return Ok((None, Vec::new())) };
-        let mut items = lsp::lsp_type_hierarchy(host, w, doc, at, direction).await.unwrap_or_default();
+        let mut items =
+            lsp::lsp_type_hierarchy(host, w, ide_core::RequestId::next(), doc, at, direction).await.unwrap_or_default();
         let served: HashSet<_> = items.iter().map(key).collect();
         items.extend(related(&classes, class, direction).into_iter().filter(|i| !served.contains(&key(i))));
         Ok((Some(item(class)), items))

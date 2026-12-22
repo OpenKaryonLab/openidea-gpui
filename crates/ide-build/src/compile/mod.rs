@@ -2772,7 +2772,6 @@ mod tests {
         assert_eq!(whole.steps[0].cwd, root);
         assert_eq!(whole.steps[0].args, ["build", "./..."]);
     }
-    }
 
     /// The `dotnet` CLI only builds SDK-style projects: a legacy (non-SDK-style) project targets
     /// the full .NET Framework, and the SDK's MSBuild dies in `GenerateResource` (MSB4216), so
@@ -2790,10 +2789,9 @@ mod tests {
         std::fs::write(&project, legacy).unwrap();
         std::fs::write(dir.path().join("LegacyRoot.csproj"), legacy).unwrap();
         for plan in [
-            super::dotnet_file_plan(&project, "build", true, &[]).map(|_| ()),
-            super::dotnet_file_plan(&project, "publish", false, &[]).map(|_| ()),
-            super::dotnet_steps(project.parent().unwrap(), BuildKind::Build, Some(&project)).map(|_| ()),
-            super::dotnet_steps(dir.path(), BuildKind::Build, None).map(|_| ()),
+            dotnet_steps(project.parent().unwrap(), BuildKind::Build, Some(&project)).map(|_| ()),
+            dotnet_steps(project.parent().unwrap(), BuildKind::Artifacts, Some(&project)).map(|_| ()),
+            dotnet_steps(dir.path(), BuildKind::Build, None).map(|_| ()),
         ] {
             let err = plan.unwrap_err().to_string();
             assert!(err.contains("MSBuild"), "{err}");
@@ -2810,10 +2808,8 @@ mod tests {
         ] {
             let path = dir.path().join(name);
             std::fs::write(&path, xml).unwrap();
-            assert!(super::dotnet_file_plan(&path, "build", true, &[]).is_err(), "{name}");
+            assert!(dotnet_steps(dir.path(), BuildKind::Build, Some(&path)).is_err(), "{name}");
         }
-        // NuGet-only commands stay on the dotnet CLI, where they work for legacy projects.
-        assert!(super::dotnet_file_plan(&project, "restore", true, &[]).is_ok());
         // SDK-style, plain and hybrid projects keep building with dotnet.
         for (name, xml) in [
             ("Modern.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />"),
@@ -2825,10 +2821,10 @@ mod tests {
         ] {
             let path = dir.path().join(name);
             std::fs::write(&path, xml).unwrap();
-            assert!(super::dotnet_file_plan(&path, "build", true, &[]).is_ok(), "{name}");
-            assert!(super::dotnet_steps(dir.path(), BuildKind::Build, Some(&path)).is_ok(), "{name}");
+            assert!(dotnet_steps(dir.path(), BuildKind::Build, Some(&path)).is_ok(), "{name}");
         }
         let sln = dir.path().join("Apps.sln");
         std::fs::write(&sln, "").unwrap();
-        assert!(super::dotnet_steps(dir.path(), BuildKind::Build, None).is_ok(), "a solution still builds");
+        assert!(dotnet_steps(dir.path(), BuildKind::Build, None).is_ok(), "a solution still builds");
+    }
 }

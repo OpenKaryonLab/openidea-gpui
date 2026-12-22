@@ -2,10 +2,10 @@
 //! language server installed as Settings does. The server is rooted at the project's own folder
 //! and loads only the projects below it; the referenced one is opened for it (`project/open`).
 //! It downloads the server, so it runs only on request:
-//! `cargo test -p ide-host --test integration roslyn_project_references -- --ignored`; skipped
+//! `cargo test -p ide-host --test roslyn_project_references -- --ignored`; skipped
 //! without a .NET SDK.
 
-use crate::common;
+mod common;
 
 use ide_core::{Pos, RequestId};
 use ide_host::{Host, HostConfig, ops};

@@ -284,38 +284,6 @@ pub async fn sdk_php_composer_install(
     .await
 }
 
-fn build_libraries(
-    root: &std::path::Path,
-    cache: &std::path::Path,
-    config: &std::path::Path,
-    settings: ide_core::settings::Settings,
-    cancel: &ide_core::CancellationToken,
-) -> Vec<ide_sdk::libraries::LibraryGroup> {
-    let mut groups = Vec::new();
-    // Dependency Analyzer stores reports in each member's cache. Each member may
-    // also use its own Gradle home and Maven repository.
-    for scope in super::build::workspace::scopes_at(root, cache, config, settings).unwrap_or_default() {
-        if cancel.is_cancelled() {
-            break;
-        }
-        let model = super::build::load(&scope.root, &scope.cache, &scope.settings);
-        let deps: Vec<_> = ide_build::dependency_coordinates(&scope.root, &model, &scope.cache)
-            .into_iter()
-            .map(|c| ide_sdk::libraries::BuildDependency {
-                gradle: c.gradle,
-                group: c.group_id,
-                artifact: c.artifact_id,
-                version: c.version,
-            })
-            .collect();
-        if cancel.is_cancelled() {
-            break;
-        }
-        groups.extend(ide_sdk::libraries::dependency_groups(&scope.root, &scope.settings, &deps));
-    }
-    ide_sdk::libraries::merge_groups(groups)
-}
-
 /// SDK / library source folders shown under "External Libraries" in the Project view,
 /// with the Maven / Gradle dependency jars of the build model.
 #[command(trust = trusted)]
@@ -328,7 +296,6 @@ pub async fn sdk_project_libraries(
     host.require_trust(window)?;
     let project = host.project(window)?;
     let (root, cache, settings) = (project.root.clone(), project.build_cache_dir(), project.settings.effective());
-    let config = host.config_dir.clone();
     let cancel = host.begin_project_request(window, request);
     let container = container_python::library_group(host, &root, &settings);
     let libraries = {
@@ -350,15 +317,16 @@ pub async fn sdk_project_libraries(
                 return Vec::new();
             }
             let model = crate::ops::build::load(&root, &cache, &settings);
-            let deps: Vec<ide_sdk::libraries::BuildDependency> = ide_build::dependency_coordinates(&root, &model, &cache)
-                .into_iter()
-                .map(|c| ide_sdk::libraries::BuildDependency {
-                    gradle: c.gradle,
-                    group: c.group_id,
-                    artifact: c.artifact_id,
-                    version: c.version,
-                })
-                .collect();
+            let deps: Vec<ide_sdk::libraries::BuildDependency> =
+                ide_build::dependency_coordinates(&root, &model, &cache)
+                    .into_iter()
+                    .map(|c| ide_sdk::libraries::BuildDependency {
+                        gradle: c.gradle,
+                        group: c.group_id,
+                        artifact: c.artifact_id,
+                        version: c.version,
+                    })
+                    .collect();
             if cancel.is_cancelled() {
                 return Vec::new();
             }
@@ -559,41 +527,6 @@ mod tests {
     use super::*;
     use crate::HostConfig;
     use std::path::Path;
-
-    #[test]
-    fn external_libraries_use_workspace_members_gradle_reports() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = dunce::canonicalize(tmp.path()).unwrap();
-        let member = root.join("member");
-        let cache = root.join("cache");
-        let config = root.join("config");
-        std::fs::create_dir_all(&member).unwrap();
-        std::fs::write(member.join("build.gradle"), "").unwrap();
-        ide_workspace::workspace::Workspace::save(&root, "Workspace", vec![member.clone()], true).unwrap();
-        let home = root.join("gradle-home");
-        ide_workspace::SettingsStore::load(&config, Some(&member))
-            .set(ide_workspace::SettingsScope::Project, "languages.java.gradle.userHome", serde_json::json!(home))
-            .unwrap();
-        let dir = home.join("caches/modules-2/files-2.1/g/example/1/abc");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("example-1.jar"), "").unwrap();
-        let build = ide_build::gradle::load(&member).unwrap();
-        let report = ide_build::GradleReport {
-            project: ":".into(),
-            configuration: "runtimeClasspath".into(),
-            dependencies: vec![ide_build::GradleDependency {
-                group: "g".into(),
-                name: "example".into(),
-                selected: Some("1".into()),
-                ..Default::default()
-            }],
-        };
-        let member_cache = cache.join(crate::project::project_key(&member));
-        std::fs::create_dir_all(&member_cache).unwrap();
-        ide_build::save_gradle_report(&member, &member_cache, &build, &report).unwrap();
-        let groups = build_libraries(&root, &cache, &config, Default::default(), &ide_core::CancellationToken::new());
-        assert!(groups.iter().any(|g| g.name == "Gradle: g:example:1"), "{groups:?}");
-    }
 
     fn fake_venv(root: &Path, name: &str) -> PathBuf {
         let venv = root.join(name);

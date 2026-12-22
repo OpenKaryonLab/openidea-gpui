@@ -4,10 +4,10 @@
 //! and answers a `file:` location there; the editor opens such a file outside the project
 //! read-only (`openCodeLocation`), and requests inside it go to the same server. It downloads the
 //! server and Newtonsoft.Json, so it runs only on request:
-//! `cargo test -p ide-host --test integration roslyn_metadata_as_source -- --ignored`; skipped
+//! `cargo test -p ide-host --test roslyn_metadata_as_source -- --ignored`; skipped
 //! without a .NET SDK.
 
-use crate::common;
+mod common;
 
 use ide_core::{DocId, Location, Pos, RequestId};
 use ide_host::{Host, HostConfig, ops};

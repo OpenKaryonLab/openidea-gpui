@@ -270,8 +270,9 @@ fn child_dirs(parent: &Path) -> impl Iterator<Item = PathBuf> {
         .map(|entry| entry.path())
 }
 
-fn module_report_dirs(modules: &[PathBuf]) -> Vec<PathBuf> {
-    let mut dirs: Vec<_> = modules.iter().flat_map(|module| report_dirs(module)).collect();
+fn module_report_dirs(modules: &[PathBuf], nested: bool) -> Vec<PathBuf> {
+    let dirs_of = if nested { report_dirs } else { own_report_dirs };
+    let mut dirs: Vec<_> = modules.iter().flat_map(|module| dirs_of(module)).collect();
     dirs.sort();
     dirs.dedup();
     dirs
@@ -326,6 +327,8 @@ pub fn read_reports(dirs: &[PathBuf], since: SystemTime) -> Vec<TestCaseReport> 
 #[derive(Debug)]
 pub struct ReportSnapshot {
     module_dirs: Vec<PathBuf>,
+    /// The build's modules are not known: projects nested below the cwd are looked for on disk.
+    nested: bool,
     since: SystemTime,
     existing: BTreeMap<PathBuf, (SystemTime, Option<blake3::Hash>)>,
 }
@@ -345,7 +348,8 @@ impl ReportSnapshot {
         module_dirs.dedup();
         // Keep the filesystem tolerance, but distinguish changes to recent files from leftovers.
         let since = started.checked_sub(Duration::from_secs(2)).unwrap_or(SystemTime::UNIX_EPOCH);
-        let existing = recent_reports(&module_report_dirs(&module_dirs), since)
+        let nested = modules.is_empty();
+        let existing = recent_reports(&module_report_dirs(&module_dirs, nested), since)
             .into_iter()
             .map(|(path, modified)| {
                 let digest = (|| {
@@ -356,12 +360,12 @@ impl ReportSnapshot {
                 (path, (modified, digest))
             })
             .collect();
-        Self { module_dirs, since, existing }
+        Self { module_dirs, nested, since, existing }
     }
 
     pub(crate) fn read(&self) -> Vec<TestCaseReport> {
         // Rediscover directories since the run can create a Gradle task's first report directory.
-        read_matching_reports(&module_report_dirs(&self.module_dirs), self.since, |path, modified, xml| {
+        read_matching_reports(&module_report_dirs(&self.module_dirs, self.nested), self.since, |path, modified, xml| {
             match self.existing.get(path) {
                 Some((before, digest)) if *before == modified => {
                     digest.is_some_and(|digest| digest != blake3::hash(xml.as_bytes()))
