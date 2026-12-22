@@ -2786,7 +2786,7 @@ mod tests {
             )
         };
         weak.set(Arc::downgrade(&watcher)).unwrap();
-        watcher.report(&[], &[root.join("changed.rs")], &[]);
+        std::fs::write(root.join("changed.rs"), "x").unwrap();
 
         holding_rx.recv_timeout(Duration::from_secs(10)).expect("callback holds the upgraded Watcher");
         drop(watcher);
