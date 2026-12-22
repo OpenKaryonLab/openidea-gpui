@@ -199,6 +199,10 @@ pub(crate) const WARNING_NOTIFICATION: &str = "_openidea/warning";
 const MAX_EMBED: u64 = 256 * 1024;
 /// How long a probe waits for the agent to answer `initialize`.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a scheduled turn waits for the agent to apply a setting. A Send Later or `/loop`
+/// message stays claimed until its settings are in place, and Send Now refuses while it is.
+const SCHEDULED_CONFIG_TIMEOUT: Duration =
+    if cfg!(test) { Duration::from_millis(500) } else { Duration::from_secs(30) };
 /// How long deleting a task waits for its agent to exit before removing the worktree.
 const EXIT_WAIT: Duration = Duration::from_secs(5);
 /// Change lists can each open several Git pipes; leave room for interactive VCS operations.
@@ -4827,7 +4831,8 @@ impl Task {
                 }
                 let (method, mut params) = config::set_request(&target_opt, &val);
                 params["sessionId"] = json!(live.session);
-                let reply: Value = live.peer.request(method, params, None).await.map_err(|e| {
+                let reply = tokio::time::timeout(SCHEDULED_CONFIG_TIMEOUT, live.peer.request(method, params, None));
+                let reply: Value = reply.await.unwrap_or(Err(ide_jsonrpc::RpcError::Timeout)).map_err(|e| {
                     IdeError::internal(format!(
                         "Agent rejected required approval setting ({opt_id}={val}): {}",
                         self.describe(e)
