@@ -2,6 +2,8 @@
 //! status items, runs and configurations, terminals, content tabs and diffs, tasks, other commands, and the events
 //! it hears.
 
+#![allow(clippy::single_range_in_vec_init)]
+
 mod common;
 
 use common::{Rig, rig_with};

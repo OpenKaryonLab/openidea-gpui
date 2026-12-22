@@ -43,14 +43,13 @@ pub enum Item {
     File { path: PathBuf, rel: String },
 }
 
-/// Changed files dragged out of the list, for an agent's composer or from Staged or Unstaged to the other.
+/// Changed files dragged out of the list, for an agent's composer or the other half of the staging area.
 #[derive(Clone)]
 pub(crate) struct ChangesDrag {
     pub paths: Vec<PathBuf>,
+    /// The half the row is in and the dragged files of that half.
+    staged: Option<(Staging, Vec<PathBuf>)>,
     label: String,
-    from: Staging,
-    /// Those of `paths` that lie in `from`.
-    moved: Vec<PathBuf>,
 }
 
 impl Render for ChangesDrag {
@@ -1468,11 +1467,17 @@ impl CommitPanel {
             .when(!selected, |d| d.hover(|d| d.bg(p.hover)))
             .when_some(whole, |d, rel| d.tooltip(theme::tooltip_raw(rel)))
             .when(staging != Staging::All, |d| {
-                d.can_drop(move |any, _, _| any.downcast_ref::<ChangesDrag>().is_some_and(|d| d.from != staging))
-                    .drag_over::<ChangesDrag>(move |d, _, _, _| d.bg(p.hover))
-                    .on_drop(cx.listener(|this, drag: &ChangesDrag, _, cx| {
-                        this.change_stage(drag.moved.clone(), drag.from, cx)
-                    }))
+                d.can_drop(move |any, _, _| {
+                    any.downcast_ref::<ChangesDrag>()
+                        .and_then(|d| d.staged.as_ref())
+                        .is_some_and(|(from, _)| *from != staging)
+                })
+                .drag_over::<ChangesDrag>(move |d, _, _, _| d.bg(p.hover))
+                .on_drop(cx.listener(|this, drag: &ChangesDrag, _, cx| {
+                    if let Some((from, files)) = drag.staged.clone() {
+                        this.change_stage(files, from, cx)
+                    }
+                }))
             })
             .child(icon)
             .child(action)
@@ -1504,23 +1509,25 @@ impl CommitPanel {
 
     /// What a drag of `row` carries: every selected file when the row is one of them.
     fn dragged(&self, row: &TreeRow, selected: bool) -> ChangesDrag {
-        let mut paths = Vec::new();
-        let mut moved = Vec::new();
-        for r in self.rows.iter().filter(|r| if selected { self.selected.contains(&r.key) } else { r.key == row.key }) {
-            for file in &r.files {
-                if !paths.contains(file) {
-                    paths.push(file.clone());
-                }
-                if r.staging == row.staging && !moved.contains(file) {
-                    moved.push(file.clone());
+        let files = |half: Option<Staging>| {
+            let mut out: Vec<PathBuf> = Vec::new();
+            for r in &self.rows {
+                let dragged = if selected { self.selected.contains(&r.key) } else { r.key == row.key };
+                if dragged && half.is_none_or(|h| r.staging == h) {
+                    out.extend(r.files.iter().cloned());
                 }
             }
-        }
+            let mut seen = HashSet::new();
+            out.retain(|f| seen.insert(f.clone()));
+            out
+        };
+        let paths = files(None);
+        let staged = (row.staging != Staging::All).then(|| (row.staging, files(Some(row.staging))));
         let label = match paths.as_slice() {
             [one] => one.file_name().unwrap_or_default().to_string_lossy().into_owned(),
             many => file_count(many.len()),
         };
-        ChangesDrag { paths, label, from: row.staging, moved }
+        ChangesDrag { paths, staged, label }
     }
 
     fn view_menu_view(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {

@@ -2718,7 +2718,11 @@ fn parallel_compilation_matches_sequential_outputs_byte_for_byte() {
 
 #[test]
 fn maven_build_without_declared_encoding_falls_back_to_project_encoding() {
-    let stripped_pom = ROOT_POM.replace("<project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>", "");
+    // Empty rather than left out: Maven 3.10 and later default the property to UTF-8.
+    let stripped_pom = ROOT_POM.replace(
+        "<project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>",
+        "<project.build.sourceEncoding></project.build.sourceEncoding>",
+    );
     assert_ne!(ROOT_POM, stripped_pom);
     let Some(f) = Fixture::new(&[("pom.xml", &stripped_pom)]) else {
         return;

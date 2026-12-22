@@ -1650,11 +1650,15 @@ impl Git {
         let mut query = self.filter.query(skip);
         query.limit = limit;
         query.branch = query.branch.map(|name| branch_ref(&self.branches, name));
-        query.branches = query.branches.into_iter().map(|name| branch_ref(&self.branches, name)).collect();
         let picked = self.filter.authors();
         if !picked.is_empty() {
-            let known = self.identities();
-            query.authors.extend(picked.iter().flat_map(|a| people::others(a, known.iter().map(String::as_str))));
+            let identities = self.identities();
+            // Each picked person stands for all their identities.
+            for other in picked.iter().flat_map(|p| people::others(p, identities.iter().map(String::as_str))) {
+                if !picked.contains(&other) && !query.authors.contains(&other) {
+                    query.authors.push(other);
+                }
+            }
         }
         let task = self.backend.call(cx, move |host, w| async move { vcs::vcs_log(&host, &w, None, query).await });
         cx.spawn(async move |this, cx| {
