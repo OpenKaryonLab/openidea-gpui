@@ -395,8 +395,8 @@ pub enum PluginEvent {
     /// The call that asked gave up (cancelled, or its plugin stopped): close the prompt.
     #[serde(rename_all = "camelCase")]
     PromptClosed { prompt_id: String },
-    /// A command of this window's prompting plugin was run from another window and refused
-    /// while the plugin waits for the answer here: bring this window to the front.
+    /// Bring the invoking window to the front (either because another window's command hit a
+    /// waiting prompt here, or because an OAuth browser loopback callback arrived for this window).
     #[serde(rename_all = "camelCase")]
     PromptWaiting { plugin_id: String },
     /// Bring the tool window of the plugin's view `view` to the front.
@@ -643,4 +643,9 @@ pub enum WindowRequest {
     /// Open Run/Debug Configurations dialog, optionally selecting `config_id` (API 1.21).
     #[serde(rename_all = "camelCase")]
     OpenEditConfigurations { config_id: Option<String> },
+    /// Trigger native Maven reload in the invoking window (API 1.23).
+    MavenReload,
+    /// Run, debug, or save a Maven goal configuration in the invoking window (API 1.23).
+    #[serde(rename_all = "camelCase")]
+    MavenRun { pom: String, goals: Vec<String>, debug: bool, name: Option<String>, save_configuration: bool },
 }

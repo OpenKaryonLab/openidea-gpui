@@ -1,6 +1,7 @@
 //! [`HostApi`] for one plugin's code: what its imports reach in the IDE.
 //! Capabilities were checked by the runtime before any of this runs.
 
+use super::http_secrets::{ResponseSecrets, percent_encode_form_value};
 use super::{CommitAnswer, CommitRequest, CommitSelection, PluginContextKey, PluginEvent, PluginEventSink};
 use ide_core::ipc_path::to_ipc;
 use ide_core::real_path::strip_real_prefix;
@@ -170,6 +171,10 @@ pub trait PluginWorkspace: Send + Sync {
     fn build_graph(&self, _root: &Path) -> Result<super::BuildGraph, HostError> {
         Ok(super::BuildGraph::default())
     }
+    /// Maven models and their resolved local repositories for `root` (API 1.23).
+    fn maven_models(&self, _root: &Path) -> Result<Vec<(PathBuf, ide_build::MavenModel, Option<PathBuf>)>, HostError> {
+        Ok(Vec::new())
+    }
     /// Installed interpreters / JDKs / toolchains relevant to `root` (API 1.21).
     fn sdks(&self, _root: &Path, kind: Option<&str>) -> Result<Vec<ide_plugin::SdkInfo>, HostError> {
         super::build_graph::parse_sdk_kind_list(kind)?;
@@ -234,8 +239,10 @@ pub trait PluginWorkspace: Send + Sync {
         serde_json::Map::new()
     }
 }
+/// Largest body after filling a plugin request template.
+const MAX_REQUEST_BODY: usize = 8 << 20;
 /// Largest response body a plugin receives.
-const MAX_RESPONSE: usize = 16 << 20;
+pub(super) const MAX_RESPONSE: usize = 16 << 20;
 /// Largest stdout / stderr kept from a process by default.
 const MAX_OUTPUT: usize = 16 << 20;
 /// Hard ceiling for configurable process output capture.
@@ -319,13 +326,16 @@ impl std::fmt::Display for RedirectDenied {
 }
 impl std::error::Error for RedirectDenied {}
 
-fn network_error(error: reqwest::Error) -> HostError {
+fn network_error(error: reqwest::Error, sensitive: bool) -> HostError {
     let mut source: Option<&(dyn std::error::Error + 'static)> = Some(&error);
     while let Some(e) = source {
         if let Some(denied) = e.downcast_ref::<RedirectDenied>() {
             return HostError::Denied(denied.0.clone());
         }
         source = e.source();
+    }
+    if sensitive {
+        return HostError::Failed("HTTP request using secrets failed".into());
     }
     HostError::Failed(ide_http::client::describe(&error))
 }
@@ -346,20 +356,58 @@ fn redirect_capability(from: &reqwest::Url, to: &reqwest::Url) -> Result<Capabil
     }
 }
 
+const SECRET_PLACEHOLDER_PREFIX: &str = "{{secret:";
+
 /// Replaces `{{secret:<name>}}` in `value` with the plugin's secrets.
 fn fill_secrets(value: &str, lookup: impl Fn(&str) -> Option<String>) -> Result<String, HostError> {
-    let mut out = String::with_capacity(value.len());
+    fill_secrets_with(value, None, lookup, |secret| secret.to_owned())
+}
+
+fn fill_secrets_with(
+    value: &str,
+    max_len: Option<usize>,
+    mut lookup: impl FnMut(&str) -> Option<String>,
+    transform: impl Fn(&str) -> String,
+) -> Result<String, HostError> {
+    let mut out = String::with_capacity(value.len().min(max_len.unwrap_or(usize::MAX)));
+    let mut cache: HashMap<String, String> = HashMap::new();
+    let push_bounded = |buf: &mut String, piece: &str| -> Result<(), HostError> {
+        if let Some(limit) = max_len
+            && buf.len().saturating_add(piece.len()) > limit
+        {
+            return Err(HostError::Invalid(format!(
+                "request body larger than {} MiB after secret expansion",
+                limit >> 20
+            )));
+        }
+        buf.push_str(piece);
+        Ok(())
+    };
     let mut rest = value;
-    while let Some(i) = rest.find("{{secret:") {
-        out.push_str(&rest[..i]);
-        let after = &rest[i + "{{secret:".len()..];
+    while let Some(i) = rest.find(SECRET_PLACEHOLDER_PREFIX) {
+        push_bounded(&mut out, &rest[..i])?;
+        let after = &rest[i + SECRET_PLACEHOLDER_PREFIX.len()..];
         let end = after.find("}}").ok_or_else(|| HostError::Invalid("unterminated {{secret:…}}".into()))?;
         let name = &after[..end];
-        let secret = lookup(name).ok_or_else(|| HostError::NotFound(format!("secret {name:?} is not set")))?;
-        out.push_str(&secret);
+        let encoded = if let Some(cached) = cache.get(name) {
+            cached.as_str()
+        } else {
+            let secret = lookup(name).ok_or_else(|| HostError::NotFound(format!("secret {name:?} is not set")))?;
+            if let Some(limit) = max_len
+                && out.len().saturating_add(secret.len()) > limit
+            {
+                return Err(HostError::Invalid(format!(
+                    "request body larger than {} MiB after secret expansion",
+                    limit >> 20
+                )));
+            }
+            let transformed = transform(&secret);
+            cache.entry(name.to_owned()).or_insert(transformed).as_str()
+        };
+        push_bounded(&mut out, encoded)?;
         rest = &after[end + 2..];
     }
-    out.push_str(rest);
+    push_bounded(&mut out, rest)?;
     Ok(out)
 }
 
@@ -1717,32 +1765,104 @@ impl PluginApi {
 
     /// `request` with its secrets filled in and a redirect policy that checks
     /// every hop against its grants; the caller sets the timeout.
-    fn http_request(&self, request: HttpRequest) -> Result<reqwest::RequestBuilder, HostError> {
+    fn http_request(
+        &self,
+        request: HttpRequest,
+    ) -> Result<(reqwest::RequestBuilder, Option<Arc<ResponseSecrets>>), HostError> {
+        let wanted = ide_plugin::net_capability(&request.url).map_err(HostError::Invalid)?;
+        if !request.grants.iter().any(|grant| grant.covers(&wanted)) {
+            return Err(HostError::Denied(wanted.to_string()));
+        }
         let secrets = self.shared.secrets.read().clone();
-        let id = self.id().to_owned();
+        let id = self.id();
+        let mut reflected = Vec::new();
         let mut headers = reqwest::header::HeaderMap::new();
+        let mut secret_header_on_redirect = false;
         for (name, value) in &request.headers {
-            let value = fill_secrets(value, |n| secrets.get(&id, n))?;
             let name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
                 .map_err(|e| HostError::Invalid(format!("header {name:?}: {e}")))?;
+            let value = fill_secrets_with(
+                value,
+                None,
+                |key| {
+                    let secret = secrets.get(id, key)?;
+                    reflected.push((format!("{{{{secret:{key}}}}}"), secret.clone()));
+                    // Reqwest strips these specific headers when the origin changes.
+                    secret_header_on_redirect |= !matches!(
+                        name.as_str(),
+                        "authorization" | "cookie" | "cookie2" | "proxy-authorization" | "www-authenticate"
+                    );
+                    Some(secret)
+                },
+                str::to_owned,
+            )?;
             let mut value = reqwest::header::HeaderValue::from_str(&value)
                 .map_err(|e| HostError::Invalid(format!("header {name}: {e}")))?;
             value.set_sensitive(true);
             headers.append(name, value);
         }
+        let is_form = headers.get_all(reqwest::header::CONTENT_TYPE).iter().filter_map(|v| v.to_str().ok()).any(|v| {
+            v.split(';').next().is_some_and(|m| m.trim().eq_ignore_ascii_case("application/x-www-form-urlencoded"))
+        });
+        let mut body_with_secrets = false;
+        let expand_body = self.require_api("net.request body secrets", 23).is_ok();
+        let body = match request.body {
+            Some(body) if expand_body => {
+                match std::str::from_utf8(&body).ok().filter(|text| text.contains(SECRET_PLACEHOLDER_PREFIX)) {
+                    Some(text) => {
+                        let filled = fill_secrets_with(
+                            text,
+                            Some(MAX_REQUEST_BODY),
+                            |key| {
+                                let secret = secrets.get(id, key)?;
+                                reflected.push((format!("{{{{secret:{key}}}}}"), secret.clone()));
+                                Some(secret)
+                            },
+                            if is_form { percent_encode_form_value } else { str::to_owned },
+                        )?;
+                        headers.remove(reqwest::header::CONTENT_LENGTH);
+                        body_with_secrets = true;
+                        Some(filled.into_bytes())
+                    }
+                    None => Some(body),
+                }
+            }
+            body => body,
+        };
+        let echoes = ResponseSecrets::new(reflected)?.map(Arc::new);
+        let redirect_echoes = echoes.clone();
         let method = reqwest::Method::from_bytes(request.method.to_ascii_uppercase().as_bytes())
             .map_err(|_| HostError::Invalid(format!("method {:?}", request.method)))?;
-        let grants = request.grants.clone();
+        let post = method == reqwest::Method::POST;
+        let grants = request.grants;
+        // This client serves one request. Earlier redirect hops can discard its body.
+        let body_carries_secrets = AtomicBool::new(body_with_secrets);
         let policy = reqwest::redirect::Policy::custom(move |attempt| {
             if attempt.previous().len() >= 10 {
                 return attempt.error("too many redirects");
             }
-            let wanted = attempt.previous().last().map_or_else(
-                || ide_plugin::net_capability(attempt.url().as_str()),
-                |from| redirect_capability(from, attempt.url()),
-            );
+            let to = attempt.url();
+            let from = attempt.previous().last();
+            let preserves_body = match attempt.status() {
+                reqwest::StatusCode::MOVED_PERMANENTLY | reqwest::StatusCode::FOUND => !post,
+                reqwest::StatusCode::SEE_OTHER => false,
+                _ => true,
+            };
+            if redirect_echoes.as_ref().is_some_and(|echoes| echoes.contains(to.as_str().as_bytes()))
+                || (from.is_some_and(|url| url.origin() != to.origin())
+                    && (secret_header_on_redirect || body_carries_secrets.load(Ordering::Relaxed) && preserves_body))
+            {
+                return attempt.error(RedirectDenied("redirect carrying secret values".into()));
+            }
+            let wanted =
+                from.map_or_else(|| ide_plugin::net_capability(to.as_str()), |url| redirect_capability(url, to));
             match wanted {
-                Ok(wanted) if grants.iter().any(|g| g.covers(&wanted)) => attempt.follow(),
+                Ok(wanted) if grants.iter().any(|g| g.covers(&wanted)) => {
+                    if !preserves_body {
+                        body_carries_secrets.store(false, Ordering::Relaxed);
+                    }
+                    attempt.follow()
+                }
                 Ok(wanted) => attempt.error(RedirectDenied(wanted.to_string())),
                 Err(error) => attempt.error(error),
             }
@@ -1750,10 +1870,11 @@ impl PluginApi {
         let client = ide_http::client::build_with_redirect(&ide_core::proxy_settings::proxy(), policy)
             .map_err(|e| HostError::Failed(e.message))?;
         let builder = client.request(method, &request.url).headers(headers);
-        Ok(match request.body {
+        let builder = match body {
             Some(body) => builder.body(body),
             None => builder,
-        })
+        };
+        Ok((builder, echoes))
     }
 
     fn require_process_trust(&self, root: Option<&Path>) -> Result<(), HostError> {
@@ -3643,6 +3764,69 @@ impl HostApi for PluginApi {
         workspace.artifacts(root)
     }
 
+    fn build_maven_projects(&self, root: &Path) -> Result<Vec<ide_plugin::MavenProjectInfo>, HostError> {
+        self.require_api("`build.maven-projects`", 23)?;
+        let workspace = self.shared.workspace().ok_or_else(|| HostError::NotFound("no project is open".into()))?;
+        if !workspace.trusted(root) {
+            return Err(HostError::Denied("project is not trusted".into()));
+        }
+        let models: Vec<_> = workspace.maven_models(root)?.into_iter().map(|(_, m, _)| m).collect();
+        Ok(super::build_graph::maven_projects(&models))
+    }
+
+    fn build_maven_dependencies(
+        &self,
+        root: &Path,
+        pom: &str,
+    ) -> Result<Vec<ide_plugin::MavenDependencyNode>, HostError> {
+        self.require_api("`build.maven-dependencies`", 23)?;
+        let workspace = self.shared.workspace().ok_or_else(|| HostError::NotFound("no project is open".into()))?;
+        if !workspace.trusted(root) {
+            return Err(HostError::Denied("project is not trusted".into()));
+        }
+        let models = workspace.maven_models(root)?;
+        super::build_graph::maven_dependencies(&models, pom)
+    }
+
+    fn build_reload_maven(&self, client: &str, cancel: &CancellationToken, timeout: Duration) -> Result<(), HostError> {
+        self.require_api("`build.reload-maven`", 23)?;
+        let root =
+            self.shared.project_of(client).ok_or_else(|| HostError::Invalid("no project in this window".into()))?;
+        if !self.shared.workspace().is_some_and(|w| w.trusted(&root)) {
+            return Err(HostError::Denied("project is not trusted".into()));
+        }
+        let _ = self.window_request(client, super::WindowRequest::MavenReload, cancel, timeout)?;
+        Ok(())
+    }
+
+    fn build_run_maven(
+        &self,
+        client: &str,
+        request: ide_plugin::MavenRunRequest,
+        cancel: &CancellationToken,
+        timeout: Duration,
+    ) -> Result<(), HostError> {
+        self.require_api("`build.run-maven`", 23)?;
+        let root =
+            self.shared.project_of(client).ok_or_else(|| HostError::Invalid("no project in this window".into()))?;
+        if !self.shared.workspace().is_some_and(|w| w.trusted(&root)) {
+            return Err(HostError::Denied("project is not trusted".into()));
+        }
+        let _ = self.window_request(
+            client,
+            super::WindowRequest::MavenRun {
+                pom: request.pom,
+                goals: request.goals,
+                debug: request.debug,
+                name: request.name,
+                save_configuration: request.save_configuration,
+            },
+            cancel,
+            timeout,
+        )?;
+        Ok(())
+    }
+
     fn find_files(
         &self,
         root: &Path,
@@ -3735,20 +3919,31 @@ impl HostApi for PluginApi {
 
     fn fetch(&self, request: HttpRequest, cancel: &CancellationToken) -> Result<HttpResponse, HostError> {
         let timeout = request.timeout;
-        let builder = self.http_request(request)?.timeout(timeout);
+        let (builder, echoes) = self.http_request(request)?;
+        let builder = builder.timeout(timeout);
         let cancel = cancel.clone();
         net_runtime().block_on(async move {
             let send = async {
-                let response = builder.send().await.map_err(network_error)?;
+                let response = builder.send().await.map_err(|error| network_error(error, echoes.is_some()))?;
                 let status = response.status().as_u16();
-                let headers = response_headers(&response);
+                let mut headers = response_headers(&response);
                 let mut body = Vec::new();
                 let mut response = response;
-                while let Some(chunk) = response.chunk().await.map_err(|e| HostError::Failed(e.to_string()))? {
+                while let Some(chunk) =
+                    response.chunk().await.map_err(|error| network_error(error, echoes.is_some()))?
+                {
                     if body.len() + chunk.len() > MAX_RESPONSE {
                         return Err(HostError::Failed(format!("response larger than {} MiB", MAX_RESPONSE >> 20)));
                     }
                     body.extend_from_slice(&chunk);
+                }
+                if let Some(echoes) = echoes {
+                    echoes.redact_headers(&mut headers)?;
+                    if echoes.contains(&body) {
+                        let mut redacted = Vec::new();
+                        echoes.redact_prefix(&body, 0, &mut redacted)?;
+                        body = redacted;
+                    }
                 }
                 Ok(HttpResponse { status, headers, body })
             };
@@ -3763,19 +3958,23 @@ impl HostApi for PluginApi {
         self.shared.http_streams.check(self.id())?;
         // Only the wait for the headers is bounded: the body may keep coming.
         let timeout = request.timeout;
-        let builder = self.http_request(request)?;
+        let (builder, echoes) = self.http_request(request)?;
+        let sensitive = echoes.is_some();
         let cancel = cancel.clone();
         let response = net_runtime().block_on(async move {
             tokio::select! {
                 r = tokio::time::timeout(timeout, builder.send()) => r
                     .map_err(|_| HostError::Failed("timed out waiting for the response headers".into()))?
-                    .map_err(network_error),
+                    .map_err(|error| network_error(error, sensitive)),
                 () = cancel.cancelled() => Err(HostError::Cancelled),
             }
         })?;
         let status = response.status().as_u16();
-        let headers = response_headers(&response);
-        let id = self.shared.http_streams.insert(self.id(), response)?;
+        let mut headers = response_headers(&response);
+        if let Some(echoes) = &echoes {
+            echoes.redact_headers(&mut headers)?;
+        }
+        let id = self.shared.http_streams.insert(self.id(), response, echoes)?;
         Ok(HttpStreamHead { id, status, headers })
     }
 
@@ -3941,20 +4140,32 @@ impl HostApi for PluginApi {
         self.shared.secrets.read().set(self.id(), name, value).map_err(HostError::Failed)
     }
     fn begin_loopback(&self, client: &str, path: &str) -> Result<(u64, String), HostError> {
-        let closed = self.shared.closed_clients.lock();
-        let blocked = self.shared.prompts_blocked.lock();
-        if closed.contains(client) || blocked.contains(self.id()) {
-            return Err(HostError::Cancelled);
+        self.begin_loopback_port(client, path, 0)
+    }
+    fn begin_loopback_port(&self, client: &str, path: &str, port: u16) -> Result<(u64, String), HostError> {
+        {
+            let closed = self.shared.closed_clients.lock();
+            let blocked = self.shared.prompts_blocked.lock();
+            if closed.contains(client) || blocked.contains(self.id()) {
+                return Err(HostError::Cancelled);
+            }
         }
-        self.shared.loopbacks.read().begin(self.id(), client, path)
+        let service = self.shared.loopbacks.read().clone();
+        service.begin_on(self.id(), client, path, port)
     }
     fn wait_loopback(
         &self,
+        client: &str,
         id: u64,
         timeout: Duration,
         cancel: &CancellationToken,
     ) -> Result<Option<String>, HostError> {
-        self.shared.loopbacks.read().clone().wait(self.id(), id, timeout, cancel)
+        let result = self.shared.loopbacks.read().clone().wait(self.id(), id, timeout, cancel)?;
+        if result.is_some() {
+            // Bring the invoking OpenIDEA window back to the front once the browser finishes redirecting.
+            self.shared.sink.emit(Some(client), PluginEvent::PromptWaiting { plugin_id: self.id().to_owned() });
+        }
+        Ok(result)
     }
     fn close_loopback(&self, id: u64) {
         self.shared.loopbacks.read().close(self.id(), id);
