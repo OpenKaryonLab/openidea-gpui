@@ -59,6 +59,11 @@ pub struct Askpass {
     restore: Option<FocusHandle>,
 }
 
+/// `Enter passphrase for key '…':` as ssh and the app's own SSH connections ask.
+fn is_key_passphrase(prompt: &str) -> bool {
+    prompt.trim_start().to_ascii_lowercase().starts_with("enter passphrase for")
+}
+
 impl Askpass {
     pub fn new(backend: Backend, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = Self::field(false, window, cx);
@@ -196,7 +201,11 @@ impl Render for Askpass {
                     d.child(
                         div().debug_selector(|| "askpass-remember".to_owned()).child(
                             Checkbox::new("askpass-remember")
-                                .label(crate::locale::text("Remember for this host"))
+                                .label(crate::locale::text(if is_key_passphrase(&p.prompt) {
+                                    "Save passphrase"
+                                } else {
+                                    "Remember for this host"
+                                }))
                                 .checked(self.remember)
                                 .on_click(cx.listener(|this, on: &bool, _, cx| this.set_remember(*on, cx))),
                         ),

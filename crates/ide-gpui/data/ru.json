@@ -1179,6 +1179,7 @@
   "Reload Changed Classes": "Перезагрузить изменённые классы",
   "Reload the Gradle project to find its native executables.": "Перезагрузите проект Gradle, чтобы найти его нативные исполняемые файлы.",
   "Remember for this host": "Запомнить для этого хоста",
+  "Save passphrase": "Сохранить парольную фразу",
   "Remote": "Удалённый репозиторий",
   "Remote '{name}' already exists": "Удалённый репозиторий «{name}» уже существует",
   "Remote Development": "Удалённая разработка",

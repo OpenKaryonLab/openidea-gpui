@@ -187,8 +187,7 @@ impl Core {
 fn start_askpass(tx: UnboundedSender<Tagged>) -> Option<ide_ssh::askpass::AskpassServer> {
     let exe = std::env::current_exe().ok()?;
     let on_prompt = Arc::new(move |p: ide_ssh::askpass::AskpassPrompt| {
-        let remember = ide_ssh::askpass::remembers(&p.prompt);
-        let event = IdeEvent::Askpass { id: p.id, prompt: p.prompt, kind: p.kind, remember };
+        let event = IdeEvent::Askpass { id: p.id, prompt: p.prompt, kind: p.kind, remember: p.remember };
         tx.unbounded_send((EVERY_WINDOW.into(), BackendEvent::Ide(event))).ok();
     });
     match ide_ssh::askpass::AskpassServer::start(exe, on_prompt) {
@@ -386,6 +385,10 @@ impl Backend {
         // Saved git HTTPS credentials: askpass answers them without asking.
         ide_ssh::git_creds::init(dirs.data.join("git-credentials.json"));
         let askpass = start_askpass(tx.clone());
+        if let Some(server) = &askpass {
+            // An encrypted SSH key's passphrase is asked for in the same dialog as `ssh`'s.
+            host.ssh.set_auth_prompt(server.prompter());
+        }
         let core = Arc::new(Core {
             host,
             plugins,
