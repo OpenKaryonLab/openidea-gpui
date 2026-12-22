@@ -155,6 +155,7 @@ fn several_rows_are_selected_and_deleted_together(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn arrow_keys_and_speed_search_move_the_selection(cx: &mut TestAppContext) {
     let mut rig = rig(cx);
+    run_command(&mut rig, ide_gpui::tree::cmd::PREVIEW_TAB);
     rig.click("tree-row-1");
     rig.until("the preview", |r| r.ws.read_with(&r.cx, |w, cx| w.editors().read(cx).active().is_some()));
     rig.focus_tree();
