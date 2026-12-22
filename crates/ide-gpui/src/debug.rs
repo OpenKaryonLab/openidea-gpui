@@ -41,6 +41,7 @@ mod coroutines;
 mod edit;
 mod gotarget;
 mod jvm;
+mod marks;
 mod memory;
 mod snapshot;
 mod streams;
@@ -93,6 +94,7 @@ actions!(
         EvaluateDialog,
         MoveWatchUp,
         MoveWatchDown,
+        MarkObject,
         ReloadChangedClasses
     ]
 );
@@ -290,6 +292,8 @@ struct Session {
     threads_stop: u64,
     current_stop: std::sync::Arc<std::sync::atomic::AtomicU64>,
     edit_pending: bool,
+    /// Labels of JVM objects, by object id.
+    marks: BTreeMap<String, String>,
 }
 
 impl Session {
@@ -321,6 +325,7 @@ impl Session {
             threads_stop: 0,
             current_stop: Default::default(),
             edit_pending: false,
+            marks: BTreeMap::new(),
         }
     }
 
@@ -495,6 +500,7 @@ const ADD_WATCH: usize = 25;
 const WATCH_UP: usize = 26;
 const WATCH_DOWN: usize = 27;
 const REMOVE_WATCH: usize = 28;
+const MARK_OBJECT: usize = 29;
 const TARGET: usize = 100;
 
 /// How many of the first scopes hold the frame's own variables, opened at a stop and shown at the line ends: the
@@ -812,14 +818,16 @@ impl Debugger {
     /// The variables tree as `(depth, name, value)` rows.
     pub fn variable_rows(&self) -> Vec<(usize, String, String)> {
         self.current().map_or_else(Vec::new, |s| {
-            flatten(&s.scopes).into_iter().map(|(_, d, n)| (d, n.name.clone(), n.value.clone())).collect()
+            flatten(&s.scopes).into_iter().map(|(_, d, n)| (d, n.name.clone(), s.labelled(n))).collect()
         })
     }
 
     pub fn watch_rows(&self) -> Vec<(String, String)> {
-        let nodes = self.current().map_or(&[][..], |s| s.watches.as_slice());
-        let value = |e: &String| nodes.iter().find(|n| &n.name == e).map(|n| n.value.clone()).unwrap_or_default();
-        self.saved.watches.iter().map(|e| (e.clone(), value(e))).collect()
+        let value = |e: &String| {
+            let s = self.current()?;
+            s.watches.iter().find(|n| &n.name == e).map(|n| s.labelled(n))
+        };
+        self.saved.watches.iter().map(|e| (e.clone(), value(e).unwrap_or_default())).collect()
     }
 
     pub fn console(&self) -> Vec<Line> {
@@ -1331,7 +1339,10 @@ impl Debugger {
         self.eval.as_ref().map_or_else(Vec::new, |n| {
             flatten(std::slice::from_ref(n))
                 .into_iter()
-                .map(|(p, d, n)| (p, d, n.name.clone(), n.value.clone(), n.reference > 0, n.open))
+                .map(|(p, d, n)| {
+                    let value = self.current().map_or_else(|| n.value.clone(), |s| s.labelled(n));
+                    (p, d, n.name.clone(), value, n.reference > 0, n.open)
+                })
                 .collect()
         })
     }
@@ -1483,7 +1494,7 @@ impl Debugger {
             .iter()
             .filter_map(|scope| scope.children.as_ref())
             .flatten()
-            .map(|n| (n.name.clone(), n.value.clone()))
+            .filter_map(|n| Some((n.name.clone(), self.current()?.labelled(n))))
             .collect();
         let Ok(tabs) = workspace.read_with(cx, |w, cx| w.editors().read(cx).tabs().to_vec()) else { return };
         for view in tabs {
@@ -1561,7 +1572,11 @@ impl Debugger {
         let task = self.backend.call_trusted(cx, move |host, _| async move {
             ops::debug::debug_evaluate_in(&host, id, frame, expr.clone(), context).await
         });
-        Some(cx.spawn(async move |_, _| task.await.ok().map(|v| v.value)))
+        Some(cx.spawn(async move |this, cx| {
+            let node = Node::from(task.await.ok()?);
+            let labelled = this.read_with(cx, |d, _| d.current().map(|s| s.labelled(&node)));
+            Some(labelled.ok().flatten().unwrap_or(node.value))
+        }))
     }
 
     // --- control ----------------------------------------------------------------------------
@@ -2155,6 +2170,11 @@ impl Debugger {
                     && let Some(text) = self.type_source_of(&path)
                 {
                     self.jump_to_type_source(text, cx);
+                }
+            }
+            MARK_OBJECT => {
+                if let Some((_, menu)) = &menu {
+                    self.mark_object(menu, cx);
                 }
             }
             ADD_WATCH => self.add_watch(expression.unwrap_or_default(), cx),
@@ -4056,6 +4076,7 @@ impl Render for DebugPanel {
                     })
                     .collect();
             }
+            rows.extend(d.mark_rows(&which).into_iter().flatten());
             if matches!(which, DbgMenu::More | DbgMenu::Frame(_)) && caps.stream_trace {
                 rows.push(Row::item(TRACE_CHAIN, "Trace Current Stream Chain…").when(d.can_trace()));
             }
@@ -4380,7 +4401,7 @@ impl Render for DebugPanel {
         let selected_var = self.debugger.read(cx).selected_var().map(<[usize]>::to_vec);
         let var_rows = variables.into_iter().enumerate().map(|(i, row)| {
             let debugger = self.debugger.clone();
-            let VarRow { path, depth, name, value, type_name, expandable, open } = row;
+            let VarRow { path, depth, name, value, mark, type_name, expandable, open } = row;
             let selected = selected_var.as_ref() == Some(&path);
             div()
                 .id(("dbg-var", i))
@@ -4400,6 +4421,15 @@ impl Render for DebugPanel {
                     "\u{25b8}"
                 }))
                 .child(div().child(name))
+                .children(mark.map(|mark| {
+                    div()
+                        .debug_selector(move || format!("dbg-var-mark-{i}"))
+                        .flex_none()
+                        .max_w(relative(0.4))
+                        .truncate()
+                        .text_color(p.accent)
+                        .child(format!("[{mark}]"))
+                }))
                 .child(div().flex_1().min_w_0().truncate().text_color(theme.muted_foreground).child(value))
                 .children(type_name.map(|t| {
                     div()
@@ -4695,6 +4725,7 @@ impl Render for DebugPanel {
             .on_action(cx.listener(|this, _: &MoveWatchUp, _, cx| {
                 this.debugger.update(cx, |d, cx| d.move_selected_watch(-1, cx))
             }))
+            .on_action(cx.listener(|this, _: &MarkObject, _, cx| this.debugger.update(cx, |d, cx| d.mark_selected(cx))))
             .on_action(cx.listener(|this, _: &MoveWatchDown, _, cx| {
                 this.debugger.update(cx, |d, cx| d.move_selected_watch(1, cx))
             }))
@@ -4716,6 +4747,8 @@ pub struct VarRow {
     pub depth: usize,
     pub name: String,
     pub value: String,
+    /// The label Mark Object gave the object shown.
+    pub mark: Option<String>,
     /// The type column: the adapter's type without paths and default arguments.
     pub type_name: Option<String>,
     pub expandable: bool,
@@ -4733,6 +4766,7 @@ impl Debugger {
                     depth,
                     name: n.name.clone(),
                     value: n.value.clone(),
+                    mark: s.mark(&n.value, n.type_name.as_deref()).map(str::to_owned),
                     type_name: n.type_name.as_deref().map(crate::dbgdata::short_type),
                     expandable: n.reference > 0,
                     open: n.open,
