@@ -19,6 +19,8 @@ pub enum Needs {
     Python,
     Go,
     Cpp,
+    /// A folder of a Unity project.
+    Unity,
     /// A folder of a Node.js or TypeScript project: a `package.json` or `tsconfig.json` in it or above it.
     Node,
 }
@@ -234,6 +236,23 @@ pub const TEMPLATES: &[Template] = &[
             Kind { label: "Zsh script", body: "#!/usr/bin/env zsh\n\n$END$\n", extension: Some("zsh") },
         ],
     },
+    Template {
+        name: "Unity Assembly Definition",
+        extension: "asmdef",
+        style: Style::AsIs,
+        needs: Needs::Unity,
+        kinds: &[k(
+            "Assembly Definition",
+            "{\n  \"name\": \"$NAME$\",\n  \"rootNamespace\": \"\",\n  \"references\": [$END$],\n  \"includePlatforms\": [],\n  \"excludePlatforms\": [],\n  \"allowUnsafeCode\": false,\n  \"overrideReferences\": false,\n  \"precompiledReferences\": [],\n  \"autoReferenced\": true,\n  \"defineConstraints\": [],\n  \"versionDefines\": [],\n  \"noEngineReferences\": false\n}\n",
+        )],
+    },
+    Template {
+        name: "Unity Assembly Reference",
+        extension: "asmref",
+        style: Style::AsIs,
+        needs: Needs::Unity,
+        kinds: &[k("Assembly Reference", "{\n  \"reference\": \"$NAME$\"$END$\n}\n")],
+    },
 ];
 
 /// The kind whose file has a fixed name: it is written at once, without asking for a name.
@@ -277,6 +296,7 @@ pub fn offered(dir: &Path, project: &Path, jvm: bool, python: bool) -> Vec<usize
         Needs::Python => python || marks(&["pyproject.toml", "setup.py", "requirements.txt"]),
         Needs::Go => marks(&["go.mod"]),
         Needs::Cpp => marks(&CPP_PROJECT_FILES),
+        Needs::Unity => dir.ancestors().take_while(|d| d.starts_with(project)).any(ide_workspace::unity::is_project),
         Needs::Node => marks(&["package.json", "tsconfig.json"]),
     };
     (0..TEMPLATES.len()).filter(|i| have(TEMPLATES[*i].needs)).collect()
