@@ -4,7 +4,7 @@ use super::requests::DatabaseTarget;
 use super::ui::RunCommand;
 use crate::editor::DocView;
 use crate::prompt::Level;
-use crate::workspace::Workspace;
+use crate::workspace::{ToolId, Workspace};
 use crate::{lsp, plugins::ui};
 use gpui_kit::component::RopeExt as _;
 use gpui_kit::*;
@@ -199,13 +199,31 @@ impl Workspace {
             PluginEvent::OpenSettings { .. } => {
                 self.open_plugins(window, cx);
             }
+            PluginEvent::ViewChanged { plugin_id, view } => {
+                for panel in self.plugin_panels.values() {
+                    panel.update(cx, |p, cx| p.changed(plugin_id, view, cx));
+                }
+            }
+            PluginEvent::RevealView { plugin_id, view } => self.reveal_plugin_view(plugin_id, view, window, cx),
+            PluginEvent::ViewBadgeChanged { plugin_id, view, badge } => {
+                let key = (plugin_id.clone(), view.clone());
+                match badge {
+                    Some(badge) => self.view_badges.insert(key, badge.clone()),
+                    None => self.view_badges.remove(&key),
+                };
+                // The tabs of a group show the badges of its views.
+                for panel in self.plugin_panels.values() {
+                    panel.update(cx, |_, cx| cx.notify());
+                }
+                cx.notify();
+            }
             PluginEvent::ProjectViewRefresh { plugin_id, view_id, directory } => {
                 let pane = (plugin_id.clone(), view_id.clone());
                 self.tree().clone().update(cx, |t, cx| t.refresh_pane(&pane, directory.as_ref().map(|d| &*d.0), cx));
             }
             PluginEvent::ProjectViewSelect { plugin_id, view_id, path, focus } => {
                 let pane = (view_id != crate::tree::panes::PROJECT).then(|| (plugin_id.clone(), view_id.clone()));
-                self.show_tool(crate::workspace::ToolId::Project, cx);
+                self.show_tool(ToolId::Project, cx);
                 let tree = self.tree().clone();
                 tree.update(cx, |t, cx| {
                     t.choose_pane(pane, cx);

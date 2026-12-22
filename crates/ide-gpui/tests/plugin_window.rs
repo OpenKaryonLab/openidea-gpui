@@ -587,3 +587,134 @@ fn a_pane_of_a_plugin_groups_the_project_view(cx: &mut TestAppContext) {
     rig.cx.update(|_, cx| tree.update(cx, |t, cx| t.choose_pane(None, cx)));
     wait(&mut rig, &["sub", "mod_c.go", "mod_a.go", "mod_b.go", "other.go"]);
 }
+
+fn view_panel(rig: &Rig, key: &str) -> gpui_kit::Entity<ide_gpui::plugins::view::PluginViewPanel> {
+    let ws = rig.ws.clone();
+    ws.read_with(&rig.cx, |w, _| w.plugin_panel(key).cloned()).expect("the plugin's tool window")
+}
+
+#[gpui_kit::test]
+fn a_view_of_a_plugin_is_a_tool_window(cx: &mut TestAppContext) {
+    let mut rig = installed(cx, &[("a.txt", b"one"), ("b.rs", b"fn b() {}")]);
+    let ws = rig.ws.clone();
+    let stripe = |rig: &mut Rig, key: &str| {
+        let selector: &'static str = Box::leak(format!("stripe-plugin.test.window-ui.{key}").into_boxed_str());
+        rig.cx.debug_bounds(selector).is_some()
+    };
+    assert!(stripe(&mut rig, "outline") && stripe(&mut rig, "group:data"));
+    assert!(!stripe(&mut rig, "rust-only"), "its `when` does not hold");
+
+    click(&mut rig, "stripe-plugin.test.window-ui.outline");
+    let outline = view_panel(&rig, "plugin.test.window-ui.outline");
+    let panel = outline.clone();
+    rig.until("the tree", |cx| panel.read_with(cx, |p, _| p.labels() == ["Group", "Other"]));
+    // The arrow asks the plugin, which gives the children.
+    click(&mut rig, "plugin-view-fold-group:1");
+    rig.until("the children", |cx| panel.read_with(cx, |p, _| p.labels() == ["Group", "  Leaf", "Other"]));
+    click(&mut rig, "plugin-view-row-leaf:1");
+    expect(&mut rig, r#"outline Select("leaf:1")"#);
+    // The keyboard: Left goes to the parent, then closes it.
+    rig.cx.simulate_keystrokes("left");
+    expect(&mut rig, r#"outline Select("group:1")"#);
+    rig.cx.simulate_keystrokes("left");
+    expect(&mut rig, r#"outline Collapse("group:1")"#);
+    rig.until("the closed tree", |cx| panel.read_with(cx, |p, _| p.labels() == ["Group", "Other"]));
+    rig.cx.simulate_keystrokes("down enter");
+    expect(&mut rig, r#"outline Activate("leaf:2")"#);
+    // The menu of an item has the entries declared for its kind, told its key.
+    press(&mut rig, "plugin-view-row-group:1", MouseButton::Right);
+    assert!(rig.cx.debug_bounds("plugin-view-menu-100").is_none(), "nothing for a group");
+    press(&mut rig, "plugin-view-row-leaf:2", MouseButton::Right);
+    click(&mut rig, "plugin-view-menu-100");
+    expect(&mut rig, "about: leaf:2");
+    click(&mut rig, "plugin-view-button-reset");
+    expect(&mut rig, r#"outline Button("reset")"#);
+
+    // Without its plugin the window is gone; it opens again with it.
+    let host = ws.read_with(&rig.cx, |w, _| w.backend().plugins()).expect("the plugin host");
+    let open = |rig: &Rig| ws.read_with(&rig.cx, |w, _| w.open_right().map(|t| t.name()));
+    for (on, wanted) in [(false, None), (true, Some("plugin.test.window-ui.outline"))] {
+        host.set_enabled(PLUGIN, on).unwrap();
+        for _ in 0..100 {
+            if open(&rig) == wanted {
+                break;
+            }
+            rig.settle(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(open(&rig), wanted);
+    }
+
+    // A `when` that starts to hold brings its view.
+    let file = rig.project().join("b.rs");
+    rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_file(file, None, window, cx)));
+    for _ in 0..100 {
+        if stripe(&mut rig, "rust-only") {
+            break;
+        }
+        rig.settle(std::time::Duration::from_millis(50));
+    }
+    assert!(stripe(&mut rig, "rust-only"));
+}
+
+#[gpui_kit::test]
+fn grouped_views_are_tabs_with_a_badge_a_form_and_a_table(cx: &mut TestAppContext) {
+    let mut rig = installed(cx, &[("a.txt", b"one")]);
+    let ws = rig.ws.clone();
+    let key = "plugin.test.window-ui.group:data";
+    let tool = ws.read_with(&rig.cx, |w, _| w.tools().into_iter().find(|t| t.name() == key)).expect("the group");
+    // A badge shows without the window having been opened.
+    run(&mut rig, "badge", Some("form=3"));
+    run(&mut rig, "badge", Some("numbers=4"));
+    rig.until("the sum", |cx| ws.read_with(cx, |w, cx| w.badge(tool, cx).as_deref() == Some("7")));
+
+    click(&mut rig, "stripe-plugin.test.window-ui.group:data");
+    let panel = view_panel(&rig, key);
+    let form = |p: &ide_gpui::plugins::view::PluginViewPanel, name: &str| match p.content().map(|c| &c.body) {
+        Some(ide_plugin::ViewBody::Form(f)) => f[0].value == ide_plugin::FieldValue::Text(name.into()),
+        _ => false,
+    };
+    rig.until("the form", |cx| panel.read_with(cx, |p, _| form(p, "")));
+    click(&mut rig, "plugin-field-name");
+    rig.cx.simulate_input("Ada");
+    rig.cx.simulate_keystrokes("enter");
+    expect(&mut rig, r#"form Field("name", "Ada")"#);
+    rig.until("the kept name", |cx| panel.read_with(cx, |p, _| form(p, "Ada")));
+    click(&mut rig, "plugin-field-on");
+    expect(&mut rig, r#"form Field("on", "true")"#);
+
+    // The plugin brings up the other tab: a table read as it scrolls, sorted by its headers, edited in place.
+    run(&mut rig, "reveal", Some("numbers"));
+    let rows = |p: &ide_gpui::plugins::view::PluginViewPanel| match p.content().map(|c| &c.body) {
+        Some(ide_plugin::ViewBody::Table(t)) => Some((t.total_rows, t.rows.len(), t.sort.map(|s| s.descending))),
+        _ => None,
+    };
+    rig.until("the table", |cx| panel.read_with(cx, |p, _| rows(p).is_some_and(|r| r.0 == 1000)));
+    click(&mut rig, "plugin-column-0");
+    rig.until("the other order", |cx| panel.read_with(cx, |p, _| rows(p).is_some_and(|r| r.2 == Some(true))));
+    let at = rig.cx.debug_bounds("plugin-cell-1-1").expect("a cell").center();
+    for click_count in [1, 2] {
+        let (position, modifiers, button) = (at, Modifiers::none(), MouseButton::Left);
+        rig.cx.simulate_event(gpui_kit::MouseDownEvent {
+            position,
+            modifiers,
+            button,
+            click_count,
+            first_mouse: false,
+        });
+        rig.cx.simulate_event(gpui_kit::MouseUpEvent { position, modifiers, button, click_count });
+    }
+    rig.cx.simulate_input("9");
+    rig.cx.simulate_keystrokes("enter");
+    expect(&mut rig, r#"numbers Cell { row: 1, column: 1, value: "9" }"#);
+    press(&mut rig, "plugin-table-row-2", MouseButton::Right);
+    click(&mut rig, "plugin-view-menu-2");
+    expect(&mut rig, "numbers DeleteRows([2])");
+
+    // Hidden stays hidden, and closing keeps the button.
+    rig.cx.update(|_, cx| ws.update(cx, |w, cx| w.toggle_tool(tool, cx)));
+    assert!(ws.read_with(&rig.cx, |w, _| w.pinned(tool) && w.open_tools().1 != Some(tool)));
+    rig.cx.update(|_, cx| ws.update(cx, |w, cx| w.hide_stripe_button(tool, cx)));
+    rig.cx.update(|_, cx| ws.update(cx, |w, cx| w.refresh_plugins(cx)));
+    rig.settle(std::time::Duration::from_millis(100));
+    assert!(!ws.read_with(&rig.cx, |w, _| w.pinned(tool)));
+}

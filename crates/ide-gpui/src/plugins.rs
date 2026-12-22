@@ -8,6 +8,7 @@ pub mod prompts;
 pub mod requests;
 pub mod status;
 pub mod ui;
+pub mod view;
 pub mod when;
 mod window;
 
