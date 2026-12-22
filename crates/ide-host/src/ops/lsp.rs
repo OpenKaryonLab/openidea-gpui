@@ -2723,7 +2723,7 @@ pub fn lsp_message_request_answer(id: u32, choice: Option<String>) -> IdeResult<
 }
 
 /// Re-emits the language servers' current diagnostics (the UI loaded after they arrived).
-#[command(trust = always)]
+#[command(trust = always, remote = queued)]
 pub fn lsp_resend_diagnostics(host: &Host, window: &str) -> IdeResult<()> {
     host.project(window)?.lsp.resend_diagnostics();
     Ok(())

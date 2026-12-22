@@ -696,7 +696,7 @@ impl Git {
                     let Ok(Some(text)) = vcs::vcs_staged_text(&host, &w, path.clone()).await else { continue };
                     text.text
                 } else {
-                    let Ok(text) = std::fs::read_to_string(&path) else { continue };
+                    let Ok(text) = crate::backend::read_text(&host, &path) else { continue };
                     text
                 };
                 let before = vcs::vcs_file_at(&host, &w, path.clone(), Some(base.into())).await.ok().flatten();
@@ -923,7 +923,7 @@ impl Git {
         let saved = (|| {
             let (host, window) = (&self.backend.host, &self.backend.window);
             host.require_trust(window)?;
-            if self.key.as_deref() != Some(host.project(window)?.root.as_path()) {
+            if self.key.as_deref() != Some(host.project_root(window)?.as_path()) {
                 return Err(ide_core::IdeError::new(
                     ErrorKind::Unavailable,
                     "The project changed: the changelists were not saved",
@@ -1305,7 +1305,7 @@ impl Git {
             let new = match newer {
                 Some(id) => ops::doc::history_content(&host, &w, id).await?,
                 None if gone => String::new(),
-                None => std::fs::read_to_string(&path).unwrap_or_default(),
+                None => crate::backend::read_text(&host, &path).unwrap_or_default(),
             };
             Ok((old, new))
         })
@@ -1385,8 +1385,10 @@ impl Git {
             let before = vcs::vcs_image_at(&host, &w, old_path, from).await.ok().flatten();
             let after = match to {
                 Some(rev) => vcs::vcs_image_at(&host, &w, path, rev).await?,
-                None if path.is_file() => Some(ops::bytes::fs_read_image(&host, path).await?),
-                None => None,
+                None => match ops::fs::fs_entry_kind(&host, path.clone()).await {
+                    Ok(ide_vfs::EntryKind::File) => Some(ops::bytes::fs_read_image(&host, path).await?),
+                    _ => None,
+                },
             };
             Ok((decode(before), decode(after)))
         })
@@ -1417,6 +1419,10 @@ impl Git {
                 }
             };
             let disk = || match std::fs::read(&path) {
+                _ if host.remote_link().is_some() => match crate::backend::read_text(&host, &path) {
+                    Err(e) if e.kind != ErrorKind::NotFound => Err(e),
+                    text => Ok(text.unwrap_or_default()),
+                },
                 Ok(bytes) => String::from_utf8(bytes)
                     .map_err(|_| ide_core::IdeError::new(ErrorKind::Unavailable, "Binary file: there is no text diff")),
                 Err(_) => Ok(String::new()),
@@ -1475,7 +1481,7 @@ impl Git {
                 Vec::new()
             } else {
                 let old = vcs::vcs_file_at(&host, &w, target.clone(), Some(":0".into())).await?.unwrap_or_default();
-                let new = std::fs::read_to_string(&target).unwrap_or_default();
+                let new = crate::backend::read_text(&host, &target).unwrap_or_default();
                 vcs::vcs_diff_hunks(old, new).await
             };
             Ok((patch, hunks))
@@ -1540,7 +1546,7 @@ impl Git {
     pub fn stage_lines(&mut self, path: PathBuf, start: u32, lines: u32, cx: &mut Context<Self>) {
         let task = self.backend.call_trusted(cx, move |host, w| async move {
             let index = vcs::vcs_file_at(&host, &w, path.clone(), Some(":0".into())).await?.unwrap_or_default();
-            let disk = std::fs::read_to_string(&path).unwrap_or_default();
+            let disk = crate::backend::read_text(&host, &path).unwrap_or_default();
             let hunks = vcs::vcs_diff_hunks(index, disk).await;
             let end = start + lines.max(1);
             let indices: Vec<u32> = (0..hunks.len() as u32)

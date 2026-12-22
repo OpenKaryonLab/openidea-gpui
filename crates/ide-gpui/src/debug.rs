@@ -3043,7 +3043,7 @@ impl Debugger {
                 let tool = missing.tool.clone();
                 self.missing = None;
                 if let Some(retry) = retry
-                    && self.backend.host.project(&self.backend.window).is_ok_and(|p| p.root == retry.0)
+                    && self.backend.host.project_root(&self.backend.window).is_ok_and(|p| p == retry.0)
                 {
                     // Before-launch tasks ran on the first attempt.
                     self.start_after_steps(retry.1.clone(), None, cx);

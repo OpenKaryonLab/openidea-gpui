@@ -567,7 +567,7 @@ impl TodoPanel {
             return None;
         }
         let path = file.path.to_path_buf();
-        let root = self.backend.host.project(&self.backend.window).ok().map(|p| p.root.clone());
+        let root = self.backend.host.project_root(&self.backend.window).ok();
         let rel =
             if file.rel_path.starts_with('/') { crate::problems::shown(&path, root.as_deref()) } else { file.rel_path };
         Some(Group { rel, path, items })
@@ -675,8 +675,9 @@ impl TodoPanel {
         self.selected = Some((path.clone(), line, col));
         self.editors.update(cx, |e, cx| e.open(path.clone(), Some(Pos::new(line, col)), window, cx));
         let first = line.saturating_sub(4);
+        let host = self.backend.host.clone();
         let read = cx.background_spawn(async move {
-            let text = std::fs::read_to_string(path).unwrap_or_default();
+            let text = crate::backend::read_text(&host, &path).unwrap_or_default();
             text.lines().skip(first as usize).take((line - first + 8) as usize).map(str::to_owned).collect::<Vec<_>>()
         });
         self.preview_task = Some(cx.spawn(async move |this, cx| {

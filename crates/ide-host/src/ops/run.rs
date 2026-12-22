@@ -1055,7 +1055,7 @@ pub fn run_stop(host: &Host, window: &str, id: RunId) -> IdeResult<()> {
     host.processes.stop_with_grace(id, grace)
 }
 
-#[command(trust = trusted)]
+#[command(trust = trusted, remote = queued)]
 pub fn run_stdin(host: &Host, id: RunId, data: String) -> IdeResult<()> {
     // Input the user typed into a run (the agent's goes to the process directly).
     let data = data.as_str();
@@ -1067,7 +1067,7 @@ pub fn run_stdin(host: &Host, id: RunId, data: String) -> IdeResult<()> {
 }
 
 /// Terminal size of a run started with "Emulate terminal in output console".
-#[command(trust = trusted)]
+#[command(trust = trusted, remote = queued)]
 pub fn run_resize(host: &Host, id: RunId, cols: u16, rows: u16) -> IdeResult<()> {
     if host.remote.runs.contains(id) {
         return host.remote.runs.resize(id, cols, rows);
@@ -1075,7 +1075,7 @@ pub fn run_resize(host: &Host, id: RunId, cols: u16, rows: u16) -> IdeResult<()>
     host.processes.resize(id, cols, rows)
 }
 
-#[command(trust = trusted)]
+#[command(trust = trusted, remote = queued)]
 pub fn run_close_stdin(host: &Host, id: RunId) -> IdeResult<()> {
     if host.remote.runs.contains(id) {
         return host.remote.runs.close_stdin(id);

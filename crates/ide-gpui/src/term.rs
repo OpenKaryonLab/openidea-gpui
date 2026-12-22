@@ -379,6 +379,11 @@ impl TermView {
         self.term.bounds_to_string(GridPoint::new(top, Column(0)), GridPoint::new(bottom, self.term.last_column()))
     }
 
+    /// Clears the screen, the scrollback and the modes, as a new terminal has them.
+    pub fn reset(&mut self, cx: &mut Context<Self>) {
+        self.process("\x1bc\x1b[3J", cx);
+    }
+
     pub fn attach(&mut self, feed: Feed, cx: &mut Context<Self>) {
         let Feed { rx, mut wake, armed } = feed;
         self.task = Some(cx.spawn(async move |this, cx| {
@@ -2072,6 +2077,42 @@ impl TermPanel {
     /// The options the views of the tabs run with.
     pub fn view_prefs(&self, cx: &App) -> Vec<Prefs> {
         self.tabs.iter().map(|t| t.view.read(cx).prefs.clone()).collect()
+    }
+
+    /// The connection to the project's machine is back: the shells that still run there continue in their tabs.
+    pub fn reconnected(&mut self, cx: &mut Context<Self>) {
+        for tab in self.tabs.iter().filter(|t| t.exit.is_none()) {
+            let Some(id) = tab.id.get() else { continue };
+            let (cols, rows) = tab.view.read(cx).size();
+            let (sink, view) = (tab.sink.clone(), tab.view.clone());
+            let (held, ready) = std::sync::mpsc::channel::<String>();
+            // What the shell writes before its earlier output is shown waits for it.
+            let live = std::sync::Arc::new(std::sync::Mutex::new(Some(held)));
+            let gate = live.clone();
+            let task = self.backend.call(cx, move |host, w| async move {
+                let output = Channel::new(move |chunk: String| match &*gate.lock().unwrap() {
+                    Some(held) => held.send(chunk).unwrap_or_default(),
+                    None => sink.send(chunk),
+                });
+                ops::term::term_attach(&host, &w, id, cols, rows, output).await
+            });
+            let sink = tab.sink.clone();
+            cx.spawn(async move |this, cx| {
+                let result = task.await;
+                this.update(cx, |this, cx| match result {
+                    Ok(attached) => {
+                        view.update(cx, |v, cx| v.reset(cx));
+                        sink.try_send(attached.buffered);
+                        let mut gate = live.lock().unwrap();
+                        ready.try_iter().for_each(|chunk| sink.try_send(chunk));
+                        *gate = None;
+                    }
+                    Err(_) => this.exited(id, None, cx),
+                })
+                .ok();
+            })
+            .detach();
+        }
     }
 
     fn exited(&mut self, id: TerminalId, code: Option<i32>, cx: &mut Context<Self>) {

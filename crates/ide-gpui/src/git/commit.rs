@@ -1184,7 +1184,7 @@ impl CommitPanel {
         ];
         common(&mut rows);
         rows.push(MenuRow::item(cmd::CREATE_PATCH, "Create Patch\u{2026}").when(!status.is_empty()));
-        let on_disk = !menu.files.is_empty() && menu.files.iter().all(|f| f.exists());
+        let on_disk = !menu.files.is_empty() && menu.files.iter().all(|f| git.backend.exists(f));
         rows.push(MenuRow::item(cmd::DELETE, "Delete\u{2026}").hint("\u{232B}").when(on_disk));
         rows.push(MenuRow::Sep);
         rows.push(MenuRow::item(cmd::COPY_PATH, "Copy Path"));

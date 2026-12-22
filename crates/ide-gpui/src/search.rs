@@ -644,7 +644,7 @@ impl SearchPanel {
     }
 
     fn scope_for(&self, cx: &App) -> SearchScope {
-        let root = self.backend.host.project(&self.backend.window).map(|p| p.root.clone()).unwrap_or_default();
+        let root = self.backend.host.project_root(&self.backend.window).unwrap_or_default();
         match self.scope {
             Scope::Project => SearchScope::Project,
             Scope::Module => {
@@ -887,13 +887,14 @@ impl SearchPanel {
         }
         self.reset();
         self.origin = origin;
-        let root = self.backend.host.project(&self.backend.window).map(|p| p.root.clone()).unwrap_or_default();
+        let root = self.backend.host.project_root(&self.backend.window).unwrap_or_default();
         let locations = locations.into_iter().enumerate().map(|(i, (p, r))| (p, r, access.get(i).cloned().flatten()));
         let locations: Vec<_> = locations.collect();
-        let project = self.backend.host.project(&self.backend.window).ok();
+        let host = self.backend.host.clone();
+        let project = host.project(&self.backend.window).ok();
         let read = cx.background_spawn(async move {
             let roots = project.map(|p| p.roots());
-            references_in(&root, roots.as_ref(), locations)
+            references_in(&host, &root, roots.as_ref(), locations)
         });
         self.title = Some(title);
         self.task = Some(cx.spawn_in(window, async move |this, cx| {
@@ -967,8 +968,9 @@ impl SearchPanel {
         let path_ext = path.extension().map(|e| e.to_string_lossy().into_owned());
         let first = line.saturating_sub(PREVIEW_BEFORE);
         let wrap = crate::viewopts::soft_wrap(&self.backend.effective(), &path);
+        let host = self.backend.host.clone();
         let read = cx.background_spawn(async move {
-            let text = std::fs::read_to_string(path).unwrap_or_default();
+            let text = crate::backend::read_text(&host, &path).unwrap_or_default();
             text.lines()
                 .skip(first as usize)
                 .take((line - first + PREVIEW_AFTER) as usize)
@@ -1319,6 +1321,7 @@ fn same(listed: Option<&SearchQuery>, query: &SearchQuery) -> bool {
 
 /// The text of each reference's line, grouped by file.
 fn references_in(
+    host: &ide_host::Host,
     root: &std::path::Path,
     roots: Option<&ide_workspace::roots::ProjectRoots>,
     mut locations: Vec<(PathBuf, ide_core::Range, Option<ReferenceAccess>)>,
@@ -1328,7 +1331,7 @@ fn references_in(
     let mut lines: Vec<String> = Vec::new();
     for (path, range, access) in locations {
         if groups.last().is_none_or(|g| g.path != path) {
-            lines = std::fs::read_to_string(&path).unwrap_or_default().lines().map(str::to_owned).collect();
+            lines = crate::backend::read_text(host, &path).unwrap_or_default().lines().map(str::to_owned).collect();
             let rel = path.strip_prefix(root).unwrap_or(&path).display().to_string();
             let inside = path.strip_prefix(root).ok().map(|rel| rel.to_string_lossy().replace('\\', "/"));
             let test = roots.zip(inside).map(|(roots, rel)| roots.is_test(&rel));

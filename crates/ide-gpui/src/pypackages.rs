@@ -943,7 +943,7 @@ impl PackagesPanel {
                         }),
                 )
             });
-        let root = self.backend.host.project(&self.backend.window).ok().map(|p| p.root.clone());
+        let root = self.backend.host.project_root(&self.backend.window).ok();
         let interpreter = self.python.as_ref().map(|python| {
             let shown = root.as_deref().and_then(|r| python.strip_prefix(r).ok()).unwrap_or(python);
             note(shown.display().to_string(), cx).truncate()

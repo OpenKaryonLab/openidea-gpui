@@ -6,7 +6,7 @@
 
 use ide_core::process::prepare;
 use ide_core::{IdeError, IdeResult};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use specta::Type;
 use std::path::Path;
@@ -14,7 +14,7 @@ use std::process::Command;
 
 /// One simulator `simctl list devices available` reports, or one physical device
 /// `devicectl list devices` knows.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Type)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct IosSimulator {
     pub udid: String,

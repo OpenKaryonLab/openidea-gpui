@@ -33,6 +33,7 @@ fn every_area_has_a_menu() {
     for name in [
         "Project",
         "Problems",
+        "Ports",
         "Agent",
         "IRB Console",
         "Rust Console",

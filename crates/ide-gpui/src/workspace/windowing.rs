@@ -45,10 +45,10 @@ impl Workspace {
         let Some(project) = &self.project else { return };
         let git = self.git_bar.read(cx).git().read(cx);
         let branch = git.info.as_ref().and_then(|i| i.head.as_deref());
-        let title = match branch.filter(|_| project.linked_worktree && git.root() == Some(project.root.as_path())) {
-            Some(branch) => format!("{} ({branch}) \u{2014} OpenIDEA GPUI", project.name),
-            None => format!("{} \u{2014} OpenIDEA GPUI", project.name),
-        };
+        let branch = branch.filter(|_| project.linked_worktree && git.root() == Some(project.root.as_path()));
+        let branch = branch.map(|b| format!(" ({b})")).unwrap_or_default();
+        let on = self.remote.as_ref().map(|s| format!(" [{}]", s.read(cx).label())).unwrap_or_default();
+        let title = format!("{}{branch}{on} \u{2014} OpenIDEA GPUI", project.name);
         if self.title != title {
             window.set_window_title(&title);
             self.title = title;

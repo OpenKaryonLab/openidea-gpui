@@ -75,7 +75,7 @@ pub fn close_project(host: &Host, window: &str) {
 }
 
 /// Effective settings for the window's project, or global settings without one.
-#[command(trust = always, desktop_body = sync)]
+#[command(trust = always, desktop_body = sync, remote = local)]
 pub fn settings_get(host: &Host, window: &str) -> Settings {
     host.with_proxy_password(match host.project(window) {
         Ok(p) => p.settings.effective(),
@@ -85,7 +85,7 @@ pub fn settings_get(host: &Host, window: &str) -> Settings {
 
 /// Defaults plus the global layer, without any project's values: what new
 /// projects (and projects without their own value) get.
-#[command(trust = always)]
+#[command(trust = always, remote = local)]
 pub fn settings_get_global(host: &Host) -> Settings {
     host.with_proxy_password(host.global_settings.effective())
 }
@@ -111,7 +111,7 @@ pub async fn remote_idle_timeout_minutes(host: &Arc<Host>) -> IdeResult<u16> {
 /// The removed built-in theme id a settings file of this window still names, if any:
 /// `settings_get` reports the built-in that stands in for it, so the notice about
 /// a theme that moved to a plugin can address the installs it concerns.
-#[command(trust = always, desktop_body = sync)]
+#[command(trust = always, desktop_body = sync, remote = local)]
 pub fn settings_removed_theme(host: &Host, window: &str) -> Option<String> {
     match host.project(window) {
         Ok(p) => p.settings.named_removed_theme().or_else(|| host.global_settings.named_removed_theme()),
@@ -150,7 +150,7 @@ pub fn apply_setting(host: &Arc<Host>, window: &str, key: &str) {
 /// `value` is JSON text, e.g. `14` or `"dark"`. Every window (for a project
 /// value: that project's windows) is told (`IdeEvent::SettingsChanged`) so it
 /// re-reads its effective settings.
-#[command(trust = always, desktop_body = sync)]
+#[command(trust = always, desktop_body = sync, remote = local)]
 pub fn settings_set(
     host: &Arc<Host>,
     window: &str,
@@ -158,6 +158,14 @@ pub fn settings_set(
     key: String,
     value: String,
 ) -> IdeResult<Settings> {
+    // A remote window keeps this machine's own settings; those of the project are on its host.
+    if let Some(link) = host.remote_link().filter(|_| scope == SettingsScope::Project) {
+        let mut call = link.call("settings_set");
+        call.arg("scope", &scope);
+        call.arg("key", &key);
+        call.arg("value", &value);
+        return call.wait();
+    }
     let applied = set_settings(host, window, scope, &key, &value)?;
     apply_setting(host, window, &key);
     let sink = host.window_sink(window);
@@ -177,7 +185,7 @@ pub fn project_roots(host: &Host, window: &str) -> IdeResult<ide_workspace::Proj
 }
 
 /// A project attached to the window's project, with its own Project Structure.
-#[derive(Serialize, Type)]
+#[derive(Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceMember {
     pub root: ide_core::IpcPath,
@@ -244,7 +252,7 @@ pub fn project_workspace_member_set(
     Ok(())
 }
 
-#[command(trust = always)]
+#[command(trust = always, remote = queued)]
 pub fn cancel_request(host: &Host, id: RequestId) {
     host.cancel_request(id);
 }

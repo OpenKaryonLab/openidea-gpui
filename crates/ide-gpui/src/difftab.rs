@@ -369,6 +369,8 @@ pub struct DiffTab {
     three: Option<ThreeWay>,
     three_scroll: UniformListScrollHandle,
     git: Entity<Git>,
+    /// The file is on another machine.
+    remote: bool,
     workspace: WeakEntity<Workspace>,
     pub path: PathBuf,
     /// The revisions whose difference is shown instead of the working tree: from, to.
@@ -547,6 +549,7 @@ impl DiffTab {
         })];
         let mut tab = Self {
             history: history.then(|| Hist { root: chain[at].path.clone(), ..Hist::default() }),
+            remote: git.read(cx).backend().is_remote(),
             git,
             workspace,
             path: chain[at].path.clone(),

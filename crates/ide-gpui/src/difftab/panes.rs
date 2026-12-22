@@ -97,7 +97,7 @@ impl DiffTab {
         self.revs.is_none()
             && self.history.is_none()
             && self.staging != super::Staging::Staged
-            && self.path.is_file()
+            && (self.remote || self.path.is_file())
             && !super::is_image(&self.path)
     }
 

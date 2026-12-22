@@ -115,6 +115,8 @@ actions!(
         GetFromVcs,
         RemoteDevelopment,
         ReopenInContainer,
+        ReconnectRemote,
+        ViewPorts,
         GitShareGitHub,
         GitCreatePatch,
         GitApplyPatch,
@@ -642,6 +644,13 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
             crate::git::open_remotes(git, window, cx);
         });
     });
+    on!(true, ViewPorts, |this, window, cx| this.open_tool(ToolId::Ports, window, cx));
+    let lost = ws.remote().is_some_and(|s| !s.read(cx).is_connected());
+    on!(lost, ReconnectRemote, |this, _, cx| {
+        if let Some(session) = this.remote().cloned() {
+            session.update(cx, |s, cx| s.reconnect(None, cx));
+        }
+    });
     on!(true, RemoteDevelopment, |_this, _, cx| crate::remote::open(cx));
     on!(project == Some(true), ReopenInContainer, |this, _, cx| {
         if let Some(project) = this.project() {
@@ -649,7 +658,9 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
         }
     });
     on!(true, GetFromVcs, |this, window, cx| {
-        this.get_from_vcs(window, cx);
+        if !this.elsewhere(cx) {
+            this.get_from_vcs(window, cx);
+        }
     });
     on!(project.is_some(), GitShareGitHub, |this, window, cx| {
         let git = this.git(cx);
@@ -868,6 +879,7 @@ fn tools() -> Vec<MenuItem> {
         MenuItem::action("TODO", ViewTodo),
         MenuItem::action("Database", crate::db::ViewDatabase),
         MenuItem::action("Remote Host", crate::deploy::BrowseRemoteHost),
+        MenuItem::action("Ports", ViewPorts),
         MenuItem::action("Jupyter Variables", crate::notebook::ShowJupyterVariables),
         MenuItem::action("Agent", crate::agent::ShowAgent),
         MenuItem::action("npm Scripts", crate::npmscripts::ShowNpmScripts),
@@ -1089,6 +1101,7 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action("Compare Files…", CompareFiles),
                 MenuItem::action("Remote Development\u{2026}", RemoteDevelopment),
                 MenuItem::action("Reopen in Container", ReopenInContainer),
+                MenuItem::action("Reconnect to Remote Host", ReconnectRemote),
                 MenuItem::action("Open in New Window\u{2026}", OpenInNewWindow),
                 MenuItem::action("Get from Version Control\u{2026}", GetFromVcs),
                 MenuItem::separator(),

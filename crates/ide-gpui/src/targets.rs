@@ -2310,7 +2310,7 @@ pub fn with_project_cargo_options(config: RunConfig, host: &ide_host::Host, wind
         return config;
     }
     let rust = ide_host::ops::project::settings_get(host, window).languages.rust;
-    let root = host.project(window).ok().map(|p| p.root.clone());
+    let root = host.project_root(window).ok();
     let defaults = root.as_deref().map(default_packages).unwrap_or_default();
     with_cargo_options(config, &rust.features, &rust.profile, &defaults)
 }

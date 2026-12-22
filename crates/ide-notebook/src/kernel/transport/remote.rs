@@ -8,7 +8,7 @@ use futures::stream::StreamExt;
 use ide_core::{IdeError, IdeResult};
 use jupyter_protocol::JupyterMessage;
 use reqwest::Method;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use specta::Type;
 use std::sync::Arc;
@@ -35,7 +35,7 @@ const RECONNECT_DELAYS: [Duration; 5] = [
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 /// A kernel spec a Jupyter server offers.
-#[derive(Clone, Debug, PartialEq, Serialize, Type)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct KernelSpec {
     pub name: String,

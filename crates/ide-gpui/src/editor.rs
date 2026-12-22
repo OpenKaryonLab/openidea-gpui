@@ -235,6 +235,8 @@ pub struct DocView {
     /// Recovered unsaved text of a file that no longer exists on disk.
     pub gone: bool,
     sync: DocSync,
+    /// The connection to the project's machine is gone: nothing is sent, the document may be another one there.
+    offline: bool,
     pub(crate) provider: Option<Rc<Provider>>,
     /// Newer versions of the dependencies of a Gradle script or version catalog.
     pub updates: crate::depupdates::Updates,
@@ -691,6 +693,7 @@ impl DocView {
             owner: None,
             quiet: Vec::new(),
             unsent: Rc::default(),
+            offline: false,
             siblings: Vec::new(),
             save_wanted: false,
             save_auto: false,
@@ -1322,7 +1325,7 @@ impl DocView {
                     true => crate::python::references(&host, &w, id, doc, pos, true).await?,
                     false => hints::references(&host, &w, id, doc, pos, true).await?,
                 };
-                Ok(hints::usage_items(&found.locations))
+                Ok(hints::usage_items(&host, &found.locations))
             },
             move |this, items, _, cx| match items.len() {
                 0 => this.say(Level::Info, format!("No usages of {word}"), cx),
@@ -1747,7 +1750,7 @@ impl DocView {
             let jvm = crate::decor::target_config(self, target.row, &target, cx).filter(|_| native.jvm);
             let mut choices = if debug { Vec::new() } else { native.native };
             choices.extend(jvm.filter(|c| !debug || crate::targets::can_debug(&target, c)));
-            let trusted = self.backend.host.project(&self.backend.window).is_ok_and(|p| p.is_trusted());
+            let trusted = self.backend.host.require_trust(&self.backend.window).is_ok();
             match choices.len() {
                 0 if debug => self.say(Level::Info, "Debugging Kotlin/Native is not supported".into(), cx),
                 0 if !trusted => self.say(Level::Info, "Trust the project to find its native executables".into(), cx),
@@ -2004,6 +2007,11 @@ impl DocView {
     /// longer exists (even empty text).
     pub fn is_dirty(&self) -> bool {
         self.backend_dirty || !self.sync.is_idle() || self.siblings_unsent() || self.gone
+    }
+
+    /// Edits have not reached the host yet.
+    pub fn is_unsent(&self) -> bool {
+        !self.sync.is_idle()
     }
 
     fn siblings_unsent(&self) -> bool {
@@ -2268,7 +2276,7 @@ impl DocView {
         if let Some(owner) = self.owner.as_ref().and_then(|o| o.upgrade()) {
             return owner.update(cx, |v, cx| v.idle_save(cx));
         }
-        let trusted = self.backend.host.project(&self.backend.window).is_ok_and(|p| p.is_trusted());
+        let trusted = self.backend.host.require_trust(&self.backend.window).is_ok();
         if !trusted
             || self.read_only
             || self.gone
@@ -2391,7 +2399,7 @@ impl DocView {
     fn restore(&mut self, text: String, base: Option<u64>, window: &mut Window, cx: &mut Context<Self>) {
         let current = self.text(cx);
         // A missing file opens as empty text: recovered empty text is still a file to write, not the same text.
-        let missing = !self.path.exists();
+        let missing = !self.backend.exists(&self.path);
         if current == text && !missing {
             return self.recovery.delete(&self.path);
         }
@@ -3627,9 +3635,45 @@ impl DocView {
         self.settle_echoes(window, cx);
     }
 
+    /// The project's machine is out of reach: edits stay here until [`DocView::reopened`].
+    pub fn set_offline(&mut self) {
+        self.offline = true;
+        (self.saving, self.save_steps) = (false, None);
+    }
+
+    /// The project's machine is back and has the file open as `info`: the same document, or a fresh one when its
+    /// server was started again.
+    pub(crate) fn reopened(
+        &mut self,
+        info: &ide_workspace::DocumentInfo,
+        keep: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.offline = false;
+        if info.id == self.doc {
+            self.sync.resync();
+        } else {
+            self.doc = info.id;
+            self.backend_dirty = info.dirty;
+            let replaces = self.sync.reopened(&info.text, info.version, keep);
+            self.show(replaces, window, cx);
+        }
+        self.pump(cx);
+        cx.notify();
+    }
+
     /// Sends what is due: the next sync request, then a wanted reload or save once the backend has
     /// everything the editor has typed.
     fn pump(&mut self, cx: &mut Context<Self>) {
+        if self.offline {
+            self.reload_wanted = false;
+            if std::mem::take(&mut self.save_wanted) && !std::mem::take(&mut self.save_auto) {
+                let why = crate::locale::text("not connected, the text is kept here");
+                cx.emit(DocEvent::SaveFailed(format!("{}: {why}", self.name())));
+            }
+            return;
+        }
         let (doc, client) = (self.doc, self.client);
         match self.sync.next_request() {
             Some(Request::Edit { base_version, changes }) => self.backend.call_ordered(move |host, w| async move {
@@ -4927,7 +4971,7 @@ impl EditorArea {
                                 Ok(document) => {
                                     let decompiled = document.decompiled;
                                     let library = uri.starts_with("jdt:") || uri.starts_with("jar:");
-                                    let trusted = host.project(&w).is_ok_and(|p| p.is_trusted());
+                                    let trusted = host.require_trust(&w).is_ok();
                                     let choose = decompiled && trusted && library;
                                     let download = choose
                                         && ops::lsp::lsp_can_download_sources(&host, &w, uri.clone())
@@ -4980,6 +5024,55 @@ impl EditorArea {
 
     pub fn requirements(&self) -> &Entity<crate::requirements::Requirements> {
         &self.services.requirements
+    }
+
+    /// The project's machine is out of reach.
+    pub fn set_offline(&mut self, cx: &mut Context<Self>) {
+        for view in self.views().into_iter().chain(self.diff_views()) {
+            view.update(cx, |v, _| v.set_offline());
+        }
+    }
+
+    /// The project's machine is back: every document is opened again there. A server that kept running answers
+    /// with the same document; a new one gets the unsaved text.
+    pub fn reconnected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for tab in self.tabs.clone() {
+            let (path, doc) = (tab.read(cx).path.clone(), tab.read(cx).doc);
+            let (reply, answer) = futures::channel::oneshot::channel();
+            self.docs.push(DocOp::Open(path.clone(), None, reply));
+            cx.spawn_in(window, async move |this, cx| {
+                let opened = answer.await.unwrap_or_else(|_| Err(ide_core::IdeError::cancelled()));
+                this.update_in(cx, |this, window, cx| {
+                    let info = match opened {
+                        Ok((info, ..)) => info,
+                        Err(e) => {
+                            let message = format!("Cannot open {}: {}", path.display(), e.message);
+                            return this.overlay.update(cx, |o, cx| o.notify(Level::Error, message, cx));
+                        }
+                    };
+                    if info.id == doc || !this.tabs.contains(&tab) {
+                        // The document had its reference already, or its tab was closed meanwhile.
+                        this.docs.push(DocOp::Close(info.id));
+                    }
+                    let views = this.views().into_iter().chain(this.diff_views());
+                    let of_file: Vec<_> = views.filter(|v| v.read(cx).doc == doc && v.read(cx).path == path).collect();
+                    let unsent = |v: &Entity<DocView>, cx: &App| !v.read(cx).sync.is_idle();
+                    // One view sends the unsaved text to a new server; the others receive it as its edit.
+                    let keeper = of_file
+                        .iter()
+                        .find(|v| unsent(v, cx))
+                        .or_else(|| of_file.iter().find(|v| v.read(cx).is_dirty()));
+                    let keeper = keeper.cloned();
+                    for view in of_file {
+                        let keep = keeper.as_ref() == Some(&view);
+                        view.update(cx, |v, cx| v.reopened(&info, keep, window, cx));
+                    }
+                    this.changed(cx);
+                })
+                .ok();
+            })
+            .detach();
+        }
     }
 
     pub fn set_root(&mut self, root: Option<PathBuf>, cx: &mut Context<Self>) {
@@ -5511,7 +5604,8 @@ impl EditorArea {
     /// Back (`forward` false) or Forward in the history, across files and tabs.
     pub fn navigate(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.nav_tick(cx);
-        let reachable = |p: &Place| p.path.exists();
+        let backend = self.services.backend.clone();
+        let reachable = |p: &Place| backend.exists(&p.path);
         let target = if forward { self.nav.forward(reachable) } else { self.nav.back(reachable) };
         if let Some(place) = target {
             self.nav_target = Some(place.path.clone());
@@ -5898,7 +5992,8 @@ impl EditorArea {
             return self.changed(cx);
         }
         let (reply, answer) = futures::channel::oneshot::channel();
-        let missing = self.recovered.get(&path).filter(|_| !path.exists()).map(|found| found.entry.mode);
+        let missing =
+            self.recovered.get(&path).filter(|_| !self.services.backend.exists(&path)).map(|found| found.entry.mode);
         self.docs.push(DocOp::Open(path.clone(), missing, reply));
         cx.spawn_in(window, async move |this, cx| {
             let opened = answer.await.unwrap_or_else(|_| Err(ide_core::IdeError::cancelled()));
@@ -6304,7 +6399,7 @@ impl EditorArea {
         let doc = gone.read(cx).doc;
         self.pinned.remove(&gone.entity_id());
         self.preview = self.preview.filter(|id| *id != gone.entity_id());
-        if gone.read(cx).path.exists() {
+        if gone.read(cx).backend.exists(&gone.read(cx).path) {
             self.closed.push(gone.read(cx).path.clone());
         }
         self.closed.drain(..self.closed.len().saturating_sub(20));
@@ -6582,11 +6677,12 @@ impl EditorArea {
             jobs: &mut Vec<(usize, PathBuf)>,
             r: &mut Restoring,
             dirty: &HashSet<PathBuf>,
+            backend: &Backend,
         ) -> Option<Node> {
             match l {
                 Layout::Pane { tabs, active } => {
                     let paths: Vec<PathBuf> =
-                        tabs.iter().map(PathBuf::from).filter(|p| dirty.contains(p) || p.is_file()).collect();
+                        tabs.iter().map(PathBuf::from).filter(|p| dirty.contains(p) || backend.is_file(p)).collect();
                     if paths.is_empty() {
                         return None;
                     }
@@ -6602,7 +6698,7 @@ impl EditorArea {
                 }
                 Layout::Split { dir, children } => {
                     let mut kids: Vec<Node> =
-                        children.iter().filter_map(|c| build(c, next, groups, jobs, r, dirty)).collect();
+                        children.iter().filter_map(|c| build(c, next, groups, jobs, r, dirty, backend)).collect();
                     match kids.len() {
                         0 => None,
                         1 => kids.pop(),
@@ -6614,7 +6710,15 @@ impl EditorArea {
         let (mut next, mut groups, mut jobs, mut restoring) =
             (self.next_group, Vec::new(), Vec::new(), Restoring::default());
         let dirty = self.dirty(cx).iter().map(|t| t.read(cx).path.clone()).collect();
-        let layout = match build(&session.layout, &mut next, &mut groups, &mut jobs, &mut restoring, &dirty) {
+        let layout = match build(
+            &session.layout,
+            &mut next,
+            &mut groups,
+            &mut jobs,
+            &mut restoring,
+            &dirty,
+            &self.services.backend,
+        ) {
             Some(layout) => layout,
             None if switching && session.files.is_empty() => {
                 groups.push(Group::new(next));
@@ -6765,7 +6869,7 @@ impl EditorArea {
             Row::Sep,
             Row::item(REOPEN, "Reopen Closed Tab").hint("\u{2325}\u{21E7}\u{2318}T").when(!self.closed.is_empty()),
             Row::Sep,
-            Row::item(REVEAL, "Reveal in Finder"),
+            Row::item(REVEAL, "Reveal in Finder").when(!self.services.backend.is_remote()),
             Row::Sep,
             Row::item(BOOKMARK_TABS, "Bookmark Open Tabs\u{2026}"),
         ]);
@@ -6794,7 +6898,7 @@ impl EditorArea {
     /// Opens the file of the tab closed last again.
     pub fn reopen_closed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         while let Some(path) = self.closed.pop() {
-            if path.exists() && !self.tabs.iter().any(|t| t.read(cx).path == path) {
+            if self.services.backend.exists(&path) && !self.tabs.iter().any(|t| t.read(cx).path == path) {
                 return self.open(path, None, window, cx);
             }
         }

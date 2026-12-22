@@ -71,6 +71,8 @@ pub enum Item {
     SourceSet,
     Interpreter,
     Ruby,
+    /// The machine a remote project is on.
+    Remote,
 }
 
 impl Item {
@@ -91,10 +93,12 @@ impl Item {
             Item::SourceSet => 10,
             Item::Interpreter => 58,
             Item::Ruby => 57,
+            Item::Remote => 95,
         }
     }
 
-    const ALL: [Item; 14] = [
+    const ALL: [Item; 15] = [
+        Item::Remote,
         Item::Memory,
         Item::Vim,
         Item::Servers,
@@ -127,6 +131,7 @@ impl Item {
             Item::SourceSet => "source-set",
             Item::Interpreter => "python-interpreter",
             Item::Ruby => "ruby-interpreter",
+            Item::Remote => "remote",
         }
     }
 }
@@ -258,9 +263,16 @@ pub struct StatusBar {
     background_menu: Option<Point<Pixels>>,
     pub(crate) plugins: crate::plugins::status::Items,
     _subscription: Subscription,
+    /// The connection of a remote window.
+    remote: Option<Entity<crate::remote::RemoteSession>>,
 }
 
 impl StatusBar {
+    pub fn set_remote(&mut self, session: Entity<crate::remote::RemoteSession>, cx: &mut Context<Self>) {
+        self.remote = Some(session);
+        cx.notify();
+    }
+
     #[allow(clippy::too_many_arguments, reason = "Keep the existing constructor for workspace-owned views")]
     pub fn new(
         workspace: WeakEntity<Workspace>,
@@ -390,6 +402,7 @@ impl StatusBar {
             typescript: None,
             typescript_ask: None,
             _subscription: subscription,
+            remote: None,
         };
         bar.show_memory(memory_shown(cx), cx);
         bar
@@ -758,7 +771,7 @@ impl StatusBar {
             .project(&self.backend.window)
             .ok()
             .and_then(|p| p.settings.file(ide_workspace::SettingsScope::Project).map(|f| f.to_path_buf()));
-        match file.filter(|f| f.is_file()) {
+        match file.filter(|f| self.backend.is_file(f)) {
             Some(file) => {
                 self.workspace.update(cx, |w, cx| w.open_file(file, None, window, cx)).ok();
             }
@@ -829,6 +842,7 @@ impl StatusBar {
                 python.status().map(|s| s.label(&python.hidden()))
             }
             Item::Ruby => self.ruby.read(cx).status().map(|s| s.label()),
+            Item::Remote => self.remote.as_ref().map(|s| s.read(cx).status()),
         }
     }
 
@@ -1215,6 +1229,10 @@ impl StatusBar {
                 Item::SourceSet => {}
                 Item::Memory => this.collect_memory(cx),
                 Item::Vim => {}
+                Item::Remote => {
+                    this.close(cx);
+                    this.intel.update(cx, |i, cx| i.show(ToolId::Ports, cx));
+                }
                 Item::Encoding => {
                     this.search.update(cx, |s, cx| {
                         s.set_value("", window, cx);
@@ -1242,7 +1260,7 @@ impl StatusBar {
                 .debug_selector(move || sel.clone())
         };
         Some(match item {
-            Item::Memory | Item::Vim => return None,
+            Item::Memory | Item::Vim | Item::Remote => return None,
             Item::Servers => {
                 let is_typescript = self.view(cx).is_some_and(|v| v.read(cx).is_typescript());
                 let (errors, warnings) = crate::problems::counts(self.intel.read(cx));

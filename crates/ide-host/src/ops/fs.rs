@@ -334,7 +334,7 @@ pub async fn fs_create_project_file(host: &Host, window: &str, path: PathBuf, da
 }
 
 #[command(trust = always)]
-pub fn fs_create_dir(path: PathBuf) -> IdeResult<()> {
+pub fn fs_create_dir(host: &Host, path: PathBuf) -> IdeResult<()> {
     ide_vfs::create_dir(&path)
 }
 

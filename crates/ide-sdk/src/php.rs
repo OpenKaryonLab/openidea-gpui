@@ -13,7 +13,7 @@ use std::process::Command;
 use std::time::Duration;
 
 /// A PHP version and where it comes from.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, specta::Type)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct PhpLanguageLevel {
     /// `X.Y.Z`.
@@ -21,7 +21,7 @@ pub struct PhpLanguageLevel {
     pub source: PhpLevelSource,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, specta::Type)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub enum PhpLevelSource {
     /// `languages.php.languageLevel`.
@@ -79,7 +79,7 @@ pub fn composer_level_with_settings(root: &Path, s: &Settings) -> Option<PhpLang
 }
 
 /// Why `composer install` is due in a Composer project.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, specta::Type)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub enum ComposerInstall {
     /// No `vendor/autoload.php`.
@@ -325,7 +325,7 @@ pub fn phpstan_container_args(
 }
 
 /// A PHP interpreter's version and the Xdebug it loads.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, specta::Type)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct PhpXdebug {
     pub php: ide_core::IpcPath,

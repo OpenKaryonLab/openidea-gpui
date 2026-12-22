@@ -631,7 +631,7 @@ impl InspectPanel {
     }
 
     fn root(&self) -> Option<PathBuf> {
-        self.backend.host.project(&self.backend.window).ok().map(|p| p.root.clone())
+        self.backend.host.project_root(&self.backend.window).ok()
     }
 
     pub fn running(&self) -> bool {

@@ -69,7 +69,7 @@ pub fn agent_subscribe(
 }
 
 /// Stops the events of a window that closed.
-#[command(trust = always)]
+#[command(trust = always, remote = queued)]
 pub fn agent_unsubscribe(host: &Host, window: &str, subscriber: String) -> IdeResult<()> {
     host.automations.unsubscribe_window_extras(&subscriber);
     if let Ok(proj) = host.project(window) {

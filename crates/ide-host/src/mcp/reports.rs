@@ -127,14 +127,14 @@ impl Reports {
     }
 }
 
-#[command(trust = trusted)]
+#[command(trust = trusted, remote = queued)]
 pub fn mcp_set_open_editors(host: &crate::Host, window: &str, paths: Vec<IpcPath>) -> ide_core::IdeResult<()> {
     host.project(window)?;
     host.mcp_reports.set_open_editors(window, paths.into_iter().map(PathBuf::from).collect());
     Ok(())
 }
 
-#[command(trust = trusted)]
+#[command(trust = trusted, remote = queued)]
 pub fn mcp_set_focused_editor(
     host: &crate::Host,
     window: &str,
@@ -146,7 +146,7 @@ pub fn mcp_set_focused_editor(
     Ok(())
 }
 
-#[command(trust = trusted)]
+#[command(trust = trusted, remote = queued)]
 pub fn mcp_report_problems(
     host: &crate::Host,
     window: &str,

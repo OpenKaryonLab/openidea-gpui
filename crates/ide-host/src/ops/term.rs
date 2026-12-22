@@ -187,17 +187,17 @@ impl ide_terminal::TerminalChannel for SshTerminal {
     }
 }
 
-#[command(trust = always)]
+#[command(trust = always, remote = queued)]
 pub fn term_write(host: &Host, id: TerminalId, data: String) -> IdeResult<()> {
     host.terminals.write(id, &data)
 }
 
-#[command(trust = always)]
+#[command(trust = always, remote = queued)]
 pub fn term_resize(host: &Host, id: TerminalId, cols: u16, rows: u16) -> IdeResult<()> {
     host.terminals.resize(id, cols, rows)
 }
 
-#[command(trust = always)]
+#[command(trust = always, remote = queued)]
 pub fn term_kill(host: &Host, id: TerminalId) -> IdeResult<()> {
     host.terminals.kill(id)
 }
