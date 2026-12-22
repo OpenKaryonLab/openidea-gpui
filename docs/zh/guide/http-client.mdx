@@ -165,6 +165,8 @@ OpenIDEA 会为 Java 和 Kotlin 中的 Spring Web 端点（带 `@RequestMapping`
 
 - 每个映射方法和控制器旁边都有边栏图标。**在 HTTP 客户端中生成请求** 和 **为控制器生成请求**（也在编辑器右键菜单和意图操作中）会把请求追加到草稿文件 `generated-requests.http` 并打开它。
 - 生成的请求使用 `http://localhost:<server.port>` 加上 `application.properties` 或 `application.yml` 中的上下文路径（端口默认 8080）。路径变量变成 `{{var}}`，并按 `@RequestBody` 类型填好 JSON 骨架。
+- **视图 › 端点** 按模块列出项目中的路由，支持筛选，并显示所选端点的生成请求。
+- 边栏图标还提供 **查找客户端** 和 **复制完整 URL**，可在 **设置 › 编辑器** 的 **边栏图标** 中关闭。
 - 随处搜索中有 **端点** 标签页。
 - 在 `.http` 文件中，方法后面的 URL 补全会提示已知端点。
 

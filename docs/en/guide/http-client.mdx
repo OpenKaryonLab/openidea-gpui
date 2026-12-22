@@ -170,8 +170,12 @@ OpenIDEA indexes Spring Web endpoints (`@RestController` / `@Controller` classes
 
 - A gutter icon on each mapping and controller. **Generate Request in HTTP Client** and **Generate Requests for Controller** (also in the editor context menu and as intentions) add requests to a scratch file `generated-requests.http` and open it.
 - Generated requests use `http://localhost:<server.port>` plus the context path from `application.properties` or `application.yml` (port 8080 by default). Path variables become `{{var}}`, and a JSON skeleton of the `@RequestBody` type is filled in.
+- **View › Endpoints** lists the routes of the project by module, with filters and the generated request of the selected one.
+- The gutter icon also offers **Find Clients** and **Copy Full URL**. Turn it off in **Settings › Editor**, under **Gutter Icons**.
 - Search Everywhere has an **Endpoints** tab.
 - In a `.http` file, URL completion after the method suggests known endpoints.
+
+JAX-RS, ASP.NET Core, Express, Fastify, NestJS, Koa, Hono, Laravel and Symfony routes are listed too.
 
 ### Flask and FastAPI
 
