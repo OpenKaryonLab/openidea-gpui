@@ -5160,6 +5160,20 @@ impl EditorArea {
         }
     }
 
+    /// Closes the diffs of the local changes of `paths`, which a commit left without any.
+    pub fn close_committed_diffs(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        let done = |g: &&Group| {
+            g.diff.as_ref().is_some_and(|d| {
+                let d = d.read(cx);
+                d.shows_local_changes() && paths.contains(&d.path)
+            })
+        };
+        let groups: Vec<usize> = self.groups.iter().filter(done).map(|g| g.id).collect();
+        for id in groups {
+            self.close_diff(id, cx);
+        }
+    }
+
     /// Keeps the history at the caret of the active tab; a jump the tab made (go to declaration, a usage, a line)
     /// or a switch of file leaves the place it came from behind.
     fn nav_tick(&mut self, cx: &mut Context<Self>) {

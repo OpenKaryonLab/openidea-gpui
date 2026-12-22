@@ -859,6 +859,9 @@ impl Workspace {
             ),
             cx.subscribe(&git, |this, _, event: &crate::git::GitEvent, cx| match event {
                 crate::git::GitEvent::Pushed(target) => this.offer_merge_request(target.clone(), cx),
+                crate::git::GitEvent::CommittedClean(paths) => {
+                    this.editors.update(cx, |a, cx| a.close_committed_diffs(paths, cx))
+                }
                 crate::git::GitEvent::RemotesChanged => this.gitlab.update(cx, |g, cx| g.reload(cx)),
                 _ => {}
             }),

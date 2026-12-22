@@ -91,6 +91,30 @@ fn stage_unstage_and_commit(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_commit_closes_the_diff_of_a_file_it_leaves_without_changes(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir) = repo(&mut rig);
+    let (a, b) = (dir.join("a.txt"), dir.join("b.txt"));
+    std::fs::write(&a, "changed\n").unwrap();
+    std::fs::write(&b, "new\n").unwrap();
+    git_cli(&dir, &["add", "b.txt"]);
+    refresh(&mut rig, &git);
+    wait(&mut rig, &git, "two changes", |g| g.changes.len() == 2);
+    let editors = rig.ws.read_with(&rig.cx, |w, _| w.editors().clone());
+    rig.cx.update(|_, cx| rig.ws.update(cx, |w, cx| w.open_diff(a.clone(), cx)));
+
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.commit("the other file".into(), false, cx)));
+    wait(&mut rig, &git, "the first commit", |g| g.changes.len() == 1);
+    rig.cx.run_until_parked();
+    assert!(editors.read_with(&rig.cx, |e, _| e.diff_tab().is_some()), "a.txt still has its change");
+
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.stage(vec![a.clone()], cx)));
+    wait(&mut rig, &git, "staged", |g| g.staged().len() == 1);
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.commit("this file".into(), false, cx)));
+    rig.until("the diff closes", |cx| editors.read_with(cx, |e, _| e.diff_tab().is_none()));
+}
+
+#[gpui_kit::test]
 fn an_error_from_a_refresh_goes_away_with_the_next_good_refresh(cx: &mut TestAppContext) {
     let mut rig = rig(cx);
     let (git, dir) = repo(&mut rig);

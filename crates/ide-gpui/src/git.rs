@@ -76,6 +76,8 @@ pub enum RepoState {
 
 pub enum GitEvent {
     Committed,
+    /// These files of the last commit have no change left.
+    CommittedClean(Vec<PathBuf>),
     /// Git's message for the commit that ends a merge ("Merge branch ...").
     MergeMessage(String),
     TextFilterCleared,
@@ -144,6 +146,8 @@ pub struct Git {
     pub history: Vec<String>,
     pub info: Option<BranchInfo>,
     pub branches: Vec<Branch>,
+    /// What was changed when the last commit ran, until the status after it is read.
+    before_commit: Vec<PathBuf>,
     /// Counts the changes of `branches`, so a view can keep what it derived from them.
     pub branches_version: u64,
     pub diff: Option<DiffView>,
@@ -253,6 +257,7 @@ impl Git {
             history: Vec::new(),
             info: None,
             branches: Vec::new(),
+            before_commit: Vec::new(),
             branches_version: 0,
             diff: None,
             shown: None,
@@ -411,6 +416,13 @@ impl Git {
                         this.load_roots(cx);
                         this.revision += 1;
                         (this.changes, this.info, this.branches) = (changes, Some(info), branches);
+                        if !this.again {
+                            let mut clean = std::mem::take(&mut this.before_commit);
+                            clean.retain(|p| !this.changes.iter().any(|c| c.path.0 == *p));
+                            if !clean.is_empty() {
+                                cx.emit(GitEvent::CommittedClean(clean));
+                            }
+                        }
                         this.stashes = stashes;
                         match shelves {
                             Ok(shelves) => (this.shelves, this.shelf_error) = (shelves, None),
@@ -796,6 +808,7 @@ impl Git {
         self.exec("Committing\u{2026}", task, cx, move |this, committed, cx| {
             this.remember(message);
             this.log_wanted.then(|| this.reload_log(cx));
+            this.before_commit = this.changes.iter().map(|c| c.path.0.clone()).collect();
             cx.emit(GitEvent::Committed);
             if push {
                 this.push_committed(committed, cx);
