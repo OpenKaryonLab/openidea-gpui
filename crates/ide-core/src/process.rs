@@ -1060,20 +1060,27 @@ pub fn host_env(cmd: &mut Command) -> &mut Command {
     let dir = cmd.get_current_dir().map(Path::to_path_buf);
     let fixes = child_env_changes(dir.as_deref());
     let shell: Vec<_> = shell_env_for(dir.as_deref()).collect();
+    add_unset(cmd, fixes, shell);
+    cmd
+}
+
+/// Applies `fixes`, then `shell`, except to the variables `cmd` sets itself.
+fn add_unset(cmd: &mut Command, fixes: Vec<(OsString, Option<OsString>)>, shell: Vec<(OsString, OsString)>) {
     if fixes.is_empty() && shell.is_empty() {
-        return cmd;
+        return;
     }
     let explicit: Vec<OsString> = cmd.get_envs().map(|(k, _)| k.to_owned()).collect();
-    for (key, value) in fixes.into_iter().filter(|(k, _)| !explicit.contains(k)) {
+    // The registry calls it `Path`, a call site `PATH`.
+    let unset = |key: &OsStr| !explicit.iter().any(|e| same_key(e, key));
+    for (key, value) in fixes.into_iter().filter(|(k, _)| unset(k)) {
         match value {
             Some(v) => cmd.env(key, v),
             None => cmd.env_remove(key),
         };
     }
-    for (key, value) in shell.into_iter().filter(|(k, _)| !explicit.contains(k)) {
+    for (key, value) in shell.into_iter().filter(|(k, _)| unset(k)) {
         cmd.env(key, value);
     }
-    cmd
 }
 
 /// The [`host_env`] changes as `(name, value)` pairs, `None` meaning "remove", for spawners
@@ -1373,8 +1380,8 @@ fn shell_env_for(dir: Option<&Path>) -> impl Iterator<Item = (OsString, OsString
         .iter()
         .filter(|(k, _)| {
             std::env::var_os(k).is_none()
-                && !overlay.iter().any(|(o, _)| o == k)
-                && !project.iter().any(|(p, _)| p == k)
+                && !overlay.iter().any(|(o, _)| same_key(o, k))
+                && !project.iter().any(|(p, _)| same_key(p, k))
         })
         .cloned()
         .collect();
@@ -1623,6 +1630,20 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
         assert_eq!(session, pid, "the child leads its own session");
+    }
+
+    #[test]
+    fn a_variable_the_call_site_sets_is_kept_whatever_its_case_on_windows() {
+        let mut cmd = Command::new("tool");
+        cmd.env("PATH", "chosen");
+        let fixes = vec![("Path".into(), Some("registry".into())), ("OTHER".into(), Some("new".into()))];
+        add_unset(&mut cmd, fixes, vec![("path".into(), "shell".into())]);
+        let get = |name: &str| cmd.get_envs().find(|(k, _)| *k == name).and_then(|(_, v)| v).map(OsStr::to_owned);
+        assert_eq!(get("PATH"), Some("chosen".into()));
+        assert_eq!(get("OTHER"), Some("new".into()));
+        // Elsewhere they are three variables.
+        assert_eq!(get("Path").is_none(), cfg!(windows));
+        assert_eq!(get("path").is_none(), cfg!(windows));
     }
 
     #[test]
