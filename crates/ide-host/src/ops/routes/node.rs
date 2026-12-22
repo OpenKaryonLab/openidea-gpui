@@ -302,11 +302,14 @@ impl<'a> File<'a> {
     }
 }
 
+/// A mounting router: its file, its index there and the prefix it mounts under.
+type Parent = (usize, usize, Option<String>);
+
 struct Project<'a> {
     files: Vec<File<'a>>,
     by_path: HashMap<PathBuf, usize>,
     /// (file, router) → the routers that mount it.
-    parents: HashMap<(usize, usize), Vec<(usize, usize, Option<String>)>>,
+    parents: HashMap<(usize, usize), Vec<Parent>>,
 }
 
 fn normal(path: &Path) -> PathBuf {

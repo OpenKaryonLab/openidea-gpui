@@ -63,10 +63,10 @@ fn shown(path: &str, root: &Path) -> String {
 
 /// Module, then file when `by_file`, then endpoint; a group's key is its path.
 fn lines(found: &[(usize, &Endpoint)], root: &Path, by_file: bool, collapsed: &HashSet<String>) -> Vec<Line> {
-    let mut modules: BTreeMap<String, BTreeMap<String, Vec<(usize, &Endpoint)>>> = BTreeMap::new();
+    let mut modules = BTreeMap::<String, BTreeMap<String, Vec<_>>>::new();
     for (at, e) in found {
         let file = if by_file { e.path.to_string_lossy().into_owned() } else { String::new() };
-        modules.entry(routes::module_dir(&e.path.0)).or_default().entry(file).or_default().push((*at, e));
+        modules.entry(routes::module_dir(&e.path.0)).or_default().entry(file).or_default().push((*at, *e));
     }
     let mut out = Vec::new();
     let group = |out: &mut Vec<Line>, key: &str, label: String, depth: usize, count: usize| {

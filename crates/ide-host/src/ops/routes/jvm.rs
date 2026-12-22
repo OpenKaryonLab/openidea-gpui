@@ -14,6 +14,9 @@ struct Annotation {
     open: Option<usize>,
 }
 
+/// A method and the index of its file.
+type MethodAt<'a> = (usize, &'a Method);
+
 struct Method {
     name: String,
     at: usize,
@@ -384,9 +387,9 @@ impl<'a> Jvm<'a> {
         &self,
         of: (usize, usize),
         mapped: &dyn Fn(usize, &Method) -> bool,
-    ) -> Vec<((usize, &Method), (usize, &Method))> {
+    ) -> Vec<(MethodAt<'_>, MethodAt<'_>)> {
         let supers = self.supers(of);
-        let mut out: Vec<((usize, &Method), (usize, &Method))> = Vec::new();
+        let mut out = Vec::new();
         let arity = |f: usize, m: &Method| self.files[f].src.split(m.params.clone(), b',').len();
         let same =
             |a: (usize, &Method), b: (usize, &Method)| a.1.name == b.1.name && arity(a.0, a.1) == arity(b.0, b.1);
