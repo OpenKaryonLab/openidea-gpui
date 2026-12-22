@@ -1693,11 +1693,11 @@ pub(crate) fn analyzer_first() -> Box<crate::ServersFn> {
         for s in &mut servers {
             match s.name.as_str() {
                 "java-analyzer" => s.fallback = false,
-                JDTLS => s.fallback = true,
+                "jdtls" => s.fallback = true,
                 _ => {}
             }
         }
-        servers.sort_by_key(|s| s.name == JDTLS);
+        servers.sort_by_key(|s| s.name != "java-analyzer");
         servers
     })
 }
