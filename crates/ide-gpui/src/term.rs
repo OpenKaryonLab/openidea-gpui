@@ -11,6 +11,7 @@ use crate::ctxpop;
 use crate::findbar::{Closed, FindBar};
 use crate::icons;
 use crate::links::{self, Link};
+use crate::plugins::console::Look;
 use crate::serial::Serial;
 use crate::theme::{self, metrics};
 use crate::workspace::Workspace;
@@ -143,6 +144,16 @@ impl Dimensions for Dims {
 
 pub type Send_ = Box<dyn Fn(String, &mut App)>;
 pub type Resized = Box<dyn Fn(u16, u16, &mut App)>;
+/// The most rows a line is followed up or down from the one asked about.
+const MAX_WRAPPED: i32 = 40;
+
+/// A printed line and where each of its characters sits, as (grid line, column).
+struct WholeLine {
+    last: i32,
+    text: String,
+    cells: Vec<(i32, usize)>,
+}
+
 pub type LinkOpened = Rc<dyn Fn(Link, &mut App)>;
 
 /// Columns of a grid that does not wrap: longer lines are scrolled sideways.
@@ -179,8 +190,10 @@ pub struct TermView {
     marked: Option<String>,
     task: Option<Task<()>>,
     opened: Option<LinkOpened>,
-    /// The link under the pointer: viewport row and column range.
-    hover: Option<(i32, usize, usize)>,
+    /// The link under the pointer: viewport row, column range and what a plugin says about it.
+    hover: Option<(i32, usize, usize, Option<String>)>,
+    /// Plugins may style this output and add links to it (Run consoles).
+    pub(crate) plugin_rules: bool,
     down_at: Option<Point<Pixels>>,
     no_wrap: bool,
     hscroll: usize,
@@ -301,6 +314,7 @@ impl TermView {
             task: None,
             opened: None,
             hover: None,
+            plugin_rules: false,
             down_at: None,
             no_wrap: false,
             hscroll: 0,
@@ -703,10 +717,81 @@ impl TermView {
         (0..self.term.columns()).map(|c| grid[GridPoint::new(line, Column(c))].c).collect()
     }
 
+    /// The printed line `line` is part of, put together from the rows it wrapped to; `None` for the IDE's own lines,
+    /// which are dim.
+    fn whole_line(&self, line: Line) -> Option<WholeLine> {
+        let grid = self.term.grid();
+        let last = Column(self.term.columns() - 1);
+        let wraps = |l: i32| grid[GridPoint::new(Line(l), last)].flags.contains(Flags::WRAPLINE);
+        let (top, bottom) = (self.term.topmost_line().0, self.term.bottommost_line().0);
+        let mut first = line.0;
+        while first > top && line.0 - first < MAX_WRAPPED && wraps(first - 1) {
+            first -= 1;
+        }
+        let mut out = WholeLine { last: first, text: String::new(), cells: Vec::new() };
+        loop {
+            for col in 0..=last.0 {
+                let cell = &grid[GridPoint::new(Line(out.last), Column(col))];
+                if !cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+                    out.text.push(cell.c);
+                    out.cells.push((out.last, col));
+                }
+            }
+            if out.last >= bottom || out.last - first >= 2 * MAX_WRAPPED || !wraps(out.last) {
+                break;
+            }
+            out.last += 1;
+        }
+        let text = out.text.trim_end().len();
+        out.text.truncate(text);
+        out.cells.truncate(out.text.chars().count());
+        let own = out.text.chars().zip(&out.cells).find(|(c, _)| *c != ' ');
+        let dim = |at: &(i32, usize)| grid[GridPoint::new(Line(at.0), Column(at.1))].flags.contains(Flags::DIM);
+        own.is_some_and(|(_, at)| !dim(at)).then_some(out)
+    }
+
+    /// How plugins want the cells on screen to look, by grid line and column.
+    pub fn plugin_looks(&self, cx: &App) -> HashMap<(i32, usize), Look> {
+        let mut out = HashMap::new();
+        let rules = crate::plugins::console::rules(cx);
+        if !self.plugin_rules || rules.is_empty() {
+            return out;
+        }
+        let offset = self.display_offset() as i32;
+        let mut line = -offset;
+        while line < self.term.screen_lines() as i32 - offset {
+            if let Some(whole) = self.whole_line(Line(line)) {
+                let chars: Vec<usize> = whole.text.char_indices().map(|(i, _)| i).collect();
+                for (range, look) in rules.looks(&whole.text) {
+                    let from = chars.partition_point(|i| *i < range.start);
+                    let to = chars.partition_point(|i| *i < range.end);
+                    out.extend(whole.cells[from..to].iter().map(|c| (*c, look)));
+                }
+                line = whole.last.max(line);
+            }
+            line += 1;
+        }
+        out
+    }
+
     /// The link under `position`: its viewport row, its column range and the link itself.
-    fn link_at(&self, position: Point<Pixels>) -> Option<(i32, usize, usize, Link)> {
+    fn link_at(&self, position: Point<Pixels>, cx: &App) -> Option<(i32, usize, usize, Link)> {
         self.opened.as_ref()?;
         let (point, _) = self.cell_at(position);
+        if self.plugin_rules
+            && let rules = crate::plugins::console::rules(cx)
+            && !rules.is_empty()
+        {
+            let line = self.whole_line(point.line)?;
+            let at = line.cells.iter().position(|c| *c == (point.line.0, point.column.0))?;
+            return rules.links(&line.text).into_iter().find_map(|l| {
+                let (s, e) = l.range();
+                let row = line.cells.get(s..e).filter(|_| (s..e).contains(&at))?;
+                let cols = row.iter().filter(|c| c.0 == point.line.0).map(|c| c.1);
+                let (first, last) = (cols.clone().min()?, cols.max()?);
+                Some((point.line.0 + self.display_offset() as i32, first, last + 1, l))
+            });
+        }
         let text = self.line_text(point.line);
         let col = point.column.0;
         let row = point.line.0 + self.display_offset() as i32;
@@ -878,7 +963,10 @@ impl TermView {
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
         if self.opened.is_some() && event.pressed_button.is_none() {
-            let hover = self.link_at(event.position).map(|(row, s, e, _)| (row, s, e));
+            let hover = self.link_at(event.position, cx).map(|(row, s, e, link)| {
+                let tooltip = if let Link::Plugin { tooltip, .. } = link { tooltip } else { None };
+                (row, s, e, tooltip)
+            });
             if hover != self.hover {
                 self.hover = hover;
                 cx.notify();
@@ -901,7 +989,7 @@ impl TermView {
             if !clicked && self.prefs.copy_on_selection {
                 self.copy(cx);
             }
-            if clicked && let Some((.., link)) = self.link_at(event.position) {
+            if clicked && let Some((.., link)) = self.link_at(event.position, cx) {
                 self.term.selection = None;
                 if let Some(opened) = self.opened.clone() {
                     opened(link, cx);
@@ -999,6 +1087,7 @@ impl Render for TermView {
             .on_mouse_move(cx.listener(|this, e, _, cx| this.on_mouse_move(e, cx)))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, e, _, cx| this.on_mouse_up(e, cx)))
             .on_scroll(cx.listener(|this, e, _, cx| this.on_wheel(e, cx)))
+            .when_some(self.hover.as_ref().and_then(|h| h.3.clone()), |d, tip| d.tooltip(crate::theme::tooltip(tip)))
             .child(
                 canvas(
                     {
@@ -1047,6 +1136,7 @@ impl TermView {
         let origin = |row: i32, col: usize| bounds.origin + point(cw * col as f32, ch * row as f32);
 
         let (columns, hit) = (self.term.columns(), self.found_cells());
+        let looks = self.plugin_looks(cx);
         let mut backgrounds: Vec<(i32, usize, usize, Hsla)> = Vec::new();
         let mut run = Run::default();
         for indexed in content.display_iter {
@@ -1065,7 +1155,14 @@ impl TermView {
             if bold_named && let Color::Named(n) = cell.fg {
                 fg = self.hsla(Color::Named(n.to_bright()), cx);
             }
-            if cell.flags.contains(Flags::DIM) {
+            let look = looks.get(&(indexed.point.line.0, indexed.point.column.0)).copied().unwrap_or_default();
+            if let Some(color) = look.fg {
+                fg = self.hsla(Color::Named(color), cx);
+            }
+            if let Some(color) = look.bg {
+                bg = self.hsla(Color::Named(color), cx);
+            }
+            if cell.flags.contains(Flags::DIM) || look.dim {
                 fg = fg.opacity(0.66);
             }
             if cell.flags.contains(Flags::INVERSE) {
@@ -1094,10 +1191,10 @@ impl TermView {
             }
             let style = Style {
                 fg,
-                bold: cell.flags.intersects(Flags::BOLD),
-                italic: cell.flags.contains(Flags::ITALIC),
-                underline: cell.flags.intersects(Flags::ALL_UNDERLINES),
-                strike: cell.flags.contains(Flags::STRIKEOUT),
+                bold: cell.flags.intersects(Flags::BOLD) || look.bold,
+                italic: cell.flags.contains(Flags::ITALIC) || look.italic,
+                underline: cell.flags.intersects(Flags::ALL_UNDERLINES) || look.underline,
+                strike: cell.flags.contains(Flags::STRIKEOUT) || look.strike,
             };
             if wide || !cell.c.is_ascii() && cell.c.is_whitespace() {
                 run.flush();
@@ -1124,7 +1221,7 @@ impl TermView {
             window.paint_quad(fill(rect, color));
         }
         run.paint_all(origin, (&family, size, ch, cw), window, cx);
-        if let Some((row, start, end)) = self.hover {
+        if let &Some((row, start, end, _)) = &self.hover {
             let (s, e) = (start.max(self.hscroll) - self.hscroll, end.saturating_sub(self.hscroll));
             if e > s {
                 let at = origin(row, s) + point(px(0.), ch - px(1.));

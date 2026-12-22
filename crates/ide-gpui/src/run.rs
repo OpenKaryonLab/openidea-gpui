@@ -2262,6 +2262,7 @@ impl Run {
                 cx,
             );
             view.attach(feed, cx);
+            view.plugin_rules = true;
             view.on_link(Rc::new(move |link, cx| {
                 open_link(link, &workspace, handle.get(), &link_backend, cwd.clone(), cx)
             }));
@@ -2616,6 +2617,10 @@ pub(crate) fn open_link(
     let target = match link {
         Link::Url { url, .. } => return cx.open_url(&url),
         Link::File { target, .. } => target,
+        Link::Plugin { run, .. } => {
+            workspace.update(cx, |w, cx| w.run_plugin(run, cx)).ok();
+            return;
+        }
     };
     let root = workspace.read_with(cx, |w, _| w.project().map(|p| p.root.clone())).ok().flatten();
     let base = cwd.map(|c| if c.is_absolute() { c } else { root.clone().unwrap_or_default().join(c) }).or(root);
@@ -2730,6 +2735,14 @@ impl Render for Run {
         let panel = self.tabs.get(self.active).and_then(|t| t.tests.as_ref()).map(|t| t.1.clone());
         let selected_output = panel.as_ref().and_then(|p| p.read(cx).selected_output());
         let output_el = selected_output.map(|l| self.test_output(l, cx).into_any_element());
+        let plugin_tools = self.tabs.get(self.active).map(|t| {
+            let id = t.id.get().map_or_else(|| t.serial.to_string(), |id| id.0.to_string());
+            (id, t.config.clone(), t.exit.is_none())
+        });
+        let plugin_tools = plugin_tools.map(|(id, config, running)| {
+            crate::plugins::ui::run_toolbar(id, &config, running, false, &self.backend, cx)
+        });
+        let plugin_tools = plugin_tools.unwrap_or_default();
         let theme = cx.theme();
         let tabs: Vec<_> = self
             .tabs
@@ -2904,6 +2917,7 @@ impl Render for Run {
                 self.tool("run-clear", "trash", "Clear All", false, has, None, cx)
                     .on_click(cx.listener(|this, _, _, cx| this.clear(this.active, cx))),
             )
+            .children(plugin_tools)
             .child(
                 self.tool(
                     "run-more-actions",
@@ -3004,6 +3018,7 @@ impl Render for Run {
 pub enum Menu {
     Chooser,
     Devices,
+    PluginDevices,
     More,
     /// CLion's CMake profile switcher.
     Profiles,
@@ -3018,7 +3033,6 @@ pub fn config_icon(kind: &str, is_test: bool) -> &'static str {
         "compound" => "gutter-run-all",
         "program" | "jar-application" => "file-binary",
         "spring-boot" => "spring-boot",
-    PluginDevices,
         "tomcat" => "tomcat",
         "npm" => "file-npm",
         "bun" => "file-bun",
@@ -3095,6 +3109,8 @@ impl RunBar {
             self.load_profiles(cx);
         } else if self.menu == Some(Menu::Devices) {
             self.run.update(cx, |r, cx| r.load_devices(false, cx));
+        } else if self.menu == Some(Menu::PluginDevices) {
+            self.run.update(cx, |r, cx| r.list_devices(cx));
         }
         cx.notify();
     }
@@ -3109,8 +3125,6 @@ impl RunBar {
             let result = task.await;
             this.update(cx, |this, cx| {
                 this.profiles = Some(
-        } else if self.menu == Some(Menu::PluginDevices) {
-            self.run.update(cx, |r, cx| r.list_devices(cx));
                     result
                         .map(|list| list.profiles.into_iter().filter(|p| p.enabled).map(|p| p.name).collect())
                         .map_err(|e| e.message),
@@ -3497,20 +3511,6 @@ impl Render for RunBar {
                 .tooltip(theme::tooltip("Flutter Device"))
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_menu(Menu::Devices, cx)))
         });
-        let chooser = div()
-            .id("run-chooser")
-            .debug_selector(|| "run-chooser".into())
-            .h(metrics::toolbar_widget())
-            .max_w(px(260.))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(6.))
-            .px(px(8.))
-            .rounded(metrics::toolbar_button_radius())
-            .cursor_pointer()
-            .when(self.menu == Some(Menu::Chooser), |d| d.bg(p.toolbar_hover))
-            .hover(|d| d.bg(p.toolbar_hover))
         let plugin_device = self.plugin_device(cx).map(|name| {
             div()
                 .id("run-devices")
@@ -3530,6 +3530,20 @@ impl Render for RunBar {
                 .tooltip(theme::tooltip("Run Device"))
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_menu(Menu::PluginDevices, cx)))
         });
+        let chooser = div()
+            .id("run-chooser")
+            .debug_selector(|| "run-chooser".into())
+            .h(metrics::toolbar_widget())
+            .max_w(px(260.))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.))
+            .px(px(8.))
+            .rounded(metrics::toolbar_button_radius())
+            .cursor_pointer()
+            .when(self.menu == Some(Menu::Chooser), |d| d.bg(p.toolbar_hover))
+            .hover(|d| d.bg(p.toolbar_hover))
             .children(selected.as_ref().map(|c| {
                 div().relative().flex_none().child(icons::icon(config_icon(&c.kind, c.is_test), px(16.), cx)).children(
                     running.then(|| {
@@ -3649,6 +3663,7 @@ impl Render for RunBar {
                     Some((_, list)) => self.device_popup(frame, list, cx),
                     None => frame,
                 },
+                Menu::PluginDevices => self.plugin_device_popup(frame, cx),
                 Menu::Chooser => frame
                     .children(configs.iter().enumerate().map(|(i, (id, label))| {
                         let id = id.clone();
@@ -3663,7 +3678,6 @@ impl Render for RunBar {
                             }))
                     }))
                     .when(configs.is_empty(), |d| {
-                Menu::PluginDevices => self.plugin_device_popup(frame, cx),
                         d.child(div().px(px(8.)).py(px(4.)).text_color(p.fg_muted).child("No configurations"))
                     })
                     .child(
@@ -3795,6 +3809,7 @@ impl Render for RunBar {
             Some(Menu::Profiles) => profile_popup = popup.take(),
             Some(Menu::Chooser) => chooser_popup = popup.take(),
             Some(Menu::Devices) => device_popup = popup.take(),
+            Some(Menu::PluginDevices) => plugin_popup = popup.take(),
             _ => {}
         }
         div()
@@ -3807,9 +3822,9 @@ impl Render for RunBar {
             .children(profiles.map(|d| div().relative().child(d).children(profile_popup)))
             .children(device.map(|d| div().relative().child(d).children(device_popup)))
             .child(div().relative().child(chooser).children(chooser_popup))
+            .children(plugin_device.map(|d| div().relative().child(d).children(plugin_popup)))
             .children(resume_button)
             .child(run_button)
-            Some(Menu::PluginDevices) => plugin_popup = popup.take(),
             .child(debug_button)
             .children(stop_button)
             .child(more)
@@ -3822,7 +3837,6 @@ fn reports_label(tab: Option<&RunTab>, cx: &App) -> &'static str {
     let memcheck = tab.is_some_and(|t| {
         t.sanitizers.1.read(cx).reports().iter().any(|r| r.sanitizer == sanitizers::Sanitizer::Valgrind)
     });
-            .children(plugin_device.map(|d| div().relative().child(d).children(plugin_popup)))
     if memcheck { "Memcheck" } else { "Sanitizers" }
 }
 

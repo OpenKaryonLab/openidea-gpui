@@ -6,7 +6,7 @@ wasm = "dist/plugin.wasm"
 activation = ["on-command:*"]
 
 [capabilities]
-required = ["storage", "project.read", "events", "events.input", "clipboard.read", "editor.read", "process:sh", "ide.commands"]
+required = ["storage", "project.read", "events", "events.input", "clipboard.read", "editor.read", "process:sh", "ide.commands", "vcs.read"]
 
 [[contributes.runDetectors]]
 id = "marked"
@@ -41,6 +41,44 @@ when = "editorLangId == rust"
 [[contributes.menus]]
 menu = "projectView.context"
 command = "about"
+
+[[contributes.menus]]
+menu = "runConsole.toolbar"
+command = "where"
+
+[[contributes.menus]]
+menu = "database.source.context"
+command = "where"
+
+[[contributes.menus]]
+menu = "database.schema.context"
+command = "where"
+
+[[contributes.menus]]
+menu = "database.table.context"
+command = "where"
+
+[[contributes.menus]]
+menu = "database.column.context"
+command = "where"
+
+[[contributes.menus]]
+menu = "git.branches.popup"
+command = "git"
+
+[[contributes.menus]]
+menu = "git.branch.context"
+command = "git"
+
+[[contributes.devices]]
+id = "boards"
+name = "Boards"
+command = "sh"
+args = ["-c", 'echo "[{\"id\":\"a\",\"name\":\"Board A\"},{\"id\":\"b\",\"name\":\"Board B\",\"running\":true}]"']
+appliesTo = "on-board"
+runArgs = ["${device.id}"]
+env = { BOARD = "${device.name}" }
+prepare = ["sh", "-c", 'echo "ready-$0"', "${device.id}"]
 
 [[contributes.commands]]
 id = "about"
@@ -114,3 +152,19 @@ hidden = true
 [[contributes.commands]]
 id = "task"
 title = "Run a Task"
+
+[[contributes.commands]]
+id = "where"
+title = "Tell Where"
+
+[[contributes.commands]]
+id = "git"
+title = "Tell the Branch"
+
+[[contributes.commands]]
+id = "rules"
+title = "Colour the Consoles"
+
+[[contributes.commands]]
+id = "compare"
+title = "Compare Revisions"

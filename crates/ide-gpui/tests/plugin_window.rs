@@ -5,7 +5,7 @@
 mod common;
 
 use common::{Rig, rig_with};
-use gpui_kit::{ClipboardItem, TestAppContext};
+use gpui_kit::{ClipboardItem, Modifiers, MouseButton, TestAppContext};
 use ide_gpui::plugins::ui::RunCommand;
 use ide_gpui::prompt::Level;
 use ide_gpui::workspace::ToolId;
@@ -331,4 +331,185 @@ fn a_plugin_hears_what_happens_in_the_window(cx: &mut TestAppContext) {
         }
     }
     panic!("missing {:?} in {heard}", wanted.iter().filter(|w| !heard.contains(**w)).collect::<Vec<_>>());
+}
+
+fn press(rig: &mut Rig, selector: &str, button: MouseButton) {
+    let selector: &'static str = selector.to_owned().leak();
+    rig.cx.update(|window, _| window.refresh());
+    rig.cx.run_until_parked();
+    let at = rig.cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} is on screen")).center();
+    rig.cx.simulate_mouse_move(at, None, Modifiers::none());
+    rig.cx.simulate_mouse_down(at, button, Modifiers::none());
+    rig.cx.simulate_mouse_up(at, button, Modifiers::none());
+    rig.cx.run_until_parked();
+}
+
+fn click(rig: &mut Rig, selector: &str) {
+    press(rig, selector, MouseButton::Left)
+}
+
+fn sh(id: &str, args: &[&str]) -> ide_run::RunConfig {
+    serde_json::from_value(serde_json::json!({
+        "id": id, "name": id, "kind": "shell", "command": "sh", "args": args, "cwd": null, "env": {},
+        "detected": false, "isTest": false, "debugAdapter": null,
+    }))
+    .unwrap()
+}
+
+fn printed(rig: &mut Rig, runs: &gpui_kit::Entity<ide_gpui::run::Run>, start: &str) -> usize {
+    let line = |r: &ide_gpui::run::Run, cx: &gpui_kit::App| {
+        r.view(0).and_then(|v| v.read(cx).text().lines().position(|l| l.starts_with(start)))
+    };
+    rig.until_clocked(start, |cx| runs.read_with(cx, |r, cx| line(r, cx).is_some()));
+    runs.read_with(&rig.cx, line).unwrap()
+}
+
+#[cfg(unix)]
+#[gpui_kit::test]
+fn a_plugin_colours_and_links_a_run_console_and_adds_a_button(cx: &mut TestAppContext) {
+    let mut rig = installed(cx, &[]);
+    let ws = rig.ws.clone();
+    let runs = ws.read_with(&rig.cx, |w, cx| w.run_bar().read(cx).run().clone());
+    run(&mut rig, "rules", None);
+    expect(&mut rig, "coloured");
+    let config = sh("noisy", &["-c", "echo 'see T-42 danger'; sleep 60"]);
+    rig.cx.update(|window, cx| {
+        ws.update(cx, |w, cx| w.open_tool(ToolId::Run, window, cx));
+        runs.update(cx, |r, cx| r.start(config, cx));
+    });
+    let row = printed(&mut rig, &runs, "see T-42");
+    rig.cx.run_until_parked();
+    let view = runs.read_with(&rig.cx, |r, _| r.view(0).unwrap().clone());
+    let looks = view.read_with(&rig.cx, |v, cx| v.plugin_looks(cx));
+    let red = looks.values().filter(|l| l.bold && l.fg == Some(alacritty_terminal::vte::ansi::NamedColor::Red));
+    assert_eq!(red.count(), "danger".len());
+    let at = view.read_with(&rig.cx, |v, _| v.position_of(row, 5));
+    rig.cx.simulate_click(at, Modifiers::none());
+    expect(&mut rig, "T-42 ticket");
+
+    click(&mut rig, "plugin-tool-test.window-ui-where");
+    expect(&mut rig, "noisy true");
+    rig.cx.update(|_, cx| runs.update(cx, |r, cx| r.stop(0, cx)));
+}
+
+#[cfg(unix)]
+#[gpui_kit::test]
+fn a_run_starts_on_the_device_a_plugin_lists(cx: &mut TestAppContext) {
+    let mut rig = installed(cx, &[]);
+    let runs = rig.ws.read_with(&rig.cx, |w, cx| w.run_bar().read(cx).run().clone());
+    let config = sh("boards", &["-c", "echo \"on $BOARD as $1\"", "on-board"]);
+    let saved = config.clone();
+    rig.cx.update(|_, cx| runs.update(cx, |r, cx| r.save(saved, cx)));
+    let r = runs.clone();
+    rig.until("the configuration", |cx| r.read_with(cx, |r, _| r.configs().iter().any(|c| c.id == "boards")));
+    rig.cx.update(|_, cx| runs.update(cx, |r, cx| r.select("boards", cx)));
+    let r = runs.clone();
+    rig.until("the running device", |cx| {
+        r.read_with(cx, |r, _| r.chosen_device(&config).is_some_and(|(_, d)| d.name == "Board B"))
+    });
+
+    click(&mut rig, "run-devices");
+    click(&mut rig, "run-device-a");
+    let config = runs.read_with(&rig.cx, |r, _| r.selected_config().cloned().unwrap());
+    rig.cx.update(|_, cx| runs.update(cx, |r, cx| r.start(config.clone(), cx)));
+    printed(&mut rig, &runs, "on Board A as ready-a");
+    let kept = runs.read_with(&rig.cx, |r, _| r.selected_config().cloned().unwrap());
+    assert_eq!(kept.args, config.args, "the configuration itself has no device");
+
+    let again = sh("plain", &["-c", "echo \"on $BOARD.\""]);
+    let r = runs.clone();
+    assert!(r.read_with(&rig.cx, |r, _| r.chosen_device(&again).is_none()));
+}
+
+#[gpui_kit::test]
+fn the_database_tree_has_a_menu_with_the_plugins_entries(cx: &mut TestAppContext) {
+    let mut rig = installed(cx, &[]);
+    let file = rig.project().join("app.db");
+    let ws = rig.ws.clone();
+    rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_tool(ToolId::Database, window, cx)));
+    let panel = rig.ws.read_with(&rig.cx, |w, _| w.database_panel());
+    std::fs::write(&file, b"").unwrap();
+    rig.cx.update(|_, cx| panel.update(cx, |p, cx| p.add_sqlite(file, cx)));
+    let p = panel.clone();
+    rig.until("the connection", |cx| p.read_with(cx, |p, _| !p.connected.is_empty()));
+    let source = panel.read_with(&rig.cx, |p, _| p.sources[0].id.clone());
+    click(&mut rig, "db-console");
+    let editors = rig.ws.read_with(&rig.cx, |w, _| w.editors().clone());
+    let key = ide_gpui::db::console_key(&source);
+    let tab = editors.read_with(&rig.cx, |e, _| e.extra(&key)).expect("the console");
+    let console = tab.downcast::<ide_gpui::db::Console>().ok().expect("a console");
+    rig.cx.update(|window, cx| {
+        console.update(cx, |c, cx| {
+            c.set_text("create table people(id integer primary key, name text)", window, cx);
+            c.execute(cx);
+        })
+    });
+    let c = console.clone();
+    rig.until("the statement", |cx| c.read_with(cx, |c, _| !c.running));
+    press(&mut rig, "db-node-app.db/main", MouseButton::Right);
+    click(&mut rig, "db-menu-1");
+    let p = panel.clone();
+    rig.until("the new table", |cx| p.read_with(cx, |p, _| p.tables(&source, "main").is_some_and(|t| !t.is_empty())));
+    let id = panel.read_with(&rig.cx, |p, _| p.sources[0].id.clone());
+    let table = ide_gpui::db::Node::Table(id, "main".into(), "people".into());
+    rig.cx.update(|_, cx| panel.update(cx, |p, cx| p.toggle(table, cx)));
+    let found = |rig: &mut Rig| {
+        rig.cx.update(|window, _| window.refresh());
+        rig.cx.run_until_parked();
+        rig.cx.debug_bounds("db-node-app.db/main/people/id").is_some()
+    };
+    for _ in 0..100 {
+        if found(&mut rig) {
+            break;
+        }
+        rig.settle(std::time::Duration::from_millis(50));
+    }
+    for (node, wanted) in [
+        ("app.db", "app.db sqlite false"),
+        ("app.db/main", "main schema"),
+        ("app.db/main/people", "main people table"),
+        ("app.db/main/people/id", "people id INTEGER true"),
+    ] {
+        press(&mut rig, &format!("db-node-{node}"), MouseButton::Right);
+        click(&mut rig, "db-menu-100");
+        expect(&mut rig, wanted);
+    }
+}
+
+#[gpui_kit::test]
+fn a_plugin_adds_to_the_branches_popup_and_compares_revisions(cx: &mut TestAppContext) {
+    let mut rig = installed(cx, &[("a.txt", b"one\n")]);
+    let dir = rig.project();
+    let git = rig.ws.read_with(&rig.cx, |w, cx| w.git_bar().read(cx).git().clone());
+    let commit = |text: &str| {
+        std::fs::write(dir.join("a.txt"), text).unwrap();
+        common::git_cli(&dir, &["add", "a.txt"]);
+        let who = ["-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"];
+        common::git_cli(&dir, &[&who[..], &["commit", "-m", "change"]].concat());
+        common::git_cli(&dir, &["rev-parse", "HEAD"]).trim().to_owned()
+    };
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.init_repository(cx)));
+    let g = git.clone();
+    rig.until("init", |cx| g.read_with(cx, |g, _| g.busy.is_none() && g.repo == ide_gpui::git::RepoState::Repo));
+    let (old, new) = (commit("one\n"), commit("two\n"));
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.refresh(cx)));
+    let g = git.clone();
+    rig.until("the branch", |cx| {
+        g.read_with(cx, |g, _| g.busy.is_none() && g.branch_name().is_some() && !g.branches.is_empty())
+    });
+    let name = git.read_with(&rig.cx, |g, _| g.branch_name().unwrap().to_owned());
+
+    let bar = rig.ws.read_with(&rig.cx, |w, _| w.git_bar().clone());
+    rig.cx.update(|_, cx| bar.update(cx, |b, cx| b.toggle(cx)));
+    click(&mut rig, "git-plugin-test.window-ui-git");
+    expect(&mut rig, "1 none");
+    rig.cx.update(|_, cx| bar.update(cx, |b, cx| b.toggle(cx)));
+    press(&mut rig, &format!("git-branch-row-{name}"), MouseButton::Right);
+    click(&mut rig, "git-popup-branch-menu-100");
+    expect(&mut rig, &format!("1 refs/heads/{name}"));
+
+    run(&mut rig, "compare", Some(&format!("{}|{old}|{new}", dir.display())));
+    expect(&mut rig, "compared");
+    let editors = rig.ws.read_with(&rig.cx, |w, _| w.editors().clone());
+    rig.until("the comparison", |cx| editors.read_with(cx, |e, _| e.diff_tab().is_some()));
 }

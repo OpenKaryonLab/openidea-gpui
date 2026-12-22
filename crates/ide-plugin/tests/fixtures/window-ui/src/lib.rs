@@ -1,8 +1,9 @@
 //! What a plugin asks of its window (API 1.22): prompts, runs, terminals, tabs and events. Each command shows its
 //! outcome in the status bar item `answer`.
 use openidea_plugin::{
-    ContentAction, ContentDiff, ContentTab, ContentTabAction, ContentTabReply, Error, Event, EventKind, Invocation,
-    PickItem, Plugin, RunConfigDraft, StatusItem, host, register_plugin,
+    ConsoleLinkRule, ConsoleRule, ContentAction, ContentDiff, ContentTab, ContentTabAction, ContentTabReply, Error,
+    Event, EventKind, Invocation, PickItem, Plugin, RevisionComparison, RunConfigDraft, StatusItem, host,
+    register_plugin,
 };
 
 #[derive(Default)]
@@ -22,7 +23,7 @@ fn items() -> [PickItem; 3] {
 }
 
 impl Plugin for WindowUi {
-    fn run_command(&mut self, id: &str, _: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
+    fn run_command(&mut self, id: &str, invocation: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
         match id {
             "about" | "secret" => show(format!("{id}: {}", arg.unwrap_or("nothing"))),
             "pick" => show(host::pick("Choose a letter", &items())?.unwrap_or_else(|| "none".into())),
@@ -109,6 +110,65 @@ impl Plugin for WindowUi {
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }
                 show("cancelled")
+            }
+            "where" => {
+                let v: serde_json::Value = serde_json::from_str(arg.unwrap_or_default()).unwrap_or_default();
+                let of = |list: &str, keys: &[&str]| {
+                    let words = keys.iter().map(|k| v[list][0][*k].to_string().replace('"', ""));
+                    show(words.collect::<Vec<_>>().join(" "))
+                };
+                if v["sources"].is_array() {
+                    of("sources", &["name", "driver", "readOnly"])
+                } else if v["schemas"].is_array() {
+                    of("schemas", &["schema", "kind"])
+                } else if v["tables"].is_array() {
+                    of("tables", &["schema", "table", "kind"])
+                } else if v["columns"].is_array() {
+                    of("columns", &["table", "column", "typeName", "primaryKey"])
+                } else if v["text"].is_string() {
+                    show(format!("{} {}", v["text"].as_str().unwrap_or_default(), v["argument"]).replace('"', ""))
+                } else {
+                    show(format!("{} {}", v["configId"], v["running"]).replace('"', ""))
+                }
+            }
+            "git" => {
+                let git = invocation.git_action_context().ok_or(Error::NotFound("the Git context".into()))?;
+                show(format!("{} {}", git.repositories.len(), git.branch.map_or("none".into(), |b| b.full_ref)))
+            }
+            "rules" => {
+                host::set_console_rules(&[ConsoleRule {
+                    pattern: "danger".into(),
+                    foreground: Some("red".into()),
+                    styles: vec!["bold".into()],
+                    ignore_case: false,
+                    background: None,
+                    whole_line: false,
+                    enabled: true,
+                }])?;
+                host::set_console_links(&[ConsoleLinkRule {
+                    pattern: r"T-\d+".into(),
+                    command: "where".into(),
+                    argument: Some("ticket".into()),
+                    ignore_case: false,
+                    tooltip: None,
+                    foreground: None,
+                    styles: Vec::new(),
+                    enabled: true,
+                }])?;
+                show("coloured")
+            }
+            "compare" => {
+                let words: Vec<String> = arg.unwrap_or_default().split('|').map(str::to_owned).collect();
+                let [repository, left, right] =
+                    <[String; 3]>::try_from(words).map_err(|_| Error::Invalid("arg".into()))?;
+                host::open_revision_comparison(&RevisionComparison {
+                    repository,
+                    left,
+                    right,
+                    left_label: None,
+                    right_label: None,
+                })?;
+                show("compared")
             }
             _ => Err(Error::NotFound(id.into())),
         }

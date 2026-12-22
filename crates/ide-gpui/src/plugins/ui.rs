@@ -4,6 +4,7 @@
 use super::when::{self, Facts};
 use crate::backend::Backend;
 use crate::ctxpop::Row;
+use crate::theme::{self, metrics};
 use gpui_kit::*;
 use ide_extension::UiContribution;
 use ide_host::plugins::PluginsSnapshot;
@@ -13,16 +14,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Runs a plugin's command with what a menu says it is about.
-#[derive(Clone, Debug, Default, PartialEq, Action, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Action, serde::Serialize, serde::Deserialize, Eq)]
 #[action(namespace = plugins, no_json)]
 pub struct RunCommand {
     pub plugin: String,
     pub command: String,
     pub arg: Option<String>,
     pub paths: Vec<PathBuf>,
-}
     /// The repositories and the branch a Git menu is about.
     pub git: Option<ide_plugin::GitActionContext>,
+}
 
 /// The UI contributions of the live plugins, their names, and what each window's editor is.
 #[derive(Default)]
@@ -167,7 +168,6 @@ fn entries(menu: &str, view: Option<(&str, &str)>, base: &Facts, about: &[Facts]
         .collect()
 }
 
-/// The rows of `entries`, numbered from `first`: those of one plugin that name the same submenu are collected under it,
 /// The plugins' entries of the branches popup, or of the menu of a branch.
 pub fn git_menu(branch: bool, backend: &Backend, cx: &App) -> Vec<MenuEntry> {
     let slot = if branch { "git.branch.context" } else { "git.branches.popup" };
@@ -228,6 +228,7 @@ pub fn run_toolbar(
     toolbar("runConsole.toolbar", &about, Some(arg.to_string()), backend, cx)
 }
 
+/// The rows of `entries`, numbered from `first`: those of one plugin that name the same submenu are collected under it,
 /// a submenu of one row is that row.
 pub fn rows(entries: &[MenuEntry], first: usize) -> Vec<Row> {
     let mut out: Vec<(Option<(&str, &str)>, Vec<Row>)> = Vec::new();

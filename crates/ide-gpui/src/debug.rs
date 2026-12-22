@@ -14,7 +14,7 @@ use crate::exprfield::{ExprEvent, ExprField};
 use crate::goroutines;
 use crate::icons;
 use crate::launch;
-use crate::links::{self, Link};
+use crate::links::Link;
 use crate::lsp::Intel;
 use crate::prompt::Level;
 use crate::run::Run;
@@ -3971,6 +3971,15 @@ impl Render for DebugPanel {
             )
             .into_any_element()
         });
+        let about = {
+            let d = self.debugger.read(cx);
+            let of = |s: &Session| Some((s.id.0.to_string(), s.config.clone()?, s.exit.is_none()));
+            d.current().and_then(of).map(|run| (run, d.backend.clone()))
+        };
+        let plugin_tools = about.map(|((id, config, live), backend)| {
+            crate::plugins::ui::run_toolbar(id, &config, live, true, &backend, cx)
+        });
+        let plugin_tools = plugin_tools.unwrap_or_default();
         let toolbar = div()
             .flex()
             .flex_row()
@@ -4056,6 +4065,7 @@ impl Render for DebugPanel {
                 cx,
                 |d, cx| d.show_execution_point(cx),
             ))
+            .children(plugin_tools)
             .child(
                 div().debug_selector(|| "dbg-more".into()).child(
                     div()
@@ -4402,6 +4412,7 @@ impl Render for DebugPanel {
             }
             DebugTab::Coroutines => self.coroutines_body(cx),
             DebugTab::Console => {
+                let plugin_rules = crate::plugins::console::rules(cx);
                 let lines = console.iter().rev().take(MAX_ROWS).rev().enumerate().map(|(i, l)| {
                     let color = match l.kind {
                         Kind::Err => theme.danger,
@@ -4411,40 +4422,57 @@ impl Render for DebugPanel {
                     };
                     let intel = self.debugger.read(cx).intel.clone();
                     let root = self.debugger.read(cx).key.as_ref().map(|k| k.0.clone());
-                    let mut parts = div().id(("dbg-line", i)).px_2().flex().flex_row().flex_wrap().text_color(color);
-                    let mut at = 0;
-                    let bytes: Vec<usize> = l.text.char_indices().map(|(i, _)| i).chain([l.text.len()]).collect();
-                    for (n, link) in links::find_links(&l.text).into_iter().enumerate() {
-                        let (start, end) = link.range();
-                        let (start, end) = (bytes[start], bytes[end]);
-                        parts = parts.child(div().whitespace_nowrap().child(l.text[at..start].to_owned()));
-                        at = end;
-                        let (intel, root) = (intel.clone(), root.clone());
-                        parts = parts.child(
-                            div()
-                                .id(("dbg-link", i * 1000 + n))
-                                .whitespace_nowrap()
-                                .cursor_pointer()
-                                .text_color(theme.primary)
-                                .underline()
-                                .child(l.text[start..end].to_owned())
-                                .on_click(move |_, _, cx| match &link {
-                                    Link::Url { url, .. } => cx.open_url(url),
-                                    Link::File { target, .. } => {
-                                        let pos = target.line.map(|l| {
-                                            Pos::new(l.saturating_sub(1), target.col.map_or(0, |c| c.saturating_sub(1)))
-                                        });
-                                        let path = PathBuf::from(&target.path);
-                                        let path = match &root {
-                                            Some(root) if path.is_relative() => root.join(&path),
-                                            _ => path,
-                                        };
-                                        intel.update(cx, |i, cx| i.open(path, pos, cx));
-                                    }
-                                }),
-                        );
-                    }
-                    parts.child(div().whitespace_nowrap().child(l.text[at..].to_owned()))
+                    let workspace = self.workspace.clone();
+                    let rules = match l.kind {
+                        Kind::Out | Kind::Err => plugin_rules.clone(),
+                        _ => Default::default(),
+                    };
+                    let color_of = |c| crate::term::default_color(c as usize, cx);
+                    let parts = rules.spans(&l.text).into_iter().enumerate().map(|(n, span)| {
+                        let look = span.look;
+                        let part = div()
+                            .id(("dbg-link", i * 1000 + n))
+                            .whitespace_nowrap()
+                            .when(span.link.is_some(), |d| d.cursor_pointer().text_color(theme.primary).underline())
+                            .when_some(look.fg, |d, c| d.text_color(color_of(c)))
+                            .when_some(look.bg, |d, c| d.bg(color_of(c)))
+                            .when(look.bold, |d| d.font_weight(FontWeight::BOLD))
+                            .when(look.italic, |d| d.italic())
+                            .when(look.underline, |d| d.underline())
+                            .when(look.strike, |d| d.line_through())
+                            .when(look.dim, |d| d.opacity(0.66))
+                            .child(l.text[span.range].to_owned());
+                        let Some(link) = span.link else { return part };
+                        let (intel, root, workspace) = (intel.clone(), root.clone(), workspace.clone());
+                        let tip = if let Link::Plugin { tooltip, .. } = &link { tooltip.clone() } else { None };
+                        part.when_some(tip, |d, tip| d.tooltip(theme::tooltip(tip))).on_click(move |_, _, cx| {
+                            match &link {
+                                Link::Url { url, .. } => cx.open_url(url),
+                                Link::Plugin { run, .. } => {
+                                    workspace.update(cx, |w, cx| w.run_plugin(run.clone(), cx)).ok();
+                                }
+                                Link::File { target, .. } => {
+                                    let pos = target.line.map(|l| {
+                                        Pos::new(l.saturating_sub(1), target.col.map_or(0, |c| c.saturating_sub(1)))
+                                    });
+                                    let path = PathBuf::from(&target.path);
+                                    let path = match &root {
+                                        Some(root) if path.is_relative() => root.join(&path),
+                                        _ => path,
+                                    };
+                                    intel.update(cx, |i, cx| i.open(path, pos, cx));
+                                }
+                            }
+                        })
+                    });
+                    div()
+                        .id(("dbg-line", i))
+                        .px_2()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .text_color(color)
+                        .children(parts.collect::<Vec<_>>())
                 });
                 div()
                     .flex_1()

@@ -1,6 +1,7 @@
 //! Plugins (`features/plugins`): the plugin host every window shares, the Plugins page (installed plugins and the
 //! marketplace, Install from Disk, Import IntelliJ Theme), plugin commands in Find Action, and plugin themes.
 
+pub mod console;
 pub mod content;
 pub mod events;
 pub mod prompts;
@@ -145,6 +146,7 @@ pub fn refresh(plugins: &PluginHost, cx: &mut App) {
     let list = commands_of(&snapshot);
     cx.default_global::<Commands>().list = list;
     ui::set(&snapshot, cx);
+    console::refresh(plugins, cx);
     apply_theme(snapshot.active_theme.as_ref(), cx);
 }
 
