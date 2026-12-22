@@ -677,7 +677,7 @@ fn new_window_opens_a_file_beside_the_window_of_its_project(cx: &mut TestAppCont
     cx.update(|cx| ide_gpui::commands::open_forwarded(args(&[t.a.root.clone()]), cx));
     cx.run_until_parked();
     assert_eq!(cx.update(|cx| cx.windows().len()), 2);
-    cx.update(|cx| ide_gpui::commands::open_forwarded(args(&[file.clone()]), cx));
+    cx.update(|cx| ide_gpui::commands::open_forwarded(args(std::slice::from_ref(&file)), cx));
     cx.run_until_parked();
     assert_eq!(cx.update(|cx| cx.windows().len()), 3, "the file has a window of its own");
     assert_eq!(t.a.tabs(), 0);

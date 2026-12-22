@@ -1120,7 +1120,7 @@ fn sticky_folders_stay_over_the_scrolled_list_and_scroll_back_on_a_click(cx: &mu
     rig.until("the big folder", |r| r.visible().iter().any(|n| n == "f119.txt"));
     let scroll = |rig: &mut Rig, lines: f32| {
         let at = rig.bounds("tree-row-1").center();
-        rig.cx.simulate_event(gpui_kit::ScrollWheelEvent {
+        rig.cx.simulate_event(gpui_kit::ScrollEvent {
             position: at,
             delta: gpui_kit::ScrollDelta::Lines(point(0., lines)),
             ..Default::default()
