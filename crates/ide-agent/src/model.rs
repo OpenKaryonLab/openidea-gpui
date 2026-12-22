@@ -838,6 +838,9 @@ pub struct AgentProvider {
     pub command_read_only_reason: Option<AgentCommandReadOnlyReason>,
     /// Whether the command was found (on `PATH`).
     pub installed: bool,
+    /// Command the project host can run to install this missing built-in CLI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_install_command: Option<String>,
     /// Whether OpenIDEA can run this agent's sign-in flow directly in an embedded terminal.
     #[serde(default)]
     pub can_sign_in: bool,
@@ -847,6 +850,12 @@ pub struct AgentProvider {
     /// It takes model IDs it doesn't list, so one can be typed in.
     #[serde(default)]
     pub accepts_any_model: bool,
+    /// The built-in agent this one is an instance of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    /// A built-in agent, of which another instance can be added.
+    #[serde(default)]
+    pub can_duplicate: bool,
     /// Environment variables it starts with (from its agent file).
     pub env: BTreeMap<String, String>,
     /// Settings (models, modes…) the agent offered last time it ran; empty before its first session.
@@ -857,6 +866,29 @@ pub struct AgentProvider {
     /// Slash commands it offered last time.
     pub commands: Vec<AgentCommand>,
     pub source: AgentSource,
+}
+
+/// The installs of a built-in agent's CLI that its Executable setting offers, and how to
+/// sign in to the one it launches from a terminal.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentExecutables {
+    /// The managed install first, then the ones on `PATH` in `PATH` order.
+    pub installs: Vec<AgentExecutable>,
+    /// The executable used for sign-in. Environment values stay with the backend launch.
+    pub login_program: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentExecutable {
+    pub path: String,
+    /// `x.y.z` from `--version`; `None` when it did not answer.
+    pub version: Option<String>,
+    /// The copy OpenIDEA installed and updates.
+    pub managed: bool,
+    /// The one an empty setting (auto-detection) launches.
+    pub auto: bool,
 }
 
 /// Why the executable cannot be changed in built-in agent settings.
@@ -1946,13 +1978,16 @@ pub struct McpProbeResult {
     pub error: Option<String>,
 }
 
-/// Payload for creating a custom ACP agent (always the ACP driver); the id
-/// becomes the `<config>/agents/<id>.toml` file name.
+/// Payload for creating a custom ACP agent, or an instance of built-in `base` (which
+/// launches as its base does when `command` is empty); the id becomes the
+/// `<config>/agents/<id>.toml` file name.
 #[derive(Clone, Debug, Deserialize, Type)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CustomAgentInput {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub base: Option<String>,
     pub command: String,
     #[serde(default)]
     pub args: Vec<String>,

@@ -303,6 +303,36 @@ async fn window_reports_supply_editor_selection_and_problems_then_disappear_on_c
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn editor_tools_answer_for_the_window_of_the_project_used_last() {
+    let h = Harness::new();
+    h.host.open_project("twin", &h.root).unwrap();
+    let report = |window: &str, file: &str| {
+        h.host.mcp_reports.set_focused_editor(
+            window,
+            Some(FocusedEditor {
+                path: h.root.join(file).into(),
+                selection: Range::new(Pos::new(0, 0), Pos::new(0, 0)),
+                selected_text: String::new(),
+            }),
+            true,
+        );
+    };
+    report("main", "src/a.txt");
+    report("twin", "src/b.txt");
+    // The user moves on to another project's window; the project keeps its last window.
+    h.open_second();
+    h.focus("second");
+    assert_eq!(h.json("get_current_file", json!({})).await["filePath"], "src/b.txt");
+    report("main", "src/a.txt");
+    h.focus("second");
+    assert_eq!(h.json("get_current_file", json!({})).await["filePath"], "src/a.txt");
+    // Closing it hands over to the other window of the project.
+    h.host.close_project("main");
+    assert_eq!(h.json("get_current_file", json!({})).await["filePath"], "src/b.txt");
+    h.host.close_project("twin");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn restricted_projects_have_only_read_tools_and_remote_projects_explain_the_limitation() {
     let h = Harness::new();
     assert!(!h.host.project("main").unwrap().is_trusted());
@@ -558,6 +588,75 @@ async fn run_configurations_are_listed_a_page_at_a_time_and_filtered() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn phpunit_final_methods_have_their_own_run_points() {
+    let h = Harness::new();
+    h.trust().await;
+    std::fs::write(h.root.join("composer.json"), r#"{"require-dev":{"phpunit/phpunit":"^11"}}"#).unwrap();
+    let src = [
+        "<?php",
+        "use PHPUnit\\Framework\\Attributes\\Test;",
+        "final class CalcTest extends \\PHPUnit\\Framework\\TestCase {",
+        "    #[Test]",
+        "    final public function adds() {}",
+        "    public function helper() {}",
+        "}",
+    ];
+    std::fs::write(h.root.join("CalcTest.php"), src.join("\n")).unwrap();
+    let found = h.json("get_run_configurations", json!({"filePath": "CalcTest.php"})).await;
+    assert_eq!(
+        found["runPoints"],
+        json!([
+            {"line": 3, "description": "Run 'CalcTest'", "elementText": "CalcTest"},
+            {"line": 5, "description": "Run 'CalcTest::adds'", "elementText": "CalcTest::adds"}
+        ])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn run_points_of_a_pest_test_file_are_its_tests() {
+    let h = Harness::new();
+    h.trust().await;
+    std::fs::write(h.root.join("composer.json"), r#"{"require-dev": {"pestphp/pest": "^5.0"}}"#).unwrap();
+    std::fs::create_dir_all(h.root.join("tests/Shipping")).unwrap();
+    let parcel = [
+        "<?php",
+        "",
+        "describe('parcel', function () {",
+        "    it('bills the volumetric weight', function () {",
+        "        expect(4800)->toBeGreaterThan(2400);",
+        "    });",
+        "",
+        "    it('rejects a skipped status', fn () => true);",
+        "    /*",
+        "    describe('disabled', function () {",
+        "    */",
+        "    arch /* rule */ (",
+        "        // Description",
+        "        'is final' /* note */",
+        "    )->expect(Parcel::class)->toBeFinal();",
+        "});",
+    ];
+    std::fs::write(h.root.join("tests/Shipping/ParcelTest.php"), parcel.join("\n")).unwrap();
+    let found = h.json("get_run_configurations", json!({"filePath": "tests/Shipping/ParcelTest.php"})).await;
+    let points: Vec<(u64, &str)> = found["runPoints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| (p["line"].as_u64().unwrap(), p["description"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        points,
+        [
+            (3, "Run 'parcel'"),
+            (4, "Run 'parcel → it bills the volumetric weight'"),
+            (8, "Run 'parcel → it rejects a skipped status'"),
+            (12, "Run 'parcel → is final'"),
+        ],
+        "{found}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn git_status_and_diff_on_a_temporary_repository() {
     let h = Harness::new();
     let git = |args: &[&str]| {
@@ -595,6 +694,35 @@ async fn git_status_and_diff_on_a_temporary_repository() {
     assert!(h.call("git_diff", json!({})).await.contains("src/a.txt"));
     assert!(h.call("git_diff", json!({"staged":true})).await.is_empty());
     assert!(!h.tmp.path().join("executed").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn git_log_filter_paths_are_resolved_inside_the_project() {
+    let h = Harness::new();
+    h.trust().await;
+    let filter = || {
+        h.events.lock().unwrap().iter().rev().find_map(|(_, e)| match e {
+            IdeEvent::VcsLogFilterChanged { root, branches, paths } => {
+                Some((root.clone(), branches.clone(), paths.clone()))
+            }
+            _ => None,
+        })
+    };
+    let applied =
+        h.json("set_git_log_filter", json!({"branches":["main"],"paths":["src", ".", h.root.join("src/a.txt")]})).await;
+    assert_eq!(applied, json!({"branches":["main"],"paths":["src", "", "src/a.txt"]}));
+    let (root, branches, paths) = filter().unwrap();
+    assert_eq!(root.as_ref(), h.root.as_path());
+    assert_eq!(branches, Some(vec!["main".to_owned()]));
+    let paths: Vec<PathBuf> = paths.unwrap().iter().map(|p| p.to_path_buf()).collect();
+    assert_eq!(paths, vec![h.root.join("src"), h.root.clone(), h.root.join("src/a.txt")]);
+
+    // Clearing one filter leaves the other out of the event.
+    h.json("set_git_log_filter", json!({"paths":[]})).await;
+    assert_eq!(filter().map(|(_, b, p)| (b, p.map(|p| p.len()))), Some((None, Some(0))));
+
+    assert!(h.error("set_git_log_filter", json!({"paths":["../elsewhere"]})).await.contains("outside the project"));
+    assert!(h.error("set_git_log_filter", json!({})).await.contains("pass `branches`, `paths`, or both"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1641,12 +1769,24 @@ const MAIN_RS: &str = "fn main() {\n    let a = price(1);\n    show(a);\n}\nfn s
 const C_RS: &str = "fn helper() {\n    price(2);\n}\n";
 const LIBRARY_URI: &str = "jar:file:///lib.jar!/Caller.class";
 
-/// A language server for `rust` that knows the call hierarchy of the files above.
+/// A language server for Rust navigation and hierarchy requests.
 struct CallServer {
+    type_hierarchy: bool,
     root: PathBuf,
+    started: tokio::sync::Notify,
+    cancelled: tokio::sync::Notify,
+    release: std::sync::mpsc::SyncSender<()>,
+    wait: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
 }
 
 impl CallServer {
+    fn wait_for_cancel(&self) -> Value {
+        self.started.notify_one();
+        if self.wait.lock().unwrap().recv_timeout(std::time::Duration::from_secs(10)).is_ok() {
+            self.cancelled.notify_one();
+        }
+        Value::Null
+    }
     fn uri(&self, path: &str) -> String {
         ide_lsp::path_to_uri_string(&self.root.join(path))
     }
@@ -1661,6 +1801,16 @@ impl CallServer {
             _ => (LIBRARY_URI.to_owned(), r(0, 0, 9, 1), r(2, 4, 2, 10)),
         };
         json!({"name":name,"kind":12,"uri":uri,"range":range,"selectionRange":selection})
+    }
+    fn type_item(&self, name: &str) -> Value {
+        let (file, kind, line, col) = match name {
+            "Price" => ("src/api.rs", 11, 0, 13),
+            _ => ("src/rates.rs", 23, 1, 7),
+        };
+        let pos = |character: usize| json!({"line":line,"character":character});
+        json!({"name":name,"kind":kind,"uri":self.uri(file),"data":{"key":name},"tags":[1],
+            "range":{"start":pos(0),"end":pos(col + name.len() + 1)},
+            "selectionRange":{"start":pos(col),"end":pos(col + name.len())}})
     }
     fn call(&self, name: &str, key: &str, sites: &[(u32, u32, u32)]) -> Value {
         let sites: Vec<Value> = sites
@@ -1687,15 +1837,123 @@ impl CallServer {
 }
 
 impl ide_jsonrpc::Handler for CallServer {
-    fn on_notification(&self, _: &str, _: Value) {}
+    fn on_notification(&self, method: &str, _: Value) {
+        if method == "$/cancelRequest" {
+            let _ = self.release.try_send(());
+        }
+    }
     fn on_request(&self, method: &str, p: Value) -> Result<Value, (i64, String)> {
         let item = p["item"]["name"].as_str().unwrap_or_default();
         Ok(match method {
             "initialize" => json!({"capabilities": {
                 "textDocumentSync": {"openClose": true, "change": 1},
                 "callHierarchyProvider": true,
+                "typeHierarchyProvider": self.type_hierarchy,
+                "implementationProvider": true,
                 "documentSymbolProvider": true,
             }}),
+            "textDocument/implementation" if p["position"] == json!({"line":0,"character":13}) => {
+                let item = self.item("helper");
+                json!([{"uri":item["uri"],"range":item["selectionRange"]}])
+            }
+            "textDocument/implementation" if p["position"] == json!({"line":1,"character":7}) => {
+                let links = ["show", "helper", "main", "Caller", "show"].map(|name| {
+                    let item = self.item(name);
+                    json!({"targetUri":item["uri"],"targetRange":item["range"],"targetSelectionRange":item["selectionRange"]})
+                });
+                Value::Array(links.into())
+            }
+            "textDocument/implementation" if p["position"] == json!({"line":0,"character":7}) => {
+                let uri = self.uri("src/large.rs");
+                let locations = (0..=1000).rev().map(|i| {
+                    let line = i + 18999;
+                    let end = if i == 1000 { 20000 } else { 9 };
+                    json!({"uri":uri,"range":{"start":{"line":line,"character":0},"end":{"line":line,"character":end}}})
+                });
+                Value::Array(locations.collect())
+            }
+            "textDocument/implementation" if p["position"] == json!({"line":0,"character":1}) => {
+                let mut locations = Vec::new();
+                let mut add = |path, line| {
+                    let pos = json!({"line":line,"character":0});
+                    locations.push(json!({"uri":self.uri(path),"range":{"start":pos,"end":pos}}));
+                };
+                add("src/main.rs", 0);
+                add("src/main.rs", 99);
+                add("src/missing.rs", 0);
+                add("../external.rs", 0);
+                #[cfg(unix)]
+                add("src/link.rs", 0);
+                Value::Array(locations)
+            }
+            "textDocument/implementation" if p["position"] == json!({"line":0,"character":2}) => self.wait_for_cancel(),
+            "textDocument/prepareTypeHierarchy" => {
+                if p["textDocument"]["uri"] == self.uri("src/lib.rs") {
+                    if p["position"]["line"] != 0 {
+                        return Ok(json!([]));
+                    }
+                    return Ok(match p["position"]["character"].as_u64() {
+                        Some(0) => json!([self.type_item("First"), self.type_item("Second")]),
+                        Some(1) => json!([self.type_item("Many")]),
+                        Some(2) => self.wait_for_cancel(),
+                        Some(3) => json!([self.type_item("Pending")]),
+                        Some(4) => json!([self.type_item("Broken")]),
+                        _ => json!([]),
+                    });
+                }
+                for name in ["Price", "Rate"] {
+                    let ty = self.type_item(name);
+                    if p["textDocument"]["uri"] == ty["uri"] && p["position"] == ty["selectionRange"]["start"] {
+                        return Ok(json!([ty]));
+                    }
+                }
+                Value::Null
+            }
+            "typeHierarchy/subtypes" | "typeHierarchy/supertypes" => {
+                if p["item"]["data"]["key"] != item || p["item"]["tags"] != json!([1]) {
+                    return Err((-32602, "missing type data".into()));
+                }
+                match (method, item) {
+                    (_, "Pending") => self.wait_for_cancel(),
+                    (_, "Broken") => return Err((-32603, "type lookup failed".into())),
+                    ("typeHierarchy/subtypes", "First") => {
+                        let mut first = self.type_item("Rate");
+                        first["detail"] = json!("first");
+                        let mut library = self.type_item("Library");
+                        library["uri"] = json!(LIBRARY_URI);
+                        json!([library, first])
+                    }
+                    ("typeHierarchy/subtypes", "Second") => {
+                        let mut other = self.type_item("Rate");
+                        other["detail"] = json!("second");
+                        let mut longer = other.clone();
+                        longer["selectionRange"]["end"]["character"] = json!(12);
+                        let mut external = self.type_item("External");
+                        let path = self.root.parent().unwrap().join("external.rs");
+                        external["uri"] = json!(ide_lsp::path_to_uri_string(&path));
+                        json!([other, longer, self.type_item("Cost"), external])
+                    }
+                    ("typeHierarchy/subtypes", "Many") => {
+                        let mut rate = self.type_item("Rate");
+                        Value::Array(
+                            (0..=1000)
+                                .rev()
+                                .map(|line| {
+                                    for key in ["range", "selectionRange"] {
+                                        rate[key]["start"]["line"] = json!(line);
+                                        rate[key]["end"]["line"] = json!(line);
+                                    }
+                                    rate.clone()
+                                })
+                                .collect(),
+                        )
+                    }
+                    ("typeHierarchy/subtypes", "Price") => json!([self.type_item("Rate")]),
+                    ("typeHierarchy/supertypes", "Rate") => json!([self.type_item("Price")]),
+                    ("typeHierarchy/subtypes", _) => Value::Null,
+                    _ => json!([]),
+                }
+            }
             "textDocument/prepareCallHierarchy" => self.prepare(&p),
             "callHierarchy/incomingCalls" if item == "price" => json!([
                 self.call("main", "from", &[(1, 12, 17)]),
@@ -1721,6 +1979,11 @@ impl ide_jsonrpc::Handler for CallServer {
 
 /// The harness with the files above and [`CallServer`] serving them.
 async fn call_hierarchy_harness() -> (Harness, tokio::task::JoinHandle<()>) {
+    let (h, accept, _) = navigation_harness(true).await;
+    (h, accept)
+}
+
+async fn navigation_harness(type_hierarchy: bool) -> (Harness, tokio::task::JoinHandle<()>, Arc<CallServer>) {
     let h = Harness::new();
     h.trust().await;
     for (path, text) in [("src/lib.rs", LIB_RS), ("src/main.rs", MAIN_RS), ("other/c.rs", C_RS)] {
@@ -1729,7 +1992,16 @@ async fn call_hierarchy_harness() -> (Harness, tokio::task::JoinHandle<()>) {
     }
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let server = Arc::new(CallServer { root: h.root.clone() });
+    let (release, wait) = std::sync::mpsc::sync_channel(1);
+    let calls = Arc::new(CallServer {
+        type_hierarchy,
+        root: h.root.clone(),
+        started: Default::default(),
+        cancelled: Default::default(),
+        release,
+        wait: std::sync::Mutex::new(wait),
+    });
+    let server = calls.clone();
     let accept = tokio::spawn(async move {
         let mut peers = Vec::new();
         while let Ok((stream, _)) = listener.accept().await {
@@ -1742,7 +2014,334 @@ async fn call_hierarchy_harness() -> (Harness, tokio::task::JoinHandle<()>) {
     h.host.project("main").unwrap().lsp.set_servers_hook(Box::new(move |language, _| {
         if language.as_str() == "rust" { vec![cfg.clone()] } else { Vec::new() }
     }));
-    (h, accept)
+    (h, accept, calls)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn implementations_use_the_providers_utf16_position() {
+    let (h, _server) = call_hierarchy_harness().await;
+    let source = h.root.join("src/api.rs");
+    std::fs::write(&source, "/*📦*/ trait Price {}\r\n").unwrap();
+    let result = h.json("find_implementations", json!({"filePath":source,"line":1,"column":14})).await;
+    assert_eq!(
+        result,
+        json!({"total":1,"items":[{"filePath":"other/c.rs",
+        "startLine":1,"startColumn":4,"endLine":1,"endColumn":10,"lineText":"fn helper() {"}]})
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn implementations_filter_and_sort_method_links_before_paging() {
+    let (h, _server) = call_hierarchy_harness().await;
+    std::fs::write(h.root.join("src/api.rs"), "trait Price {\n    fn amount();\n}\n").unwrap();
+    let mut args = json!({"filePath":"src/api.rs","line":2,"column":8,"limit":1});
+    let first = h.json("find_implementations", args.clone()).await;
+    assert_eq!(
+        first,
+        json!({"total":4,"nextOffset":1,"more":true,"items":[
+        {"filePath":LIBRARY_URI,"startLine":3,"startColumn":5,"endLine":3,"endColumn":11}]})
+    );
+    args["paths"] = json!(["!other/"]);
+    args["offset"] = json!(1);
+    let last = h.json("find_implementations", args.clone()).await;
+    assert_eq!(
+        last,
+        json!({"total":2,"items":[{"filePath":"src/main.rs","startLine":5,
+        "startColumn":4,"endLine":5,"endColumn":8,"lineText":"fn show(v: u64) {}"}]})
+    );
+    args["paths"] = json!(["other/"]);
+    assert_eq!(h.json("find_implementations", args).await, json!({"total":1,"items":[]}));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn implementations_bound_pages_and_snippets_even_for_full_line_ranges() {
+    let (h, _server) = call_hierarchy_harness().await;
+    let text = format!("{}{}", "fn f() {}\r\n".repeat(19_999), "x".repeat(20_000));
+    std::fs::write(h.root.join("src/large.rs"), text).unwrap();
+    let mut args = json!({"filePath":"src/lib.rs","line":1,"column":8,"offset":1000});
+    let last = h.json("find_implementations", args.clone()).await;
+    assert_eq!(last["total"], 1001);
+    assert_eq!(last["items"][0]["startLine"], 20000);
+    assert_eq!(last["items"][0]["endColumn"], 20001);
+    assert_eq!(last["items"][0]["lineText"], format!("{}…", "x".repeat(100)));
+    assert!(last.get("more").is_none() && last.get("nextOffset").is_none());
+    args["offset"] = json!(0);
+    for (limit, count) in [(None, 100), (Some(1), 1), (Some(100), 100), (Some(1000), 1000), (Some(1001), 1000)] {
+        if let Some(n) = limit {
+            args["limit"] = json!(n);
+        }
+        let page = h.json("find_implementations", args.clone()).await;
+        assert_eq!(page["items"].as_array().unwrap().len(), count);
+        assert_eq!(page["items"][0]["lineText"], "fn f() {}");
+        assert_eq!(page["nextOffset"], count);
+        assert_eq!(page["more"], true);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn implementations_read_only_available_lines_in_allowed_roots_including_unsaved_edits() {
+    let (h, _server) = call_hierarchy_harness().await;
+    let external = h.root.parent().unwrap().join("external.rs");
+    std::fs::write(&external, "outside").unwrap();
+    #[cfg(unix)]
+    {
+        let other = external.with_file_name("other.rs");
+        std::fs::write(&other, "linked").unwrap();
+        std::os::unix::fs::symlink(other, h.root.join("src/link.rs")).unwrap();
+    }
+    let project = h.host.project("main").unwrap();
+    let doc = project.documents.open(&h.root.join("src/main.rs")).unwrap();
+    project
+        .documents
+        .edit(doc.id, doc.version, ChangeSet { changes: vec![TextChange { from: 0, to: 0, insert: "pub ".into() }] })
+        .unwrap();
+    let found = h.json("find_implementations", json!({"filePath":"src/lib.rs","line":1,"column":2})).await;
+    let items = found["items"].as_array().unwrap();
+    assert_eq!(items.len(), if cfg!(unix) { 5 } else { 4 });
+    assert!(items.iter().any(|i| i["filePath"] == ide_core::ipc_path::to_ipc(&external)));
+    let lines: Vec<_> = items.iter().filter_map(|i| i["lineText"].as_str()).collect();
+    assert_eq!(lines, ["pub fn main() {"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn implementations_cancel_the_server_request_close_the_document_and_allow_retry() {
+    let (h, _accept, server) = navigation_harness(true).await;
+    let project = h.host.project("main").unwrap();
+    let source = h.root.join("src/lib.rs");
+    let (host, root) = (h.host.clone(), h.root.clone());
+    let cancel = CancellationToken::new();
+    let token = cancel.clone();
+    let pending = tokio::task::spawn_blocking(move || {
+        Registry::new(host).call(
+            &root,
+            "find_implementations",
+            r#"{"filePath":"src/lib.rs","line":1,"column":3}"#,
+            token,
+        )
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        server.started.notified().await;
+        cancel.cancel();
+        server.cancelled.notified().await;
+        let error = pending.await.unwrap().unwrap_err();
+        assert!(matches!(error, ide_mcp::ToolCallError::Failed(e) if e == ide_core::IdeError::cancelled().message));
+        assert!(project.documents.by_path(&source).is_none());
+        let retry = h.json("find_implementations", json!({"filePath":"src/lib.rs","line":1,"column":14})).await;
+        assert_eq!(retry["total"], 1);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn implementations_distinguish_empty_results_from_invalid_requests() {
+    let (h, _server) = call_hierarchy_harness().await;
+    let at_end = json!({"filePath":"src/lib.rs","line":3,"column":2});
+    assert_eq!(h.json("find_implementations", at_end.clone()).await, json!({"items":[],"total":0}));
+    for (key, value, reason) in [
+        ("line", json!(-1), "positive"),
+        ("line", json!(0), "positive"),
+        ("column", json!(-1), "positive"),
+        ("column", json!(0), "positive"),
+        ("line", json!(99), "out of bounds"),
+        ("column", json!(3), "out of bounds"),
+        ("line", json!(4294967296_u64), "positive"),
+        ("column", json!(4294967296_u64), "positive"),
+        ("limit", json!(-1), "limit"),
+        ("limit", json!(0), "limit"),
+        ("offset", json!(-1), "offset"),
+        ("paths", json!(["!"]), "Exclude"),
+        ("paths", json!(["["]), "glob"),
+        ("filePath", json!("../external.rs"), "outside"),
+    ] {
+        let mut args = at_end.clone();
+        args[key] = value;
+        let error = h.error("find_implementations", args.clone()).await;
+        assert!(error.contains(reason), "{args}: {error}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn implementations_are_read_only_and_report_missing_support() {
+    let h = Harness::new();
+    let registry = Registry::new(h.host.clone());
+    let tools = registry.tools(&h.root).unwrap();
+    let tool = tools.iter().find(|t| t.name == "find_implementations").unwrap();
+    assert!(tool.read_only && !tool.destructive);
+    assert_eq!(tool.input_schema["required"], json!(["filePath", "line", "column"]));
+    let args = json!({"filePath":"src/a.txt","line":1,"column":1});
+    let error = h.error("find_implementations", args.clone()).await;
+    assert!(error.contains("implementation"), "{error}");
+    h.set("disabledTools", json!(["find_implementations"]));
+    assert!(registry.tools(&h.root).unwrap().iter().all(|t| t.name != "find_implementations"));
+    assert!(h.error("find_implementations", args).await.contains("unknown tool"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn type_hierarchy_is_read_only_and_reports_missing_support() {
+    let h = Harness::new();
+    let registry = Registry::new(h.host.clone());
+    let tools = registry.tools(&h.root).unwrap();
+    let tool = tools.iter().find(|t| t.name == "get_type_hierarchy").unwrap();
+    assert!(tool.read_only && !tool.destructive);
+    assert_eq!(tool.input_schema["required"], json!(["filePath", "line", "column"]));
+    let args = json!({"filePath":"src/a.txt","line":1,"column":1});
+    let error = h.error("get_type_hierarchy", args.clone()).await;
+    assert!(error.contains("no running language server supports type hierarchy"), "{error}");
+    h.set("disabledTools", json!(["get_type_hierarchy"]));
+    assert!(registry.tools(&h.root).unwrap().iter().all(|t| t.name != "get_type_hierarchy"));
+    assert!(h.error("get_type_hierarchy", args).await.contains("unknown tool"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn type_hierarchy_follows_name_positions_in_both_directions() {
+    let (h, _server) = call_hierarchy_harness().await;
+    let source = h.root.join("src/api.rs");
+    std::fs::write(&source, "/*📦*/ trait Price {}\r\n").unwrap();
+    std::fs::write(h.root.join("src/rates.rs"), "\nstruct Rate;\n").unwrap();
+    let project = h.host.project("main").unwrap();
+    let doc = project.documents.open(&source).unwrap();
+    let mut args = json!({"filePath":source,"line":1,"column":14});
+    let children = h.json("get_type_hierarchy", args.clone()).await;
+    assert_eq!(
+        children,
+        json!({"total":1,"items":[{"name":"Rate","kind":"struct",
+        "filePath":"src/rates.rs","startLine":2,"startColumn":8,"endLine":2,"endColumn":12}]})
+    );
+    assert_eq!(project.documents.by_path(&source), Some(doc.id));
+    let child = &children["items"][0];
+    let mut next = json!({"filePath":child["filePath"],"line":child["startLine"],"column":child["startColumn"]});
+    assert_eq!(h.json("get_type_hierarchy", next.clone()).await, json!({"items":[],"total":0}));
+    next["direction"] = json!("supertypes");
+    assert_eq!(
+        h.json("get_type_hierarchy", next).await,
+        json!({"total":1,"items":[{"name":"Price",
+        "kind":"interface","filePath":"src/api.rs","startLine":1,"startColumn":14,"endLine":1,"endColumn":19}]})
+    );
+    args["direction"] = json!("supertypes");
+    assert_eq!(h.json("get_type_hierarchy", args).await, json!({"items":[],"total":0}));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn type_hierarchy_merges_roots_by_name_and_full_range_before_paging() {
+    let (h, _server) = call_hierarchy_harness().await;
+    let external = h.root.parent().unwrap().join("external.rs");
+    std::fs::write(&external, "struct External;").unwrap();
+    let mut args = json!({"filePath":"src/lib.rs","line":1,"column":1,"direction":"subtypes","paths":[" "]});
+    let all = h.json("get_type_hierarchy", args.clone()).await;
+    assert_eq!(all["total"], 5);
+    let items = all["items"].as_array().unwrap();
+    assert!(items.iter().any(|i| i["filePath"] == LIBRARY_URI));
+    let outside = items.iter().find(|i| i["name"] == "External").unwrap();
+    assert_eq!(outside["filePath"], ide_core::ipc_path::to_ipc(&external));
+    let denied = json!({"filePath":outside["filePath"],"line":1,"column":1});
+    assert!(h.error("get_type_hierarchy", denied).await.contains("outside"));
+    args["paths"] = json!(["!other/"]);
+    let excluded = h.json("get_type_hierarchy", args.clone()).await;
+    assert!(!names(&excluded).contains(&"Library"));
+    args["paths"] = json!(["src/"]);
+    let local = h.json("get_type_hierarchy", args.clone()).await;
+    assert_eq!(names(&local), ["Cost", "Rate", "Rate"]);
+    assert_eq!(local["items"][1]["detail"], "first");
+    assert_eq!(local["items"][1]["endColumn"], 12);
+    assert_eq!(local["items"][2]["endColumn"], 13);
+    args["limit"] = json!(1);
+    args["offset"] = json!(1);
+    assert_eq!(
+        h.json("get_type_hierarchy", args).await,
+        json!({"items":[local["items"][1]],"total":3,"more":true,"nextOffset":2})
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn type_hierarchy_sorts_and_bounds_large_pages() {
+    let (h, _server) = call_hierarchy_harness().await;
+    let mut args = json!({"filePath":"src/lib.rs","line":1,"column":2,"offset":0});
+    for (limit, count) in [(None, 100), (Some(1), 1), (Some(100), 100), (Some(1000), 1000), (Some(1001), 1000)] {
+        if let Some(n) = limit {
+            args["limit"] = json!(n);
+        }
+        let page = h.json("get_type_hierarchy", args.clone()).await;
+        assert_eq!(page["total"], 1001);
+        assert_eq!(page["items"].as_array().unwrap().len(), count);
+        assert_eq!(page["items"][0]["startLine"], 1);
+        assert_eq!(page["nextOffset"], count);
+        assert_eq!(page["more"], true);
+    }
+    args["offset"] = json!(1000);
+    let last = h.json("get_type_hierarchy", args.clone()).await;
+    assert_eq!(names(&last), ["Rate"]);
+    assert_eq!(last["items"][0]["startLine"], 1001);
+    assert!(last.get("more").is_none() && last.get("nextOffset").is_none());
+    args["offset"] = json!(1002);
+    assert_eq!(h.json("get_type_hierarchy", args).await, json!({"total":1001,"items":[]}));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn type_hierarchy_cancels_preparation_and_lookup_and_allows_retry() {
+    for column in [3, 4] {
+        let (h, _accept, server) = navigation_harness(true).await;
+        let (host, root) = (h.host.clone(), h.root.clone());
+        let cancel = CancellationToken::new();
+        let token = cancel.clone();
+        let pending = tokio::task::spawn_blocking(move || {
+            let args = json!({"filePath":"src/lib.rs","line":1,"column":column});
+            Registry::new(host).call(&root, "get_type_hierarchy", &args.to_string(), token)
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            server.started.notified().await;
+            cancel.cancel();
+            server.cancelled.notified().await;
+            let error = pending.await.unwrap().unwrap_err();
+            assert!(matches!(error, ide_mcp::ToolCallError::Failed(e) if e == ide_core::IdeError::cancelled().message));
+            assert!(h.host.project("main").unwrap().documents.by_path(&h.root.join("src/lib.rs")).is_none());
+            let retry = h.json("get_type_hierarchy", json!({"filePath":"src/lib.rs","line":1,"column":1})).await;
+            assert_eq!(retry["total"], 5);
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn type_hierarchy_distinguishes_invalid_input_missing_types_and_server_errors() {
+    let (h, _server) = call_hierarchy_harness().await;
+    let at_end = json!({"filePath":"src/lib.rs","line":3,"column":2});
+    for key in ["filePath", "line", "column"] {
+        let mut args = at_end.clone();
+        args.as_object_mut().unwrap().remove(key);
+        assert!(h.error("get_type_hierarchy", args).await.contains(key));
+    }
+    for (key, value, reason) in [
+        ("line", json!(-1), "positive"),
+        ("line", json!(0), "positive"),
+        ("column", json!(-1), "positive"),
+        ("column", json!(0), "positive"),
+        ("line", json!(99), "out of bounds"),
+        ("column", json!(3), "out of bounds"),
+        ("line", json!(4294967296_u64), "positive"),
+        ("column", json!(4294967296_u64), "positive"),
+        ("limit", json!(-1), "limit"),
+        ("limit", json!(0), "limit"),
+        ("offset", json!(-1), "offset"),
+        ("paths", json!(["["]), "glob"),
+        ("direction", json!("incoming"), "direction must be subtypes or supertypes"),
+    ] {
+        let mut args = at_end.clone();
+        args[key] = value;
+        let error = h.error("get_type_hierarchy", args.clone()).await;
+        assert!(error.contains(reason), "{args}: {error}");
+    }
+    for args in [at_end, json!({"filePath":"src/main.rs","line":1,"column":1})] {
+        let error = h.error("get_type_hierarchy", args).await;
+        assert!(error.contains("No symbol to show the hierarchy of at the caret"), "{error}");
+    }
+    let args = json!({"filePath":"src/lib.rs","line":1,"column":5});
+    let error = h.error("get_type_hierarchy", args.clone()).await;
+    assert!(error.contains("type lookup failed"), "{error}");
+    let (unsupported, _accept, _) = navigation_harness(false).await;
+    let error = unsupported.error("get_type_hierarchy", args).await;
+    assert!(error.contains("doesn't support type hierarchy"), "{error}");
 }
 
 fn names(result: &Value) -> Vec<&str> {
@@ -2760,6 +3359,54 @@ async fn agent_plugins_ipc_installs_for_a_harness_and_projects_native_children()
     assert!(stale.message.contains("changed since they were shown"), "{stale:?}");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn indexed_project_discovers_deeply_nested_skills_and_skips_gitignored_and_fixture_files() {
+    let h = Harness::new();
+    h.trust().await;
+
+    let write_file = |rel: &str, body: &str| {
+        let p = h.root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, body).unwrap();
+    };
+    // Initialize a minimal `.git` directory so `.gitignore` rules apply during indexing.
+    std::fs::create_dir_all(h.root.join(".git")).unwrap();
+    write_file(".gitignore", "ignored-tree/\n");
+    write_file(
+        "mango/tools/mai-grafana-dashboards/.github/skills/edit-grafana-dashboards/SKILL.md",
+        "---\nname: edit-grafana-dashboards\ndescription: Edit Grafana dashboards\n---\n",
+    );
+    write_file(
+        "crates/ide-plugin/tests/fixtures/agent-skills/skills/fixture-only/SKILL.md",
+        "---\nname: fixture-only\ndescription: Unrelated fixture\n---\n",
+    );
+    write_file(
+        "ignored-tree/a/b/c/.github/skills/ignored-skill/SKILL.md",
+        "---\nname: ignored-skill\ndescription: Gitignored deep skill\n---\n",
+    );
+
+    h.host.close_project("main");
+    let project = h.host.open_project("main", &h.root).unwrap();
+    assert!(project.index.wait_idle(std::time::Duration::from_secs(10)));
+
+    let skills = ide_host::ops::agent::agent_skills_list(&h.host, "main").await.unwrap();
+    assert!(
+        skills.iter().any(|s| {
+            s.skill.name == "edit-grafana-dashboards" && s.skill.source == ide_agent::AgentSkillSource::GithubWorkspace
+        }),
+        "deeply nested skill discovered via ProjectIndex: {skills:?}"
+    );
+    assert!(!skills.iter().any(|s| s.skill.name == "fixture-only"), "unrelated fixture ignored");
+    assert!(!skills.iter().any(|s| s.skill.name == "ignored-skill"), "gitignored deep skill ignored");
+
+    // AgentManager::commands uses the project's skills_policy_hook and also surfaces the deep skill.
+    let commands = project.agents.commands("copilot", None).await.unwrap();
+    assert!(
+        commands.iter().any(|c| c.name == "edit-grafana-dashboards"),
+        "deeply nested skill surfaced in session slash commands: {commands:?}"
+    );
+}
+
 const DEV_CONTAINER_TOOLS: [&str; 5] =
     ["devcontainer_status", "devcontainer_logs", "devcontainer_up", "devcontainer_exec", "devcontainer_stop"];
 
@@ -3087,4 +3734,646 @@ async fn browsing_an_mcp_registry_only_saves_one_disabled_connection_after_confi
     let err = catalog::browse("https://user:never-show@example.org".into(), String::new(), None).await.unwrap_err();
     assert!(!err.message.contains("never-show"));
     assert_eq!(agent::agent_mcp_list(&h.host, "main").unwrap(), saved);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn automation_tools_enforce_trust_mandatory_confirm_even_in_brave_mode_and_project_isolation() {
+    let h = Harness::new();
+    h.host.automations.boot.set_override_dir(Some(h.tmp.path().join("boot-services")));
+    h.host.automations.boot.set_executable_override(Some(h.tmp.path().join("fake-openidea-bin")));
+
+    // 1. Restricted Mode lists only read-only automation tools and refuses mutating ones.
+    let restricted_tools = Registry::new(h.host.clone()).tools(&h.root).unwrap();
+    let restricted_names: Vec<&str> = restricted_tools.iter().map(|t| t.name.as_str()).collect();
+    assert!(restricted_names.contains(&"list_automations"));
+    assert!(restricted_names.contains(&"preview_automation_schedule"));
+    assert!(!restricted_names.contains(&"save_automation"));
+    assert!(!restricted_names.contains(&"control_automation"));
+
+    let refused = h
+        .error(
+            "save_automation",
+            json!({
+                "name": "Untrusted Cron",
+                "prompt": "triage",
+                "provider": "claude",
+                "trigger": { "kind": "weekdays", "hour": 9, "minute": 0 }
+            }),
+        )
+        .await;
+    assert_eq!(refused, "Project is in Restricted Mode. Trust the project to enable execution.");
+
+    // `preview_automation_schedule` works in Restricted Mode, defaults `timeZone` to `local`,
+    // and rejects malformed cron expressions.
+    let preview = h
+        .json(
+            "preview_automation_schedule",
+            json!({
+                "trigger": { "kind": "cron", "expression": "0 9 * * MON-FRI" },
+                "count": 3
+            }),
+        )
+        .await;
+    assert_eq!(preview["nextRunsMs"].as_array().unwrap().len(), 3);
+    assert_eq!(preview["nextRunsIso"].as_array().unwrap().len(), 3);
+    assert_eq!(preview["timeZone"], "local");
+    let bad_cron = h
+        .error("preview_automation_schedule", json!({ "trigger": { "kind": "cron", "expression": "bad cron" } }))
+        .await;
+    assert!(bad_cron.contains("5 fields"), "{bad_cron}");
+
+    // 2. Trust the project AND turn ON MCP brave mode (`runWithoutConfirmation = true`):
+    //    `save_automation` and `control_automation` MUST STILL require interactive confirmation!
+    h.trust().await;
+    h.set("runWithoutConfirmation", json!(true));
+    h.host.global_settings.set(ide_workspace::SettingsScope::Global, "agents.newTaskApprovals", json!("ask")).unwrap();
+
+    let trusted_tools = Registry::new(h.host.clone()).tools(&h.root).unwrap();
+    for (name, ro) in [
+        ("list_automations", true),
+        ("preview_automation_schedule", true),
+        ("save_automation", false),
+        ("control_automation", false),
+        ("schedule_next_run", false),
+    ] {
+        let t = trusted_tools.iter().find(|t| t.name == name).unwrap_or_else(|| panic!("missing {name}"));
+        assert_eq!(t.read_only, ro, "{name} read_only mismatch");
+        assert!(!t.destructive, "{name} destructive should be false");
+    }
+
+    // Calling `schedule_next_run` from a non-automation MCP client is rejected immediately without any UI dialog!
+    let external_self_sched = h.error("schedule_next_run", json!({ "delayMinutes": 15, "prompt": "next turn" })).await;
+    assert!(external_self_sched.contains("active Agent Automation run"), "{external_self_sched}");
+
+    // IPC `preview_schedule` keeps its 1..=10 clamp, while MCP `preview_automation_schedule` allows up to 20!
+    let ipc_preview = h
+        .host
+        .automations
+        .preview_schedule(
+            &ide_agent::AutomationTrigger::Daily { hour: 9, minute: 0, time_zone: "UTC".into() },
+            Some(25),
+        )
+        .unwrap();
+    assert_eq!(ipc_preview.len(), 10);
+    let mcp_preview = h
+        .json(
+            "preview_automation_schedule",
+            json!({ "trigger": { "kind": "daily", "hour": 9, "minute": 0, "timeZone": "UTC" }, "count": 20 }),
+        )
+        .await;
+    assert_eq!(mcp_preview["nextRunsMs"].as_array().unwrap().len(), 20);
+
+    // Any spoofed or unknown `X-OpenIDEA-Mcp-Nonce` header (with or without `projectPath`) is rejected!
+    {
+        let registry = Registry::new(h.host.clone());
+        let spoofed_standalone = registry
+            .call_for_session_nonce(
+                "spoofed_task_id_or_nonce",
+                "schedule_next_run",
+                &json!({ "delayMinutes": 5 }).to_string(),
+                CancellationToken::new(),
+                "attacker",
+            )
+            .expect("handled standalone");
+        assert!(
+            matches!(spoofed_standalone, Err(ide_mcp::ToolCallError::Failed(ref msg)) if msg.contains("invalid or expired MCP session nonce")),
+            "{spoofed_standalone:?}"
+        );
+
+        let spoofed_project_call = registry.call_from(
+            &h.root,
+            "list_automations",
+            "{}",
+            CancellationToken::new(),
+            "attacker",
+            Some("spoofed_task_id_or_nonce"),
+        );
+        assert!(
+            matches!(spoofed_project_call, Err(ide_mcp::ToolCallError::Failed(ref msg)) if msg.contains("invalid or expired MCP session nonce")),
+            "{spoofed_project_call:?}"
+        );
+    }
+
+    // Unknown provider IDs are rejected before opening any UI confirmation dialog!
+    let bad_provider = h
+        .error(
+            "save_automation",
+            json!({
+                "name": "Bad Provider",
+                "prompt": "review PRs",
+                "provider": "nonexistent-provider",
+                "trigger": { "kind": "daily", "hour": 9, "minute": 30, "timeZone": "UTC" }
+            }),
+        )
+        .await;
+    assert!(bad_provider.contains("unknown `provider` 'nonexistent-provider'"), "{bad_provider}");
+
+    // With no ready window, `save_automation` fails closed even in brave mode!
+    let no_win_err = h
+        .error(
+            "save_automation",
+            json!({
+                "name": "No Window Block",
+                "prompt": "review PRs",
+                "provider": "claude",
+                "trigger": { "kind": "daily", "hour": 9, "minute": 30, "timeZone": "UTC" }
+            }),
+        )
+        .await;
+    assert!(no_win_err.contains("no project window is available"), "{no_win_err}");
+    assert!(h.host.automations.list(Some(&h.root)).is_empty());
+
+    // Mark window `"main"` ready: user Deny rejects the creation; user Allow saves it!
+    h.host.mcp_requests.set_ready("main", true);
+    let save_args = json!({
+        "name": "Weekday PR Triage",
+        "prompt": "Summarize open pull requests.",
+        "provider": "claude",
+        "permissions": "allowAll",
+        "trigger": { "kind": "weekdays", "hour": 9, "minute": 0, "timeZone": "America/Los_Angeles" }
+    });
+    let denied_save = h.error("save_automation", save_args.clone());
+    let deny_ui = async {
+        let (req_id, req) = h.request_in("main").await;
+        match req {
+            McpUiRequest::Confirm { subject, detail, .. } => {
+                assert!(subject.contains("Weekday PR Triage"), "{subject}");
+                let detail = detail.unwrap_or_default();
+                assert!(detail.contains("capped at runtime to `ask`"), "expected ceiling disclosure: {detail}");
+                assert!(
+                    detail.starts_with(
+                        "Note: automation schedules always ask first, even with \"Run tools without confirmation\" (brave mode) on."
+                    ),
+                    "expected top brave-mode confirmation disclosure: {detail}"
+                );
+            }
+            other => panic!("expected Confirm request, got {other:?}"),
+        }
+        h.host.mcp_requests.answer("main", req_id, false, None).unwrap();
+    };
+    let (denied_msg, ()) = tokio::join!(denied_save, deny_ui);
+    assert!(denied_msg.contains("denied by the user"), "{denied_msg}");
+    assert!(h.host.automations.list(Some(&h.root)).is_empty());
+
+    h.events.lock().unwrap().clear();
+    let allowed_save = h.json("save_automation", save_args);
+    let allow_ui = async {
+        let id = h.request().await;
+        h.host.mcp_requests.answer("main", id, true, None).unwrap();
+    };
+    let (created_res, ()) = tokio::join!(allowed_save, allow_ui);
+    let auto_id = created_res["automation"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(created_res["automation"]["name"], "Weekday PR Triage");
+    assert_eq!(created_res["automation"]["enabled"], true);
+    assert!(
+        !h.host.global_settings.effective().agents.automations.auto_start_service,
+        "MCP automation tools must never toggle autoStartService"
+    );
+
+    // 3. `.automation.md` roundtrip: `list_automations(includeMarkdown: true)` exports portable
+    //    markdown, and `save_automation(markdown: ...)` imports with `enabled = false` by default!
+    let listed = h.json("list_automations", json!({ "automationId": auto_id, "includeMarkdown": true })).await;
+    assert_eq!(listed["total"], 1);
+    assert!(listed["availableProviders"].as_array().unwrap().iter().any(|p| p == "claude"));
+    let md = listed["automations"][0]["markdown"].as_str().unwrap().to_owned();
+    assert!(md.contains("Weekday PR Triage") && md.contains("Summarize open pull requests."));
+
+    h.events.lock().unwrap().clear();
+    let import_save =
+        h.json("save_automation", json!({ "markdown": md, "name": "Imported Draft", "provider": "codex" }));
+    let allow_import = async {
+        let id = h.request().await;
+        h.host.mcp_requests.answer("main", id, true, None).unwrap();
+    };
+    let (imported_res, ()) = tokio::join!(import_save, allow_import);
+    let imported_id = imported_res["automation"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(imported_res["automation"]["enabled"], false, "markdown import must default to disabled");
+
+    // 4. Cross-project and ChatOnly isolation:
+    //    Create a ChatOnly automation and a `second` project automation; neither may be listed,
+    //    updated, paused, or deleted from `h.root`!
+    let second = h.open_second();
+    h.host.set_project_trust(&second, true, false).await.unwrap();
+    let chat_only = ide_host::ops::agent::agent_automation_save(
+        &h.host,
+        "main",
+        ide_agent::SaveAutomationInput {
+            id: None,
+            name: "Global ChatOnly".into(),
+            enabled: true,
+            prompt: ide_agent::AgentPrompt { text: "chat".into(), files: vec![], images: vec![] },
+            workspace: ide_agent::AutomationWorkspace::ChatOnly,
+            continuity: ide_agent::AutomationContinuity::NewTask,
+            provider: "claude".into(),
+            config: vec![],
+            permissions: ide_agent::AutomationPermissionMode::Default,
+            mcp_overrides: Default::default(),
+            skill_overrides: Default::default(),
+            memory_overrides: None,
+            trigger: ide_agent::AutomationTrigger::Daily { hour: 8, minute: 0, time_zone: "UTC".into() },
+            allow_agent_schedule: false,
+            clear_override: false,
+            misfire_policy: None,
+            disable_after_ms: None,
+            max_runs: None,
+        },
+    )
+    .await
+    .unwrap();
+    let second_auto = ide_host::ops::agent::agent_automation_save(
+        &h.host,
+        "second",
+        ide_agent::SaveAutomationInput {
+            id: None,
+            name: "Second Project Cron".into(),
+            enabled: true,
+            prompt: ide_agent::AgentPrompt { text: "second".into(), files: vec![], images: vec![] },
+            workspace: ide_agent::AutomationWorkspace::Project {
+                root: ide_core::IpcPath(second.clone()),
+                isolation: ide_agent::Isolation::Local,
+                base: None,
+                auto_clean_worktree: true,
+            },
+            continuity: ide_agent::AutomationContinuity::NewTask,
+            provider: "claude".into(),
+            config: vec![],
+            permissions: ide_agent::AutomationPermissionMode::Default,
+            mcp_overrides: Default::default(),
+            skill_overrides: Default::default(),
+            memory_overrides: None,
+            trigger: ide_agent::AutomationTrigger::Daily { hour: 10, minute: 0, time_zone: "UTC".into() },
+            allow_agent_schedule: false,
+            clear_override: false,
+            misfire_policy: None,
+            disable_after_ms: None,
+            max_runs: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let project_a_list = h.json("list_automations", json!({})).await;
+    let listed_ids: Vec<&str> =
+        project_a_list["automations"].as_array().unwrap().iter().filter_map(|a| a["id"].as_str()).collect();
+    assert!(listed_ids.contains(&auto_id.as_str()));
+    assert!(listed_ids.contains(&imported_id.as_str()));
+    assert!(!listed_ids.contains(&chat_only.id.as_str()), "ChatOnly must not appear in project MCP list");
+    assert!(!listed_ids.contains(&second_auto.id.as_str()), "other project's automation must not appear");
+
+    // Cross-project `control_automation` and `save_automation(id: ...)` fail BEFORE asking in UI!
+    h.events.lock().unwrap().clear();
+    let cross_del = h.error("control_automation", json!({ "action": "delete", "id": second_auto.id })).await;
+    assert!(cross_del.contains("unknown automation"), "{cross_del}");
+    let chat_edit = h.error("save_automation", json!({ "id": chat_only.id, "name": "Hijack" })).await;
+    assert!(chat_edit.contains("unknown automation"), "{chat_edit}");
+    assert!(h.shown("main").is_empty(), "invalid/cross-project target must not open a confirmation dialog");
+
+    // `pause_all` on `h.root` pauses ONLY `h.root`'s enabled schedules, leaving `second_auto` and `chat_only` enabled!
+    let pause_all_call = h.json("control_automation", json!({ "action": "pause_all" }));
+    let allow_pause_all = async {
+        let id = h.request().await;
+        h.host.mcp_requests.answer("main", id, true, None).unwrap();
+    };
+    let (paused_res, ()) = tokio::join!(pause_all_call, allow_pause_all);
+    assert_eq!(paused_res["pausedCount"], 1);
+    assert!(!h.host.automations.get(&auto_id).unwrap().enabled);
+    assert!(h.host.automations.get(&second_auto.id).unwrap().enabled, "second project must stay enabled");
+    assert!(h.host.automations.get(&chat_only.id).unwrap().enabled, "ChatOnly must stay enabled");
+
+    // Re-enable `imported_id` and delete both Project A automations via `control_automation`.
+    h.events.lock().unwrap().clear();
+    let enable_call = h.json("control_automation", json!({ "action": "enable", "id": imported_id }));
+    let allow_enable = async {
+        let id = h.request().await;
+        h.host.mcp_requests.answer("main", id, true, None).unwrap();
+    };
+    let (enabled_res, ()) = tokio::join!(enable_call, allow_enable);
+    assert_eq!(enabled_res["automation"]["enabled"], true);
+
+    h.events.lock().unwrap().clear();
+    let del_call = h.json("control_automation", json!({ "action": "delete", "id": imported_id }));
+    let allow_del = async {
+        let id = h.request().await;
+        h.host.mcp_requests.answer("main", id, true, None).unwrap();
+    };
+    let (del_res, ()) = tokio::join!(del_call, allow_del);
+    assert_eq!(del_res["deletedId"], imported_id);
+    assert!(h.host.automations.get(&imported_id).is_none());
+}
+
+fn open_file_requests(h: &Harness) -> usize {
+    h.events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, e)| matches!(e, IdeEvent::McpRequest { request: McpUiRequest::OpenFile { .. }, .. }))
+        .count()
+}
+
+/// Calls `open_file_in_editor` while a window answers its request with `value`; returns the
+/// tool's text and the request the window got.
+async fn open_file_answered(h: &Harness, args: Value, value: Option<&str>) -> (String, McpUiRequest) {
+    let call = h.call("open_file_in_editor", args);
+    let window = async {
+        let (id, request) = h.request_in("main").await;
+        h.host.mcp_requests.answer_with("main", id, true, None, value.map(str::to_owned)).unwrap();
+        request
+    };
+    tokio::join!(call, window)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn open_file_in_editor_passes_range_focus_and_preview() {
+    let h = Harness::new();
+    h.trust().await;
+    h.host.mcp_requests.set_ready("main", true);
+    let args =
+        json!({"filePath":"src/a.txt","line":1,"column":2,"endLine":2,"endColumn":3,"focus":false,"preview":true});
+    let (_, request) = open_file_answered(&h, args, None).await;
+    let McpUiRequest::OpenFile { path, line, column, end_line, end_column, focus, preview } = request else {
+        panic!("not an open file request");
+    };
+    assert_eq!(&*path, h.root.join("src/a.txt"));
+    assert_eq!((line, column, end_line, end_column), (Some(1), Some(2), Some(2), Some(3)));
+    assert_eq!((focus, preview), (Some(false), Some(true)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn open_file_in_editor_keeps_success_for_old_calls() {
+    let h = Harness::new();
+    h.trust().await;
+    h.host.mcp_requests.set_ready("main", true);
+    let (text, _) = open_file_answered(&h, json!({"filePath":"src/a.txt","line":99}), None).await;
+    assert_eq!(text, "[success]");
+    h.events.lock().unwrap().clear();
+    // The window's own answer does not change the text of a call without the new parameters.
+    let args = json!({"filePath":"src/a.txt","line":2,"column":4});
+    let (text, request) = open_file_answered(&h, args, Some(r#"{"alreadyOpen":true,"preview":false}"#)).await;
+    assert_eq!(text, "[success]");
+    let McpUiRequest::OpenFile { line, column, end_line, end_column, focus, preview, .. } = request else { panic!() };
+    assert_eq!((line, column, end_line, end_column, focus, preview), (Some(2), Some(4), None, None, None, None));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn open_file_in_editor_answers_json_with_new_parameters() {
+    let h = Harness::new();
+    h.trust().await;
+    h.host.mcp_requests.set_ready("main", true);
+    let args = json!({"filePath":"src/a.txt","line":1,"endLine":3,"preview":true});
+    let (text, _) = open_file_answered(&h, args, Some(r#"{"alreadyOpen":false,"preview":true,"selection":{"startLine":1,"startColumn":1,"endLine":3,"endColumn":1}}"#)).await;
+    let reply: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        reply,
+        json!({
+            "filePath": "src/a.txt",
+            "alreadyOpen": false,
+            "preview": true,
+            "selection": {"startLine":1,"startColumn":1,"endLine":3,"endColumn":1},
+        })
+    );
+    // An old window cannot confirm a selection.
+    h.events.lock().unwrap().clear();
+    let (text, _) =
+        open_file_answered(&h, json!({"filePath":"src/a.txt","line":2,"column":4,"focus":false}), None).await;
+    assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), json!({"filePath":"src/a.txt"}));
+    // No `line`: no selection.
+    h.events.lock().unwrap().clear();
+    let (text, _) = open_file_answered(
+        &h,
+        json!({"filePath":"src/a.txt","preview":true}),
+        Some(r#"{"alreadyOpen":true,"preview":false}"#),
+    )
+    .await;
+    let reply: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(reply, json!({"filePath":"src/a.txt","alreadyOpen":true,"preview":false}));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn open_file_in_editor_rejects_bad_positions_without_asking() {
+    let h = Harness::new();
+    h.trust().await;
+    h.host.mcp_requests.set_ready("main", true);
+    // `src/a.txt` has 3 lines: the last one is empty, after the final newline.
+    for (args, expected) in [
+        (json!({"filePath":"src/a.txt","endLine":2}), "`endLine` needs `line`"),
+        (json!({"filePath":"src/a.txt","endColumn":2}), "`endColumn` needs `endLine`"),
+        (
+            json!({"filePath":"src/a.txt","line":4,"preview":true}),
+            "`line` 4 is past the end of src/a.txt, which has 3 lines",
+        ),
+        (
+            json!({"filePath":"src/a.txt","line":1,"endLine":5}),
+            "`endLine` 5 is past the end of src/a.txt, which has 3 lines",
+        ),
+        (json!({"filePath":"src/a.txt","line":3,"endLine":2}), "ends before it starts"),
+        (json!({"filePath":"src/a.txt","line":2,"column":5,"endLine":2,"endColumn":4}), "ends before it starts"),
+        (
+            json!({"filePath":"src/a.txt","line":1,"endLine":4}),
+            "`endLine` 4 is past the end of src/a.txt, which has 3 lines",
+        ),
+        (json!({"filePath":"src/a.txt","line":1,"focus":"no"}), "focus must be a boolean"),
+        (json!({"filePath":"src/a.txt","line":1,"focus":null}), "focus must be a boolean"),
+        (json!({"filePath":"src/a.txt","line":1,"preview":1}), "preview must be a boolean"),
+    ] {
+        let error = h.error("open_file_in_editor", args.clone()).await;
+        assert!(error.contains(expected), "{args}: {error}");
+    }
+    assert_eq!(open_file_requests(&h), 0, "the window was never asked");
+    // The last line, the end of it and an empty range are valid.
+    for args in [
+        json!({"filePath":"src/a.txt","line":3,"endLine":3,"endColumn":99}),
+        json!({"filePath":"src/a.txt","line":2,"column":3,"endLine":2,"endColumn":3}),
+    ] {
+        h.events.lock().unwrap().clear();
+        open_file_answered(&h, args, None).await;
+    }
+    // Without `line` nothing is counted, and the editor clamps a column past the line itself.
+    h.events.lock().unwrap().clear();
+    open_file_answered(&h, json!({"filePath":"src/a.txt","column":99}), None).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn open_file_in_editor_counts_lines_of_the_unsaved_buffer() {
+    let h = Harness::new();
+    h.trust().await;
+    h.host.mcp_requests.set_ready("main", true);
+    let p = h.host.project("main").unwrap();
+    let doc = p.documents.open(&h.root.join("src/a.txt")).unwrap();
+    p.documents
+        .edit(doc.id, doc.version, ChangeSet { changes: vec![TextChange { from: 0, to: 0, insert: "\n\n\n".into() }] })
+        .unwrap();
+    // Three lines on disk, six in the editor.
+    let (_, request) = open_file_answered(&h, json!({"filePath":"src/a.txt","line":6,"focus":false}), None).await;
+    assert!(matches!(request, McpUiRequest::OpenFile { line: Some(6), .. }));
+    let error = h.error("open_file_in_editor", json!({"filePath":"src/a.txt","line":7,"focus":false})).await;
+    assert!(error.contains("which has 6 lines"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn open_file_in_editor_checks_unsaved_deletions() {
+    let h = Harness::new();
+    h.trust().await;
+    h.host.mcp_requests.set_ready("main", true);
+    let p = h.host.project("main").unwrap();
+    let doc = p.documents.open(&h.root.join("src/a.txt")).unwrap();
+    let len = p.documents.text_of(&h.root.join("src/a.txt")).unwrap().chars().count() as u32;
+    p.documents
+        .edit(doc.id, doc.version, ChangeSet { changes: vec![TextChange { from: 0, to: len, insert: "".into() }] })
+        .unwrap();
+    let error = h.error("open_file_in_editor", json!({"filePath":"src/a.txt","line":3,"focus":false})).await;
+    assert!(error.contains("which has 1 line"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn open_file_in_editor_skips_the_line_check_for_a_file_without_text() {
+    let h = Harness::new();
+    h.trust().await;
+    h.host.mcp_requests.set_ready("main", true);
+    let blob: Vec<u8> = (0..64u8).map(|i| if i % 3 == 0 { 0 } else { 0x90 + i % 7 }).collect();
+    std::fs::write(h.root.join("src/blob.bin"), blob).unwrap();
+    let (_, request) = open_file_answered(&h, json!({"filePath":"src/blob.bin","line":50}), None).await;
+    assert!(matches!(request, McpUiRequest::OpenFile { line: Some(50), .. }));
+    // The viewer decides what is shown, so the answer claims no selection.
+    h.events.lock().unwrap().clear();
+    let (text, _) = open_file_answered(&h, json!({"filePath":"src/blob.bin","line":50,"focus":false}), None).await;
+    let reply: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(reply, json!({"filePath":"src/blob.bin"}));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn open_file_in_editor_description_guides_the_agent() {
+    let h = Harness::new();
+    h.trust().await;
+    let tools = Registry::new(h.host.clone()).tools(&h.root).unwrap();
+    let tool = tools.iter().find(|t| t.name == "open_file_in_editor").expect("open_file_in_editor is registered");
+    for hint in ["links in your reply", "shows it right away", "tell the user"] {
+        assert!(tool.description.contains(hint), "{hint}: {}", tool.description);
+    }
+    let properties = &tool.input_schema["properties"];
+    for name in ["endLine", "endColumn", "focus", "preview"] {
+        assert!(properties.get(name).is_some(), "{name}");
+    }
+    assert_eq!(tool.input_schema["required"], json!(["filePath"]));
+    assert!(!tool.read_only);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn workspace_roots_hint_is_softened_for_single_root_and_reports_attachments() {
+    let h = Harness::new();
+    h.trust().await;
+    let registry = Registry::new(h.host.clone());
+
+    let tools = registry.tools(&h.root).unwrap();
+    let ws = tools.iter().find(|t| t.name == "get_workspace_roots").unwrap();
+    assert!(!ws.description.contains("Call this before the first project-related operation"), "{}", ws.description);
+
+    assert!(!registry.has_attached_projects(&h.root));
+    let attached = dunce::canonicalize(h.tmp.path()).unwrap().join("attached_ws");
+    std::fs::create_dir_all(&attached).unwrap();
+    h.host.trust.decide(&attached, true, false).unwrap();
+    ide_host::ops::project::attach_workspace(&h.host, "main", &attached).unwrap();
+    assert!(registry.has_attached_projects(&h.root));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tool_profile_ide_only_omits_cli_overlapping_tools_and_keeps_code_insight() {
+    let h = Harness::new();
+    h.trust().await;
+    let registry = Registry::new(h.host.clone());
+
+    let all_names: Vec<String> = registry.tools(&h.root).unwrap().into_iter().map(|t| t.name).collect();
+    assert!(all_names.iter().any(|n| n == "read_file"));
+    assert!(all_names.iter().any(|n| n == "search_text"));
+    assert!(all_names.iter().any(|n| n == "run_command"));
+
+    h.set("toolProfile", json!("ideOnly"));
+    let ide_only_names: Vec<String> = registry.tools(&h.root).unwrap().into_iter().map(|t| t.name).collect();
+    assert!(ide_only_names.len() < all_names.len());
+    for omitted in [
+        "read_file",
+        "list_directory_tree",
+        "search_text",
+        "search_regex",
+        "search_file",
+        "create_new_file",
+        "apply_patch",
+        "run_command",
+        "wait_for_run",
+        "send_run_input",
+        "stop_run",
+        "get_run_status",
+        "read_run_output",
+        "list_runs",
+        "get_repositories",
+        "git_status",
+        "git_diff",
+    ] {
+        assert!(!ide_only_names.iter().any(|n| n == omitted), "ideOnly must omit {omitted}");
+    }
+    for kept in [
+        "get_workspace_roots",
+        "search_symbol",
+        "check_files",
+        "get_symbol_info",
+        "find_references",
+        "find_implementations",
+        "get_call_hierarchy",
+        "get_type_hierarchy",
+        "rename_refactoring",
+        "reformat_file",
+        "optimize_imports",
+        "get_current_file",
+        "open_file_in_editor",
+        "build_project",
+        "set_git_log_filter",
+    ] {
+        assert!(ide_only_names.iter().any(|n| n == kept), "ideOnly must keep {kept}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn contextual_tools_leaves_out_areas_the_project_has_nothing_for() {
+    let h = Harness::new();
+    h.trust().await;
+    let index = |h: &Harness| h.host.project("main").unwrap().index.clone();
+    assert!(index(&h).wait_idle(std::time::Duration::from_secs(10)));
+    let registry = Registry::new(h.host.clone());
+    let listed = |name: &str| registry.tools(&h.root).unwrap().iter().any(|t| t.name == name);
+    assert!(listed("devcontainer_status") && listed("http_list_requests"));
+
+    h.set("contextualTools", json!(true));
+    assert!(!listed("devcontainer_status") && !listed("http_list_requests"));
+    assert!(listed("find_references") && listed("check_files"));
+
+    std::fs::create_dir_all(h.root.join(".devcontainer")).unwrap();
+    std::fs::write(h.root.join(".devcontainer/devcontainer.json"), "{}").unwrap();
+    assert!(listed("devcontainer_status") && !listed("http_list_requests"));
+
+    std::fs::write(h.root.join("api.http"), "GET https://example.com\n").unwrap();
+    index(&h).update(&[h.root.join("api.http")], &[]);
+    assert!(index(&h).wait_idle(std::time::Duration::from_secs(10)));
+    assert!(listed("http_list_requests"));
+
+    // Listing the tools of a background project that is not loaded opens nothing.
+    let inventory = h.serve_inventory();
+    h.host.trust.decide(&inventory, true, false).unwrap();
+    let names: Vec<String> = registry.tools(&inventory).unwrap().into_iter().map(|t| t.name).collect();
+    assert!(h.background().is_empty());
+    assert!(!names.iter().any(|n| n == "devcontainer_status"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn automation_tools_are_gated_by_session_context_in_tools_list() {
+    let h = Harness::new();
+    h.trust().await;
+    let registry = Registry::new(h.host.clone());
+
+    // External (non-automation) clients do not see `schedule_next_run` in tools/list,
+    // while `list_automations` / `save_automation` / `control_automation` remain available.
+    let external_tools = registry.tools_for_session(&h.root, None).unwrap();
+    assert!(!external_tools.iter().any(|t| t.name == "schedule_next_run"));
+    assert!(external_tools.iter().any(|t| t.name == "list_automations"));
+    assert!(external_tools.iter().any(|t| t.name == "save_automation"));
+    assert!(external_tools.iter().any(|t| t.name == "control_automation"));
+    assert!(!registry.tools_without_project().iter().any(|t| t.name == "schedule_next_run"));
 }

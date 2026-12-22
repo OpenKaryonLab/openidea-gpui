@@ -4,10 +4,11 @@
 use crate::theme::{self, metrics};
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use std::rc::Rc;
+use std::{cell::Cell, rc::Rc};
 
 pub type Answer = Box<dyn FnOnce(Option<String>, &mut Window, &mut App)>;
 
@@ -88,6 +89,8 @@ pub struct Overlay {
     window_active: bool,
     activation: Option<Subscription>,
     prompt: Option<Prompt>,
+    /// An option under the question, read by its answers.
+    option: Option<(&'static str, Rc<Cell<bool>>)>,
     input: Option<Entity<InputState>>,
     area: Option<Entity<TextareaState>>,
     notice: Option<(Level, String)>,
@@ -105,6 +108,7 @@ impl Overlay {
             window_active: true,
             activation: None,
             prompt: None,
+            option: None,
             input: None,
             area: None,
             notice: None,
@@ -113,8 +117,22 @@ impl Overlay {
         }
     }
 
+    /// As [`Self::ask`], with a checkbox under the text; the answers read `state`.
+    pub fn ask_with_option(
+        &mut self,
+        prompt: Prompt,
+        label: &'static str,
+        state: Rc<Cell<bool>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ask(prompt, window, cx);
+        self.option = Some((label, state));
+    }
+
     pub fn ask(&mut self, prompt: Prompt, window: &mut Window, cx: &mut Context<Self>) {
         self.area = None;
+        self.option = None;
         self.restore = window.focused(cx).filter(|f| *f != self.focus);
         self.input = prompt.input.as_ref().map(|initial| {
             let state = cx.new(|cx| InputState::new(window, cx).default_value(initial.clone()));
@@ -141,6 +159,7 @@ impl Overlay {
         state.update(cx, |s, cx| s.focus(window, cx));
         self.area = Some(state);
         self.input = None;
+        self.option = None;
         self.prompt = Some(prompt);
         cx.notify();
     }
@@ -359,6 +378,7 @@ impl Overlay {
 
     pub fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.prompt = None;
+        self.option = None;
         self.input = None;
         self.area = None;
         if let Some(handle) = self.restore.take() {
@@ -370,6 +390,7 @@ impl Overlay {
     /// Picks the answer with this label; its action runs after the prompt is gone.
     pub fn choose(&mut self, label: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(mut prompt) = self.prompt.take() else { return };
+        self.option = None;
         let text = match (self.input.take(), self.area.take()) {
             (Some(state), _) => Some(state.read(cx).value().to_string()),
             (None, Some(area)) => Some(area.read(cx).value().to_string()),
@@ -608,6 +629,18 @@ impl Render for Overlay {
                                     .whitespace_normal()
                                     .child(crate::locale::text(&prompt.body)),
                             )
+                            .children(self.option.as_ref().map(|(label, state)| {
+                                let on = state.clone();
+                                div().debug_selector(|| "prompt-option".into()).child(
+                                    Checkbox::new("prompt-option")
+                                        .checked(state.get())
+                                        .label(crate::locale::text(label))
+                                        .on_click(cx.listener(move |_, checked: &bool, _, cx| {
+                                            on.set(*checked);
+                                            cx.notify();
+                                        })),
+                                )
+                            }))
                             .children(self.input.as_ref().map(Input::new))
                             .children(self.area.as_ref().map(|a| Textarea::new(a).h(px(120.))))
                             .child(div().flex().flex_row().flex_wrap().justify_end().gap_2().children(buttons)),

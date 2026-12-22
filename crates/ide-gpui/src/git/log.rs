@@ -309,13 +309,7 @@ impl LogPanel {
             cx.subscribe(&paths, |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     this.paths_open = false;
-                    this.apply(
-                        |f, _, v| {
-                            f.path = (!v.is_empty()).then(|| v.to_owned());
-                            f.follow = false;
-                        },
-                        cx,
-                    );
+                    this.apply(|f, _, v| f.set_paths((!v.is_empty()).then(|| v.to_owned()).into_iter().collect()), cx);
                 }
             }),
         ];
@@ -1319,17 +1313,25 @@ impl LogPanel {
             .child(self.filter_button("git-filter-branch", "Branch", joined(f.branches()), FilterKind::Branch, cx))
             .child(self.filter_button("git-filter-user", "User", joined(f.authors()), FilterKind::User, cx))
             .child(self.filter_button("git-filter-date", "Date", since, FilterKind::Date, cx))
-            .child(div().debug_selector(|| "git-filter-paths".to_owned()).child(
-                Button::new("git-filter-paths").ghost().small().selected(f.path.is_some()).label("Paths").on_click(
-                    cx.listener(|this, _, window, cx| {
-                        this.paths_open = !this.paths_open;
-                        if this.paths_open {
-                            this.paths.update(cx, |i, cx| i.focus(window, cx));
-                        }
-                        cx.notify();
-                    }),
+            .child(
+                div().debug_selector(|| "git-filter-paths".to_owned()).child(
+                    Button::new("git-filter-paths")
+                        .ghost()
+                        .small()
+                        .selected(f.path.is_some())
+                        .label("Paths")
+                        .when_some(f.path.clone(), |b, first| {
+                            b.tooltip(std::iter::once(first).chain(f.more_paths.clone()).collect::<Vec<_>>().join("\n"))
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.paths_open = !this.paths_open;
+                            if this.paths_open {
+                                this.paths.update(cx, |i, cx| i.focus(window, cx));
+                            }
+                            cx.notify();
+                        })),
                 ),
-            ))
+            )
             .when(self.paths_open, |d| d.child(div().w(px(160.)).child(Input::new(&self.paths))))
             .child(div().flex_1())
             .child(

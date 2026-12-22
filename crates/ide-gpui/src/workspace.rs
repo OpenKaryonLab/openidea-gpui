@@ -1685,11 +1685,14 @@ impl Workspace {
                     self.mcp_next(window, cx);
                 }
             }
-            R::OpenFile { path, line, column } => {
-                let pos = line
-                    .map(|l| ide_core::Pos { line: l.saturating_sub(1), col: column.unwrap_or(1).saturating_sub(1) });
-                self.open_file(path.0.clone(), pos, window, cx);
-                crate::mcp::respond(&self.backend, id, true, None, cx).detach();
+            R::OpenFile { path, line, column, end_line, end_column, focus, preview } => {
+                let at = |line: u32, col: Option<u32>| ide_core::Pos {
+                    line: line.saturating_sub(1),
+                    col: col.unwrap_or(1).saturating_sub(1),
+                };
+                let start = line.map(|l| at(l, *column));
+                let end = end_line.map(|l| at(l, *end_column));
+                self.mcp_open_file(id, path.0.clone(), start, end, *focus, *preview, window, cx);
             }
             R::RunConfiguration { config } => match serde_json::from_value::<ide_run::RunConfig>(config.clone()) {
                 Ok(mut config) => {
@@ -1780,6 +1783,69 @@ impl Workspace {
             }
         }
         cx.notify();
+    }
+
+    /// Shows a file for `open_file_in_editor`. The focus stays with an agent that has it unless the call says
+    /// otherwise, and an agent's own tab stays in view: the file opens beside it. The answer names the tab's state.
+    #[allow(clippy::too_many_arguments)]
+    fn mcp_open_file(
+        &mut self,
+        id: u32,
+        path: PathBuf,
+        start: Option<Pos>,
+        end: Option<Pos>,
+        focus: Option<bool>,
+        preview: Option<bool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let in_panel = self.agent_panel().read(cx).focus_handle(cx).contains_focused(window, cx);
+        let area = self.editors.read(cx);
+        let in_tab = area.front_extra().is_some_and(|key| crate::agent::tab::tab_task(&key).is_some());
+        let focus = focus.unwrap_or(!in_panel && !in_tab);
+        let asked = end.is_some() || preview.is_some();
+        if crate::notebook::is_notebook(&path) || (focus && !asked) {
+            self.open_file(path, start, window, cx);
+            crate::mcp::respond(&self.backend, id, true, None, cx).detach();
+            return;
+        }
+        let already = area.tabs().iter().any(|t| t.read(cx).path == path);
+        self.editors.update(cx, |area, cx| {
+            area.open_shown(path.clone(), focus, preview == Some(true), !focus && in_tab, window, cx)
+        });
+        let (backend, editors) = (self.backend.clone(), self.editors.downgrade());
+        let (failed, shown) = (backend.clone(), path.clone());
+        self.with_synced_view(
+            path.clone(),
+            focus,
+            window,
+            cx,
+            move |view, _, cx| {
+                let selection = start.map(|start| {
+                    view.update(cx, |v, cx| v.select_range(ide_core::Range { start, end: end.unwrap_or(start) }, cx));
+                    let state = view.read(cx).state.read(cx);
+                    let range = crate::actions::selections(state).first().map_or(0..0, |s| s.range());
+                    let (from, to) = (lsp::pos_at(state.text(), range.start), lsp::pos_at(state.text(), range.end));
+                    serde_json::json!({
+                        "startLine": from.line + 1,
+                        "startColumn": from.col + 1,
+                        "endLine": to.line + 1,
+                        "endColumn": to.col + 1,
+                    })
+                });
+                let in_preview =
+                    editors.read_with(cx, |a, cx| a.preview_path(cx).as_ref() == Some(&path)).unwrap_or_default();
+                let mut state = serde_json::json!({ "alreadyOpen": already, "preview": in_preview });
+                if let Some(selection) = selection {
+                    state["selection"] = selection;
+                }
+                crate::mcp::respond_with(&backend, id, true, None, Some(state.to_string()), cx).detach();
+            },
+            move |cx| {
+                let error = format!("{} was not opened", shown.display());
+                crate::mcp::respond(&failed, id, false, Some(error), cx).detach();
+            },
+        );
     }
 
     /// Tells the MCP server the open editors and the focused one's selection, once edits settle.
@@ -4035,6 +4101,18 @@ impl Workspace {
             }
             BackendEvent::Ide(IdeEvent::McpRequest { id, request }) => {
                 self.mcp_request(*id, request.clone(), window, cx)
+            }
+            BackendEvent::Ide(IdeEvent::VcsLogFilterChanged { root, branches, paths }) => {
+                if self.project.as_ref().is_some_and(|p| p.root == **root) {
+                    let mut filter = self.git(cx).read(cx).filter.clone();
+                    if let Some(branches) = branches {
+                        filter.set_branches(branches.clone());
+                    }
+                    if let Some(paths) = paths {
+                        filter.set_paths(paths.iter().map(|p| p.to_string_lossy().into_owned()).collect());
+                    }
+                    self.git(cx).update(cx, |g, cx| g.set_filter(filter, cx));
+                }
             }
             BackendEvent::Ide(IdeEvent::McpRequestClosed { id }) => {
                 self.mcp_queue.retain(|(i, _)| i != id);

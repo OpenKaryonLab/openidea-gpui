@@ -81,6 +81,26 @@ pub(super) fn pages(cx: &App) -> Vec<PageSpec> {
                     Opt::toggle("database.colorBooleanColumns", "Color boolean columns"),
                 ],
             )),
+        PageSpec::new("tools.agents", groups::TOOLS, "Agents")
+            .order(16)
+            .keywords(&["agent", "idle", "timeout", "claude", "codex", "copilot", "mcp", "tools"])
+            .section(Section::plain(vec![
+                Opt::int("agents.idleReleaseMinutes", "Stop idle resumable agents after (minutes)", 0, 1440)
+                    .hint("A stopped agent resumes with your next message. 0 keeps idle agents running."),
+            ]))
+            .section(Section::new(
+                "IDE tools for agents (MCP)",
+                vec![
+                    Opt::select(
+                        "mcpServer.toolProfile",
+                        "Offer",
+                        &[("all", "All IDE tools"), ("ideOnly", "Only tools agents don't have")],
+                    )
+                    .hint("Without the file, text search, shell and Git tools that agents bring themselves."),
+                    Opt::toggle("mcpServer.contextualTools", "Leave out tools the project has no use for")
+                        .hint("Dev container tools without a devcontainer.json, HTTP tools without .http files."),
+                ],
+            )),
         PageSpec::new("tools.externalTools", groups::TOOLS, "External Tools")
             .order(20)
             .keywords(&["external tools", "macros", "program", "arguments", "working directory"])

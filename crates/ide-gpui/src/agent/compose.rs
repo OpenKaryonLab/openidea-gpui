@@ -290,12 +290,13 @@ impl AgentPanel {
         }
         self.catalog_for = Some(provider.clone());
         let call = self.backend.call_trusted(cx, move |host, w| async move {
-            ops::agent::agent_refresh_models(&host, &w, provider, false, None)
+            ops::agent::agent_refresh_models(&host, &w, provider, false, None).await
         });
         self.after(call, |this, catalog: AgentModelCatalog, cx| this.set_catalog(catalog, cx), cx);
     }
 
     pub(super) fn set_catalog(&mut self, catalog: AgentModelCatalog, cx: &mut Context<Self>) {
+        self.automation_catalog(&catalog, cx);
         if self.provider.as_ref() == Some(&catalog.provider) {
             // A remembered choice the agent no longer offers is dropped.
             let typed = self.typed_models().map(<[String]>::to_vec).unwrap_or_default();

@@ -527,7 +527,6 @@ impl Host {
             watch.stop();
         }
         project.documents.clear_workspace_edit_history();
-        project.agents.detach_sinks();
         project.flutter.stop();
         project.devtools.stop();
         project.widget_preview.stop();
@@ -543,8 +542,11 @@ impl Host {
         let shutdown_agents = if !project.light
             && self.automations.retain_on_window_close(self, &project.root, &project.agents, agent_reason)
         {
+            // Keep internal automation watchers/peer bridges subscribed while dropping UI sinks.
+            project.agents.detach_ui_sinks();
             Vec::new()
         } else {
+            project.agents.detach_sinks();
             vec![project.agents.clone()]
         };
         let handle = self.spawn_project_shutdown(ShutdownWork {
@@ -839,6 +841,11 @@ impl Host {
         self.global_settings.effective().tool_downloads.configured_registries_only
     }
 
+    /// Tools › Download sources.
+    pub fn tool_downloads(&self) -> ide_core::settings::ToolDownloadSettings {
+        self.global_settings.effective().tool_downloads.clone()
+    }
+
     pub fn begin_project_request(&self, window: &str, id: RequestId) -> CancellationToken {
         let token = self.begin_project_read_request(window, id);
         if self.project(window).is_ok_and(|p| !p.is_trusted()) {
@@ -891,6 +898,14 @@ impl Host {
     pub fn apply_git_executable(&self) {
         let exe = self.global_settings.read_effective(|s| s.vcs.git.executable.trim().to_owned());
         ide_vcs::set_default_git_executable((!exe.is_empty()).then(|| Path::new(&exe)));
+    }
+
+    /// Re-applies `agents.idleReleaseMinutes` to every open project and headless automation agent manager.
+    pub fn notify_agent_idle_release_changed(&self) {
+        for project in self.projects() {
+            project.agents.notify_idle_release_changed();
+        }
+        self.automations.notify_idle_release_changed();
     }
 
     /// Settings › Version Control › Git › Enable Git integration, as it applies to `window`
