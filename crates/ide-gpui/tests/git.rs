@@ -1618,6 +1618,12 @@ fn the_hash_column_and_the_column_menu_of_the_log_header(cx: &mut TestAppContext
         rig.cx.run_until_parked();
     };
     let click = |rig: &mut Rig, selector: &'static str| {
+        // What the host reports meanwhile can leave the menu's first frame to the next paint.
+        rig.until(selector, |cx| {
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            cx.debug_bounds(selector).is_some()
+        });
         let at = rig.cx.debug_bounds(selector).unwrap_or_else(|| panic!("no {selector}")).center();
         rig.cx.simulate_click(at, Modifiers::none());
         rig.cx.run_until_parked();
