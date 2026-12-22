@@ -2206,7 +2206,12 @@ impl Run {
     }
 
     /// The connection to the project's machine is back: its running processes write to their tabs again.
-    pub fn reconnected(&mut self, cx: &mut Context<Self>) {
+    /// None runs on a restarted server, where their ids may name others.
+    pub fn reconnected(&mut self, restarted: bool, cx: &mut Context<Self>) {
+        if restarted {
+            let open: Vec<_> = self.tabs.iter().filter(|t| t.exit.is_none()).filter_map(|t| t.id.get()).collect();
+            return open.into_iter().for_each(|run| self.exited(run, None, cx));
+        }
         for tab in self.tabs.iter().filter(|t| t.exit.is_none()) {
             let (Some(run), Some(output)) = (tab.id.get(), tab.output.lock().unwrap().clone()) else { continue };
             // Test results and reports were built from the output so far, which must not count twice.

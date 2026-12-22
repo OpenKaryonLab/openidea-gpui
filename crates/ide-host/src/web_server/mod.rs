@@ -971,7 +971,7 @@ where
                     .send(ServerMessage::Ready {
                         window: label,
                         instance: state.instance.clone(),
-                        server: rpc::server_info(None),
+                        server: rpc::server_info(&state.host, None),
                     })
                     .is_err()
                 {

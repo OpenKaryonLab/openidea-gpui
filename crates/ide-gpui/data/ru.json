@@ -2949,5 +2949,15 @@
   "Insert Row Above": "Вставить строку выше",
   "Insert Row Below": "Вставить строку ниже",
   "The plugin could not show this view": "Плагин не смог показать это представление",
-  "This view is a web page, which cannot be shown here.": "Это представление — веб-страница, её нельзя показать здесь."
+  "This view is a web page, which cannot be shown here.": "Это представление — веб-страница, её нельзя показать здесь.",
+  "Close Remote Development Window": "Закрыть окно удалённой разработки",
+  "Could not stop the remote backend": "Не удалось остановить сервер на удалённой машине",
+  "Don't ask again": "Больше не спрашивать",
+  "Keep Backend Running": "Оставить сервер работать",
+  "Keep backend running": "Оставить сервер работать",
+  "Keep the IDE backend on {host} running so you can reconnect later, or stop it and end its terminals, runs and agent tasks.": "Оставьте сервер IDE на {host} работать, чтобы подключиться позже, или остановите его: терминалы, запуски и задачи агентов завершатся.",
+  "Not saved: not connected, the text is kept here": "Не сохранено: нет соединения, текст сохраняется здесь",
+  "Stop Backend": "Остановить сервер",
+  "Stop backend": "Остановить сервер",
+  "When closing a remote window": "При закрытии удалённого окна"
 }
