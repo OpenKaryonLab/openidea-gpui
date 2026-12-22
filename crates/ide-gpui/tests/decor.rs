@@ -294,7 +294,8 @@ fn a_play_icon_opens_a_menu_and_the_breakpoint_beside_it_stays_clickable(cx: &mu
     rig.cx.run_until_parked();
     rig.cx.simulate_click(point(ib.origin.x + px(40.), rb.origin.y + lh + px(16.)), Modifiers::none());
     let run = rig.ws.read_with(&rig.cx, |w, cx| w.run_bar().read(cx).run().clone());
-    rig.until("the run tab", |cx| run.read_with(cx, |r, _| r.tab_count() == 1));
+    // The compile step has a tab of its own, and the program's can join it before the next look.
+    rig.until("the run tab", |cx| run.read_with(cx, |r, _| r.tab_count() > 0));
 }
 
 #[gpui_kit::test]
