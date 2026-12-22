@@ -2473,7 +2473,10 @@ fn a_conflicting_cherry_pick_puts_its_changes_in_a_list_named_after_the_commit(c
     let active = git.read_with(&rig.cx, |g, _| g.lists.active.clone());
     rig.cx.update(|_, cx| git.update(cx, |g, cx| g.cherry_pick(vec![side], cx)));
     wait(&mut rig, &git, "the new list", |g| g.lists.lists.len() == 2);
-    wait(&mut rig, &git, "the conflict", |g| g.changes.iter().any(|c| c.rel_path == "a.txt"));
+    // A status read while git still works can have the first file without the second.
+    wait(&mut rig, &git, "both files", |g| {
+        ["a.txt", "s.txt"].iter().all(|p| g.changes.iter().any(|c| c.rel_path == *p))
+    });
     assert!(dir.join("s.txt").exists());
     let lists = lists_of(&git, &rig);
     assert_eq!(lists[1], ("side edit".to_owned(), vec!["a.txt".to_owned(), "s.txt".to_owned()]), "{lists:?}");
@@ -2499,7 +2502,10 @@ fn a_conflicting_revert_puts_its_changes_in_a_list_named_after_the_commit(cx: &m
     automatic_lists(&rig, ide_workspace::settings::SettingsScope::Global);
     rig.cx.update(|_, cx| git.update(cx, |g, cx| g.revert_commits(vec![x], cx)));
     wait(&mut rig, &git, "the new list", |g| g.lists.lists.len() == 2);
-    wait(&mut rig, &git, "the conflict", |g| g.changes.iter().any(|c| c.rel_path == "a.txt"));
+    // A status read while git still works can have the first file without the second.
+    wait(&mut rig, &git, "both files", |g| {
+        ["a.txt", "s.txt"].iter().all(|p| g.changes.iter().any(|c| c.rel_path == *p))
+    });
     let lists = lists_of(&git, &rig);
     assert_eq!(lists[1], ("x edit".to_owned(), vec!["a.txt".to_owned(), "s.txt".to_owned()]), "{lists:?}");
     assert_eq!(lists[0].1, vec!["b.txt".to_owned()], "{lists:?}");

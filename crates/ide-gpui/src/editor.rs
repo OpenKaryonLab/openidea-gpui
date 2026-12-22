@@ -2898,8 +2898,16 @@ impl DocView {
         .detach();
     }
 
+    /// Generate may still wait for its list: the filter it left is not for the quick fixes.
+    fn all_actions(&self) {
+        if let Some(provider) = &self.provider {
+            provider.only.set(None);
+        }
+    }
+
     /// The list alt-enter shows, without going through the focus: the kit's handler is crate-private.
     pub(crate) fn show_quick_fixes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.all_actions();
         let state = self.state.clone();
         state.update(cx, reveal_caret);
         state.update(cx, |s, cx| s.clear_hover_state(cx));
@@ -2927,6 +2935,7 @@ impl DocView {
         state.update(cx, |s, cx| s.clear_hover_state(cx));
         let range = state.read(cx).selected_range();
         let Some(provider) = state.read(cx).lsp().code_action_providers.first().cloned() else { return };
+        self.all_actions();
         let task = provider.code_actions(state.clone(), range, window, cx);
         cx.spawn_in(window, async move |this, cx| {
             let first = task.await.ok().and_then(|all| all.into_iter().next());
@@ -5279,7 +5288,7 @@ impl EditorArea {
     }
 
     /// The tab a second view belongs to; a tab is its own.
-    fn tab_of(&self, view: &Entity<DocView>, cx: &App) -> Entity<DocView> {
+    pub fn tab_of(&self, view: &Entity<DocView>, cx: &App) -> Entity<DocView> {
         view.read(cx).owner.as_ref().and_then(|o| o.upgrade()).unwrap_or_else(|| view.clone())
     }
 

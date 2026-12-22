@@ -1,3 +1,15 @@
+## 0.3.0
+
+### More languages, remote windows and a new Agent window
+
+- PHP, .NET and Unity projects, with runs, tests and debugging. New: Odin, WGSL, Assembly, ArkTS, Gleam and CFML.
+- Open a folder over SSH or a project in its dev container in a full IDE window.
+- Agent conversations show edits, plans and what each turn changed. Agent Setup installs the agents' command-line tools.
+- A staging area in the Commit window, branch colours in the Git Log, GitHub Issues.
+- Maven tool window, Unit Tests window for .NET, HTTP Endpoints window, npm Scripts window.
+- Plugins can add tool windows, settings pages, run configurations and editor decorations.
+- The interface is available in Russian (Settings > Language and Region).
+
 ## 0.2.0
 
 ### More languages and tools
