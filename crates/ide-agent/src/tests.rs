@@ -583,7 +583,7 @@ impl Handler for FakeAgent {
 /// Deletes `id` with its worktree after listing its files, as confirming the deletion does.
 async fn delete_with_worktree(mgr: &AgentManager, id: &str) -> IdeResult<()> {
     let listed = mgr.worktree_removal_preview(id).await.unwrap_or_default();
-    mgr.delete(id, Some(listed)).await
+    mgr.delete(id, Some(listed), false).await
 }
 
 fn manager(dir: &Path, agent: Arc<FakeAgent>) -> AgentManager {
@@ -1983,7 +1983,7 @@ async fn shutdown_writes_the_saves_still_waiting_and_a_delete_drops_them() {
     }
     // This runtime runs one thing at a time and nothing has yielded to it: the saves wait.
     assert_eq!(saved_title(&kept_path).as_deref(), Some("kept"));
-    mgr.delete(&gone.id, None).await.unwrap();
+    mgr.delete(&gone.id, None, false).await.unwrap();
     mgr.shutdown();
     assert_eq!(saved_title(&kept_path).as_deref(), Some("renamed"), "shutdown left the task unsaved");
 
@@ -3206,7 +3206,7 @@ async fn cancelling_resolves_the_open_permission_and_delete_forgets_the_task() {
     assert_eq!(entries.last(), Some(&AgentEntry::Agent { text: "chose none".into() }));
     assert_eq!(mgr.task(&task.id).unwrap().state.lock().task.model.as_deref(), Some("big"), "the agent's default");
 
-    mgr.delete(&task.id, None).await.unwrap();
+    mgr.delete(&task.id, None, false).await.unwrap();
     assert!(mgr.entries(&task.id, None).is_err());
     assert!(!tmp.path().join("store").join(format!("{}.json", task.id)).exists());
     assert!(
@@ -3637,6 +3637,40 @@ fn plant_codex_session(root: &Path, session_id: &str) {
         ),
     )
     .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_a_task_can_also_delete_the_agents_own_session() {
+    const OTHER: &str = "22222222-2222-4222-8222-222222222222";
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = manager(tmp.path(), Arc::new(FakeAgent::default()));
+    let _down = ShutDown(&mgr);
+    plant_claude_session(&mgr, tmp.path(), NATIVE_SOURCE);
+    plant_claude_session(&mgr, tmp.path(), OTHER);
+    plant_codex_session(tmp.path(), NATIVE_SOURCE);
+    plant_copilot_session(tmp.path(), NATIVE_SOURCE);
+    let escaped: String =
+        tmp.path().to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    let claude = tmp.path().join("claude-config/projects").join(escaped);
+    std::fs::create_dir_all(claude.join(NATIVE_SOURCE).join("subagents")).unwrap();
+    let codex = tmp.path().join(".codex/sessions/2026/11/23").join(format!("rollout-{NATIVE_SOURCE}.jsonl"));
+    let copilot = tmp.path().join(".copilot/session-state").join(NATIVE_SOURCE);
+
+    // Without the option, the CLI's history stays.
+    let kept = mgr.import_session("claude", OTHER).unwrap().id;
+    assert_eq!(mgr.session_id(&kept).unwrap().as_deref(), Some(OTHER), "Copy Session ID gives the CLI's id");
+    mgr.delete(&kept, None, false).await.unwrap();
+    assert!(claude.join(format!("{OTHER}.jsonl")).is_file());
+
+    for provider in ["claude", "codex", "copilot"] {
+        let id = mgr.import_session(provider, NATIVE_SOURCE).unwrap().id;
+        mgr.delete(&id, None, true).await.unwrap();
+    }
+    assert!(!claude.join(format!("{NATIVE_SOURCE}.jsonl")).exists());
+    assert!(!claude.join(NATIVE_SOURCE).exists(), "the transcript's folder goes with it");
+    assert!(claude.join(format!("{OTHER}.jsonl")).is_file(), "other sessions stay");
+    assert!(!codex.exists());
+    assert!(!copilot.exists());
 }
 
 /// Plants a recorded Copilot session below the test home.
@@ -5172,13 +5206,13 @@ async fn deleting_a_comparison_rechecks_changes_after_preview_and_preserves_the_
     assert!(mgr.worktree_removal_preview(&task.id).await.unwrap().is_empty());
 
     attempt.state.lock().busy = true;
-    assert!(mgr.delete(&task.id, Some(Vec::new())).await.is_err());
+    assert!(mgr.delete(&task.id, Some(Vec::new()), false).await.is_err());
     assert!(task.cwd.0.is_dir());
     attempt.state.lock().busy = false;
 
     let edit = task.cwd.0.join("late.txt");
     std::fs::write(&edit, "after preview").unwrap();
-    assert!(mgr.delete(&task.id, Some(Vec::new())).await.is_err());
+    assert!(mgr.delete(&task.id, Some(Vec::new()), false).await.is_err());
     assert_eq!(std::fs::read_to_string(&edit).unwrap(), "after preview");
     assert_eq!(mgr.task_snapshot(&task.id).unwrap().cwd, task.cwd);
     std::fs::remove_file(edit).unwrap();
@@ -5186,11 +5220,11 @@ async fn deleting_a_comparison_rechecks_changes_after_preview_and_preserves_the_
     let ignored = task.cwd.0.join("draft.private");
     std::fs::write(&ignored, "ignored user draft").unwrap();
     assert_eq!(mgr.worktree_removal_preview(&task.id).await.unwrap(), ["draft.private"]);
-    assert!(mgr.delete(&task.id, Some(Vec::new())).await.is_err());
+    assert!(mgr.delete(&task.id, Some(Vec::new()), false).await.is_err());
     assert_eq!(std::fs::read_to_string(&ignored).unwrap(), "ignored user draft");
     std::fs::remove_file(ignored).unwrap();
 
-    mgr.delete(&task.id, Some(Vec::new())).await.unwrap();
+    mgr.delete(&task.id, Some(Vec::new()), false).await.unwrap();
     assert!(!task.cwd.0.exists());
     assert!(mgr.task_snapshot(&task.id).is_none());
     mgr.shutdown();
@@ -5260,13 +5294,13 @@ async fn deleting_a_worktree_task_refuses_when_its_files_changed_after_the_previ
     assert_eq!(listed, ["draft.txt"]);
     let late = task.cwd.0.join("late.txt");
     std::fs::write(&late, "written after the preview").unwrap();
-    assert!(mgr.delete(&task.id, Some(listed)).await.is_err());
+    assert!(mgr.delete(&task.id, Some(listed), false).await.is_err());
     assert_eq!(std::fs::read_to_string(&late).unwrap(), "written after the preview");
     assert!(mgr.task_snapshot(&task.id).is_some());
 
     let listed = mgr.worktree_removal_preview(&task.id).await.unwrap();
     assert_eq!(listed, ["draft.txt", "late.txt"]);
-    mgr.delete(&task.id, Some(listed)).await.unwrap();
+    mgr.delete(&task.id, Some(listed), false).await.unwrap();
     assert!(!task.cwd.0.exists());
     assert!(mgr.task_snapshot(&task.id).is_none());
     mgr.shutdown();
@@ -5292,12 +5326,12 @@ async fn an_idle_comparison_attempt_discards_exactly_the_listed_edits() {
 
     let attempt = mgr.task(&task.id).unwrap();
     attempt.state.lock().busy = true;
-    assert!(mgr.delete(&task.id, Some(listed.clone())).await.is_err());
+    assert!(mgr.delete(&task.id, Some(listed.clone()), false).await.is_err());
     attempt.state.lock().busy = false;
-    assert!(mgr.delete(&task.id, Some(Vec::new())).await.is_err(), "an edited attempt is not clean");
+    assert!(mgr.delete(&task.id, Some(Vec::new()), false).await.is_err(), "an edited attempt is not clean");
     assert_eq!(std::fs::read_to_string(task.cwd.0.join("file.txt")).unwrap(), "attempt\n");
 
-    mgr.delete(&task.id, Some(listed)).await.unwrap();
+    mgr.delete(&task.id, Some(listed), false).await.unwrap();
     assert!(!task.cwd.0.exists());
     assert!(mgr.task_snapshot(&task.id).is_none());
     mgr.shutdown();
@@ -5326,7 +5360,7 @@ async fn deleting_a_comparison_attempt_that_committed_removes_its_folder_and_kee
     let commits = mgr.worktree_commits(&task.id).await.unwrap();
     assert!(commits.len() == 1 && commits[0].ends_with("Attempt's fix"), "{commits:?}");
 
-    mgr.delete(&task.id, Some(Vec::new())).await.unwrap();
+    mgr.delete(&task.id, Some(Vec::new()), false).await.unwrap();
     assert!(!task.cwd.0.exists());
     let branch = task.branch.clone().unwrap();
     let log = std::process::Command::new("git")
@@ -5893,7 +5927,7 @@ async fn rolling_back_restores_the_start_of_the_task_and_keeps_the_users_own_edi
     assert_eq!(read("later.txt"), "mine\n", "not the task's to roll back");
     assert!(changed(&mgr, &task.id).await.is_empty());
 
-    mgr.delete(&task.id, None).await.unwrap();
+    mgr.delete(&task.id, None, false).await.unwrap();
     assert!(!dir.join("store").join(format!("{}.before", task.id)).exists());
 }
 
@@ -7052,7 +7086,7 @@ async fn per_session_memory_overrides_deliver_across_claude_codex_copilot_acp_cu
         assert_eq!(method, "session/fork");
         assert_eq!(payload.unwrap()["autoMemory"], "off");
     }
-    mgr.delete(&claude_task.id, None).await.unwrap();
+    mgr.delete(&claude_task.id, None, false).await.unwrap();
     assert!(!memory::farm_dir(&mgr.shared.paths.store_dir, &claude_task.id).exists());
 
     // 2. Codex, Copilot, Cursor (ACP), and Hermes (ACP) each receive their normalized `_meta.openidea.memory`.

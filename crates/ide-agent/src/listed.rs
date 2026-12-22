@@ -91,14 +91,14 @@ impl AgentManager {
         let (task, handle, epoch) = self.register_import(found, true)?;
         let loaded = tokio::time::timeout(IMPORT_TIMEOUT, handle.ensure_session(epoch)).await;
         if !matches!(loaded, Ok(Ok(_))) {
-            let _ = self.delete(&task.id, None).await;
+            let _ = self.delete(&task.id, None, false).await;
             return Err(IdeError::unavailable(match loaded {
                 Err(_) => "The agent did not load the selected session in time. Try again.",
                 Ok(_) => "The agent could not load the selected session. Try again.",
             }));
         }
         if let Err(error) = self.check_import_trust() {
-            let _ = self.delete(&task.id, None).await;
+            let _ = self.delete(&task.id, None, false).await;
             return Err(error);
         }
         handle.state.lock().ephemeral = false;

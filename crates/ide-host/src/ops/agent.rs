@@ -893,6 +893,15 @@ pub fn agent_unarchive(host: &Host, window: &str, task: String) -> IdeResult<()>
     }
 }
 
+/// The agent's own session id for `task`, for resuming it in the agent's CLI.
+#[command(trust = always)]
+pub fn agent_session_id(host: &Host, window: &str, task: String) -> IdeResult<Option<String>> {
+    match host.automations.authorized_local_manager(host, window, &task, false)? {
+        Some(mgr) => mgr.session_id(&task),
+        None => host.project(window)?.agents.session_id(&task),
+    }
+}
+
 #[command(trust = trusted)]
 pub fn agent_rename(host: &Host, window: &str, task: String, title: String) -> IdeResult<()> {
     host.require_trust_if_project(window)?;
@@ -931,20 +940,22 @@ pub async fn agent_worktree_commits(host: &Host, window: &str, task: String) -> 
 }
 
 /// With `remove_worktree`, the files `agent_worktree_removal_preview` listed: the worktree is
-/// removed too, unless its files changed since.
+/// removed too, unless its files changed since. `delete_session` also moves the agent CLI's own
+/// record of the session to the trash.
 #[command(trust = trusted)]
 pub async fn agent_delete(
     host: &Host,
     window: &str,
     task: String,
     remove_worktree: Option<Vec<String>>,
+    delete_session: bool,
 ) -> IdeResult<()> {
     host.require_trust_if_project(window)?;
     match host.automations.authorized_local_manager(host, window, &task, true)? {
-        Some(mgr) => mgr.delete(&task, remove_worktree).await,
+        Some(mgr) => mgr.delete(&task, remove_worktree, delete_session).await,
         None => {
             host.require_trust(window)?;
-            host.project(window)?.agents.delete(&task, remove_worktree).await
+            host.project(window)?.agents.delete(&task, remove_worktree, delete_session).await
         }
     }
 }
@@ -3116,6 +3127,7 @@ ide_command::domain!(
     agent_stop_background,
     agent_subscribe,
     agent_unarchive,
+    agent_session_id,
     agent_unqueue,
     agent_unsubscribe,
     agent_worktree_commits,

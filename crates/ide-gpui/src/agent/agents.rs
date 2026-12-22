@@ -255,8 +255,9 @@ pub fn update_text(update: &Update) -> (String, bool) {
                     (Some(current), None) => crate::locale::message("Installed: {current}. ", "current", current),
                     _ => String::new(),
                 };
-                let text =
-                    crate::locale::text("This is not a global npm install OpenIDEA can update. Use its original installer.");
+                let text = crate::locale::text(
+                    "This is not a global npm install OpenIDEA can update. Use its original installer.",
+                );
                 (format!("{versions}{text}"), false)
             }
             AgentCliUpdateResult::Error { code } => (format!("npm could not complete the operation ({code})."), true),
@@ -771,9 +772,10 @@ impl AgentPanel {
                 if let Some(page) = this.agents_page() {
                     let update = match result {
                         Ok(AgentCliInstallResult::Installed) => Some(Update::Installed),
-                        Ok(AgentCliInstallResult::NodeRequired) => {
-                            Some(Update::Failed(crate::locale::text("Install Node.js with npm on the project host, then try again.").to_string()))
-                        }
+                        Ok(AgentCliInstallResult::NodeRequired) => Some(Update::Failed(
+                            crate::locale::text("Install Node.js with npm on the project host, then try again.")
+                                .to_string(),
+                        )),
                         Ok(AgentCliInstallResult::Error { code }) => {
                             Some(Update::Done(AgentCliUpdateResult::Error { code }))
                         }
@@ -1018,7 +1020,10 @@ impl AgentPanel {
         let status = base.map_or(status.clone(), |base| format!("{base} \u{b7} {status}"));
         let button = |kind: &str, label: &'static str, id: &str| {
             let selector = format!("agent-agents-{kind}-{id}");
-            Button::new(SharedString::from(selector.clone())).debug_selector(move || selector).small().label(crate::locale::text(label))
+            Button::new(SharedString::from(selector.clone()))
+                .debug_selector(move || selector)
+                .small()
+                .label(crate::locale::text(label))
         };
         let mut actions = Vec::new();
         if agent.installed && !current {

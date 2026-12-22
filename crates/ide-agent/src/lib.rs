@@ -1642,6 +1642,23 @@ impl AgentManager {
         Ok(found)
     }
 
+    /// The files the CLI of `provider` (or of the built-in agent it is an instance of) keeps of
+    /// `session`; none for agents whose sessions live elsewhere.
+    fn agent_session_files(&self, provider: &str, session: &str, cwd: &Path) -> Vec<PathBuf> {
+        let env = self.shared.spec(provider).map(|s| s.env).unwrap_or_default();
+        let home = self.shared.paths.home_dir.clone().or_else(home_dir);
+        match self.shared.base_id(provider).as_str() {
+            "claude" => native::claude::cli::config_dir(&env)
+                .map(|dir| external::claude_session_files(&dir, cwd, session))
+                .unwrap_or_default(),
+            "codex" => home.map(|h| external::codex_session_files(&h.join(".codex"), session)).unwrap_or_default(),
+            "copilot" => native::copilot::config_dir(&env, home.as_deref())
+                .map(|dir| external::copilot_session_files(&dir, session))
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+
     /// Imports an external session as a task, loading it in the background to show its history (#312).
     pub fn import_session(&self, provider: &str, session_id: &str) -> IdeResult<AgentTask> {
         let found = self.local_recording(provider, session_id)?;
@@ -3110,6 +3127,11 @@ impl AgentManager {
         Ok(())
     }
 
+    /// The agent's own id for task `id`'s session (what its CLI resumes), once it has one.
+    pub fn session_id(&self, id: &str) -> IdeResult<Option<String>> {
+        Ok(self.task(id)?.state.lock().session_id.clone())
+    }
+
     /// Renames the task; the agent's own later title updates keep the user's choice.
     pub fn rename(&self, id: &str, title: &str) -> IdeResult<()> {
         let title = title.trim();
@@ -3367,7 +3389,9 @@ impl AgentManager {
 
     /// Forgets the task; with `remove_worktree`, the files [`Self::worktree_removal_preview`] listed,
     /// also deletes its worktree (the branch stays), unless the worktree's files changed since then.
-    pub async fn delete(&self, id: &str, remove_worktree: Option<Vec<String>>) -> IdeResult<()> {
+    /// With `delete_session`, what the agent's own CLI keeps of the session (Claude Code, Codex and Copilot
+    /// transcripts) goes to the trash too, unless another task holds the same session.
+    pub async fn delete(&self, id: &str, remove_worktree: Option<Vec<String>>, delete_session: bool) -> IdeResult<()> {
         let task = self.task(id)?;
         let comparison = task.state.lock().task.comparison.is_some();
         // The preview may be stale by confirmation. Revalidate ownership, HEAD, index and files
@@ -3388,7 +3412,7 @@ impl AgentManager {
                 "Cannot remove this comparison worktree. Stop the agent and check for changes or keep the folder.",
             ));
         }
-        let (isolation, cwd, root) = {
+        let (isolation, cwd, root, provider, session) = {
             let mut s = task.state.lock();
             if remove_worktree.is_some() && !clean {
                 // Discarding an attempt's listed edits needs it idle; no prompt may start meanwhile.
@@ -3404,6 +3428,8 @@ impl AgentManager {
                 s.task.isolation,
                 s.task.cwd.0.clone(),
                 s.task.project_root.clone().map(|p| p.0).unwrap_or_else(|| self.shared.paths.project_root.clone()),
+                s.task.provider.clone(),
+                s.session_id.clone(),
             )
         };
         let mut live = task.kill();
@@ -3442,7 +3468,26 @@ impl AgentManager {
         self.shared.emit(AgentEvent::Removed { id: id.to_owned() });
         if forced.is_some() {
             let worktrees = self.shared.paths.worktrees_dir.clone();
-            vcs(&self.shared, move || worktree::remove(&root, &worktrees, &cwd)).await?;
+            let at = cwd.clone();
+            vcs(&self.shared, move || worktree::remove(&root, &worktrees, &at)).await?;
+        }
+        let held = |s: &String| self.imported_session_ids().iter().any(|(_, id)| id == s);
+        if let Some(session) = session.filter(|s| delete_session && !held(s)) {
+            // A CLI still running would write its transcript again.
+            if let Some(peer) = live.take() {
+                let _ = tokio::time::timeout(EXIT_WAIT, peer.exited()).await;
+            }
+            let files = self.agent_session_files(&provider, &session, &cwd);
+            let trashed = tokio::task::spawn_blocking(move || {
+                // To the trash: the CLI's history can be brought back from there.
+                let remove = if cfg!(test) { ide_vfs::delete_permanently } else { ide_vfs::delete };
+                files.iter().try_for_each(|file| remove(file))
+            })
+            .await;
+            match trashed {
+                Ok(result) => result?,
+                Err(e) => return Err(IdeError::internal(format!("deleting the agent's session: {e}"))),
+            }
         }
         Ok(())
     }

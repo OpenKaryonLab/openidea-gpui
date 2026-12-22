@@ -23,6 +23,7 @@ const DELETE: usize = 6;
 const IN_EDITOR: usize = 7;
 const AUTOMATION: usize = 8;
 const TOGGLE_SCHEDULE: usize = 9;
+const COPY_SESSION: usize = 10;
 
 impl AgentPanel {
     /// Whether `task` has a reply the user hasn't seen, or was marked so.
@@ -244,14 +245,19 @@ impl AgentPanel {
         } else {
             crate::locale::message("Delete \u{201c}{name}\u{201d}? Files it changed are kept.", "name", &t.title)
         };
+        let provider = self.providers.iter().find(|p| p.id == t.provider).and_then(|p| p.base.as_deref());
+        let records = matches!(provider.unwrap_or(&t.provider), "claude" | "codex" | "copilot");
+        let delete_session = std::rc::Rc::new(std::cell::Cell::new(false));
         let run = |remove_worktree: bool| {
+            let delete_session = delete_session.clone();
             let (panel, id) = (cx.entity(), t.id.clone());
             let listed = files.clone().filter(|_| remove_worktree);
             move |_: Option<String>, _: &mut Window, cx: &mut App| {
+                let delete_session = delete_session.get();
                 panel.update(cx, |this, cx| {
-                    let call = this
-                        .backend
-                        .call(cx, move |host, w| async move { ops::agent::agent_delete(&host, &w, id, listed).await });
+                    let call = this.backend.call(cx, move |host, w| async move {
+                        ops::agent::agent_delete(&host, &w, id, listed, delete_session).await
+                    });
                     this.after(call, |_, _, _| {}, cx);
                 })
             }
@@ -263,7 +269,34 @@ impl AgentPanel {
             .collect();
         choices.push(Choice::cancel());
         let prompt = Prompt { title: "Delete Agent Task".into(), body, input: None, choices };
-        self.overlay.update(cx, |o, cx| o.ask(prompt, window, cx));
+        self.overlay.update(cx, |o, cx| {
+            if records {
+                let label = "Also move the agent's own session history to the Trash";
+                o.ask_with_option(prompt, label, delete_session, window, cx)
+            } else {
+                o.ask(prompt, window, cx)
+            }
+        });
+    }
+
+    /// Puts the agent's own id of the session on the clipboard, for resuming it in the agent's CLI.
+    fn copy_session_id(&mut self, task: &str, cx: &mut Context<Self>) {
+        let id = task.to_owned();
+        let call = self.backend.call(cx, move |host, w| async move { ops::agent::agent_session_id(&host, &w, id) });
+        self.after(
+            call,
+            |this, id, cx| {
+                let text = match id {
+                    Some(id) => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(id.clone()));
+                        crate::locale::message("Copied {text}", "text", &id)
+                    }
+                    None => crate::locale::text("The agent has not started this session yet").to_string(),
+                };
+                this.overlay.update(cx, |o, cx| o.notify(crate::prompt::Level::Info, text, cx));
+            },
+            cx,
+        );
     }
 
     /// Marks `task` unread, or read when it is.
@@ -295,6 +328,7 @@ impl AgentPanel {
             ARCHIVE => self.archive(task, cx),
             UNARCHIVE => self.unarchive(task, cx),
             DELETE => self.delete(task, window, cx),
+            COPY_SESSION => self.copy_session_id(task, cx),
             IN_EDITOR => cx.emit(AgentPanelEvent::OpenInEditor { task: task.to_owned() }),
             AUTOMATION | TOGGLE_SCHEDULE => {
                 let Some(id) = self.task(task).and_then(|t| t.automation.as_ref()).map(|a| a.automation_id.clone())
@@ -319,6 +353,7 @@ impl AgentPanel {
             ctxpop::Row::item(OPEN, "Open"),
             ctxpop::Row::item(IN_EDITOR, "Open in Editor").when(!archived),
             ctxpop::Row::item(RENAME, "Rename\u{2026}").hint("F2"),
+            ctxpop::Row::item(COPY_SESSION, "Copy Session ID"),
             ctxpop::Row::item(FORK, "Fork").when(!archived),
             ctxpop::Row::item(READ, if self.is_unread(task) { "Mark as Read" } else { "Mark as Unread" }),
             ctxpop::Row::Sep,
