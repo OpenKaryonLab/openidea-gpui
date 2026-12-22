@@ -330,6 +330,12 @@ palette! {
     caret: h(0xced0d6), h(0x000000);
     /// Line of the caret (`--bg-current-line`).
     current_line: h(0x1f2024), h(0xf5f8fe);
+    /// Current rows of a striped data grid (`--bg-grid-row-hover`).
+    grid_row_hover: h(0x26282c), h(0xedf5fc);
+    /// Strongest Table Color Mapping wash of the lowest value (`--db-heatmap-low`).
+    heatmap_low: ha(0x57965c70), ha(0x36965099);
+    /// Strongest Table Color Mapping wash of the highest value (`--db-heatmap-high`).
+    heatmap_high: ha(0xbd575770), ha(0xe46c7899);
     /// Line numbers (`--fg-line-number`).
     line_number: h(0x4b5059), h(0xaeb3c2);
     /// Number of the caret line (`--fg-line-number-current`).
@@ -532,6 +538,9 @@ fn solarized(dark: bool) -> Palette {
         editor_fg: fg,
         caret: h(BLUE),
         current_line: panel,
+        grid_row_hover: hover,
+        heatmap_low: tint(GREEN, 0.18),
+        heatmap_high: tint(RED, 0.18),
         line_number: muted,
         line_number_current: fg,
         border_gutter: border,
@@ -636,6 +645,9 @@ fn high_contrast() -> Palette {
         editor_fg: h(0xe3e4e8),
         caret: h(0xffffff),
         current_line: h(0x131418),
+        grid_row_hover: h(0x26282c),
+        heatmap_low: ha(0x57965c99),
+        heatmap_high: ha(0xbd575799),
         line_number: h(0x8b8e95),
         line_number_current: h(0xe3e4e8),
         border_gutter: h(0x45474d),
@@ -800,6 +812,9 @@ static TOKENS: &[(&str, Field)] = &[
     ("--fg-editor", |p| &mut p.editor_fg),
     ("--caret", |p| &mut p.caret),
     ("--bg-current-line", |p| &mut p.current_line),
+    ("--bg-grid-row-hover", |p| &mut p.grid_row_hover),
+    ("--db-heatmap-low", |p| &mut p.heatmap_low),
+    ("--db-heatmap-high", |p| &mut p.heatmap_high),
     ("--fg-line-number", |p| &mut p.line_number),
     ("--fg-line-number-current", |p| &mut p.line_number_current),
     ("--border-gutter", |p| &mut p.border_gutter),

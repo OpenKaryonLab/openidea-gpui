@@ -78,6 +78,13 @@ pub fn bind(cx: &mut App) {
         // scratch.new
         KeyBinding::new("cmd-shift-n", crate::scratch::NewScratchFile, ws),
         KeyBinding::new("cmd-enter", crate::db::ExecuteQuery, Some("DbConsole")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-y", crate::db::DeleteRows, Some("DbGrid")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("alt-delete", crate::db::DeleteRows, Some("DbGrid")),
+        KeyBinding::new("delete", crate::db::DropObjects, Some("DatabasePanel")),
+        KeyBinding::new("cmd-backspace", crate::db::DropObjects, Some("DatabasePanel")),
+        KeyBinding::new("alt-enter", crate::db::ExpandColumnList, Some("DbConsole")),
         KeyBinding::new("cmd-enter", crate::agent::SendPrompt, Some("AgentComposer")),
         // settings.open (IDEA: Cmd+, on macOS, Ctrl+Alt+S elsewhere)
         KeyBinding::new("cmd-,", crate::settings::OpenSettings, ws),
@@ -731,5 +738,14 @@ pub fn keymap_actions() -> Vec<KeymapAction> {
         a::<GitPull>("Version Control", "vcs.update", "Update Project\u{2026}"),
         a::<GitPush>("Version Control", "vcs.push", "Push\u{2026}"),
         a::<RecentChanges>("Version Control", "localHistory.recentChanges", "Recent Changes"),
+        a::<crate::db::ExecuteQuery>("Tools", "db.executeQuery", "Execute"),
+        a::<crate::db::ExpandColumnList>("Tools", "db.expandColumnList", "Expand Column List"),
+        a::<crate::db::DeleteRows>("Tools", "db.deleteRows", "Delete Rows"),
+        a::<crate::db::GoToRelatedRows>("Tools", "db.goToRelatedRows", "Go to Related Rows"),
+        a::<crate::db::EditFilterCriteria>("Tools", "db.editFilterCriteria", "Edit Filter Criteria"),
+        a::<crate::db::EditOrdering>("Tools", "db.editOrdering", "Edit Ordering"),
+        a::<crate::db::RunSqlScript>("Tools", "db.runSqlScript", "Run SQL Script\u{2026}"),
+        a::<crate::db::ShowTableSizes>("Tools", "db.showTableSizes", "Show Table Sizes"),
+        a::<crate::db::DropObjects>("Tools", "db.drop", "Drop Tables and Views\u{2026}"),
     ]
 }

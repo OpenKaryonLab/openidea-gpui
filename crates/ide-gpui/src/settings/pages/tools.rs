@@ -57,6 +57,28 @@ pub(super) fn pages(cx: &App) -> Vec<PageSpec> {
                         .hint("Font, size and line height apply when the editor font is off."),
                 ],
             )),
+        PageSpec::new("tools.database", groups::TOOLS, "Database")
+            .order(15)
+            .keywords(&["data grid", "query results", "heatmap", "table color mapping", "zebra", "stripes"])
+            .project_scope()
+            .section(Section::new(
+                "Data Editor and Viewer",
+                vec![
+                    Opt::toggle("database.alternateRowColors", "Alternate row colors"),
+                    Opt::select(
+                        "database.tableColorMapping",
+                        "Table color mapping",
+                        &[("off", "Off"), ("sequential", "Sequential"), ("diverging", "Diverging")],
+                    )
+                    .hint("Shades numbers by where they lie between the lowest and the highest value."),
+                    Opt::select(
+                        "database.tableColorMappingScope",
+                        "Color range",
+                        &[("column", "Each Column Independently"), ("table", "Whole Table")],
+                    ),
+                    Opt::toggle("database.colorBooleanColumns", "Color boolean columns"),
+                ],
+            )),
         PageSpec::new("tools.externalTools", groups::TOOLS, "External Tools")
             .order(20)
             .keywords(&["external tools", "macros", "program", "arguments", "working directory"])

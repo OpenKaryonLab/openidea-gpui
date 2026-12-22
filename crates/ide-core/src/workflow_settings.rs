@@ -466,10 +466,22 @@ impl Default for LogLevelColors {
     }
 }
 
-/// Database settings: Query Execution and SQL Resolution Scopes.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, Type)]
+/// Database settings: Data Editor and Viewer, Query Execution and SQL Resolution Scopes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
 #[serde(default, rename_all = "camelCase")]
 pub struct DatabaseSettings {
+    /// Data grids shade every second row.
+    pub alternate_row_colors: bool,
+    /// Data grids shade numeric cells by value.
+    #[serde(deserialize_with = "crate::settings::or_default")]
+    #[specta(type = TableColorMapping)]
+    pub table_color_mapping: TableColorMapping,
+    /// The range a value is placed in for Table Color Mapping.
+    #[serde(deserialize_with = "crate::settings::or_default")]
+    #[specta(type = TableColorMappingScope)]
+    pub table_color_mapping_scope: TableColorMappingScope,
+    /// Table Color Mapping also shades the cells of boolean columns.
+    pub color_boolean_columns: bool,
     /// A console's result sets show under the statements that produced them, in the editor,
     /// instead of in the output window's result tabs.
     pub in_editor_results: bool,
@@ -478,6 +490,43 @@ pub struct DatabaseSettings {
     /// Languages & Frameworks › SQL Resolution Scopes: the data source SQL in a file or folder
     /// resolves against (completion, inspections, navigation), most specific path first.
     pub resolution_scopes: Vec<SqlResolutionScope>,
+}
+
+impl Default for DatabaseSettings {
+    fn default() -> Self {
+        Self {
+            alternate_row_colors: false,
+            table_color_mapping: TableColorMapping::default(),
+            table_color_mapping_scope: TableColorMappingScope::default(),
+            color_boolean_columns: true,
+            in_editor_results: false,
+            output_destination: DatabaseOutputDestination::default(),
+            resolution_scopes: Vec::new(),
+        }
+    }
+}
+
+/// How data grids shade numeric cells by value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum TableColorMapping {
+    #[default]
+    Off,
+    /// One colour, strongest at the lowest value and faint at the highest.
+    Sequential,
+    /// Two colours, each strongest at its end of the range and gone at the middle.
+    Diverging,
+}
+
+/// The range a value is placed in for Table Color Mapping.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum TableColorMappingScope {
+    /// The value's own column.
+    Column,
+    /// All numeric columns of the table.
+    #[default]
+    Table,
 }
 
 /// Database › Query Output: where SQL results open.

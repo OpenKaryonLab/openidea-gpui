@@ -2,8 +2,10 @@
 //! execution ([`conn`]), introspection, table data paging / editing ([`sql`])
 //! and statement splitting ([`split`]), for SQLite, PostgreSQL and MySQL/MariaDB.
 
+pub mod assist;
 pub mod catalog;
 mod clickhouse;
+mod console_session;
 mod external_tunnel;
 pub use external_tunnel::stop_external_tunnels_on_exit;
 mod jdbc;
@@ -34,7 +36,7 @@ pub use conn::{Held, Pool, QueryResult, ResultColumn, TruncatedCell};
 pub use history::HistoryEntry;
 pub use plan::{PlanNode, PlanProperty};
 pub use source::{
-    DataSource, DbColor, DbDriver, DbDuckLake, DbDuckLakeKind, DbExternalTunnel, DbIntrospection, DbOptions,
+    DataSource, DbAuth, DbColor, DbDriver, DbDuckLake, DbDuckLakeKind, DbExternalTunnel, DbIntrospection, DbOptions,
     DbProperty, DbSchemaSelection, DbSnowflake, DbSnowflakeAuth, DbSourceFolder, DbSsh, DbSshAuth, DbSslMode, DbTxMode,
     DbVisibilityChange,
 };
@@ -155,6 +157,35 @@ pub struct TableInfo {
     #[serde(default)]
     #[specta(optional)]
     pub comment: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+#[serde(rename = "DbTableSize")]
+pub struct TableSize {
+    pub name: String,
+    pub data_bytes: u64,
+    /// Some MySQL-compatible engines report NULL for INDEX_LENGTH.
+    pub index_bytes: Option<u64>,
+    pub total_bytes: u64,
+}
+
+impl TableSize {
+    fn from_row(driver: DbDriver, row: Vec<Option<String>>) -> Option<Self> {
+        let mut items = row.into_iter();
+        let name = items.next().flatten()?;
+        let bytes: u64 = items.next().flatten()?.parse().ok()?;
+        let index_bytes = items.next()?.map(|value| value.parse::<u64>()).transpose().ok()?;
+        let (data_bytes, index_bytes, total_bytes) = match driver {
+            DbDriver::Postgres => {
+                // The server computes the figures separately while the relation may be changing.
+                let indexes = index_bytes?.min(bytes);
+                (bytes - indexes, Some(indexes), bytes)
+            }
+            _ => (bytes, index_bytes, bytes.checked_add(index_bytes.unwrap_or_default())?),
+        };
+        Some(Self { name, data_bytes, index_bytes, total_bytes })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -366,6 +397,8 @@ pub struct DbManager {
     local_external_tunnels: bool,
     /// App-wide SSH connections and host-key trust.
     ssh: Arc<SshManager>,
+    /// JDKs for custom JDBC drivers, asked on every connect ([`DbManager::with_jdbc_jdks`]).
+    jdbc_jdks: jdbc::JdkCandidates,
     saved_passwords: Arc<SecretStore>,
     /// Directory of the global data sources and their saved passwords ([`DbManager::with_global_sources`]).
     global: Option<(PathBuf, Arc<SecretStore>)>,
@@ -395,11 +428,21 @@ pub struct ConsoleId<'a> {
     pub window: &'a str,
     pub path: &'a str,
     expected_manual: Option<bool>,
+    /// Keeps its connection from the first statement on, not from the first that needs one.
+    script: bool,
 }
 
 impl<'a> ConsoleId<'a> {
     pub const fn new(window: &'a str, path: &'a str) -> Self {
-        Self { window, path, expected_manual: None }
+        Self { window, path, expected_manual: None, script: false }
+    }
+
+    /// A run of statements outside any console, `run` naming it uniquely in `window`. It runs on one
+    /// connection, as each database's own client runs a script, and releasing it with
+    /// [`DbManager::release_target_console`] closes that connection instead of returning it to the
+    /// pool with the session state the script left.
+    pub const fn script(window: &'a str, run: &'a str) -> Self {
+        Self { window, path: run, expected_manual: None, script: true }
     }
 
     pub fn expecting_manual(mut self, manual: Option<bool>) -> Self {
@@ -631,12 +674,23 @@ impl DbManager {
             routes: Mutex::default(),
             local_external_tunnels: false,
             ssh,
+            jdbc_jdks: Arc::new(|| ide_sdk::java::installed_jdks().to_vec()),
             session_passwords: Mutex::default(),
             on_disk: Mutex::default(),
             sessions: Mutex::default(),
             cursors: conn::Cursors::default(),
             workspace_run: tokio::sync::Mutex::new(()),
         }
+    }
+
+    /// Which JDKs custom JDBC drivers try, best first; by default the installed ones.
+    pub fn with_jdbc_jdks(mut self, candidates: impl Fn() -> Vec<ide_sdk::java::Jdk> + Send + Sync + 'static) -> Self {
+        self.jdbc_jdks = Arc::new(candidates);
+        self
+    }
+
+    pub(crate) fn jdk_candidates(&self) -> jdbc::JdkCandidates {
+        self.jdbc_jdks.clone()
     }
 
     /// Also lists the global data sources stored in `dir` (the app data directory).
@@ -929,7 +983,7 @@ impl DbManager {
     }
 
     async fn password(&self, source: &DataSource) -> Option<String> {
-        if source.duck_lake.is_some() {
+        if source.duck_lake.is_some() || (source.driver == DbDriver::SqlServer && source.auth == DbAuth::Windows) {
             return None;
         }
         match self
@@ -1320,6 +1374,19 @@ impl DbManager {
             _ => pool.rows(sql::schemas(pool.driver(), system), MAX_META_ROWS).await?,
         };
         Ok(rows.into_iter().filter_map(|r| r.into_iter().next().flatten()).collect())
+    }
+
+    /// Reads size statistics only on an already-connected source.
+    pub async fn connected_table_sizes(&self, id: &str, schema: &str) -> IdeResult<Vec<TableSize>> {
+        let pool = self.connected_pool(id)?;
+        let driver = pool.driver();
+        let Some(query) = sql::table_sizes(driver, schema) else { return Ok(Vec::new()) };
+        Ok(pool
+            .rows(&query, MAX_META_ROWS)
+            .await?
+            .into_iter()
+            .filter_map(|row| TableSize::from_row(driver, row))
+            .collect())
     }
 
     pub async fn tables(&self, id: &str, schema: &str) -> IdeResult<Vec<TableInfo>> {
@@ -2112,6 +2179,8 @@ impl DbManager {
             let _ = self.run(id, &plan::oracle_plan_cleanup(&plan_id), 0, 0, cancel, None, None).await;
             return nodes;
         }
+        // SHOWPLAN is a setting of the connection that would stay on in the console's session.
+        let console = console.filter(|_| driver != DbDriver::SqlServer);
         let result = self
             .run(id, &plan::explain_statement(driver, statement), 0, MAX_META_ROWS, cancel, schema, console)
             .await?;
@@ -2159,7 +2228,9 @@ impl DbManager {
         {
             return p.execute_in_console(statement, skip, max_rows, cancel, console).await;
         }
-        let console = console.filter(|_| matches!(&*pool, Pool::Postgres(_)));
+        let editor = console.filter(|_| !matches!(&*pool, Pool::Snowflake(_)) && !pool.transaction_read_only());
+        // A script has no console transaction: it runs in the data source's manual transaction, if any.
+        let console = console.filter(|c| !c.script && matches!(&*pool, Pool::Postgres(_)));
         let session = match console {
             Some(console) => connection.console_transactions.session(console),
             None => self.sessions.lock().get(id).cloned(),
@@ -2172,6 +2243,15 @@ impl DbManager {
         if !cursor || (protected && skip == 0 && paging) {
             // A cursor's open statement could keep this one waiting (a lock), and would show data from before it.
             self.cursors.release_target(id);
+        }
+        if session.is_none()
+            && let Some(editor) = editor
+            && let Some(result) = connection
+                .console_transactions
+                .execute_auto(editor, &pool, statement, skip, max_rows, cancel, schema)
+                .await?
+        {
+            return Ok(result);
         }
         if paging && session.is_none() && (skip > 0 || protected) && pool.keeps_cursors() && cursor {
             let key = conn::CursorKey::new(id, statement, schema).with_console(console);
@@ -2205,6 +2285,7 @@ impl DbManager {
                 conn.discard().await;
                 return Err(IdeError::cancelled());
             }
+            conn.release_after(statement, pool.driver()).await;
             return r;
         };
         if pool.driver() == DbDriver::Clickhouse {
@@ -2224,6 +2305,12 @@ impl DbManager {
         if manual {
             if self.source(id)?.driver == DbDriver::Clickhouse {
                 return Err(IdeError::invalid("ClickHouse manual transactions are unsupported"));
+            }
+            if self.source(id)?.driver != DbDriver::Postgres
+                && let Some(connection) = self.opened_connection(id)
+            {
+                // Their statements now run in the transaction of the whole data source.
+                connection.console_transactions.release_all_auto().await;
             }
             self.sessions.lock().entry(id.to_owned()).or_default();
         } else {
@@ -2254,7 +2341,9 @@ impl DbManager {
             return Err(IdeError::invalid("Scoped manual transactions require a PostgreSQL data source"));
         }
         if manual {
-            self.connection(id).await?.console_transactions.enable(console)
+            let connection = self.connection(id).await?;
+            connection.console_transactions.release_auto(console).await;
+            connection.console_transactions.enable(console)
         } else {
             if let Some(connection) = self.opened_connection(id) {
                 connection.console_transactions.release(console).await?;
@@ -2382,6 +2471,32 @@ mod tests {
     use ide_ssh::secrets::testing::files_containing;
     use std::path::Path;
 
+    fn size_row(index: Option<&str>) -> Vec<Option<String>> {
+        vec![Some("orders".into()), Some("4096".into()), index.map(str::to_owned)]
+    }
+
+    #[test]
+    fn mysql_table_size_keeps_unknown_indexes_distinct_from_zero() {
+        let parse = |index| TableSize::from_row(DbDriver::Mysql, size_row(index));
+        let size = parse(None).unwrap();
+        assert_eq!(size.data_bytes, 4096);
+        assert_eq!(size.index_bytes, None);
+        assert_eq!(size.total_bytes, 4096);
+        assert_eq!(parse(Some("0")).unwrap().index_bytes, Some(0));
+        assert_eq!(parse(Some("1024")).unwrap().total_bytes, 5120);
+        assert!(parse(Some("invalid")).is_none());
+    }
+
+    #[test]
+    fn postgres_table_size_requires_indexes_to_derive_data_bytes() {
+        let parse = |index| TableSize::from_row(DbDriver::Postgres, size_row(index));
+        assert!(parse(None).is_none());
+        let size = parse(Some("1024")).unwrap();
+        assert_eq!(size.data_bytes, 3072);
+        assert_eq!(size.index_bytes, Some(1024));
+        assert_eq!(size.total_bytes, 4096);
+    }
+
     fn manager(dir: &Path) -> DbManager {
         ide_ssh::secrets::testing::use_memory_store();
         let data = dir.join("data");
@@ -2460,9 +2575,16 @@ mod tests {
             DataSource { url_only: true, ..source.clone() },
             DataSource { plugin_owner: Some("sample".into()), ..source.clone() },
             DataSource { driver: DbDriver::Jdbc, ..source.clone() },
+            DataSource { driver: DbDriver::Sqlite, ..source.clone() },
+            DataSource { driver: DbDriver::Snowflake, ..source.clone() },
             DataSource { ssh: Some(DbSsh { enabled: true, ..Default::default() }), ..source.clone() },
         ] {
             assert!(db.approve_external_tunnel(&bad).await.is_err());
+        }
+        // Every driver an SSH tunnel can carry can use a helper too (kubectl port-forward and the like).
+        for driver in [DbDriver::Postgres, DbDriver::Mysql, DbDriver::SqlServer, DbDriver::Clickhouse, DbDriver::Oracle]
+        {
+            assert!(db.external_config(&DataSource { driver, ..source.clone() }).is_ok(), "{driver:?}");
         }
     }
 
@@ -2479,6 +2601,17 @@ mod tests {
             reopened.secret(&DataSource::default(), secrets::ssh_key("s1"), true).await.as_deref(),
             Some("hunter2-tunnel")
         );
+    }
+
+    #[tokio::test]
+    async fn windows_auth_does_not_use_the_sql_login_password() -> IdeResult<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = manager(tmp.path());
+        let sql = DataSource { id: "sql".into(), driver: DbDriver::SqlServer, ..Default::default() };
+        db.set_password(&sql.id, Some("draft".into()), false).await?;
+        assert_eq!(db.password(&sql).await.as_deref(), Some("draft"));
+        assert_eq!(db.password(&DataSource { auth: DbAuth::Windows, ..sql }).await, None);
+        Ok(())
     }
 
     #[tokio::test]

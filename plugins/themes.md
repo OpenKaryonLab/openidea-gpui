@@ -338,6 +338,7 @@ when a token is added or renamed.
 | `--bg-selected` | `#2a4371` | `#d0dffe` |
 | `--bg-selected-strong` | `#2e4d89` | `#bdd3ff` |
 | `--bg-current-line` | `#1f2024` | `#f5f8fe` |
+| `--bg-grid-row-hover` | `#26282c` | `#edf5fc` |
 | `--bg-debug-line` | `#2a5091` | `#d4e2ff` |
 | `--bg-backdrop` | `#26282c` | `#e9eaee` |
 | `--bg-input` | `#191a1c` | `#ffffff` |
@@ -389,6 +390,8 @@ when a token is added or renamed.
 | `--success` | `#6db083` | `#338555` |
 | `--db-connected` | `#2fe02f` | `#00ff00` |
 | `--db-connected-ring` | `#1d6b1d` | `#5b995b` |
+| `--db-heatmap-low` | `#57965c70` | `#36965099` |
+| `--db-heatmap-high` | `#bd575770` | `#e46c7899` |
 | `--info` | `#548af7` | `#3871e1` |
 
 ### Vcs (UI theme)

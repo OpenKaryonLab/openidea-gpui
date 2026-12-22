@@ -566,7 +566,7 @@ impl Workspace {
         let search_panel = cx.new(|cx| SearchPanel::new(overlay.clone(), backend.clone(), intel.clone(), window, cx));
         let find_popup = cx.new(|cx| FindPopup::new(overlay.clone(), backend.clone(), intel.clone(), window, cx));
         let chooser = cx.new(|cx| crate::chooser::Chooser::new(window, cx));
-        let database = cx.new(|cx| crate::db::DatabasePanel::new(backend.clone(), cx));
+        let database = cx.new(|cx| crate::db::DatabasePanel::new(backend.clone(), overlay.clone(), cx));
         let services = cx.new(|cx| crate::services::ServicesPanel::new(backend.clone(), cx));
         let remote_host = cx.new(|cx| crate::deploy::RemoteHostPanel::new(backend.clone(), cx));
         let cargo = cx.new(|cx| crate::cargo::CargoPanel::new(backend.clone(), window, cx));
@@ -703,8 +703,15 @@ impl Workspace {
             }),
             cx.subscribe_in(&database, window, |this, _, event: &crate::db::DatabaseEvent, window, cx| match event {
                 crate::db::DatabaseEvent::OpenConsole(source) => this.open_db_console(source.clone(), window, cx),
-                crate::db::DatabaseEvent::OpenTable(source, schema, table) => {
-                    this.open_db_table(source.clone(), schema.clone(), table.clone(), window, cx)
+                crate::db::DatabaseEvent::OpenTable(source, schema, table, column) => {
+                    this.open_db_table(source.clone(), schema.clone(), table.clone(), window, cx);
+                    let key = crate::db::table_key(&source.id, schema, table);
+                    if let Some(column) = column.clone()
+                        && let Some(view) = this.editors.read(cx).extra(&key)
+                        && let Ok(view) = view.downcast::<crate::db::TableView>()
+                    {
+                        view.update(cx, |v, cx| v.show_column(column, cx));
+                    }
                 }
             }),
             // A change of the project Ruby starts a new IRB on it.
@@ -2471,7 +2478,7 @@ impl Workspace {
         source: ide_db::DataSource,
         schema: String,
         table: String,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let key = crate::db::table_key(&source.id, &schema, &table);
@@ -2482,7 +2489,7 @@ impl Workspace {
                 &key,
                 SharedString::from(title),
                 "db-table",
-                |cx| cx.new(|cx| crate::db::TableView::new(backend, source, schema, table, cx)).into(),
+                |cx| cx.new(|cx| crate::db::TableView::new(backend, source, schema, table, window, cx)).into(),
                 cx,
             )
         });
@@ -4534,6 +4541,7 @@ impl Workspace {
                         this.lsp_console().update(cx, |p, cx| p.reset(cx));
                         this.editors.update(cx, |a, cx| a.set_root(Some(root.clone()), cx));
                         this.reset_database(window, cx);
+                        this.database_panel().update(cx, |d, cx| d.offer_idea_sources(cx));
                         let servers = this.deployment_settings();
                         this.remote_host_panel().update(cx, |p, cx| {
                             p.choose(None, cx);
@@ -4689,6 +4697,7 @@ impl Workspace {
                     // The build model is read for a trusted project only.
                     this.gradle.update(cx, |g, cx| g.trusted(cx));
                     this.gitlab.update(cx, |g, cx| g.reload(cx));
+                    this.database_panel().update(cx, |d, cx| d.offer_idea_sources(cx));
                     this.check_npm_install(None, cx);
                     cx.notify();
                 }
@@ -4752,6 +4761,9 @@ impl Workspace {
                     }
                     if !trusted && decision != crate::trust::Decision::Restricted {
                         this.notify(Level::Warning, STILL_RESTRICTED, cx);
+                    }
+                    if trusted {
+                        this.database_panel().update(cx, |d, cx| d.offer_idea_sources(cx));
                     }
                     cx.notify();
                 }
