@@ -17,6 +17,7 @@ pub(crate) mod lines;
 mod literals;
 mod outline;
 mod php_align;
+mod php_quotes;
 mod python_exports;
 mod python_facts;
 mod python_fixtures;
@@ -40,8 +41,8 @@ pub use bundler_aliases::bundler_aliases;
 pub use cache::{MAX_CACHED_TREES, SyntaxCache, SyntaxCacheStats};
 pub use configuration::ConfigurationKey;
 pub use external::{ExternalFold, ExternalSymbol, ExternalSyntax, ExternalToken, set_external_syntax};
-use grammars::{SPECS, Spec};
 pub use grammars::{EditorGrammar, editor_grammars};
+use grammars::{SPECS, Spec};
 pub use highlight::{SyntaxHighlightKind, SyntaxHighlights};
 use ide_core::{LanguageId, OutlineItem, Pos, Range};
 pub use inheritance::ClassBases;
@@ -378,6 +379,12 @@ impl Syntax {
         self.analyze(lang, text, |g, tree, text| Some(highlight::highlights(g.highlight_query()?, tree, text)))
             .or_else(|| self.builtin_highlights(lang, text))
             .map(SyntaxHighlights::new)
+    }
+
+    /// The edits that swap the quotes of the PHP string literal at `caret` and keep its value; `None` when there is
+    /// none or it can't be swapped.
+    pub fn php_replace_quotes(&self, text: &str, caret: usize) -> Option<Vec<(std::ops::Range<usize>, String)>> {
+        self.analyze(&LanguageId::new("php"), text, |_, tree, text| php_quotes::replace(tree, text, caret))
     }
 
     /// Comments and string literals of `text` (byte ranges, document order);

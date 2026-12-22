@@ -24,7 +24,7 @@ pub struct Intentions {
     pub view: WeakEntity<DocView>,
 }
 
-fn stamp(text: &str) -> u64 {
+pub(crate) fn stamp(text: &str) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     text.hash(&mut h);
     h.finish()
@@ -32,10 +32,10 @@ fn stamp(text: &str) -> u64 {
 
 /// What an action carries to `perform_code_action`: its edits, for the text it was computed on.
 #[derive(serde::Serialize, serde::Deserialize)]
-struct Carried {
-    stamp: u64,
-    edits: Vec<(usize, usize, String)>,
-    select: (usize, usize),
+pub(crate) struct Carried {
+    pub stamp: u64,
+    pub edits: Vec<(usize, usize, String)>,
+    pub select: (usize, usize),
 }
 
 fn action(intention: PythonIntention, stamp: u64) -> lsp_types::CodeAction {
@@ -55,6 +55,21 @@ fn action(intention: PythonIntention, stamp: u64) -> lsp_types::CodeAction {
         data: serde_json::to_value(carried).ok(),
         ..Default::default()
     }
+}
+
+/// Makes the edits `action` carries, unless the text has changed since.
+pub(crate) fn perform(state: Entity<EditorState>, action: lsp_types::CodeAction, window: &mut Window, cx: &mut App) {
+    let Some(carried) = action.data.and_then(|d| serde_json::from_value::<Carried>(d).ok()) else { return };
+    // The kit calls this inside the editor state's update: the edit is made once it returns.
+    window.defer(cx, move |window, cx| {
+        state.update(cx, |s, cx| {
+            if stamp(&s.text().to_string()) != carried.stamp {
+                return;
+            }
+            let edits: Vec<_> = carried.edits.into_iter().map(|(from, to, text)| (from..to, text)).collect();
+            s.edit_atomic(&edits, &[(carried.select.0..carried.select.1, false)], window, cx);
+        });
+    });
 }
 
 impl CodeActionProvider for Intentions {
@@ -113,19 +128,7 @@ impl CodeActionProvider for Intentions {
         window: &mut Window,
         cx: &mut App,
     ) -> Task<Result<()>> {
-        let Some(carried) = action.data.and_then(|d| serde_json::from_value::<Carried>(d).ok()) else {
-            return Task::ready(Ok(()));
-        };
-        // The kit calls this inside the editor state's update: the edit is made once it returns.
-        window.defer(cx, move |window, cx| {
-            state.update(cx, |s, cx| {
-                if stamp(&s.text().to_string()) != carried.stamp {
-                    return;
-                }
-                let edits: Vec<_> = carried.edits.into_iter().map(|(from, to, text)| (from..to, text)).collect();
-                s.edit_atomic(&edits, &[(carried.select.0..carried.select.1, false)], window, cx);
-            });
-        });
+        perform(state, action, window, cx);
         Task::ready(Ok(()))
     }
 }

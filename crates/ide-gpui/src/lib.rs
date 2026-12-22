@@ -136,6 +136,8 @@ pub mod outline;
 pub mod plots;
 pub mod plugins;
 pub mod problems;
+pub mod phpintent;
+pub mod phptests;
 pub mod profiler;
 pub mod prompt;
 pub mod publishorder;
