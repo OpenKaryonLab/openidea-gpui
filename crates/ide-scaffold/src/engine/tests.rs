@@ -805,3 +805,11 @@ fn staged_templates_and_settings_do_not_write_through_links() {
     assert!(write_files(&def, &values, &project).is_err());
     assert_eq!(std::fs::read_to_string(existing).unwrap(), "important");
 }
+
+/// New Project looks for an installed Go only for the generators that run `go`.
+#[test]
+fn only_go_generators_need_go() {
+    assert!(needs_program("go", &Values::new(), "go"));
+    assert!(!needs_program("node", &Values::new(), "go"));
+    assert!(!needs_program("no-such-generator", &Values::new(), "go"));
+}

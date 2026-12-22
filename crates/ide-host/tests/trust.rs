@@ -399,9 +399,9 @@ async fn a_restricted_project_cannot_probe_a_new_project_interpreter() {
         ("environment".into(), "venv".into()),
         ("interpreter".into(), root.join("python").to_string_lossy().into_owned()),
     ]);
-    assert!(scaffold_requirements(&host, "main", "python".into(), values).await.is_err());
+    assert!(scaffold_requirements(&host, "main", "python".into(), values, Vec::new()).await.is_err());
     let values = ide_scaffold::Values::from([("environment".into(), "venv".into())]);
-    let found = scaffold_requirements(&host, "welcome", "python".into(), values).await.unwrap();
+    let found = scaffold_requirements(&host, "welcome", "python".into(), values, Vec::new()).await.unwrap();
     assert!(found.iter().any(|req| req.program == "python3"));
     host.shutdown().await;
 }

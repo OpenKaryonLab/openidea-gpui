@@ -401,7 +401,7 @@ pub struct CreateRequest {
     pub git: bool,
     pub values: Values,
     /// Folders searched before `PATH` for the generator's programs: the `bin` of the Ruby chosen in Settings for
-    /// the Ruby generators.
+    /// the Ruby generators. `scaffold_create` adds that of the Go for the ones that run `go`.
     #[serde(default)]
     pub tool_dirs: Vec<ide_core::IpcPath>,
 }
