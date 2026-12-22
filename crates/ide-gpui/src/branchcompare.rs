@@ -122,7 +122,10 @@ pub fn open_branch_compare(
 ) -> Entity<BranchCompareDialog> {
     let dialog = cx.new(|cx| BranchCompareDialog::new(backend, git, workspace, paths, window, cx));
     let body = dialog.clone();
-    window.open_dialog(cx, move |d, _, _| d.title("Compare with Branch or Revision").w(px(880.)).child(body.clone()));
+    window.open_dialog(cx, move |d, _, _| {
+        // Enter picks the revision; it does not close the dialog.
+        d.title("Compare with Branch or Revision").w(px(880.)).on_ok(|_, _, _| false).child(body.clone())
+    });
     let focus = dialog.read(cx).revision.focus_handle(cx);
     window.defer(cx, move |window, cx| window.focus(&focus, cx));
     dialog
