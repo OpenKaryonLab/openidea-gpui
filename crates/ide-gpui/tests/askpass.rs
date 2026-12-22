@@ -56,6 +56,9 @@ fn credential_prompts_are_answered_in_the_window(cx: &mut gpui_kit::TestAppConte
     assert_eq!(prompt_text(&rig).as_deref(), Some("git@example.com's password:"));
     assert!(shown(&mut rig.cx, "askpass-input") && !shown(&mut rig.cx, "askpass-remember"));
     rig.cx.simulate_input("s3cret");
+    let typed = rig.ws.read_with(&rig.cx, |w, cx| w.askpass().read(cx).input().read(cx).value().to_string());
+    let focus = rig.cx.update(|window, _| format!("{:?}", window.context_stack()));
+    assert_eq!(typed, "s3cret", "what is typed goes to the field; the focus is in {focus}");
     click(&mut rig.cx, "askpass-ok");
     assert_eq!(asked.join().unwrap().as_deref(), Some("s3cret"));
     assert!(!shown(&mut rig.cx, "askpass"), "the dialog closed");
