@@ -2259,13 +2259,14 @@ mod tests {
             code: Mutex::new(None),
             stopping: AtomicBool::new(false),
         });
-        // Use a deeper queue than production so Exited can sit ahead of a flood of output.
+        // A deeper queue than production, so that a flood of output waits behind Exited; ahead of it is no more than
+        // the readers can queue, as decoding that is the machine's speed and not the drain.
         let (tx, rx) = mpsc::sync_channel(10_000);
         let chunk = vec![b'y'; READ_BUF];
         // Before the clock starts: starting a program can take seconds on a busy machine.
         let status = successful_child_status();
         std::thread::spawn(move || {
-            for _ in 0..5_000 {
+            for _ in 0..OUTPUT_QUEUE_CHUNKS {
                 tx.send(Msg::Data(Stream::Stdout, chunk.clone())).expect("data");
             }
             tx.send(Msg::Exited(Exit::Pipes(Ok(status)))).expect("exited");
