@@ -1543,6 +1543,12 @@ pub enum IntelEvent {
     Changed,
     /// A language server became ready: answers asked while it started may have been empty.
     Ready,
+    /// A server runs but something keeps it from working well; `install_tool` is the tool that fixes it, or empty.
+    Warning {
+        name: String,
+        message: String,
+        install_tool: String,
+    },
     /// A server could not start: its program is missing, or its configuration cannot launch it.
     Unavailable {
         name: String,
@@ -1643,8 +1649,10 @@ impl Intel {
                 self.servers.remove(&server.0);
                 cx.emit(IntelEvent::Changed);
             }
-            IdeEvent::LanguageServerWarning { name, message, .. } => {
+            IdeEvent::LanguageServerWarning { name, message, install_tool } => {
                 self.warnings.push(format!("{name}: {message}"));
+                let (name, message, install_tool) = (name.clone(), message.clone(), install_tool.clone());
+                cx.emit(IntelEvent::Warning { name, message, install_tool });
                 cx.emit(IntelEvent::Changed);
             }
             IdeEvent::SettingsChanged { .. } => return self.reload_profile(cx),
