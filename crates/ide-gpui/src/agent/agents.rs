@@ -11,13 +11,14 @@ use crate::prompt::{Choice, Prompt};
 use crate::theme::{self, metrics};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use ide_agent::registry::{AgentRegistry, RegistryAgent, RegistryDistribution};
 use ide_agent::{
     AcpImportOutcome, AgentCliInstallResult, AgentCliOffer, AgentCliUpdateResult, AgentCommandReadOnlyReason,
-    AgentProbe, AgentProvider, AgentSource, CustomAgentInput,
+    AgentExecutable, AgentExecutables, AgentProbe, AgentProvider, AgentSource, CustomAgentInput,
 };
 use ide_core::{IdeResult, RequestId};
 use ide_host::ops;
@@ -71,6 +72,8 @@ pub struct Details {
     pub command: Entity<InputState>,
     pub args: Entity<InputState>,
     pub env: Entity<TextareaState>,
+    /// The installs the Executable field offers; `None` until each has told its version.
+    pub executables: Option<AgentExecutables>,
     pub error: Option<String>,
     pub saving: bool,
 }
@@ -505,15 +508,38 @@ impl AgentPanel {
                 s.set_value(format_env(&agent.env), window, cx);
                 s
             }),
+            executables: None,
             error: None,
             saving: false,
         };
+        if agent.command_editable {
+            self.load_executables(id, cx);
+        }
         if let Some(page) = self.agents_page() {
             page.custom = None;
             page.import = None;
             page.details = Some(details);
         }
         cx.notify();
+    }
+
+    /// Asks each install of agent `id` for its version and offers them beside Executable.
+    fn load_executables(&mut self, id: &str, cx: &mut Context<Self>) {
+        let (key, id) = (id.to_owned(), id.to_owned());
+        let call =
+            self.backend.call(cx, move |host, w| async move { ops::agent::agent_executables(&host, &w, id).await });
+        cx.spawn(async move |this, cx| {
+            // Without an answer the path is still typed by hand.
+            let Ok(found) = call.await else { return };
+            this.update(cx, |this, cx| {
+                if let Some(d) = this.agents_page().and_then(|p| p.details.as_mut()).filter(|d| d.id == key) {
+                    d.executables = Some(found);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Empties the staged fields: Apply then launches the agent as it comes.
@@ -1279,7 +1305,13 @@ impl AgentPanel {
                 _ => field(
                     "Executable:",
                     "agent-agents-details-command",
-                    Input::new(&details.command).small().into_any_element(),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(div().flex_1().min_w_0().child(Input::new(&details.command).small()))
+                        .children(installs_button(details))
+                        .into_any_element(),
                     Some("Empty: found on PATH. Applies to new sessions."),
                     cx,
                 ),
@@ -1444,6 +1476,52 @@ impl AgentPanel {
 }
 
 /// A labelled field, with an optional hint under it.
+/// The installs found, by version and path; picking one stages its path.
+fn installs_button(details: &Details) -> Option<AnyElement> {
+    let installs = details.executables.as_ref()?.installs.clone();
+    if installs.is_empty() {
+        return None;
+    }
+    let command = details.command.clone();
+    Some(
+        Button::new("agent-agents-details-installs")
+            .debug_selector(|| "agent-agents-details-installs".into())
+            .small()
+            .outline()
+            .dropdown_caret(true)
+            .label(crate::locale::text("Installs"))
+            .dropdown_menu(move |menu: PopupMenu, _, cx| {
+                let current = command.read(cx).value().trim().to_owned();
+                installs.iter().fold(menu.scrollable(true), |menu, install| {
+                    let (command, path) = (command.clone(), install.path.clone());
+                    menu.item(
+                        PopupMenuItem::new(install_label(install))
+                            .checked(if current.is_empty() { install.auto } else { install.path == current })
+                            .on_click(move |_, window, cx| {
+                                command.update(cx, |s, cx| s.set_value(path.clone(), window, cx));
+                            }),
+                    )
+                })
+            })
+            .into_any_element(),
+    )
+}
+
+/// `2.1.312  /usr/bin/claude  Installed by OpenIDEA`.
+fn install_label(install: &AgentExecutable) -> String {
+    let mut label = match &install.version {
+        Some(version) => format!("{version}  {}", install.path),
+        None => install.path.clone(),
+    };
+    for (applies, note) in [(install.managed, "Installed by OpenIDEA"), (install.auto, "Auto-detected")] {
+        if applies {
+            label.push_str("  ");
+            label.push_str(&crate::locale::text(note));
+        }
+    }
+    label
+}
+
 pub(super) fn field(
     label: &'static str,
     selector: &'static str,

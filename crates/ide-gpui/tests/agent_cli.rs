@@ -24,7 +24,7 @@ case "$1" in
     package=$prefix/lib/node_modules/@augmentcode/auggie
     mkdir -p "$package" "$prefix/bin"
     printf '{"name":"@augmentcode/auggie","version":%s,"bin":{"auggie":"cli.js"}}' "$(cat "$here/latest")" > "$package/package.json"
-    printf '#!/bin/sh\n' > "$package/cli.js"
+    printf '#!/bin/sh\necho 1.0.0\n' > "$package/cli.js"
     chmod +x "$package/cli.js"
     ln -sf ../lib/node_modules/@augmentcode/auggie/cli.js "$prefix/bin/auggie"
     echo "$@" >> "$here/installs";;
@@ -65,6 +65,25 @@ fn a_missing_cli_is_installed_updated_and_removed(cx: &mut TestAppContext) {
     assert!(uses_managed_cli(&auggie(&a)));
     assert_eq!(provider_status(&auggie(&a)), "Installed by OpenIDEA");
     assert!(!rig::shown(a.cx(), "agent-agents-cli-install-auggie"));
+
+    // Executable offers the installs found with their versions; picking one stages its path.
+    click(a.cx(), "agent-agents-configure-auggie");
+    a.wait("the installs", |p| {
+        p.agents.as_ref().and_then(|g| g.details.as_ref()).is_some_and(|d| d.executables.is_some())
+    });
+    let install = a.read(|p, _| {
+        let details = p.agents.as_ref().unwrap().details.as_ref().unwrap();
+        details.executables.clone().unwrap().installs.remove(0)
+    });
+    assert!(install.managed && install.auto && install.path.ends_with("auggie"), "{install:?}");
+    assert_eq!(install.version.as_deref(), Some("1.0.0"));
+    click(a.cx(), "agent-agents-details-installs");
+    a.cx().simulate_keystrokes("down enter");
+    let staged =
+        a.read(|p, cx| p.agents.as_ref().unwrap().details.as_ref().unwrap().command.read(cx).value().to_string());
+    assert_eq!(staged, install.path);
+    click(a.cx(), "agent-agents-details-cancel");
+    rig::refresh(a.cx());
 
     // A newer release is offered, then installed over the same copy.
     std::fs::write(bin.path().join("latest"), "\"1.1.0\"").unwrap();
