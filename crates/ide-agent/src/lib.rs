@@ -1044,6 +1044,8 @@ struct Task {
     auto_resume_times: Mutex<VecDeque<f64>>,
     /// The agent reported something for the current turn.
     turn_started: AtomicBool,
+    /// `session/prompt` has been dispatched for the current turn (clears while opening a session).
+    prompt_sent: AtomicBool,
     /// Turns sent so far: an idle release scheduled before the latest one is void.
     turns: AtomicU64,
     /// Bumped when the agent's last background task finishes: an idle release scheduled
@@ -4164,6 +4166,7 @@ impl Task {
             network_poke: tokio::sync::Notify::new(),
             auto_resume_times: Mutex::new(VecDeque::new()),
             turn_started: AtomicBool::new(false),
+            prompt_sent: AtomicBool::new(false),
             turns: AtomicU64::new(0),
             idle_epoch: AtomicU64::new(0),
             mcp_reload_pending: AtomicBool::new(false),
@@ -5619,6 +5622,7 @@ impl Task {
     async fn turn(self: &Arc<Self>, prompt: &AgentPrompt, epoch: u64) -> Result<String, Failure> {
         self.turns.fetch_add(1, Ordering::AcqRel);
         self.turn_started.store(false, Ordering::Release);
+        self.prompt_sent.store(false, Ordering::Release);
         self.state.lock().task.resets_ms = None;
         let mut live = self.ensure_session(epoch).await.map_err(Failure::from)?;
         if self.shared.shut_down_since(epoch) {
@@ -5641,6 +5645,7 @@ impl Task {
         };
         let mut content = with_shell(self.content(&live, prompt).await);
         self.state.lock().history.conversation.main.seal();
+        self.prompt_sent.store(true, Ordering::Release);
         let mut result: Result<Value, RpcError> =
             live.peer.request("session/prompt", json!({ "sessionId": live.session, "prompt": content }), None).await;
         if live.driver == provider::Driver::Copilot
@@ -6786,6 +6791,12 @@ impl Task {
                     self.apply(session, kind, update, epoch);
                 }
             }
+            return;
+        }
+        // Ephemeral one-shot tasks (commit message, prompt optimization) read the last agent
+        // entry after the prompt; drop startup banners sent before `session/prompt` (such as
+        // pi-acp's context notice) so a failed or empty turn cannot return them as the reply.
+        if !self.prompt_sent.load(Ordering::Acquire) && self.state.lock().ephemeral {
             return;
         }
         // The first sign that the agent took the prompt: a stop sent before it is repeated.
