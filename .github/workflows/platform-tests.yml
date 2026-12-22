@@ -75,6 +75,8 @@ jobs:
       - name: Dev profile
         run: printf '\n[profile.dev]\ndebug = 0\nstrip = "debuginfo"\n' >> .cargo/config.toml
       - name: Test tools
+        env:
+          TARGETS: ${{ inputs.targets }}
         run: |
           rustup component add rust-analyzer rust-src
           if [ "$RUNNER_OS" = macOS ]; then
@@ -83,7 +85,7 @@ jobs:
             echo "$(brew --prefix bash)/bin" >> "$GITHUB_PATH"
             # The Subversion tests need svn, svnadmin and svnserve; the image has none.
             brew list --versions subversion >/dev/null || brew install subversion
-            if [ "${{ matrix.part }}" = gpui ]; then
+            if [ "${{ matrix.part }}" = gpui ] || [[ "$TARGETS" == *ide-gpui:* ]]; then
               # The default temp folder is behind the /var symlink; compilers and lldb report its real path.
               # The workspace tests keep it: vcs_worktrees tmp_alias_is_protected needs it under /private.
               mkdir -p "$RUNNER_TEMP/tmp"
