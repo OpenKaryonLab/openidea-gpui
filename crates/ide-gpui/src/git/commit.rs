@@ -1403,6 +1403,7 @@ impl CommitPanel {
                 div()
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
                     .gap_2()
                     .child(div().debug_selector(|| "git-amend".to_owned()).child(
@@ -1509,11 +1510,15 @@ impl CommitPanel {
                         ),
                 )
             })
-            .child(div().flex().flex_row().gap_2().child(button("commit-button", "Commit", false)).child(button(
-                "commit-push-button",
-                "Commit and Push",
-                true,
-            )))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(button("commit-button", "Commit", false))
+                    .child(button("commit-push-button", "Commit and Push", true)),
+            )
             .children(
                 block.map(|reason| {
                     div().text_sm().text_color(theme.muted_foreground).child(crate::locale::text(reason))
