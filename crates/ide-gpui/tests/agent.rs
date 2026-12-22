@@ -2613,3 +2613,43 @@ fn handoff_from_a_worktree_task_says_the_new_task_starts_in_the_project_folder(c
     assert_eq!(worktree, task.branch);
     a.click_until("agent-review-cancel", "cancelled handoff", |p, _| p.review.is_none());
 }
+
+#[gpui_kit::test]
+fn a_task_a_plugin_starts_waits_with_its_prompt_in_the_message_field(cx: &mut TestAppContext) {
+    let mut a = agent_rig(cx, &[("README.md", b"# demo\n")], false);
+    // The fixture asks for no permission to start tasks: a copy that does.
+    let from = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../ide-plugin/tests/fixtures/misbehave");
+    let plugin = a.rig.dir.path().join("starter");
+    std::fs::create_dir_all(plugin.join("dist")).unwrap();
+    std::fs::copy(from.join("dist/plugin.wasm"), plugin.join("dist/plugin.wasm")).unwrap();
+    let manifest = std::fs::read_to_string(from.join("plugin.toml")).unwrap();
+    let manifest = manifest
+        .replace("required = [\"project.read\"]", "required = [\"project.read\", \"agents\"]")
+        .replace("engines.openidea = \"^1.0\"", "engines.openidea = \"^1.21\"");
+    std::fs::write(plugin.join("plugin.toml"), manifest).unwrap();
+    let ws = a.rig.ws.clone();
+    a.cx().update(|window, cx| ws.update(cx, |w, cx| w.install_plugin(plugin, window, cx)));
+    let overlay = ws.read_with(a.cx(), |w, _| w.overlay().clone());
+    let o = overlay.clone();
+    until(a.cx(), "the consent question", |cx| o.read_with(cx, |o, _| o.title().is_some()));
+    a.cx().update(|window, cx| overlay.update(cx, |o, cx| o.choose("Install", window, cx)));
+    until(a.cx(), "its commands", |cx| cx.read(|cx| !ide_gpui::plugins::commands(cx).is_empty()));
+
+    a.type_text("a note for no task");
+    let provider = a.read(|p, _| p.provider.clone()).unwrap();
+    let run = ide_gpui::plugins::ui::RunCommand {
+        plugin: "misbehave".into(),
+        command: "start-task".into(),
+        arg: Some(format!("{provider} look at the README")),
+        ..Default::default()
+    };
+    a.cx().update(|_, cx| ws.update(cx, |w, cx| w.run_plugin(run, cx)));
+    a.wait("the plugin's task", |p| p.selected_task().is_some_and(|t| t.title == "look at the README"));
+    a.cx().run_until_parked();
+    assert_eq!(a.composer_text(), "look at the README");
+    assert_eq!(a.status(), Some(AgentStatus::Ready));
+    assert!(a.entries().is_empty(), "nothing is sent before the user does");
+    a.update(|p, _, cx| p.select(None, cx));
+    a.cx().run_until_parked();
+    assert_eq!(a.composer_text(), "a note for no task", "what was being typed is kept");
+}

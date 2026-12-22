@@ -195,6 +195,12 @@ impl Workspace {
                 let target = DatabaseTarget::Table { schema: schema.clone(), table: table.clone() };
                 self.plugin_database(source_id.clone(), target, window, cx)
             }
+            PluginEvent::OpenAgentTask { task_id, prompt } => {
+                self.show_tool(ToolId::Agent, cx);
+                let panel = self.agent_panel();
+                panel.update(cx, |p, cx| p.open_with_prompt(task_id.clone(), prompt.clone(), cx));
+                window.focus(&panel.read(cx).composer().focus_handle(cx), cx);
+            }
             PluginEvent::OpenProject { path, .. } => self.open_project(path.into(), None, window, cx),
             PluginEvent::OpenSettings { .. } => {
                 self.open_plugins(window, cx);
