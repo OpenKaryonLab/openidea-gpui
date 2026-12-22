@@ -2307,3 +2307,36 @@ fn another_project_in_the_window_shows_neither_the_last_ones_plots_nor_its_ignor
     plots.read_with(&rig.cx, |p, _| assert!(p.plots.is_empty() && p.selected.is_none(), "{:?}", p.plots));
     assert!(!requirements.read_with(&rig.cx, |r, _| r.ignored), "Ignore applied to the last project only");
 }
+
+#[gpui_kit::test]
+fn the_python_console_clears_by_action_and_hides_its_variables(cx: &mut TestAppContext) {
+    use ide_gpui::pyconsole::{ClearPythonConsole, ShowVariables, Status};
+    let mut rig = common::rig(cx);
+    rig.cx.dispatch_action(ide_gpui::pyconsole::ShowPythonConsole);
+    rig.cx.run_until_parked();
+    let console = rig.ws.read_with(&rig.cx, |w, _| w.python_console());
+    let output = console.update(&mut rig.cx, |c, cx| {
+        (c.status, c.no_interpreter) = (Status::Idle, false);
+        cx.notify();
+        c.output.clone()
+    });
+    output.update(&mut rig.cx, |t, cx| t.process("printed\r\n", cx));
+    let c = console.clone();
+    rig.until("the output", move |cx| c.read_with(cx, |c, cx| c.output_text(cx).contains("printed")));
+    let focus = console.read_with(&rig.cx, gpui_kit::Focusable::focus_handle);
+    rig.cx.update(|window, cx| window.focus(&focus, cx));
+    rig.cx.run_until_parked();
+
+    rig.cx.dispatch_action(ClearPythonConsole);
+    assert!(!console.read_with(&rig.cx, |c, cx| c.output_text(cx).contains("printed")));
+
+    let pane = "python-console-variables";
+    assert!(rig.cx.debug_bounds(pane).is_some(), "shown by default");
+    rig.cx.dispatch_action(ShowVariables);
+    rig.cx.run_until_parked();
+    assert!(rig.cx.debug_bounds(pane).is_none());
+    let button = rig.cx.debug_bounds("console-show-variables").unwrap().center();
+    rig.cx.simulate_click(button, Modifiers::default());
+    rig.cx.run_until_parked();
+    assert!(rig.cx.debug_bounds(pane).is_some());
+}

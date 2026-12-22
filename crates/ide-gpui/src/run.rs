@@ -48,6 +48,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+actions!(run, [ClearConsole]);
+
 /// The files the detected configurations come from (`CONFIG_FILES` of the web's `features/run/index.ts`).
 static CONFIG_FILES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
     regex::Regex::new(
@@ -3015,6 +3017,7 @@ impl Render for Run {
             .size_full()
             .flex()
             .flex_col()
+            .on_action(cx.listener(|this, _: &ClearConsole, _, cx| this.clear(this.active, cx)))
             .on_action(cx.listener(|this, _: &crate::term::Find, window, cx| {
                 this.find_open = true;
                 cx.notify();

@@ -800,6 +800,17 @@ impl Debugger {
         }
     }
 
+    /// Empties the console of the selected session, or of the one that ended last.
+    pub fn clear_console(&mut self, cx: &mut Context<Self>) {
+        let active = self.active;
+        match (self.sessions.iter_mut().find(|s| Some(s.id) == active), &mut self.finished) {
+            (Some(s), _) => s.console.clear(),
+            (None, Some(f)) => f.console.clear(),
+            _ => return,
+        }
+        cx.notify();
+    }
+
     pub fn console_text(&self) -> String {
         self.console().iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n")
     }
@@ -4521,6 +4532,11 @@ impl Render for DebugPanel {
             DebugTab::Streams => self.stream_body(cx),
         };
         div()
+            .when(self.tab == DebugTab::Console, |d| {
+                d.on_action(cx.listener(|this, _: &crate::run::ClearConsole, _, cx| {
+                    this.debugger.update(cx, |d, cx| d.clear_console(cx))
+                }))
+            })
             .key_context("DebugPanel")
             .track_focus(&self.focus)
             .size_full()

@@ -1822,3 +1822,22 @@ fn the_menu_of_a_test_runs_it_alone_and_offers_the_other_executors(cx: &mut Test
     rig.until("the second run", |cx| r.read_with(cx, |r, _| r.launches() == 2 && r.exit_code(0).is_some()));
     wait_text(&mut rig, &run, 0, "math::fails --exact");
 }
+
+#[gpui_kit::test]
+fn clear_all_in_console_clears_the_run_console_that_has_the_focus(cx: &mut TestAppContext) {
+    let mut rig = common::rig(cx);
+    rig.trust();
+    let run = run(&rig);
+    start(&mut rig, sh("out", "echo something"));
+    wait_exit(&mut rig, &run, 0);
+    wait_text(&mut rig, &run, 0, "something");
+    rig.cx.dispatch_action(ide_gpui::run::ClearConsole);
+    assert!(text(&rig, &run, 0).contains("something"), "the console has no focus");
+    show_run(&mut rig);
+    let view = run.read_with(&rig.cx, |r, _| r.view(0).cloned().unwrap());
+    let focus = view.read_with(&rig.cx, gpui_kit::Focusable::focus_handle);
+    rig.cx.update(|window, cx| window.focus(&focus, cx));
+    rig.cx.run_until_parked();
+    rig.cx.dispatch_action(ide_gpui::run::ClearConsole);
+    assert!(!text(&rig, &run, 0).contains("something"));
+}

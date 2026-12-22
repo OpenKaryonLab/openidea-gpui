@@ -2572,6 +2572,27 @@ fn order_frame(command: &str, _: &serde_json::Value) -> serde_json::Value {
 }
 
 #[gpui_kit::test]
+fn clear_all_in_console_empties_the_debug_console(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    rig.trust();
+    rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
+    let dbg = debugger(&mut rig);
+    common::dap::scripted(&mut rig, order_frame);
+    rig.until("the stop", |cx| dbg.read_with(cx, |d, _| row(d, "x").is_some()));
+    dbg.update(&mut rig.cx, |d, cx| d.show_tab(ide_gpui::debug::DebugTab::Console, cx));
+    show_debug(&mut rig);
+    let field = at(&mut rig, "dbg-console-field").center();
+    rig.cx.simulate_click(field, Modifiers::default());
+    rig.cx.simulate_input("x + 1");
+    rig.cx.simulate_keystrokes("enter");
+    rig.until("the value", |cx| dbg.read_with(cx, |d, _| d.console_text().contains("x + 1")));
+    rig.cx.dispatch_action(ide_gpui::run::ClearConsole);
+    assert_eq!(dbg.read_with(&rig.cx, |d, _| d.console_text()), "");
+    dbg.update(&mut rig.cx, |d, cx| d.stop(cx));
+    rig.until("the end", |cx| dbg.read_with(cx, |d, _| !d.is_live()));
+}
+
+#[gpui_kit::test]
 fn exception_filters_are_offered_before_a_session_and_kept_for_the_project(cx: &mut TestAppContext) {
     let mut rig = rig(cx);
     rig.trust();

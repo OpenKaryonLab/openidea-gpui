@@ -315,6 +315,7 @@ fn action_id(action: &str) -> Option<&'static str> {
         "CommentByBlockComment" => "code.commentBlock",
         "RenameElement" => "refactor.rename",
         "ActivateTerminalToolWindow" => "toolwindow.terminal",
+        "ConsoleView.ClearAll" => "console.clearAll",
         _ => return None,
     })
 }
