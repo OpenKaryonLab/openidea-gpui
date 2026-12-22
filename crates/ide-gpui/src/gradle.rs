@@ -107,10 +107,22 @@ pub fn subprojects<'a>(model: &'a GradleModel, path: &str) -> Vec<(usize, &'a Gr
         .collect()
 }
 
-/// Groups in alphabetical order with "other" last, tasks alphabetical (`gradleTaskGroups`).
-pub fn task_groups(project: &GradleProject) -> Vec<(String, Vec<&GradleTask>)> {
+/// The other projects of the build a bare task name typed at `project` reaches: those of the main build, from its root.
+/// The projects of an included build run by their path only.
+fn reached<'a>(model: &'a GradleModel, project: &GradleProject) -> impl Iterator<Item = &'a GradleProject> {
+    let root = project.path == ":";
+    model.projects.iter().filter(move |p| root && p.path != ":" && p.build.is_none())
+}
+
+/// Groups in alphabetical order with "other" last, tasks alphabetical (`gradleTaskGroups`). The root project lists
+/// each task of the whole build once.
+pub fn task_groups<'a>(model: &'a GradleModel, project: &'a GradleProject) -> Vec<(String, Vec<&'a GradleTask>)> {
     let mut groups: BTreeMap<String, Vec<&GradleTask>> = BTreeMap::new();
-    for t in &project.tasks {
+    let mut seen = HashSet::new();
+    for t in project.tasks.iter().chain(reached(model, project).flat_map(|p| &p.tasks)) {
+        if !seen.insert(t.name.as_str()) {
+            continue;
+        }
         let g = if t.group.is_empty() { "other".to_owned() } else { t.group.clone() };
         groups.entry(g).or_default().push(t);
     }
@@ -219,10 +231,10 @@ fn project_rows(
         label: "Tasks".into(),
         detail: None,
         icon: "folder",
-        expandable: !project.tasks.is_empty(),
+        expandable: !project.tasks.is_empty() || reached(model, project).any(|p| !p.tasks.is_empty()),
     });
     if open.contains(&tasks_key) {
-        for (group, tasks) in task_groups(project) {
+        for (group, tasks) in task_groups(model, project) {
             let group_key = format!("{tasks_key}:{group}");
             out.push(Row {
                 key: group_key.clone(),
@@ -389,6 +401,24 @@ pub fn task_config(
         allow_parallel: false,
         extras: Default::default(),
     }
+}
+
+/// The configuration of a task row: a task of the root project that other projects of the build have too runs in all of
+/// them, by its bare name.
+fn row_config(
+    root: &Path,
+    model: &GradleModel,
+    project: &GradleProject,
+    task: String,
+    options: Options,
+    has_test: bool,
+) -> RunConfig {
+    let shared = reached(model, project).any(|p| p.tasks.iter().any(|t| t.name == task));
+    let mut config = task_config(root, model, project, std::slice::from_ref(&task), options, has_test);
+    if shared && let Some(first) = config.args.first_mut() {
+        *first = task;
+    }
+    config
 }
 
 /// A saved configuration started from the tree, with the toggles applied (`withGradleOptions`).
@@ -757,7 +787,7 @@ impl GradlePanel {
                 let model = self.models.get(build)?;
                 // `-x test` fails a build without a `test` task, whatever the other linked builds have.
                 let has_test = has_test_task(std::slice::from_ref(model));
-                Some(task_config(&root, model, model.projects.get(project)?, &[task], self.options(), has_test))
+                Some(row_config(&root, model, model.projects.get(project)?, task, self.options(), has_test))
             }
             Node::Run { id } => {
                 let configs = self.configs(cx);
@@ -1325,8 +1355,26 @@ mod tests {
     #[test]
     fn task_groups_are_alphabetical_with_other_last() {
         let m = model();
-        let groups: Vec<String> = task_groups(&m.projects[1]).into_iter().map(|(g, _)| g).collect();
+        let groups: Vec<String> = task_groups(&m, &m.projects[1]).into_iter().map(|(g, _)| g).collect();
         assert_eq!(groups, ["build", "verification", "other"]);
+    }
+
+    #[test]
+    fn the_root_lists_and_runs_the_tasks_of_the_whole_main_build() {
+        let mut m = model();
+        m.projects[0].tasks = vec![task("build setup", "wrapper")];
+        m.projects[3].tasks.push(task("build", "included"));
+        let names = |p: usize| -> Vec<String> {
+            task_groups(&m, &m.projects[p]).into_iter().flat_map(|(_, t)| t).map(|t| t.name.clone()).collect()
+        };
+        assert_eq!(names(0), ["build", "wrapper", "test", "custom"]);
+        assert_eq!(names(1), ["build", "test", "custom"]);
+        let args = |p: usize, task: &str| {
+            row_config(Path::new("/p"), &m, &m.projects[p], task.into(), Options::default(), true).args
+        };
+        assert_eq!(args(0, "build"), ["build"], "in every project that has it");
+        assert_eq!(args(0, "wrapper"), [":wrapper"], "a task of the root alone");
+        assert_eq!(args(1, "build"), [":app:build"]);
     }
 
     #[test]
