@@ -617,6 +617,30 @@ fn a_model_the_agent_does_not_list_is_typed_in(cx: &mut TestAppContext) {
     assert!(a.read(|p, _| p.picker.is_none()));
 }
 
+/// Display settings changed in quick succession are saved in that order, so the last choice stays.
+#[gpui_kit::test]
+fn quick_display_changes_keep_the_last_one(cx: &mut TestAppContext) {
+    use ide_core::settings::ThinkingDisplay;
+    let mut a = agent_rig(cx, &[("README.md", b"# demo\n")], false);
+    let backend = a.rig.ws.read_with(&a.rig.cx, |w, _| w.backend().clone());
+    let stored = || backend.host.global_settings.effective().agents.thinking;
+    let choices = [ThinkingDisplay::Auto, ThinkingDisplay::Expanded, ThinkingDisplay::Collapsed];
+    for last in [2, 0, 1] {
+        a.update(|p, _, cx| {
+            for n in 0..40 {
+                p.view_command(10 + (last + 1 + n % 2) % 3, cx);
+            }
+            p.view_command(10 + last, cx);
+        });
+        until(a.cx(), "the last choice", |_| stored() == choices[last]);
+        // An overtaken save would land about now.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        a.cx().run_until_parked();
+        assert_eq!(stored(), choices[last]);
+        a.wait("the last choice shown", |p| p.display.thinking == choices[last]);
+    }
+}
+
 /// A message handed to an agent that takes it only at its next step stays above the composer until then.
 #[gpui_kit::test]
 fn a_steered_message_waits_until_the_agent_takes_it(cx: &mut TestAppContext) {
