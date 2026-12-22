@@ -122,9 +122,25 @@ const USER_ONLY: &[&[&str]] = &[
     &["languages", "markdown", "mdxExecution"],
 ];
 
+/// Between the parts of a [`plugin_setting`] key, whose plugin id and setting name may hold dots.
+const PLUGIN_SEPARATOR: char = '\u{1f}';
+
+/// The key of the setting `name` of the plugin `id`, for [`SettingsStore::set`].
+pub fn plugin_setting(id: &str, name: &str) -> String {
+    format!("plugins{PLUGIN_SEPARATOR}{id}{PLUGIN_SEPARATOR}{name}")
+}
+
+/// The path a settings key names: `editor.fontSize`, or a [`plugin_setting`].
+pub fn key_segments(key: &str) -> Vec<&str> {
+    match key.strip_prefix("plugins").is_some_and(|rest| rest.starts_with(PLUGIN_SEPARATOR)) {
+        true => key.split(PLUGIN_SEPARATOR).collect(),
+        false => key.split('.').collect(),
+    }
+}
+
 /// The [`USER_ONLY`] setting that writing `value` at `key` would set, as a dotted key.
 fn user_only_setting(key: &str, value: &Json) -> Option<String> {
-    let segments: Vec<&str> = key.split('.').collect();
+    let segments = key_segments(key);
     USER_ONLY
         .iter()
         .find(|path| match path.split_at_checked(segments.len()) {
@@ -678,7 +694,7 @@ impl SettingsStore {
         {
             return Err(IdeError::invalid(format!("{setting} belongs to user settings")));
         }
-        self.set_segments(scope, key, &key.split('.').collect::<Vec<_>>(), value)
+        self.set_segments(scope, &key.replace(PLUGIN_SEPARATOR, "."), &key_segments(key), value)
     }
 
     /// Sets (`null`: removes) the `entry` of the map setting `map`, e.g. `editor.encodings.mappings`.
@@ -1239,6 +1255,20 @@ mod tests {
         let invalid = vec![(seg("editor.fontSize"), Some(json!("big")))];
         assert!(store.apply_global_changes(&invalid, true).is_err());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+    }
+
+    #[test]
+    fn a_plugin_setting_keeps_the_dots_of_its_id_and_name() {
+        let (config, project) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let store = SettingsStore::load(config.path(), Some(project.path()));
+        let key = plugin_setting("acme.tools", "net.host");
+        store.set(SettingsScope::Global, &key, json!("a.example")).unwrap();
+        store.set(SettingsScope::Global, &plugin_setting("acme.tools", "size"), json!(2)).unwrap();
+        let settings = store.set(SettingsScope::Project, &key, json!("b.example")).unwrap();
+        assert_eq!(json!(settings.plugins["acme.tools"]), json!({ "net.host": "b.example", "size": 2 }));
+        let settings = store.set(SettingsScope::Project, &key, Json::Null).unwrap();
+        assert_eq!(settings.plugins["acme.tools"]["net.host"], "a.example");
+        assert_eq!(key_segments("editor\u{1f}customSchemes"), ["editor\u{1f}customSchemes"], "only plugins");
     }
 
     #[test]
