@@ -9,6 +9,7 @@ mod chooser;
 pub(crate) mod devices;
 mod flutter;
 mod imports;
+mod target;
 pub(crate) mod xcode;
 mod xcode_debug;
 pub(crate) mod xcresult;
@@ -4367,6 +4368,7 @@ pub struct ConfigForm {
     pub env_editor: Option<Entity<EnvEditor>>,
     backend: Backend,
     pub stop_command: Entity<InputState>,
+    pub on: target::RunOn,
     pub launch_target: Entity<InputState>,
     typed: bool,
     launch_kind: &'static str,
@@ -4442,6 +4444,7 @@ impl ConfigForm {
             cx,
         );
         let launch_target = text(String::new(), "Target of the new step", window, cx);
+        let on = target::RunOn::new(b, &backend, window, cx);
         name.update(cx, |s, cx| s.focus(window, cx));
         let kind = b.map_or_else(|| "shell".to_owned(), |c| c.kind.clone());
         let ty = runtypes::type_for(&kind);
@@ -4490,6 +4493,7 @@ impl ConfigForm {
             output_file,
             adapter,
             stop_command,
+            on,
             launch_target,
         };
         form.load_params(typed, window, cx);
@@ -4650,6 +4654,7 @@ impl ConfigForm {
         set(&self.stdin_file, x.stdin_file.clone().unwrap_or_default(), window, cx);
         set(&self.output_file, x.output_file.clone().unwrap_or_default(), window, cx);
         set(&self.stop_command, x.stop_command.clone().unwrap_or_default(), window, cx);
+        self.on.load(t, window, cx);
         self.before_launch = x.before_launch.clone();
         self.allow_parallel = t.allow_parallel;
         self.emulate_terminal = x.emulate_terminal;
@@ -4990,6 +4995,7 @@ impl ConfigForm {
         x.watch = self.watch;
         x.local = self.local;
         x.stop_command = optional(&self.stop_command);
+        self.on.write(&mut config, cx);
         config.is_test = self.is_test;
         config.debug_adapter = self.adapter.read(cx).selected_value().cloned().filter(|a| !a.is_empty());
         match runtypes::type_for(&config.kind).filter(|_| self.typed) {
@@ -5188,6 +5194,7 @@ impl Render for ConfigForm {
                 div().flex().flex_col().gap_1().child(body).children(error(key))
             })
             .collect::<Vec<_>>();
+        let target_rows = self.target_rows(cx);
         let cwd_row = browse_row("Working dir", &self.cwd, Browse::Cwd, cx);
         let env_files_row = browse_row("Env files", &self.env_files, Browse::EnvFiles, cx);
         let stdin_row = browse_row("Redirect input", &self.stdin_file, Browse::Stdin, cx);
@@ -5255,6 +5262,7 @@ impl Render for ConfigForm {
                     .children(kinds),
             )
             .when(!self.template, |d| d.child(row("Name", &self.name)).children(error("name")))
+            .children(target_rows)
             .when(!compound && self.typed, |d| {
                 d.children(typed_rows).child(
                     div()

@@ -1651,7 +1651,7 @@ fn a_manifest_installs_its_dependencies_from_its_menu_and_the_action(cx: &mut Te
     rig.cx.update(|window, cx| {
         tree.update(cx, |t, cx| {
             t.select(root.join("composer.json"), cx);
-            t.run_command(64, window, cx)
+            t.run_command(80, window, cx)
         })
     });
     let run = run(&rig);
@@ -1983,4 +1983,121 @@ fn a_gleam_projects_main_and_tests_run_from_the_gutter(cx: &mut TestAppContext) 
         });
         assert_eq!(config.map(|c| c.args.join(" ")).unwrap_or_default(), args, "{name}");
     }
+}
+
+/// The Run Targets page of the Settings window.
+fn targets_page(rig: &mut Rig) -> gpui_kit::Entity<ide_gpui::settings::pages::run_targets::TargetsView> {
+    use ide_gpui::settings::pages::{cmake::current, run_targets::TargetsView};
+    let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    rig.cx.update(|window, cx| ide_gpui::settings::open(backend, Some("build.runTargets"), window, cx));
+    rig.until("the settings page", |cx| {
+        cx.update(|window, cx| {
+            window.refresh();
+            current::<TargetsView>(cx).is_some()
+        })
+    });
+    rig.cx.update(|_, cx| current::<TargetsView>(cx)).unwrap()
+}
+
+#[gpui_kit::test]
+fn a_compose_target_is_added_in_settings_with_a_service_of_its_files(cx: &mut TestAppContext) {
+    use ide_gpui::settings::pages::cmake::Edit;
+    let mut rig = common::rig_with(
+        cx,
+        &[(
+            "deploy/dev.yaml",
+            b"services:
+  web:
+    image: x
+  db:
+    image: y
+",
+        )],
+    );
+    rig.trust();
+    let page = targets_page(&mut rig);
+    let refresh = |rig: &mut Rig| {
+        rig.cx.update(|window, _| window.refresh());
+        rig.cx.run_until_parked();
+    };
+    page.update_in(&mut rig.cx, |v, window, cx| v.act(Edit::Add, window, cx));
+    refresh(&mut rig);
+    let file = rig.project().join("deploy/dev.yaml");
+    page.update_in(&mut rig.cx, |v, window, cx| {
+        v.set_kind("compose", cx);
+        v.type_field("name", "Stack", window, cx);
+        v.add_compose_files(&[file], cx);
+    });
+    let p = page.clone();
+    rig.until("the services of the file", |cx| {
+        cx.update(|window, _| window.refresh());
+        p.read_with(cx, |v, _| v.services() == ["web", "db"])
+    });
+    assert_eq!(page.read_with(&rig.cx, |v, cx| v.field("composeFiles", cx)), "deploy/dev.yaml");
+    refresh(&mut rig);
+    click(&mut rig, "run-target-service-list");
+    rig.cx.simulate_keystrokes("down down enter");
+    page.update_in(&mut rig.cx, |v, window, cx| v.type_field("ports", "8000:80 8001:81", window, cx));
+    refresh(&mut rig);
+
+    let view = rig.cx.update(|_, cx| ide_gpui::settings::dialog_view(cx)).expect("Settings is open");
+    let draft = view.read_with(&rig.cx, |v, _| v.draft.clone());
+    let done = std::rc::Rc::new(std::cell::Cell::new(None));
+    let flag = done.clone();
+    rig.cx.update(|window, cx| {
+        let task = ide_gpui::settings::Draft::apply(&draft, window, cx);
+        window.spawn(cx, async move |_| flag.set(Some(task.await))).detach();
+    });
+    rig.until("the settings written", |_| done.get().is_some());
+    let targets = rig.ws.read_with(&rig.cx, |w, _| w.backend().effective().run_targets);
+    assert_eq!(targets.len(), 1);
+    let target = &targets[0];
+    assert_eq!((target.name.as_str(), target.service.as_str()), ("Stack", "db"));
+    assert_eq!(target.compose_files, ["deploy/dev.yaml"]);
+    assert_eq!(target.ports, ["8000:80", "8001:81"]);
+}
+
+#[gpui_kit::test]
+fn a_configuration_runs_on_a_compose_target_with_ports_of_its_own(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    rig.trust();
+    let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    let targets = r#"[{"kind":"compose","id":"stack","name":"Stack","service":"web","ports":["8000:80"],"runOptions":"--no-deps"}]"#;
+    let scope = ide_workspace::settings::SettingsScope::Global;
+    ide_host::ops::project::set_settings(&backend.host, &backend.window, scope, "runTargets", targets).unwrap();
+    let mut other = sh("other", "true");
+    other.extras.target = Some("stack".into());
+    saved(&mut rig, other);
+    saved(&mut rig, sh("mine", "true"));
+    let form = open_form(&mut rig, false);
+    let config = |rig: &Rig| form.read_with(&rig.cx, |f, cx| f.config(cx));
+    assert_eq!(config(&rig).extras.target, None, "nothing changes until a target is chosen");
+    assert!(rig.cx.debug_bounds("cfg-compose-inherit").is_none());
+
+    // Default run target, Local machine, Stack.
+    click(&mut rig, "cfg-run-on");
+    rig.cx.simulate_keystrokes("down down down enter");
+    rig.cx.run_until_parked();
+    let chosen = config(&rig);
+    assert_eq!(chosen.extras.target.as_deref(), Some("stack"));
+    assert_eq!(chosen.extras.compose_override, None);
+    assert_eq!(form.read_with(&rig.cx, |f, cx| f.on.ports.read(cx).value().to_string()), "8000:80");
+    let warning = "Host port 8000/TCP is also published by other.";
+    assert_eq!(form.read_with(&rig.cx, |f, cx| f.port_warnings(cx)), [warning]);
+    rig.cx.debug_bounds("cfg-port-warning-0").expect("the warning is shown");
+
+    click(&mut rig, "cfg-compose-inherit");
+    rig.cx.update(|window, cx| {
+        let ports = form.read(cx).on.ports.clone();
+        ports.update(cx, |s, cx| s.set_value("8100:80", window, cx));
+    });
+    rig.cx.run_until_parked();
+    let own = config(&rig).extras.compose_override.expect("ports of its own");
+    assert_eq!((own.ports, own.run_options.as_str()), (vec!["8100:80".to_owned()], "--no-deps"));
+    assert!(form.read_with(&rig.cx, |f, cx| f.port_warnings(cx)).is_empty());
+
+    // Another target is not the one the ports were written for.
+    rig.cx.update(|window, cx| form.update(cx, |f, cx| f.set_run_on(Some(String::new()), window, cx)));
+    let local = config(&rig).extras;
+    assert_eq!((local.target.as_deref(), local.compose_override), (Some(""), None));
 }
