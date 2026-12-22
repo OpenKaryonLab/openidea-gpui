@@ -5,7 +5,7 @@ mod common;
 
 use common::{Rig, rig_with};
 use gpui_kit::component::ActiveTheme as _;
-use gpui_kit::component::input::{Position, RopeExt as _};
+use gpui_kit::component::input::{FoldRange, Position, RopeExt as _};
 use gpui_kit::{Entity, EntityInputHandler as _, TestAppContext};
 use ide_core::{Diagnostic, IdeEvent, Pos, Range, Severity};
 use ide_gpui::backend::BackendEvent;
@@ -563,4 +563,39 @@ fn a_style_sheet_shows_its_colours_and_paints_them_behind_the_text_on_request(cx
         v.update(cx, |v, cx| ide_gpui::decor::open(v, cx));
         v.read_with(cx, |v, cx| v.decor.swatch_ranges(cx).len() == 2)
     });
+}
+
+#[gpui_kit::test]
+fn a_fold_that_hides_a_usage_takes_the_usage_colour(cx: &mut TestAppContext) {
+    let text = "let abc = 1;\nfn f() {\n    abc;\n}\nfn g() {\n    other;\n}\n";
+    let (mut rig, _) = common::rig_fake(cx, &[("a.fk", text.as_bytes())]);
+    let file = rig.project().join("a.fk");
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(file, None, window, cx)));
+    let ws = rig.ws.clone();
+    rig.until("the tab", |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some()));
+    let view = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+    let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+    let folds = vec![FoldRange::new(1, 4), FoldRange::new(4, 7)];
+    rig.cx.update(|_, cx| {
+        state.update(cx, |s, cx| {
+            s.set_selected_range(5..5, cx);
+            s.apply_highlighter_fold_candidates(folds, cx);
+        })
+    });
+    let v = view.clone();
+    wait(&mut rig, "the occurrences", |cx| v.read_with(cx, |v, cx| v.decor.occurrence_ranges(cx).len() == 2));
+    let tints = |rig: &mut Rig, folded| {
+        rig.cx.update(|_, cx| {
+            state.update(cx, |s, cx| {
+                assert!(s.set_folded(1, folded, cx) && s.set_folded(4, folded, cx));
+            })
+        });
+        rig.cx.update(|window, _| window.refresh());
+        rig.cx.run_until_parked();
+        view.read_with(&rig.cx, |v, _| v.decor.fold_tints.borrow().clone())
+    };
+    let folded = tints(&mut rig, true);
+    let colour = rig.cx.read(|cx| ide_gpui::theme::palette(cx).identifier_read);
+    assert_eq!(folded.into_iter().collect::<Vec<_>>(), [(1, colour)], "only the block that hides `abc`");
+    assert!(tints(&mut rig, false).is_empty());
 }

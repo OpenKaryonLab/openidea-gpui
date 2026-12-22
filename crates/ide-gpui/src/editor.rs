@@ -366,11 +366,12 @@ pub(crate) fn show_diags(state: &Entity<EditorState>, diags: Vec<lsp::Diag>, cx:
 
 impl DocView {
     /// The `\u{2026}` chip of a folded block, in the colour of the current theme.
-    fn fold_chip(state: &Entity<EditorState>, cx: &mut App) {
-        let chip = theme::palette(cx).fold_placeholder;
+    fn fold_chip(state: &Entity<EditorState>, tints: &decor::FoldTints, cx: &mut App) {
+        let (chip, tints) = (theme::palette(cx).fold_placeholder, tints.clone());
         state.update(cx, |state, cx| {
             state.set_fold_placeholder_renderer(
-                Some(Rc::new(move |_| {
+                Some(Rc::new(move |line| {
+                    let chip = tints.borrow().get(&line).copied().unwrap_or(chip);
                     div().mx(px(4.)).px(px(4.)).rounded(px(4.)).bg(chip).child("\u{2026}").into_any_element()
                 })),
                 cx,
@@ -415,7 +416,6 @@ impl DocView {
         state.update(cx, |state, cx| {
             state.set_tab_size(TabSize { tab_size: indent.width(), hard_tabs: !indent.insert_spaces }, cx);
         });
-        Self::fold_chip(&state, cx);
         if info.read_only || info.too_large {
             state.update(cx, |state, cx| state.set_readonly(true, cx));
         }
@@ -471,6 +471,7 @@ impl DocView {
         let rename_marks = crate::rename::new_marks(&state, cx);
         let path = info.path.to_path_buf();
         let mut decor = state.update(cx, Decor::new);
+        Self::fold_chip(&state, &decor.fold_tints, cx);
         decor.look = crate::rainbow::Look::of(&settings);
         let lens = Lens::default();
         if provider.is_some() {
@@ -532,7 +533,9 @@ impl DocView {
                 this.drop_stale_typed(cx);
                 cx.notify()
             }),
-            cx.observe_global::<gpui_kit::component::Theme>(|this, cx| Self::fold_chip(&this.state, cx)),
+            cx.observe_global::<gpui_kit::component::Theme>(|this, cx| {
+                Self::fold_chip(&this.state, &this.decor.fold_tints, cx)
+            }),
         ];
         if let Some(r) = &requirements {
             subscriptions.push(

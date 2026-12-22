@@ -166,6 +166,8 @@ impl Marks {
     }
 }
 
+pub type FoldTints = std::rc::Rc<RefCell<std::collections::HashMap<usize, Hsla>>>;
+
 pub struct Decor {
     /// Counts the edits of the text; an answer for an older count is dropped.
     pub rev: u64,
@@ -190,6 +192,10 @@ pub struct Decor {
     swatches: RangeDecorationCollection,
     swatch_text: TextDecorationCollection,
     occurrences: RangeDecorationCollection,
+    /// Whether each of `occurrences` is a write.
+    writes: Vec<bool>,
+    /// The colour of the chip of a folded block that hides an occurrence, by the block's first line.
+    pub fold_tints: FoldTints,
     /// The occurrences of the selected text on the overview lane.
     selected: OverviewRulerDecorationCollection,
     brackets: RangeDecorationCollection,
@@ -250,6 +256,8 @@ impl Decor {
             run_menu: None,
             swatches: state.create_range_decorations_collection(Vec::new(), cx),
             swatch_text: state.create_decorations_collection(Vec::new(), cx),
+            writes: Vec::new(),
+            fold_tints: FoldTints::default(),
             occurrences: state.create_range_decorations_collection(Vec::new(), cx),
             selected: state.create_overview_ruler_decorations_collection(Vec::new(), cx),
             brackets: state.create_range_decorations_collection(Vec::new(), cx),
@@ -1173,6 +1181,27 @@ pub fn find_all(text: &str, needle: &str, cap: usize) -> Vec<Range<usize>> {
     text.match_indices(needle).take(cap).map(|(i, m)| i..i + m.len()).collect()
 }
 
+/// The chips of the folds that hide a usage of the element at the caret take its colour; a write wins.
+fn tint_folds(view: &mut DocView, cx: &App) {
+    let state = view.state.read(cx);
+    let folds = state.display_map().folded_ranges();
+    let mut tints = std::collections::HashMap::new();
+    let used = view.decor.occurrences.get_ranges(cx);
+    if !folds.is_empty() && used.len() == view.decor.writes.len() {
+        let p = theme::palette(cx);
+        for (range, write) in used.iter().zip(&view.decor.writes) {
+            let row = state.text().offset_to_position(range.start).line as usize;
+            for fold in folds.iter().filter(|f| f.start_line < row && row < f.end_line) {
+                let tint = tints.entry(fold.start_line).or_insert(p.identifier_read);
+                if *write {
+                    *tint = p.identifier_write;
+                }
+            }
+        }
+    }
+    view.decor.fold_tints.replace(tints);
+}
+
 fn occurrences(view: &mut DocView, cx: &mut Context<DocView>) {
     let (selection, text, carets) = {
         let s = view.state.read(cx);
@@ -1192,16 +1221,14 @@ fn occurrences(view: &mut DocView, cx: &mut Context<DocView>) {
             |host, w, doc, pos| async move { ide_host::ops::lsp::lsp_document_highlights(&host, &w, doc, pos).await },
             move |v, found, cx| {
                 let text = v.state.read(cx).text().clone();
+                let found = found.unwrap_or_default();
+                let write = |h: &ide_lsp::types::Highlight| h.kind == ide_lsp::types::HighlightKind::Write;
+                v.decor.writes = found.iter().map(write).collect();
                 let marks = found
-                    .unwrap_or_default()
                     .into_iter()
                     .map(|h| {
                         let range = lsp::offset_of(&text, h.range.start)..lsp::offset_of(&text, h.range.end);
-                        let color = if h.kind == ide_lsp::types::HighlightKind::Write {
-                            p.identifier_write
-                        } else {
-                            p.identifier_read
-                        };
+                        let color = if write(&h) { p.identifier_write } else { p.identifier_read };
                         RangeDecoration::new(range).with_style(RangeDecorationStyle::Fill).with_color(color)
                     })
                     .collect();
@@ -1232,6 +1259,7 @@ fn occurrences(view: &mut DocView, cx: &mut Context<DocView>) {
                         RangeDecoration::new(r).with_style(RangeDecorationStyle::Fill).with_color(p.identifier_read)
                     })
                     .collect();
+                v.decor.writes.clear();
                 v.decor.occurrences.set(marks, cx);
             })
             .ok();
@@ -1242,6 +1270,7 @@ fn occurrences(view: &mut DocView, cx: &mut Context<DocView>) {
 
 /// Called each frame the editor renders: acts only when the selection, the text or the theme changed.
 pub fn tick(view: &mut DocView, cx: &mut Context<DocView>) {
+    tint_folds(view, cx);
     let generation = theme::generation();
     let key = (view.state.read(cx).selected_range(), view.decor.rev, generation);
     if view.decor.seen.as_ref() == Some(&key) {
