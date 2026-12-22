@@ -1387,6 +1387,7 @@ pub(crate) fn turn_changes(
             let path = IpcPath(path);
             let kind =
                 if matches!(start.before.get(rel), Some(None)) { ChangeKind::Added } else { ChangeKind::Modified };
+            out.push(AgentChange { rel_path: rel.clone(), kind, added: 0, removed: 0, old_path: None, repo, path });
             continue;
         }
         // A folder (a submodule, say) or a file that can't be read has nothing to compare.

@@ -860,6 +860,7 @@ impl Workspace {
             cx.subscribe(&git, |this, _, event: &crate::git::GitEvent, cx| match event {
                 crate::git::GitEvent::Pushed(target) => this.offer_merge_request(target.clone(), cx),
                 crate::git::GitEvent::RemotesChanged => this.gitlab.update(cx, |g, cx| g.reload(cx)),
+                crate::git::GitEvent::Committed => this.agent_panel().update(cx, |p, cx| p.load_strip(cx)),
                 _ => {}
             }),
             cx.subscribe_in(&gitlab_clone, window, |this, _, event: &crate::gitlab::clone::Cloned, window, cx| {

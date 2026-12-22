@@ -2687,6 +2687,7 @@ fn handoff_from_a_worktree_task_says_the_new_task_starts_in_the_project_folder(c
     assert_eq!(worktree, task.branch);
     a.click_until("agent-review-cancel", "cancelled handoff", |p, _| p.review.is_none());
 }
+
 /// An edit shows the lines it changed: a few until "Show more", and each opens the file where the line is now.
 #[gpui_kit::test]
 fn an_edit_previews_its_lines_and_opens_them(cx: &mut TestAppContext) {
@@ -2713,6 +2714,71 @@ fn an_edit_previews_its_lines_and_opens_them(cx: &mut TestAppContext) {
             })
         })
     });
+}
+
+/// A turn says what it changed under its message, and the strip above the composer lists the task's files, reviews
+/// them, puts them all back and, for a worktree task, accepts them all.
+#[gpui_kit::test]
+fn changed_files_show_in_the_session_and_go_back_or_into_the_project_at_once(cx: &mut TestAppContext) {
+    let mut a = agent_rig(cx, &[("a.txt", b"old\n"), ("b.txt", b"b\n")], true);
+    let project = a.rig.project();
+    let read = |name: &str| std::fs::read_to_string(project.join(name)).unwrap();
+    a.new_task("echo nothing yet");
+    assert!(!rig::shown(a.cx(), "agent-strip"), "nothing changed");
+    a.turn("edit a.txt new");
+    a.wait("the first file", |p| p.strip.len() == 1);
+    let users = |a: &AgentRig| -> Vec<usize> {
+        let user = |(i, e): (usize, &AgentEntry)| matches!(e, AgentEntry::User { .. }).then_some(i);
+        a.entries().iter().enumerate().filter_map(user).collect()
+    };
+    let summary = |a: &AgentRig, i: usize| match &a.entries()[i] {
+        AgentEntry::User { turn_summary, .. } => turn_summary.map(|s| (s.files, s.added, s.removed)),
+        _ => None,
+    };
+    let sent = users(&a);
+    a.wait("the summary", |p| {
+        let entries = p.selected.as_ref().and_then(|id| p.entries.get(id));
+        entries.is_some_and(|e| matches!(e[sent[1]], AgentEntry::User { turn_summary: Some(_), .. }))
+    });
+    assert_eq!((summary(&a, sent[0]), summary(&a, sent[1])), (None, Some((1, 1, 1))));
+    assert!(!rig::shown(a.cx(), &format!("agent-turn-summary-{}", sent[0])));
+
+    // The last turn's summary opens the Changes view on that turn.
+    click(a.cx(), &format!("agent-turn-summary-{}", sent[1]));
+    a.wait("the last turn", |p| {
+        p.changes.as_ref().is_some_and(|c| c.view == ide_agent::AgentChangesView::LastTurn && c.files.len() == 1)
+    });
+    assert!(!rig::shown(a.cx(), "agent-strip"), "the view lists them itself");
+    click(a.cx(), "agent-changes-toggle");
+
+    a.turn("edit b.txt newer");
+    a.wait("both files", |p| p.strip.len() == 2);
+    assert!(!rig::shown(a.cx(), "agent-strip-accept"), "a local task has nothing to accept");
+    click(a.cx(), "agent-strip-toggle");
+    click(a.cx(), "agent-strip-file-1");
+    let ws = a.rig.ws.clone();
+    until(a.cx(), "the diff", |cx| {
+        ws.read_with(cx, |w, cx| w.editors().read(cx).diff_tab()).is_some_and(|(tab, _)| {
+            tab.read_with(cx, |t, _| t.sides().is_some_and(|s| s.0 == "b\n" && s.1 == "newer\n"))
+        })
+    });
+    click(a.cx(), "agent-strip-rollback");
+    a.answer(None, "Cancel");
+    assert_eq!((read("a.txt"), read("b.txt")), ("new\n".into(), "newer\n".into()), "it asks first");
+    click(a.cx(), "agent-strip-rollback");
+    a.answer(None, "Roll Back");
+    a.wait("an empty strip", |p| p.strip.is_empty());
+    assert_eq!((read("a.txt"), read("b.txt")), ("old\n".into(), "b\n".into()));
+
+    a.update(|p, _, cx| p.select(None, cx));
+    a.update(|p, _, cx| p.set_isolation(ide_agent::Isolation::Worktree, cx));
+    a.wait("the branches", |p| p.branches.is_some());
+    a.new_task("edit a.txt accepted");
+    a.wait("the worktree's file", |p| p.strip.len() == 1);
+    assert_eq!(read("a.txt"), "old\n");
+    click(a.cx(), "agent-strip-accept");
+    a.answer(None, "Accept");
+    until(a.cx(), "the accepted file", |_| std::fs::read_to_string(project.join("a.txt")).unwrap() == "accepted\n");
 }
 
 /// A notice of the agent is a row of its own, not part of its reply.

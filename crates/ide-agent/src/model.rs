@@ -672,6 +672,7 @@ pub enum AgentEntry {
         /// One-based automatic retry number for this continuation.
         #[serde(default)]
         retry_attempt: Option<u32>,
+        /// What the turn this message started changed, recorded when it ended; `None` when it touched no files (and
         /// in tasks saved before this was kept).
         #[serde(default)]
         turn_summary: Option<AgentTurnSummary>,
@@ -953,11 +954,15 @@ pub struct AgentCommit {
     /// First parent, or `None` for a root commit.
     pub parent: Option<String>,
     pub files: Vec<AgentChange>,
+}
+
+/// What one turn changed: how many files, and the lines it added and removed among them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentTurnSummary {
     pub files: u32,
     pub added: u32,
+    pub removed: u32,
 }
 
 impl AgentTurnSummary {
@@ -966,6 +971,7 @@ impl AgentTurnSummary {
         (!changes.is_empty()).then(|| Self {
             files: changes.len() as u32,
             added: changes.iter().map(|c| c.added).sum(),
+            removed: changes.iter().map(|c| c.removed).sum(),
         })
     }
 }

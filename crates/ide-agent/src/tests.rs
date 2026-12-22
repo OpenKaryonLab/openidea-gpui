@@ -5784,6 +5784,7 @@ async fn a_turn_records_the_summary_of_what_it_changed() {
             std::fs::write(cwd.join("large.txt"), "y\n".repeat(MAX_SUMMARY_BYTES)).unwrap();
         })
         .await;
+        let first = Some(AgentTurnSummary { files: 3, added: 3, removed: 1 });
         assert_eq!(summaries(&mgr, &task.id), [first], "{isolation:?}");
 
         // A turn that changes nothing says nothing, and the earlier one keeps its summary after a restart.

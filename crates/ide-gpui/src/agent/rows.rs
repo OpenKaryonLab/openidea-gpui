@@ -276,6 +276,7 @@ mod tests {
 
     #[test]
     fn icons_are_bundled() {
+        for icon in ["layers", "check", "minus", "error", "warning", "info", "revert"] {
             assert!(crate::icons::known(icon), "{icon}");
         }
     }

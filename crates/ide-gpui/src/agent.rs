@@ -22,6 +22,7 @@ pub mod replies;
 pub mod rows;
 pub mod skills;
 pub mod status;
+pub mod strip;
 pub mod tab;
 mod tasklist;
 pub mod timeline;
@@ -333,6 +334,10 @@ pub struct AgentPanel {
     /// The parsed edit previews drawn so far, and those opened to show every line, by task, entry and diff.
     previews: HashMap<(String, usize, usize), std::rc::Rc<preview::Parsed>>,
     previews_open: HashSet<(String, usize, usize)>,
+    /// The files the shown task changed since it started, listed above the composer, and which ask they answer.
+    pub strip: Vec<ide_agent::AgentChange>,
+    pub strip_open: bool,
+    strip_asked: u64,
     /// The message just copied, shown with a check for a moment.
     copied: Option<usize>,
     _copied: Option<Task<()>>,
@@ -520,6 +525,9 @@ impl AgentPanel {
             background_open: false,
             previews: HashMap::new(),
             previews_open: HashSet::new(),
+            strip: Vec::new(),
+            strip_open: false,
+            strip_asked: 0,
             copied: None,
             _copied: None,
             limits: HashMap::new(),
@@ -739,11 +747,15 @@ impl AgentPanel {
                     // A turn can create the files an earlier reply named: look for those again.
                     self.files_seen.retain(|_, file| *file);
                 }
+                let ended = was_busy && !busy(&task) && self.selected.as_deref() == Some(&task.id);
                 match self.tasks.iter_mut().find(|t| t.id == task.id) {
                     Some(have) => *have = task,
                     None => self.tasks.push(task),
                 }
                 self.tasks.sort_by(|a, b| b.updated_ms.total_cmp(&a.updated_ms));
+                if ended {
+                    self.load_strip(cx);
+                }
             }
             AgentEvent::Removed { id } => {
                 if self.pinned.is_none() {
@@ -874,7 +886,8 @@ impl AgentPanel {
             return;
         }
         self.picker = None;
-        if self.selected != task {
+        let moved = self.selected != task;
+        if moved {
             self.review = None;
             self.switch_composer(&task, cx);
             self.find = None;
@@ -903,6 +916,11 @@ impl AgentPanel {
                     self.utf16_len.retain(|(t, _), _| *t != gone);
                 }
             }
+        }
+        if moved {
+            self.strip = Vec::new();
+            self.strip_open = false;
+            self.load_strip(cx);
         }
         self.rows.0 = None;
         self.update_counts(cx);
@@ -1671,10 +1689,11 @@ impl AgentPanel {
         let expanded = self.expanded.contains(&(task.to_owned(), index));
         let now = now_ms();
         match entry {
-            AgentEntry::User { recovery: Some(reason), .. } => {
-                base.child(self.recovery_divider(*reason, cx)).into_any_element()
-            }
-            AgentEntry::User { text, attachments, images, .. } => base
+            AgentEntry::User { recovery: Some(reason), turn_summary, .. } => base
+                .child(self.recovery_divider(*reason, cx))
+                .children(turn_summary.map(|s| self.turn_summary(index, s, cx)))
+                .into_any_element(),
+            AgentEntry::User { text, attachments, images, turn_summary, .. } => base
                 .child(
                     div()
                         .flex()
@@ -1774,9 +1793,15 @@ impl AgentPanel {
                 });
                 let cwd = self.cwd();
                 let header = format!("agent-tool-{index}");
+                let deleted = kind == "delete";
                 let previews: Vec<Option<AnyElement>> = diffs
+                    .iter()
+                    .enumerate()
+                    .map(|(j, d)| {
                         let preview = d.preview.as_ref()?;
                         Some(self.edit_preview((index, j), &d.path.0, preview, deleted, cx))
+                    })
+                    .collect();
                 base.child(
                     div()
                         .flex()
@@ -1821,7 +1846,8 @@ impl AgentPanel {
                                 .to_string();
                             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                             let selector = format!("agent-diff-{index}-{j}");
-                            div()
+                            let menu_path = path.clone();
+                            let row = div()
                                 .id(SharedString::from(selector.clone()))
                                 .debug_selector(move || selector)
                                 .flex()
@@ -1843,6 +1869,7 @@ impl AgentPanel {
                                         cx.stop_propagation();
                                         this.open_file_menu(menu_path.clone(), e.position, cx)
                                     }),
+                                );
                             div().flex().flex_col().gap_1().child(row).children(preview)
                         }))
                         .children(output.map(|(o, lines)| {
@@ -2308,6 +2335,7 @@ impl Render for AgentPanel {
             .p_2()
             .border_t_1()
             .border_color(p.border)
+            .children(self.changes_strip(cx))
             .children(self.schedule_strip(cx))
             .children(queue)
             .children(completion)
