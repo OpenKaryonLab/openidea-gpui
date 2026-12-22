@@ -62,7 +62,7 @@ impl AgentPanel {
         }
         let root = self.backend.host.project(&self.backend.window).ok()?.root.clone();
         let inside = path.starts_with(&root) || self.cwd().is_some_and(|cwd| path.starts_with(cwd));
-        inside.then(|| EditorContext { path: IpcPath(path), visible, dirty })
+        inside.then_some(EditorContext { path: IpcPath(path), visible, dirty })
     }
 
     /// Leaves the open file out of the message being written, and of the next ones until another file is shown.

@@ -3003,7 +3003,7 @@ fn dropped_and_pasted_files_are_attached(cx: &mut TestAppContext) {
     a.cx().simulate_event(FileDropEvent::Entered { position: at, paths: ExternalPaths(vec![one.clone()].into()) });
     a.cx().simulate_event(FileDropEvent::Submit { position: at });
     a.cx().run_until_parked();
-    assert_eq!(a.read(|p, _| p.files.clone()), [one.clone()]);
+    assert_eq!(a.read(|p, _| p.files.clone()), std::slice::from_ref(&one));
 
     let paste = |a: &mut AgentRig, item: ClipboardItem| {
         a.cx().update(|_, cx| cx.write_to_clipboard(item));

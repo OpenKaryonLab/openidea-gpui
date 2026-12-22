@@ -1867,7 +1867,7 @@ impl AgentPanel {
             }
             AgentEntry::Tool { compaction: Some(c), status, output, started_ms, ended_ms, .. } => {
                 let took = started_ms.map(|s| ended_ms.unwrap_or(now) - s);
-                base.child(self.compaction_row(index, *status, c, took, output.as_deref(), expanded, cx))
+                base.child(self.compaction_row(index, (*status, c), took, output.as_deref(), expanded, cx))
                     .into_any_element()
             }
             AgentEntry::Tool { title, kind, status, output, diffs, started_ms, ended_ms, command, .. } => {

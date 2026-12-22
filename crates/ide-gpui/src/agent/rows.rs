@@ -107,8 +107,7 @@ impl AgentPanel {
     pub(super) fn compaction_row(
         &self,
         index: usize,
-        status: AgentToolStatus,
-        compaction: &AgentCompaction,
+        (status, compaction): (AgentToolStatus, &AgentCompaction),
         took: Option<f64>,
         output: Option<&str>,
         expanded: bool,
