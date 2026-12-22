@@ -274,6 +274,7 @@ impl LspManager {
                     changed: std::time::Instant::now(),
                     flutter_outline: None,
                     closing_labels: None,
+                    semantic_tokens: None,
                 },
             );
             state.cells.push((cell.id.clone(), doc));
