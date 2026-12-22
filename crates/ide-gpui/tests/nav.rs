@@ -379,6 +379,32 @@ fn go_to_line_leaves_context_below_the_target(cx: &mut TestAppContext) {
     rig.cx.executor().advance_clock(std::time::Duration::from_secs(1));
 }
 
+/// As a debugger stop does: the Debug window opens over a background tab, then the line is shown in it.
+#[gpui_kit::test]
+fn a_jump_into_a_background_tab_is_visible_above_a_tool_window_opened_meanwhile(cx: &mut TestAppContext) {
+    let text = "line\n".repeat(200);
+    let (mut rig, _) = rig_fake(cx, &[("a.fk", text.as_bytes()), ("b.fk", b"b\n")]);
+    open(&mut rig, "a.fk");
+    rig.cx.run_until_parked();
+    let visible = |rig: &mut Rig| {
+        let view = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+        view.read_with(&rig.cx, |v, cx| v.state.read(cx).visible_row_range()).unwrap()
+    };
+    // Low enough to be covered, not so low that the jump would scroll by the old layout.
+    let line = visible(&mut rig).end - 6;
+    open(&mut rig, "b.fk");
+    rig.cx.run_until_parked();
+    rig.cx
+        .update(|window, cx| rig.ws.update(cx, |w, cx| w.open_tool(ide_gpui::workspace::ToolId::Problems, window, cx)));
+    rig.cx.run_until_parked();
+    let file = rig.project().join("a.fk");
+    let at = Some(ide_core::Pos::new(line as u32, 0));
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(file, at, window, cx)));
+    rig.cx.run_until_parked();
+    let rows = visible(&mut rig);
+    assert!(rows.start + 5 <= line && line + 5 <= rows.end, "line {line} has context: visible {rows:?}");
+}
+
 #[gpui_kit::test]
 fn activating_a_tab_makes_its_file_the_most_recent(cx: &mut TestAppContext) {
     let (mut rig, _) = rig_fake(cx, &[("a.fk", b"x\n"), ("b.fk", b"y\n")]);
