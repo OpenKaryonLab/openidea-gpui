@@ -315,6 +315,38 @@ pub(super) const COLLABORATION_MODE: &str = "collaboration_mode";
 pub(super) const DEFAULT_COLLABORATION_MODE: &str = "default";
 pub(super) const PLAN_COLLABORATION_MODE: &str = "plan";
 
+/// Reshapes a `config/read` result into what [`Settings::of`] reads, so discovery offers
+/// the model, effort and mode new tasks actually run with instead of catalog defaults
+/// (what Claude's `get_settings` does): the config file speaks `model_reasoning_effort`
+/// kebab-case, a thread result spells it `reasoningEffort` and a sandbox object. Nulls
+/// and empty strings mean unset and are dropped.
+pub(super) fn config_as_thread_result(config: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    for (key, renamed) in [
+        ("model", "model"),
+        ("model_reasoning_effort", "reasoningEffort"),
+        ("service_tier", "serviceTier"),
+        ("approval_policy", "approvalPolicy"),
+        ("approvals_reviewer", "approvalsReviewer"),
+    ] {
+        if let Some(value) = config.get(key).filter(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.is_empty())) {
+            out.insert(renamed.to_owned(), value.clone());
+        }
+    }
+    if let Some(mode) = config.get("sandbox_mode").and_then(Value::as_str).filter(|mode| !mode.is_empty()) {
+        out.insert(
+            "sandbox".into(),
+            json!({ "type": match mode {
+                "read-only" => "readOnly",
+                "workspace-write" => "workspaceWrite",
+                "danger-full-access" => "dangerFullAccess",
+                other => other,
+            } }),
+        );
+    }
+    Value::Object(out)
+}
+
 fn is_fast_tier(tier: &str) -> bool {
     matches!(tier, "fast" | "priority")
 }
@@ -953,6 +985,20 @@ pub(super) fn decisions(params: &Value, command: bool) -> Vec<Choice> {
     out
 }
 
+/// One page of `thread/backgroundTerminals/list`: the running terminals as
+/// `(processId, description)`.
+pub(super) fn background_terminals(page: &Value) -> Vec<(String, String)> {
+    let data = page.get("data").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    data.iter()
+        .filter_map(|t| {
+            let process = t.get("processId").and_then(Value::as_str).filter(|p| !p.is_empty())?;
+            let command = t.get("command").and_then(Value::as_str).unwrap_or_default();
+            let description = crate::shell_script(command).unwrap_or_else(|| command.to_owned());
+            Some((process.to_owned(), description))
+        })
+        .collect()
+}
+
 /// A command prefix as typed: the script of a `<shell> -lc <script>` wrapper, else the words.
 fn shell_unwrapped(argv: &[&str]) -> String {
     match argv {
@@ -1142,6 +1188,22 @@ pub(super) fn mcp_config_with_external(
 ) -> Option<Value> {
     let mut servers = serde_json::Map::new();
     for server in params.get("mcpServers").and_then(Value::as_array).into_iter().flatten() {
+        if server.get("type").and_then(Value::as_str) == Some("http") {
+            let (Some(name), Some(url)) =
+                (server.get("name").and_then(Value::as_str), server.get("url").and_then(Value::as_str))
+            else {
+                continue;
+            };
+            let headers: serde_json::Map<String, Value> = server
+                .get("headers")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|v| Some((v.get("name")?.as_str()?.to_owned(), v.get("value")?.clone())))
+                .collect();
+            servers.insert(name.into(), json!({ "url": url, "http_headers": headers }));
+            continue;
+        }
         if server.get("type").and_then(Value::as_str).is_some_and(|t| t != "stdio") {
             continue;
         }

@@ -23,6 +23,8 @@ pub use container_python::{ContainerPython, sdk_container_python, sdk_container_
 pub struct LocatedTools {
     pub tools: Vec<ide_sdk::locate::LocatedTool>,
     pub compile_dir: ide_core::IpcPath,
+    /// macOS SDK for `clang -isysroot`; absent off macOS or when no SDK is installed.
+    pub macos_sysroot: Option<ide_core::IpcPath>,
 }
 
 /// An interpreter another project uses: the project root and the SDK itself.
@@ -48,13 +50,23 @@ pub async fn sdk_detect(host: &Host, window: &str, kind: SdkKind) -> IdeResult<V
         (Some(p), SdkKind::Python) => ide_sdk::apply::python_interpreter(&p.root, &p.settings.effective()),
         _ => None,
     };
+    // Explicitly added interpreters belong to the user, not to the project being opened.
+    // Include them in discovery for every selector, even after a different interpreter is chosen.
+    let registered = if kind == SdkKind::Python {
+        host.global_settings.effective().languages.python.interpreters
+    } else {
+        Vec::new()
+    };
     blocking_value(move || {
         let mut sdks = ide_sdk::detect(kind, root.as_deref());
-        if let Some(path) = current
-            && !sdks.iter().any(|s| *s.path == *path)
-            && let Some(sdk) = ide_sdk::python_interpreter_sdk(&path, root.as_deref())
-        {
-            sdks.push(sdk);
+        let registered = registered.into_iter().map(PathBuf::from).filter(|path| path.is_absolute());
+        for path in current.into_iter().chain(registered) {
+            if !sdks.iter().any(|s| *s.path == *path)
+                && let Some(sdk) = ide_sdk::python_interpreter_sdk(&path, root.as_deref())
+                && !sdks.iter().any(|s| s.path == sdk.path)
+            {
+                sdks.push(sdk);
+            }
         }
         sdks
     })
@@ -349,51 +361,76 @@ pub async fn sdk_project_libraries(
     let (root, cache, settings) = (project.root.clone(), project.build_cache_dir(), project.settings.effective());
     let cancel = host.begin_project_request(window, request);
     let container = container_python::library_group(host, &root, &settings);
-    let libraries = {
-        let (root, settings, cancel, on_groups) = (root.clone(), settings.clone(), cancel.clone(), on_groups.clone());
-        tokio::task::spawn_blocking(move || {
-            if let Some(group) = &container {
-                let _ = on_groups.send(vec![group.clone()]);
-            }
-            let groups = ide_sdk::libraries::project_libraries_stream(&root, &settings, &[], &cancel, &|groups| {
-                let _ = on_groups.send(groups);
-            });
-            container.into_iter().chain(groups).collect::<Vec<_>>()
-        })
-    };
-    let dependencies = {
-        let cancel = cancel.clone();
-        tokio::task::spawn_blocking(move || {
-            if cancel.is_cancelled() {
-                return Vec::new();
-            }
-            let model = crate::ops::build::load(&root, &cache, &settings);
-            let deps: Vec<ide_sdk::libraries::BuildDependency> = ide_build::dependency_coordinates(&root, &model)
-                .into_iter()
-                .map(|c| ide_sdk::libraries::BuildDependency {
-                    gradle: c.gradle,
-                    group: c.group_id,
-                    artifact: c.artifact_id,
-                    version: c.version,
-                })
-                .collect();
-            if cancel.is_cancelled() {
-                return Vec::new();
-            }
-            let groups = ide_sdk::libraries::dependency_groups(&root, &settings, &deps);
-            if !cancel.is_cancelled() {
-                let _ = on_groups.send(groups.clone());
-            }
-            groups
-        })
-    };
-    let (libraries, dependencies) = tokio::join!(libraries, dependencies);
+    let settings_key = serde_json::to_string(&(&settings.languages, &settings.project_structure)).unwrap_or_default();
+    let result = project
+        .libraries_flight
+        .run(
+            |epoch| (epoch, settings_key.clone()),
+            &cancel,
+            on_groups,
+            |leader_cancel, fanout| {
+                let (root, cache, settings, container) =
+                    (root.clone(), cache.clone(), settings.clone(), container.clone());
+                async move {
+                    let libraries = {
+                        let (root, settings, cancel, on_groups) =
+                            (root.clone(), settings.clone(), leader_cancel.clone(), fanout.clone());
+                        tokio::task::spawn_blocking(move || {
+                            if let Some(group) = &container {
+                                let _ = on_groups.send(vec![group.clone()]);
+                            }
+                            let groups = ide_sdk::libraries::project_libraries_stream(
+                                &root,
+                                &settings,
+                                &[],
+                                &cancel,
+                                &|groups| {
+                                    let _ = on_groups.send(groups);
+                                },
+                            );
+                            container.into_iter().chain(groups).collect::<Vec<_>>()
+                        })
+                    };
+                    let dependencies = {
+                        let cancel = leader_cancel.clone();
+                        tokio::task::spawn_blocking(move || {
+                            if cancel.is_cancelled() {
+                                return Vec::new();
+                            }
+                            let model = crate::ops::build::load(&root, &cache, &settings);
+                            let deps: Vec<ide_sdk::libraries::BuildDependency> =
+                                ide_build::dependency_coordinates(&root, &model, &cache)
+                                    .into_iter()
+                                    .map(|c| ide_sdk::libraries::BuildDependency {
+                                        gradle: c.gradle,
+                                        group: c.group_id,
+                                        artifact: c.artifact_id,
+                                        version: c.version,
+                                    })
+                                    .collect();
+                            if cancel.is_cancelled() {
+                                return Vec::new();
+                            }
+                            let groups = ide_sdk::libraries::dependency_groups(&root, &settings, &deps);
+                            if !cancel.is_cancelled() {
+                                let _ = fanout.send(groups.clone());
+                            }
+                            groups
+                        })
+                    };
+                    let (libraries, dependencies) = tokio::join!(libraries, dependencies);
+                    if leader_cancel.is_cancelled() {
+                        return Err(IdeError::cancelled());
+                    }
+                    Ok(ide_sdk::libraries::merge_groups(
+                        [libraries.map_err(join_error)?, dependencies.map_err(join_error)?].concat(),
+                    ))
+                }
+            },
+        )
+        .await;
     host.end_request(request);
-    if cancel.is_cancelled() {
-        return Err(IdeError::cancelled());
-    }
-    let groups =
-        ide_sdk::libraries::merge_groups([libraries.map_err(join_error)?, dependencies.map_err(join_error)?].concat());
+    let groups = result?;
     if host.project(window).is_ok_and(|current| std::sync::Arc::ptr_eq(&current, &project)) {
         host.mcp_reports
             .set_libraries(window, groups.iter().flat_map(|g| g.roots.iter().map(|r| r.path.0.clone())).collect());
@@ -411,9 +448,12 @@ pub async fn sdk_locate_tools(
     near: Option<PathBuf>,
 ) -> IdeResult<LocatedTools> {
     host.require_trust_if_project(window)?;
-    blocking_value(move || LocatedTools {
-        tools: ide_sdk::locate::locate_tools(&names, near.as_deref()),
-        compile_dir: ide_sdk::locate::compile_dir().into(),
+    blocking(move || {
+        Ok(LocatedTools {
+            tools: ide_sdk::locate::locate_tools(&names, near.as_deref()),
+            compile_dir: ide_sdk::locate::compile_dir()?.into(),
+            macos_sysroot: ide_sdk::locate::macos_sysroot().map(Into::into),
+        })
     })
     .await
 }
@@ -504,7 +544,12 @@ pub async fn sdk_python_pip(
     on_output: Channel<String>,
 ) -> IdeResult<()> {
     host.require_trust_if_project(window)?;
-    let project_root = host.project(window).ok().map(|p| p.root.clone());
+    let project = host.project(window).ok();
+    let project_root = project.as_ref().map(|p| p.root.clone());
+    let stubs_context = project
+        .filter(|_| !uninstall && !upgrade && !editable && requirement == "django-types")
+        .map(|p| (p.root.clone(), p.settings.effective()));
+    let local_data_dir = host.local_data_dir.clone();
     let cancel = host.begin_project_request(window, request);
     let result = blocking(move || {
         let send = |line: String| {
@@ -512,6 +557,10 @@ pub async fn sdk_python_pip(
         };
         if uninstall {
             ide_sdk::python::uninstall_package(&python, &requirement, &cancel, &send)
+        } else if stubs_context.as_ref().is_some_and(|(root, settings)| {
+            container_python::is_stubs_interpreter(&local_data_dir, root, settings, &python)
+        }) {
+            ide_sdk::python::install_container_django_stubs(&python, &cancel, &send)
         } else {
             ide_sdk::python::install_package(
                 &python,
@@ -572,8 +621,9 @@ pub async fn sdk_python_add_package(
 /// are IDE-wide, so Add JDK from Disk works from the Welcome screen as well (#7361).
 #[command(trust = outside_restricted)]
 pub async fn sdk_jdk_at(path: String) -> IdeResult<Option<Sdk>> {
-    // A macOS bundle too (Add JDK from Disk…).
-    blocking_value(move || ide_sdk::java::jdk_at(std::path::Path::new(&path)).map(|j| ide_sdk::jdk_sdk(&j))).await
+    // A macOS bundle too, or the folder just above the home (Add JDK from Disk…).
+    blocking_value(move || ide_sdk::java::jdk_at_or_inside(std::path::Path::new(&path)).map(|j| ide_sdk::jdk_sdk(&j)))
+        .await
 }
 
 /// `flutter --version --machine` of the Flutter SDK at `path`, or of the `flutter` on the
@@ -708,6 +758,45 @@ mod tests {
         assert!(detected.iter().any(|s| s.path == sdk.path && s.name == sdk.name));
         assert_eq!(sdk_python_effective(&host, "main", None).await.unwrap(), Some(sdk.path));
         assert!(sdk_python_interpreter(&host, "main", root.join("README.md")).await.unwrap().is_none());
+        host.close_project("main");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn registered_python_interpreters_remain_detectable_after_switch_and_reopen() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(temp.path()).unwrap();
+        let root = base.join("project");
+        let a = fake_venv(&root, ".venv");
+        let b = fake_venv(&root, ".venv-alt");
+        let missing = root.join("missing/bin/python");
+        let host = Host::new(HostConfig { local_data_dir: base.join("local"), ..HostConfig::for_test(&base) });
+        host.trust.decide(&root, true, false).unwrap();
+        host.global_settings
+            .set(
+                ide_workspace::SettingsScope::Global,
+                "languages.python.interpreters",
+                serde_json::json!([a, b, b, missing]),
+            )
+            .unwrap();
+        host.open_project("main", &root).unwrap();
+        let project = host.project("main").unwrap();
+        for python in [&b, &a] {
+            project
+                .settings
+                .set(
+                    ide_workspace::SettingsScope::Project,
+                    "languages.python.interpreter",
+                    serde_json::to_value(python).unwrap(),
+                )
+                .unwrap();
+        }
+        host.close_project("main");
+        host.open_project("main", &root).unwrap();
+        let detected = sdk_detect(&host, "main", SdkKind::Python).await.unwrap();
+        assert_eq!(detected.iter().filter(|s| *s.path == a).count(), 1);
+        assert_eq!(detected.iter().filter(|s| *s.path == b).count(), 1);
+        assert!(!detected.iter().any(|s| *s.path == missing));
+        assert_eq!(sdk_python_effective(&host, "main", None).await.unwrap(), Some(a.into()));
         host.close_project("main");
     }
 

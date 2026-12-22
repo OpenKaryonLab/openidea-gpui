@@ -5,6 +5,7 @@ use ide_core::{IdeError, IdeResult, IpcBytes, RequestId};
 use ide_vfs::FileEntry;
 use ide_workspace::DeletionUndo;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[command(trust = always)]
 pub async fn fs_entry_kind(host: &Host, path: PathBuf) -> IdeResult<ide_vfs::EntryKind> {
@@ -189,8 +190,8 @@ pub async fn fs_synchronize_directories(
                 let result = match op.action {
                     CopyToLeft => copy_entry(project.as_deref(), &right, &left, path, op.overwrite),
                     CopyToRight => copy_entry(project.as_deref(), &left, &right, path, op.overwrite),
-                    DeleteLeft => delete_recorded(project.as_deref(), &left.join(path), false).map(|_| ()),
-                    DeleteRight => delete_recorded(project.as_deref(), &right.join(path), false).map(|_| ()),
+                    DeleteLeft => delete_recorded(project.as_deref(), &left.join(path), false, false).map(|_| ()),
+                    DeleteRight => delete_recorded(project.as_deref(), &right.join(path), false, false).map(|_| ()),
                 };
                 if let Err(e) = result {
                     failures.push(ide_vfs::DirectorySyncFailure {
@@ -211,32 +212,78 @@ pub async fn fs_synchronize_directories(
 /// Files of a deleted folder snapshotted in Local History.
 const DELETE_SNAPSHOT_LIMIT: usize = 2000;
 
+/// Exclusion root and repo-anchored exclude globs for `path`, shared by [`fs_read_dir`]
+/// and recursive walkers so both apply the exact same exclusion rules.
+fn dir_excludes_for(p: &Project, path: &Path) -> (PathBuf, Vec<String>) {
+    // An attached project's folders follow its own exclusions.
+    let root = p.root_of(path);
+    let globs = p.exclude_globs_in(&root);
+    // `read_dir` matches relative to the enclosing repository: re-anchor
+    // root patterns (`/build`) when the project is a repo subfolder. The
+    // watcher already found the project folder's repository; on a network
+    // share each `.git` probe up the tree is a round trip.
+    let repo = if root == p.root && p.watcher.root() == p.root {
+        p.watcher.repo_root().map(Path::to_path_buf)
+    } else {
+        root.ancestors().find(|d| d.join(".git").exists()).map(Path::to_path_buf)
+    };
+    let excludes =
+        match repo.as_deref().and_then(|r| root.strip_prefix(r).ok()).filter(|rel| !rel.as_os_str().is_empty()) {
+            Some(rel) => {
+                let rel = rel.to_string_lossy().replace('\\', "/");
+                globs.into_iter().map(|g| if g.starts_with('/') { format!("/{rel}{g}") } else { g }).collect()
+            }
+            None => globs,
+        };
+    (root, excludes)
+}
+
+/// Precompiled ignore/exclude filter sharing [`fs_read_dir`]'s exact rules so recursive
+/// directory walks evaluate `.gitignore`/`.ignore`, `files.exclude`, `files.ignoredNames`,
+/// and `projectStructure.excluded` identically without recompiling matchers per folder.
+pub(crate) struct DirFilter {
+    exclude_base: PathBuf,
+    excludes: ide_vfs::ExcludeMatcher,
+    gitignore: Arc<ide_vfs::GitignoreStack>,
+}
+
+impl DirFilter {
+    pub(crate) fn for_dir(p: &Project, dir: &Path) -> Self {
+        let (root, excludes) = dir_excludes_for(p, dir);
+        let (gitignore, exclude_base) = if root != p.root {
+            let rules = Arc::new(ide_vfs::GitignoreStack::cached(&root));
+            let base = rules.repo_root().unwrap_or(&root).to_path_buf();
+            (rules, base)
+        } else if dir.starts_with(p.watcher.root()) {
+            let rules = p.watcher.ignore_rules();
+            let base = rules.repo_root().unwrap_or(p.watcher.root()).to_path_buf();
+            (rules, base)
+        } else {
+            let rules = Arc::new(ide_vfs::GitignoreStack::cached(dir));
+            let base = rules.repo_root().unwrap_or(dir).to_path_buf();
+            (rules, base)
+        };
+        Self { exclude_base, excludes: ide_vfs::ExcludeMatcher::new(&excludes), gitignore }
+    }
+
+    /// True when [`fs_read_dir`] would mark `path` as `ignored` or `excluded`.
+    pub(crate) fn is_ignored_or_excluded(&self, path: &Path, is_dir: bool) -> bool {
+        let rel = path.strip_prefix(&self.exclude_base).unwrap_or(path);
+        self.excludes.is_excluded(rel) || self.gitignore.is_ignored(path, is_dir)
+    }
+}
+
 #[command(trust = always)]
 pub async fn fs_read_dir(host: &Host, window: &str, path: PathBuf) -> IdeResult<Vec<FileEntry>> {
     // Runs on the blocking pool: on a network share (`\\wsl.localhost`) every stat is slow.
     let project = host.project(window);
     host.blocking(move || {
         let Ok(p) = project else { return ide_vfs::read_dir(&path, &[]) };
-        // An attached project's folders follow its own exclusions.
-        let root = p.root_of(&path);
-        let globs = p.exclude_globs_in(&root);
-        // `read_dir` matches relative to the enclosing repository: re-anchor
-        // root patterns (`/build`) when the project is a repo subfolder. The
-        // watcher already found the project folder's repository; on a network
-        // share each `.git` probe up the tree is a round trip.
-        let repo = if root == p.root && p.watcher.root() == p.root {
-            p.watcher.repo_root().map(Path::to_path_buf)
-        } else {
-            root.ancestors().find(|d| d.join(".git").exists()).map(Path::to_path_buf)
-        };
-        let excludes =
-            match repo.as_deref().and_then(|r| root.strip_prefix(r).ok()).filter(|rel| !rel.as_os_str().is_empty()) {
-                Some(rel) => {
-                    let rel = rel.to_string_lossy().replace('\\', "/");
-                    globs.into_iter().map(|g| if g.starts_with('/') { format!("/{rel}{g}") } else { g }).collect()
-                }
-                None => globs,
-            };
+        let (root, excludes) = dir_excludes_for(&p, &path);
+        if root != p.root {
+            // An external member is outside the primary watcher but still has its own exclusion root.
+            return ide_vfs::read_dir_in(&path, &root, &excludes);
+        }
         p.watcher.read_dir(&path, &excludes)
     })
     .await
@@ -371,24 +418,49 @@ pub async fn fs_set_writable(host: &Host, window: &str, path: PathBuf, writable:
     .await
 }
 
-/// Moving to the trash can take a while (large trees): kept off the main thread.
+/// Moves an item to the Trash; `permanently` skips it. Without a Trash the item stays and the error
+/// carries `ErrorData::TrashUnavailable`. Moving to the trash can take a while (large trees): kept
+/// off the main thread.
 #[command(trust = always)]
-pub async fn fs_delete(host: &Host, window: &str, path: PathBuf) -> IdeResult<()> {
-    delete_with_history(host, window, path, false).await.map(|_| ())
+pub async fn fs_delete(host: &Host, window: &str, path: PathBuf, permanently: Option<bool>) -> IdeResult<()> {
+    delete_with_history(host, window, path, false, permanently == Some(true)).await.map(|_| ())
 }
 
-/// Moves an item to the Trash and returns the snapshot for Project View Undo.
+/// Moves an item to the Trash (`permanently`: deletes it) and returns the snapshot for Project
+/// View Undo.
 #[command(trust = always)]
-pub async fn fs_delete_with_undo(host: &Host, window: &str, path: PathBuf) -> IdeResult<DeletionUndo> {
-    delete_with_history(host, window, path, true).await
+pub async fn fs_delete_with_undo(
+    host: &Host,
+    window: &str,
+    path: PathBuf,
+    permanently: Option<bool>,
+) -> IdeResult<DeletionUndo> {
+    delete_with_history(host, window, path, true, permanently == Some(true)).await
 }
 
-async fn delete_with_history(host: &Host, window: &str, path: PathBuf, undoable: bool) -> IdeResult<DeletionUndo> {
+/// Whether this host, where the window's file commands run, has a Trash for [`fs_delete`].
+#[command(trust = always)]
+pub fn fs_has_trash() -> bool {
+    ide_vfs::has_trash()
+}
+
+async fn delete_with_history(
+    host: &Host,
+    window: &str,
+    path: PathBuf,
+    undoable: bool,
+    permanently: bool,
+) -> IdeResult<DeletionUndo> {
     let project = if undoable { Some(host.project(window)?) } else { host.project(window).ok() };
-    host.blocking(move || delete_recorded(project.as_deref(), &path, undoable)).await
+    host.blocking(move || delete_recorded(project.as_deref(), &path, undoable, permanently)).await
 }
 
-pub(crate) fn delete_recorded(project: Option<&Project>, path: &Path, undoable: bool) -> IdeResult<DeletionUndo> {
+pub(crate) fn delete_recorded(
+    project: Option<&Project>,
+    path: &Path,
+    undoable: bool,
+    permanently: bool,
+) -> IdeResult<DeletionUndo> {
     let paths = ide_workspace::file_ops::deletion_paths(path)?;
     let mut undo = DeletionUndo::default();
     if let Some(p) = project {
@@ -400,7 +472,11 @@ pub(crate) fn delete_recorded(project: Option<&Project>, path: &Path, undoable: 
             }
         }
     }
-    ide_workspace::file_ops::delete(path)?;
+    if permanently {
+        ide_workspace::file_ops::delete_permanently(path)?;
+    } else {
+        ide_workspace::file_ops::delete(path)?;
+    }
     // A checkout backend opens the paths for delete; Git's hook is a no-op.
     if let Some(p) = project {
         let _ = p.with_backend_of(path, |r| r.files_deleted(&paths));
@@ -467,17 +543,23 @@ pub async fn fs_copy(host: &Host, window: &str, from: PathBuf, to: PathBuf) -> I
     .await
 }
 
+/// Whether both paths reach the same file, however they are spelled; fails when either is missing.
+#[command(trust = always)]
+pub async fn fs_same_file(host: &Host, a: PathBuf, b: PathBuf) -> IdeResult<bool> {
+    host.blocking(move || ide_vfs::same_file(&a, &b)).await
+}
+
 #[command(trust = always)]
 pub async fn fs_rename(host: &Host, window: &str, from: PathBuf, to: PathBuf) -> IdeResult<()> {
     let project = host.project(window).ok();
     host.blocking(move || {
+        let companions = super::refactor::companions(&[ide_workspace::FileMove {
+            from: from.clone().into(),
+            to: to.clone().into(),
+        }]);
         ide_workspace::file_ops::rename(&from, &to)?;
-        // A checkout backend records the rename so history follows the file;
-        // Git's hook is a no-op.
-        if let Some(p) = project
-            && let Err(e) = p.with_backend_of(&to, |r| r.file_moved(&from, &to))
-        {
-            tracing::debug!("vcs file_moved {} → {}: {e}", from.display(), to.display());
+        if let Some(p) = project {
+            super::refactor::record_moves(&p, &[(from, to)], &companions, None);
         }
         Ok(())
     })
@@ -661,9 +743,11 @@ ide_command::domain!(
     fs_delete,
     fs_delete_with_undo,
     fs_entry_kind,
+    fs_has_trash,
     fs_read_dir,
     fs_read_text,
     fs_rename,
+    fs_same_file,
     fs_scratches_dir,
     fs_set_writable,
     fs_synchronize_directories,

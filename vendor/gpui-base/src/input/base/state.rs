@@ -154,8 +154,8 @@ pub enum InputEvent {
 pub struct InlayHint {
     pub offset: usize,
     pub label: SharedString,
-    /// The label is drawn in this colour and without a background: a swatch.
-    pub color: Option<Hsla>,
+    /// The text colour, drawn without the chip; none: the comment colour on a chip.
+    pub color: Option<gpui::Hsla>,
 }
 
 /// An immutable batch of text edits emitted for one input change.
@@ -1308,6 +1308,18 @@ impl<M: InputModeKind> InputBaseState<M> {
         let guard = rc.borrow();
         let Some(h) = guard.as_ref() else { return Vec::new() };
         h.styles(range, self.editor_style.highlight_styles.as_ref())
+    }
+
+    /// OpenIDEA: see [`InputHighlighter::syntax_nodes`](crate::input::InputHighlighter::syntax_nodes).
+    pub fn syntax_nodes(
+        &self,
+        ranges: &[std::ops::Range<usize>],
+        limit: usize,
+    ) -> Option<Vec<crate::input::SyntaxNode>> {
+        match self.mode.highlighter().and_then(|h| h.borrow().as_ref().map(|h| h.syntax_nodes(ranges, limit))) {
+            Some(nodes) => nodes,
+            None => Some(Vec::new()),
+        }
     }
 
     /// OpenIDEA: the open and the close tag name of the HTML / JSX element whose tag `at` touches.

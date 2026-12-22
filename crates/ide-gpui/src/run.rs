@@ -423,8 +423,7 @@ impl Run {
             }
             _ => {}
         });
-        let wrap =
-            backend.call(cx, |host, _| async move { Ok(ops::project::settings_get_global(&host).console.soft_wrap) });
+        let wrap = backend.call(cx, |host, _| async move { Ok(host.global_settings.effective().console.soft_wrap) });
         cx.spawn(async move |this, cx| {
             if let Ok(on) = wrap.await {
                 this.update(cx, |this, cx| {
@@ -1086,7 +1085,7 @@ impl Run {
         .detach();
     }
 
-    /// CLion loads a CMake project by itself: each configure whose build directory CMake never described runs once
+    /// CLion loads a CMake project by itself: each root configure whose build directory CMake never described runs once
     /// in the background (web: `reloadCMakeProjects`), and its targets show up when it is done. A failed configure
     /// is not repeated until its command changes.
     fn configure_cmake_projects(&mut self, cx: &mut Context<Self>) {
@@ -1094,7 +1093,7 @@ impl Run {
         let pending: Vec<RunConfig> = self
             .configs
             .iter()
-            .filter(|c| c.extras.params.get(cmake::NEEDS_CONFIGURE).is_some_and(|v| v == "true"))
+            .filter(|c| cmake::configures_itself(c))
             .filter(|c| !self.tabs.iter().any(|t| t.config.id == c.id && t.exit.is_none()))
             .filter(|c| self.configured.insert(cmake::configure_key(&root, c)))
             .cloned()
@@ -1948,9 +1947,8 @@ impl Run {
             return job.fail(self, format!("{} is still running", config.name), cx);
         }
         if !job.step && !parallel && self.runs_here(&config) {
-            let confirm = self
-                .backend
-                .call(cx, |host, _| async move { Ok(ops::project::settings_get_global(&host).run.confirm_rerun) });
+            let confirm =
+                self.backend.call(cx, |host, _| async move { Ok(host.global_settings.effective().run.confirm_rerun) });
             cx.spawn(async move |this, cx| {
                 let confirm = confirm.await.unwrap_or(true);
                 this.update(
@@ -2206,7 +2204,12 @@ impl Run {
     }
 
     /// The connection to the project's machine is back: its running processes write to their tabs again.
-    pub fn reconnected(&mut self, cx: &mut Context<Self>) {
+    /// None runs on a restarted server, where their ids may name others.
+    pub fn reconnected(&mut self, restarted: bool, cx: &mut Context<Self>) {
+        if restarted {
+            let open: Vec<_> = self.tabs.iter().filter(|t| t.exit.is_none()).filter_map(|t| t.id.get()).collect();
+            return open.into_iter().for_each(|run| self.exited(run, None, cx));
+        }
         for tab in self.tabs.iter().filter(|t| t.exit.is_none()) {
             let (Some(run), Some(output)) = (tab.id.get(), tab.output.lock().unwrap().clone()) else { continue };
             // Test results and reports were built from the output so far, which must not count twice.

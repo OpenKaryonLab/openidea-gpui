@@ -233,7 +233,7 @@ fn hono_and_elysia_run_without_prompting() {
 #[test]
 fn gleam_creates_either_target_with_gleam_alone() {
     let def = def("gleam").unwrap();
-    let mut values = with_defaults(&def, "web-demo", &Values::new());
+    let mut values = with_defaults(def, "web-demo", &Values::new());
     values.insert("target".into(), "javascript".into());
     values.insert("package".into(), "web_app".into());
     assert_eq!(argv(&def.steps[0], &values), ["gleam", "new", ".", "--name", "web_app", "--template", "javascript"]);
@@ -907,4 +907,12 @@ fn staged_templates_and_settings_do_not_write_through_links() {
     std::fs::hard_link(&existing, &generated).unwrap();
     assert!(write_files(&def, &values, &project).is_err());
     assert_eq!(std::fs::read_to_string(existing).unwrap(), "important");
+}
+
+/// New Project looks for an installed Go only for the generators that run `go`.
+#[test]
+fn only_go_generators_need_go() {
+    assert!(needs_program("go", &Values::new(), "go"));
+    assert!(!needs_program("node", &Values::new(), "go"));
+    assert!(!needs_program("no-such-generator", &Values::new(), "go"));
 }

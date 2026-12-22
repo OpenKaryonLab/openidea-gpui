@@ -9,7 +9,9 @@ use crate::exec::{path_with, search_path, which};
 use crate::npm::{has_ts_api, native_typescript, own_typescript};
 use crate::{angular, astro, godot, pinned, svelte, vue};
 use crate::{bin_dir, exe, venv_of};
-use ide_core::settings::{InspectionLevel, InspectionSettings, LanguageServerSettings, Settings, TsServerLog};
+use ide_core::settings::{
+    DependencyScope, InspectionLevel, InspectionSettings, LanguageServerSettings, ProjectLibrary, Settings, TsServerLog,
+};
 use ide_core::version_managers::Tool;
 use ide_core::{IdeError, IdeResult};
 use ide_language::{LanguageConfig, LanguageServerConfig};
@@ -761,7 +763,7 @@ fn gradle_import_env(root: &Path, build_dir: &Path, s: &Settings) -> std::collec
         .iter()
         .any(|f| build_dir.join(f).is_file());
     if gradle_build {
-        let command = gradle_command(root, build_dir, s);
+        let command = jdtls_gradle_command(root, build_dir, s);
         let command = command.to_string_lossy();
         let mut env = gradle_build_env(root, build_dir, &command, s, None);
         let gradle = gradle_distribution_version(build_dir, &command);
@@ -819,6 +821,20 @@ fn kotlin_gradle_jvm(
     if let Some(home) = gradle_import_env(root, build_dir, s).remove("JAVA_HOME") {
         cfg.env.entry("JAVA_HOME".into()).or_insert(home);
     }
+}
+
+/// The Gradle jdtls's import runs, to choose the JDK for: with the wrapper on, Buildship runs the
+/// distribution `gradle-wrapper.properties` names even when the `gradlew` scripts are missing, while
+/// the IDE's own runs then fall back to another Gradle ([`gradle_command`]). A JDK chosen for that
+/// one (Java 17+ for Gradle 9) fails an older wrapper Gradle's import, which then drops dependencies
+/// without an error.
+fn jdtls_gradle_command(root: &Path, build_dir: &Path, s: &Settings) -> PathBuf {
+    let local = s.languages.java.gradle.distribution == ide_core::settings::GradleDistribution::Local
+        && setting_path(root, &s.languages.java.gradle.home).is_some();
+    if !local && build_dir.join("gradle/wrapper/gradle-wrapper.properties").is_file() {
+        return build_dir.join(if cfg!(windows) { "gradlew.bat" } else { "gradlew" });
+    }
+    gradle_command(root, build_dir, s)
 }
 
 /// Gradle's Eclipse model, which jdtls imports the build through, leaves out project dependencies
@@ -973,13 +989,21 @@ pub fn prepare_maven_run(config: &mut RunConfig, root: &Path, s: &Settings) {
     config.detected = original;
 }
 
-/// The Maven local repository from settings: the configured one, else
-/// `<localRepository>` of the configured user `settings.xml`; `None` = Maven's default.
+/// The user `settings.xml` from settings, else the existing one `-s` in `.mvn/maven.config`
+/// names, as `mvn` reads it; `None` = Maven's default (`~/.m2/settings.xml`).
+fn maven_user_settings(root: &Path, m: &ide_core::settings::MavenSettings) -> Option<PathBuf> {
+    setting_path(root, &m.user_settings).or_else(|| ide_core::maven_config::MavenConfig::user_settings_in(root))
+}
+
+/// The Maven local repository from settings: the configured one, else `<localRepository>` of
+/// the user `settings.xml` ([`maven_user_settings`]), else `~/.m2/repository` (Maven reads no
+/// other user settings then); `None` = Maven's default.
 pub fn maven_local_repository(root: &Path, s: &Settings) -> Option<PathBuf> {
     let m = &s.languages.java.maven;
     setting_path(root, &m.local_repository).or_else(|| {
-        let home = crate::home_dir().unwrap_or_default();
-        settings_local_repository(&setting_path(root, &m.user_settings)?, &home)
+        let file = maven_user_settings(root, m)?;
+        let home = crate::home_dir()?;
+        Some(settings_local_repository(&file, &home).unwrap_or_else(|| home.join(".m2").join("repository")))
     })
 }
 
@@ -1030,15 +1054,15 @@ pub(crate) fn with_local_repository(settings_xml: &str, repo: &str) -> Option<St
     Some(format!("{}{element}{}", &settings_xml[..=end], &settings_xml[end + 1..]))
 }
 
-/// The user settings m2e (the JDTLS Maven import) reads, as a file and its text: the
-/// configured `settings.xml`, else `~/.m2/settings.xml`, with the configured local
+/// The user settings m2e (the JDTLS Maven import) reads, as a file and its text: the user
+/// `settings.xml` ([`maven_user_settings`]), else `~/.m2/settings.xml`, with the configured local
 /// repository as its `<localRepository>`. m2e reads mirrors, servers and the local
 /// repository from this file only, never from `-Dmaven.repo.local`, which is how the IDE's
 /// own `mvn` runs get the configured repository (#1739). The file is `None` when there is none.
 pub(crate) fn m2e_user_settings(root: &Path, s: &Settings, home: &Path) -> (Option<PathBuf>, String) {
     let m = &s.languages.java.maven;
-    let file = setting_path(root, &m.user_settings)
-        .or_else(|| Some(home.join(".m2").join("settings.xml")).filter(|f| f.is_file()));
+    let file =
+        maven_user_settings(root, m).or_else(|| Some(home.join(".m2").join("settings.xml")).filter(|f| f.is_file()));
     let text = file
         .as_ref()
         .and_then(|f| std::fs::read_to_string(f).ok())
@@ -1064,7 +1088,7 @@ fn write_m2e_settings(root: &Path, text: &str) -> Option<PathBuf> {
     Some(file)
 }
 
-/// The user settings file m2e should read (see [`m2e_user_settings`]): the configured
+/// The user settings file m2e should read (see [`m2e_user_settings`]): the user
 /// `settings.xml` as it is when no local repository is configured or it already names that
 /// one, else a derived copy under `<root>/.openidea/`. `None` = m2e's default applies.
 pub fn maven_user_settings_for_m2e(root: &Path, s: &Settings) -> Option<PathBuf> {
@@ -1073,8 +1097,8 @@ pub fn maven_user_settings_for_m2e(root: &Path, s: &Settings) -> Option<PathBuf>
 
 pub(crate) fn maven_user_settings_for_m2e_in(root: &Path, s: &Settings, home: &Path) -> Option<PathBuf> {
     let m = &s.languages.java.maven;
-    let configured = setting_path(root, &m.user_settings);
     setting_path(root, &m.local_repository)?;
+    let configured = maven_user_settings(root, m);
     let (file, text) = m2e_user_settings(root, s, home);
     if file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()).is_some_and(|original| original == text) {
         return file;
@@ -1249,7 +1273,8 @@ pub fn merge(base: &mut Value, layer: Value) {
 /// Excludes project-relative Maven POM paths and the project's excluded folders (everything
 /// below them, such as checkouts in `.worktrees`) from JDTLS import, preserving user exclusions.
 /// `build_files` (`file:` URIs), when given, are the only build files jdtls imports: the
-/// exclusions cannot leave out a module of a reactor jdtls imports.
+/// exclusions cannot leave out a module of a reactor jdtls imports, and its folder scan
+/// doesn't reach a POM linked below another Maven project's folder.
 pub fn configure_maven_import(
     cfg: &mut LanguageServerConfig,
     root: &Path,
@@ -1293,11 +1318,11 @@ pub fn configure_maven_import(
         exclusions.push(json!(format!("{folder}/**")));
         exclusions.push(json!(folder));
     }
+    if let Some(files) = build_files {
+        merge_init_options(cfg, json!({"projectConfigurations": files}));
+    }
     if !excluded_poms.is_empty() || !excluded_folders.is_empty() {
         merge_init_options(cfg, json!({"settings": {"java": {"import": {"exclusions": exclusions}}}}));
-        if let Some(files) = build_files {
-            merge_init_options(cfg, json!({"projectConfigurations": files}));
-        }
         if let Some(settings) = &mut cfg.settings {
             merge(
                 settings,
@@ -1564,6 +1589,61 @@ fn environment_of(python: &Path) -> Option<PathBuf> {
     })
 }
 
+/// Records the Project Structure libraries in a java-analyzer's configuration, which sends them
+/// with `java-analyzer/replaceLibraries`; jdtls takes them as `referencedLibraries`.
+pub fn configure_java_analyzer_libraries(cfg: &mut LanguageServerConfig, root: &Path, libraries: &[ProjectLibrary]) {
+    if cfg.name != "java-analyzer" {
+        return;
+    }
+    let mut seen = std::collections::HashSet::new();
+    let entries: Vec<Value> = libraries
+        .iter()
+        .flat_map(|library| {
+            // java-analyzer hides a `test` library from main code, which `provided` ones are for;
+            // runs drop them from the classpath themselves.
+            let test = library.scope == DependencyScope::Test;
+            library
+                .classes
+                .iter()
+                .flat_map(|entry| crate::libraries::library_class_paths(root, entry))
+                .map(move |path| (path, test))
+        })
+        .filter(|entry| seen.insert(entry.clone()))
+        .map(|(path, test)| json!({ "path": path, "test": test }))
+        .collect();
+    // Absent, not empty, without libraries: a server nobody configured is left alone.
+    if !entries.is_empty() {
+        let settings = cfg.settings.get_or_insert_with(|| json!({}));
+        settings["openidea"]["libraries"] = Value::Array(entries);
+        settings["openidea"]["modules"] = json!(build_module_dirs(root));
+    }
+}
+
+/// Folders below `root` with a Maven or Gradle build file. java-analyzer gives a library only to
+/// the module a request names (a parent's submodules don't inherit it), so each one is named.
+fn build_module_dirs(root: &Path) -> Vec<PathBuf> {
+    use ide_core::project_roots::{is_linked_worktree, is_skipped_dir};
+    // Bound wide monorepos as well as deep ones, as for tsconfig plugin discovery.
+    let mut walker = ignore::WalkBuilder::new(root);
+    walker.max_depth(Some(7)).follow_links(false).filter_entry(|entry| {
+        entry.depth() == 0
+            || !entry.file_type().is_some_and(|ty| ty.is_dir())
+            || (entry.file_name() != "src"
+                && !is_skipped_dir(&entry.file_name().to_string_lossy())
+                && !is_linked_worktree(entry.path()))
+    });
+    let mut dirs: Vec<_> = walker
+        .build()
+        .take(50_000)
+        .flatten()
+        .filter(|e| matches!(e.file_name().to_str(), Some("pom.xml" | "build.gradle" | "build.gradle.kts")))
+        .filter_map(|e| e.path().parent().map(Path::to_path_buf))
+        .collect();
+    dirs.sort();
+    dirs.dedup();
+    dirs
+}
+
 pub fn configure_server(cfg: &mut LanguageServerConfig, root: &Path, server_root: &Path, s: &Settings) {
     configure_server_with_trust(cfg, root, server_root, s, WorkspaceTrust::Trusted);
 }
@@ -1806,7 +1886,7 @@ pub fn configure_server_with_trust(
         // derived file carries the configured local repository so the import
         // downloads where the IDE's own `mvn` runs do (#1739).
         if let Some(file) =
-            maven_user_settings_for_m2e(root, s).or_else(|| setting_path(root, &s.languages.java.maven.user_settings))
+            maven_user_settings_for_m2e(root, s).or_else(|| maven_user_settings(root, &s.languages.java.maven))
         {
             let file = file.to_string_lossy();
             merge_init_options(
@@ -1848,6 +1928,12 @@ pub fn configure_server_with_trust(
         if let Some(repo) = maven_local_repository(root, s) {
             layer.insert("maven".into(), json!({ "localRepository": repo.to_string_lossy() }));
         }
+        // Read for the closed sources of modules whose build declares no encoding; UTF-8 is
+        // the server's own default.
+        let encoding = s.editor.encodings.project.trim().to_ascii_lowercase();
+        if !matches!(encoding.as_str(), "" | "utf-8" | "utf8") {
+            layer.insert("encoding".into(), json!(encoding));
+        }
         if !layer.is_empty() {
             merge_init_options(cfg, Value::Object(layer));
         }
@@ -1870,13 +1956,15 @@ pub fn configure_server_with_trust(
     let vue_command = s.tool_path(vue::SERVER).and_then(|p| setting_path(root, p));
     let vue_command = vue_command.as_deref().map_or(vue::SERVER.into(), Path::to_string_lossy);
     let vue_pkg = vue::server_package(&vue_command, &search_path());
+    // Walks the project, so only for the server whose Vue support it decides.
+    let is_vue = name == "vtsls" && vue_pkg.is_some() && vue::used(server_root, ts_root);
     // TypeScript 7 serves LSP itself: it replaces the tsserver-based server, whose plugin
     // host goes away with it. The Vue language server's `@vue/typescript-plugin` loads into
     // that host, so a Vue project that has the server keeps the vtsls route and its `.vue`
     // support; elsewhere the native server still wins. Svelte's `typescript-svelte-plugin`
     // doesn't: `.svelte` files work without it, so the TypeScript 7 the user chose stays.
     if matches!(name, "vtsls" | "typescript-language-server")
-        && !(name == "vtsls" && vue_pkg.is_some() && (vue::vue_project(server_root) || vue::vue_project(ts_root)))
+        && !is_vue
         && let Some(native) = native_tsdk_in(root, ts_root, server_root, s, trusted)
     {
         cfg.command = native.to_string_lossy().into_owned();
@@ -1890,9 +1978,7 @@ pub fn configure_server_with_trust(
         cfg.tsserver_project = false;
         return;
     }
-    if name == "vtsls"
-        && let Some(vue) = vue_pkg
-    {
+    if is_vue && let Some(vue) = vue_pkg {
         let plugin = vue::tsserver_plugin(&vue);
         merge_init_options(cfg, json!({ "vtsls": { "tsserver": { "globalPlugins": [plugin] } } }));
         cfg.tsserver_project_extras.extensions = vec![vue::EXTENSION.into()];
@@ -1916,12 +2002,12 @@ pub fn configure_server_with_trust(
         push_global_plugin(cfg, svelte::tsserver_plugin(&location));
         cfg.tsserver_project_extras.extensions.push(svelte::EXTENSION.into());
     }
-    if name == "vtsls" {
+    if name == "vtsls"
+        && server_root.ancestors().any(|d| d.join("tsconfig.json").is_file() || d.join("jsconfig.json").is_file())
+    {
         // A configured project resolves its own types; the typings installer only
         // serves inferred projects and keeps scanning npm in the background.
-        if server_root.ancestors().any(|d| d.join("tsconfig.json").is_file() || d.join("jsconfig.json").is_file()) {
-            merge_init_options(cfg, json!({ "typescript": { "disableAutomaticTypeAcquisition": true } }));
-        }
+        merge_init_options(cfg, json!({ "typescript": { "disableAutomaticTypeAcquisition": true } }));
     }
     let memory = s.languages.typescript.tsserver_max_memory;
     if name == "vtsls" && memory > 0 {
@@ -1976,6 +2062,9 @@ pub fn configure_server_with_trust(
     // Node-based servers (`#!/usr/bin/env node`) run on the selected Node.js.
     if let Some(dir) = node_dir(root, s) {
         path_dirs.push(dir);
+    }
+    if name == "phpantom" {
+        crate::php::configure_phpantom(cfg, s);
     }
     // PHP servers (phpactor, `php intelephense`-style wrappers) on the selected PHP.
     if let Some(dir) = php_dir(root, s) {
@@ -2518,6 +2607,15 @@ pub fn apply_to_run_configs(configs: &mut [RunConfig], root: &Path, s: &Settings
 const DERIVED_RUBY_LAUNCHER: &str = "derivedRubyLauncher";
 /// The `PATH` applying settings gave a Ruby configuration, for the same reason.
 const DERIVED_RUBY_PATH: &str = "derivedRubyPath";
+/// Replaces the leading package manager token in a detected npm config's display name
+/// (`"bun run dev"` or `"packages/web: bun run dev"`).
+fn rewrite_package_manager_name(name: &mut String, old: &str, new: &str) {
+    if let Some(rest) = name.strip_prefix(old).and_then(|s| s.strip_prefix(' ')) {
+        *name = format!("{new} {rest}");
+    } else if let Some((prefix, rest)) = name.rsplit_once(&format!(": {old} ")) {
+        *name = format!("{prefix}: {new} {rest}");
+    }
+}
 
 /// [`apply_to_run_configs`] with an inherited fallback project: a workspace member
 /// (`root`) with no Python of its own (no interpreter setting, virtualenv or pin)
@@ -2574,7 +2672,9 @@ pub fn apply_to_run_configs_in(configs: &mut [RunConfig], root: &Path, fallback:
             && c.kind == "npm"
             && c.detected
             && matches!(c.command.as_str(), "npm" | "pnpm" | "yarn" | "bun")
+            && c.command != pm
         {
+            rewrite_package_manager_name(&mut c.name, &c.command, pm);
             c.command = pm.to_owned();
         }
         if c.extras.target.is_none() {
@@ -2908,7 +3008,7 @@ fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
-/// Command typed into a new terminal to activate the project virtualenv
+/// Command run in a new terminal to activate the project virtualenv
 /// (Tools › Terminal › "Activate virtualenv"). `shell` must be the resolved PTY shell.
 pub fn terminal_activation(root: &Path, s: &Settings, shell: &str) -> Option<String> {
     if !s.languages.python.activate_virtualenv {
@@ -3087,6 +3187,25 @@ mod python_user_path_tests {
         assert_eq!(python_server_interpreter(&root, &sub, &s), Some(python));
         s.languages.python.interpreter = "target:docker".into();
         assert_eq!(python_server_interpreter(&root, &root, &s), None);
+    }
+}
+
+#[cfg(test)]
+mod java_library_tests {
+    use super::*;
+
+    #[test]
+    fn project_libraries_skip_build_output_and_nested_worktrees() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        for dir in ["app", "app/sub", "target/output", "out/generated", "copy", "copy/app"] {
+            let path = root.join(dir);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("pom.xml"), "").unwrap();
+        }
+        std::fs::write(root.join("copy/.git"), "gitdir: ../.git/worktrees/copy").unwrap();
+        std::fs::write(root.join("app/build.gradle.kts"), "").unwrap();
+        assert_eq!(build_module_dirs(root), [root.join("app"), root.join("app/sub")]);
     }
 }
 
@@ -3295,6 +3414,7 @@ mod maven_linkage_tests {
         let mut s = Settings::default();
         s.tools
             .insert(vue::SERVER.into(), ide_core::settings::ToolSettings { path: bin.to_string_lossy().into_owned() });
+        std::fs::write(root.join("package.json"), r#"{"dependencies":{"vue":"^3.5.0"}}"#).unwrap();
         std::fs::write(root.join("tsconfig.json"), "{}").unwrap();
         let mut cfg = custom_server("vtsls", &LanguageServerSettings::default());
         configure_server(&mut cfg, root, root, &s);
@@ -3541,7 +3661,20 @@ mod maven_linkage_tests {
         let mut s = Settings::default();
         s.tools
             .insert(vue::SERVER.into(), ide_core::settings::ToolSettings { path: bin.to_string_lossy().into_owned() });
-        // No tsconfig/jsconfig anywhere: inferred projects still want the typings installer.
+        // Non-Vue projects do not receive Vue plugins or the 8 GB hybrid heap cap even when
+        // vue-language-server is installed.
+        std::fs::write(root.join("package.json"), r#"{"dependencies":{"react":"^19.0.0"}}"#).unwrap();
+        let mut cfg = custom_server("vtsls", &LanguageServerSettings::default());
+        configure_server(&mut cfg, root, root, &s);
+        let options = serde_json::to_value(cfg.initialization_options).unwrap();
+        assert!(options.pointer("/vtsls/tsserver/globalPlugins").is_none());
+        assert!(options.pointer("/typescript/tsserver/useSyntaxServer").is_none());
+        assert!(options.pointer("/typescript/tsserver/maxTsServerMemory").is_none());
+        assert!(cfg.tsserver_project_extras.extensions.is_empty());
+
+        // Vue project without tsconfig/jsconfig: hybrid mode applies, and inferred projects
+        // still keep automatic type acquisition.
+        std::fs::write(root.join("package.json"), r#"{"dependencies":{"vue":"^3.5.0"}}"#).unwrap();
         let mut cfg = custom_server("vtsls", &LanguageServerSettings::default());
         configure_server(&mut cfg, root, root, &s);
         let options = serde_json::to_value(cfg.initialization_options).unwrap();
@@ -3890,6 +4023,29 @@ mod maven_linkage_tests {
     }
 
     #[test]
+    fn gradle_import_chooses_the_jdk_for_the_wrapper_gradle_even_without_the_gradlew_scripts() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::write(root.join("build.gradle"), "plugins { id 'java' }").unwrap();
+        std::fs::create_dir_all(root.join("gradle/wrapper")).unwrap();
+        std::fs::write(
+            root.join("gradle/wrapper/gradle-wrapper.properties"),
+            "distributionUrl=https\\://services.gradle.org/distributions/gradle-7.5.1-bin.zip\n",
+        )
+        .unwrap();
+        let mut settings = Settings::default();
+        let command = jdtls_gradle_command(root, root, &settings);
+        assert_eq!(gradle_distribution_version(root, &command.to_string_lossy()), Some((7, 5)));
+        // The IDE's own runs have no script to run: they fall back to another Gradle.
+        assert_ne!(gradle_command(root, root, &settings), command);
+
+        // A local distribution is what jdtls runs then.
+        settings.languages.java.gradle.distribution = ide_core::settings::GradleDistribution::Local;
+        settings.languages.java.gradle.home = "/opt/gradle-8.5".into();
+        assert_eq!(jdtls_gradle_command(root, root, &settings), gradle_command(root, root, &settings));
+    }
+
+    #[test]
     fn explicit_gradle_links_scope_jdt_import_and_unlink_all_disables_gradle() {
         let mut cfg = custom_server("jdtls", &LanguageServerSettings::default());
         cfg.args = vec!["-data".into(), "/cache/jdtls".into()];
@@ -3960,9 +4116,12 @@ mod maven_linkage_tests {
         configure_maven_import(&mut cfg, tmp.path(), &["r/y/pom.xml".into()], &[], Some(&files));
         let options = serde_json::to_value(cfg.initialization_options).unwrap();
         assert_eq!(options["projectConfigurations"], json!(files));
-        // Nothing unlinked: jdtls finds the build files itself.
+        // Nothing unlinked, but a linked POM the folder scan can't reach: still listed.
         let mut cfg = custom_server("jdtls", &LanguageServerSettings::default());
         configure_maven_import(&mut cfg, tmp.path(), &[], &[], Some(&files));
+        assert_eq!(serde_json::to_value(cfg.initialization_options).unwrap()["projectConfigurations"], json!(files));
+        let mut cfg = custom_server("jdtls", &LanguageServerSettings::default());
+        configure_maven_import(&mut cfg, tmp.path(), &[], &[], None);
         assert!(serde_json::to_value(cfg.initialization_options).unwrap().get("projectConfigurations").is_none());
     }
 

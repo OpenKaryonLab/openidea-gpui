@@ -20,18 +20,21 @@ mod java_runtime;
 mod kotlin_bridge;
 pub mod mcp;
 pub mod menu;
+mod metals;
 pub mod notebook;
 pub mod ops;
 mod phpstan;
 pub mod plugins;
 mod project;
 mod proxy;
+mod python_move;
 mod python_signature;
 pub mod relay;
 pub mod remote_link;
 mod requests;
 pub mod rpc;
 pub mod shell_env;
+pub(crate) mod singleflight;
 pub mod svn;
 mod swiftlint;
 pub mod trust;
@@ -48,7 +51,7 @@ use ide_run::ProcessManager;
 use ide_terminal::TerminalManager;
 use ide_workspace::SettingsStore;
 use parking_lot::{Mutex, RwLock};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -98,6 +101,8 @@ pub struct Host {
     /// The connection of a remote window's host: its commands run on the project's machine.
     remote_link: Option<Arc<remote_link::RemoteLink>>,
     pub(crate) local_desktop: bool,
+    /// See [`rpc::ServerInfo::instance`].
+    pub(crate) instance: String,
     local_database_tunnels: bool,
     /// Finders of non-Git working copies ([`Host::with_vcs_provider`]); Git is built in.
     pub(crate) vcs_providers: Vec<Arc<dyn ide_vcs::BackendProvider>>,
@@ -132,6 +137,7 @@ pub struct Host {
     pub languages: Arc<LanguageRegistry>,
     pub syntax: Arc<OnceLock<Arc<Syntax>>>,
     pub global_settings: SettingsStore,
+    warned_settings_files: Mutex<HashSet<ide_core::IpcPath>>,
     pub dependency_versions: Arc<ide_workspace::dependencies::VersionCache>,
     pub pypi_names: Arc<ide_workspace::dependencies::pypi::NameCache>,
     pub terminals: TerminalManager,
@@ -146,6 +152,7 @@ pub struct Host {
     pub(crate) rebase_editors: Arc<ops::vcs::RebaseEditors>,
     /// The IDE's Java build: resident javac processes shared by every window's launches.
     pub(crate) java_build: Arc<ide_build::jbuild::JavaBuildService>,
+    pub(crate) java_build_coordinator: Arc<ide_lsp::JavaBuildCoordinator>,
     pub(crate) metrics_sampler: Mutex<ops::host_metrics::HostMetricsSampler>,
     /// SSH connections of Settings › SSH Configurations.
     pub ssh: Arc<ide_ssh::SshManager>,
@@ -307,6 +314,7 @@ impl Host {
             remote_link: None,
             plugin_host: RwLock::default(),
             local_desktop: false,
+            instance: uuid::Uuid::new_v4().to_string(),
             local_database_tunnels: false,
             vcs_providers: Vec::new(),
             subversion: None,
@@ -334,6 +342,7 @@ impl Host {
             environment: environment::Environment::new(project_environment, local_data_dir.clone()),
             web: ide_web::WebServer::new(),
             global_settings,
+            warned_settings_files: Mutex::default(),
             dependency_versions: Arc::new(ide_workspace::dependencies::VersionCache::new(
                 data_dir.join("cache/dependency-versions"),
             )),
@@ -347,6 +356,7 @@ impl Host {
             heap_requests: Default::default(),
             rebase_editors: Default::default(),
             java_build: Default::default(),
+            java_build_coordinator: Arc::default(),
             metrics_sampler: Default::default(),
             languages,
             syntax,
@@ -369,8 +379,11 @@ impl Host {
         host.apply_added_jdks();
         host.apply_git_executable();
         // Before any project starts jdtls; the deleting itself can take a while.
-        let unused =
-            ide_sdk::jdtls_workspaces::take_unused(&host.local_data_dir, ide_sdk::jdtls_workspaces::UNUSED_FOR);
+        let unused = ide_sdk::jdtls_workspaces::take_unused(
+            &host.local_data_dir,
+            ide_sdk::jdtls_workspaces::UNUSED_FOR,
+            ide_sdk::jdtls_workspaces::MAX_KEPT,
+        );
         if !unused.is_empty() {
             std::thread::spawn(move || ide_sdk::jdtls_workspaces::remove(unused));
         }
@@ -554,7 +567,6 @@ impl Host {
         if let Some(watch) = &project.tsc_watch {
             watch.stop();
         }
-        project.documents.clear_workspace_edit_history();
         project.flutter.stop();
         project.devtools.stop();
         project.widget_preview.stop();
@@ -622,7 +634,14 @@ impl Host {
             // Dropping the project stops its file watcher and index worker, which first finish the
             // batch they are applying (many file events while a build writes its output), so it
             // isn't done on the closing caller's thread (the UI thread for a window close).
-            let retired = work.retired.map(|project| std::thread::spawn(move || drop(project)));
+            let retired = work.retired.map(|project| {
+                std::thread::spawn(move || {
+                    #[cfg(windows)]
+                    project.stop_language_server_watches();
+                    project.documents.clear_workspace_edit_history();
+                    drop(project);
+                })
+            });
             runtime.block_on(async move {
                 for bridge in work.bridges {
                     bridge.shutdown().await;
@@ -754,12 +773,46 @@ impl Host {
         }
     }
 
+    /// Called on desktop exit: stops every live debug session, including ones still
+    /// starting. A quit from the Dock, the app menu or an update restart exits without
+    /// closing the windows, and the sessions' debuggee processes would otherwise survive
+    /// the app and keep their ports bound after relaunch.
+    pub fn stop_debug_sessions_on_exit(&self) {
+        if self.debugger.sessions(None).is_empty() {
+            return;
+        }
+        let debugger = self.debugger.clone();
+        let handle = self.runtime.spawn(async move { Self::stop_sessions(&debugger).await });
+        // Session shutdown owns its interrupt/termination/reaping deadlines; do not let a
+        // stuck adapter keep the process from exiting.
+        let deadline = std::time::Instant::now() + EXIT_SHUTDOWN_WAIT;
+        while !handle.is_finished() {
+            if std::time::Instant::now() >= deadline {
+                tracing::warn!("debug sessions did not stop within {EXIT_SHUTDOWN_WAIT:?}; exiting anyway");
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    /// Stops every live session, of every owner. Tests call this directly; desktop exit
+    /// drives it from [`Self::stop_debug_sessions_on_exit`].
+    async fn stop_sessions(debugger: &Arc<ide_dap::DebugManager>) {
+        for s in debugger.sessions(None) {
+            if let Err(e) = debugger.stop(s.id).await {
+                tracing::debug!("debug session {:?} did not stop on exit: {e}", s.id);
+            }
+        }
+    }
+
     /// Called on desktop exit: kills the runs and terminal shells still alive. Closing a
     /// window stops what it started, but a quit from the Dock, the app menu or a logout
     /// exits without closing the windows, and the process trees would outlive the app.
     pub fn stop_processes_on_exit(&self) {
+        self.stop_debug_sessions_on_exit();
         self.processes.kill_all();
         self.terminals.kill_all();
+        self.java_build.servers.shutdown();
         for project in self.projects() {
             project.flutter.kill();
             project.devtools.kill();
@@ -801,6 +854,7 @@ impl Host {
         ops::heap::shutdown(self).await;
         self.environment.shutdown();
         self.terminals.kill_all();
+        self.java_build.servers.shutdown();
         let projects: Vec<_> = self.projects.write().drain().map(|(_, p)| p).collect();
         for project in &projects {
             project.closed.cancel();
@@ -1277,5 +1331,66 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "cargo build script pid {build_pid} outlived cancellation");
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_debug_sessions_on_exit_stops_sessions_of_every_window() {
+        use ide_dap::adapter::{AdapterIo, AdapterLauncher, AdapterSpec, LaunchFuture};
+
+        struct ExitLauncher;
+
+        impl AdapterLauncher for ExitLauncher {
+            fn launch(&self, _spec: AdapterSpec, _reuse: Option<u16>) -> LaunchFuture {
+                let (client, server) = tokio::io::duplex(1 << 16);
+                tokio::spawn(minimal_debug_adapter(server));
+                let (r, w) = tokio::io::split(client);
+                Box::pin(async move {
+                    Ok(AdapterIo {
+                        launch_after_configuration: false,
+                        reader: Box::new(r),
+                        writer: Box::new(w),
+                        child: None,
+                        port: None,
+                        stderr: Arc::default(),
+                        program_output: None,
+                    })
+                })
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(temp.path()).unwrap();
+        let root = base.join("proj");
+        std::fs::create_dir(&root).unwrap();
+
+        let mut host = Host::new(HostConfig { local_data_dir: base.join("local"), ..HostConfig::for_test(&base) });
+        host.debugger = ide_dap::DebugManager::with_launcher(host.languages.clone(), Arc::new(ExitLauncher));
+        let host = Arc::new(host);
+        host.open_project("main", &root).unwrap();
+        host.set_project_trust(&root, true, false).await.unwrap();
+
+        let cfg = ide_dap::LaunchConfig {
+            name: "app".into(),
+            adapter: "codelldb".into(),
+            request: "launch".into(),
+            program: Some("/bin/true".into()),
+            args: vec![],
+            cwd: Some(root.clone().into()),
+            env: Default::default(),
+            extra_json: None,
+        };
+        let id = ops::debug::debug_start(&host, "main", cfg).await.unwrap();
+        assert_eq!(
+            host.debugger.sessions(None).into_iter().map(|s| s.id).collect::<Vec<_>>(),
+            vec![id],
+            "a session must be live before exit"
+        );
+
+        // Called from a blocking thread, as the desktop event loop does on exit.
+        let done = tokio::task::spawn_blocking({
+            let host = host.clone();
+            move || host.stop_debug_sessions_on_exit()
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(15), done).await.unwrap().unwrap();
+        assert!(host.debugger.sessions(None).is_empty(), "exit must stop debug sessions of every window");
     }
 }

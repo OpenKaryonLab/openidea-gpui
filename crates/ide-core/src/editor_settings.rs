@@ -284,7 +284,7 @@ impl Default for EditorTabsSettings {
             show_close_button: true,
             close_button_position: "right".into(),
             sort_alphabetically: false,
-            preview_tab: true,
+            preview_tab: false,
             open_at_end: false,
             tab_limit: 30,
             closing_policy: "lru".into(),
@@ -386,6 +386,8 @@ pub struct CodeEditingSettings {
     pub quick_doc_delay: u32,
     /// Next / previous error goes to errors only (skips warnings).
     pub next_error_errors_only: bool,
+    /// Show the diagnostic producer and rule code beneath each message in editor hover tooltips.
+    pub show_diagnostic_source_on_hover: bool,
     pub sticky_lines_max: u32,
     pub sticky_lines_disabled_languages: Vec<String>,
 }
@@ -399,6 +401,7 @@ impl Default for CodeEditingSettings {
             quick_doc_on_hover: true,
             quick_doc_delay: 500,
             next_error_errors_only: true,
+            show_diagnostic_source_on_hover: true,
             sticky_lines_max: 5,
             sticky_lines_disabled_languages: Vec::new(),
         }
@@ -752,5 +755,29 @@ mod sticky_lines_tests {
             serde_json::from_value(serde_json::json!({"stickyLinesDisabledLanguages": json})).unwrap();
         assert_eq!(saved.sticky_lines_disabled_languages, ["markdown", "rust"]);
         assert_eq!(serde_json::to_value(saved).unwrap()["stickyLinesDisabledLanguages"], json);
+    }
+
+    #[test]
+    fn diagnostic_source_on_hover_defaults_to_true_and_round_trips() {
+        let legacy: CodeEditingSettings = serde_json::from_value(serde_json::json!({"quickDocOnHover": true})).unwrap();
+        assert!(legacy.show_diagnostic_source_on_hover);
+        let hidden: CodeEditingSettings =
+            serde_json::from_value(serde_json::json!({"showDiagnosticSourceOnHover": false})).unwrap();
+        assert!(!hidden.show_diagnostic_source_on_hover);
+        let serialized = serde_json::to_value(&hidden).unwrap();
+        assert_eq!(serialized["showDiagnosticSourceOnHover"], false);
+    }
+}
+
+#[cfg(test)]
+mod preview_tab_tests {
+    use super::*;
+
+    #[test]
+    fn the_preview_tab_is_off_by_default_and_a_saved_choice_stays() {
+        let read = |json: &str| serde_json::from_str::<EditorTabsSettings>(json).unwrap().preview_tab;
+        assert!(!read("{}"));
+        assert!(read(r#"{"previewTab":true}"#));
+        assert!(!read(r#"{"previewTab":false}"#));
     }
 }

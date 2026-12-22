@@ -3,8 +3,8 @@
 use super::super::char_widths::CharWidths;
 use super::super::monospace::MonospaceWidths;
 use super::super::{
-    GraphemeEnds, TextWrapper, WrapScratch, WrappingIndent, fast_wrap, measured_wrap,
-    measured_wrap_boundaries, monospace_wrap,
+    GraphemeEnds, TextWrapper, WrapScratch, WrappingIndent, fast_wrap, measured_wrap, measured_wrap_boundaries,
+    monospace_wrap,
 };
 use super::*;
 use crate::input::RopeExt as _;
@@ -32,10 +32,7 @@ fn measure(text: &str) -> Pixels {
 
 /// Compare complete logical-to-visual row geometry, including continuation indentation.
 fn rows(wrapper: &TextWrapper) -> Vec<(usize, u32, Vec<Range<usize>>)> {
-    wrapper
-        .iter_lines()
-        .map(|line| (line.len(), line.indent, line.wrapped_lines.to_vec()))
-        .collect()
+    wrapper.iter_lines().map(|line| (line.len(), line.indent, line.wrapped_lines.to_vec())).collect()
 }
 
 /// Run the same row-splice path with deterministic glyph widths and count actual rewraps.
@@ -43,16 +40,10 @@ fn resize(wrapper: &mut TextWrapper, text: &Rope, width: Pixels, reuse: bool) ->
     wrapper.wrap_width = Some(width);
     let indent = wrapper.wrapping_indent;
     let mut calls = 0;
-    wrapper.update_lines(
-        text,
-        &(0..text.len()),
-        text,
-        reuse,
-        &mut |line, width, _| {
-            calls += 1;
-            measured_wrap(line, width, indent, &mut WrapScratch::default(), measure)
-        },
-    );
+    wrapper.update_lines(text, &(0..text.len()), text, reuse, &mut |line, width, _| {
+        calls += 1;
+        measured_wrap(line, width, indent, &mut WrapScratch::default(), measure)
+    });
     calls
 }
 
@@ -65,20 +56,12 @@ fn oversized_words_keep_measurement_work_local() {
                 for width in [80., 256., 512.] {
                     let mut measured_bytes = 0;
                     let mut longest_probe = 0;
-                    let measured = measured_wrap(
-                        &text,
-                        px(width),
-                        indent,
-                        &mut WrapScratch::default(),
-                        |part| {
-                            measured_bytes += part.len();
-                            longest_probe = longest_probe.max(part.len());
-                            px(part.len() as f32)
-                        },
-                    );
-                    let original = measured_wrap_boundaries(&text, px(width), indent, |part| {
+                    let measured = measured_wrap(&text, px(width), indent, &mut WrapScratch::default(), |part| {
+                        measured_bytes += part.len();
+                        longest_probe = longest_probe.max(part.len());
                         px(part.len() as f32)
                     });
+                    let original = measured_wrap_boundaries(&text, px(width), indent, |part| px(part.len() as f32));
                     assert_eq!(measured.boundaries, original);
                     assert!(
                         longest_probe <= 4 * width as usize,
@@ -97,9 +80,7 @@ fn oversized_words_keep_measurement_work_local() {
 
 #[test]
 fn cached_resize_matches_cold_unicode_wrapping_at_fractional_thresholds() {
-    let text = Rope::from(
-        "    alphabet 中文😀 e\u{301} family 👨‍👩‍👧‍👦 finish\n\tfi ffi office\nمرحبا بالعالم\n\r\nend",
-    );
+    let text = Rope::from("    alphabet 中文😀 e\u{301} family 👨‍👩‍👧‍👦 finish\n\tfi ffi office\nمرحبا بالعالم\n\r\nend");
     for indent in [WrappingIndent::None, WrappingIndent::Same] {
         let mut cached = TextWrapper::new(font("test"), px(14.), Some(px(160.)));
         cached.wrapping_indent = indent;
@@ -107,11 +88,7 @@ fn cached_resize_matches_cold_unicode_wrapping_at_fractional_thresholds() {
         let mut reused = 0;
         // Narrow, widen, then jump across multiple break thresholds; test exact and adjacent floats.
         for value in (1..1440).chain((1..1440).rev()).chain([4096, 1, 1600, 23]) {
-            for width in [
-                value as f32 / 8.,
-                (value as f32 / 8.).next_up(),
-                (value as f32 / 8.).next_down(),
-            ] {
+            for width in [value as f32 / 8., (value as f32 / 8.).next_up(), (value as f32 / 8.).next_down()] {
                 let wrapped = resize(&mut cached, &text, px(width), true);
                 reused += text.lines_len().saturating_sub(wrapped);
                 let mut cold = TextWrapper::new(font("test"), px(14.), Some(px(width)));
@@ -119,11 +96,7 @@ fn cached_resize_matches_cold_unicode_wrapping_at_fractional_thresholds() {
                 cold._update(&text, &(0..text.len()), &text, &mut |line, width, _| {
                     measured_wrap_boundaries(line, width, indent, measure)
                 });
-                assert_eq!(
-                    rows(&cached),
-                    rows(&cold),
-                    "width={width}, indent={indent:?}"
-                );
+                assert_eq!(rows(&cached), rows(&cold), "width={width}, indent={indent:?}");
             }
         }
         assert!(reused > 1000, "nearby widths must reuse real row geometry");
@@ -132,9 +105,7 @@ fn cached_resize_matches_cold_unicode_wrapping_at_fractional_thresholds() {
 
 /// A short changed line invalidates only itself while distant rows retain their measured decisions.
 #[gpui::test]
-fn resize_reuses_measured_lines_and_invalidates_edits_fonts_indent_and_tokens(
-    cx: &mut TestAppContext,
-) {
+fn resize_reuses_measured_lines_and_invalidates_edits_fonts_indent_and_tokens(cx: &mut TestAppContext) {
     cx.update(|cx| {
         let text = Rope::from("short\n    a longer line containing 中文 and fi\nlast\n");
         let mut cached = TextWrapper::new(font("Arial"), px(14.), Some(px(1000.)));
@@ -154,12 +125,7 @@ fn resize_reuses_measured_lines_and_invalidates_edits_fonts_indent_and_tokens(
 
         let mut edited = text.clone();
         edited.replace(0..5, "edited 中文😀 new line\ninserted");
-        cached.update(
-            &edited,
-            &(0..5),
-            &Rope::from("edited 中文😀 new line\ninserted"),
-            cx,
-        );
+        cached.update(&edited, &(0..5), &Rope::from("edited 中文😀 new line\ninserted"), cx);
         cached.set_wrap_width(Some(px(82.5)), cx);
         assert_cold(&cached, cx);
         cached.set_font(font("Arial"), px(22.), cx);
@@ -182,18 +148,13 @@ fn resize_reuses_measured_lines_and_invalidates_edits_fonts_indent_and_tokens(
 fn a_width_change_rewraps_only_the_lines_it_breaks_differently(cx: &mut TestAppContext) {
     cx.update(|cx| {
         let long_line = "    a much longer line that wraps at narrower widths 中文 and office";
-        let source: String = (0..1000)
-            .map(|row| if row % 100 == 7 { long_line } else { "short" })
-            .collect::<Vec<_>>()
-            .join("\n");
+        let source: String =
+            (0..1000).map(|row| if row % 100 == 7 { long_line } else { "short" }).collect::<Vec<_>>().join("\n");
         let text = Rope::from(source);
         let mut cached = TextWrapper::new(font("Arial"), px(14.), Some(px(1000.)));
         cached.update(&text, &(0..0), &text, cx);
         for width in [300., 120., 119.5, 400., 90., 250.] {
-            assert!(
-                cached.stale_rows(px(width)).is_some(),
-                "width={width} must rewrap stale runs, not every line"
-            );
+            assert!(cached.stale_rows(px(width)).is_some(), "width={width} must rewrap stale runs, not every line");
             MEASURED_LINES.with(|count| count.set(0));
             cached.set_wrap_width(Some(px(width)), cx);
             let measured = MEASURED_LINES.with(|count| count.get());
@@ -219,11 +180,7 @@ fn assert_cold(cached: &TextWrapper, cx: &mut App) {
 #[test]
 fn native_cached_resize_matches_original_word_and_grapheme_breaks() {
     let platform = gpui_platform::current_platform(false);
-    let cx = TestAppContext::build_with_text_system(
-        gpui::TestDispatcher::new(0),
-        None,
-        platform.text_system(),
-    );
+    let cx = TestAppContext::build_with_text_system(gpui::TestDispatcher::new(0), None, platform.text_system());
     cx.update(|cx| {
         for family in ["Arial", "Consolas"] {
             for font_size in [px(14.), px(19.5)] {
@@ -306,11 +263,7 @@ fn native_width(
 #[test]
 fn native_tab_size_changes_invalidate_warm_wrap_caches() {
     let platform = gpui_platform::current_platform(false);
-    let cx = TestAppContext::build_with_text_system(
-        gpui::TestDispatcher::new(0),
-        None,
-        platform.text_system(),
-    );
+    let cx = TestAppContext::build_with_text_system(gpui::TestDispatcher::new(0), None, platform.text_system());
     cx.update(|cx| {
         let font = font("Consolas");
         let font_size = px(14.);
@@ -388,10 +341,7 @@ fn printable_ascii_grapheme_ends_match_segmentation() {
     let mut buffer = Vec::new();
     for _ in 0..500 {
         let line = printable_ascii_line(&mut rng);
-        let segmented: Vec<usize> = line
-            .grapheme_indices(true)
-            .map(|(ix, grapheme)| ix + grapheme.len())
-            .collect();
+        let segmented: Vec<usize> = line.grapheme_indices(true).map(|(ix, grapheme)| ix + grapheme.len()).collect();
         let segmented = GraphemeEnds::Segmented(&segmented);
         let bytes = GraphemeEnds::new(&line, &mut buffer);
         assert!(matches!(bytes, GraphemeEnds::Bytes(_)));
@@ -421,20 +371,11 @@ fn table_widths_wrap_like_the_original_algorithm() {
                 let table = monospace_wrap(&line, width, indent, &mut scratch, &widths, |_| {
                     unreachable!("rows stay within the table")
                 });
-                let shaped = measured_wrap(
-                    &line,
-                    width,
-                    indent,
-                    &mut WrapScratch::default(),
-                    monospace_measure,
-                );
+                let shaped = measured_wrap(&line, width, indent, &mut WrapScratch::default(), monospace_measure);
                 let original = measured_wrap_boundaries(&line, width, indent, monospace_measure);
                 assert_eq!(table.boundaries, original, "{line:?} at {width:?}");
                 assert_eq!(table.boundaries, shaped.boundaries);
-                assert_eq!(
-                    format!("{:?}", table.valid_widths),
-                    format!("{:?}", shaped.valid_widths)
-                );
+                assert_eq!(format!("{:?}", table.valid_widths), format!("{:?}", shaped.valid_widths));
             }
         }
     }
@@ -444,12 +385,7 @@ fn table_widths_wrap_like_the_original_algorithm() {
 fn table_resize_matches_cold_wrapping_at_fractional_thresholds() {
     let widths = MonospaceWidths::detect(monospace_starts, monospace_measure).unwrap();
     let mut rng = Rng(0xd1b5_4a32_d192_ed03);
-    let text = Rope::from(
-        (0..40)
-            .map(|_| printable_ascii_line(&mut rng))
-            .collect::<Vec<_>>()
-            .join("\n"),
-    );
+    let text = Rope::from((0..40).map(|_| printable_ascii_line(&mut rng)).collect::<Vec<_>>().join("\n"));
     let table = |text: &str| widths.width(text.len()).unwrap();
     for indent in [WrappingIndent::None, WrappingIndent::Same] {
         let mut cached = TextWrapper::new(font("test"), px(14.), Some(px(160.)));
@@ -457,34 +393,20 @@ fn table_resize_matches_cold_wrapping_at_fractional_thresholds() {
         let mut scratch = WrapScratch::default();
         let mut resize = |wrapper: &mut TextWrapper, width: Pixels, reuse: bool| {
             wrapper.wrap_width = Some(width);
-            wrapper.update_lines(
-                &text,
-                &(0..text.len()),
-                &text,
-                reuse,
-                &mut |line, width, _| {
-                    monospace_wrap(line, width, indent, &mut scratch, &widths, table)
-                },
-            );
+            wrapper.update_lines(&text, &(0..text.len()), &text, reuse, &mut |line, width, _| {
+                monospace_wrap(line, width, indent, &mut scratch, &widths, table)
+            });
         };
         resize(&mut cached, px(160.), false);
         for value in (1..2000).step_by(7).chain((1..2000).rev().step_by(11)) {
-            for width in [
-                value as f32 / 4.,
-                (value as f32 / 4.).next_up(),
-                (value as f32 / 4.).next_down(),
-            ] {
+            for width in [value as f32 / 4., (value as f32 / 4.).next_up(), (value as f32 / 4.).next_down()] {
                 resize(&mut cached, px(width), true);
                 let mut cold = TextWrapper::new(font("test"), px(14.), Some(px(width)));
                 cold.wrapping_indent = indent;
                 cold._update(&text, &(0..text.len()), &text, &mut |line, width, _| {
                     measured_wrap_boundaries(line, width, indent, monospace_measure)
                 });
-                assert_eq!(
-                    rows(&cached),
-                    rows(&cold),
-                    "width={width}, indent={indent:?}"
-                );
+                assert_eq!(rows(&cached), rows(&cold), "width={width}, indent={indent:?}");
             }
         }
     }
@@ -571,17 +493,9 @@ fn exact_fast_wrap(
     let mut glyph_starts = |text: &str| {
         shaping_calls.set(shaping_calls.get() + 1);
         let ends = text.char_indices().map(|(i, c)| i + c.len_utf8());
-        std::iter::once(px(0.))
-            .chain(ends.map(|end| exact_measure(&text[..end])))
-            .collect()
+        std::iter::once(px(0.)).chain(ends.map(|end| exact_measure(&text[..end]))).collect()
     };
-    let widths = chars.line_widths(
-        line,
-        monospace,
-        px(EXACT_TAB_STOP),
-        &mut shaped,
-        &mut glyph_starts,
-    )?;
+    let widths = chars.line_widths(line, monospace, px(EXACT_TAB_STOP), &mut shaped, &mut glyph_starts)?;
     Some(fast_wrap(line, width, indent, scratch, &widths))
 }
 
@@ -597,16 +511,8 @@ fn fast_wrap_matches_the_original_algorithm_for_tabs_and_wide_text() {
         for _ in 0..4 {
             let width = px(rng.below(32_000) as f32 / 8. + 1.);
             for indent in [WrappingIndent::None, WrappingIndent::Same] {
-                let fast = exact_fast_wrap(
-                    &mut chars,
-                    &monospace,
-                    &line,
-                    width,
-                    indent,
-                    &mut scratch,
-                    &calls,
-                )
-                .expect("an eligible line takes the summed-width path");
+                let fast = exact_fast_wrap(&mut chars, &monospace, &line, width, indent, &mut scratch, &calls)
+                    .expect("an eligible line takes the summed-width path");
                 let original = measured_wrap_boundaries(&line, width, indent, exact_measure);
                 assert_eq!(fast.boundaries, original, "{line:?} at {width:?}");
             }
@@ -626,23 +532,8 @@ fn fast_wrap_keeps_the_measured_width_range_of_the_shaped_path() {
         for _ in 0..4 {
             let width = px(rng.below(32_000) as f32 / 8. + 1.);
             for indent in [WrappingIndent::None, WrappingIndent::Same] {
-                let fast = exact_fast_wrap(
-                    &mut chars,
-                    &monospace,
-                    &line,
-                    width,
-                    indent,
-                    &mut scratch,
-                    &calls,
-                )
-                .unwrap();
-                let shaped = measured_wrap(
-                    &line,
-                    width,
-                    indent,
-                    &mut WrapScratch::default(),
-                    exact_measure,
-                );
+                let fast = exact_fast_wrap(&mut chars, &monospace, &line, width, indent, &mut scratch, &calls).unwrap();
+                let shaped = measured_wrap(&line, width, indent, &mut WrapScratch::default(), exact_measure);
                 assert_eq!(fast.boundaries, shaped.boundaries);
                 assert_eq!(
                     format!("{:?}", fast.valid_widths),
@@ -658,12 +549,7 @@ fn fast_wrap_keeps_the_measured_width_range_of_the_shaped_path() {
 fn fast_resize_matches_cold_wrapping_at_fractional_thresholds() {
     let monospace = exact_monospace();
     let mut rng = Rng(0xa076_1d64_78bd_642f);
-    let text = Rope::from(
-        (0..40)
-            .map(|_| eligible_line(&mut rng))
-            .collect::<Vec<_>>()
-            .join("\n"),
-    );
+    let text = Rope::from((0..40).map(|_| eligible_line(&mut rng)).collect::<Vec<_>>().join("\n"));
     for indent in [WrappingIndent::None, WrappingIndent::Same] {
         let mut cached = TextWrapper::new(font("test"), px(14.), Some(px(160.)));
         cached.wrapping_indent = indent;
@@ -672,45 +558,21 @@ fn fast_resize_matches_cold_wrapping_at_fractional_thresholds() {
         let calls = std::cell::Cell::new(0);
         let mut resize = |wrapper: &mut TextWrapper, width: Pixels, reuse: bool| {
             wrapper.wrap_width = Some(width);
-            wrapper.update_lines(
-                &text,
-                &(0..text.len()),
-                &text,
-                reuse,
-                &mut |line, width, _| {
-                    exact_fast_wrap(
-                        &mut chars,
-                        &monospace,
-                        line,
-                        width,
-                        indent,
-                        &mut scratch,
-                        &calls,
-                    )
-                    .unwrap_or_else(|| {
-                        measured_wrap(line, width, indent, &mut scratch, exact_measure)
-                    })
-                },
-            );
+            wrapper.update_lines(&text, &(0..text.len()), &text, reuse, &mut |line, width, _| {
+                exact_fast_wrap(&mut chars, &monospace, line, width, indent, &mut scratch, &calls)
+                    .unwrap_or_else(|| measured_wrap(line, width, indent, &mut scratch, exact_measure))
+            });
         };
         resize(&mut cached, px(160.), false);
         for value in (1..4000).step_by(7).chain((1..4000).rev().step_by(11)) {
-            for width in [
-                value as f32 / 4.,
-                (value as f32 / 4.).next_up(),
-                (value as f32 / 4.).next_down(),
-            ] {
+            for width in [value as f32 / 4., (value as f32 / 4.).next_up(), (value as f32 / 4.).next_down()] {
                 resize(&mut cached, px(width), true);
                 let mut cold = TextWrapper::new(font("test"), px(14.), Some(px(width)));
                 cold.wrapping_indent = indent;
                 cold._update(&text, &(0..text.len()), &text, &mut |line, width, _| {
                     measured_wrap_boundaries(line, width, indent, exact_measure)
                 });
-                assert_eq!(
-                    rows(&cached),
-                    rows(&cold),
-                    "width={width}, indent={indent:?}"
-                );
+                assert_eq!(rows(&cached), rows(&cold), "width={width}, indent={indent:?}");
             }
         }
     }
@@ -721,12 +583,7 @@ fn fast_resize_matches_cold_wrapping_at_fractional_thresholds() {
 fn a_second_pass_at_another_width_makes_no_shaping_call() {
     let monospace = exact_monospace();
     let mut rng = Rng(0x0dd_ba11_cafe_f00d);
-    let text = Rope::from(
-        (0..200)
-            .map(|_| eligible_line(&mut rng))
-            .collect::<Vec<_>>()
-            .join("\n"),
-    );
+    let text = Rope::from((0..200).map(|_| eligible_line(&mut rng)).collect::<Vec<_>>().join("\n"));
     let indent = WrappingIndent::Same;
     let mut wrapper = TextWrapper::new(font("test"), px(14.), Some(px(160.)));
     wrapper.wrapping_indent = indent;
@@ -735,24 +592,10 @@ fn a_second_pass_at_another_width_makes_no_shaping_call() {
     let calls = std::cell::Cell::new(0);
     let mut pass = |wrapper: &mut TextWrapper, width: f32| {
         wrapper.wrap_width = Some(px(width));
-        wrapper.update_lines(
-            &text,
-            &(0..text.len()),
-            &text,
-            false,
-            &mut |line, width, _| {
-                exact_fast_wrap(
-                    &mut chars,
-                    &monospace,
-                    line,
-                    width,
-                    indent,
-                    &mut scratch,
-                    &calls,
-                )
+        wrapper.update_lines(&text, &(0..text.len()), &text, false, &mut |line, width, _| {
+            exact_fast_wrap(&mut chars, &monospace, line, width, indent, &mut scratch, &calls)
                 .expect("an eligible line takes the summed-width path")
-            },
-        );
+        });
     };
     pass(&mut wrapper, 160.);
     assert!(calls.get() > 0, "the first pass checks each line");
@@ -819,8 +662,7 @@ fn summed_and_shaped_paths_agree_on_tabs_after_text_that_ends_on_a_stop(cx: &mut
         for font_size in [12., 13., 14., 15., 16.] {
             for tab_size in [2, 3, 4, 8] {
                 let mut build = |fast: bool| {
-                    let mut wrapper =
-                        TextWrapper::new(font("Menlo"), px(font_size), Some(px(400.)));
+                    let mut wrapper = TextWrapper::new(font("Menlo"), px(font_size), Some(px(400.)));
                     wrapper.tab_size = tab_size;
                     wrapper.set_fast_non_ascii(fast);
                     wrapper.update(&text, &(0..0), &text, cx);
@@ -833,11 +675,7 @@ fn summed_and_shaped_paths_agree_on_tabs_after_text_that_ends_on_a_stop(cx: &mut
                 for width in (200..700).step_by(7).map(|width| width as f32 + 0.37) {
                     fast.set_wrap_width(Some(px(width)), cx);
                     shaped.set_wrap_width(Some(px(width)), cx);
-                    assert_eq!(
-                        rows(&fast),
-                        rows(&shaped),
-                        "font size {font_size}, tab size {tab_size}, width {width}"
-                    );
+                    assert_eq!(rows(&fast), rows(&shaped), "font size {font_size}, tab size {tab_size}, width {width}");
                 }
             }
         }

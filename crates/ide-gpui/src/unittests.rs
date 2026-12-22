@@ -186,9 +186,8 @@ impl Tests {
         }
     }
 
-    /// The tests below `paths` by project, as (class, method); `None` for a whole project.
-    fn selection(&self, paths: &[NodePath]) -> Vec<(&Project, Option<Vec<(String, String)>>)> {
-        type Selected = Option<Vec<(String, String)>>;
+    /// The tests below `paths` by project, in the order they are listed.
+    fn selection(&self, paths: &[NodePath]) -> Vec<(&Project, Selected)> {
         let mut out: Vec<(&Project, Selected)> = Vec::new();
         for path in paths {
             let Some(project) = path.first().and_then(|n| self.projects.iter().find(|p| p.name == *n)) else {
@@ -386,6 +385,9 @@ pub struct UnitTestsPanel {
     stacked: bool,
     _events: [Subscription; 2],
 }
+
+/// The tests picked of a project, as (class, method); `None` for all of them.
+type Selected = Option<Vec<(String, String)>>;
 
 impl UnitTestsPanel {
     pub fn new(backend: Backend, run: Entity<Run>, cx: &mut Context<Self>) -> Self {

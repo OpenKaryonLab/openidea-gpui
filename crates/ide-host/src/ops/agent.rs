@@ -3113,6 +3113,19 @@ mod tests {
     }
 
     #[test]
+    fn codex_signs_in_with_a_device_code_only_on_a_remote_host() {
+        let args = |is_remote, id, args: &[&str]| {
+            let mut args = args.iter().map(|a| (*a).to_owned()).collect();
+            use_device_auth(is_remote, id, &mut args);
+            args
+        };
+        assert_eq!(args(true, "codex", &["login"]), ["login", "--device-auth"]);
+        assert_eq!(args(true, "codex-acp", &["login"]), ["login", "--device-auth"]);
+        assert_eq!(args(false, "codex", &["login"]), ["login"]);
+        assert_eq!(args(true, "copilot", &["login"]), ["login"]);
+    }
+
+    #[test]
     fn prepare_login_launch_env_marks_remote_sessions_for_device_code_auth() {
         let mut desktop_agent_env = std::collections::BTreeMap::new();
         prepare_login_launch_env(false, false, &mut desktop_agent_env, |_| false);

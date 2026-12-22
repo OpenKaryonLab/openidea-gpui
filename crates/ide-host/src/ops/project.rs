@@ -2,7 +2,7 @@ use crate::{Host, Project};
 use ide_command::command;
 use ide_core::settings::Settings;
 use ide_core::{IdeEvent, IdeResult, RequestId, TaskId};
-use ide_workspace::settings::SettingsScope;
+use ide_workspace::settings::{SettingsScope, SettingsWarning};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::path::{Path, PathBuf};
@@ -106,6 +106,18 @@ pub async fn remote_idle_timeout_minutes(host: &Arc<Host>) -> IdeResult<u16> {
     let h = host.clone();
     host.blocking(move || Ok(h.global_settings.layer(SettingsScope::Global).remote_development.idle_timeout_minutes))
         .await
+}
+
+/// Claim the warnings for this window, once per settings file across all windows of this host.
+#[command(trust = always)]
+pub fn settings_take_warnings(host: &Host, window: &str) -> IdeResult<Vec<SettingsWarning>> {
+    let mut warnings = match host.project(window) {
+        Ok(p) => p.settings.warnings(),
+        Err(_) => host.global_settings.warnings(),
+    };
+    let mut seen = host.warned_settings_files.lock();
+    warnings.retain(|warning| seen.insert(warning.file.clone()));
+    Ok(warnings)
 }
 
 /// The removed built-in theme id a settings file of this window still names, if any:
@@ -245,6 +257,7 @@ pub fn project_workspace_member_set(
                 p.settings.reload();
                 p.sink.emit(IdeEvent::SettingsChanged { key: key.clone() });
             }
+            p.invalidate_scans();
             p.refresh_index_scope();
             p.sink.emit(IdeEvent::ProjectRootsChanged { root: p.root.clone().into() });
         }
@@ -301,8 +314,60 @@ pub fn save_workspace(host: &Host, window: &str, name: &str, paths: Vec<std::pat
         let workspace = ide_workspace::workspace::Workspace::save(&project.root, name, paths, false)?;
         keep_attachment_private(&project.root, &workspace)?;
     }
+    project.invalidate_scans();
     refresh_workspace(&project);
     Ok(info(&project))
+}
+
+fn create_workspace(
+    host: &Host,
+    path: &Path,
+    name: &str,
+    projects: Vec<PathBuf>,
+    replace: bool,
+) -> IdeResult<WorkspaceCreated> {
+    // `save` reports a relative location; looking it up here would use the working directory.
+    let root = if path.is_absolute() && path.exists() { Some(dunce::canonicalize(path)?) } else { None };
+    // A window opening the folder meanwhile is seen below, or opens what is written here.
+    let opening = root.as_ref().map(|root| host.opening(&format!("root:{}", root.display())));
+    let _opening = opening.as_ref().map(|lock| lock.lock());
+    let existing = root.as_deref().map(existing_workspace).transpose()?.flatten();
+    if let (Some(root), Some(workspace)) = (&root, &existing) {
+        let open = !host.windows_for_root(root).is_empty();
+        if open || !replace {
+            return Ok(WorkspaceCreated::Exists { root: root.clone().into(), workspace: workspace.clone(), open });
+        }
+    }
+    // Trusting the workspace's folder lets its projects run code, so each one it gains needs trust.
+    for project in projects.iter().filter(|p| !existing.as_ref().is_some_and(|w| w.projects.contains(p))) {
+        require_attachment_trust(host, project)?;
+    }
+    ide_workspace::workspace::Workspace::save(path, name, projects, existing.is_none())?;
+    let root = dunce::canonicalize(path)?;
+    // An agent or a phone can have it loaded without a window, or an agent's call be loading it.
+    host.mcp_background.wait_for_open();
+    for project in host.projects().iter().filter(|p| p.root == root) {
+        project.invalidate_scans();
+        refresh_workspace(project);
+    }
+    Ok(WorkspaceCreated::Created(root.into()))
+}
+
+/// The workspace stored in folder `root`. A project with attached projects, or a workspace file
+/// that cannot be read, is an error: neither may be replaced.
+fn existing_workspace(root: &Path) -> IdeResult<Option<ide_workspace::workspace::Workspace>> {
+    let file = root.join(ide_workspace::workspace::FILE);
+    let workspace = ide_workspace::workspace::Workspace::load(root).map_err(|mut e| {
+        e.message =
+            format!("Cannot read the workspace file {}. Choose another location. {}", file.display(), e.message);
+        e
+    })?;
+    if workspace.as_ref().is_some_and(|w| !w.is_container(root)) {
+        return Err(ide_core::IdeError::invalid(
+            "This folder is a project with attached projects. Choose another location for the workspace.",
+        ));
+    }
+    Ok(workspace)
 }
 
 fn require_attachment_trust(host: &Host, path: &Path) -> IdeResult<()> {
@@ -492,6 +557,9 @@ fn styles_servers(key: &str) -> bool {
         || key.starts_with("editor.codeStyle.")
         || key == "editor.inlay"
         || key.starts_with("editor.inlay.")
+        // The project encoding is java-analyzer's `encoding`.
+        || key == "editor.encodings"
+        || key == "editor.encodings.project"
         || key == "inspections"
         || key.starts_with("inspections.")
         || key == "files"
@@ -538,6 +606,9 @@ fn apply_written(
         }
     }
     let affected = || if project_scope { current.iter().cloned().collect() } else { host.projects() };
+    for project in affected() {
+        project.invalidate_scans();
+    }
     if key == "editor" || key == "editor.encodings" || key == "editor.encodings.nativeToAscii" {
         let affected = affected();
         host.runtime.spawn_blocking(move || {
@@ -626,6 +697,8 @@ fn apply_written(
     // A new interpreter / toolchain / server executable restarts the language servers it affects.
     // So do inspections that are compiler options (`ide-sdk` `configure_java_compiler`).
     let (code_style, toolchain) = (styles_servers(key), sets_toolchain(key));
+    // Changing the UI language restarts running language servers so they re-initialize with the new locale.
+    let appearance_locale = key == "appearance" || key == "appearance.locale";
     // A run target chosen as the Python interpreter (or changed) needs a snapshot of its libraries.
     if ["languages", "languages.python", "languages.python.interpreter", "runTargets"].contains(&key) {
         for project in affected() {
@@ -633,9 +706,11 @@ fn apply_written(
         }
     }
     // Code style only reaches servers as settings (e.g. jdtls' formatter profile); builds don't depend on it.
-    if code_style || toolchain {
+    if code_style || toolchain || appearance_locale {
         for project in affected() {
-            if toolchain && let Some(bridge) = &project.kotlin_bridge {
+            if (toolchain || appearance_locale)
+                && let Some(bridge) = &project.kotlin_bridge
+            {
                 bridge.schedule();
             }
             let lsp = project.lsp.clone();
@@ -661,6 +736,10 @@ fn apply_written(
         host.runtime.spawn_blocking(move || {
             for project in affected {
                 project.refresh_index_scope();
+                // An added content root or linked module may be a repository of its own.
+                if roots_changed {
+                    project.refresh_repositories();
+                }
             }
         });
     }
@@ -710,6 +789,73 @@ pub async fn gh_set_project_account(
     .await
 }
 
+/// The projects in `folders` (Build tool files, solutions, Cargo / Go / Node manifests…), for the
+/// workspace dialog's Add Projects. On the host the window's commands run on, so a remote window
+/// lists the remote machine's folders. Cancel with `cancel_request(request)`.
+#[command(trust = always)]
+pub async fn workspace_discover_projects(
+    host: &Host,
+    request: RequestId,
+    folders: Vec<PathBuf>,
+) -> IdeResult<ide_workspace::project_discovery::ProjectDiscovery> {
+    let cancel = host.begin_request(request);
+    let result = host.blocking(move || ide_workspace::project_discovery::discover(folders, &cancel)).await;
+    host.end_request(request);
+    result
+}
+
+/// How New Workspace… ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(untagged)]
+pub enum WorkspaceCreated {
+    /// `workspace` is already stored there and was left as it is. `open`: a window has it, so it
+    /// cannot be replaced.
+    Exists { root: ide_core::IpcPath, workspace: ide_workspace::workspace::Workspace, open: bool },
+    /// Keep the path result understood by older remote clients and returned by older hosts.
+    Created(ide_core::IpcPath),
+}
+
+/// New Workspace…: writes a workspace of `projects` named `name` at `path`. One that is already
+/// there is reported; with `replace` it gets the new name and projects unless a window has it.
+#[command(trust = always)]
+pub async fn workspace_create(
+    host: &Arc<Host>,
+    path: PathBuf,
+    name: String,
+    projects: Vec<PathBuf>,
+    replace: Option<bool>,
+) -> IdeResult<WorkspaceCreated> {
+    let h = host.clone();
+    host.blocking(move || {
+        let result = create_workspace(&h, &path, &name, projects, replace.unwrap_or(false))?;
+        // Clients that omit the argument expect an error for an existing workspace.
+        if replace.is_none() && matches!(result, WorkspaceCreated::Exists { .. }) {
+            return Err(ide_core::IdeError::invalid("This folder already contains a workspace"));
+        }
+        Ok(result)
+    })
+    .await
+}
+
+/// Manage Workspace: renames the window's workspace and sets its projects.
+#[command(trust = always, desktop_body = async)]
+pub async fn workspace_update(
+    host: &Arc<Host>,
+    window: &str,
+    name: String,
+    projects: Vec<PathBuf>,
+) -> IdeResult<ProjectInfo> {
+    let (h, window) = (host.clone(), window.to_owned());
+    host.blocking(move || save_workspace(&h, &window, &name, projects)).await
+}
+
+/// Attaches the trusted folder `path` to the window's project as a workspace member.
+#[command(trust = always, desktop_body = async)]
+pub async fn workspace_attach(host: &Arc<Host>, window: &str, path: PathBuf) -> IdeResult<ide_core::IpcPath> {
+    let (h, window) = (host.clone(), window.to_owned());
+    host.blocking(move || attach_workspace(&h, &window, &path)).await
+}
+
 ide_command::domain!(
     project:
     cancel_request,
@@ -732,6 +878,11 @@ ide_command::domain!(
     settings_project_blocked_commands,
     settings_removed_theme,
     settings_set,
+    workspace_attach,
+    workspace_create,
+    workspace_discover_projects,
+    workspace_update,
+    settings_take_warnings,
 );
 
 #[cfg(test)]
@@ -796,5 +947,27 @@ mod tests {
         close_project(&host, "third");
         close_project(&host, "second");
         close_project(&host, "main");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn settings_warnings_are_claimed_once_across_windows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = crate::HostConfig::for_test(tmp.path());
+        std::fs::create_dir_all(&config.config_dir).unwrap();
+        std::fs::write(config.config_dir.join("settings.toml"), "terminal.maxFps = 30").unwrap();
+        let host = Arc::new(Host::new(config));
+        assert_eq!(settings_take_warnings(&host, "main").unwrap().len(), 1);
+        assert!(settings_take_warnings(&host, "other").unwrap().is_empty());
+        for name in ["one", "two"] {
+            let root = tmp.path().join(name);
+            std::fs::create_dir_all(root.join(".openidea")).unwrap();
+            std::fs::write(root.join(".openidea/settings.toml"), "editor.tabSize = false").unwrap();
+            open_project(&host, "main", root).await.unwrap();
+            let warnings = settings_take_warnings(&host, "main").unwrap();
+            assert_eq!(warnings.len(), 1);
+            assert_eq!(warnings[0].scope, SettingsScope::Project);
+            assert!(settings_take_warnings(&host, "main").unwrap().is_empty());
+            close_project(&host, "main");
+        }
     }
 }

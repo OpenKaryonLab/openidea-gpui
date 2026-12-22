@@ -23,18 +23,12 @@ pub(super) struct WidthRange {
 impl WidthRange {
     /// An empty line imposes no width constraint until a glyph measurement narrows it.
     pub(super) fn all() -> Self {
-        Self {
-            minimum: Pixels::MIN,
-            maximum: Pixels::MAX,
-        }
+        Self { minimum: Pixels::MIN, maximum: Pixels::MAX }
     }
 
     /// Unknown measurement semantics (notably inline elements) must always take the original path.
     pub(super) fn empty() -> Self {
-        Self {
-            minimum: px(0.),
-            maximum: px(0.),
-        }
+        Self { minimum: px(0.), maximum: px(0.) }
     }
 
     /// Report the original fit predicate and retain a safe interval for the enclosing viewport.
@@ -73,17 +67,11 @@ pub(super) struct MeasuredWrap {
 impl MeasuredWrap {
     /// A line kept on one row, whose fit holds over `valid_widths`.
     pub(super) fn unbroken(valid_widths: WidthRange) -> Self {
-        Self {
-            boundaries: Vec::new(),
-            valid_widths,
-        }
+        Self { boundaries: Vec::new(), valid_widths }
     }
 
     /// Preserve a result for which no measured reuse interval is available.
     pub(super) fn uncached(boundaries: Vec<Boundary>) -> Self {
-        Self {
-            boundaries,
-            valid_widths: WidthRange::empty(),
-        }
+        Self { boundaries, valid_widths: WidthRange::empty() }
     }
 }

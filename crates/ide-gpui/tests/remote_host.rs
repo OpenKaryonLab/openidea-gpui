@@ -59,7 +59,7 @@ fn remote_host(rig: &mut Rig) -> Entity<RemoteHostPanel> {
     rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_tool(ToolId::RemoteHost, window, cx)));
     let panel = ws.read_with(&rig.cx, |w, _| w.remote_host_panel());
     let p = panel.clone();
-    rig.until("the servers", |cx| p.read_with(cx, |p, _| !p.servers.is_empty()));
+    rig.until("the servers", |cx| p.read_with(cx, |p, _| !p.targets.is_empty()));
     panel
 }
 

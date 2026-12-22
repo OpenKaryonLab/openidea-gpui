@@ -107,32 +107,7 @@ fn detect_with_cmake_settings(
         skip_dir,
         &mut out,
     );
-    for dir in ide_core::project_roots::discover_skipping(root, &["CMakeLists.txt"], skip_dir) {
-        let start = out.len();
-        if dir == root {
-            cmake::detect(&dir, profiles, &mut out);
-        } else {
-            // The settings' own profiles describe the root project's build directories only.
-            let nested = cmake_settings.and_then(|(settings, toolchains)| {
-                let presets_only = ide_core::settings::CMakeSettings { profiles: None, ..settings.clone() };
-                cmake::presets::profiles(&dir, &presets_only, toolchains)
-            });
-            cmake::detect(&dir, nested.as_deref(), &mut out);
-        }
-        if dir != root {
-            let scope = Scope::new(root, &dir);
-            for config in &mut out[start..] {
-                config.id = scope.id(&config.id);
-                config.name = scope.name(&config.name);
-                for task in &mut config.extras.before_launch {
-                    if matches!(task.kind.as_str(), "run" | "build") && !task.target.is_empty() {
-                        task.target = scope.id(&task.target);
-                    }
-                }
-                crate::scope::rebase(config, &dir, Some(root));
-            }
-        }
-    }
+    detect_cmake_projects(root, profiles, cmake_settings, skip_dir, &mut out);
     for dir in ide_core::project_roots::discover_matching_skipping(
         root,
         ide_core::project_roots::SEARCH_DEPTH,
@@ -174,6 +149,57 @@ fn detect_with_cmake_settings(
     let mut seen = HashSet::new();
     out.retain(|c| seen.insert(c.id.clone()));
     out
+}
+
+/// Detects only CMake configurations (root profile/presets plus nested CMake projects),
+/// avoiding unrelated language detectors and SDK queries when planning a CMake build.
+pub(crate) fn detect_cmake_only(
+    root: &Path,
+    settings: &ide_core::settings::CMakeSettings,
+    toolchains: &[ide_core::settings::Toolchain],
+    skip_dir: &dyn Fn(&Path) -> bool,
+) -> Vec<RunConfig> {
+    let profiles = cmake::presets::profiles(root, settings, toolchains);
+    let mut out = Vec::new();
+    detect_cmake_projects(root, profiles.as_deref(), Some((settings, toolchains)), skip_dir, &mut out);
+    let mut seen = HashSet::new();
+    out.retain(|c| seen.insert(c.id.clone()));
+    out
+}
+
+fn detect_cmake_projects(
+    root: &Path,
+    profiles: Option<&[ide_core::settings::CMakeProfile]>,
+    cmake_settings: Option<(&ide_core::settings::CMakeSettings, &[ide_core::settings::Toolchain])>,
+    skip_dir: &dyn Fn(&Path) -> bool,
+    out: &mut Vec<RunConfig>,
+) {
+    for dir in ide_core::project_roots::discover_skipping(root, &["CMakeLists.txt"], skip_dir) {
+        let start = out.len();
+        if dir == root {
+            cmake::detect(&dir, profiles, out);
+        } else {
+            // The settings' own profiles describe the root project's build directories only.
+            let nested = cmake_settings.and_then(|(settings, toolchains)| {
+                let presets_only = ide_core::settings::CMakeSettings { profiles: None, ..settings.clone() };
+                cmake::presets::profiles(&dir, &presets_only, toolchains)
+            });
+            cmake::detect(&dir, nested.as_deref(), out);
+        }
+        if dir != root {
+            let scope = Scope::new(root, &dir);
+            for config in &mut out[start..] {
+                config.id = scope.id(&config.id);
+                config.name = scope.name(&config.name);
+                for task in &mut config.extras.before_launch {
+                    if matches!(task.kind.as_str(), "run" | "build") && !task.target.is_empty() {
+                        task.target = scope.id(&task.target);
+                    }
+                }
+                crate::scope::rebase(config, &dir, Some(root));
+            }
+        }
+    }
 }
 
 fn detect_projects(
@@ -406,6 +432,10 @@ fn push_scripts(
         let runner = scripts[script].as_str().and_then(script_test_runner);
         if is_test_script(script) || runner.is_some() {
             c = c.test();
+        } else {
+            // npm scripts prompt and read keys like a shell command: run them on a PTY (TERM set), so an
+            // interactive script asks instead of erroring on a pipe stdin. Test scripts keep pipes for reporting.
+            c.extras.emulate_terminal = true;
         }
         if let Some(runner) = runner {
             c.extras.test_runner = Some(runner.to_owned());
@@ -717,7 +747,7 @@ const GRADLE_BUILDS: &[&str] = &["build.gradle.kts", "build.gradle"];
 
 fn detect_gradle(root: &Path, skip_dir: &dyn Fn(&Path) -> bool, out: &mut Vec<RunConfig>) {
     let markers: Vec<&str> = GRADLE_SETTINGS.iter().chain(GRADLE_BUILDS).copied().collect();
-    for dir in ide_core::project_roots::discover_skipping(root, &markers, skip_dir) {
+    for dir in ide_core::project_roots::discover_jvm(root, &markers, skip_dir) {
         detect_gradle_build(root, &dir, out);
     }
 }
@@ -759,7 +789,7 @@ fn collect_texts_from_subdirs(root: &Path, names: &[&str]) -> String {
 }
 
 fn detect_maven(root: &Path, excluded_poms: &[PathBuf], skip_dir: &dyn Fn(&Path) -> bool, out: &mut Vec<RunConfig>) {
-    for dir in ide_core::project_roots::discover_skipping(root, &["pom.xml"], skip_dir) {
+    for dir in ide_core::project_roots::discover_jvm(root, &["pom.xml"], skip_dir) {
         let pom = dir.join("pom.xml");
         let relative = pom.strip_prefix(root).unwrap_or(&pom);
         if !excluded_poms.iter().any(|excluded| excluded == relative) {
@@ -1112,26 +1142,19 @@ fn detect_go(root: &Path, skip_dir: &dyn Fn(&Path) -> bool, out: &mut Vec<RunCon
             if dir.join("go.mod").is_file() && seen.insert(dir.clone()) {
                 let canonical_root = dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
                 let rel = dir.strip_prefix(&canonical_root).unwrap_or(&dir).to_path_buf();
-                detect_go_module(&dir, (!rel.as_os_str().is_empty()).then_some(rel), out);
+                detect_go_module(&dir, (!rel.as_os_str().is_empty()).then_some(rel), skip_dir, out);
             }
         }
         return;
     }
-    for dir in ide_core::project_roots::discover_matching_skipping(
-        root,
-        ide_core::project_roots::SEARCH_DEPTH,
-        false,
-        &ide_core::CancellationToken::new(),
-        skip_dir,
-        |dir| dir.join("go.mod").is_file(),
-    ) {
+    for dir in ide_core::go::discover_modules(root, skip_dir, &ide_core::CancellationToken::new()) {
         let rel = relative(root, &dir);
-        detect_go_module(&dir, (!rel.as_os_str().is_empty()).then_some(rel), out);
+        detect_go_module(&dir, (!rel.as_os_str().is_empty()).then_some(rel), skip_dir, out);
     }
 }
 
 /// Configs for the module in `dir`; `rel` is its path from the project root when nested.
-fn detect_go_module(dir: &Path, rel: Option<PathBuf>, out: &mut Vec<RunConfig>) {
+fn detect_go_module(dir: &Path, rel: Option<PathBuf>, skip_dir: &dyn Fn(&Path) -> bool, out: &mut Vec<RunConfig>) {
     let label = rel.as_ref().map(|r| r.to_string_lossy().replace('\\', "/"));
     let id = |base: &str| match &label {
         Some(l) => format!("{base}:{l}"),
@@ -1144,8 +1167,16 @@ fn detect_go_module(dir: &Path, rel: Option<PathBuf>, out: &mut Vec<RunConfig>) 
     if is_go_main_package(dir) {
         out.push(config(id("go:run"), name("go run ."), "go", "go", &["run", "."]).in_dir(rel.clone()).debug("delve"));
     }
-    for sub in ide_core::project_roots::children(&dir.join("cmd")) {
-        if is_go_main_package(&sub) {
+    // A nested module owns its own commands, even when it lives at cmd/<name>.
+    let commands = dir.join("cmd");
+    if commands.symlink_metadata().is_ok_and(|m| m.is_dir())
+        && !skip_dir(&commands)
+        && !commands.join("go.mod").is_file()
+    {
+        for sub in ide_core::project_roots::children(&commands) {
+            if skip_dir(&sub) || sub.join("go.mod").is_file() || !is_go_main_package(&sub) {
+                continue;
+            }
             let cmd = sub.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let target = format!("./cmd/{cmd}");
             out.push(

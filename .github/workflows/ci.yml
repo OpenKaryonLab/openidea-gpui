@@ -64,8 +64,9 @@ jobs:
           path: ~/.m2/repository
           key: maven-${{ runner.os }}-${{ hashFiles('crates/ide-build/src/jbuild/tests.rs', 'crates/ide-host/tests/java_build.rs') }}
           restore-keys: maven-${{ runner.os }}-
+      - uses: ./.github/actions/dotnet-tools
       - name: Test the rest of the workspace
-        run: cargo test --locked --workspace --exclude ide-gpui --exclude ide-host --exclude ide-lsp
+        run: cargo test --locked --no-fail-fast --workspace --exclude ide-gpui --exclude ide-host --exclude ide-lsp
       # One test binary at a time: all of them at once do not fit on the runner's disk.
       - name: Test ide-host and ide-lsp
         run: .github/scripts/cargo-test-each.sh ide-host ide-lsp

@@ -31,7 +31,9 @@ use std::sync::{Arc, OnceLock};
 /// 4: a running tool's output arrives as `AgentEvent::ToolOutput` appends; a client that
 /// doesn't know the event would show stale output.
 /// 5: `SymbolKind` has `TestSuite` and `Test`; a client that doesn't know them can't read an outline.
-pub const PROTOCOL_VERSION: u32 = 5;
+/// 6: fuzzy-match `indices` of file, folder and symbol results are UTF-16 units; a client
+/// of another version would highlight the wrong characters of non-ASCII names.
+pub const PROTOCOL_VERSION: u32 = 6;
 pub const SESSION_REPLACED: &str = "session_replaced";
 /// The server dropped a streaming argument; a client that doesn't know it keeps the receiver.
 pub const CHANNEL_END: &str = "channel_end";
@@ -56,6 +58,9 @@ pub struct ServerInfo {
     pub os: String,
     pub arch: String,
     pub home: String,
+    /// Names the running host: another one gives the ids of documents, terminals and runs out anew.
+    #[serde(default)]
+    pub instance: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_policy: Option<RemoteIdlePolicy>,
 }
@@ -342,7 +347,7 @@ where
     let connection = Arc::new(OnceLock::new());
     let handler =
         Arc::new(ServerHandler { host, dispatcher, peer: connection.clone(), daemon: Some((shutdown, idle_policy)) });
-    let p = Peer::connect(reader, writer, handler);
+    let p = Peer::connect_bounded(reader, writer, handler, std::time::Duration::from_secs(10));
     let _ = connection.set(p.clone());
     let (_, previous) = peer.install(p.clone());
     debug_assert!(previous.is_none());
@@ -373,6 +378,8 @@ pub fn client_accepts(event: &IdeEvent, trusted: bool) -> bool {
         | IdeEvent::ProjectTrustChanged { .. }
         | IdeEvent::Direnv { .. }
         | IdeEvent::FlutterDevices { .. }
+        | IdeEvent::UnityEditor { .. }
+        | IdeEvent::UnityPipeline { .. }
         | IdeEvent::FsChanged { .. }
         | IdeEvent::ExcludedDirsChanged { .. }
         | IdeEvent::DocPatched { .. }
@@ -381,11 +388,13 @@ pub fn client_accepts(event: &IdeEvent, trusted: bool) -> bool {
         | IdeEvent::WorkspaceEditApplied { .. }
         | IdeEvent::DocLanguage { .. }
         | IdeEvent::DocEncoding { .. }
+        | IdeEvent::DocReadOnly { .. }
         | IdeEvent::Diagnostics { .. }
         | IdeEvent::Task { .. }
         | IdeEvent::IndexState { .. }
         | IdeEvent::VcsChanged { .. }
         | IdeEvent::VcsLogFilterChanged { .. }
+        | IdeEvent::MailmapChanged { .. }
         | IdeEvent::LanguageServer { .. }
         | IdeEvent::LanguageServerWarning { .. }
         | IdeEvent::LanguageServerRemoved { .. }
@@ -425,8 +434,9 @@ struct ServerHandler {
     daemon: Option<(ide_core::CancellationToken, RemoteIdlePolicy)>,
 }
 
-pub(crate) fn server_info(idle_policy: Option<RemoteIdlePolicy>) -> ServerInfo {
+pub(crate) fn server_info(host: &Host, idle_policy: Option<RemoteIdlePolicy>) -> ServerInfo {
     ServerInfo {
+        instance: host.instance.clone(),
         version: env!("CARGO_PKG_VERSION").into(),
         protocol: PROTOCOL_VERSION,
         os: std::env::consts::OS.into(),
@@ -451,7 +461,8 @@ impl Handler for ServerHandler {
         let internal = |e: serde_json::Error| (codes::INTERNAL_ERROR, e.to_string());
         match method {
             "initialize" => {
-                serde_json::to_value(server_info(self.daemon.as_ref().map(|(_, policy)| *policy))).map_err(internal)
+                serde_json::to_value(server_info(&self.host, self.daemon.as_ref().map(|(_, policy)| *policy)))
+                    .map_err(internal)
             }
             "commands" => serde_json::to_value(self.dispatcher.commands()).map_err(internal),
             "shutdown" => Ok(Value::Null),

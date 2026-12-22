@@ -1221,11 +1221,10 @@ mod tests {
             children: vec![transitive],
             ..Default::default()
         }];
-        MavenModel {
-            projects: vec![project("pom.xml", "shop", &["app/pom.xml"]), app],
-            profiles: vec![profile("prod", false), profile("Dev", true)],
-            ..Default::default()
-        }
+        let mut model = MavenModel::default();
+        model.projects = vec![project("pom.xml", "shop", &["app/pom.xml"]), app];
+        model.profiles = vec![profile("prod", false), profile("Dev", true)];
+        model
     }
 
     fn labels(open: &[&str], options: &Options) -> Vec<String> {

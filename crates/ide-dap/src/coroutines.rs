@@ -95,6 +95,7 @@ pub(crate) fn stitch(frames: &mut Vec<StackFrame>, stack: &AsyncStack, root: &Pa
         column: 0,
         presentation_hint: Some(LABEL_HINT.into()),
         instruction_pointer_reference: None,
+        adapter_source: false,
     }];
     for f in &stack.frames {
         let path = source_of(f, frames, root);
@@ -106,6 +107,7 @@ pub(crate) fn stitch(frames: &mut Vec<StackFrame>, stack: &AsyncStack, root: &Pa
             column: 0,
             presentation_hint: Some(ASYNC_HINT.into()),
             instruction_pointer_reference: None,
+            adapter_source: false,
         });
     }
     frames.splice(at..at, stitched);
@@ -161,6 +163,7 @@ mod tests {
             column: 0,
             presentation_hint: None,
             instruction_pointer_reference: None,
+            adapter_source: false,
         }
     }
 

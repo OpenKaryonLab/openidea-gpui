@@ -52,19 +52,17 @@ pub fn agent_rig(cx: &mut TestAppContext, files: &[(&str, &[u8])], git: bool) ->
     let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
     backend
         .host
-        .runtime
-        .block_on(ide_host::ops::agent::agent_custom_save(
-            &backend.host,
-            &backend.window,
-            CustomAgentInput {
-                id: "scripted".into(),
-                base: None,
-                name: AGENT.into(),
-                command: "python3".into(),
-                args: vec![script("fake_acp.py"), log.display().to_string()],
-                env: Default::default(),
-            },
-        ))
+        .project(&backend.window)
+        .unwrap()
+        .agents
+        .save_custom_agent(CustomAgentInput {
+            id: "scripted".into(),
+            base: None,
+            name: AGENT.into(),
+            command: "python3".into(),
+            args: vec![script("fake_acp.py"), log.display().to_string()],
+            env: Default::default(),
+        })
         .unwrap();
     let ws = rig.ws.clone();
     rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_tool(ToolId::Agent, window, cx)));

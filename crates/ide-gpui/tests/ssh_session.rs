@@ -32,7 +32,8 @@ fn a_session_opens_in_the_start_directory_of_its_configuration(cx: &mut TestAppC
     let json = serde_json::to_string(&[config]).unwrap();
     let scope = ide_workspace::settings::SettingsScope::Global;
     ide_host::ops::project::settings_set(&backend.host, &backend.window, scope, "ssh.configs".into(), json).unwrap();
-    ide_host::ops::ssh::ssh_set_secret(&backend.host, "main", "box".into(), Some("secret".into()), false);
+    let secret = ide_host::ops::ssh::ssh_set_secret(&backend.host, "main", "box".into(), Some("secret".into()), false);
+    backend.host.runtime.block_on(secret);
 
     rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
     rig.cx.dispatch_action(ide_gpui::deploy::StartSshSession);

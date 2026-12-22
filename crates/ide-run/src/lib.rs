@@ -23,6 +23,8 @@ pub mod simulator;
 pub mod tomcat;
 pub mod trx;
 mod utf8;
+#[cfg(windows)]
+mod windows_console;
 pub mod wrap;
 pub mod xcode;
 pub mod xcode_clean;
@@ -36,7 +38,9 @@ pub use detect::cmake::toolchain as cmake_toolchain;
 pub use detect::cmake::{build_configs as cmake_build_configs, file_api as cmake_file_api, prepare as prepare_cmake};
 pub use detect::meson::{APPLICATION as MESON_APPLICATION, BUILD_DIR as MESON_BUILD_DIR};
 pub use detect::{uses_pytest, uses_rspec};
-pub use process::{DetachedProcessKills, DirectStop, ProcessManager, StartOptions};
+pub use process::{CondaEnvironment, DetachedProcessKills, DirectStop, ProcessManager, StartOptions};
+#[cfg(windows)]
+pub use windows_console::run_interrupt_helper;
 
 use ide_core::{IdeResult, RunId};
 use serde::{Deserialize, Serialize};
@@ -331,6 +335,16 @@ pub fn detect_with_cmake(
     toolchains: &[ide_core::settings::Toolchain],
 ) -> Vec<RunConfig> {
     detect::detect_with_cmake(root, excluded_poms, cmake, toolchains)
+}
+
+/// Detects only CMake configurations (avoiding unrelated language detectors).
+pub fn detect_cmake(
+    root: &Path,
+    cmake: &ide_core::settings::CMakeSettings,
+    toolchains: &[ide_core::settings::Toolchain],
+    skip_dir: &dyn Fn(&Path) -> bool,
+) -> Vec<RunConfig> {
+    detect::detect_cmake_only(root, cmake, toolchains, skip_dir)
 }
 
 /// Like [`detect_with_cmake`], skipping subdirectories for which `skip_dir` returns `true`

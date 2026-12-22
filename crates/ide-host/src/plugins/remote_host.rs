@@ -329,7 +329,9 @@ impl RemotePlugins {
                 let _ = p.notify(EVENT_NOTIFICATION, PluginEventMessage { window: client.map(str::to_owned), event });
             }
         };
-        let host = Arc::new(PluginHost::new(data_dir.join(PLUGINS_DIR), Arc::new(sink), Limits::default())?);
+        let mut host = PluginHost::new(data_dir.join(PLUGINS_DIR), Arc::new(sink), Limits::default())?;
+        host.owns_secrets = false;
+        let host = Arc::new(host);
         host.set_net_hosts_session_only();
         projects.set_plugin_host(&host);
         host.set_workspace(Some(Arc::new(HostWorkspace(Arc::downgrade(projects)))));
@@ -343,7 +345,6 @@ impl RemotePlugins {
         ide_language::set_external_syntax(Some(host.syntax_provider()));
         ide_run::set_external_detection(Some(host.run_detection()));
         host.load_all();
-        host.startup_finished();
         spawn_supervision(&host)?;
         Ok(Arc::new(Self { host, incoming: data_dir.join(INCOMING_DIR), sync: Mutex::new(()) }))
     }
@@ -380,6 +381,13 @@ impl RemotePlugins {
         for pkg in packages {
             if !valid_id(&pkg.id) {
                 report.failed.push(format!("{}: invalid plugin id", pkg.id));
+                continue;
+            }
+            // A previous cleanup may have failed (including on an older server).
+            // Finish it before comparing digests or applying grants to a placeholder.
+            let pending = self.host.plugins.read().get(&pkg.id).is_some_and(|p| p.meta.lock().uninstalling);
+            if pending && let Err(e) = self.host.uninstall(&pkg.id) {
+                report.failed.push(format!("{}: {e}", pkg.id));
                 continue;
             }
             if !pkg.enabled {
@@ -478,10 +486,16 @@ impl RemotePlugins {
     }
 }
 
+/// Starts the plugins that activate at startup, then delivers events and supervises. On its own
+/// thread: a plugin's host calls block on the runtime, which a runtime thread must not do, and a
+/// slow one must not keep the server from getting ready.
 fn spawn_supervision(host: &Arc<PluginHost>) -> IdeResult<()> {
     let wake = host.event_wake();
     let host = Arc::downgrade(host);
     std::thread::Builder::new().name("remote-plugins".into()).spawn(move || {
+        if let Some(host) = host.upgrade() {
+            host.startup_finished();
+        }
         let mut tick_due = Instant::now() + EVENT_FLUSH * TICKS_PER_SUPERVISION;
         loop {
             wake.wait(EVENT_FLUSH);
