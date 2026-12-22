@@ -638,6 +638,11 @@ pub fn keymap_actions() -> Vec<KeymapAction> {
         a::<crate::cargo::ShowPublishOrder>("Run", "cargo.showPublishOrder", "Show Publish Order"),
         a::<InstallCMake>("Run", "run.cmakeInstall", "CMake Install…"),
         a::<ImportIdeaRuns>("Run", "run.importJetBrains", "Import JetBrains Run Configurations…"),
+        a::<crate::testtree::ToggleNavigateWithSingleClick>(
+            "Run",
+            "run.toggleNavigateWithSingleClick",
+            "Navigate with Single Click",
+        ),
         a::<AutoRerunTests>("Run", "run.autoRerunTests", "Rerun Automatically…"),
         a::<FlutterChooseDevice>("Flutter", "run.flutterChooseDevice", "Choose Flutter Device"),
         a::<FlutterRestartDaemon>("Flutter", "run.flutterRestartDaemon", "Restart Flutter Daemon"),

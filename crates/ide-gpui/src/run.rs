@@ -508,6 +508,28 @@ impl Run {
         self.trace_at
     }
 
+    /// Launches the configurations of the tests picked in a run's tree, the way the picked menu row says.
+    fn launch_tests(&mut self, how: testtree::Launch, runs: Vec<RunConfig>, cx: &mut Context<Self>) {
+        use testtree::Launch;
+        if how == Launch::Run {
+            let nextest = crate::targets::nextest(&self.backend.host, &self.backend.window);
+            let runs = runs.into_iter().map(|c| crate::targets::with_rust_test_runner(c, nextest));
+            return self.start_in_turn(runs.collect(), 1, false, cx);
+        }
+        let Some(config) = runs.into_iter().next() else { return };
+        let workspace = self.workspace.clone();
+        cx.defer(move |cx| {
+            workspace
+                .update(cx, |w, cx| match how {
+                    Launch::Run => {}
+                    Launch::Debug => w.debug_config(config, cx),
+                    Launch::Coverage => crate::coverage::run(w, config, cx),
+                    Launch::Profile => crate::profiler::run(w, config, ide_profiler::ProfileMode::Cpu, cx),
+                })
+                .ok();
+        });
+    }
+
     /// Starts the active tab's configuration again under the debugger.
     pub fn debug_active(&mut self, cx: &mut Context<Self>) {
         let Some(config) = self.tabs.get(self.active).map(|t| t.config.clone()) else { return };
@@ -1919,13 +1941,18 @@ impl Run {
             // The paths of the results are relative to the folder the run works in.
             let cwd = testtree::run_dir(config.cwd.as_deref(), root.as_deref());
             let (feed, wake) = testtree::Shared::in_dir(&config, cwd.as_deref());
-            let panel = cx.new(|cx| TestPanel::new(feed.clone(), wake, cx));
             let rerun_of = job.cargo_rerun.as_ref().map_or(&config, |r| &r.original).clone();
+            let (of, data) = (rerun_of.clone(), self.backend.dirs.data.clone());
+            let panel = cx.new(|cx| TestPanel::new(feed.clone(), wake, of, data, cx));
             let sub = cx.subscribe(&panel, move |this, panel, event: &TestEvt, cx| match event {
                 TestEvt::Selected => cx.notify(),
-                TestEvt::Jump(target) => {
+                TestEvt::Jump { target, focus } => {
                     let link = Link::File { start: 0, end: 0, target: target.clone() };
-                    open_link(link, &this.workspace, this.window.get(), &this.backend, cwd.clone(), cx);
+                    open_link_with(link, *focus, &this.workspace, this.window.get(), &this.backend, cwd.clone(), cx);
+                }
+                TestEvt::Launch(how, tests) => {
+                    let runs = testtree::rerun_failed_runs(&rerun_of, tests, &panel.read(cx).kotest());
+                    this.launch_tests(*how, runs, cx);
                 }
                 TestEvt::UpdateSnapshots => match panel.read(cx).snapshot_runs(&rerun_of) {
                     Ok(runs) => this.start_in_turn(runs, 1, true, cx),
@@ -2612,11 +2639,19 @@ fn show(
     window: Option<AnyWindowHandle>,
     path: PathBuf,
     pos: Option<Pos>,
+    focus: bool,
     cx: &mut App,
 ) {
     cx.defer(move |cx| {
         let (Some(window), Some(entity)) = (window, workspace.upgrade()) else { return };
-        window.update(cx, |_, window, cx| entity.update(cx, |w, cx| w.open_file(path, pos, window, cx))).ok();
+        window
+            .update(cx, |_, window, cx| {
+                entity.update(cx, |w, cx| match focus {
+                    true => w.open_file(path, pos, window, cx),
+                    false => w.editors().clone().update(cx, |e, cx| e.peek_at(path, pos, window, cx)),
+                })
+            })
+            .ok();
     });
 }
 
@@ -2624,6 +2659,19 @@ fn show(
 /// path that is not under the run directory is looked up in the project index.
 pub(crate) fn open_link(
     link: Link,
+    workspace: &WeakEntity<Workspace>,
+    window: Option<AnyWindowHandle>,
+    backend: &Backend,
+    cwd: Option<PathBuf>,
+    cx: &mut App,
+) {
+    open_link_with(link, true, workspace, window, backend, cwd, cx)
+}
+
+/// [`open_link`]; without `focus` the keyboard focus stays where it is.
+fn open_link_with(
+    link: Link,
+    focus: bool,
     workspace: &WeakEntity<Workspace>,
     window: Option<AnyWindowHandle>,
     backend: &Backend,
@@ -2639,7 +2687,7 @@ pub(crate) fn open_link(
     let pos = target.line.map(|l| Pos::new(l.saturating_sub(1), target.col.unwrap_or(1).saturating_sub(1)));
     let direct = links::join_path(&base.unwrap_or_default(), &target.path);
     if !target.by_name && direct.exists() {
-        return show(workspace.clone(), window, direct, pos, cx);
+        return show(workspace.clone(), window, direct, pos, focus, cx);
     }
     let Some(name) = Path::new(&target.path).file_name().map(|n| n.to_string_lossy().into_owned()) else { return };
     let found = backend.call(cx, move |host, w| async move { ops::nav::find_files_named(&host, &w, name).await });
@@ -2647,7 +2695,7 @@ pub(crate) fn open_link(
     cx.spawn(async move |cx| {
         let Ok(paths) = found.await else { return };
         if let Some(path) = links::best_match(paths.into_iter().map(|p| p.0).collect(), &target.path) {
-            cx.update(|cx| show(workspace, window, path, pos, cx));
+            cx.update(|cx| show(workspace, window, path, pos, focus, cx));
         }
     })
     .detach();

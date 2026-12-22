@@ -2570,7 +2570,7 @@ impl Workspace {
         cx.defer(move |cx| run.update(cx, |r, cx| r.start(config, cx)));
     }
 
-    fn debug_config(&mut self, config: ide_run::RunConfig, cx: &mut Context<Self>) {
+    pub(crate) fn debug_config(&mut self, config: ide_run::RunConfig, cx: &mut Context<Self>) {
         let debugger = self.debugger.clone();
         cx.defer(move |cx| debugger.update(cx, |d, cx| d.start_with(Some(config), cx)));
     }

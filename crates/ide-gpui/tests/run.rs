@@ -1749,3 +1749,76 @@ fn sort_configurations_orders_and_saves_the_list_of_the_chosen_one(cx: &mut Test
     let saved = std::fs::read_to_string(rig.project().join(".openidea/run.toml")).unwrap();
     assert!(saved.find("Api").unwrap() < saved.find("\"web\"").unwrap(), "{saved}");
 }
+
+/// Runs a `cargo test` whose `math::fails` failed at src/math.rs:2 and returns its tree.
+fn failed_math(rig: &mut Rig) -> Entity<ide_gpui::testtree::TestPanel> {
+    rig.trust();
+    let run = run(rig);
+    let script = "echo '     Running unittests src/lib.rs (target/debug/deps/app-1)'; echo 'test math::adds ... ok'; \
+        echo 'test math::fails ... FAILED'; echo '---- math::fails stdout ----'; \
+        echo \"thread 'x' panicked at src/math.rs:2:5:\"; echo 'failures:'; echo \"args: $*\"; exit 101";
+    let mut config = sh("cargo test", script);
+    config.kind = "cargo".into();
+    config.args.extend(["cargo".into(), "test".into()]);
+    config.is_test = true;
+    start(rig, config);
+    show_run(rig);
+    wait_exit(rig, &run, 0);
+    let panel = run.read_with(&rig.cx, |r, _| r.tests(0).cloned().expect("a test tree"));
+    let p = panel.clone();
+    rig.until("the failing test", |cx| p.read_with(cx, |p, _| p.counts().failed == 1 && p.counts().passed == 1));
+    rig.cx.run_until_parked();
+    panel
+}
+
+fn right_click(rig: &mut Rig, selector: &'static str) {
+    let position = rig.cx.debug_bounds(selector).unwrap_or_else(|| panic!("no {selector}")).center();
+    rig.cx.simulate_mouse_down(position, gpui_kit::MouseButton::Right, Modifiers::default());
+    rig.cx.simulate_mouse_up(position, gpui_kit::MouseButton::Right, Modifiers::default());
+    rig.cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn navigate_with_single_click_opens_the_test_and_keeps_the_focus_in_the_tree(cx: &mut TestAppContext) {
+    let mut rig = common::rig_with(cx, &[("src/math.rs", b"a\nb\n")]);
+    rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
+    let panel = failed_math(&mut rig);
+    let shown = |rig: &Rig| {
+        rig.ws.read_with(&rig.cx, |w, cx| {
+            w.editors().read(cx).active().is_some_and(|v| v.read(cx).path.ends_with("src/math.rs"))
+        })
+    };
+    click(&mut rig, "test-row-fails");
+    rig.settle(std::time::Duration::from_millis(200));
+    assert!(!shown(&rig), "a click only selects by default");
+
+    click(&mut rig, "tests-options");
+    click(&mut rig, "tests-options-menu-0");
+    assert!(panel.read_with(&rig.cx, |p, _| p.navigates_on_click()));
+    click(&mut rig, "test-row-fails");
+    let ws = rig.ws.clone();
+    rig.until("the panic location", |cx| {
+        ws.read_with(cx, |w, cx| {
+            w.editors().read(cx).active().is_some_and(|v| v.read(cx).path.ends_with("src/math.rs"))
+        })
+    });
+    rig.cx.run_until_parked();
+    rig.cx.simulate_keystrokes("cmd--");
+    assert_eq!(panel.read_with(&rig.cx, |p, _| p.row_names().len()), 1, "the tree still has the keyboard");
+}
+
+#[gpui_kit::test]
+fn the_menu_of_a_test_runs_it_alone_and_offers_the_other_executors(cx: &mut TestAppContext) {
+    let mut rig = common::rig_with(cx, &[("src/math.rs", b"a\nb\n")]);
+    failed_math(&mut rig);
+    let run = run(&rig);
+    right_click(&mut rig, "test-row-fails");
+    for row in ["tests-row-menu-0", "tests-row-menu-1", "tests-row-menu-4"] {
+        assert!(rig.cx.debug_bounds(row).is_some(), "{row}");
+    }
+    assert!(rig.cx.debug_bounds("tests-row-menu-2").is_none(), "sh has no coverage");
+    click(&mut rig, "tests-row-menu-0");
+    let r = run.clone();
+    rig.until("the second run", |cx| r.read_with(cx, |r, _| r.launches() == 2 && r.exit_code(0).is_some()));
+    wait_text(&mut rig, &run, 0, "math::fails --exact");
+}

@@ -5335,8 +5335,13 @@ impl EditorArea {
     }
 
     pub(crate) fn peek(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.peek_at(path, None, window, cx)
+    }
+
+    /// [`open`](Self::open) that leaves the keyboard focus where it is.
+    pub(crate) fn peek_at(&mut self, path: PathBuf, pos: Option<Pos>, window: &mut Window, cx: &mut Context<Self>) {
         self.want_preview.take_if(|p| *p == path);
-        self.open_in(path, None, self.focus, OpenMode::KeepTreeFocus, window, cx);
+        self.open_in(path, pos, self.focus, OpenMode::KeepTreeFocus, window, cx);
     }
 
     pub fn preview_path(&self, cx: &App) -> Option<PathBuf> {
@@ -5448,9 +5453,25 @@ impl EditorArea {
     /// Shows `path` in group `gid`: its existing tab when the file is open (in the active group, else where it is),
     /// else a new one. `restore` opens belong to a session restore.
     /// The caret moves in the view the group shows: the second view of the file when it has one.
-    fn goto_in(&mut self, tab: &Entity<DocView>, gid: usize, pos: Pos, window: &mut Window, cx: &mut Context<Self>) {
+    /// An open that leaves the keyboard focus elsewhere hands it back, since a moved caret takes it.
+    fn goto_in(
+        &mut self,
+        tab: &Entity<DocView>,
+        gid: usize,
+        pos: Pos,
+        mode: OpenMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let shown = self.mirrors.get(&(gid, tab.entity_id())).unwrap_or(tab).clone();
-        shown.update(cx, |view, cx| view.goto(pos, window, cx));
+        let focused = window.focused(cx).filter(|_| mode == OpenMode::KeepTreeFocus);
+        shown.update(cx, |view, cx| {
+            view.goto(pos, window, cx);
+            view.focus_pending &= focused.is_none();
+        });
+        if let Some(focused) = focused {
+            window.focus(&focused, cx);
+        }
     }
 
     fn open_in(
@@ -5479,7 +5500,7 @@ impl EditorArea {
             self.apply_recovered(&view, window, cx);
             self.place(&view, gid, mode, cx);
             if let Some(pos) = pos {
-                self.goto_in(&view, gid, pos, window, cx);
+                self.goto_in(&view, gid, pos, mode, window, cx);
             }
             if restore {
                 self.restored_one(&path, Some(&view), cx);
@@ -5548,7 +5569,7 @@ impl EditorArea {
                             this.make_preview(&view, window, cx);
                         }
                         if let Some(pos) = pos {
-                            this.goto_in(&view, gid, pos, window, cx);
+                            this.goto_in(&view, gid, pos, mode, window, cx);
                         }
                         if restore {
                             this.restored_one(&path, Some(&view), cx);
