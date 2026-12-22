@@ -550,6 +550,23 @@ pub fn parse_reported_projects(output: &str) -> Vec<ReportedProject> {
     output.lines().filter_map(|l| serde_json::from_str(l.trim_end().strip_prefix(MODEL_LINE)?).ok()).collect()
 }
 
+/// `(project path, task)` of the included builds' projects printed by `gradle-model.gradle`:
+/// `gradle tasks --all` lists only the root build's. Apart from [`ReportedProject`], which hot
+/// paths clone.
+pub fn parse_reported_tasks(output: &str) -> Vec<(String, GradleTask)> {
+    #[derive(Deserialize)]
+    struct Project {
+        path: String,
+        #[serde(default)]
+        tasks: Vec<GradleTask>,
+    }
+    output
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Project>(l.trim_end().strip_prefix(MODEL_LINE)?).ok())
+        .flat_map(|p| p.tasks.into_iter().map(move |t| (p.path.clone(), t)))
+        .collect()
+}
+
 /// Source roots of the reported source sets: `(absolute folder, role, absolute folder of its project)`.
 pub fn reported_source_roots(reported: &[ReportedProject]) -> Vec<(PathBuf, ReportedRoot, PathBuf)> {
     let mut out: Vec<(PathBuf, ReportedRoot, PathBuf)> = Vec::new();
